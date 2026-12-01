@@ -64,7 +64,7 @@ jobs:
           rustup toolchain install --profile minimal && rustc --version
           rustup target add x86_64-unknown-linux-musl
           sudo apt-get update -q && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q musl-tools
-      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: hyperfine@${{ env.HYPERFINE_VERSION }}
       # The binary bench-linux's nightly measures: the musl build the Linux
