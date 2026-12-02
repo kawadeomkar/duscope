@@ -1,0 +1,982 @@
+{
+  "schema_version": 1,
+  "kind": "save",
+  "date": "2026-12-02",
+  "started_at": "2026-12-02T11:05:46Z",
+  "finished_at": "2026-12-02T11:16:41Z",
+  "platform": "linux",
+  "subject": "duscope",
+  "host": {
+    "os": "Ubuntu 24.04.5 LTS",
+    "kernel": "Linux 6.8.0-149-generic",
+    "arch": "x86_64",
+    "cpu": "Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz",
+    "logical_cpus": 10,
+    "memory_bytes": 8324767744
+  },
+  "harness": {
+    "commit": "30c89b10f51db6b09b1124c114d0d473c8d120ca",
+    "runs": 10,
+    "warmup": 2,
+    "cold_command": "/home/runner/actions-runner/_work/duscope/duscope/bench/drop-caches.sh"
+  },
+  "duscope": {
+    "path": "/home/runner/duscope-bench/target/x86_64-unknown-linux-musl/release/duscope",
+    "version": "duscope 0.3.0"
+  },
+  "trees": [
+    {
+      "name": "T1",
+      "scale": 1.0,
+      "dirs": 100000,
+      "files": 400000,
+      "apparent_bytes": 55836716489,
+      "digest": "9762826403df6c7f0d30b21ee1c3f240",
+      "source": "disk",
+      "filesystem": "ext4",
+      "cold_filesystem": null
+    },
+    {
+      "name": "T2",
+      "scale": 1.0,
+      "dirs": 125000,
+      "files": 875000,
+      "apparent_bytes": 793658448,
+      "digest": "c4842661c6a5141e1f3b668faf5d955e",
+      "source": "disk",
+      "filesystem": "ext4",
+      "cold_filesystem": null
+    },
+    {
+      "name": "T3",
+      "scale": 1.0,
+      "dirs": 0,
+      "files": 1000000,
+      "apparent_bytes": 0,
+      "digest": "0fd2d213a7e44c76112e76d2a9eaf68e",
+      "source": "disk",
+      "filesystem": "ext4",
+      "cold_filesystem": null
+    },
+    {
+      "name": "T4",
+      "scale": 1.0,
+      "dirs": 125000,
+      "files": 875000,
+      "apparent_bytes": 81287667704,
+      "digest": "c26ef33ecd25eee0cb5e0689e7520049",
+      "source": "ncdu export",
+      "filesystem": "ext4",
+      "cold_filesystem": null
+    }
+  ],
+  "figures": {
+    "T1": {
+      "save_p50_s": {
+        "warm": 1.60333027,
+        "cold": 4.93280013
+      },
+      "write_us_per_entry_p50": {
+        "warm": 2.335,
+        "cold": 2.76
+      }
+    },
+    "T2": {
+      "save_p50_s": {
+        "warm": 3.556062447,
+        "cold": 8.590865826
+      },
+      "write_us_per_entry_p50": {
+        "warm": 2.75,
+        "cold": 2.575
+      }
+    },
+    "T3": {
+      "save_p50_s": {
+        "warm": 2.933120032,
+        "cold": 5.623639818
+      },
+      "write_us_per_entry_p50": {
+        "warm": 2.495,
+        "cold": 2.31
+      }
+    },
+    "T4": {
+      "save_p50_s": {
+        "warm": null,
+        "cold": null
+      },
+      "write_us_per_entry_p50": {
+        "warm": 2.08,
+        "cold": 2.32
+      }
+    }
+  },
+  "failures": [],
+  "results": [
+    {
+      "tree": "T1",
+      "mode": "warm",
+      "tool": "scan --save",
+      "command": "duscope scan --json --treemap never --save -v --index-dir {index} {tree}",
+      "paired_with": null,
+      "run_count": 10,
+      "times_s": [
+        1.886716862,
+        1.641757926,
+        1.619994234,
+        1.586666306,
+        1.586161958,
+        1.465141924,
+        1.53123381,
+        1.550631683,
+        1.860956896,
+        1.62961008
+      ],
+      "p50_s": 1.60333027,
+      "p95_s": 1.875124877,
+      "mean_s": 1.635887168,
+      "stddev_s": 0.135879204,
+      "min_s": 1.465141924,
+      "max_s": 1.886716862,
+      "user_s": 1.7883428,
+      "system_s": 2.0432174,
+      "peak_rss_bytes": 60223488,
+      "subject_times_s": null,
+      "subject_ratio_p50": null,
+      "entries": 500001,
+      "write_us_per_entry_p50": 2.335,
+      "write_s_p50": 1.167,
+      "walk_s_p50": 0.36,
+      "rollup_s_p50": 0.0675,
+      "verbose": [
+        {
+          "entries": 500001,
+          "write_s": 1.488,
+          "us_per_entry": 2.98,
+          "walk_s": 0.315,
+          "rollup_s": 0.071
+        },
+        {
+          "entries": 500001,
+          "write_s": 1.17,
+          "us_per_entry": 2.34,
+          "walk_s": 0.394,
+          "rollup_s": 0.067
+        },
+        {
+          "entries": 500001,
+          "write_s": 1.201,
+          "us_per_entry": 2.4,
+          "walk_s": 0.338,
+          "rollup_s": 0.068
+        },
+        {
+          "entries": 500001,
+          "write_s": 1.204,
+          "us_per_entry": 2.41,
+          "walk_s": 0.322,
+          "rollup_s": 0.048
+        },
+        {
+          "entries": 500001,
+          "write_s": 1.096,
+          "us_per_entry": 2.19,
+          "walk_s": 0.417,
+          "rollup_s": 0.061
+        },
+        {
+          "entries": 500001,
+          "write_s": 1.053,
+          "us_per_entry": 2.11,
+          "walk_s": 0.35,
+          "rollup_s": 0.05
+        },
+        {
+          "entries": 500001,
+          "write_s": 1.008,
+          "us_per_entry": 2.02,
+          "walk_s": 0.428,
+          "rollup_s": 0.083
+        },
+        {
+          "entries": 500001,
+          "write_s": 1.13,
+          "us_per_entry": 2.26,
+          "walk_s": 0.349,
+          "rollup_s": 0.06
+        },
+        {
+          "entries": 500001,
+          "write_s": 1.38,
+          "us_per_entry": 2.76,
+          "walk_s": 0.395,
+          "rollup_s": 0.073
+        },
+        {
+          "entries": 500001,
+          "write_s": 1.164,
+          "us_per_entry": 2.33,
+          "walk_s": 0.37,
+          "rollup_s": 0.082
+        }
+      ]
+    },
+    {
+      "tree": "T1",
+      "mode": "cold",
+      "tool": "scan --save",
+      "command": "duscope scan --json --treemap never --save -v --index-dir {index} {tree}",
+      "paired_with": null,
+      "run_count": 10,
+      "times_s": [
+        4.14439921,
+        4.720179584,
+        9.113819674,
+        7.386204772,
+        5.05189613,
+        5.080823781,
+        4.687915786,
+        4.593495618,
+        4.81370413,
+        12.426423086
+      ],
+      "p50_s": 4.93280013,
+      "p95_s": 10.93575155,
+      "mean_s": 6.201886177,
+      "stddev_s": 2.675835652,
+      "min_s": 4.14439921,
+      "max_s": 12.426423086,
+      "user_s": 3.5362431,
+      "system_s": 9.8065479,
+      "peak_rss_bytes": 59650048,
+      "subject_times_s": null,
+      "subject_ratio_p50": null,
+      "entries": 500001,
+      "write_us_per_entry_p50": 2.76,
+      "write_s_p50": 1.38,
+      "walk_s_p50": 3.321,
+      "rollup_s_p50": 0.0835,
+      "verbose": [
+        {
+          "entries": 500001,
+          "write_s": 1.237,
+          "us_per_entry": 2.47,
+          "walk_s": 2.773,
+          "rollup_s": 0.083
+        },
+        {
+          "entries": 500001,
+          "write_s": 1.341,
+          "us_per_entry": 2.68,
+          "walk_s": 3.257,
+          "rollup_s": 0.082
+        },
+        {
+          "entries": 500001,
+          "write_s": 1.346,
+          "us_per_entry": 2.69,
+          "walk_s": 7.644,
+          "rollup_s": 0.073
+        },
+        {
+          "entries": 500001,
+          "write_s": 1.414,
+          "us_per_entry": 2.83,
+          "walk_s": 5.813,
+          "rollup_s": 0.096
+        },
+        {
+          "entries": 500001,
+          "write_s": 1.527,
+          "us_per_entry": 3.05,
+          "walk_s": 3.385,
+          "rollup_s": 0.098
+        },
+        {
+          "entries": 500001,
+          "write_s": 1.512,
+          "us_per_entry": 3.02,
+          "walk_s": 3.414,
+          "rollup_s": 0.104
+        },
+        {
+          "entries": 500001,
+          "write_s": 1.296,
+          "us_per_entry": 2.59,
+          "walk_s": 3.201,
+          "rollup_s": 0.075
+        },
+        {
+          "entries": 500001,
+          "write_s": 1.226,
+          "us_per_entry": 2.45,
+          "walk_s": 3.167,
+          "rollup_s": 0.084
+        },
+        {
+          "entries": 500001,
+          "write_s": 1.523,
+          "us_per_entry": 3.05,
+          "walk_s": 3.15,
+          "rollup_s": 0.096
+        },
+        {
+          "entries": 500001,
+          "write_s": 1.555,
+          "us_per_entry": 3.11,
+          "walk_s": 10.639,
+          "rollup_s": 0.063
+        }
+      ]
+    },
+    {
+      "tree": "T2",
+      "mode": "warm",
+      "tool": "scan --save",
+      "command": "duscope scan --json --treemap never --save -v --index-dir {index} {tree}",
+      "paired_with": null,
+      "run_count": 10,
+      "times_s": [
+        3.132806476,
+        3.757309714,
+        3.029661603,
+        3.177153917,
+        3.527750326,
+        3.423442272,
+        3.584374567,
+        3.633252572,
+        3.698071218,
+        3.908179616
+      ],
+      "p50_s": 3.556062447,
+      "p95_s": 3.84028816,
+      "mean_s": 3.487200228,
+      "stddev_s": 0.291013196,
+      "min_s": 3.029661603,
+      "max_s": 3.908179616,
+      "user_s": 3.5473133,
+      "system_s": 3.1929573,
+      "peak_rss_bytes": 104271872,
+      "subject_times_s": null,
+      "subject_ratio_p50": null,
+      "entries": 1000001,
+      "write_us_per_entry_p50": 2.75,
+      "write_s_p50": 2.749,
+      "walk_s_p50": 0.5615,
+      "rollup_s_p50": 0.1115,
+      "verbose": [
+        {
+          "entries": 1000001,
+          "write_s": 2.462,
+          "us_per_entry": 2.46,
+          "walk_s": 0.524,
+          "rollup_s": 0.122
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.941,
+          "us_per_entry": 2.94,
+          "walk_s": 0.644,
+          "rollup_s": 0.143
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.512,
+          "us_per_entry": 2.51,
+          "walk_s": 0.426,
+          "rollup_s": 0.071
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.555,
+          "us_per_entry": 2.56,
+          "walk_s": 0.498,
+          "rollup_s": 0.1
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.953,
+          "us_per_entry": 2.95,
+          "walk_s": 0.462,
+          "rollup_s": 0.087
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.664,
+          "us_per_entry": 2.66,
+          "walk_s": 0.621,
+          "rollup_s": 0.114
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.853,
+          "us_per_entry": 2.85,
+          "walk_s": 0.599,
+          "rollup_s": 0.109
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.732,
+          "us_per_entry": 2.73,
+          "walk_s": 0.756,
+          "rollup_s": 0.116
+        },
+        {
+          "entries": 1000001,
+          "write_s": 3.091,
+          "us_per_entry": 3.09,
+          "walk_s": 0.478,
+          "rollup_s": 0.103
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.766,
+          "us_per_entry": 2.77,
+          "walk_s": 0.967,
+          "rollup_s": 0.143
+        }
+      ]
+    },
+    {
+      "tree": "T2",
+      "mode": "cold",
+      "tool": "scan --save",
+      "command": "duscope scan --json --treemap never --save -v --index-dir {index} {tree}",
+      "paired_with": null,
+      "run_count": 10,
+      "times_s": [
+        8.332937347,
+        7.750539009,
+        6.770746869,
+        6.808030017,
+        9.010444625,
+        7.779919102,
+        8.848794305,
+        12.413292463,
+        18.970058713,
+        9.235131856
+      ],
+      "p50_s": 8.590865826,
+      "p95_s": 16.0195139,
+      "mean_s": 9.591989431,
+      "stddev_s": 3.665081555,
+      "min_s": 6.770746869,
+      "max_s": 18.970058713,
+      "user_s": 5.0810435,
+      "system_s": 13.7630616,
+      "peak_rss_bytes": 104628224,
+      "subject_times_s": null,
+      "subject_ratio_p50": null,
+      "entries": 1000001,
+      "write_us_per_entry_p50": 2.575,
+      "write_s_p50": 2.5755,
+      "walk_s_p50": 5.7395,
+      "rollup_s_p50": 0.089,
+      "verbose": [
+        {
+          "entries": 1000001,
+          "write_s": 2.922,
+          "us_per_entry": 2.92,
+          "walk_s": 5.257,
+          "rollup_s": 0.104
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.91,
+          "us_per_entry": 2.91,
+          "walk_s": 4.494,
+          "rollup_s": 0.12
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.729,
+          "us_per_entry": 2.73,
+          "walk_s": 3.892,
+          "rollup_s": 0.105
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.613,
+          "us_per_entry": 2.61,
+          "walk_s": 4.065,
+          "rollup_s": 0.084
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.65,
+          "us_per_entry": 2.65,
+          "walk_s": 6.222,
+          "rollup_s": 0.089
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.538,
+          "us_per_entry": 2.54,
+          "walk_s": 5.04,
+          "rollup_s": 0.089
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.428,
+          "us_per_entry": 2.43,
+          "walk_s": 6.291,
+          "rollup_s": 0.087
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.267,
+          "us_per_entry": 2.27,
+          "walk_s": 9.949,
+          "rollup_s": 0.067
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.343,
+          "us_per_entry": 2.34,
+          "walk_s": 16.422,
+          "rollup_s": 0.137
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.077,
+          "us_per_entry": 2.08,
+          "walk_s": 6.77,
+          "rollup_s": 0.085
+        }
+      ]
+    },
+    {
+      "tree": "T3",
+      "mode": "warm",
+      "tool": "scan --save",
+      "command": "duscope scan --json --treemap never --save -v --index-dir {index} {tree}",
+      "paired_with": null,
+      "run_count": 10,
+      "times_s": [
+        3.229774069,
+        2.952291148,
+        3.218130824,
+        2.913948916,
+        2.733401247,
+        2.830840764,
+        3.043042713,
+        3.338466411,
+        2.896826605,
+        2.856454573
+      ],
+      "p50_s": 2.933120032,
+      "p95_s": 3.289554857,
+      "mean_s": 3.001317727,
+      "stddev_s": 0.199274436,
+      "min_s": 2.733401247,
+      "max_s": 3.338466411,
+      "user_s": 2.7166754,
+      "system_s": 1.7943873,
+      "peak_rss_bytes": 105119744,
+      "subject_times_s": null,
+      "subject_ratio_p50": null,
+      "entries": 1000001,
+      "write_us_per_entry_p50": 2.495,
+      "write_s_p50": 2.497,
+      "walk_s_p50": 0.2845,
+      "rollup_s_p50": 0.1385,
+      "verbose": [
+        {
+          "entries": 1000001,
+          "write_s": 2.759,
+          "us_per_entry": 2.76,
+          "walk_s": 0.302,
+          "rollup_s": 0.146
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.47,
+          "us_per_entry": 2.47,
+          "walk_s": 0.317,
+          "rollup_s": 0.142
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.761,
+          "us_per_entry": 2.76,
+          "walk_s": 0.293,
+          "rollup_s": 0.141
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.459,
+          "us_per_entry": 2.46,
+          "walk_s": 0.282,
+          "rollup_s": 0.152
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.314,
+          "us_per_entry": 2.31,
+          "walk_s": 0.287,
+          "rollup_s": 0.118
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.39,
+          "us_per_entry": 2.39,
+          "walk_s": 0.282,
+          "rollup_s": 0.136
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.595,
+          "us_per_entry": 2.6,
+          "walk_s": 0.305,
+          "rollup_s": 0.124
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.92,
+          "us_per_entry": 2.92,
+          "walk_s": 0.28,
+          "rollup_s": 0.119
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.524,
+          "us_per_entry": 2.52,
+          "walk_s": 0.243,
+          "rollup_s": 0.113
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.414,
+          "us_per_entry": 2.41,
+          "walk_s": 0.27,
+          "rollup_s": 0.147
+        }
+      ]
+    },
+    {
+      "tree": "T3",
+      "mode": "cold",
+      "tool": "scan --save",
+      "command": "duscope scan --json --treemap never --save -v --index-dir {index} {tree}",
+      "paired_with": null,
+      "run_count": 10,
+      "times_s": [
+        5.831906127,
+        5.415373509,
+        5.18473822,
+        7.504278421,
+        4.925054326,
+        8.984378891,
+        4.69588982,
+        4.46496853,
+        6.324429048,
+        6.212533518
+      ],
+      "p50_s": 5.623639818,
+      "p95_s": 8.31833368,
+      "mean_s": 5.954355041,
+      "stddev_s": 1.396272404,
+      "min_s": 4.46496853,
+      "max_s": 8.984378891,
+      "user_s": 2.7187439,
+      "system_s": 8.2653544,
+      "peak_rss_bytes": 99483648,
+      "subject_times_s": null,
+      "subject_ratio_p50": null,
+      "entries": 1000001,
+      "write_us_per_entry_p50": 2.31,
+      "write_s_p50": 2.3055,
+      "walk_s_p50": 2.897,
+      "rollup_s_p50": 0.1355,
+      "verbose": [
+        {
+          "entries": 1000001,
+          "write_s": 2.59,
+          "us_per_entry": 2.59,
+          "walk_s": 3.048,
+          "rollup_s": 0.149
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.497,
+          "us_per_entry": 2.5,
+          "walk_s": 2.726,
+          "rollup_s": 0.15
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.257,
+          "us_per_entry": 2.26,
+          "walk_s": 2.746,
+          "rollup_s": 0.139
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.303,
+          "us_per_entry": 2.3,
+          "walk_s": 4.892,
+          "rollup_s": 0.139
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.295,
+          "us_per_entry": 2.29,
+          "walk_s": 2.469,
+          "rollup_s": 0.115
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.339,
+          "us_per_entry": 2.34,
+          "walk_s": 6.481,
+          "rollup_s": 0.124
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.186,
+          "us_per_entry": 2.19,
+          "walk_s": 2.336,
+          "rollup_s": 0.132
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.346,
+          "us_per_entry": 2.35,
+          "walk_s": 1.813,
+          "rollup_s": 0.117
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.306,
+          "us_per_entry": 2.31,
+          "walk_s": 3.51,
+          "rollup_s": 0.146
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.305,
+          "us_per_entry": 2.31,
+          "walk_s": 3.746,
+          "rollup_s": 0.111
+        }
+      ]
+    },
+    {
+      "tree": "T4",
+      "mode": "warm",
+      "tool": "import",
+      "command": "duscope import {tree} --json -v --index-dir {index}",
+      "paired_with": null,
+      "run_count": 10,
+      "times_s": [
+        3.361175236,
+        3.439328848,
+        3.176002327,
+        3.171360513,
+        3.209285304,
+        3.120989147,
+        3.265142737,
+        3.354656042,
+        3.267807704,
+        3.670873463
+      ],
+      "p50_s": 3.26647522,
+      "p95_s": 3.566678386,
+      "mean_s": 3.303662132,
+      "stddev_s": 0.16261891,
+      "min_s": 3.120989147,
+      "max_s": 3.670873463,
+      "user_s": 2.8891945,
+      "system_s": 0.2616691,
+      "peak_rss_bytes": 102985728,
+      "subject_times_s": null,
+      "subject_ratio_p50": null,
+      "entries": 1000001,
+      "write_us_per_entry_p50": 2.08,
+      "write_s_p50": 2.0795,
+      "walk_s_p50": null,
+      "rollup_s_p50": null,
+      "verbose": [
+        {
+          "entries": 1000001,
+          "write_s": 2.191,
+          "us_per_entry": 2.19,
+          "walk_s": null,
+          "rollup_s": null
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.288,
+          "us_per_entry": 2.29,
+          "walk_s": null,
+          "rollup_s": null
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.086,
+          "us_per_entry": 2.09,
+          "walk_s": null,
+          "rollup_s": null
+        },
+        {
+          "entries": 1000001,
+          "write_s": 1.934,
+          "us_per_entry": 1.93,
+          "walk_s": null,
+          "rollup_s": null
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.03,
+          "us_per_entry": 2.03,
+          "walk_s": null,
+          "rollup_s": null
+        },
+        {
+          "entries": 1000001,
+          "write_s": 1.978,
+          "us_per_entry": 1.98,
+          "walk_s": null,
+          "rollup_s": null
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.063,
+          "us_per_entry": 2.06,
+          "walk_s": null,
+          "rollup_s": null
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.073,
+          "us_per_entry": 2.07,
+          "walk_s": null,
+          "rollup_s": null
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.156,
+          "us_per_entry": 2.16,
+          "walk_s": null,
+          "rollup_s": null
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.273,
+          "us_per_entry": 2.27,
+          "walk_s": null,
+          "rollup_s": null
+        }
+      ]
+    },
+    {
+      "tree": "T4",
+      "mode": "cold",
+      "tool": "import",
+      "command": "duscope import {tree} --json -v --index-dir {index}",
+      "paired_with": null,
+      "run_count": 10,
+      "times_s": [
+        5.616388114,
+        6.087621094,
+        6.736375455,
+        6.536488981,
+        8.229942664,
+        7.574705695,
+        4.752079355,
+        5.96772412,
+        6.463191749,
+        6.813968653
+      ],
+      "p50_s": 6.499840365,
+      "p95_s": 7.935086028,
+      "mean_s": 6.477848588,
+      "stddev_s": 0.976916554,
+      "min_s": 4.752079355,
+      "max_s": 8.229942664,
+      "user_s": 3.2563038,
+      "system_s": 0.3424426,
+      "peak_rss_bytes": 104361984,
+      "subject_times_s": null,
+      "subject_ratio_p50": null,
+      "entries": 1000001,
+      "write_us_per_entry_p50": 2.32,
+      "write_s_p50": 2.317,
+      "walk_s_p50": null,
+      "rollup_s_p50": null,
+      "verbose": [
+        {
+          "entries": 1000001,
+          "write_s": 2.103,
+          "us_per_entry": 2.1,
+          "walk_s": null,
+          "rollup_s": null
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.114,
+          "us_per_entry": 2.11,
+          "walk_s": null,
+          "rollup_s": null
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.12,
+          "us_per_entry": 2.12,
+          "walk_s": null,
+          "rollup_s": null
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.327,
+          "us_per_entry": 2.33,
+          "walk_s": null,
+          "rollup_s": null
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.223,
+          "us_per_entry": 2.22,
+          "walk_s": null,
+          "rollup_s": null
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.494,
+          "us_per_entry": 2.49,
+          "walk_s": null,
+          "rollup_s": null
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.387,
+          "us_per_entry": 2.39,
+          "walk_s": null,
+          "rollup_s": null
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.549,
+          "us_per_entry": 2.55,
+          "walk_s": null,
+          "rollup_s": null
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.307,
+          "us_per_entry": 2.31,
+          "walk_s": null,
+          "rollup_s": null
+        },
+        {
+          "entries": 1000001,
+          "write_s": 2.582,
+          "us_per_entry": 2.58,
+          "walk_s": null,
+          "rollup_s": null
+        }
+      ]
+    }
+  ]
+}
