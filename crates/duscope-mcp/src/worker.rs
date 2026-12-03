@@ -101,6 +101,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, Weak
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use duscope_core::query::sql::MAX_TIMEOUT;
 use log::{debug, info, warn};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
@@ -999,12 +1000,20 @@ impl Setup {
         let command = prepared
             .verb()
             .map_or_else(|| "duscope".to_owned(), |verb| format!("duscope {verb}"));
+        // A statement reads the whole scan, and has a deadline in a terminal
+        // too.
+        let (narrower, there) = if prepared.verb() == Some("query") {
+            let most = MAX_TIMEOUT.as_secs();
+            let there = format!("--timeout gives a statement up to {most} s");
+            ("with a narrower statement", there)
+        } else {
+            ("on a smaller directory", "no deadline applies".to_owned())
+        };
         let refusal = Refusal {
             code: "deadline_exceeded",
             message: format!("{tool} ran past its deadline of {}", spoken(deadline)),
             hint: format!(
-                "Call {tool} again on a smaller directory, or run {command} in a terminal, \
-                 where no deadline applies"
+                "Call {tool} again {narrower}, or run {command} in a terminal, where {there}"
             ),
         };
         prepared.result(self.tools.runner.refuse(&refusal))

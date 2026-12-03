@@ -35,7 +35,8 @@
 //! it, where the server survives.
 //!
 //! P5-CORE-14: `duscope_query`'s refusals of many statements and of one that
-//! looks at no clock, each with the server alive after it.
+//! looks at no clock, each with the server alive after it, and its hint past
+//! the call's deadline.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
@@ -1576,6 +1577,25 @@ fn p5_core_14_a_statement_that_never_looks_at_the_clock_holds_up_no_call() {
     for id in 2..=3 {
         assert_eq!(served.result(id)["isError"], false);
     }
+}
+
+#[test]
+fn p5_core_14_past_the_calls_deadline_the_hint_names_the_statements_own() {
+    let env = TestEnv::new();
+    let (home, _) = saved_home(&env);
+    let served = serve_with_env(
+        &env,
+        &[("DUSCOPE_TEST_MCP_DEADLINE_MS", "0")],
+        &roots(&[&home]),
+        &[call(1, "duscope_query", &json!({"sql": "SELECT 1"}))],
+    );
+    let error = &served.result(1)["structuredContent"]["error"];
+    assert_eq!(error["code"], "deadline_exceeded", "{error}");
+    assert_eq!(
+        error["hint"],
+        "Call duscope_query again with a narrower statement, or run duscope query in a terminal, \
+         where --timeout gives a statement up to 60 s"
+    );
 }
 
 #[test]

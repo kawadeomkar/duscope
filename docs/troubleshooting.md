@@ -680,7 +680,7 @@ Exit 1, under `duscope mcp` only: a tool call ran past its deadline
 then saved nothing ([mcp.md](mcp.md#limits)).
 
 What to do: call the tool again on a smaller directory, or run the command in a
-terminal, where no deadline applies.
+terminal, where no deadline applies but `duscope query`'s `--timeout`.
 
 ## Other messages
 
