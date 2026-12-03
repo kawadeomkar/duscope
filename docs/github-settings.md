@@ -225,10 +225,11 @@ under [Auditing](#auditing) read it again.
 - [x] Secret scanning, with push protection.
 
 - [ ] The repository variable `FUZZ_AGE_RECIPIENT` (P5-TEST-02): the public key
-  [nightly-fuzz.yml](../.github/workflows/nightly-fuzz.yml) encrypts an input that
-  fails a fuzz target to. `age-keygen -o KEY` makes the pair and prints the public
-  key, `age1...`. The private key, `KEY`, stays off GitHub and out of the
-  repository. Without the variable such an input is not kept.
+  [nightly-fuzz.yml](../.github/workflows/nightly-fuzz.yml) and ci.yml's
+  `fuzz-smoke` encrypt an input that fails a fuzz target to. `age-keygen -o KEY`
+  makes the pair and prints the public key, `age1...`. The private key, `KEY`,
+  stays off GitHub and out of the repository. Without the variable such an input
+  is not kept.
 
   ```sh
   gh api -X POST repos/kawadeomkar/duscope/actions/variables -f name=FUZZ_AGE_RECIPIENT -f value=age1...

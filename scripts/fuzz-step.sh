@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# The shell of nightly-fuzz.yml's fuzzing step, which runs the step's script, $1.
+# The shell of the fuzzing steps of nightly-fuzz.yml and of ci.yml's fuzz-smoke, which runs
+# the step's script, $1.
 #
-# The run's log is public, and an input that fails a fuzz target may be a vulnerability
+# The runs' logs are public, and an input that fails a fuzz target may be a vulnerability
 # (SECURITY.md). So what the script prints goes to fuzz/artifacts/$TARGET.log, beside the
 # inputs libFuzzer keeps, and this prints one line: that the target passed, or how it failed.
-# The report job gets how it failed as the step's output named after the target.
+# nightly-fuzz.yml's report job gets how it failed as the step's output named after the target.
 set -euo pipefail
 
 mkdir -p fuzz/artifacts

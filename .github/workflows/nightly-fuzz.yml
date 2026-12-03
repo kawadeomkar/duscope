@@ -47,8 +47,6 @@ env:
   CARGO_TERM_COLOR: always
   # As ci.yml installs it.
   JUST_VERSION: "1.59.0"
-  AGE_VERSION: "1.3.2"
-  AGE_SHA256: cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10
 
 jobs:
   fuzz:
@@ -95,6 +93,11 @@ jobs:
           # newer rustc than the pinned 1.89 (`just setup` builds it with stable).
           cargo +"$nightly" install --locked "cargo-fuzz@$(just --evaluate cargo_fuzz_version)"
       - name: Install age
+        # This step, the next, and the two after the fuzzing are the same, word
+        # for word, in nightly-fuzz.yml's fuzz job and ci.yml's fuzz-smoke.
+        env:
+          AGE_VERSION: "1.3.2"
+          AGE_SHA256: cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/age.tar.gz" \
             "https://github.com/FiloSottile/age/releases/download/v${AGE_VERSION}/age-v${AGE_VERSION}-linux-amd64.tar.gz"
@@ -102,13 +105,13 @@ jobs:
           tar -xzf "$RUNNER_TEMP/age.tar.gz" -C "$RUNNER_TEMP" age/age
           echo "$RUNNER_TEMP/age" >> "$GITHUB_PATH"
       - name: Check the recipient
-        # A recipient age refuses fails the night here, before there is an
-        # input to lose.
+        # A recipient age refuses fails the job here, before there is an input
+        # to lose.
         env:
           RECIPIENT: ${{ vars.FUZZ_AGE_RECIPIENT }}
         run: |
           if [[ -z $RECIPIENT ]]; then
-            echo "::warning title=nightly-fuzz::FUZZ_AGE_RECIPIENT is not set: an input that fails a target is not kept"
+            echo "::warning title=fuzz::FUZZ_AGE_RECIPIENT is not set: an input that fails a target is not kept"
           else
             age -r "$RECIPIENT" < /dev/null > /dev/null
           fi
@@ -129,7 +132,7 @@ jobs:
         id: fuzz
         env:
           TARGET: ${{ matrix.target }}
-        shell: bash scripts/nightly-fuzz.sh {0}
+        shell: bash scripts/fuzz-step.sh {0}
         run: just fuzz "$TARGET" 600
       - name: Save the corpus
         # Under a key of its own each run. Any pull request can read it, so a

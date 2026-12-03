@@ -29,9 +29,9 @@ vulnerability is fixed in private and released as described under
 advisory is published with the release that fixes the vulnerability, and no later than 90 days
 after the report.
 
-An input that fails a fuzz target overnight may be a vulnerability too, and is handled in
-private. The public issue about it names the target and the kind of failure. The input and the
-log are kept encrypted to the maintainer.
+An input that fails a fuzz target in CI may be a vulnerability too, and is handled in private.
+The runs' public logs, and the issue the nightly run files, name the target and the kind of
+failure. The input and the log are kept encrypted to the maintainer.
 
 ## Supported versions
 
