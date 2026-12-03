@@ -122,6 +122,24 @@ from one of the templates.
 - Tests never touch the network, your home directory or your index directory: the
   `duscope-testkit` crate gives every test its own environment.
 
+## Fuzzing
+
+`just fuzz TARGET` runs one target of `fuzz/`. `nightly-fuzz.yml` runs each of them for ten
+minutes a night. An input that fails one may be a vulnerability, so the run's log and the issue
+it files say only which target failed, and how ([SECURITY.md](SECURITY.md#reporting-a-vulnerability)).
+The input and libFuzzer's output are in the run's artifact `fuzz-TARGET`, encrypted with
+[age](https://age-encryption.org) to the repository variable `FUZZ_AGE_RECIPIENT`. The
+maintainer decrypts them and runs the target on the input again with one command, from the
+repository's root. `RUN` is the run's id, and `KEY` the file with the private key:
+
+```sh
+gh run download RUN -n fuzz-TARGET -D fuzz/artifacts &&
+  age -d -i KEY fuzz/artifacts/fuzz-TARGET.tar.gz.age | tar -xz -C fuzz &&
+  (cd fuzz && cargo +"$(just --evaluate fuzz_toolchain)" fuzz run TARGET artifacts/TARGET/* -- -timeout=30)
+```
+
+The output of the night's run is then in `fuzz/artifacts/TARGET.log`.
+
 ## Benchmarks
 
 `just bench` runs the hyperfine harness on the seeded trees: [bench/README.md](bench/README.md)
