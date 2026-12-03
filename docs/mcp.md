@@ -109,6 +109,9 @@ than they finish meets these limits:
   arguments are checked; a call past its deadline is answered `deadline_exceeded`. A scan past
   its deadline, or cancelled (`notifications/cancelled`, which gets no answer), stops whether it
   is reading the tree or saving the scan, and saves nothing.
+- `duscope_query`'s statement has 5 seconds, and is answered `sql_timeout` past them. One that
+  takes long to end after that holds up later statements alone, which wait for it within their
+  own 5 seconds.
 
 ## If the server stops
 
