@@ -209,11 +209,13 @@ fn p5_core_14_the_functions_have_sqlites_own_limits() {
     let late = Instant::now() + Duration::from_secs(3600);
     let [sqlite, own] = [None, Some(late)].map(connection);
     let of = |bytes: usize| format!("printf('%.*c', {bytes}, 'a')");
+    // The longest value: `printf` alone makes it on macOS only.
+    let longest = format!("{} || 'a'", of(999_999));
     let mut refused = 0;
     for sql in [
         format!("length(replace({}, 'b', 'c'))", of(999_999)),
-        format!("length(replace({}, 'b', 'c'))", of(1_000_000)),
-        format!("length(replace({}, '', 'c'))", of(1_000_000)),
+        format!("length(replace({longest}, 'b', 'c'))"),
+        format!("length(replace({longest}, '', 'c'))"),
         format!("length(replace({}, 'a', 'bb'))", of(500_000)),
         format!("length(replace({}, 'a', 'bb'))", of(500_001)),
         format!("length(trim('a', {}))", of(83_333)),

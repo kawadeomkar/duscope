@@ -71,7 +71,9 @@ const HEAP_LIMIT: i64 = 256 << 20;
 /// [`Limit::SQLITE_LIMIT_LENGTH`] could pass any memory there is.
 const ANSWER_BYTES: usize = 256 << 20;
 
-/// The bytes a value may have.
+/// The bytes a value may have. One that `SQLite`'s `printf` pads or repeats to
+/// exactly as many is refused on Linux and not on macOS, whose allocator
+/// rounds `printf`'s buffer up to hold the NUL behind it.
 const VALUE_BYTES: usize = 1_000_000;
 
 /// The bytes a `LIKE` or `GLOB` pattern may have.

@@ -225,7 +225,8 @@ fn timeout_1_holds_for_a_row_that_takes_long() {
     let root = tree(&env, "tree");
     save(&env, &root);
     let half = "printf('%.*c', 999999, 'a'), printf('%.*c', 500000, 'a') || 'b'";
-    let set = "printf('%.*c', 1000000, 'a'), printf('%.*c', 83332, 'b') || 'a'";
+    // `printf` alone makes the longest value on macOS only.
+    let set = "printf('%.*c', 999999, 'a') || 'a', printf('%.*c', 83332, 'b') || 'a'";
     let ltrim = format!("ltrim({set})");
     // No function: numbers read from long text.
     let sum = vec!["a"; 90].join(" + ");

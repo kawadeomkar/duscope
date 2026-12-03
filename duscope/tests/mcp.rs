@@ -1561,7 +1561,8 @@ fn p5_core_14_many_statements_are_refused_and_the_server_lives() {
 fn p5_core_14_a_statement_that_never_looks_at_the_clock_holds_up_no_call() {
     let env = TestEnv::new();
     let (home, _) = saved_home(&env);
-    let ltrim = "ltrim(printf('%.*c', 1000000, 'a'), printf('%.*c', 83332, 'b') || 'a')";
+    // `printf` alone makes the longest value on macOS only.
+    let ltrim = "ltrim(printf('%.*c', 999999, 'a') || 'a', printf('%.*c', 83332, 'b') || 'a')";
     let hours = format!("SELECT {}", vec![ltrim; 100].join(", "));
     let served = serve(
         &env,
