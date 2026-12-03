@@ -3,12 +3,22 @@
 //! nightly-fuzz.yml for ten minutes each night, on the dated nightly the
 //! justfile pins; only nightly-fuzz.yml's report job may write issues.
 //!
-//! The workflows are read as text, as duscope's `ci_workflow.rs` reads them.
+//! P5-TEST-02: what nightly-fuzz.yml and ci.yml's fuzz-smoke find stays
+//! private. The repository's runs are public: their logs, artifacts, caches and
+//! issues say that a target failed and how, never on what input.
+//!
+//! The workflows are read as text, as duscope's `ci_workflow.rs` reads them,
+//! and the steps that handle a finding are run under bash with stub commands.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Output;
+
+use duscope_testkit::TestEnv;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -162,5 +172,530 @@ fn p2_test_01_nightly_fuzz_runs_each_night_and_only_its_report_writes() {
     assert!(report.contains("needs: fuzz"));
     assert!(report.contains("needs.fuzz.result == 'failure'"));
     assert!(report.contains("gh issue create") && report.contains("--label fuzz"));
-    assert!(report.contains("base64"), "the input goes in the issue");
+    assert!(
+        !report.contains("base64"),
+        "the input stays out of the issue"
+    );
+}
+
+const NIGHTLY: &str = ".github/workflows/nightly-fuzz.yml";
+
+/// The lines of the step named `name` in the job `id`: from its `- name:` to
+/// the next step.
+fn step<'a>(workflow: &'a str, id: &str, name: &str) -> Vec<&'a str> {
+    let first = format!("      - name: {name}");
+    let mut lines = job(workflow, id)
+        .into_iter()
+        .skip_while(|line| *line != first);
+    let head = lines
+        .next()
+        .unwrap_or_else(|| panic!("{id}: no step `{name}`"));
+    std::iter::once(head)
+        .chain(lines.take_while(|line| !line.starts_with("      - ")))
+        .collect()
+}
+
+/// The value of the step's own key `key`.
+fn key<'a>(step: &[&'a str], key: &str) -> &'a str {
+    let prefix = format!("        {key}: ");
+    step.iter()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .unwrap_or_else(|| panic!("no `{key}` in {step:?}"))
+}
+
+/// The step's `run`, as one line or as a dedented `run: |` block.
+fn script(step: &[&str]) -> String {
+    let run = key(step, "run");
+    if run != "|" {
+        return format!("{run}\n");
+    }
+    step.iter()
+        .skip_while(|line| line.trim() != "run: |")
+        .skip(1)
+        .take_while(|line| line.trim().is_empty() || line.starts_with("          "))
+        .flat_map(|line| [line.get(10..).unwrap_or_default(), "\n"])
+        .collect()
+}
+
+/// A runner's workspace in a test's work directory: the checkout's fuzz/, the
+/// stub commands, `$RUNNER_TEMP` and the files a step reports through.
+struct Runner {
+    env: TestEnv,
+    /// The steps' variables, over the test environment's.
+    vars: BTreeMap<&'static str, String>,
+}
+
+impl Runner {
+    fn new(stubs: &[(&str, &str)]) -> Runner {
+        let env = TestEnv::new();
+        let dir = env.work_dir();
+        for made in ["bin", "fuzz", "temp", "scripts"] {
+            fs::create_dir(dir.join(made)).unwrap();
+        }
+        for (name, body) in stubs {
+            let path = dir.join("bin").join(name);
+            fs::write(&path, format!("#!/usr/bin/env bash\n{body}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut path = vec![dir.join("bin")];
+        path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        let path = std::env::join_paths(path).unwrap();
+        let file = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+        let vars = BTreeMap::from([
+            ("PATH", path.to_str().unwrap().to_owned()),
+            ("RUNNER_TEMP", file("temp")),
+            ("GITHUB_OUTPUT", file("output")),
+            ("GITHUB_STEP_SUMMARY", file("summary")),
+            ("TARGET", "sql".to_owned()),
+        ]);
+        Runner { env, vars }
+    }
+
+    /// Runs the step as the runner does, under its own `shell` if it has one.
+    fn run(&self, step: &[&str]) -> Output {
+        let dir = self.env.work_dir();
+        fs::write(dir.join("step.sh"), script(step)).unwrap();
+        let shell = if step.iter().any(|line| line.trim().starts_with("shell: ")) {
+            key(step, "shell")
+        } else {
+            "bash --noprofile --norc -eo pipefail {0}"
+        };
+        let mut words = shell.split(' ').map(|word| word.replace("{0}", "step.sh"));
+        let mut command = self.env.command(words.next().unwrap());
+        for word in words {
+            if word.starts_with("scripts/") {
+                fs::copy(root().join(&word), dir.join(&word)).unwrap();
+            }
+            command.arg(word);
+        }
+        command.envs(&self.vars).output().unwrap()
+    }
+
+    /// A file of the workspace, empty when there is none.
+    fn read(&self, relative: &str) -> String {
+        fs::read_to_string(self.env.work_dir().join(relative)).unwrap_or_default()
+    }
+}
+
+/// `just fuzz` as libFuzzer fails it: the input and the stack in its output,
+/// and the input in fuzz/artifacts/ under `$FOUND`.
+const JUST: &str = r#"echo "panicked at SECRET: $*"; echo "Base64: SECRET" >&2
+mkdir -p fuzz/artifacts/sql
+for found in $FOUND; do echo SECRET > "fuzz/artifacts/sql/$found"; done
+exit "$STATUS""#;
+
+/// `age -r RECIPIENT -o FILE` and `age -r RECIPIENT`, which only label what they read.
+const AGE: &str = r#"echo "$2" >> age.log
+[[ $1 == -r && $2 == age1* ]] || exit 1
+if [[ ${3:-} == -o ]]; then exec > "$4"; fi
+echo "to $2"; cat"#;
+
+fn fuzzing_step(workflow: &str) -> Vec<&str> {
+    step(
+        workflow,
+        "fuzz",
+        "just fuzz ${{ matrix.target }} (ten minutes)",
+    )
+}
+
+#[test]
+fn p5_test_02_the_fuzzing_step_prints_one_line_and_its_output_goes_to_a_file() {
+    let workflow = read(NIGHTLY);
+    let step = fuzzing_step(&workflow);
+    for (found, kind) in [
+        ("crash-da39", "crash"),
+        ("leak-da39", "leak"),
+        ("timeout-da39", "timeout"),
+        ("oom-da39", "out of memory"),
+        // A slow input is no failure, and does not hide the one that is.
+        ("crash-da39 slow-unit-da39", "crash"),
+        ("slow-unit-da39", "no input"),
+        ("", "no input"),
+    ] {
+        let mut runner = Runner::new(&[("just", JUST)]);
+        runner.vars.insert("FOUND", found.to_owned());
+        runner.vars.insert("STATUS", "1".to_owned());
+        let out = runner.run(&step);
+        assert!(!out.status.success(), "{found}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("sql failed: {kind}\n")
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+        assert_eq!(runner.read("output"), format!("sql={kind}\n"));
+        assert_eq!(runner.read("summary"), "");
+        let log = runner.read("fuzz/artifacts/sql.log");
+        assert!(log.contains("panicked at SECRET: fuzz sql 600"), "{log}");
+        assert!(log.contains("Base64: SECRET"), "{log}");
+    }
+    let mut runner = Runner::new(&[("just", JUST)]);
+    runner.vars.insert("FOUND", "slow-unit-da39".to_owned());
+    runner.vars.insert("STATUS", "0".to_owned());
+    let out = runner.run(&step);
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "sql passed\n");
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    assert_eq!(runner.read("output"), "");
+}
+
+#[test]
+fn p5_test_02_only_the_encrypted_bundle_is_uploaded() {
+    let workflow = read(NIGHTLY);
+    let uploads = workflow
+        .lines()
+        .filter(|line| line.contains("actions/upload-artifact@"));
+    assert_eq!(uploads.count(), 1, "one upload");
+    let upload = step(&workflow, "fuzz", "Upload the encrypted bundle");
+    assert!(
+        upload
+            .iter()
+            .any(|l| l.contains("actions/upload-artifact@"))
+    );
+    assert_eq!(
+        key(&upload, "if"),
+        "${{ failure() && steps.bundle.outcome == 'success' }}"
+    );
+    let path = upload
+        .iter()
+        .find_map(|line| line.trim().strip_prefix("path: "))
+        .unwrap();
+
+    // What the encryption writes there: the input and the log, for the recipient.
+    let mut runner = Runner::new(&[("just", JUST), ("age", AGE)]);
+    runner.vars.insert("FOUND", "crash-da39".to_owned());
+    runner.vars.insert("STATUS", "1".to_owned());
+    runner.run(&fuzzing_step(&workflow));
+    runner.vars.insert("RECIPIENT", "age1test".to_owned());
+    let encrypt = step(&workflow, "fuzz", "Encrypt the input and the log");
+    assert_eq!(key(&encrypt, "id"), "bundle");
+    let out = runner.run(&encrypt);
+    assert!(out.status.success(), "{out:?}");
+    let name = path
+        .replace("${{ runner.temp }}/", "")
+        .replace("${{ matrix.target }}", "sql");
+    assert_eq!(name, "fuzz-sql.tar.gz.age");
+    let temp = runner.env.work_dir().join("temp");
+    let files: Vec<_> = fs::read_dir(&temp)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(files, [name.as_str()], "the bundle alone");
+    let bundle = fs::read(temp.join(&name)).unwrap();
+    let archive = bundle.strip_prefix(b"to age1test\n").unwrap();
+    fs::write(temp.join("bundle.tar.gz"), archive).unwrap();
+    let listed = runner
+        .env
+        .command("tar")
+        .arg("-tzf")
+        .arg(temp.join("bundle.tar.gz"))
+        .output()
+        .unwrap();
+    let mut listed: Vec<String> = String::from_utf8(listed.stdout)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.ends_with('/'))
+        .map(str::to_owned)
+        .collect();
+    listed.sort();
+    assert_eq!(listed, ["artifacts/sql.log", "artifacts/sql/crash-da39"]);
+}
+
+#[test]
+fn p5_test_02_nothing_is_kept_without_the_recipient() {
+    let workflow = read(NIGHTLY);
+    let encrypt = step(&workflow, "fuzz", "Encrypt the input and the log");
+    assert!(
+        encrypt
+            .iter()
+            .any(|l| l.trim() == "RECIPIENT: ${{ vars.FUZZ_AGE_RECIPIENT }}")
+    );
+    let mut runner = Runner::new(&[("just", JUST), ("age", AGE)]);
+    runner.vars.insert("FOUND", "crash-da39".to_owned());
+    runner.vars.insert("STATUS", "1".to_owned());
+    runner.run(&fuzzing_step(&workflow));
+    runner.vars.insert("RECIPIENT", String::new());
+    let out = runner.run(&encrypt);
+    assert!(!out.status.success(), "the upload waits for its success");
+    assert_eq!(runner.read("age.log"), "", "age never ran");
+    let temp = runner.env.work_dir().join("temp");
+    assert_eq!(fs::read_dir(temp).unwrap().count(), 0, "nothing to upload");
+    let summary = runner.read("summary");
+    assert!(
+        summary.contains("FUZZ_AGE_RECIPIENT is not set"),
+        "{summary}"
+    );
+    assert!(!format!("{out:?}{summary}").contains("SECRET"));
+}
+
+#[test]
+fn p5_test_02_a_recipient_age_refuses_fails_before_the_fuzzing() {
+    let workflow = read(NIGHTLY);
+    let check = step(&workflow, "fuzz", "Check the recipient");
+    let mut runner = Runner::new(&[("age", AGE)]);
+    for (recipient, passes) in [("age1test", true), ("", true), ("not a key", false)] {
+        runner.vars.insert("RECIPIENT", recipient.to_owned());
+        let out = runner.run(&check);
+        assert_eq!(out.status.success(), passes, "{recipient:?}: {out:?}");
+    }
+    let order: Vec<usize> = ["Check the recipient", "just fuzz ${{ matrix.target }}"]
+        .iter()
+        .map(|name| workflow.find(&format!("- name: {name}")).unwrap())
+        .collect();
+    assert!(order.is_sorted(), "the check comes first");
+}
+
+#[test]
+fn p5_test_02_the_issue_says_the_target_the_run_and_the_kind_alone() {
+    let workflow = read(NIGHTLY);
+    let job = job(&workflow, "report").join("\n");
+    for leaked in ["base64", "cargo fuzz run", "fuzz run", "download-artifact"] {
+        assert!(!job.contains(leaked), "the report job has {leaked}");
+    }
+    let report = step(&workflow, "report", "File each failing target as an issue");
+    // gh logs its arguments, and finds the issue of the args target open.
+    let gh = r#"printf '%s\n' "$*" >> gh.log
+if [[ $* == "issue list"* && $* == *"the args target"* ]]; then echo 7; fi"#;
+    for (recipient, kept) in [
+        ("age1test", "The run's encrypted artifact `fuzz-"),
+        ("", "FUZZ_AGE_RECIPIENT is not set, so the run kept nothing"),
+    ] {
+        let mut runner = Runner::new(&[("gh", gh)]);
+        runner.vars.insert("RECIPIENT", recipient.to_owned());
+        runner
+            .vars
+            .insert("RUN_URL", "https://example.com/1".to_owned());
+        runner.vars.insert(
+            "FAILED",
+            r#"{"args": "timeout", "sql": "out of memory"}"#.to_owned(),
+        );
+        let out = runner.run(&report);
+        assert!(out.status.success(), "{out:?}");
+        let log = runner.read("gh.log");
+        let issues: Vec<&str> = log
+            .lines()
+            .filter(|l| l.starts_with("issue create") || l.starts_with("issue comment"))
+            .collect();
+        let [args, sql] = issues[..] else {
+            panic!("{log}")
+        };
+        assert!(args.starts_with("issue comment 7 "), "{args}");
+        assert!(sql.starts_with("issue create --title nightly-fuzz: the sql target fails "));
+        assert!(sql.contains("--label fuzz"), "{sql}");
+        assert!(args.contains(": timeout.") && sql.contains(": out of memory."));
+        for issue in issues {
+            assert!(issue.contains("https://example.com/1"), "{issue}");
+            assert!(issue.contains(kept), "{issue}");
+        }
+    }
+    // A job that failed without fuzzing has no output, and no issue.
+    let mut runner = Runner::new(&[("gh", gh)]);
+    runner.vars.insert("FAILED", "{}".to_owned());
+    runner.vars.insert("RECIPIENT", String::new());
+    assert!(runner.run(&report).status.success());
+    assert!(!runner.read("gh.log").contains("issue"));
+}
+
+/// The jobs of a matrix share their outputs, so each target has one of its own.
+#[test]
+fn p5_test_02_each_target_tells_the_report_how_it_failed() {
+    let workflow = read(NIGHTLY);
+    let fuzz = job(&workflow, "fuzz");
+    let mut outputs: Vec<&str> = fuzz
+        .iter()
+        .skip_while(|line| **line != "    outputs:")
+        .skip(1)
+        .take_while(|line| line.starts_with("      "))
+        .map(|line| line.trim())
+        .filter(|line| !line.starts_with('#'))
+        .collect();
+    outputs.sort_unstable();
+    let expected: Vec<String> = targets()
+        .iter()
+        .map(|(name, _)| format!("{name}: ${{{{ steps.fuzz.outputs.{name} }}}}"))
+        .collect();
+    assert_eq!(outputs, expected);
+    assert_eq!(key(&fuzzing_step(&workflow), "id"), "fuzz");
+    let report = step(&workflow, "report", "File each failing target as an issue");
+    assert!(
+        report
+            .iter()
+            .any(|l| l.trim() == "FAILED: ${{ toJSON(needs.fuzz.outputs) }}")
+    );
+}
+
+/// Every pull request can read the corpus cache, a fork's too. libFuzzer adds
+/// an input to the corpus once the target has run it, so a crashing one is
+/// there only when an earlier night's input fails now; that run saves nothing.
+#[test]
+fn p5_test_02_only_a_passing_run_saves_its_corpus() {
+    let workflow = read(NIGHTLY);
+    let save = step(&workflow, "fuzz", "Save the corpus");
+    assert!(save.iter().any(|l| l.contains("actions/cache/save@")));
+    assert_eq!(key(&save, "if"), "${{ steps.fuzz.outcome == 'success' }}");
+    let paths = workflow
+        .lines()
+        .filter(|line| line.trim().starts_with("path: fuzz/"));
+    for path in paths {
+        assert_eq!(path.trim(), "path: fuzz/corpus/${{ matrix.target }}");
+    }
+}
+
+const CI: &str = ".github/workflows/ci.yml";
+
+/// The steps that keep what a fuzzing job finds, in the order they run, with
+/// the fuzzing step between the second and the third.
+const KEEPING: [&str; 4] = [
+    "Install age",
+    "Check the recipient",
+    "Encrypt the input and the log",
+    "Upload the encrypted bundle",
+];
+
+fn smoke_step(ci: &str) -> Vec<&str> {
+    step(ci, "fuzz-smoke", "just fuzz ${{ matrix.target }} (60 s)")
+}
+
+/// ci.yml's fuzz-smoke runs on pull requests, a fork's among them, on pushes
+/// to main and on the schedule, and its log is as public as the nightly's.
+#[test]
+fn p5_test_02_fuzz_smoke_prints_one_line_and_its_output_goes_to_a_file() {
+    let ci = read(CI);
+    let step = smoke_step(&ci);
+    assert_eq!(key(&step, "id"), "fuzz");
+    for (status, line) in [("1", "sql failed: crash\n"), ("0", "sql passed\n")] {
+        let mut runner = Runner::new(&[("just", JUST)]);
+        runner.vars.insert("FOUND", "crash-da39".to_owned());
+        runner.vars.insert("STATUS", status.to_owned());
+        let out = runner.run(&step);
+        assert_eq!(out.status.success(), status == "0");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), line);
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+        let log = runner.read("fuzz/artifacts/sql.log");
+        assert!(log.contains("panicked at SECRET: fuzz sql 60"), "{log}");
+        assert!(log.contains("Base64: SECRET"), "{log}");
+    }
+}
+
+#[test]
+fn p5_test_02_both_fuzzing_jobs_keep_a_finding_with_the_same_steps() {
+    let nightly = read(NIGHTLY);
+    let ci = read(CI);
+    for name in KEEPING {
+        assert_eq!(
+            step(&nightly, "fuzz", name),
+            step(&ci, "fuzz-smoke", name),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        key(&fuzzing_step(&nightly), "shell"),
+        key(&smoke_step(&ci), "shell")
+    );
+    for (workflow, id, fuzzing) in [
+        (
+            &nightly,
+            "fuzz",
+            "just fuzz ${{ matrix.target }} (ten minutes)",
+        ),
+        (&ci, "fuzz-smoke", "just fuzz ${{ matrix.target }} (60 s)"),
+    ] {
+        let lines = job(workflow, id);
+        let at = |name: &str| {
+            let line = format!("      - name: {name}");
+            lines.iter().position(|l| *l == line).unwrap()
+        };
+        let order = [
+            at(KEEPING[0]),
+            at(KEEPING[1]),
+            at(fuzzing),
+            at(KEEPING[2]),
+            at(KEEPING[3]),
+        ];
+        assert!(order.is_sorted(), "{id}: {order:?}");
+    }
+}
+
+#[test]
+fn p5_test_02_fuzz_smoke_uploads_only_the_encrypted_bundle() {
+    let ci = read(CI);
+    let uploads: Vec<&str> = job(&ci, "fuzz-smoke")
+        .into_iter()
+        .filter(|line| line.contains("actions/upload-artifact@"))
+        .collect();
+    assert_eq!(uploads.len(), 1, "one upload");
+    let upload = step(&ci, "fuzz-smoke", "Upload the encrypted bundle");
+    assert!(upload.contains(&uploads[0]));
+    let mut runner = Runner::new(&[("just", JUST), ("age", AGE)]);
+    runner.vars.insert("FOUND", "crash-da39".to_owned());
+    runner.vars.insert("STATUS", "1".to_owned());
+    runner.run(&smoke_step(&ci));
+    runner.vars.insert("RECIPIENT", "age1test".to_owned());
+    let out = runner.run(&step(&ci, "fuzz-smoke", "Encrypt the input and the log"));
+    assert!(out.status.success(), "{out:?}");
+    let temp = runner.env.work_dir().join("temp");
+    let files: Vec<_> = fs::read_dir(&temp)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(files, ["fuzz-sql.tar.gz.age"], "the bundle alone");
+    let bundle = fs::read(temp.join("fuzz-sql.tar.gz.age")).unwrap();
+    assert!(bundle.starts_with(b"to age1test\n"));
+}
+
+/// GitHub withholds secrets from a pull request from a fork, and its
+/// documentation does not say whether it withholds variables too, so the job
+/// is right either way: with the recipient as on main, and without it.
+#[test]
+fn p5_test_02_fuzz_smoke_without_the_recipient_keeps_nothing_and_fails() {
+    let ci = read(CI);
+    let mut runner = Runner::new(&[("just", JUST), ("age", AGE)]);
+    runner.vars.insert("RECIPIENT", String::new());
+    let check = runner.run(&step(&ci, "fuzz-smoke", "Check the recipient"));
+    assert!(check.status.success());
+    let warning = String::from_utf8_lossy(&check.stdout);
+    assert!(
+        warning.starts_with("::warning ") && warning.contains("FUZZ_AGE_RECIPIENT is not set"),
+        "{warning}"
+    );
+    runner.vars.insert("FOUND", "crash-da39".to_owned());
+    runner.vars.insert("STATUS", "1".to_owned());
+    let fuzz = runner.run(&smoke_step(&ci));
+    assert!(!fuzz.status.success(), "the job fails");
+    let encrypt = step(&ci, "fuzz-smoke", "Encrypt the input and the log");
+    assert_eq!(
+        key(&encrypt, "if"),
+        "${{ failure() && steps.fuzz.outcome == 'failure' }}"
+    );
+    let out = runner.run(&encrypt);
+    assert!(!out.status.success(), "the upload waits for its success");
+    assert_eq!(runner.read("age.log"), "", "age never ran");
+    let temp = runner.env.work_dir().join("temp");
+    assert_eq!(fs::read_dir(temp).unwrap().count(), 0, "nothing to upload");
+    let summary = runner.read("summary");
+    assert!(
+        summary.contains("FUZZ_AGE_RECIPIENT is not set"),
+        "{summary}"
+    );
+    let all = format!("{check:?}{fuzz:?}{out:?}{summary}");
+    assert!(!all.contains("SECRET"), "{all}");
+}
+
+/// fuzz-smoke starts from the corpus the nightly runs saved, and saves no
+/// cache that could hold an input: rust-cache keeps cargo's directories and
+/// fuzz/target, and nothing else, and only on main.
+#[test]
+fn p5_test_02_fuzz_smoke_keeps_no_input_in_a_cache() {
+    let ci = read(CI);
+    let smoke = job(&ci, "fuzz-smoke").join("\n");
+    assert!(!smoke.contains("actions/cache@") && !smoke.contains("actions/cache/save@"));
+    let restore = step(&ci, "fuzz-smoke", "Start from the nightly corpus");
+    assert!(restore.iter().any(|l| l.contains("actions/cache/restore@")));
+    assert!(!smoke.contains("cache-directories"));
+    assert!(smoke.contains("save-if: ${{ github.ref == 'refs/heads/main' }}"));
+    let nightly = read(NIGHTLY);
+    assert!(
+        !job(&nightly, "fuzz")
+            .join("\n")
+            .contains("cache-directories")
+    );
 }

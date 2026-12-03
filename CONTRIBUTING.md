@@ -122,6 +122,47 @@ from one of the templates.
 - Tests never touch the network, your home directory or your index directory: the
   `duscope-testkit` crate gives every test its own environment.
 
+## Fuzzing
+
+`just fuzz TARGET [SECONDS]` runs one target of `fuzz/`, on the dated nightly toolchain and
+`cargo-fuzz` that `just setup` installs. CI's `fuzz-smoke` runs each target for 60 seconds on
+every pull request, and `nightly-fuzz.yml` for ten minutes a night. An input that fails a target
+may be a vulnerability, so their logs, and the issue the nightly run files, say only which
+target failed and how ([SECURITY.md](SECURITY.md#reporting-a-vulnerability)). The input and
+libFuzzer's output are in the run's artifact `fuzz-TARGET`, encrypted with
+[age](https://age-encryption.org) to the repository variable `FUZZ_AGE_RECIPIENT`, for the
+maintainer alone.
+
+When `fuzz-smoke` fails on your pull request, run the target it names on your machine, for longer
+than CI does if need be:
+
+```sh
+just fuzz TARGET 600
+```
+
+libFuzzer stops at the first input that fails, keeps it in `fuzz/artifacts/TARGET/`, and prints
+its message and stack. To run the target on that input again:
+
+```sh
+cd fuzz && cargo +"$(just --evaluate fuzz_toolchain)" fuzz run TARGET artifacts/TARGET/FILE -- -timeout=30
+```
+
+CI starts from the corpus the nightly runs have grown, which your machine does not have, so it
+can find an input your run does not. If the target passes for you, say so in the pull request:
+the maintainer has the input.
+
+The maintainer decrypts a run's artifact and runs the target on the input again with one
+command, from the repository's root. `RUN` is the run's id, and `KEY` the file with the private
+key:
+
+```sh
+gh run download RUN -n fuzz-TARGET -D fuzz/artifacts &&
+  age -d -i KEY fuzz/artifacts/fuzz-TARGET.tar.gz.age | tar -xz -C fuzz &&
+  (cd fuzz && cargo +"$(just --evaluate fuzz_toolchain)" fuzz run TARGET artifacts/TARGET/* -- -timeout=30)
+```
+
+The output of the run's fuzzing is then in `fuzz/artifacts/TARGET.log`.
+
 ## Benchmarks
 
 `just bench` runs the hyperfine harness on the seeded trees: [bench/README.md](bench/README.md)
