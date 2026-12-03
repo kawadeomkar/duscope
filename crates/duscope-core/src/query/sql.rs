@@ -12,8 +12,13 @@
 //! one, and read-only (`sqlite3_stmt_readonly`). It runs wrapped as
 //! `SELECT * FROM (…) LIMIT n + 1`, n being its rows' limit: 25 for a
 //! statement without a `LIMIT` of its own, `--max-rows` (10,000 at most)
-//! for one with, so that a row past n says the answer was truncated. A
-//! progress handler stops it at the deadline.
+//! for one with, so that a row past n says the answer was truncated.
+//!
+//! Its answer comes by `--timeout`, or a moment after: a progress handler
+//! stops it at the deadline, the functions whose time grows with the product
+//! of their arguments' lengths are duscope's own and look at the clock
+//! themselves (`functions`), and the statement runs on a thread of its own,
+//! which the answer does not wait for past the deadline (`deadline`).
 //!
 //! Beside `SQLite`'s functions, `path(id)` is an entry's absolute path,
 //! `human_size(bytes)` a size as tables show it (`412.3 GiB`), and
@@ -21,23 +26,29 @@
 //! `:root_id` and `:root_last` name the entry the verb was asked about and
 //! the last id below it.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rusqlite::config::DbConfig;
+use rusqlite::fallible_iterator::FallibleIterator;
 use rusqlite::functions::{Context, FunctionFlags};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::limits::Limit;
 use rusqlite::types::{Value, ValueRef};
-use rusqlite::{Connection, ErrorCode, OpenFlags};
+use rusqlite::{Batch, Connection, ErrorCode, OpenFlags, Statement};
 
 use std::os::unix::ffi::OsStrExt;
 
+use self::deadline::{Clock, Late, Statements};
 use super::{TreeView, scaled};
 use crate::CoreError;
 use crate::envelope::{SqlResult, SqlValue};
 use crate::index::Index;
 use crate::index::reader::uri;
+
+mod deadline;
+mod functions;
 
 /// The rows a statement without a `LIMIT` of its own returns at most.
 pub const DEFAULT_LIMIT: usize = 25;
@@ -59,6 +70,12 @@ const HEAP_LIMIT: i64 = 256 << 20;
 /// The bytes of values an answer may hold: rows times columns times
 /// [`Limit::SQLITE_LIMIT_LENGTH`] could pass any memory there is.
 const ANSWER_BYTES: usize = 256 << 20;
+
+/// The bytes a value may have.
+const VALUE_BYTES: usize = 1_000_000;
+
+/// The bytes a `LIKE` or `GLOB` pattern may have.
+const PATTERN_BYTES: usize = 1_000;
 
 /// Virtual-machine steps between looks at the clock.
 const PROGRESS_OPS: i32 = 1_000;
@@ -170,8 +187,9 @@ pub const FUNCTIONS: &[&str] = &[
 /// its expressions' depth, its compound terms, its program, a function's
 /// arguments, attached databases, a LIKE pattern, parameters, triggers,
 /// worker threads.
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 const LIMITS: [(Limit, i32); 12] = [
-    (Limit::SQLITE_LIMIT_LENGTH, 1_000_000),
+    (Limit::SQLITE_LIMIT_LENGTH, VALUE_BYTES as i32),
     (Limit::SQLITE_LIMIT_SQL_LENGTH, 100_000),
     (Limit::SQLITE_LIMIT_COLUMN, 100),
     (Limit::SQLITE_LIMIT_EXPR_DEPTH, 100),
@@ -179,7 +197,10 @@ const LIMITS: [(Limit, i32); 12] = [
     (Limit::SQLITE_LIMIT_VDBE_OP, 50_000),
     (Limit::SQLITE_LIMIT_FUNCTION_ARG, 32),
     (Limit::SQLITE_LIMIT_ATTACHED, 0),
-    (Limit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 1_000),
+    (
+        Limit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH,
+        PATTERN_BYTES as i32,
+    ),
     (Limit::SQLITE_LIMIT_VARIABLE_NUMBER, 10),
     (Limit::SQLITE_LIMIT_TRIGGER_DEPTH, 1),
     (Limit::SQLITE_LIMIT_WORKER_THREADS, 0),
@@ -198,33 +219,67 @@ pub struct SqlQuery<'a> {
     pub root_id: u32,
 }
 
-/// The rows `q.sql` returns from `index`, in the sandbox.
+/// The statements of this process that ran past their deadlines and have
+/// not ended.
+static STATEMENTS: Statements = Statements::new();
+
+/// The rows `q.sql` returns from `index`, in the sandbox: by `q.timeout`,
+/// or a moment after.
 pub fn sql(index: &Index, q: &SqlQuery<'_>) -> Result<SqlResult, CoreError> {
     let deadline = Instant::now() + q.timeout;
+    let root_last = index.node(q.root_id).last_id;
+    let (file, text) = (index.file().to_owned(), q.sql.to_owned());
+    let &SqlQuery {
+        max_rows,
+        timeout,
+        root_id,
+        ..
+    } = q;
+    STATEMENTS
+        .run(deadline, move || {
+            let q = SqlQuery {
+                sql: &text,
+                max_rows,
+                timeout,
+                root_id,
+            };
+            rows(&file, &q, root_last, deadline)
+        })
+        .map_err(|e| {
+            CoreError::SqlDenied(format!("query could not start the statement's thread: {e}"))
+        })?
+        .unwrap_or(Err(CoreError::SqlTimeout(timeout.as_secs())))
+}
+
+/// [`sql`] on the index in `file`, stopped at `deadline` where it can be.
+fn rows(
+    file: &Path,
+    q: &SqlQuery<'_>,
+    root_last: u32,
+    deadline: Instant,
+) -> Result<SqlResult, CoreError> {
     let (body, limited) = statement(q.sql);
     let limit = limit(limited, q.max_rows);
-    let (mut db, reader) = sandbox(index)?;
+    let (mut db, reader) = sandbox(file, deadline)?;
     // Why the authorizer denied what it denied first: SQLite says only
     // "not authorized".
     let refused: Arc<Mutex<Option<String>>> = Arc::default();
     let seen = Arc::clone(&refused);
-    let schema = schema(index, &db)?;
+    let schema = schema(file, &db)?;
     db.authorizer(Some(move |ctx: AuthContext<'_>| {
         authorize(&ctx, &schema, &seen)
     }))
-    .map_err(|e| setup(index, &e))?;
+    .map_err(|e| setup(file, &e))?;
+    db.progress_handler(PROGRESS_OPS, Some(move || Instant::now() >= deadline))
+        .map_err(|e| setup(file, &e))?;
     let fail = |e: rusqlite::Error| failure(&e, &refused, q.timeout);
     // The statement alone first: one, and read-only.
-    let alone = db.prepare(q.sql).map_err(fail)?;
+    let empty =
+        || CoreError::SqlInvalid("the statement is empty: give query one SELECT".to_owned());
+    let alone = one(&db, q.sql).map_err(fail)?.ok_or_else(empty)?;
     if !alone.readonly() {
         return Err(CoreError::SqlDenied(
             "query runs a statement that reads, and this one writes".to_owned(),
-        ));
-    }
-    // A SELECT has a column at least; what reads none is empty.
-    if alone.column_count() == 0 {
-        return Err(CoreError::SqlInvalid(
-            "the statement is empty: give query one SELECT".to_owned(),
         ));
     }
     // The statement's own names: the wrapper's `*` would rename a second
@@ -234,10 +289,7 @@ pub fn sql(index: &Index, q: &SqlQuery<'_>) -> Result<SqlResult, CoreError> {
     // A line of its own each side, so that a comment at the statement's
     // end ends before the wrapper's parenthesis.
     let wrapped = format!("SELECT * FROM (\n{body}\n) LIMIT {}", limit + 1);
-    db.progress_handler(PROGRESS_OPS, Some(move || Instant::now() >= deadline))
-        .map_err(|e| setup(index, &e))?;
-    let mut stmt = db.prepare(&wrapped).map_err(fail)?;
-    let root_last = index.node(q.root_id).last_id;
+    let mut stmt = one(&db, &wrapped).map_err(fail)?.ok_or_else(empty)?;
     for (name, value) in [(":root_id", q.root_id), (":root_last", root_last)] {
         if let Some(at) = stmt.parameter_index(name).map_err(fail)? {
             stmt.raw_bind_parameter(at, value).map_err(fail)?;
@@ -281,7 +333,7 @@ pub fn sql(index: &Index, q: &SqlQuery<'_>) -> Result<SqlResult, CoreError> {
             memory()
         } else {
             CoreError::IndexCorrupt {
-                file: index.file().display().to_string(),
+                file: file.display().to_string(),
                 message,
             }
         });
@@ -294,6 +346,18 @@ pub fn sql(index: &Index, q: &SqlQuery<'_>) -> Result<SqlResult, CoreError> {
         limit: limit as u64,
         limited,
     })
+}
+
+/// The one statement `sql` holds, if any; a second is an error. rusqlite's
+/// own `prepare` asks the same of the text behind the first statement, and
+/// so on, a frame of the stack for each.
+fn one<'db>(db: &'db Connection, sql: &str) -> rusqlite::Result<Option<Statement<'db>>> {
+    let mut statements = Batch::new(db, sql);
+    let first = statements.next()?;
+    match statements.next()? {
+        Some(_) => Err(rusqlite::Error::MultipleStatement),
+        None => Ok(first),
+    }
 }
 
 /// The rows a statement returns at most under `--max-rows`: `max_rows`
@@ -318,17 +382,17 @@ fn memory() -> CoreError {
 /// The index the functions read through, shared by them.
 type Reader = Arc<Mutex<Index>>;
 
-/// The sandbox's connection to `index`'s file, duscope's functions
-/// registered, with neither the authorizer nor the deadline yet; and the
-/// index the functions read through.
-fn sandbox(index: &Index) -> Result<(Connection, Reader), CoreError> {
+/// The sandbox's connection to the index in `file`, duscope's functions
+/// registered and stopping at `deadline`, with neither the authorizer nor
+/// the progress handler yet; and the index the functions read through.
+fn sandbox(file: &Path, deadline: Instant) -> Result<(Connection, Reader), CoreError> {
     let db = Connection::open_with_flags(
-        uri(index.file()),
+        uri(file),
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(|e| setup(index, &e))?;
+    .map_err(|e| setup(file, &e))?;
     for (setting, on) in [
         (DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true),
         (DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false),
@@ -337,11 +401,10 @@ fn sandbox(index: &Index) -> Result<(Connection, Reader), CoreError> {
         (DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE, false),
         (DbConfig::SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE, false),
     ] {
-        db.set_db_config(setting, on)
-            .map_err(|e| setup(index, &e))?;
+        db.set_db_config(setting, on).map_err(|e| setup(file, &e))?;
     }
     for (limit, value) in LIMITS {
-        db.set_limit(limit, value).map_err(|e| setup(index, &e))?;
+        db.set_limit(limit, value).map_err(|e| setup(file, &e))?;
     }
     // Before the authorizer, which denies every PRAGMA. The heap limit is
     // the process's: a pragma lowers it and never raises it, and nothing
@@ -356,19 +419,23 @@ fn sandbox(index: &Index) -> Result<(Connection, Reader), CoreError> {
     db.execute_batch(&format!(
         "PRAGMA temp_store = MEMORY; PRAGMA hard_heap_limit = {HEAP_LIMIT};"
     ))
-    .map_err(|e| setup(index, &e))?;
+    .map_err(|e| setup(file, &e))?;
     // The functions read the index through a connection of their own,
     // without the sandbox's limits: what they read is duscope's to decide.
-    let reader: Reader = Arc::new(Mutex::new(Index::open(index.file())?));
+    let reader: Reader = Arc::new(Mutex::new(Index::open(file)?));
     let flags = FunctionFlags::SQLITE_UTF8
         | FunctionFlags::SQLITE_DETERMINISTIC
         | FunctionFlags::SQLITE_DIRECTONLY;
     let paths = Arc::clone(&reader);
     db.create_scalar_function("path", 1, flags, move |ctx| {
         let index = paths.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(id_arg(ctx, 0, &index).and_then(|id| path(&index, id)))
+        let clock = &mut Clock::new(deadline);
+        Ok(match id_arg(ctx, 0, &index) {
+            Some(id) => path(&index, id, clock)?,
+            None => None,
+        })
     })
-    .map_err(|e| setup(index, &e))?;
+    .map_err(|e| setup(file, &e))?;
     let ranges = Arc::clone(&reader);
     db.create_scalar_function("under", 2, flags, move |ctx| {
         let index = ranges.lock().unwrap_or_else(PoisonError::into_inner);
@@ -378,7 +445,7 @@ fn sandbox(index: &Index) -> Result<(Connection, Reader), CoreError> {
         let last = index.node(root).last_id;
         Ok(Some(id >= i64::from(root) && id <= i64::from(last)))
     })
-    .map_err(|e| setup(index, &e))?;
+    .map_err(|e| setup(file, &e))?;
     db.create_scalar_function("human_size", 1, flags, |ctx| {
         let bytes = match ctx.get_raw(0) {
             ValueRef::Integer(n) => n,
@@ -389,7 +456,8 @@ fn sandbox(index: &Index) -> Result<(Connection, Reader), CoreError> {
         let size = human_size(bytes.unsigned_abs());
         Ok(Some(if bytes < 0 { format!("-{size}") } else { size }))
     })
-    .map_err(|e| setup(index, &e))?;
+    .map_err(|e| setup(file, &e))?;
+    functions::register(&db, deadline).map_err(|e| setup(file, &e))?;
     Ok((db, reader))
 }
 
@@ -399,7 +467,7 @@ fn whole(x: f64) -> i64 {
     x.round() as i64
 }
 
-/// What `index`'s file holds, and the virtual-table modules a statement
+/// What the index's file holds, and the virtual-table modules a statement
 /// could name as tables (`json_each`), read before the authorizer, which
 /// denies reads of `sqlite_schema` and every `PRAGMA`.
 #[derive(Debug, Default)]
@@ -411,14 +479,14 @@ struct Schema {
     actors: Vec<String>,
 }
 
-fn schema(index: &Index, db: &Connection) -> Result<Schema, CoreError> {
+fn schema(file: &Path, db: &Connection) -> Result<Schema, CoreError> {
     let mut stmt = db
         .prepare("SELECT name, type IN ('view', 'trigger') FROM sqlite_schema")
-        .map_err(|e| setup(index, &e))?;
+        .map_err(|e| setup(file, &e))?;
     let rows: Vec<(String, bool)> = stmt
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
         .and_then(Iterator::collect)
-        .map_err(|e| setup(index, &e))?;
+        .map_err(|e| setup(file, &e))?;
     let mut schema = Schema::default();
     for (name, actor) in rows {
         if actor {
@@ -428,11 +496,11 @@ fn schema(index: &Index, db: &Connection) -> Result<Schema, CoreError> {
     }
     let mut modules = db
         .prepare("SELECT name FROM pragma_module_list")
-        .map_err(|e| setup(index, &e))?;
+        .map_err(|e| setup(file, &e))?;
     let modules: Vec<String> = modules
         .query_map([], |row| row.get(0))
         .and_then(Iterator::collect)
-        .map_err(|e| setup(index, &e))?;
+        .map_err(|e| setup(file, &e))?;
     schema.names.extend(modules);
     Ok(schema)
 }
@@ -612,7 +680,7 @@ fn id_arg(ctx: &Context<'_>, at: usize, index: &Index) -> Option<u32> {
 /// `path(id)`: text where the path is UTF-8, a BLOB where it is not.
 /// `None` where the parents do not reach the root within the scan's
 /// entries, as in a damaged index.
-fn path(index: &Index, id: u32) -> Option<Value> {
+fn path(index: &Index, id: u32, clock: &mut Clock) -> Result<Option<Value>, Late> {
     let mut names: Vec<Vec<u8>> = Vec::new();
     let mut at = id;
     for _ in 0..index.len() {
@@ -624,15 +692,16 @@ fn path(index: &Index, id: u32) -> Option<Value> {
                 }
                 path.extend_from_slice(name);
             }
-            return Some(match String::from_utf8(path) {
+            return Ok(Some(match String::from_utf8(path) {
                 Ok(text) => Value::Text(text),
                 Err(e) => Value::Blob(e.into_bytes()),
-            });
+            }));
         }
+        clock.spend(1)?;
         names.push(index.name(at).into_owned());
         at = index.node(at).parent;
     }
-    None
+    Ok(None)
 }
 
 /// `bytes` in IEC units with one decimal, as tables and footers show them
@@ -646,11 +715,11 @@ pub fn human_size(bytes: u64) -> String {
     )
 }
 
-/// A failure setting the sandbox up on `index`: its file is not one `SQLite`
-/// opens as the reader did.
-fn setup(index: &Index, e: &rusqlite::Error) -> CoreError {
+/// A failure setting the sandbox up on `file`: it is not one `SQLite` opens
+/// as the reader did.
+fn setup(file: &Path, e: &rusqlite::Error) -> CoreError {
     CoreError::IndexCorrupt {
-        file: index.file().display().to_string(),
+        file: file.display().to_string(),
         message: e.to_string(),
     }
 }
@@ -685,8 +754,7 @@ fn failure(e: &rusqlite::Error, refused: &Mutex<Option<String>>, timeout: Durati
         Some(ErrorCode::OperationInterrupted) => CoreError::SqlTimeout(timeout.as_secs()),
         Some(ErrorCode::OutOfMemory) => memory(),
         Some(ErrorCode::TooBig) => CoreError::SqlDenied(format!(
-            "a value passed the {} bytes query allows",
-            LIMITS[0].1
+            "a value passed the {VALUE_BYTES} bytes query allows"
         )),
         _ if message.starts_with("no such function") => CoreError::SqlDenied(format!(
             "{message}: query allows SQLite's core, date and JSON functions and duscope's"

@@ -427,3 +427,20 @@ fn p2_qry_07_a_hostile_index_cannot_reach_past_its_tables() {
         assert!(sql(&index, &query(statement)).is_err(), "{statement}");
     }
 }
+
+#[test]
+fn p5_core_14_any_number_of_statements_is_refused_as_two_are() {
+    let env = TestEnv::new();
+    let index = Index::open(&index(&env)).unwrap();
+    // The last two, up to the 100,000 bytes a statement may have.
+    for (statement, count) in [("SELECT 1;", 2), ("SELECT 1;", 11_000), ("VACUUM;", 14_285)] {
+        assert_eq!(
+            refusal(&index, &statement.repeat(count), DEFAULT_TIMEOUT),
+            Refusal::Denied,
+            "{count} of {statement}"
+        );
+    }
+    // One, whatever blanks, comments and semicolons end it.
+    let ended = format!("SELECT 7{} -- done\n/* ; */ ;", ";".repeat(2_000));
+    assert_eq!(ints(&sql(&index, &query(&ended)).unwrap().rows), [7]);
+}

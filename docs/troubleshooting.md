@@ -510,7 +510,8 @@ What to do: rewrite it as one `SELECT` of those tables;
 ### `sql_timeout`
 
 Exit 1, and running it again may succeed. The statement ran past `--timeout`
-(5 seconds by default, 60 at most).
+(5 seconds by default, 60 at most). Under `duscope mcp` it may instead have
+waited that long for one before it that had, and was still ending.
 
 What to do: narrow the statement (a subtree with `under(id, :root_id)`, a
 `LIMIT`), or give a longer `--timeout`.

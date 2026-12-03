@@ -1,6 +1,11 @@
-//! P2-QRY-07: the parts of the sandbox that run no SQL.
+//! P2-QRY-07: the parts of the sandbox that run no SQL. P5-CORE-14: how it
+//! tells one statement from more.
 
-use super::{DEFAULT_LIMIT, TABLES, human_size, limit, statement};
+use std::thread;
+
+use rusqlite::{Connection, Error};
+
+use super::{DEFAULT_LIMIT, TABLES, human_size, limit, one, statement};
 use crate::index::SCHEMA;
 use crate::query::scaled;
 
@@ -73,4 +78,26 @@ fn p2_qry_07_human_size_is_the_tables_iec_with_one_decimal() {
     }
     assert_eq!(scaled(999, 1000, &["B", "kB"]), "999 B");
     assert_eq!(scaled(999_950, 1000, &["B", "kB", "MB"]), "1.0 MB");
+}
+
+/// On a stack that a frame for each statement would overflow.
+#[test]
+fn p5_core_14_the_stack_does_not_grow_with_the_statements() {
+    let many = |statement: &'static str, count| {
+        let prepare = move || {
+            let db = Connection::open_in_memory().unwrap();
+            let first = one(&db, &statement.repeat(count));
+            first.map(|found| found.is_some())
+        };
+        let thread = thread::Builder::new().stack_size(2 << 20).spawn(prepare);
+        thread.unwrap().join().unwrap()
+    };
+    for (statement, count) in [("SELECT 1;", 2), ("SELECT 1;", 11_000), ("VACUUM;", 14_285)] {
+        assert!(
+            matches!(many(statement, count), Err(Error::MultipleStatement)),
+            "{count} of {statement}"
+        );
+    }
+    assert_eq!(many("SELECT 1;", 1), Ok(true));
+    assert_eq!(many("; /* ; */ ", 5_000), Ok(false));
 }

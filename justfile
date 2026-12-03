@@ -104,9 +104,10 @@ check-full: check
 # job) only when it is listed. They mount filesystems, attach images and scan /, need root
 # and skip without it; CI runs each test binary under `sudo -E`. Built in release for the
 # scan of /, and for the test that a release build ignores the test variables (P5-SEC-06),
-# but for the two FSEvents equality tests, built in debug: there the test clock dates every
-# scan, as a release build does not, so the tree a test has just made lies years before its
-# scan and outside the incremental rescan's volatile window (DEV-227).
+# and for the one that `query --sql` keeps its deadline (P5-CORE-14), but for the two FSEvents
+# equality tests, built in debug: there the test clock dates every scan, as a release build does
+# not, so the tree a test has just made lies years before its scan and outside the incremental
+# rescan's volatile window (DEV-227).
 # The system-tree du parity and the RSS budget run in nightly-bench.yml.
 platform-tests:
     #!/usr/bin/env bash
@@ -158,6 +159,7 @@ platform-tests:
       p5_core_10_linux_an_overlays_files_go_to_its_trash_and_its_mounts_stay
       platform::posix::unlink::tests::p5_core_10_linux_a_bound_file_is_a_mount_point_and_an_overlays_file_is_not
       p5_sec_06_a_release_build_ignores_the_test_variables
+      p5_core_14_timeout_1_holds_for_a_row_that_takes_long_in_a_release_build
       p5_test_01_macos_fat_and_hfs_images_are_foreign_with_their_own_case_and_links
       p5_test_01_macos_iso_9660_and_udf_images_are_read_only
       p5_test_01_macos_devfs_is_never_entered_and_autofs_only_listed
@@ -176,12 +178,12 @@ platform-tests:
     )
     cargo_test() { DUSCOPE_TEST_PLATFORM=1 cargo test --release --workspace --locked "$@"; }
     debug_test() { DUSCOPE_TEST_PLATFORM=1 cargo test -p duscope --test incremental --locked "$@"; }
-    # Each platform builds its own share of the lists: twenty-seven in release and two in debug
-    # on macOS, thirty in release on Linux. A renamed test must not drop out unnoticed. A build
-    # that fails says so (cargo's errors are above), not that the tests were not found.
+    # Each platform builds its own share of the lists: twenty-eight in release and two in debug
+    # on macOS, thirty-one in release on Linux. A renamed test must not drop out unnoticed. A
+    # build that fails says so (cargo's errors are above), not that the tests were not found.
     case "$(uname -s)" in
-      Darwin) expected=27 debug_expected=2 ;;
-      *) expected=30 debug_expected=0 ;;
+      Darwin) expected=28 debug_expected=2 ;;
+      *) expected=31 debug_expected=0 ;;
     esac
     listed=$(cargo_test --quiet -- --ignored --exact --list "${tests[@]}") \
       || { echo "platform-tests: the tests did not build" >&2; exit 1; }

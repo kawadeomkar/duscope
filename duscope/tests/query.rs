@@ -1,6 +1,9 @@
 //! P2-QRY-07: `query --sql` through the binary: a golden of `--plain`, the
 //! envelope, the refusals' codes and exit codes, `--timeout 1` stopping a
 //! cross join, a path binding `:root_id`, and a scan run for the verb.
+//!
+//! P5-CORE-14: `--timeout` against what `SQLite` does without looking at the
+//! clock, in this build and, in `just platform-tests`, in a release build.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
@@ -213,6 +216,66 @@ fn p2_qry_07_timeout_1_interrupts_a_cross_join() {
     let error: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(error["error"]["retryable"], true);
     assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+}
+
+/// Statements that take a second to hours and never come to where `SQLite`
+/// looks at the clock, under `--timeout 1`.
+fn timeout_1_holds_for_a_row_that_takes_long() {
+    let env = TestEnv::new();
+    let root = tree(&env, "tree");
+    save(&env, &root);
+    let half = "printf('%.*c', 999999, 'a'), printf('%.*c', 500000, 'a') || 'b'";
+    let set = "printf('%.*c', 1000000, 'a'), printf('%.*c', 83332, 'b') || 'a'";
+    let ltrim = format!("ltrim({set})");
+    // No function: numbers read from long text.
+    let sum = vec!["a"; 90].join(" + ");
+    for sql in [
+        format!("SELECT {ltrim}"),
+        format!("SELECT rtrim({set})"),
+        format!("SELECT trim({set})"),
+        format!("SELECT instr({half})"),
+        format!("SELECT replace({half}, '')"),
+        format!("SELECT {}", vec![ltrim; 100].join(", ")),
+        format!(
+            "WITH t AS MATERIALIZED (SELECT printf('%.*c', 999000, '7') AS a) SELECT {} FROM t",
+            vec![sum; 100].join(", ")
+        ),
+    ] {
+        let started = Instant::now();
+        let out = run(
+            &env,
+            &[
+                "query",
+                root.to_str().unwrap(),
+                "--sql",
+                &sql,
+                "--timeout",
+                "1",
+                "--json",
+            ],
+        );
+        let elapsed = started.elapsed();
+        let sql = &sql[..60];
+        assert_eq!(refused(&out), ("sql_timeout".to_owned(), 1), "{sql}");
+        // A quarter of a second past the deadline, and what a busy machine
+        // takes to start the process.
+        assert!(elapsed < Duration::from_secs(4), "{sql}: {elapsed:?}");
+    }
+}
+
+#[test]
+fn p5_core_14_timeout_1_holds_for_a_row_that_takes_long() {
+    timeout_1_holds_for_a_row_that_takes_long();
+}
+
+#[test]
+#[ignore = "for the release build; just platform-tests, DUSCOPE_TEST_PLATFORM=1"]
+fn p5_core_14_timeout_1_holds_for_a_row_that_takes_long_in_a_release_build() {
+    if std::env::var_os("DUSCOPE_TEST_PLATFORM").is_none_or(|v| v != "1") {
+        eprintln!("skipped: set DUSCOPE_TEST_PLATFORM=1");
+        return;
+    }
+    timeout_1_holds_for_a_row_that_takes_long();
 }
 
 #[test]
