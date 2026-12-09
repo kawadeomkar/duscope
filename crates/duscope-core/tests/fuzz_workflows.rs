@@ -699,3 +699,30 @@ fn p5_test_02_fuzz_smoke_keeps_no_input_in_a_cache() {
             .contains("cache-directories")
     );
 }
+
+/// The fuzzing step's shell keeps its output out of the log, so fuzz-smoke
+/// builds the target in a step of its own first, as the nightly does: a
+/// target that does not compile shows the compiler's errors in the log.
+#[test]
+fn p5_test_02_fuzz_smoke_shows_a_build_error_in_its_log() {
+    let ci = read(CI);
+    let build = step(&ci, "fuzz-smoke", "Build the target");
+    assert_eq!(build, step(&read(NIGHTLY), "fuzz", "Build the target"));
+    assert!(!build.iter().any(|l| l.trim().starts_with("shell: ")));
+    let lines = job(&ci, "fuzz-smoke");
+    let at = |name: &str| {
+        let line = format!("      - name: {name}");
+        lines.iter().position(|l| *l == line).unwrap()
+    };
+    assert!(at("Build the target") < at("just fuzz ${{ matrix.target }} (60 s)"));
+    let cargo = r#"echo "error[E0308]: mismatched types, from $* in ${PWD##*/}" >&2; exit 101"#;
+    let just = r#"[[ $* == "--evaluate fuzz_toolchain" ]] && echo nightly-2026-10-23"#;
+    let runner = Runner::new(&[("cargo", cargo), ("just", just)]);
+    let out = runner.run(&build);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr,
+        "error[E0308]: mismatched types, from +nightly-2026-10-23 fuzz build sql in fuzz\n"
+    );
+}

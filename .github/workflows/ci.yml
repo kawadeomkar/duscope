@@ -668,6 +668,11 @@ jobs:
           path: fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-none
           restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Build the target
+        # On its own, so that the log shows a build that fails.
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cd fuzz && cargo +"$(just --evaluate fuzz_toolchain)" fuzz build "$TARGET"
       - name: just fuzz ${{ matrix.target }} (60 s)
         # Its shell keeps the output out of the log, as nightly-fuzz.yml's does.
         id: fuzz
