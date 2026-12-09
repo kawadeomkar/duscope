@@ -181,7 +181,7 @@ fn p2_test_01_nightly_fuzz_runs_each_night_and_only_its_report_writes() {
 const NIGHTLY: &str = ".github/workflows/nightly-fuzz.yml";
 
 /// The lines of the step named `name` in the job `id`: from its `- name:` to
-/// the next step.
+/// the next step, without the blank lines after it.
 fn step<'a>(workflow: &'a str, id: &str, name: &str) -> Vec<&'a str> {
     let first = format!("      - name: {name}");
     let mut lines = job(workflow, id)
@@ -190,9 +190,13 @@ fn step<'a>(workflow: &'a str, id: &str, name: &str) -> Vec<&'a str> {
     let head = lines
         .next()
         .unwrap_or_else(|| panic!("{id}: no step `{name}`"));
-    std::iter::once(head)
+    let mut step: Vec<&str> = std::iter::once(head)
         .chain(lines.take_while(|line| !line.starts_with("      - ")))
-        .collect()
+        .collect();
+    while step.last().is_some_and(|line| line.is_empty()) {
+        step.pop();
+    }
+    step
 }
 
 /// The value of the step's own key `key`.
@@ -322,7 +326,7 @@ fn p5_test_02_the_fuzzing_step_prints_one_line_and_its_output_goes_to_a_file() {
             format!("sql failed: {kind}\n")
         );
         assert_eq!(String::from_utf8_lossy(&out.stderr), "");
-        assert_eq!(runner.read("output"), format!("sql={kind}\n"));
+        assert_eq!(runner.read("output"), format!("kind={kind}\n"));
         assert_eq!(runner.read("summary"), "");
         let log = runner.read("fuzz/artifacts/sql.log");
         assert!(log.contains("panicked at SECRET: fuzz sql 600"), "{log}");
@@ -444,6 +448,21 @@ fn p5_test_02_a_recipient_age_refuses_fails_before_the_fuzzing() {
     assert!(order.is_sorted(), "the check comes first");
 }
 
+/// `gh` as the report job calls it: it logs its arguments, and finds the issue
+/// of the args target open.
+const GH: &str = r#"printf '%s\n' "$*" >> gh.log
+if [[ $* == "issue list"* && $* == *"the args target"* ]]; then echo 7; fi"#;
+
+/// The issues the report job files and comments on, from `gh.log`.
+fn issues(runner: &Runner) -> Vec<String> {
+    runner
+        .read("gh.log")
+        .lines()
+        .filter(|l| l.starts_with("issue create") || l.starts_with("issue comment"))
+        .map(str::to_owned)
+        .collect()
+}
+
 #[test]
 fn p5_test_02_the_issue_says_the_target_the_run_and_the_kind_alone() {
     let workflow = read(NIGHTLY);
@@ -452,45 +471,35 @@ fn p5_test_02_the_issue_says_the_target_the_run_and_the_kind_alone() {
         assert!(!job.contains(leaked), "the report job has {leaked}");
     }
     let report = step(&workflow, "report", "File each failing target as an issue");
-    // gh logs its arguments, and finds the issue of the args target open.
-    let gh = r#"printf '%s\n' "$*" >> gh.log
-if [[ $* == "issue list"* && $* == *"the args target"* ]]; then echo 7; fi"#;
-    for (recipient, kept) in [
-        ("age1test", "The run's encrypted artifact `fuzz-"),
-        ("", "FUZZ_AGE_RECIPIENT is not set, so the run kept nothing"),
-    ] {
-        let mut runner = Runner::new(&[("gh", gh)]);
-        runner.vars.insert("RECIPIENT", recipient.to_owned());
-        runner
-            .vars
-            .insert("RUN_URL", "https://example.com/1".to_owned());
-        runner.vars.insert(
-            "FAILED",
-            r#"{"args": "timeout", "sql": "out of memory"}"#.to_owned(),
-        );
-        let out = runner.run(&report);
-        assert!(out.status.success(), "{out:?}");
-        let log = runner.read("gh.log");
-        let issues: Vec<&str> = log
-            .lines()
-            .filter(|l| l.starts_with("issue create") || l.starts_with("issue comment"))
-            .collect();
-        let [args, sql] = issues[..] else {
-            panic!("{log}")
-        };
-        assert!(args.starts_with("issue comment 7 "), "{args}");
-        assert!(sql.starts_with("issue create --title nightly-fuzz: the sql target fails "));
-        assert!(sql.contains("--label fuzz"), "{sql}");
-        assert!(args.contains(": timeout.") && sql.contains(": out of memory."));
-        for issue in issues {
-            assert!(issue.contains("https://example.com/1"), "{issue}");
-            assert!(issue.contains(kept), "{issue}");
-        }
-    }
+    let mut runner = Runner::new(&[("gh", GH)]);
+    runner
+        .vars
+        .insert("RUN_URL", "https://example.com/1".to_owned());
+    runner.vars.insert(
+        "FAILED",
+        r#"{"args": "{\"kind\":\"timeout\",\"kept\":true}", "sql": "{\"kind\":\"out of memory\",\"kept\":false}"}"#
+            .to_owned(),
+    );
+    let out = runner.run(&report);
+    assert!(out.status.success(), "{out:?}");
+    let issues = issues(&runner);
+    let [args, sql] = &issues[..] else {
+        panic!("{issues:?}")
+    };
+    assert!(args.starts_with("issue comment 7 "), "{args}");
+    assert!(sql.starts_with("issue create --title nightly-fuzz: the sql target fails "));
+    assert!(sql.contains("--label fuzz"), "{sql}");
+    assert!(args.ends_with(
+        "--body The `args` fuzz target failed in https://example.com/1: timeout. \
+         The run's encrypted artifact `fuzz-args` holds the log and any failing input, for 90 days."
+    ));
+    assert!(sql.ends_with(
+        "--body The `sql` fuzz target failed in https://example.com/1: out of memory. \
+         The run kept nothing of it: its log says why."
+    ));
     // A job that failed without fuzzing has no output, and no issue.
-    let mut runner = Runner::new(&[("gh", gh)]);
+    let mut runner = Runner::new(&[("gh", GH)]);
     runner.vars.insert("FAILED", "{}".to_owned());
-    runner.vars.insert("RECIPIENT", String::new());
     assert!(runner.run(&report).status.success());
     assert!(!runner.read("gh.log").contains("issue"));
 }
@@ -511,15 +520,93 @@ fn p5_test_02_each_target_tells_the_report_how_it_failed() {
     outputs.sort_unstable();
     let expected: Vec<String> = targets()
         .iter()
-        .map(|(name, _)| format!("{name}: ${{{{ steps.fuzz.outputs.{name} }}}}"))
+        .map(|(name, _)| format!("{name}: ${{{{ steps.failed.outputs.{name} }}}}"))
         .collect();
     assert_eq!(outputs, expected);
     assert_eq!(key(&fuzzing_step(&workflow), "id"), "fuzz");
+    assert_eq!(key(&step(&workflow, "fuzz", TELL), "id"), "failed");
     let report = step(&workflow, "report", "File each failing target as an issue");
     assert!(
         report
             .iter()
             .any(|l| l.trim() == "FAILED: ${{ toJSON(needs.fuzz.outputs) }}")
+    );
+}
+
+/// The step that sets the fuzz job's output for the report job.
+const TELL: &str = "Tell the report how the target failed";
+
+/// The issue says the encrypted artifact holds the input only when the run
+/// uploaded it: without the recipient, or when the encryption or the upload
+/// fails, the run keeps nothing.
+#[test]
+fn p5_test_02_the_issue_says_a_bundle_is_kept_only_once_it_is_uploaded() {
+    let workflow = read(NIGHTLY);
+    let upload = step(&workflow, "fuzz", "Upload the encrypted bundle");
+    assert_eq!(key(&upload, "id"), "upload");
+    // So the upload succeeds only with the bundle.
+    assert!(upload.contains(&"          if-no-files-found: error"));
+    let tell = step(&workflow, "fuzz", TELL);
+    assert_eq!(
+        key(&tell, "if"),
+        "${{ failure() && steps.fuzz.outcome == 'failure' }}"
+    );
+    for env in [
+        "KIND: ${{ steps.fuzz.outputs.kind }}",
+        "KEPT: ${{ steps.upload.outcome == 'success' }}",
+    ] {
+        assert!(tell.iter().any(|l| l.trim() == env), "{env}");
+    }
+    let fuzz = job(&workflow, "fuzz");
+    let last = fuzz.iter().rev().find(|line| !line.is_empty());
+    assert_eq!(last, tell.last(), "it runs last");
+    let report = step(&workflow, "report", "File each failing target as an issue");
+    for (kept, sentence) in [
+        (
+            "true",
+            "The run's encrypted artifact `fuzz-sql` holds the log and any failing input, for 90 days.",
+        ),
+        ("false", "The run kept nothing of it: its log says why."),
+    ] {
+        let mut runner = Runner::new(&[("gh", GH)]);
+        runner.vars.insert("KIND", "crash".to_owned());
+        runner.vars.insert("KEPT", kept.to_owned());
+        let out = runner.run(&tell);
+        assert!(out.status.success(), "{out:?}");
+        let output = runner.read("output");
+        assert_eq!(
+            output,
+            format!("sql={{\"kind\":\"crash\",\"kept\":{kept}}}\n")
+        );
+        // The report reads it as GitHub merges the jobs' outputs.
+        let (name, value) = output.trim_end().split_once('=').unwrap();
+        let failed = serde_json::json!({ name: value }).to_string();
+        runner.vars.insert("FAILED", failed);
+        runner
+            .vars
+            .insert("RUN_URL", "https://example.com/1".to_owned());
+        assert!(runner.run(&report).status.success());
+        let issues = issues(&runner);
+        let [issue] = &issues[..] else {
+            panic!("{issues:?}")
+        };
+        assert!(
+            issue.ends_with(&format!(
+                "--body The `sql` fuzz target failed in https://example.com/1: crash. {sentence}"
+            )),
+            "{issue}"
+        );
+    }
+}
+
+/// An input lives as long as its bundle, a decision the workflows state.
+#[test]
+fn p5_test_02_a_bundle_lives_ninety_days() {
+    let nightly = read(NIGHTLY);
+    let upload = step(&nightly, "fuzz", "Upload the encrypted bundle");
+    assert!(
+        upload.iter().any(|l| l.trim() == "retention-days: 90"),
+        "{upload:?}"
     );
 }
 

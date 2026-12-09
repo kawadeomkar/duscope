@@ -5,7 +5,7 @@
 # The runs' logs are public, and an input that fails a fuzz target may be a vulnerability
 # (SECURITY.md). So what the script prints goes to fuzz/artifacts/$TARGET.log, beside the
 # inputs libFuzzer keeps, and this prints one line: that the target passed, or how it failed.
-# nightly-fuzz.yml's report job gets how it failed as the step's output named after the target.
+# How it failed is also the step's output `kind`, for nightly-fuzz.yml's report job.
 set -euo pipefail
 
 mkdir -p fuzz/artifacts
@@ -28,5 +28,5 @@ for input in "fuzz/artifacts/$TARGET"/*; do
   esac
 done
 echo "$TARGET failed: $kind"
-echo "$TARGET=$kind" >> "$GITHUB_OUTPUT"
+echo "kind=$kind" >> "$GITHUB_OUTPUT"
 exit "$status"
