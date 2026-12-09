@@ -8,7 +8,8 @@
 # How it failed is also the step's output `kind`, for nightly-fuzz.yml's report job.
 set -euo pipefail
 
-mkdir -p fuzz/artifacts
+# The target's directory is there, and in the bundle, whether libFuzzer keeps an input or not.
+mkdir -p "fuzz/artifacts/$TARGET"
 status=0
 bash --noprofile --norc -eo pipefail "$1" > "fuzz/artifacts/$TARGET.log" 2>&1 || status=$?
 if (( status == 0 )); then

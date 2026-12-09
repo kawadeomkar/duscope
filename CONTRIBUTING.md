@@ -126,15 +126,17 @@ from one of the templates.
 
 `just fuzz TARGET [SECONDS]` runs one target of `fuzz/`, on the dated nightly toolchain and
 `cargo-fuzz` that `just setup` installs. CI's `fuzz-smoke` runs each target for 60 seconds on
-every pull request, and `nightly-fuzz.yml` for ten minutes a night. An input that fails a target
-may be a vulnerability, so their logs, and the issue the nightly run files, say only which
-target failed and how ([SECURITY.md](SECURITY.md#reporting-a-vulnerability)). The input and
-libFuzzer's output are in the run's artifact `fuzz-TARGET`, encrypted with
-[age](https://age-encryption.org) to the repository variable `FUZZ_AGE_RECIPIENT`, for the
-maintainer alone.
+`main` and on pull requests into it or labelled `full-ci`, and `nightly-fuzz.yml` for ten minutes
+a night. An input that fails a target may be a vulnerability, so their logs, and the issue the
+nightly run files, say only which target failed and how
+([SECURITY.md](SECURITY.md#reporting-a-vulnerability)). The input and libFuzzer's output go in
+the run's artifact `fuzz-TARGET`, encrypted with [age](https://age-encryption.org) to the
+repository variable `FUZZ_AGE_RECIPIENT`, for the maintainer alone. GitHub deletes the artifact
+after 90 days.
 
-When `fuzz-smoke` fails on your pull request, run the target it names on your machine, for longer
-than CI does if need be:
+When `fuzz-smoke` fails on your pull request, its log says which target failed and how. A target
+that does not build fails the step before the fuzzing, with the compiler's errors in the log.
+Run the target on your machine, for longer than CI does if need be:
 
 ```sh
 just fuzz TARGET 600
@@ -148,20 +150,43 @@ cd fuzz && cargo +"$(just --evaluate fuzz_toolchain)" fuzz run TARGET artifacts/
 ```
 
 CI starts from the corpus the nightly runs have grown, which your machine does not have, so it
-can find an input your run does not. If the target passes for you, say so in the pull request:
-the maintainer has the input.
+can find an input your run does not. If the target passes for you, say so in the pull request.
+The maintainer can open the run's bundle, if it kept one: a run from a fork keeps nothing when
+GitHub withholds the repository's variables from it, and its log then says so.
 
-The maintainer decrypts a run's artifact and runs the target on the input again with one
-command, from the repository's root. `RUN` is the run's id, and `KEY` the file with the private
+### Opening a bundle
+
+`age` does not say who made a bundle, and a pull request's run can upload one of its own making:
+a pull request's bundle is that pull request's own output, no more trusted than its code. The
+commands below read a bundle as data alone. They decrypt it into a new directory outside the
+checkout, refuse it if it holds anything but files and directories, take only
+`artifacts/TARGET.log` and `artifacts/TARGET/` from it, and give the target those inputs by path.
+First they check out the commit the run tested (a pull request's head), since an input fails the
+code it was found on. For a pull request, that is the pull request's code, which `cargo` then
+builds and runs on your machine: open a pull request's bundle only once you have reviewed that
+commit, or open only the bundles of `main`'s runs.
+
+From the root of a clean checkout, with `RUN` the run's id and `KEY` the file with the private
 key:
 
 ```sh
-gh run download RUN -n fuzz-TARGET -D fuzz/artifacts &&
-  age -d -i KEY fuzz/artifacts/fuzz-TARGET.tar.gz.age | tar -xz -C fuzz &&
-  (cd fuzz && cargo +"$(just --evaluate fuzz_toolchain)" fuzz run TARGET artifacts/TARGET/* -- -timeout=30)
+sha=$(gh run view RUN --json headSha -q .headSha) &&
+  git fetch origin "$sha" && git checkout --detach "$sha" &&
+  dir=$(mktemp -d "${TMPDIR:-/tmp}/fuzz-TARGET.XXXXXX") &&
+  gh run download RUN -n fuzz-TARGET -D "$dir" &&
+  age -d -i KEY -o "$dir/bundle.tar.gz" "$dir/fuzz-TARGET.tar.gz.age" &&
+  ! tar -tvzf "$dir/bundle.tar.gz" | grep -v '^[-d]' &&
+  tar -xzf "$dir/bundle.tar.gz" -C "$dir" artifacts/TARGET.log artifacts/TARGET &&
+  (cd fuzz && cargo +"$(just --evaluate fuzz_toolchain)" fuzz run TARGET "$dir/artifacts/TARGET" -- -runs=0 -timeout=30)
 ```
 
-The output of the run's fuzzing is then in `fuzz/artifacts/TARGET.log`.
+`tar -tv` starts the line of each member with its type, `-` for a file and `d` for a directory;
+the line of any other member, a link for one, is printed and stops the commands. The target runs
+once on each input in `$dir/artifacts/TARGET/` (`-runs=0`) and fails as the run did. The output
+of the run's fuzzing is in `$dir/artifacts/TARGET.log`: read it with `less`, which shows control
+characters rather than passing them to the terminal. A run that kept the log alone, of the kind
+`no input`, failed before libFuzzer found an input, and the log says why. `git switch -` returns
+to your branch.
 
 ## Benchmarks
 

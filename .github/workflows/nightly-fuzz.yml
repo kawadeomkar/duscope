@@ -2,9 +2,9 @@
 #
 # Each target of fuzz/Cargo.toml runs for ten minutes (`just fuzz <target> 600`),
 # on the dated nightly toolchain the justfile pins, on GitHub's ubuntu-24.04
-# runners. ci.yml's fuzz-smoke runs the same targets for 60 s on every pull
-# request; crates/duscope-core/tests/fuzz_workflows.rs keeps the two lists and
-# fuzz/Cargo.toml the same.
+# runners. ci.yml's fuzz-smoke runs the same targets for 60 s on main and on
+# pull requests into it or labelled full-ci; crates/duscope-core/tests/
+# fuzz_workflows.rs keeps the two lists and fuzz/Cargo.toml the same.
 #
 # Each target's corpus is kept between runs in the Actions cache, so a night
 # starts where the last one stopped. It starts from the seeds committed in
@@ -139,6 +139,7 @@ jobs:
         # Under a key of its own each run. Any pull request can read it, so a
         # failing run saves nothing: an input of an earlier night that fails the
         # target now is in the corpus, and so are the inputs a crash grew from.
+        # The earlier night's entry still holds such an input (SECURITY.md).
         if: ${{ steps.fuzz.outcome == 'success' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

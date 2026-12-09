@@ -1,7 +1,7 @@
 //! P2-TEST-01: every fuzz target runs in CI. ci.yml's fuzz-smoke runs each
-//! target of `fuzz/Cargo.toml` for 60 s on every pull request, and
-//! nightly-fuzz.yml for ten minutes each night, on the dated nightly the
-//! justfile pins; only nightly-fuzz.yml's report job may write issues.
+//! target of `fuzz/Cargo.toml` for 60 s on main and on the pull requests into
+//! it, and nightly-fuzz.yml for ten minutes each night, on the dated nightly
+//! the justfile pins; only nightly-fuzz.yml's report job may write issues.
 //!
 //! P5-TEST-02: what nightly-fuzz.yml and ci.yml's fuzz-smoke find stays
 //! private. The repository's runs are public: their logs, artifacts, caches and
@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
@@ -250,6 +250,7 @@ impl Runner {
             ("RUNNER_TEMP", file("temp")),
             ("GITHUB_OUTPUT", file("output")),
             ("GITHUB_STEP_SUMMARY", file("summary")),
+            ("GITHUB_WORKSPACE", file("")),
             ("TARGET", "sql".to_owned()),
         ]);
         Runner { env, vars }
@@ -284,8 +285,10 @@ impl Runner {
 /// `just fuzz` as libFuzzer fails it: the input and the stack in its output,
 /// and the input in fuzz/artifacts/ under `$FOUND`.
 const JUST: &str = r#"echo "panicked at SECRET: $*"; echo "Base64: SECRET" >&2
-mkdir -p fuzz/artifacts/sql
-for found in $FOUND; do echo SECRET > "fuzz/artifacts/sql/$found"; done
+for found in $FOUND; do
+  mkdir -p fuzz/artifacts/sql
+  echo SECRET > "fuzz/artifacts/sql/$found"
+done
 exit "$STATUS""#;
 
 /// `age -r RECIPIENT -o FILE` and `age -r RECIPIENT`, which only label what they read.
@@ -328,6 +331,9 @@ fn p5_test_02_the_fuzzing_step_prints_one_line_and_its_output_goes_to_a_file() {
         assert_eq!(String::from_utf8_lossy(&out.stderr), "");
         assert_eq!(runner.read("output"), format!("kind={kind}\n"));
         assert_eq!(runner.read("summary"), "");
+        // The bundle holds the target's directory, inputs or none, as
+        // CONTRIBUTING.md's reproduction expects.
+        assert!(runner.env.work_dir().join("fuzz/artifacts/sql").is_dir());
         let log = runner.read("fuzz/artifacts/sql.log");
         assert!(log.contains("panicked at SECRET: fuzz sql 600"), "{log}");
         assert!(log.contains("Base64: SECRET"), "{log}");
@@ -608,11 +614,14 @@ fn p5_test_02_a_bundle_lives_ninety_days() {
         upload.iter().any(|l| l.trim() == "retention-days: 90"),
         "{upload:?}"
     );
+    assert!(fuzzing_section().contains("after 90 days"));
 }
 
 /// Every pull request can read the corpus cache, a fork's too. libFuzzer adds
 /// an input to the corpus once the target has run it, so a crashing one is
-/// there only when an earlier night's input fails now; that run saves nothing.
+/// there only when an earlier night's input fails now; that run saves nothing,
+/// and the earlier night's entry, which holds the input, stays until GitHub
+/// evicts it (SECURITY.md).
 #[test]
 fn p5_test_02_only_a_passing_run_saves_its_corpus() {
     let workflow = read(NIGHTLY);
@@ -812,4 +821,244 @@ fn p5_test_02_fuzz_smoke_shows_a_build_error_in_its_log() {
         stderr,
         "error[E0308]: mismatched types, from +nightly-2026-10-23 fuzz build sql in fuzz\n"
     );
+}
+
+/// CONTRIBUTING.md's "Fuzzing" section.
+fn fuzzing_section() -> String {
+    read("CONTRIBUTING.md")
+        .lines()
+        .skip_while(|line| *line != "## Fuzzing")
+        .take_while(|line| *line == "## Fuzzing" || !line.starts_with("## "))
+        .flat_map(|line| [line, "\n"])
+        .collect()
+}
+
+/// The section's commands that open a run's bundle, with RUN, TARGET and KEY
+/// filled in.
+fn reproduction() -> String {
+    let section = fuzzing_section();
+    let blocks: Vec<&str> = section
+        .split("```sh\n")
+        .skip(1)
+        .filter_map(|block| block.split("```").next())
+        .filter(|block| block.contains("age -d"))
+        .collect();
+    let [block] = blocks[..] else {
+        panic!("one block opens a bundle: {blocks:?}")
+    };
+    block
+        .replace("RUN", "7")
+        .replace("TARGET", "sql")
+        .replace("KEY", "key.txt")
+}
+
+/// What `dir` holds, each entry as a file's text, `dir` or a link's target.
+fn tree(dir: &Path) -> BTreeMap<PathBuf, String> {
+    let mut found = BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(next) = todo.pop() {
+        for entry in fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            let what = if meta.is_symlink() {
+                format!("-> {}", fs::read_link(&path).unwrap().display())
+            } else if meta.is_dir() {
+                todo.push(path.clone());
+                "dir".to_owned()
+            } else {
+                String::from_utf8_lossy(&fs::read(&path).unwrap()).into_owned()
+            };
+            found.insert(path.strip_prefix(dir).unwrap().to_path_buf(), what);
+        }
+    }
+    found
+}
+
+/// `age` says nothing of who made a bundle, and a pull request's run can
+/// upload one of its own making, so CONTRIBUTING's reproduction reads a bundle
+/// as data alone: it opens it in a new directory outside the checkout, refuses
+/// it when it holds anything but files and directories, takes only the
+/// target's log and inputs, and gives the target those by path, at the commit
+/// the run tested. It runs in bash and, where there is one, zsh.
+#[test]
+#[allow(clippy::too_many_lines)] // the stubs, then each bundle in each shell
+fn p5_test_02_the_reproduction_reads_a_bundle_as_data_alone() {
+    type Make = fn(&Path);
+    let command = reproduction();
+    let gh = r#"echo "gh $*" >> "$LOGS/calls"
+if [[ "$1 $2" == "run view" ]]; then echo 0123abcd; exit; fi
+while (( $# )); do
+  if [[ $1 == -D ]]; then mkdir -p "$2" && cp "$BUNDLE" "$2/fuzz-sql.tar.gz.age" || exit; fi
+  shift
+done"#;
+    let git = r#"echo "git $*" >> "$LOGS/calls""#;
+    // A key that decrypts what it is given to itself.
+    let age = r#"echo "age $*" >> "$LOGS/calls"
+out=/dev/stdout
+while (( $# )); do
+  case $1 in -o) out=$2; shift ;; -i) shift ;; -*) ;; *) in=$1 ;; esac
+  shift
+done
+cat "$in" > "$out""#;
+    let cargo = r#"echo "cargo $* in $(pwd -P)" >> "$LOGS/calls"
+for arg; do if [[ -d $arg ]]; then ls -A "$arg" >> "$LOGS/inputs"; fi; done"#;
+    let just = r#"[[ $* == "--evaluate fuzz_toolchain" ]] && echo nightly-2026-10-23"#;
+    let runner = Runner::new(&[
+        ("gh", gh),
+        ("git", git),
+        ("age", age),
+        ("cargo", cargo),
+        ("just", just),
+    ]);
+    let work = runner.env.work_dir();
+    let checkout = work.join("checkout");
+    for (file, text) in [
+        ("fuzz/Cargo.toml", "[package]\n"),
+        ("fuzz/fuzz_targets/sql.rs", "// the target\n"),
+        ("justfile", "fuzz:\n"),
+    ] {
+        fs::create_dir_all(checkout.join(file).parent().unwrap()).unwrap();
+        fs::write(checkout.join(file), text).unwrap();
+    }
+    let before = tree(&checkout);
+    let mut shells = vec![vec!["bash", "--noprofile", "--norc", "-c"]];
+    let zsh = runner.env.command("zsh").args(["-fc", "true"]).output();
+    if zsh.is_ok_and(|out| out.status.success()) {
+        shells.push(vec!["zsh", "-f", "-c"]);
+    }
+    let honest = |made: &Path| {
+        fs::create_dir_all(made.join("artifacts/sql")).unwrap();
+        fs::write(made.join("artifacts/sql.log"), "the log\n").unwrap();
+        fs::write(made.join("artifacts/sql/crash-1"), "the input\n").unwrap();
+    };
+    let bundles: [(&str, Make, Option<&str>); 5] = [
+        ("honest", |_| {}, Some("crash-1\n")),
+        (
+            "the log alone",
+            |made| fs::remove_file(made.join("artifacts/sql/crash-1")).unwrap(),
+            Some(""),
+        ),
+        (
+            "code beside the input",
+            |made| {
+                for file in [
+                    "build.rs",
+                    ".cargo/config.toml",
+                    "fuzz_targets/sql.rs",
+                    "Cargo.toml",
+                ] {
+                    fs::create_dir_all(made.join(file).parent().unwrap()).unwrap();
+                    fs::write(made.join(file), "// the bundle's code\n").unwrap();
+                }
+            },
+            Some("crash-1\n"),
+        ),
+        (
+            "a link to a file outside",
+            |made| symlink("/etc/hosts", made.join("artifacts/sql/hosts")).unwrap(),
+            None,
+        ),
+        (
+            "a hard link",
+            |made| {
+                let input = made.join("artifacts/sql/crash-1");
+                fs::hard_link(input, made.join("artifacts/sql/crash-2")).unwrap();
+            },
+            None,
+        ),
+    ];
+    let mut run = 0;
+    for shell in &shells {
+        for (name, make, inputs) in &bundles {
+            run += 1;
+            let case = work.join(format!("case-{run}"));
+            let (made, logs, tmp) = (case.join("made"), case.join("logs"), case.join("tmp"));
+            for dir in [&made, &logs, &tmp] {
+                fs::create_dir_all(dir).unwrap();
+            }
+            honest(&made);
+            make(&made);
+            let bundle = case.join("bundle");
+            let members: Vec<_> = fs::read_dir(&made)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            let tar = runner
+                .env
+                .command("tar")
+                .arg("-czf")
+                .arg(&bundle)
+                .arg("-C")
+                .arg(&made)
+                .args(&members)
+                .output()
+                .unwrap();
+            assert!(tar.status.success(), "{tar:?}");
+            let out = runner
+                .env
+                .command(shell[0])
+                .args(&shell[1..])
+                .arg(&command)
+                .current_dir(&checkout)
+                .envs(&runner.vars)
+                .env("BUNDLE", &bundle)
+                .env("LOGS", &logs)
+                .env("TMPDIR", &tmp)
+                .output()
+                .unwrap();
+            let what = format!("{}, {name}: {out:?}", shell[0]);
+            assert_eq!(tree(&checkout), before, "{what}");
+            let opened = tree(&tmp);
+            for (path, entry) in &opened {
+                assert!(!entry.starts_with("-> "), "{what}: {path:?}");
+                assert!(
+                    path.components()
+                        .nth(1)
+                        .is_some_and(|c| c.as_os_str() == "artifacts")
+                        || path.components().count() <= 2,
+                    "{what}: {path:?} taken from the bundle"
+                );
+            }
+            let calls = fs::read_to_string(logs.join("calls")).unwrap();
+            let cargo = calls.lines().find(|line| line.starts_with("cargo "));
+            let Some(inputs) = inputs else {
+                assert!(!out.status.success(), "{what}");
+                assert_eq!(cargo, None, "{what}");
+                assert!(
+                    !opened.keys().any(|path| path.ends_with("artifacts")),
+                    "{what}: nothing is extracted"
+                );
+                continue;
+            };
+            assert!(out.status.success(), "{what}");
+            // The run's commit first, then the target on the inputs, by path.
+            let checks_out = calls
+                .lines()
+                .position(|line| line.starts_with("git checkout ") && line.contains("0123abcd"))
+                .unwrap_or_else(|| panic!("{what}: no checkout of the run's commit: {calls}"));
+            let runs = calls.lines().position(|line| line.starts_with("cargo "));
+            assert!(
+                runs.is_some_and(|runs| checks_out < runs),
+                "{what}: {calls}"
+            );
+            let cargo = cargo.unwrap();
+            let dir = cargo
+                .strip_prefix("cargo +nightly-2026-10-23 fuzz run sql ")
+                .and_then(|rest| rest.split(' ').next())
+                .unwrap_or_else(|| panic!("{what}: {cargo}"));
+            let dir = Path::new(dir);
+            assert!(
+                dir.starts_with(&tmp) && dir.ends_with("artifacts/sql"),
+                "{cargo}"
+            );
+            let fuzz = fs::canonicalize(checkout.join("fuzz")).unwrap();
+            assert!(
+                cargo.ends_with(&format!(" in {}", fuzz.display())),
+                "{cargo}"
+            );
+            assert_eq!(fs::read_to_string(logs.join("inputs")).unwrap(), *inputs);
+            let log = dir.parent().unwrap().join("sql.log");
+            assert_eq!(fs::read_to_string(log).unwrap(), "the log\n");
+        }
+    }
 }

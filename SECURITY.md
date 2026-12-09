@@ -31,7 +31,14 @@ after the report.
 
 An input that fails a fuzz target in CI may be a vulnerability too, and is handled in private.
 The runs' public logs, and the issue the nightly run files, name the target and the kind of
-failure. The input and the log are kept encrypted to the maintainer.
+failure. The input and the log are kept only in an artifact encrypted to the maintainer, for 90
+days, with one exception: when a change makes a target fail on an input an earlier night saved
+in its corpus, that input stays in the corpus cache, in plain text. Every pull request's run can
+read it there, an outside contributor's once the maintainer approves the run, until a passing
+night saves a newer corpus and GitHub evicts the old entry, a week later. Anyone can encrypt a
+bundle to the maintainer, and a pull request's run can upload one of its own making, so the
+maintainer opens a pull request's bundle only at a commit of it they have reviewed, and as data
+alone ([CONTRIBUTING.md](CONTRIBUTING.md#opening-a-bundle)).
 
 ## Supported versions
 
