@@ -2,13 +2,13 @@
 //! arguments' lengths, up to minutes for one call: `instr`, `replace`,
 //! `trim`, `ltrim` and `rtrim` with a set, `like` and `glob` (the operators
 //! too), and `json_patch` and `jsonb_patch`. Each is registered over
-//! `SQLite`'s, gives its results, its errors and its odd ends included, and
-//! stops at the statement's deadline.
+//! `SQLite`'s and gives its results, its errors and its odd ends included.
 //!
 //! The text functions are `SQLite`'s own algorithms, with a look at the
-//! clock in their loops. The JSON ones are `SQLite`'s own code on a
-//! connection beside the statement's, with a look at the clock before each
-//! call.
+//! clock in their loops: they stop at the statement's deadline. The JSON
+//! ones are `SQLite`'s own code on a connection beside the statement's,
+//! with a look at the clock before each call: none starts past the
+//! deadline, and one that has started runs to its end.
 
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, PoisonError};

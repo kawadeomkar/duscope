@@ -1,11 +1,14 @@
 //! P2-QRY-07: the parts of the sandbox that run no SQL. P5-CORE-14: how it
-//! tells one statement from more.
+//! tells one statement from more, and a statement that ran past its deadline
+//! from one that never started.
 
 use std::thread;
+use std::time::Duration;
 
 use rusqlite::{Connection, Error};
 
-use super::{DEFAULT_LIMIT, TABLES, human_size, limit, one, statement};
+use super::deadline::Unanswered;
+use super::{DEFAULT_LIMIT, TABLES, human_size, limit, one, statement, timed_out};
 use crate::index::SCHEMA;
 use crate::query::scaled;
 
@@ -100,4 +103,18 @@ fn p5_core_14_the_stack_does_not_grow_with_the_statements() {
     }
     assert_eq!(many("SELECT 1;", 1), Ok(true));
     assert_eq!(many("; /* ; */ ", 5_000), Ok(false));
+}
+
+#[test]
+fn p5_core_14_a_statement_that_never_started_is_not_told_it_ran() {
+    let timeout = Duration::from_secs(5);
+    assert_eq!(
+        timed_out(Unanswered::Ran, timeout).to_string(),
+        "the statement ran past the 5 s --timeout"
+    );
+    assert_eq!(
+        timed_out(Unanswered::Behind, timeout).to_string(),
+        "the statement did not run: an earlier statement, answered at its own deadline, was still \
+         ending at this one's 5 s --timeout"
+    );
 }

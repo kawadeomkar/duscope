@@ -510,8 +510,10 @@ What to do: rewrite it as one `SELECT` of those tables;
 ### `sql_timeout`
 
 Exit 1, and running it again may succeed. The statement ran past `--timeout`
-(5 seconds by default, 60 at most). Under `duscope mcp` it may instead have
-waited that long for one before it that had, and was still ending.
+(5 seconds by default, 60 at most). It was answered then, or a quarter of a
+second after, and can run on for a while, up to minutes on slow hardware;
+under `duscope mcp` the calls after it wait for it to end (see
+[`deadline_exceeded`](#deadline_exceeded)).
 
 What to do: narrow the statement (a subtree with `under(id, :root_id)`, a
 `LIMIT`), or give a longer `--timeout`.
@@ -677,10 +679,15 @@ what is there now.
 
 Exit 1, under `duscope mcp` only: a tool call ran past its deadline
 (`duscope_scan` 10 minutes, the other tools 30 seconds), and a scan stopped
-then saved nothing ([mcp.md](mcp.md#limits)).
+then saved nothing ([mcp.md](mcp.md#limits)). Or, as its message says, the
+call never ran: every call waits, within its deadline, for a `duscope_query`
+statement that runs on after its own answer, since the two would share one
+memory limit, and the statement had not ended. That can take minutes on slow
+hardware.
 
 What to do: call the tool again on a smaller directory, or run the command in a
-terminal, where no deadline applies but `duscope query`'s `--timeout`.
+terminal, where no deadline applies but `duscope query`'s `--timeout`. For a
+call that did not run, call it again once the earlier statement has ended.
 
 ## Other messages
 

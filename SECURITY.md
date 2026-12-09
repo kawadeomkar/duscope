@@ -90,7 +90,7 @@ A fixed limit bounds what a client or a file can make duscope hold or do:
 | Requests waiting behind a running call | 64, holding 32 MiB between them once parsed, ids included; past either a request is answered "busy" and never runs |
 | A path a client names | 4096 bytes, refused before anything resolves it |
 | A running tool call | 10 minutes for `duscope_scan`, 30 seconds for the other tools, counted from before its arguments are checked. The answer comes at the deadline; a verb that reads a saved scan has no point at which to stop and runs to its end, for a time that grows with the scan, and the next call waits for it |
-| SQL | 5 s by default, 60 s at most, and SQLite's heap capped at 256 MiB. The answer comes by the deadline, or a quarter of a second after it, whatever the statement is doing. SQLite stops a statement between rows, not within one, so over MCP one whose single row is made to take long can run on after its answer, for minutes at the worst: the next statement waits for it, within its own deadline, and the other tools do not |
+| SQL | 5 s by default, 60 s at most, and SQLite's heap capped at 256 MiB for the whole process. The answer comes by the deadline, or a quarter of a second after it, whatever the statement is doing; the statement itself can run on after its answer, for up to minutes on slow hardware, holding the memory it took. Over MCP every later call waits for it to end before its verb runs, since they would share that heap, each within its own deadline: one still waiting at its deadline is answered `deadline_exceeded`, saying it did not run |
 | git's files, for `explain` | The caps under [The scanned tree](#4-the-scanned-tree) |
 | A file a scan's options name (`--exclude-from`, `--ignore-from`, `[caches] extra`), which `rescan` reads again from a saved scan | 1 MiB each, and only a regular file: a FIFO, a device or a directory is refused unopened |
 | An index file | The limits under [Index files](#3-index-files) |
@@ -129,11 +129,14 @@ statement.
   `SELECT * FROM (…) LIMIT n+1`, at most 10,000 rows (25 by default).
 - **Limits:** SQLite's limits are lowered (statement length, columns, expression depth,
   compound selects, program size, function arguments). A deadline stops the statement (5 s by
-  default, `--timeout` up to 60 s), and SQLite's heap is capped at 256 MiB. SQLite looks at the
-  deadline between rows and not within one, so the statement runs on a thread of its own, which
-  is not waited for past the deadline, and the functions whose time grows with the product of
-  their arguments' lengths are duscope's own and stop at it (`instr`, `replace`, `trim`, `ltrim`,
-  `rtrim`, `LIKE`, `GLOB`), or do not start past it (`json_patch`, `jsonb_patch`).
+  default, `--timeout` up to 60 s), and SQLite's heap is capped at 256 MiB, a cap the whole
+  process shares. SQLite looks at the deadline wherever the statement's program loops, within a
+  row too, but it cannot stop one function's call, nor a row whose columns are computed without
+  a loop. So the statement runs on a thread of its own, which its answer does not wait for past
+  the deadline, and the functions whose time grows with the product of their arguments' lengths
+  are duscope's own, which stop at the deadline or do not start past it. A statement can still
+  run on after its answer, for up to minutes on slow hardware; over MCP no later call's verb
+  runs until it has ended, and each call waits for it within its own deadline.
 - **Whole scans:** a statement reads a whole scan, so over MCP `duscope_query` and
   `duscope_schema` read only a scan whose root is a root or lies under one.
 - **Fuzzing:** `fuzz/fuzz_targets/sql.rs` fuzzes the sandbox.

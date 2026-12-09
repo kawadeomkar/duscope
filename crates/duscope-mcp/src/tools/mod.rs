@@ -19,9 +19,10 @@
 //! unknown tool without it.
 //!
 //! A call runs on the server's worker ([`crate::worker`]), which gives it a
-//! deadline ([`Tool::deadline`]) and passes the runner the flag that a
-//! cancellation or the deadline sets and the count that progress reports
-//! ([`Runner::run_call`]).
+//! deadline ([`Tool::deadline`]), runs its verb once what earlier calls left
+//! running has ended ([`Runner::settled`]), and passes the runner the flag
+//! that a cancellation or the deadline sets and the count that progress
+//! reports ([`Runner::run_call`]).
 //!
 //! The input schemas are a subset of JSON Schema that `validate` checks in
 //! full: an object of named properties, each a string, integer, number,
@@ -34,9 +35,10 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use duscope_core::query::Regex;
+use duscope_core::query::sql;
 use serde::Serialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
@@ -191,6 +193,15 @@ pub trait Runner: Send + Sync {
     /// The error envelope of a call refused before its verb ran, as the verb
     /// would have written it.
     fn refuse(&self, refusal: &Refusal) -> Outcome;
+
+    /// Waits, until `until`, for what earlier calls left running that no
+    /// verb may run beside: whether it has all ended. The default waits for
+    /// the `duscope_query` statements answered at their deadlines and still
+    /// running ([`sql::settled`]): one holds the memory it took, and
+    /// `SQLite`'s memory limit is the process's.
+    fn settled(&self, until: Instant) -> bool {
+        sql::settled(until)
+    }
 }
 
 /// A tool that cannot be registered.

@@ -5,8 +5,10 @@
 //! call is one step, and a row's columns are computed without a jump. So
 //! the statement runs on a thread of its own ([`Statements::run`]), whose
 //! caller is answered at the deadline whatever the thread is doing, and
-//! the functions that could take longest look at the clock themselves
-//! ([`Clock`]), so that what the caller stopped waiting for ends soon.
+//! most of the functions that could take longest look at the clock
+//! themselves ([`Clock`]), so that what the caller stopped waiting for ends
+//! soon. What does not runs to its end, holding the memory it took, and
+//! the next statement waits for it ([`Statements::ended`]).
 
 use std::convert::Infallible;
 use std::io;
@@ -26,11 +28,24 @@ const GRACE: Duration = Duration::from_millis(250);
 /// what a statement nests.
 const STACK: usize = 8 << 20;
 
+/// The name of the thread a statement runs on, which a panic on it shows.
+pub const STATEMENT_THREAD: &str = "duscope-sql-statement";
+
 /// The statements that ran past their deadlines and have not ended yet.
 /// The next one waits for them: one that its caller stopped waiting for
 /// still holds its memory and a core.
 #[derive(Debug, Default)]
 pub struct Statements(Mutex<Vec<Receiver<Infallible>>>);
+
+/// Why a statement has no answer by its deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unanswered {
+    /// It ran past its deadline, and runs on.
+    Ran,
+    /// It never started: the statements left running had not ended by
+    /// then.
+    Behind,
+}
 
 impl Statements {
     /// None is running.
@@ -38,42 +53,41 @@ impl Statements {
         Statements(Mutex::new(Vec::new()))
     }
 
-    /// What `run` returns, run on a thread of its own; `None` when
-    /// `deadline` passes first, or passes before the statements left
-    /// running have ended. The error is the thread's, if it cannot start.
+    /// What `run` returns, run on a thread of its own, or why there is none
+    /// by `deadline`: it ran past it, or never started. The error is the
+    /// thread's, if it cannot start.
     pub fn run<T: Send + 'static>(
         &self,
         deadline: Instant,
         run: impl FnOnce() -> T + Send + 'static,
-    ) -> io::Result<Option<T>> {
+    ) -> io::Result<Result<T, Unanswered>> {
         if !self.ended(deadline) {
-            return Ok(None);
+            return Ok(Err(Unanswered::Behind));
         }
         // Nothing is sent: the thread's end, a panic's too, disconnects it.
         let (running, end) = mpsc::channel::<Infallible>();
-        let mut thread = thread::Builder::new().stack_size(STACK);
-        // The caller's name: the thread is the caller's work, and a panic
-        // on it the caller's.
-        if let Some(name) = thread::current().name() {
-            thread = thread.name(name.to_owned());
-        }
-        let thread = thread.spawn(move || {
-            let _running = running;
-            run()
-        })?;
+        // A name of its own, not its caller's: once its caller is answered
+        // it can run on, beside whatever the process does next.
+        let thread = thread::Builder::new()
+            .name(STATEMENT_THREAD.to_owned())
+            .stack_size(STACK)
+            .spawn(move || {
+                let _running = running;
+                run()
+            })?;
         if !over(&end, deadline + GRACE) {
             self.left().push(end);
-            return Ok(None);
+            return Ok(Err(Unanswered::Ran));
         }
         match thread.join() {
-            Ok(answer) => Ok(Some(answer)),
+            Ok(answer) => Ok(Ok(answer)),
             Err(panic) => resume_unwind(panic),
         }
     }
 
     /// Waits for the statements left running: whether they ended by
     /// `deadline`.
-    fn ended(&self, deadline: Instant) -> bool {
+    pub fn ended(&self, deadline: Instant) -> bool {
         let mut left = std::mem::take(&mut *self.left());
         left.retain(|end| !over(end, deadline));
         let ended = left.is_empty();
@@ -151,36 +165,40 @@ mod tests {
         statements: &Statements,
         timeout: Duration,
         run: impl FnOnce() -> T + Send + 'static,
-    ) -> Option<T> {
+    ) -> Result<T, Unanswered> {
         statements.run(Instant::now() + timeout, run).unwrap()
     }
 
     #[test]
     fn p5_core_14_a_statement_past_its_deadline_is_not_waited_for_but_by_the_next() {
         let statements = Statements::default();
-        assert_eq!(run(&statements, LATER, || 1), Some(1));
+        assert_eq!(run(&statements, LATER, || 1), Ok(1));
         let (end, ends) = mpsc::channel::<()>();
         let started = Instant::now();
         // It looks at no clock, and ends when `end` goes.
-        assert_eq!(run(&statements, SOON, move || ends.recv().is_ok()), None);
+        let ran = run(&statements, SOON, move || ends.recv().is_ok());
+        assert_eq!(ran, Err(Unanswered::Ran));
         assert!(started.elapsed() < LATER / 2);
-        // While it runs, no other starts.
-        assert_eq!(run(&statements, SOON, || panic!("started")), None::<()>);
+        // While it runs, no other starts, and the next is told so.
+        let behind = run(&statements, SOON, || panic!("started"));
+        assert_eq!(behind, Err::<(), _>(Unanswered::Behind));
+        assert!(!statements.ended(Instant::now() + SOON));
         drop(end);
-        assert_eq!(run(&statements, LATER, || 2), Some(2));
+        assert!(statements.ended(Instant::now() + LATER));
+        assert_eq!(run(&statements, LATER, || 2), Ok(2));
     }
 
     #[test]
-    fn p5_core_14_a_statements_panic_is_its_callers_and_so_is_its_threads_name() {
+    fn p5_core_14_a_statement_runs_on_a_thread_of_its_own_name_and_its_panic_is_its_callers() {
         let caller = thread::Builder::new().name("the caller".to_owned());
         let panicked = caller.spawn(|| {
             let name = || thread::current().name().map(str::to_owned);
             let name = run(&Statements::default(), LATER, name).unwrap();
-            run(&Statements::default(), LATER, || {
+            run(&Statements::default(), LATER, || -> () {
                 panic!("{}", name.unwrap())
             })
         });
         let panic = panicked.unwrap().join().unwrap_err();
-        assert_eq!(panic.downcast_ref::<String>().unwrap(), "the caller");
+        assert_eq!(panic.downcast_ref::<String>().unwrap(), STATEMENT_THREAD);
     }
 }
