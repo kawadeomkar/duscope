@@ -1062,3 +1062,91 @@ for arg; do if [[ -d $arg ]]; then ls -A "$arg" >> "$LOGS/inputs"; fi; done"#;
         }
     }
 }
+
+/// The steps of the job `id`, each without the blank lines after it.
+fn steps<'a>(workflow: &'a str, id: &str) -> Vec<Vec<&'a str>> {
+    let mut steps: Vec<Vec<&str>> = Vec::new();
+    let lines = job(workflow, id);
+    for line in lines
+        .iter()
+        .skip_while(|line| line.trim() != "steps:")
+        .skip(1)
+    {
+        if line.starts_with("      - ") {
+            steps.push(Vec::new());
+        }
+        if let Some(step) = steps.last_mut() {
+            step.push(line);
+        }
+    }
+    for step in &mut steps {
+        while step.last().is_some_and(|line| line.is_empty()) {
+            step.pop();
+        }
+    }
+    steps
+}
+
+/// The lines of the fuzzing jobs that name what fuzz/artifacts/ holds or the
+/// job's summary: the encryption's. The fuzzing step's shell, fuzz-step.sh,
+/// writes the log there.
+const FINDINGS: [&str; 2] = [
+    r#"echo "FUZZ_AGE_RECIPIENT is not set, so the input and the log of $TARGET are not kept." | tee -a "$GITHUB_STEP_SUMMARY""#,
+    r#"tar -czf - -C fuzz artifacts | age -r "$RECIPIENT" -o "$RUNNER_TEMP/fuzz-$TARGET.tar.gz.age""#,
+];
+
+/// The job's summary is as public as its log. No step of the fuzzing jobs
+/// but the encryption reads what the fuzzing found or writes the summary: by
+/// name, and by what the steps after the fuzzing print once a target has
+/// failed. A plain copy of the findings is refused too, though no step
+/// uploads it: a later step, or an action's post step, could.
+#[test]
+fn p5_test_02_no_other_step_reads_the_findings_or_writes_the_summary() {
+    for (file, id) in [(NIGHTLY, "fuzz"), (CI, "fuzz-smoke")] {
+        let workflow = read(file);
+        for line in job(&workflow, id) {
+            let line = line.trim();
+            if !line.starts_with('#')
+                && (line.contains("artifacts") || line.contains("GITHUB_STEP_SUMMARY"))
+            {
+                assert!(FINDINGS.contains(&line), "{file}: {line}");
+            }
+        }
+        let steps = steps(&workflow, id);
+        let fuzzing = steps
+            .iter()
+            .position(|step| step.contains(&"        shell: bash scripts/fuzz-step.sh {0}"))
+            .unwrap();
+        for recipient in ["age1test", ""] {
+            let mut runner = Runner::new(&[("just", JUST), ("age", AGE)]);
+            for (name, value) in [
+                ("FOUND", "crash-da39"),
+                ("STATUS", "1"),
+                ("RECIPIENT", recipient),
+                ("KIND", "crash"),
+                ("KEPT", "true"),
+            ] {
+                runner.vars.insert(name, value.to_owned());
+            }
+            let mut shown = String::new();
+            for step in &steps[fuzzing..] {
+                if step.iter().any(|line| line.starts_with("        run: ")) {
+                    let out = runner.run(step);
+                    shown.push_str(&String::from_utf8_lossy(&out.stdout));
+                    shown.push_str(&String::from_utf8_lossy(&out.stderr));
+                }
+            }
+            assert!(runner.read("fuzz/artifacts/sql.log").contains("SECRET"));
+            for (what, text) in [
+                ("log", shown),
+                ("summary", runner.read("summary")),
+                ("outputs", runner.read("output")),
+            ] {
+                assert!(
+                    !text.contains("SECRET"),
+                    "{file}, {recipient:?}: {what}: {text}"
+                );
+            }
+        }
+    }
+}
