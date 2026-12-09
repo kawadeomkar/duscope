@@ -1,0 +1,1889 @@
+{
+  "schema_version": 1,
+  "kind": "rescan",
+  "date": "2026-12-09",
+  "started_at": "2026-12-09T00:05:20Z",
+  "finished_at": "2026-12-09T00:12:36Z",
+  "platform": "linux",
+  "host": {
+    "os": "Ubuntu 24.04.5 LTS",
+    "kernel": "Linux 6.8.0-149-generic",
+    "arch": "x86_64",
+    "cpu": "Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz",
+    "logical_cpus": 10,
+    "memory_bytes": 8324767744
+  },
+  "harness": {
+    "commit": "83c68fb9fd0d631fd4372539423f885b6caa2e4e",
+    "runs": 10,
+    "warmup": 1,
+    "settle_s": 2.0,
+    "levels": [
+      0.0,
+      0.1,
+      1.0,
+      10.0
+    ],
+    "log_filter": "info,duscope_walk::platform::macos::fsevents=debug",
+    "change": "one 4096-byte file, .duscope-bench-rescan, in each changed directory"
+  },
+  "duscope": {
+    "path": "/home/runner/duscope-bench/target/x86_64-unknown-linux-musl/release/duscope",
+    "version": "duscope 0.3.0"
+  },
+  "trees": [
+    {
+      "scale": 1.0,
+      "dirs": 100000,
+      "files": 400000,
+      "digest": "9762826403df6c7f0d30b21ee1c3f240",
+      "filesystem": "ext4",
+      "name": "T1",
+      "dir_count": 100001,
+      "incremental": "not measured",
+      "reason": "this platform keeps no change history to read only what changed: every rescan reads the whole tree",
+      "levels": [
+        {
+          "percent": 0.0,
+          "changed_dirs": 0,
+          "rounds": 10,
+          "rescanned_dirs": [],
+          "volatile_count": [],
+          "short_runs": 0,
+          "rescan --incremental": {
+            "status": "not measured",
+            "reason": "this platform keeps no change history to read only what changed: every rescan reads the whole tree",
+            "wall_p50_s": null,
+            "phases_p50_s": {
+              "parent_s": null,
+              "replay_s": null,
+              "volatile_s": null,
+              "plan_s": null,
+              "walk_s": null,
+              "read_back_s": null,
+              "post_check_s": null,
+              "rollup_s": null,
+              "write_s": null,
+              "rest_s": null
+            },
+            "notes": [],
+            "runs": []
+          },
+          "rescan --full": {
+            "status": "measured",
+            "reason": null,
+            "wall_p50_s": 1.686351,
+            "phases_p50_s": {
+              "parent_s": 0.004106,
+              "replay_s": null,
+              "volatile_s": null,
+              "plan_s": null,
+              "walk_s": 0.3715,
+              "read_back_s": null,
+              "post_check_s": null,
+              "rollup_s": 0.0655,
+              "write_s": 1.293,
+              "rest_s": 0.010453
+            },
+            "notes": [],
+            "runs": [
+              {
+                "wall_s": 1.647059,
+                "phases": {
+                  "parent_s": 0.005385,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.394,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.078,
+                  "write_s": 1.158,
+                  "rest_s": 0.011674
+                }
+              },
+              {
+                "wall_s": 1.559986,
+                "phases": {
+                  "parent_s": 0.004249,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.378,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.055,
+                  "write_s": 1.113,
+                  "rest_s": 0.009737
+                }
+              },
+              {
+                "wall_s": 1.566892,
+                "phases": {
+                  "parent_s": 0.00427,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.413,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.059,
+                  "write_s": 1.082,
+                  "rest_s": 0.008622
+                }
+              },
+              {
+                "wall_s": 1.554131,
+                "phases": {
+                  "parent_s": 0.004128,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.349,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.068,
+                  "write_s": 1.12,
+                  "rest_s": 0.013003
+                }
+              },
+              {
+                "wall_s": 2.082971,
+                "phases": {
+                  "parent_s": 0.003838,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.386,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.09,
+                  "write_s": 1.59,
+                  "rest_s": 0.013133
+                }
+              },
+              {
+                "wall_s": 2.089837,
+                "phases": {
+                  "parent_s": 0.003589,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.369,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.085,
+                  "write_s": 1.62,
+                  "rest_s": 0.012248
+                }
+              },
+              {
+                "wall_s": 1.722773,
+                "phases": {
+                  "parent_s": 0.003928,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.374,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.063,
+                  "write_s": 1.271,
+                  "rest_s": 0.010845
+                }
+              },
+              {
+                "wall_s": 2.122852,
+                "phases": {
+                  "parent_s": 0.003791,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.35,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.06,
+                  "write_s": 1.699,
+                  "rest_s": 0.010061
+                }
+              },
+              {
+                "wall_s": 1.649928,
+                "phases": {
+                  "parent_s": 0.004283,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.272,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.051,
+                  "write_s": 1.315,
+                  "rest_s": 0.007645
+                }
+              },
+              {
+                "wall_s": 1.945612,
+                "phases": {
+                  "parent_s": 0.004084,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.341,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.069,
+                  "write_s": 1.522,
+                  "rest_s": 0.009528
+                }
+              }
+            ]
+          }
+        },
+        {
+          "percent": 0.1,
+          "changed_dirs": 100,
+          "rounds": 10,
+          "rescanned_dirs": [],
+          "volatile_count": [],
+          "short_runs": 0,
+          "rescan --incremental": {
+            "status": "not measured",
+            "reason": "this platform keeps no change history to read only what changed: every rescan reads the whole tree",
+            "wall_p50_s": null,
+            "phases_p50_s": {
+              "parent_s": null,
+              "replay_s": null,
+              "volatile_s": null,
+              "plan_s": null,
+              "walk_s": null,
+              "read_back_s": null,
+              "post_check_s": null,
+              "rollup_s": null,
+              "write_s": null,
+              "rest_s": null
+            },
+            "notes": [],
+            "runs": []
+          },
+          "rescan --full": {
+            "status": "measured",
+            "reason": null,
+            "wall_p50_s": 3.511006,
+            "phases_p50_s": {
+              "parent_s": 0.00334,
+              "replay_s": null,
+              "volatile_s": null,
+              "plan_s": null,
+              "walk_s": 0.2575,
+              "read_back_s": null,
+              "post_check_s": null,
+              "rollup_s": 0.0525,
+              "write_s": 3.1865,
+              "rest_s": 0.009227
+            },
+            "notes": [],
+            "runs": [
+              {
+                "wall_s": 3.46816,
+                "phases": {
+                  "parent_s": 0.003705,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.252,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.063,
+                  "write_s": 3.138,
+                  "rest_s": 0.011455
+                }
+              },
+              {
+                "wall_s": 3.440285,
+                "phases": {
+                  "parent_s": 0.004289,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.3,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.064,
+                  "write_s": 3.06,
+                  "rest_s": 0.011996
+                }
+              },
+              {
+                "wall_s": 3.867176,
+                "phases": {
+                  "parent_s": 0.00367,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.302,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.078,
+                  "write_s": 3.472,
+                  "rest_s": 0.011506
+                }
+              },
+              {
+                "wall_s": 3.35343,
+                "phases": {
+                  "parent_s": 0.002856,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.273,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.051,
+                  "write_s": 3.018,
+                  "rest_s": 0.008574
+                }
+              },
+              {
+                "wall_s": 3.491517,
+                "phases": {
+                  "parent_s": 0.00322,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.256,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.054,
+                  "write_s": 3.169,
+                  "rest_s": 0.009297
+                }
+              },
+              {
+                "wall_s": 3.530496,
+                "phases": {
+                  "parent_s": 0.003339,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.265,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.049,
+                  "write_s": 3.204,
+                  "rest_s": 0.009157
+                }
+              },
+              {
+                "wall_s": 3.540634,
+                "phases": {
+                  "parent_s": 0.002727,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.243,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.045,
+                  "write_s": 3.24,
+                  "rest_s": 0.009907
+                }
+              },
+              {
+                "wall_s": 3.826756,
+                "phases": {
+                  "parent_s": 0.003874,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.259,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.043,
+                  "write_s": 3.512,
+                  "rest_s": 0.008882
+                }
+              },
+              {
+                "wall_s": 3.861229,
+                "phases": {
+                  "parent_s": 0.003341,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.24,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.062,
+                  "write_s": 3.547,
+                  "rest_s": 0.008888
+                }
+              },
+              {
+                "wall_s": 2.34675,
+                "phases": {
+                  "parent_s": 0.002839,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.238,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.046,
+                  "write_s": 2.051,
+                  "rest_s": 0.008911
+                }
+              }
+            ]
+          }
+        },
+        {
+          "percent": 1.0,
+          "changed_dirs": 1000,
+          "rounds": 10,
+          "rescanned_dirs": [],
+          "volatile_count": [],
+          "short_runs": 0,
+          "rescan --incremental": {
+            "status": "not measured",
+            "reason": "this platform keeps no change history to read only what changed: every rescan reads the whole tree",
+            "wall_p50_s": null,
+            "phases_p50_s": {
+              "parent_s": null,
+              "replay_s": null,
+              "volatile_s": null,
+              "plan_s": null,
+              "walk_s": null,
+              "read_back_s": null,
+              "post_check_s": null,
+              "rollup_s": null,
+              "write_s": null,
+              "rest_s": null
+            },
+            "notes": [],
+            "runs": []
+          },
+          "rescan --full": {
+            "status": "measured",
+            "reason": null,
+            "wall_p50_s": 2.018838,
+            "phases_p50_s": {
+              "parent_s": 0.004812,
+              "replay_s": null,
+              "volatile_s": null,
+              "plan_s": null,
+              "walk_s": 0.379,
+              "read_back_s": null,
+              "post_check_s": null,
+              "rollup_s": 0.0805,
+              "write_s": 1.526,
+              "rest_s": 0.012026
+            },
+            "notes": [],
+            "runs": [
+              {
+                "wall_s": 2.061809,
+                "phases": {
+                  "parent_s": 0.004762,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.377,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.086,
+                  "write_s": 1.582,
+                  "rest_s": 0.012047
+                }
+              },
+              {
+                "wall_s": 1.614196,
+                "phases": {
+                  "parent_s": 0.004275,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.397,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.067,
+                  "write_s": 1.135,
+                  "rest_s": 0.010921
+                }
+              },
+              {
+                "wall_s": 1.975868,
+                "phases": {
+                  "parent_s": 0.004862,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.405,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.084,
+                  "write_s": 1.47,
+                  "rest_s": 0.012006
+                }
+              },
+              {
+                "wall_s": 2.236166,
+                "phases": {
+                  "parent_s": 0.003214,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.356,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.062,
+                  "write_s": 1.804,
+                  "rest_s": 0.010952
+                }
+              },
+              {
+                "wall_s": 1.698605,
+                "phases": {
+                  "parent_s": 0.002733,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.369,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.059,
+                  "write_s": 1.257,
+                  "rest_s": 0.010872
+                }
+              },
+              {
+                "wall_s": 2.12861,
+                "phases": {
+                  "parent_s": 0.004705,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.381,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.087,
+                  "write_s": 1.643,
+                  "rest_s": 0.012905
+                }
+              },
+              {
+                "wall_s": 1.672179,
+                "phases": {
+                  "parent_s": 0.005135,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.359,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.058,
+                  "write_s": 1.24,
+                  "rest_s": 0.010044
+                }
+              },
+              {
+                "wall_s": 1.930085,
+                "phases": {
+                  "parent_s": 0.00523,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.415,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.086,
+                  "write_s": 1.411,
+                  "rest_s": 0.012855
+                }
+              },
+              {
+                "wall_s": 2.168643,
+                "phases": {
+                  "parent_s": 0.005389,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.454,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.077,
+                  "write_s": 1.62,
+                  "rest_s": 0.012254
+                }
+              },
+              {
+                "wall_s": 2.157879,
+                "phases": {
+                  "parent_s": 0.005078,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.377,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.095,
+                  "write_s": 1.666,
+                  "rest_s": 0.014801
+                }
+              }
+            ]
+          }
+        },
+        {
+          "percent": 10.0,
+          "changed_dirs": 10000,
+          "rounds": 10,
+          "rescanned_dirs": [],
+          "volatile_count": [],
+          "short_runs": 0,
+          "rescan --incremental": {
+            "status": "not measured",
+            "reason": "this platform keeps no change history to read only what changed: every rescan reads the whole tree",
+            "wall_p50_s": null,
+            "phases_p50_s": {
+              "parent_s": null,
+              "replay_s": null,
+              "volatile_s": null,
+              "plan_s": null,
+              "walk_s": null,
+              "read_back_s": null,
+              "post_check_s": null,
+              "rollup_s": null,
+              "write_s": null,
+              "rest_s": null
+            },
+            "notes": [],
+            "runs": []
+          },
+          "rescan --full": {
+            "status": "measured",
+            "reason": null,
+            "wall_p50_s": 2.151667,
+            "phases_p50_s": {
+              "parent_s": 0.003762,
+              "replay_s": null,
+              "volatile_s": null,
+              "plan_s": null,
+              "walk_s": 0.741,
+              "read_back_s": null,
+              "post_check_s": null,
+              "rollup_s": 0.064,
+              "write_s": 1.3505,
+              "rest_s": 0.010549
+            },
+            "notes": [],
+            "runs": [
+              {
+                "wall_s": 2.08344,
+                "phases": {
+                  "parent_s": 0.003797,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.661,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.053,
+                  "write_s": 1.356,
+                  "rest_s": 0.009643
+                }
+              },
+              {
+                "wall_s": 2.209861,
+                "phases": {
+                  "parent_s": 0.003918,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.672,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.053,
+                  "write_s": 1.472,
+                  "rest_s": 0.008943
+                }
+              },
+              {
+                "wall_s": 2.156048,
+                "phases": {
+                  "parent_s": 0.004954,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.787,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.078,
+                  "write_s": 1.274,
+                  "rest_s": 0.012094
+                }
+              },
+              {
+                "wall_s": 2.105117,
+                "phases": {
+                  "parent_s": 0.004418,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.661,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.083,
+                  "write_s": 1.345,
+                  "rest_s": 0.011699
+                }
+              },
+              {
+                "wall_s": 2.147286,
+                "phases": {
+                  "parent_s": 0.003712,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.73,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.068,
+                  "write_s": 1.334,
+                  "rest_s": 0.011574
+                }
+              },
+              {
+                "wall_s": 2.422735,
+                "phases": {
+                  "parent_s": 0.002655,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.834,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.06,
+                  "write_s": 1.517,
+                  "rest_s": 0.00908
+                }
+              },
+              {
+                "wall_s": 2.052512,
+                "phases": {
+                  "parent_s": 0.003585,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.752,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.056,
+                  "write_s": 1.232,
+                  "rest_s": 0.008927
+                }
+              },
+              {
+                "wall_s": 2.279552,
+                "phases": {
+                  "parent_s": 0.003253,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 1.065,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.05,
+                  "write_s": 1.151,
+                  "rest_s": 0.010299
+                }
+              },
+              {
+                "wall_s": 2.501248,
+                "phases": {
+                  "parent_s": 0.004334,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.776,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.083,
+                  "write_s": 1.624,
+                  "rest_s": 0.013914
+                }
+              },
+              {
+                "wall_s": 2.118526,
+                "phases": {
+                  "parent_s": 0.003726,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.591,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.083,
+                  "write_s": 1.43,
+                  "rest_s": 0.0108
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "scale": 1.0,
+      "dirs": 125000,
+      "files": 875000,
+      "digest": "c4842661c6a5141e1f3b668faf5d955e",
+      "filesystem": "ext4",
+      "name": "T2",
+      "dir_count": 125001,
+      "incremental": "not measured",
+      "reason": "this platform keeps no change history to read only what changed: every rescan reads the whole tree",
+      "levels": [
+        {
+          "percent": 0.0,
+          "changed_dirs": 0,
+          "rounds": 10,
+          "rescanned_dirs": [],
+          "volatile_count": [],
+          "short_runs": 0,
+          "rescan --incremental": {
+            "status": "not measured",
+            "reason": "this platform keeps no change history to read only what changed: every rescan reads the whole tree",
+            "wall_p50_s": null,
+            "phases_p50_s": {
+              "parent_s": null,
+              "replay_s": null,
+              "volatile_s": null,
+              "plan_s": null,
+              "walk_s": null,
+              "read_back_s": null,
+              "post_check_s": null,
+              "rollup_s": null,
+              "write_s": null,
+              "rest_s": null
+            },
+            "notes": [],
+            "runs": []
+          },
+          "rescan --full": {
+            "status": "measured",
+            "reason": null,
+            "wall_p50_s": 3.019527,
+            "phases_p50_s": {
+              "parent_s": 0.004364,
+              "replay_s": null,
+              "volatile_s": null,
+              "plan_s": null,
+              "walk_s": 0.518,
+              "read_back_s": null,
+              "post_check_s": null,
+              "rollup_s": 0.101,
+              "write_s": 2.334,
+              "rest_s": 0.021381
+            },
+            "notes": [],
+            "runs": [
+              {
+                "wall_s": 3.127671,
+                "phases": {
+                  "parent_s": 0.002659,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.357,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.101,
+                  "write_s": 2.645,
+                  "rest_s": 0.022012
+                }
+              },
+              {
+                "wall_s": 3.458615,
+                "phases": {
+                  "parent_s": 0.004866,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.501,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.134,
+                  "write_s": 2.796,
+                  "rest_s": 0.022749
+                }
+              },
+              {
+                "wall_s": 3.299559,
+                "phases": {
+                  "parent_s": 0.002986,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.344,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.054,
+                  "write_s": 2.886,
+                  "rest_s": 0.012573
+                }
+              },
+              {
+                "wall_s": 2.9847,
+                "phases": {
+                  "parent_s": 0.004026,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.378,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.083,
+                  "write_s": 2.502,
+                  "rest_s": 0.017674
+                }
+              },
+              {
+                "wall_s": 2.947587,
+                "phases": {
+                  "parent_s": 0.002763,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.57,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.087,
+                  "write_s": 2.269,
+                  "rest_s": 0.018824
+                }
+              },
+              {
+                "wall_s": 3.010881,
+                "phases": {
+                  "parent_s": 0.004131,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.614,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.113,
+                  "write_s": 2.259,
+                  "rest_s": 0.02075
+                }
+              },
+              {
+                "wall_s": 3.028173,
+                "phases": {
+                  "parent_s": 0.005339,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.721,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.101,
+                  "write_s": 2.178,
+                  "rest_s": 0.022834
+                }
+              },
+              {
+                "wall_s": 2.689789,
+                "phases": {
+                  "parent_s": 0.004923,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.41,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.095,
+                  "write_s": 2.16,
+                  "rest_s": 0.019866
+                }
+              },
+              {
+                "wall_s": 2.954674,
+                "phases": {
+                  "parent_s": 0.00468,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.541,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.119,
+                  "write_s": 2.261,
+                  "rest_s": 0.028994
+                }
+              },
+              {
+                "wall_s": 3.084614,
+                "phases": {
+                  "parent_s": 0.004597,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.535,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.119,
+                  "write_s": 2.399,
+                  "rest_s": 0.027017
+                }
+              }
+            ]
+          }
+        },
+        {
+          "percent": 0.1,
+          "changed_dirs": 125,
+          "rounds": 10,
+          "rescanned_dirs": [],
+          "volatile_count": [],
+          "short_runs": 0,
+          "rescan --incremental": {
+            "status": "not measured",
+            "reason": "this platform keeps no change history to read only what changed: every rescan reads the whole tree",
+            "wall_p50_s": null,
+            "phases_p50_s": {
+              "parent_s": null,
+              "replay_s": null,
+              "volatile_s": null,
+              "plan_s": null,
+              "walk_s": null,
+              "read_back_s": null,
+              "post_check_s": null,
+              "rollup_s": null,
+              "write_s": null,
+              "rest_s": null
+            },
+            "notes": [],
+            "runs": []
+          },
+          "rescan --full": {
+            "status": "measured",
+            "reason": null,
+            "wall_p50_s": 2.95596,
+            "phases_p50_s": {
+              "parent_s": 0.003667,
+              "replay_s": null,
+              "volatile_s": null,
+              "plan_s": null,
+              "walk_s": 0.4405,
+              "read_back_s": null,
+              "post_check_s": null,
+              "rollup_s": 0.077,
+              "write_s": 2.383,
+              "rest_s": 0.018101
+            },
+            "notes": [],
+            "runs": [
+              {
+                "wall_s": 3.270172,
+                "phases": {
+                  "parent_s": 0.002867,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.433,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.102,
+                  "write_s": 2.715,
+                  "rest_s": 0.017305
+                }
+              },
+              {
+                "wall_s": 2.745419,
+                "phases": {
+                  "parent_s": 0.003064,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.314,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.051,
+                  "write_s": 2.363,
+                  "rest_s": 0.014355
+                }
+              },
+              {
+                "wall_s": 2.646307,
+                "phases": {
+                  "parent_s": 0.004174,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.368,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.071,
+                  "write_s": 2.187,
+                  "rest_s": 0.016133
+                }
+              },
+              {
+                "wall_s": 3.009495,
+                "phases": {
+                  "parent_s": 0.00309,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.414,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.09,
+                  "write_s": 2.484,
+                  "rest_s": 0.018405
+                }
+              },
+              {
+                "wall_s": 3.286701,
+                "phases": {
+                  "parent_s": 0.004279,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.45,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.074,
+                  "write_s": 2.739,
+                  "rest_s": 0.019422
+                }
+              },
+              {
+                "wall_s": 2.94398,
+                "phases": {
+                  "parent_s": 0.003817,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.554,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.104,
+                  "write_s": 2.257,
+                  "rest_s": 0.025163
+                }
+              },
+              {
+                "wall_s": 2.795582,
+                "phases": {
+                  "parent_s": 0.004003,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.448,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.083,
+                  "write_s": 2.239,
+                  "rest_s": 0.021579
+                }
+              },
+              {
+                "wall_s": 2.967941,
+                "phases": {
+                  "parent_s": 0.003516,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.462,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.08,
+                  "write_s": 2.403,
+                  "rest_s": 0.019425
+                }
+              },
+              {
+                "wall_s": 2.605498,
+                "phases": {
+                  "parent_s": 0.003067,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.338,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.068,
+                  "write_s": 2.181,
+                  "rest_s": 0.015431
+                }
+              },
+              {
+                "wall_s": 3.317125,
+                "phases": {
+                  "parent_s": 0.004327,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.478,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.072,
+                  "write_s": 2.745,
+                  "rest_s": 0.017798
+                }
+              }
+            ]
+          }
+        },
+        {
+          "percent": 1.0,
+          "changed_dirs": 1250,
+          "rounds": 10,
+          "rescanned_dirs": [],
+          "volatile_count": [],
+          "short_runs": 0,
+          "rescan --incremental": {
+            "status": "not measured",
+            "reason": "this platform keeps no change history to read only what changed: every rescan reads the whole tree",
+            "wall_p50_s": null,
+            "phases_p50_s": {
+              "parent_s": null,
+              "replay_s": null,
+              "volatile_s": null,
+              "plan_s": null,
+              "walk_s": null,
+              "read_back_s": null,
+              "post_check_s": null,
+              "rollup_s": null,
+              "write_s": null,
+              "rest_s": null
+            },
+            "notes": [],
+            "runs": []
+          },
+          "rescan --full": {
+            "status": "measured",
+            "reason": null,
+            "wall_p50_s": 3.211118,
+            "phases_p50_s": {
+              "parent_s": 0.004421,
+              "replay_s": null,
+              "volatile_s": null,
+              "plan_s": null,
+              "walk_s": 0.638,
+              "read_back_s": null,
+              "post_check_s": null,
+              "rollup_s": 0.09,
+              "write_s": 2.3755,
+              "rest_s": 0.021723
+            },
+            "notes": [],
+            "runs": [
+              {
+                "wall_s": 2.902925,
+                "phases": {
+                  "parent_s": 0.004536,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.532,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.094,
+                  "write_s": 2.25,
+                  "rest_s": 0.022389
+                }
+              },
+              {
+                "wall_s": 2.934988,
+                "phases": {
+                  "parent_s": 0.004424,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.562,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.079,
+                  "write_s": 2.271,
+                  "rest_s": 0.018564
+                }
+              },
+              {
+                "wall_s": 3.234337,
+                "phases": {
+                  "parent_s": 0.0023,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.725,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.077,
+                  "write_s": 2.412,
+                  "rest_s": 0.018037
+                }
+              },
+              {
+                "wall_s": 4.07149,
+                "phases": {
+                  "parent_s": 0.004033,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.549,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.113,
+                  "write_s": 3.383,
+                  "rest_s": 0.022457
+                }
+              },
+              {
+                "wall_s": 3.030832,
+                "phases": {
+                  "parent_s": 0.004418,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.572,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.116,
+                  "write_s": 2.314,
+                  "rest_s": 0.024414
+                }
+              },
+              {
+                "wall_s": 3.231939,
+                "phases": {
+                  "parent_s": 0.004308,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.726,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.11,
+                  "write_s": 2.369,
+                  "rest_s": 0.022631
+                }
+              },
+              {
+                "wall_s": 3.190296,
+                "phases": {
+                  "parent_s": 0.005238,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.696,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.086,
+                  "write_s": 2.382,
+                  "rest_s": 0.021058
+                }
+              },
+              {
+                "wall_s": 3.051012,
+                "phases": {
+                  "parent_s": 0.004941,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.701,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.083,
+                  "write_s": 2.243,
+                  "rest_s": 0.019071
+                }
+              },
+              {
+                "wall_s": 4.027828,
+                "phases": {
+                  "parent_s": 0.005955,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.665,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.143,
+                  "write_s": 3.181,
+                  "rest_s": 0.032873
+                }
+              },
+              {
+                "wall_s": 3.436726,
+                "phases": {
+                  "parent_s": 0.004391,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.611,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.083,
+                  "write_s": 2.718,
+                  "rest_s": 0.020335
+                }
+              }
+            ]
+          }
+        },
+        {
+          "percent": 10.0,
+          "changed_dirs": 12500,
+          "rounds": 10,
+          "rescanned_dirs": [],
+          "volatile_count": [],
+          "short_runs": 0,
+          "rescan --incremental": {
+            "status": "not measured",
+            "reason": "this platform keeps no change history to read only what changed: every rescan reads the whole tree",
+            "wall_p50_s": null,
+            "phases_p50_s": {
+              "parent_s": null,
+              "replay_s": null,
+              "volatile_s": null,
+              "plan_s": null,
+              "walk_s": null,
+              "read_back_s": null,
+              "post_check_s": null,
+              "rollup_s": null,
+              "write_s": null,
+              "rest_s": null
+            },
+            "notes": [],
+            "runs": []
+          },
+          "rescan --full": {
+            "status": "measured",
+            "reason": null,
+            "wall_p50_s": 3.323258,
+            "phases_p50_s": {
+              "parent_s": 0.005017,
+              "replay_s": null,
+              "volatile_s": null,
+              "plan_s": null,
+              "walk_s": 0.804,
+              "read_back_s": null,
+              "post_check_s": null,
+              "rollup_s": 0.1235,
+              "write_s": 2.3125,
+              "rest_s": 0.024366
+            },
+            "notes": [],
+            "runs": [
+              {
+                "wall_s": 3.395755,
+                "phases": {
+                  "parent_s": 0.004953,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.913,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.127,
+                  "write_s": 2.326,
+                  "rest_s": 0.024802
+                }
+              },
+              {
+                "wall_s": 3.163467,
+                "phases": {
+                  "parent_s": 0.004537,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.769,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.097,
+                  "write_s": 2.269,
+                  "rest_s": 0.02393
+                }
+              },
+              {
+                "wall_s": 4.191926,
+                "phases": {
+                  "parent_s": 0.00387,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.854,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.125,
+                  "write_s": 3.183,
+                  "rest_s": 0.026056
+                }
+              },
+              {
+                "wall_s": 3.515581,
+                "phases": {
+                  "parent_s": 0.005225,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.872,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.12,
+                  "write_s": 2.492,
+                  "rest_s": 0.026356
+                }
+              },
+              {
+                "wall_s": 3.199642,
+                "phases": {
+                  "parent_s": 0.004779,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.805,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.11,
+                  "write_s": 2.26,
+                  "rest_s": 0.019863
+                }
+              },
+              {
+                "wall_s": 3.801447,
+                "phases": {
+                  "parent_s": 0.005082,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.752,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.124,
+                  "write_s": 2.895,
+                  "rest_s": 0.025365
+                }
+              },
+              {
+                "wall_s": 3.250762,
+                "phases": {
+                  "parent_s": 0.005272,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.803,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.123,
+                  "write_s": 2.299,
+                  "rest_s": 0.02049
+                }
+              },
+              {
+                "wall_s": 3.036854,
+                "phases": {
+                  "parent_s": 0.005484,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.828,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.124,
+                  "write_s": 2.058,
+                  "rest_s": 0.02137
+                }
+              },
+              {
+                "wall_s": 2.921078,
+                "phases": {
+                  "parent_s": 0.005866,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.73,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.091,
+                  "write_s": 2.075,
+                  "rest_s": 0.019212
+                }
+              },
+              {
+                "wall_s": 3.834015,
+                "phases": {
+                  "parent_s": 0.00434,
+                  "replay_s": null,
+                  "volatile_s": null,
+                  "plan_s": null,
+                  "walk_s": 0.684,
+                  "read_back_s": null,
+                  "post_check_s": null,
+                  "rollup_s": 0.137,
+                  "write_s": 2.982,
+                  "rest_s": 0.026675
+                }
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "failures": [],
+  "results": [
+    {
+      "tree": "T1",
+      "mode": "warm",
+      "tool": "rescan --full at 0%",
+      "command": "duscope rescan {tree} --full --json -v",
+      "paired_with": null,
+      "run_count": 10,
+      "times_s": [
+        1.647058751,
+        1.559985867,
+        1.566891872,
+        1.554130535,
+        2.082970801,
+        2.089837282,
+        1.72277298,
+        2.122851834,
+        1.649928276,
+        1.945611678
+      ],
+      "p50_s": 1.686350628,
+      "p95_s": 2.107995286,
+      "mean_s": 1.794203988,
+      "stddev_s": 0.238852068,
+      "min_s": 1.554130535,
+      "max_s": 2.122851834,
+      "user_s": 1.8125909,
+      "system_s": 2.0073402,
+      "peak_rss_bytes": 60166144,
+      "subject_times_s": null,
+      "subject_ratio_p50": null
+    },
+    {
+      "tree": "T1",
+      "mode": "warm",
+      "tool": "rescan --full at 0.1%",
+      "command": "duscope rescan {tree} --full --json -v",
+      "paired_with": null,
+      "run_count": 10,
+      "times_s": [
+        3.468160479,
+        3.440284852,
+        3.867176226,
+        3.353429567,
+        3.491517142,
+        3.530496045,
+        3.540633661,
+        3.826755831,
+        3.861228985,
+        2.346749898
+      ],
+      "p50_s": 3.511006593,
+      "p95_s": 3.864499968,
+      "mean_s": 3.472643269,
+      "stddev_s": 0.437580676,
+      "min_s": 2.346749898,
+      "max_s": 3.867176226,
+      "user_s": 1.4775783,
+      "system_s": 1.6909643,
+      "peak_rss_bytes": 60207104,
+      "subject_times_s": null,
+      "subject_ratio_p50": null
+    },
+    {
+      "tree": "T1",
+      "mode": "warm",
+      "tool": "rescan --full at 1%",
+      "command": "duscope rescan {tree} --full --json -v",
+      "paired_with": null,
+      "run_count": 10,
+      "times_s": [
+        2.061809068,
+        1.614196379,
+        1.975867671,
+        2.236165663,
+        1.698605023,
+        2.128610045,
+        1.672178566,
+        1.930085246,
+        2.168642939,
+        2.157879092
+      ],
+      "p50_s": 2.018838369,
+      "p95_s": 2.205780437,
+      "mean_s": 1.964403969,
+      "stddev_s": 0.228388388,
+      "min_s": 1.614196379,
+      "max_s": 2.236165663,
+      "user_s": 1.9269544,
+      "system_s": 2.0090116,
+      "peak_rss_bytes": 60342272,
+      "subject_times_s": null,
+      "subject_ratio_p50": null
+    },
+    {
+      "tree": "T1",
+      "mode": "warm",
+      "tool": "rescan --full at 10%",
+      "command": "duscope rescan {tree} --full --json -v",
+      "paired_with": null,
+      "run_count": 10,
+      "times_s": [
+        2.083440439,
+        2.209861116,
+        2.156048055,
+        2.10511655,
+        2.147286134,
+        2.422734665,
+        2.052512259,
+        2.279552413,
+        2.501248282,
+        2.118525714
+      ],
+      "p50_s": 2.151667094,
+      "p95_s": 2.465917154,
+      "mean_s": 2.207632563,
+      "stddev_s": 0.149775664,
+      "min_s": 2.052512259,
+      "max_s": 2.501248282,
+      "user_s": 1.7400547,
+      "system_s": 2.0040549,
+      "peak_rss_bytes": 60633088,
+      "subject_times_s": null,
+      "subject_ratio_p50": null
+    },
+    {
+      "tree": "T2",
+      "mode": "warm",
+      "tool": "rescan --full at 0%",
+      "command": "duscope rescan {tree} --full --json -v",
+      "paired_with": null,
+      "run_count": 10,
+      "times_s": [
+        3.127671486,
+        3.458615374,
+        3.29955939,
+        2.984699651,
+        2.947587161,
+        3.010881179,
+        3.028172768,
+        2.68978947,
+        2.954674131,
+        3.084613844
+      ],
+      "p50_s": 3.019526974,
+      "p95_s": 3.387040181,
+      "mean_s": 3.058626445,
+      "stddev_s": 0.208521546,
+      "min_s": 2.68978947,
+      "max_s": 3.458615374,
+      "user_s": 2.9934989,
+      "system_s": 2.9481656,
+      "peak_rss_bytes": 106262528,
+      "subject_times_s": null,
+      "subject_ratio_p50": null
+    },
+    {
+      "tree": "T2",
+      "mode": "warm",
+      "tool": "rescan --full at 0.1%",
+      "command": "duscope rescan {tree} --full --json -v",
+      "paired_with": null,
+      "run_count": 10,
+      "times_s": [
+        3.270171929,
+        2.745418615,
+        2.646307468,
+        3.00949453,
+        3.286700951,
+        2.943979515,
+        2.79558184,
+        2.967940909,
+        2.605498346,
+        3.317124623
+      ],
+      "p50_s": 2.955960212,
+      "p95_s": 3.303433971,
+      "mean_s": 2.958821873,
+      "stddev_s": 0.264656298,
+      "min_s": 2.605498346,
+      "max_s": 3.317124623,
+      "user_s": 2.7891916,
+      "system_s": 2.795666,
+      "peak_rss_bytes": 106594304,
+      "subject_times_s": null,
+      "subject_ratio_p50": null
+    },
+    {
+      "tree": "T2",
+      "mode": "warm",
+      "tool": "rescan --full at 1%",
+      "command": "duscope rescan {tree} --full --json -v",
+      "paired_with": null,
+      "run_count": 10,
+      "times_s": [
+        2.902925085,
+        2.934988385,
+        3.234336608,
+        4.07149036,
+        3.030831559,
+        3.231939267,
+        3.190295658,
+        3.051011844,
+        4.027828335,
+        3.436726289
+      ],
+      "p50_s": 3.211117462,
+      "p95_s": 4.051842449,
+      "mean_s": 3.311237339,
+      "stddev_s": 0.420144217,
+      "min_s": 2.902925085,
+      "max_s": 4.07149036,
+      "user_s": 3.1626521,
+      "system_s": 3.3183202,
+      "peak_rss_bytes": 106430464,
+      "subject_times_s": null,
+      "subject_ratio_p50": null
+    },
+    {
+      "tree": "T2",
+      "mode": "warm",
+      "tool": "rescan --full at 10%",
+      "command": "duscope rescan {tree} --full --json -v",
+      "paired_with": null,
+      "run_count": 10,
+      "times_s": [
+        3.395754939,
+        3.16346713,
+        4.191925608,
+        3.515581313,
+        3.199641863,
+        3.801446688,
+        3.250762065,
+        3.036854407,
+        2.921078315,
+        3.834014882
+      ],
+      "p50_s": 3.323258502,
+      "p95_s": 4.030865781,
+      "mean_s": 3.431052721,
+      "stddev_s": 0.402769954,
+      "min_s": 2.921078315,
+      "max_s": 4.191925608,
+      "user_s": 3.4003977,
+      "system_s": 3.473068,
+      "peak_rss_bytes": 107089920,
+      "subject_times_s": null,
+      "subject_ratio_p50": null
+    }
+  ]
+}
