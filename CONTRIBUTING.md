@@ -159,12 +159,12 @@ GitHub withholds the repository's variables from it, and its log then says so.
 `age` does not say who made a bundle, and a pull request's run can upload one of its own making:
 a pull request's bundle is that pull request's own output, no more trusted than its code. The
 commands below read a bundle as data alone. They decrypt it into a new directory outside the
-checkout, refuse it if it holds anything but files and directories, take only
-`artifacts/TARGET.log` and `artifacts/TARGET/` from it, and give the target those inputs by path.
-First they check out the commit the run tested (a pull request's head), since an input fails the
-code it was found on. For a pull request, that is the pull request's code, which `cargo` then
-builds and runs on your machine: open a pull request's bundle only once you have reviewed that
-commit, or open only the bundles of `main`'s runs.
+checkout, refuse it if it holds anything but files and directories (a link, for one, however
+`tar` lists it), take only `artifacts/TARGET.log` and `artifacts/TARGET/` from it, and give the
+target those inputs by path. First they check out the commit the run tested (a pull request's
+head), since an input fails the code it was found on. For a pull request, that is the pull
+request's code, which `cargo` then builds and runs on your machine: open a pull request's bundle
+only once you have reviewed that commit, or open only the bundles of `main`'s runs.
 
 From the root of a clean checkout, with `RUN` the run's id and `KEY` the file with the private
 key:
@@ -175,15 +175,18 @@ sha=$(gh run view RUN --json headSha -q .headSha) &&
   dir=$(mktemp -d "${TMPDIR:-/tmp}/fuzz-TARGET.XXXXXX") &&
   gh run download RUN -n fuzz-TARGET -D "$dir" &&
   age -d -i KEY -o "$dir/bundle.tar.gz" "$dir/fuzz-TARGET.tar.gz.age" &&
-  ! tar -tvzf "$dir/bundle.tar.gz" | grep -v '^[-d]' &&
+  ! tar -tvzf "$dir/bundle.tar.gz" | grep -e '^[^-d]' -e ' link to ' &&
   tar -xzf "$dir/bundle.tar.gz" -C "$dir" artifacts/TARGET.log artifacts/TARGET &&
   (cd fuzz && cargo +"$(just --evaluate fuzz_toolchain)" fuzz run TARGET "$dir/artifacts/TARGET" -- -runs=0 -timeout=30)
 ```
 
-`tar -tv` starts the line of each member with its type, `-` for a file and `d` for a directory;
-the line of any other member, a link for one, is printed and stops the commands. The target runs
-once on each input in `$dir/artifacts/TARGET/` (`-runs=0`) and fails as the run did. The output
-of the run's fuzzing is in `$dir/artifacts/TARGET.log`: read it with `less`, which shows control
+`tar -tv` starts the line of each member with its type, `-` for a file and `d` for a directory,
+and ends a hard link's line with `link to` and the file it links to; bsdtar, which is macOS's
+`tar`, lists a hard link that carries data as a file, with that ending. A line that starts with
+another type, or holds `link to` between spaces, is printed and stops the commands; so is the
+line of a file whose own name holds it, a name libFuzzer never gives. The target runs once on
+each input in `$dir/artifacts/TARGET/` (`-runs=0`) and fails as the run did. The output of the
+run's fuzzing is in `$dir/artifacts/TARGET.log`: read it with `less`, which shows control
 characters rather than passing them to the terminal. A run that kept the log alone, of the kind
 `no input`, failed before libFuzzer found an input, and the log says why. `git switch -` returns
 to your branch.

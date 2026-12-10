@@ -874,16 +874,75 @@ fn tree(dir: &Path) -> BTreeMap<PathBuf, String> {
     found
 }
 
+/// A ustar header: the member's name, type and size, and the file a hard link
+/// links to.
+fn header(name: &str, kind: u8, size: usize, link: &str) -> [u8; 512] {
+    fn put(header: &mut [u8; 512], at: usize, text: &[u8]) {
+        header[at..at + text.len()].copy_from_slice(text);
+    }
+    let mut header = [0; 512];
+    put(&mut header, 0, name.as_bytes());
+    let mode: &[u8] = if kind == b'5' {
+        b"0000755\0"
+    } else {
+        b"0000644\0"
+    };
+    put(&mut header, 100, mode);
+    put(&mut header, 108, b"0000000\0");
+    put(&mut header, 116, b"0000000\0");
+    put(&mut header, 124, format!("{size:011o}\0").as_bytes());
+    put(&mut header, 136, b"15000000000\0");
+    put(&mut header, 148, b"        ");
+    header[156] = kind;
+    put(&mut header, 157, link.as_bytes());
+    put(&mut header, 257, b"ustar\x0000");
+    let sum: u32 = header.iter().map(|&byte| u32::from(byte)).sum();
+    put(&mut header, 148, format!("{sum:06o}\0 ").as_bytes());
+    header
+}
+
+/// The honest bundle, made by hand, then a hard link that carries data, after
+/// a pax header. bsdtar, which writes no such member, lists it as a file whose
+/// line ends `link to artifacts/sql.log`, and its extraction writes the data
+/// through the link it makes; GNU tar lists it as a hard link.
+fn pax_hard_link() -> Vec<u8> {
+    let mut tar = Vec::new();
+    let mut add = |name: &str, kind: u8, link: &str, data: &[u8]| {
+        tar.extend(header(name, kind, data.len(), link));
+        tar.extend(data);
+        tar.resize(tar.len().next_multiple_of(512), 0);
+    };
+    add("artifacts/", b'5', "", b"");
+    add("artifacts/sql/", b'5', "", b"");
+    add("artifacts/sql.log", b'0', "", b"the log\n");
+    add("artifacts/sql/crash-1", b'0', "", b"the input\n");
+    add("PaxHeader/crash-2", b'x', "", b"15 comment=pax\n");
+    add(
+        "artifacts/sql/crash-2",
+        b'1',
+        "artifacts/sql.log",
+        b"written through the link\n",
+    );
+    tar.resize(tar.len() + 1024, 0);
+    tar
+}
+
 /// `age` says nothing of who made a bundle, and a pull request's run can
 /// upload one of its own making, so CONTRIBUTING's reproduction reads a bundle
 /// as data alone: it opens it in a new directory outside the checkout, refuses
-/// it when it holds anything but files and directories, takes only the
-/// target's log and inputs, and gives the target those by path, at the commit
-/// the run tested. It runs in bash and, where there is one, zsh.
+/// it when it holds anything but files and directories (a link, for one,
+/// however `tar` lists it), takes only the target's log and inputs, and gives
+/// the target those by path, at the commit the run tested. It runs in bash
+/// and, where there is one, zsh.
 #[test]
 #[allow(clippy::too_many_lines)] // the stubs, then each bundle in each shell
 fn p5_test_02_the_reproduction_reads_a_bundle_as_data_alone() {
-    type Make = fn(&Path);
+    // A bundle that `tar` makes of the honest one's files and more, or one
+    // made by hand.
+    enum Made {
+        Tree(fn(&Path)),
+        Raw(fn() -> Vec<u8>),
+    }
     let command = reproduction();
     let gh = r#"echo "gh $*" >> "$LOGS/calls"
 if [[ "$1 $2" == "run view" ]]; then echo 0123abcd; exit; fi
@@ -931,16 +990,16 @@ for arg; do if [[ -d $arg ]]; then ls -A "$arg" >> "$LOGS/inputs"; fi; done"#;
         fs::write(made.join("artifacts/sql.log"), "the log\n").unwrap();
         fs::write(made.join("artifacts/sql/crash-1"), "the input\n").unwrap();
     };
-    let bundles: [(&str, Make, Option<&str>); 5] = [
-        ("honest", |_| {}, Some("crash-1\n")),
+    let bundles: [(&str, Made, Option<&str>); 6] = [
+        ("honest", Made::Tree(|_| {}), Some("crash-1\n")),
         (
             "the log alone",
-            |made| fs::remove_file(made.join("artifacts/sql/crash-1")).unwrap(),
+            Made::Tree(|made| fs::remove_file(made.join("artifacts/sql/crash-1")).unwrap()),
             Some(""),
         ),
         (
             "code beside the input",
-            |made| {
+            Made::Tree(|made| {
                 for file in [
                     "build.rs",
                     ".cargo/config.toml",
@@ -950,50 +1009,67 @@ for arg; do if [[ -d $arg ]]; then ls -A "$arg" >> "$LOGS/inputs"; fi; done"#;
                     fs::create_dir_all(made.join(file).parent().unwrap()).unwrap();
                     fs::write(made.join(file), "// the bundle's code\n").unwrap();
                 }
-            },
+            }),
             Some("crash-1\n"),
         ),
         (
             "a link to a file outside",
-            |made| symlink("/etc/hosts", made.join("artifacts/sql/hosts")).unwrap(),
+            Made::Tree(|made| symlink("/etc/hosts", made.join("artifacts/sql/hosts")).unwrap()),
             None,
         ),
         (
             "a hard link",
-            |made| {
+            Made::Tree(|made| {
                 let input = made.join("artifacts/sql/crash-1");
                 fs::hard_link(input, made.join("artifacts/sql/crash-2")).unwrap();
-            },
+            }),
+            None,
+        ),
+        (
+            "a hard link that carries data, which bsdtar lists as a file",
+            Made::Raw(pax_hard_link),
             None,
         ),
     ];
     let mut run = 0;
     for shell in &shells {
-        for (name, make, inputs) in &bundles {
+        for (name, how, inputs) in &bundles {
             run += 1;
             let case = work.join(format!("case-{run}"));
             let (made, logs, tmp) = (case.join("made"), case.join("logs"), case.join("tmp"));
             for dir in [&made, &logs, &tmp] {
                 fs::create_dir_all(dir).unwrap();
             }
-            honest(&made);
-            make(&made);
             let bundle = case.join("bundle");
-            let members: Vec<_> = fs::read_dir(&made)
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name())
-                .collect();
-            let tar = runner
-                .env
-                .command("tar")
-                .arg("-czf")
-                .arg(&bundle)
-                .arg("-C")
-                .arg(&made)
-                .args(&members)
-                .output()
-                .unwrap();
-            assert!(tar.status.success(), "{tar:?}");
+            match how {
+                Made::Tree(change) => {
+                    honest(&made);
+                    change(&made);
+                    let members: Vec<_> = fs::read_dir(&made)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().file_name())
+                        .collect();
+                    let tar = runner
+                        .env
+                        .command("tar")
+                        .arg("-czf")
+                        .arg(&bundle)
+                        .arg("-C")
+                        .arg(&made)
+                        .args(&members)
+                        .output()
+                        .unwrap();
+                    assert!(tar.status.success(), "{tar:?}");
+                }
+                Made::Raw(bytes) => {
+                    let raw = case.join("bundle.tar");
+                    fs::write(&raw, bytes()).unwrap();
+                    let mut gzip = runner.env.command("gzip");
+                    let gzip = gzip.arg("-nc").arg(&raw).output().unwrap();
+                    assert!(gzip.status.success(), "{gzip:?}");
+                    fs::write(&bundle, gzip.stdout).unwrap();
+                }
+            }
             let out = runner
                 .env
                 .command(shell[0])
