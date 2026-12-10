@@ -23,9 +23,9 @@ job to finish, at one particular moment. TLC tries every order of the model's at
 
 ## Does the change touch the verified code?
 
-Last confirmed against: **2787f2b9**, the last commit of P5-WALK-08 (#348), 2026-12-10. That SHA is not on
-main: #348 squash-merges as a commit of its own, whose three files below are those of 2787f2b9 unless another
-change to them merges first. Run, with `base=2787f2b9`, or once #348 is merged
+Last confirmed against: **7ff5d3b8**, the last commit of P5-WALK-08 (#348), 2026-12-10. That SHA is not on
+main: #348 squash-merges as a commit of its own, whose three files below are those of 7ff5d3b8 unless another
+change to them merges first. Run, with `base=7ff5d3b8`, or once #348 is merged
 `base=$(git log -1 --format=%h --grep='(#348)$' origin/main)`:
 
     git diff --stat "$base" -- crates/duscope-walk/src/scheduler.rs crates/duscope-walk/src/lib.rs crates/duscope-walk/src/entry.rs
@@ -44,7 +44,7 @@ A change that drops or moves either `fence(SeqCst)` of the idle handshake (sched
 the model as it is, and `check.sh` still passes; but the wake-ups then lose what "Scope" says about them, so
 read such a change against that paragraph.
 
-| Model (Walk.tla) | Code at 2787f2b9 |
+| Model (Walk.tla) | Code at 7ff5d3b8 |
 |---|---|
 | `injector`, `deque`, `W_injector`, `W_pop`, `W_steal` | scheduler.rs `find_job` (270): the injector, its own newest job, then each stealer's oldest |
 | `W_loop`, `W_idle`, `W_park`, `W_unidle`, `W_found`, `idle`, `token` | scheduler.rs `worker_loop` (186): the `stop` check (195), idle store (199) and its `fence(SeqCst)` (203, no step of its own), second `find_job` (204), `park` (205), idle reset (206, 209), a steal's `wake_worker` (216) |
@@ -210,7 +210,7 @@ worker, or a longer streamed read than these is outside it. It assumes the follo
 - **Sequential consistency.** TLC interleaves atomic steps, so the memory orderings (`Relaxed`, `AcqRel`,
   the `SeqCst` fences) are not checked. A review of the orderings at 83c68fb9 (by reading, a ThreadSanitizer
   run and litmus tests, not machine-checked) found the event order sound under Rust's memory model, and the
-  code it covers is the same at 2787f2b9:
+  code it covers is the same at 7ff5d3b8:
   - `pending`: each job's `Relaxed` `fetch_add` (lib.rs:2052) comes before the push that publishes its jobs,
     whose `fence(Release)` pairs with the thief's `Acquire` load of `back` (crossbeam-deque 0.8.8,
     deque.rs:439 and :672), so it precedes any thief's `fetch_sub` in the counter's modification order;
@@ -249,14 +249,14 @@ Linux and macOS share this code (none of it is under `platform/`), so one model 
 
 ## Last result
 
-2026-12-10, against 2787f2b9 (P5-WALK-08, #348), with TLC 1.7.4 on Temurin 21 (arm64), on a busy host
+2026-12-10, against 7ff5d3b8 (P5-WALK-08, #348), with TLC 1.7.4 on Temurin 21 (arm64), on a busy host
 (load average 10 to 14), hence times above the table's:
 - **Every config passes:** `fast` 4,545,662 states in 21 s; `cancel` 14,434,173 in 47 s; `block` 987,054 in
   9 s; `three` 11,554,897 in 30 s; `ends` 4,545,662 in 160 s; `threewide` 87,966,790 in 207 s. The state
   counts are those at 83c68fb9: P5-WALK-08's fences add no step under TLC's interleaving. Within these
   bounds the walk keeps its promise in every interleaving. No finding.
 - **`--mutants`:** all 11 killed, in 85 s with `-workers auto`.
-- **A real break is caught** (2026-12-09, at 83c68fb9; `Walk::send` is the same at 2787f2b9). In a scratch
+- **A real break is caught** (2026-12-09, at 83c68fb9; `Walk::send` is the same at 7ff5d3b8). In a scratch
   clone at 83c68fb9, `Walk::send` was changed to call `scheduler::schedule_jobs` before `shared.events.send`,
   and the change was mirrored in `Send` (`SD_push` before `SD_send`). All four safety configs failed
   `ParentFirst` within 1 s. The trace in `fast`, in the code's words:
