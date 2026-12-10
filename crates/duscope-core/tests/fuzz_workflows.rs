@@ -932,8 +932,9 @@ fn pax_hard_link() -> Vec<u8> {
 /// as data alone: it opens it in a new directory outside the checkout, refuses
 /// it when it holds anything but files and directories (a link, for one,
 /// however `tar` lists it), takes only the target's log and inputs, and gives
-/// the target those by path, at the commit the run tested. It runs in bash
-/// and, where there is one, zsh.
+/// the target those by path, with libFuzzer's copy of an input kept beside
+/// them, at the commit the run tested. It runs in bash and, where there is
+/// one, zsh.
 #[test]
 #[allow(clippy::too_many_lines)] // the stubs, then each bundle in each shell
 fn p5_test_02_the_reproduction_reads_a_bundle_as_data_alone() {
@@ -1125,6 +1126,13 @@ for arg; do if [[ -d $arg ]]; then ls -A "$arg" >> "$LOGS/inputs"; fi; done"#;
             let dir = Path::new(dir);
             assert!(
                 dir.starts_with(&tmp) && dir.ends_with("artifacts/sql"),
+                "{cargo}"
+            );
+            // libFuzzer's copy of an input that fails goes with the bundle.
+            let unpacked = dir.parent().and_then(Path::parent).unwrap();
+            let prefix = format!(" -artifact_prefix={}/ in ", unpacked.display());
+            assert!(
+                cargo.contains(&format!(" -- -runs=0 -timeout=30{prefix}")),
                 "{cargo}"
             );
             let fuzz = fs::canonicalize(checkout.join("fuzz")).unwrap();

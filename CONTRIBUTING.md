@@ -177,7 +177,8 @@ sha=$(gh run view RUN --json headSha -q .headSha) &&
   age -d -i KEY -o "$dir/bundle.tar.gz" "$dir/fuzz-TARGET.tar.gz.age" &&
   ! tar -tvzf "$dir/bundle.tar.gz" | grep -e '^[^-d]' -e ' link to ' &&
   tar -xzf "$dir/bundle.tar.gz" -C "$dir" artifacts/TARGET.log artifacts/TARGET &&
-  (cd fuzz && cargo +"$(just --evaluate fuzz_toolchain)" fuzz run TARGET "$dir/artifacts/TARGET" -- -runs=0 -timeout=30)
+  (cd fuzz && cargo +"$(just --evaluate fuzz_toolchain)" fuzz run TARGET "$dir/artifacts/TARGET" \
+    -- -runs=0 -timeout=30 -artifact_prefix="$dir/")
 ```
 
 `tar -tv` starts the line of each member with its type, `-` for a file and `d` for a directory,
@@ -185,8 +186,9 @@ and ends a hard link's line with `link to` and the file it links to; bsdtar, whi
 `tar`, lists a hard link that carries data as a file, with that ending. A line that starts with
 another type, or holds `link to` between spaces, is printed and stops the commands; so is the
 line of a file whose own name holds it, a name libFuzzer never gives. The target runs once on
-each input in `$dir/artifacts/TARGET/` (`-runs=0`) and fails as the run did. The output of the
-run's fuzzing is in `$dir/artifacts/TARGET.log`: read it with `less`, which shows control
+each input in `$dir/artifacts/TARGET/` (`-runs=0`) and fails as the run did; libFuzzer writes
+its copy of the input that fails to `$dir` (`-artifact_prefix`), not to the checkout. The output
+of the run's fuzzing is in `$dir/artifacts/TARGET.log`: read it with `less`, which shows control
 characters rather than passing them to the terminal. A run that kept the log alone, of the kind
 `no input`, failed before libFuzzer found an input, and the log says why. `git switch -` returns
 to your branch.
