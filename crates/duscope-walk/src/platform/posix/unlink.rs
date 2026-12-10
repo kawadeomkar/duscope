@@ -29,6 +29,11 @@
 //!   one ([`RemoveError::Subvolume`]), not as a mount point.
 //! - **What it frees.** Each removal adds the bytes on disk of each inode
 //!   whose last link it removed, and of each directory, as `du` counts them.
+//! - **What it holds.** For each directory it is in, a descriptor, the
+//!   directory's name and the names in it left to remove, never a path, so
+//!   its memory grows in proportion to the depth, as a walk's does. A path
+//!   is built from the names only where one is named: in an error, and on
+//!   Linux for the mount table.
 //!
 //! The first failure stops a removal; what was removed before it stays
 //! removed.
@@ -571,7 +576,7 @@ pub fn remove_dir_checked(
     let mut mounts = MountCheck::default();
     let mnt = match stat.mount {
         Some(_) => None,
-        None => mounts.check(parent.fd.as_fd(), &mut None, fd.as_fd(), &path)?,
+        None => mounts.check(parent.fd.as_fd(), &mut None, fd.as_fd(), &|| path.clone())?,
     };
     empty(fd, opened.dev, mnt, &path, &mut mounts, freed)?;
     super::with_c_name(name.as_bytes(), |c_name| {
@@ -897,15 +902,35 @@ pub(crate) fn unlink_at(dir: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
 /// A directory being emptied: its descriptor, its device, its mount id
 /// once read ([`MountCheck`]), the names left to remove, and its own name
 /// in the directory above (none for the directory [`remove_dir_checked`]
-/// removes itself).
+/// removes itself). No path: [`path_at`] builds one from the names on the
+/// stack where one is named.
 struct Level {
     fd: OwnedFd,
     dev: u64,
     mnt: Option<u64>,
     bytes: u64,
     names: std::vec::IntoIter<NameRef>,
-    path: PathBuf,
     name: Option<NameRef>,
+}
+
+/// The path of `entry` in the directory at the top of `stack`, or of that
+/// directory without one: `base`, the path of the directory at the bottom
+/// of the stack, joined with the name of each level above it, then with
+/// `entry`.
+fn path_at(base: &Path, stack: &[Level], entry: Option<&OsStr>) -> PathBuf {
+    let names = || {
+        stack
+            .iter()
+            .filter_map(|level| level.name.as_ref().map(NameRef::as_os_str))
+            .chain(entry)
+    };
+    let len = names().fold(base.as_os_str().len(), |len, name| len + 1 + name.len());
+    let mut path = PathBuf::with_capacity(len);
+    path.push(base);
+    for name in names() {
+        path.push(name);
+    }
+    path
 }
 
 /// Removes everything in the directory open on `fd`, at `path` on device
@@ -913,6 +938,11 @@ struct Level {
 /// stack rather than recursion, so a deep tree costs a descriptor a level
 /// and no stack frames. Each directory's names are read whole before any
 /// is removed: a listing read while entries go may skip some.
+///
+/// A level holds its name, not its path, so the removal's memory grows in
+/// proportion to its depth (and to the names its directories hold); a path
+/// is built from the names on the stack only where one is named: in an
+/// error, for the mount table ([`MountCheck`]), and for a test's hook.
 fn empty(
     fd: OwnedFd,
     dev: u64,
@@ -921,14 +951,13 @@ fn empty(
     mounts: &mut MountCheck,
     freed: &mut u64,
 ) -> Result<(), RemoveError> {
-    let names = list(fd.as_fd(), path)?;
+    let names = list(fd.as_fd(), &|| path.to_owned())?;
     let mut stack = vec![Level {
         fd,
         dev,
         mnt,
         bytes: 0,
         names: names.into_iter(),
-        path: path.to_owned(),
         name: None,
     }];
     loop {
@@ -950,77 +979,80 @@ fn empty(
                 Ok(()) => *freed = freed.saturating_add(done.bytes),
                 // Removed meanwhile by someone else: gone either way.
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
-                Err(e) => return Err(classify(e, &done.path)),
+                Err(e) => return Err(classify(e, &path_at(path, &stack, Some(name.as_os_str())))),
             }
             continue;
         };
-        let child = level.path.join(name.as_os_str());
-        let stat =
-            match super::with_c_name(name.as_bytes(), |c_name| stat_at(level.fd.as_fd(), c_name)) {
-                Ok(stat) => stat,
-                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
-                Err(source) => {
-                    return Err(RemoveError::Io {
-                        path: child,
-                        source,
-                    });
-                }
-            };
+        let Some(level) = stack.last() else {
+            return Ok(());
+        };
+        let up = level.fd.as_fd();
+        let child = || path_at(path, &stack, Some(name.as_os_str()));
+        let stat = match super::with_c_name(name.as_bytes(), |c_name| stat_at(up, c_name)) {
+            Ok(stat) => stat,
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
+            Err(source) => {
+                return Err(RemoveError::Io {
+                    path: child(),
+                    source,
+                });
+            }
+        };
         if stat.dir {
             if stat.mount == Some(true) || stat.dev != level.dev {
-                return Err(not_crossed(
-                    level.fd.as_fd(),
-                    name.as_os_str(),
-                    child,
-                    &stat,
-                ));
+                return Err(not_crossed(up, name.as_os_str(), child(), &stat));
             }
-            let fd = match open_at(level.fd.as_fd(), name.as_bytes(), &child, super::OPEN_DIR) {
+            #[cfg(test)]
+            hook::step_with(&child);
+            let fd = match super::with_c_name(name.as_bytes(), |c_name| {
+                super::open_with(Some(up), c_name, super::OPEN_DIR)
+            }) {
                 Ok(fd) => fd,
                 // Removed meanwhile by someone else: gone either way.
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
-                Err(e) => return Err(classify(e, &child)),
+                Err(e) => return Err(classify(e, &child())),
             };
             let opened = stat_fd(fd.as_fd()).map_err(|source| RemoveError::Io {
-                path: child.clone(),
+                path: child(),
                 source,
             })?;
             if opened.ident() != stat.ident() {
-                return Err(RemoveError::Changed { path: child });
+                return Err(RemoveError::Changed { path: child() });
             }
+            let mut up_mnt = level.mnt;
             let mnt = match stat.mount {
                 Some(_) => None,
-                None => mounts.check(level.fd.as_fd(), &mut level.mnt, fd.as_fd(), &child)?,
+                None => mounts.check(up, &mut up_mnt, fd.as_fd(), &child)?,
             };
             let names = list(fd.as_fd(), &child)?;
+            if let Some(level) = stack.last_mut() {
+                level.mnt = up_mnt;
+            }
             stack.push(Level {
                 fd,
                 dev: opened.dev,
                 mnt,
                 bytes: opened.bytes,
                 names: names.into_iter(),
-                path: child,
                 name: Some(name),
             });
         } else {
             #[cfg(test)]
-            hook::step(&child);
-            match super::with_c_name(name.as_bytes(), |c_name| {
-                remove_at(level.fd.as_fd(), c_name, 0)
-            }) {
+            hook::step_with(&child);
+            match super::with_c_name(name.as_bytes(), |c_name| remove_at(up, c_name, 0)) {
                 Ok(()) if stat.nlink <= 1 => *freed = freed.saturating_add(stat.bytes),
                 Ok(()) => {}
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {}
-                Err(e) => return Err(classify(e, &child)),
+                Err(e) => return Err(classify(e, &child())),
             }
         }
     }
 }
 
-/// The names in the directory open on `fd`.
-fn list(fd: BorrowedFd<'_>, path: &Path) -> Result<Vec<NameRef>, RemoveError> {
+/// The names in the directory open on `fd`, at the path `path` builds.
+fn list(fd: BorrowedFd<'_>, path: &dyn Fn() -> PathBuf) -> Result<Vec<NameRef>, RemoveError> {
     super::list_names(fd).map_err(|source| RemoveError::Io {
-        path: path.to_owned(),
+        path: path(),
         source,
     })
 }
@@ -1439,10 +1471,11 @@ struct MountCheck {
 
 #[cfg(target_os = "linux")]
 impl MountCheck {
-    /// Whether the directory open on `fd`, at `path`, just opened in the
-    /// directory open on `up`, is on `up`'s mount: its mount id when it is
-    /// and the ids were read (`up`'s kept in `up_mnt`), for the directories
-    /// under it to compare with.
+    /// Whether the directory open on `fd`, at the path `path` builds, just
+    /// opened in the directory open on `up`, is on `up`'s mount: its mount
+    /// id when it is and the ids were read (`up`'s kept in `up_mnt`), for
+    /// the directories under it to compare with. The path is built only
+    /// where the mount table is read, or has been, or an error names it.
     ///
     /// # Errors
     ///
@@ -1454,12 +1487,12 @@ impl MountCheck {
         up: BorrowedFd<'_>,
         up_mnt: &mut Option<u64>,
         fd: BorrowedFd<'_>,
-        path: &Path,
+        path: &dyn Fn() -> PathBuf,
     ) -> Result<Option<u64>, RemoveError> {
         if self
             .clear
             .as_deref()
-            .is_some_and(|clear| path.starts_with(clear))
+            .is_some_and(|clear| path().starts_with(clear))
         {
             return Ok(None);
         }
@@ -1472,21 +1505,17 @@ impl MountCheck {
             return if id == up_id {
                 Ok(Some(id))
             } else {
-                Err(RemoveError::Mount {
-                    path: path.to_owned(),
-                })
+                Err(RemoveError::Mount { path: path() })
             };
         }
-        match mount_point_under(path) {
+        let path = path();
+        match mount_point_under(&path) {
             Ok(Some(point)) => Err(RemoveError::Mount { path: point }),
             Ok(None) => {
-                self.clear = Some(path.to_owned());
+                self.clear = Some(path);
                 Ok(None)
             }
-            Err(source) => Err(RemoveError::MountUnknown {
-                path: path.to_owned(),
-                source,
-            }),
+            Err(source) => Err(RemoveError::MountUnknown { path, source }),
         }
     }
 }
@@ -1503,7 +1532,7 @@ impl MountCheck {
         _up: BorrowedFd<'_>,
         _up_mnt: &mut Option<u64>,
         _fd: BorrowedFd<'_>,
-        _path: &Path,
+        _path: &dyn Fn() -> PathBuf,
     ) -> Result<Option<u64>, RemoveError> {
         Ok(None)
     }
@@ -1592,7 +1621,7 @@ fn mount_point_under(dir: &Path) -> io::Result<Option<PathBuf>> {
 #[cfg(test)]
 pub(crate) mod hook {
     use std::cell::RefCell;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     type Step = Box<dyn FnMut(&Path)>;
 
@@ -1617,9 +1646,16 @@ pub(crate) mod hook {
     }
 
     pub(crate) fn step(path: &Path) {
+        step_with(&|| path.to_owned());
+    }
+
+    /// [`step`] with the path `path` builds, built only where a hook is
+    /// set: a removal builds an entry's path from the names it went down
+    /// through.
+    pub(crate) fn step_with(path: &dyn Fn() -> PathBuf) {
         STEP.with(|s| {
             if let Some(step) = s.borrow_mut().as_mut() {
-                step(path);
+                step(&path());
             }
         });
     }
