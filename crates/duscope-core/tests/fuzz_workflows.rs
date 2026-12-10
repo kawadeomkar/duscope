@@ -25,8 +25,24 @@ fn root() -> PathBuf {
 }
 
 fn read(relative: &str) -> String {
-    let path = root().join(relative);
-    fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    read_in(&root(), relative)
+}
+
+/// Reads the file `relative` of the checkout at `root`. The tests read a
+/// file by `str::lines()`, which ends a line at a newline, a CR before it
+/// dropped. YAML also ends one at a CR, a NEL, a line separator and a
+/// paragraph separator: a step written after one of those is a step to
+/// GitHub and part of a value to the tests. So a file holding one, but in a
+/// CRLF, fails.
+fn read_in(root: &Path, relative: &str) -> String {
+    let path = root.join(relative);
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let breaks = ['\r', '\u{85}', '\u{2028}', '\u{2029}'];
+    assert!(
+        !text.replace("\r\n", "\n").contains(breaks),
+        "{relative}: a line break that is not a newline"
+    );
+    text
 }
 
 /// The `[[bin]]` targets of `fuzz/Cargo.toml`, with their paths.
@@ -1983,62 +1999,96 @@ fn p5_test_02_no_other_step_reads_the_findings_or_writes_the_summary() {
     }
 }
 
+/// A line's key and what follows its colon, when the key is plain, written
+/// without quotes or escapes, and what follows it is a value the pin reads:
+/// nothing, a block scalar's indicator, or a scalar that is not an anchor, an
+/// alias, a tag or a collection in flow style.
+fn plain_key(text: &str) -> Option<(&str, &str)> {
+    let (key, rest) = text.split_once(':')?;
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    if key.is_empty() || !key.chars().all(plain) || !(rest.is_empty() || rest.starts_with(' ')) {
+        return None;
+    }
+    let value = rest.trim();
+    (!value.starts_with(['&', '*', '!', '{', '[', '?'])).then_some((key, value))
+}
+
+fn unreadable(line: &str, step: &[&str]) -> ! {
+    panic!("a line the pin cannot read: {line:?} in {step:#?}")
+}
+
 /// Each `uses:` step of the job `id`: its action, without the version, and
-/// the lines of every `path:` it is given. It reads the block style the
-/// workflows are written in, and fails on what it cannot read: a step in flow
-/// style, or a line holding the word `uses`, or in a `uses:` step the word
-/// `path`, that is not a key it read.
+/// the `path:` it is given. It reads a step as the workflows write one, a
+/// mapping in block style of plain keys, each `with:` and `env:` a mapping of
+/// plain keys, and fails on any other line: a step in flow style, an alias or
+/// an anchor, a key quoted, escaped or explicit, a tab, a line no key holds.
+/// `uses` and `path` count only as keys, not as words of a name, a script or
+/// a comment.
 fn uses<'a>(workflow: &'a str, id: &str) -> Vec<(&'a str, Vec<&'a str>)> {
     let mut found = Vec::new();
     for step in steps(workflow, id) {
-        let keys: Vec<&str> = step
-            .iter()
-            .map(|line| {
-                let line = line.trim_start();
-                line.strip_prefix("- ").unwrap_or(line)
-            })
-            .collect();
-        assert!(
-            !keys[0].trim_start().starts_with('{'),
-            "a step in flow style: {step:#?}"
-        );
-        let mut read = vec![false; step.len()];
-        let mut action = None;
-        for (at, key) in keys.iter().enumerate() {
-            if let Some(name) = key.strip_prefix("uses: ") {
-                assert!(action.is_none(), "two actions in one step: {step:#?}");
-                action = name.split('@').next();
-                read[at] = true;
+        let (mut action, mut paths) = (None, Vec::new());
+        // The block scalar being read: its key's indent, and whether its
+        // lines are paths.
+        let mut scalar: Option<(usize, bool)> = None;
+        // The `with:` or `env:` being read: whether it is `with:`, and the
+        // indent of its keys.
+        let mut map: Option<(bool, Option<usize>)> = None;
+        for (at, line) in step.iter().enumerate() {
+            let text = line.trim_start_matches(' ');
+            let mut indent = line.len() - text.len();
+            if let Some((above, holds_paths)) = scalar {
+                if text.is_empty() || indent > above {
+                    if holds_paths && !text.trim().is_empty() {
+                        paths.push(text.trim_end());
+                    }
+                    continue;
+                }
+                scalar = None;
             }
-        }
-        let mut paths = Vec::new();
-        for (at, key) in keys.iter().enumerate() {
-            let Some(path) = key.strip_prefix("path:").filter(|_| action.is_some()) else {
+            if text.is_empty() || text.starts_with('#') {
                 continue;
+            }
+            let mut text = text;
+            if at == 0 {
+                // `      - `, which starts each step.
+                text = text
+                    .strip_prefix("- ")
+                    .unwrap_or_else(|| unreadable(line, &step));
+                indent += 2;
+            }
+            let Some((key, value)) = plain_key(text) else {
+                unreadable(line, &step)
             };
-            read[at] = true;
-            let path = path.trim();
-            if !path.starts_with(['|', '>']) {
-                paths.push(path);
-                continue;
-            }
-            let indent = step[at].len() - step[at].trim_start().len();
-            for (below, line) in step.iter().enumerate().skip(at + 1) {
-                if !line.trim().is_empty() && line.len() - line.trim_start().len() <= indent {
-                    break;
+            let block = value.starts_with(['|', '>']);
+            if indent == 8 {
+                map = value.is_empty().then_some((key == "with", None));
+                if key == "uses" {
+                    assert!(action.is_none(), "two actions in one step: {step:#?}");
+                    if block {
+                        unreadable(line, &step);
+                    }
+                    action = value.split('@').next();
                 }
-                read[below] = true;
-                if !line.trim().is_empty() {
-                    paths.push(line.trim());
+                if block {
+                    scalar = Some((indent, false));
                 }
+            } else if let Some((with, keys)) = &mut map
+                && indent > 8
+                && keys.is_none_or(|keys| keys == indent)
+            {
+                *keys = Some(indent);
+                let path = *with && key == "path";
+                if block {
+                    scalar = Some((indent, path));
+                } else if value.is_empty() {
+                    unreadable(line, &step);
+                } else if path {
+                    paths.push(value);
+                }
+            } else {
+                unreadable(line, &step);
             }
-        }
-        for (line, read) in step.iter().zip(&read) {
-            let unread = holds_word(line, "uses") || action.is_some() && holds_word(line, "path");
-            assert!(
-                *read || !unread,
-                "a line the pin cannot read: {line:?} in {step:#?}"
-            );
         }
         if let Some(action) = action {
             found.push((action, paths));
@@ -2047,21 +2097,45 @@ fn uses<'a>(workflow: &'a str, id: &str) -> Vec<(&'a str, Vec<&'a str>)> {
     found
 }
 
-/// Whether `line` holds `word` as a word of its own: `uses` in `"uses":` or
-/// `uses:` and a tab, not in `refuses`.
-fn holds_word(line: &str, word: &str) -> bool {
-    let part = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
-    line.match_indices(word)
-        .any(|(at, _)| !line[..at].ends_with(part) && !line[at + word.len()..].starts_with(part))
-}
-
 /// A `uses:` step can keep fuzz/ where every pull request's run can read it:
 /// a cache of the whole directory, for one. The tests that run the steps run
 /// only the `run:` ones, so each fuzzing job's actions, and the paths they
 /// are given, are the ones below: a new one fails this test, and a reviewer
-/// looks at what it keeps. So does a step `uses` cannot read.
+/// looks at what it keeps. So does a step `uses` cannot read: one not
+/// written as the workflows write their steps, or after a line break the
+/// tests do not split on.
 #[test]
 fn p5_test_02_the_fuzzing_jobs_use_no_other_action_or_path() {
+    // A step that saves fuzz/, after a value or a comment and a line break
+    // YAML knows: one line to the tests, a step of its own to GitHub.
+    let nightly = read(NIGHTLY).replace("\r\n", "\n");
+    let step = [
+        "      - name: Keep the run's files for a look",
+        "        if: failure()",
+        "        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9",
+        "        with:",
+        "          path: fuzz",
+        "          key: fuzz-debug-${{ github.run_id }}",
+    ];
+    let tool = "          tool: just@${{ env.JUST_VERSION }}";
+    let restore = "          restore-keys: fuzz-corpus-${{ matrix.target }}-";
+    let env = TestEnv::new();
+    let copy = env.work_dir();
+    fs::create_dir_all(copy.join(".github/workflows")).unwrap();
+    for (line, comment, line_break) in [
+        (tool, "", "\r"),
+        (tool, "", "\u{85}"),
+        (tool, "", "\u{2028}"),
+        (tool, "", "\u{2029}"),
+        (restore, " # any night", "\r"),
+    ] {
+        let hidden = format!("{line}{comment}{line_break}{}\n", step.join(line_break));
+        let text = nightly.replacen(&format!("{line}\n"), &hidden, 1);
+        assert_ne!(text, nightly, "{line}");
+        fs::write(copy.join(NIGHTLY), &text).unwrap();
+        let read = std::panic::catch_unwind(|| read_in(&copy, NIGHTLY));
+        assert!(read.is_err(), "{line_break:?} after {line:?}");
+    }
     let corpus = "fuzz/corpus/${{ matrix.target }}";
     let bundle = "${{ runner.temp }}/fuzz-${{ matrix.target }}.tar.gz.age";
     assert_eq!(
