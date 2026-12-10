@@ -33,6 +33,10 @@
 //! the process after the panic hook as the release build's abort does;
 //! under `=sigabrt`, which really aborts there, on Linux alone; and without
 //! it, where the server survives.
+//!
+//! P5-CORE-14: `duscope_query`'s refusals of many statements and of one that
+//! looks at no clock, each with the server alive after it, and its hint past
+//! the call's deadline.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
@@ -1527,6 +1531,72 @@ fn p3_mcp_07_a_hostile_statement_is_refused_through_the_tool_as_through_the_verb
         "sql_timeout"
     );
     assert_eq!(std::fs::read(&file).unwrap(), before);
+}
+
+#[test]
+fn p5_core_14_many_statements_are_refused_and_the_server_lives() {
+    let env = TestEnv::new();
+    let (home, _) = saved_home(&env);
+    let many = ["SELECT 1;".repeat(11_000), "VACUUM;".repeat(14_285)];
+    let served = serve(
+        &env,
+        &roots(&[&home]),
+        &[
+            call(1, "duscope_query", &json!({"sql": many[0]})),
+            call(2, "duscope_query", &json!({"sql": many[1]})),
+            call(3, "duscope_query", &json!({"sql": "SELECT 1 AS one"})),
+        ],
+    );
+    for id in 1..=2 {
+        let error = &served.result(id)["structuredContent"]["error"];
+        assert_eq!(error["code"], "sql_denied", "{error}");
+    }
+    assert_eq!(served.result(3)["isError"], false);
+    assert_eq!(served.output.status.code(), Some(0), "{}", served.stderr);
+}
+
+/// The calls behind it are answered too: hours of `ltrim` end at its
+/// deadline.
+#[test]
+fn p5_core_14_a_statement_that_never_looks_at_the_clock_holds_up_no_call() {
+    let env = TestEnv::new();
+    let (home, _) = saved_home(&env);
+    // `printf` alone makes the longest value on macOS only.
+    let ltrim = "ltrim(printf('%.*c', 999999, 'a') || 'a', printf('%.*c', 83332, 'b') || 'a')";
+    let hours = format!("SELECT {}", vec![ltrim; 100].join(", "));
+    let served = serve(
+        &env,
+        &roots(&[&home]),
+        &[
+            call(1, "duscope_query", &json!({"sql": hours})),
+            call(2, "duscope_scans", &json!({})),
+            call(3, "duscope_query", &json!({"sql": "SELECT 1 AS one"})),
+        ],
+    );
+    let error = &served.result(1)["structuredContent"]["error"];
+    assert_eq!(error["code"], "sql_timeout", "{error}");
+    for id in 2..=3 {
+        assert_eq!(served.result(id)["isError"], false);
+    }
+}
+
+#[test]
+fn p5_core_14_past_the_calls_deadline_the_hint_names_the_statements_own() {
+    let env = TestEnv::new();
+    let (home, _) = saved_home(&env);
+    let served = serve_with_env(
+        &env,
+        &[("DUSCOPE_TEST_MCP_DEADLINE_MS", "0")],
+        &roots(&[&home]),
+        &[call(1, "duscope_query", &json!({"sql": "SELECT 1"}))],
+    );
+    let error = &served.result(1)["structuredContent"]["error"];
+    assert_eq!(error["code"], "deadline_exceeded", "{error}");
+    assert_eq!(
+        error["hint"],
+        "Call duscope_query again with a narrower statement, or run duscope query in a terminal, \
+         where --timeout gives a statement up to 60 s"
+    );
 }
 
 #[test]
