@@ -176,20 +176,23 @@ sha=$(gh run view RUN --json headSha -q .headSha) &&
   dir=$(mktemp -d "${TMPDIR:-/tmp}/fuzz-TARGET.XXXXXX") &&
   gh run download RUN -n fuzz-TARGET -D "$dir" &&
   age -d -i KEY -o "$dir/bundle.tar.gz" "$dir/fuzz-TARGET.tar.gz.age" &&
-  ! tar -tvzf "$dir/bundle.tar.gz" | grep -e '^[^-d]' -e ' link to ' &&
+  ! tar -tvzf "$dir/bundle.tar.gz" | grep -e '^[^-d]' -e ' link to ' -e ' -> ' &&
   tar -xzf "$dir/bundle.tar.gz" -C "$dir" artifacts/TARGET.log artifacts/TARGET &&
   (cd fuzz && cargo +"$(just --evaluate fuzz_toolchain)" fuzz run TARGET "$dir/artifacts/TARGET" \
     -- -runs=0 -timeout=30 -artifact_prefix="$dir/")
 ```
 
-`tar -tv` starts the line of each member with its type, `-` for a file and `d` for a directory,
-and ends a hard link's line with `link to` and the file it links to; bsdtar, which is macOS's
-`tar`, lists a hard link that carries data as a file, with that ending. A line that starts with
-another type, or holds `link to` between spaces, is printed and stops the commands; so is the
-line of a file whose own name holds it, a name libFuzzer never gives. The target runs once on
-each input in `$dir/artifacts/TARGET/` (`-runs=0`) and fails as the run did; libFuzzer writes
-its copy of the input that fails to `$dir` (`-artifact_prefix`), not to the checkout. The output
-of the run's fuzzing is in `$dir/artifacts/TARGET.log`. Read it with
+`tar -tv` starts the line of each member with its type, `-` for a file and `d` for a directory.
+`tar` makes a link only for a member that names one, and lists it so: a hard link's line holds
+`link to` and the file it links to, and a symbolic link's ends with `->` and its target. bsdtar,
+which is macOS's `tar`, reads formats other than tar whatever `-z` says, and lists a link whose
+entry claims to be a file or a directory with that type and that ending. A line that starts with
+another type, or holds `link to` or `->` between spaces, is printed and stops the commands, so
+no link is made and nothing outside `$dir` changes. That includes the line of a file whose own
+name holds them, a name libFuzzer never gives. The target runs once on each input in
+`$dir/artifacts/TARGET/` (`-runs=0`) and fails as the run did; libFuzzer writes its copy of the
+input that fails to `$dir` (`-artifact_prefix`), not to the checkout. The output of the run's
+fuzzing is in `$dir/artifacts/TARGET.log`. Read it with
 `cat -v "$dir/artifacts/TARGET.log" | LESSOPEN= less`: `cat -v` writes each control character
 but tab and newline as text, `^[` for an escape, so none reaches the terminal whatever `$LESS`
 says, and the empty `LESSOPEN` keeps `less` from running a preprocessor on it. A run that kept

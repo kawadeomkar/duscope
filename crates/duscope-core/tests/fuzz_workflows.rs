@@ -927,22 +927,61 @@ fn pax_hard_link() -> Vec<u8> {
     tar
 }
 
+/// A bundle that is no tar archive: an mtree specification, which bsdtar reads
+/// whatever `-z` says. Its two entries say directory and file, and carry
+/// symbolic links to a directory and a file of `outside`, so bsdtar lists them
+/// with `d` and `-`, ending ` -> ` and the link's target. Extracted, they would
+/// be links out of the bundle's directory, and the file's mode would be set
+/// through its link. GNU tar cannot read it.
+fn mtree(outside: &Path) -> String {
+    let (dir, file) = (outside.join("dir"), outside.join("secret"));
+    for path in [&dir, &file] {
+        let text = path.to_str().unwrap();
+        assert!(!text.contains(char::is_whitespace), "{text}");
+    }
+    format!(
+        "#mtree\n./artifacts type=dir mode=0755\n\
+         ./artifacts/sql type=dir mode=0755 link={}\n\
+         ./artifacts/sql.log type=file mode=0755 link={}\n",
+        dir.display(),
+        file.display(),
+    )
+}
+
+/// Each path under `dir`, with its permission bits in octal and what `tree`
+/// says of it.
+fn with_modes(dir: &Path) -> BTreeMap<PathBuf, (String, String)> {
+    tree(dir)
+        .into_iter()
+        .map(|(path, what)| {
+            let meta = fs::symlink_metadata(dir.join(&path)).unwrap();
+            (
+                path,
+                (format!("{:04o}", meta.permissions().mode() & 0o7777), what),
+            )
+        })
+        .collect()
+}
+
 /// `age` says nothing of who made a bundle, and a pull request's run can
 /// upload one of its own making, so CONTRIBUTING's reproduction reads a bundle
 /// as data alone: it opens it in a new directory outside the checkout, refuses
-/// it when it holds anything but files and directories (a link, for one,
-/// however `tar` lists it), takes only the target's log and inputs, and gives
-/// the target those by path, with libFuzzer's copy of an input kept beside
-/// them, at the commit the run was made for. It runs in bash and, where there
-/// is one, zsh.
+/// it when it holds anything but files and directories (a link, whatever its
+/// entry's type and whatever the archive's format), takes only the target's
+/// log and inputs, and gives the target those by path, with libFuzzer's copy
+/// of an input kept beside them, at the commit the run was made for. Nothing
+/// outside that directory changes. It runs in bash and, where there is one,
+/// zsh.
 #[test]
 #[allow(clippy::too_many_lines)] // the stubs, then each bundle in each shell
 fn p5_test_02_the_reproduction_reads_a_bundle_as_data_alone() {
-    // A bundle that `tar` makes of the honest one's files and more, or one
-    // made by hand.
+    // A bundle that `tar` makes of the honest one's files and more, one made
+    // by hand, or a text that is no tar archive, given the directory outside
+    // the bundle's that its links name.
     enum Made {
         Tree(fn(&Path)),
         Raw(fn() -> Vec<u8>),
+        Text(fn(&Path) -> String),
     }
     let command = reproduction();
     // The log's control characters as text, and no preprocessor.
@@ -989,12 +1028,15 @@ for arg; do if [[ -d $arg ]]; then ls -A "$arg" >> "$LOGS/inputs"; fi; done"#;
     if zsh.is_ok_and(|out| out.status.success()) {
         shells.push(vec!["zsh", "-f", "-c"]);
     }
+    // macOS's `tar` is bsdtar, which reads more than tar archives.
+    let version = runner.env.command("tar").arg("--version").output().unwrap();
+    let bsdtar = String::from_utf8_lossy(&version.stdout).contains("bsdtar");
     let honest = |made: &Path| {
         fs::create_dir_all(made.join("artifacts/sql")).unwrap();
         fs::write(made.join("artifacts/sql.log"), "the log\n").unwrap();
         fs::write(made.join("artifacts/sql/crash-1"), "the input\n").unwrap();
     };
-    let bundles: [(&str, Made, Option<&str>); 6] = [
+    let bundles: [(&str, Made, Option<&str>); 7] = [
         ("honest", Made::Tree(|_| {}), Some("crash-1\n")),
         (
             "the log alone",
@@ -1034,6 +1076,11 @@ for arg; do if [[ -d $arg ]]; then ls -A "$arg" >> "$LOGS/inputs"; fi; done"#;
             Made::Raw(pax_hard_link),
             None,
         ),
+        (
+            "an mtree file whose directory and file are links out",
+            Made::Text(mtree),
+            None,
+        ),
     ];
     let mut run = 0;
     for shell in &shells {
@@ -1044,6 +1091,16 @@ for arg; do if [[ -d $arg ]]; then ls -A "$arg" >> "$LOGS/inputs"; fi; done"#;
             for dir in [&made, &logs, &tmp] {
                 fs::create_dir_all(dir).unwrap();
             }
+            // A file and a directory outside the bundle's directory, with
+            // modes no bundle gives: the commands leave both as they are.
+            let outside = case.join("outside");
+            fs::create_dir_all(outside.join("dir")).unwrap();
+            fs::write(outside.join("dir/crash-9"), "a file outside\n").unwrap();
+            fs::write(outside.join("secret"), "the fake secret\n").unwrap();
+            for (path, mode) in [("dir", 0o700), ("secret", 0o600)] {
+                fs::set_permissions(outside.join(path), fs::Permissions::from_mode(mode)).unwrap();
+            }
+            let kept = with_modes(&outside);
             let bundle = case.join("bundle");
             match how {
                 Made::Tree(change) => {
@@ -1073,6 +1130,7 @@ for arg; do if [[ -d $arg ]]; then ls -A "$arg" >> "$LOGS/inputs"; fi; done"#;
                     assert!(gzip.status.success(), "{gzip:?}");
                     fs::write(&bundle, gzip.stdout).unwrap();
                 }
+                Made::Text(text) => fs::write(&bundle, text(&outside)).unwrap(),
             }
             let out = runner
                 .env
@@ -1088,6 +1146,7 @@ for arg; do if [[ -d $arg ]]; then ls -A "$arg" >> "$LOGS/inputs"; fi; done"#;
                 .unwrap();
             let what = format!("{}, {name}: {out:?}", shell[0]);
             assert_eq!(tree(&checkout), before, "{what}");
+            assert_eq!(with_modes(&outside), kept, "{what}: a file outside changed");
             let opened = tree(&tmp);
             for (path, entry) in &opened {
                 assert!(!entry.starts_with("-> "), "{what}: {path:?}");
@@ -1108,6 +1167,19 @@ for arg; do if [[ -d $arg ]]; then ls -A "$arg" >> "$LOGS/inputs"; fi; done"#;
                     !opened.keys().any(|path| path.ends_with("artifacts")),
                     "{what}: nothing is extracted"
                 );
+                // The listing check printed what it refuses, wherever `tar`
+                // can read the bundle; GNU tar stops at an mtree one.
+                let listed = String::from_utf8_lossy(&out.stdout);
+                if bsdtar || !matches!(how, Made::Text(_)) {
+                    assert!(!listed.is_empty(), "{what}: refused at the listing");
+                }
+                if bsdtar && matches!(how, Made::Text(_)) {
+                    for (member, target) in [("sql", "dir"), ("sql.log", "secret")] {
+                        let target = outside.join(target);
+                        let line = format!("./artifacts/{member} -> {}", target.display());
+                        assert!(listed.contains(&line), "{what}: {line}");
+                    }
+                }
                 continue;
             };
             assert!(out.status.success(), "{what}");
