@@ -201,9 +201,27 @@ A pass covers the model within the configs' bounds: the four trees of `MCWalk.tl
 any moment on tree A, and `WalkEnds` checked on tree A only. A bug that needs a deeper or wider tree, a fourth
 worker, or a longer streamed read than these is outside it. It assumes the following:
 - **Sequential consistency.** TLC interleaves atomic steps, so the memory orderings (`Relaxed`, `AcqRel`) are
-  not checked. For `pending`, the code's own argument: each job's `fetch_add` happens before the deque push
-  that publishes its jobs, so it precedes any thief's `fetch_sub` in the counter's modification order. That
-  argument is not machine-checked.
+  not checked. A review of the orderings at 83c68fb9 (by reading, a ThreadSanitizer run and litmus tests, not
+  machine-checked) found the event order sound under Rust's memory model:
+  - `pending`: each job's `Relaxed` `fetch_add` (lib.rs:2044) comes before the push that publishes its jobs,
+    whose `fence(Release)` pairs with the thief's `Acquire` load of `back` (crossbeam-deque 0.8.8,
+    deque.rs:439 and :672), so it precedes any thief's `fetch_sub` in the counter's modification order;
+  - `Finished`: every `fetch_sub` is `AcqRel` (lib.rs:1453) and `pending` sees only read-modify-writes, so
+    the last one synchronizes with every earlier job;
+  - a split directory: `parts` works the same way, and carries `errno` and `vanished` to the closer.
+
+  **The no-lost-wake-up result does not carry over.** It rests on the idle-flag handshake (a worker stores
+  its `idle` flag, then looks again; a producer pushes, then compare-exchanges a flag), which is
+  store-buffering-shaped and needs a `SeqCst` fence on both sides. crossbeam's steal has one on the
+  worker's side; `wake_worker` (scheduler.rs:94) has none. So Rust's model allows the worker to miss the
+  job while the producer misses the flag:
+  - after `pool.inject` of the root's read, every worker would park and the walk would hang until Ctrl-C.
+    x86-64 and AArch64 forbid it in hardware (locked instructions; a store-release then a load-acquire);
+  - after `schedule_jobs` or a steal's wake-up, a worker idles while another does its jobs: slower, never a
+    hang. The ARMv8 architecture allows it; it was not seen on an Apple M-series core in 25 M litmus rounds.
+
+  One `fence(SeqCst)` at the top of `wake_worker` forbids both. Until then, a pass says nothing about those
+  two wake-ups.
 - **crossbeam behaves as documented.** `Injector`, `Worker`, `Stealer` and `Parker` are linearizable, and an
   unpark before a park is kept as a token. `Steal::Retry` is left out: it only makes `find_job` look again.
 - **The listing is fixed.** It is ordered by directory number, and files are left out because they never change
@@ -211,7 +229,10 @@ worker, or a longer streamed read than these is outside it. It assumes the follo
 - **`shut_down`** stores `stop` and wakes every worker in one step.
 
 Left out entirely:
-- the ids running out (`TooManyDirectories`) and worker panics;
+- the ids running out (`TooManyDirectories`) and worker panics. At 83c68fb9 a walk that runs out of ids can
+  return `Ok` with a directory's batch and `DirClosed` missing: the job that fails to allocate an id still
+  decrements `pending`, and `walk_with` (lib.rs:1340) checks `cancel` but not `out_of_ids` once `Finished`
+  arrives. It needs about 4.3 billion directories in one walk;
 - the `dir` field of an `Error`: ScanEvent's doc allows one Error after its directory's DirClosed, and the
   model checks batches by the directory they belong to;
 - symbolic links followed, excludes beyond "listed but not entered", mounts and volumes, counters and timers;
