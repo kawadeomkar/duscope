@@ -120,6 +120,8 @@ end macro;
 \* PoolShared::wake_worker: claim one idle worker by compare-exchange, unpark
 \* it. The round-robin cursor (a Relaxed fetch_add) only picks where the scan
 \* starts, so any start is possible, taken with the first compare-exchange.
+\* Its fence(SeqCst), and worker_loop's after W_idle's store, are no steps:
+\* TLC's interleaving is sequentially consistent already (SKILL.md, Scope).
 procedure WakeWorker()
 variables wstart = 0, woff = 0;
 begin
@@ -407,6 +409,7 @@ M_drop:                                           \* drop the receiver; queued e
     chan := << >>;
 M_join:                                           \* join every worker
     await \A w \in Workers : pc[w] = "Done";
+    \* finished && !cancel && !out_of_ids: the ids never run out here
     result := IF finished /\ ~cancel THEN "ok" ELSE "cancelled";
 end process;
 

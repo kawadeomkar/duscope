@@ -23,9 +23,12 @@ job to finish, at one particular moment. TLC tries every order of the model's at
 
 ## Does the change touch the verified code?
 
-Last confirmed against: **83c68fb9** (main, 2026-12-09). Run:
+Last confirmed against: **2787f2b9**, the last commit of P5-WALK-08 (#348), 2026-12-10. That SHA is not on
+main: #348 squash-merges as a commit of its own, whose three files below are those of 2787f2b9 unless another
+change to them merges first. Run, with `base=2787f2b9`, or once #348 is merged
+`base=$(git log -1 --format=%h --grep='(#348)$' origin/main)`:
 
-    git diff --stat 83c68fb9 -- crates/duscope-walk/src/scheduler.rs crates/duscope-walk/src/lib.rs crates/duscope-walk/src/entry.rs
+    git diff --stat "$base" -- crates/duscope-walk/src/scheduler.rs crates/duscope-walk/src/lib.rs crates/duscope-walk/src/entry.rs
 
 If it lists nothing, the model still describes the code; stop here. If it lists a file, read the diff of the
 functions in this table. The change touches the model if it does any of these:
@@ -37,24 +40,28 @@ functions in this table. The change touches the model if it does any of these:
 Changes elsewhere in `lib.rs` leave the model alone unless they do one of those things. That includes the
 providers, the excludes, `follow_links`, mounts, volumes, counters and the ids.
 
-| Model (Walk.tla) | Code at 83c68fb9 |
+A change that drops or moves either `fence(SeqCst)` of the idle handshake (scheduler.rs:101 and :203) leaves
+the model as it is, and `check.sh` still passes; but the wake-ups then lose what "Scope" says about them, so
+read such a change against that paragraph.
+
+| Model (Walk.tla) | Code at 2787f2b9 |
 |---|---|
-| `injector`, `deque`, `W_injector`, `W_pop`, `W_steal` | scheduler.rs `find_job` (257): the injector, its own newest job, then each stealer's oldest |
-| `W_loop`, `W_idle`, `W_park`, `W_unidle`, `W_found`, `idle`, `token` | scheduler.rs `worker_loop` (177): the `stop` check (186), idle store (190), second `find_job` (191), `park` (192), idle reset (193, 196), a steal's `wake_worker` (203) |
-| `WakeWorker` (`WW_first`, `WW_cas`, `WW_unpark`) | scheduler.rs `wake_worker` (94) |
-| `StopPool` | scheduler.rs `PoolShared::stop` (120), `wake_workers` (112) |
-| `SD_push` | scheduler.rs `schedule_jobs` (285): push each job, then one `wake_worker` |
-| `M_inject` | lib.rs `walk_with`: `pool.inject` (1322); scheduler.rs `inject` (211) |
-| `M_recv`, `M_cancel`, `M_finish`, `M_drop`, `M_join`, `result` | lib.rs `walk_with`'s loop (1323-1334), `pool.finish` (1335) and its answer (1340); scheduler.rs `shut_down` (227) |
+| `injector`, `deque`, `W_injector`, `W_pop`, `W_steal` | scheduler.rs `find_job` (270): the injector, its own newest job, then each stealer's oldest |
+| `W_loop`, `W_idle`, `W_park`, `W_unidle`, `W_found`, `idle`, `token` | scheduler.rs `worker_loop` (186): the `stop` check (195), idle store (199) and its `fence(SeqCst)` (203, no step of its own), second `find_job` (204), `park` (205), idle reset (206, 209), a steal's `wake_worker` (216) |
+| `WakeWorker` (`WW_first`, `WW_cas`, `WW_unpark`) | scheduler.rs `wake_worker` (97): its `fence(SeqCst)` (101, no step of its own), the cursor and the compare-exchange (107-111), `unpark` (114) |
+| `StopPool` | scheduler.rs `PoolShared::stop` (129), `wake_workers` (121) |
+| `SD_push` | scheduler.rs `schedule_jobs` (298): push each job, then one `wake_worker` |
+| `M_inject` | lib.rs `walk_with`: `pool.inject` (1326); scheduler.rs `inject` (224) |
+| `M_recv`, `M_cancel`, `M_finish`, `M_drop`, `M_join`, `result` | lib.rs `walk_with`'s loop (1327-1338), `pool.finish` (1339) and its answer (1346-1348; the model never sets `out_of_ids`); scheduler.rs `shut_down` (240) |
 | `log` starting with the root's entry | lib.rs `walk_with`: `sink(ScanEvent::Entry(entry))` (1273) |
-| `Deliver` | lib.rs `deliver` (1371) |
-| `W_run`, `W_pend`, `W_finished`, `pending` | lib.rs `Walk::run` (1441): the cancel check, the job, `fetch_sub` and `Event::Finished` |
-| `W_run`'s stat branch | lib.rs `Walk::stat` (1669): `send` (1720), then `finish_part` (1721) |
-| `R_chunk`, `R_split` | lib.rs `read_dir` (1464): the flush closure (1480-1494), `send_chunk` (1582), `split_off(all = false)` (1635) |
-| `R_end`, `R_split2` | lib.rs `read_dir` after the provider returns: `if stopped` (1512), `split_off(all = true)` (1547), `send` (1570), then `finish_part` or `release_fd` (1571-1574) |
-| `ReadJobs` | lib.rs `adopt` (1730): a ReadDir job per directory entered |
-| `Send` (`SD_pending`, `SD_send`, `SD_push`) | lib.rs `Walk::send` (2037): `fetch_add`, the batch's send, `schedule_jobs` |
-| `P_part`, `P_close`, `parts` | lib.rs `finish_part` (2058), `Split::parts` |
+| `Deliver` | lib.rs `deliver` (1379) |
+| `W_run`, `W_pend`, `W_finished`, `pending` | lib.rs `Walk::run` (1449): the cancel check, the job, `fetch_sub` and `Event::Finished` |
+| `W_run`'s stat branch | lib.rs `Walk::stat` (1677): `send` (1728), then `finish_part` (1729) |
+| `R_chunk`, `R_split` | lib.rs `read_dir` (1472): the flush closure (1488-1502), `send_chunk` (1590), `split_off(all = false)` (1643) |
+| `R_end`, `R_split2` | lib.rs `read_dir` after the provider returns: `if stopped` (1520), `split_off(all = true)` (1555), `send` (1578), then `finish_part` or `release_fd` (1579-1582) |
+| `ReadJobs` | lib.rs `adopt` (1738): a ReadDir job per directory entered |
+| `Send` (`SD_pending`, `SD_send`, `SD_push`) | lib.rs `Walk::send` (2045): `fetch_add`, the batch's send, `schedule_jobs` |
+| `P_part`, `P_close`, `parts` | lib.rs `finish_part` (2066), `Split::parts` |
 
 Each label is one atomic step: at most one shared operation of the code, plus the worker's own bookkeeping,
 which no other thread sees. Keep it that way when you edit the model (see "A real bug or a modelling error?").
@@ -200,28 +207,27 @@ A pass covers the model within the configs' bounds: the four trees of `MCWalk.tl
 2 workers on trees A and B, 3 workers on trees C and D, a channel bound of 1 (tree B) or 2 × threads, cancel at
 any moment on tree A, and `WalkEnds` checked on tree A only. A bug that needs a deeper or wider tree, a fourth
 worker, or a longer streamed read than these is outside it. It assumes the following:
-- **Sequential consistency.** TLC interleaves atomic steps, so the memory orderings (`Relaxed`, `AcqRel`) are
-  not checked. A review of the orderings at 83c68fb9 (by reading, a ThreadSanitizer run and litmus tests, not
-  machine-checked) found the event order sound under Rust's memory model:
-  - `pending`: each job's `Relaxed` `fetch_add` (lib.rs:2044) comes before the push that publishes its jobs,
+- **Sequential consistency.** TLC interleaves atomic steps, so the memory orderings (`Relaxed`, `AcqRel`,
+  the `SeqCst` fences) are not checked. A review of the orderings at 83c68fb9 (by reading, a ThreadSanitizer
+  run and litmus tests, not machine-checked) found the event order sound under Rust's memory model, and the
+  code it covers is the same at 2787f2b9:
+  - `pending`: each job's `Relaxed` `fetch_add` (lib.rs:2052) comes before the push that publishes its jobs,
     whose `fence(Release)` pairs with the thief's `Acquire` load of `back` (crossbeam-deque 0.8.8,
     deque.rs:439 and :672), so it precedes any thief's `fetch_sub` in the counter's modification order;
-  - `Finished`: every `fetch_sub` is `AcqRel` (lib.rs:1453) and `pending` sees only read-modify-writes, so
+  - `Finished`: every `fetch_sub` is `AcqRel` (lib.rs:1461) and `pending` sees only read-modify-writes, so
     the last one synchronizes with every earlier job;
   - a split directory: `parts` works the same way, and carries `errno` and `vanished` to the closer.
 
-  **The no-lost-wake-up result does not carry over.** It rests on the idle-flag handshake (a worker stores
-  its `idle` flag, then looks again; a producer pushes, then compare-exchanges a flag), which is
-  store-buffering-shaped and needs a `SeqCst` fence on both sides. crossbeam's steal has one on the
-  worker's side; `wake_worker` (scheduler.rs:94) has none. So Rust's model allows the worker to miss the
-  job while the producer misses the flag:
-  - after `pool.inject` of the root's read, every worker would park and the walk would hang until Ctrl-C.
-    x86-64 and AArch64 forbid it in hardware (locked instructions; a store-release then a load-acquire);
-  - after `schedule_jobs` or a steal's wake-up, a worker idles while another does its jobs: slower, never a
-    hang. The ARMv8 architecture allows it; it was not seen on an Apple M-series core in 25 M litmus rounds.
-
-  One `fence(SeqCst)` at the top of `wake_worker` forbids both. Until then, a pass says nothing about those
-  two wake-ups.
+  **The idle-flag handshake is fenced.** The no-lost-wake-up result rests on it: a worker stores its `idle`
+  flag, then looks again; a producer pushes, then compare-exchanges a flag. That is store buffering, and
+  each side has its `fence(SeqCst)`: `worker_loop` between the idle store and the second `find_job`
+  (scheduler.rs:203), and `wake_worker` before its compare-exchange (scheduler.rs:101), the path of
+  `pool.inject`, `schedule_jobs` and a steal's wake-up alike. Whichever fence comes first in the fences'
+  single total order, the side whose fence comes second sees the other's store: the second `find_job` sees
+  the job, or the compare-exchange sees the flag (or a later write to it). So the outcome where both miss,
+  which TLC's interleaving cannot produce, is forbidden under Rust's memory model too, and a pass covers
+  those wake-ups. This rests on reading the fence rule, not on a machine check: the model has no fences, so
+  `check.sh` passes with either one removed.
 - **crossbeam behaves as documented.** `Injector`, `Worker`, `Stealer` and `Parker` are linearizable, and an
   unpark before a park is kept as a token. `Steal::Retry` is left out: it only makes `find_job` look again.
 - **The listing is fixed.** It is ordered by directory number, and files are left out because they never change
@@ -229,10 +235,11 @@ worker, or a longer streamed read than these is outside it. It assumes the follo
 - **`shut_down`** stores `stop` and wakes every worker in one step.
 
 Left out entirely:
-- the ids running out (`TooManyDirectories`) and worker panics. At 83c68fb9 a walk that runs out of ids can
-  return `Ok` with a directory's batch and `DirClosed` missing: the job that fails to allocate an id still
-  decrements `pending`, and `walk_with` (lib.rs:1340) checks `cancel` but not `out_of_ids` once `Finished`
-  arrives. It needs about 4.3 billion directories in one walk;
+- the ids running out (`TooManyDirectories`) and worker panics. The job that fails to allocate an id drops
+  a directory's batch and `DirClosed` and still decrements `pending`, so `Finished` can come all the same;
+  `walk_with` then answers `TooManyDirectories`, not `Ok`, as it checks `out_of_ids` beside `cancel`
+  (lib.rs:1346-1348, since P5-WALK-08). The model has no ids, so its `ok` is the code's answer when they
+  never run out, which takes about 4.3 billion directories in one walk;
 - the `dir` field of an `Error`: ScanEvent's doc allows one Error after its directory's DirClosed, and the
   model checks batches by the directory they belong to;
 - symbolic links followed, excludes beyond "listed but not entered", mounts and volumes, counters and timers;
@@ -242,15 +249,17 @@ Linux and macOS share this code (none of it is under `platform/`), so one model 
 
 ## Last result
 
-2026-12-09, against 83c68fb9, with TLC 1.7.4 on Temurin 21 (arm64):
-- **Every config passes:** `fast` 4,545,662 states in 15 s; `cancel` 14,434,173 in 42 s; `block` 987,054 in
-  4 s; `three` 11,554,897 in 25 s; `ends` 4,545,662 in 154 s; `threewide` 87,966,790 in 199 s. Within these
+2026-12-10, against 2787f2b9 (P5-WALK-08, #348), with TLC 1.7.4 on Temurin 21 (arm64), on a busy host
+(load average 10 to 14), hence times above the table's:
+- **Every config passes:** `fast` 4,545,662 states in 21 s; `cancel` 14,434,173 in 47 s; `block` 987,054 in
+  9 s; `three` 11,554,897 in 30 s; `ends` 4,545,662 in 160 s; `threewide` 87,966,790 in 207 s. The state
+  counts are those at 83c68fb9: P5-WALK-08's fences add no step under TLC's interleaving. Within these
   bounds the walk keeps its promise in every interleaving. No finding.
-- **`--mutants`:** all 11 killed, in 25 s with `-workers auto` and again with `DUSCOPE_TLC_WORKERS=1`.
-- **A real break is caught.** In a scratch clone at 83c68fb9, `Walk::send` was changed to call
-  `scheduler::schedule_jobs` before `shared.events.send`, and the change was mirrored in `Send` (`SD_push`
-  before `SD_send`). All four safety configs failed `ParentFirst` within 1 s. The trace in `fast`, in the
-  code's words:
+- **`--mutants`:** all 11 killed, in 85 s with `-workers auto`.
+- **A real break is caught** (2026-12-09, at 83c68fb9; `Walk::send` is the same at 2787f2b9). In a scratch
+  clone at 83c68fb9, `Walk::send` was changed to call `scheduler::schedule_jobs` before `shared.events.send`,
+  and the change was mirrored in `Send` (`SD_push` before `SD_send`). All four safety configs failed
+  `ParentFirst` within 1 s. The trace in `fast`, in the code's words:
   1. Worker 0 reads the root's first chunk.
   2. Its `send` pushes dir 1's read before sending the root's batch.
   3. Worker 1, not yet parked, steals dir 1's read and sends dir 1's batch.
