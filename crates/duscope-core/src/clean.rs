@@ -305,10 +305,11 @@ pub fn clean_plan(
     clean_plan_until(items, index, q, method, &Arc::default())
 }
 
-/// [`clean_plan`], stopped when `stop` is set: between items, and within
-/// one directory per walk worker, it then fails
+/// [`clean_plan`], stopped when `stop` is set: between items, within one
+/// directory per walk worker, and at each row of the saved scan and each
+/// group read for what the items free, it then fails
 /// ([`CoreError::PlanStopped`]), so a plan a caller has given up on never
-/// reads as made from a walk cut short.
+/// reads as made from a walk cut short, and ends soon after.
 pub fn clean_plan_until(
     items: &[CleanItem],
     index: &Index,
@@ -399,7 +400,8 @@ fn planned(
     if stop.load(Ordering::Relaxed) {
         return Err(CoreError::PlanStopped);
     }
-    plan_frees(index, &ids, &mut planned)?;
+    before_frees();
+    plan_frees(index, &ids, &mut planned, &|| stop.load(Ordering::Relaxed))?;
     add_unentered(&mut planned, &unentered_bytes);
     let (total_allocated_bytes, total_frees_bytes) = totals(&planned);
     Ok(Plan {
@@ -593,6 +595,18 @@ fn after_read() {
 
 #[cfg(not(test))]
 fn after_read() {}
+
+/// What a test does once the plan has measured every item, as it starts to
+/// read what they free ([`tests::BEFORE_FREES`]).
+#[cfg(test)]
+fn before_frees() {
+    if let Some(then) = tests::BEFORE_FREES.with(|hook| hook.borrow_mut().take()) {
+        then();
+    }
+}
+
+#[cfg(not(test))]
+fn before_frees() {}
 
 /// Why `item`, found as `found`, is refused, if it is, where its figures
 /// come from, and the walk that measured it, if one did. `id` is its entry
@@ -1198,12 +1212,27 @@ fn refusal(
 /// outside the plan makes the figure a lower bound. A refused item, one the
 /// scan does not hold and one whose contents it did not read keep
 /// `explain`'s figures.
+///
+/// The groups of every item are gathered first, and each group's links and
+/// members in the whole scan are then read in one pass over each table
+/// ([`group_sizes`]): the plan reads each table once, however many groups
+/// it meets.
+/// `stopped` is asked before each statement and at each row and group, and
+/// once it says so the plan fails ([`CoreError::PlanStopped`]).
 fn plan_frees(
     index: &Index,
     ids: &[Option<u32>],
     planned: &mut [PlanItem],
+    stopped: &dyn Fn() -> bool,
 ) -> Result<(), CoreError> {
     let corrupt = |e: rusqlite::Error| index.corrupt(&e);
+    let go_on = || {
+        if stopped() {
+            Err(CoreError::PlanStopped)
+        } else {
+            Ok(())
+        }
+    };
     let moving: Vec<(usize, u32, u32)> = ids
         .iter()
         .zip(planned.iter())
@@ -1213,8 +1242,8 @@ fn plan_frees(
             Some((i, id, index.node(id).last_id))
         })
         .collect();
-    let db = index.db();
-    let mut members = db
+    let mut members = index
+        .db()
         .prepare("SELECT link_first, clone_first FROM shared_members WHERE id BETWEEN ?1 AND ?2")
         .map_err(corrupt)?;
     // The items' ranges never overlap, so a group's links in the plan are
@@ -1222,6 +1251,7 @@ fn plan_frees(
     let (mut links_in, mut clones_in) = (BTreeMap::<u32, u64>::new(), BTreeMap::<u32, u64>::new());
     let mut groups: Vec<BTreeSet<u32>> = Vec::with_capacity(moving.len());
     for &(_, first, last) in &moving {
+        go_on()?;
         let mut under = BTreeSet::new();
         let rows = members
             .query_map([first, last], |row| {
@@ -1229,6 +1259,7 @@ fn plan_frees(
             })
             .map_err(corrupt)?;
         for row in rows {
+            go_on()?;
             let (link, clone) = row.map_err(corrupt)?;
             if let Some(g) = link {
                 *links_in.entry(g).or_default() += 1;
@@ -1241,30 +1272,33 @@ fn plan_frees(
         }
         groups.push(under);
     }
-    let count = |sql: &str, g: u32| -> Result<u64, CoreError> {
-        let n: i64 = db.query_row(sql, [g], |row| row.get(0)).map_err(corrupt)?;
-        Ok(u64::try_from(n).unwrap_or(0))
-    };
+    // A link group has as many links as its inode, and a clone group as
+    // many members as it has rows.
+    let links = group_sizes(
+        index,
+        "SELECT first_id, nlink FROM hardlinks WHERE first_id BETWEEN ?1 AND ?2",
+        &links_in,
+        u64::max,
+        &go_on,
+    )?;
+    let clones = group_sizes(
+        index,
+        "SELECT clone_first, 1 FROM shared_members WHERE clone_first BETWEEN ?1 AND ?2",
+        &clones_in,
+        u64::saturating_add,
+        &go_on,
+    )?;
     let mut outside = BTreeSet::new();
-    for (&g, &n) in &links_in {
-        if count(
-            "SELECT COALESCE(MAX(nlink), 0) FROM hardlinks WHERE first_id = ?1",
-            g,
-        )? > n
-        {
-            outside.insert(g);
-        }
-    }
-    for (&g, &n) in &clones_in {
-        if count(
-            "SELECT COUNT(*) FROM shared_members WHERE clone_first = ?1",
-            g,
-        )? > n
-        {
-            outside.insert(g);
+    for (within, sizes) in [(&links_in, &links), (&clones_in, &clones)] {
+        for (&g, &n) in within {
+            go_on()?;
+            if sizes.get(&g).copied().unwrap_or(0) > n {
+                outside.insert(g);
+            }
         }
     }
     for (&(i, first, last), under) in moving.iter().zip(&groups) {
+        go_on()?;
         let item = &mut planned[i];
         if item.frees_bytes.is_none() {
             continue;
@@ -1275,21 +1309,67 @@ fn plan_frees(
         } else {
             0
         };
-        let kept: u64 = under
-            .iter()
-            .filter(|&&g| outside.contains(&g) && (first..=last).contains(&g))
-            .map(|&g| index.node(g).allocated)
-            .sum();
+        let (mut kept, mut shared) = (0u64, false);
+        for &g in under {
+            go_on()?;
+            if outside.contains(&g) {
+                shared = true;
+                if (first..=last).contains(&g) {
+                    kept += index.node(g).allocated;
+                }
+            }
+        }
         item.frees_bytes = Some(total.saturating_sub(kept));
         item.frees_kind = Some(if item.frees_kind == Some("upper_bound") {
             "upper_bound"
-        } else if under.iter().any(|g| outside.contains(g)) {
+        } else if shared {
             "lower_bound"
         } else {
             "exact"
         });
     }
     Ok(())
+}
+
+/// The size of each group of `groups`, by its first id: `fold` (the
+/// greatest, or the sum) over the values of the rows `sql` selects for it,
+/// and 0 for a group no row names, a NULL value counting as none. `sql`
+/// selects a group's first id and a value from the rows of one table whose
+/// first id lies between `?1` and `?2`, which are the lowest and the
+/// highest of `groups`. Neither table is indexed by group (the format
+/// promises no secondary index), so a statement for each group would read
+/// the whole table again for each: this one reads it once, picking out the
+/// plan's groups as the rows come, without sorting them. `go_on` is asked
+/// before the statement and at each row.
+fn group_sizes(
+    index: &Index,
+    sql: &str,
+    groups: &BTreeMap<u32, u64>,
+    fold: fn(u64, u64) -> u64,
+    go_on: &dyn Fn() -> Result<(), CoreError>,
+) -> Result<BTreeMap<u32, u64>, CoreError> {
+    let mut sizes = BTreeMap::new();
+    let (Some((&lowest, _)), Some((&highest, _))) =
+        (groups.first_key_value(), groups.last_key_value())
+    else {
+        return Ok(sizes);
+    };
+    go_on()?;
+    let corrupt = |e: rusqlite::Error| index.corrupt(&e);
+    let mut stmt = index.db().prepare(sql).map_err(corrupt)?;
+    let mut rows = stmt.query([lowest, highest]).map_err(corrupt)?;
+    while let Some(row) = rows.next().map_err(corrupt)? {
+        go_on()?;
+        let group: u32 = row.get(0).map_err(corrupt)?;
+        if !groups.contains_key(&group) {
+            continue;
+        }
+        if let Some(value) = row.get::<_, Option<i64>>(1).map_err(corrupt)? {
+            let size = sizes.entry(group).or_insert(0);
+            *size = fold(*size, u64::try_from(value).unwrap_or(0));
+        }
+    }
+    Ok(sizes)
 }
 
 /// The plan's row for `path`: its facts, and its action.
