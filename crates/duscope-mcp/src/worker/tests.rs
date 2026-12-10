@@ -17,7 +17,7 @@
 use std::future::Future;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -188,8 +188,9 @@ impl Waited {
 struct Statement {
     running: Mutex<bool>,
     ended: Condvar,
-    /// How many times a call has found it running.
-    found: AtomicUsize,
+    /// The threads that have found it running, each once: each call's verb
+    /// runs on a thread of its own, started once the last call's has ended.
+    finders: Mutex<Vec<thread::ThreadId>>,
 }
 
 impl Statement {
@@ -204,9 +205,14 @@ impl Statement {
 
     /// Waits until a call has found it running.
     fn wait_until_found(&self) {
+        self.wait_until_found_by(1);
+    }
+
+    /// Waits until the threads of `calls` calls have found it running.
+    fn wait_until_found_by(&self, calls: usize) {
         let started = Instant::now();
-        while self.found.load(Ordering::Relaxed) == 0 {
-            assert!(started.elapsed() < PATIENCE, "no call waited");
+        while self.finders.lock().unwrap().len() < calls {
+            assert!(started.elapsed() < PATIENCE, "no call {calls} waited");
             thread::sleep(Duration::from_millis(1));
         }
     }
@@ -333,7 +339,11 @@ impl Runner for TestRunner {
         let statement = &self.statement;
         let mut running = statement.running.lock().unwrap();
         if *running {
-            statement.found.fetch_add(1, Ordering::Relaxed);
+            let mut finders = statement.finders.lock().unwrap();
+            let finder = thread::current().id();
+            if !finders.contains(&finder) {
+                finders.push(finder);
+            }
         }
         while *running {
             let left = until.saturating_duration_since(Instant::now());
@@ -2095,15 +2105,45 @@ fn p5_core_14_a_waiting_call_cancelled_never_runs_and_gets_no_response() {
     let mut client = Client::start(server(&env, &runner, quick()));
     client.send(&call(1, "test_echo", "first"));
     runner.statement.wait_until_found();
+    let cancelled = Instant::now();
     client.send(&cancel(1));
     client.send(&call(2, "test_echo", "second"));
     // Answered once the cancellation before it was read.
     client.send(&request(3, "ping", &json!({})));
     assert_eq!(client.ids(1), [3]);
+    // Request 1's thread stops waiting as soon as it is cancelled, though
+    // the statement has not ended: the call behind it is soon on a thread of
+    // its own, waiting in turn.
+    runner.statement.wait_until_found_by(2);
+    let ended = cancelled.elapsed();
+    assert!(
+        ended < Duration::from_secs(1),
+        "request 1 waited {ended:?} past its cancellation"
+    );
     runner.statement.end();
     assert_eq!(client.ids(1), [2], "request 1 got an answer");
     assert_eq!(runner.log(), ["start second", "end second"]);
     assert!(client.close().is_empty());
+}
+
+#[test]
+fn p5_core_14_a_call_told_it_never_ran_cannot_begin() {
+    let call = Call {
+        id: Id::Number(1.into()),
+        params: None,
+        bytes: 0,
+        revision: Revision::PerRequest,
+        responder: Mutex::new(None),
+        signals: CallSignals::default(),
+        verb: AtomicU8::new(READY),
+    };
+    call.waits();
+    // Its deadline comes while it waits.
+    assert!(call.never_ran());
+    // The statement ends in the same instant: the verb does not begin.
+    assert!(!call.begin());
+    assert!(!call.began());
+    assert!(call.never_ran());
 }
 
 #[test]

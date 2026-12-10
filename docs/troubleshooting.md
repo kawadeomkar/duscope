@@ -511,9 +511,10 @@ What to do: rewrite it as one `SELECT` of those tables;
 
 Exit 1, and running it again may succeed. The statement ran past `--timeout`
 (5 seconds by default, 60 at most). It was answered then, or a quarter of a
-second after, and can run on for a while, up to minutes on slow hardware;
-under `duscope mcp` the calls after it wait for it to end (see
-[`deadline_exceeded`](#deadline_exceeded)).
+second after, and can run on for several minutes, about seven on a recent Mac
+and more on slower hardware. Under `duscope mcp` the calls after it wait for
+it to end, and one still waiting at its own deadline, even a scan, is answered
+without having run (see [`deadline_exceeded`](#deadline_exceeded)).
 
 What to do: narrow the statement (a subtree with `under(id, :root_id)`, a
 `LIMIT`), or give a longer `--timeout`.
@@ -682,8 +683,9 @@ Exit 1, under `duscope mcp` only: a tool call ran past its deadline
 then saved nothing ([mcp.md](mcp.md#limits)). Or, as its message says, the
 call never ran: every call waits, within its deadline, for a `duscope_query`
 statement that runs on after its own answer, since the two would share one
-memory limit, and the statement had not ended. That can take minutes on slow
-hardware.
+memory limit, and the statement had not ended. Such a statement can run on for
+several minutes, about seven on a recent Mac and more on slower hardware, so
+even a scan can be answered this way.
 
 What to do: call the tool again on a smaller directory, or run the command in a
 terminal, where no deadline applies but `duscope query`'s `--timeout`. For a

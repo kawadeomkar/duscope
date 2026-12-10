@@ -110,11 +110,11 @@ than they finish meets these limits:
   its deadline, or cancelled (`notifications/cancelled`, which gets no answer), stops whether it
   is reading the tree or saving the scan, and saves nothing.
 - `duscope_query`'s statement has 5 seconds, and is answered `sql_timeout` past them. It can run
-  on after that answer, for up to minutes on slow hardware, holding memory under a limit that
-  every tool shares, so each later call waits for it to end before it runs, within its own
-  deadline. A call still waiting at its deadline is answered `deadline_exceeded`, saying it did
-  not run. A waiting call is cancelled as a running one is; the end of the input leaves it
-  waiting, as it leaves a running call running.
+  on after that answer for several minutes, about seven on a recent Mac and more on slower
+  hardware, holding memory under a limit that every tool shares, so each later call waits for it
+  to end before it runs, within its own deadline. A call still waiting at its deadline, even a
+  scan, is answered `deadline_exceeded`, saying it did not run. A waiting call is cancelled as a
+  running one is; the end of the input leaves it waiting, as it leaves a running call running.
 
 ## If the server stops
 

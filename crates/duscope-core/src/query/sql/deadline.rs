@@ -86,7 +86,9 @@ impl Statements {
     }
 
     /// Waits for the statements left running: whether they ended by
-    /// `deadline`.
+    /// `deadline`. While it waits it holds them out of the list, so another
+    /// caller in the same process would see none left; the binary never has
+    /// two callers.
     pub fn ended(&self, deadline: Instant) -> bool {
         let mut left = std::mem::take(&mut *self.left());
         left.retain(|end| !over(end, deadline));
