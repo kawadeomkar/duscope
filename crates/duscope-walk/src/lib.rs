@@ -1341,7 +1341,11 @@ pub fn walk_with<P: Provider + ?Sized>(
         }
         // A walk cancelled as it finished is cancelled: Ctrl-C during the
         // last directory still stops the command.
-        let finished = finished && !opts.cancel.load(Ordering::Relaxed);
+        // A walk that ran out of ids has dropped a directory's batch, even
+        // if `Finished` came.
+        let finished = finished
+            && !opts.cancel.load(Ordering::Relaxed)
+            && !state.out_of_ids.load(Ordering::Relaxed);
         if finished {
             summary.clones_unavailable = opts.clones && provider.clones_unavailable(opts);
             state.report_counters(&mut summary);
