@@ -1,0 +1,36 @@
+# send_chunk clones the entries it flushes instead of taking them
+# (entries.clone() for std::mem::take(entries)): read_dir's last batch of a
+# streamed directory repeats every entry a flush already sent, and adopts
+# those subdirectories again, so their entries reach the sink twice.
+# config: fast
+# expect: Invariant EntryOnce is violated
+--- Walk.tla
++++ Walk.tla
+@@ -317,15 +317,15 @@
+         goto R_end;
+     end if;
+ R_end:                                            \* read_dir after the provider returns
+-    jobs := ReadJobs(Last(Chunks[cur]).dirs);     \* adopt()
++    jobs := ReadJobs(UNION {Chunks[cur][k].dirs : k \in 1 .. Len(Chunks[cur])});     \* adopt()
+     si := 1;
+     if Last(Chunks[cur]).stats /= << >> then
+         goto R_split2;
+     elsif split then                              \* closes: split.is_none()
+-        call Send(BatchMsg(cur, Last(Chunks[cur]).dirs, FALSE), jobs);
++        call Send(BatchMsg(cur, UNION {Chunks[cur][k].dirs : k \in 1 .. Len(Chunks[cur])}, FALSE), jobs);
+         goto P_part;                              \* finish_part: the read's own part
+     else
+-        call Send(BatchMsg(cur, Last(Chunks[cur]).dirs, TRUE), jobs);
++        call Send(BatchMsg(cur, UNION {Chunks[cur][k].dirs : k \in 1 .. Len(Chunks[cur])}, TRUE), jobs);
+         goto W_pend;                              \* dir.release_fd()
+     end if;
+ R_split2:                                         \* split_off(all = true): a stat job
+@@ -336,7 +336,7 @@
+         si := si + 1;
+         goto R_split2;
+     else
+-        call Send(BatchMsg(cur, Last(Chunks[cur]).dirs, FALSE), jobs);
++        call Send(BatchMsg(cur, UNION {Chunks[cur][k].dirs : k \in 1 .. Len(Chunks[cur])}, FALSE), jobs);
+         goto P_part;                              \* finish_part: the read's own part
+     end if;
+ P_part:                                           \* finish_part: fetch_sub(1) == 1 closes

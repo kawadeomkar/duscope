@@ -1,0 +1,15 @@
+# Walk::send queues its batch without waiting for room (as an unbounded
+# channel would): a slow sink lets queued batches, and the memory they
+# hold, grow past the channel's bound of 2 * threads.
+# config: block
+# expect: Invariant TypeOK is violated
+--- Walk.tla
++++ Walk.tla
+@@ -170,7 +170,6 @@
+         pending := pending + Len(sjobs);          \* pending.fetch_add(jobs.len())
+     end if;
+ SD_send:
+-    await ~chanOpen \/ Len(chan) < Cap;           \* events.send(Event::Batch(batch))
+     if ~chanOpen then
+         StopPool();                               \* is_err(): shared.stop(); return
+         return;

@@ -1,0 +1,20 @@
+# worker_loop parks as soon as it has stored idle, without the second
+# find_job: a worker that looked just before pool.inject, and announced
+# itself idle just after inject's wake_worker found no idle worker, parks
+# with the root's read in the injector, and nothing wakes it.
+# config: fast
+# expect: Deadlock reached
+--- Walk.tla
++++ Walk.tla
+@@ -243,9 +243,8 @@
+         goto W_park;                              \* None again
+     end if;
+ W_idle:
+-    idle[self] := TRUE;                           \* idle[idx].store(true)
+-    second := TRUE;
+-    goto W_injector;                              \* then find_job once more
++    idle[self] := TRUE;
++    goto W_park;
+ W_park:                                           \* parker.park()
+     await token[self];
+     token[self] := FALSE;

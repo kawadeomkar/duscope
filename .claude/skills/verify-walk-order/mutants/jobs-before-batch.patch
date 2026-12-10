@@ -1,0 +1,42 @@
+# Walk::send makes the jobs stealable before it sends the batch that lists
+# them (scheduler::schedule_jobs moved above shared.events.send): a thief
+# reads a subdirectory and its batch reaches the sink before the
+# subdirectory's own entry.
+# config: fast
+# expect: Invariant ParentFirst is violated
+--- Walk.tla
++++ Walk.tla
+@@ -169,22 +169,23 @@
+     else
+         pending := pending + Len(sjobs);          \* pending.fetch_add(jobs.len())
+     end if;
++SD_push:
++    deque[self] := Append(deque[self], sjobs[sk]);
++    if sk = Len(sjobs) then
++        goto SD_send;
++    else
++        sk := sk + 1;
++        goto SD_push;
++    end if;
+ SD_send:
+-    await ~chanOpen \/ Len(chan) < Cap;           \* events.send(Event::Batch(batch))
++    await ~chanOpen \/ Len(chan) < Cap;
+     if ~chanOpen then
+-        StopPool();                               \* is_err(): shared.stop(); return
++        StopPool();
+         return;
+     else
+         chan := Append(chan, sbatch);
+-    end if;
+-SD_push:
+-    deque[self] := Append(deque[self], sjobs[sk]);  \* worker.push(job)
+-    if sk = Len(sjobs) then
+-        call WakeWorker();                        \* shared.wake_worker()
++        call WakeWorker();
+         return;
+-    else
+-        sk := sk + 1;
+-        goto SD_push;
+     end if;
+ end procedure;
+ 

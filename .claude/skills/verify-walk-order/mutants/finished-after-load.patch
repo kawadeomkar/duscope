@@ -1,0 +1,25 @@
+# Walk::run decrements pending and then loads it, sending Event::Finished
+# when the load reads 0 (pending.fetch_sub(1); if pending.load() == 0),
+# instead of testing fetch_sub's own result: two workers that end the last
+# two jobs at once both read 0, and both send Event::Finished.
+# config: fast
+# expect: Invariant FinishedOnce is violated
+--- Walk.tla
++++ Walk.tla
+@@ -355,12 +355,12 @@
+         StopPool();
+     end if;
+     goto W_pend;
+-W_pend:                                           \* run: pending.fetch_sub(1) == 1
+-    if pending = 1 then
+-        pending := 0;
++W_pend:
++    pending := pending - 1;
++W_pend_load:
++    if pending = 0 then
+         goto W_finished;
+     else
+-        pending := pending - 1;
+         goto W_loop;
+     end if;
+ W_finished:

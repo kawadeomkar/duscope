@@ -1,0 +1,49 @@
+# read_dir gives up its own part of a split directory before it sends its
+# last batch (Self::finish_part moved above self.send): when the stat jobs
+# are done first, the read's part closes the directory and its last batch
+# arrives after the DirClosed.
+# config: fast
+# expect: Invariant ClosedLast is violated
+--- Walk.tla
++++ Walk.tla
+@@ -321,9 +321,8 @@
+     si := 1;
+     if Last(Chunks[cur]).stats /= << >> then
+         goto R_split2;
+-    elsif split then                              \* closes: split.is_none()
+-        call Send(BatchMsg(cur, Last(Chunks[cur]).dirs, FALSE), jobs);
+-        goto P_part;                              \* finish_part: the read's own part
++    elsif split then
++        goto R_early_part;
+     else
+         call Send(BatchMsg(cur, Last(Chunks[cur]).dirs, TRUE), jobs);
+         goto W_pend;                              \* dir.release_fd()
+@@ -336,9 +335,26 @@
+         si := si + 1;
+         goto R_split2;
+     else
+-        call Send(BatchMsg(cur, Last(Chunks[cur]).dirs, FALSE), jobs);
+-        goto P_part;                              \* finish_part: the read's own part
++        goto R_early_part;
++    end if;
++R_early_part:
++    if parts[cur] = 1 then
++        parts[cur] := 0;
++        goto R_early_close;
++    else
++        parts[cur] := parts[cur] - 1;
++        goto R_last_send;
++    end if;
++R_early_close:
++    await ~chanOpen \/ Len(chan) < Cap;
++    if chanOpen then
++        chan := Append(chan, CloseMsg(cur));
++    else
++        StopPool();
+     end if;
++R_last_send:
++    call Send(BatchMsg(cur, Last(Chunks[cur]).dirs, FALSE), jobs);
++    goto W_pend;
+ P_part:                                           \* finish_part: fetch_sub(1) == 1 closes
+     if parts[cur] = 1 then
+         parts[cur] := 0;

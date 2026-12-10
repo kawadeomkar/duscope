@@ -1,0 +1,36 @@
+# Walk::run's fetch_sub becomes a load and a store. A send's fetch_add that
+# lands between them is lost: pending reaches 0 while a job still runs,
+# Event::Finished goes out early, and the last job takes pending below
+# zero (TypeOK: pending is a natural). Two decrements that collapse into
+# one instead leave pending above 0 for ever, and the walk hangs.
+# config: fast
+# expect: Invariant (TypeOK|Complete) is violated|Deadlock reached
+--- Walk.tla
++++ Walk.tla
+@@ -190,7 +190,7 @@
+ 
+ fair process Worker \in Workers
+ variables job = NoJob, stolen = FALSE, second = FALSE, ix = 0,
+-          cur = Root, ci = 1, si = 1, jobs = << >>, split = FALSE, stopped = FALSE;
++          cur = Root, ci = 1, si = 1, jobs = << >>, split = FALSE, stopped = FALSE, seen = 0;
+ begin
+ W_loop:                                           \* worker_loop: while !stop
+     if stop then
+@@ -355,12 +355,13 @@
+         StopPool();
+     end if;
+     goto W_pend;
+-W_pend:                                           \* run: pending.fetch_sub(1) == 1
+-    if pending = 1 then
+-        pending := 0;
++W_pend:
++    seen := pending;
++W_pend_store:
++    pending := seen - 1;
++    if seen = 1 then
+         goto W_finished;
+     else
+-        pending := pending - 1;
+         goto W_loop;
+     end if;
+ W_finished:

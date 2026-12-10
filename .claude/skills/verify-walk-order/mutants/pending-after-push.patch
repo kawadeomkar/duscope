@@ -1,0 +1,37 @@
+# Walk::send counts its jobs only after scheduling them
+# (self.pending.fetch_add moved below scheduler::schedule_jobs): a thief
+# finishes a new job before it is counted, pending reaches 0 while the
+# root's read still runs, and Event::Finished goes out early; the late
+# count then runs out a second time and sends Finished again (FinishedOnce),
+# or the walk returns Ok without those batches (Complete).
+# config: fast
+# expect: Invariant (FinishedOnce|Complete) is violated
+--- Walk.tla
++++ Walk.tla
+@@ -167,7 +167,7 @@
+         end if;
+         return;
+     else
+-        pending := pending + Len(sjobs);          \* pending.fetch_add(jobs.len())
++        skip;
+     end if;
+ SD_send:
+     await ~chanOpen \/ Len(chan) < Cap;           \* events.send(Event::Batch(batch))
+@@ -180,12 +180,15 @@
+ SD_push:
+     deque[self] := Append(deque[self], sjobs[sk]);  \* worker.push(job)
+     if sk = Len(sjobs) then
+-        call WakeWorker();                        \* shared.wake_worker()
+-        return;
++        goto SD_count;
+     else
+         sk := sk + 1;
+         goto SD_push;
+     end if;
++SD_count:
++    pending := pending + Len(sjobs);
++    call WakeWorker();
++    return;
+ end procedure;
+ 
+ fair process Worker \in Workers
