@@ -1311,48 +1311,82 @@ fn p5_test_02_no_other_step_reads_the_findings_or_writes_the_summary() {
 }
 
 /// Each `uses:` step of the job `id`: its action, without the version, and
-/// the lines of every `path:` it is given.
+/// the lines of every `path:` it is given. It reads the block style the
+/// workflows are written in, and fails on what it cannot read: a step in flow
+/// style, or a line holding the word `uses`, or in a `uses:` step the word
+/// `path`, that is not a key it read.
 fn uses<'a>(workflow: &'a str, id: &str) -> Vec<(&'a str, Vec<&'a str>)> {
     let mut found = Vec::new();
     for step in steps(workflow, id) {
-        let Some(action) = step.iter().find_map(|line| {
-            let line = line.trim_start();
-            line.strip_prefix("- ")
-                .unwrap_or(line)
-                .strip_prefix("uses: ")
-        }) else {
-            continue;
-        };
-        let mut paths = Vec::new();
-        for (at, line) in step.iter().enumerate() {
-            let Some(path) = line.trim_start().strip_prefix("path:") else {
-                continue;
-            };
-            let path = path.trim();
-            if path.starts_with(['|', '>']) {
-                let indent = line.len() - line.trim_start().len();
-                let block = step[at + 1..].iter().take_while(|line| {
-                    line.trim().is_empty() || line.len() - line.trim_start().len() > indent
-                });
-                paths.extend(
-                    block
-                        .map(|line| line.trim())
-                        .filter(|line| !line.is_empty()),
-                );
-            } else {
-                paths.push(path);
+        let keys: Vec<&str> = step
+            .iter()
+            .map(|line| {
+                let line = line.trim_start();
+                line.strip_prefix("- ").unwrap_or(line)
+            })
+            .collect();
+        assert!(
+            !keys[0].trim_start().starts_with('{'),
+            "a step in flow style: {step:#?}"
+        );
+        let mut read = vec![false; step.len()];
+        let mut action = None;
+        for (at, key) in keys.iter().enumerate() {
+            if let Some(name) = key.strip_prefix("uses: ") {
+                assert!(action.is_none(), "two actions in one step: {step:#?}");
+                action = name.split('@').next();
+                read[at] = true;
             }
         }
-        found.push((action.split('@').next().unwrap(), paths));
+        let mut paths = Vec::new();
+        for (at, key) in keys.iter().enumerate() {
+            let Some(path) = key.strip_prefix("path:").filter(|_| action.is_some()) else {
+                continue;
+            };
+            read[at] = true;
+            let path = path.trim();
+            if !path.starts_with(['|', '>']) {
+                paths.push(path);
+                continue;
+            }
+            let indent = step[at].len() - step[at].trim_start().len();
+            for (below, line) in step.iter().enumerate().skip(at + 1) {
+                if !line.trim().is_empty() && line.len() - line.trim_start().len() <= indent {
+                    break;
+                }
+                read[below] = true;
+                if !line.trim().is_empty() {
+                    paths.push(line.trim());
+                }
+            }
+        }
+        for (line, read) in step.iter().zip(&read) {
+            let unread = holds_word(line, "uses") || action.is_some() && holds_word(line, "path");
+            assert!(
+                *read || !unread,
+                "a line the pin cannot read: {line:?} in {step:#?}"
+            );
+        }
+        if let Some(action) = action {
+            found.push((action, paths));
+        }
     }
     found
+}
+
+/// Whether `line` holds `word` as a word of its own: `uses` in `"uses":` or
+/// `uses:` and a tab, not in `refuses`.
+fn holds_word(line: &str, word: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    line.match_indices(word)
+        .any(|(at, _)| !line[..at].ends_with(part) && !line[at + word.len()..].starts_with(part))
 }
 
 /// A `uses:` step can keep fuzz/ where every pull request's run can read it:
 /// a cache of the whole directory, for one. The tests that run the steps run
 /// only the `run:` ones, so each fuzzing job's actions, and the paths they
 /// are given, are the ones below: a new one fails this test, and a reviewer
-/// looks at what it keeps.
+/// looks at what it keeps. So does a step `uses` cannot read.
 #[test]
 fn p5_test_02_the_fuzzing_jobs_use_no_other_action_or_path() {
     let corpus = "fuzz/corpus/${{ matrix.target }}";
