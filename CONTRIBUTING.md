@@ -159,9 +159,9 @@ GitHub withholds the repository's variables from it, and its log then says so.
 `age` does not say who made a bundle, and a pull request's run can upload one of its own making:
 a pull request's bundle is that pull request's own output, no more trusted than its code. The
 commands below read a bundle as data alone. They decrypt it into a new directory outside the
-checkout, refuse it if it holds anything but files and directories (a link, for one, however
-`tar` lists it), take only `artifacts/TARGET.log` and `artifacts/TARGET/` from it, and give the
-target those inputs by path. First they check out the commit the run was made for (a pull
+checkout, refuse it if it holds anything but `artifacts/TARGET.log` and plain files in
+`artifacts/TARGET/` (a link, for one, in whatever form), write those files there themselves, and
+give the target the inputs by path. First they check out the commit the run was made for (a pull
 request's head, which the run tested merged into the branch it targets), since an input fails
 the code it was found on. For a pull request, that is the pull request's code, which `cargo`
 then builds and runs on your machine: open a pull request's bundle only once you have reviewed
@@ -174,30 +174,68 @@ key:
 sha=$(gh run view RUN --json headSha -q .headSha) &&
   git fetch origin "$sha" && git checkout --detach "$sha" &&
   dir=$(mktemp -d "${TMPDIR:-/tmp}/fuzz-TARGET.XXXXXX") &&
-  gh run download RUN -n fuzz-TARGET -D "$dir" &&
-  age -d -i KEY -o "$dir/bundle.tar.gz" "$dir/fuzz-TARGET.tar.gz.age" &&
-  ! tar -tvzf "$dir/bundle.tar.gz" | grep -e '^[^-d]' -e ' link to ' -e ' -> ' &&
-  tar -xzf "$dir/bundle.tar.gz" -C "$dir" artifacts/TARGET.log artifacts/TARGET &&
+  gh run download RUN -n fuzz-TARGET -D "$dir/dl" &&
+  age -d -i KEY -o "$dir/bundle.tar.gz" "$dir/dl/fuzz-TARGET.tar.gz.age" &&
+  (cd "$dir" && /usr/bin/python3 -I -c '
+import gzip, io, os, re, signal, sys, tarfile
+signal.signal(signal.SIGALRM, signal.SIG_DFL)
+signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGALRM])
+signal.alarm(30)
+d, t = sys.argv[1:3]
+os.mkdir(d + "/artifacts", 0o700)
+os.mkdir(d + "/artifacts/" + t, 0o700)
+raw = gzip.open(d + "/bundle.tar.gz").read((64 << 20) + 1)
+if len(raw) > 64 << 20:
+    sys.exit("refused: more than 64 MiB")
+with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as z:
+    end = 0
+    for m in z:
+        end = m.offset_data + -(-m.size // 512) * 512
+        if z.offset != end:
+            sys.exit("refused: %a is not where its size says" % m.name)
+        n = m.name.rstrip("/") if m.isdir() else m.name
+        if m.isdir() and n in ("artifacts", "artifacts/" + t):
+            continue
+        p = n.split("/")
+        regular = m.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and m.sparse is None and m.size >= 0
+        named = p[:-1] == ["artifacts", t] and re.fullmatch("[A-Za-z0-9][A-Za-z0-9._-]*", p[-1])
+        if not (regular and (named or n == "artifacts/" + t + ".log")):
+            sys.exit("refused: %a" % m.name)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        with os.fdopen(os.open(d + "/" + n, flags, 0o600), "wb") as f:
+            f.write(z.extractfile(m).read())
+if raw[end:].strip(b"\0"):
+    sys.exit("refused: unread data at byte %d" % end)
+if not os.path.isfile(d + "/artifacts/" + t + ".log"):
+    sys.exit("refused: no log")
+' "$dir" TARGET) &&
   (cd fuzz && cargo +"$(just --evaluate fuzz_toolchain)" fuzz run TARGET "$dir/artifacts/TARGET" \
     -- -runs=0 -timeout=30 -artifact_prefix="$dir/")
 ```
 
-`tar -tv` starts the line of each member with its type, `-` for a file and `d` for a directory.
-`tar` makes a link only for a member that names one, and lists it so: a hard link's line holds
-`link to` and the file it links to, and a symbolic link's ends with `->` and its target. bsdtar,
-which is macOS's `tar`, reads formats other than tar whatever `-z` says, and lists a link whose
-entry claims to be a file or a directory with that type and that ending. A line that starts with
-another type, or holds `link to` or `->` between spaces, is printed and stops the commands, so
-no link is made and nothing outside `$dir` changes. That includes the line of a file whose own
-name holds them, a name libFuzzer never gives. The target runs once on each input in
-`$dir/artifacts/TARGET/` (`-runs=0`) and fails as the run did; libFuzzer writes its copy of the
-input that fails to `$dir` (`-artifact_prefix`), not to the checkout. The output of the run's
-fuzzing is in `$dir/artifacts/TARGET.log`. Read it with
-`cat -v "$dir/artifacts/TARGET.log" | LESSOPEN= less`: `cat -v` writes each control character
-but tab and newline as text, `^[` for an escape, so none reaches the terminal whatever `$LESS`
-says, and the empty `LESSOPEN` keeps `less` from running a preprocessor on it. A run that kept
-the log alone, of the kind `no input`, failed before libFuzzer found an input, and the log says
-why. `git switch -` returns to your branch.
+No `tar` runs: the Python program reads the bundle, as a gzipped tar archive and as nothing else, so
+a zip, an mtree file or any other format `tar` would also read is refused. It makes `artifacts` and
+`artifacts/TARGET` in `$dir` (mode 0700), and writes in them only regular files that it creates,
+`artifacts/TARGET.log` and the inputs in `artifacts/TARGET/`, whose names hold letters, digits, `.`,
+`_` and `-` alone and start with a letter or a digit, as libFuzzer's do. On anything else in the
+bundle (a link, a device, a sparse file, a directory of its own, another name, a name twice, a
+header it cannot read, a member whose size does not match where the next header starts, anything
+after the archive's end), on a bundle over 64 MiB and on one without the log, it refuses the whole
+bundle, and the commands stop before the target runs; the files it wrote before then stay in `$dir`,
+so delete it. It ends itself after 30 seconds, even if the shell ignores or blocks the signal, far
+longer than an honest bundle takes, in case a header keeps the `tarfile` of a Python without the fix
+for CVE-2024-6232 busy. It makes no link and writes nothing outside `$dir`. The download goes to
+`$dir/dl`, apart from what the program reads and writes, and the program runs from `$dir` with `-I`,
+so it loads no Python module from the checkout or from your environment. It needs
+`/usr/bin/python3`, which comes with the Command Line Tools that `cargo` needs on macOS anyway, and
+with most Linux distributions. The target runs once on each input in `$dir/artifacts/TARGET/`
+(`-runs=0`) and fails as the run did; libFuzzer writes its copy of the input that fails to `$dir`
+(`-artifact_prefix`), not to the checkout. The output of the run's fuzzing is in
+`$dir/artifacts/TARGET.log`. Read it with `cat -v "$dir/artifacts/TARGET.log" | LESSOPEN= less`:
+`cat -v` writes each control character but tab and newline as text, `^[` for an escape, so none
+reaches the terminal whatever `$LESS` says, and the empty `LESSOPEN` keeps `less` from running a
+preprocessor on it. A run that kept the log alone, of the kind `no input`, failed before libFuzzer
+found an input, and the log says why. `git switch -` returns to your branch.
 
 ## Benchmarks
 
