@@ -1226,3 +1226,73 @@ fn p5_test_02_no_other_step_reads_the_findings_or_writes_the_summary() {
         }
     }
 }
+
+/// Each `uses:` step of the job `id`: its action, without the version, and
+/// the lines of every `path:` it is given.
+fn uses<'a>(workflow: &'a str, id: &str) -> Vec<(&'a str, Vec<&'a str>)> {
+    let mut found = Vec::new();
+    for step in steps(workflow, id) {
+        let Some(action) = step.iter().find_map(|line| {
+            let line = line.trim_start();
+            line.strip_prefix("- ")
+                .unwrap_or(line)
+                .strip_prefix("uses: ")
+        }) else {
+            continue;
+        };
+        let mut paths = Vec::new();
+        for (at, line) in step.iter().enumerate() {
+            let Some(path) = line.trim_start().strip_prefix("path:") else {
+                continue;
+            };
+            let path = path.trim();
+            if path.starts_with(['|', '>']) {
+                let indent = line.len() - line.trim_start().len();
+                let block = step[at + 1..].iter().take_while(|line| {
+                    line.trim().is_empty() || line.len() - line.trim_start().len() > indent
+                });
+                paths.extend(
+                    block
+                        .map(|line| line.trim())
+                        .filter(|line| !line.is_empty()),
+                );
+            } else {
+                paths.push(path);
+            }
+        }
+        found.push((action.split('@').next().unwrap(), paths));
+    }
+    found
+}
+
+/// A `uses:` step can keep fuzz/ where every pull request's run can read it:
+/// a cache of the whole directory, for one. The tests that run the steps run
+/// only the `run:` ones, so each fuzzing job's actions, and the paths they
+/// are given, are the ones below: a new one fails this test, and a reviewer
+/// looks at what it keeps.
+#[test]
+fn p5_test_02_the_fuzzing_jobs_use_no_other_action_or_path() {
+    let corpus = "fuzz/corpus/${{ matrix.target }}";
+    let bundle = "${{ runner.temp }}/fuzz-${{ matrix.target }}.tar.gz.age";
+    assert_eq!(
+        uses(&read(NIGHTLY), "fuzz"),
+        [
+            ("actions/checkout", vec![]),
+            ("taiki-e/install-action", vec![]),
+            ("Swatinem/rust-cache", vec![]),
+            ("actions/cache/restore", vec![corpus]),
+            ("actions/cache/save", vec![corpus]),
+            ("actions/upload-artifact", vec![bundle]),
+        ]
+    );
+    assert_eq!(
+        uses(&read(CI), "fuzz-smoke"),
+        [
+            ("actions/checkout", vec![]),
+            ("taiki-e/install-action", vec![]),
+            ("Swatinem/rust-cache", vec![]),
+            ("actions/cache/restore", vec![corpus]),
+            ("actions/upload-artifact", vec![bundle]),
+        ]
+    );
+}
