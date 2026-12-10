@@ -1296,7 +1296,11 @@ pub fn walk_with<P: Provider + ?Sized>(
         provider,
         opts,
         pending: AtomicUsize::new(1),
+        #[cfg(not(test))]
         next_dir: AtomicU32::new(1),
+        // A test starts the ids near their end, to run out of them.
+        #[cfg(test)]
+        next_dir: AtomicU32::new(tests::FIRST_DIR.get()),
         out_of_ids: AtomicBool::new(false),
         root_mnt_id,
         mounts: Mutex::new(HashMap::from([(
