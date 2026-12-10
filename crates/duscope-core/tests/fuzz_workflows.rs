@@ -933,8 +933,8 @@ fn pax_hard_link() -> Vec<u8> {
 /// it when it holds anything but files and directories (a link, for one,
 /// however `tar` lists it), takes only the target's log and inputs, and gives
 /// the target those by path, with libFuzzer's copy of an input kept beside
-/// them, at the commit the run tested. It runs in bash and, where there is
-/// one, zsh.
+/// them, at the commit the run was made for. It runs in bash and, where there
+/// is one, zsh.
 #[test]
 #[allow(clippy::too_many_lines)] // the stubs, then each bundle in each shell
 fn p5_test_02_the_reproduction_reads_a_bundle_as_data_alone() {
@@ -945,6 +945,9 @@ fn p5_test_02_the_reproduction_reads_a_bundle_as_data_alone() {
         Raw(fn() -> Vec<u8>),
     }
     let command = reproduction();
+    // The log's control characters as text, and no preprocessor.
+    let log = r#"`cat -v "$dir/artifacts/TARGET.log" | LESSOPEN= less`"#;
+    assert!(fuzzing_section().contains(log));
     let gh = r#"echo "gh $*" >> "$LOGS/calls"
 if [[ "$1 $2" == "run view" ]]; then echo 0123abcd; exit; fi
 while (( $# )); do

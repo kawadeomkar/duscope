@@ -161,10 +161,11 @@ a pull request's bundle is that pull request's own output, no more trusted than 
 commands below read a bundle as data alone. They decrypt it into a new directory outside the
 checkout, refuse it if it holds anything but files and directories (a link, for one, however
 `tar` lists it), take only `artifacts/TARGET.log` and `artifacts/TARGET/` from it, and give the
-target those inputs by path. First they check out the commit the run tested (a pull request's
-head), since an input fails the code it was found on. For a pull request, that is the pull
-request's code, which `cargo` then builds and runs on your machine: open a pull request's bundle
-only once you have reviewed that commit, or open only the bundles of `main`'s runs.
+target those inputs by path. First they check out the commit the run was made for (a pull
+request's head, which the run tested merged into `main`), since an input fails the code it was
+found on. For a pull request, that is the pull request's code, which `cargo` then builds and
+runs on your machine: open a pull request's bundle only once you have reviewed that commit, or
+open only the bundles of `main`'s runs.
 
 From the root of a clean checkout, with `RUN` the run's id and `KEY` the file with the private
 key:
@@ -188,10 +189,12 @@ another type, or holds `link to` between spaces, is printed and stops the comman
 line of a file whose own name holds it, a name libFuzzer never gives. The target runs once on
 each input in `$dir/artifacts/TARGET/` (`-runs=0`) and fails as the run did; libFuzzer writes
 its copy of the input that fails to `$dir` (`-artifact_prefix`), not to the checkout. The output
-of the run's fuzzing is in `$dir/artifacts/TARGET.log`: read it with `less`, which shows control
-characters rather than passing them to the terminal. A run that kept the log alone, of the kind
-`no input`, failed before libFuzzer found an input, and the log says why. `git switch -` returns
-to your branch.
+of the run's fuzzing is in `$dir/artifacts/TARGET.log`. Read it with
+`cat -v "$dir/artifacts/TARGET.log" | LESSOPEN= less`: `cat -v` writes each control character
+but tab and newline as text, `^[` for an escape, so none reaches the terminal whatever `$LESS`
+says, and the empty `LESSOPEN` keeps `less` from running a preprocessor on it. A run that kept
+the log alone, of the kind `no input`, failed before libFuzzer found an input, and the log says
+why. `git switch -` returns to your branch.
 
 ## Benchmarks
 
