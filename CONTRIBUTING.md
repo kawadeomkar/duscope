@@ -162,10 +162,10 @@ commands below read a bundle as data alone. They decrypt it into a new directory
 checkout, refuse it if it holds anything but files and directories (a link, for one, however
 `tar` lists it), take only `artifacts/TARGET.log` and `artifacts/TARGET/` from it, and give the
 target those inputs by path. First they check out the commit the run was made for (a pull
-request's head, which the run tested merged into `main`), since an input fails the code it was
-found on. For a pull request, that is the pull request's code, which `cargo` then builds and
-runs on your machine: open a pull request's bundle only once you have reviewed that commit, or
-open only the bundles of `main`'s runs.
+request's head, which the run tested merged into the branch it targets), since an input fails
+the code it was found on. For a pull request, that is the pull request's code, which `cargo`
+then builds and runs on your machine: open a pull request's bundle only once you have reviewed
+that commit, or open only the bundles of `main`'s runs.
 
 From the root of a clean checkout, with `RUN` the run's id and `KEY` the file with the private
 key:
