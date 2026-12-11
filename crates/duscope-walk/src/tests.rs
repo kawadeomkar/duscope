@@ -1,6 +1,7 @@
 //! P1-WALK-01: the walk over in-memory trees; P1-WALK-03: directories split
 //! into stat batches; P5-WALK-04: each worker's counters.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -1792,4 +1793,67 @@ fn p5_core_10_a_plain_entry_is_no_mount_point_and_dev_is_one() {
         let meta = std::fs::symlink_metadata(&path).unwrap();
         assert_eq!(is_mount_point(&path, &meta), expected, "{}", path.display());
     }
+}
+
+thread_local! {
+    /// P5-WALK-08: the id a walk started on this thread gives the first
+    /// directory below its root, in place of 1, so a test can run out of
+    /// ids without numbering four billion directories.
+    pub(crate) static FIRST_DIR: Cell<u32> = const { Cell::new(1) };
+}
+
+/// Walks `root` with `threads` workers and `left` directory ids, the
+/// root's aside.
+fn walk_with_ids_left(
+    provider: &dyn Provider,
+    root: &str,
+    left: u32,
+    threads: usize,
+) -> Result<WalkSummary, WalkError> {
+    let opts = WalkOptions {
+        threads,
+        ..WalkOptions::default()
+    };
+    let before = FIRST_DIR.replace(u32::MAX - left);
+    let result = walk_with(provider, Path::new(root), &opts, |_| {});
+    FIRST_DIR.set(before);
+    result
+}
+
+/// P5-WALK-08: the job that runs out of ids drops a directory's batch, and
+/// its close or the rest of its read. When it is the walk's last job,
+/// `Finished` comes all the same, and the walk must still fail.
+#[test]
+fn p5_walk_08_a_walk_out_of_ids_never_answers_ok() {
+    // `wide` holds 20 directories, and 5 ids are left for them.
+    let mut tree = MemProvider::new("/mem");
+    for i in 0..20 {
+        tree.dir(format!("wide/d{i}"));
+    }
+    let streaming = |keep| Streaming {
+        inner: &tree,
+        keep,
+        fail: None,
+        cancel: None,
+    };
+    let (chunks, names) = (streaming(30_000), streaming(0));
+    // Where the ids run out: in the root's own read, before anything is
+    // sent; and below the root, where `wide` takes an id first, in a chunk
+    // a streamed read flushes (every 7 entries) and in the stat job of the
+    // names a read left for later.
+    let cases: [(&str, &dyn Provider, &str, u32); 3] = [
+        ("the root's read", &tree, "/mem/wide", 5),
+        ("a streamed chunk", &chunks, "/mem", 1 + 5),
+        ("a stat job", &names, "/mem", 1 + 5),
+    ];
+    let mut answered = Vec::new();
+    for (case, provider, root, left) in cases {
+        for threads in [1, 4] {
+            let result = walk_with_ids_left(provider, root, left, threads);
+            if !matches!(result, Err(WalkError::TooManyDirectories)) {
+                answered.push(format!("{case}, {threads} workers: {result:?}"));
+            }
+        }
+    }
+    assert!(answered.is_empty(), "{answered:#?}");
 }

@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
-use proptest::test_runner::TestRunner;
+use proptest::test_runner::{RngSeed, TestRunner};
 use rusqlite::Connection;
 use rusqlite::types::{ToSqlOutput, Value, ValueRef};
 
@@ -133,6 +133,10 @@ fn json() -> impl Strategy<Value = Argument> {
     ]
 }
 
+/// The seed of every run: the same cases each time, so that a case that
+/// fails once fails every time.
+const SEED: u64 = 14;
+
 /// Holds each of `functions`, which take as many of the `arguments` as they
 /// name, to what `SQLite`'s own answer.
 fn as_sqlites_own<const N: usize>(
@@ -143,6 +147,7 @@ fn as_sqlites_own<const N: usize>(
     let [sqlite, own] = [None, Some(late)].map(connection);
     let config = ProptestConfig {
         failure_persistence: None,
+        rng_seed: RngSeed::Fixed(SEED),
         ..ProptestConfig::with_cases(10_000)
     };
     TestRunner::new(config)
@@ -187,6 +192,29 @@ fn p5_core_14_like_and_glob_match_what_sqlites_own_do() {
             "?1 GLOB ?2",
         ],
     );
+}
+
+/// Each end of a range belongs to it, in bytes and in characters.
+#[test]
+fn p5_core_14_a_glob_range_holds_both_its_ends() {
+    let late = Instant::now() + Duration::from_secs(3600);
+    let [sqlite, own] = [None, Some(late)].map(connection);
+    for (text, pattern) in [
+        ("a", "[a-b]"),
+        ("b", "[a-b]"),
+        ("c", "[a-b]"),
+        ("b", "[^a-b]"),
+        ("_", "[_--]"),
+        ("-", "[_--]"),
+        ("é", "[é-€]"),
+        ("€", "[é-€]"),
+        ("€", "[^é-€]"),
+        ("b", "[b-b]"),
+    ] {
+        let sql = format!("'{text}' GLOB '{pattern}'");
+        let expected = answer(&sqlite, &sql, &[]);
+        assert_eq!(answer(&own, &sql, &[]), expected, "{sql}");
+    }
 }
 
 #[test]

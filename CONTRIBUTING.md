@@ -126,15 +126,17 @@ from one of the templates.
 
 `just fuzz TARGET [SECONDS]` runs one target of `fuzz/`, on the dated nightly toolchain and
 `cargo-fuzz` that `just setup` installs. CI's `fuzz-smoke` runs each target for 60 seconds on
-every pull request, and `nightly-fuzz.yml` for ten minutes a night. An input that fails a target
-may be a vulnerability, so their logs, and the issue the nightly run files, say only which
-target failed and how ([SECURITY.md](SECURITY.md#reporting-a-vulnerability)). The input and
-libFuzzer's output are in the run's artifact `fuzz-TARGET`, encrypted with
-[age](https://age-encryption.org) to the repository variable `FUZZ_AGE_RECIPIENT`, for the
-maintainer alone.
+`main` and on pull requests into it or labelled `full-ci`, and `nightly-fuzz.yml` for ten minutes
+a night. An input that fails a target may be a vulnerability, so their logs, and the issue the
+nightly run files, say only which target failed and how
+([SECURITY.md](SECURITY.md#reporting-a-vulnerability)). The input and libFuzzer's output go in
+the run's artifact `fuzz-TARGET`, encrypted with [age](https://age-encryption.org) to the
+repository variable `FUZZ_AGE_RECIPIENT`, for the maintainer alone. GitHub deletes the artifact
+after 90 days.
 
-When `fuzz-smoke` fails on your pull request, run the target it names on your machine, for longer
-than CI does if need be:
+When `fuzz-smoke` fails on your pull request, its log says which target failed and how. A target
+that does not build fails the step before the fuzzing, with the compiler's errors in the log.
+Run the target on your machine, for longer than CI does if need be:
 
 ```sh
 just fuzz TARGET 600
@@ -148,20 +150,92 @@ cd fuzz && cargo +"$(just --evaluate fuzz_toolchain)" fuzz run TARGET artifacts/
 ```
 
 CI starts from the corpus the nightly runs have grown, which your machine does not have, so it
-can find an input your run does not. If the target passes for you, say so in the pull request:
-the maintainer has the input.
+can find an input your run does not. If the target passes for you, say so in the pull request.
+The maintainer can open the run's bundle, if it kept one: a run from a fork keeps nothing when
+GitHub withholds the repository's variables from it, and its log then says so.
 
-The maintainer decrypts a run's artifact and runs the target on the input again with one
-command, from the repository's root. `RUN` is the run's id, and `KEY` the file with the private
+### Opening a bundle
+
+`age` does not say who made a bundle, and a pull request's run can upload one of its own making:
+a pull request's bundle is that pull request's own output, no more trusted than its code. The
+commands below read a bundle as data alone. They decrypt it into a new directory outside the
+checkout, refuse it if it holds anything but `artifacts/TARGET.log` and plain files in
+`artifacts/TARGET/` (a link, for one, in whatever form), write those files there themselves, and
+give the target the inputs by path. First they check out the commit the run was made for (a pull
+request's head, which the run tested merged into the branch it targets), since an input fails
+the code it was found on. For a pull request, that is the pull request's code, which `cargo`
+then builds and runs on your machine: open a pull request's bundle only once you have reviewed
+that commit, or open only the bundles of `main`'s runs.
+
+From the root of a clean checkout, with `RUN` the run's id and `KEY` the file with the private
 key:
 
 ```sh
-gh run download RUN -n fuzz-TARGET -D fuzz/artifacts &&
-  age -d -i KEY fuzz/artifacts/fuzz-TARGET.tar.gz.age | tar -xz -C fuzz &&
-  (cd fuzz && cargo +"$(just --evaluate fuzz_toolchain)" fuzz run TARGET artifacts/TARGET/* -- -timeout=30)
+sha=$(gh run view RUN --json headSha -q .headSha) &&
+  git fetch origin "$sha" && git checkout --detach "$sha" &&
+  dir=$(mktemp -d "${TMPDIR:-/tmp}/fuzz-TARGET.XXXXXX") &&
+  gh run download RUN -n fuzz-TARGET -D "$dir/dl" &&
+  age -d -i KEY -o "$dir/bundle.tar.gz" "$dir/dl/fuzz-TARGET.tar.gz.age" &&
+  (cd "$dir" && /usr/bin/python3 -I -c '
+import gzip, io, os, re, signal, sys, tarfile
+signal.signal(signal.SIGALRM, signal.SIG_DFL)
+signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGALRM])
+signal.alarm(30)
+d, t = sys.argv[1:3]
+os.mkdir(d + "/artifacts", 0o700)
+os.mkdir(d + "/artifacts/" + t, 0o700)
+raw = gzip.open(d + "/bundle.tar.gz").read((64 << 20) + 1)
+if len(raw) > 64 << 20:
+    sys.exit("refused: more than 64 MiB")
+with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as z:
+    end = 0
+    for m in z:
+        end = m.offset_data + -(-m.size // 512) * 512
+        if z.offset != end:
+            sys.exit("refused: %a is not where its size says" % m.name)
+        n = m.name.rstrip("/") if m.isdir() else m.name
+        if m.isdir() and n in ("artifacts", "artifacts/" + t):
+            continue
+        p = n.split("/")
+        regular = m.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and m.sparse is None and m.size >= 0
+        named = p[:-1] == ["artifacts", t] and re.fullmatch("[A-Za-z0-9][A-Za-z0-9._-]*", p[-1])
+        if not (regular and (named or n == "artifacts/" + t + ".log")):
+            sys.exit("refused: %a" % m.name)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        with os.fdopen(os.open(d + "/" + n, flags, 0o600), "wb") as f:
+            f.write(z.extractfile(m).read())
+if raw[end:].strip(b"\0"):
+    sys.exit("refused: unread data at byte %d" % end)
+if not os.path.isfile(d + "/artifacts/" + t + ".log"):
+    sys.exit("refused: no log")
+' "$dir" TARGET) &&
+  (cd fuzz && cargo +"$(just --evaluate fuzz_toolchain)" fuzz run TARGET "$dir/artifacts/TARGET" \
+    -- -runs=0 -timeout=30 -artifact_prefix="$dir/")
 ```
 
-The output of the run's fuzzing is then in `fuzz/artifacts/TARGET.log`.
+No `tar` runs: the Python program reads the bundle, as a gzipped tar archive and as nothing else, so
+a zip, an mtree file or any other format `tar` would also read is refused. It makes `artifacts` and
+`artifacts/TARGET` in `$dir` (mode 0700), and writes in them only regular files that it creates,
+`artifacts/TARGET.log` and the inputs in `artifacts/TARGET/`, whose names hold letters, digits, `.`,
+`_` and `-` alone and start with a letter or a digit, as libFuzzer's do. On anything else in the
+bundle (a link, a device, a sparse file, a directory of its own, another name, a name twice, a
+header it cannot read, a member whose size does not match where the next header starts, anything
+after the archive's end), on a bundle over 64 MiB and on one without the log, it refuses the whole
+bundle, and the commands stop before the target runs; the files it wrote before then stay in `$dir`,
+so delete it. It ends itself after 30 seconds, even if the shell ignores or blocks the signal, far
+longer than an honest bundle takes, in case a header keeps the `tarfile` of a Python without the fix
+for CVE-2024-6232 busy. It makes no link and writes nothing outside `$dir`. The download goes to
+`$dir/dl`, apart from what the program reads and writes, and the program runs from `$dir` with `-I`,
+so it loads no Python module from the checkout or from your environment. It needs
+`/usr/bin/python3`, which comes with the Command Line Tools that `cargo` needs on macOS anyway, and
+with most Linux distributions. The target runs once on each input in `$dir/artifacts/TARGET/`
+(`-runs=0`) and fails as the run did; libFuzzer writes its copy of the input that fails to `$dir`
+(`-artifact_prefix`), not to the checkout. The output of the run's fuzzing is in
+`$dir/artifacts/TARGET.log`. Read it with `cat -v "$dir/artifacts/TARGET.log" | LESSOPEN= less`:
+`cat -v` writes each control character but tab and newline as text, `^[` for an escape, so none
+reaches the terminal whatever `$LESS` says, and the empty `LESSOPEN` keeps `less` from running a
+preprocessor on it. A run that kept the log alone, of the kind `no input`, failed before libFuzzer
+found an input, and the log says why. `git switch -` returns to your branch.
 
 ## Benchmarks
 

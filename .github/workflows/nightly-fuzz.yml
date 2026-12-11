@@ -2,9 +2,9 @@
 #
 # Each target of fuzz/Cargo.toml runs for ten minutes (`just fuzz <target> 600`),
 # on the dated nightly toolchain the justfile pins, on GitHub's ubuntu-24.04
-# runners. ci.yml's fuzz-smoke runs the same targets for 60 s on every pull
-# request; crates/duscope-core/tests/fuzz_workflows.rs keeps the two lists and
-# fuzz/Cargo.toml the same.
+# runners. ci.yml's fuzz-smoke runs the same targets for 60 s on main and on
+# pull requests into it or labelled full-ci; crates/duscope-core/tests/
+# fuzz_workflows.rs keeps the two lists and fuzz/Cargo.toml the same.
 #
 # Each target's corpus is kept between runs in the Actions cache, so a night
 # starts where the last one stopped. It starts from the seeds committed in
@@ -60,15 +60,16 @@ jobs:
     # Ten minutes of fuzzing, a cold build of the target and cargo-fuzz's.
     timeout-minutes: 30
     outputs:
-      # How each target failed, for the report job. The jobs of the matrix share
-      # these, so each sets the one named after its target.
-      sql: ${{ steps.fuzz.outputs.sql }}
-      ncdu: ${{ steps.fuzz.outputs.ncdu }}
-      gdu: ${{ steps.fuzz.outputs.gdu }}
-      gpscan: ${{ steps.fuzz.outputs.gpscan }}
-      args: ${{ steps.fuzz.outputs.args }}
-      jsonrpc: ${{ steps.fuzz.outputs.jsonrpc }}
-      index_rows: ${{ steps.fuzz.outputs.index_rows }}
+      # How each target failed, and whether the run kept its bundle, for the
+      # report job. The jobs of the matrix share these, so each sets the one
+      # named after its target.
+      sql: ${{ steps.failed.outputs.sql }}
+      ncdu: ${{ steps.failed.outputs.ncdu }}
+      gdu: ${{ steps.failed.outputs.gdu }}
+      gpscan: ${{ steps.failed.outputs.gpscan }}
+      args: ${{ steps.failed.outputs.args }}
+      jsonrpc: ${{ steps.failed.outputs.jsonrpc }}
+      index_rows: ${{ steps.failed.outputs.index_rows }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -138,6 +139,7 @@ jobs:
         # Under a key of its own each run. Any pull request can read it, so a
         # failing run saves nothing: an input of an earlier night that fails the
         # target now is in the corpus, and so are the inputs a crash grew from.
+        # The earlier night's entry still holds such an input (SECURITY.md).
         if: ${{ steps.fuzz.outcome == 'success' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -156,12 +158,26 @@ jobs:
           fi
           tar -czf - -C fuzz artifacts | age -r "$RECIPIENT" -o "$RUNNER_TEMP/fuzz-$TARGET.tar.gz.age"
       - name: Upload the encrypted bundle
+        id: upload
         if: ${{ failure() && steps.bundle.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-${{ matrix.target }}
           path: ${{ runner.temp }}/fuzz-${{ matrix.target }}.tar.gz.age
           if-no-files-found: error
+          # CONTRIBUTING.md's "Fuzzing" says how long a bundle lives.
+          retention-days: 90
+      - name: Tell the report how the target failed
+        # In the output named after the target: the jobs of the matrix share
+        # the job's outputs. The issue says the run's artifact holds the input
+        # only if the upload succeeded.
+        id: failed
+        if: ${{ failure() && steps.fuzz.outcome == 'failure' }}
+        env:
+          TARGET: ${{ matrix.target }}
+          KIND: ${{ steps.fuzz.outputs.kind }}
+          KEPT: ${{ steps.upload.outcome == 'success' }}
+        run: echo "$TARGET=$(jq -cn --arg kind "$KIND" --argjson kept "$KEPT" '{$kind, $kept}')" >> "$GITHUB_OUTPUT"
 
   report:
     needs: fuzz
@@ -179,17 +195,17 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           FAILED: ${{ toJSON(needs.fuzz.outputs) }}
-          RECIPIENT: ${{ vars.FUZZ_AGE_RECIPIENT }}
         run: |
           gh label create fuzz --color B60205 --force \
             --description "A crash nightly-fuzz.yml found; it blocks the next release"
           for target in $(jq -r 'keys[]' <<< "$FAILED"); do
-            kind=$(jq -r --arg target "$target" '.[$target]' <<< "$FAILED")
+            failed=$(jq -r --arg target "$target" '.[$target]' <<< "$FAILED")
+            kind=$(jq -r .kind <<< "$failed")
             body="The \`$target\` fuzz target failed in $RUN_URL: $kind."
-            if [[ -n $RECIPIENT ]]; then
-              body+=" The run's encrypted artifact \`fuzz-$target\` holds the log and any failing input."
+            if [[ $(jq .kept <<< "$failed") == true ]]; then
+              body+=" The run's encrypted artifact \`fuzz-$target\` holds the log and any failing input, for 90 days."
             else
-              body+=" FUZZ_AGE_RECIPIENT is not set, so the run kept nothing."
+              body+=" The run kept nothing of it: its log says why."
             fi
             title="nightly-fuzz: the $target target fails"
             open=$(gh issue list --state open --label fuzz --search "\"$title\" in:title" \

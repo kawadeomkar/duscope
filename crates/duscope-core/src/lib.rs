@@ -27,4 +27,4 @@ pub mod rules;
 #[cfg(test)]
 mod schema_drift;
 
-pub use errors::CoreError;
+pub use errors::{CoreError, TimedOut};

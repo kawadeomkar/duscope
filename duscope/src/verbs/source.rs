@@ -13,7 +13,6 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
-use duscope_core::CoreError;
 use duscope_core::envelope::{Envelope, ExcludedEntry, ScanBlock, VolumeEntry, Warning};
 use duscope_core::index::{Index, IndexVolume, ScanId, index_path};
 use duscope_core::query::{
@@ -21,6 +20,7 @@ use duscope_core::query::{
     short_id, timegrammar,
 };
 use duscope_core::resolve::resolve_path;
+use duscope_core::{CoreError, TimedOut};
 use duscope_walk::Attrs;
 
 use super::scan::{self, Scanned};
@@ -974,8 +974,16 @@ pub fn core_failure(error: CoreError) -> Failure {
         }
         CoreError::SqlDenied(_) => Failure::new(Exit::Runtime, "sql_denied", error.to_string())
             .hint("Rerun duscope query with one SELECT of the tables duscope schema lists"),
-        CoreError::SqlTimeout(_) => Failure::new(Exit::Runtime, "sql_timeout", error.to_string())
-            .hint("Rerun duscope query with a narrower statement, or a --timeout up to 60"),
+        CoreError::SqlTimeout(TimedOut::Ran(_)) => {
+            Failure::new(Exit::Runtime, "sql_timeout", error.to_string())
+                .hint("Rerun duscope query with a narrower statement, or a --timeout up to 60")
+        }
+        // It waited for another statement, which no --timeout of its own
+        // shortens.
+        CoreError::SqlTimeout(TimedOut::Behind(_)) => {
+            Failure::new(Exit::Runtime, "sql_timeout", error.to_string())
+                .hint("Run the statement again once the earlier one has ended")
+        }
         CoreError::SqlInvalid(_) => Failure::new(Exit::Usage, "usage", error.to_string())
             .hint("Run duscope schema to list the tables and their columns"),
         CoreError::HandleInvalid(_) => {
@@ -1020,7 +1028,28 @@ pub fn core_failure(error: CoreError) -> Failure {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::volume_within;
+    use duscope_core::{CoreError, TimedOut};
+
+    use super::{core_failure, volume_within};
+
+    #[test]
+    fn p5_core_14_a_statement_that_never_ran_is_offered_no_timeout() {
+        let behind = core_failure(CoreError::SqlTimeout(TimedOut::Behind(5)));
+        assert_eq!(behind.code, "sql_timeout");
+        assert!(
+            behind.message.starts_with("the statement did not run: "),
+            "{}",
+            behind.message
+        );
+        assert_eq!(
+            behind.hint.as_deref(),
+            Some("Run the statement again once the earlier one has ended")
+        );
+        let ran = core_failure(CoreError::SqlTimeout(TimedOut::Ran(5)));
+        assert_eq!(ran.code, "sql_timeout");
+        assert_eq!(ran.message, "the statement ran past the 5 s --timeout");
+        assert!(ran.hint.unwrap().contains("--timeout"));
+    }
 
     /// A volume: its mount point, its device, and whether the scan entered
     /// it.

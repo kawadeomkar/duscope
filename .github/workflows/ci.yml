@@ -668,6 +668,11 @@ jobs:
           path: fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-none
           restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Build the target
+        # On its own, so that the log shows a build that fails.
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cd fuzz && cargo +"$(just --evaluate fuzz_toolchain)" fuzz build "$TARGET"
       - name: just fuzz ${{ matrix.target }} (60 s)
         # Its shell keeps the output out of the log, as nightly-fuzz.yml's does.
         id: fuzz
@@ -688,12 +693,15 @@ jobs:
           fi
           tar -czf - -C fuzz artifacts | age -r "$RECIPIENT" -o "$RUNNER_TEMP/fuzz-$TARGET.tar.gz.age"
       - name: Upload the encrypted bundle
+        id: upload
         if: ${{ failure() && steps.bundle.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-${{ matrix.target }}
           path: ${{ runner.temp }}/fuzz-${{ matrix.target }}.tar.gz.age
           if-no-files-found: error
+          # CONTRIBUTING.md's "Fuzzing" says how long a bundle lives.
+          retention-days: 90
 
   mcp-conformance:
     # rmcp's client, the conformance oracle (D36), against `duscope mcp` on

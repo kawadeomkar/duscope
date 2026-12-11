@@ -1,0 +1,2 @@
+!{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"fuzz","version":"0"}}}
+{"jsonrpc":"2.0","id":2,"method":"echo","params":{"a":1,"$serde_json::private::RawValue":"not JSON"}}

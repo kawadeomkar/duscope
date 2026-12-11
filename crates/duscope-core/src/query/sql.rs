@@ -15,10 +15,13 @@
 //! for one with, so that a row past n says the answer was truncated.
 //!
 //! Its answer comes by `--timeout`, or a moment after: a progress handler
-//! stops it at the deadline, the functions whose time grows with the product
-//! of their arguments' lengths are duscope's own and look at the clock
-//! themselves (`functions`), and the statement runs on a thread of its own,
-//! which the answer does not wait for past the deadline (`deadline`).
+//! stops it at the deadline wherever its program loops, the functions whose
+//! time grows with the product of their arguments' lengths are duscope's own
+//! and look at the clock themselves or do not start past it (`functions`),
+//! and the statement runs on a thread of its own, which the answer does not
+//! wait for past the deadline (`deadline`). What still runs then holds the
+//! memory it took until it ends: the next statement waits for it, and so
+//! does every call of `duscope mcp` ([`settled`]).
 //!
 //! Beside `SQLite`'s functions, `path(id)` is an entry's absolute path,
 //! `human_size(bytes)` a size as tables show it (`412.3 GiB`), and
@@ -40,12 +43,13 @@ use rusqlite::{Batch, Connection, ErrorCode, OpenFlags, Statement};
 
 use std::os::unix::ffi::OsStrExt;
 
-use self::deadline::{Clock, Late, Statements};
+pub use self::deadline::STATEMENT_THREAD;
+use self::deadline::{Clock, Late, Statements, Unanswered};
 use super::{TreeView, scaled};
-use crate::CoreError;
 use crate::envelope::{SqlResult, SqlValue};
 use crate::index::Index;
 use crate::index::reader::uri;
+use crate::{CoreError, TimedOut};
 
 mod deadline;
 mod functions;
@@ -225,6 +229,15 @@ pub struct SqlQuery<'a> {
 /// not ended.
 static STATEMENTS: Statements = Statements::new();
 
+/// Waits, until `until`, for the statements answered at their deadlines and
+/// still running: whether none is left. One still holds the memory it took,
+/// and the heap limit the sandbox sets is the process's: whatever else used
+/// `SQLite` beside it could run out, and read "out of memory" as a damaged
+/// index. So `duscope mcp` runs no call's verb until they have ended.
+pub fn settled(until: Instant) -> bool {
+    STATEMENTS.ended(until)
+}
+
 /// The rows `q.sql` returns from `index`, in the sandbox: by `q.timeout`,
 /// or a moment after.
 pub fn sql(index: &Index, q: &SqlQuery<'_>) -> Result<SqlResult, CoreError> {
@@ -250,7 +263,17 @@ pub fn sql(index: &Index, q: &SqlQuery<'_>) -> Result<SqlResult, CoreError> {
         .map_err(|e| {
             CoreError::SqlDenied(format!("query could not start the statement's thread: {e}"))
         })?
-        .unwrap_or(Err(CoreError::SqlTimeout(timeout.as_secs())))
+        .unwrap_or_else(|why| Err(timed_out(why, timeout)))
+}
+
+/// The error of a statement with no answer by its `timeout`: it ran past
+/// it, or never started.
+fn timed_out(why: Unanswered, timeout: Duration) -> CoreError {
+    let seconds = timeout.as_secs();
+    CoreError::SqlTimeout(match why {
+        Unanswered::Ran => TimedOut::Ran(seconds),
+        Unanswered::Behind => TimedOut::Behind(seconds),
+    })
 }
 
 /// [`sql`] on the index in `file`, stopped at `deadline` where it can be.
@@ -417,7 +440,8 @@ fn sandbox(file: &Path, deadline: Instant) -> Result<(Connection, Reader), CoreE
     // sort spilling to a file; only if that file fails and the sort moves
     // into memory may a save of several million files run out under the
     // limit. Raising the limit again would need `unsafe`, which this crate
-    // forbids.
+    // forbids. A statement that runs on after its answer holds what it took
+    // until it ends ([`settled`]).
     db.execute_batch(&format!(
         "PRAGMA temp_store = MEMORY; PRAGMA hard_heap_limit = {HEAP_LIMIT};"
     ))
@@ -753,7 +777,7 @@ fn failure(e: &rusqlite::Error, refused: &Mutex<Option<String>>, timeout: Durati
     }
     match code {
         Some(ErrorCode::AuthorizationForStatementDenied) => CoreError::SqlDenied(message),
-        Some(ErrorCode::OperationInterrupted) => CoreError::SqlTimeout(timeout.as_secs()),
+        Some(ErrorCode::OperationInterrupted) => timed_out(Unanswered::Ran, timeout),
         Some(ErrorCode::OutOfMemory) => memory(),
         Some(ErrorCode::TooBig) => CoreError::SqlDenied(format!(
             "a value passed the {VALUE_BYTES} bytes query allows"
