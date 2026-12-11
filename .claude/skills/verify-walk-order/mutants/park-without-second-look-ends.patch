@@ -1,0 +1,20 @@
+# park-without-second-look again, checked against WalkEnds itself: with
+# TLC's deadlock check off, the parked worker's hang must still fail the
+# temporal property that the walk always ends.
+# config: ends
+# tlc: -deadlock
+# expect: Temporal properties were violated
+--- Walk.tla
++++ Walk.tla
+@@ -243,9 +243,8 @@
+         goto W_park;                              \* None again
+     end if;
+ W_idle:
+-    idle[self] := TRUE;                           \* idle[idx].store(true)
+-    second := TRUE;
+-    goto W_injector;                              \* then find_job once more
++    idle[self] := TRUE;
++    goto W_park;
+ W_park:                                           \* parker.park()
+     await token[self];
+     token[self] := FALSE;

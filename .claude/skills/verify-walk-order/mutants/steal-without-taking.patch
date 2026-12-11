@@ -1,0 +1,17 @@
+# A steal hands out a peer's oldest job without taking it from the peer's
+# deque (as a pool would that is not crossbeam's): two workers read the
+# same directory, its batches reach the sink twice and the second arrives
+# after its DirClosed (ClosedLast); with a subdirectory in it, its entry
+# arrives twice (EntryOnce).
+# config: fast
+# expect: Invariant (ClosedLast|EntryOnce) is violated
+--- Walk.tla
++++ Walk.tla
+@@ -226,7 +226,6 @@
+ W_steal:                                          \* then each stealer's oldest, in order
+     if deque[ix] /= << >> then
+         job := Head(deque[ix]);
+-        deque[ix] := Tail(deque[ix]);
+         stolen := TRUE;
+         if second then
+             goto W_found;

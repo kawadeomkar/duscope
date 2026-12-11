@@ -1,0 +1,53 @@
+# Walk::run counts a job done before it runs it (pending.fetch_sub moved
+# above the match): the root's read takes pending to 0 at once, and
+# Event::Finished ends the walk before any of its batches.
+# config: fast
+# expect: Invariant Complete is violated
+--- Walk.tla
++++ Walk.tla
+@@ -260,11 +260,25 @@
+     else
+         goto W_run;
+     end if;
+-W_run:                                            \* Walk::run
++W_run:
+     if cancel then
+-        StopPool();                               \* cancelled: stop, no fetch_sub
++        StopPool();
+         goto W_loop;
+-    elsif job.kind = "stat" then                  \* Walk::stat: stat, adopt, send
++    elsif pending = 1 then
++        pending := 0;
++        goto W_early_fin;
++    else
++        pending := pending - 1;
++        goto W_dispatch;
++    end if;
++W_early_fin:
++    await ~chanOpen \/ Len(chan) < Cap;
++    if chanOpen then
++        chan := Append(chan, FinishedMsg);
++        finishedSent := finishedSent + 1;
++    end if;
++W_dispatch:
++    if job.kind = "stat" then                  \* Walk::stat: stat, adopt, send
+         cur := job.dir;
+         call Send(BatchMsg(job.dir, Chunks[job.dir][job.ci].stats[job.si], FALSE),
+                   ReadJobs(Chunks[job.dir][job.ci].stats[job.si]));
+@@ -355,14 +369,8 @@
+         StopPool();
+     end if;
+     goto W_pend;
+-W_pend:                                           \* run: pending.fetch_sub(1) == 1
+-    if pending = 1 then
+-        pending := 0;
+-        goto W_finished;
+-    else
+-        pending := pending - 1;
+-        goto W_loop;
+-    end if;
++W_pend:
++    goto W_loop;
+ W_finished:
+     await ~chanOpen \/ Len(chan) < Cap;           \* events.send(Event::Finished).ok()
+     if chanOpen then
