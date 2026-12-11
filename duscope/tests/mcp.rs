@@ -1859,7 +1859,7 @@ fn p5_sec_13_duscope_delete_plans_nothing_from_a_handle_on_a_scan_that_followed_
         call(
             id,
             "duscope_delete",
-            &json!({"items": [{"handle": handle, "expect_bytes": frees}], "dry_run": true}),
+            &json!({"items": [{"path": file, "handle": handle, "expect_bytes": frees}], "dry_run": true}),
         )
     };
     let mut flags = roots(&[&root]);
@@ -3238,7 +3238,11 @@ fn p5_mcp_02_a_failed_delete_past_the_budget_keeps_its_error() {
                 &["explain".into(), file.as_os_str().to_owned()],
             ))
             .unwrap();
-            json!({"handle": facts["result"]["handle"], "expect_bytes": 1})
+            json!({
+                "path": facts["query"]["path"],
+                "handle": facts["result"]["handle"],
+                "expect_bytes": 1,
+            })
         })
         .collect();
     let paths: Vec<String> = files
@@ -3345,6 +3349,7 @@ fn p5_mcp_02_a_failed_move_past_the_budget_keeps_its_count_and_error() {
             ))
             .unwrap();
             json!({
+                "path": facts["query"]["path"],
                 "handle": facts["result"]["handle"],
                 "expect_bytes": facts["result"]["freeable_now_bytes"],
             })

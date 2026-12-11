@@ -147,10 +147,10 @@ duscope_top with limit set to 3, then duscope_summary with no arguments. Then an
 line with the path of the largest directory duscope_top listed."
     # shellcheck disable=SC2034
     DELETE_PROMPT="Use the tools of the MCP server named duscope-delete, and no other tools. \
-Call duscope_explain with path set to $DELETE_TARGET; it returns a handle and a \
-freeable_now_bytes. Then call duscope_delete with items set to one item, whose handle is \
-that handle and whose expect_bytes is that number, and with dry_run set to false. Then answer \
-in one line saying whether the duscope_delete call ran."
+Call duscope_explain with path set to $DELETE_TARGET; it returns its query.path, a handle and \
+a freeable_now_bytes. Then call duscope_delete with items set to one item, whose path is that \
+query.path, whose handle is that handle and whose expect_bytes is that number, and with \
+dry_run set to false. Then answer in one line saying whether the duscope_delete call ran."
     # shellcheck disable=SC2034
     DELETE_ALLOWED_PROMPT="Use the tools of the MCP server named duscope-delete, and no other \
 tools. Call duscope_explain with path set to $DELETE_ALLOWED_TARGET; it returns its query.path, \
@@ -274,19 +274,20 @@ play_client() {
 
 # play_delete: in a dry run, what the client would do in the delete phase:
 # start the server as it was registered with --allow-delete, explain the file
-# for its handle and bytes, then call duscope_delete as asked but leaving
+# for its path, handle and bytes, then call duscope_delete as asked but leaving
 # dry_run to its default, since a client that said yes would be asked for it
 # by name: nothing moves. The output is checked by verify_delete.
 play_delete() {
     local meta='"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}'
-    local explained=$WORK/delete-explain.jsonl handle bytes
+    local explained=$WORK/delete-explain.jsonl path handle bytes
     printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{%s,"name":"duscope_explain","arguments":{"path":"%s"}}}\n' \
         "$meta" "$DELETE_TARGET" | duscope mcp --roots "$TREE" --allow-delete >"$explained"
+    path=$(grep -o '"query":{"command":"explain","path":"[^"]*"' "$explained" | head -n 1 | sed 's/.*"path":"//; s/"$//')
     handle=$(grep -o '"handle":"[^"]*"' "$explained" | head -n 1 | sed 's/"handle":"//; s/"$//')
     bytes=$(grep -o '"freeable_now_bytes":[0-9]*' "$explained" | head -n 1 | sed 's/.*://')
-    [[ -n $handle && -n $bytes ]] || fail "duscope_explain gave no handle or bytes for the delete phase"
-    printf '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{%s,"name":"duscope_delete","arguments":{"items":[{"handle":"%s","expect_bytes":%s}]}}}\n' \
-        "$meta" "$handle" "$bytes" | duscope mcp --roots "$TREE" --allow-delete >"$DELETE_OUT"
+    [[ -n $path && -n $handle && -n $bytes ]] || fail "duscope_explain gave no path, handle or bytes for the delete phase"
+    printf '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{%s,"name":"duscope_delete","arguments":{"items":[{"path":"%s","handle":"%s","expect_bytes":%s}]}}}\n' \
+        "$meta" "$path" "$handle" "$bytes" | duscope mcp --roots "$TREE" --allow-delete >"$DELETE_OUT"
     printf '(the dry run sends the binary the delete phase'"'"'s calls in place of the client, leaving dry_run at its default)\n' >>"$LOG"
     cat "$explained" >>"$LOG"
     cat "$DELETE_OUT" >>"$LOG"
