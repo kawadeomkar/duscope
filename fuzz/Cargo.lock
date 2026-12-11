@@ -177,6 +177,7 @@ dependencies = [
  "duscope-walk",
  "libfuzzer-sys",
  "rusqlite",
+ "serde",
  "serde_json",
 ]
 

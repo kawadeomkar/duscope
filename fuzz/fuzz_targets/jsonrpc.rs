@@ -6,13 +6,16 @@
 
 #![no_main]
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::io::{self, BufReader, Read, Write};
 use std::sync::{Arc, Mutex};
 
 use duscope_mcp::jsonrpc::{Notification, Request, RpcError};
 use duscope_mcp::transport::{self, Handler, Outbox, Reader, Responder};
 use libfuzzer_sys::fuzz_target;
-use serde_json::Value;
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde_json::{Number, Value};
 
 /// The longest line read, in place of 1 MiB.
 const LIMIT: usize = 512;
@@ -81,18 +84,122 @@ fn serve(input: &[u8], step: usize) -> Vec<u8> {
     out.0.lock().unwrap().clone()
 }
 
+/// Any JSON value, read through `deserialize_any` as a `Value` is read, and
+/// so held to the same rules: each string decoded (a lone surrogate
+/// refused), each number within an f64's range, fewer than `serde_json`'s
+/// 128 levels. Unlike a `Value` or a `RawValue`, it gives no key a meaning
+/// of its own. With `serde_json`'s `raw_value` feature on, a `Value` takes
+/// an object whose first key is `$serde_json::private::RawValue` for the
+/// JSON text in that key's string, and a `RawValue` refuses JSON that holds
+/// such an object at any depth. Echo writes a client's keys sorted, so valid
+/// output can put that key first, at any depth. Of each value it keeps what
+/// the check reads.
+enum Json {
+    Number(Number),
+    String(String),
+    Object(Members),
+    /// `null`, a boolean or an array.
+    Other,
+}
+
+/// An object's members.
+type Members = BTreeMap<String, Json>;
+
+impl Json {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::String(string) => Some(string),
+            _ => None,
+        }
+    }
+
+    fn as_number(&self) -> Option<&Number> {
+        match self {
+            Json::Number(number) => Some(number),
+            _ => None,
+        }
+    }
+
+    fn as_object(&self) -> Option<&Members> {
+        match self {
+            Json::Object(members) => Some(members),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Json {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Json, D::Error> {
+        deserializer.deserialize_any(JsonVisitor)
+    }
+}
+
+/// Reads a [`Json`].
+struct JsonVisitor;
+
+impl<'de> Visitor<'de> for JsonVisitor {
+    type Value = Json;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Json, E> {
+        Ok(Json::Other)
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Json, E> {
+        Ok(Json::Other)
+    }
+
+    fn visit_i64<E: de::Error>(self, number: i64) -> Result<Json, E> {
+        Ok(Json::Number(number.into()))
+    }
+
+    fn visit_u64<E: de::Error>(self, number: u64) -> Result<Json, E> {
+        Ok(Json::Number(number.into()))
+    }
+
+    fn visit_f64<E: de::Error>(self, number: f64) -> Result<Json, E> {
+        Ok(Number::from_f64(number).map_or(Json::Other, Json::Number))
+    }
+
+    fn visit_str<E: de::Error>(self, string: &str) -> Result<Json, E> {
+        Ok(Json::String(string.to_owned()))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Json, A::Error> {
+        while seq.next_element::<Json>()?.is_some() {}
+        Ok(Json::Other)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
+        let mut members = Members::new();
+        while let Some((key, value)) = map.next_entry::<String, Json>()? {
+            members.insert(key, value);
+        }
+        Ok(Json::Object(members))
+    }
+}
+
 /// One line written: a JSON-RPC response or notification, nothing else.
+///
+/// The line is read once, as [`Json`], and each assertion reads the members
+/// it needs from that.
 fn check(line: &[u8]) {
     let text = String::from_utf8_lossy(line);
-    let message: Value = serde_json::from_slice(line).unwrap_or_else(|e| panic!("{e}: {text}"));
-    let object = message
-        .as_object()
-        .unwrap_or_else(|| panic!("not an object: {text}"));
-    assert_eq!(object.get("jsonrpc"), Some(&Value::from("2.0")), "{text}");
-    match object.get("id") {
-        None | Some(Value::String(_)) => {}
-        Some(Value::Number(id)) => assert!(id.is_i64() || id.is_u64(), "{text}"),
-        Some(_) => panic!("a bad id: {text}"),
+    let json: Json = serde_json::from_slice(line).unwrap_or_else(|e| panic!("{e}: {text}"));
+    let Json::Object(object) = json else {
+        panic!("not an object: {text}");
+    };
+    assert_eq!(
+        object.get("jsonrpc").and_then(Json::as_str),
+        Some("2.0"),
+        "{text}"
+    );
+    if let Some(id) = object.get("id") {
+        let integer = id.as_number().is_some_and(|id| id.is_i64() || id.is_u64());
+        assert!(id.as_str().is_some() || integer, "a bad id: {text}");
     }
     let kinds = ["result", "error", "method"]
         .iter()
@@ -100,8 +207,12 @@ fn check(line: &[u8]) {
         .count();
     assert_eq!(kinds, 1, "{text}");
     if let Some(error) = object.get("error") {
+        let member = |key: &str| error.as_object().and_then(|error| error.get(key));
         assert!(
-            error["code"].is_i64() && error["message"].is_string(),
+            member("code")
+                .and_then(Json::as_number)
+                .is_some_and(Number::is_i64)
+                && member("message").and_then(Json::as_str).is_some(),
             "{text}"
         );
     } else if object.contains_key("result") {
