@@ -1538,9 +1538,40 @@ fn explained(env: &TestEnv, path: &Path) -> (String, u64) {
     )
 }
 
-/// The arguments of one item.
+/// The arguments of one item, which names the path its handle names.
 fn item(handle: &str, expect_bytes: u64) -> Value {
-    json!({"handle": handle, "expect_bytes": expect_bytes})
+    json!({"path": path_in(handle), "handle": handle, "expect_bytes": expect_bytes})
+}
+
+/// The path `handle` names, read from its payload (base64url, unpadded):
+/// 33 bytes of version, expiry, device, inode and size, the scan id after
+/// its length, the path, then a 32-byte signature; "/" for no handle.
+fn path_in(handle: &str) -> String {
+    let (mut bits, mut held, mut bytes) = (0u32, 0, Vec::new());
+    for c in handle.bytes() {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => return "/".to_owned(),
+        };
+        bits = (bits << 6) | u32::from(value);
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            bytes.push(u8::try_from(bits >> held).unwrap());
+            bits &= (1 << held) - 1;
+        }
+    }
+    let Some(&id) = bytes.get(33) else {
+        return "/".to_owned();
+    };
+    bytes
+        .get(34 + usize::from(id)..bytes.len().saturating_sub(32))
+        .and_then(|path| std::str::from_utf8(path).ok())
+        .map_or_else(|| "/".to_owned(), str::to_owned)
 }
 
 /// What a test expects a dry or refused run to leave: the three files where
@@ -1638,6 +1669,7 @@ fn p5_mcp_01_a_call_without_a_handle_is_refused() {
     for (lifecycle, version) in revisions() {
         let env = TestEnv::new();
         let root = delete_tree(&env);
+        let one = root.join("one.bin");
         let (results, _) = session(
             spawn(&env, &roots(&root, &["--allow-delete"]), &[]),
             lifecycle,
@@ -1647,13 +1679,13 @@ fn p5_mcp_01_a_call_without_a_handle_is_refused() {
                 let (_, no_handle) = call(
                     &client,
                     "duscope_delete",
-                    &json!({"items": [{"expect_bytes": 4096}]}),
+                    &json!({"items": [{"path": one, "expect_bytes": 4096}]}),
                 )
                 .await;
                 let (_, no_bytes) = call(
                     &client,
                     "duscope_delete",
-                    &json!({"items": [{"handle": "aGFuZGxl"}]}),
+                    &json!({"items": [{"path": one, "handle": "aGFuZGxl"}]}),
                 )
                 .await;
                 let (_, no_arguments) = call(&client, "duscope_delete", &json!({})).await;

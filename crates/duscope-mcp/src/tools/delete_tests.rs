@@ -50,24 +50,26 @@ fn checked(arguments: &Value) -> Option<String> {
 
 #[test]
 fn p5_mcp_01_handle_and_expect_bytes_are_mandatory_on_every_item() {
-    let good = json!({"handle": "aA0-_", "expect_bytes": 10});
+    let good = json!({"path": "/x", "handle": "aA0-_", "expect_bytes": 10});
     assert_eq!(checked(&json!({"items": [good]})), None);
     assert_eq!(
         checked(&json!({"items": [good, good], "dry_run": false})),
         None
     );
     // No items, no handle, or no expectation: refused before anything runs.
+    // Each item names its path, so that its one defect is what refuses it.
     assert!(checked(&json!({})).unwrap().contains("items is required"));
     for items in [
         json!([]),
-        json!([{"expect_bytes": 1}]),
-        json!([{"handle": "x"}]),
-        json!([{"handle": "x", "expect_bytes": -1}]),
-        json!([{"handle": "x", "expect_bytes": 1.5}]),
-        json!([{"handle": "not base64!", "expect_bytes": 1}]),
-        json!([{"handle": "", "expect_bytes": 1}]),
-        // Neither a path nor a way to say anything but the Trash.
-        json!([{"handle": "x", "expect_bytes": 1, "permanent": true}]),
+        json!([{"path": "/x", "expect_bytes": 1}]),
+        json!([{"path": "/x", "handle": "x"}]),
+        json!([{"path": "/x", "handle": "x", "expect_bytes": -1}]),
+        json!([{"path": "/x", "handle": "x", "expect_bytes": 1.5}]),
+        json!([{"path": "/x", "handle": "not base64!", "expect_bytes": 1}]),
+        json!([{"path": "/x", "handle": "", "expect_bytes": 1}]),
+        // No way to say anything but the Trash.
+        json!([{"path": "/x", "handle": "x", "expect_bytes": 1, "permanent": true}]),
+        // A path is no handle.
         json!([{"path": "/x", "expect_bytes": 1}]),
         json!(["x"]),
     ] {
@@ -110,8 +112,8 @@ fn p5_mcp_01_each_item_becomes_a_handle_and_its_expected_bytes() {
         command_line("duscope_delete", arguments, &root, &index_dir)
     };
     let items = json!([
-        {"handle": one, "expect_bytes": 4096},
-        {"handle": two, "expect_bytes": 8192},
+        {"path": root.join("one.bin"), "handle": one, "expect_bytes": 4096},
+        {"path": root.join("two.bin"), "handle": two, "expect_bytes": 8192},
     ]);
     let from = |h: &str| format!("--from={h}");
     let expect = |n: u64| format!("--expect-item-bytes={n}");
@@ -142,7 +144,7 @@ fn p5_mcp_01_each_item_becomes_a_handle_and_its_expected_bytes() {
     // A handle is verified before the command line is made, so one that
     // reads like a flag is refused as the handle it is not.
     let refusal = invocation_refusal(
-        &json!({"items": [{"handle": "--permanent", "expect_bytes": 1}]}),
+        &json!({"items": [{"path": "/x", "handle": "--permanent", "expect_bytes": 1}]}),
         &root,
         &index_dir,
     );
@@ -173,7 +175,13 @@ fn p5_mcp_01_a_handle_must_verify_and_its_path_lie_under_the_roots() {
     std::fs::write(root.join("sub/in.bin"), b"x").unwrap();
     std::fs::write(base.join("out.bin"), b"x").unwrap();
     let index_dir = env.index_dir();
-    let call = |handle: &str| json!({"items": [{"handle": handle, "expect_bytes": 1}]});
+    let call = |handle: &str| {
+        // Each item names the path its handle names.
+        let key = Key::open(&index_dir).unwrap();
+        let path = Handle::verify(&key, handle, duscope_core::query::clock::now())
+            .map_or_else(|_| "/".to_owned(), |p| String::from_utf8(p.path).unwrap());
+        json!({"items": [{"path": path, "handle": handle, "expect_bytes": 1}]})
+    };
     let refused = |handle: &str| invocation_refusal(&call(handle), &root, &index_dir);
 
     // A path outside the roots, from a handle this server's key signed.

@@ -528,7 +528,7 @@ fn p5_sec_07_no_handle_names_or_identifies_an_object_outside() {
             roots: &roots,
             index_dir: &index_dir,
         };
-        let delete = json!({"items": [{"handle": token, "expect_bytes": 4096}]});
+        let delete = json!({"items": [{"path": file, "handle": token, "expect_bytes": 4096}]});
         tree.swap();
         let refused = tool("duscope_delete")
             .invocation(delete.as_object().unwrap(), &context)
@@ -849,7 +849,7 @@ fn p5_sec_07_a_delete_plan_that_cannot_hold_a_directory_says_why() {
         &env,
         &roots,
         "duscope_delete",
-        &json!({"items": [{"handle": token, "expect_bytes": bytes}], "dry_run": true}),
+        &json!({"items": [{"path": dir, "handle": token, "expect_bytes": bytes}], "dry_run": true}),
     );
     let (ok, reply) = run_bound(&env, &roots, &delete);
     mode(0o755);

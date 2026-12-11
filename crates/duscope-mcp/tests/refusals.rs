@@ -277,7 +277,11 @@ fn p5_sec_08_a_handles_item_outside_the_roots_is_refused_as_named_whatever_is_th
     let explained: Value = serde_json::from_slice(&out.stdout).unwrap();
     let handle = explained["result"]["handle"].as_str().unwrap().to_owned();
     let frees = explained["result"]["freeable_now_bytes"].as_u64().unwrap();
-    let arguments = json!({"items": [{"handle": handle, "expect_bytes": frees}]});
+    let arguments = json!({"items": [{
+        "path": explained["query"]["path"],
+        "handle": handle,
+        "expect_bytes": frees,
+    }]});
     // After the handle was issued, the item's folder moved out of the
     // roots, and a link took its place: to where it went, then to where
     // nothing is.
