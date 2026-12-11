@@ -53,6 +53,9 @@
 //!   counters are kept by (`-v`).
 //! - Each worker calls `started` as it begins, before its first job, for the
 //!   provider's setup of its thread (a `QoS` class on macOS).
+//! - A `SeqCst` fence on each side of the idle handshake, in `wake_worker` and
+//!   in `worker_loop` after a worker's `idle` store, so a worker going idle
+//!   and a producer waking one cannot both miss each other.
 
 use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 use crossbeam_utils::sync::{Parker, Unparker};
@@ -60,7 +63,7 @@ use std::{
     io,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
+        atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering, fence},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
     thread::{self, Scope, ScopedJoinHandle},
@@ -92,9 +95,15 @@ pub(crate) struct Pool<'scope, Job, Event> {
 impl<Job, Event> PoolShared<Job, Event> {
     /// Wake one worker that has announced it is idle.
     fn wake_worker(&self) {
+        // duscope: pairs with the fence in `worker_loop` after a worker's `idle` store. Without
+        // both, a worker can miss the job just queued while this side misses its flag, and a lost
+        // wake-up after `inject` hangs the walk.
+        fence(AtomicOrdering::SeqCst);
         let len = self.idle.len();
-        // This cursor only distributes scan starting points, so relaxed races affect fairness, not
-        // correctness; the compare-exchange below exclusively claims the worker to wake.
+        // The cursor only distributes scan starting points, so its relaxed races affect fairness,
+        // not correctness; the compare-exchange below exclusively claims the worker to wake.
+        // duscope: that the compare-exchange sees a worker whose second look missed the job rests
+        // on the fence above and its pair in `worker_loop`.
         let start = self.next_wake.fetch_add(1, AtomicOrdering::Relaxed) % len;
         for offset in 0..len {
             let idx = (start + offset) % len;
@@ -188,6 +197,10 @@ fn worker_loop<Job, Event, Run>(
             found
         } else {
             shared.idle[idx].store(true, AtomicOrdering::Release);
+            // duscope: pairs with the fence in `wake_worker`. Without both, this look can miss a
+            // job just queued while its producer misses this flag, and a lost wake-up after
+            // `inject` hangs the walk.
+            fence(AtomicOrdering::SeqCst);
             let Some(found) = find_job(worker, shared) else {
                 parker.park();
                 shared.idle[idx].store(false, AtomicOrdering::Release);

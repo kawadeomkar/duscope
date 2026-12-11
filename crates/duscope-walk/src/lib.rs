@@ -1296,7 +1296,11 @@ pub fn walk_with<P: Provider + ?Sized>(
         provider,
         opts,
         pending: AtomicUsize::new(1),
+        #[cfg(not(test))]
         next_dir: AtomicU32::new(1),
+        // A test starts the ids near their end, to run out of them.
+        #[cfg(test)]
+        next_dir: AtomicU32::new(tests::FIRST_DIR.get()),
         out_of_ids: AtomicBool::new(false),
         root_mnt_id,
         mounts: Mutex::new(HashMap::from([(
@@ -1337,7 +1341,11 @@ pub fn walk_with<P: Provider + ?Sized>(
         }
         // A walk cancelled as it finished is cancelled: Ctrl-C during the
         // last directory still stops the command.
-        let finished = finished && !opts.cancel.load(Ordering::Relaxed);
+        // A walk that ran out of ids has dropped a directory's batch, even
+        // if `Finished` came.
+        let finished = finished
+            && !opts.cancel.load(Ordering::Relaxed)
+            && !state.out_of_ids.load(Ordering::Relaxed);
         if finished {
             summary.clones_unavailable = opts.clones && provider.clones_unavailable(opts);
             state.report_counters(&mut summary);
