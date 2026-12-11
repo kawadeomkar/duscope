@@ -640,6 +640,178 @@ fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
+/// What the image tests say when fseventsd answers for an image's device
+/// with a history the image does not record: the likely cause, and the
+/// remedy.
+const RETAINED: &str = "fseventsd answers with a history this volume does not record (most \
+                        likely one fseventsd kept from an earlier volume); reboot, or `sudo \
+                        killall fseventsd`, and run the test again";
+
+/// What they say when fseventsd answers with a history for an image it
+/// should keep none of.
+const KEPT: &str = "fseventsd keeps no history of a volume attached so (most likely it kept \
+                    this answer from an earlier volume); reboot, or `sudo killall fseventsd`, \
+                    and run the test again";
+
+/// The UUID of the history the volume mounted at `mount` holds of itself,
+/// as fseventsd writes it on the volume (`.fseventsd/fseventsd-uuid`),
+/// spelled as [`volume_uuid`] spells one.
+fn uuid_on_volume(mount: &Path) -> std::io::Result<String> {
+    let text = fs::read_to_string(mount.join(".fseventsd/fseventsd-uuid"))?;
+    Ok(text
+        .trim_matches(|c: char| c.is_whitespace() || c == '\0')
+        .to_uppercase())
+}
+
+/// The UUID of the history of the image attached, browsable, at `mount`
+/// on `dev`, once fseventsd answers for the device with the history the
+/// volume holds of itself ([`judge`]).
+fn own_history(mount: &Path, dev: u64) -> String {
+    let deadline = Instant::now() + REPLAY_TIMEOUT;
+    loop {
+        let found = volume_uuid(dev);
+        let own = uuid_on_volume(mount);
+        let past = Instant::now() > deadline;
+        match judge(mount, dev, &own, found.as_deref(), past) {
+            Ok(Some(uuid)) => {
+                if let Err(e) = own {
+                    eprintln!(
+                        "the history of the image at {} is not checked against fseventsd's \
+                         answer: {e}",
+                        mount.display()
+                    );
+                }
+                return uuid;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(failure) => panic!("{failure}"),
+        }
+    }
+}
+
+/// What one look at an image's history comes to: the UUID to go on with,
+/// `None` to look again, or why the test fails. `own` is the UUID the
+/// volume at `mount` holds of itself, `found` the one fseventsd answers
+/// for `dev` with, and `past` whether the replay's timeout has passed.
+///
+/// fseventsd can answer for a device with the history of a volume detached
+/// from it earlier, an image of another test or run: for a moment, until
+/// it opens the new volume's own, or for good. Still so once the timeout
+/// has passed, the test fails naming that state, not as though duscope's
+/// check were wrong. Where the volume's own UUID cannot be read,
+/// fseventsd's answer is taken as it is.
+fn judge(
+    mount: &Path,
+    dev: u64,
+    own: &std::io::Result<String>,
+    found: Option<&str>,
+    past: bool,
+) -> Result<Option<String>, String> {
+    match (own, found) {
+        (Ok(own), Some(found)) if own == found => Ok(Some(own.clone())),
+        (Err(e), Some(found)) if e.kind() != std::io::ErrorKind::NotFound || past => {
+            Ok(Some(found.to_owned()))
+        }
+        _ if !past => Ok(None),
+        (Ok(own), Some(found)) => Err(format!(
+            "fseventsd answers for device {dev} with the history {found}; the image at {} \
+             records {own}. {RETAINED}",
+            mount.display()
+        )),
+        _ => Err(format!(
+            "waited too long for the image's FSEvents history: fseventsd keeps none of \
+             device {dev} {REPLAY_TIMEOUT:?} after the image was attached at {}",
+            mount.display()
+        )),
+    }
+}
+
+/// Waits until fseventsd answers for `dev` with no history, as it does for
+/// an image it keeps none of (`why`: attached with `-nobrowse`, or with
+/// logging off). A history it still answers with once the replay's
+/// timeout has passed is one it kept from earlier, and the test fails
+/// naming that state ([`retained`]).
+fn no_history(dev: u64, why: &str) {
+    let deadline = Instant::now() + REPLAY_TIMEOUT;
+    while let Some(found) = volume_uuid(dev) {
+        assert!(Instant::now() < deadline, "{}", retained(why, dev, &found));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Why an image fseventsd should keep no history of (`why`) fails while
+/// fseventsd still answers for its device `dev` with the history `found`.
+fn retained(why: &str, dev: u64, found: &str) -> String {
+    format!(
+        "{why}: fseventsd still answers for device {dev} with the history {found} \
+         {REPLAY_TIMEOUT:?} after the image was attached, but {KEPT}"
+    )
+}
+
+/// The image tests tell the Mac's state from a defect in duscope: a
+/// history fseventsd kept of a volume detached earlier fails them with a
+/// message naming it and the remedy, where a history of the image's own,
+/// or one that turns into it within the timeout, lets them go on.
+#[test]
+fn p5_test_05_a_history_fseventsd_kept_from_an_earlier_volume_is_named() {
+    let mount = Path::new("/t/image/mnt");
+    let own = "8332A5A0-3024-4BB2-AB99-D8AB8FC0AECC";
+    let stale = "0B2B6B0E-1D4C-4E0A-9C55-6C1D2D3E4F50";
+    let ok = |uuid: &str| -> std::io::Result<String> { Ok(uuid.to_owned()) };
+    // The image's own history: go on with it.
+    for past in [false, true] {
+        assert_eq!(
+            judge(mount, 7, &ok(own), Some(own), past),
+            Ok(Some(own.to_owned()))
+        );
+    }
+    // An earlier volume's, or none yet: look again until the timeout.
+    assert_eq!(judge(mount, 7, &ok(own), Some(stale), false), Ok(None));
+    assert_eq!(judge(mount, 7, &ok(own), None, false), Ok(None));
+    // An earlier volume's after it: the likely cause, and the remedy.
+    let failure = judge(mount, 7, &ok(own), Some(stale), true).unwrap_err();
+    for part in [
+        format!("fseventsd answers for device 7 with the history {stale}"),
+        format!("the image at /t/image/mnt records {own}"),
+        "a history this volume does not record (most likely one fseventsd kept from an \
+         earlier volume)"
+            .to_owned(),
+        "reboot, or `sudo killall fseventsd`".to_owned(),
+    ] {
+        assert!(failure.contains(&part), "{failure}");
+    }
+    // None after it: no history kept of the image, as the test found it
+    // before.
+    let failure = judge(mount, 7, &ok(own), None, true).unwrap_err();
+    assert!(failure.starts_with("waited too long for the image's FSEvents history"));
+    // The volume's own unreadable: fseventsd's answer, as it is; not yet
+    // written: look again until the timeout.
+    let denied = || Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+    let absent = || Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+    assert_eq!(
+        judge(mount, 7, &denied(), Some(stale), false),
+        Ok(Some(stale.to_owned()))
+    );
+    assert_eq!(judge(mount, 7, &absent(), Some(stale), false), Ok(None));
+    assert_eq!(
+        judge(mount, 7, &absent(), Some(stale), true),
+        Ok(Some(stale.to_owned()))
+    );
+    // A history answered for an image fseventsd keeps none of.
+    let failure = retained("no history under -nobrowse", 7, stale);
+    assert!(
+        failure.starts_with(&format!(
+            "no history under -nobrowse: fseventsd still answers for device 7 with the \
+             history {stale}"
+        )),
+        "{failure}"
+    );
+    assert!(
+        failure.contains("reboot, or `sudo killall fseventsd`"),
+        "{failure}"
+    );
+}
+
 /// The `no_log` check against fseventsd itself: an image keeps a history,
 /// and once `.fseventsd/no_log` is written and the image attached again it
 /// keeps none, which the replay names `fsevents_disabled`.
@@ -670,9 +842,7 @@ fn p5_walk_01_macos_no_log_on_an_image_gives_fsevents_disabled() {
     env.hdiutil(&[&"attach", &"-mountpoint", &mount, &image]);
     let detach = Detach(&env, mount.clone());
     let dev = locate(&mount).unwrap().dev;
-    wait_for("the image's FSEvents history", || {
-        volume_uuid(dev).is_some()
-    });
+    own_history(&mount, dev);
     fs::create_dir(mount.join("dir")).unwrap();
     let volume = volumes(&mount).remove(0);
     let marked = volume.fsevents.expect("the walk marks the image's volume");
@@ -694,7 +864,7 @@ fn p5_walk_01_macos_no_log_on_an_image_gives_fsevents_disabled() {
     env.hdiutil(&[&"detach", &"-force", &mount]);
     env.hdiutil(&[&"attach", &"-mountpoint", &mount, &image]);
     let dev = locate(&mount).unwrap().dev;
-    assert_eq!(volume_uuid(dev), None, "a volume with logging off");
+    no_history(dev, "a volume with logging off");
     let error = replay(dev, &marked, &mount, REPLAY_TIMEOUT).unwrap_err();
     assert!(matches!(error, FsEventsError::Disabled { .. }), "{error}");
     assert_eq!(
@@ -737,9 +907,7 @@ fn p5_walk_01_macos_a_remount_since_the_mark_voids_a_replay_below_the_root() {
     env.hdiutil(&[&"attach", &"-mountpoint", &mount, &image]);
     let detach = Detach(&env, mount.clone());
     let dev = locate(&mount).unwrap().dev;
-    wait_for("the image's FSEvents history", || {
-        volume_uuid(dev).is_some()
-    });
+    own_history(&mount, dev);
     let deep = mount.join("sub/deep");
     fs::create_dir_all(&deep).unwrap();
     let volume = volumes(&mount).remove(0);
@@ -754,19 +922,12 @@ fn p5_walk_01_macos_a_remount_since_the_mark_voids_a_replay_below_the_root() {
     env.hdiutil(&[&"detach", &"-force", &mount]);
     env.hdiutil(&[&"attach", &"-nobrowse", &"-mountpoint", &mount, &image]);
     let dev = locate(&mount).unwrap().dev;
-    assert_eq!(volume_uuid(dev), None, "no history under -nobrowse");
+    no_history(dev, "no history under -nobrowse");
     fs::write(deep.join("offline"), b"bytes").unwrap();
     env.hdiutil(&[&"detach", &"-force", &mount]);
     env.hdiutil(&[&"attach", &"-mountpoint", &mount, &image]);
     let dev = locate(&mount).unwrap().dev;
-    wait_for("the image's FSEvents history", || {
-        volume_uuid(dev).is_some()
-    });
-    assert_eq!(
-        volume_uuid(dev).as_ref(),
-        Some(&marked.uuid),
-        "the same history"
-    );
+    assert_eq!(own_history(&mount, dev), marked.uuid, "the same history");
     // The replay of the mount point sees the remount once fseventsd has
     // numbered it; the replay of the directory below must see it too.
     wait_for("the remount in the history", || {
