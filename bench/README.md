@@ -614,6 +614,10 @@ status 1 means something could not be measured.
 `nightly-bench.yml` runs it on T2 and T3 on each bench runner after the index measurements and
 publishes the file to `bench-results` beside the others. `--note` keeps free text in the result
 file; `--tree-path` measures a tree that is already there, read-only and neither built nor verified.
+`results/redraw-macos-arm64.json` is the measurement v0.4.0's viewer was released on: the nightly's
+own command, `bench/run.sh redraw --trees T2`, run on bench-macos's machine (an Apple M5 Pro, its
+scheduled runs paused) on 2026-11-16 at 0065d7a2, 30 rounds at 120×40. The navigation frames' p95
+is 2.421 ms, none of them over 16 ms, and the slowest recompute 407 ms, under its 1,000.
 `results/redraw-macos-arm64-provisional.json` is one such run, on an Apple M5 Pro against a
 read-only `bench/.trees/T2`, kept until the first nightly number exists; it is provisional and
 macOS-local, and it is not the nightly result. It was measured before the frames were split and is
@@ -1014,5 +1018,6 @@ the result file.
 | `sweep.py` | the thread sweep and the rule that sets a platform's default thread count |
 | `nfs.py` | what a scan of an NFS mount asks the server for, and the network-stats decision gate; `duscope/tests/nfs_bench.rs` tests it |
 | `results/clone-attributes-macos.json` | P1-BENCH-02's measurement and the `--clones` and `PRIVATESIZE` decisions |
+| `results/redraw-macos-arm64.json` | the redraw measurement of v0.4.0's release: the nightly's command on bench-macos's machine, 2026-11-16 |
 | `results/redraw-macos-arm64-provisional.json` | P4-TEST-01's provisional macOS-local redraw number, until the nightly measures it |
 | `results/allocator.json` | P1-BENCH-03's measurement: mimalloc on the musl builds, the system allocator on macOS |

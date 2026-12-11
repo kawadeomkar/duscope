@@ -10,6 +10,22 @@ change adds a fragment, `changelog.d/<ID>.md`, in the format given in
 `scripts/changelog.py` assembles the fragments into the version's dated section
 and deletes them.
 
+## [0.4.0] - 2026-12-11
+
+### Changed
+
+- `rescan` with neither `--full` nor `--incremental` reads the whole tree where that is predicted cheaper than replaying the volume's FSEvents history (macOS), and says so with `fallback_reason: replay_slower`. A replay costs what the volume's history since the saved scan costs, about a second at the least whatever changed, where a warm walk costs about 3.5 µs an entry, so a saved scan of fewer than about 300,000 entries is read whole; a replay that runs past twice the saved scan's own duration is given up for the walk, with the same reason. Both read the tree exactly; `--incremental` replays whatever it costs, and `--full` reads the whole tree, as before.
+- On macOS the scan's worker threads ask for the user-initiated QoS class, so a scan started from a context that lowers it, such as a background job or a command another app runs, is no longer held to the efficiency cores, where a scan can take three times as long.
+
+### Fixed
+
+- `query --sql` and `duscope_query` answer `sql_timeout` by the statement's deadline, or a quarter of a second after it, whatever the statement is doing. SQLite cannot stop one function's call, so a single `ltrim` or `instr` of long text could run for seconds or minutes past it, and over MCP every later call waited.
+- Under `duscope mcp`, a statement can still run on after its answer for several minutes, about seven on a recent Mac and more on slower hardware, and no later call's verb runs until it has ended, since they share SQLite's memory limit: each call waits for it within its own deadline, and one still waiting then, even a scan, is answered `deadline_exceeded`, saying it did not run.
+- Any number of statements in one `--sql` is refused with `sql_denied`, as two are. Several thousand of them ended `duscope mcp`.
+- Past `duscope_query`'s deadline, the `deadline_exceeded` error's hint no longer says that no deadline applies to `duscope query` in a terminal, where `--timeout` gives a statement up to 60 seconds.
+- A scan's worker threads now always see the work queued as they go idle, where a compiler or processor could have let every worker miss the scan's first directory, and the scan then waited until Ctrl-C.
+- A scan of a tree with more than 4,294,967,295 directories, more than duscope can number, now fails with its error, where it could report success with a directory's entries missing.
+
 ## [0.3.0] - 2026-11-20
 
 ### Added
