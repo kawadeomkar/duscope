@@ -1558,7 +1558,7 @@ fn p5_core_14_many_statements_are_refused_and_the_server_lives() {
 /// The calls behind it are answered too: hours of `ltrim` end at its
 /// deadline.
 #[test]
-fn p5_core_14_a_statement_that_never_looks_at_the_clock_holds_up_no_call() {
+fn p5_core_14_a_statement_of_hours_ends_at_its_deadline_and_holds_up_no_call() {
     let env = TestEnv::new();
     let (home, _) = saved_home(&env);
     // `printf` alone makes the longest value on macOS only.
@@ -1596,6 +1596,105 @@ fn p5_core_14_past_the_calls_deadline_the_hint_names_the_statements_own() {
         error["hint"],
         "Call duscope_query again with a narrower statement, or run duscope query in a terminal, \
          where --timeout gives a statement up to 60 s"
+    );
+}
+
+/// A statement that runs on long after its answer at its 5 s deadline (24 s
+/// in all in a debug build on arm64 macOS), holding about `mb` MB of
+/// `SQLite`'s 256 MiB meanwhile.
+fn left_running(mb: u32) -> String {
+    let n = 50_000;
+    let blob = |pair: &str| {
+        format!(
+            "CAST(x'ec' || x'{:08x}' || CAST(replace(printf('%.*c', {n}, 'q'), 'q', x'{pair}') \
+             AS BLOB) AS BLOB)",
+            3 * n
+        )
+    };
+    format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {mb}), \
+         big(v) AS MATERIALIZED (SELECT printf('%.*c', 999000, 'x') || i FROM n), \
+         t(a, b) AS MATERIALIZED (SELECT {}, {}) \
+         SELECT (SELECT count(*) FROM big), length(jsonb_patch(a, b)) FROM t",
+        blob("176100"),
+        blob("177a00"),
+    )
+}
+
+/// A statement answered at its deadline runs on, holding `SQLite`'s memory,
+/// whose limit is the process's: the calls behind it wait for it to end,
+/// within their own deadlines, and never meet it running. A statement
+/// behind it finds it ended (without the wait, it waits its own 5 s for it
+/// and is refused); a save behind it has its memory (without the wait, it
+/// fails "out of memory" once the statement leaves less than it sorts).
+#[test]
+fn p5_core_14_a_call_behind_a_statement_still_running_waits_for_its_memory() {
+    let env = TestEnv::new();
+    let (home, _) = saved_home(&env);
+    let many = env.work_dir().canonicalize().unwrap().join("many");
+    for d in 0..100 {
+        let dir = many.join(format!("d{d}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in 0..300 {
+            std::fs::write(dir.join(format!("f{f}")), b"").unwrap();
+        }
+    }
+    let served = serve(
+        &env,
+        &roots(&[&home, &many]),
+        &[
+            call(
+                1,
+                "duscope_query",
+                &json!({"sql": left_running(205), "path": home}),
+            ),
+            call(2, "duscope_scan", &json!({"root": many})),
+            call(3, "duscope_caches", &json!({"path": many})),
+            call(
+                4,
+                "duscope_query",
+                &json!({"sql": "SELECT 1 AS one", "path": home}),
+            ),
+        ],
+    );
+    let error = &served.result(1)["structuredContent"]["error"];
+    assert_eq!(error["code"], "sql_timeout", "{error}");
+    for id in 2..=4 {
+        let result = served.result(id);
+        assert_eq!(result["isError"], false, "{result}");
+    }
+}
+
+/// One still waiting for it at its deadline never runs, and is told why.
+#[test]
+fn p5_core_14_a_call_out_of_time_behind_a_statement_still_running_is_told_it_did_not_run() {
+    let env = TestEnv::new();
+    let (home, _) = saved_home(&env);
+    let served = serve_with_env(
+        &env,
+        &[("DUSCOPE_TEST_MCP_DEADLINE_MS", "1000")],
+        &roots(&[&home]),
+        &[
+            call(
+                1,
+                "duscope_query",
+                &json!({"sql": left_running(1), "path": home}),
+            ),
+            call(2, "duscope_scans", &json!({})),
+        ],
+    );
+    let error = &served.result(1)["structuredContent"]["error"];
+    assert_eq!(error["code"], "deadline_exceeded", "{error}");
+    let error = &served.result(2)["structuredContent"]["error"];
+    assert_eq!(error["code"], "deadline_exceeded", "{error}");
+    assert_eq!(
+        error["message"],
+        "duscope_scans did not run by its deadline of 1 second: a statement an earlier \
+         duscope_query call left running had not ended"
+    );
+    assert_eq!(
+        error["hint"],
+        "Call duscope_scans again once that statement has ended, which can take minutes"
     );
 }
 

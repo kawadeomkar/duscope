@@ -81,9 +81,9 @@ pub enum CoreError {
     /// tables through the functions it allows, or past one of its limits.
     #[error("{0}")]
     SqlDenied(String),
-    /// `query --sql` ran past its `--timeout`, in seconds.
-    #[error("the statement ran past the {0} s --timeout")]
-    SqlTimeout(u64),
+    /// `query --sql` had no answer by its `--timeout`.
+    #[error("{0}")]
+    SqlTimeout(TimedOut),
     /// `query --sql` was given a statement `SQLite` cannot prepare.
     #[error("{0}")]
     SqlInvalid(String),
@@ -131,4 +131,19 @@ pub enum CoreError {
     /// directory, so none is read or written there.
     #[error("{0} is a symbolic link, not the index directory's own folder of saved scans")]
     LinkedScans(String),
+}
+
+/// Why `query --sql` had no answer by its `--timeout`, of so many seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TimedOut {
+    /// The statement ran past it.
+    #[error("the statement ran past the {0} s --timeout")]
+    Ran(u64),
+    /// The statement never started: one answered earlier, at its own
+    /// deadline, was still ending by then.
+    #[error(
+        "the statement did not run: an earlier statement, answered at its own deadline, was \
+         still ending at this one's {0} s --timeout"
+    )]
+    Behind(u64),
 }

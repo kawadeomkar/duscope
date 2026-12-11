@@ -28,6 +28,15 @@
 //!   saved scan read the file system. `duscope_query`'s statement has the sandbox's own 5-second
 //!   deadline, which its verb answers `sql_timeout`, as the command line
 //!   does; the 30 seconds stand behind it.
+//! - **A statement still running.** A `duscope_query` statement answered at
+//!   its deadline can run on after that, for up to minutes, holding the
+//!   memory it took, and `SQLite`'s memory limit is the process's, shared
+//!   by every verb. So a call's verb runs only once that statement has
+//!   ended ([`Runner::settled`]), and the call waits for it within its own
+//!   deadline: one still waiting then is answered `deadline_exceeded`,
+//!   saying it did not run, and never runs. A waiting call stops waiting as
+//!   a running call stops: when it is cancelled, past its deadline, or its
+//!   client has gone.
 //! - **Cancellation.** `notifications/cancelled` naming a queued call takes
 //!   it out of the queue; naming the running call, it sets the same flag,
 //!   which `SIGINT` sets for a scan run from a shell. Either way the request
@@ -55,7 +64,8 @@
 //! unless it is past it already, and each call still queued find their
 //! call stopped when they reach it, act on nothing, and are answered with
 //! what their verbs did; a call that never reaches one, a dry run or a
-//! read, is answered as before.
+//! read, is answered as before. A call waiting for a statement still
+//! running waits on, within its deadline, as a running call runs on.
 //!
 //! Once a write to the client has failed, from any thread, nothing more
 //! can reach it: the worker starts no request still queued, dropping
@@ -81,7 +91,9 @@
 //! The binary's panic hook calls [`answer_before_abort`] first, in that build
 //! alone. The running call is stopped, unless it is past its point of no
 //! return, and answered `-32603`, which says, for a call past that point,
-//! that some of what it asked for may be done; then each request queued
+//! that some of what it asked for may be done, and says whose the panic
+//! was: its verb's, the server's, or that of a statement an earlier call
+//! left running while the call waited for it; then each request queued
 //! behind it is answered in order, one the reader answered with that answer
 //! and a call `-32603`, since it never runs. The hook waits on no lock for
 //! more than a moment, since the thread that panicked may hold it: a response
@@ -101,7 +113,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, Weak
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use duscope_core::query::sql::MAX_TIMEOUT;
+use duscope_core::query::sql::{MAX_TIMEOUT, STATEMENT_THREAD};
 use log::{debug, info, warn};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
@@ -111,7 +123,7 @@ use crate::jsonrpc::{self, Id, Request, RpcError};
 use crate::progress::{self, PROGRESS, PROGRESS_EVERY, Reporter};
 use crate::roots::Refusal;
 use crate::server::{self, Revision, Tools};
-use crate::tools::{CallResult, Context, Prepared};
+use crate::tools::{CallResult, Context, Prepared, Runner};
 use crate::transport::{Responder, lock_briefly};
 
 /// How long a tool call may run unless its tool says otherwise: 30 seconds.
@@ -149,6 +161,10 @@ pub const CALL_THREAD: &str = "duscope-mcp-call";
 /// The shortest progress interval: a shorter one would keep the worker
 /// spinning.
 const MIN_PROGRESS_EVERY: Duration = Duration::from_millis(1);
+
+/// How often a call waiting for what an earlier call left running looks
+/// whether it was stopped.
+const SETTLE_EVERY: Duration = Duration::from_millis(10);
 
 /// When a running call reports its progress, and how long a call may run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +210,15 @@ const RUNNING: u8 = 0;
 const COMMITTED: u8 = 1;
 /// A call cancelled, past its deadline, or whose client has gone.
 const STOPPED: u8 = 2;
+
+/// A call whose verb has yet to begin.
+const READY: u8 = 0;
+/// A call whose verb waits for what an earlier call left running.
+const WAITING: u8 = 1;
+/// A call whose verb has begun.
+const BEGUN: u8 = 2;
+/// A call whose verb never runs: its deadline came while it waited.
+const NEVER: u8 = 3;
 
 impl CallSignals {
     /// Claims the call's point of no return, for a verb about to change
@@ -307,6 +332,11 @@ struct Call {
     /// `None` once the call is answered, or abandoned for a cancellation.
     responder: Mutex<Option<Responder>>,
     signals: CallSignals,
+    /// Where the call's verb stands: [`READY`], [`WAITING`], [`BEGUN`] or
+    /// [`NEVER`], each change claimed by one compare-and-swap, so that a
+    /// verb that begins as its deadline comes is told it ran, and one that
+    /// waited all the while, that it did not.
+    verb: AtomicU8,
 }
 
 impl Call {
@@ -317,6 +347,40 @@ impl Call {
     /// Whether the call still owes a response.
     fn is_open(&self) -> bool {
         self.responder().is_some()
+    }
+
+    /// The call's verb waits for what an earlier call left running.
+    fn waits(&self) {
+        // Only the call's own thread leaves READY.
+        let _ = self
+            .verb
+            .compare_exchange(READY, WAITING, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// Claims the start of the call's verb: whether it may begin, which it
+    /// may unless its deadline came first while it waited
+    /// ([`Call::never_ran`]).
+    fn begin(&self) -> bool {
+        [READY, WAITING].into_iter().any(|from| {
+            self.verb
+                .compare_exchange(from, BEGUN, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        })
+    }
+
+    /// For the call's deadline: whether its verb waited for what an earlier
+    /// call left running all the while, and now never runs. One that began
+    /// first ran, and one that found nothing to wait for is told it ran
+    /// past its deadline, as before.
+    fn never_ran(&self) -> bool {
+        self.verb
+            .compare_exchange(WAITING, NEVER, Ordering::AcqRel, Ordering::Acquire)
+            .map_or_else(|now| now == NEVER, |_| true)
+    }
+
+    /// Whether the call's verb has begun.
+    fn began(&self) -> bool {
+        self.verb.load(Ordering::Acquire) == BEGUN
     }
 
     /// The tool the request names.
@@ -515,16 +579,25 @@ impl Shared {
         // answered.
         let running = state.running.clone();
         let queued = state.take_all();
-        let on_call_thread = thread::current().name() == Some(CALL_THREAD);
+        let panicking = thread::current();
         let mut owed: Vec<(Responder, Result<Box<RawValue>, RpcError>)> = Vec::new();
         if let Some(call) = running {
             match call.take_before_abort() {
                 Ok(Some((responder, committed))) => {
                     let tool = call.tool();
-                    let subject = if on_call_thread {
-                        format!("{tool}'s verb panicked")
-                    } else {
-                        format!("the server panicked while {tool} ran")
+                    // A statement is the running verb's once it has begun:
+                    // it began only once no earlier one was left running.
+                    let subject = match panicking.name() {
+                        Some(CALL_THREAD) => format!("{tool}'s verb panicked"),
+                        Some(STATEMENT_THREAD) if call.began() => {
+                            format!("{tool}'s verb panicked")
+                        }
+                        Some(STATEMENT_THREAD) => format!(
+                            "a statement an earlier duscope_query call left running panicked \
+                             before {tool} ran"
+                        ),
+                        _ if call.began() => format!("the server panicked while {tool} ran"),
+                        _ => format!("the server panicked before {tool} ran"),
                     };
                     let message =
                         format!("{}; the server is stopping", panicked(&subject, committed));
@@ -668,6 +741,7 @@ impl Worker {
             revision,
             responder: Mutex::new(Some(responder)),
             signals: CallSignals::default(),
+            verb: AtomicU8::new(READY),
         });
         let ahead = state.queue.len() + usize::from(state.busy);
         debug!("queued tools/call {} behind {ahead}", call.id);
@@ -875,7 +949,12 @@ impl Setup {
             let spawned = thread::Builder::new()
                 .name(CALL_THREAD.to_owned())
                 .spawn_scoped(scope, move || {
-                    let outcome = prepared.run(runner, &call.signals);
+                    // A statement an earlier call left running holds
+                    // SQLite's memory, whose limit the verb would share:
+                    // it runs once that has ended, and not at all if the
+                    // call is stopped or its deadline comes first.
+                    let outcome = (settle(runner, call, due) && call.begin())
+                        .then(|| prepared.run(runner, &call.signals));
                     // The worker's wait ends as `done` goes, here or as a
                     // panic unwinds.
                     drop(done);
@@ -898,10 +977,13 @@ impl Setup {
             // verb did, however long it took.
             let late = due.is_some_and(|due| Instant::now() >= due);
             let result = if late && !call.signals.committed() {
-                self.expired(prepared, deadline)
+                self.expired(prepared, deadline, !call.never_ran())
             } else {
                 match outcome {
-                    Ok(outcome) => prepared.result(outcome),
+                    Ok(Some(outcome)) => prepared.result(outcome),
+                    // Stopped or out of time while it waited: an open call
+                    // was not stopped, so its deadline came.
+                    Ok(None) => self.expired(prepared, deadline, !call.never_ran()),
                     Err(_) => Err(RpcError::internal(panicked(
                         &format!("{}'s verb panicked", prepared.tool().name()),
                         call.signals.committed(),
@@ -968,8 +1050,10 @@ impl Setup {
     /// return is neither stopped nor answered here: it is answered with its
     /// result once its verb returns. The answer is held while the call is
     /// stopped, so the verb, once stopped, cannot have the call answered.
+    /// A verb still waiting to begin never will.
     fn expire(&self, call: &Call, prepared: &Prepared<'_>, deadline: Duration) -> bool {
         let mut owed = call.responder();
+        let ran = !call.never_ran();
         if !call.signals.stop() {
             info!(
                 "request {} ran past its deadline of {}, past its point of no return: it is \
@@ -987,16 +1071,36 @@ impl Setup {
                 call.id,
                 spoken(deadline)
             );
-            let result = self.expired(prepared, deadline);
+            let result = self.expired(prepared, deadline, ran);
             send(responder, self.written(call.revision, result));
         }
         true
     }
 
     /// The result of a call past its deadline: `deadline_exceeded`, as its
-    /// verb would write the error.
-    fn expired(&self, prepared: &Prepared<'_>, deadline: Duration) -> Result<CallResult, RpcError> {
+    /// verb would write the error, for a verb that `ran` and for one that
+    /// waited all the while for a statement an earlier call left running.
+    fn expired(
+        &self,
+        prepared: &Prepared<'_>,
+        deadline: Duration,
+        ran: bool,
+    ) -> Result<CallResult, RpcError> {
         let tool = prepared.tool().name();
+        if !ran {
+            let refusal = Refusal {
+                code: "deadline_exceeded",
+                message: format!(
+                    "{tool} did not run by its deadline of {}: a statement an earlier \
+                     duscope_query call left running had not ended",
+                    spoken(deadline)
+                ),
+                hint: format!(
+                    "Call {tool} again once that statement has ended, which can take minutes"
+                ),
+            };
+            return prepared.result(self.tools.runner.refuse(&refusal));
+        }
         let command = prepared
             .verb()
             .map_or_else(|| "duscope".to_owned(), |verb| format!("duscope {verb}"));
@@ -1042,6 +1146,38 @@ impl Setup {
         result: Result<CallResult, RpcError>,
     ) -> Result<Box<RawValue>, RpcError> {
         result.and_then(|result| server::finish(&self.config, revision, &result))
+    }
+}
+
+/// Waits for what earlier calls left running to end
+/// ([`Runner::settled`]): whether it has, before `due` and before the call
+/// was stopped (cancelled, past its deadline, or its client gone). The end
+/// of the input does not stop a waiting call, as it does not stop a running
+/// one. With nothing left running the verb begins at once, stopped or not,
+/// and a stopped one stops by itself, as it always has.
+fn settle(runner: &dyn Runner, call: &Call, due: Option<Instant>) -> bool {
+    let stopped = || call.signals.cancel.load(Ordering::Relaxed);
+    if runner.settled(Instant::now()) {
+        return true;
+    }
+    call.waits();
+    info!(
+        "request {} waits for a statement an earlier duscope_query call left running",
+        call.id
+    );
+    loop {
+        if stopped() {
+            return false;
+        }
+        let soon = Instant::now() + SETTLE_EVERY;
+        let until = due.map_or(soon, |due| due.min(soon));
+        if runner.settled(until) {
+            // Stopped as it ended: having waited, the verb does not begin.
+            return !stopped();
+        }
+        if due.is_some_and(|due| Instant::now() >= due) {
+            return false;
+        }
     }
 }
 

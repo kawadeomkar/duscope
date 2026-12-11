@@ -10,6 +10,9 @@
 //! P3-MCP-08: what the panic hook answers before the process ends, on a
 //! worker started here and an output the test reads, and a panicked verb
 //! under unwinding, which the server survives.
+//!
+//! P5-CORE-14: a call behind a statement an earlier call left running, which
+//! the test holds: it waits, and stops waiting as a running call stops.
 
 use std::future::Future;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
@@ -179,6 +182,42 @@ impl Waited {
     }
 }
 
+/// A statement an earlier call left running, as the test holds it: until
+/// the test ends it, [`Runner::settled`] waits for it.
+#[derive(Default)]
+struct Statement {
+    running: Mutex<bool>,
+    ended: Condvar,
+    /// The threads that have found it running, each once: each call's verb
+    /// runs on a thread of its own, started once the last call's has ended.
+    finders: Mutex<Vec<thread::ThreadId>>,
+}
+
+impl Statement {
+    fn hold(&self) {
+        *self.running.lock().unwrap() = true;
+    }
+
+    fn end(&self) {
+        *self.running.lock().unwrap() = false;
+        self.ended.notify_all();
+    }
+
+    /// Waits until a call has found it running.
+    fn wait_until_found(&self) {
+        self.wait_until_found_by(1);
+    }
+
+    /// Waits until the threads of `calls` calls have found it running.
+    fn wait_until_found_by(&self, calls: usize) {
+        let started = Instant::now();
+        while self.finders.lock().unwrap().len() < calls {
+            assert!(started.elapsed() < PATIENCE, "no call {calls} waited");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
 /// The fake verbs, and what the test reads back from them.
 #[derive(Clone)]
 struct TestRunner {
@@ -189,6 +228,7 @@ struct TestRunner {
     latch: Arc<Latch>,
     /// The signals of each call a verb ran for, in order.
     calls: Arc<Mutex<Vec<CallSignals>>>,
+    statement: Arc<Statement>,
 }
 
 impl TestRunner {
@@ -197,6 +237,7 @@ impl TestRunner {
             log: Arc::default(),
             latch: Arc::default(),
             calls: Arc::default(),
+            statement: Arc::default(),
         }
     }
 
@@ -292,6 +333,26 @@ impl Runner for TestRunner {
             json: json!({"ok": false, "error": error}).to_string(),
             ok: false,
         }
+    }
+
+    fn settled(&self, until: Instant) -> bool {
+        let statement = &self.statement;
+        let mut running = statement.running.lock().unwrap();
+        if *running {
+            let mut finders = statement.finders.lock().unwrap();
+            let finder = thread::current().id();
+            if !finders.contains(&finder) {
+                finders.push(finder);
+            }
+        }
+        while *running {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            running = statement.ended.wait_timeout(running, left).unwrap().0;
+        }
+        true
     }
 }
 
@@ -2009,4 +2070,220 @@ fn p5_sec_05_a_call_cancelled_during_its_checks_finds_it_stopped_and_gets_no_ans
         ]
     );
     assert!(client.close().is_empty());
+}
+
+// P5-CORE-14: a statement an earlier call left running, which the test
+// holds and ends ([`Statement`]).
+
+#[test]
+fn p5_core_14_no_verb_runs_beside_a_statement_an_earlier_call_left_running() {
+    let env = TestEnv::new();
+    let runner = TestRunner::new();
+    runner.statement.hold();
+    let mut client = Client::start(server(&env, &runner, quick()));
+    client.send(&call(1, "test_echo", "first"));
+    client.send(&call(2, "test_echo", "second"));
+    runner.statement.wait_until_found();
+    // The reader still answers at once, and no verb has begun.
+    client.send(&request(3, "ping", &json!({})));
+    assert_eq!(client.ids(1), [3]);
+    assert!(runner.log().is_empty(), "{:?}", runner.log());
+    runner.statement.end();
+    assert_eq!(client.ids(2), [1, 2]);
+    assert_eq!(
+        runner.log(),
+        ["start first", "end first", "start second", "end second"]
+    );
+    assert!(client.close().is_empty());
+}
+
+#[test]
+fn p5_core_14_a_waiting_call_cancelled_never_runs_and_gets_no_response() {
+    let env = TestEnv::new();
+    let runner = TestRunner::new();
+    runner.statement.hold();
+    let mut client = Client::start(server(&env, &runner, quick()));
+    client.send(&call(1, "test_echo", "first"));
+    runner.statement.wait_until_found();
+    let cancelled = Instant::now();
+    client.send(&cancel(1));
+    client.send(&call(2, "test_echo", "second"));
+    // Answered once the cancellation before it was read.
+    client.send(&request(3, "ping", &json!({})));
+    assert_eq!(client.ids(1), [3]);
+    // Request 1's thread stops waiting as soon as it is cancelled, though
+    // the statement has not ended: the call behind it is soon on a thread of
+    // its own, waiting in turn.
+    runner.statement.wait_until_found_by(2);
+    let ended = cancelled.elapsed();
+    assert!(
+        ended < Duration::from_secs(1),
+        "request 1 waited {ended:?} past its cancellation"
+    );
+    runner.statement.end();
+    assert_eq!(client.ids(1), [2], "request 1 got an answer");
+    assert_eq!(runner.log(), ["start second", "end second"]);
+    assert!(client.close().is_empty());
+}
+
+#[test]
+fn p5_core_14_a_call_told_it_never_ran_cannot_begin() {
+    let call = Call {
+        id: Id::Number(1.into()),
+        params: None,
+        bytes: 0,
+        revision: Revision::PerRequest,
+        responder: Mutex::new(None),
+        signals: CallSignals::default(),
+        verb: AtomicU8::new(READY),
+    };
+    call.waits();
+    // Its deadline comes while it waits.
+    assert!(call.never_ran());
+    // The statement ends in the same instant: the verb does not begin.
+    assert!(!call.begin());
+    assert!(!call.began());
+    assert!(call.never_ran());
+}
+
+#[test]
+fn p5_core_14_a_call_whose_deadline_comes_while_it_waits_is_told_it_did_not_run() {
+    let env = TestEnv::new();
+    let runner = TestRunner::new();
+    runner.statement.hold();
+    let timing = Timing {
+        deadline: Some(Duration::from_millis(100)),
+        ..quick()
+    };
+    let mut client = Client::start(server(&env, &runner, timing));
+    let sent = Instant::now();
+    client.send(&call(1, "test_echo", "first"));
+    let response = client.next();
+    assert!(sent.elapsed() >= Duration::from_millis(100));
+    assert_eq!(response["id"], 1);
+    let result = &response["result"];
+    assert_eq!(result["isError"], true, "{response}");
+    assert_eq!(
+        result["structuredContent"]["error"]["code"],
+        "deadline_exceeded"
+    );
+    assert_eq!(
+        result["content"][0]["text"],
+        "test_echo did not run by its deadline of 100 ms: a statement an earlier duscope_query \
+         call left running had not ended. Call test_echo again once that statement has ended, \
+         which can take minutes"
+    );
+    // It never runs, though the statement ends; the next call does.
+    runner.statement.end();
+    client.send(&call(2, "test_echo", "second"));
+    assert_eq!(client.ids(1), [2]);
+    assert_eq!(runner.log(), ["start second", "end second"]);
+    assert!(client.close().is_empty());
+}
+
+#[test]
+fn p5_core_14_the_input_ending_leaves_a_waiting_call_to_run_but_not_to_commit() {
+    let env = TestEnv::new();
+    let runner = TestRunner::new();
+    runner.statement.hold();
+    let output = Recorded::default();
+    let (worker, responder) = worker(&env, &runner, &output);
+    worker.call(
+        tool_request(1, "test_commit", "first"),
+        Revision::PerRequest,
+        responder(1),
+    );
+    runner.statement.wait_until_found();
+    let shared = Arc::clone(&worker.shared);
+    let finished = thread::spawn(move || worker.finish());
+    // The queue closes once no call may pass its point of no return.
+    let started = Instant::now();
+    while !shared.state().closed {
+        assert!(started.elapsed() < PATIENCE, "the queue never closed");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(runner.log().is_empty(), "{:?}", runner.log());
+    runner.statement.end();
+    finished.join().unwrap();
+    // It ran once the statement had ended, moved nothing, and was answered,
+    // as a running call is.
+    assert_eq!(runner.log(), ["start first", "stopped first"]);
+    let messages = output.messages();
+    assert_eq!(messages.len(), 1, "{messages:#?}");
+    assert_eq!(messages[0]["id"], 1);
+    assert_eq!(messages[0]["result"]["isError"], true, "{}", messages[0]);
+}
+
+#[test]
+fn p5_core_14_once_the_client_has_gone_a_waiting_call_stops_waiting_and_never_runs() {
+    let env = TestEnv::new();
+    let runner = TestRunner::new();
+    runner.statement.hold();
+    let (mut input, transport) = start_gone(server(&env, &runner, quick()));
+    send(&mut input, &call(1, "test_echo", "first"));
+    runner.statement.wait_until_found();
+    // The answer to the ping cannot be written; then the input ends.
+    send(&mut input, &request(2, "ping", &json!({})));
+    drop(input);
+    let started = Instant::now();
+    let ended = transport.wait().unwrap_err();
+    assert_eq!(ended.kind(), io::ErrorKind::BrokenPipe);
+    assert!(
+        started.elapsed() < PATIENCE,
+        "the call waited on for a client that had gone"
+    );
+    assert!(runner.log().is_empty(), "{:?}", runner.log());
+    runner.statement.end();
+}
+
+#[test]
+fn p5_core_14_a_statement_that_panics_is_the_verbs_once_begun_and_else_an_earlier_calls() {
+    let env = TestEnv::new();
+    let runner = TestRunner::new();
+    let output = Recorded::default();
+    let on_a_statement = |worker: &Worker| {
+        let shared = Arc::clone(&worker.shared);
+        thread::Builder::new()
+            .name(STATEMENT_THREAD.to_owned())
+            .spawn(move || shared.answer_before_abort())
+            .unwrap()
+            .join()
+            .unwrap();
+    };
+    // A statement of the running verb's own.
+    let (first, responder) = worker(&env, &runner, &output);
+    first.call(
+        tool_request(1, "test_block", "first"),
+        Revision::PerRequest,
+        responder(1),
+    );
+    runner.wait_for("start first");
+    on_a_statement(&first);
+    runner.wait_for("stopped first");
+    first.finish();
+    // One an earlier call left running, which the call waits for.
+    runner.statement.hold();
+    let (second, responder) = worker(&env, &runner, &output);
+    second.call(
+        tool_request(2, "test_echo", "second"),
+        Revision::PerRequest,
+        responder(2),
+    );
+    runner.statement.wait_until_found();
+    on_a_statement(&second);
+    runner.statement.end();
+    second.finish();
+    let messages = output.messages();
+    let errors: Vec<&Value> = messages.iter().map(|m| &m["error"]["message"]).collect();
+    assert_eq!(
+        errors,
+        [
+            "internal error: test_block's verb panicked; the server is stopping",
+            "internal error: a statement an earlier duscope_query call left running panicked \
+             before test_echo ran; the server is stopping",
+        ],
+        "{messages:#?}"
+    );
+    // The waiting call was stopped, and never ran.
+    assert_eq!(runner.log(), ["start first", "stopped first"]);
 }
