@@ -321,6 +321,10 @@ output is one for programs (`--json`, `--plain`, `--format` or
 environment, where `CLAUDECODE`, `CODEX_THREAD_ID`, `CODEX_VERSION` or
 `GEMINI_CLI` is set); or the terminal is smaller than 80×24.
 
+Under `duscope mcp`, `duscope_delete` gives it too for an item whose `path` is
+not the path its handle names, byte for byte (`items[N].path` says which): send
+each path as `duscope_explain` gave it with the handle, its `query.path`.
+
 What to do: correct the command; `duscope VERB --help` lists the verb's flags.
 For the viewer, run it in a terminal of at least 80×24, or use `duscope top`
 or `duscope tree` for text.
@@ -343,7 +347,9 @@ the saved scan asked for cannot be found:
 
 What to do: check the path; `duscope scans` lists the saved scans with their
 ids and roots. For `diff OLD latest`, give `--under` the scanned root (or run
-it inside the tree).
+it inside the tree). Under `duscope mcp`, where no saved scan holds
+`duscope_delete`'s first item, its hint names `duscope_scan`, the tool that
+saves a scan, in place of `--save` and `--scan`.
 
 ### `permission_denied`
 
@@ -638,10 +644,11 @@ directory's own folders alone. `agent --skill` refuses a folder below `--dir`,
 or a skill file, that is a symbolic link, before it writes anything.
 
 What to do: `--skip-refused` acts on the other items. `duscope_delete` takes no
-such parameter, though the hint names the flag: call it again without the
-refused items. For a mount point met while acting, unmount it first, as the
-hint says. A btrfs subvolume is a mount point to `clean`, but one that is not
-mounted on its own cannot be unmounted: for one under an item, the hint names
+such parameter: its message names the refused items by their place in `items`,
+with each one's reason, and its hint says to call the tool again without them.
+For a mount point met while acting, unmount it first, as the hint says. A btrfs
+subvolume is a mount point to `clean`, but one that is not mounted on its own
+cannot be unmounted: for one under an item, the hint names
 `btrfs subvolume delete`, which deletes it
 ([limits.md](limits.md#a-btrfs-subvolume-is-a-mount-point-to-clean-linux)).
 For `scans --prune`, remove a linked `out`; duscope makes `out` again when it
@@ -707,7 +714,9 @@ tell a provider's item apart: move the item to the Trash in Finder. Where neithe
 `XDG_DATA_HOME` nor `HOME` is set, set `HOME` (or `XDG_DATA_HOME`) and run
 `duscope clean` again. Otherwise `--permanent` deletes the item instead, as the
 hint says; only when you mean it. On an overlayfs mount it deletes a lower
-layer's item from the overlay only: the lower layer keeps its bytes.
+layer's item from the overlay only: the lower layer keeps its bytes. Under
+`duscope mcp`, `duscope_delete` moves to the Trash and nothing else, so its
+hint names no flag: it leaves the entry to the person.
 
 ### `handle_invalid`
 
@@ -755,7 +764,8 @@ What to do: for an item named by path, check the path, then run `duscope clean`
 on what is there now: again on the same path where the change has passed, or on
 the file that stands in a directory's place. For a handle, rescan the tree that
 holds it (`duscope rescan`), then run `duscope explain --json` again for a
-handle of what is there now.
+handle of what is there now; under `duscope mcp`, `duscope_delete`'s hint names
+the tools for it, `duscope_scan` and `duscope_explain`.
 
 ### `deadline_exceeded`
 

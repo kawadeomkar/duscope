@@ -181,6 +181,19 @@ pub trait Tool: Send + Sync {
 
     /// The one-line text block of a result the verb returned successfully.
     fn summary(&self, envelope: &Value) -> String;
+
+    /// The text block of a result the verb returned successfully, for a call
+    /// of `arguments`, which passed their checks: the
+    /// [`summary`](Tool::summary), or, for an envelope the verb put in a file
+    /// past `--max-chars`, where the file is. A tool whose text names what
+    /// the call sent reads `arguments`.
+    fn text(&self, envelope: &Value, arguments: &Map<String, Value>) -> String {
+        let _ = arguments;
+        match envelope.get("spilled") {
+            Some(spill) => spilled_text(spill),
+            None => self.summary(envelope),
+        }
+    }
 }
 
 /// Runs a tool's verb: the binary, in its own process.
@@ -486,7 +499,9 @@ impl Prepared<'_> {
 
     /// The call's result, from what its verb wrote.
     pub fn result(&self, outcome: Outcome) -> Result<CallResult, RpcError> {
-        CallResult::new(self.tool, outcome, self.max_chars)
+        let none = Map::new();
+        let arguments = self.arguments.unwrap_or(&none);
+        CallResult::new(self.tool, arguments, outcome, self.max_chars)
     }
 }
 
@@ -534,16 +549,21 @@ pub struct CallResult {
 }
 
 impl CallResult {
-    /// The result of `tool`'s verb, which wrote `outcome`, within
-    /// `--max-chars` `max_chars` (0: no limit).
-    fn new(tool: &dyn Tool, outcome: Outcome, max_chars: usize) -> Result<CallResult, RpcError> {
+    /// The result of `tool`'s verb, which wrote `outcome` for a call of
+    /// `arguments`, within `--max-chars` `max_chars` (0: no limit).
+    fn new(
+        tool: &dyn Tool,
+        arguments: &Map<String, Value>,
+        outcome: Outcome,
+        max_chars: usize,
+    ) -> Result<CallResult, RpcError> {
         let mut parsed: Value = serde_json::from_str(&outcome.json).map_err(|e| {
             RpcError::internal(format!("{} wrote no JSON envelope: {e}", tool.name()))
         })?;
-        let text = match parsed.get("spilled").filter(|_| outcome.ok) {
-            Some(spill) => spilled_text(spill),
-            None if outcome.ok => tool.summary(&parsed),
-            None => error_text(&parsed),
+        let text = if outcome.ok {
+            tool.text(&parsed, arguments)
+        } else {
+            error_text(&parsed)
         };
         // An error is never spilled: past the envelope's share of the limit,
         // a failed delete's plan leaves out its last items, which the text
@@ -568,7 +588,15 @@ impl CallResult {
                     " The result leaves out the plan's last {left} of its {of} items, to fit \
                      the server's --max-chars."
                 );
-                shortened(text, TEXT_CHARS - fit::written(&note, Count::Utf16)) + &note
+                // The note is a sentence of its own: the text before it,
+                // whose hint has no full stop, gets one.
+                let text = shortened(text, TEXT_CHARS - 1 - fit::written(&note, Count::Utf16));
+                let stop = if text.ends_with(['.', '!', '?', '…']) {
+                    ""
+                } else {
+                    "."
+                };
+                text + stop + &note
             }
             None => shortened(text, TEXT_CHARS),
         };

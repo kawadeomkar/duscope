@@ -294,7 +294,8 @@ fn query(args: &CleanArgs, plan: &Plan) -> CleanQuery {
 }
 
 /// No saved scan holds the first item: a plan needs one, for the root that
-/// bounds what may move and for its sizes.
+/// bounds what may move and for its sizes. Under an MCP tool call the hint
+/// names the tool that saves one, not the command line's flags.
 fn no_scan(first: &Path) -> Failure {
     let dir = first.parent().unwrap_or(first).to_string_lossy();
     Failure::new(
@@ -305,10 +306,17 @@ fn no_scan(first: &Path) -> Failure {
             first.display()
         ),
     )
-    .hint(format!(
-        "Run duscope scan --save {} first, or name a saved scan with --scan",
-        shell_quote(&dir)
-    ))
+    .hint(if super::mcp::running_call().is_some() {
+        // Here the items' handles name no saved scan (explain read the
+        // entries themselves): the next call plans from the one duscope_scan
+        // saves, the newest.
+        format!("Call duscope_scan with root set to {dir} first, then duscope_delete again")
+    } else {
+        format!(
+            "Run duscope scan --save {} first, or name a saved scan with --scan",
+            shell_quote(&dir)
+        )
+    })
 }
 
 /// The scan block of the saved scan the plan's sizes come from, read at
@@ -351,20 +359,7 @@ fn failure(
         if let Some(failure) = unexpected(plan, &args.expect_item_bytes, moved) {
             return Some(failure);
         }
-        let cannot = match plan.method() {
-            Method::Trash => "cannot be moved to the Trash",
-            Method::Permanent => "cannot be deleted",
-        };
-        let message = format!(
-            "{} of the {} items {cannot}, so nothing was {moved}",
-            thousands(plan.refused_count() as u64),
-            thousands(plan.plan.items.len() as u64)
-        );
-        return Some(
-            Failure::new(Exit::Runtime, "refused_path", message).hint(format!(
-                "Rerun duscope clean with --skip-refused to {verb} the others"
-            )),
-        );
+        return Some(refused_failure(plan, verb, moved));
     }
     if let Some(expected) = mismatch {
         let unknown = plan
@@ -449,6 +444,65 @@ fn failure(
         };
         Failure::new(Exit::Runtime, "confirmation_required", message).hint(hint)
     })
+}
+
+/// The run's failure where the plan refused items and `--skip-refused` was
+/// not given: nothing was `moved`.
+fn refused_failure(plan: &Plan, verb: &str, moved: &str) -> Failure {
+    let cannot = match plan.method() {
+        Method::Trash => "cannot be moved to the Trash",
+        Method::Permanent => "cannot be deleted",
+    };
+    let mut message = format!(
+        "{} of the {} items {cannot}, so nothing was {moved}",
+        thousands(plan.refused_count() as u64),
+        thousands(plan.plan.items.len() as u64)
+    );
+    // A tool's reply may leave out the plan's last items, to fit the
+    // client's limit: the message names the refused ones itself.
+    let places = refused_places(plan);
+    if super::mcp::running_call().is_some() && !places.is_empty() {
+        message.push_str(": ");
+        message.push_str(&places);
+    }
+    Failure::new(Exit::Runtime, "refused_path", message).hint(refused_hint(verb))
+}
+
+/// What to do about a plan's refused items, which stopped the run: from a
+/// shell, `--skip-refused` to `verb` the others; under an MCP tool call,
+/// which takes no such flag, call again without them.
+fn refused_hint(verb: &str) -> String {
+    if super::mcp::running_call().is_some() {
+        "Call duscope_delete again without the refused items the message names by their place \
+         in items"
+            .to_owned()
+    } else {
+        format!("Rerun duscope clean with --skip-refused to {verb} the others")
+    }
+}
+
+/// The most refused items a tool call's message names.
+const PLACES: usize = 10;
+
+/// A plan's refused items by their place in a tool call's items, which are
+/// the plan's, in order, each with its reason: the first [`PLACES`], and how
+/// many more; empty for none.
+fn refused_places(plan: &Plan) -> String {
+    let refused: Vec<String> = plan
+        .plan
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.action == "refused")
+        .map(|(at, item)| format!("items[{at}] ({})", item.reason.unwrap_or("refused")))
+        .collect();
+    let more = refused.len().saturating_sub(PLACES);
+    match &refused[..refused.len().min(PLACES)] {
+        [] => String::new(),
+        [one] if more == 0 => one.clone(),
+        [first @ .., last] if more == 0 => format!("{} and {last}", first.join(", ")),
+        shown => format!("{} and {more} more", shown.join(", ")),
+    }
 }
 
 /// The failure of a run whose only refused items are the ones

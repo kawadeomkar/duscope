@@ -2079,6 +2079,13 @@ fn p5_mcp_01_macos_the_test_environment_moves_nothing_on_the_startup_volume() {
         );
         assert_eq!(value["result"]["trashed_count"], 0, "{value}");
         assert_untouched(&env, &root);
+        // P5-MCP-03: the text names no flag and no command that deletes for
+        // good, which the tool does not offer, and leaves the entry to the
+        // person.
+        let said = text(&result);
+        assert!(!said.contains("--"), "{said}");
+        assert!(!said.contains("duscope clean"), "{said}");
+        assert!(said.contains("the person"), "{said}");
     }
 }
 
@@ -2367,4 +2374,658 @@ fn p5_mcp_01_an_item_whose_folder_became_a_link_out_of_the_roots_is_refused() {
         );
         assert!(moved.join("victim.bin").exists());
     }
+}
+
+// P5-MCP-03: each `duscope_delete` item names its path, which must be the
+// path its handle names, byte for byte, and which the dry run names back.
+
+/// `explain --json` of `path`, through the binary, as an item: the path as
+/// explain printed it (`query.path`), its handle and `freeable_now_bytes`
+/// (0 where it gives none).
+fn explained_item(env: &TestEnv, path: &Path) -> Value {
+    let out = env
+        .cmd()
+        .args(["explain", "--json"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(value["result"]["handle"].is_string(), "{value}");
+    json!({
+        "path": value["query"]["path"],
+        "handle": value["result"]["handle"],
+        "expect_bytes": value["result"]["freeable_now_bytes"].as_u64().unwrap_or(0),
+    })
+}
+
+/// The length of the result answering `id`, as a client counts it: UTF-16
+/// code units of its JSON.
+fn result_units(transcript: &Transcript, id: &RequestId) -> usize {
+    let (_, line) = transcript.response(id).unwrap();
+    let message: Value = serde_json::from_str(line).unwrap();
+    serde_json::to_string(&message["result"])
+        .unwrap()
+        .encode_utf16()
+        .count()
+}
+
+/// The words that send the agent to the person, the briefing's for `clean`.
+const TO_THE_PERSON: &str = "Show the plan to the person. Only on their explicit yes";
+
+#[test]
+fn p5_mcp_03_a_path_not_its_handles_is_refused_before_anything_is_planned() {
+    for (lifecycle, version) in revisions() {
+        let env = TestEnv::new();
+        let root = delete_tree(&env);
+        let one = explained_item(&env, &root.join("one.bin"));
+        let dir = explained_item(&env, &root.join("dir"));
+        let spelled = |text: &str| format!("{}/{text}", root.display());
+        let name = root.file_name().unwrap().to_str().unwrap();
+        let wrong = [
+            // Other entries: one in the call's other item, one no call names.
+            spelled("dir/two.bin"),
+            spelled("keep.bin"),
+            // The same directory, spelled by case, a trailing slash, a `..`.
+            spelled("DIR"),
+            spelled("dir/"),
+            format!("{}/../{name}/dir", root.display()),
+        ];
+        // Its own paths: planned. Each wrong one, second: refused, in a dry
+        // run and a real one. An item without one: a schema error.
+        let mut calls = vec![json!({"items": [one, dir]})];
+        for sent in &wrong {
+            let mut item = dir.clone();
+            item["path"] = json!(sent);
+            calls.push(json!({"items": [one, item]}));
+            calls.push(json!({"items": [one, item], "dry_run": false}));
+        }
+        let mut bare = dir.clone();
+        bare.as_object_mut().unwrap().remove("path");
+        calls.push(json!({"items": [one, bare], "dry_run": false}));
+        let (results, transcript) = session(
+            spawn(
+                &env,
+                &roots(&root, &["--allow-delete", "--log-level", "debug"]),
+                &[],
+            ),
+            lifecycle,
+            version,
+            |client, _| async move {
+                let mut results = Vec::new();
+                for arguments in &calls {
+                    let (_, result) = call(&client, "duscope_delete", arguments).await;
+                    results.push(result);
+                }
+                (results, client)
+            },
+        );
+        let planned = envelope(&results[0]);
+        assert_eq!(
+            planned["query"]["paths"],
+            json!([one["path"], dir["path"]]),
+            "{planned}"
+        );
+        // That one call alone reached the verb.
+        assert_eq!(
+            transcript
+                .stderr
+                .matches("running clean for a tool")
+                .count(),
+            1,
+            "{}",
+            transcript.stderr
+        );
+        for (n, sent) in wrong.iter().enumerate() {
+            for result in &results[1 + 2 * n..3 + 2 * n] {
+                assert_eq!(error_code(result), "usage", "{sent}: {result:?}");
+                let value = result.structured_content.as_ref().unwrap();
+                let message = value["error"]["message"].as_str().unwrap();
+                assert!(
+                    message.starts_with(&format!(
+                        "items[1].path {sent:?} is not the path its handle names"
+                    )),
+                    "{message}"
+                );
+                assert!(value.get("result").is_none(), "{value}");
+            }
+        }
+        let missing = results.last().unwrap();
+        assert_eq!(error_code(missing), "usage", "{missing:?}");
+        assert!(
+            text(missing).contains("the argument items must be"),
+            "{missing:?}"
+        );
+        assert_untouched(&env, &root);
+    }
+}
+
+#[test]
+fn p5_mcp_03_a_dry_run_of_100_items_names_them_within_the_limit() {
+    let env = TestEnv::new();
+    let root = env.work_dir().canonicalize().unwrap().join("hundred");
+    fs::create_dir_all(&root).unwrap();
+    let files: Vec<PathBuf> = (0..100)
+        .map(|n| root.join(format!("item-{n:03}.bin")))
+        .collect();
+    for file in &files {
+        fs::write(file, vec![1u8; 1_000]).unwrap();
+    }
+    let scanned = env
+        .cmd()
+        .args(["scan", "--save", "--json"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(scanned.status.success(), "{scanned:?}");
+    let items: Vec<Value> = files
+        .iter()
+        .map(|file| explained_item(&env, file))
+        .collect();
+    let arguments = json!({ "items": items });
+    // Spilled at the default --max-chars, and whole under --max-chars 0.
+    for (lifecycle, version) in revisions() {
+        for (max_chars, spilled) in [("24000", true), ("0", false)] {
+            let arguments = arguments.clone();
+            let ((id, result), transcript) = session(
+                spawn(
+                    &env,
+                    &roots(&root, &["--allow-delete", "--max-chars", max_chars]),
+                    &[],
+                ),
+                lifecycle.clone(),
+                version.clone(),
+                |client, _| async move {
+                    let answer = call(&client, "duscope_delete", &arguments).await;
+                    (answer, client)
+                },
+            );
+            let value = envelope(&result);
+            assert_eq!(value.get("spilled").is_some(), spilled, "{value}");
+            let said = text(&result);
+            assert!(
+                said.starts_with("Dry run: 100 items would move to the Trash"),
+                "{said}"
+            );
+            assert!(said.encode_utf16().count() <= 600, "{said}");
+            assert!(said.contains(TO_THE_PERSON), "{said}");
+            let shown = files
+                .iter()
+                .take_while(|file| said.contains(&format!("{:?}", file.to_str().unwrap())))
+                .count();
+            assert!((1..=10).contains(&shown), "{shown}: {said}");
+            assert!(
+                said.contains(&format!(" and {} more", 100 - shown)),
+                "{said}"
+            );
+            if spilled {
+                assert!(result_units(&transcript, &id) <= 24_000);
+            }
+        }
+    }
+    assert!(files.iter().all(|file| file.exists()));
+}
+
+#[test]
+fn p5_mcp_03_a_refused_item_sends_the_agent_back_without_it() {
+    let env = TestEnv::new();
+    let root = env.work_dir().canonicalize().unwrap().join("linked");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("one.bin"), vec![2u8; 4_000]).unwrap();
+    std::os::unix::fs::symlink(root.join("one.bin"), root.join("link")).unwrap();
+    let scanned = env
+        .cmd()
+        .args(["scan", "--save", "--json"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(scanned.status.success(), "{scanned:?}");
+    let items = json!([
+        explained_item(&env, &root.join("one.bin")),
+        explained_item(&env, &root.join("link")),
+    ]);
+    for (lifecycle, version) in revisions() {
+        let arguments = json!({ "items": items });
+        let (result, _) = session(
+            spawn(&env, &roots(&root, &["--allow-delete"]), &[]),
+            lifecycle,
+            version,
+            |client, _| async move {
+                let (_, result) = call(&client, "duscope_delete", &arguments).await;
+                (result, client)
+            },
+        );
+        assert_eq!(error_code(&result), "refused_path", "{result:?}");
+        let value = result.structured_content.as_ref().unwrap();
+        assert_eq!(
+            value["result"]["plan"]["items"][1]["reason"], "symlink",
+            "{value}"
+        );
+        // The tool takes no flag: its text names none, and says what to do
+        // with the tool.
+        let said = text(&result);
+        assert!(!said.contains("--"), "{said}");
+        assert!(said.contains("duscope_delete"), "{said}");
+    }
+    assert!(root.join("one.bin").exists() && root.join("link").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn p5_mcp_03_linux_a_request_past_the_message_bound_is_refused_whole() {
+    // A hundred items whose paths JSON writes in six bytes to the byte: each
+    // name a run of control characters, some 3,500 bytes deep, as Linux
+    // allows. The request passes the 1 MiB a message may hold and is refused
+    // whole, unread: nothing is planned or moved. A third of the items, sent
+    // next as a dry run, fits and is planned.
+    let env = TestEnv::new();
+    let root = env.work_dir().canonicalize().unwrap().join("escaped");
+    let mut dir = root.clone();
+    while dir.as_os_str().len() < 3_400 {
+        dir.push("\u{1}".repeat(250));
+    }
+    fs::create_dir_all(&dir).unwrap();
+    let files: Vec<PathBuf> = (0..100).map(|n| dir.join(format!("{n:03}.bin"))).collect();
+    for file in &files {
+        fs::write(file, vec![1u8; 1_000]).unwrap();
+    }
+    let scanned = env
+        .cmd()
+        .args(["scan", "--save", "--json"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(scanned.status.success(), "{scanned:?}");
+    let items: Vec<Value> = files
+        .iter()
+        .map(|file| explained_item(&env, file))
+        .collect();
+    let request = |id: u64, items: &[Value], dry_run: bool| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                },
+                "name": "duscope_delete",
+                "arguments": {"items": items, "dry_run": dry_run},
+            },
+        })
+        .to_string()
+    };
+    let (whole, third) = (request(1, &items, false), request(2, &items[..30], true));
+    assert!(whole.len() > 1024 * 1024, "{}", whole.len());
+    assert!(third.len() < 1024 * 1024, "{}", third.len());
+    let stderr = env.root().join("server.log");
+    let mut child = env
+        .cmd()
+        .arg("mcp")
+        .args(roots(&root, &["--allow-delete", "--log-level", "debug"]))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(File::create(&stderr).unwrap())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(format!("{whole}\n{third}\n").as_bytes())
+        .unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let log = fs::read_to_string(&stderr).unwrap();
+    assert!(out.status.success(), "{log}");
+    let answers: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(answers.len(), 2, "{answers:?}\n{log}");
+    let refused = answers.iter().find(|a| a["id"].is_null()).unwrap();
+    assert_eq!(refused["error"]["code"], -32600, "{refused}");
+    assert_eq!(
+        refused["error"]["data"]["max_message_bytes"],
+        1024 * 1024,
+        "{refused}"
+    );
+    let planned = answers.iter().find(|a| a["id"] == 2).unwrap();
+    assert_eq!(planned["result"]["isError"], false, "{planned}");
+    let said = planned["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(said.starts_with("Dry run: 30 items would"), "{said}");
+    assert_eq!(log.matches("running clean for a tool").count(), 1, "{log}");
+    assert!(files.iter().all(|file| file.exists()));
+    assert!(
+        !env.xdg_data_home().join("Trash/files").exists(),
+        "something reached the Trash"
+    );
+}
+
+/// Unmounts what a test mounted, innermost first, however it ends.
+#[cfg(target_os = "linux")]
+struct Mounted<'a> {
+    env: &'a TestEnv,
+    points: Vec<PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+impl Mounted<'_> {
+    /// Runs `mount` with `args`, its mount point last, and keeps the point
+    /// to unmount it; false when it fails, the reason on stderr.
+    fn mount(&mut self, args: &[&str]) -> bool {
+        let out = self.env.command("mount").args(args).output().unwrap();
+        if !out.status.success() {
+            eprintln!("mount {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            return false;
+        }
+        self.points.push(PathBuf::from(args[args.len() - 1]));
+        true
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Mounted<'_> {
+    fn drop(&mut self) {
+        for point in self.points.iter().rev() {
+            let _ = self.env.command("umount").arg(point).output();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "mounts two tmpfs layers and an overlay of them; root; DUSCOPE_TEST_PLATFORM=1"]
+fn p5_mcp_03_linux_trash_unavailable_through_the_tool_names_no_flag() {
+    // A directory of an overlay's lower layer cannot be renamed into the
+    // overlay's Trash without redirect_dir: the tool's move of it fails
+    // `trash_unavailable`, whose text names no flag and leaves the entry to
+    // the person, and it stays where it was.
+    let env = TestEnv::new();
+    if std::env::var_os("DUSCOPE_TEST_PLATFORM").is_none_or(|v| v != "1") {
+        eprintln!("skipped: set DUSCOPE_TEST_PLATFORM=1");
+        return;
+    }
+    let uid = env.command("id").arg("-u").output().unwrap();
+    if String::from_utf8_lossy(&uid.stdout).trim() != "0" {
+        duscope_testkit::skip("mounting needs root");
+        return;
+    }
+    let layers = env.tmp_dir().canonicalize().unwrap().join("layers");
+    let (lower, upper) = (layers.join("lower"), layers.join("upper"));
+    for dir in [&lower, &upper] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let mut mounted = Mounted {
+        env: &env,
+        points: Vec::new(),
+    };
+    for layer in [&lower, &upper] {
+        let point = layer.to_str().unwrap();
+        assert!(mounted.mount(&["-t", "tmpfs", "-o", "size=4m", "tmpfs", point]));
+    }
+    fs::create_dir_all(lower.join("merged/dir")).unwrap();
+    fs::write(lower.join("merged/dir/in.bin"), vec![7u8; 2_000]).unwrap();
+    for dir in ["data/merged", "work"] {
+        fs::create_dir_all(upper.join(dir)).unwrap();
+    }
+    // The overlay is the test's XDG_DATA_HOME: the home Trash, on the
+    // overlay's filesystem, is the one the move is made into.
+    let overlay = env.xdg_data_home();
+    let options = format!(
+        "lowerdir={},upperdir={},workdir={},xino=off,redirect_dir=off",
+        lower.display(),
+        upper.join("data").display(),
+        upper.join("work").display()
+    );
+    if !mounted.mount(&[
+        "-t",
+        "overlay",
+        "-o",
+        &options,
+        "overlay",
+        overlay.to_str().unwrap(),
+    ]) {
+        duscope_testkit::skip_fs("overlay", "an overlay could not be mounted");
+        return;
+    }
+    let root = overlay.join("merged");
+    let dir = root.join("dir");
+    let scanned = env
+        .cmd()
+        .args(["scan", "--save", "--json"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(scanned.status.success(), "{scanned:?}");
+    let arguments = json!({"items": [explained_item(&env, &dir)], "dry_run": false});
+    for (lifecycle, version) in revisions() {
+        let arguments = arguments.clone();
+        let (result, _) = session(
+            spawn(&env, &roots(&root, &["--allow-delete"]), &[]),
+            lifecycle,
+            version,
+            |client, _| async move {
+                let (_, result) = call(&client, "duscope_delete", &arguments).await;
+                (result, client)
+            },
+        );
+        assert_eq!(error_code(&result), "trash_unavailable", "{result:?}");
+        let value = result.structured_content.as_ref().unwrap();
+        assert_eq!(value["result"]["trashed_count"], 0, "{value}");
+        let said = text(&result);
+        assert!(!said.contains("--"), "{said}");
+        assert!(!said.contains("duscope clean"), "{said}");
+        assert!(said.contains("the person"), "{said}");
+        assert_eq!(fs::read(dir.join("in.bin")).unwrap(), [7u8; 2_000]);
+    }
+    drop(mounted);
+}
+
+/// The one `duscope_delete` call of `arguments` under `root`'s server, on
+/// each revision.
+fn deleted(env: &TestEnv, root: &Path, arguments: &Value) -> Vec<CallToolResult> {
+    revisions()
+        .into_iter()
+        .map(|(lifecycle, version)| {
+            let arguments = arguments.clone();
+            session(
+                spawn(env, &roots(root, &["--allow-delete"]), &[]),
+                lifecycle,
+                version,
+                |client, _| async move {
+                    let (_, result) = call(&client, "duscope_delete", &arguments).await;
+                    (result, client)
+                },
+            )
+            .0
+        })
+        .collect()
+}
+
+#[test]
+fn p5_mcp_03_a_refused_item_the_budget_cuts_from_the_plan_is_named_by_its_place() {
+    // A failed plan past the default --max-chars leaves out its last items,
+    // and the refused one, last, with them: the message names it by its
+    // place in items, with its reason, so that the agent can call again
+    // without it.
+    let env = TestEnv::new();
+    let root = env.work_dir().canonicalize().unwrap().join("budget");
+    let dir = root.join("d".repeat(120));
+    fs::create_dir_all(&dir).unwrap();
+    let mut files: Vec<PathBuf> = (0..99)
+        .map(|n| dir.join(format!("item-{n:03}.bin")))
+        .collect();
+    for file in &files {
+        fs::write(file, vec![1u8; 1_000]).unwrap();
+    }
+    let link = dir.join("link");
+    std::os::unix::fs::symlink(&files[0], &link).unwrap();
+    files.push(link);
+    let scanned = env
+        .cmd()
+        .args(["scan", "--save", "--json"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(scanned.status.success(), "{scanned:?}");
+    let items: Vec<Value> = files
+        .iter()
+        .map(|file| explained_item(&env, file))
+        .collect();
+    for result in deleted(&env, &root, &json!({ "items": items })) {
+        // Its text ends with the note of what the result leaves out.
+        assert_eq!(result.is_error, Some(true), "{result:?}");
+        let value = result.structured_content.as_ref().unwrap();
+        assert_eq!(value["error"]["code"], "refused_path", "{value}");
+        let kept = value["result"]["plan"]["items"].as_array().unwrap();
+        assert!(kept.len() < 100, "{}", kept.len());
+        assert!(kept.iter().all(|item| item["reason"].is_null()), "{value}");
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(message.ends_with(": items[99] (symlink)"), "{message}");
+        let said = text(&result);
+        assert!(said.contains("items[99] (symlink)"), "{said}");
+        // The error's own sentences, then the note, which names the
+        // server's limit, not a flag of the tool.
+        let (error, _) = said
+            .split_once(". The result leaves out the plan's last")
+            .unwrap_or_else(|| panic!("{said}"));
+        assert!(!error.contains("--"), "{said}");
+        assert!(error.contains("duscope_delete"), "{said}");
+    }
+    assert!(files.iter().all(|file| file.symlink_metadata().is_ok()));
+}
+
+#[test]
+fn p5_mcp_03_a_long_paths_refusal_keeps_its_reason_and_hint() {
+    // The text block holds 600 characters: a path sent past them is shown
+    // by its start and its end, and the reason and the hint stay whole.
+    let env = TestEnv::new();
+    let root = delete_tree(&env);
+    let mut item = explained_item(&env, &root.join("one.bin"));
+    item["path"] = json!(format!("{}/{}/one.bin", root.display(), "é".repeat(3_000)));
+    for result in deleted(&env, &root, &json!({ "items": [item] })) {
+        assert_eq!(error_code(&result), "usage", "{result:?}");
+        let said = text(&result);
+        assert!(said.encode_utf16().count() <= 600, "{said}");
+        assert!(said.starts_with("items[0].path \""), "{said}");
+        assert!(
+            said.contains("/one.bin\" is not the path its handle names"),
+            "{said}"
+        );
+        assert!(said.ends_with("byte for byte"), "{said}");
+    }
+    assert_untouched(&env, &root);
+}
+
+#[test]
+fn p5_mcp_03_an_entry_no_saved_scan_holds_is_sent_to_duscope_scan() {
+    // explain answers from a stat where no saved scan holds the entry, and
+    // clean plans from a saved scan: the tool's text names the tool that
+    // saves one, not the command line's flags. The command line's hint
+    // still names them.
+    let env = TestEnv::new();
+    let base = env.work_dir().canonicalize().unwrap().join("unscanned");
+    fs::create_dir_all(base.join("tree")).unwrap();
+    fs::create_dir_all(base.join("fresh")).unwrap();
+    fs::write(base.join("tree/old.bin"), vec![1u8; 1_000]).unwrap();
+    let scanned = env
+        .cmd()
+        .args(["scan", "--save", "--json"])
+        .arg(base.join("tree"))
+        .output()
+        .unwrap();
+    assert!(scanned.status.success(), "{scanned:?}");
+    let fresh = base.join("fresh/new.bin");
+    fs::write(&fresh, vec![2u8; 1_000]).unwrap();
+    let item = explained_item(&env, &fresh);
+    for result in deleted(&env, &base, &json!({ "items": [item] })) {
+        assert_eq!(error_code(&result), "scan_not_found", "{result:?}");
+        let said = text(&result);
+        assert!(!said.contains("--"), "{said}");
+        assert!(said.contains("duscope_scan"), "{said}");
+        assert!(said.contains("duscope_delete"), "{said}");
+    }
+    let shell = env
+        .cmd()
+        .args(["clean", "--json"])
+        .arg(&fresh)
+        .output()
+        .unwrap();
+    let shell: Value = serde_json::from_slice(&shell.stdout).unwrap();
+    assert_eq!(shell["error"]["code"], "scan_not_found", "{shell}");
+    let hint = shell["error"]["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("duscope scan --save") && hint.contains("--scan"),
+        "{hint}"
+    );
+    assert!(fresh.exists());
+}
+
+#[test]
+fn p5_mcp_03_a_changed_entry_is_sent_to_duscope_scan_and_duscope_explain() {
+    // A handle signs what the saved scan saw: for a folder whose file grew
+    // since, the tool's text names the tools that scan again and give a
+    // new handle, not the command line's flags.
+    let env = TestEnv::new();
+    let root = delete_tree(&env);
+    let item = explained_item(&env, &root.join("dir"));
+    let mut grown = fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("dir/two.bin"))
+        .unwrap();
+    grown.write_all(&vec![3u8; 50_000]).unwrap();
+    drop(grown);
+    for result in deleted(&env, &root, &json!({ "items": [item] })) {
+        assert_eq!(error_code(&result), "path_changed", "{result:?}");
+        let said = text(&result);
+        assert!(!said.contains("--"), "{said}");
+        assert!(said.contains("duscope_scan"), "{said}");
+        assert!(said.contains("duscope_explain"), "{said}");
+    }
+    assert_untouched(&env, &root);
+}
+
+#[test]
+fn p5_mcp_03_a_refusal_names_the_first_ten_refused_items_and_how_many_more() {
+    let env = TestEnv::new();
+    let root = env.work_dir().canonicalize().unwrap().join("links");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("one.bin"), vec![2u8; 4_000]).unwrap();
+    let links: Vec<PathBuf> = (0..12).map(|n| root.join(format!("link-{n:02}"))).collect();
+    for link in &links {
+        std::os::unix::fs::symlink(root.join("one.bin"), link).unwrap();
+    }
+    let scanned = env
+        .cmd()
+        .args(["scan", "--save", "--json"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(scanned.status.success(), "{scanned:?}");
+    let one = explained_item(&env, &root.join("one.bin"));
+    let linked: Vec<Value> = links
+        .iter()
+        .map(|link| explained_item(&env, link))
+        .collect();
+    let mut twelve = vec![one.clone()];
+    twelve.extend(linked.iter().cloned());
+    let ten: Vec<String> = (1..=10)
+        .map(|at| format!("items[{at}] (symlink)"))
+        .collect();
+    for (items, named) in [
+        (
+            json!([one, linked[0], linked[1]]),
+            ": items[1] (symlink) and items[2] (symlink)".to_owned(),
+        ),
+        (json!(twelve), format!(": {} and 2 more", ten.join(", "))),
+    ] {
+        for result in deleted(&env, &root, &json!({ "items": items })) {
+            assert_eq!(error_code(&result), "refused_path", "{result:?}");
+            let value = result.structured_content.as_ref().unwrap();
+            let message = value["error"]["message"].as_str().unwrap();
+            assert!(message.ends_with(&named), "{message}");
+        }
+    }
+    assert!(links.iter().all(|link| link.symlink_metadata().is_ok()));
 }

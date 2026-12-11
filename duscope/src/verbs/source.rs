@@ -1162,10 +1162,14 @@ pub fn core_failure(error: CoreError) -> Failure {
         // A handle signs what the saved scan saw: a new one needs a scan of
         // what is there now first.
         CoreError::PathChanged(_) => Failure::new(Exit::Runtime, "path_changed", error.to_string())
-            .hint(
+            .hint(if super::mcp::running_call().is_some() {
+                // Under a tool call: the tools, which take no flags.
+                "Call duscope_scan for the tree that holds it, then duscope_explain again for a \
+                 handle of what is there now"
+            } else {
                 "Rescan the tree that holds it (duscope rescan), then run duscope explain --json \
-                 again for a handle of what is there now",
-            ),
+                 again for a handle of what is there now"
+            }),
         CoreError::PlanStopped => Failure::new(Exit::Interrupted, "interrupted", error.to_string()),
         // A directory a tool call's plan could not hold open: refused as
         // the system refused it, never as replaced.

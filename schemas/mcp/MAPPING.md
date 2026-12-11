@@ -397,11 +397,18 @@ and not one itself) before the verb runs; each `expect_bytes` goes to
 1% of it. `dry_run` defaults to true, and answers the plan as a successful
 result (`--dry-run`); `false` is `--yes`.
 
+Each item's `path` (P5-MCP-03) reaches no flag: it is what the person
+approving the call reads, and the server holds it to the path its handle
+names, byte for byte, before the verb runs, refusing the whole call
+(`usage`) for an item whose `path` is another, and (`refused_path`) one whose
+handle names a path that is not UTF-8. The schema's `maxLength` of 4,096
+counts characters, as JSON Schema does; that check, in bytes, is the bound.
+
 ### `duscope_delete` (`clean`)
 
 | Flag | Parameter | Why |
 | --- | --- | --- |
-| `PATH` | — | a tool removes only what a handle names |
+| `PATH` | — | a tool removes only what a handle names; each item's `path` is held to the handle's, byte for byte, and reaches no flag |
 | `--from` | `items` | each item's `handle` |
 | `--expect-item-bytes` | `items` | each item's `expect_bytes` (hidden: server-only) |
 | `--yes` | `dry_run` | `false` |
@@ -409,7 +416,7 @@ result (`--dry-run`); `false` is `--yes`.
 | `--permanent` | — | the Trash only, over MCP |
 | `--expect-bytes` | — | a whole plan's figure: `expect_bytes` is per item |
 | `--no-input` | — | a tool run has no terminal: `--json` never prompts |
-| `--skip-refused` | — | a refused item stops the call before anything moves; the `refused_path` hint names the flag all the same, and a client calls again without the refused items |
+| `--skip-refused` | — | a refused item stops the call before anything moves; under a tool call the `refused_path` message names the refused items by their place in `items`, and its hint says to call again without them, naming no flag |
 | `--scan` | — | the scan the handle names, else the newest that holds its path |
 | `--max-age` | — | the plan warns of an old scan; a client cannot act on the flag |
 | `--trust` | — | names an index file outside the index directory; a client names saved scans by id |

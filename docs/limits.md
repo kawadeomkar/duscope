@@ -457,10 +457,12 @@ lossy, among them `scan.root`, `scan.excluded[].path`, `query.path`, `via`,
 `mount_point`, the commands in `next`, and the paths `scans` lists.
 
 Over MCP such a path cannot be passed back: a tool takes a path as a JSON
-string, which holds text only, and the one tool that takes a handle instead,
-`duscope_delete`, takes it from `duscope_explain`, which takes a path. So no
-tool can be asked about an entry whose path is not UTF-8. A tool can still be
-asked about a directory above it whose path is.
+string, which holds text only. The one tool that takes a handle,
+`duscope_delete`, gets it from `duscope_explain`, which takes a path, and
+takes the path beside it, held to the handle's byte for byte: it refuses a
+handle whose path is not UTF-8 (`refused_path`). So no tool can be asked
+about an entry whose path is not UTF-8. A tool can still be asked about a
+directory above it whose path is.
 
 ## Output
 

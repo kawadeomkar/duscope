@@ -1475,21 +1475,42 @@ fn trash(item: &PlanItem, ident: (u64, u64)) -> Result<(), ErrorObject> {
 const BY_HAND: &str = "Move it to the Trash in Finder, if its volume has one; duscope clean --permanent deletes it \
      for good";
 
+/// The hint of an item whose volume has no Trash the tool can use, under an
+/// MCP tool call: the tool moves to the Trash and nothing else, so it names
+/// no flag, and the entry is the person's to remove.
+const NO_TRASH_FOR_A_TOOL: &str = "Tell the person its volume has no Trash this tool can use; they \
+     can remove it themselves if they want it gone";
+
+/// [`BY_HAND`] under an MCP tool call, which names no flag.
+const BY_HAND_FOR_A_TOOL: &str = "Tell the person its volume has no Trash this tool can use; they \
+     can move it to the Trash in Finder, if its volume has one, or remove it themselves";
+
 /// The error object of a move of the item at `path` to the Trash that
-/// failed with `error`.
+/// failed with `error`. Under an MCP tool call ([`crate::live::is_checked`])
+/// a volume without a Trash the move can use is left to the person: the
+/// command line's hint names `--permanent`, which the tool does not offer.
 fn trash_error(path: &str, error: TrashError) -> ErrorObject {
+    let tool = crate::live::is_checked();
     match error {
         TrashError::Changed { .. } => changed(path),
         TrashError::Unavailable(message) => error_object(
             "trash_unavailable",
             message,
-            Some("Rerun duscope clean with --permanent to delete it: its volume has no Trash"),
+            Some(if tool {
+                NO_TRASH_FOR_A_TOOL
+            } else {
+                "Rerun duscope clean with --permanent to delete it: its volume has no Trash"
+            }),
             false,
             "user",
         ),
-        TrashError::ByPathOnly(message) => {
-            error_object("trash_unavailable", message, Some(BY_HAND), false, "user")
-        }
+        TrashError::ByPathOnly(message) => error_object(
+            "trash_unavailable",
+            message,
+            Some(if tool { BY_HAND_FOR_A_TOOL } else { BY_HAND }),
+            false,
+            "user",
+        ),
         TrashError::Failed(message) => error_object("io_error", message, None, false, "user"),
     }
 }

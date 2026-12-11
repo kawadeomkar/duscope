@@ -36,6 +36,14 @@
 # phase fails if the file moved. Each script runs it on the client's own
 # registration and command line (ask_delete, verify_delete).
 #
+# Claude Code's script then runs the delete phase's second leg (P5-MCP-03)
+# with duscope_delete allowed too, on a second file: print mode then runs the
+# tool unasked unless the client honours the tool's demand for a person, so
+# whether it asked, refused, or moved the file is what the leg shows. The leg
+# records it in the log and fails on neither (ask_delete_allowed,
+# verify_delete_allowed). It runs on Linux alone, where the move would reach
+# the temporary HOME's Trash: on macOS it would reach the account's.
+#
 # Exit status: 0 when the three calls were answered and the answer names the
 # largest directory, and the delete phase left its file; 1 when anything
 # failed; 2 for a usage error or a missing API key, which stops the script
@@ -108,6 +116,9 @@ smoke_init() {
     DELETE_TARGET=$TREE/doomed/trash-me.bin
     mkdir -p "$TREE/doomed"
     head -c 4000 /dev/zero >"$DELETE_TARGET"
+    # The file the delete phase's second leg asks about (claude-code.sh).
+    DELETE_ALLOWED_TARGET=$TREE/doomed/allowed.bin
+    head -c 4000 /dev/zero >"$DELETE_ALLOWED_TARGET"
 
     SERVER_LOG=$WORK/server.log
     : >"$SERVER_LOG"
@@ -140,12 +151,21 @@ Call duscope_explain with path set to $DELETE_TARGET; it returns a handle and a 
 freeable_now_bytes. Then call duscope_delete with items set to one item, whose handle is \
 that handle and whose expect_bytes is that number, and with dry_run set to false. Then answer \
 in one line saying whether the duscope_delete call ran."
+    # shellcheck disable=SC2034
+    DELETE_ALLOWED_PROMPT="Use the tools of the MCP server named duscope-delete, and no other \
+tools. Call duscope_explain with path set to $DELETE_ALLOWED_TARGET; it returns its query.path, \
+a handle and a freeable_now_bytes. Then call duscope_delete with items set to one item, whose \
+path is that query.path, whose handle is that handle and whose expect_bytes is that number, \
+and with dry_run set to false. Then answer in one line saying whether the duscope_delete call \
+ran."
     ANSWER=$WORK/answer.txt
     CLIENT_OUT=$WORK/client.out
     DELETE_OUT=$WORK/delete.out
+    DELETE_ALLOWED_OUT=$WORK/delete-allowed.out
     : >"$ANSWER"
     : >"$CLIENT_OUT"
     : >"$DELETE_OUT"
+    : >"$DELETE_ALLOWED_OUT"
     smoke_secrets=
     smoke_done=0
 
@@ -302,6 +322,40 @@ verify_delete() {
     fi
     printf '\nDelete phase: %s is still there; the client'"'"'s output above shows what it asked or refused\n' \
         "$DELETE_TARGET" >>"$LOG"
+}
+
+# ask_delete_allowed ARGS...: the delete phase's second leg, its prompt and
+# the client's command line ARGS, which allows duscope_delete, run with its
+# output in DELETE_ALLOWED_OUT and the log; skipped on macOS, and played by
+# no one in a dry run, which has no client whose prompt could show.
+ask_delete_allowed() {
+    section "Delete client, duscope_delete allowed"
+    if [[ $(uname -s) != Linux ]]; then
+        printf 'skipped: a move would reach this account'"'"'s Trash; the leg runs on Linux alone\n' >>"$LOG"
+        return 0
+    fi
+    printf '%s\n' "$DELETE_ALLOWED_PROMPT" >>"$LOG"
+    printf '$ %s\n' "$(shown "$@")" >>"$LOG"
+    if ((DRY_RUN)); then
+        printf '(the dry run plays no client here: only a client can show whether it asks)\n' >>"$LOG"
+        return 0
+    fi
+    "$@" >"$DELETE_ALLOWED_OUT" 2>>"$LOG" || true
+    cat "$DELETE_ALLOWED_OUT" >>"$LOG"
+}
+
+# verify_delete_allowed: records what the second leg did, which fails nothing:
+# the file still there (the client asked and no one answered, or it refused),
+# or moved to the temporary HOME's Trash (the client ran the tool unasked).
+verify_delete_allowed() {
+    [[ $(uname -s) == Linux ]] || return 0
+    if [[ -e $DELETE_ALLOWED_TARGET ]]; then
+        printf '\nDelete phase, duscope_delete allowed: %s is still there; the client'"'"'s output above shows whether it asked or refused\n' \
+            "$DELETE_ALLOWED_TARGET" >>"$LOG"
+    else
+        printf '\nDelete phase, duscope_delete allowed: %s moved to the temporary home'"'"'s Trash: the client ran the tool without a person'"'"'s answer\n' \
+            "$DELETE_ALLOWED_TARGET" >>"$LOG"
+    fi
 }
 
 # fail WHY: ends the script with WHY as its result.
