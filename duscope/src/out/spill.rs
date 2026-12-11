@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use duscope_core::envelope::fit::{self, Count};
 use duscope_core::envelope::{SCHEMA_VERSION, Spill, SpilledEnvelope, Tool, Warning};
 use duscope_core::index::ScanId;
+#[cfg(not(test))]
 use duscope_core::query::clock;
 use duscope_mcp::tools::RESERVED_CHARS;
 use duscope_walk::{CheckedDir, RemoveError};
@@ -31,6 +32,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::verbs::{Exit, Failure};
+#[cfg(test)]
+use tests::clock;
 
 /// `--max-chars` when the flag does not set it.
 pub const DEFAULT_MAX_CHARS: usize = 24_000;
@@ -564,6 +567,27 @@ mod tests {
         stub, write, write_in,
     };
 
+    /// The clock spills are named by in this crate's tests: the system's, or
+    /// on the thread of a test that pins one, that instant.
+    pub(super) mod clock {
+        use std::cell::Cell;
+
+        thread_local! {
+            static PINNED: Cell<Option<i64>> = const { Cell::new(None) };
+        }
+
+        /// Now, Unix nanoseconds: the instant pinned on this thread, else
+        /// the system's clock.
+        pub(in super::super) fn now() -> i64 {
+            PINNED.get().unwrap_or_else(duscope_core::query::clock::now)
+        }
+
+        /// Pins this thread's clock at `ns`, Unix nanoseconds.
+        pub(in super::super) fn pin(ns: i64) {
+            PINNED.set(Some(ns));
+        }
+    }
+
     #[test]
     fn p5_sec_01_a_spill_is_made_in_the_out_it_opened_never_a_link_swapped_in() {
         let env = TestEnv::new();
@@ -616,6 +640,12 @@ mod tests {
     fn p5_sec_01_a_spill_name_is_one_write_gives() {
         let env = TestEnv::new();
         let dir = env.tmp_dir().join("out");
+        // The test clock's instant (`DUSCOPE_TEST_NOW`), so that the writes
+        // below are in one second however long they take.
+        let now = duscope_core::query::timegrammar::parse_date(env.test_now())
+            .unwrap()
+            .ns;
+        clock::pin(now);
         // Three in the same second: the second and third take a number.
         let mut written = Vec::new();
         for (scan, verb) in [
@@ -633,6 +663,11 @@ mod tests {
             assert!(is_spill_name(name), "{name}");
         }
         assert!(written[5].to_str().unwrap().ends_with("-3.json"));
+        assert!(
+            written[0].ends_with("0123456789ab-top-20370101T000000Z.json"),
+            "{}",
+            written[0].display()
+        );
         for name in [
             "0123456789ab-top-20261031T235959Z.json",
             "fresh-scans---prune-20261031T235959Z-2.json",
