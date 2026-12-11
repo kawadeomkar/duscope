@@ -2,18 +2,24 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "duscope_delete.input.json",
   "title": "duscope_delete",
-  "description": "The arguments of duscope_delete, which runs `duscope clean --from` on each item's handle, as a dry run unless dry_run is false; the Trash only, and offered only under the server's --allow-delete.",
+  "description": "The arguments of duscope_delete, which runs `duscope clean --from` on each item's handle once its path is the handle's, as a dry run unless dry_run is false; the Trash only, and offered only under the server's --allow-delete.",
   "type": "object",
   "properties": {
     "items": {
       "type": "array",
       "minItems": 1,
       "maxItems": 100,
-      "description": "The entries to move to the Trash, at most 100: all of them, or, if any is refused, none",
+      "description": "The entries to move to the Trash, at most 100: all of them, or, if any is refused, none. A request holds at most 1 MiB as JSON writes it, each escape counted: split a longer one into several calls",
       "items": {
         "type": "object",
         "description": "One entry to move",
         "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "The entry's absolute path, exactly as duscope_explain gave it with the handle (its query.path), byte for byte; the person approving the call reads it here. maxLength counts characters: the bound is the server's check of the path against the handle's, byte for byte"
+          },
           "handle": {
             "type": "string",
             "minLength": 1,
@@ -28,6 +34,7 @@
           }
         },
         "required": [
+          "path",
           "handle",
           "expect_bytes"
         ],
@@ -37,7 +44,7 @@
     "dry_run": {
       "type": "boolean",
       "default": true,
-      "description": "true (the default): answer the plan and move nothing. false: move the items to the Trash, nothing else"
+      "description": "true (the default): answer the plan and move nothing. false: move the items to the Trash, nothing else; send it only once the person has seen the plan and said yes"
     }
   },
   "required": [

@@ -1,6 +1,6 @@
 //! `duscope_delete`: moves entries to the Trash (`clean --from`), each named
-//! by a handle from `duscope_explain` beside the bytes the caller expects it
-//! to free.
+//! by its path and the handle `duscope_explain` gave for it, beside the bytes
+//! the caller expects it to free.
 //!
 //! The server offers this tool only under `--allow-delete`; without the
 //! flag it is not listed, and a call to it is an unknown tool. It reaches
@@ -21,6 +21,15 @@
 //! Each handle is verified here before the verb runs, and the path it names
 //! must lie under the roots: a handle can have been issued by any `explain`
 //! that shares the index directory's key, not only through this server.
+//! Each item's `path` must then be that path, byte for byte, or the whole
+//! call is refused before anything is planned: a handle is opaque, and the
+//! path beside it is what the person approving the call reads. A handle
+//! whose path is not UTF-8, which no argument can spell, is left to a
+//! terminal.
+//!
+//! The dry run's text names the items' paths, as many as fit, and, like the
+//! description, sends the agent to the person before a call that moves
+//! anything, in the words the agent briefing gives for `clean`.
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -31,8 +40,22 @@ use duscope_core::handle::{Handle, Key};
 use duscope_core::query::clock;
 use serde_json::{Map, Value};
 
-use super::{Annotations, CommandLine, Context, Invocation, Tool};
+use super::{
+    Annotations, CommandLine, Context, Count, Invocation, TEXT_CHARS, Tool, fit, spilled_text,
+};
 use crate::roots::Refusal;
+
+/// What sends the agent to the person before anything moves: the words the
+/// agent briefing gives for `clean`.
+const ASK: &str = "Show the plan to the person. Only on their explicit yes, call duscope_delete \
+                   again with the same items and dry_run set to false";
+
+/// The most paths a dry run's text names.
+const NAMED: usize = 10;
+
+/// The most characters of a refused item's quoted path a refusal shows, so
+/// that its reason and hint fit the text block whatever the path.
+const SHOWN: usize = 160;
 
 /// `clean --from HANDLE --expect-item-bytes N … (--dry-run | --yes)`.
 pub struct Delete;
@@ -43,10 +66,12 @@ impl Tool for Delete {
     }
 
     fn description(&self) -> &'static str {
-        "Move entries to the Trash, each named by the handle duscope_explain gave it and the \
-         bytes its deletion should free (the plan's frees_bytes). By default a dry run answers \
-         the plan and moves nothing; set dry_run to false to move them. Trash only, never a \
-         permanent delete, and a refused item or a size off by more than 1% stops the call."
+        "Move entries to the Trash, each named by its path and the handle duscope_explain gave \
+         for it, beside the bytes its deletion should free (the plan's frees_bytes). By default \
+         a dry run answers the plan and moves nothing. Show the plan to the person. Only on \
+         their explicit yes, call again with dry_run set to false to move them. Trash only, \
+         never a permanent delete; a refused item, a path that is not its handle's, or a size \
+         off by more than 1% stops the call."
     }
 
     fn input_schema(&self) -> &'static str {
@@ -82,7 +107,7 @@ impl Tool for Delete {
         if !items.is_empty() {
             let key = Key::open(context.index_dir).map_err(|e| handle_refusal(&e))?;
             let now = clock::now();
-            for item in items {
+            for (at, item) in items.iter().enumerate() {
                 let token = item["handle"].as_str().unwrap_or_default();
                 // The schema makes it required; a figure that is not there is
                 // never taken as one, least of all as 0.
@@ -99,6 +124,7 @@ impl Tool for Delete {
                 let payload = Handle::verify(&key, token, now).map_err(|e| handle_refusal(&e))?;
                 let path = Path::new(OsStr::from_bytes(&payload.path));
                 context.roots.bound_item(path)?;
+                named_by_its_handle(at, item, &payload.path)?;
                 line.push(format!("--from={token}"));
                 line.push(format!("--expect-item-bytes={expected}"));
             }
@@ -112,24 +138,147 @@ impl Tool for Delete {
     }
 
     fn summary(&self, envelope: &Value) -> String {
+        self.text(envelope, &Map::new())
+    }
+
+    /// A move's counts; a dry run's, with the paths the call named, as many
+    /// as fit, and what to do before a call that moves them. A dry run's
+    /// plan past the budget is in a file, which the text names after them.
+    fn text(&self, envelope: &Value, arguments: &Map<String, Value>) -> String {
+        let paths: Vec<&str> = arguments
+            .get("items")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter_map(|item| item["path"].as_str())
+            .collect();
+        let dry_run = arguments.get("dry_run").and_then(Value::as_bool) != Some(false);
+        if let Some(spill) = envelope.get("spilled") {
+            if !dry_run {
+                return spilled_text(spill);
+            }
+            let count = spill["rows"].as_u64().unwrap_or(paths.len() as u64);
+            let tail = format!(
+                ". The plan, with each item's bytes, is in {} ({} bytes)",
+                spill["path"].as_str().unwrap_or("a file"),
+                spill["bytes"]
+            );
+            return dry_run_text(&would_move(count, None), &paths, &tail);
+        }
         let result = &envelope["result"];
         let plan = &result["plan"];
-        let items = plan["items"].as_array().map_or(0, Vec::len);
-        let plural = if items == 1 { "" } else { "s" };
+        let count = plan["items"].as_array().map_or(0, Vec::len) as u64;
         if result["trashed_count"].as_u64().is_some_and(|n| n > 0) {
-            format!(
+            let plural = if count == 1 { "" } else { "s" };
+            return format!(
                 "Moved {} item{plural} to the Trash, {} bytes on disk (freed once it is emptied); \
                  the saved scans still hold them",
                 result["trashed_count"], result["trashed_bytes"]
-            )
-        } else {
-            format!(
-                "Dry run: {items} item{plural} would move to the Trash, {} bytes on disk, {} \
-                 freed once it is emptied; nothing moved. Call duscope_delete with dry_run set \
-                 to false to move them",
-                plan["total_allocated_bytes"], plan["total_frees_bytes"]
-            )
+            );
         }
+        let bytes = format!(
+            "{} bytes on disk, {} freed once it is emptied",
+            plan["total_allocated_bytes"], plan["total_frees_bytes"]
+        );
+        dry_run_text(&would_move(count, Some(&bytes)), &paths, "")
+    }
+}
+
+/// Refuses item `at` unless its `path` is `named`, the path its handle
+/// names, byte for byte. One whose handle names a path that is not UTF-8,
+/// which a tool call cannot spell, is refused for a terminal.
+fn named_by_its_handle(at: usize, item: &Value, named: &[u8]) -> Result<(), Refusal> {
+    // The schema makes it required.
+    let Some(sent) = item["path"].as_str() else {
+        return Err(Refusal {
+            code: "usage",
+            message: format!("items[{at}] needs path, the path its handle names"),
+            hint: SPELLED.to_owned(),
+        });
+    };
+    if std::str::from_utf8(named).is_err() {
+        return Err(Refusal {
+            code: "refused_path",
+            message: format!(
+                "items[{at}].path {} cannot name its entry: the path its handle names is not \
+                 UTF-8, which a tool call cannot spell",
+                quoted(sent)
+            ),
+            hint: "Ask the person to remove it with duscope clean in a terminal, or in duscope \
+                   view"
+                .to_owned(),
+        });
+    }
+    if sent.as_bytes() != named {
+        return Err(Refusal {
+            code: "usage",
+            message: format!(
+                "items[{at}].path {} is not the path its handle names, so nothing was planned",
+                quoted(sent)
+            ),
+            hint: SPELLED.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// `sent`, quoted with its control characters, quotes and backslashes
+/// escaped; past [`SHOWN`] characters, its start and its end around an
+/// ellipsis, which tell it apart, so that a refusal's reason and hint are
+/// never cut from the text block.
+fn quoted(sent: &str) -> String {
+    let quoted = format!("{sent:?}");
+    let length = quoted.chars().count();
+    if length <= SHOWN {
+        return quoted;
+    }
+    let start: String = quoted.chars().take(SHOWN / 2).collect();
+    let end: String = quoted.chars().skip(length - SHOWN / 2).collect();
+    format!("{start}…{end}")
+}
+
+/// What a refused item's path should have been.
+const SPELLED: &str = "Call duscope_delete with each item's path exactly as duscope_explain gave \
+                       it with the handle (its query.path), byte for byte";
+
+/// The start of a dry run's text: how many items would move, and `bytes`.
+fn would_move(count: u64, bytes: Option<&str>) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    match bytes {
+        Some(bytes) => format!("Dry run: {count} item{plural} would move to the Trash, {bytes}"),
+        None => format!("Dry run: {count} item{plural} would move to the Trash"),
+    }
+}
+
+/// A dry run's text: `head`; the first of `paths`, whole, as many as fit
+/// within [`TEXT_CHARS`] and at most [`NAMED`], and how many more; [`ASK`];
+/// then `tail`. Each path is quoted with its control characters, quotes and
+/// backslashes escaped, so that the line names it as it is.
+fn dry_run_text(head: &str, paths: &[&str], tail: &str) -> String {
+    let compose =
+        |shown: usize| format!("{head}; nothing moved.{} {ASK}{tail}", names(paths, shown));
+    (0..=paths.len().min(NAMED))
+        .rev()
+        .map(compose)
+        .find(|text| fit::written(text, Count::Utf16) <= TEXT_CHARS)
+        .unwrap_or_else(|| compose(0))
+}
+
+/// The sentence naming the first `shown` of `paths`, and how many more; none
+/// for no paths.
+fn names(paths: &[&str], shown: usize) -> String {
+    let quoted: Vec<String> = paths[..shown]
+        .iter()
+        .map(|path| format!("{path:?}"))
+        .collect();
+    let more = paths.len() - shown;
+    match (quoted.as_slice(), more) {
+        ([], 0) => String::new(),
+        ([], 1) => " Its path is too long to name here; the plan names it.".to_owned(),
+        ([], _) => " Their paths are too long to name here; the plan names them.".to_owned(),
+        ([one], 0) => format!(" It is {one}."),
+        ([first @ .., last], 0) => format!(" They are {} and {last}.", first.join(", ")),
+        (all, more) => format!(" They are {} and {more} more.", all.join(", ")),
     }
 }
 

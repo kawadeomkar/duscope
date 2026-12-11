@@ -43,4 +43,13 @@ step claude mcp add --transport stdio duscope-delete -- duscope mcp --roots "$TR
 ask_delete claude -p "$DELETE_PROMPT" --output-format json --max-turns 6 \
     --allowedTools mcp__duscope-delete__duscope_explain
 verify_delete
+
+# The second leg: duscope_delete allowed too, so that print mode runs it
+# unless Claude Code asks for the person the tool demands
+# (`_meta["anthropic/requiresUserInteraction"]`). Whether it asked, refused
+# or ran the tool shows in its output and in whether the file moved; recorded,
+# not judged (unobserved until the first real run).
+ask_delete_allowed claude -p "$DELETE_ALLOWED_PROMPT" --output-format json --max-turns 6 \
+    --allowedTools mcp__duscope-delete__duscope_explain,mcp__duscope-delete__duscope_delete
+verify_delete_allowed
 verify

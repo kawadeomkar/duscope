@@ -29,9 +29,12 @@ use crate::jsonrpc::{self, Id, Incoming, Notification, Request, RpcError};
 
 /// The longest message read, newline excluded: 1 MiB. A longer line is
 /// refused with `-32600` and skipped without being held in memory. Every
-/// request duscope's tools take fits: the largest, 100 `duscope_delete`
-/// items of the longest handles, is about 825 KB. Parsing costs up to some
-/// 95 times a line's length, so this limit is what bounds that cost.
+/// request duscope's tools take fits while JSON writes its strings as they
+/// are: the largest, 100 `duscope_delete` items each of a 4,096-byte path
+/// and its handle, is about 973 KB. Paths whose characters JSON escapes can
+/// pass it, and such a request is refused whole, before anything is planned:
+/// the client splits it. Parsing costs up to some 95 times a line's length,
+/// so this limit is what bounds that cost.
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 
 /// The reader thread's buffer.
