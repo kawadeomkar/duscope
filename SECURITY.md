@@ -67,8 +67,12 @@ upgrade.
   the index directory, `scans --prune` removes saved scans past keeping, the temporary files
   of index writes that will not finish, and spilled envelopes over a week old, and nothing
   else: a file in `out` without a spill's name stays, and an `out` that is a symbolic link is
-  refused. A directory on the way to an entry given to `clean`, swapped for a symbolic link
-  while it runs, leads it to no other entry, for the Trash as for `--permanent`; the moments
+  refused. An MCP server removes, as it starts and after each call, its tools' spilled
+  envelopes past the newest 16 or 64 MiB, and the scans its tools saved past the newest 8, each
+  with the empty file in the index directory's `mcp` that marks it; a scan or a spill made from
+  a shell has no such mark or name, and the server never removes it. A directory on the way to
+  an entry given to `clean`, swapped for a symbolic link while it runs, leads it to no other
+  entry, for the Trash as for `--permanent`; the moments
   that are left on macOS are in
   [limits.md](docs/limits.md#the-trash-takes-an-item-by-its-folders-id-macos).
 
@@ -146,7 +150,9 @@ A fixed limit bounds what a client or a file can make duscope hold or do:
 | A path a client names | 4096 bytes, refused before anything resolves it, and again once resolved |
 | What a tool call keeps open as it reads the tree | 4,096 directories, or a quarter of the soft descriptor limit when that is less, two for each directory `duscope_delete`'s plan holds to measure it counted; with that many kept, it closes them all and keeps what it opens next; a plan holds directories in at most half of it, and fails with `io_error` past that; no read opens a directory whose path is longer than 4,096 bytes, so a repository's files cannot make a call hold more |
 | A running tool call | 10 minutes for `duscope_scan`, 30 seconds for the other tools, counted from before its arguments are checked. The answer comes at the deadline. A call stops at its globs: one that reads a saved scan and has no glob to match runs to its end, and the next call waits for it. A FIFO, a device or a symbolic link at the saved scan's path is refused unopened, and duscope waits 10 s at most for SQLite's open of it: on Linux a FIFO renamed in during that open costs the call the 10 s and leaves the open waiting on a thread, 1,024 of them at most in the process at once, past which every open of a saved scan is refused at once and the tools answer as if there were none (`scan_not_found`). Each read the verb makes of the scan stops at the step budget under [Index files](#3-index-files), so the file cannot hold it for ever, but the verb's time is bounded only by the file's size: a verb makes more reads of a larger file. Once a call is stopped (past its deadline, cancelled, or its client gone) it matches none of its globs, or its configuration's, against another path, and builds no other row's path, so the next call waits for one match and for the rest of the rows, unmatched (under 1 s over 200,000 files, where a set of 700 globs had kept it waiting up to four minutes): in `duscope_top`, `duscope_stale` and `duscope_by_type`, a match of at most 4,096 bytes of path, as their `exclude` and `glob` match no longer path in a call (below the table); in a scan, for each of the walk's workers, a match of the deepest path it has reached, which grows only as the square root of the time, as it matches each directory on its way down; but workers that share a core each match on a share of it, so that each reaches less depth and its one match takes longer, about as the square root of the workers per core (more where the cores are of two speeds, as on the Mac measured): with `[excludes]` of one run of 34,000 `*`, a scan of one chain stopped at its 10-minute deadline had reached 32 KiB of path over 255-byte names (54 KiB over 751-byte names, APFS's longest), and 24 KiB on Linux x86_64, and one match of that path takes 10 s (16 s) on arm64 macOS and up to 21 s on Linux; with that glob or a dirs-only `[excludes]` line of the costliest shape within the caps on gitignore patterns (below), and a chain of 255-byte names under every worker, the next call waits up to about 15 s (25 s over 751-byte names) at the default 16 workers on an 18-core arm64 Mac and 20 s (35 s) at a call's cap of 32 workers, and up to about 35 s at the default 12 workers on a 6-vCPU Linux x86_64 VM and 60 s at 32. Globs take time in proportion to the path they are matched against: that run of `*`, about 0.3 s for each KiB on arm64 macOS and 0.95 s on a busy Linux x86_64 host, so that in `duscope_by_type` it took the call to its 30 s deadline over 1,024 directories of 250-byte names; and a scan with `[excludes]` at its cap (1,024 globs of `{*a,*b}` nine times) took 39 s over 3,000 directories of 125-byte names full of `a` on arm64 macOS and 57 s on that Linux host, within its 10 minutes; and 15 `[excludes]` patterns ending in `/`, each the costliest of 4,096 bytes, took up to about 68 s over 100 directories of 125-byte names in one directory on arm64 macOS and 165 s on Linux x86_64: a directory's entries are matched one after another, so that about 880 such directories (360 on Linux) take a scan to its 10-minute deadline |
-| SQL | 5 s by default, 60 s at most, and SQLite's heap capped at 256 MiB for the whole process. The answer comes by the deadline, or a quarter of a second after it, whatever the statement is doing; the statement itself can run on after its answer for several minutes, about seven on a recent Mac and more on slower hardware, holding the memory it took. Over MCP every later call waits for it to end before its verb runs, since they would share that heap, each within its own deadline: one still waiting at its deadline, even a scan, is answered `deadline_exceeded`, saying it did not run |
+| SQL | 5 s by default, 60 s at most, and SQLite's heap capped at 256 MiB for the whole process. The answer comes by the deadline, or a quarter of a second after it, whatever the statement is doing; the statement itself can run on after its answer for several minutes, about seven on a recent Mac and more on slower hardware, holding the memory it took. Over MCP every later call waits for it to end before its verb runs, since they would share that heap, each within its own deadline: one still waiting at its deadline, even a scan, is answered `deadline_exceeded`, saying it did not run. An answer takes at most 16 MiB as JSON writes it, counting its rows, its column names and the statement the envelope repeats, escaped text and base64 counted as written (a control character in six bytes, a BLOB's three bytes in four, a quote in two), or the statement is refused with `sql_denied`, before a row is read when the statement and the names alone pass it; each value also takes a 32-byte slot, for 10,000 rows of 100 columns at most. The envelope is written as it is serialized, to stdout or, past `--max-chars`, to its spill file, which holds those 16 MiB and the envelope's own fields, the scan and the warnings, which the scan bounds and this figure does not: the scan names up to 20 directories it left out, each path as long as the tree makes it, as a list's rows are. So one call holds SQLite's heap, the statement, names and rows (16 MiB and 32 MiB of slots at most) and a copy of the preview's rows, five at most. At the bound, a call of `query --sql` or `duscope_query` peaked at 153 MB resident (arm64 macOS), for 100 columns of a name of 99,000 bytes, which SQLite copies within its heap as it prepares the statement, over 10,000 rows of short strings; at 70 MB with short names |
+| A tool's result | `--max-chars` (24,000 by default) UTF-16 code units of its JSON, which every tool declares as `maxResultSizeChars`: an envelope past `--max-chars` less 1,000 goes to a spill file, whatever the tool, and the short envelope in its place, its preview cut to fit, keeps within those; the text block holds at most 600 characters. An error is never spilled: past those, a failed `duscope_delete` leaves out its plan's last items, which the text block says, and an error's message and hint are cut to fit. A `--max-chars` under about 2,000 cannot hold the short envelope itself |
+| What a server's tools leave in the index directory | The newest 16 of its spill files, within 64 MiB together (the newest whatever its size: `duscope_query`'s holds 16 MiB of answer at most, another tool's the paths it lists, as long as the tree makes them), and the newest 8 of the scans its tools saved; the rest removed as it starts and after each call ([The MCP server](#the-mcp-server), Writes) |
 | git's files, for `explain` | The caps under [The scanned tree](#4-the-scanned-tree) |
 | A file a scan's options name (`--exclude-from`, `--ignore-from`, `[caches] extra`), which `rescan` reads again from a saved scan | 1 MiB each, and only a regular file: a FIFO, a device or a directory is refused unopened |
 | A pattern in gitignore syntax: each line of an `--ignore-from` file, an `--exclude`, `--exclude-from` or `[excludes]` pattern ending in `/`, and each line of the ignore files `explain` reads | At most 8 `**` as git's matcher reads them ([docs/limits.md](docs/limits.md#fixed-limits-on-input) gives the count), a line of at most 4,096 bytes as written, an unanchored pattern ending in `/` counted with the `**/` it is matched below, and no class member `[` followed by `:` that opens no named class (`[[:]`, `[a[:digit]]`), the class read as the matcher reads it: each `**` may double the time one match takes, the rest of the pattern adds to it in proportion to its length, and such a `[:` makes the matcher read the rest of the pattern again from offsets that double each time. Past any of them a scan fails with `usage` before it reads the tree, from a shell as in a call, and so does a `rescan` whose file now holds such a line, saving nothing; `explain`'s git lookup fails, which its answer reports as low confidence, and in a call says only that the file holds a pattern past these caps, the same for every line, cap and file. Within them, one match takes time in proportion to the path's length: over a path of 4,096 bytes, up to about 7 ms on arm64 macOS (an 18-core Mac) and 25 ms on Linux x86_64 (a 6-vCPU VM, whose times varied by up to 1.8 times with its host's load) for short lines of 8 `**`, and up to about 2 s and 8 s for the costliest lines of 4,096 bytes found, in a search of about a million shapes and a timing of each kind of class member with case folding and without, where a line of 800 KB, now refused, had taken 21 s and 58 s. A scan and `explain`'s lookup try their patterns one at a time, and a stopped call tries no more, so the next call waits for one match at most, of the longest path the call had reached: in `explain`, the path it was given, of at most 4,096 bytes, so up to one match of the costliest accepted line, about 2 s on arm64 macOS and 8 s on Linux x86_64, where it had waited more than two minutes; in a scan, the deepest path its walk had reached (the row above); a line of 26 `**`, which had made the next call wait 35 s past that deadline on arm64 macOS and 110 s on Linux x86_64, is refused at once |
@@ -318,15 +324,17 @@ statement.
 - **Limits:** SQLite's limits are lowered (statement length, columns, expression depth,
   compound selects, program size, function arguments). A deadline stops the statement (5 s by
   default, `--timeout` up to 60 s), and SQLite's heap is capped at 256 MiB, a cap the whole
-  process shares. SQLite looks at the deadline wherever the statement's program loops, within a
-  row too, but it cannot stop one function's call, nor a row whose columns are computed without
-  a loop. So the statement runs on a thread of its own, which its answer does not wait for past
-  the deadline, and the functions whose time grows with the product of their arguments' lengths
-  are duscope's own, which stop at the deadline or do not start past it. A statement can still
-  run on after its answer for several minutes, about seven on a recent Mac and more on slower
-  hardware. Over MCP no later call's verb runs until it has ended, and each call waits for it
-  within its own deadline, so a call behind it, even a scan, can be answered
-  `deadline_exceeded` without having run.
+  process shares. The answer, its rows, column names and the statement it repeats, takes at
+  most 16 MiB as JSON writes it, escaped text and base64 counted as written, past which the
+  statement is refused (`sql_denied`). SQLite looks at the deadline wherever the statement's
+  program loops, within a row too, but it cannot stop one function's call, nor a row whose
+  columns are computed without a loop. So the statement runs on a thread of its own, which its
+  answer does not wait for past the deadline, and the functions whose time grows with the
+  product of their arguments' lengths are duscope's own, which stop at the deadline or do not
+  start past it. A statement can still run on after its answer for several minutes, about seven
+  on a recent Mac and more on slower hardware. Over MCP no later call's verb runs until it has
+  ended, and each call waits for it within its own deadline, so a call behind it, even a scan,
+  can be answered `deadline_exceeded` without having run.
 - **Whole scans:** a statement reads a whole scan, so over MCP `duscope_query` and
   `duscope_schema` read only a scan whose root is a root or lies under one, and that followed
   no symbolic link unless `/` is among the roots.
@@ -342,7 +350,9 @@ statement.
 
 An agent names paths through the MCP server's tools. A tool writes only to the index directory,
 with one exception a person opts into: a server started with `--allow-delete` offers
-`duscope_delete`.
+`duscope_delete`. What the tools write there is bounded by the server: of its spilled
+envelopes it keeps the newest 16 within 64 MiB, and of the scans `duscope_scan` saved, the
+newest 8 ([The MCP server](#the-mcp-server), Writes).
 
 - **Handles.** `explain --json` and the `duscope_explain` tool return a handle: an HMAC-SHA256
   tag over the path, its device and inode, its size on disk, the scan, and an expiry fifteen
@@ -766,11 +776,12 @@ virtual tables and crafted pages.
     run from 0 with none left out, and each entry lies where its parent's ids place it.
 - **Indexes are snapshots.** Each index is written to a temporary file and renamed into place.
   Nothing edits an index after that.
-- **Permissions.** The index directory and its `scans` and `out` directories are 0700. Each
-  index file, each spill file in `out` and the handle key are 0600. duscope gives each its mode as
-  it makes it, whatever the umask, and makes each directory on the way to the index directory
-  0700 too. duscope still reads a looser directory, a looser index file, or one another user
-  owns, but it prints a warning on stderr with the `chmod` that fixes it.
+- **Permissions.** The index directory and its `scans`, `out` and `mcp` directories are 0700.
+  Each index file, each spill file in `out`, each mark in `mcp` and the handle key are 0600.
+  duscope gives each its mode as it makes it, whatever the umask, and makes each directory on
+  the way to the index directory 0700 too. duscope still reads a looser directory, a looser
+  index file, or one another user owns, but it prints a warning on stderr with the `chmod` that
+  fixes it.
 - **A scan not kept.** A verb that scans a tree without saving the scan (`--no-save`, or no index
   directory) writes its index to a directory of its own in the temporary directory,
   `duscope-<verb>-<pid>-<n>`, made 0700 where nothing was. It removes the directory when the verb
@@ -1052,8 +1063,17 @@ first can read such a call otherwise.
   which the client may have written, or of the user's own configuration outside them and what
   it names outside them, which no client chooses.
 - **Writes.** `duscope_scan` saves an index, a new file each call unless `max_age` finds a recent
-  one; `scans --prune`, which no tool runs, removes old ones. A result past `--max-chars` goes
-  to the index directory's `out`, and `duscope_explain` makes `handle.key` where there is none.
+  one, and marks it the server's with an empty file named for its id in the index directory's
+  `mcp`. A result past `--max-chars` less 1,000 goes to the index directory's `out`, in a file
+  named `<scan>-mcp-<verb>-<time>.json`, and `duscope_explain` makes `handle.key` where there is
+  none. As it starts and after each call, the server keeps the newest 16 of those files, within
+  64 MiB together (the newest whatever its size), and the newest 8 marked scans, and removes the
+  others, each scan with its mark, through the folder opened once without following a link and
+  only while the name is the file it listed; a failure is logged and fails no call. It tells its
+  own by the name and the mark alone: a scan saved and a spill made from a shell are a person's,
+  and `scans --prune`, which no tool runs, removes those past keeping. Servers sharing one index
+  directory share the bounds, and a client that can write the index directory can mark a scan
+  for removal, as it could remove it.
   With `--allow-delete`, `duscope_delete` moves entries under the roots to the Trash, on macOS and
   Linux alike without following a link on the way to one ([Agent paths and
   handles](#2-agent-paths-and-handles)), and never deletes one permanently. A root itself is

@@ -329,6 +329,10 @@ pub fn save(
             failure
         }
     })?;
+    // An MCP tool's scan is the server's to remove; a person's never is.
+    if super::mcp::running_call().is_some() {
+        super::scans::mark_served(&dir, id);
+    }
     if announce && !output.is_json() {
         crate::out::stderr_line(&format!(
             "saved as {id} ({})",

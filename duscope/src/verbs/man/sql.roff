@@ -96,10 +96,14 @@ stops the statement after 5 seconds, or the seconds it gives, 60 at most,
 with
 .B sql_timeout
 (exit 1), which a narrower statement or a longer timeout may avoid.
-The statement may use 256 MiB of memory, its sorts included, its rows may
-hold 256 MiB, and a value may be 1,000,000 bytes long; past any of them it
-is refused with
+The statement may use 256 MiB of memory, its sorts included, its answer
+(its rows, its column names and the statement itself) may take 16 MiB as the
+JSON envelope writes it, whatever the output format,
+and a value may be 1,000,000 bytes long; past any of them it is refused with
 .BR sql_denied .
+JSON writes a control character in six bytes, a quote or a backslash in
+two, and a BLOB's three bytes in four, so rows of those take less of their
+own.
 .SS Output
 Under
 .B \-\-json

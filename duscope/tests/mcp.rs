@@ -37,12 +37,18 @@
 //! P5-CORE-14: `duscope_query`'s refusals of many statements and of one that
 //! looks at no clock, each with the server alive after it, and its hint past
 //! the call's deadline.
+//!
+//! P5-MCP-02: every reply within the `maxResultSizeChars` the tools declare,
+//! long answers, long errors and long objects alike, and a failed delete
+//! with its error, never spilled; and what a server's
+//! calls leave in the index directory, bounded by the server, beside the
+//! scans and spills a person made, which stay.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{MetadataExt, symlink};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output, Stdio};
@@ -3076,4 +3082,411 @@ fn p3_mcp_10_strict_fails_a_list_tool_over_a_partial_scan() {
         structured_content(served.line(2)),
         cli_json(&env, &args(&[&"top", &"--no-scan", &"--strict", &root]))
     );
+}
+
+// P5-MCP-02.
+
+/// `rows` rows of one `value`, an SQL expression.
+fn repeated(value: &str, rows: u32) -> String {
+    format!(
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < {rows}) \
+         SELECT {value} AS v FROM c"
+    )
+}
+
+/// A result's length as a client counts it: its JSON's UTF-16 code units.
+fn units(result: &Value) -> usize {
+    serde_json::to_string(result)
+        .unwrap()
+        .encode_utf16()
+        .count()
+}
+
+/// Every reply stays within the `maxResultSizeChars` each tool declares, at
+/// the default and below it: five values of 1 MB, which spill with the
+/// first row cut short; two rows of control characters, 12 MB as JSON; an
+/// error quoting a 200,000-character `scan_id`, cut; a JSON Schema of 18 KB,
+/// an object no list spills from a shell; a hundred rows; a summary.
+#[test]
+fn p5_mcp_02_every_reply_stays_within_max_result_size_chars() {
+    let env = TestEnv::new();
+    let (home, _) = saved_home(&env);
+    let five = repeated("printf('%.*c', 999999, 'x')", 5);
+    let control = repeated("printf('%.*c', 999999, CAST(x'01' AS TEXT))", 2);
+    for max in [24_000_usize, 5_000] {
+        let args = [
+            roots(&[&home]),
+            vec!["--max-chars".into(), max.to_string().into()],
+        ]
+        .concat();
+        let served = serve(
+            &env,
+            &args,
+            &[
+                request(1, "tools/list", &json!({})),
+                call(2, "duscope_query", &json!({"path": home, "sql": five})),
+                call(3, "duscope_query", &json!({"path": home, "sql": control})),
+                call(4, "duscope_top", &json!({"scan_id": "z".repeat(200_000)})),
+                call(5, "duscope_schema", &json!({"envelope": "explain"})),
+                call(
+                    6,
+                    "duscope_top",
+                    &json!({"path": home, "files": true, "limit": 100}),
+                ),
+                call(7, "duscope_summary", &json!({"path": home})),
+            ],
+        );
+        for tool in served.result(1)["tools"].as_array().unwrap() {
+            assert_eq!(tool["_meta"]["anthropic/maxResultSizeChars"], max);
+        }
+        for id in 2..=7 {
+            let result = served.result(id);
+            let length = units(&result);
+            assert!(length <= max, "{max}: call {id}: {length}");
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(text.encode_utf16().count() <= 600, "{text}");
+        }
+        let stub = &served.result(2)["structuredContent"];
+        assert_eq!(stub["spilled"]["rows"], 5, "{stub}");
+        assert_eq!(stub["preview_truncated"], true);
+        let value = stub["preview"][0][0].as_str().unwrap();
+        assert!(!value.is_empty() && value.bytes().all(|b| b == b'x'));
+        assert!(served.result(3)["structuredContent"]["spilled"].is_object());
+        let error = served.result(4);
+        assert_eq!(error["isError"], true);
+        assert_eq!(error["structuredContent"]["error"]["code"], "refused_path");
+        assert!(
+            error["structuredContent"]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("scan_id zzz")
+        );
+        // The schema is whole where it fits, in a file where it does not.
+        let schema = &served.result(5)["structuredContent"];
+        assert_eq!(schema.get("spilled").is_some(), max < 20_000, "{max}");
+        // An object spilled has no rows to count.
+        let text = served.result(5)["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(text.contains("the envelope is in "), max < 20_000, "{text}");
+        assert!(!text.contains("0 rows"), "{text}");
+    }
+    // --max-chars 0 spills nothing, and declares no size.
+    let served = serve(
+        &env,
+        &[roots(&[&home]), vec!["--max-chars".into(), "0".into()]].concat(),
+        &[request(1, "tools/list", &json!({}))],
+    );
+    for tool in served.result(1)["tools"].as_array().unwrap() {
+        assert!(tool["_meta"].get("anthropic/maxResultSizeChars").is_none());
+    }
+}
+
+/// The result of `request` (id 1) to `duscope mcp ARGS`, whose input stays
+/// open until the reply comes: a client gone stops a delete's plan.
+fn answered(env: &TestEnv, args: &[OsString], request: &Value) -> Value {
+    let mut child = env
+        .cmd()
+        .arg("mcp")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "{request}").unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let reply = loop {
+        let mut line = String::new();
+        assert!(stdout.read_line(&mut line).unwrap() > 0, "no reply");
+        let message: Value = serde_json::from_str(&line).unwrap();
+        if message["id"] == 1 {
+            break message;
+        }
+    };
+    drop(stdin);
+    child.wait().unwrap();
+    reply["result"].clone()
+}
+
+/// A `duscope_delete` dry run that fails (six items, each off its figure)
+/// keeps `ok: false`, its error's code and message, and is never spilled:
+/// whole within `--max-chars`, and past it, its plan's last items left out
+/// until it fits, the items it keeps whole and in the order given, which the
+/// text block says.
+#[test]
+fn p5_mcp_02_a_failed_delete_past_the_budget_keeps_its_error() {
+    let env = TestEnv::new();
+    let base = env.work_dir().canonicalize().unwrap();
+    let dir = base
+        .join("root")
+        .join("d".repeat(200))
+        .join("e".repeat(200));
+    std::fs::create_dir_all(&dir).unwrap();
+    let files: Vec<PathBuf> = (0..6).map(|n| dir.join(format!("{n}.bin"))).collect();
+    for file in &files {
+        std::fs::write(file, vec![0u8; 5_000]).unwrap();
+    }
+    save(&env, &base.join("root"));
+    let items: Vec<Value> = files
+        .iter()
+        .map(|file| {
+            let facts: Value = serde_json::from_str(&cli_json(
+                &env,
+                &["explain".into(), file.as_os_str().to_owned()],
+            ))
+            .unwrap();
+            json!({"handle": facts["result"]["handle"], "expect_bytes": 1})
+        })
+        .collect();
+    let paths: Vec<String> = files
+        .iter()
+        .map(|file| file.to_str().unwrap().to_owned())
+        .collect();
+    for (max, kept) in [(24_000_usize, Some(6)), (6_000, None), (3_000, None)] {
+        let args = [
+            roots(&[&base]),
+            vec![
+                "--allow-delete".into(),
+                "--max-chars".into(),
+                max.to_string().into(),
+            ],
+        ]
+        .concat();
+        let result = answered(
+            &env,
+            &args,
+            &call(1, "duscope_delete", &json!({"items": items})),
+        );
+        assert_eq!(result["isError"], true, "{max}");
+        let length = units(&result);
+        assert!(length <= max, "{max}: {length}");
+        let envelope = &result["structuredContent"];
+        assert!(envelope.get("spilled").is_none(), "{max}: {envelope}");
+        assert_eq!(envelope["ok"], false, "{max}");
+        assert_eq!(envelope["error"]["code"], "expectation_mismatch", "{max}");
+        let message = envelope["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with("6 of the 6 items"), "{max}: {message}");
+        assert_eq!(envelope["query"]["handle_count"], 6, "{max}");
+        // The items it keeps are the first, whole, and their paths too.
+        let listed = envelope["result"]["plan"]["items"].as_array().unwrap();
+        let named = envelope["query"]["paths"].as_array().unwrap();
+        assert_eq!(listed.len(), named.len(), "{max}");
+        for (at, item) in listed.iter().enumerate() {
+            assert_eq!(item["path"], paths[at].as_str(), "{max}");
+            assert_eq!(named[at], paths[at].as_str(), "{max}");
+            assert_eq!(item["reason"], "expectation_mismatch", "{max}");
+        }
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("6 of the 6 items"), "{max}: {text}");
+        assert!(text.encode_utf16().count() <= 600, "{text}");
+        if let Some(n) = kept {
+            assert_eq!(listed.len(), n, "{max}");
+            assert!(!text.contains("leaves out"), "{text}");
+        } else {
+            assert!(listed.len() < 6, "{max}");
+            let note = format!(
+                "leaves out the plan's last {} of its 6 items",
+                6 - listed.len()
+            );
+            assert!(text.contains(&note), "{max}: {text}");
+        }
+        let out = env.index_dir().join("out");
+        let spilled = std::fs::read_dir(&out).map_or(0, |dir| {
+            dir.filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().contains("-clean-")
+            })
+            .count()
+        });
+        assert_eq!(spilled, 0, "{max}");
+    }
+    assert!(files.iter().all(|file| file.exists()));
+}
+
+/// A `duscope_delete` that moves some of its 60 items and fails the rest
+/// (those in a folder it cannot write; on macOS the test environment's
+/// Trash refuses them all) keeps, past the default `--max-chars`, `ok:
+/// false`, its error, the count it moved, and the first items' outcomes;
+/// the text says the last are left out.
+#[test]
+fn p5_mcp_02_a_failed_move_past_the_budget_keeps_its_count_and_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = TestEnv::new();
+    let uid = env.command("id").arg("-u").output().unwrap();
+    if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+        // No mode stops root.
+        return;
+    }
+    let base = env.work_dir().canonicalize().unwrap();
+    let long = "p".repeat(100);
+    let (open, shut) = (
+        base.join("root/open").join(&long),
+        base.join("root/shut").join(&long),
+    );
+    let mut files = Vec::new();
+    for dir in [&open, &shut] {
+        std::fs::create_dir_all(dir).unwrap();
+        for n in 0..30 {
+            let file = dir.join(format!("object_{n:02}.o"));
+            std::fs::write(&file, vec![1u8; 5_000]).unwrap();
+            files.push(file);
+        }
+    }
+    save(&env, &base.join("root"));
+    let items: Vec<Value> = files
+        .iter()
+        .map(|file| {
+            let facts: Value = serde_json::from_str(&cli_json(
+                &env,
+                &["explain".into(), file.as_os_str().to_owned()],
+            ))
+            .unwrap();
+            json!({
+                "handle": facts["result"]["handle"],
+                "expect_bytes": facts["result"]["freeable_now_bytes"],
+            })
+        })
+        .collect();
+    let mode = |dir: &Path, mode: u32| {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(&shut, 0o555);
+    let args = [roots(&[&base]), vec!["--allow-delete".into()]].concat();
+    let result = answered(
+        &env,
+        &args,
+        &call(
+            1,
+            "duscope_delete",
+            &json!({"items": items, "dry_run": false}),
+        ),
+    );
+    mode(&shut, 0o755);
+    let moved = files.iter().filter(|file| !file.exists()).count();
+    assert!(moved <= 30, "{moved}");
+    assert_eq!(result["isError"], true);
+    let length = units(&result);
+    assert!(length <= 24_000, "{length}");
+    let envelope = &result["structuredContent"];
+    assert!(envelope.get("spilled").is_none(), "{envelope}");
+    assert_eq!(envelope["ok"], false);
+    assert!(envelope["error"]["code"].is_string(), "{envelope}");
+    let message = envelope["error"]["message"].as_str().unwrap();
+    assert!(message.contains("60 items"), "{message}");
+    assert_eq!(envelope["result"]["trashed_count"], moved);
+    let listed = envelope["result"]["plan"]["items"].as_array().unwrap();
+    assert!(!listed.is_empty() && listed.len() < 60, "{}", listed.len());
+    for (at, item) in listed.iter().enumerate() {
+        assert_eq!(item["path"], files[at].to_str().unwrap());
+        let outcome = if files[at].exists() {
+            "failed"
+        } else {
+            "trashed"
+        };
+        assert_eq!(item["outcome"], outcome, "{item}");
+    }
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("60 items"), "{text}");
+    let note = format!(
+        "leaves out the plan's last {} of its 60 items",
+        60 - listed.len()
+    );
+    assert!(text.contains(&note), "{text}");
+}
+
+/// The files of the index directory's folder `name`, by name, with their
+/// lengths.
+fn listed(env: &TestEnv, name: &str) -> Vec<(String, u64)> {
+    let mut files: Vec<(String, u64)> = std::fs::read_dir(env.index_dir().join(name))
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            (name, entry.metadata().unwrap().len())
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// A server that makes 50 spills and saves 12 scans keeps the newest 16
+/// spills (64 MiB at most) and 8 scans of its own, each scan with its mark
+/// in the index directory's `mcp`, and removes a mark whose scan is gone;
+/// the scan and the spill a person made from the command line in the same
+/// index directory stay.
+#[test]
+fn p5_mcp_02_a_server_bounds_what_its_calls_leave() {
+    let env = TestEnv::new();
+    let (home, person) = saved_home(&env);
+    let base = small_tree(&env);
+    let root = base.join("root");
+    let wide = "SELECT printf('%.*c', 30000, 'x') AS v";
+    let out = env
+        .cmd()
+        .arg("query")
+        .arg(&home)
+        .args(["--sql", wide, "--json"])
+        .output()
+        .unwrap();
+    let stub: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let own = PathBuf::from(stub["spilled"]["path"].as_str().unwrap());
+    let gone = env.index_dir().join("mcp/0123456789ab");
+    std::fs::create_dir_all(gone.parent().unwrap()).unwrap();
+    std::fs::write(&gone, b"").unwrap();
+    let mut requests = Vec::new();
+    for id in 1..=50 {
+        requests.push(call(
+            id,
+            "duscope_query",
+            &json!({"path": home, "sql": wide}),
+        ));
+    }
+    for id in 51..=62 {
+        requests.push(call(id, "duscope_scan", &json!({"root": root})));
+    }
+    let served = serve(&env, &roots(&[&home, &root]), &requests);
+    let mut newest = String::new();
+    for id in 1..=62 {
+        let result = served.result(id);
+        assert_eq!(result["isError"], false, "{id}: {result}");
+        if id <= 50 {
+            assert!(result["structuredContent"]["spilled"].is_object(), "{id}");
+        } else {
+            newest = result["structuredContent"]["scan"]["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        }
+    }
+    let spills: Vec<(String, u64)> = listed(&env, "out")
+        .into_iter()
+        .filter(|(name, _)| name.contains("-mcp-query-"))
+        .collect();
+    assert!((1..=16).contains(&spills.len()), "{spills:?}");
+    assert!(spills.iter().map(|(_, bytes)| bytes).sum::<u64>() <= 64 << 20);
+    assert!(own.exists(), "the person's spill");
+    let scans = listed(&env, "scans");
+    let names: Vec<&str> = scans.iter().map(|(name, _)| name.as_str()).collect();
+    let marks: Vec<String> = listed(&env, "mcp").into_iter().map(|(id, _)| id).collect();
+    assert!(
+        names.contains(&format!("{person}.db").as_str()),
+        "{names:?}"
+    );
+    assert!(!marks.contains(&person), "{marks:?}");
+    assert!(!gone.exists());
+    assert_eq!(marks.len(), 8, "{marks:?}");
+    for id in &marks {
+        assert!(names.contains(&format!("{id}.db").as_str()), "{id}");
+    }
+    assert!(marks.contains(&newest), "{newest}: {marks:?}");
+    // The person's scan and the server's 8: nothing else is saved.
+    assert_eq!(names.len(), 9, "{names:?}");
+    // The marks' folder is the owner's alone, as `scans` and `out` are.
+    let mode = std::fs::metadata(env.index_dir().join("mcp"))
+        .unwrap()
+        .mode();
+    assert_eq!(mode & 0o7777, 0o700);
 }

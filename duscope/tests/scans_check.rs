@@ -2,6 +2,10 @@
 //! directory the saved scan holds: exit 0 when the tree is as the scan
 //! found it, 1 (`index_stale`, the row printed with `structurally_stale`)
 //! when a directory changed, 5 (`index_corrupt`) when the file is damaged.
+//!
+//! P5-MCP-02: a failed check is never spilled: past `--max-chars`, its
+//! envelope is written whole, `ok: false`, where a short envelope over a
+//! spill file once said `ok: true`.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
@@ -142,6 +146,25 @@ fn p5_core_02_a_changed_directory_exits_1_with_index_stale() {
         .to_owned();
     let out = run(&env, &["scans", "--check", &child, "--json"]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+}
+
+#[test]
+fn p5_mcp_02_a_failed_check_past_max_chars_is_written_whole() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    let id = save(&env, &root, &[]);
+    fs::create_dir(root.join("src/cli/new")).unwrap();
+    let out = run(
+        &env,
+        &["scans", "--check", &id, "--json", "--max-chars", "300"],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let checked = envelope(&out);
+    assert!(checked.get("spilled").is_none(), "{checked}");
+    assert_eq!(checked["ok"], false);
+    assert_eq!(checked["entries"][0]["structurally_stale"], true);
+    assert!(out.stdout.len() > 300);
+    assert!(!env.index_dir().join("out").exists());
 }
 
 #[test]

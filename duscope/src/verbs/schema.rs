@@ -143,7 +143,7 @@ fn envelope(name: &str, output: &Output) -> Result<(), Failure> {
         .hint("Run duscope schema --envelope to list the envelopes"));
     };
     if output.is_machine() {
-        return output.bytes(text.as_bytes());
+        return output.json_text(text, "schema");
     }
     output.bytes(pretty(text)?.as_bytes())
 }

@@ -13,8 +13,14 @@
 //!
 //! `tools/list` is the same in every answer: the tools sorted by name, each
 //! with its annotations (`openWorldHint` always false) and
-//! `_meta["anthropic/maxResultSizeChars"]` equal to `--max-chars`, past
-//! which the verb puts its envelope in a file and returns the stub. A tool
+//! `_meta["anthropic/maxResultSizeChars"]` equal to `--max-chars` (none
+//! under `--max-chars 0`, which never spills). A result stays within it,
+//! counted in UTF-16 code units as a client counts: the verb puts an
+//! envelope past `--max-chars` less [`RESERVED_CHARS`] in a file and
+//! returns the stub, which fits that too; the text block takes at most
+//! [`TEXT_CHARS`]; an error envelope is never spilled: past it, a failed
+//! delete's plan leaves out its last items, then the error's message and
+//! hint are cut. A tool
 //! that deletes is listed only under `--allow-delete`, and refused as an
 //! unknown tool without it.
 //!
@@ -37,6 +43,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use duscope_core::envelope::fit::{self, Count};
 use duscope_core::index::ScanId;
 use duscope_core::query::Regex;
 use duscope_core::query::cursor::Cursor;
@@ -231,6 +238,15 @@ struct Entry {
     output: Option<Box<RawValue>>,
 }
 
+/// The characters of `--max-chars` a tool's result keeps for its text block
+/// and its own fields (`content`, `isError`, `_meta` and the like): the
+/// verb's envelope, or the stub in its place, takes at most the rest.
+pub const RESERVED_CHARS: usize = 1_000;
+
+/// The most characters a result's text block takes, as JSON writes it: a
+/// longer one is cut, and ends with an ellipsis.
+pub const TEXT_CHARS: usize = 600;
+
 /// The tools a server offers.
 pub struct Registry {
     tools: BTreeMap<&'static str, Entry>,
@@ -326,10 +342,13 @@ impl Registry {
             .map(|entry| {
                 let annotations = entry.tool.annotations();
                 let mut meta = Map::new();
-                meta.insert(
-                    "anthropic/maxResultSizeChars".to_owned(),
-                    json!(self.max_chars),
-                );
+                // `--max-chars 0` never spills: no size is declared.
+                if self.max_chars > 0 {
+                    meta.insert(
+                        "anthropic/maxResultSizeChars".to_owned(),
+                        json!(self.max_chars),
+                    );
+                }
                 if entry.tool.requires_user_interaction() {
                     meta.insert("anthropic/requiresUserInteraction".to_owned(), json!(true));
                 }
@@ -396,6 +415,7 @@ impl Registry {
             schema: &entry.schema,
             arguments,
             context: *context,
+            max_chars: self.max_chars,
             invocation: OnceLock::new(),
         })
     }
@@ -410,6 +430,8 @@ pub struct Prepared<'a> {
     schema: &'a Schema,
     arguments: Option<&'a Map<String, Value>>,
     context: Context<'a>,
+    /// `--max-chars`, which the result stays within.
+    max_chars: usize,
     /// The command line the arguments make, or the refusal they get, once
     /// they have been checked.
     invocation: OnceLock<Result<Invocation, Refusal>>,
@@ -464,7 +486,7 @@ impl Prepared<'_> {
 
     /// The call's result, from what its verb wrote.
     pub fn result(&self, outcome: Outcome) -> Result<CallResult, RpcError> {
-        CallResult::new(self.tool, outcome)
+        CallResult::new(self.tool, outcome, self.max_chars)
     }
 }
 
@@ -512,9 +534,10 @@ pub struct CallResult {
 }
 
 impl CallResult {
-    /// The result of `tool`'s verb, which wrote `outcome`.
-    fn new(tool: &dyn Tool, outcome: Outcome) -> Result<CallResult, RpcError> {
-        let parsed: Value = serde_json::from_str(&outcome.json).map_err(|e| {
+    /// The result of `tool`'s verb, which wrote `outcome`, within
+    /// `--max-chars` `max_chars` (0: no limit).
+    fn new(tool: &dyn Tool, outcome: Outcome, max_chars: usize) -> Result<CallResult, RpcError> {
+        let mut parsed: Value = serde_json::from_str(&outcome.json).map_err(|e| {
             RpcError::internal(format!("{} wrote no JSON envelope: {e}", tool.name()))
         })?;
         let text = match parsed.get("spilled").filter(|_| outcome.ok) {
@@ -522,19 +545,43 @@ impl CallResult {
             None if outcome.ok => tool.summary(&parsed),
             None => error_text(&parsed),
         };
+        // An error is never spilled: past the envelope's share of the limit,
+        // a failed delete's plan leaves out its last items, which the text
+        // says; then the message and the hint, which may quote what the call
+        // sent, are cut, the longer first.
+        let share = max_chars.saturating_sub(RESERVED_CHARS);
+        let over = |parsed: &Value| Count::Utf16.json(parsed).saturating_sub(share);
+        let cut = !outcome.ok && max_chars > 0 && over(&parsed) > 0;
+        let mut left_out = None;
+        if cut {
+            let excess = over(&parsed);
+            left_out = leave_out_items(&mut parsed, excess);
+            let excess = over(&parsed);
+            if excess > 0 {
+                cut_error(&mut parsed, excess);
+            }
+        }
+        let text = one_line(&text);
+        let text = match left_out {
+            Some((left, of)) => {
+                let note = format!(
+                    " The result leaves out the plan's last {left} of its {of} items, to fit \
+                     the server's --max-chars."
+                );
+                shortened(text, TEXT_CHARS - fit::written(&note, Count::Utf16)) + &note
+            }
+            None => shortened(text, TEXT_CHARS),
+        };
         // Compact JSON holds no newline, which would end the message early;
         // anything else is written again.
-        let raw = if outcome.json.contains('\n') {
+        let raw = if cut || outcome.json.contains('\n') {
             serde_json::value::to_raw_value(&parsed)
         } else {
             RawValue::from_string(outcome.json)
         }
         .map_err(|e| RpcError::internal(format!("{}: {e}", tool.name())))?;
         Ok(CallResult {
-            content: [Text {
-                kind: "text",
-                text: one_line(&text),
-            }],
+            content: [Text { kind: "text", text }],
             structured_content: raw,
             is_error: !outcome.ok,
         })
@@ -567,14 +614,21 @@ fn error_text(envelope: &Value) -> String {
 }
 
 /// The text of a result the verb put in a file, past `--max-chars`: where
-/// the file is, and what to do instead.
+/// the file is, and what to do instead; for an object (`rows` 0), which
+/// has no preview, only where it is.
 fn spilled_text(spill: &Value) -> String {
+    let path = spill["path"].as_str().unwrap_or("a file");
+    if spill["rows"] == 0 {
+        return format!(
+            "The result passed the server's --max-chars: the envelope is in {path} ({} bytes). \
+             Read the file",
+            spill["bytes"]
+        );
+    }
     format!(
-        "The result passed the server's --max-chars: its {} rows are in {} ({} bytes), and \
-         the preview holds the first. Ask for fewer rows or fields, or read the file",
-        spill["rows"],
-        spill["path"].as_str().unwrap_or("a file"),
-        spill["bytes"]
+        "The result passed the server's --max-chars: its {} rows are in {path} ({} bytes), and \
+         the preview holds the first that fit. Ask for fewer rows or fields, or read the file",
+        spill["rows"], spill["bytes"]
     )
 }
 
@@ -584,6 +638,76 @@ fn one_line(text: &str) -> String {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The lists that name a failed delete's items, in the order given: its
+/// plan's and its query's paths.
+const ITEM_LISTS: [&str; 2] = ["/result/plan/items", "/query/paths"];
+
+/// Leaves out the last items of a failed delete's plan, and their paths in
+/// its query, until `envelope` is `excess` characters shorter or none is
+/// left, so that those it keeps are whole and the first given: how many it
+/// left out, of how many; `None` for an envelope with no plan, or when it
+/// left out none.
+fn leave_out_items(envelope: &mut Value, excess: usize) -> Option<(usize, usize)> {
+    let total = envelope.pointer(ITEM_LISTS[0])?.as_array()?.len();
+    let mut kept = total;
+    let mut saved = 0;
+    while saved < excess && kept > 0 {
+        kept -= 1;
+        for pointer in ITEM_LISTS {
+            let Some(list) = envelope.pointer_mut(pointer).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            while list.len() > kept {
+                if let Some(last) = list.pop() {
+                    // The item, and the comma before it.
+                    saved += Count::Utf16.json(&last) + usize::from(!list.is_empty());
+                }
+            }
+        }
+    }
+    (kept < total).then_some((total - kept, total))
+}
+
+/// Cuts the message and the hint of `envelope`'s error, the longer first,
+/// until the envelope is `excess` characters shorter, or they are empty.
+fn cut_error(envelope: &mut Value, excess: usize) {
+    let Some(error) = envelope.get_mut("error").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let keys = ["message", "hint"];
+    let mut words = Value::Array(
+        keys.iter()
+            .map(|key| error.get(*key).cloned().unwrap_or(Value::Null))
+            .collect(),
+    );
+    fit::cut(&mut words, excess, Count::Utf16);
+    if let Value::Array(words) = words {
+        for (key, word) in keys.into_iter().zip(words) {
+            if word.is_string() {
+                error.insert(key.to_owned(), word);
+            }
+        }
+    }
+}
+
+/// `text`, cut to take at most `most` characters as JSON writes it, counted
+/// as a client counts them, an ellipsis ending one that was cut.
+fn shortened(text: String, most: usize) -> String {
+    let length = fit::written(&text, Count::Utf16);
+    if length <= most {
+        return text;
+    }
+    let mut value = Value::String(text);
+    // The ellipsis takes one.
+    fit::cut(&mut value, length - most + 1, Count::Utf16);
+    let mut text = match value {
+        Value::String(text) => text,
+        _ => String::new(),
+    };
+    text.push('…');
+    text
 }
 
 /// JSON text without the whitespace between its tokens, strings untouched.

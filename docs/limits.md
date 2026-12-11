@@ -236,17 +236,18 @@ in [mcp.md](mcp.md#limits). Among them: an MCP message of at most 1 MiB; at
 most 64 requests, or 32 MiB of them, waiting behind the running call, past
 which a request is answered `-31000` ("the server is busy"); a statement of
 `query --sql` within its `--timeout` (5 seconds by default, 60 at most) and
-256 MiB of SQLite's heap; and a compressed file `import` reads, 1 GiB once
-decompressed, whose tree holds at most 8,388,608 entries and no directory
-more than 4,096 levels below its root: an entry for each 128 bytes of the cap
-and a level for each 256 KiB, past which it is refused with `usage` (exit 2)
-as it is read. Read from a pipe, or from anything else that is not a regular
-file, an import is held to the same, compressed or not: 1 GiB read, and that
-tree. A regular file `import` reads that is not compressed is held to its
-size alone, and a tree past those limits imports from one. A scan has no
-such limit: nothing caps its depth, nor its entries short of what the arena
-holds (above), and the time a chain of very deep directories takes grows
-faster than its depth.
+256 MiB of SQLite's heap, its answer (rows, column names and the statement)
+within 16 MiB as JSON writes it; and a compressed file `import` reads, 1 GiB
+once decompressed, whose tree holds at most 8,388,608 entries and no
+directory more than 4,096 levels below its root: an entry for each 128 bytes
+of the cap and a level for each 256 KiB, past which it is refused with
+`usage` (exit 2) as it is read. Read from a pipe, or from anything else that
+is not a regular file, an import is held to the same, compressed or not:
+1 GiB read, and that tree. A regular file `import` reads that is not
+compressed is held to its size alone, and a tree past those limits imports
+from one. A scan has no such limit: nothing caps its depth, nor its entries
+short of what the arena holds (above), and the time a chain of very deep
+directories takes grows faster than its depth.
 
 A name in a file `import` reads takes at most 1 KiB, and the tree's root at
 most 4 KiB of path, as the file gives it and once a relative one is joined to

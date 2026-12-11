@@ -18,6 +18,11 @@
 //! (P5-CORE-07), when the call is cancelled or runs past its deadline, as it
 //! stops for Ctrl-C from a shell, and counts the entries it reads, which the
 //! server reports as the call's progress.
+//!
+//! What the tools leave in the index directory, the spills of their verbs
+//! and the scans they saved, the server bounds itself as it starts and after
+//! each call ([`super::scans::trim_served`]); a person's scans and spills it
+//! never removes.
 
 use std::cell::RefCell;
 use std::ffi::OsString;
@@ -49,6 +54,7 @@ pub fn serve(args: &McpArgs, global: &GlobalArgs, output: &OutputArgs) -> Result
         std::env::var_os(name)
     })?;
     let max_chars = output.max_chars.unwrap_or(DEFAULT_MAX_CHARS);
+    super::scans::trim_served(&index_dir);
     let mut registry = Registry::new(max_chars, args.allow_delete);
     for tool in tools() {
         registry.register(tool).map_err(|e| {
@@ -265,6 +271,7 @@ impl Runner for VerbRunner {
             self.run_verb(invocation)
         };
         RUNNING_CALL.with(|running| running.replace(outer));
+        super::scans::trim_served(&self.index_dir);
         outcome
     }
 
