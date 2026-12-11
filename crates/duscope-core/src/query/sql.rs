@@ -75,9 +75,19 @@ pub const MAX_TIMEOUT: Duration = Duration::from_secs(60);
 // it as it opens.
 use crate::index::reader::HEAP_LIMIT;
 
-/// The bytes of values an answer may hold: rows times columns times
-/// [`Limit::SQLITE_LIMIT_LENGTH`] could pass any memory there is.
-const ANSWER_BYTES: usize = 256 << 20;
+/// The bytes an answer may take as the envelope writes them: the statement,
+/// which the envelope repeats, its column names and its rows. Rows times
+/// columns times [`Limit::SQLITE_LIMIT_LENGTH`] could pass any memory there
+/// is, a name may be as long as the statement and be read 100 times (`*, *,
+/// …`), and JSON writes a character in up to six bytes (a control character
+/// as `\u0001`, a BLOB as base64, a quote as `\"`). The spill file the
+/// envelope may go to is held to it beside the envelope's own fields (the
+/// scan, the warnings), and so are the bytes the names and values hold,
+/// which are no more than they are written in; each value adds its slot, 32
+/// bytes, for 10,000 rows of 100 columns at most. The widest
+/// answer of 10,000 rows of the bench trees, every column of `files` and
+/// `dirs` joined with `path(id)`, writes 5 MB.
+pub const ANSWER_BYTES: usize = 16 << 20;
 
 /// The bytes a value may have. One that `SQLite`'s `printf` pads or repeats to
 /// exactly as many is refused on Linux and not on macOS, whose allocator
@@ -344,7 +354,13 @@ fn rows(
         }
     }
     let mut rows: Vec<Vec<SqlValue>> = Vec::new();
-    let mut held = 0;
+    // The answer's bytes as JSON: the statement and the column names,
+    // before a row is read; then each value, a comma or bracket after it,
+    // and a row's other bracket and comma.
+    let mut written = self::written(&q.sql) + self::written(&columns);
+    if written > ANSWER_BYTES {
+        return Err(too_long());
+    }
     let mut truncated = false;
     let mut cursor = stmt.raw_query();
     while let Some(row) = cursor.next().map_err(fail)? {
@@ -353,20 +369,14 @@ fn rows(
             break;
         }
         let mut values = Vec::with_capacity(columns.len());
+        written += 2;
         for at in 0..columns.len() {
             let value = value(row.get_ref(at).map_err(fail)?);
-            held += match &value {
-                SqlValue::Text(text) => text.len(),
-                SqlValue::Bytes(bytes) => bytes.len(),
-                _ => 8,
-            };
+            written += self::written(&value) + 1;
+            if written > ANSWER_BYTES {
+                return Err(too_long());
+            }
             values.push(value);
-        }
-        if held > ANSWER_BYTES {
-            return Err(CoreError::SqlDenied(format!(
-                "the answer passed the {} MiB query holds: select fewer rows or columns",
-                ANSWER_BYTES >> 20
-            )));
         }
         rows.push(values);
     }
@@ -420,6 +430,15 @@ fn limit(limited: bool, max_rows: usize) -> usize {
     } else {
         DEFAULT_LIMIT.min(max_rows)
     }
+}
+
+/// `sql_denied` for an answer past [`ANSWER_BYTES`].
+fn too_long() -> CoreError {
+    CoreError::SqlDenied(format!(
+        "the statement, its column names and its rows passed the {} MiB they may take as \
+         JSON: select fewer rows or columns, or shorter values or names",
+        ANSWER_BYTES >> 20
+    ))
 }
 
 /// `sql_denied` for a statement that outgrew the heap limit.
@@ -720,6 +739,26 @@ fn value(value: ValueRef<'_>) -> SqlValue {
         },
         ValueRef::Blob(bytes) => SqlValue::Bytes(bytes.to_vec()),
     }
+}
+
+/// The bytes `value` takes as the envelope writes it, counted as it is
+/// written and never held.
+fn written(value: &impl serde::Serialize) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // Nothing fails: the count takes every byte, and every value can be
+    // written.
+    let _ = serde_json::to_writer(&mut count, value);
+    count.0
 }
 
 /// The integer argument `at`; `None` for a NULL or another type.

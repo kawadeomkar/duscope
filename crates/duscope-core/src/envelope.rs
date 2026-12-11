@@ -10,6 +10,8 @@
 //! (`src/schema_drift.rs`) compares each derived schema with its checked-in file
 //! under `schemas/`.
 
+pub mod fit;
+
 /// The version of the envelope's shape, frozen at 0.2 (P2-CLI-01) until the
 /// 1.0.0 release makes it 1.0. Until then the envelope changes additively
 /// only and this stays 0.2: a field it gains is marked `x-since` with the
@@ -1740,8 +1742,12 @@ pub struct SpilledEnvelope<T> {
     pub tool: Tool,
     /// Where the envelope went.
     pub spilled: Spill,
-    /// The envelope's first rows, at most five.
+    /// The envelope's first rows, at most five, as many as fit in
+    /// `--max-chars` characters.
     pub preview: Vec<T>,
+    /// Whether a value of the preview's first row is cut short, or the row
+    /// left out, because the row alone does not fit.
+    pub preview_truncated: bool,
     /// The envelope's warnings, and `spilled`.
     pub warnings: Vec<Warning>,
 }
