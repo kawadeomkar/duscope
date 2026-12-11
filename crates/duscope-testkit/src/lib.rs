@@ -11,8 +11,12 @@
 //! coverage and backtrace variables are passed through. A test that wants
 //! monochrome output sets `NO_COLOR` on its command itself.
 //!
-//! Dropping the environment removes its directory by descriptor, at any
-//! depth, without following a link (`src/remove.rs`).
+//! The environment's directory is made in `TMPDIR`, unless `TMPDIR` lies in
+//! a git repository or, on macOS in a run that attaches disk images
+//! (`DUSCOPE_TEST_PLATFORM=1`), outside the account's temporary directory:
+//! then in the system's temporary directory, and a line on stderr says so
+//! (`src/base.rs`). Dropping the environment removes the directory by
+//! descriptor, at any depth, without following a link (`src/remove.rs`).
 //!
 //! The environment applies to the commands the test environment builds
 //! ([`TestEnv::cmd`] for the duscope binary, [`TestEnv::command`] for any
@@ -49,6 +53,7 @@ use std::time::{Duration, Instant};
 pub use mktree::{CaseRecord, Plan, Record, Status};
 use mktree::{Manifest, OutDir};
 
+mod base;
 mod remove;
 
 /// Variables passed through from the caller when set: coverage profiles
@@ -484,16 +489,20 @@ impl Default for TestEnv {
 }
 
 impl TestEnv {
-    /// A fresh environment with its directories created.
+    /// A fresh environment with its directories created, in `TMPDIR` or,
+    /// where a test would not hold there, in the system's temporary
+    /// directory (see the crate's documentation).
     ///
     /// # Panics
     ///
     /// When a directory cannot be created: it is test support, and a test
-    /// cannot run without it.
+    /// cannot run without it. When neither `TMPDIR` nor the system's
+    /// temporary directory serves (one lies in a git repository, say), with
+    /// what was found and the remedy.
     pub fn new() -> TestEnv {
         let temp = tempfile::Builder::new()
             .prefix("duscope-test-")
-            .tempdir()
+            .tempdir_in(base::base())
             .unwrap_or_else(|e| panic!("duscope-testkit: temporary directory: {e}"));
         // Resolve symlinks (macOS: /var -> /private/var) so paths printed by
         // the binary and paths built by the test compare equal.
