@@ -742,14 +742,15 @@ virtual tables and crafted pages.
     walk down the tree reads each directory's row a bounded number of times however deep the
     tree. Through the index, each must lie in the directory's ids after its own files and after
     the subtree of the one before, or they are read again from sibling to sibling, so an index
-    that lists a directory in two parents is not followed twice. Three costs are still not linear in the rows a verb reads: without
-    `dirs_parent_name`, a name is found in a directory by reading its subdirectories, so
-    `export` reads one directory's subdirectories once for each volume `scan_volumes` lists in
-    it that the scan did not enter; without `files_allocated`, the walk that finds the files
-    tied at a size reads the files of each subtree it enters, which a deep chain over many files
-    makes its depth times its files; and `clean`, with the viewer's clean and the MCP server's
-    delete, reads `hardlinks` and `shared_members` once for each group of links or clones among
-    the entries it would remove, with every index present.
+    that lists a directory in two parents is not followed twice. Two costs are still not linear
+    in the rows a verb reads: without `dirs_parent_name`, a name is found in a directory by
+    reading its subdirectories, so `export` reads one directory's subdirectories once for each
+    volume `scan_volumes` lists in it that the scan did not enter; and without
+    `files_allocated`, the walk that finds the files tied at a size reads the files of each
+    subtree it enters, which a deep chain over many files makes its depth times its files.
+    `clean`, with the viewer's clean and the MCP server's delete, reads `hardlinks` and
+    `shared_members` whole at most once each, however many groups of links or clones lie among
+    the entries it would remove.
   - **Versions:** the major `index_version` must be this build's, and `tool_version` must name
     a duscope version.
   - **Errors:** a refused file is `index_corrupt` or `index_version_mismatch`, exit 5.
