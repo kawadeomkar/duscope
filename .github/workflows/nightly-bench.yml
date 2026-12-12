@@ -846,13 +846,13 @@ jobs:
           rustup toolchain install --profile minimal
           rustup component add llvm-tools-preview
           rustc --version
-      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: just@${{ env.JUST_VERSION }}
       - name: Read the cargo-llvm-cov version pinned in the justfile
         id: pins
         run: echo "cargo_llvm_cov=$(just --evaluate cargo_llvm_cov_version)" >> "$GITHUB_OUTPUT"
-      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
         with:
           tool: cargo-llvm-cov@${{ steps.pins.outputs.cargo_llvm_cov }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
