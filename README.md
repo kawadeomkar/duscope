@@ -1,16 +1,17 @@
 # duscope
 
 > [!NOTE]
-> **v0.3.0, agents.** `duscope mcp` serves eleven read-only tools to MCP clients
-> over stdio. They scan a directory, list the saved scans and answer `summary`,
-> `top`, `by-type`, `stale`, `caches`, `explain`, `diff`, `schema` and read-only
-> SQL from them, each in its verb's JSON envelope, and reach nothing outside the
-> directories given to `--roots`; `--allow-delete` adds a twelfth, which moves
-> entries to the Trash. `duscope agent --skill` writes the skill an agent's client
-> loads: in the project's evaluation, agents used 29.5% fewer tokens with it
-> ([bench/README.md](bench/README.md#the-agent-eval)). v0.3.0 also carries the
-> interactive viewer (`duscope view`) and `clean`, held to their own gate in v0.4,
-> and, on macOS, rescans that read only what changed.
+> **v0.4.0, the viewer and `clean`.** `duscope view` and `scan -i` open the
+> treemap in an [interactive viewer](#the-interactive-viewer): ten navigation
+> tasks are done in it without its help screen, it redraws in 2.4 ms at the 95th
+> percentile at 120×40 on a tree of a million entries
+> ([bench/README.md](bench/README.md#the-redraw-budget)), and it gives the terminal back as
+> it found it on quit, Ctrl-C, a panic and a resize. Paths marked in it, or given
+> to `clean`, move to the Trash only after their plan and a `yes`, on macOS and
+> Linux. On macOS, `rescan` now reads the whole tree where that costs less than
+> replaying the volume's history, and a scan is no longer held to the efficiency
+> cores. Since v0.3.0, `duscope mcp` serves its read-only tools to MCP clients,
+> and `duscope agent --skill` writes the skill an agent's client loads.
 
 duscope is a disk-usage analyzer for macOS and Linux. It scans a directory tree
 once, in parallel, and:
