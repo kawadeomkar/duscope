@@ -1208,13 +1208,16 @@ enum Exclude {
 /// An `--exclude` pattern as the walk matches it, against paths relative to
 /// the root: a pattern starting with `/` or `./` is anchored at the root;
 /// any other matches at every depth (`*.tmp` matches `a/b/c.tmp`). `*` stays
-/// within a path component and `**` crosses them. A trailing `/` leaves out
-/// directories only (`build/` leaves out a directory named build, not a
-/// file of that name), as in gitignore, and holds at most [`STAR_STARS`]
-/// `**` and [`LINE_BYTES`] bytes as gitignore reads it, an unanchored one's
-/// `**/` counted, and no class member `[:` that opens no named class. A
-/// pattern naming nothing below the root (empty, `/` or `.`), or past those
-/// caps, is a usage error.
+/// within a path component and `**` crosses them. A pattern is a glob, but
+/// one with a trailing `/` leaves out directories only (`build/` leaves out
+/// a directory named build, not a file of that name) and is matched as a
+/// gitignore line: it holds no line feed, which would end the line, nor a
+/// `{` that no `\` escapes, which a glob reads as the start of alternatives
+/// and gitignore as itself; and at most [`STAR_STARS`] `**` and
+/// [`LINE_BYTES`] bytes as gitignore reads it, an unanchored one's `**/`
+/// counted, and no class member `[:` that opens no named class. A pattern
+/// naming nothing below the root (empty, `/` or `.`), or one with a trailing
+/// `/` that holds what its line may not, is a usage error.
 fn exclude_pattern(pattern: &str, flag: &str) -> Result<Exclude, Failure> {
     let dirs_only = pattern.ends_with('/');
     let trimmed = pattern.trim_end_matches('/');
@@ -1231,6 +1234,32 @@ fn exclude_pattern(pattern: &str, flag: &str) -> Result<Exclude, Failure> {
         ));
     }
     if dirs_only {
+        // The line is one of the walk's gitignore rules: a line feed would
+        // make the rest of it lines of their own, a negation among them.
+        if rest.contains('\n') {
+            return Err(Failure::new(
+                Exit::Usage,
+                "usage",
+                format!(
+                    "{flag} {pattern:?}: the pattern ends in `/`, so it is matched as a \
+                     gitignore line, which holds no line feed"
+                ),
+            )
+            .hint("Give each line as a pattern of its own"));
+        }
+        // `{build,dist}/` would leave out only a directory of that very
+        // name, where `{build,dist}` leaves out either.
+        if opens_brace(rest) {
+            return Err(Failure::new(
+                Exit::Usage,
+                "usage",
+                format!(
+                    "{flag} {pattern:?}: the pattern ends in `/`, so it is matched as a \
+                     gitignore line, where a `{{` is no alternation"
+                ),
+            )
+            .hint("Give each alternative as a pattern of its own, or write \\{ for a brace"));
+        }
         // The same anchoring in gitignore's terms; the prefix also keeps a
         // leading `!` or `#` from reading as a negation or a comment. The
         // line holds at most `STAR_STARS` `**` and `LINE_BYTES` bytes, its
@@ -1271,6 +1300,22 @@ fn exclude_pattern(pattern: &str, flag: &str) -> Result<Exclude, Failure> {
         .build()
         .map(Exclude::Glob)
         .map_err(|e| Failure::new(Exit::Usage, "usage", format!("{flag} {pattern:?}: {e}")))
+}
+
+/// Whether `pattern` holds a `{` that no `\` escapes, a `\` taking the byte
+/// after it, in a class as outside one, as gitignore reads it.
+fn opens_brace(pattern: &str) -> bool {
+    let mut bytes = pattern.bytes();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'\\' => {
+                bytes.next();
+            }
+            b'{' => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// The contents of a file a flag names, a regular file of at most

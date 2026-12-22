@@ -88,6 +88,22 @@ and HFS+ by default):
 does not leave out
 .IR a.mov .
 .PP
+An exclude pattern ending in
+.B /
+leaves out directories only and is matched as a gitignore line, not as a
+glob: it has no
+.B {a,b}
+alternatives, so one holding a
+.B {
+that no
+.B \e
+escapes is refused, where
+.B \(aq{build,dist}/\(aq
+would leave out only a directory of that very name; it may hold a named
+class such as
+.BR [[:digit:]] ;
+and it holds no line feed.
+.PP
 On macOS
 .B rescan
 reads again only what the volumes' FSEvents history reports changed since
