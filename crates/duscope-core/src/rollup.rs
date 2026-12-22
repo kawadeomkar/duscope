@@ -58,7 +58,8 @@ impl RollUp {
 
 /// Numbers the arena's entries in pre-order, fills every directory's
 /// cumulative fields — totals of apparent and allocated bytes (the
-/// directory itself included), file and directory counts, the recursive
+/// directory itself included, but for one the excludes kept the walk out
+/// of, which counts no bytes), file and directory counts, the recursive
 /// `max_mtime`, `last_id`, `files_end` — and charges hard links and clones
 /// once ([`charge`]): a later link's bytes leave `cum_apparent` and
 /// `cum_allocated`, a later clone's leave `cum_allocated`.
@@ -125,10 +126,14 @@ fn number_and_total(arena: &mut Arena, threads: usize) -> RollUp {
         ids[raw as usize] = u32::try_from(id).unwrap_or(u32::MAX);
     }
 
-    // Each directory starts from its own entry: its sizes and its mtime.
+    // Each directory starts from its own entry: its sizes and its mtime. A
+    // directory the excludes kept the walk out of starts from no bytes: it
+    // counts in no total, as `du --exclude` leaves it out.
     for &(dir, _) in &dirs {
+        let excluded = arena.dir(dir).flags & DirRec::EXCLUDED != 0;
         let own = arena.record(EntryIdx::from_raw(arena.dir(dir).entry));
-        let ((apparent, allocated), mtime) = (own.sizes(), own.mtime_ns());
+        let (sizes, mtime) = (own.sizes(), own.mtime_ns());
+        let (apparent, allocated) = if excluded { (0, 0) } else { sizes };
         let rec = arena.dir_mut(dir);
         rec.cum_apparent = apparent;
         rec.cum_allocated = allocated;
