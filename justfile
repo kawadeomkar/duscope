@@ -177,6 +177,8 @@ platform-tests:
       p5_walk_06_linux_an_untriggered_automount_is_not_entered
       p5_walk_06_linux_a_systemd_automount_is_not_triggered
       p5_walk_06_linux_a_skipped_automount_point_counts_in_mounts_excluded
+      p5_walk_13_linux_the_fallback_leaves_an_automount_point_untriggered
+      platform::linux::tests::mid_walk::p5_walk_13_linux_a_mount_made_before_its_parent_is_listed_is_a_crossing
       p5_sec_12_linux_a_mount_after_the_listing_is_not_read
       p5_sec_12_linux_a_followed_link_is_classified_and_measured_by_its_target
       p5_sec_12_linux_an_autofs_mount_entered_reads_what_it_mounts
@@ -205,11 +207,11 @@ platform-tests:
     cargo_test() { DUSCOPE_TEST_PLATFORM=1 cargo test --release --workspace --locked "$@"; }
     debug_test() { DUSCOPE_TEST_PLATFORM=1 cargo test -p duscope --test incremental --locked "$@"; }
     # Each platform builds its own share of the lists: forty-nine in release and two in debug
-    # on macOS, thirty-six in release on Linux. A renamed test must not drop out unnoticed. A
+    # on macOS, thirty-eight in release on Linux. A renamed test must not drop out unnoticed. A
     # build that fails says so (cargo's errors are above), not that the tests were not found.
     case "$(uname -s)" in
       Darwin) expected=49 debug_expected=2 ;;
-      *) expected=36 debug_expected=0 ;;
+      *) expected=38 debug_expected=0 ;;
     esac
     listed=$(cargo_test --quiet -- --ignored --exact --list "${tests[@]}") \
       || { echo "platform-tests: the tests did not build" >&2; exit 1; }

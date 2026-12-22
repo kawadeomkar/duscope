@@ -1,6 +1,7 @@
 //! P1-WALK-06: mounts on real filesystems; P5-WALK-02: btrfs subvolumes
 //! and reflinks, XFS reflinks, overlayfs, exFAT, FAT, NTFS and squashfs on
-//! Linux; P5-WALK-06: automount points on Linux; P5-TEST-01: the platform
+//! Linux; P5-WALK-06 and P5-WALK-13: automount points on Linux, under
+//! either provider; P5-TEST-01: the platform
 //! matrix's other cells, under both providers: the kernel's
 //! pseudo-filesystems, ramfs, devtmpfs, FUSE, ISO 9660, EROFS, F2FS and HFS+
 //! on Linux, and FAT32, HFS+, ISO 9660, UDF, devfs and autofs on macOS.
@@ -586,6 +587,98 @@ fn p5_walk_06_linux_an_untriggered_automount_is_not_entered() {
     let live_tracefs = live_options("tracefs");
     let opts = WalkOptions {
         include_network: true,
+        ..WalkOptions::default()
+    };
+    let seen = walk_root(&root, &opts);
+    if let Some(options) = live_tracefs {
+        let remount = format!("remount,{options}");
+        if let Err(why) = attempt(&env, "mount", &[&"-o", &remount, &tracing]) {
+            eprintln!("tracefs's options were not put back ({why})");
+        }
+    }
+    assert_eq!(seen.skipped.get(&tracing), None);
+    assert!(seen.automounts.is_empty());
+    assert_eq!(mounted_at(&tracing), ["tracefs"]);
+    assert!(
+        seen.paths.iter().any(|p| p.parent() == Some(&tracing)),
+        "tracefs's entries were read"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "mounts debugfs as root; DUSCOPE_TEST_PLATFORM=1"]
+fn p5_walk_13_linux_the_fallback_leaves_an_automount_point_untriggered() {
+    // debugfs's `tracing`, as the platform provider's test above meets it.
+    // The fallback provider's `fstatat` reads it as a plain directory, and
+    // opening it would mount tracefs. From a shell's held root and without
+    // one, the fallback lists the point, leaves it unopened and marks it,
+    // as the platform provider does, and enters it only when asked.
+    let env = TestEnv::new();
+    if !as_root(&env) {
+        return;
+    }
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("debugfs");
+    let tracing = root.join("tracing");
+    fs::create_dir_all(&root).unwrap();
+    let options = keep_live_options("debugfs");
+    let mut args: Vec<&dyn AsRef<std::ffi::OsStr>> = vec![&"-t", &"debugfs"];
+    args.extend(options.iter().map(|o| o as &dyn AsRef<std::ffi::OsStr>));
+    args.extend([&"debugfs" as &dyn AsRef<std::ffi::OsStr>, &root]);
+    if let Err(why) = attempt(&env, "mount", &args) {
+        duscope_testkit::skip(&format!("debugfs cannot be mounted here ({why})"));
+        return;
+    }
+    let _mounted = Mounted {
+        env: &env,
+        points: vec![root.clone(), tracing.clone()],
+    };
+    let listed = fs::read_dir(&root)
+        .unwrap()
+        .any(|e| e.is_ok_and(|e| e.file_name() == "tracing"));
+    if !listed {
+        duscope_testkit::skip("this kernel's debugfs has no tracing directory");
+        return;
+    }
+    assert!(mounted_at(&tracing).is_empty(), "triggered before the walk");
+    for fallback in [false, true] {
+        for holds in [false, true] {
+            for (one_file_system, include_network, reason) in [
+                (false, false, Skip::Network),
+                (true, false, Skip::OneFileSystem),
+                (true, true, Skip::OneFileSystem),
+            ] {
+                let case = format!(
+                    "fallback {fallback}, held {holds}, -x {one_file_system}, \
+                     --include-network {include_network}"
+                );
+                let opts = WalkOptions {
+                    one_file_system,
+                    include_network,
+                    fallback,
+                    held_root: holds.then(|| held(&root)),
+                    ..WalkOptions::default()
+                };
+                let seen = walk_root(&root, &opts);
+                assert_eq!(seen.skipped.get(&tracing), Some(&reason), "{case}");
+                assert!(
+                    mounted_at(&tracing).is_empty(),
+                    "{case}: the walk mounted tracefs"
+                );
+                assert_eq!(seen.volumes.len(), 1, "{case}: {:?}", seen.volumes);
+                assert_eq!(seen.summary.mounts_excluded, 0, "{case}");
+                assert_eq!(seen.summary.vanished, 0, "{case}");
+                assert_eq!(seen.automounts, std::slice::from_ref(&tracing), "{case}");
+            }
+        }
+    }
+    // Asked to, the fallback enters it, which mounts tracefs on it, as the
+    // platform provider's test above does; the live tracefs's options are
+    // put back.
+    let live_tracefs = live_options("tracefs");
+    let opts = WalkOptions {
+        include_network: true,
+        fallback: true,
         ..WalkOptions::default()
     };
     let seen = walk_root(&root, &opts);

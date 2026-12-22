@@ -217,6 +217,21 @@ pub(super) fn untriggered_automount(entry: &Entry) -> bool {
     entry.boundary == Boundary::Mount && !entry.flags.contains(Flags::MOUNT_ROOT)
 }
 
+/// `stx` as Linux 5.4 to 5.7 answers it, for the tests of what those
+/// kernels lack: no mount id of either kind (5.8, 6.8) and no subvolume
+/// (6.10), no mark of a mount's root (5.8), and the automount mark set but
+/// not vouched for in the mask (5.13).
+#[cfg(test)]
+pub(super) fn as_before_5_8(mut stx: libc::statx) -> libc::statx {
+    let bit = |b: c_int| u64::from(b.cast_unsigned());
+    stx.stx_mask &= !(libc::STATX_MNT_ID | libc::STATX_MNT_ID_UNIQUE | libc::STATX_SUBVOL);
+    stx.stx_mnt_id = 0;
+    stx.stx_attributes &= !bit(libc::STATX_ATTR_MOUNT_ROOT);
+    stx.stx_attributes_mask &=
+        !(bit(libc::STATX_ATTR_MOUNT_ROOT) | bit(libc::STATX_ATTR_AUTOMOUNT));
+    stx
+}
+
 /// The entry an `lstat` describes: what `statx` reports, less the mount id,
 /// the attribute flags and the creation time, which `stat` does not carry.
 pub(in crate::platform) fn from_stat(name: NameRef, stat: &libc::stat, attrs: Attrs) -> Entry {
