@@ -3,8 +3,8 @@
 //! the files the scanning user holds open for writing.
 
 use std::collections::BTreeMap;
-use std::ffi::CString;
-use std::os::fd::AsFd;
+use std::ffi::{CStr, CString};
+use std::os::fd::{AsFd, AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -1375,6 +1375,113 @@ fn p5_core_11_open_for_write_lists_this_users_files_below_the_root_alone() {
     assert!(super::open_files::open_for_write(&under, other).is_empty());
     drop((held, outside, read));
     assert!(provider.open_for_write(&tmp).is_empty());
+}
+
+/// The directory `name`, made in the directory open on `dir` and opened:
+/// past 1,023 bytes no path leads to it, so it is reached by descriptor.
+fn mkdir_at(dir: &OwnedFd, name: &CStr) -> OwnedFd {
+    // SAFETY: `dir` is open and `name` is NUL-terminated.
+    let made = unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o755) };
+    assert_eq!(made, 0, "{}", std::io::Error::last_os_error());
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // SAFETY: as above; without O_CREAT no mode is read.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+    assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: `fd` was just opened and nothing else owns it.
+    unsafe { OwnedFd::from_raw_fd(fd) }
+}
+
+/// The file `name`, created in the directory open on `dir` and held open
+/// for writing alone (`O_WRONLY | O_CREAT`).
+fn hold_at(dir: &OwnedFd, name: &CStr) -> OwnedFd {
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_CLOEXEC;
+    // SAFETY: `dir` is open and `name` is NUL-terminated; the mode is the
+    // variadic argument O_CREAT reads.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, 0o644) };
+    assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: `fd` was just opened and nothing else owns it.
+    unsafe { OwnedFd::from_raw_fd(fd) }
+}
+
+#[test]
+fn p5_walk_12_a_file_held_open_at_a_path_past_1023_bytes_is_listed_whole() {
+    // libproc's record of an open file holds at most 1,023 bytes of its
+    // path, and past that only its last names, a path below no root. The
+    // file is named by its volume and inode instead (`fsgetpath`), whole
+    // up to 4,095 bytes.
+    let env = TestEnv::new();
+    let root = std::fs::canonicalize(env.tmp_dir()).unwrap().join("long");
+    std::fs::create_dir(&root).unwrap();
+    let (mut dir, mut path) = (posix::open_dir(&root).unwrap(), root.clone());
+    // The control, beside the long paths.
+    let mut held = vec![(hold_at(&dir, c"short.log"), root.join("short.log"))];
+    let name = "x".repeat(200);
+    let c_name = CString::new(name.as_str()).unwrap();
+    while path.as_os_str().len() + 1 + name.len() <= 3_850 {
+        dir = mkdir_at(&dir, &c_name);
+        path.push(&name);
+        if held.len() == 1 && path.as_os_str().len() > 1_100 {
+            held.push((hold_at(&dir, c"mid.log"), path.join("mid.log")));
+        }
+    }
+    // Down to 3,860 bytes, and there the longest path fsgetpath spells,
+    // and one byte more.
+    let filler = "y".repeat(3_860 - path.as_os_str().len() - 1);
+    dir = mkdir_at(&dir, &CString::new(filler.as_str()).unwrap());
+    path.push(&filler);
+    for length in [4_095, 4_096] {
+        let name = "z".repeat(length - path.as_os_str().len() - 1);
+        let file = path.join(&name);
+        assert_eq!(file.as_os_str().len(), length);
+        held.push((hold_at(&dir, &CString::new(name).unwrap()), file));
+    }
+    // What the kernel's record says of the file at 1,1xx bytes: its last
+    // names alone.
+    let (mid, at_4095) = (&held[1], &held[2]);
+    assert!(
+        (1_024..1_400).contains(&mid.1.as_os_str().len()),
+        "{}",
+        mid.1.display()
+    );
+    let pid = i32::try_from(std::process::id()).unwrap();
+    let record = ffi::vnode_fd(pid, mid.0.as_raw_fd()).unwrap();
+    assert!(record.path.len() < 1_024, "{}", record.path.len());
+    assert!(mid.1.as_os_str().as_bytes().ends_with(&record.path));
+    let listed = MacProvider::default().open_for_write(&root);
+    let expected = [held[0].1.clone(), mid.1.clone(), at_4095.1.clone()];
+    // The lengths first, which a failure prints legibly.
+    let lengths = |paths: &[PathBuf]| -> Vec<usize> {
+        paths.iter().map(|path| path.as_os_str().len()).collect()
+    };
+    assert_eq!(lengths(&listed), lengths(&expected));
+    assert_eq!(listed, expected);
+}
+
+#[test]
+fn p5_walk_12_a_record_of_258_bytes_below_a_765_byte_name_is_a_tail() {
+    // The longest name APFS takes, 255 UTF-16 units of 3 UTF-8 bytes each,
+    // does not fit in the record above a tail of 258 bytes: the record is
+    // that tail, the shortest one there is, and not a whole path.
+    let env = TestEnv::new();
+    let root = std::fs::canonicalize(env.tmp_dir()).unwrap().join("wide");
+    std::fs::create_dir(&root).unwrap();
+    let wide = "\u{4e2d}".repeat(255);
+    assert_eq!(wide.len(), 765);
+    let (a, b) = ("a".repeat(128), "b".repeat(128));
+    let dir = mkdir_at(
+        &posix::open_dir(&root).unwrap(),
+        &CString::new(wide.as_str()).unwrap(),
+    );
+    let dir = mkdir_at(&dir, &CString::new(a.as_str()).unwrap());
+    let held = hold_at(&dir, &CString::new(b.as_str()).unwrap());
+    let pid = i32::try_from(std::process::id()).unwrap();
+    let record = ffi::vnode_fd(pid, held.as_raw_fd()).unwrap();
+    assert_eq!(record.path, format!("/{a}/{b}").into_bytes());
+    assert_eq!(record.path.len(), 258);
+    assert_eq!(
+        MacProvider::default().open_for_write(&root),
+        [root.join(&wide).join(&a).join(&b)]
+    );
 }
 
 #[test]

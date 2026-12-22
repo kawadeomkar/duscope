@@ -533,7 +533,14 @@ pub(super) struct VnodeFd {
     pub(super) open_flags: u32,
     /// The vnode's type: [`VREG`] for a regular file.
     pub(super) vtype: u32,
-    /// The path the kernel builds for the vnode, firmlinks taken.
+    /// The volume the vnode is on, as [`path_by_id`] takes it.
+    pub(super) fsid: libc::fsid_t,
+    /// The vnode's device and inode numbers: the file, whichever
+    /// descriptor holds it.
+    pub(super) dev: u32,
+    pub(super) ino: u64,
+    /// The path the kernel builds for the vnode, firmlinks taken, at most
+    /// 1,023 bytes: of a longer path, its last names alone.
     pub(super) path: Vec<u8>,
 }
 
@@ -566,9 +573,13 @@ pub(super) fn vnode_fd(pid: libc::pid_t, fd: i32) -> io::Result<VnodeFd> {
         .map(|&c| c.cast_unsigned())
         .take_while(|&b| b != 0)
         .collect();
+    let vnode = &info.pvip.vip_vi;
     Ok(VnodeFd {
         open_flags: info.pfi.fi_openflags,
-        vtype: info.pvip.vip_vi.vi_type.cast_unsigned(),
+        vtype: vnode.vi_type.cast_unsigned(),
+        fsid: vnode.vi_fsid,
+        dev: vnode.vi_stat.vst_dev,
+        ino: vnode.vi_stat.vst_ino,
         path,
     })
 }
