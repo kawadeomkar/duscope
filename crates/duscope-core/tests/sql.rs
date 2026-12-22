@@ -1,6 +1,9 @@
 //! P2-QRY-07: the `query --sql` sandbox on an index written from a tree in
 //! memory. Every test here runs it, so the process's `SQLite` heap limit
 //! (256 MiB, set by the sandbox) binds this test binary alone.
+//!
+//! P5-CORE-16: each limit refused as one and named as itself, and no
+//! parameter but `:root_id` and `:root_last`.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
@@ -489,4 +492,252 @@ fn p5_core_14_any_number_of_statements_is_refused_as_two_are() {
     // One, whatever blanks, comments and semicolons end it.
     let ended = format!("SELECT 7{} -- done\n/* ; */ ;", ";".repeat(2_000));
     assert_eq!(ints(&sql(&index, &query(&ended)).unwrap().rows), [7]);
+}
+
+/// The message of the statement's `sql_denied`.
+fn denied(index: &Index, statement: &str) -> String {
+    match sql(index, &query(statement)) {
+        Err(CoreError::SqlDenied(message)) => message,
+        other => panic!("{}: {other:?}", &statement[..statement.len().min(80)]),
+    }
+}
+
+/// The message of the statement's usage error.
+fn invalid(index: &Index, statement: &str) -> String {
+    match sql(index, &query(statement)) {
+        Err(CoreError::SqlInvalid(message)) => message,
+        other => panic!("{}: {other:?}", &statement[..statement.len().min(80)]),
+    }
+}
+
+#[test]
+fn p5_core_16_a_statement_is_held_to_its_own_100000_bytes() {
+    let env = TestEnv::new();
+    let index = Index::open(&index(&env)).unwrap();
+    let padded = |head: &str, len: usize| {
+        let statement = format!("{head} -- {}", "x".repeat(len - head.len() - 4));
+        assert_eq!(statement.len(), len);
+        statement
+    };
+    // To its last byte, without a LIMIT of its own and with one, which the
+    // wrapper writes longest (`LIMIT 10001`): its bytes are not the
+    // statement's.
+    for statement in [
+        padded("SELECT 7", 99_970),
+        padded("SELECT 7", 99_999),
+        padded("SELECT 7", 100_000),
+        padded("SELECT 7 LIMIT 1", 100_000),
+    ] {
+        let got = sql(&index, &query(&statement)).unwrap();
+        assert_eq!(ints(&got.rows), [7], "{}", &statement[..20]);
+    }
+    // A byte more is the statement's length, not a value's.
+    assert_eq!(
+        denied(&index, &padded("SELECT 7", 100_001)),
+        "the statement passed the 100000 bytes query allows"
+    );
+    assert_eq!(
+        denied(&index, "SELECT printf('%.*c', 2000000, 'x')"),
+        "a value passed the 1000000 bytes query allows"
+    );
+}
+
+#[test]
+fn p5_core_16_each_limit_is_refused_as_a_limit_and_named() {
+    let env = TestEnv::new();
+    let index = Index::open(&index(&env)).unwrap();
+    let list = |item: &str, n: usize| vec![item; n].join(", ");
+    // Each common table expression names the one before twice.
+    let doubling = (1..=6).fold("WITH a0(x) AS (SELECT 1)".to_owned(), |with, n| {
+        format!(
+            "{with}, a{n}(x) AS (SELECT p.x FROM a{m} p, a{m} q)",
+            m = n - 1
+        )
+    }) + " SELECT count(*) FROM a6";
+    let pattern = "a LIKE or GLOB pattern passed the 1000 bytes query allows";
+    let cases = [
+        // The sandbox's limits.
+        (
+            format!("SELECT {}", list("1", 101)),
+            "too many columns in result set",
+        ),
+        (
+            format!("SELECT id FROM files ORDER BY {}", list("id", 101)),
+            "too many terms in ORDER BY clause",
+        ),
+        (
+            format!("SELECT count(*) FROM files GROUP BY {}", list("id", 101)),
+            "too many terms in GROUP BY clause",
+        ),
+        (
+            vec!["SELECT 1"; 21].join(" UNION ALL "),
+            "too many terms in compound SELECT",
+        ),
+        (
+            format!("SELECT max({})", list("1", 33)),
+            "too many arguments on function max",
+        ),
+        (
+            format!("SELECT {}1{}", "abs(".repeat(101), ")".repeat(101)),
+            "Expression tree is too large (maximum depth 100)",
+        ),
+        (doubling, "VIEWs and/or subqueries nested too deep"),
+        (
+            "SELECT 'a' LIKE printf('%.*c', 1001, '%')".to_owned(),
+            pattern,
+        ),
+        (
+            "SELECT 'a' GLOB printf('%.*c', 1001, '*')".to_owned(),
+            pattern,
+        ),
+        // SQLite's own.
+        (
+            format!("SELECT {}1{}", "(".repeat(5_000), ")".repeat(5_000)),
+            "Recursion limit",
+        ),
+        (
+            format!("SELECT count(*) FROM {}", list("files", 65)),
+            "at most 64 tables in a join",
+        ),
+        (
+            format!("SELECT count(*) FROM {}", list("(SELECT 1)", 201)),
+            "too many FROM clause terms, max: 200",
+        ),
+    ];
+    for (statement, message) in &cases {
+        assert_eq!(denied(&index, statement), *message);
+    }
+    // At each of the sandbox's, the statement runs.
+    for statement in [
+        format!("SELECT {}", list("1", 100)),
+        format!("SELECT id FROM files ORDER BY {}", list("id", 100)),
+        vec!["SELECT 1"; 20].join(" UNION ALL "),
+        format!("SELECT max({})", list("1", 32)),
+        "SELECT 'a' LIKE printf('%.*c', 1000, '%')".to_owned(),
+    ] {
+        assert!(
+            sql(&index, &query(&statement)).is_ok(),
+            "{}",
+            &statement[..40]
+        );
+    }
+}
+
+/// 100 columns, each `x+x+…` with `chain` additions, in `terms` compound
+/// terms: about 200 × `chain` × `terms` instructions of `SQLite`'s program.
+fn program(chain: usize, terms: usize) -> String {
+    let column = format!("x{}", "+x".repeat(chain));
+    let term = format!("SELECT {} FROM t", vec![column; 100].join(", "));
+    let terms = vec![term; terms].join(" UNION ALL ");
+    format!("WITH t(x) AS (SELECT id FROM files) {terms}")
+}
+
+#[test]
+fn p5_core_16_a_program_past_its_limit_is_not_told_it_needed_memory() {
+    let env = TestEnv::new();
+    let file = index(&env);
+    let index = Index::open(&file).unwrap();
+    // The instructions of the statement as the sandbox runs it, wrapped,
+    // counted where no limit stops it.
+    let plain = rusqlite::Connection::open(&file).unwrap();
+    let instructions = |statement: &str| {
+        let wrapped = format!("EXPLAIN SELECT * FROM (\n{statement}\n) LIMIT 26");
+        let mut stmt = plain.prepare(&wrapped).unwrap();
+        stmt.query_map([], |_| Ok(())).unwrap().count()
+    };
+    // The limit is 50,000, which SQLite reaches by doubling the program's
+    // room: 39,000 run, and 50,500 do not.
+    let runs = program(65, 3);
+    let refused = program(83, 3);
+    let (small, large) = (instructions(&runs), instructions(&refused));
+    assert!((39_000..=40_000).contains(&small), "{small}");
+    assert!((50_000..=50_500).contains(&large), "{large}");
+    assert!(runs.len() < 100_000 && refused.len() < 100_000);
+    assert_eq!(sql(&index, &query(&runs)).unwrap().columns.len(), 100);
+    assert_eq!(
+        denied(&index, &refused),
+        "the statement compiles to a longer program, or takes more memory to compile, than \
+         query allows"
+    );
+}
+
+#[test]
+fn p5_core_16_the_statement_s_own_words_make_no_limit() {
+    let env = TestEnv::new();
+    let index = Index::open(&index(&env)).unwrap();
+    for (statement, message) in [
+        (
+            "SELECT f.\"too many columns\" FROM files f",
+            "no such column: f.too many columns",
+        ),
+        (
+            "SELECT \"Recursion limit\".x FROM files",
+            "no such column: Recursion limit.x",
+        ),
+    ] {
+        assert_eq!(invalid(&index, statement), message);
+    }
+}
+
+#[test]
+fn p5_core_16_a_parameter_other_than_root_id_and_root_last_is_refused() {
+    let env = TestEnv::new();
+    let index = Index::open(&index(&env)).unwrap();
+    for (statement, name) in [
+        (
+            "SELECT count(*) FROM files WHERE under(id, $root_id)",
+            "$root_id",
+        ),
+        (
+            "SELECT count(*) FROM files WHERE under(id, @root_id)",
+            "@root_id",
+        ),
+        (
+            "SELECT count(*) FROM files WHERE under(id, :ROOT_ID)",
+            ":ROOT_ID",
+        ),
+        ("SELECT :root_id, :root_lst", ":root_lst"),
+        ("SELECT ?1", "?1"),
+        ("SELECT ?", "?"),
+        ("SELECT :root_id, ?", "?"),
+        // A number leaves the places before it without names.
+        ("SELECT ?7", "?7"),
+        ("SELECT ?, ?7", "?7"),
+        // SQLite reads these as parameters too.
+        ("SELECT #limit AS v FROM files", "#limit"),
+        ("SELECT $a(;) AS v", "$a(;)"),
+    ] {
+        assert_eq!(
+            invalid(&index, statement),
+            format!("query binds :root_id and :root_last only, and {name} is not one of them"),
+            "{statement}"
+        );
+    }
+    // Past SQLite's own count of them, the same refusal.
+    let eleven: Vec<String> = (0..11).map(|n| format!(":p{n}")).collect();
+    for statement in [
+        "SELECT ?11".to_owned(),
+        format!("SELECT {}", eleven.join(", ")),
+    ] {
+        assert_eq!(
+            invalid(&index, &statement),
+            "query binds :root_id and :root_last only, and the statement names others",
+            "{statement}"
+        );
+    }
+    // The two, as often as the statement names them.
+    let last = i64::from(index.node(0).last_id);
+    let got = sql(
+        &index,
+        &query("SELECT :root_id, :root_last, :root_id + :root_last"),
+    )
+    .unwrap();
+    assert_eq!(
+        got.rows,
+        [[
+            SqlValue::Integer(0),
+            SqlValue::Integer(last),
+            SqlValue::Integer(last)
+        ]]
+    );
 }
