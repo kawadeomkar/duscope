@@ -5,3 +5,4 @@
 ### Fixed
 
 - `-x`'s help, the `device_confined` field's description and the `duscope_scan` tool's `one_file_system` argument say what `-x` does: it keeps a scan on the root's mount. CAVEATS in `duscope man` and `docs/limits.md` list where that differs from GNU `du -x` on Linux: a mount point not entered counts its own size, a bind mount of the root's own filesystem is not entered, and a btrfs subvolume inside the root's mount is.
+- `summary`'s `du_compatible_bytes`, CAVEATS and `docs/limits.md` say how a path's figures count a hard-linked file: at the link the scan charges, as on the path's line in one `du` run over the scan's root, so a directory holding only later links of a file counts nothing for it, where `du -s` of the directory alone counts it.
