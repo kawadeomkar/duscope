@@ -609,3 +609,81 @@ proptest! {
     }
 }
 
+/// P5-CORE-17: a directory the excludes kept the walk out of counts none of its
+/// own bytes, as `du --exclude` and `du -I` leave it out whole; its row
+/// stays, with its own sizes, and counts as a directory. A mount `-x` did
+/// not enter keeps its own (the mounted root's), as BSD `du -x` counts it.
+#[test]
+fn p5_core_17_an_excluded_directory_counts_none_of_its_own_bytes() {
+    use duscope_walk::Skip;
+    let node = |name: &str, dir: bool, size: u64| Node {
+        path: vec![name.as_bytes().to_vec()],
+        dir,
+        apparent: size,
+        allocated: size,
+        mtime: 1,
+    };
+    let root = Node {
+        path: Vec::new(),
+        dir: true,
+        apparent: 4096,
+        allocated: 4096,
+        mtime: 1,
+    };
+    let skipped = [
+        ("cache", Skip::ExcludedCache),
+        ("containers", Skip::Containers),
+        ("mnt", Skip::OneFileSystem),
+        ("node_modules", Skip::Excluded),
+    ];
+    let mut arena = Arena::new(Attrs::Basic);
+    let mut events = vec![
+        ScanEvent::Entry(entry(&root, DirId::ROOT, Some(DirId::ROOT))),
+        ScanEvent::Entry(entry(&node("file", false, 100), DirId::ROOT, None)),
+    ];
+    for (i, (name, _)) in skipped.iter().enumerate() {
+        let id = DirId::new(u32::try_from(i).unwrap() + 1);
+        events.push(ScanEvent::Entry(entry(
+            &node(name, true, 4096),
+            DirId::ROOT,
+            Some(id),
+        )));
+    }
+    for (i, &(_, reason)) in skipped.iter().enumerate() {
+        let dir = DirId::new(u32::try_from(i).unwrap() + 1);
+        events.push(ScanEvent::Skipped {
+            dir,
+            reason,
+            automount: false,
+        });
+        events.push(ScanEvent::DirClosed { dir, errno: None });
+    }
+    events.push(ScanEvent::DirClosed {
+        dir: DirId::ROOT,
+        errno: None,
+    });
+    for event in events {
+        arena.push(event).unwrap();
+    }
+    roll_up(&mut arena);
+    let root = *arena.dir(DirId::ROOT);
+    // The root, the file and the mount point's own 4,096.
+    assert_eq!((root.cum_apparent, root.cum_allocated), (8292, 8292));
+    assert_eq!((root.n_files, root.n_dirs), (1, 4));
+    for (i, &(name, reason)) in skipped.iter().enumerate() {
+        let dir = DirId::new(u32::try_from(i).unwrap() + 1);
+        let rec = *arena.dir(dir);
+        let counted = if reason == Skip::OneFileSystem {
+            4096
+        } else {
+            0
+        };
+        assert_eq!(
+            (rec.cum_apparent, rec.cum_allocated),
+            (counted, counted),
+            "{name}"
+        );
+        let own = arena.entry(EntryIdx::from_raw(rec.entry));
+        assert_eq!((own.apparent, own.allocated), (4096, 4096), "{name}");
+    }
+}

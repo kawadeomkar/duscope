@@ -139,6 +139,12 @@ impl DirRec {
     /// walk listed and did not enter ([`ScanEvent::Skipped`]'s
     /// `automount`).
     pub const AUTOMOUNT: u16 = 4;
+    /// The excludes kept the walk out of the directory (`--exclude`,
+    /// `--exclude-from`, `--ignore-from`, `--exclude-caches`,
+    /// `--skip-containers`): the roll-up counts none of its own bytes, as
+    /// `du --exclude` leaves an excluded directory out whole. Its entry
+    /// keeps them.
+    pub const EXCLUDED: u16 = 8;
     /// The `entry` of a directory whose id the arena met before its entry
     /// (workers number directories as they find them, so a higher id can
     /// arrive first). A complete walk leaves none; a truncated stream can.
@@ -480,6 +486,12 @@ impl Arena {
                 self.skipped.insert(dir, reason);
                 if automount {
                     self.dirs.slot(dir.index()).flags |= DirRec::AUTOMOUNT;
+                }
+                if matches!(
+                    reason,
+                    Skip::Excluded | Skip::ExcludedCache | Skip::Containers
+                ) {
+                    self.dirs.slot(dir.index()).flags |= DirRec::EXCLUDED;
                 }
             }
         }
