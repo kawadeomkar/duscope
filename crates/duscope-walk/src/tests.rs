@@ -2013,10 +2013,10 @@ fn link_ladder(levels: u32) -> MemProvider {
 }
 
 /// P5-CORE-17: under `--follow-symlinks` a tree of links is walked once per
-/// directory it leads to, not once per path: 15 levels of two links each,
-/// which once read 32,767 directories, read 15. At each level the first
-/// link is followed and the second, to a directory already met, stays a
-/// link.
+/// directory it leads to, not once per path: 15 directories, each but the
+/// last holding two links to the next, which once read 32,767 directories
+/// below `top`, read 15. At each level the first link is followed and the
+/// second, to a directory already met, stays a link.
 #[test]
 fn p5_core_17_a_tree_of_links_is_walked_once_per_directory() {
     let levels = 14;
