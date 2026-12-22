@@ -241,6 +241,11 @@ decompressed. A scan has no such limit: nothing caps its depth, nor its
 entries short of what the arena holds (above), and the time a chain of very
 deep directories takes grows faster than its depth.
 
+A name in a file `import` reads takes at most 1 KiB, and the tree's root at
+most 4 KiB of path, as the file gives it and once a relative one is joined to
+the working directory: the most a saved scan's reader takes. A file with a
+longer one is refused with `usage` (exit 2) before anything is saved.
+
 A pattern in gitignore syntax holds at most 8 `**` as git's matcher reads
 them: a run of `*` that begins the pattern or follows a `/`, and ends it or
 comes before a `/`; in a pattern holding `[:`, every run of two or more `*`.

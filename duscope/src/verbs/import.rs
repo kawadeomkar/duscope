@@ -17,7 +17,7 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -159,7 +159,10 @@ fn unless_stopped<T>(read: Result<T, Failure>, stop: &AtomicBool) -> Result<T, F
 }
 
 /// The tree in `file` (`-` for stdin), and its root, absolute: one the
-/// file gives relative is taken from the working directory.
+/// file gives relative is taken from the working directory. The root's
+/// path is refused, as the file's names are, where it is longer than a
+/// saved scan's reader reads, once it is the path the scan is saved
+/// with: before anything is written or saved.
 fn read(
     file: &Path,
     shown: &str,
@@ -177,19 +180,21 @@ fn read(
     } else {
         Box::new(File::open(file).map_err(cannot)?)
     };
-    let mut imported = import::import(input, format).map_err(|e| match e {
+    let failure = |e: CoreError| match e {
         CoreError::ImportInvalid(why) => {
             core_failure(CoreError::ImportInvalid(format!("{shown}: {why}")))
         }
         CoreError::ImportRead(e) => cannot(e),
         e => core_failure(e),
-    })?;
+    };
+    let mut imported = import::import(input, format).map_err(failure)?;
     let root = PathBuf::from(OsString::from_vec(std::mem::take(&mut imported.root)));
     let root = if root.is_absolute() {
         root
     } else {
         std::env::current_dir().map_err(cannot)?.join(root)
     };
+    import::check_root(root.as_os_str().as_bytes()).map_err(failure)?;
     Ok((imported, root))
 }
 

@@ -912,8 +912,12 @@ A tree is anyone's: its names, links and sizes are input, as are the files of ot
 - **Imports.** `import` reads ncdu's and gdu's JSON and GrandPerspective's XML with in-tree
   streaming parsers.
   - Gzip is decompressed through a 1 GiB cap.
-  - Names must be names: no `/` or NUL, not `.` or `..`, at most 64 KiB, and unique in their
-    directory.
+  - Names must be names: no `/` or NUL, not `.` or `..`, at most 1 KiB, and unique in their
+    directory. The root's path takes at most 4 KiB, as the file gives it and as it is saved,
+    absolute (a relative one joined to the working directory). These are the bounds the reader
+    of a saved scan holds its names and its root's row to (`NAME_BYTES`, `NAME_LENGTH`, above),
+    so no import saves a scan the verbs then refuse: a file past one is refused with `usage`,
+    naming the length and the bound, before anything is saved.
   - Each format has a fuzz target in `fuzz/`.
 
 ### The filesystem calls

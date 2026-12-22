@@ -16,7 +16,7 @@ use super::{Builder, ImportFormat, Imported, Item, invalid, kind_of_mode, read_e
 use crate::CoreError;
 
 /// The longest string kept: a root path, or a name (which the builder caps
-/// at 64 KiB).
+/// at 4 KiB and 1 KiB, with a message that says so).
 const STRING_MAX: usize = 1 << 20;
 
 /// The deepest a skipped value may nest.

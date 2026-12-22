@@ -20,8 +20,12 @@
 //!   an unreadable directory's error is `EACCES`, as the formats do not say
 //!   which; a hard link without an inode number is a file of one link.
 //! - **Names** must be names: not empty, not `.` or `..`, without `/` or a
-//!   NUL byte, at most 64 KiB, and unique in their directory. The root is
-//!   the path the file gives the tree.
+//!   NUL byte, at most 1 KiB, and unique in their directory. The root is
+//!   the path the file gives the tree, at most 4 KiB as the file gives it
+//!   and as it is saved, absolute ([`check_root`]). Both are the limits
+//!   the index reader holds a saved scan's rows to, so that an import
+//!   saves no scan it would refuse to read; the file is refused as it is
+//!   read, before anything is saved.
 //! - **Sizes** may add up to 8 EiB (`i64::MAX` bytes), as the index's
 //!   columns hold.
 
@@ -42,6 +46,7 @@ use flate2::read::MultiGzDecoder;
 
 use crate::CoreError;
 use crate::arena::Arena;
+use crate::index::reader::{NAME_BYTES, NAME_LENGTH};
 
 /// The most decompressed data a gzipped file may hold: 1 GiB.
 pub const DECOMPRESSED_CAP: u64 = 1 << 30;
@@ -49,8 +54,13 @@ pub const DECOMPRESSED_CAP: u64 = 1 << 30;
 /// The error number of a directory the tool could not read.
 const EACCES: i32 = 13;
 
-/// The longest name the arena holds.
-const NAME_MAX: usize = u16::MAX as usize;
+/// The longest root path an import saves, in bytes: the whole path, as
+/// the root's row of the index holds it (absolute, a relative one joined
+/// to the working directory), which the reader reads under its longest
+/// string or BLOB, [`NAME_LENGTH`] (`SQLITE_LIMIT_LENGTH`, which counts a
+/// BLOB's bytes). Every other name is held to [`NAME_BYTES`], as the
+/// reader holds it.
+const ROOT_BYTES: usize = NAME_LENGTH.unsigned_abs() as usize;
 
 /// The tool that wrote a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -500,20 +510,20 @@ impl Builder {
     /// `name` checked as an entry's name in the open directory, which it
     /// is now one of; the directory.
     fn check_name(&mut self, name: &[u8]) -> Result<DirId, CoreError> {
-        let shown = || String::from_utf8_lossy(&name[..name.len().min(64)]).into_owned();
         if name.is_empty() || name == b"." || name == b".." {
-            return Err(invalid(&format!("{:?} is not a name", shown())));
+            return Err(invalid(&format!("{:?} is not a name", shown(name))));
         }
         if name.contains(&b'/') || name.contains(&0) {
             return Err(invalid(&format!(
                 "the name {:?} holds a slash or a NUL byte",
-                shown()
+                shown(name)
             )));
         }
-        if name.len() > NAME_MAX {
+        if name.len() > NAME_BYTES {
             return Err(invalid(&format!(
-                "the name {:?}… is longer than 64 KiB",
-                shown()
+                "the name {:?}… takes {} bytes, more than {NAME_BYTES}, the longest a saved scan reads",
+                shown(name),
+                name.len()
             )));
         }
         let open = self
@@ -525,7 +535,7 @@ impl Builder {
         if !open.names.insert(hasher.finish()) {
             return Err(invalid(&format!(
                 "the name {:?} comes twice in one directory",
-                shown()
+                shown(name)
             )));
         }
         Ok(open.dir)
@@ -552,19 +562,43 @@ impl Builder {
 }
 
 /// The root entry's name: the path's last component, or the path itself
-/// for `/`.
+/// for `/`. The whole path is held to [`ROOT_BYTES`] as the file gives it,
+/// which also holds the last component within what the arena takes.
 fn root_name(path: &[u8]) -> Result<Vec<u8>, CoreError> {
     if path.is_empty() || path.contains(&0) {
         return Err(invalid("the tree's root has no path"));
     }
+    check_root(path)?;
     let last = path
         .rsplit(|&b| b == b'/')
         .find(|part| !part.is_empty())
         .unwrap_or(path);
-    if last.len() > NAME_MAX {
-        return Err(invalid("the root's name is longer than 64 KiB"));
-    }
     Ok(last.to_vec())
+}
+
+/// Refuses a root path longer than a saved scan's reader reads: 4 KiB, the
+/// whole path as the index holds it in the root's row. The import checks
+/// the path as the file gives it while it reads the file; the caller
+/// checks it again once a relative path is joined to the working
+/// directory, as it is saved, before anything is saved.
+///
+/// # Errors
+///
+/// [`CoreError::ImportInvalid`], naming the path's length and the limit.
+pub fn check_root(path: &[u8]) -> Result<(), CoreError> {
+    if path.len() > ROOT_BYTES {
+        return Err(invalid(&format!(
+            "the root's path {:?}… takes {} bytes, more than {ROOT_BYTES}, the longest a saved scan reads",
+            shown(path),
+            path.len()
+        )));
+    }
+    Ok(())
+}
+
+/// The first 64 bytes of `name`, for a message.
+fn shown(name: &[u8]) -> String {
+    String::from_utf8_lossy(&name[..name.len().min(64)]).into_owned()
 }
 
 /// An [`CoreError::ImportInvalid`] saying `what`.

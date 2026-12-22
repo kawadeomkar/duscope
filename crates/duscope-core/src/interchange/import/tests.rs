@@ -267,3 +267,246 @@ fn p2_cli_03_names_decode_and_short_reads_still_show_the_format() {
     let mut imported = import(Trickle(&gzip(&bom)), None).unwrap();
     assert_eq!(totals(&mut imported).2, 5);
 }
+
+/// The kinds of entry a name of the file can be: each reaches the saved
+/// scan by its own route (a file's row, a directory's row, a directory the
+/// tool did not enter, and `scan_errors` for an entry it could not read).
+const KINDS: [&str; 5] = ["file", "dir", "empty dir", "skipped dir", "unreadable"];
+
+/// An ncdu export (gdu's when `progname` is `gdu`) of `root`, holding an
+/// entry of `kind` named `name`, beside entries of short names.
+fn ncdu_with(progname: &str, root: &[u8], kind: &str, name: &[u8]) -> Vec<u8> {
+    let root = String::from_utf8(root.to_vec()).unwrap();
+    let name = String::from_utf8(name.to_vec()).unwrap();
+    let entry = match kind {
+        "file" => format!(r#"{{"name":"{name}","asize":1,"dsize":4096}}"#),
+        "dir" => format!(r#"[{{"name":"{name}"}},{{"name":"f","asize":1,"dsize":4096}}]"#),
+        "empty dir" => format!(r#"[{{"name":"{name}"}}]"#),
+        "skipped dir" => format!(r#"{{"name":"{name}","excluded":"otherfs"}}"#),
+        "unreadable" => format!(r#"{{"name":"{name}","read_error":true}}"#),
+        _ => unreachable!("{kind}"),
+    };
+    format!(
+        r#"[1,2,{{"progname":"{progname}","timestamp":1800000000}},
+[{{"name":"{root}","asize":4096,"dsize":4096}},
+{{"name":"a","asize":1,"dsize":4096}},
+[{{"name":"sub"}},{entry},{{"name":"b","asize":2,"dsize":4096}}]]]"#
+    )
+    .into_bytes()
+}
+
+/// A `.gpscan` of the folder `folder` below the volume `volume`, holding
+/// an entry of `kind` named `name` (a `.gpscan` has no entries skipped or
+/// unreadable: those kinds are files there).
+fn gpscan_with(volume: &[u8], folder: &[u8], kind: &str, name: &[u8]) -> Vec<u8> {
+    let volume = String::from_utf8(volume.to_vec()).unwrap();
+    let folder = String::from_utf8(folder.to_vec()).unwrap();
+    let name = String::from_utf8(name.to_vec()).unwrap();
+    let entry = match kind {
+        "dir" => format!(r#"<Folder name="{name}"><File name="f" size="1"/></Folder>"#),
+        "empty dir" => format!(r#"<Folder name="{name}"/>"#),
+        _ => format!(r#"<File name="{name}" size="1"/>"#),
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<GrandPerspectiveScanDump appVersion="3.8.1" formatVersion="7">
+<ScanInfo volumePath="{volume}" scanTime="2027-01-15T08:00:00Z" fileSizeMeasure="physical">
+<Folder name="{folder}"><File name="a" size="1"/><Folder name="sub">{entry}<File name="b" size="2"/></Folder></Folder>
+</ScanInfo>
+</GrandPerspectiveScanDump>
+"#
+    )
+    .into_bytes()
+}
+
+/// Each format's file of `root` (for a `.gpscan`, its volume and folder)
+/// with an entry of `kind` named `name`.
+fn every_format(root: &[u8], kind: &str, name: &[u8]) -> [(ImportFormat, Vec<u8>); 3] {
+    let at = root.iter().rposition(|&b| b == b'/').unwrap();
+    let (volume, folder) = if at == 0 {
+        (&b"/"[..], &root[1..])
+    } else {
+        (&root[..at], &root[at + 1..])
+    };
+    [
+        (ImportFormat::Ncdu, ncdu_with("ncdu", root, kind, name)),
+        (ImportFormat::Gdu, ncdu_with("gdu", root, kind, name)),
+        (
+            ImportFormat::Gpscan,
+            gpscan_with(volume, folder, kind, name),
+        ),
+    ]
+}
+
+/// A path of `len` bytes: components of 200 bytes, as a filesystem allows,
+/// below `/`, the last one shorter.
+fn long_path(len: usize) -> Vec<u8> {
+    let mut path = Vec::new();
+    while path.len() + 201 < len {
+        path.push(b'/');
+        path.extend([b'd'; 200]);
+    }
+    path.push(b'/');
+    path.resize(len, b'e');
+    path
+}
+
+/// A name of 1,024 bytes, the longest a saved scan's reader reads, is
+/// imported in every format and as every kind of entry; one byte more is
+/// refused as the file is read, with a message that says how long the
+/// name is and what the limit is.
+#[test]
+fn p5_sec_16_a_name_of_1_kib_imports_and_one_byte_more_is_refused() {
+    assert_eq!(crate::index::reader::NAME_BYTES, 1024);
+    for kind in KINDS {
+        for len in [1024, 1025] {
+            let name = vec![b'n'; len];
+            for (format, file) in every_format(b"/srv/imported", kind, &name) {
+                let what = format!("{} {kind} {len}", format.as_str());
+                if len == 1024 {
+                    let imported =
+                        import(&file[..], None).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert_eq!(imported.format, format, "{what}");
+                    let saved = names(&imported).contains(&name);
+                    // An entry the tool could not read is an error of its
+                    // directory, not an entry.
+                    assert_eq!(
+                        saved,
+                        kind != "unreadable" || format == ImportFormat::Gpscan,
+                        "{what}"
+                    );
+                } else {
+                    let why = refused(&file, None);
+                    assert!(
+                        why.starts_with(&format!("the name \"{}\"", "n".repeat(64)))
+                            && why.ends_with(
+                                "takes 1025 bytes, more than 1024, the longest a saved scan reads"
+                            ),
+                        "{what}: {why}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A root whose path takes 4,096 bytes, the longest a saved scan's reader
+/// reads in the root's row, is imported in every format; one byte more is
+/// refused as the file is read. The whole path counts, not its last
+/// component alone: in a `.gpscan`, the volume's path and the folder's
+/// name joined.
+#[test]
+fn p5_sec_16_a_root_path_of_4_kib_imports_and_one_byte_more_is_refused() {
+    assert_eq!(
+        usize::try_from(crate::index::reader::NAME_LENGTH).unwrap(),
+        4096
+    );
+    for len in [4096, 4097] {
+        let root = long_path(len);
+        assert_eq!(root.len(), len);
+        assert!(root.rsplit(|&b| b == b'/').all(|part| part.len() <= 200));
+        for (format, file) in every_format(&root, "file", b"x") {
+            let what = format!("{} {len}", format.as_str());
+            if len == 4096 {
+                let imported = import(&file[..], None).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(imported.root, root, "{what}");
+            } else {
+                let why = refused(&file, None);
+                assert!(
+                    why.starts_with("the root's path \"/ddd")
+                        && why.ends_with(
+                            "takes 4097 bytes, more than 4096, the longest a saved scan reads"
+                        ),
+                    "{what}: {why}"
+                );
+            }
+        }
+        // A .gpscan's folder named by its whole path.
+        let file = gpscan_with(b"/", &root, "file", b"x");
+        match len {
+            4096 => assert_eq!(import(&file[..], None).unwrap().root, root),
+            _ => assert!(refused(&file, None).contains("takes 4097 bytes, more than 4096")),
+        }
+        // As the caller checks the root once it is absolute.
+        assert_eq!(super::check_root(&root).is_ok(), len == 4096);
+    }
+    match super::check_root(&long_path(5000)) {
+        Err(CoreError::ImportInvalid(why)) => {
+            assert!(why.contains("takes 5000 bytes, more than 4096"), "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// What an import accepts at both limits, a root of 4 KiB and a name of
+/// 1 KiB as every kind of entry, saved as `import` saves it, reads back
+/// whole: every row, every path, every directory's children and the
+/// scan's errors, with no failed read and the layout kept.
+#[test]
+fn p5_sec_16_an_import_at_the_limits_reads_back_whole() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    use duscope_testkit::TestEnv;
+
+    use crate::index::reader::Index;
+    use crate::index::{IndexWriter, ScanId, ScanMeta, index_path};
+    use crate::query::{self, TreeView};
+
+    let env = TestEnv::new();
+    let dir = env.tmp_dir();
+    let root = long_path(4096);
+    let name = vec![b'n'; 1024];
+    let mut saved = 0;
+    for kind in KINDS {
+        for (format, file) in every_format(&root, kind, &name) {
+            let what = format!("{} {kind}", format.as_str());
+            let mut imported = import(&file[..], None).unwrap();
+            let rollup = roll_up(&mut imported.arena);
+            let id = ScanId::new(what.as_bytes(), 1, [0; 8]);
+            let meta = ScanMeta {
+                scan_id: id.clone(),
+                root: imported.root.clone(),
+                root_as_given: imported.root.clone(),
+                started_at: 1,
+                finished_at: 2,
+                options: "{}".to_owned(),
+                platform: "test".to_owned(),
+                scanning_uid: 501,
+                thread_count: 1,
+                size_kind: "allocated",
+                volume_total: 1 << 40,
+                volume_free: 1 << 39,
+                unaccounted_bytes: None,
+                error_count: imported.entry_errors + imported.unreadable_dirs,
+                vanished_count: 0,
+                excluded_count: imported.excluded,
+                clones_unavailable: false,
+                incremental: false,
+                parent_scan_id: None,
+                source: format.source().to_owned(),
+                tool_version: "0.0.0".to_owned(),
+            };
+            IndexWriter::write(&imported.arena, &rollup, &meta, &dir).unwrap();
+            let index = Index::open(&index_path(&dir, &id)).unwrap();
+            assert_eq!(
+                index.root_path(),
+                Path::new(std::ffi::OsStr::from_bytes(&root))
+            );
+            let mut found = false;
+            for id in 0..index.len() {
+                found |= *index.name(id) == name[..];
+                let _ = index.path(id);
+                let _ = index.child_dirs(id);
+                let _ = query::children(&index, &index.node(id)).count();
+            }
+            let errors = index.scan_errors().unwrap();
+            found |= errors.iter().any(|row| row.1.as_deref() == Some(&name[..]));
+            assert!(found, "{what}: the name is not in the saved scan");
+            assert!(index.failure().is_none(), "{what}: {:?}", index.failure());
+            crate::check::rows_keep_the_layout(&index).unwrap();
+            saved += 1;
+        }
+    }
+    assert_eq!(saved, 15);
+}

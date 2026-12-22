@@ -335,3 +335,204 @@ fn p2_cli_03_what_cannot_be_imported() {
     let saved = fs::read_dir(env.index_dir().join("scans")).map_or(0, Iterator::count);
     assert_eq!(saved, 0);
 }
+
+/// P5-SEC-16: `format`'s file (`ncdu`, `gdu` or `gpscan`) of the tree at
+/// `root`, with a file named `name` beside a directory and its file; a
+/// `.gpscan` names its root by the volume's path and the folder's name.
+fn export_of(format: &str, root: &str, name: &str) -> Vec<u8> {
+    if format == "gpscan" {
+        let (volume, folder) = match root.rfind('/') {
+            Some(0) => ("/", &root[1..]),
+            Some(at) => (&root[..at], &root[at + 1..]),
+            None => unreachable!("{root}"),
+        };
+        return format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<GrandPerspectiveScanDump appVersion="3.8.1" formatVersion="7">
+<ScanInfo volumePath="{volume}" scanTime="2037-01-01T00:00:00Z" fileSizeMeasure="physical">
+<Folder name="{folder}"><File name="{name}" size="10"/><Folder name="sub"><File name="inner" size="7"/></Folder></Folder>
+</ScanInfo>
+</GrandPerspectiveScanDump>
+"#
+        )
+        .into_bytes();
+    }
+    format!(
+        r#"[1,2,{{"progname":"{format}","progver":"2.4","timestamp":2114380800}},
+[{{"name":"{root}","asize":4096,"dsize":4096}},
+{{"name":"{name}","asize":10,"dsize":4096}},
+[{{"name":"sub","asize":4096,"dsize":4096}},{{"name":"inner","asize":7,"dsize":4096}}]]]"#
+    )
+    .into_bytes()
+}
+
+/// `under` (a directory's path, or empty for `/`) and the components below
+/// it that make a path of `len` bytes: of 200 bytes each, as a filesystem
+/// allows, and a last one of 1 to 201.
+fn path_of(under: &str, len: usize) -> String {
+    let mut path = under.to_owned();
+    while path.len() + 202 < len {
+        path.push('/');
+        path.push_str(&"d".repeat(200));
+    }
+    path.push('/');
+    while path.len() < len {
+        path.push('e');
+    }
+    path
+}
+
+/// The files in the index directory's `scans`, temporary ones included.
+fn saved_files(env: &TestEnv) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(env.index_dir().join("scans"))
+        .map(|dir| {
+            dir.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// `import FILE --json`, its envelope never spilled to a file
+/// (`--max-chars 0`): a root of 4 KiB makes every path in it long.
+fn import_json(env: &TestEnv, file: &Path) -> Output {
+    let file = file.to_str().unwrap();
+    run(env, &["import", file, "--json", "--max-chars", "0"])
+}
+
+/// `out` is import's refusal of `file`: `usage`, exit 2, the file named
+/// and `why` said.
+fn refused(out: &Output, file: &Path, why: &str) {
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "usage", "{error}");
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with(&format!("{}: ", file.display())) && message.contains(why),
+        "{message}"
+    );
+}
+
+/// The saved scan `id` reads back in every verb that reads its rows, and
+/// its ncdu export holds `name`. No envelope is spilled to a file
+/// (`--max-chars 0`): a root of 4 KiB makes every path in one long.
+fn reads_back(env: &TestEnv, id: &str, name: &str) {
+    for verb in [
+        &["top"][..],
+        &["top", "--files"],
+        &["tree"],
+        &["by-type"],
+        &["stale"],
+        &["caches"],
+        &["summary"],
+    ] {
+        let mut args = verb.to_vec();
+        args.extend(["--scan", id, "--json", "--max-chars", "0"]);
+        let out = json(&run(env, &args));
+        assert_eq!(out["ok"], true, "{verb:?}: {out}");
+    }
+    let export = ok(&run(env, &["export", "--scan", id, "--format", "ncdu"]));
+    assert!(
+        String::from_utf8(export).unwrap().contains(name),
+        "export of {id}"
+    );
+    let check = run(env, &["scans", "--check", id, "--json", "--max-chars", "0"]);
+    let check: Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(check["entries"][0]["quick_check"], "ok", "{check}");
+    let scans = json(&run(env, &["scans", "--json", "--max-chars", "0"]));
+    assert!(
+        scans["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|scan| scan["id"] == id),
+        "{scans}"
+    );
+}
+
+/// A name of 1,024 bytes, the longest a saved scan's reader reads, is
+/// imported and read back by every verb, from each format; one byte more
+/// is refused, `usage`, with the length and the limit, and nothing is
+/// saved: no scan and no temporary file.
+#[test]
+fn p5_sec_16_a_name_past_1_kib_is_refused_and_nothing_is_saved() {
+    let env = TestEnv::new();
+    fs::create_dir_all(env.tmp_dir()).unwrap();
+    for format in ["ncdu", "gdu", "gpscan"] {
+        for len in [1024, 1025] {
+            let name = "n".repeat(len);
+            let file = env.tmp_dir().join(format!("{format}-name-{len}"));
+            fs::write(&file, export_of(format, "/srv/imported", &name)).unwrap();
+            let before = saved_files(&env);
+            let out = import_json(&env, &file);
+            if len == 1024 {
+                let imported = json(&out);
+                let id = imported["scan"]["id"].as_str().unwrap();
+                assert_eq!(saved_files(&env).len(), before.len() + 1, "{format}");
+                assert_eq!(meta(&index(&env, id), "source"), format!("import:{format}"));
+                reads_back(&env, id, &name);
+            } else {
+                refused(
+                    &out,
+                    &file,
+                    "takes 1025 bytes, more than 1024, the longest a saved scan reads",
+                );
+                assert_eq!(saved_files(&env), before, "{format}");
+            }
+        }
+    }
+}
+
+/// A root whose path takes 4,096 bytes, the longest a saved scan's reader
+/// reads, is imported and read back by every verb, from each format; one
+/// byte more is refused, `usage`, and nothing is saved. The path counts as
+/// it is saved: a relative root joined to the working directory.
+#[test]
+fn p5_sec_16_a_root_path_past_4_kib_is_refused_and_nothing_is_saved() {
+    let env = TestEnv::new();
+    fs::create_dir_all(env.tmp_dir()).unwrap();
+    fs::create_dir_all(env.work_dir()).unwrap();
+    // The working directory as the import's process finds it.
+    let cwd = fs::canonicalize(env.work_dir()).unwrap();
+    let cwd = cwd.to_str().unwrap();
+    for format in ["ncdu", "gdu", "gpscan"] {
+        for len in [4096, 4097] {
+            let absolute = path_of("", len);
+            let relative = path_of(cwd, len)[cwd.len() + 1..].to_owned();
+            assert_eq!(cwd.len() + 1 + relative.len(), len);
+            for (root, saved_as) in [
+                (&absolute, absolute.clone()),
+                (&relative, format!("{cwd}/{relative}")),
+            ] {
+                let file = env.tmp_dir().join(format!("{format}-root-{len}"));
+                fs::write(&file, export_of(format, root, "f")).unwrap();
+                let before = saved_files(&env);
+                let out = import_json(&env, &file);
+                if len == 4096 {
+                    let imported = json(&out);
+                    assert_eq!(imported["scan"]["root"], saved_as.as_str(), "{format}");
+                    let id = imported["scan"]["id"].as_str().unwrap();
+                    assert_eq!(saved_files(&env).len(), before.len() + 1, "{format}");
+                    reads_back(&env, id, "inner");
+                    let db = index(&env, id);
+                    assert_eq!(dirs(&db)[0].1, saved_as.as_bytes(), "{format}");
+                } else {
+                    refused(
+                        &out,
+                        &file,
+                        "takes 4097 bytes, more than 4096, the longest a saved scan reads",
+                    );
+                    let message = String::from_utf8(out.stdout).unwrap();
+                    assert!(message.contains(&saved_as[..32]), "{message}");
+                    assert_eq!(saved_files(&env), before, "{format}");
+                }
+            }
+        }
+    }
+}
