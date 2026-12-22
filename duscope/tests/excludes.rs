@@ -1,10 +1,12 @@
 //! P1-WALK-09: excludes at scan time, end to end: a golden of the scan with
 //! cache, glob and ignore-file excludes, and negations in an ignore file.
+//! P5-CLI-06: what a pattern ending in `/`, read as a gitignore line, may
+//! hold.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
 use duscope_testkit::{TestEnv, golden, normalize};
@@ -196,6 +198,195 @@ fn p1_walk_09_a_trailing_slash_leaves_out_directories_only() {
     let both = with("build");
     assert_eq!(both["scan"]["file_count"], 1);
     assert_eq!(both["scan"]["excluded_count"], 2);
+}
+
+/// A tree of `files` (relative paths) under `env`'s temporary directory.
+fn tree_of(env: &TestEnv, files: &[&str]) -> PathBuf {
+    let tree = env.tmp_dir().join("tree");
+    for file in files {
+        let path = tree.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "x").unwrap();
+    }
+    tree
+}
+
+/// The exit code and the JSON reply of `scan --json` over `root` with
+/// `args`, a failure's included.
+fn scan_reply(
+    env: &TestEnv,
+    root: &Path,
+    args: &[&std::ffi::OsStr],
+) -> (Option<i32>, serde_json::Value) {
+    let out = duscope(env)
+        .args(["scan", "--json"])
+        .args(args)
+        .arg(root)
+        .output()
+        .unwrap();
+    let reply = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    (out.status.code(), reply)
+}
+
+/// For `pattern`, the same pattern given each way a scan takes one: the
+/// flag, a line of an `--exclude-from` file, and the configuration's
+/// `[excludes]` (a TOML basic string, so a line feed is `\n`); with the
+/// name each failure gives its source.
+fn every_source(env: &TestEnv, pattern: &str) -> Vec<(Vec<std::ffi::OsString>, &'static str)> {
+    let list = env.tmp_dir().join("excludes");
+    fs::write(&list, format!("{pattern}\n")).unwrap();
+    let config = env.tmp_dir().join("config.toml");
+    let quoted = serde_json::to_string(pattern).unwrap();
+    fs::write(&config, format!("[excludes]\npatterns = [{quoted}]\n")).unwrap();
+    let mut sources = vec![
+        (vec!["--exclude".into(), pattern.into()], "--exclude"),
+        (
+            vec!["--config".into(), config.into_os_string()],
+            "the configuration's [excludes]",
+        ),
+    ];
+    // A file's line holds no line feed.
+    if !pattern.contains('\n') {
+        sources.push((
+            vec!["--exclude-from".into(), list.into_os_string()],
+            "--exclude-from",
+        ));
+    }
+    sources
+}
+
+#[test]
+fn p5_cli_06_a_brace_in_a_pattern_ending_in_a_slash_is_refused() {
+    // A pattern ending in `/` is matched as a gitignore line, where a `{`
+    // is itself, not the start of a glob's alternatives: `{build,dist}/`
+    // left out nothing, silently, where `{build,dist}` leaves out both.
+    // Such a pattern fails with `usage`, wherever it is given; an escaped
+    // `\{` is the character.
+    let env = TestEnv::new();
+    let tree = tree_of(
+        &env,
+        &[
+            "build/a.o",
+            "dist/b.o",
+            "src/build",
+            "src/main.rs",
+            "{build,dist}/c.o",
+        ],
+    );
+    for pattern in [
+        "{build,dist}/",
+        "/{build,dist}/",
+        "./{build,dist}//",
+        "**/{build,dist}/",
+        "src/{a,b}/",
+        "{build}/",
+        r"\\{build,dist}/",
+        "[{]x/",
+    ] {
+        for (args, source) in every_source(&env, pattern) {
+            let args: Vec<&std::ffi::OsStr> =
+                args.iter().map(std::ffi::OsString::as_os_str).collect();
+            let (code, reply) = scan_reply(&env, &tree, &args);
+            assert_eq!(code, Some(2), "{source} {pattern}: {reply}");
+            assert_eq!(reply["error"]["code"], "usage", "{reply}");
+            let message = reply["error"]["message"].as_str().unwrap();
+            assert_eq!(
+                message,
+                format!(
+                    "{source} {pattern:?}: the pattern ends in `/`, so it is matched as a \
+                     gitignore line, where a `{{` is no alternation"
+                ),
+            );
+            assert!(
+                reply["error"]["hint"].as_str().unwrap().contains(r"\{"),
+                "{reply}"
+            );
+        }
+    }
+    // Escaped, a brace is the character: the directory of that name alone
+    // is left out.
+    let literal = scan_json(
+        &env,
+        &tree,
+        &["--exclude".as_ref(), r"\{build,dist}/".as_ref()],
+    );
+    assert_eq!(literal["scan"]["file_count"], 4, "{literal}");
+    assert_eq!(literal["scan"]["excluded_count"], 1, "{literal}");
+    let excluded = literal["scan"]["excluded"][0]["path"].as_str().unwrap();
+    assert!(excluded.ends_with("/{build,dist}"), "{excluded}");
+    // Without the slash it is a glob: either name, directories and files
+    // alike.
+    let glob = scan_json(
+        &env,
+        &tree,
+        &["--exclude".as_ref(), "{build,dist}".as_ref()],
+    );
+    assert_eq!(glob["scan"]["file_count"], 2, "{glob}");
+    assert_eq!(glob["scan"]["excluded_count"], 3, "{glob}");
+    // A `}` or a `,` alone opens nothing: as in gitignore, each is itself.
+    for pattern in ["a,b/", "a}/"] {
+        let (code, reply) = scan_reply(&env, &tree, &["--exclude".as_ref(), pattern.as_ref()]);
+        assert_eq!(code, Some(0), "{pattern}: {reply}");
+    }
+}
+
+#[test]
+fn p5_cli_06_a_line_feed_in_a_pattern_ending_in_a_slash_is_refused() {
+    // The patterns ending in `/` were joined as the lines of one gitignore
+    // file, so a line feed in one made more than one pattern: `zz/\n!keep/`
+    // took back the `keep/` an `--ignore-from` file left out, and `a\nb/`
+    // left out the file `a`. Such a pattern fails with `usage`, from the
+    // flag and the configuration alike (a file's line holds none).
+    let env = TestEnv::new();
+    let tree = tree_of(
+        &env,
+        &["keep/k", "zz/z", "a", "b/f", "other/o", "x\ny", "icon\r/i"],
+    );
+    let ignore = env.tmp_dir().join("ignore");
+    fs::write(&ignore, "keep/\n").unwrap();
+    for pattern in ["zz/\n!keep/", "a\nb/", "zz/\n/", "\n/", "/zz\n/"] {
+        for (args, source) in every_source(&env, pattern) {
+            let mut args: Vec<&std::ffi::OsStr> =
+                args.iter().map(std::ffi::OsString::as_os_str).collect();
+            args.extend(["--ignore-from".as_ref(), ignore.as_os_str()]);
+            let (code, reply) = scan_reply(&env, &tree, &args);
+            assert_eq!(code, Some(2), "{source} {pattern:?}: {reply}");
+            assert_eq!(reply["error"]["code"], "usage", "{reply}");
+            assert_eq!(
+                reply["error"]["message"],
+                format!(
+                    "{source} {pattern:?}: the pattern ends in `/`, so it is matched as a \
+                     gitignore line, which holds no line feed"
+                ),
+            );
+        }
+    }
+    // The two as patterns of their own: `!keep/` names a directory called
+    // `!keep`, and `keep` stays left out by the ignore file.
+    let two = scan_json(
+        &env,
+        &tree,
+        &[
+            "--ignore-from".as_ref(),
+            ignore.as_os_str(),
+            "--exclude".as_ref(),
+            "zz/".as_ref(),
+            "--exclude".as_ref(),
+            "!keep/".as_ref(),
+        ],
+    );
+    assert_eq!(two["scan"]["file_count"], 5, "{two}");
+    assert_eq!(two["scan"]["excluded_count"], 2, "{two}");
+    // A glob is matched as written, a line feed and all: it leaves out the
+    // name that holds one.
+    let glob = scan_json(&env, &tree, &["--exclude".as_ref(), "x\ny".as_ref()]);
+    assert_eq!(glob["scan"]["file_count"], 6, "{glob}");
+    assert_eq!(glob["scan"]["excluded_count"], 1, "{glob}");
+    // A carriage return is no line break to gitignore within a line: it
+    // matches itself.
+    let cr = scan_json(&env, &tree, &["--exclude".as_ref(), "icon\r/".as_ref()]);
+    assert_eq!(cr["scan"]["file_count"], 6, "{cr}");
+    assert_eq!(cr["scan"]["excluded_count"], 1, "{cr}");
 }
 
 /// The JSON envelope of `scan` over `root` with `args`.
