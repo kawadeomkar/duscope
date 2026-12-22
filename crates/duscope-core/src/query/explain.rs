@@ -230,11 +230,10 @@ fn freeable(
 /// size there, and 0 now.
 pub(crate) fn excluded_bytes(index: &Index, first: u32, last: u32) -> rusqlite::Result<u64> {
     // The mask as the partial index `dirs_excluded` spells it, so the
-    // database reads that index rather than every row.
+    // database reads that index, empty where the scan excluded nothing,
+    // rather than every row in the range. The scan's `excluded_count` is not
+    // asked first: the rows are what the totals were rolled up from.
     const _: () = assert!(EXCLUDED | EXCLUDED_CACHE == 3072);
-    if index.meta().excluded_count == 0 {
-        return Ok(0);
-    }
     index
         .db()
         .query_row(
