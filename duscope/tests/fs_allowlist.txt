@@ -219,11 +219,13 @@ start_next: Command::new
   The viewer's o, pressed by a person at the terminal: the program of each
   command line duscope_walk::reveal_commands gives for the entry under the
   cursor, tried in order and found through PATH (open -R on macOS; dbus-send,
-  then xdg-open on the folder holding it, elsewhere). The entry's absolute
-  path, from the scan, is an argument, never read by a shell and never as an
-  option (a path that is not absolute gets no command); started detached,
-  with stdin, stdout and stderr null, in a process group of its own. Under
-  DUSCOPE_TEST_OPENER (debug builds) nothing is started.
+  then xdg-open on the folder holding it when reveal.rs's is_folder found a
+  directory there, elsewhere). The entry's absolute path from the scan
+  (in a file:// URI for dbus-send, its folder's for xdg-open) is an
+  argument, never read by a shell and never as an option (a path that is not
+  absolute gets no command); started detached, with stdin, stdout and stderr
+  null, in a process group of its own. Under DUSCOPE_TEST_OPENER (debug
+  builds) nothing is started.
 
 ## crates/duscope-walk/src/lib.rs
 
@@ -640,6 +642,16 @@ stored: libc::getattrlistat
   under, above or on the way to a root, before anything below it is looked at
   (P5-SEC-08); with open_parent (`..` through the descriptor, checked against
   the directory the walk came by). Metadata only.
+
+## crates/duscope-walk/src/platform/reveal.rs
+
+is_folder: fs::metadata
+  The viewer's o, pressed by a person, off macOS: a stat, links followed as
+  xdg-open follows them, of the folder holding the entry under the cursor,
+  its path from the scan (a saved or imported one may be anyone's), absolute
+  and without `..`. Only a directory is handed to xdg-open (term.rs's
+  start_next), which would open anything else with its default handler.
+  Metadata only; nothing is opened or read.
 
 ## duscope/src/agent/mod.rs
 
