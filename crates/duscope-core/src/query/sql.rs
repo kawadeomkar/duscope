@@ -261,11 +261,16 @@ pub const FUNCTIONS: &[&str] = &[
 /// wrapper, its columns, its expressions' depth, its compound terms, its
 /// program, a function's arguments, attached databases, a LIKE pattern,
 /// parameters, triggers, worker threads. `SQLite` grows the program's room
-/// by doubling it from 1,024 bytes, and never past 50,000 instructions: the
-/// last room below that, about 43,000 instructions (43,008 where the
-/// allocator gives the bytes asked, more where it rounds them up, as
-/// macOS's does), is the program's limit. A program of 42,000 instructions
-/// runs, and one of 45,000 does not, as `tests/sql.rs` measures.
+/// by doubling it, and never past 50,000 instructions: the last room below
+/// that is the program's limit, and it depends on the first. That is 1,024
+/// bytes of the heap (42 instructions), or a 1,200-byte slot of the
+/// connection's lookaside (50) where one is free as the program's first
+/// instruction is written, as one is after the parse of a statement of a
+/// few dozen terms. With the allocator's rounding, the limit is then 43,008
+/// or 25,600 instructions on Linux, and 43,690 or 32,768 on macOS, whose
+/// allocator rounds sizes up. So a program is held to between about 25,000
+/// and 43,000 instructions, by the statement and the platform, and one of
+/// 45,000 never runs; `tests/sql.rs` measures a statement of many terms.
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 const LIMITS: [(Limit, i32); 12] = [
     (Limit::SQLITE_LIMIT_LENGTH, VALUE_BYTES as i32),

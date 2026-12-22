@@ -573,8 +573,8 @@ over the tables `duscope schema` lists, or it passed one of the limits
 memory it needs (256 MiB), a value's length or that of a row SQLite sorts or
 stores, its sort key counted (1,000,000 bytes, one message for both), a
 pattern's length, its columns, terms or nesting, or the program SQLite
-compiles it to (about 43,000 instructions; SQL QUERIES in `duscope man` lists
-them all).
+compiles it to (between about 25,000 and 43,000 instructions, by the
+statement and the platform; SQL QUERIES in `duscope man` lists them all).
 
 What to do: rewrite it as one `SELECT` of those tables, or a smaller one;
 [index-format.md](index-format.md) describes them.

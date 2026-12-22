@@ -161,16 +161,18 @@ or
 pattern may be 1,000 bytes long.
 SQLite's own limits hold too: 64 tables in a join, 200 terms in a
 .BR FROM .
-The program SQLite compiles the statement to is held to about 43,000
-instructions, as
+The program SQLite compiles the statement to is held to between about
+25,000 and 43,000 instructions, as
 .B EXPLAIN
-lists them: SQLite's limit is 50,000, but it grows the program's room by
-doubling, and the last room below 50,000 holds about 43,000 (43,008 on
-Linux, a few hundred more on macOS).
-A program of 42,000 instructions runs, and one of 45,000 does not, on
-both, as the tests in
+lists them, by the statement and the platform: SQLite's limit is 50,000,
+but it grows the program's room by doubling, and the last room below
+50,000 depends on the first.
+A statement of a few dozen terms may start in a smaller room, and be held
+to about 25,000 instructions on Linux and 32,000 on macOS; one of many
+terms is held to about 43,000 on both, as the tests in
 .I crates/duscope\-core/tests/sql.rs
 measure.
+A program of 45,000 instructions runs on neither.
 Past any of these the statement is refused with
 .BR sql_denied ,
 and the message names the limit; when SQLite runs out of room compiling

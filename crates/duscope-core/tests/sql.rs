@@ -721,7 +721,11 @@ const COMPILING: &str = "the statement compiles to a longer program, or takes mo
                          compile, than query allows";
 
 /// `SQLite`'s limit is 50,000 instructions, which it reaches by doubling
-/// the program's room: about 43,000 hold, so 42,000 run and 45,000 do not.
+/// the program's room. This statement's many terms take the connection's
+/// lookaside as it is parsed, so its program's room starts on the heap and
+/// about 43,000 instructions hold: 42,000 run and 45,000 do not. A
+/// statement of a few dozen terms may start in a lookaside slot, and be
+/// held to less (the sandbox's `LIMITS`).
 #[test]
 fn p5_core_16_a_program_past_its_limit_is_not_told_it_needed_memory() {
     let env = TestEnv::new();
@@ -743,7 +747,8 @@ fn p5_core_16_a_program_past_its_limit_is_not_told_it_needed_memory() {
 /// the sandbox wraps it (a few instructions more), is refused as compiled,
 /// as one past it alone is: the sandbox compiles both. Where the limit
 /// falls, which the allocator moves, is found on a connection of the
-/// test's own with the sandbox's 50,000, and is about 43,000.
+/// test's own with the sandbox's 50,000, and is about 43,000 for a
+/// statement of as many terms as this one.
 #[test]
 fn p5_core_16_a_program_only_its_wrapper_takes_past_the_limit_is_refused_compiling() {
     let env = TestEnv::new();
