@@ -24,8 +24,8 @@ use duscope_core::rollup::{RollUp, roll_up};
 use duscope_core::rules::Caches;
 use duscope_walk::glob::{Limits, Set, nesting};
 use duscope_walk::{
-    Attrs, Counters, DirId, HeldRoot, IgnoreRules, LINE_BYTES, NameRef, Past, STAR_STARS,
-    ScanEvent, Skip, WalkError, WalkOptions, WalkPhases, WalkSummary, refused_line, walk,
+    Attrs, Counters, DirId, HeldRoot, IgnoreRules, NameRef, ScanEvent, Skip, WalkError,
+    WalkOptions, WalkPhases, WalkSummary, walk,
 };
 use globset::{Glob, GlobBuilder};
 
@@ -435,9 +435,60 @@ pub(super) fn write_index(
 /// holds `--exclude`'s patterns and the configuration's, `exclude_files`
 /// and `ignore_files` the files `--exclude-from` and `--ignore-from` named
 /// (absolute, so that a rescan from elsewhere reads them), `caches_extra`
-/// the configuration's cache rules under `--exclude-caches`.
+/// the configuration's cache rules under `--exclude-caches`; and, where an
+/// exclude pattern ending in `/` may lie, [`EXCLUDE_DIALECT`].
 pub(super) fn saved_options(walk: &WalkArgs, excludes: &[String]) -> String {
-    scan_options(walk, excludes).to_json()
+    /// The options and the dialect they were read in, after them.
+    #[derive(serde::Serialize)]
+    struct Marked<'a> {
+        #[serde(flatten)]
+        options: &'a ScanOptions,
+        exclude_dialect: &'static str,
+    }
+    let options = scan_options(walk, excludes);
+    if !may_leave_out_dirs_only(&options) {
+        return options.to_json();
+    }
+    let marked = Marked {
+        options: &options,
+        exclude_dialect: EXCLUDE_DIALECT.1,
+    };
+    serde_json::to_string(&marked).unwrap_or_default()
+}
+
+/// The key, and its value, that a scan's saved options hold when an
+/// exclude pattern ending in `/` may lie among them, which the scan read as
+/// a glob that leaves out directories only ([`exclude_pattern`]). Earlier
+/// builds of duscope read such a pattern as a gitignore line, which could
+/// leave out something else (`{build,dist}/` left out neither), and saved
+/// no such key: a scan saved by one holds the same options but not the
+/// same tree, so a scan run now never takes it for its own, and a rescan
+/// reads its tree whole ([`excludes_read_otherwise`]). The options of any
+/// other scan are saved as an earlier build saved them, and either answers
+/// for the other.
+pub(super) const EXCLUDE_DIALECT: (&str, &str) = ("exclude_dialect", "glob");
+
+/// Whether an exclude pattern ending in `/` may lie among `options`: one of
+/// its patterns ends so, or it names an `--exclude-from` file, whose lines
+/// the options do not hold.
+fn may_leave_out_dirs_only(options: &ScanOptions) -> bool {
+    options
+        .excludes
+        .iter()
+        .any(|pattern| pattern.ends_with('/'))
+        || !options.exclude_files.is_empty()
+}
+
+/// Whether the scan whose saved options are `options`, as `saved` (the
+/// JSON its `scan_meta.options` holds) writes them, may have read an
+/// exclude pattern ending in `/` otherwise than a scan with those options
+/// reads it now: such a pattern may lie among them, and they lack
+/// [`EXCLUDE_DIALECT`] or hold another value for it.
+pub(super) fn excludes_read_otherwise(options: &ScanOptions, saved: &str) -> bool {
+    let (key, glob) = EXCLUDE_DIALECT;
+    let value: serde_json::Value = serde_json::from_str(saved).unwrap_or_default();
+    may_leave_out_dirs_only(options)
+        && value.get(key).and_then(serde_json::Value::as_str) != Some(glob)
 }
 
 /// [`saved_options`], as the options themselves.
@@ -1006,9 +1057,9 @@ fn holds_protected_folders(root: &Path, home: &Path, opts: &WalkOptions) -> bool
 /// In an MCP tool call, whether the configuration's `[excludes]` hold at
 /// most [`CHECKED_GLOBS`] patterns and [`CHECKED_GLOB_TEXT`] bytes, counted
 /// before any is compiled: each glob of a set holds about 5 KiB while the
-/// set is parsed, however short, and its text about 0.9 KiB a byte. The
-/// count takes in the patterns ending in `/`, which the gitignore rules
-/// match. From a shell nothing is counted.
+/// set is parsed, however short, and its text about 0.9 KiB a byte. A
+/// pattern ending in `/` is one of those globs. From a shell nothing is
+/// counted.
 fn excludes_budget(args: &WalkArgs, checked: bool) -> Result<(), Failure> {
     if checked && args.config_excludes.len() > CHECKED_GLOBS {
         let failure = Failure::new(
@@ -1049,17 +1100,13 @@ fn options(
     let checked = duscope_core::live::is_checked();
     excludes_budget(args, checked)?;
     let mut globs: Vec<Glob> = Vec::new();
-    // Patterns ending in `/`, which leave out directories only, go to the
-    // gitignore rules, which tell a directory from a file.
-    let mut dirs_only = String::new();
+    // For each glob, whether it leaves out directories only, which the walk
+    // checks: a pattern that ended in `/`.
+    let mut dirs_only: Vec<bool> = Vec::new();
     let mut add = |pattern: &str, flag: &str| -> Result<(), Failure> {
-        match exclude_pattern(pattern, flag)? {
-            Exclude::Glob(glob) => globs.push(glob),
-            Exclude::DirsOnly(line) => {
-                dirs_only.push_str(&line);
-                dirs_only.push('\n');
-            }
-        }
+        let (glob, dirs) = exclude_pattern(pattern, flag)?;
+        globs.push(glob);
+        dirs_only.push(dirs);
         Ok(())
     };
     for pattern in excludes {
@@ -1096,12 +1143,6 @@ fn options(
             )
         })?;
     }
-    // Last, so no negation in an ignore file takes them back.
-    if !dirs_only.is_empty() {
-        ignore
-            .add(dirs_only.as_bytes(), "--exclude")
-            .map_err(|e| Failure::new(Exit::Usage, "usage", format!("--exclude: {e}")))?;
-    }
     let exclude_caches = if args.exclude_caches {
         caches(args)?.compile()
     } else {
@@ -1133,6 +1174,7 @@ fn options(
         },
         clones: !args.no_clones,
         excludes,
+        dirs_only,
         ignore,
         exclude_caches,
         skip_containers,
@@ -1196,29 +1238,17 @@ pub(super) fn cache_rules(extra: Option<&Path>) -> Result<Caches, Failure> {
     Ok(Caches::vendored().merged(user))
 }
 
-/// An `--exclude` pattern as the walk matches it.
-enum Exclude {
-    /// A glob of paths, directories and files alike.
-    Glob(Glob),
-    /// A pattern that ended in `/`, as a gitignore line that leaves out
-    /// directories only.
-    DirsOnly(String),
-}
-
 /// An `--exclude` pattern as the walk matches it, against paths relative to
-/// the root: a pattern starting with `/` or `./` is anchored at the root;
-/// any other matches at every depth (`*.tmp` matches `a/b/c.tmp`). `*` stays
-/// within a path component and `**` crosses them. A pattern is a glob, but
-/// one with a trailing `/` leaves out directories only (`build/` leaves out
-/// a directory named build, not a file of that name) and is matched as a
-/// gitignore line: it holds no line feed, which would end the line, nor a
-/// `{` that no `\` escapes, which a glob reads as the start of alternatives
-/// and gitignore as itself; and at most [`STAR_STARS`] `**` and
-/// [`LINE_BYTES`] bytes as gitignore reads it, an unanchored one's `**/`
-/// counted, and no class member `[:` that opens no named class. A pattern
-/// naming nothing below the root (empty, `/` or `.`), or one with a trailing
-/// `/` that holds what its line may not, is a usage error.
-fn exclude_pattern(pattern: &str, flag: &str) -> Result<Exclude, Failure> {
+/// the root, and whether it leaves out directories only. A pattern is a
+/// glob: one starting with `/` or `./` is anchored at the root; any other
+/// matches at every depth (`*.tmp` matches `a/b/c.tmp`). `*` stays within a
+/// path component and `**` crosses them. A trailing `/` is no part of the
+/// glob: it leaves out directories only (`build/` leaves out a directory
+/// named build, not a file of that name), which the walk checks
+/// ([`WalkOptions::dirs_only`]). A pattern naming nothing below the root
+/// (empty, `/` or `.`), or one globset cannot read (`[abc`, `a\`), is a usage
+/// error.
+fn exclude_pattern(pattern: &str, flag: &str) -> Result<(Glob, bool), Failure> {
     let dirs_only = pattern.ends_with('/');
     let trimmed = pattern.trim_end_matches('/');
     let (anchored, rest) = match trimmed.strip_prefix("./") {
@@ -1233,61 +1263,6 @@ fn exclude_pattern(pattern: &str, flag: &str) -> Result<Exclude, Failure> {
             format!("{flag} {pattern:?}: the pattern names no path below the root"),
         ));
     }
-    if dirs_only {
-        // The line is one of the walk's gitignore rules: a line feed would
-        // make the rest of it lines of their own, a negation among them.
-        if rest.contains('\n') {
-            return Err(Failure::new(
-                Exit::Usage,
-                "usage",
-                format!(
-                    "{flag} {pattern:?}: the pattern ends in `/`, so it is matched as a \
-                     gitignore line, which holds no line feed"
-                ),
-            )
-            .hint("Give each line as a pattern of its own"));
-        }
-        // `{build,dist}/` would leave out only a directory of that very
-        // name, where `{build,dist}` leaves out either.
-        if opens_brace(rest) {
-            return Err(Failure::new(
-                Exit::Usage,
-                "usage",
-                format!(
-                    "{flag} {pattern:?}: the pattern ends in `/`, so it is matched as a \
-                     gitignore line, where a `{{` is no alternation"
-                ),
-            )
-            .hint("Give each alternative as a pattern of its own, or write \\{ for a brace"));
-        }
-        // The same anchoring in gitignore's terms; the prefix also keeps a
-        // leading `!` or `#` from reading as a negation or a comment. The
-        // line holds at most `STAR_STARS` `**` and `LINE_BYTES` bytes, its
-        // prefix's counted, and no `[:` that opens no class: each `**` may
-        // double what a match costs, a class costs its length each time it
-        // is tried, and such a `[:` sends wildmatch back over the rest of
-        // the pattern (P5-SEC-08).
-        let prefix = if anchored { "/" } else { "**/" };
-        let line = format!("{prefix}{rest}/");
-        if let Err(refused) = refused_line(line.as_bytes(), false) {
-            let past = match refused.past {
-                Past::StarStars => format!("holds more than {STAR_STARS} `**`"),
-                Past::LineBytes => format!("is longer than {LINE_BYTES} bytes"),
-                Past::NoClass => "holds a `[:` that opens no character class".to_owned(),
-            };
-            let counted = if anchored || refused.past == Past::NoClass {
-                ""
-            } else {
-                ", the `**/` that lets it match at any depth counted"
-            };
-            return Err(Failure::new(
-                Exit::Usage,
-                "usage",
-                format!("{flag} {pattern:?}: the pattern {past}{counted}"),
-            ));
-        }
-        return Ok(Exclude::DirsOnly(line));
-    }
     let glob = if anchored {
         rest.to_owned()
     } else {
@@ -1298,24 +1273,8 @@ fn exclude_pattern(pattern: &str, flag: &str) -> Result<Exclude, Failure> {
     GlobBuilder::new(&glob)
         .literal_separator(true)
         .build()
-        .map(Exclude::Glob)
+        .map(|glob| (glob, dirs_only))
         .map_err(|e| Failure::new(Exit::Usage, "usage", format!("{flag} {pattern:?}: {e}")))
-}
-
-/// Whether `pattern` holds a `{` that no `\` escapes, a `\` taking the byte
-/// after it, in a class as outside one, as gitignore reads it.
-fn opens_brace(pattern: &str) -> bool {
-    let mut bytes = pattern.bytes();
-    while let Some(byte) = bytes.next() {
-        match byte {
-            b'\\' => {
-                bytes.next();
-            }
-            b'{' => return true,
-            _ => {}
-        }
-    }
-    false
 }
 
 /// The contents of a file a flag names, a regular file of at most
@@ -2228,5 +2187,43 @@ pub(super) mod tests {
         assert_eq!(code, 0, "{envelope:#}");
         assert_eq!(envelope["scan"]["file_count"], 1, "{envelope:#}");
         assert_eq!(saved_count(&env), 1);
+    }
+
+    #[test]
+    fn p5_cli_06_the_saved_options_record_the_exclude_dialect_where_it_counts() {
+        // The key a scan saves is the key a rescan and `usable_with` read:
+        // present, `glob`, where a pattern ending in `/` or an
+        // `--exclude-from` file is among the options; absent elsewhere, so
+        // those options are saved as an earlier build saved them.
+        let (key, glob) = super::EXCLUDE_DIALECT;
+        for (args, marked) in [
+            (&["--exclude", "build/"][..], true),
+            (&["--exclude-from", "/list"][..], true),
+            (&["--exclude", "build", "--ignore-from", "/i"][..], false),
+            (&[][..], false),
+        ] {
+            let argv = ["duscope", "scan"].iter().chain(args).chain(&["/t"]);
+            let Some(Verb::Scan(scan)) = Cli::try_parse_from(argv).unwrap().verb else {
+                panic!("not scan");
+            };
+            let options = super::scan_options(&scan.walk, &scan.exclude);
+            let saved = super::saved_options(&scan.walk, &scan.exclude);
+            let value: serde_json::Value = serde_json::from_str(&saved).unwrap();
+            assert_eq!(value.get(key).is_some(), marked, "{args:?}: {saved}");
+            if marked {
+                assert_eq!(value[key], glob, "{saved}");
+                let mut before = value.clone();
+                before.as_object_mut().unwrap().remove(key);
+                let before = before.to_string();
+                assert!(super::excludes_read_otherwise(&options, &before));
+                assert!(!super::excludes_read_otherwise(&options, &saved));
+            } else {
+                assert_eq!(saved, options.to_json(), "{args:?}");
+                assert!(!super::excludes_read_otherwise(&options, &saved));
+            }
+            // What is saved reads back as the same options.
+            let read: super::ScanOptions = serde_json::from_str(&saved).unwrap();
+            assert_eq!(read, options);
+        }
     }
 }

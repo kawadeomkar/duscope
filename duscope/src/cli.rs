@@ -580,9 +580,7 @@ pub struct ScanArgs {
     ///
     /// Matched below the root, case-sensitively; a leading / or ./ anchors it there
     ///
-    /// A trailing / leaves out directories only and reads it as a gitignore line
-    ///
-    /// Such a line has no {a,b}: a { no \ escapes is refused, as is a line feed
+    /// A trailing / leaves out directories only (a symbolic link is not one)
     ///
     /// docs/rules.md in the source distribution gives the syntax
     #[arg(long, value_name = "GLOB", help_heading = "Scan")]

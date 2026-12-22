@@ -76,6 +76,14 @@ pub struct WalkOptions {
     /// worker keeps the set's lazy DFA of its own
     /// ([`glob::Set`](crate::glob::Set)).
     pub excludes: Set,
+    /// For each glob of [`excludes`](Self::excludes), in order, whether it
+    /// leaves out directories only (a pattern given ending in `/`, as
+    /// `build/`): an entry that is not a directory, a file or a symbolic
+    /// link, is left out only by a glob not marked so, and one whose kind
+    /// is unknown by any glob. A glob past the end of the list leaves out
+    /// every kind. A mark is read only for an entry that is not a directory
+    /// and that some glob matches.
+    pub dirs_only: Vec<bool>,
     /// Gitignore-syntax patterns to leave out (`--ignore-from`), matched the
     /// same way.
     pub ignore: IgnoreRules,
@@ -129,6 +137,7 @@ impl Default for WalkOptions {
             attrs: Attrs::Basic,
             clones: true,
             excludes: Set::empty(),
+            dirs_only: Vec::new(),
             ignore: IgnoreRules::default(),
             exclude_caches: Vec::new(),
             skip_containers: None,
