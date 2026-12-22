@@ -170,8 +170,9 @@ fn p5_core_01_the_rescan_modes_and_their_scan_block() {
 /// The options a saved scan records, as JSON.
 fn recorded_options(env: &TestEnv, id: &str) -> Value {
     let path = env.index_dir().join("scans").join(format!("{id}.db"));
-    let db = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .unwrap();
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
     let (options, started): (String, i64) = db
         .query_row(
             "SELECT (SELECT value FROM scan_meta WHERE key = 'options'), \

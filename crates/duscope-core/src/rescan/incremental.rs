@@ -404,13 +404,6 @@ impl Plan {
     pub fn path_ctimes(&self) -> Option<&[i64]> {
         self.path_ctimes.as_deref()
     }
-
-    /// Whether the rescan reads the whole tree from disk: the root, or a
-    /// directory above it, may have been renamed away and back.
-    #[must_use]
-    pub fn reads_whole(&self) -> bool {
-        self.changes.whole
-    }
 }
 
 /// Runs the checks of an incremental rescan of `index`'s scan, and finds
@@ -802,41 +795,26 @@ fn replay(
             }
             // A change above the directory can be the directory itself
             // renamed, removed or replaced, which nothing below it records
-            // (DEV-122): where the history does not report its own entries
-            // changed, it must still be the directory the scan read.
-            if !replayed.ancestors_changed {
-                continue;
-            }
-            let moved = stamp(&under).is_none_or(|(_, ctime)| ctime != point.ctime);
-            if !moved {
-                continue;
-            }
-            if !replayed.dirs.contains(&under) {
-                read_whole(
-                    changes,
-                    Fallback::PostCheckFailed,
-                    format!(
-                        "{} is not the directory the scan read: a directory above it changed, \
-                         and its ctime is not the scan's",
-                        under.display()
-                    ),
-                )?;
-                continue;
-            }
-            // Where it reports them, its ctime moved with them, or with a
-            // rename away and back, which moves it too, and after which
-            // nothing below records what changed there meanwhile: under the
-            // other path, beside this one. So it is read whole, within the
-            // rescan.
-            log::info!(
-                "{}: read whole: a directory above it changed, and its own ctime moved: it may \
-                 have been renamed away and back",
-                under.display()
-            );
-            if at_root {
-                changes.whole = true;
-            } else {
-                changes.deep_saved.insert(point.id);
+            // (DEV-122): it must still be the directory the scan read. Where
+            // the history reports its own entries changed, its ctime moved
+            // with them, and the walk reads it; whether it was also renamed
+            // away and back meanwhile, which moves its parent's ctime too, is
+            // `plan`'s check of the root's path to tell. The history reports
+            // a change above it whenever the chunk it replays holds one,
+            // however old, so that alone does not make the tree be read.
+            if replayed.ancestors_changed && !replayed.dirs.contains(&under) {
+                let same = stamp(&under).is_some_and(|(_, ctime)| ctime == point.ctime);
+                if !same {
+                    read_whole(
+                        changes,
+                        Fallback::PostCheckFailed,
+                        format!(
+                            "{} is not the directory the scan read: a directory above it changed, \
+                             and its ctime is not the scan's",
+                            under.display()
+                        ),
+                    )?;
+                }
             }
         }
     }

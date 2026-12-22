@@ -971,7 +971,11 @@ fn p5_core_20_macos_path_ctimes_follow_the_volume_s_own_path() {
     let place = locate(&root).unwrap();
     let depth = place.watched.split(|&c| c == b'/').count();
     let before = super::path_ctimes(&root).unwrap();
-    assert_eq!(before.len(), depth + 1, "the root and each directory above it");
+    assert_eq!(
+        before.len(),
+        depth + 1,
+        "the root and each directory above it"
+    );
     assert_eq!(before[0], ctime(&root));
     assert_eq!(before[1], ctime(&base.join("up")));
     assert_eq!(before[2], ctime(&base));
