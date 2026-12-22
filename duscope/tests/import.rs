@@ -527,6 +527,83 @@ fn p5_sec_16_a_name_or_root_past_1_mib_is_refused_with_its_length_and_nothing_is
     }
 }
 
+/// The resident size of the process `pid`, in KiB, as `ps` reports it.
+fn rss_kib(env: &TestEnv, pid: u32) -> u64 {
+    let out = env
+        .command("ps")
+        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let rss = String::from_utf8(out.stdout).unwrap();
+    rss.trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("ps -p {pid}: {rss:?}, the process is gone"))
+}
+
+/// Past 4 KiB a name is counted as it is read, not held: `import -` is
+/// given a name of 33 MiB through a pipe, and while it reads the last
+/// 32 MiB of it the process does not grow with them, where a reader that
+/// kept the name would hold every byte. The name is then refused with its
+/// exact length, and nothing is saved. Through the pipe the test knows how
+/// far the import has read when it measures: all it was given but the
+/// pipe's and the reader's buffers.
+#[test]
+fn p5_sec_16_a_name_past_4_kib_is_counted_as_it_is_read_not_held() {
+    use std::io::Write as _;
+
+    /// The name's bytes before the import's size is first measured, and
+    /// after: each a whole number of `CHUNK`s.
+    const BEFORE: usize = 1 << 20;
+    const AFTER: usize = 32 << 20;
+    const CHUNK: usize = 1 << 16;
+    /// The most the import may grow by while it reads `AFTER`, in KiB: a
+    /// quarter of what holding those bytes takes.
+    const LIMIT_KIB: u64 = 8 << 10;
+
+    let env = TestEnv::new();
+    let file = export_of("ncdu", "/srv/imported", "@");
+    let at = file.iter().position(|&b| b == b'@').unwrap();
+    let mut child = env
+        .cmd()
+        .args(["import", "-", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&file[..at]).unwrap();
+    let chunk = vec![b'n'; CHUNK];
+    let mut send = |len: usize| {
+        for _ in 0..len / CHUNK {
+            stdin
+                .write_all(&chunk)
+                .unwrap_or_else(|e| panic!("the import stopped reading the name: {e}"));
+        }
+    };
+    send(BEFORE);
+    let before = rss_kib(&env, child.id());
+    send(AFTER);
+    let after = rss_kib(&env, child.id());
+    stdin.write_all(&file[at + 1..]).unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let grew = after.saturating_sub(before);
+    assert!(
+        grew < LIMIT_KIB,
+        "the import grew from {before} KiB to {after} KiB as it read {AFTER} bytes more of one name"
+    );
+    refused(
+        &out,
+        Path::new("-"),
+        &format!(
+            "takes {} bytes, more than 1024, the longest a saved scan reads",
+            BEFORE + AFTER
+        ),
+    );
+    assert_eq!(saved_files(&env), Vec::<String>::new());
+}
+
 /// A root whose path takes 4,096 bytes, the longest a saved scan's reader
 /// reads, is imported and read back by every verb, from each format; one
 /// byte more is refused, `usage`, and nothing is saved. The path counts as
