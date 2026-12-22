@@ -82,28 +82,22 @@ So `caches` and `scan --exclude-caches` can disagree on a nested cache. Take `mo
 
 A pattern is matched against each entry's path below the scan's root, `/`-separated (`src/main.rs`), byte for byte, so case-sensitively on every volume:
 - A pattern that starts with `/` or `./` is anchored at the root: `/build` leaves out `build`, not `src/build`. Any other matches at every depth: `*.tmp` leaves out `a/b/c.tmp`, and `src/build` leaves out `x/src/build` too.
-- A pattern that ends in `/` matches directories only: `build/` leaves out a directory named `build`, not a file of that name.
+- A pattern that ends in `/` leaves out directories only: `build/` leaves out a directory named `build`, not a file or a symbolic link of that name, and `{build,dist}/` leaves out both directories. Under `--follow-symlinks` a link is matched as what it leads to, so `build/` leaves out a link named `build` to a directory. An entry that could not be read, whose kind is not known, is left out by a pattern that matches it, with the `/` or without, and its error is not reported.
 - No pattern negates: a leading `!` is part of the name, and so is a leading `#` but on a line of an `--exclude-from` file, where it starts a comment.
 - A pattern that names nothing below the root (empty, `/`, `.` or `./`) fails with `usage`.
 
-A pattern that does not end in `/` is a glob, as the globset crate reads one whose `*` stays within a component:
+Each pattern, its trailing `/` aside, is a glob, as the globset crate reads one whose `*` stays within a component:
 
 | Syntax | Matches |
 | --- | --- |
 | `*` | any run of bytes but `/` |
 | `?` | one byte but `/` |
 | `**` | as a whole component (`**/a`, `a/**/b`, `a/**`), any number of components; elsewhere, as `*` |
-| `[ab]`, `[a-z]` | one byte of the class; `[!ab]` or `[^ab]`, one not in it. A `]` first, or a `-` first or last, is a member, and so is a `\` |
-| `{a,b}` | what either glob matches; a `}` with no `{` before it fails with `usage` |
-| `\` | the next character as itself: `\*` matches `*` |
+| `[ab]`, `[a-z]` | one byte of the class; `[!ab]` or `[^ab]`, one not in it. A `]` first, or a `-` first or last, is a member, and so are a `\`, a `[` and a `:`, so `[[:digit:]]` is a class of `[`, `:` and the letters of `digit`, followed by a `]`, and matches no digit. A range whose end comes before its start (`[c-a]`) fails with `usage` |
+| `{a,b}` | what either glob matches; a `{` never closed, or a `}` with no `{` before it, fails with `usage` |
+| `\` | the next character as itself: `\*` matches `*`, `\{a,b\}` matches `{a,b}`. A `\` at the end fails with `usage` |
 
-`?` and a class match one byte, and a character outside ASCII is two to four: `caf??` matches `café`, and `caf[é]` matches nothing.
-
-A pattern that ends in `/` is matched as one line of a gitignore file is, by git's rules: `*`, `?`, `**`, a class and `\` as above, but
-- it has no alternatives: a `{` is itself to gitignore, so a `{` that no `\` escapes fails with `usage`: `{build,dist}/` would otherwise leave out only a directory of that very name. Give each alternative as a pattern of its own (`build/` and `dist/`), or write `\{` for the character. A `}` or a `,` is itself;
-- a class may hold a named class, as in `[[:digit:]]`, and a `\` in a class takes the next character as itself (`a[\]]/` matches `a]`);
-- it holds no line feed, which would end its line: one given on the command line or in the config file fails with `usage`. A carriage return is itself;
-- it holds at most 8 `**` and 4,096 bytes, the `**/` that an unanchored pattern is matched below counted, and no class member `[` followed by `:` that opens no named class, or it fails with `usage` ([limits.md](limits.md#fixed-limits-on-input) says why).
+`?` and a class match one byte, and a character outside ASCII is two to four: `caf??` matches `café`, and `caf[é]` matches nothing. A line feed or a carriage return given on the command line or in the config file is a byte of a name like any other; a line of an `--exclude-from` file holds none.
 
 An `--exclude-from` file holds one pattern a line, LF or CRLF; blank lines, lines that start with `#`, and the blanks around a pattern are skipped.
 
