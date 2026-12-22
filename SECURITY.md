@@ -123,8 +123,12 @@ upgrade.
 - **The machine.** No input makes duscope run code it does not ship or write outside its index
   directory and the outputs it is asked for, apart from the temporary sort file of a save and
   the index of a scan not kept ([Index files](#3-index-files)). The only programs it starts ask
-  the system's file manager to show an entry (`open -R` on macOS; `dbus-send`, then `xdg-open`,
-  on Linux), when a person presses `o` in the viewer, with the entry's path as an argument.
+  the system's file manager to show an entry, when a person presses `o` in the viewer: on macOS
+  `open -R` with the entry's path, which reveals it and never opens it; on Linux `dbus-send`
+  with the entry's `file://` URI, and, when that call fails, `xdg-open` with the path of the
+  folder holding the entry, only if that path holds no `..` and is a directory as the key is
+  pressed, since `xdg-open` opens a file with its default application. Someone who can replace
+  that folder between the key and `xdg-open`'s start can still have what they put there opened.
   Each untrusted input's memory and time are bounded by a fixed limit or by the size of the tree
   or saved scan it asked about, as [Limits on memory and time](#limits-on-memory-and-time) sets
   out.
