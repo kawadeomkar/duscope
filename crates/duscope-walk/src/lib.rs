@@ -1404,14 +1404,14 @@ struct Walk<'a, P: ?Sized> {
 
 /// The directories a walk under `--follow-symlinks` has met through links,
 /// by device and inode, so that it reads each of them once however many
-/// links lead to it, as `du -L` counts each once: a link to one already met
-/// stays a link, and below a followed link a directory already met through
-/// another link is left out. The tree's own directories are not kept here:
-/// the walk reads each where it lies, and a link into the tree reads what
-/// it leads to once more. So every directory is read at most twice, and a
-/// tree of links costs the walk no more than the directories it leads to,
-/// where following each link would read a directory once per path to it:
-/// 2^n times at the bottom of n levels of two links each.
+/// links lead to it, as GNU `du -L` counts each once: a link to one already
+/// met stays a link, and below a followed link a directory already met
+/// through another link is left out. The tree's own directories are not
+/// kept here: the walk reads each where it lies, and a link into the tree
+/// reads what it leads to once more. So every directory is read at most
+/// twice, and a tree of links costs the walk no more than the directories
+/// it leads to, where following each link would read a directory once per
+/// path to it: 2^n times at the bottom of n levels of two links each.
 ///
 /// The set is cut into shards by key, each behind its own lock, so the
 /// workers rarely wait on each other: a directory below a followed link
@@ -2101,11 +2101,6 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
                     continue;
                 }
             }
-            let followed = resolved.get(i).is_some_and(Option::is_some);
-            if is_dir && excluded.is_none() && self.met_again(dir, entry, followed) {
-                left_out.push(i);
-                continue;
-            }
             if is_dir {
                 let Some(id) = self.allocate_dir() else {
                     self.out_of_ids.store(true, Ordering::Relaxed);
@@ -2179,18 +2174,12 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
         Some(adopted)
     }
 
-    /// Whether `entry`, a directory of `dir` reached through a link
-    /// (`followed`) or listed there, is one the walk leaves out: below a
-    /// followed link, a directory it has met through another link
-    /// ([`LinkedDirs`]). One a link of `dir` leads to was looked up when the
-    /// link was followed.
-    fn met_again(&self, dir: &DirHandle, entry: &Entry, followed: bool) -> bool {
-        dir.linked
-            && !followed
-            && self
-                .linked
-                .as_ref()
-                .is_some_and(|linked| !linked.first(entry.dev, entry.ino))
+    /// Whether the walk has met the directory `entry` through a link before
+    /// ([`LinkedDirs`]); if not, it has now.
+    fn met_before(&self, entry: &Entry) -> bool {
+        self.linked
+            .as_ref()
+            .is_some_and(|linked| !linked.first(entry.dev, entry.ino))
     }
 
     /// Replaces each symbolic link among `entries` with the entry it leads
@@ -2200,7 +2189,9 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
     /// (`ENAMETOOLONG`) or read (`EIO`) become errors of `dir`; one that
     /// leads nowhere stays a link, and so does one the globs or ignore rules
     /// leave out, which is left out unread, and one to a directory the walk
-    /// has met through another link already ([`LinkedDirs`]).
+    /// has met through another link already ([`LinkedDirs`]). Below a
+    /// followed link, a directory the walk has met through another link is
+    /// left out.
     fn follow_links(
         &self,
         dir: &DirHandle,
@@ -2213,6 +2204,9 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
         // The directory's path, built at its first link.
         let mut dir_path = None;
         for entry in entries.drain(..) {
+            if entry.kind == Kind::Dir && dir.linked && self.met_before(&entry) {
+                continue;
+            }
             let excluded = entry.kind == Kind::Symlink
                 && match (self.excludes.as_ref(), relative.as_deref_mut()) {
                     (Some(ex), Some(rel)) => ex.matches(rel.child(&entry.name), Some(false)),
@@ -2234,12 +2228,7 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
                             .ancestors()
                             .any(|a| (a.dev, a.ino) == (target.dev, target.ino));
                     if !on_path {
-                        let again = is_dir
-                            && self
-                                .linked
-                                .as_ref()
-                                .is_some_and(|linked| !linked.first(target.dev, target.ino));
-                        if again {
+                        if is_dir && self.met_before(&target) {
                             kept.push(entry);
                             resolved.push(None);
                         } else {
