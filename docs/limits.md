@@ -274,13 +274,12 @@ match takes, the rest of the pattern adds to it in proportion to its length,
 and such a `[:` makes the matcher read the rest of the pattern again from
 offsets that double each time, and answer otherwise than git; git takes any
 number and any length, and reads such a `[` as a member of its class. The caps
-cover each line of
-an `--ignore-from` file; an `--exclude`, `--exclude-from` or `[excludes]`
-pattern ending in `/`, where one not anchored by a leading `/` is matched
-below a `**/` of its own, which counts; and, for `explain`, each line of a
-`.gitignore`, `info/exclude` and git's excludes file. Past any of them a scan
-fails with `usage` (exit 2) before it reads the tree, from a shell as in a
-tool call, and so does a `rescan` whose saved scan names a file that now holds
+cover each line of an `--ignore-from` file and, for `explain`, each line of a
+`.gitignore`, `info/exclude` and git's excludes file. An `--exclude`,
+`--exclude-from` or `[excludes]` pattern is a glob, one ending in `/`
+included ([rules.md](rules.md#exclude-patterns)), under the limits on globs
+below. Past any of the caps a scan fails with `usage` (exit 2) before it reads
+the tree, and so does a `rescan` whose saved scan names a file that now holds
 such a line, saving nothing; `explain`'s git lookup fails, which its answer
 reports as low confidence: from a shell it names the line and the cap, in a
 tool call it says only that the file holds a pattern past these caps, the same
@@ -290,12 +289,12 @@ in proportion to the path's length: over a path of 4,096 bytes, up to about
 whose times varied by up to 1.8 times with its host's load) for short lines
 of 8 `**`, and up to about 2 s and 8 s for the costliest lines of 4,096 bytes
 found, in a search of about a million shapes and a timing of each kind of
-class member with case folding and without. A scan, and `explain`'s lookup,
-try their patterns one at a time, and once their tool call is stopped try no
-more: the next call waits for one match at most, of the deepest path the scan
-has reached (under [The MCP server](#the-mcp-server) below), or of the path
+class member with case folding and without. A scan tries its `--ignore-from`
+lines one at a time. `explain`'s lookup does too, and once its tool call is
+stopped tries no more: the next call waits for one match at most, of the path
 `explain` was given, at most 4,096 bytes: up to one match of the costliest
-accepted line, about 2 s on arm64 macOS and 8 s on Linux x86_64.
+accepted line, about 2 s on arm64 macOS and 8 s on Linux x86_64. A call's scan
+matches no pattern of this syntax.
 
 ## Filesystems
 
@@ -844,12 +843,15 @@ handles"). These differences from the command line follow from that.
     Linux x86_64 host, so a call over 1,024 directories of 250-byte names ran
     to the 30 s it may run, and a call's scan with `[excludes]` at its cap
     took 39 s over 3,000 directories of 125-byte names on arm64 macOS and 57 s
-    on that Linux host, within its 10 minutes. And 15 `[excludes]` patterns
-    ending in `/`, each the costliest of 4,096 bytes, took up to about 68 s
-    over 100 directories of 125-byte names in one directory on arm64 macOS
-    and 165 s on Linux x86_64: a directory's entries are matched one after
-    another, so that about 880 such directories (360 on Linux) take a call's
-    scan to its 10-minute deadline.
+    on that Linux host, within its 10 minutes. The same globs ending in `/`
+    take as long over directories and twice as long over files, each file
+    they match being matched a second time to tell which globs matched: on a
+    busier Mac, 46 s over those 3,000 directories with the `/` as without it,
+    and 95 s over 3,000 files of those names against 47 s without it; on a
+    4-vCPU Linux x86_64 VM, 49 s over the directories either way, and 100 s
+    over the files against 49 s. A directory's entries are matched one after
+    another, so that about 18,000 such files in one directory take a call's
+    scan to its 10-minute deadline on either system.
   - In a tool call the `exclude` and `glob` of `duscope_top`, `duscope_stale`
     and `duscope_by_type` match no path longer than 4,096 bytes, the most a
     call may name, though a call's own scan records longer ones: under `glob`
@@ -871,13 +873,18 @@ handles"). These differences from the command line follow from that.
     one chain, stopped at its 10-minute deadline, had reached 32 KiB of path
     over 255-byte names on arm64 macOS (54 KiB over 751-byte names, APFS's
     longest) and 24 KiB on Linux x86_64; one match of that path takes 10 s
-    (16 s) on macOS and up to 21 s on Linux. With that glob or a dirs-only
-    `[excludes]` line of the costliest shape within the caps on gitignore
-    patterns, and a chain of 255-byte names under every worker, the next call
-    waits up to about 15 s (25 s over 751-byte names) at the default 16
-    workers on an 18-core arm64 Mac and 20 s (35 s) at a call's 32, and up to
-    about 35 s at the default 12 workers on a 6-vCPU Linux x86_64 VM and 60 s
-    at 32. A call over 200,000 paths, of 700 globs as above, ends within a
+    (16 s) on macOS and up to 21 s on Linux. With that glob, ending in `/` or
+    not, and a chain of 255-byte names under every worker, the next call waits
+    up to about 15 s (25 s over 751-byte names) at the default 16 workers on
+    an 18-core arm64 Mac and 20 s (35 s) at a call's 32, and up to about 35 s
+    at the default 12 workers on a 6-vCPU Linux x86_64 VM and 60 s at 32: the
+    larger of the waits measured with that glob and with the costliest
+    gitignore line an earlier duscope matched an `[excludes]` pattern ending in
+    `/` by, whose one match took about as long. A glob ending in `/` matches a
+    file it matches a second time, to tell which globs matched, as long again
+    (for that path, 10.1 to 10.5 s against 9.9 to 10.5 s on macOS, 9.9 to
+    10.0 s against 9.7 s on Linux), but a call stopped before that match
+    skips it. A call over 200,000 paths, of 700 globs as above, ends within a
     second of its deadline.
   - A glob whose braces nest more than 80 deep fails with `usage`, from a
     shell as in a tool call: the regex parser nests at most 250 levels and a
