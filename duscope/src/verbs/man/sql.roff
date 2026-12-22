@@ -79,10 +79,24 @@ The entry of
 and the last id below it, so that its subtree is
 .BR "id BETWEEN :root_id AND :root_last" .
 No other parameter is bound: a statement that names another, such as
-.B $root_id
+.BR $root_id ,
+.B ?1
 or
-.BR ?1 ,
-is a usage error (exit 2) that names it.
+.BR ? ,
+is a usage error (exit 2) that names it, and so is a
+.B ?1
+or
+.B ?2
+after
+.B :root_id
+or
+.BR :root_last ,
+which SQLite would read as them.
+One whose parameters SQLite numbers past ten (eleven names, or
+.B ?10
+and one more) is told
+.BR "too many SQL variables" ,
+a usage error too.
 .SS Limits
 A statement without a
 .B LIMIT
@@ -104,11 +118,33 @@ with
 The statement may use 256 MiB of memory, its sorts included, its answer
 (its rows, its column names and the statement itself) may take 16 MiB as the
 JSON envelope writes it, whatever the output format,
-and a value may be 1,000,000 bytes long; past any of them it is refused with
+and a value may be 1,000,000 bytes long; past any of them it is refused
+with
 .BR sql_denied .
 JSON writes a control character in six bytes, a quote or a backslash in
 two, and a BLOB's three bytes in four, so rows of those take less of their
 own.
+A row SQLite sorts or stores for the statement (for an
+.BR "ORDER BY" ,
+a
+.BR "GROUP BY" ,
+a
+.BR DISTINCT ,
+a
+.B UNION
+or a
+.B MATERIALIZED
+common table expression) is held to the same 1,000,000 bytes, counting a
+few bytes SQLite adds and the key it sorts by, which repeats a value the
+row is sorted by: a row of two 490,000\-byte values is stored, and one of
+two 500,000\-byte values is not; sorted by one of them, two of 300,000
+bytes are sorted, and two of 340,000 are not, as the tests in
+.I crates/duscope\-core/tests/sql.rs
+measure.
+Past them it is refused with
+.BR sql_denied ,
+in a message that names a value and such a row both, which SQLite reports
+alike; a row it only returns may be longer.
 The statement itself may be 100,000 bytes long, with 100 result columns,
 100 terms in an
 .B "ORDER BY"
@@ -125,9 +161,16 @@ or
 pattern may be 1,000 bytes long.
 SQLite's own limits hold too: 64 tables in a join, 200 terms in a
 .BR FROM .
-The program SQLite compiles the statement to is held to 50,000
-instructions, room SQLite grows by doubling: a program of 39,000 runs,
-and one of 50,500 does not.
+The program SQLite compiles the statement to is held to about 43,000
+instructions, as
+.B EXPLAIN
+lists them: SQLite's limit is 50,000, but it grows the program's room by
+doubling, and the last room below 50,000 holds about 43,000 (43,008 on
+Linux, a few hundred more on macOS).
+A program of 42,000 instructions runs, and one of 45,000 does not, on
+both, as the tests in
+.I crates/duscope\-core/tests/sql.rs
+measure.
 Past any of these the statement is refused with
 .BR sql_denied ,
 and the message names the limit; when SQLite runs out of room compiling

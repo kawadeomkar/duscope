@@ -68,9 +68,9 @@ duscope query ~ --sql "SELECT path(id), human_size(allocated) FROM files
   `LIMIT`. `--timeout` (5 s, at most 60) stops it (`sql_timeout`), and SQLite
   may use 256 MiB of memory for it. The statement may be 100,000 bytes long;
   past that, or past another of the limits listed under SQL QUERIES in
-  `duscope man` (columns and terms, nesting, a pattern's length, the program
-  SQLite compiles it to), it is refused (`sql_denied`), and the message names
-  the limit.
+  `duscope man` (columns and terms, nesting, a value's length and that of a
+  row SQLite sorts or stores, a pattern's length, the program SQLite compiles
+  it to), it is refused (`sql_denied`), and the message names the limit.
 - **duscope's functions.** `path(id)` is an entry's absolute path (a BLOB where
   it is not UTF-8), `human_size(bytes)` a size as tables show it
   (`412.3 GiB`), and `under(id, root_id)` 1 when `id` is `root_id` or below it.
@@ -78,7 +78,10 @@ duscope query ~ --sql "SELECT path(id), human_size(allocated) FROM files
   scan's root by default) and `:root_last` the last id below it, so a subtree
   is `id BETWEEN :root_id AND :root_last`. No other parameter is bound: a
   statement that names another (`$root_id`, `?1`, `?`) is a usage error
-  (exit 2) that names it.
+  (exit 2) that names it, and so is a `?1` or `?2` after `:root_id` or
+  `:root_last`, which SQLite would read as them. One whose parameters SQLite
+  numbers past ten (eleven names, or `?10` and one more) is told "too many
+  SQL variables", a usage error too.
 
 ## Conventions
 

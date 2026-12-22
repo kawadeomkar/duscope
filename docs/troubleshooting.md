@@ -327,7 +327,10 @@ each path as `duscope_explain` gave it with the handle, its `query.path`.
 
 `query --sql` gives it for a statement SQLite cannot compile (a misspelt table
 or column, a syntax error), and for one that names a parameter other than
-`:root_id` and `:root_last`, such as `$root_id` or `?1`, which would read NULL.
+`:root_id` and `:root_last`, such as `$root_id`, `?1` or `?`, which would read
+NULL, or another's value (`?1` after `:root_id`); where SQLite numbers the
+parameters past ten (eleven names, or `?10` and one more), the message gives
+SQLite's words, "too many SQL variables".
 
 What to do: correct the command; `duscope VERB --help` lists the verb's flags.
 For the viewer, run it in a terminal of at least 80×24, or use `duscope top`
@@ -567,9 +570,11 @@ What to do: `duscope VERB --fields help` lists them.
 Exit 1. `query --sql` refused the statement: it is not one read-only `SELECT`
 over the tables `duscope schema` lists, or it passed one of the limits
 `query --sql` sets, which the message names: its length (100,000 bytes), the
-memory it needs (256 MiB), a value's or a pattern's length, its columns,
-terms or nesting, or the program SQLite compiles it to (SQL QUERIES in
-`duscope man` lists them all).
+memory it needs (256 MiB), a value's length or that of a row SQLite sorts or
+stores, its sort key counted (1,000,000 bytes, one message for both), a
+pattern's length, its columns, terms or nesting, or the program SQLite
+compiles it to (about 43,000 instructions; SQL QUERIES in `duscope man` lists
+them all).
 
 What to do: rewrite it as one `SELECT` of those tables, or a smaller one;
 [index-format.md](index-format.md) describes them.
