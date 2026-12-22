@@ -113,7 +113,7 @@ fn rescanned_at(
         &mut |event| arena.push(event).unwrap(),
     )?;
     let baseline = Baseline {
-        full_read_started_at: planned.full_read_started_at().or(Some(now_ns)),
+        full_read_started_at: planned.full_read_started_at(),
         path_ctimes: planned.path_ctimes().map(<[i64]>::to_vec),
         ..Baseline::default()
     };
@@ -451,8 +451,8 @@ fn p5_core_20_max_age_bounds_the_time_since_the_last_full_read() {
     assert!(rescanned_at(&plain, &root, &base.join("p6"), &history, started + 6 * DAY).is_ok());
 }
 
-/// A rescan that read the whole tree records its own start as the last
-/// full read.
+/// A rescan that read the whole tree records no older full read: the next
+/// one measures `--max-age` from its own start.
 #[test]
 fn p5_core_20_a_rescan_that_reads_the_whole_tree_is_a_full_read() {
     let env = TestEnv::new();
@@ -482,10 +482,13 @@ fn p5_core_20_a_rescan_that_reads_the_whole_tree_is_a_full_read() {
     let (merged, read) = rescanned_at(&parent, &root, &base.join("m"), &history, now).unwrap();
     let (_, walked) = full(&root, &base.join("fresh"), "fresh", started, "{}");
     assert_eq!(read, walked.dirs, "every directory read");
-    assert_eq!(
-        crate::rescan::baseline(&merged).full_read_started_at,
-        Some(now)
-    );
+    assert_eq!(crate::rescan::baseline(&merged).full_read_started_at, None);
+    // Six days after it, eight after the scan it started from: young
+    // enough.
+    let quiet = |under: &Path| Ok(reporting(under, &[]));
+    let history = script(&quiet);
+    let next = rescanned_at(&merged, &root, &base.join("n"), &history, started + 8 * DAY);
+    assert!(next.is_ok(), "{next:?}");
 }
 
 /// With whole-second times (HFS+), a directory put in another's

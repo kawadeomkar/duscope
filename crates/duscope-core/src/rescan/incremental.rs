@@ -390,7 +390,7 @@ impl Plan {
 
     /// When the last read of the whole tree started, for the new scan to
     /// record (`full_read_started_at`): the saved scan's, or `None` where
-    /// this rescan reads the whole tree itself.
+    /// this rescan reads the whole tree itself, whose own start it is.
     #[must_use]
     pub fn full_read_started_at(&self) -> Option<i64> {
         (!self.changes.whole).then_some(self.full_read)

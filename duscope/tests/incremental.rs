@@ -187,10 +187,11 @@ fn recorded_options(env: &TestEnv, id: &str) -> Value {
 }
 
 /// A scan records with its options what the next rescan checks it
-/// against: when the tree was last read whole (its own start), each file
-/// its options name as it was before the scan read it, and, where the
-/// platform keeps a change history, the ctimes of the root's path. None of
-/// them changes which saved scan answers for a tree.
+/// against: each file its options name as it was before the scan read it,
+/// and, where the platform keeps a change history, the ctimes of the root's
+/// path. A scan reads the whole tree, so it records no older full read:
+/// `--max-age` counts from its own start, and a full rescan's options are
+/// its parent's. None of them changes which saved scan answers for a tree.
 #[test]
 fn p5_core_20_a_scan_records_what_the_next_rescan_checks() {
     let env = TestEnv::new();
@@ -215,7 +216,7 @@ fn p5_core_20_a_scan_records_what_the_next_rescan_checks() {
     ));
     let id = saved["scan"]["id"].as_str().unwrap();
     let options = recorded_options(&env, id);
-    assert_eq!(options["full_read_started_at"], options["(started_at)"]);
+    assert!(options.get("full_read_started_at").is_none(), "{options}");
     let stamp = &options["option_files"][from];
     assert_eq!(
         stamp["ino"].as_u64(),
@@ -246,7 +247,7 @@ fn p5_core_20_a_scan_records_what_the_next_rescan_checks() {
     // A full rescan is a full read of its own.
     let full = ok(&rescan(&env, &root, 1, &["--full", "--json"]));
     let options = recorded_options(&env, full["scan"]["id"].as_str().unwrap());
-    assert_eq!(options["full_read_started_at"], options["(started_at)"]);
+    assert!(options.get("full_read_started_at").is_none(), "{options}");
     assert!(options["option_files"].get(from).is_some(), "{options}");
 }
 
