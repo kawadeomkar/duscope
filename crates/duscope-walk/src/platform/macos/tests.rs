@@ -1485,6 +1485,78 @@ fn p5_walk_12_a_record_of_258_bytes_below_a_765_byte_name_is_a_tail() {
 }
 
 #[test]
+fn p5_walk_12_root_lists_every_process_and_a_user_their_own() {
+    // proc_listpids' type and its argument (<sys/proc_info.h>):
+    // PROC_ALL_PIDS for root, who may read every process's descriptors, and
+    // PROC_UID_ONLY with the user for anyone else.
+    assert_eq!(ffi::pid_filter(0), (1, 0));
+    for uid in [1, 501, u32::MAX - 1] {
+        assert_eq!(ffi::pid_filter(uid), (4, uid));
+    }
+    // Asked for root's view, a process lists every process it may read,
+    // its own among them, which holds the file: a list of root's processes
+    // alone holds it only when this process is root's.
+    let env = TestEnv::new();
+    let under = std::fs::canonicalize(env.tmp_dir()).unwrap().join("under");
+    std::fs::create_dir(&under).unwrap();
+    let written = under.join("held.log");
+    let held = std::fs::File::create(&written).unwrap();
+    assert_eq!(
+        super::open_files::open_for_write(&under, 0),
+        std::slice::from_ref(&written)
+    );
+    drop(held);
+}
+
+/// Run as root, the list holds the files every process holds open for
+/// writing, another user's too. Only root starts a process as another
+/// user, so it runs under root with `DUSCOPE_TEST_PLATFORM=1` (CI's
+/// platform job), and is skipped otherwise.
+#[test]
+#[ignore = "starts a process as another user; root; DUSCOPE_TEST_PLATFORM=1"]
+fn p5_walk_12_macos_run_as_root_another_users_writer_is_listed() {
+    use std::io::BufRead as _;
+    use std::os::unix::process::CommandExt as _;
+    use std::process::Stdio;
+
+    if std::env::var_os("DUSCOPE_TEST_PLATFORM").is_none_or(|v| v != "1")
+        || crate::effective_uid() != 0
+    {
+        eprintln!("skipped: needs root and DUSCOPE_TEST_PLATFORM=1");
+        return;
+    }
+    // `nobody`: -2, as user and as group, on macOS.
+    let nobody = u32::MAX - 1;
+    let env = TestEnv::new();
+    let under = std::fs::canonicalize(env.tmp_dir()).unwrap().join("under");
+    std::fs::create_dir(&under).unwrap();
+    let written = under.join("held.log");
+    // The file is the other user's process's standard error, and this
+    // process's copy is closed once it has started: only the other user's
+    // process holds it.
+    let mut child = env
+        .command("/bin/sh")
+        .args(["-c", "echo started; read -r line; exit 0"])
+        .current_dir("/")
+        .uid(nobody)
+        .gid(nobody)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(std::fs::File::create(&written).unwrap())
+        .spawn()
+        .unwrap();
+    let mut started = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut started)
+        .unwrap();
+    let listed = MacProvider::default().open_for_write(&under);
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    assert_eq!(started, "started\n");
+    assert_eq!(listed, [written]);
+}
+
+#[test]
 fn p5_walk_07_the_file_list_leaves_dataallocsize_out() {
     // Requested and parsed since P1-WALK-03 and read by nothing (DEV-217);
     // `allocated` is ATTR_FILE_ALLOCSIZE's.
