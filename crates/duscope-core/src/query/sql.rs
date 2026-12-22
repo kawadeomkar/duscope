@@ -254,7 +254,7 @@ pub const FUNCTIONS: &[&str] = &[
 /// program, a function's arguments, attached databases, a LIKE pattern,
 /// parameters, triggers, worker threads. The program's 50,000 instructions
 /// are the room `SQLite` may grow it to, by doubling: a program of 39,000
-/// runs, and one of 50,500 does not (`p5_core_16_a_program_past_its_limit_…`).
+/// runs, and one of 50,500 does not, as `tests/sql.rs` measures.
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 const LIMITS: [(Limit, i32); 12] = [
     (Limit::SQLITE_LIMIT_LENGTH, VALUE_BYTES as i32),
@@ -492,6 +492,9 @@ fn wrap(body: &str, limit: usize) -> String {
 /// The first parameter `stmt` names that is not one of [`PARAMETERS`]: one
 /// with a name first (`?7` leaves the places before it without one), then
 /// a `?` without.
+///
+/// A name is a slice of the statement, a `&str`, that `SQLite` cuts at
+/// ASCII bytes: UTF-8, as rusqlite's `parameter_name` expects of it.
 fn unbound<'s>(stmt: &'s Statement<'_>) -> Option<&'s str> {
     let names: Vec<Option<&str>> = (1..=stmt.parameter_count())
         .map(|at| stmt.parameter_name(at))
@@ -938,8 +941,8 @@ enum Stage {
 /// `sql_denied` for what the sandbox refused (the authorizer, a limit of
 /// its own or of `SQLite`'s, the memory, a function it does not have, a
 /// second statement), each limit named; `sql_timeout` past the deadline;
-/// and a usage error for what `SQLite` cannot prepare, a parameter `query`
-/// does not bind among it.
+/// and a usage error for what `SQLite` cannot prepare, and for parameters
+/// `query` does not bind.
 fn failure(
     e: &rusqlite::Error,
     refused: &Mutex<Option<String>>,
