@@ -125,10 +125,15 @@ upgrade.
   the index of a scan not kept ([Index files](#3-index-files)). The only programs it starts ask
   the system's file manager to show an entry, when a person presses `o` in the viewer: on macOS
   `open -R` with the entry's path, which reveals it and never opens it; on Linux `dbus-send`
-  with the entry's `file://` URI, and, when that call fails, `xdg-open` with the path of the
-  folder holding the entry, only if that path holds no `..` and is a directory as the key is
-  pressed, since `xdg-open` opens a file with its default application. Someone who can replace
-  that folder between the key and `xdg-open`'s start can still have what they put there opened.
+  with the entry's `file://` URI, and, when that call fails, `xdg-open` with the `file://` URI of
+  the folder holding the entry, only if that folder is a directory as the key is pressed and its
+  path holds no `..`, no backslash and no newline at its end, since `xdg-open` opens a file with
+  its default application. `xdg-open` reads that URI, every byte but `/` and the unreserved
+  encoded, back as the folder, where with no desktop it knows it read a bare path line by line,
+  so a newline followed by `file://` named another path; its decoding changes only the two
+  spellings refused. A folder that someone else can replace, such as one in a directory they may
+  write, may be opened as what they put there, at any press and with no timing needed: the folder
+  is checked as the key is pressed, and `xdg-open` and the program it starts find it again later.
   Each untrusted input's memory and time are bounded by a fixed limit or by the size of the tree
   or saved scan it asked about, as [Limits on memory and time](#limits-on-memory-and-time) sets
   out.
