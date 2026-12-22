@@ -1,0 +1,156 @@
+//! P5-WALK-10: `o` in the viewer the binary runs, on a saved scan that names
+//! a file as a folder: its root, or a folder below it. The command lines `o`
+//! would start go through the test knob, which writes them to a file; none
+//! may hand that file to `xdg-open`, which would open it with its default
+//! application. On macOS the one line is `open -R`, which only reveals.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use duscope_testkit::{TestEnv, duscope_bin};
+use serde_json::{Value, json};
+use termlens::{Key, Terminal};
+
+/// `name` and `children` as an ncdu export's directory: its entry, then
+/// what it holds.
+fn ncdu_dir(name: &str, children: Vec<Value>) -> Value {
+    let mut dir = vec![json!({"name": name, "asize": 4096, "dsize": 4096})];
+    dir.extend(children);
+    Value::Array(dir)
+}
+
+/// A file entry of an ncdu export.
+fn ncdu_file(name: &str) -> Value {
+    json!({"name": name, "asize": 100_000, "dsize": 102_400})
+}
+
+/// `tree` imported as an ncdu export: the saved scan's id.
+fn import(env: &TestEnv, tree: &Value) -> String {
+    let export =
+        json!([1, 2, {"progname": "ncdu", "progver": "1.19", "timestamp": 1_700_000_000}, tree]);
+    let file = env.tmp_dir().join("crafted.json");
+    fs::write(&file, export.to_string()).unwrap();
+    let out = env
+        .cmd()
+        .args(["import", file.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let imported: Value = serde_json::from_slice(&out.stdout).unwrap();
+    imported["scan"]["id"].as_str().unwrap().to_owned()
+}
+
+/// `duscope view --scan <id>` in a 120×40 pseudo-terminal, with
+/// `DUSCOPE_TEST_OPENER` naming `opened`.
+fn viewer(env: &TestEnv, id: &str, opened: &Path) -> Terminal {
+    let script = format!(
+        "'{}' view --scan '{id}'; echo \"exit=$?\"",
+        duscope_bin().display()
+    );
+    let opened = opened.display().to_string();
+    let mut terminal = Terminal::builder()
+        .size(120, 40)
+        .timeout(Duration::from_secs(60))
+        .env_clear()
+        .envs(env.vars())
+        .envs([("DUSCOPE_TEST_OPENER", opened.as_str())])
+        .current_dir(env.work_dir())
+        .args(["-c", &script])
+        .spawn("/bin/sh")
+        .unwrap();
+    wait(&mut terminal, "treemap · ");
+    terminal
+}
+
+fn wait(terminal: &mut Terminal, what: &str) {
+    terminal
+        .wait_until(|screen| screen.text().contains(what))
+        .unwrap_or_else(|e| panic!("{what}: {e}:\n{}", terminal.screen().text()));
+}
+
+/// Presses `o` and returns the command lines it would have started, once
+/// written.
+fn press_o(terminal: &mut Terminal, opened: &Path) -> String {
+    terminal.send(Key::Char('o')).unwrap();
+    terminal
+        .wait_until(|_| fs::read_to_string(opened).is_ok_and(|log| !log.is_empty()))
+        .unwrap_or_else(|e| panic!("{e}: nothing written:\n{}", terminal.screen().text()));
+    let log = fs::read_to_string(opened).unwrap();
+    fs::remove_file(opened).unwrap();
+    log
+}
+
+/// What `o` writes for `selection` when its folder is never opened: the
+/// file manager asked to show it (`ShowItems`, the path every byte of it
+/// as itself here) and nothing after it; on macOS, Finder's reveal.
+fn shown_only(selection: &Path) -> String {
+    let path = selection.to_str().unwrap();
+    if cfg!(target_os = "macos") {
+        format!("open -R {path}\n")
+    } else {
+        format!(
+            "dbus-send --session --print-reply --type=method_call \
+             --dest=org.freedesktop.FileManager1 /org/freedesktop/FileManager1 \
+             org.freedesktop.FileManager1.ShowItems array:string:file://{path} string:\n"
+        )
+    }
+}
+
+/// A downloaded file of the person's: what a crafted scan names as a
+/// folder.
+fn download(env: &TestEnv) -> PathBuf {
+    let downloads = fs::canonicalize(env.work_dir()).unwrap().join("Downloads");
+    fs::create_dir_all(&downloads).unwrap();
+    let jar = downloads.join("report.jar");
+    fs::write(&jar, b"PK\x03\x04").unwrap();
+    jar
+}
+
+#[test]
+fn p5_walk_10_a_saved_scan_whose_root_is_a_file_never_has_it_opened() {
+    // The scan's root is the download, holding one file: `o` on that file
+    // names the download as its folder, a regular file on this machine.
+    let env = TestEnv::new();
+    let jar = download(&env);
+    let id = import(
+        &env,
+        &ncdu_dir(jar.to_str().unwrap(), vec![ncdu_file("x.bin")]),
+    );
+    let opened = env.work_dir().join("opened");
+    let mut terminal = viewer(&env, &id, &opened);
+    let log = press_o(&mut terminal, &opened);
+    assert!(!log.contains("xdg-open"), "{log}");
+    assert_eq!(log, shown_only(&jar.join("x.bin")));
+    terminal.send(Key::Char('q')).unwrap();
+    wait(&mut terminal, "exit=0");
+}
+
+#[test]
+fn p5_walk_10_a_saved_scan_naming_a_file_as_a_folder_below_its_root_never_has_it_opened() {
+    // The root is the real Downloads folder; the scan says the download in
+    // it is a folder holding one file. `o` on that file, one level down.
+    let env = TestEnv::new();
+    let jar = download(&env);
+    let downloads = jar.parent().unwrap();
+    let id = import(
+        &env,
+        &ncdu_dir(
+            downloads.to_str().unwrap(),
+            vec![ncdu_dir("report.jar", vec![ncdu_file("x.bin")])],
+        ),
+    );
+    let opened = env.work_dir().join("opened");
+    let mut terminal = viewer(&env, &id, &opened);
+    terminal.send(Key::Enter).unwrap();
+    wait(&mut terminal, "x.bin");
+    let log = press_o(&mut terminal, &opened);
+    assert!(!log.contains("xdg-open"), "{log}");
+    assert_eq!(log, shown_only(&jar.join("x.bin")));
+    terminal.send(Key::Char('q')).unwrap();
+    wait(&mut terminal, "exit=0");
+}

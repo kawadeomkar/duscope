@@ -12,5 +12,6 @@ mod nav_redraw;
 mod output;
 mod pixels;
 mod planted_links;
+mod reveal;
 mod view;
 mod views;
