@@ -482,13 +482,11 @@ fn p5_core_20_a_rescan_that_reads_the_whole_tree_is_a_full_read() {
     let (merged, read) = rescanned_at(&parent, &root, &base.join("m"), &history, now).unwrap();
     let (_, walked) = full(&root, &base.join("fresh"), "fresh", started, "{}");
     assert_eq!(read, walked.dirs, "every directory read");
+    // No older full read carried on: the next rescan measures `--max-age`
+    // from this one's start, as for any index without the key
+    // (`p5_core_20_max_age_bounds_the_time_since_the_last_full_read`).
     assert_eq!(crate::rescan::baseline(&merged).full_read_started_at, None);
-    // Six days after it, eight after the scan it started from: young
-    // enough.
-    let quiet = |under: &Path| Ok(reporting(under, &[]));
-    let history = script(&quiet);
-    let next = rescanned_at(&merged, &root, &base.join("n"), &history, started + 8 * DAY);
-    assert!(next.is_ok(), "{next:?}");
+    assert_eq!(merged.meta().started_at, now);
 }
 
 /// With whole-second times (HFS+), a directory put in another's
