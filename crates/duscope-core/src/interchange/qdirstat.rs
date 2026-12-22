@@ -41,6 +41,17 @@ pub fn write(
     version: &str,
     out: &mut dyn Write,
 ) -> Result<(), CoreError> {
+    write_with(index, base, version, out, &mut Paths::default())
+}
+
+/// [`write`], each row's path built in `paths`.
+pub(crate) fn write_with(
+    index: &Index,
+    base: u32,
+    version: &str,
+    out: &mut dyn Write,
+    paths: &mut Paths,
+) -> Result<(), CoreError> {
     if index.attrs() != Attrs::Full {
         return Err(CoreError::AttrsNotCollected("export --format qdirstat"));
     }
@@ -52,12 +63,11 @@ pub fn write(
          #\n\
          # Type\tpath\tsize\tuid\tgid\tperm.\tmtime\t<optional fields>\n\n"
     )?;
-    let mut paths = Paths::default();
     walk(index, base, |row| {
         let path = paths.path(row);
         let mut line = String::new();
         let (kind, name) = if row.dir.is_some() {
-            ("D", encode(&path))
+            ("D", encode(path))
         } else {
             (kind(row), encode(&row.name))
         };

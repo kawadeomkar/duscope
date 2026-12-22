@@ -10,6 +10,7 @@
 //! NDJSON adds `path_raw` (base64) for a path that is not UTF-8, as the
 //! envelope does for names; CSV writes such a path lossily.
 
+use std::borrow::Cow;
 use std::io::Write;
 
 use serde::Serialize;
@@ -45,8 +46,8 @@ pub enum Flat {
 
 /// A row as the flat formats write it.
 #[derive(Serialize)]
-struct FlatRow {
-    path: String,
+struct FlatRow<'a> {
+    path: Cow<'a, str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     path_raw: Option<String>,
     kind: &'static str,
@@ -66,18 +67,25 @@ struct FlatRow {
 ///
 /// When the index cannot be read or `out` written.
 pub fn write(index: &Index, base: u32, flat: Flat, out: &mut dyn Write) -> Result<(), CoreError> {
+    write_with(index, base, flat, out, &mut Paths::default())
+}
+
+/// [`write`], each row's path built in `paths`.
+pub(crate) fn write_with(
+    index: &Index,
+    base: u32,
+    flat: Flat,
+    out: &mut dyn Write,
+    paths: &mut Paths,
+) -> Result<(), CoreError> {
     if flat == Flat::Csv {
         writeln!(out, "{}", FIELDS.join(","))?;
     }
-    let mut paths = Paths::default();
     walk(index, base, |row| {
         let path = paths.path(row);
-        let (path, path_raw) = match String::from_utf8(path) {
-            Ok(path) => (path, None),
-            Err(e) => (
-                String::from_utf8_lossy(e.as_bytes()).into_owned(),
-                Some(base64(e.as_bytes())),
-            ),
+        let (path, path_raw) = match std::str::from_utf8(path) {
+            Ok(path) => (Cow::Borrowed(path), None),
+            Err(_) => (String::from_utf8_lossy(path), Some(base64(path))),
         };
         let row = FlatRow {
             path,
