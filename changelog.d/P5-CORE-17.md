@@ -1,6 +1,7 @@
 ### Changed
 
 - A directory the excludes keep a scan out of (`--exclude`, `--exclude-from`, `--ignore-from`, `--exclude-caches`, `--skip-containers`, the configuration's `[excludes]`) no longer counts its own size in the totals, as `du --exclude` leaves an excluded directory out whole. Its row in a saved scan keeps its own size, and its totals are 0. A scan saved before keeps the totals it was saved with.
+- Under `--follow-symlinks` a directory reached through links is read once, however many links lead to it, as `du -L` counts it once: a second link to it stays a link, and below a followed link a directory already reached through another link is left out. A tree of 15 levels of two links each to the level below, which a scan read as 32,767 directories, is read as 15.
 
 ### Fixed
 

@@ -5,8 +5,9 @@ to do where something can be done. Some limits come from the operating systems
 and hold for any disk-usage tool; the others are limits of duscope as it is
 built. The warnings named here are explained in
 [troubleshooting.md](troubleshooting.md). Where duscope differs from what a
-`du` user expects (`-x` inside a macOS volume group, `--exclude-caches`
-markers, patterns and case), see CAVEATS in `duscope man`.
+`du` user expects (`-x` inside a macOS volume group and on Linux, hard links
+charged outside a path, `--follow-symlinks`, `--exclude-caches` markers,
+patterns and case), see CAVEATS in `duscope man`.
 
 ## Shared blocks
 
@@ -284,6 +285,26 @@ The index directory and everything under it are left out, since every save
 writes there; the scan's root never is. The first save into an index directory
 that does not exist yet creates it, which changes its parent: where the scanned
 tree holds that parent, that one scan checks stale.
+
+## Links
+
+### `--follow-symlinks` reads each linked directory once
+
+Under `--follow-symlinks` the scan reads a directory it reaches through links
+once, however many links lead to it, as `du -L` counts it once: a second link
+to a directory already reached through a link stays a link, and below a
+followed link a directory already reached through another link is left out.
+So a tree of links costs no more than the directories it leads to; following
+every link would read a directory once per path to it, 2^n times at the bottom
+of n levels of two links each. Which of the links reads it depends on the order
+the scan meets them in, which can differ from one scan to the next.
+
+Two cases still count twice, where GNU `du -L` counts once:
+
+- A link to a directory of the scanned tree reads what it leads to beside the
+  tree's own copy, which is read where it lies.
+- A link to a file counts the file at the link and the file itself where it
+  lies, unless the file has several hard links, which count once.
 
 ## Size and memory
 
