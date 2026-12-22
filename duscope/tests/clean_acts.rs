@@ -15,6 +15,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use duscope_core::query::timegrammar;
 use duscope_testkit::TestEnv;
 use serde_json::Value;
 
@@ -183,17 +184,25 @@ fn p5_core_19_a_handle_is_held_to_the_scan_it_was_signed_from() {
     fs::write(cache.join("a.bin"), vec![1u8; 20_000]).unwrap();
     let other = root.join("other.bin");
     fs::write(&other, vec![2u8; 3000]).unwrap();
-    let scan = |env: &TestEnv| {
-        let saved = ok(&run(env, &["scan", s(&root), "--save", "--json"]));
-        saved["scan"]["id"].as_str().unwrap().to_owned()
+    // Each scan an hour after the one before, as `latest` tells them apart.
+    let scan = |env: &TestEnv, hours: i64| {
+        let now = timegrammar::parse_date(env.test_now()).unwrap().ns;
+        let at = timegrammar::iso8601(now + hours * 3_600_000_000_000);
+        let out = env
+            .cmd()
+            .env("DUSCOPE_TEST_NOW", at)
+            .args(["scan", s(&root), "--save", "--json"])
+            .output()
+            .unwrap();
+        ok(&out)["scan"]["id"].as_str().unwrap().to_owned()
     };
-    let first = scan(&env);
+    let first = scan(&env, 0);
     let facts = ok(&run(&env, &["explain", s(&cache), "--json"]));
     assert_eq!(facts["scan"]["id"], first.as_str());
     let handle = facts["result"]["handle"].as_str().unwrap().to_owned();
     // The folder grows, and a second scan sees it as it is now.
     fs::write(cache.join("b.bin"), vec![3u8; 400_000]).unwrap();
-    let second = scan(&env);
+    let second = scan(&env, 1);
     // Alone, or with its own scan named, the handle is planned against the
     // scan explain read it from, where the folder has changed.
     refused_with(&env, &["--from", &handle], 1, "path_changed");
