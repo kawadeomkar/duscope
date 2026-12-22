@@ -8,7 +8,7 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use duscope_testkit::TestEnv;
@@ -223,7 +223,6 @@ fn p5_core_19_a_figure_no_longer_known_is_a_change() {
     if duscope_walk::effective_uid() == 0 {
         return;
     }
-    use std::os::unix::fs::PermissionsExt;
     fs::create_dir(root.join("dl/shut")).unwrap();
     fs::write(root.join("dl/shut/s.bin"), b"s").unwrap();
     fs::set_permissions(root.join("dl/shut"), fs::Permissions::from_mode(0o000)).unwrap();
@@ -332,7 +331,13 @@ fn p5_core_19_a_file_the_scans_excludes_left_out_is_counted_apart_not_as_a_chang
         };
         let scan = blocks(&build) + blocks(&build.join("out.bin"));
         let log = blocks(&build.join("debug.log"));
-        let plan = clean_plan(&items(&[build.clone()]), &index, &q, Method::Permanent).unwrap();
+        let plan = clean_plan(
+            &items(std::slice::from_ref(&build)),
+            &index,
+            &q,
+            Method::Permanent,
+        )
+        .unwrap();
         assert_eq!(plan.priced, [Priced::Partly], "{options}");
         let item = &plan.plan.items[0];
         assert_eq!(item.frees_kind, Some("upper_bound"), "{options}");
@@ -341,7 +346,13 @@ fn p5_core_19_a_file_the_scans_excludes_left_out_is_counted_apart_not_as_a_chang
         clean_plan(&[signed(&build)], &index, &q, Method::Permanent).unwrap();
         // A file the excludes do not leave out is a change still.
         fs::write(build.join("new.bin"), vec![4u8; 9000]).unwrap();
-        let plan = clean_plan(&items(&[build.clone()]), &index, &q, Method::Permanent).unwrap();
+        let plan = clean_plan(
+            &items(std::slice::from_ref(&build)),
+            &index,
+            &q,
+            Method::Permanent,
+        )
+        .unwrap();
         assert_eq!(plan.priced, [Priced::Changed], "{options}");
     }
 }
@@ -374,7 +385,13 @@ fn p5_core_19_an_ignore_file_leaves_out_what_it_did_and_one_changed_since_leaves
         caches: &caches,
         env: &no_env,
     };
-    let plan = clean_plan(&items(&[build.clone()]), &index, &q, Method::Permanent).unwrap();
+    let plan = clean_plan(
+        &items(std::slice::from_ref(&build)),
+        &index,
+        &q,
+        Method::Permanent,
+    )
+    .unwrap();
     assert_eq!(plan.priced, [Priced::Partly]);
     let scan = blocks(&build) + blocks(&build.join("out.bin")) + blocks(&build.join("keep.log"));
     assert_eq!(
@@ -384,6 +401,12 @@ fn p5_core_19_an_ignore_file_leaves_out_what_it_did_and_one_changed_since_leaves
     // Changed since the scan, it may not leave out what the scan left out:
     // nothing is left out, and the log reads as a change.
     touched(&file, 60);
-    let plan = clean_plan(&items(&[build.clone()]), &index, &q, Method::Permanent).unwrap();
+    let plan = clean_plan(
+        &items(std::slice::from_ref(&build)),
+        &index,
+        &q,
+        Method::Permanent,
+    )
+    .unwrap();
     assert_eq!(plan.priced, [Priced::Changed]);
 }

@@ -95,8 +95,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use duscope_walk::{
-    CheckedDir, DirId, EntryStat, Flags, HeldRoot, Kind, RemoveError, ScanEvent, Skip, TrashError,
-    WalkOptions,
+    CheckedDir, DirId, Entry, EntryStat, Flags, HeldRoot, Kind, RemoveError, ScanEvent, Skip,
+    TrashError, WalkOptions,
 };
 
 use crate::CoreError;
@@ -1298,6 +1298,38 @@ fn measured(
     })
 }
 
+/// Whether `entry`, met by a walk of the directory at `at` below the scan's
+/// root, is a file the scan's `rules` left out. `rels` holds the path below
+/// the scan's root of each directory being read; a directory that is not
+/// left out is added to it.
+fn left_out_by(
+    (rules, at): &(Arc<LeftOut>, Vec<u8>),
+    entry: &Entry,
+    rels: &mut HashMap<DirId, Vec<u8>>,
+    stop: &AtomicBool,
+) -> bool {
+    // The walk's root is its own parent.
+    let rel = if entry.dir == Some(entry.parent) {
+        at.clone()
+    } else if let Some(up) = rels.get(&entry.parent) {
+        let mut rel = up.clone();
+        if !rel.is_empty() {
+            rel.push(b'/');
+        }
+        rel.extend_from_slice(entry.name.as_bytes());
+        rel
+    } else {
+        return false;
+    };
+    if entry.kind != Kind::Dir {
+        return rules.file(&rel, &|| stop.load(Ordering::Relaxed));
+    }
+    if let Some(dir) = entry.dir {
+        rels.insert(dir, rel);
+    }
+    false
+}
+
 /// Walks the directory `path` and what is under it on its volume. The
 /// tally leaves out what lies under each directory the scan did not enter,
 /// found by `ways` ([`unentered`]); the bytes on disk count everything. A
@@ -1366,40 +1398,16 @@ fn walked_by(
         if counted {
             allocated = allocated.saturating_add(entry.allocated);
         }
-        if left_out.contains(&entry.parent) {
+        // Under an unentered directory, or a file the scan's rules left out.
+        let under = left_out.contains(&entry.parent);
+        if under || rules.is_some_and(|rules| left_out_by(rules, &entry, &mut rels, stop)) {
             if counted {
                 under_unentered = under_unentered.saturating_add(entry.allocated);
             }
-            if let Some(dir) = entry.dir {
+            if let Some(dir) = entry.dir.filter(|_| under) {
                 left_out.insert(dir);
             }
             return;
-        }
-        if let Some((rules, at)) = rules {
-            // The walk's root is its own parent.
-            let rel = if entry.dir == Some(entry.parent) {
-                Some(at.clone())
-            } else {
-                rels.get(&entry.parent).map(|up| {
-                    let mut rel = up.clone();
-                    if !rel.is_empty() {
-                        rel.push(b'/');
-                    }
-                    rel.extend_from_slice(entry.name.as_bytes());
-                    rel
-                })
-            };
-            if let Some(rel) = rel {
-                if entry.kind != Kind::Dir && rules.file(&rel, &|| stop.load(Ordering::Relaxed)) {
-                    if counted {
-                        under_unentered = under_unentered.saturating_add(entry.allocated);
-                    }
-                    return;
-                }
-                if let Some(dir) = entry.dir {
-                    rels.insert(dir, rel);
-                }
-            }
         }
         if entry.kind == Kind::Dir {
             tally.dirs += 1;
