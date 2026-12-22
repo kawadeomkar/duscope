@@ -325,6 +325,10 @@ Under `duscope mcp`, `duscope_delete` gives it too for an item whose `path` is
 not the path its handle names, byte for byte (`items[N].path` says which): send
 each path as `duscope_explain` gave it with the handle, its `query.path`.
 
+`query --sql` gives it for a statement SQLite cannot compile (a misspelt table
+or column, a syntax error), and for one that names a parameter other than
+`:root_id` and `:root_last`, such as `$root_id` or `?1`, which would read NULL.
+
 What to do: correct the command; `duscope VERB --help` lists the verb's flags.
 For the viewer, run it in a terminal of at least 80×24, or use `duscope top`
 or `duscope tree` for text.
@@ -561,10 +565,13 @@ What to do: `duscope VERB --fields help` lists them.
 ### `sql_denied`
 
 Exit 1. `query --sql` refused the statement: it is not one read-only `SELECT`
-over the tables `duscope schema` lists, or it needed more memory than
-`query --sql` allows, or a value larger than it allows.
+over the tables `duscope schema` lists, or it passed one of the limits
+`query --sql` sets, which the message names: its length (100,000 bytes), the
+memory it needs (256 MiB), a value's or a pattern's length, its columns,
+terms or nesting, or the program SQLite compiles it to (SQL QUERIES in
+`duscope man` lists them all).
 
-What to do: rewrite it as one `SELECT` of those tables;
+What to do: rewrite it as one `SELECT` of those tables, or a smaller one;
 [index-format.md](index-format.md) describes them.
 
 ### `sql_timeout`

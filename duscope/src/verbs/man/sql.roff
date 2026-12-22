@@ -78,6 +78,11 @@ The entry of
 .I PATH
 and the last id below it, so that its subtree is
 .BR "id BETWEEN :root_id AND :root_last" .
+No other parameter is bound: a statement that names another, such as
+.B $root_id
+or
+.BR ?1 ,
+is a usage error (exit 2) that names it.
 .SS Limits
 A statement without a
 .B LIMIT
@@ -104,6 +109,30 @@ and a value may be 1,000,000 bytes long; past any of them it is refused with
 JSON writes a control character in six bytes, a quote or a backslash in
 two, and a BLOB's three bytes in four, so rows of those take less of their
 own.
+The statement itself may be 100,000 bytes long, with 100 result columns,
+100 terms in an
+.B "ORDER BY"
+or
+.BR "GROUP BY" ,
+20 terms in a compound
+.BR SELECT ,
+32 arguments to a function, expressions and subqueries each nested 100
+deep, and, where it names common table expressions, 100 tables and
+subqueries in all, counting a copy of one each place that names it; a
+.B LIKE
+or
+.B GLOB
+pattern may be 1,000 bytes long.
+SQLite's own limits hold too: 64 tables in a join, 200 terms in a
+.BR FROM .
+The program SQLite compiles the statement to is held to 50,000
+instructions, room SQLite grows by doubling: a program of 39,000 runs,
+and one of 50,500 does not.
+Past any of these the statement is refused with
+.BR sql_denied ,
+and the message names the limit; when SQLite runs out of room compiling
+the statement, it names both the program and the memory, which SQLite
+reports alike.
 .SS Output
 Under
 .B \-\-json
