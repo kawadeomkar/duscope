@@ -10,10 +10,12 @@
 //!   (`org.freedesktop.FileManager1`, which Nautilus, Dolphin, Nemo and
 //!   Thunar own), called through `dbus-send`; then, when that cannot
 //!   start or the call fails (no session bus, or no file manager owns or can
-//!   start the name), `xdg-open` on the folder that holds the entry, which
-//!   opens that folder, never the entry. Only a folder that is a directory
-//!   when the key is pressed, named without `..`, is handed to `xdg-open`:
-//!   the folder is the scan's, and may be a file by now.
+//!   start the name), `xdg-open` on the `file://` URI of the folder that
+//!   holds the entry, which opens that folder, never the entry. Only a
+//!   folder that is a directory when the key is pressed, named without `..`
+//!   and spelled so that `xdg-open` reads its URI back as that folder, is
+//!   handed to `xdg-open`: the folder is the scan's, and may be a file by
+//!   now.
 //!
 //! Both are built on every platform, and `super::reveal_commands` picks one
 //! with `cfg!`, so the command lines of either are built and tested on the
@@ -39,9 +41,9 @@ pub(super) fn finder(path: &Path) -> Vec<Vec<OsString>> {
 }
 
 /// The freedesktop file manager interface's `ShowItems`, through
-/// `dbus-send`, then `xdg-open` on the folder holding `path` (`path` itself
-/// when nothing holds it: the root) where [`is_folder`] says it is one; none
-/// for a path that is not absolute.
+/// `dbus-send`, then `xdg-open` on the `file://` URI of the folder holding
+/// `path` (`path` itself when nothing holds it: the root) where
+/// [`is_folder`] says it is one; none for a path that is not absolute.
 ///
 /// `--print-reply` makes `dbus-send` wait for the answer, so a call that
 /// fails exits with a failure and the folder is opened instead. The startup
@@ -66,13 +68,15 @@ pub(super) fn freedesktop(path: &Path) -> Vec<Vec<OsString>> {
         "string:".into(),
     ]];
     if is_folder(folder) {
-        lines.push(vec!["xdg-open".into(), folder.into()]);
+        lines.push(vec!["xdg-open".into(), file_uri(folder).into()]);
     }
     lines
 }
 
-/// Whether `xdg-open` would open `folder` as a folder: a directory now, a
-/// link to one followed as `xdg-open` follows it, and named without `..`.
+/// Whether `xdg-open`, given `folder`'s `file://` URI, would open `folder`
+/// as a folder: a directory now (a link to one followed, as `xdg-open`
+/// follows it), named without `..`, and with no backslash and no newline at
+/// the end.
 ///
 /// `xdg-open` opens anything else with its default handler, and the folder
 /// is the scan's: the tree may have changed since, and a saved or imported
@@ -82,19 +86,33 @@ pub(super) fn freedesktop(path: &Path) -> Vec<Vec<OsString>> {
 /// checked need not be the one opened. A root duscope scans is resolved
 /// first, so only a scan from elsewhere names one.
 ///
-/// The check is made as the key is pressed, so someone who can replace the
-/// folder between then and `xdg-open`'s start, after `dbus-send`'s call
-/// fails, still has what they put there opened. The stat runs on the thread
-/// that asks for the lines, the viewer's: on a mount that does not answer,
-/// `o` waits for it.
+/// The URI is one line, every byte but `/` and the unreserved encoded: with
+/// no desktop it knows (i3, sway, SSH), `xdg-open` reads a bare path line
+/// by line, and a second line that starts `file://` made it a URI to decode
+/// into another path. Its own decoding of a URI, in the shell, keeps every
+/// byte but two, and a folder spelled with either is refused: a backslash,
+/// which `echo` in dash (Debian's and Ubuntu's `sh`) reads as an escape
+/// (`\c` ends the path there), and newlines at the end, which a command
+/// substitution drops.
+///
+/// The check is made as the key is pressed, and `xdg-open` and the program
+/// it starts find the folder again later, after `dbus-send`'s call has
+/// failed: a folder that someone else can replace may be opened as what
+/// they put there, at any press, with no timing needed. The stat runs on
+/// the thread that asks for the lines, the viewer's: on a mount that does
+/// not answer, `o` waits for it.
 fn is_folder(folder: &Path) -> bool {
-    !folder.components().any(|part| part == Component::ParentDir)
+    let spelling = folder.as_os_str().as_bytes();
+    !spelling.contains(&b'\\')
+        && !spelling.ends_with(b"\n")
+        && !folder.components().any(|part| part == Component::ParentDir)
         && std::fs::metadata(folder).is_ok_and(|meta| meta.is_dir())
 }
 
 /// `path` as a `file://` URI, every byte but `/` and RFC 3986's unreserved
 /// characters percent-encoded: a name need not be UTF-8, which a D-Bus
-/// string must be, and a comma would split `dbus-send`'s array in two.
+/// string must be, a comma would split `dbus-send`'s array in two, and
+/// `xdg-open` reads a newline, `%`, `#` or `?` left raw as more than a name.
 fn file_uri(path: &Path) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut uri = String::from("file://");
