@@ -90,8 +90,12 @@ mod tests {
     //! platforms' command lines, each built here whatever the platform.
 
     use std::ffi::{OsStr, OsString};
+    use std::fs;
     use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+
+    use duscope_testkit::TestEnv;
 
     use super::{file_uri, finder, freedesktop};
 
@@ -124,6 +128,29 @@ mod tests {
         .to_vec()
     }
 
+    /// `rel`, made as folders under the test environment's temporary
+    /// directory.
+    fn folders(env: &TestEnv, rel: &str) -> PathBuf {
+        let dir = env.tmp_dir().join(rel);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The command lines for `path` when its folder is opened, `folder`,
+    /// should the file manager not show it.
+    fn shown_else_opened(path: &Path, folder: &Path) -> Vec<Vec<String>> {
+        vec![
+            show_items(&file_uri(path)),
+            vec!["xdg-open".to_owned(), folder.to_str().unwrap().to_owned()],
+        ]
+    }
+
+    /// The command lines for `path` when its folder is never opened: the
+    /// file manager asked to show it, and nothing after.
+    fn shown_only(path: &Path) -> Vec<Vec<String>> {
+        vec![show_items(&file_uri(path))]
+    }
+
     #[test]
     fn p4_tui_05_macos_reveals_the_selection_with_open_r() {
         for path in [
@@ -140,23 +167,21 @@ mod tests {
 
     #[test]
     fn p4_tui_05_linux_shows_the_item_then_falls_back_to_its_folder() {
+        // The folders are made: only a folder that is one is opened
+        // (P5-WALK-10's tests).
+        let env = TestEnv::new();
+        let downloads = folders(&env, "home/alex/Downloads");
+        let alex = env.tmp_dir().join("home/alex");
         // A file: selected in its folder, else the folder opened.
+        let setup = downloads.join("setup.sh");
         assert_eq!(
-            lines(&freedesktop(Path::new("/home/alex/Downloads/setup.sh"))),
-            [
-                show_items("file:///home/alex/Downloads/setup.sh"),
-                ["xdg-open", "/home/alex/Downloads"]
-                    .map(String::from)
-                    .to_vec(),
-            ]
+            lines(&freedesktop(&setup)),
+            shown_else_opened(&setup, &downloads)
         );
         // A folder is revealed the same way, in the folder holding it.
         assert_eq!(
-            lines(&freedesktop(Path::new("/home/alex/Downloads"))),
-            [
-                show_items("file:///home/alex/Downloads"),
-                ["xdg-open", "/home/alex"].map(String::from).to_vec(),
-            ]
+            lines(&freedesktop(&downloads)),
+            shown_else_opened(&downloads, &alex)
         );
         // The root has no folder above it: the root itself.
         assert_eq!(
@@ -204,6 +229,107 @@ mod tests {
             assert_eq!(finder(path), Vec::<Vec<OsString>>::new(), "{path:?}");
             assert_eq!(freedesktop(path), Vec::<Vec<OsString>>::new(), "{path:?}");
             assert!(crate::reveal_commands(path).is_empty(), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn p5_walk_10_a_folder_that_is_a_file_is_never_handed_to_xdg_open() {
+        // The scan saw a folder that is a file now (the tree changed since),
+        // or a saved or imported scan names a file as a folder: `xdg-open`
+        // would open it with its default handler, a jar run, a page loaded.
+        // A link to the file is followed by `xdg-open` as by the check.
+        let env = TestEnv::new();
+        let downloads = folders(&env, "Downloads");
+        let jar = downloads.join("report.jar");
+        fs::write(&jar, b"PK\x03\x04").unwrap();
+        let link = downloads.join("to-report");
+        symlink(&jar, &link).unwrap();
+        for folder in [&jar, &link] {
+            let path = folder.join("x");
+            assert_eq!(lines(&freedesktop(&path)), shown_only(&path), "{path:?}");
+        }
+        // The file itself, the entry, is shown in its folder as before.
+        assert_eq!(
+            lines(&freedesktop(&jar)),
+            shown_else_opened(&jar, &downloads)
+        );
+    }
+
+    #[test]
+    fn p5_walk_10_a_folder_that_is_not_there_is_never_handed_to_xdg_open() {
+        // Gone since the scan, never there, or a link that leads nowhere:
+        // what is put there before `xdg-open` starts would be opened.
+        let env = TestEnv::new();
+        let tmp = env.tmp_dir();
+        let dangling = tmp.join("dangling");
+        symlink(tmp.join("nowhere"), &dangling).unwrap();
+        for folder in [tmp.join("gone"), tmp.join("gone/deeper"), dangling] {
+            let path = folder.join("x");
+            assert_eq!(lines(&freedesktop(&path)), shown_only(&path), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn p5_walk_10_a_folder_named_through_dot_dot_is_never_handed_to_xdg_open() {
+        // `xdg-open`'s handlers (GIO's, KDE's) drop a `..` with the name
+        // before it; the system goes up from where a link at that name
+        // leads. So through `link/..` the folder the system finds, a
+        // directory here, is not the one `xdg-open` would open, a file.
+        let env = TestEnv::new();
+        let top = folders(&env, "top");
+        let deeper = folders(&env, "top/sub/deeper");
+        folders(&env, "top/sub/report.jar");
+        fs::write(top.join("report.jar"), b"PK\x03\x04").unwrap();
+        symlink(&deeper, top.join("link")).unwrap();
+        let folder = top.join("link/../report.jar");
+        assert!(fs::metadata(&folder).unwrap().is_dir());
+        let path = folder.join("x");
+        assert_eq!(lines(&freedesktop(&path)), shown_only(&path));
+        // Any `..`, one that both read alike included.
+        let path = top.join("sub/../sub/x");
+        assert_eq!(lines(&freedesktop(&path)), shown_only(&path));
+    }
+
+    #[test]
+    fn p5_walk_10_a_folder_that_is_one_is_still_opened() {
+        // A directory, and a link to one, which `xdg-open` follows too.
+        let env = TestEnv::new();
+        let downloads = folders(&env, "Downloads");
+        let link = env.tmp_dir().join("dl");
+        symlink(&downloads, &link).unwrap();
+        for folder in [&downloads, &link] {
+            let path = folder.join("setup.sh");
+            assert_eq!(
+                lines(&freedesktop(&path)),
+                shown_else_opened(&path, folder),
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn p5_walk_10_finder_reveals_whatever_the_folder_is() {
+        // macOS has no fallback that opens: `open -R` reveals its argument
+        // and never opens it, so its line is the same whatever the folder
+        // is now.
+        let env = TestEnv::new();
+        let tmp = env.tmp_dir();
+        let jar = tmp.join("report.jar");
+        fs::write(&jar, b"PK\x03\x04").unwrap();
+        for path in [
+            jar.join("x"),
+            tmp.join("gone/x"),
+            tmp.join("dir/../report.jar/x"),
+        ] {
+            assert_eq!(
+                lines(&finder(&path)),
+                [vec![
+                    "open".to_owned(),
+                    "-R".to_owned(),
+                    path.to_str().unwrap().to_owned(),
+                ]],
+                "{path:?}"
+            );
         }
     }
 
