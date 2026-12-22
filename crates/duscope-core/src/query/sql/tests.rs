@@ -216,15 +216,15 @@ fn p5_core_16_the_wrapper_fits_in_the_room_beside_the_statement() {
 
 /// What `SQLite` says, and when, chooses the code and the words: memory
 /// that runs out as the statement compiles is its program's limit or the
-/// memory's, and as it runs the memory's; a limit's words count where
-/// `SQLite`'s message starts with them, not where a name in it holds them.
+/// memory's, and as it runs the memory's; a value too big may be a row it
+/// sorts or stores; a limit's words count where `SQLite`'s message starts
+/// with them, not where a name in it holds them.
 #[test]
 fn p5_core_16_each_failure_names_its_limit() {
     let refused = Mutex::new(None);
     let timeout = Duration::from_secs(5);
     let program = "the statement compiles to a longer program, or takes more memory to compile, \
                    than query allows";
-    let parameters = "query binds :root_id and :root_last only, and the statement names others";
     let (compile, run) = (Stage::Compile, Stage::Run);
     for (code, message, stage, expected, said) in [
         (
@@ -253,7 +253,8 @@ fn p5_core_16_each_failure_names_its_limit() {
             "string or blob too big",
             run,
             "sql_denied",
-            "a value passed the 1000000 bytes query allows",
+            "a value, or a row that SQLite sorts or stores, its sort key counted, passed the \
+             1000000 bytes query allows",
         ),
         (
             ffi::SQLITE_ERROR,
@@ -281,14 +282,15 @@ fn p5_core_16_each_failure_names_its_limit() {
             "variable number must be between ?1 and ?10",
             compile,
             "usage",
-            parameters,
+            "variable number must be between ?1 and ?10: query binds :root_id and :root_last \
+             only",
         ),
         (
             ffi::SQLITE_ERROR,
             "too many SQL variables",
             compile,
             "usage",
-            parameters,
+            "too many SQL variables: query binds :root_id and :root_last only",
         ),
         (
             ffi::SQLITE_ERROR,
@@ -317,5 +319,90 @@ fn p5_core_16_each_failure_names_its_limit() {
             (expected, said),
             "{message}"
         );
+    }
+}
+
+/// Where `SQLite` points at the parameter it refused: a `?` numbered outside
+/// 1 to 10 is named, cut where its digits end; past its count, the
+/// parameter it stops at is not, a `?` or a name, which may be one of the
+/// two.
+#[test]
+fn p5_core_16_a_parameter_sqlite_points_at_is_named_if_numbered() {
+    let refused = Mutex::new(None);
+    let timeout = Duration::from_secs(5);
+    let numbers = "variable number must be between ?1 and ?10";
+    let count = "too many SQL variables";
+    for (message, sql, offset, said) in [
+        (numbers, "SELECT ?11", 7, "?11 is not one of them"),
+        (numbers, "SELECT 1, ?0+1", 10, "?0 is not one of them"),
+        (numbers, "SELECT ?123abc", 7, "?123 is not one of them"),
+        (
+            count,
+            "SELECT ?10, :root_id",
+            12,
+            "too many SQL variables: query binds :root_id and :root_last only",
+        ),
+        (
+            count,
+            "SELECT ?10, ?",
+            12,
+            "too many SQL variables: query binds :root_id and :root_last only",
+        ),
+        // An offset past the text, or inside a character, cuts nothing.
+        (
+            numbers,
+            "SELECT ?11",
+            99,
+            "variable number must be between ?1 and ?10: query binds :root_id and :root_last \
+             only",
+        ),
+        (
+            numbers,
+            "SELECT 'é', ?11",
+            9,
+            "variable number must be between ?1 and ?10: query binds :root_id and :root_last \
+             only",
+        ),
+    ] {
+        let e = Error::SqlInputError {
+            error: ffi::Error::new(ffi::SQLITE_ERROR),
+            msg: message.to_owned(),
+            sql: sql.to_owned(),
+            offset,
+        };
+        let got = failure(&e, &refused, timeout, Stage::Compile);
+        assert!(matches!(got, CoreError::SqlInvalid(_)), "{got:?}");
+        let got = got.to_string();
+        let said = if said.ends_with("is not one of them") {
+            format!("query binds :root_id and :root_last only, and {said}")
+        } else {
+            said.to_owned()
+        };
+        assert_eq!(got, said, "{sql} at {offset}");
+    }
+}
+
+/// The first `?` a statement names, with its number or without, outside
+/// quotes, quoted names and comments, as `SQLite` cuts it: a `?` and the
+/// digits after it.
+#[test]
+fn p5_core_16_the_first_question_mark_is_found_outside_quotes_and_comments() {
+    for (sql, found) in [
+        ("SELECT :root_id, ?1", Some("?1")),
+        ("SELECT :root_id, ?", Some("?")),
+        ("SELECT ?12, ?3", Some("?12")),
+        ("SELECT ?1abc", Some("?1")),
+        ("SELECT a?2 FROM t", Some("?2")),
+        ("SELECT :root_id, ?007", Some("?007")),
+        ("SELECT '?1', \"?2\", `?3`, [?4], ?5", Some("?5")),
+        ("SELECT 'it''s ?1', ?2", Some("?2")),
+        ("SELECT 1 -- ?1\n, ?2", Some("?2")),
+        ("SELECT 1 /* ?1 */, ?2", Some("?2")),
+        ("SELECT :root_id, :root_last", None),
+        ("SELECT '?1' -- ?2", None),
+        ("SELECT 1 /* ?1", None),
+        ("SELECT 1; -- ?1", None),
+    ] {
+        assert_eq!(statement(sql).2, found, "{sql}");
     }
 }

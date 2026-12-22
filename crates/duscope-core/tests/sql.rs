@@ -22,6 +22,8 @@ use duscope_core::query::{SqlQuery, TreeView, sql};
 use duscope_core::rollup::roll_up;
 use duscope_testkit::TestEnv;
 use duscope_walk::{Attrs, MemProvider, WalkOptions, walk_with};
+use rusqlite::ErrorCode;
+use rusqlite::limits::Limit;
 
 fn meta(root: &Path) -> ScanMeta {
     ScanMeta {
@@ -538,8 +540,65 @@ fn p5_core_16_a_statement_is_held_to_its_own_100000_bytes() {
     );
     assert_eq!(
         denied(&index, "SELECT printf('%.*c', 2000000, 'x')"),
-        "a value passed the 1000000 bytes query allows"
+        VALUE_OR_ROW
     );
+}
+
+/// `sql_denied`'s words for a value, or a row `SQLite` sorts or stores,
+/// past 1,000,000 bytes: `SQLite` says the same of both.
+const VALUE_OR_ROW: &str = "a value, or a row that SQLite sorts or stores, its sort key counted, \
+                            passed the 1000000 bytes query allows";
+
+/// Two values of 600,000 bytes each are answered as a row, which `SQLite`
+/// writes nowhere. Written to be sorted or stored, the row is held to the
+/// value's 1,000,000 bytes, with the few `SQLite` adds and the key it sorts
+/// by, which repeats a column the row is sorted by; past them, it is
+/// refused in words that name it.
+#[test]
+fn p5_core_16_a_row_sqlite_sorts_or_stores_is_held_to_1000000_bytes() {
+    let env = TestEnv::new();
+    let index = Index::open(&index(&env)).unwrap();
+    let two = |bytes: usize| {
+        format!("SELECT printf('%.*c', {bytes}, 'x') AS a, printf('%.*c', {bytes}, 'y') AS b")
+    };
+    let answer = |statement: &str| match sql(&index, &query(statement)) {
+        Ok(got) => Ok(got.row_count),
+        Err(CoreError::SqlDenied(message)) => Err(message),
+        Err(e) => panic!("{statement:.60}: {e:?}"),
+    };
+    assert_eq!(
+        answer(&format!("SELECT a, b FROM ({})", two(600_000))),
+        Ok(1)
+    );
+    let stored = |row: &str| {
+        [
+            format!("SELECT a, b FROM ({row}) ORDER BY length(a)"),
+            format!("SELECT a, b, count(*) FROM ({row}) GROUP BY a, b"),
+            format!("SELECT DISTINCT a, b FROM ({row})"),
+            format!("SELECT a, b FROM ({row}) UNION SELECT a, b FROM ({row})"),
+            format!("WITH t AS MATERIALIZED ({row}) SELECT a, b FROM t"),
+        ]
+    };
+    for (bytes, held) in [(490_000, true), (500_000, false), (600_000, false)] {
+        for statement in stored(&two(bytes)) {
+            let expected = if held {
+                Ok(1)
+            } else {
+                Err(VALUE_OR_ROW.to_owned())
+            };
+            assert_eq!(answer(&statement), expected, "{bytes}: {statement:.60}");
+        }
+    }
+    // Sorted by one of its values, the row holds it twice.
+    for (bytes, held) in [(300_000, true), (340_000, false)] {
+        let statement = format!("SELECT a, b FROM ({}) ORDER BY a", two(bytes));
+        let expected = if held {
+            Ok(1)
+        } else {
+            Err(VALUE_OR_ROW.to_owned())
+        };
+        assert_eq!(answer(&statement), expected, "{bytes}");
+    }
 }
 
 #[test]
@@ -623,42 +682,103 @@ fn p5_core_16_each_limit_is_refused_as_a_limit_and_named() {
     }
 }
 
-/// 100 columns, each `x+x+…` with `chain` additions, in `terms` compound
-/// terms: about 200 × `chain` × `terms` instructions of `SQLite`'s program.
-fn program(chain: usize, terms: usize) -> String {
-    let column = format!("x{}", "+x".repeat(chain));
-    let term = format!("SELECT {} FROM t", vec![column; 100].join(", "));
-    let terms = vec![term; terms].join(" UNION ALL ");
-    format!("WITH t(x) AS (SELECT id FROM files) {terms}")
+/// Three compound terms of 100 columns, each `x+x+…`, with `additions`
+/// additions spread over the 300 columns one by one: about 2 ×
+/// `additions` instructions of `SQLite`'s program, 2 more for each.
+fn program(additions: usize) -> String {
+    let terms: Vec<String> = (0..3)
+        .map(|term| {
+            let columns: Vec<String> = (0..100)
+                .map(|column| {
+                    let more = usize::from(term * 100 + column < additions % 300);
+                    format!("x{}", "+x".repeat(additions / 300 + more))
+                })
+                .collect();
+            format!("SELECT {} FROM t", columns.join(", "))
+        })
+        .collect();
+    format!(
+        "WITH t(x) AS (SELECT id FROM files) {}",
+        terms.join(" UNION ALL ")
+    )
 }
 
+/// The statement as the sandbox runs it, with the limit of rows it gives
+/// a statement without a `LIMIT` of its own.
+fn wrapped(statement: &str) -> String {
+    format!("SELECT * FROM (\n{statement}\n) LIMIT 26")
+}
+
+/// The instructions of `statement`'s program, as `EXPLAIN` lists them on
+/// `db`, where no limit stops it.
+fn instructions(db: &rusqlite::Connection, statement: &str) -> usize {
+    let mut stmt = db.prepare(&format!("EXPLAIN {statement}")).unwrap();
+    stmt.query_map([], |_| Ok(())).unwrap().count()
+}
+
+/// `sql_denied`'s words for a statement `SQLite` ran out of room compiling.
+const COMPILING: &str = "the statement compiles to a longer program, or takes more memory to \
+                         compile, than query allows";
+
+/// `SQLite`'s limit is 50,000 instructions, which it reaches by doubling
+/// the program's room: about 43,000 hold, so 42,000 run and 45,000 do not.
 #[test]
 fn p5_core_16_a_program_past_its_limit_is_not_told_it_needed_memory() {
     let env = TestEnv::new();
     let file = index(&env);
     let index = Index::open(&file).unwrap();
-    // The instructions of the statement as the sandbox runs it, wrapped,
-    // counted where no limit stops it.
     let plain = rusqlite::Connection::open(&file).unwrap();
-    let instructions = |statement: &str| {
-        let wrapped = format!("EXPLAIN SELECT * FROM (\n{statement}\n) LIMIT 26");
-        let mut stmt = plain.prepare(&wrapped).unwrap();
-        stmt.query_map([], |_| Ok(())).unwrap().count()
-    };
-    // The limit is 50,000, which SQLite reaches by doubling the program's
-    // room: 39,000 run, and 50,500 do not.
-    let runs = program(65, 3);
-    let refused = program(83, 3);
-    let (small, large) = (instructions(&runs), instructions(&refused));
-    assert!((39_000..=40_000).contains(&small), "{small}");
-    assert!((50_000..=50_500).contains(&large), "{large}");
+    let runs = program(300 * 69);
+    let refused = program(300 * 73);
+    let small = instructions(&plain, &wrapped(&runs));
+    let large = instructions(&plain, &wrapped(&refused));
+    assert!((42_000..=42_600).contains(&small), "{small}");
+    assert!((44_000..=45_000).contains(&large), "{large}");
     assert!(runs.len() < 100_000 && refused.len() < 100_000);
     assert_eq!(sql(&index, &query(&runs)).unwrap().columns.len(), 100);
-    assert_eq!(
-        denied(&index, &refused),
-        "the statement compiles to a longer program, or takes more memory to compile, than \
-         query allows"
-    );
+    assert_eq!(denied(&index, &refused), COMPILING);
+}
+
+/// A statement whose program fits the limit alone, and passes it only as
+/// the sandbox wraps it (a few instructions more), is refused as compiled,
+/// as one past it alone is: the sandbox compiles both. Where the limit
+/// falls, which the allocator moves, is found on a connection of the
+/// test's own with the sandbox's 50,000, and is about 43,000.
+#[test]
+fn p5_core_16_a_program_only_its_wrapper_takes_past_the_limit_is_refused_compiling() {
+    let env = TestEnv::new();
+    let file = index(&env);
+    let index = Index::open(&file).unwrap();
+    let plain = rusqlite::Connection::open(&file).unwrap();
+    let limited = rusqlite::Connection::open(&file).unwrap();
+    limited
+        .set_limit(Limit::SQLITE_LIMIT_VDBE_OP, 50_000)
+        .unwrap();
+    let out_of_room = |statement: &str| match limited.prepare(statement) {
+        Ok(_) => false,
+        Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == ErrorCode::OutOfMemory => true,
+        Err(e) => panic!("{e}"),
+    };
+    // The fewest additions whose wrapped program is out of room.
+    let (mut fits, mut past) = (300 * 60, 300 * 80);
+    assert!(!out_of_room(&wrapped(&program(fits))));
+    assert!(out_of_room(&wrapped(&program(past))));
+    while past - fits > 1 {
+        let mid = fits.midpoint(past);
+        if out_of_room(&wrapped(&program(mid))) {
+            past = mid;
+        } else {
+            fits = mid;
+        }
+    }
+    let statement = program(past);
+    assert!(!out_of_room(&statement), "alone, it fits");
+    let held = instructions(&plain, &wrapped(&program(fits)));
+    let alone = instructions(&plain, &statement);
+    let cut = instructions(&plain, &wrapped(&statement));
+    eprintln!("the program's limit: {held} instructions compile, {cut} do not ({alone} alone)");
+    assert!(42_000 < held && cut < 45_000, "{held}, {cut}");
+    assert_eq!(denied(&index, &statement), COMPILING);
 }
 
 #[test]
@@ -713,18 +833,6 @@ fn p5_core_16_a_parameter_other_than_root_id_and_root_last_is_refused() {
             "{statement}"
         );
     }
-    // Past SQLite's own count of them, the same refusal.
-    let eleven: Vec<String> = (0..11).map(|n| format!(":p{n}")).collect();
-    for statement in [
-        "SELECT ?11".to_owned(),
-        format!("SELECT {}", eleven.join(", ")),
-    ] {
-        assert_eq!(
-            invalid(&index, &statement),
-            "query binds :root_id and :root_last only, and the statement names others",
-            "{statement}"
-        );
-    }
     // The two, as often as the statement names them.
     let last = i64::from(index.node(0).last_id);
     let got = sql(
@@ -740,4 +848,84 @@ fn p5_core_16_a_parameter_other_than_root_id_and_root_last_is_refused() {
             SqlValue::Integer(last)
         ]]
     );
+}
+
+/// `SQLite` gives `?1` the first parameter's place, and names a place by
+/// the parameter that takes it first: after `:root_id`, `?1` reads it, and
+/// its own name is nowhere in `SQLite`'s list. A `?`, numbered or not, is
+/// refused wherever it stands; where `SQLite` reads none, none is refused.
+#[test]
+fn p5_core_16_a_question_mark_is_refused_wherever_it_stands() {
+    let env = TestEnv::new();
+    let index = Index::open(&index(&env)).unwrap();
+    for (statement, name) in [
+        ("SELECT ?1, :root_id", "?1"),
+        ("SELECT :root_id, ?1", "?1"),
+        ("SELECT ?1, :root_last", "?1"),
+        ("SELECT :root_last, ?1", "?1"),
+        ("SELECT ?2, :root_id, :root_last", "?2"),
+        ("SELECT :root_id, :root_last, ?2", "?2"),
+        ("SELECT :root_id, :root_last, ?1 + ?2", "?1"),
+        ("SELECT :root_id, ?001", "?001"),
+        (
+            "SELECT count(*) FROM files WHERE id BETWEEN :root_id AND :root_last \
+             AND under(id, ?1)",
+            "?1",
+        ),
+    ] {
+        assert_eq!(
+            invalid(&index, statement),
+            format!("query binds :root_id and :root_last only, and {name} is not one of them"),
+            "{statement}"
+        );
+    }
+    for statement in [
+        "SELECT :root_id, '?1'",
+        "SELECT :root_id, '?1' AS \"?2\"",
+        "SELECT :root_id, [?1], `?2` FROM (SELECT 1 AS [?1], 2 AS `?2`)",
+        "SELECT :root_id -- ?1",
+        "SELECT :root_id /* ?1 */",
+        "SELECT :root_id /* ?1",
+    ] {
+        let got = sql(&index, &query(statement)).unwrap();
+        assert_eq!(got.rows[0][0], SqlValue::Integer(0), "{statement}");
+    }
+}
+
+/// Past `SQLite`'s own count: a `?` numbered outside 1 to 10 is named,
+/// where `SQLite` points at it; a statement whose parameters it numbers
+/// past 10 is told so in its words, since the parameter it stops at may be
+/// one of the two (`?10, :root_id`).
+#[test]
+fn p5_core_16_past_sqlite_s_count_a_number_is_named_and_the_count_said() {
+    let env = TestEnv::new();
+    let index = Index::open(&index(&env)).unwrap();
+    for (statement, name) in [
+        ("SELECT ?0", "?0"),
+        ("SELECT ?11", "?11"),
+        ("SELECT :root_id, :root_last, ?11", "?11"),
+        ("SELECT ?99999999999999999999", "?99999999999999999999"),
+    ] {
+        assert_eq!(
+            invalid(&index, statement),
+            format!("query binds :root_id and :root_last only, and {name} is not one of them"),
+            "{statement}"
+        );
+    }
+    let names = |n: usize| {
+        let names: Vec<String> = (0..n).map(|n| format!(":p{n}")).collect();
+        names.join(", ")
+    };
+    for statement in [
+        format!("SELECT {}", names(11)),
+        format!("SELECT {}", ["?"; 11].join(", ")),
+        format!("SELECT {}, :root_last", names(10)),
+        "SELECT ?10, :root_id".to_owned(),
+    ] {
+        assert_eq!(
+            invalid(&index, &statement),
+            "too many SQL variables: query binds :root_id and :root_last only",
+            "{statement}"
+        );
+    }
 }
