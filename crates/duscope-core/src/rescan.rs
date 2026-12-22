@@ -6,6 +6,9 @@
 //! passes, only what changed is read again ([`plan`], [`merge`]); else the
 //! whole tree is.
 
+use std::collections::BTreeMap;
+use std::path::Path;
+
 use duscope_walk::Attrs;
 use serde::{Deserialize, Serialize};
 
@@ -85,6 +88,91 @@ impl ScanOptions {
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).unwrap_or_default()
     }
+
+    /// The options and `baseline` in one object, as a scan records them.
+    pub fn to_json_with(&self, baseline: &Baseline) -> String {
+        let mut value = serde_json::to_value(self).unwrap_or_default();
+        if let (Some(map), Ok(serde_json::Value::Object(more))) =
+            (value.as_object_mut(), serde_json::to_value(baseline))
+        {
+            map.extend(more);
+        }
+        value.to_string()
+    }
+
+    /// The files the options name, absolute: `--exclude-from`'s,
+    /// `--ignore-from`'s and the cache rules'.
+    pub fn files(&self) -> impl Iterator<Item = &String> {
+        self.exclude_files
+            .iter()
+            .chain(&self.ignore_files)
+            .chain(&self.caches_extra)
+    }
+}
+
+/// What a rescan checks a saved scan against beside its options, which
+/// `scan_meta.options` records with them (P5-CORE-20). Each key is written
+/// where it is known, and a file without it reads as unknown.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Baseline {
+    /// When the last read of the whole tree started, Unix nanoseconds: the
+    /// scan's own start, or for an incremental rescan its saved scan's.
+    /// `--max-age` is measured from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_read_started_at: Option<i64>,
+    /// The status-change times, Unix nanoseconds, of the root and of each
+    /// directory above it up to its volume's root, the root first, read
+    /// before the scan's history mark (macOS). A directory renamed away and
+    /// back moves its own ctime and its parent's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_ctimes: Option<Vec<i64>>,
+    /// Each file the options name, by its absolute path, as it was before
+    /// the scan read it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub option_files: BTreeMap<String, FileStamp>,
+}
+
+/// A file's identity: replaced, or changed in place, it is another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStamp {
+    /// Its device.
+    pub dev: u64,
+    /// Its inode.
+    pub ino: u64,
+    /// Its status-change time, Unix nanoseconds, which no write, rename or
+    /// change of its times leaves alone.
+    pub ctime: i64,
+}
+
+impl FileStamp {
+    /// The stamp of the file at `path`, links followed as its read follows
+    /// them; `None` when it cannot be read.
+    pub fn of(path: &Path) -> Option<FileStamp> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path).ok()?;
+        Some(FileStamp {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            ctime: meta
+                .ctime()
+                .saturating_mul(1_000_000_000)
+                .saturating_add(meta.ctime_nsec()),
+        })
+    }
+}
+
+/// The stamps of `options`' files that can be read, by path.
+pub fn option_files(options: &ScanOptions) -> BTreeMap<String, FileStamp> {
+    options
+        .files()
+        .filter_map(|file| Some((file.clone(), FileStamp::of(Path::new(file))?)))
+        .collect()
+}
+
+/// What `index`'s scan recorded for the next rescan's checks: nothing a
+/// file without it, or with options that do not read, holds.
+pub fn baseline(index: &Index) -> Baseline {
+    serde_json::from_str(&index.meta().options).unwrap_or_default()
 }
 
 /// The options `index`'s scan was taken with, and the attributes it

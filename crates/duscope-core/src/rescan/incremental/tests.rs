@@ -2281,3 +2281,5 @@ proptest::proptest! {
         proptest::prop_assert_eq!(super::joined(&names), one_at_a_time);
     }
 }
+
+mod renames;

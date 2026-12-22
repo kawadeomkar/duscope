@@ -203,14 +203,15 @@ platform-tests:
     debug_tests=(
       macos::p5_core_01_macos_an_incremental_rescan_equals_a_full_scan_of_the_fixture_tree
       macos::p5_core_11_macos_an_incremental_rescan_equals_a_full_scan_with_a_file_held_open
+      macos::p5_core_20_macos_a_directory_renamed_away_and_back_is_read_again
     )
     cargo_test() { DUSCOPE_TEST_PLATFORM=1 cargo test --release --workspace --locked "$@"; }
     debug_test() { DUSCOPE_TEST_PLATFORM=1 cargo test -p duscope --test incremental --locked "$@"; }
-    # Each platform builds its own share of the lists: forty-nine in release and two in debug
+    # Each platform builds its own share of the lists: forty-nine in release and three in debug
     # on macOS, thirty-eight in release on Linux. A renamed test must not drop out unnoticed. A
     # build that fails says so (cargo's errors are above), not that the tests were not found.
     case "$(uname -s)" in
-      Darwin) expected=49 debug_expected=2 ;;
+      Darwin) expected=49 debug_expected=3 ;;
       *) expected=38 debug_expected=0 ;;
     esac
     listed=$(cargo_test --quiet -- --ignored --exact --list "${tests[@]}") \

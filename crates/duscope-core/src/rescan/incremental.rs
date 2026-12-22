@@ -1,10 +1,10 @@
 //! The incremental rescan (P5-CORE-01): a saved scan brought up to date
 //! from its volumes' `FSEvents` history instead of a full walk.
 //!
-//! [`plan`] runs the checks: the platform keeps a history, the saved scan
-//! is younger than `--max-age`, the options it would scan with are the ones
-//! it was taken with, each volume's history is one a rescan reuses (APFS,
-//! HFS+) and still answers from the scan's mark (its UUID, its event ids,
+//! [`plan`] runs the checks: the platform keeps a history, the tree was
+//! last read whole within `--max-age`, the options it would scan with are
+//! the ones it was taken with, each volume's history is one a rescan reuses
+//! (APFS) and still answers from the scan's mark (its UUID, its event ids,
 //! its logging, no lost events), and the directories the history reports
 //! are at most 15% of the scan's. A failed check is a [`Fallback`], which
 //! `rescan` turns into a full scan, or with `--incremental` into an error.
@@ -36,7 +36,12 @@
 //! directory the history reports, every one on the way down to them, their
 //! subdirectories, every one under a subtree the history says to read
 //! whole, and every one the saved scan does not hold or whose times no
-//! longer match its row. Every other directory is listed by its parent, so
+//! longer match its row. A directory whose ctime moved where its parent's
+//! entries changed is read whole: it may have been renamed away and back,
+//! and the history records what changed below it meanwhile under the other
+//! path. So is the whole tree where the root, or a directory above it, may
+//! have been (two directories next to each other on its path both changed,
+//! [`History::path_ctimes`]). Every other directory is listed by its parent, so
 //! its own entry is read fresh, and its contents are taken from the saved
 //! scan: its subtree's rows, read in id order, replace the walk's empty
 //! read. The arena that results is rolled up and written as any scan's is,
@@ -67,7 +72,7 @@ use duscope_walk::{
 };
 use rusqlite::{Connection, Row, Statement};
 
-use super::ScanOptions;
+use super::{Baseline, FileStamp, ScanOptions};
 use crate::CoreError;
 use crate::ancestry::Ancestry;
 use crate::index::Index;
@@ -162,8 +167,8 @@ pub enum Fallback {
     /// The history no longer reaches back to the scan, or cannot narrow it.
     HistoryGone,
     /// `FSEvents` logging is off on the volume (`.fseventsd/no_log`), or the
-    /// volume is one whose history is never reused (a network, FAT or exFAT
-    /// volume).
+    /// volume is one whose history is never reused (a network, FAT, exFAT or
+    /// HFS+ volume).
     FseventsDisabled,
     /// The options the rescan would scan with are not the scan's.
     OptionsChanged,
@@ -284,6 +289,14 @@ pub trait History {
     /// Whether the history of a volume of type `fs_type` may stand in for
     /// reading it again.
     fn reusable(&self, fs_type: &str) -> bool;
+    /// The status-change times of the directory `dir` and of each directory
+    /// above it up to its volume's root, `dir` first
+    /// ([`fsevents::path_ctimes`]); `None` where they cannot be read, as in a
+    /// scripted history.
+    fn path_ctimes(&self, dir: &Path) -> Option<Vec<i64>> {
+        let _ = dir;
+        None
+    }
 }
 
 /// The system's `FSEvents` history.
@@ -310,7 +323,11 @@ impl History for FsEvents {
     }
 
     fn reusable(&self, fs_type: &str) -> bool {
-        fsevents::reusable(fs_type)
+        fsevents::reusable(fs_type) && fsevents::exact_times(fs_type)
+    }
+
+    fn path_ctimes(&self, dir: &Path) -> Option<Vec<i64>> {
+        fsevents::path_ctimes(dir)
     }
 }
 
@@ -342,6 +359,11 @@ pub struct Plan {
     changes: Changes,
     reported: usize,
     volatile: usize,
+    /// When the saved scan's tree was last read whole.
+    full_read: i64,
+    /// The root's path's status-change times, read before `event_id` was
+    /// sampled ([`History::path_ctimes`]), for the new scan to record.
+    path_ctimes: Option<Vec<i64>>,
 }
 
 impl Plan {
@@ -365,6 +387,30 @@ impl Plan {
     pub fn volatile(&self) -> usize {
         self.volatile
     }
+
+    /// When the last read of the whole tree started, for the new scan to
+    /// record (`full_read_started_at`): the saved scan's, or `None` where
+    /// this rescan reads the whole tree itself.
+    #[must_use]
+    pub fn full_read_started_at(&self) -> Option<i64> {
+        (!self.changes.whole).then_some(self.full_read)
+    }
+
+    /// The root's path's status-change times, read before the history's
+    /// event id was sampled, for the new scan to record (`path_ctimes`): a
+    /// directory renamed after them is in the history the next rescan
+    /// replays.
+    #[must_use]
+    pub fn path_ctimes(&self) -> Option<&[i64]> {
+        self.path_ctimes.as_deref()
+    }
+
+    /// Whether the rescan reads the whole tree from disk: the root, or a
+    /// directory above it, may have been renamed away and back.
+    #[must_use]
+    pub fn reads_whole(&self) -> bool {
+        self.changes.whole
+    }
 }
 
 /// Runs the checks of an incremental rescan of `index`'s scan, and finds
@@ -381,23 +427,41 @@ pub fn plan(
     history: &dyn History,
     provider: &dyn Provider,
 ) -> Result<Plan, Stop> {
+    let root = index.root_path().to_owned();
+    // Read before the event id is sampled, for the new scan: a directory on
+    // the path renamed after them is in the history the next rescan
+    // replays.
+    let path_ctimes = history.path_ctimes(&root);
     // Sampled before any replay: whatever changes after it is the next
     // rescan's to read.
     let Some(event_id) = history.now() else {
         return Err(Stop::NoHistory);
     };
     let meta = index.meta();
-    let age = checks.now_ns.saturating_sub(meta.started_at);
+    let baseline = super::baseline(index);
+    // An incremental rescan takes what it does not read from its saved
+    // scan, which may be one too: --max-age bounds the time since the tree
+    // was last read whole, not since the last rescan.
+    let full_read = baseline.full_read_started_at.unwrap_or(meta.started_at);
+    let age = checks.now_ns.saturating_sub(full_read);
     if age > checks.max_age_ns {
-        return Err(Stop::fallback(
-            Fallback::IndexTooOld,
+        let detail = if full_read == meta.started_at {
             format!(
                 "saved scan {} is {} old, older than --max-age {}",
                 meta.scan_id,
                 days(age),
                 days(checks.max_age_ns)
-            ),
-        ));
+            )
+        } else {
+            format!(
+                "saved scan {} is a rescan of a tree last read whole {} ago, longer than \
+                 --max-age {}",
+                meta.scan_id,
+                days(age),
+                days(checks.max_age_ns)
+            )
+        };
+        return Err(Stop::fallback(Fallback::IndexTooOld, detail));
     }
     let (options, attrs) = super::options(index).map_err(Stop::Index)?;
     // FSEvents records no reads, so an incremental rescan keeps the access
@@ -416,7 +480,7 @@ pub fn plan(
             ),
         ));
     }
-    options_unchanged(index, &options, checks)?;
+    options_unchanged(index, &options, &baseline, checks)?;
     let saved = Saved::load(index).map_err(Stop::Index)?;
     // A root whose history can never be replayed says so before a replay is
     // weighed against the walk.
@@ -429,7 +493,6 @@ pub fn plan(
         Some(costs) => replay_limit(index, costs)?,
         None => REPLAY_TIMEOUT,
     };
-    let root = index.root_path().to_owned();
     // Listed before the replay: a file closed after this is in it.
     let open = provider.open_for_write(&root);
     let mut changes = Changes::default();
@@ -441,6 +504,24 @@ pub fn plan(
         checks.costs.is_some(),
         &mut changes,
     )?;
+    // A directory renamed away and back moves its own ctime and its
+    // parent's, and what changed below it meanwhile is recorded under the
+    // other path, beside the root's: where two directories next to each
+    // other on the path from the volume's root to the root both moved since
+    // the scan read their times, the root or a directory above it may have
+    // been, and the whole tree is read. Read after the replays, so that a
+    // rename they report is in place; a scan that recorded no times is not
+    // checked here (the replay's own check of the root stands).
+    if !changes.whole
+        && let Some(saved_path) = baseline.path_ctimes.as_deref()
+        && let Some(moved) = path_moved(saved_path, history.path_ctimes(&root).as_deref())
+    {
+        log::info!(
+            "{}: read whole: {moved}: one of them may have been renamed away and back",
+            root.display()
+        );
+        changes.whole = true;
+    }
     let reported = changes.count(&saved);
     let total = saved.dirs.len().max(1);
     if reported.saturating_mul(100) > total.saturating_mul(MOST_CHANGED_PERCENT) {
@@ -462,6 +543,8 @@ pub fn plan(
         changes,
         reported,
         volatile,
+        full_read,
+        path_ctimes,
     })
 }
 
@@ -589,10 +672,15 @@ fn days(ns: i64) -> String {
 }
 
 /// The options check: the scan was written by this duscope, takes no link
-/// out of its root, and the files its options name are as they were.
+/// out of its root, and the files its options name are the ones it read,
+/// unchanged: each has the device, inode and status-change time `baseline`
+/// recorded before the scan read it. A file replaced by another, older
+/// one, or written and given its old modification time back, has another
+/// inode or a later status-change time.
 fn options_unchanged(
     index: &Index,
     options: &ScanOptions,
+    baseline: &Baseline,
     checks: &Checks<'_>,
 ) -> Result<(), Stop> {
     let meta = index.meta();
@@ -615,17 +703,12 @@ fn options_unchanged(
              cover",
         ));
     }
-    let files = options
-        .exclude_files
-        .iter()
-        .chain(&options.ignore_files)
-        .chain(&options.caches_extra);
-    for file in files {
-        let changed = match std::fs::metadata(file) {
-            Ok(meta_now) => mtime_ns(&meta_now) > meta.started_at,
-            Err(_) => true,
-        };
-        if changed {
+    for file in options.files() {
+        let same = baseline
+            .option_files
+            .get(file)
+            .is_some_and(|saved| FileStamp::of(Path::new(file)).as_ref() == Some(saved));
+        if !same {
             return Err(Stop::fallback(
                 Fallback::OptionsChanged,
                 format!("{file}, which the scan's options name, changed since the scan"),
@@ -633,14 +716,6 @@ fn options_unchanged(
         }
     }
     Ok(())
-}
-
-/// A file's modification time, Unix nanoseconds.
-fn mtime_ns(meta: &std::fs::Metadata) -> i64 {
-    use std::os::unix::fs::MetadataExt;
-    meta.mtime()
-        .saturating_mul(1_000_000_000)
-        .saturating_add(meta.mtime_nsec())
 }
 
 /// Replays each entered volume's history, at the root and at each
@@ -727,25 +802,41 @@ fn replay(
             }
             // A change above the directory can be the directory itself
             // renamed, removed or replaced, which nothing below it records
-            // (DEV-122): it must still be the directory the scan read. Where
-            // the history reports its own entries changed, its ctime moved
-            // with them; the walk then reads it and each of its
-            // subdirectories, whose times must be the saved scan's for their
-            // contents to be taken from it, which another directory put in
-            // its place would not pass.
-            if replayed.ancestors_changed && !replayed.dirs.contains(&under) {
-                let same = stamp(&under).is_some_and(|(_, ctime)| ctime == point.ctime);
-                if !same {
-                    read_whole(
-                        changes,
-                        Fallback::PostCheckFailed,
-                        format!(
-                            "{} is not the directory the scan read: a directory above it changed, \
-                             and its ctime is not the scan's",
-                            under.display()
-                        ),
-                    )?;
-                }
+            // (DEV-122): where the history does not report its own entries
+            // changed, it must still be the directory the scan read.
+            if !replayed.ancestors_changed {
+                continue;
+            }
+            let moved = stamp(&under).is_none_or(|(_, ctime)| ctime != point.ctime);
+            if !moved {
+                continue;
+            }
+            if !replayed.dirs.contains(&under) {
+                read_whole(
+                    changes,
+                    Fallback::PostCheckFailed,
+                    format!(
+                        "{} is not the directory the scan read: a directory above it changed, \
+                         and its ctime is not the scan's",
+                        under.display()
+                    ),
+                )?;
+                continue;
+            }
+            // Where it reports them, its ctime moved with them, or with a
+            // rename away and back, which moves it too, and after which
+            // nothing below records what changed there meanwhile: under the
+            // other path, beside this one. So it is read whole, within the
+            // rescan.
+            log::info!(
+                "{}: read whole: a directory above it changed, and its own ctime moved: it may \
+                 have been renamed away and back",
+                under.display()
+            );
+            if at_root {
+                changes.whole = true;
+            } else {
+                changes.deep_saved.insert(point.id);
             }
         }
     }
@@ -847,6 +938,27 @@ fn lost(replayed: &Replay, under: &Path, bound: Option<Duration>) -> Option<(Fal
     None
 }
 
+/// Where two directories next to each other on the root's path both moved
+/// since the scan: `saved` holds their ctimes as the scan read them, `now`
+/// as they are, the root first. Words for the pair, or `None` where no two
+/// did; times that cannot be read now, or a path of another length, count
+/// as moved.
+fn path_moved(saved: &[i64], now: Option<&[i64]>) -> Option<String> {
+    let Some(now) = now.filter(|now| now.len() == saved.len()) else {
+        return Some("its path's times cannot be compared with the scan's".to_owned());
+    };
+    let moved: Vec<bool> = saved.iter().zip(now).map(|(a, b)| a != b).collect();
+    let below = moved.windows(2).position(|pair| pair[0] && pair[1])?;
+    Some(match below {
+        0 => "it and its parent both changed since the scan".to_owned(),
+        _ => format!(
+            "the directories {} and {} levels above it both changed since the scan",
+            below + 1,
+            below
+        ),
+    })
+}
+
 /// The modification and status-change times of the directory at `path`,
 /// read as the walk reads them; `None` when it cannot be read.
 fn stamp(path: &Path) -> Option<(i64, i64)> {
@@ -926,6 +1038,11 @@ struct Changes {
     /// The id ranges of `deep_saved`'s subtrees (`id..=last_id`), merged
     /// where they meet, in order.
     deep_ranges: Vec<(u32, u32)>,
+    /// The whole tree is read from disk, nothing taken from the saved scan:
+    /// the root, or a directory above it, may have been renamed away and
+    /// back, and what changed below it meanwhile is recorded under another
+    /// path.
+    whole: bool,
 }
 
 impl Changes {
@@ -1382,7 +1499,10 @@ pub fn merge(
     let pruning = Pruning {
         inner: provider,
         plan,
-        decisions: Mutex::new(HashMap::from([(root.to_owned(), Decision::Read(Some(0)))])),
+        decisions: Mutex::new(HashMap::from([(
+            root.to_owned(),
+            Decision::Read((!plan.changes.whole).then_some(0)),
+        )])),
         reading: Mutex::new(HashMap::new()),
         grafts: Mutex::new(Vec::new()),
         reads: AtomicU64::new(0),
@@ -1437,8 +1557,10 @@ pub fn merge(
     // count of them by directory: they are counted as the saved scan
     // counted them. The directories are counted as the merged tree holds
     // them, the walk's and the saved scan's alike, each once (the tap sees
-    // both).
-    summary.excluded = plan.saved.excluded_files + tap.excluded_dirs;
+    // both). A walk of the whole tree counted both itself.
+    if !plan.changes.whole {
+        summary.excluded = plan.saved.excluded_files + tap.excluded_dirs;
+    }
     summary.clones_unavailable |= plan.saved.clones_unavailable && counts.entries > 0;
     Ok(Merged {
         summary,
@@ -1542,6 +1664,15 @@ impl Plan {
             return read;
         };
         let rel = join(&parent_rel, entry.name.as_bytes());
+        // Renamed away and back, a directory keeps its times but its
+        // ctime, and what changed below it meanwhile is recorded under the
+        // other path: its parent's entries changed, and its ctime moved. Its
+        // own entries changed, or its attributes, move its ctime too, which
+        // its times alone cannot tell from a rename: either way, where its
+        // parent's entries changed, it is read whole.
+        if entry.ctime_ns != saved.ctime && self.changes.changed.contains(&parent_rel) {
+            return Decision::Read(None);
+        }
         if self.changes.reads(&parent_rel, &rel, saved.id) || !self.saved.entered(saved) {
             return read;
         }

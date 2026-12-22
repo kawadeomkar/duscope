@@ -29,6 +29,7 @@ use duscope_core::envelope::TopEntry;
 use duscope_core::index::index_path;
 use duscope_core::interchange::import::{self, ImportFormat, Origin};
 use duscope_core::query::clock;
+use duscope_core::rescan::Baseline;
 use duscope_core::rollup::roll_up;
 use duscope_walk::WalkSummary;
 
@@ -117,6 +118,8 @@ pub fn run(args: &ImportArgs, index_dir: Option<&Path>, output: &Output) -> Resu
         source: imported.format.source(),
         full_disk_access_missing: false,
         stop,
+        // A tree another tool read: nothing for a rescan to check against.
+        baseline: Baseline::default(),
     };
     let id = scan::scan_id(&scanned)?;
     let fresh = Source::Fresh {

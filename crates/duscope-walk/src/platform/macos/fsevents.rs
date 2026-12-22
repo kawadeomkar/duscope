@@ -379,6 +379,41 @@ pub(super) fn locate(under: &Path) -> io::Result<Place> {
     })
 }
 
+/// The status-change times of the directory `dir` and of each directory
+/// above it up to its volume's root, `dir` first, read at the paths
+/// `FSEvents` spells (without firmlinks: `/usr/local` is the Data volume's
+/// `usr/local`, whose parent is the Data volume's `usr`, not the system
+/// volume's `/usr`). `None` when one cannot be read.
+pub(in crate::platform) fn path_ctimes(dir: &Path) -> Option<Vec<i64>> {
+    use std::os::unix::fs::MetadataExt;
+
+    let place = locate(dir).ok()?;
+    let path = ffi::nofirmlink_path(open_dir(dir).ok()?.as_fd()).ok()?;
+    let depth = if place.watched.is_empty() {
+        0
+    } else {
+        place.watched.iter().filter(|&&c| c == b'/').count() + 1
+    };
+    let mut ctimes = Vec::with_capacity(depth + 1);
+    let mut at: &[u8] = &path;
+    for level in 0..=depth {
+        let meta = fs::symlink_metadata(Path::new(OsStr::from_bytes(at))).ok()?;
+        if !meta.is_dir() {
+            return None;
+        }
+        ctimes.push(
+            meta.ctime()
+                .saturating_mul(1_000_000_000)
+                .saturating_add(meta.ctime_nsec()),
+        );
+        if level < depth {
+            let slash = at.iter().rposition(|&c| c == b'/')?;
+            at = if slash == 0 { b"/" } else { &at[..slash] };
+        }
+    }
+    Some(ctimes)
+}
+
 /// The directory at `path`, opened to ask about it: `O_DIRECTORY`, so that
 /// anything else fails (`ENOTDIR`) unopened, as a FIFO put where a saved
 /// scan's root was, which a plain open would wait on for a writer; and

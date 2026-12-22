@@ -952,3 +952,44 @@ fn p5_walk_01_macos_a_remount_since_the_mark_voids_a_replay_below_the_root() {
     }
     drop(detach);
 }
+
+/// P5-CORE-20: the ctimes a rescan checks the root's path with are those
+/// of the directories `FSEvents` spells, the volume's own: the root first,
+/// then each directory above it up to the volume's root, through no
+/// firmlink. A directory renamed away and back moves its own and its
+/// parent's.
+#[test]
+fn p5_core_20_macos_path_ctimes_follow_the_volume_s_own_path() {
+    let ctime = |path: &Path| {
+        let meta = fs::symlink_metadata(path).unwrap();
+        meta.ctime() * 1_000_000_000 + meta.ctime_nsec()
+    };
+    let env = TestEnv::new();
+    let base = fs::canonicalize(env.tmp_dir()).unwrap();
+    let root = base.join("up/tree");
+    fs::create_dir_all(&root).unwrap();
+    let place = locate(&root).unwrap();
+    let depth = place.watched.split(|&c| c == b'/').count();
+    let before = super::path_ctimes(&root).unwrap();
+    assert_eq!(before.len(), depth + 1, "the root and each directory above it");
+    assert_eq!(before[0], ctime(&root));
+    assert_eq!(before[1], ctime(&base.join("up")));
+    assert_eq!(before[2], ctime(&base));
+    std::thread::sleep(Duration::from_millis(20));
+    fs::rename(base.join("up"), base.join("up2")).unwrap();
+    fs::rename(base.join("up2"), base.join("up")).unwrap();
+    let after = super::path_ctimes(&root).unwrap();
+    assert_eq!(after[0], before[0], "the root itself was not renamed");
+    assert_ne!(after[1], before[1], "up was");
+    assert_ne!(after[2], before[2], "and its parent's entries changed");
+    // Above the test's own directory, other tests make and remove theirs.
+    assert_eq!(after.len(), before.len());
+    // Through a firmlink: /usr/local is the Data volume's, whose parent is
+    // the Data volume's usr, not the system volume's /usr.
+    let local = Path::new("/usr/local");
+    if local.is_dir() {
+        let path = super::path_ctimes(local).unwrap();
+        assert_eq!(path.len(), 3, "usr/local, usr, the Data volume's root");
+        assert_eq!(path[1], ctime(Path::new("/System/Volumes/Data/usr")));
+    }
+}
