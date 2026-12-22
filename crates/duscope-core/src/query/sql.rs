@@ -9,10 +9,11 @@
 //! `SELECT`, reads of the index's own tables ([`TABLES`]) and the functions
 //! of [`FUNCTIONS`], and denies the rest: writes, `ATTACH`, `PRAGMA`,
 //! transactions, other tables, views and triggers. The statement must be
-//! one, and read-only (`sqlite3_stmt_readonly`). It runs wrapped as
-//! `SELECT * FROM (…) LIMIT n + 1`, n being its rows' limit: 25 for a
-//! statement without a `LIMIT` of its own, `--max-rows` (10,000 at most)
-//! for one with, so that a row past n says the answer was truncated.
+//! one, of 100,000 bytes at most, and read-only (`sqlite3_stmt_readonly`).
+//! It runs wrapped as `SELECT * FROM (…) LIMIT n + 1`, n being its rows'
+//! limit: 25 for a statement without a `LIMIT` of its own, `--max-rows`
+//! (10,000 at most) for one with, so that a row past n says the answer was
+//! truncated.
 //!
 //! Its answer comes by `--timeout`, or a moment after: a progress handler
 //! stops it at the deadline wherever its program loops, the functions whose
@@ -27,7 +28,8 @@
 //! `human_size(bytes)` a size as tables show it (`412.3 GiB`), and
 //! `under(id, root_id)` whether an entry is `root_id` or below it.
 //! `:root_id` and `:root_last` name the entry the verb was asked about and
-//! the last id below it.
+//! the last id below it; a statement that names another parameter, which
+//! would read NULL, is refused.
 //!
 //! In an MCP tool call confined to roots none of which is `/`
 //! (`crate::live::anything_outside`), a statement reads no `scan_meta`
@@ -96,6 +98,42 @@ const VALUE_BYTES: usize = 1_000_000;
 
 /// The bytes a `LIKE` or `GLOB` pattern may have.
 const PATTERN_BYTES: usize = 1_000;
+
+/// The bytes a statement may have.
+const STATEMENT_BYTES: usize = 100_000;
+
+/// The bytes the wrapper ([`wrap`]) adds to a statement, its limit's digits
+/// included: `SQLite`'s limit on a statement's length leaves them room
+/// beside [`STATEMENT_BYTES`], which the statement's own bytes are held to
+/// before `SQLite` sees it.
+const WRAPPER_BYTES: usize = 64;
+
+/// The parameters a statement may name, bound to the entry the verb was
+/// asked about and the last id below it. Another would read NULL.
+const PARAMETERS: [&str; 2] = [":root_id", ":root_last"];
+
+/// The words `SQLite` starts its message with when a statement passes one of
+/// its limits, the sandbox's ([`LIMITS`]) or its own: result columns and
+/// `ORDER BY` or `GROUP BY` terms, compound terms, a function's arguments,
+/// an expression's depth, subqueries nested (and the tables and subqueries
+/// of the copies of common table expressions a statement names, 100 in
+/// all), the parser's depth, 64 tables in a join, 200 in a `FROM`. A
+/// statement's own text comes only after them, as a function's name does;
+/// matched anywhere, a name like `"too many"` would read as a limit.
+const LIMIT_WORDS: [&str; 8] = [
+    "too many columns ",
+    "too many terms in ",
+    "too many arguments on function ",
+    "Expression tree is too large ",
+    "VIEWs and/or subqueries nested too deep",
+    "Recursion limit",
+    "at most 64 tables in a join",
+    "too many FROM clause terms",
+];
+
+/// `SQLite`'s words for a statement that names more parameters, or a higher
+/// number, than its limit: always ones that [`PARAMETERS`] does not have.
+const PARAMETER_WORDS: [&str; 2] = ["too many SQL variables", "variable number must be between "];
 
 /// Virtual-machine steps between looks at the clock.
 const PROGRESS_OPS: i32 = 1_000;
@@ -211,14 +249,19 @@ pub const FUNCTIONS: &[&str] = &[
     "under",
 ];
 
-/// `SQLite`'s limits for the statement: a value, a statement, its columns,
-/// its expressions' depth, its compound terms, its program, a function's
-/// arguments, attached databases, a LIKE pattern, parameters, triggers,
-/// worker threads.
+/// `SQLite`'s limits for the statement: a value, a statement and its
+/// wrapper, its columns, its expressions' depth, its compound terms, its
+/// program, a function's arguments, attached databases, a LIKE pattern,
+/// parameters, triggers, worker threads. The program's 50,000 instructions
+/// are the room `SQLite` may grow it to, by doubling: a program of 39,000
+/// runs, and one of 50,500 does not (`p5_core_16_a_program_past_its_limit_…`).
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 const LIMITS: [(Limit, i32); 12] = [
     (Limit::SQLITE_LIMIT_LENGTH, VALUE_BYTES as i32),
-    (Limit::SQLITE_LIMIT_SQL_LENGTH, 100_000),
+    (
+        Limit::SQLITE_LIMIT_SQL_LENGTH,
+        (STATEMENT_BYTES + WRAPPER_BYTES) as i32,
+    ),
     (Limit::SQLITE_LIMIT_COLUMN, 100),
     (Limit::SQLITE_LIMIT_EXPR_DEPTH, 100),
     (Limit::SQLITE_LIMIT_COMPOUND_SELECT, 20),
@@ -316,6 +359,10 @@ fn rows(
     deadline: Instant,
     hide_meta: bool,
 ) -> Result<SqlResult, CoreError> {
+    // Its own bytes, before SQLite sees them with the wrapper's.
+    if q.sql.len() > STATEMENT_BYTES {
+        return Err(statement_too_long());
+    }
     let (body, limited) = statement(q.sql);
     let limit = limit(limited, q.max_rows);
     let (mut db, reader) = sandbox(file, scan, deadline)?;
@@ -330,25 +377,28 @@ fn rows(
     .map_err(|e| setup(file, &e))?;
     db.progress_handler(PROGRESS_OPS, Some(move || Instant::now() >= deadline))
         .map_err(|e| setup(file, &e))?;
-    let fail = |e: rusqlite::Error| failure(&e, &refused, q.timeout);
-    // The statement alone first: one, and read-only.
+    let compiling = |e: rusqlite::Error| failure(&e, &refused, q.timeout, Stage::Compile);
+    let fail = |e: rusqlite::Error| failure(&e, &refused, q.timeout, Stage::Run);
+    // The statement alone first: one, read-only, and with no parameter but
+    // the two.
     let empty =
         || CoreError::SqlInvalid("the statement is empty: give query one SELECT".to_owned());
-    let alone = one(&db, q.sql).map_err(fail)?.ok_or_else(empty)?;
+    let alone = one(&db, q.sql).map_err(compiling)?.ok_or_else(empty)?;
     if !alone.readonly() {
         return Err(CoreError::SqlDenied(
             "query runs a statement that reads, and this one writes".to_owned(),
         ));
     }
+    if let Some(name) = unbound(&alone) {
+        return Err(not_bound(name));
+    }
     // The statement's own names: the wrapper's `*` would rename a second
     // `id` to `id:1`.
     let columns: Vec<String> = alone.column_names().map(str::to_owned).collect();
     drop(alone);
-    // A line of its own each side, so that a comment at the statement's
-    // end ends before the wrapper's parenthesis.
-    let wrapped = format!("SELECT * FROM (\n{body}\n) LIMIT {}", limit + 1);
-    let mut stmt = one(&db, &wrapped).map_err(fail)?.ok_or_else(empty)?;
-    for (name, value) in [(":root_id", q.root_id), (":root_last", root_last)] {
+    let wrapped = wrap(body, limit);
+    let mut stmt = one(&db, &wrapped).map_err(compiling)?.ok_or_else(empty)?;
+    for (name, value) in PARAMETERS.into_iter().zip([q.root_id, root_last]) {
         if let Some(at) = stmt.parameter_index(name).map_err(fail)? {
             stmt.raw_bind_parameter(at, value).map_err(fail)?;
         }
@@ -432,6 +482,38 @@ fn limit(limited: bool, max_rows: usize) -> usize {
     }
 }
 
+/// `body` as the sandbox runs it, returning a row past `limit` if it has
+/// one. A line of its own each side, so that a comment at the statement's
+/// end ends before the wrapper's parenthesis.
+fn wrap(body: &str, limit: usize) -> String {
+    format!("SELECT * FROM (\n{body}\n) LIMIT {}", limit + 1)
+}
+
+/// The first parameter `stmt` names that is not one of [`PARAMETERS`]: one
+/// with a name first (`?7` leaves the places before it without one), then
+/// a `?` without.
+fn unbound<'s>(stmt: &'s Statement<'_>) -> Option<&'s str> {
+    let names: Vec<Option<&str>> = (1..=stmt.parameter_count())
+        .map(|at| stmt.parameter_name(at))
+        .collect();
+    let other = names
+        .iter()
+        .flatten()
+        .find(|name| !PARAMETERS.contains(name));
+    other
+        .copied()
+        .or_else(|| names.contains(&None).then_some("?"))
+}
+
+/// The usage error of a statement that names `name`, a parameter `query`
+/// does not bind.
+fn not_bound(name: &str) -> CoreError {
+    CoreError::SqlInvalid(format!(
+        "query binds {} and {} only, and {name} is not one of them",
+        PARAMETERS[0], PARAMETERS[1]
+    ))
+}
+
 /// `sql_denied` for an answer past [`ANSWER_BYTES`].
 fn too_long() -> CoreError {
     CoreError::SqlDenied(format!(
@@ -447,6 +529,27 @@ fn memory() -> CoreError {
         "the statement needed more than the {} MiB of memory query allows",
         HEAP_LIMIT >> 20
     ))
+}
+
+/// `sql_denied` for a statement past [`STATEMENT_BYTES`].
+fn statement_too_long() -> CoreError {
+    CoreError::SqlDenied(format!(
+        "the statement passed the {STATEMENT_BYTES} bytes query allows"
+    ))
+}
+
+/// `sql_denied` for a statement `SQLite` ran out of room compiling: its
+/// program passed its limit, or the memory did. `SQLite` says "out of
+/// memory" for either, and either can come first: a long `IN` list fails at
+/// the program's limit with little memory in use, and a common table
+/// expression that holds one, named 97 times, fails at the heap limit as
+/// `SQLite` copies it, before any instruction is written.
+fn program() -> CoreError {
+    CoreError::SqlDenied(
+        "the statement compiles to a longer program, or takes more memory to compile, than \
+         query allows"
+            .to_owned(),
+    )
 }
 
 /// The index the functions read through, shared by them.
@@ -824,11 +927,25 @@ fn setup(file: &Path, e: &rusqlite::Error) -> CoreError {
     }
 }
 
-/// The error a statement's failure is: `sql_denied` for what the sandbox
-/// refused (the authorizer, a limit, the memory, a function it does not
-/// have, a second statement), `sql_timeout` past the deadline, and a usage
-/// error for what `SQLite` cannot prepare.
-fn failure(e: &rusqlite::Error, refused: &Mutex<Option<String>>, timeout: Duration) -> CoreError {
+/// Where a statement failed: as `SQLite` compiled it, or as it ran.
+#[derive(Debug, Clone, Copy)]
+enum Stage {
+    Compile,
+    Run,
+}
+
+/// The error a statement's failure is, `stage` where it failed:
+/// `sql_denied` for what the sandbox refused (the authorizer, a limit of
+/// its own or of `SQLite`'s, the memory, a function it does not have, a
+/// second statement), each limit named; `sql_timeout` past the deadline;
+/// and a usage error for what `SQLite` cannot prepare, a parameter `query`
+/// does not bind among it.
+fn failure(
+    e: &rusqlite::Error,
+    refused: &Mutex<Option<String>>,
+    timeout: Duration,
+    stage: Stage,
+) -> CoreError {
     let (code, message) = match e {
         rusqlite::Error::SqliteFailure(error, message) => (Some(error.code), message.clone()),
         rusqlite::Error::SqlInputError { error, msg, .. } => (Some(error.code), Some(msg.clone())),
@@ -849,25 +966,33 @@ fn failure(e: &rusqlite::Error, refused: &Mutex<Option<String>>, timeout: Durati
     {
         return CoreError::SqlDenied(why);
     }
+    let starts = |words: &[&str]| words.iter().any(|w| message.starts_with(w));
     match code {
         Some(ErrorCode::AuthorizationForStatementDenied) => CoreError::SqlDenied(message),
         Some(ErrorCode::OperationInterrupted) => timed_out(Unanswered::Ran, timeout),
-        Some(ErrorCode::OutOfMemory) => memory(),
+        // The program's limit is SQLite's "out of memory" too.
+        Some(ErrorCode::OutOfMemory) => match stage {
+            Stage::Compile => program(),
+            Stage::Run => memory(),
+        },
+        // SQLite's own check of the length, which the statement's bytes,
+        // checked first, and the wrapper's room leave unreached.
+        Some(ErrorCode::TooBig) if message == "statement too long" => statement_too_long(),
         Some(ErrorCode::TooBig) => CoreError::SqlDenied(format!(
             "a value passed the {VALUE_BYTES} bytes query allows"
+        )),
+        // `like` and `glob` are duscope's, and say it in SQLite's words.
+        _ if message == "LIKE or GLOB pattern too complex" => CoreError::SqlDenied(format!(
+            "a LIKE or GLOB pattern passed the {PATTERN_BYTES} bytes query allows"
+        )),
+        _ if starts(&PARAMETER_WORDS) => CoreError::SqlInvalid(format!(
+            "query binds {} and {} only, and the statement names others",
+            PARAMETERS[0], PARAMETERS[1]
         )),
         _ if message.starts_with("no such function") => CoreError::SqlDenied(format!(
             "{message}: query allows SQLite's core, date and JSON functions and duscope's"
         )),
-        // The limits' own words: "too many columns", "Expression tree is
-        // too large", "too many terms in compound SELECT", the parser's
-        // "Recursion limit".
-        _ if ["too many", "too large", "recursion limit", "stack overflow"]
-            .iter()
-            .any(|words| message.to_ascii_lowercase().contains(words)) =>
-        {
-            CoreError::SqlDenied(message)
-        }
+        _ if starts(&LIMIT_WORDS) => CoreError::SqlDenied(message),
         _ => CoreError::SqlInvalid(message),
     }
 }
