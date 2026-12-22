@@ -1,0 +1,5 @@
+### Fixed
+
+- `scan --exclude '{build,dist}/'` left out neither `build` nor `dist`, and said nothing: a pattern ending in `/` is matched as a gitignore line, where a `{` is itself, so it left out only a directory named `{build,dist}`. A pattern ending in `/` that holds a `{` no `\` escapes now fails with `usage` (exit 2), from `--exclude`, an `--exclude-from` file and the configuration's `[excludes]` alike, and so does a `rescan` of a saved scan taken with one. Give each alternative as a pattern of its own (`build/` and `dist/`), or write `\{` for the character.
+- An `--exclude` value or an `[excludes]` pattern ending in `/` that held a line feed became more than one pattern, so that `zz/` followed by `!keep/` on a line of its own took back the `keep/` an `--ignore-from` file left out, and a first line without a `/` left out files as well. Such a pattern now fails with `usage` (exit 2).
+- `--help` and the manual page said that `--exclude` and `--exclude-from` leave out directories; they leave out the files they match as well. They now say what a pattern matches, and `docs/rules.md` gives the syntax of each kind.
