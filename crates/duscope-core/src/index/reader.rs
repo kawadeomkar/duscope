@@ -426,6 +426,9 @@ pub struct Index {
     last_miss: std::cell::Cell<Option<u32>>,
     /// The first read that failed after the file opened.
     failed: RefCell<Option<String>>,
+    /// The directories whose subtrees' rows have been held to the layout
+    /// ([`Index::hold_subtree`]).
+    held_subtrees: RefCell<Vec<u32>>,
     /// The steps each statement may take.
     budget: Arc<Budget>,
     /// How a second connection to the scan is opened ([`Index::again`],
@@ -567,7 +570,7 @@ impl Index {
             _ => Attrs::Basic,
         };
         let len = entry_count(&db, meta.int("n_entries")).map_err(corrupt)?;
-        let root_bytes = meta.bytes("root");
+        let root_bytes = held_root(meta.bytes("root")).map_err(corrupt)?;
         let read = ScanMeta {
             scan_id,
             root: root_bytes.clone(),
@@ -613,6 +616,7 @@ impl Index {
             misses: RefCell::new(HashMap::new()),
             last_miss: std::cell::Cell::new(None),
             failed: RefCell::new(None),
+            held_subtrees: RefCell::new(Vec::new()),
             budget,
             reopen: Reopen {
                 deadline: opening.deadline,
@@ -1187,6 +1191,152 @@ impl Index {
         self.fail(&misplaced(table, id, what));
     }
 
+    /// Holds the rows of `dirs` in the subtree of directory `base`, below
+    /// the root, to the layout, once for each `base`: each one's parent in
+    /// the subtree and its own subtree inside it, each after its parent's
+    /// files, and the subtrees of each directory's subdirectories filling
+    /// its ids after its files, in order. A verb asked about the directory
+    /// reads its ids as one range, by SQL, and builds its entries' paths
+    /// from their parents: a row of the range that lies outside it (a
+    /// directory whose `last_id` takes in its later siblings) would have
+    /// the verb count those siblings' files as the directory's, under
+    /// paths that name no entry. The first row that does not hold is the
+    /// failed read ([`Index::failure`]), worded as a walk of the tree words
+    /// it. One pass over the subtree's rows of `dirs`, in id order; what it
+    /// holds at once is the subtree's depth.
+    pub(crate) fn hold_subtree(&self, base: u32) {
+        if base == 0 || self.failed() || self.held_subtrees.borrow().contains(&base) {
+            return;
+        }
+        let node = self.node(base);
+        if !node.is_dir() || self.failed() {
+            return;
+        }
+        match self.subtree_rows(base, node.files_end, node.last_id) {
+            Ok(()) => self.held_subtrees.borrow_mut().push(base),
+            Err(e) => self.fail(&e),
+        }
+    }
+
+    /// [`Index::hold_subtree`], for a reader that fails where it does: the
+    /// rows' failure as [`CoreError::IndexCorrupt`]. A read that failed
+    /// before is left to the reader that made it.
+    pub(crate) fn held_subtree(&self, base: u32) -> Result<(), CoreError> {
+        if self.failed() {
+            return Ok(());
+        }
+        self.hold_subtree(base);
+        match self.failure() {
+            Some(message) => Err(CoreError::IndexCorrupt {
+                file: self.path.display().to_string(),
+                message,
+                budget_cut: self.budget_cut(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Index::hold_subtree`]'s pass over the subtree of directory `base`,
+    /// whose own files end at `files_end` and subtree at `last`.
+    fn subtree_rows(&self, base: u32, files_end: u32, last: u32) -> rusqlite::Result<()> {
+        /// A directory the pass is inside: its id, `files_end` and
+        /// `last_id`, and the id its next subdirectory must start at.
+        struct Open {
+            id: u32,
+            files_end: u32,
+            last: u32,
+            next: u64,
+        }
+        let unfilled = |o: &Open| {
+            misplaced(
+                "dirs",
+                o.id,
+                &format!(
+                    "the subtrees of its subdirectories do not fill its ids from files_end + 1 \
+                     to last_id (files_end {}, last_id {})",
+                    o.files_end, o.last
+                ),
+            )
+        };
+        let close = |o: Open| {
+            if o.next == u64::from(o.last) + 1 {
+                Ok(())
+            } else {
+                Err(unfilled(&o))
+            }
+        };
+        let mut open = vec![Open {
+            id: base,
+            files_end,
+            last,
+            next: u64::from(files_end) + 1,
+        }];
+        let mut stmt = self.db.prepare(
+            "SELECT id, parent_id, files_end, last_id FROM dirs \
+             WHERE id BETWEEN ?1 AND ?2 ORDER BY id",
+        )?;
+        let mut rows = stmt.query([base.saturating_add(1), last])?;
+        while let Some(row) = rows.next()? {
+            let (id, parent, end, sub_last): (u32, Option<u32>, u32, u32) =
+                (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
+            dir_ids(id, parent, end, sub_last, self.len)?;
+            // `dir_ids` holds the parent of every row but the root's.
+            let parent = parent.unwrap_or(0);
+            while open.len() > 1 && open.last().is_some_and(|o| o.last < id) {
+                if let Some(o) = open.pop() {
+                    close(o)?;
+                }
+            }
+            let Some(top) = open.last_mut() else { break };
+            if parent < base || sub_last > last {
+                return Err(misplaced(
+                    "dirs",
+                    id,
+                    &format!(
+                        "its parent_id {parent} and last_id {sub_last} put it outside the \
+                         subtree of the entry {base}, which ends at {last}"
+                    ),
+                ));
+            }
+            if parent != top.id {
+                return Err(misplaced(
+                    "dirs",
+                    top.id,
+                    &format!(
+                        "its last_id takes in id {id} as a directory, which is not a directory \
+                         whose parent_id is {}",
+                        top.id
+                    ),
+                ));
+            }
+            if id <= top.files_end {
+                return Err(misplaced(
+                    "dirs",
+                    top.id,
+                    &format!(
+                        "its files_end takes in id {id} as a file, which is not a file whose \
+                         parent_id is {}",
+                        top.id
+                    ),
+                ));
+            }
+            if u64::from(id) != top.next || sub_last > top.last {
+                return Err(unfilled(top));
+            }
+            top.next = u64::from(sub_last) + 1;
+            open.push(Open {
+                id,
+                files_end: end,
+                last: sub_last,
+                next: u64::from(end) + 1,
+            });
+        }
+        while let Some(o) = open.pop() {
+            close(o)?;
+        }
+        Ok(())
+    }
+
     /// Keeps the first failed read.
     fn fail(&self, e: &rusqlite::Error) {
         let mut failed = self.failed.borrow_mut();
@@ -1525,6 +1675,7 @@ impl TreeView for Index {
     /// From `dirs.dev`: a directory on another device than its parent's.
     /// A file is its own one root, on its directory's device.
     fn volume_roots(&self, dir: u32) -> Vec<crate::query::VolumeRoot> {
+        self.hold_subtree(dir);
         let node = self.node(dir);
         if !node.is_dir() {
             return crate::query::file_root(&node, self.dir_dev(node.parent))
@@ -1561,6 +1712,7 @@ impl TreeView for Index {
     /// From `dirs.flags`: the directories flagged `subvolume` (bit 7).
     fn subvolume_roots(&self, dir: u32) -> Vec<crate::query::VolumeRoot> {
         const _: () = assert!(Flags::SUBVOLUME.bits() == 128);
+        self.hold_subtree(dir);
         let last = self.node(dir).last_id;
         let read = || -> rusqlite::Result<Vec<crate::query::VolumeRoot>> {
             let mut kept = self.kept("dirs");
@@ -1591,6 +1743,7 @@ impl TreeView for Index {
     /// spells as it is.
     fn automount_points(&self, dir: u32) -> u64 {
         const _: () = assert!(AUTOMOUNT == 16384);
+        self.hold_subtree(dir);
         let last = self.node(dir).last_id;
         self.db
             .query_row(
@@ -1611,6 +1764,7 @@ impl TreeView for Index {
     /// spells as it is; a later link of a dataless file counts once.
     fn dataless(&self, dir: u32) -> Dataless {
         const _: () = assert!(Flags::DATALESS.bits() == 4);
+        self.hold_subtree(dir);
         let last = self.node(dir).last_id;
         self.db
             .query_row(
@@ -2006,13 +2160,22 @@ fn dir_from_row(id: u32, row: &Row<'_>, len: u32) -> rusqlite::Result<Node> {
 
 /// A non-directory's node from its `files` row and its parent's depth, as
 /// [`Index::read_block`] selects them (`id` first); a row whose parent is
-/// not before it fails, as a directory's does ([`dir_ids`]).
+/// not before it fails, as a directory's does ([`dir_ids`]), and so does a
+/// row of kind `dir`: `files` holds no directory, and a node read as one
+/// would be listed, sized and walked as a directory with no row of `dirs`.
 fn file_from_row(id: u32, row: &Row<'_>) -> rusqlite::Result<Node> {
     let flags: u32 = row.get(12)?;
     let kind: String = row.get(11)?;
     let parent_depth: Option<u32> = row.get(13)?;
     let parent: u32 = row.get(1)?;
     file_ids(id, parent)?;
+    if kind == "dir" {
+        return Err(misplaced(
+            "files",
+            id,
+            "its kind is dir, and files holds no directory",
+        ));
+    }
     Ok(Node {
         id,
         parent,
@@ -2025,7 +2188,6 @@ fn file_from_row(id: u32, row: &Row<'_>) -> rusqlite::Result<Node> {
         },
         kind: match kind.as_str() {
             "file" => Kind::File,
-            "dir" => Kind::Dir,
             "symlink" => Kind::Symlink,
             _ => Kind::Unknown,
         },
@@ -2109,16 +2271,28 @@ pub(crate) fn misplaced(table: &str, id: u32, what: &str) -> rusqlite::Error {
 }
 
 /// `name`, entry `id`'s in `table` (`dirs` or `files`), refused past
-/// [`NAME_BYTES`]; the root's row (id 0) holds the root's whole path, held
-/// by [`NAME_LENGTH`] alone.
+/// [`NAME_BYTES`] or when it is no name a directory lists ([`not_a_name`]);
+/// the root's row (id 0) holds the root's whole path, held by
+/// [`NAME_LENGTH`] alone and, when the index is opened, by `Index::open`.
 pub(crate) fn name_of(table: &str, id: u32, name: Vec<u8>) -> rusqlite::Result<Vec<u8>> {
     name_fits(table, id, &name)?;
     Ok(name)
 }
 
-/// Whether `name`, entry `id`'s in `table`, fits [`NAME_BYTES`], as
-/// [`name_of`] holds it, for a read that borrows it.
+/// Whether `name`, entry `id`'s in `table`, is one, as [`name_of`] holds
+/// it, for a read that borrows it.
 pub(crate) fn name_fits(table: &str, id: u32, name: &[u8]) -> rusqlite::Result<()> {
+    name_length(table, id, name)?;
+    match not_a_name(name) {
+        Some(why) if id != 0 => Err(misplaced(table, id, &format!("its name {why}"))),
+        _ => Ok(()),
+    }
+}
+
+/// Whether `name`, entry `id`'s in `table`, fits [`NAME_BYTES`], and no
+/// more: for the staleness sweep alone, which reads a name no directory
+/// lists to count its subtree changed ([`crate::check::sweep`]).
+pub(crate) fn name_length(table: &str, id: u32, name: &[u8]) -> rusqlite::Result<()> {
     if id != 0 && name.len() > NAME_BYTES {
         return Err(misplaced(
             table,
@@ -2132,13 +2306,71 @@ pub(crate) fn name_fits(table: &str, id: u32, name: &[u8]) -> rusqlite::Result<(
     Ok(())
 }
 
+/// Why `name` is no name a directory listing returns, which no scan writes
+/// and the importer refuses (SECURITY.md): empty, `.` or `..`, or holding
+/// a `/`. Joined to a path, such a name would name another entry than the
+/// row describes: the directory itself, its parent, or one further down.
+/// `None` for a name. A NUL, which no listing returns either, names no
+/// entry a system call reaches; `scans --check` refuses it
+/// ([`crate::check::checked`]).
+pub(crate) fn not_a_name(name: &[u8]) -> Option<&'static str> {
+    if name.is_empty() {
+        Some("is empty")
+    } else if name == b"." || name == b".." {
+        Some("is . or ..")
+    } else if name.contains(&b'/') {
+        Some("holds a /")
+    } else {
+        None
+    }
+}
+
+/// `root`, a scan's root as `scan_meta` holds it, refused when it is no
+/// root a scan saves ([`not_a_root`]).
+fn held_root(root: Vec<u8>) -> Result<Vec<u8>, String> {
+    match not_a_root(&root) {
+        Some(why) => Err(format!(
+            "scan_meta.root {:?} {why}",
+            String::from_utf8_lossy(&root)
+        )),
+        None => Ok(root),
+    }
+}
+
+/// Why `root`, a scan's root as `scan_meta` holds it, is no root a scan
+/// saves: not absolute, or holding a NUL or a `.` or `..` component. A scan
+/// saves its root resolved, and an import makes its root absolute and
+/// normal; every path a verb gives is the root joined to names, which
+/// would otherwise name another directory than the scan's. `None` for a
+/// root.
+pub(crate) fn not_a_root(root: &[u8]) -> Option<&'static str> {
+    if root.first() != Some(&b'/') {
+        Some("is not absolute")
+    } else if root.contains(&0) {
+        Some("holds a NUL byte")
+    } else if root
+        .split(|&b| b == b'/')
+        .any(|part| part == b"." || part == b"..")
+    {
+        Some("holds a . or .. component")
+    } else {
+        None
+    }
+}
+
 /// `name`, in `scan_errors`, of an entry directory `dir` listed but could
-/// not examine: refused past [`NAME_BYTES`], as every name below the root.
+/// not examine: refused past [`NAME_BYTES`], or when it is no name
+/// ([`not_a_name`]), as every name below the root.
 pub(crate) fn error_name(dir: u32, name: Vec<u8>) -> rusqlite::Result<Vec<u8>> {
     if name.len() > NAME_BYTES {
         return Err(layout_error(format!(
             "scan_errors: a name directory {dir} listed takes {} bytes, more than {NAME_BYTES}",
             name.len()
+        )));
+    }
+    if let Some(why) = not_a_name(&name) {
+        return Err(layout_error(format!(
+            "scan_errors: a name directory {dir} listed {why}"
         )));
     }
     Ok(name)

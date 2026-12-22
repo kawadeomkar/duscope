@@ -671,7 +671,7 @@ fn check(
     // The index directory changes with every save into it: a scan of a
     // tree that holds it would otherwise never be fresh.
     let leave_out = [fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned())];
-    let swept = check::sweep(&index, &leave_out).map_err(core_failure)?;
+    let swept = check::checked(&index, &leave_out).map_err(core_failure)?;
     let stale = swept.stale();
     let id = index.meta().scan_id.to_string();
     let root = index.root_path().to_string_lossy().into_owned();

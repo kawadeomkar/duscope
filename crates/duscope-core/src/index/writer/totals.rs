@@ -84,6 +84,7 @@ const HUGE: u64 = i64::MAX as u64;
 /// every block or no longer does, a link of one of two cloned inodes, a
 /// file that may share blocks with no group, or a sparse file whose
 /// apparent size (and sometimes its allocated one) is near 2^63.
+#[allow(clippy::too_many_lines)] // one arm for each kind of entry
 pub(crate) fn tree(picks: &[(u16, u8, u16, u8)]) -> Vec<Node> {
     let mut nodes = vec![Node {
         path: Vec::new(),
@@ -423,6 +424,7 @@ fn kept(sum: u128, taken: &[u128]) -> u64 {
 /// stored totals, counts, newest mtime and last id against its subtree's
 /// rows, `type_stats` against the files, and the side tables' first ids
 /// against their members. Empty when it holds.
+#[allow(clippy::too_many_lines)] // one check for each stored column and table
 pub(crate) fn disagreements(path: &Path) -> Vec<String> {
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let mut out = Vec::new();
@@ -773,6 +775,8 @@ fn p5_core_18_totals_past_2_to_the_64_saturate_alike_in_rows_tables_and_answers(
 /// of the inode's lowest link, and only the link group of a later link.
 #[test]
 fn p5_core_18_a_link_group_inside_a_clone_group_is_charged_at_the_groups_first_member() {
+    // Each file's name, `charged`, `link_first` and `clone_first`.
+    type Row = (Vec<u8>, bool, Option<i64>, Option<i64>);
     let env = TestEnv::new();
     // `a-0` a clone of group 1 alone; `b-1` and `c-2` two links of the
     // cloned inode of group 1 (sharing every block).
@@ -781,7 +785,7 @@ fn p5_core_18_a_link_group_inside_a_clone_group_is_charged_at_the_groups_first_m
     let (_, _, file) = written(&nodes, 5, &env.tmp_dir());
     assert_eq!(disagreements(&file), Vec::<String>::new());
     let db = Connection::open(&file).unwrap();
-    let rows: Vec<(Vec<u8>, bool, Option<i64>, Option<i64>)> = db
+    let rows: Vec<Row> = db
         .prepare(
             "SELECT f.name, f.charged, m.link_first, m.clone_first FROM files AS f \
              LEFT JOIN shared_members AS m ON m.id = f.id ORDER BY f.id",
