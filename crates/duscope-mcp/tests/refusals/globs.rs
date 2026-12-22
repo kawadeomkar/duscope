@@ -7,9 +7,9 @@
 //! braces more than 80 deep, from a shell as in a call; a call stopped at
 //! its deadline matches no more globs; and a call's `exclude` and `glob`
 //! match no path longer than 4,096 bytes, where its scan's `[excludes]`
-//! match at any depth. From a shell nothing is counted, but a pattern the
-//! gitignore rules match (one ending in `/`, or an `--ignore-from` line)
-//! holds at most 8 `**`, as in a call.
+//! match at any depth. From a shell nothing is counted, but an
+//! `--ignore-from` line, which the gitignore rules match, holds at most 8
+//! `**`.
 
 use std::fs;
 use std::path::Path;
@@ -755,12 +755,12 @@ fn rescan_served(env: &TestEnv) -> (Option<i32>, Value) {
 
 #[test]
 fn p5_sec_08_an_ignore_pattern_past_8_star_stars_exits_2_from_a_shell() {
-    // A pattern ending in `/`, and each `--ignore-from` line, is matched by
-    // gix-glob's wildmatch, which may double its work with each `**`: one
-    // of 34 over 64 levels had not ended minutes later. Past 8 such a
-    // pattern is refused, from a shell as in a call; at 8 it leaves out
-    // what it matches. An unanchored pattern is matched below a `**/` of
-    // its own, which counts.
+    // Each `--ignore-from` line is matched by gix-glob's wildmatch, which
+    // may double its work with each `**`: one of 34 over 64 levels had not
+    // ended minutes later. Past 8 such a line is refused; at 8 it leaves
+    // out what it matches. An `--exclude`, `--exclude-from` or `[excludes]`
+    // pattern ending in `/` is a glob, its `/` a check of the kind
+    // (P5-CLI-06), matched as any glob is: no count of `**` applies.
     let env = TestEnv::new();
     let stars = |count: usize| "**/".repeat(count);
     let count_files = |config: &str, args: &[String]| scan_counting(&env, config, args);
@@ -769,14 +769,13 @@ fn p5_sec_08_an_ignore_pattern_past_8_star_stars_exits_2_from_a_shell() {
     let all = all.unwrap();
     let list = env.work_dir().join("list.txt");
     let flag = |name: &str, value: &dyn std::fmt::Display| format!("--{name}={value}");
-    // Each source past the count, then at it, leaving out the two files
-    // under `a`.
+    // Each source, at 7, 8 and 34 `**/`, anchored or not, leaves out the
+    // two files under `a`.
     let past = format!("{}a/", stars(8));
     let at = format!("{}a/", stars(7));
     let anchored = format!("/{}a/", stars(8));
-    let counted = "the pattern holds more than 8 `**`, the `**/` that lets it match at any \
-                   depth counted";
-    for (pattern, refused) in [(&past, true), (&at, false), (&anchored, false)] {
+    let many = format!("{}a/", stars(34));
+    for pattern in [&past, &at, &anchored, &many] {
         fs::write(&list, format!("{pattern}\n")).unwrap();
         let cases = [
             (String::new(), vec![flag("exclude", pattern)]),
@@ -785,12 +784,7 @@ fn p5_sec_08_an_ignore_pattern_past_8_star_stars_exits_2_from_a_shell() {
         ];
         for (config, args) in cases {
             let (exit, files, said) = count_files(&config, &args);
-            if refused {
-                assert_eq!(exit, Some(2), "{args:?}: {said}");
-                assert!(said.contains(&format!("{pattern:?}: {counted}")), "{said}");
-            } else {
-                assert_eq!((exit, files), (Some(0), Some(all - 2)), "{args:?}: {said}");
-            }
+            assert_eq!((exit, files), (Some(0), Some(all - 2)), "{args:?}: {said}");
         }
     }
     // An `--ignore-from` line, counted as gix-ignore parses it.
@@ -825,44 +819,41 @@ fn p5_sec_08_an_ignore_pattern_past_8_star_stars_exits_2_from_a_shell() {
     assert_eq!(exit, Some(2), "{reply}");
     assert_eq!(reply["error"]["message"], why.as_str(), "{reply}");
     assert_eq!(saved(), before);
-    // In a call, the configuration's `[excludes]` past the count fail the
-    // scan as any configuration's fault does.
-    let config = excludes(std::slice::from_ref(&past));
+    // In a call, the configuration's `[excludes]` of such a pattern are
+    // globs, compiled within a call's limits, and leave out `a`.
+    let config = excludes(&[past, many]);
     let (root, setup) = served(&env, &config);
-    let mut server = Server::start_in(&env, &root, &["--log-level", "debug"], setup);
+    let mut server = Server::start_in(&env, &root, &[], setup);
     let reply = server.call("duscope_scan", &json!({"root": root}));
-    assert_eq!(
-        code(&reply),
-        "usage duscope's configuration file cannot be used",
-        "{reply}"
-    );
-    let log = server.stop();
-    assert!(log.contains(counted), "{log}");
+    assert_eq!(code(&reply), "ok ", "{reply}");
+    let scan = &reply["structuredContent"]["scan"];
+    assert_eq!(scan["file_count"], json!(all - 2), "{reply}");
+    server.stop();
 }
 
 #[test]
 fn p5_sec_08_an_ignore_line_past_4096_bytes_exits_2_from_a_shell() {
     // Each `**` aside, one match costs in proportion to the pattern's
-    // length, as a class's members are read each time it is tried. A
-    // pattern ending in `/`, as the walk matches it (an unanchored one below
-    // a `**/` of its own), and an `--ignore-from` line, as written, hold at
-    // most 4,096 bytes, from a shell as in a call.
+    // length, as a class's members are read each time it is tried. An
+    // `--ignore-from` line, as written, holds at most 4,096 bytes, from a
+    // shell as in a call. An `--exclude`, `--exclude-from` or `[excludes]`
+    // pattern ending in `/` is a glob, its `/` a check of the kind
+    // (P5-CLI-06), under a glob's limits and no count of its bytes.
     let env = TestEnv::new();
     let (exit, all, said) = scan_counting(&env, "", &[]);
     assert_eq!(exit, Some(0), "{said}");
     let all = all.unwrap();
     let list = env.work_dir().join("list.txt");
     let flag = |name: &str, value: &dyn std::fmt::Display| format!("--{name}={value}");
-    // `[a…a]/` leaves out the directory `a` and its two files: n + 3 bytes
-    // as given, matched as `**/[a…a]/` (n + 6) or, anchored, `/[a…a]/`.
+    // `[a…a]/` leaves out the directory `a` and its two files, from each
+    // source, anchored or not, past 4,096 bytes as at them.
     let class = |n: usize| format!("[{}]/", "a".repeat(n));
     let longer = "the pattern is longer than 4096 bytes";
-    let counted = ", the `**/` that lets it match at any depth counted";
-    for (pattern, refused, counted) in [
-        (class(4090), false, counted),
-        (class(4091), true, counted),
-        (format!("/{}", class(4092)), false, ""),
-        (format!("/{}", class(4093)), true, ""),
+    for pattern in [
+        class(4090),
+        class(4091),
+        format!("/{}", class(4093)),
+        class(8192),
     ] {
         fs::write(&list, format!("{pattern}\n")).unwrap();
         let cases = [
@@ -872,15 +863,7 @@ fn p5_sec_08_an_ignore_line_past_4096_bytes_exits_2_from_a_shell() {
         ];
         for (config, args) in cases {
             let (exit, files, said) = scan_counting(&env, &config, &args);
-            if refused {
-                assert_eq!(exit, Some(2), "{said}");
-                assert!(
-                    said.contains(&format!("{pattern:?}: {longer}{counted}")),
-                    "{said}"
-                );
-            } else {
-                assert_eq!((exit, files), (Some(0), Some(all - 2)), "{said}");
-            }
+            assert_eq!((exit, files), (Some(0), Some(all - 2)), "{said}");
         }
     }
     // An `--ignore-from` line as written: a negation's `!`, an escaped `#`
@@ -916,28 +899,27 @@ fn p5_sec_08_an_ignore_line_past_4096_bytes_exits_2_from_a_shell() {
     assert_eq!(exit, Some(2), "{reply}");
     assert_eq!(reply["error"]["message"], why.as_str(), "{reply}");
     assert_eq!(saved(), before);
-    // In a call, the configuration's `[excludes]` fail the scan.
+    // In a call, the configuration's `[excludes]` of such a pattern are
+    // globs, compiled within a call's limits, and leave out `a`.
     let config = excludes(&[class(4091)]);
     let (root, setup) = served(&env, &config);
-    let mut server = Server::start_in(&env, &root, &["--log-level", "debug"], setup);
+    let mut server = Server::start_in(&env, &root, &[], setup);
     let reply = server.call("duscope_scan", &json!({"root": root}));
-    assert_eq!(
-        code(&reply),
-        "usage duscope's configuration file cannot be used",
-        "{reply}"
-    );
-    let log = server.stop();
-    assert!(log.contains(&format!("{longer}{counted}")), "{log}");
+    assert_eq!(code(&reply), "ok ", "{reply}");
+    let scan = &reply["structuredContent"]["scan"];
+    assert_eq!(scan["file_count"], json!(all - 2), "{reply}");
+    server.stop();
 }
 
 #[test]
 fn p5_sec_08_an_ignore_pattern_whose_bracket_colon_opens_no_class_exits_2_from_a_shell() {
     // In a class, a `[:` that opens no named class made wildmatch read the
     // rest of the pattern again from doubling offsets, and answer otherwise
-    // than git. Such a pattern is refused, from a shell as in a call, read
-    // as wildmatch reads its classes: a range ending at `[` closes the class
-    // at the next `]`. A named class, a class whose first member is `:`, or
-    // a range ending at `[`, matches as before.
+    // than git. Such an `--ignore-from` line is refused. An `--exclude`,
+    // `--exclude-from` or `[excludes]` pattern ending in `/` is a glob, its
+    // `/` a check of the kind (P5-CLI-06), whose class names no class: a
+    // `[` or `:` in it is a member, and a range ending at `[` runs
+    // backwards, a usage error, as without the slash.
     let env = TestEnv::new();
     let (exit, all, said) = scan_counting(&env, "", &[]);
     assert_eq!(exit, Some(0), "{said}");
@@ -945,13 +927,16 @@ fn p5_sec_08_an_ignore_pattern_whose_bracket_colon_opens_no_class_exits_2_from_a
     let list = env.work_dir().join("list.txt");
     let flag = |name: &str, value: &dyn std::fmt::Display| format!("--{name}={value}");
     let opens = "the pattern holds a `[:` that opens no character class";
-    for (pattern, refused) in [
-        ("[a[:]/", true),
-        ("/[a[:digit]]/", true),
-        ("[a-[:x:][:a[:]]/", true),
-        ("[a[:digit:]]/", false),
-        ("[:a]/", false),
-        ("[a-[:]/", false),
+    let backwards = "invalid range; 'a' > '['";
+    // What each source leaves out: the two files under `a`, nothing, or
+    // the pattern fails.
+    for (pattern, files) in [
+        ("[a[:]/", Some(all - 2)),
+        ("/[a[:digit]]/", Some(all)),
+        ("[a-[:x:][:a[:]]/", None),
+        ("[a[:digit:]]/", Some(all)),
+        ("[:a]/", Some(all - 2)),
+        ("[a-[:]/", None),
     ] {
         let pattern = pattern.to_owned();
         fs::write(&list, format!("{pattern}\n")).unwrap();
@@ -961,14 +946,17 @@ fn p5_sec_08_an_ignore_pattern_whose_bracket_colon_opens_no_class_exits_2_from_a
             (excludes(std::slice::from_ref(&pattern)), vec![]),
         ];
         for (config, args) in cases {
-            let (exit, files, said) = scan_counting(&env, &config, &args);
-            if refused {
-                assert_eq!(exit, Some(2), "{args:?}: {said}");
-                assert!(said.contains(&format!("{pattern:?}: {opens}")), "{said}");
-                // Where it is matched counts for no `[:`.
-                assert!(!said.contains("counted"), "{said}");
-            } else {
-                assert_eq!((exit, files), (Some(0), Some(all - 2)), "{args:?}: {said}");
+            let (exit, counted, said) = scan_counting(&env, &config, &args);
+            match files {
+                Some(files) => {
+                    assert_eq!((exit, counted), (Some(0), Some(files)), "{args:?}: {said}");
+                }
+                None => {
+                    assert_eq!(exit, Some(2), "{args:?}: {said}");
+                    assert!(said.contains(&format!("{pattern:?}: ")), "{said}");
+                    assert!(said.contains(backwards), "{said}");
+                    assert!(!said.contains(opens), "{said}");
+                }
             }
         }
     }
@@ -977,17 +965,14 @@ fn p5_sec_08_an_ignore_pattern_whose_bracket_colon_opens_no_class_exits_2_from_a
     let (exit, _, said) = scan_counting(&env, "", &[flag("ignore-from", &list.display())]);
     assert_eq!(exit, Some(2), "{said}");
     assert!(said.contains(&why), "{said}");
-    // In a call, the configuration's `[excludes]` fail the scan as any
-    // configuration's fault does, naming neither the pattern nor the cap.
+    // In a call, the configuration's `[excludes]` of such a pattern are
+    // globs, compiled within a call's limits, and leave out `a`.
     let config = excludes(&["[a[:]/".to_owned()]);
     let (root, setup) = served(&env, &config);
-    let mut server = Server::start_in(&env, &root, &["--log-level", "debug"], setup);
+    let mut server = Server::start_in(&env, &root, &[], setup);
     let reply = server.call("duscope_scan", &json!({"root": root}));
-    assert_eq!(
-        code(&reply),
-        "usage duscope's configuration file cannot be used",
-        "{reply}"
-    );
-    let log = server.stop();
-    assert!(log.contains(opens), "{log}");
+    assert_eq!(code(&reply), "ok ", "{reply}");
+    let scan = &reply["structuredContent"]["scan"];
+    assert_eq!(scan["file_count"], json!(all - 2), "{reply}");
+    server.stop();
 }
