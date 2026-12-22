@@ -1,19 +1,23 @@
 //! The fallback provider: `readdir` and one `fstatat(AT_SYMLINK_NOFOLLOW)`
-//! per entry, on both platforms. It fills the same `Entry` fields as the
-//! platform providers, less what only their calls report: the mount id and
-//! the attribute flags on Linux, the clone ids on macOS. macOS reads a
-//! filesystem that refuses bulk reads through it.
+//! per entry, on both platforms, and on Linux one `statx` more for each
+//! directory. It fills the same `Entry` fields as the platform providers,
+//! less what only their calls report: the mount id and the attribute flags
+//! on Linux, the clone ids on macOS. macOS reads a filesystem that refuses
+//! bulk reads through it.
 //!
 //! On macOS it reads no clone ids or extended flags, which only
 //! `getattrlist` returns: the filesystems that refuse bulk reads (SMB,
 //! FUSE) have none.
 //!
-//! On Linux it reads no `statx`, so it lists an automount point that only
-//! `statx` marks (an NFS submount, debugfs's `tracing`) as the plain
-//! directory it is until something is mounted there, on its directory's
-//! device and mount. A walk with it opens the point, which mounts the
-//! filesystem whatever `-x` and `--include-network` say, and records it
-//! vanished: what the open gives is the root of a mount on another device.
+//! On Linux an entry's mount id comes from the mount table, by its path,
+//! checked against the entry's device so that a filesystem mounted during
+//! the walk is the mount it is (`Mounts::fill_mnt_id`). `fstatat` reads an
+//! automount point not yet triggered (an NFS submount, debugfs's `tracing`)
+//! without triggering it, but as the plain directory it is until something
+//! is mounted there, on its directory's device and mount; one `statx` of
+//! each directory, which does not trigger it either, reads the point's mark
+//! (`automount_point`), so the walk leaves the point unopened, as it does
+//! with the platform provider, unless asked to enter it.
 
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
@@ -23,9 +27,11 @@ use crate::platform::posix;
 use crate::{DirHandle, Entry, NameRef, Provider, STAT_BATCH, ScanError, VolumeInfo, WalkOptions};
 
 #[cfg(target_os = "linux")]
-use super::linux::{Mounts, from_stat};
+use super::linux::{Mounts, automount_point, from_stat, untriggered_automount};
 #[cfg(target_os = "macos")]
 use super::macos::{from_stat, mount_info, volume};
+#[cfg(target_os = "linux")]
+use crate::{Boundary, Kind};
 
 /// The fallback provider.
 #[derive(Debug, Default)]
@@ -83,6 +89,13 @@ impl Provider for FallbackProvider {
     /// shared extents on demand.
     fn clones_unavailable(&self, _opts: &WalkOptions) -> bool {
         true
+    }
+
+    /// As the Linux provider reads it: the point's mark, read by
+    /// `automount_point` for each directory.
+    #[cfg(target_os = "linux")]
+    fn untriggered_automount(&self, entry: &Entry) -> bool {
+        untriggered_automount(entry)
     }
 
     #[cfg(target_os = "linux")]
@@ -164,7 +177,12 @@ impl FallbackProvider {
                     #[allow(unused_mut)] // only Linux fills in the mount id
                     let mut entry = from_stat(name, &stat, opts.attrs);
                     #[cfg(target_os = "linux")]
-                    self.mounts.fill_mnt_id(&mut entry, dir, fd);
+                    {
+                        self.mounts.fill_mnt_id(&mut entry, dir, fd);
+                        if entry.kind == Kind::Dir && automount_point(fd, &entry.name) {
+                            entry.boundary = Boundary::Mount;
+                        }
+                    }
                     out.push(entry);
                 }
                 Err(e) => errs.push(ScanError {
