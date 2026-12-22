@@ -51,14 +51,15 @@ pub enum TrashError {
         /// The item's path, or one on the way to it.
         path: PathBuf,
     },
-    /// The item's volume has no Trash duscope can move it into, and only
-    /// that: on macOS the system answers that the volume has none
+    /// The item's volume has no Trash duscope can move it into: on macOS
+    /// the system answers that the volume has none
     /// (`NSFeatureUnsupportedError`); on Linux, for an item off the home
     /// Trash's filesystem, the volume's own Trash (`.Trash/$uid` or
     /// `.Trash-$uid` at its top) can be neither used nor made, or the
-    /// rename into a Trash would cross into another mount (`EXDEV`). Any
-    /// other refusal of the move is [`TrashError::Failed`]. Nothing was
-    /// moved.
+    /// rename into a Trash would cross into another mount (`EXDEV`); on
+    /// another platform duscope has no Trash. A test run's guard, which
+    /// keeps items out of the user's Trash, answers it too. Any other
+    /// refusal of the move is [`TrashError::Failed`]. Nothing was moved.
     #[error("{0}")]
     Unavailable(String),
     /// On macOS, the item's volume cannot name its folder by its id (FAT32,
