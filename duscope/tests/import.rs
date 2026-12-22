@@ -489,6 +489,44 @@ fn p5_sec_16_a_name_past_1_kib_is_refused_and_nothing_is_saved() {
     }
 }
 
+/// Far past the limits, past 1 MiB, a name and a root are refused as at
+/// the limits, from each format: `usage`, the length and the limit that
+/// applies (a name's 1,024 bytes, the root's 4,096), and nothing is saved.
+#[test]
+fn p5_sec_16_a_name_or_root_past_1_mib_is_refused_with_its_length_and_nothing_is_saved() {
+    let env = TestEnv::new();
+    fs::create_dir_all(env.tmp_dir()).unwrap();
+    let len = (1 << 20) + 1;
+    let name = "n".repeat(len);
+    let root = path_of("", len);
+    for format in ["ncdu", "gdu", "gpscan"] {
+        for (what, file, why) in [
+            (
+                "name",
+                export_of(format, "/srv/imported", &name),
+                format!(
+                    "the name \"{}\"… takes {len} bytes, more than 1024, the longest a saved scan reads",
+                    &name[..64]
+                ),
+            ),
+            (
+                "root",
+                export_of(format, &root, "f"),
+                format!(
+                    "the root's path \"{}\"… takes {len} bytes, more than 4096, the longest a saved scan reads",
+                    &root[..64]
+                ),
+            ),
+        ] {
+            let path = env.tmp_dir().join(format!("{format}-{what}-{len}"));
+            fs::write(&path, file).unwrap();
+            let out = import_json(&env, &path);
+            refused(&out, &path, &why);
+            assert_eq!(saved_files(&env), Vec::<String>::new(), "{format} {what}");
+        }
+    }
+}
+
 /// A root whose path takes 4,096 bytes, the longest a saved scan's reader
 /// reads, is imported and read back by every verb, from each format; one
 /// byte more is refused, `usage`, and nothing is saved. The path counts as

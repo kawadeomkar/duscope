@@ -15,9 +15,10 @@ use duscope_walk::{Kind, Skip};
 use super::{Builder, ImportFormat, Imported, Item, invalid, kind_of_mode, read_error};
 use crate::CoreError;
 
-/// The longest string kept: a root path, or a name (which the builder caps
-/// at 4 KiB and 1 KiB, with a message that says so).
-const STRING_MAX: usize = 1 << 20;
+/// The longest string kept: the root's path, the longest a saved scan
+/// reads (the builder holds a name to 1 KiB). A longer one is read to its
+/// end, counted and not kept, and refused with its length.
+const STRING_MAX: usize = super::ROOT_BYTES;
 
 /// The deepest a skipped value may nest.
 const SKIP_DEPTH_MAX: usize = 1 << 12;
@@ -58,7 +59,7 @@ pub(super) fn read(
         return Err(p.invalid("the tree's root is not a directory"));
     }
     p.expect(b'[')?;
-    let root = p.info()?;
+    let root = p.info(true)?;
     tree.open(&root.item(format, true)?)?;
     while tree.depth() > 0 {
         match p.white()? {
@@ -71,11 +72,11 @@ pub(super) fn read(
                 match p.white()? {
                     Some(b'[') => {
                         p.bump();
-                        let info = p.info()?;
+                        let info = p.info(false)?;
                         tree.open(&info.item(format, true)?)?;
                     }
                     Some(b'{') => {
-                        let info = p.info()?;
+                        let info = p.info(false)?;
                         tree.leaf(&info.item(format, false)?)?;
                     }
                     _ => return Err(p.invalid("an entry is neither an object nor an array")),
@@ -262,12 +263,12 @@ impl<R: BufRead> Parser<R> {
         Ok(meta)
     }
 
-    /// An info object.
-    fn info(&mut self) -> Result<Info, CoreError> {
+    /// An info object; `root` for the tree's root, which its path names.
+    fn info(&mut self, root: bool) -> Result<Info, CoreError> {
         let mut info = Info::default();
         self.object(|p, key| {
             match key {
-                b"name" => info.name = Some(p.string(true)?),
+                b"name" => info.name = Some(p.name(root)?),
                 b"asize" => info.asize = p.unsigned()?,
                 b"dsize" => info.dsize = p.unsigned()?,
                 b"dev" => info.dev = Some(p.unsigned()?),
@@ -315,18 +316,49 @@ impl<R: BufRead> Parser<R> {
         }
     }
 
-    /// A string's bytes, decoded; `keep` false reads past one. A name is
-    /// the bytes between the quotes: escapes decoded, other bytes as they
-    /// are, UTF-8 or not.
+    /// A string's bytes, decoded; `keep` false reads past one. One longer
+    /// than [`STRING_MAX`] is refused.
     fn string(&mut self, keep: bool) -> Result<Vec<u8>, CoreError> {
+        let (string, len) = self.counted(keep)?;
+        if len > STRING_MAX {
+            return Err(self.invalid(&format!(
+                "a string takes {len} bytes, more than {STRING_MAX}, the longest the import keeps"
+            )));
+        }
+        Ok(string)
+    }
+
+    /// An entry's name, or for `root` the root's path. One longer than
+    /// [`STRING_MAX`] is refused as the builder refuses one past its limit,
+    /// a name's or the root's, naming its length.
+    fn name(&mut self, root: bool) -> Result<Vec<u8>, CoreError> {
+        let (name, len) = self.counted(true)?;
+        if len <= STRING_MAX {
+            Ok(name)
+        } else if root {
+            Err(super::long_root(&name, len))
+        } else {
+            Err(super::long_name(&name, len))
+        }
+    }
+
+    /// A string's bytes, decoded, and how many they are; `keep` false reads
+    /// past one. A name is the bytes between the quotes: escapes decoded,
+    /// other bytes as they are, UTF-8 or not. Past [`STRING_MAX`] bytes the
+    /// rest is read to the string's end and counted, not kept.
+    fn counted(&mut self, keep: bool) -> Result<(Vec<u8>, usize), CoreError> {
         if self.white()? != Some(b'"') {
             return Err(self.invalid("a string belongs here"));
         }
         self.bump();
         let mut out = Vec::new();
+        let mut past = 0usize;
         loop {
             match self.next()? {
-                b'"' => return Ok(out),
+                b'"' => {
+                    let len = out.len().saturating_add(past);
+                    return Ok((out, len));
+                }
                 b'\\' => match self.next()? {
                     b'u' => self.unicode(&mut out, keep)?,
                     other => {
@@ -343,7 +375,8 @@ impl<R: BufRead> Parser<R> {
                 }
             }
             if out.len() > STRING_MAX {
-                return Err(self.invalid("a string is longer than 1 MiB"));
+                past = past.saturating_add(out.len() - STRING_MAX);
+                out.truncate(STRING_MAX);
             }
         }
     }

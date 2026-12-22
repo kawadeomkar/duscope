@@ -576,6 +576,85 @@ fn p5_sec_16_a_root_path_is_held_to_4_kib_of_bytes_not_characters() {
     }
 }
 
+/// Past 4 KiB, the longest string ncdu's and gdu's reader keeps (the
+/// root's limit; a name's is less), a name or the root is read to its end
+/// and refused as at the limits themselves: what it is, how many bytes it
+/// takes, its escapes decoded, and the limit that applies. Any other
+/// string the reader keeps, a key, `progname` or `excluded`, is held to the
+/// same 4 KiB.
+#[test]
+fn p5_sec_16_a_name_or_root_past_4_kib_is_refused_with_its_length() {
+    // "€", a quote and "😀", escaped: 8 bytes, from 20 of the file.
+    let escaped = r#"\u20ac\"\ud83d\ude00"#;
+    let mib = 1 << 20;
+    for progname in ["ncdu", "gdu"] {
+        for (name, len) in [
+            ("n".repeat(4096), 4096),
+            ("n".repeat(4097), 4097),
+            ("n".repeat(mib + 1), mib + 1),
+            (escaped.repeat(1000), 8000),
+        ] {
+            for kind in KINDS {
+                let what = format!("{progname} {kind} {len}");
+                let file = ncdu_with(progname, b"/srv/imported", kind, name.as_bytes());
+                let why = refused(&file, None);
+                assert!(
+                    why.starts_with("the name \"")
+                        && why.ends_with(&format!(
+                            "takes {len} bytes, more than 1024, the longest a saved scan reads"
+                        )),
+                    "{what}: {why}"
+                );
+            }
+        }
+        for (root, len) in [
+            (long_path(4097), 4097),
+            (long_path(mib + 2), mib + 2),
+            (format!("/{}", escaped.repeat(1000)).into_bytes(), 8001),
+        ] {
+            let what = format!("{progname} root {len}");
+            let why = refused(&ncdu_with(progname, &root, "file", b"x"), None);
+            assert!(
+                why.starts_with("the root's path \"/")
+                    && why.ends_with(&format!(
+                        "takes {len} bytes, more than 4096, the longest a saved scan reads"
+                    )),
+                "{what}: {why}"
+            );
+        }
+    }
+    for len in [4096, 4097] {
+        let long = "p".repeat(len);
+        for (what, file) in [
+            ("progname", ncdu_with(&long, b"/srv/imported", "file", b"x")),
+            (
+                "a key",
+                format!(r#"[1,2,{{"progname":"ncdu"}},[{{"name":"/srv/imported","{long}":1}}]]"#)
+                    .into_bytes(),
+            ),
+            (
+                "excluded",
+                format!(
+                    r#"[1,2,{{"progname":"ncdu"}},[{{"name":"/srv/imported"}},{{"name":"x","excluded":"{long}"}}]]"#
+                )
+                .into_bytes(),
+            ),
+        ] {
+            if len == 4096 {
+                import(&file[..], None).unwrap_or_else(|e| panic!("{what}: {e}"));
+            } else {
+                let why = refused(&file, None);
+                assert!(
+                    why.starts_with(
+                        "a string takes 4097 bytes, more than 4096, the longest the import keeps, at byte "
+                    ),
+                    "{what}: {why}"
+                );
+            }
+        }
+    }
+}
+
 /// What an import accepts at both limits, a root of 4 KiB and a name of
 /// 1 KiB as every kind of entry, saved as `import` saves it, reads back
 /// whole: every row, every path, every directory's children and the

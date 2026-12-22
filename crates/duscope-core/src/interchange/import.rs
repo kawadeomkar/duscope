@@ -520,11 +520,7 @@ impl Builder {
             )));
         }
         if name.len() > NAME_BYTES {
-            return Err(invalid(&format!(
-                "the name {:?}… takes {} bytes, more than {NAME_BYTES}, the longest a saved scan reads",
-                shown(name),
-                name.len()
-            )));
+            return Err(long_name(name, name.len()));
         }
         let open = self
             .open
@@ -587,13 +583,27 @@ fn root_name(path: &[u8]) -> Result<Vec<u8>, CoreError> {
 /// [`CoreError::ImportInvalid`], naming the path's length and the limit.
 pub fn check_root(path: &[u8]) -> Result<(), CoreError> {
     if path.len() > ROOT_BYTES {
-        return Err(invalid(&format!(
-            "the root's path {:?}… takes {} bytes, more than {ROOT_BYTES}, the longest a saved scan reads",
-            shown(path),
-            path.len()
-        )));
+        return Err(long_root(path, path.len()));
     }
     Ok(())
+}
+
+/// The refusal of a name that takes `len` bytes, more than [`NAME_BYTES`],
+/// and begins with `head`.
+fn long_name(head: &[u8], len: usize) -> CoreError {
+    invalid(&format!(
+        "the name {:?}… takes {len} bytes, more than {NAME_BYTES}, the longest a saved scan reads",
+        shown(head)
+    ))
+}
+
+/// The refusal of a root's path that takes `len` bytes, more than
+/// [`ROOT_BYTES`], and begins with `head`.
+fn long_root(head: &[u8], len: usize) -> CoreError {
+    invalid(&format!(
+        "the root's path {:?}… takes {len} bytes, more than {ROOT_BYTES}, the longest a saved scan reads",
+        shown(head)
+    ))
 }
 
 /// The first 64 bytes of `name`, for a message.
