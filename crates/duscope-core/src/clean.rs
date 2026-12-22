@@ -225,6 +225,16 @@ impl Plan {
         plan_acts(&self.plan, skip_refused)
     }
 
+    /// The items an act stopped before it reached
+    /// ([`clean_execute_until`]): not refused, with no outcome.
+    pub fn unreached_count(&self) -> usize {
+        self.plan
+            .items
+            .iter()
+            .filter(|item| item.action != "refused" && item.outcome.is_none())
+            .count()
+    }
+
     /// The items the plan would move or delete: those not refused.
     pub fn acting_count(&self) -> usize {
         self.plan
@@ -1735,6 +1745,15 @@ fn plan_item(
 ///   `refused_path`, and what was deleted before a failure stays deleted
 ///   and counts in `freed_bytes`.
 pub fn clean_execute(plan: &mut Plan) -> CleanOutcome {
+    clean_execute_until(plan, &AtomicBool::new(false))
+}
+
+/// [`clean_execute`], stopped between two items once `stop` is set (Ctrl-C
+/// from a shell): the items it did not reach keep no `outcome`
+/// ([`Plan::unreached_count`]). The item under way when it is set goes on
+/// to its end: a move to the Trash is one rename, and a directory
+/// `--permanent` is deleting is deleted whole.
+pub fn clean_execute_until(plan: &mut Plan, stop: &AtomicBool) -> CleanOutcome {
     let mut outcome = CleanOutcome::default();
     let method = plan.method;
     for (item, &ident) in plan.plan.items.iter_mut().zip(&plan.idents) {
@@ -1747,6 +1766,9 @@ pub fn clean_execute(plan: &mut Plan) -> CleanOutcome {
             item.outcome = Some("failed");
             outcome.failed_count += 1;
             continue;
+        }
+        if stop.load(Ordering::Relaxed) {
+            break;
         }
         let done = match method {
             Method::Trash => trash(item, ident),
@@ -1768,8 +1790,26 @@ pub fn clean_execute(plan: &mut Plan) -> CleanOutcome {
                 outcome.failed_count += 1;
             }
         }
+        slowed(stop);
     }
     outcome
+}
+
+/// `DUSCOPE_TEST_SLOW_CLEAN_MS`, in a debug build: how long the act waits
+/// after each item it acted on, or until `stop` is set, so that a test can
+/// stop it between two.
+fn slowed(stop: &AtomicBool) {
+    let wait = cfg!(debug_assertions)
+        .then(|| std::env::var("DUSCOPE_TEST_SLOW_CLEAN_MS").ok())
+        .flatten()
+        .and_then(|ms| ms.parse().ok())
+        .map(std::time::Duration::from_millis);
+    if let Some(wait) = wait {
+        let started = std::time::Instant::now();
+        while started.elapsed() < wait && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
 }
 
 /// Moves `item` to the Trash when, for a directory, the mount table, read

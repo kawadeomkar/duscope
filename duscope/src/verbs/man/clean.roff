@@ -185,6 +185,18 @@ what went
 until
 .B duscope rescan
 measures the tree again.
+.PP
+Ctrl-C while
+.B clean
+moves or deletes stops it between two items: the item under way goes on to
+its end (a directory
+.B \-\-permanent
+is deleting is deleted whole), and a second Ctrl-C ends the run at once.
+The plan then says what went and what was not reached, each item not
+reached left where it is, and
+.B clean
+exits 130
+.RB ( interrupted ).
 .SS Handles
 .B \-\-from
 .I HANDLE

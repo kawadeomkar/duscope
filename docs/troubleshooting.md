@@ -411,6 +411,13 @@ envelope. What stdout holds depends on when:
   on stderr say that nothing was saved. `query`, `export` and `view` save such
   a scan before they print, so they have printed nothing.
 
+Ctrl-C while `clean` moves items to the Trash or deletes them stops it between
+two items: the item under way goes on to its end, and a second Ctrl-C ends the
+run at once. `clean` then prints its plan, each item's `outcome` saying what
+went (`null` for an item not reached, left where it is), with this error, whose
+message counts what went and names what was not reached; on stderr the message
+takes the place of the one line.
+
 Under `duscope mcp` a client sees this code from `duscope_delete` alone, when
 its input ended before the call acted: nothing was moved. A call that is
 cancelled gets no answer, and one past its deadline gets

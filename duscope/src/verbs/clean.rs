@@ -46,17 +46,24 @@
 //! Handles from different saved scans are a usage error: a plan is made
 //! against one, and so is a handle beside a `--scan` or a path that leads
 //! the plan to another scan than its own.
+//!
+//! From a shell, Ctrl-C while it acts stops the run between two items
+//! ([`Interrupt`]): the item under way goes on to its end, and the run
+//! reports what went and what was not reached, and exits 130
+//! (`interrupted`).
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 
 use duscope_core::CoreError;
 use duscope_core::clean::{
-    CleanItem, CleanOutcome, Drift, Method, Plan, UNEXPECTED, clean_execute, clean_plan_until,
-    clean_recheck_until,
+    CleanItem, CleanOutcome, Drift, Method, Plan, UNEXPECTED, clean_execute_until,
+    clean_plan_until, clean_recheck_until,
 };
 use duscope_core::envelope::{
     CleanEnvelope, CleanQuery, CleanResult, ErrorObject, PlanItem, SCHEMA_VERSION, ScanBlock, Tool,
@@ -171,7 +178,15 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
         plan = now;
     }
     let stopped = stopped_first(&mut act);
-    let outcome = act.then(|| clean_execute(&mut plan));
+    // From a shell Ctrl-C stops the act between two items.
+    let interrupt = (act && super::mcp::running_call().is_none()).then(Interrupt::arm);
+    let never = AtomicBool::new(false);
+    let stop = interrupt
+        .as_ref()
+        .map_or(&never, |interrupt| &*interrupt.flag);
+    let outcome = act.then(|| clean_execute_until(&mut plan, stop));
+    let interrupted = stop.load(Ordering::Relaxed) && plan.unreached_count() > 0;
+    drop(interrupt);
     plan.plan.confirmation_required = !act && !blocked && !stopped && drift.is_none() && moving > 0;
     // What moved or was deleted is still in the saved scan.
     let changed =
@@ -180,7 +195,9 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
         warnings.push(index_untouched(&resolved.index, method));
     }
 
-    let failure = stopped.then(|| stopped_failure(method)).or_else(|| {
+    let ended = stopped.then(|| stopped_failure(method));
+    let ended = ended.or_else(|| interrupted.then(|| interrupted_failure(&plan, outcome)));
+    let failure = ended.or_else(|| {
         failure(
             &plan,
             refused > 0 && !args.skip_refused,
@@ -191,9 +208,13 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
             args,
         )
     });
-    let error = failure
-        .as_ref()
-        .map(|f| run_error(f, &plan, outcome.is_some() && !blocked));
+    let error = failure.as_ref().map(|f| {
+        if interrupted {
+            out::error_object(f)
+        } else {
+            run_error(f, &plan, outcome.is_some() && !blocked)
+        }
+    });
     let next = match outcome {
         Some(_) => renew(changed, &resolved.index),
         None if args.dry_run || stopped => Vec::new(),
@@ -280,6 +301,95 @@ fn stopped_first(act: &mut bool) -> bool {
         *act = false;
     }
     stopped
+}
+
+/// Ctrl-C while `clean` acts, from a shell: SIGINT sets `flag`, which the
+/// act reads before each item ([`clean_execute_until`]), and the watcher
+/// says once on stderr that the run stops after the item under way, then
+/// gives SIGINT its usual action back, so a second Ctrl-C ends the run at
+/// once. Dropped once the act is over, it stands the watcher down and gives
+/// SIGINT its usual action back. Where SIGINT was inherited ignored (a
+/// background job) nothing is installed, and where the watcher cannot be
+/// started SIGINT gets its action back at once: Ctrl-C then has its usual
+/// effect, as for the scan's [`scan::Interrupts`].
+struct Interrupt {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl Interrupt {
+    fn arm() -> Interrupt {
+        let flag = Arc::new(AtomicBool::new(false));
+        let armed = matches!(duscope_walk::cancel_on_interrupt(&flag), Ok(true));
+        if armed {
+            let watcher = thread::Builder::new()
+                .name("interrupt".to_owned())
+                .spawn(|| {
+                    if duscope_walk::wait_for_interrupt() {
+                        out::stderr_line(
+                            "duscope: interrupted: clean stops once the item under way is done \
+                             (Ctrl-C again stops it at once)",
+                        );
+                        let _ = duscope_walk::restore_interrupt();
+                    }
+                });
+            if watcher.is_err() {
+                let _ = duscope_walk::restore_interrupt();
+                return Interrupt { flag, armed: false };
+            }
+        }
+        Interrupt { flag, armed }
+    }
+}
+
+impl Drop for Interrupt {
+    fn drop(&mut self) {
+        if self.armed {
+            duscope_walk::stand_down_interrupt();
+            let _ = duscope_walk::restore_interrupt();
+        }
+    }
+}
+
+/// The failure of a run Ctrl-C stopped between two items: how many went,
+/// how many failed, and which were not reached, each left where it is.
+fn interrupted_failure(plan: &Plan, outcome: Option<CleanOutcome>) -> Failure {
+    let outcome = outcome.unwrap_or_default();
+    let (moved, done) = match plan.method() {
+        Method::Trash => ("moved", outcome.trashed_count),
+        Method::Permanent => ("deleted", outcome.deleted_count),
+    };
+    let left: Vec<&str> = plan
+        .plan
+        .items
+        .iter()
+        .filter(|item| item.action != "refused" && item.outcome.is_none())
+        .map(|item| item.path.as_str())
+        .collect();
+    let failed = match outcome.failed_count {
+        0 => String::new(),
+        n => format!(", {} failed", thousands(n)),
+    };
+    let shown = &left[..left.len().min(PLACES)];
+    let more = left.len() - shown.len();
+    let mut paths = shown.join(", ");
+    if more > 0 {
+        let _ = write!(paths, " and {} more", thousands(more as u64));
+    }
+    let acting = done + outcome.failed_count + left.len() as u64;
+    Failure::new(
+        Exit::Interrupted,
+        "interrupted",
+        format!(
+            "interrupted: {} of the {} items {} {moved}{failed}, and {} {} not reached: {paths}",
+            thousands(done),
+            thousands(acting),
+            if done == 1 { "was" } else { "were" },
+            thousands(left.len() as u64),
+            if left.len() == 1 { "was" } else { "were" },
+        ),
+    )
+    .hint("Run duscope clean again to plan what is left")
 }
 
 /// The failure of a run whose MCP tool call was stopped (cancelled, past

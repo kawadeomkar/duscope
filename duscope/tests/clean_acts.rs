@@ -2,14 +2,18 @@
 //! file the scan's excludes left out has not changed since the scan, however
 //! the scan was told to leave it out: its plan is priced from the scan, with
 //! the files left out counted apart (an upper bound), and a handle to it
-//! still plans. A handle is held to the scan it was signed from. Nothing
-//! here moves a file: every plan is a dry run.
+//! still plans. A handle is held to the scan it was signed from. Ctrl-C
+//! while `clean` deletes stops it between two items, with what went and
+//! what is left said, and exit 130. Only that test deletes, its own files;
+//! every other plan is a dry run.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Child, Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use duscope_testkit::TestEnv;
 use serde_json::Value;
@@ -213,4 +217,86 @@ fn p5_core_19_a_handle_is_held_to_the_scan_it_was_signed_from() {
         );
     }
     assert!(cache.join("b.bin").exists() && other.exists());
+}
+
+/// How long a test waits for a state before it fails.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// Sends `child` SIGINT, as Ctrl-C at a terminal does.
+fn interrupt(child: &Child) {
+    let sent = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+}
+
+#[test]
+fn p5_core_19_ctrl_c_while_clean_deletes_stops_between_items_and_exits_130() {
+    let env = TestEnv::new();
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+    let folders: Vec<PathBuf> = (0..3).map(|n| root.join(format!("d{n}"))).collect();
+    for folder in &folders {
+        fs::create_dir_all(folder).unwrap();
+        fs::write(folder.join("a.bin"), vec![1u8; 8000]).unwrap();
+    }
+    ok(&run(&env, &["scan", s(&root), "--save", "--json"]));
+    // Each item, once deleted, holds the act until it is stopped.
+    let mut child = env
+        .cmd()
+        .arg("clean")
+        .args(folders.iter().map(|f| s(f)))
+        .args(["--permanent", "--yes", "--json"])
+        .env("DUSCOPE_TEST_SLOW_CLEAN_MS", "120000")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while folders[0].exists() {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("clean ended before it deleted the first item: {status}");
+        }
+        assert!(
+            started.elapsed() < PATIENCE,
+            "the first item is still there"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    interrupt(&child);
+    let signalled = Instant::now();
+    let out = child.wait_with_output().unwrap();
+    assert!(signalled.elapsed() < PATIENCE, "{:?}", signalled.elapsed());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(130), "{stderr}");
+    assert!(
+        stderr.contains("duscope: interrupted: clean stops once the item under way is done"),
+        "{stderr}"
+    );
+    // The failure says on stderr too what was not reached.
+    assert!(
+        stderr.contains("duscope: interrupted: 1 of the 3 items was deleted, and 2 were not"),
+        "{stderr}"
+    );
+    let value = json(&out);
+    assert_eq!(value["ok"], false, "{value}");
+    assert_eq!(value["error"]["code"], "interrupted", "{value}");
+    let message = value["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("interrupted: 1 of the 3 items was deleted, and 2 were not reached: "),
+        "{message}"
+    );
+    assert!(
+        message.contains(s(&folders[1])) && message.contains(s(&folders[2])),
+        "{message}"
+    );
+    let items = value["result"]["plan"]["items"].as_array().unwrap();
+    let outcomes: Vec<&Value> = items.iter().map(|item| &item["outcome"]).collect();
+    assert_eq!(
+        outcomes,
+        [&Value::from("deleted"), &Value::Null, &Value::Null]
+    );
+    assert_eq!(value["result"]["deleted_count"], 1, "{value}");
+    // What was not reached is where it was.
+    assert!(folders[1].join("a.bin").exists() && folders[2].join("a.bin").exists());
 }

@@ -174,8 +174,12 @@ fn execute(mut cli: Cli, matches: &ArgMatches, capture: Option<&Capture>) -> u8 
         // Ctrl-C is the user's own doing: one line on stderr, no envelope.
         // A verb run for an MCP tool call was stopped by the call's
         // cancellation or deadline, and writes its envelope as for any
-        // other failure.
-        Err(failure) if failure.exit == Exit::Interrupted && capture.is_none() => {
+        // other failure. A clean that Ctrl-C stopped between two items wrote
+        // its plan, with what went: its failure, reported, says on stderr
+        // below what was not reached.
+        Err(failure)
+            if failure.exit == Exit::Interrupted && capture.is_none() && !failure.reported =>
+        {
             verbs::report_interrupt();
             failure.exit.code()
         }
