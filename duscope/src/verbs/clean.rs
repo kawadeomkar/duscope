@@ -44,7 +44,8 @@
 //! runs to its end. The plan's walks stop with the call, so a call given up
 //! on frees the server's one worker rather than measuring on for no one.
 //! Handles from different saved scans are a usage error: a plan is made
-//! against one.
+//! against one, and so is a handle beside a `--scan` or a path that leads
+//! the plan to another scan than its own.
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -94,16 +95,17 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
     let handle_scan = handles(args, lookup.dir.as_deref(), &mut items)?;
     item_figures_given(args)?;
     let first = items[0].path.clone();
-    let (selector, path) = match (&args.scan, handle_scan) {
+    let (selector, path) = match (&args.scan, handle_scan.as_deref()) {
         (Some(text), _) => (ScanSelector::parse(text).map_err(core_failure)?, None),
         (None, Some(id)) if args.paths.is_empty() => {
-            (ScanSelector::parse(&id).map_err(core_failure)?, None)
+            (ScanSelector::parse(id).map_err(core_failure)?, None)
         }
         (None, _) => (ScanSelector::Latest, Some(first.as_path())),
     };
     let Some(resolved) = lookup.resolve(&selector, path)? else {
         return Err(no_scan(&first));
     };
+    held_to_handles(handle_scan.as_deref(), &resolved.index)?;
     let caches = scan::cache_rules(args.caches_extra.as_deref())?;
     let env = |name: &str| std::env::var_os(name);
     let q = ExplainQuery {
@@ -658,6 +660,30 @@ fn handles(
         });
     }
     Ok(scan)
+}
+
+/// A plan against another saved scan than the one the `--from` handles
+/// were read from (`handle_scan`) is a usage error, as handles of two
+/// scans are: each handle's item is held to the rows of the scan `explain`
+/// read it from, and another scan's rows would hold it to what that scan
+/// saw, which may be the item as it is now, however it changed since.
+fn held_to_handles(handle_scan: Option<&str>, index: &Index) -> Result<(), Failure> {
+    let plan_scan = index.meta().scan_id.as_str();
+    match handle_scan {
+        Some(id) if id != plan_scan => Err(Failure::new(
+            Exit::Usage,
+            "usage",
+            format!(
+                "the --from handles come from saved scan {id}, and this plan would be made \
+                 against saved scan {plan_scan}: a handle is held to the scan explain read it \
+                 from"
+            ),
+        )
+        .hint(format!(
+            "Run duscope clean with the --from handles alone, or with --scan {id}"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// The envelope of `plan`.

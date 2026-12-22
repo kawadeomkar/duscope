@@ -208,3 +208,9 @@ for one whose path no longer holds what
 examined, or holds it changed since the saved scan.
 Handles of different saved scans are a usage error: a plan is made against
 one.
+So is a handle beside a
+.B \-\-scan
+or a path that leads the plan to another saved scan than the handle's own:
+its item is held to the rows of the scan
+.B explain
+read it from.

@@ -2,7 +2,8 @@
 //! file the scan's excludes left out has not changed since the scan, however
 //! the scan was told to leave it out: its plan is priced from the scan, with
 //! the files left out counted apart (an upper bound), and a handle to it
-//! still plans. Nothing here moves a file: every plan is a dry run.
+//! still plans. A handle is held to the scan it was signed from. Nothing
+//! here moves a file: every plan is a dry run.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
@@ -148,4 +149,68 @@ fn p5_core_19_a_folder_holding_files_the_scans_excludes_left_out_has_not_changed
             "{case}: {value}"
         );
     }
+}
+
+/// The plan of `clean` with `args`, a dry run, which must end with `exit`
+/// and the error `code`.
+fn refused_with(env: &TestEnv, args: &[&str], exit: i32, code: &str) -> Value {
+    let mut all = vec!["clean"];
+    all.extend(args);
+    all.extend(["--dry-run", "--json"]);
+    let out = run(env, &all);
+    assert_eq!(
+        out.status.code(),
+        Some(exit),
+        "{args:?}: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value = json(&out);
+    assert_eq!(value["error"]["code"], code, "{args:?}: {value}");
+    value
+}
+
+#[test]
+fn p5_core_19_a_handle_is_held_to_the_scan_it_was_signed_from() {
+    let env = TestEnv::new();
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+    let cache = root.join("cache");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("a.bin"), vec![1u8; 20_000]).unwrap();
+    let other = root.join("other.bin");
+    fs::write(&other, vec![2u8; 3000]).unwrap();
+    let scan = |env: &TestEnv| {
+        let saved = ok(&run(env, &["scan", s(&root), "--save", "--json"]));
+        saved["scan"]["id"].as_str().unwrap().to_owned()
+    };
+    let first = scan(&env);
+    let facts = ok(&run(&env, &["explain", s(&cache), "--json"]));
+    assert_eq!(facts["scan"]["id"], first.as_str());
+    let handle = facts["result"]["handle"].as_str().unwrap().to_owned();
+    // The folder grows, and a second scan sees it as it is now.
+    fs::write(cache.join("b.bin"), vec![3u8; 400_000]).unwrap();
+    let second = scan(&env);
+    // Alone, or with its own scan named, the handle is planned against the
+    // scan explain read it from, where the folder has changed.
+    refused_with(&env, &["--from", &handle], 1, "path_changed");
+    refused_with(
+        &env,
+        &["--from", &handle, "--scan", &first],
+        1,
+        "path_changed",
+    );
+    // With another scan named, or beside a path the newest scan holds, it
+    // would be held to a scan explain did not read: a usage error.
+    for args in [
+        vec!["--from", handle.as_str(), "--scan", second.as_str()],
+        vec![s(&other), "--from", handle.as_str()],
+    ] {
+        let value = refused_with(&env, &args, 2, "usage");
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains(&first) && message.contains(&second),
+            "{args:?}: {message}"
+        );
+    }
+    assert!(cache.join("b.bin").exists() && other.exists());
 }
