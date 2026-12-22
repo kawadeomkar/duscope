@@ -438,6 +438,144 @@ fn p5_sec_16_a_root_path_of_4_kib_imports_and_one_byte_more_is_refused() {
     }
 }
 
+/// `file` with its one name of `name.len()` letters `n` replaced by the
+/// bytes of `name`, UTF-8 or not.
+fn renamed(file: &[u8], name: &[u8]) -> Vec<u8> {
+    let quoted = format!("\"{}\"", "n".repeat(name.len())).into_bytes();
+    let at = file
+        .windows(quoted.len())
+        .position(|w| w == quoted)
+        .unwrap()
+        + 1;
+    let mut file = file.to_vec();
+    file.splice(at..at + name.len(), name.iter().copied());
+    file
+}
+
+/// A path of `len` bytes, an even number, below `/`, of components of
+/// "é", two bytes each: pairs of 100 "é" and then two shorter ones, so
+/// that it holds about half as many characters as bytes.
+fn wide_path(len: usize) -> Vec<u8> {
+    assert_eq!(len % 2, 0);
+    let mut path = String::new();
+    while len - path.len() > 2 * 201 + 4 {
+        for _ in 0..2 {
+            path.push('/');
+            path.push_str(&"é".repeat(100));
+        }
+    }
+    let left = (len - path.len() - 2) / 2;
+    for n in [left / 2, left - left / 2] {
+        path.push('/');
+        path.push_str(&"é".repeat(n));
+    }
+    path.into_bytes()
+}
+
+/// A name's limit is of bytes, not characters. 512 "é" take 1,024 bytes
+/// and import, 513 take 1,026 and are refused, in every format and as
+/// every kind of entry. And in ncdu's and gdu's JSON, which hold names that
+/// are not UTF-8, so are 512 truncated three-byte sequences (`e2 82`: one
+/// character each to a lossy decoding, which then takes three bytes for
+/// it), 1,024 bytes, and the same with an `n` more, 1,025.
+#[test]
+fn p5_sec_16_a_name_is_held_to_1_kib_of_bytes_not_characters() {
+    let truncated = b"\xe2\x82".repeat(512);
+    assert_eq!(String::from_utf8_lossy(&truncated).chars().count(), 512);
+    assert_eq!(String::from_utf8_lossy(&truncated).len(), 1536);
+    for kind in KINDS {
+        for count in [512, 513] {
+            let name = "é".repeat(count).into_bytes();
+            for (format, file) in every_format(b"/srv/imported", kind, &name) {
+                let what = format!("{} {kind} {count}×é", format.as_str());
+                if count == 512 {
+                    let imported =
+                        import(&file[..], None).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert_eq!(
+                        names(&imported).contains(&name),
+                        kind != "unreadable" || format == ImportFormat::Gpscan,
+                        "{what}"
+                    );
+                } else {
+                    let why = refused(&file, None);
+                    assert!(
+                        why.starts_with("the name \"éé")
+                            && why.ends_with(
+                                "takes 1026 bytes, more than 1024, the longest a saved scan reads"
+                            ),
+                        "{what}: {why}"
+                    );
+                }
+            }
+        }
+        for len in [1024, 1025] {
+            let mut name = truncated.clone();
+            name.resize(len, b'n');
+            for progname in ["ncdu", "gdu"] {
+                let what = format!("{progname} {kind} {len} not UTF-8");
+                let file = ncdu_with(progname, b"/srv/imported", kind, &vec![b'n'; len]);
+                let file = renamed(&file, &name);
+                if len == 1024 {
+                    let imported =
+                        import(&file[..], None).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert_eq!(
+                        names(&imported).contains(&name),
+                        kind != "unreadable",
+                        "{what}"
+                    );
+                } else {
+                    let why = refused(&file, None);
+                    assert!(
+                        why.starts_with("the name \"")
+                            && why.ends_with(
+                                "takes 1025 bytes, more than 1024, the longest a saved scan reads"
+                            ),
+                        "{what}: {why}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A root's limit is of bytes too: a path of components of "é" that takes
+/// 4,096 bytes, some 2,060 characters, imports in every format (and as a
+/// `.gpscan`'s folder named by the whole path); one of 4,098 bytes is
+/// refused.
+#[test]
+fn p5_sec_16_a_root_path_is_held_to_4_kib_of_bytes_not_characters() {
+    for len in [4096, 4098] {
+        let root = wide_path(len);
+        assert_eq!(root.len(), len);
+        assert!(std::str::from_utf8(&root).unwrap().chars().count() < 2100);
+        assert!(
+            root[1..]
+                .split(|&b| b == b'/')
+                .all(|part| !part.is_empty() && part.len() <= 202)
+        );
+        let mut files = Vec::from(every_format(&root, "file", b"x"));
+        files.push((ImportFormat::Gpscan, gpscan_with(b"/", &root, "file", b"x")));
+        for (format, file) in files {
+            let what = format!("{} {len}", format.as_str());
+            if len == 4096 {
+                let imported = import(&file[..], None).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(imported.root, root, "{what}");
+            } else {
+                let why = refused(&file, None);
+                assert!(
+                    why.starts_with("the root's path \"/éé")
+                        && why.ends_with(
+                            "takes 4098 bytes, more than 4096, the longest a saved scan reads"
+                        ),
+                    "{what}: {why}"
+                );
+            }
+        }
+        // As the caller checks the root once it is absolute.
+        assert_eq!(super::check_root(&root).is_ok(), len == 4096);
+    }
+}
+
 /// What an import accepts at both limits, a root of 4 KiB and a name of
 /// 1 KiB as every kind of entry, saved as `import` saves it, reads back
 /// whole: every row, every path, every directory's children and the
