@@ -39,6 +39,17 @@ and one a walk could not read whole has no figure.
 An item named twice, or inside another item, is a usage error (exit 2):
 an overlap fails the whole list, before anything moves.
 .PP
+A file the scan's excludes left out of its rows
+.RB ( \-\-exclude ,
+.BR \-\-exclude\-from ,
+.BR \-\-ignore\-from ,
+the configuration's
+.BR [excludes] )
+is no change: the walk that measures a directory leaves out what those
+rules match, below the scan's root as the scan matched them, and counts it
+on top of the scan's figures, as an upper bound.
+A file of patterns changed since the scan leaves nothing out.
+.PP
 When stdin and stderr are a terminal and the output is for people,
 .B clean
 shows the plan and asks once, unless

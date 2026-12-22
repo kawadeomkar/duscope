@@ -107,6 +107,10 @@ use crate::live::{InDir, Unread};
 use crate::query::explain::excluded_bytes;
 use crate::query::{ExplainQuery, TreeView, explain, explain_stat, kind_name};
 
+mod left_out;
+
+use left_out::LeftOut;
+
 /// An item to plan: its path, absolute, with every symbolic link above its
 /// last component resolved and the last one kept, and, for an item from a
 /// handle, the device and inode the handle names.
@@ -159,8 +163,8 @@ enum Priced {
     Scan,
     /// The saved scan, and a walk for what the scan did not read under the
     /// item: what its rows hold has not changed, but a directory under it
-    /// the scan listed without entering holds bytes, or the walk could not
-    /// read all of it.
+    /// the scan listed without entering holds bytes, or a file the scan's
+    /// excludes left out, or the walk could not read all of it.
     Partly,
     /// The tree, the scan having no figures for it: an item made since the
     /// scan, a directory it listed without entering, or one that holds rows
@@ -536,7 +540,7 @@ fn planned(
             e
         }
     };
-    let founds = items
+    let mut founds = items
         .iter()
         .map(|item| read_item(item, method))
         .collect::<Result<Vec<_>, _>>()
@@ -547,7 +551,9 @@ fn planned(
     let mut priced = Vec::with_capacity(items.len());
     let mut unentered_bytes = Vec::with_capacity(items.len());
     let mut linked = HashSet::new();
-    for (item, found) in items.iter().zip(&founds) {
+    // What the scan's excludes left out, which no row holds.
+    let rules = LeftOut::of(index);
+    for (item, found) in items.iter().zip(&mut founds) {
         if stop.load(Ordering::Relaxed) {
             return Err(CoreError::PlanStopped);
         }
@@ -555,6 +561,10 @@ fn planned(
         let below = index.below_root(&item.path);
         let under_root = below.is_some();
         let id = below.and_then(|rel| index.lookup(rel));
+        found.left_out = rules
+            .as_ref()
+            .zip(id)
+            .map(|(rules, id)| (Arc::clone(rules), index.path(id)));
         let (reason, from, walk) = judged(item, found, index, (id, under_root), method, stop)?;
         if from == Priced::Changed && item.handle.is_some() {
             return Err(CoreError::PathChanged(format!(
@@ -646,6 +656,11 @@ struct Found {
     /// root of the walk that measures it. From a shell, [`hold`] opens it
     /// just before.
     held: Option<Arc<HeldRoot>>,
+    /// The files the saved scan's excludes left out, and the item's path
+    /// below the scan's root: what the walk that measures it holds the
+    /// files under it to ([`LeftOut`]). `None` where the scan has no row
+    /// for it, or its excludes left no file out.
+    left_out: Option<(Arc<LeftOut>, Vec<u8>)>,
 }
 
 /// Reads `item` for its plan, and checks it against its handle's device and
@@ -704,6 +719,7 @@ fn read_item(item: &CleanItem, method: Method) -> Result<Found, CoreError> {
             .map(|stat| stat.ident())
             .collect(),
         held,
+        left_out: None,
     })
 }
 
@@ -873,9 +889,9 @@ fn add_unentered(planned: &mut [PlanItem], unentered: &[u64]) {
 /// volume compared with its rows: how many files and directories, their
 /// apparent and allocated bytes (each link and clone member as the rows
 /// count it, in full) and the newest modification and change times, what
-/// lies under a directory the scan listed without entering left out of
-/// both; a directory the scan did not enter itself has no rows to compare
-/// with. An entry whose kind changed has changed. A false difference costs
+/// lies under a directory the scan listed without entering, and each file
+/// the scan's excludes left out ([`LeftOut`]), left out of both; a
+/// directory the scan did not enter itself has no rows to compare with. An entry whose kind changed has changed. A false difference costs
 /// an `upper_bound` and a warning; a missed one is a stale figure.
 fn compared(
     index: &Index,
@@ -1201,10 +1217,12 @@ struct Walked {
     /// volume, each inode once: what the plan prices it at.
     allocated: u64,
     /// Those of them under the directories it was told the scan did not
-    /// enter: what no row of the scan holds.
+    /// enter, and in the files the scan's excludes left out: what no row
+    /// of the scan holds.
     unentered: u64,
     /// What it is compared with the scan's rows by, what lies under the
-    /// directories it was told the scan did not enter left out.
+    /// directories it was told the scan did not enter and the files its
+    /// excludes left out left out.
     tally: Tally,
     /// Whether something could not be read: a directory, an entry, or the
     /// walk itself. Its bytes then say nothing of what was missed.
@@ -1240,7 +1258,8 @@ fn measured(
     stop: &Arc<AtomicBool>,
 ) -> Result<Walked, CoreError> {
     if let Some(held) = hold(item, found)? {
-        return Ok(walked_by(&item.path, ways, stop, Some(&held)));
+        let rules = found.left_out.as_ref();
+        return Ok(walked_by(&item.path, ways, rules, stop, Some(&held)));
     }
     let stat = &found.stat;
     let allocated = stat.blocks.saturating_mul(512);
@@ -1271,9 +1290,16 @@ fn measured(
 /// the tree has. A walk of `held`, the directory held open for it, reads
 /// that directory, whatever `path` leads to by then
 /// ([`WalkOptions::held_root`]).
+///
+/// The tally leaves out as well each file under `path` that `rules` say the
+/// saved scan's excludes left out, its bytes counted with those under the
+/// unentered directories. The rules hold `path`'s own path below the scan's
+/// root, which every file's is matched below: the walk keeps the path of
+/// each directory while it is read.
 fn walked_by(
     path: &Path,
     ways: Option<&Ways<'_>>,
+    rules: Option<&(Arc<LeftOut>, Vec<u8>)>,
     stop: &Arc<AtomicBool>,
     held: Option<&Arc<HeldRoot>>,
 ) -> Walked {
@@ -1290,6 +1316,9 @@ fn walked_by(
     // closes it.
     let mut leading: HashMap<DirId, Next> = HashMap::new();
     let mut left_out: HashSet<DirId> = HashSet::new();
+    // The path below the scan's root of each directory being read, where
+    // there are `rules`.
+    let mut rels: HashMap<DirId, Vec<u8>> = HashMap::new();
     #[cfg(test)]
     let mut kept_peak = 0;
     let walk = duscope_walk::walk(path, &opts, |event| {
@@ -1299,6 +1328,7 @@ fn walked_by(
                 failed |= errno.is_some();
                 leading.remove(&dir);
                 left_out.remove(&dir);
+                rels.remove(&dir);
                 return;
             }
             ScanEvent::Error(_) => {
@@ -1329,6 +1359,32 @@ fn walked_by(
                 left_out.insert(dir);
             }
             return;
+        }
+        if let Some((rules, at)) = rules {
+            // The walk's root is its own parent.
+            let rel = if entry.dir == Some(entry.parent) {
+                Some(at.clone())
+            } else {
+                rels.get(&entry.parent).map(|up| {
+                    let mut rel = up.clone();
+                    if !rel.is_empty() {
+                        rel.push(b'/');
+                    }
+                    rel.extend_from_slice(entry.name.as_bytes());
+                    rel
+                })
+            };
+            if let Some(rel) = rel {
+                if entry.kind != Kind::Dir && rules.file(&rel, &|| stop.load(Ordering::Relaxed)) {
+                    if counted {
+                        under_unentered = under_unentered.saturating_add(entry.allocated);
+                    }
+                    return;
+                }
+                if let Some(dir) = entry.dir {
+                    rels.insert(dir, rel);
+                }
+            }
         }
         if entry.kind == Kind::Dir {
             tally.dirs += 1;
@@ -1365,7 +1421,7 @@ fn walked_by(
         }
         #[cfg(test)]
         {
-            kept_peak = std::cmp::max(kept_peak, leading.len() + left_out.len());
+            kept_peak = std::cmp::max(kept_peak, leading.len() + left_out.len() + rels.len());
         }
     });
     Walked {

@@ -824,6 +824,21 @@ the window is the plan's own walks. What closes both is the check made just
 before each item goes, that its path still holds what the plan saw
 (`path_changed` otherwise); it compares the entry, not what it holds.
 
+### What a scan's excludes left out is no change
+
+A scan leaves a file its excludes match (`--exclude`, `--exclude-from`,
+`--ignore-from`, the configuration's `[excludes]`) out of its rows altogether.
+So `clean`'s walk of a directory, which compares what it finds with the rows,
+leaves out each file those rules match, matched as the scan matched them,
+against the file's path below the scan's root, and counts its bytes on top of
+the scan's figures: the directory is no change since the scan, and its figure
+is an upper bound. A file of patterns that changed since the scan, or cannot be
+read now, may not match what it matched then, so none of the files' patterns
+are taken: what they left out reads as a change, and a `--from` handle to such
+a directory fails `path_changed`. A file the rules match that arrived since the
+scan is counted with those the scan left out; its directory reads as changed
+by its own times.
+
 ### A btrfs subvolume is a mount point to `clean` (Linux)
 
 A btrfs subvolume reports a device of its own, another than its parent

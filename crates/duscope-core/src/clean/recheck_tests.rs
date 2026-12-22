@@ -1,8 +1,10 @@
 //! P5-CORE-19: a plan answered is made again before it acts. What its items
 //! free now is held to what they freed when shown, or to `--expect-bytes`,
-//! within 1%; an item gone or replaced since fails on its own. These tests
-//! delete only the test's own files (`--permanent`): nothing here moves
-//! anything to a Trash.
+//! within 1%; an item gone or replaced since fails on its own. A folder
+//! holding a file the scan's excludes left out is no folder changed since
+//! the scan: the walk that measures it leaves out what the scan's rules
+//! left out, and counts it apart. These tests delete only the test's own
+//! files (`--permanent`): nothing here moves anything to a Trash.
 
 use std::ffi::OsString;
 use std::fs;
@@ -10,9 +12,11 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use duscope_testkit::TestEnv;
-use duscope_walk::{Attrs, WalkOptions, walk};
+use duscope_walk::glob::{Limits, Set};
+use duscope_walk::{Attrs, IgnoreRules, WalkOptions, walk};
+use globset::GlobBuilder;
 
-use super::{CleanItem, Drift, Method, clean_execute, clean_plan, clean_recheck_until};
+use super::{CleanItem, Drift, Method, Priced, clean_execute, clean_plan, clean_recheck_until};
 use crate::arena::Arena;
 use crate::index::{Index, IndexWriter, ScanId, ScanMeta, index_path};
 use crate::query::ExplainQuery;
@@ -27,17 +31,31 @@ fn saved(env: &TestEnv, names: &[&str], bytes: usize) -> (PathBuf, Index) {
         fs::create_dir_all(root.join(name)).unwrap();
         fs::write(root.join(name).join("a.bin"), vec![1u8; bytes]).unwrap();
     }
+    let index = scanned(env, &root, &WalkOptions::default(), "{}");
+    (root, index)
+}
+
+/// The saved scan of `root`, walked with `opts` and recorded as taken with
+/// `options` (`scan_meta.options`), started now.
+fn scanned(env: &TestEnv, root: &Path, opts: &WalkOptions, options: &str) -> Index {
+    let started_at = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    )
+    .unwrap();
     let mut arena = Arena::new(Attrs::Basic);
-    walk(&root, &WalkOptions::default(), |e| arena.push(e).unwrap()).unwrap();
+    walk(root, opts, |e| arena.push(e).unwrap()).unwrap();
     let rollup = roll_up(&mut arena);
     let text = root.as_os_str().as_encoded_bytes().to_vec();
     let meta = ScanMeta {
         scan_id: ScanId::new(b"recheck", 1, [0; 8]),
         root: text.clone(),
         root_as_given: text,
-        started_at: 1,
-        finished_at: 2,
-        options: "{}".to_owned(),
+        started_at,
+        finished_at: started_at + 1,
+        options: options.to_owned(),
         platform: "test".to_owned(),
         scanning_uid: 501,
         thread_count: 1,
@@ -57,8 +75,7 @@ fn saved(env: &TestEnv, names: &[&str], bytes: usize) -> (PathBuf, Index) {
     let dir = env.tmp_dir().join("index");
     fs::create_dir_all(&dir).unwrap();
     IndexWriter::write(&arena, &rollup, &meta, &dir).unwrap();
-    let index = Index::open(&index_path(&dir, &meta.scan_id)).unwrap();
-    (root, index)
+    Index::open(&index_path(&dir, &meta.scan_id)).unwrap()
 }
 
 fn items(paths: &[PathBuf]) -> Vec<CleanItem> {
@@ -241,4 +258,132 @@ fn p5_core_19_the_message_names_three_items_and_counts_the_rest() {
          within 1% of --expect-bytes 10 bytes, so nothing was moved: /t/1 from 2 bytes to 10 \
          bytes; /t/2 from 2 bytes to 10 bytes; /t/3 from 2 bytes to 10 bytes; and 2 more"
     );
+}
+
+/// The walk options of a scan whose excludes are `globs`, each as the scan
+/// compiles a pattern.
+fn excluding(globs: &[&str]) -> WalkOptions {
+    let globs: Vec<_> = globs
+        .iter()
+        .map(|glob| {
+            GlobBuilder::new(glob)
+                .literal_separator(true)
+                .build()
+                .unwrap()
+        })
+        .collect();
+    WalkOptions {
+        excludes: Set::new(&globs, Limits::of(false)).unwrap(),
+        ..WalkOptions::default()
+    }
+}
+
+/// `path` with the device and inode a handle to it signs.
+fn signed(path: &Path) -> CleanItem {
+    let meta = fs::symlink_metadata(path).unwrap();
+    CleanItem {
+        path: path.to_owned(),
+        handle: Some((meta.dev(), meta.ino())),
+    }
+}
+
+/// Sets `path`'s modification time `secs` seconds from now.
+fn touched(path: &Path, secs: i64) {
+    let now = std::time::SystemTime::now();
+    let offset = std::time::Duration::from_secs(secs.unsigned_abs());
+    let at = if secs < 0 { now - offset } else { now + offset };
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(at)
+        .unwrap();
+}
+
+#[test]
+fn p5_core_19_a_file_the_scans_excludes_left_out_is_counted_apart_not_as_a_change() {
+    // A pattern of one name, one anchored at the scan's root and one of two
+    // components: the last two match the log's path below the root, and
+    // not its path below the folder planned.
+    for (globs, options) in [
+        (["**/*.log"], r#"{"excludes":["*.log"]}"#),
+        (
+            ["proj/build/*.log"],
+            r#"{"excludes":["/proj/build/*.log"]}"#,
+        ),
+        (["**/build/*.log"], r#"{"excludes":["build/*.log"]}"#),
+    ] {
+        let env = TestEnv::new();
+        let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+        let build = root.join("proj/build");
+        fs::create_dir_all(&build).unwrap();
+        fs::write(build.join("out.bin"), vec![1u8; 5000]).unwrap();
+        fs::write(build.join("debug.log"), vec![2u8; 7000]).unwrap();
+        let index = scanned(&env, &root, &excluding(&globs), options);
+        assert!(
+            index
+                .lookup([&b"proj"[..], b"build", b"debug.log"])
+                .is_none()
+        );
+        let caches = Caches::vendored();
+        let q = ExplainQuery {
+            caches: &caches,
+            env: &no_env,
+        };
+        let scan = blocks(&build) + blocks(&build.join("out.bin"));
+        let log = blocks(&build.join("debug.log"));
+        let plan = clean_plan(&items(&[build.clone()]), &index, &q, Method::Permanent).unwrap();
+        assert_eq!(plan.priced, [Priced::Partly], "{options}");
+        let item = &plan.plan.items[0];
+        assert_eq!(item.frees_kind, Some("upper_bound"), "{options}");
+        assert_eq!(item.frees_bytes, Some(scan + log), "{options}");
+        // A handle to it plans: it is what the scan saw.
+        clean_plan(&[signed(&build)], &index, &q, Method::Permanent).unwrap();
+        // A file the excludes do not leave out is a change still.
+        fs::write(build.join("new.bin"), vec![4u8; 9000]).unwrap();
+        let plan = clean_plan(&items(&[build.clone()]), &index, &q, Method::Permanent).unwrap();
+        assert_eq!(plan.priced, [Priced::Changed], "{options}");
+    }
+}
+
+#[test]
+fn p5_core_19_an_ignore_file_leaves_out_what_it_did_and_one_changed_since_leaves_out_nothing() {
+    let env = TestEnv::new();
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+    let build = root.join("build");
+    fs::create_dir_all(&build).unwrap();
+    fs::write(build.join("out.bin"), vec![1u8; 5000]).unwrap();
+    fs::write(build.join("debug.log"), vec![2u8; 7000]).unwrap();
+    fs::write(build.join("keep.log"), vec![3u8; 3000]).unwrap();
+    let file = fs::canonicalize(env.tmp_dir()).unwrap().join("ignore");
+    let text = b"*.log\n!keep.log\n";
+    fs::write(&file, text).unwrap();
+    touched(&file, -60);
+    let mut ignore = IgnoreRules::new();
+    ignore.add(text, &file).unwrap();
+    let opts = WalkOptions {
+        ignore,
+        ..WalkOptions::default()
+    };
+    let options = format!(r#"{{"ignore_files":[{:?}]}}"#, file.to_str().unwrap());
+    let index = scanned(&env, &root, &opts, &options);
+    assert!(index.lookup([&b"build"[..], b"keep.log"]).is_some());
+    assert!(index.lookup([&b"build"[..], b"debug.log"]).is_none());
+    let caches = Caches::vendored();
+    let q = ExplainQuery {
+        caches: &caches,
+        env: &no_env,
+    };
+    let plan = clean_plan(&items(&[build.clone()]), &index, &q, Method::Permanent).unwrap();
+    assert_eq!(plan.priced, [Priced::Partly]);
+    let scan = blocks(&build) + blocks(&build.join("out.bin")) + blocks(&build.join("keep.log"));
+    assert_eq!(
+        plan.plan.items[0].frees_bytes,
+        Some(scan + blocks(&build.join("debug.log")))
+    );
+    // Changed since the scan, it may not leave out what the scan left out:
+    // nothing is left out, and the log reads as a change.
+    touched(&file, 60);
+    let plan = clean_plan(&items(&[build.clone()]), &index, &q, Method::Permanent).unwrap();
+    assert_eq!(plan.priced, [Priced::Changed]);
 }
