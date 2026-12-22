@@ -10,7 +10,11 @@
 //! table, the same line under it and the same question, asked once. Only
 //! `yes` typed in full (and `⏎`) moves anything, through [`clean_execute`],
 //! to the Trash and nowhere else; any other answer closes the pane and
-//! moves nothing. A plan with a refused item moves nothing, as `clean`
+//! moves nothing. `yes` is to the plan shown, which may have waited for it a
+//! long time: the plan is made again beside the viewer first
+//! ([`clean_recheck_until`]), and what the marks free now held to what the
+//! pane showed, within 1%. Past it nothing moves and the pane says what
+//! changed; a mark gone or replaced since is not moved, and the others go. A plan with a refused item moves nothing, as `clean`
 //! without `--skip-refused` does, and a plan that cannot be made says why.
 //! A plan that measured items from the tree, since they changed after the
 //! saved scan, says so under its line, as `clean` warns of it
@@ -52,7 +56,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use duscope_core::CoreError;
-use duscope_core::clean::{CleanItem, CleanOutcome, Method, Plan, clean_execute, clean_plan_until};
+use duscope_core::clean::{
+    CleanItem, CleanOutcome, Drift, Method, Plan, clean_execute, clean_plan_until,
+    clean_recheck_until,
+};
 use duscope_core::envelope::{CleanPlan, PlanItem};
 use duscope_core::index::Index;
 use duscope_core::query::{ExplainQuery, SizeKind, TreeView, abs_path};
@@ -399,6 +406,17 @@ enum State {
     Measuring { serial: u64, stop: Arc<AtomicBool> },
     /// A plan waiting for the answer.
     Planned(Box<Plan>),
+    /// `yes` was typed to `shown`: the plan is being made again beside the
+    /// viewer, under the pane's number, before anything moves; setting
+    /// `stop` gives it up.
+    Checking {
+        serial: u64,
+        stop: Arc<AtomicBool>,
+        shown: Box<Plan>,
+    },
+    /// The plan made again frees other than the plan answered, past 1%:
+    /// nothing moved.
+    Drifted(Box<Plan>, Drift),
     /// The plan acted on, with what happened: the pane stays open only when
     /// something failed.
     Acted(Box<Plan>, CleanOutcome),
@@ -414,6 +432,23 @@ pub struct Pane {
     state: State,
     /// What has been typed.
     input: String,
+    /// The pane's number, which its plans' answers carry back.
+    serial: u64,
+    /// What the plan is made of, to make it again after `yes`; none when
+    /// no plan could start.
+    again: Option<Again>,
+    /// Set when the plan made again has acted, until the viewer takes what
+    /// moved ([`Pane::moved`]).
+    unreported: bool,
+}
+
+/// What a pane's plan is made of: the saved scan, the marks' paths and the
+/// cache rules.
+#[derive(Debug)]
+struct Again {
+    file: PathBuf,
+    paths: Vec<Vec<u8>>,
+    caches: Caches,
 }
 
 /// What the viewer says when the answer was not `yes`: the pane has
@@ -428,8 +463,9 @@ pub enum Answer {
     Unasked,
     /// The answer was not `yes`: nothing moved, and the pane closes.
     Declined,
-    /// `yes`: what the plan moved.
-    Moved(Moved),
+    /// `yes`: the plan is to be made again before anything moves
+    /// ([`Pane::check`]).
+    Confirmed,
 }
 
 /// What `yes` did.
@@ -711,6 +747,43 @@ impl Body {
         }
     }
 
+    /// `yes` was typed: the plan is being made again before anything moves.
+    pub(crate) fn checking(items: usize, roles: &Roles) -> Body {
+        Body {
+            count: items,
+            rows: Vec::new(),
+            under: vec![
+                (
+                    format!("measuring {} again before the move…", count(items, "item")),
+                    roles.text,
+                ),
+                ("Esc gives up, moving nothing".to_owned(), roles.subtext),
+            ],
+            answer: None,
+        }
+    }
+
+    /// The plan made again after `yes`, which frees other than the plan
+    /// answered: its table, its line and what changed.
+    pub(crate) fn drifted(
+        plan: &CleanPlan,
+        drift: &Drift,
+        count: usize,
+        size: &SizeText<'_>,
+        roles: &Roles,
+    ) -> Body {
+        let (rows, line) = plan_rows(plan, size);
+        Body {
+            count,
+            rows,
+            under: vec![
+                (line, roles.text),
+                (drift.message(size, "moved"), roles.red),
+            ],
+            answer: None,
+        }
+    }
+
     /// No plan could be made.
     pub(crate) fn unplanned(why: &str, count: usize, roles: &Roles) -> Body {
         Body {
@@ -830,6 +903,7 @@ impl Pane {
     ) -> Pane {
         let ids = marks.ids();
         let failed = failed_read(view, sources);
+        let mut again = None;
         let state = match (failed, sources.index, start) {
             (Some(why), _, _) => State::Unplanned(why),
             (None, None, _) => State::Unplanned(format!(
@@ -846,7 +920,13 @@ impl Pane {
                     paths: marks.paths(),
                     caches: sources.caches.clone(),
                     stop: Arc::clone(&stop),
+                    shown: None,
                 };
+                again = Some(Again {
+                    file: job.file.clone(),
+                    paths: job.paths.clone(),
+                    caches: job.caches.clone(),
+                });
                 match start(job) {
                     Ok(()) => State::Measuring { serial, stop },
                     Err(why) => State::Unplanned(format!("the plan could not start: {why}")),
@@ -857,18 +937,40 @@ impl Pane {
             ids,
             state,
             input: String::new(),
+            serial,
+            again,
+            unreported: false,
         }
     }
 
-    /// Takes `planned` if it is the plan this pane is measuring; a plan
-    /// given up on, whose pane has gone, is nobody's. True when it landed.
+    /// Takes `planned` if it is the plan this pane is measuring, or making
+    /// again after `yes`; a plan given up on, whose pane has gone, is
+    /// nobody's. True when it landed. The plan made again acts when what it
+    /// frees lies within 1% of what the plan answered freed, and otherwise
+    /// moves nothing and stands with what changed ([`Plan::drift`]).
     pub fn land(&mut self, planned: Planned) -> bool {
-        if !matches!(&self.state, State::Measuring { serial, .. } if *serial == planned.serial) {
+        let ours = match &self.state {
+            State::Measuring { serial, .. } | State::Checking { serial, .. } => {
+                *serial == planned.serial
+            }
+            _ => false,
+        };
+        if !ours {
             return false;
         }
-        self.state = match planned.plan {
-            Ok(plan) => State::Planned(plan),
-            Err(why) => State::Unplanned(why),
+        let state = std::mem::replace(&mut self.state, State::Unplanned(String::new()));
+        self.state = match (state, planned.plan) {
+            (State::Checking { shown, .. }, Ok(mut now)) => {
+                if let Some(drift) = shown.drift(&now, None) {
+                    State::Drifted(now, drift)
+                } else {
+                    let outcome = clean_execute(&mut now);
+                    self.unreported = true;
+                    State::Acted(now, outcome)
+                }
+            }
+            (_, Ok(plan)) => State::Planned(plan),
+            (_, Err(why)) => State::Unplanned(why),
         };
         true
     }
@@ -893,23 +995,72 @@ impl Pane {
         self.input.pop().is_some()
     }
 
-    /// `⏎`: moves the plan when the answer is `yes` in full, and only then;
-    /// any other answer is [`Answer::Declined`], and the viewer closes the
-    /// pane: the question is asked once, as `clean` asks it.
-    pub fn answer(&mut self, size: &SizeText<'_>) -> Answer {
+    /// `⏎`: [`Answer::Confirmed`] when the answer is `yes` in full, and only
+    /// then, when the viewer makes the plan again ([`Pane::check`]) and
+    /// moves what it holds once that lands; any other answer is
+    /// [`Answer::Declined`], and the viewer closes the pane: the question is
+    /// asked once, as `clean` asks it. Nothing moves here, so `_size`, the
+    /// size text of what moved, goes to [`Pane::moved`] instead.
+    pub fn answer(&mut self, _size: &SizeText<'_>) -> Answer {
         if !self.asks() {
             return Answer::Unasked;
         }
-        if self.input != "yes" {
-            self.input.clear();
-            return Answer::Declined;
+        let yes = self.input == "yes";
+        self.input.clear();
+        if yes {
+            Answer::Confirmed
+        } else {
+            Answer::Declined
         }
-        let State::Planned(mut plan) =
+    }
+
+    /// After `yes`: the plan made again beside the viewer, asked of
+    /// `start` under the pane's number, before anything moves. The pane
+    /// measures meanwhile, and `Esc` gives it up. A pane that does not ask
+    /// starts nothing.
+    pub fn check(&mut self, start: Option<&mut Planner<'_>>) {
+        if !self.asks() {
+            return;
+        }
+        let State::Planned(shown) =
             std::mem::replace(&mut self.state, State::Unplanned(String::new()))
         else {
-            return Answer::Unasked;
+            return;
         };
-        let outcome = clean_execute(&mut plan);
+        let stop = Arc::new(AtomicBool::new(false));
+        let started = match (&self.again, start) {
+            (Some(again), Some(start)) => start(PlanJob {
+                serial: self.serial,
+                file: again.file.clone(),
+                paths: again.paths.clone(),
+                caches: again.caches.clone(),
+                stop: Arc::clone(&stop),
+                shown: Some(shown.clone()),
+            }),
+            _ => Err("the plan cannot be made here".to_owned()),
+        };
+        self.state = match started {
+            Ok(()) => State::Checking {
+                serial: self.serial,
+                stop,
+                shown,
+            },
+            Err(why) => State::Unplanned(format!(
+                "the plan could not be made again before the move: {why}"
+            )),
+        };
+    }
+
+    /// What the plan made again after `yes` moved, once, when it has acted:
+    /// the ids moved, `clean`'s line for it in `size`'s units, and the
+    /// bytes.
+    pub fn moved(&mut self, size: &SizeText<'_>) -> Option<Moved> {
+        if !self.unreported {
+            return None;
+        }
+        let State::Acted(plan, outcome) = &self.state else {
+            return None;
+        };
         let ids = plan
             .plan
             .items
@@ -918,11 +1069,13 @@ impl Pane {
             .filter(|(item, _)| item.outcome == Some("trashed"))
             .map(|(_, &id)| id)
             .collect();
-        let line = moved_line(&outcome, size);
-        let bytes = outcome.trashed_bytes;
-        self.state = State::Acted(plan, outcome);
-        self.input.clear();
-        Answer::Moved(Moved { ids, line, bytes })
+        let moved = Moved {
+            ids,
+            line: moved_line(outcome, size),
+            bytes: outcome.trashed_bytes,
+        };
+        self.unreported = false;
+        Some(moved)
     }
 
     /// Whether the pane should stay open after it acted: an item failed.
@@ -948,6 +1101,8 @@ impl Pane {
                 body
             }
             State::Measuring { .. } => Body::measuring(count, &roles),
+            State::Checking { .. } => Body::checking(count, &roles),
+            State::Drifted(plan, drift) => Body::drifted(&plan.plan, drift, count, size, &roles),
             State::Acted(plan, outcome) => Body::acted(&plan.plan, outcome, count, size, &roles),
             State::Unplanned(why) => Body::unplanned(why, count, &roles),
         };
@@ -956,10 +1111,11 @@ impl Pane {
 }
 
 impl Drop for Pane {
-    /// A pane that goes while it measures gives its plan up: the walks stop
-    /// within a directory per worker.
+    /// A pane that goes while it measures, or measures again after `yes`,
+    /// gives its plan up: the walks stop within a directory per worker, and
+    /// nothing moves.
     fn drop(&mut self) {
-        if let State::Measuring { stop, .. } = &self.state {
+        if let State::Measuring { stop, .. } | State::Checking { stop, .. } = &self.state {
             stop.store(true, Ordering::Relaxed);
         }
     }
@@ -986,6 +1142,8 @@ pub struct PlanJob {
     caches: Caches,
     /// Set when the pane goes.
     stop: Arc<AtomicBool>,
+    /// The plan answered `yes`, when this is that plan made again.
+    shown: Option<Box<Plan>>,
 }
 
 impl PlanJob {
@@ -1003,14 +1161,27 @@ impl PlanJob {
     /// the path as it runs, as `clean` does for a path. A read of the file
     /// that fails fails the plan, and goes back with it for the viewer to
     /// keep (`keep_failed_read`).
+    ///
+    /// The plan made again after `yes` ([`clean_recheck_until`]) plans each
+    /// mark at its own path as the plan answered held it: one whose folder
+    /// leads elsewhere now is no longer what that plan saw, and is not moved.
     #[must_use]
     pub fn run(self, env: &dyn Fn(&str) -> Option<OsString>) -> Planned {
         let query = ExplainQuery {
             caches: &self.caches,
             env,
         };
-        let items: Result<Vec<CleanItem>, String> =
-            self.paths.iter().map(|path| marked_item(path)).collect();
+        let items: Result<Vec<CleanItem>, String> = match &self.shown {
+            None => self.paths.iter().map(|path| marked_item(path)).collect(),
+            Some(_) => Ok(self
+                .paths
+                .iter()
+                .map(|path| CleanItem {
+                    path: PathBuf::from(OsStr::from_bytes(path)),
+                    handle: None,
+                })
+                .collect()),
+        };
         let mut failed = None;
         let plan = items.and_then(|items| {
             self.plan(&items, &query).map(Box::new).map_err(|e| {
@@ -1048,7 +1219,10 @@ impl PlanJob {
     /// returns, stopped or refused included.
     fn plan(&self, items: &[CleanItem], query: &ExplainQuery<'_>) -> Result<Plan, CoreError> {
         let index = Index::open(&self.file)?;
-        let plan = clean_plan_until(items, &index, query, Method::Trash, &self.stop);
+        let plan = match &self.shown {
+            None => clean_plan_until(items, &index, query, Method::Trash, &self.stop),
+            Some(shown) => clean_recheck_until(shown, items, &index, query, &self.stop),
+        };
         match index.failure() {
             Some(message) => Err(CoreError::IndexCorrupt {
                 file: index.file().display().to_string(),

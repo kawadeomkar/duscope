@@ -21,10 +21,14 @@
 //! 1% of `--expect-bytes` (`expectation_mismatch`), checked before anything
 //! is touched. Without `--yes` nothing moves: on a terminal the plan is
 //! shown and `yes` asked for once; otherwise, or under `--no-input`, the
-//! plan comes back with `confirmation_required`. The saved scan is not
-//! changed: after a move or a deletion an `index_untouched` warning names
-//! the rescan that measures the tree again (for an import, a new scan), and
-//! `next` holds it.
+//! plan comes back with `confirmation_required`. The answer may come long after
+//! the question: after `yes` the handles are checked again and the plan made
+//! again ([`clean_recheck_until`]), and what it frees now must lie within 1%
+//! of what it showed, or of `--expect-bytes`, or nothing moves
+//! (`expectation_mismatch`, naming the items that changed). The saved scan
+//! is not changed: after a move or a deletion an `index_untouched` warning
+//! names the rescan that measures the tree again (for an import, a new
+//! scan), and `next` holds it.
 //!
 //! The MCP tool `duscope_delete` runs this verb through two flags of its
 //! own, never typed: `--expect-item-bytes`, one figure per `--from` in
@@ -50,7 +54,8 @@ use std::sync::Arc;
 
 use duscope_core::CoreError;
 use duscope_core::clean::{
-    CleanItem, CleanOutcome, Method, Plan, UNEXPECTED, clean_execute, clean_plan_until,
+    CleanItem, CleanOutcome, Drift, Method, Plan, UNEXPECTED, clean_execute, clean_plan_until,
+    clean_recheck_until,
 };
 use duscope_core::envelope::{
     CleanEnvelope, CleanQuery, CleanResult, ErrorObject, PlanItem, SCHEMA_VERSION, ScanBlock, Tool,
@@ -152,9 +157,20 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
         };
         act = out::ask(question).is_some_and(|a| a == "yes");
     }
+    // The answer is to the plan shown, which may have waited for it a long
+    // time: the handles are checked again, and the plan made again and held
+    // to --expect-bytes or to what it showed, before anything moves.
+    let mut drift = None;
+    if act && asked {
+        handles(args, lookup.dir.as_deref(), &mut Vec::new())?;
+        let now = rechecked(&plan, &items, &resolved.index, &q)?;
+        drift = plan.drift(&now, args.expect_bytes);
+        act = drift.is_none();
+        plan = now;
+    }
     let stopped = stopped_first(&mut act);
     let outcome = act.then(|| clean_execute(&mut plan));
-    plan.plan.confirmation_required = !act && !blocked && !stopped && moving > 0;
+    plan.plan.confirmation_required = !act && !blocked && !stopped && drift.is_none() && moving > 0;
     // What moved or was deleted is still in the saved scan.
     let changed =
         outcome.is_some_and(|o| o.trashed_count + o.deleted_count > 0 || o.freed_bytes > 0);
@@ -167,6 +183,7 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
             &plan,
             refused > 0 && !args.skip_refused,
             mismatch,
+            drift.as_ref(),
             outcome,
             asked,
             args,
@@ -212,23 +229,40 @@ fn planned(
     method: Method,
 ) -> Result<Plan, Failure> {
     let stop = super::mcp::running_call().map_or_else(Arc::default, |call| call.cancel);
-    match clean_plan_until(items, index, q, method, &stop) {
-        Err(CoreError::PlanStopped) => {
+    clean_plan_until(items, index, q, method, &stop).map_err(|e| plan_failure(items, e, method))
+}
+
+/// `shown`, the plan of `items` answered at the prompt, made again before
+/// it acts ([`clean_recheck_until`]), failing as [`planned`] does.
+fn rechecked(
+    shown: &Plan,
+    items: &[CleanItem],
+    index: &Index,
+    q: &ExplainQuery<'_>,
+) -> Result<Plan, Failure> {
+    clean_recheck_until(shown, items, index, q, &Arc::default())
+        .map_err(|e| plan_failure(items, e, shown.method()))
+}
+
+/// The failure of a plan of `items` that could not be made.
+fn plan_failure(items: &[CleanItem], error: CoreError, method: Method) -> Failure {
+    match error {
+        CoreError::PlanStopped => {
             log::info!(
                 "the tool call was stopped before clean acted, while it planned: nothing is \
                  moved or deleted"
             );
-            Err(stopped_failure(method))
+            stopped_failure(method)
         }
         // Named by its path, an item has no handle to renew. In a race, its
         // path is right by now and the same command plans it; where a file
         // stands in a directory's place nothing is under it, and only what is
         // there can be planned.
-        Err(error @ CoreError::PathChanged(_)) if named_by_path(items, &error) => {
+        error @ CoreError::PathChanged(_) if named_by_path(items, &error) => {
             let hint = "Check the path, then run duscope clean on what is there now";
-            Err(core_failure(error).hint(hint))
+            core_failure(error).hint(hint)
         }
-        plan => plan.map_err(core_failure),
+        error => core_failure(error),
     }
 }
 
@@ -340,13 +374,15 @@ fn block(index: &Index, items: &[PlanItem]) -> ScanBlock {
 
 /// Why the run did not do all it was asked, if it did not: a refused item
 /// without `--skip-refused` (`refused`), a plan that frees other than
-/// `--expect-bytes` says (`mismatch`, the bytes expected), an item that could
-/// not be moved or deleted, or a plan that waits for a yes (`asked`: the
+/// `--expect-bytes` says (`mismatch`, the bytes expected), a plan that changed
+/// while the question waited for its answer (`drift`), an item that could not
+/// be moved or deleted, or a plan that waits for a yes (`asked`: the
 /// prompt was answered otherwise).
 fn failure(
     plan: &Plan,
     refused: bool,
     mismatch: Option<u64>,
+    drift: Option<&Drift>,
     outcome: Option<CleanOutcome>,
     asked: bool,
     args: &CleanArgs,
@@ -384,6 +420,13 @@ fn failure(
         return Some(
             Failure::new(Exit::Runtime, "expectation_mismatch", message)
                 .hint("Run duscope clean without --yes and review the plan again"),
+        );
+    }
+    if let Some(drift) = drift {
+        let message = drift.message(&|n| format!("{} bytes", thousands(n)), moved);
+        return Some(
+            Failure::new(Exit::Runtime, "expectation_mismatch", message)
+                .hint("Run duscope clean again to plan what is there now"),
         );
     }
     if let Some(outcome) = outcome {

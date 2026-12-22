@@ -66,6 +66,17 @@
 //! name `umount` and `btrfs subvolume delete`; only then is `freed_bytes`
 //! counted, as the bytes on disk of each inode whose last link went.
 //!
+//! A plan shown and answered is made again before it acts
+//! ([`clean_recheck_until`]): what arrives in a directory while the question
+//! waits would otherwise go with it, unasked. Each item still at its path as
+//! the plan saw it (its device and inode) is measured again; one gone or
+//! replaced since, or refused now, fails on its own and moves nothing, as the
+//! act's own checks would leave it. [`Plan::drift`] then holds what the items
+//! that act free now to `--expect-bytes`, or, without it, to what they freed
+//! in the plan shown, within 1%: beyond it nothing is acted on. What the act
+//! counts (`trashed_bytes`) is then what the items measured just before it,
+//! for each item the move reports moved.
+//!
 //! [`within_one_percent`] is `--expect-bytes`' test, made before anything is
 //! touched. [`Plan::refuse_unexpected`] holds each item to it, for a caller
 //! that names what each item should free (the MCP tool): an item off by
@@ -77,6 +88,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -257,6 +269,107 @@ impl Plan {
 /// The `reason` of an item [`Plan::refuse_unexpected`] refuses.
 pub const UNEXPECTED: &str = "expectation_mismatch";
 
+/// The most items whose figures [`Drift::message`] names.
+const DRIFTED: usize = 3;
+
+/// How what a plan frees changed between the plan shown and the plan made
+/// again after the answer ([`Plan::drift`]): over the items that would act,
+/// what they freed when shown and free now, `--expect-bytes` when given, and
+/// each item whose figure moved, by its path, then and now (`None`: not
+/// known).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Drift {
+    /// What the items that would act freed in the plan shown.
+    pub shown: u64,
+    /// What they free now.
+    pub now: u64,
+    /// `--expect-bytes`, which the plan is held to when given.
+    pub expected: Option<u64>,
+    /// Each item whose figure moved: its path, then and now.
+    pub items: Vec<(String, Option<u64>, Option<u64>)>,
+}
+
+impl Drift {
+    /// The drift in one sentence, each figure as `size` writes it, ending
+    /// with why nothing was `moved` (moved, deleted): the totals, then the
+    /// first items that changed and how many more did.
+    pub fn message(&self, size: &dyn Fn(u64) -> String, moved: &str) -> String {
+        let held = match self.expected {
+            Some(n) => format!("not within 1% of --expect-bytes {}", size(n)),
+            None => "more than 1%".to_owned(),
+        };
+        let figure = |bytes: Option<u64>| bytes.map_or_else(|| "not known".to_owned(), size);
+        let mut message = format!(
+            "while the question waited, what the plan frees went from {} to {}, {held}, so \
+             nothing was {moved}",
+            size(self.shown),
+            size(self.now)
+        );
+        let named: Vec<String> = self
+            .items
+            .iter()
+            .take(DRIFTED)
+            .map(|(path, then, now)| format!("{path} from {} to {}", figure(*then), figure(*now)))
+            .collect();
+        if !named.is_empty() {
+            message.push_str(": ");
+            message.push_str(&named.join("; "));
+        }
+        let more = self.items.len().saturating_sub(DRIFTED);
+        if more > 0 {
+            let _ = write!(message, "; and {more} more");
+        }
+        message
+    }
+}
+
+impl Plan {
+    /// How `now`, this plan made again after the answer
+    /// ([`clean_recheck_until`]), differs beyond what the run allows, if it
+    /// does. Over the items `now` would act on (an item failed already, gone
+    /// or refused since, moves nothing and counts nothing): with `expected`
+    /// (`--expect-bytes`), what they free now must meet it, every figure
+    /// known; without, it must lie within 1% of what they freed in this
+    /// plan, and no item's figure may have become known or unknown since.
+    pub fn drift(&self, now: &Plan, expected: Option<u64>) -> Option<Drift> {
+        let acting: Vec<(Option<u64>, &PlanItem)> = self
+            .plan
+            .items
+            .iter()
+            .zip(&now.plan.items)
+            .filter(|(_, item)| item.action != "refused" && item.error.is_none())
+            .map(|(shown, item)| (shown.frees_bytes, item))
+            .collect();
+        let shown: u64 = acting.iter().map(|(then, _)| then.unwrap_or(0)).sum();
+        let total: u64 = acting
+            .iter()
+            .map(|(_, item)| item.frees_bytes.unwrap_or(0))
+            .sum();
+        let holds = match expected {
+            Some(n) => {
+                acting.iter().all(|(_, item)| item.frees_bytes.is_some())
+                    && within_one_percent(total, n)
+            }
+            None => {
+                acting
+                    .iter()
+                    .all(|(then, item)| then.is_some() == item.frees_bytes.is_some())
+                    && within_one_percent(total, shown)
+            }
+        };
+        (!holds).then(|| Drift {
+            shown,
+            now: total,
+            expected,
+            items: acting
+                .iter()
+                .filter(|(then, item)| *then != item.frees_bytes)
+                .map(|(then, item)| (item.path.clone(), *then, item.frees_bytes))
+                .collect(),
+        })
+    }
+}
+
 /// The plan's totals over the items it acts on: their bytes on disk and
 /// what it frees (`frees_bytes`, 0 where it is not known).
 fn totals(items: &[PlanItem]) -> (u64, u64) {
@@ -320,6 +433,90 @@ pub fn clean_plan_until(
     stop: &Arc<AtomicBool>,
 ) -> Result<Plan, CoreError> {
     crate::live::descent(|| planned(items, index, q, method, stop))
+}
+
+/// `shown`, the plan of `items` that a person answered, made again just
+/// before it acts, stopped as [`clean_plan_until`] is. Each item `shown`
+/// acts on whose path still holds the device and inode it saw is planned
+/// again, with its figures as they are now; an item gone or replaced since
+/// keeps its figures and fails as the act would fail it (`path_changed`),
+/// and one the plan made again refuses keeps them and fails `refused_path`
+/// with the reason: neither moves. [`Plan::drift`] says whether what the
+/// others free now still answers the question; [`clean_execute`] acts on
+/// the plan returned. The plan made again fails as [`clean_plan_until`]
+/// does: an item from a handle that changed since the scan is
+/// [`CoreError::PathChanged`].
+pub fn clean_recheck_until(
+    shown: &Plan,
+    items: &[CleanItem],
+    index: &Index,
+    q: &ExplainQuery<'_>,
+    stop: &Arc<AtomicBool>,
+) -> Result<Plan, CoreError> {
+    crate::live::descent(|| rechecked(shown, items, index, q, stop))
+}
+
+/// [`clean_recheck_until`], in one descent.
+fn rechecked(
+    shown: &Plan,
+    items: &[CleanItem],
+    index: &Index,
+    q: &ExplainQuery<'_>,
+    stop: &Arc<AtomicBool>,
+) -> Result<Plan, CoreError> {
+    let mut now = shown.clone();
+    let acting = |at: &usize| shown.plan.items[*at].action != "refused";
+    let (still, gone): (Vec<usize>, Vec<usize>) = (0..shown.plan.items.len().min(items.len()))
+        .filter(acting)
+        .partition(|&at| {
+            crate::live::stat(&items[at].path)
+                .ok()
+                .flatten()
+                .is_some_and(|stat| stat.ident() == shown.idents[at])
+        });
+    let moved = match shown.method {
+        Method::Trash => "moved",
+        Method::Permanent => "deleted",
+    };
+    let again: Vec<CleanItem> = still.iter().map(|&at| items[at].clone()).collect();
+    if !again.is_empty() {
+        let made = planned(&again, index, q, shown.method, stop)?;
+        for (k, &at) in still.iter().enumerate() {
+            let item = &made.plan.items[k];
+            if made.idents[k] != shown.idents[at] {
+                now.plan.items[at].error = Some(changed(&item.path));
+            } else if let Some(reason) = item.reason.filter(|_| item.action == "refused") {
+                now.plan.items[at].error = Some(refused_now(&item.path, reason, moved));
+            } else {
+                now.plan.items[at] = item.clone();
+                now.priced[at] = made.priced[k];
+            }
+        }
+    }
+    for at in gone {
+        let path = now.plan.items[at].path.clone();
+        now.plan.items[at].error = Some(changed(&path));
+    }
+    let (allocated, frees) = totals(&now.plan.items);
+    now.plan.total_allocated_bytes = allocated;
+    now.plan.total_frees_bytes = frees;
+    Ok(now)
+}
+
+/// The error of the item at `path` that the plan made again after the
+/// answer refuses, for `reason`: it is not `moved`.
+fn refused_now(path: &str, reason: &str, moved: &str) -> ErrorObject {
+    error_object(
+        "refused_path",
+        format!(
+            "{path} is refused now ({}), as the plan was made again after the answer, so it was \
+             not {moved}",
+            reason.replace('_', " ")
+        ),
+        Some("Run duscope clean again to plan what is there now"),
+        false,
+        "user",
+    )
 }
 
 /// [`clean_plan_until`], in one descent.
@@ -1465,6 +1662,13 @@ pub fn clean_execute(plan: &mut Plan) -> CleanOutcome {
         if item.action == "refused" {
             continue;
         }
+        // Found gone, replaced or refused as the plan was made again after
+        // the answer ([`clean_recheck_until`]): left where it is.
+        if item.error.is_some() {
+            item.outcome = Some("failed");
+            outcome.failed_count += 1;
+            continue;
+        }
         let done = match method {
             Method::Trash => trash(item, ident),
             Method::Permanent => delete(item, ident, &mut outcome.freed_bytes),
@@ -1759,3 +1963,6 @@ use tests::walked;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod recheck_tests;

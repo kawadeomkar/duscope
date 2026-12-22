@@ -55,6 +55,28 @@ acts only when the plan frees within 1% of
 bytes, and never when an item has no figure; otherwise nothing is touched
 .RB ( expectation_mismatch ,
 exit 1).
+.PP
+The question may wait a long time for its answer, and what is written into
+a directory meanwhile would go with it.
+So after
+.BR yes ,
+and before anything moves, the handles are checked again and the plan is
+made again: each item whose path still holds what the plan saw is measured
+again, and what the items free now must lie within 1% of what the plan
+showed, or with
+.B \-\-expect\-bytes
+within 1% of
+.IR N .
+Otherwise nothing moves
+.RB ( expectation_mismatch ,
+exit 1), and the message names the items whose figures changed.
+An item gone or replaced since, or refused now, is not moved, and the
+others go.
+.B \-\-yes
+asks nothing, and its plan is acted on as soon as it is made.
+The viewer's mark pane makes its plan again after
+.B yes
+the same way.
 .SS Refusals
 A refused item stops the whole run before anything moves, with
 .B refused_path

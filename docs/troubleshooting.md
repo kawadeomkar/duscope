@@ -683,6 +683,13 @@ the link, or give `--dir` a folder that holds none.
 Exit 1. The plan frees bytes not within 1% of `--expect-bytes`, or an item could
 not be read whole, so what it frees is unknown: nothing was moved or deleted.
 
+After `yes` at `clean`'s question, or in the viewer's mark pane, the plan is
+made again before anything moves, and this code says that what it frees
+changed while the question waited: past 1% of what the plan showed, or of
+`--expect-bytes`. The message names the items whose figures changed
+([limits.md](limits.md#what-is-checked-between-the-question-and-the-move)).
+Run `duscope clean` again to plan what is there now.
+
 Under `duscope mcp`, `duscope_delete` holds each item to the figure the client
 gives with its handle, and refuses with this `reason` an item that frees other
 than that within 1%, one that could not be read whole, and a directory the

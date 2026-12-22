@@ -5,6 +5,9 @@
 //! Trash whatever `HOME` says, which the test environment refuses. Any
 //! other answer closes the pane, and a paste is never keys. Nothing here
 //! reaches the real Trash. `r` rescans and reloads.
+//!
+//! P5-CORE-19: `yes` makes the plan again beside the viewer before anything
+//! moves, and a mark that grew while the question waited moves nothing.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -865,4 +868,63 @@ fn p5_core_04_ctrl_c_quits_while_the_pane_measures() {
     terminal.send(Key::Ctrl('c')).unwrap();
     wait(&mut terminal, "exit=0");
     assert!(root.join("a.bin").exists());
+}
+
+/// Appends `n` bytes to the file at `path`.
+fn grow(path: &Path, n: usize) {
+    use std::io::Write as _;
+    let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+    file.write_all(&vec![6u8; n]).unwrap();
+}
+
+#[test]
+fn p5_core_19_yes_measures_again_and_a_mark_grown_meanwhile_moves_nothing() {
+    let env = TestEnv::new();
+    let root = work_tree(&env);
+    tree(&env, &root);
+    let a = root.join("a.bin");
+    let gate = fs::canonicalize(env.tmp_dir()).unwrap().join("gate");
+    let mut terminal = held_viewer(&env, &root, &gate);
+    wait(&mut terminal, "treemap · ");
+    terminal.send(Key::Char('d')).unwrap();
+    wait(&mut terminal, "1 marked");
+    terminal.send(Key::Char('D')).unwrap();
+    wait(&mut terminal, "measuring 1 item on the disk");
+    fs::write(&gate, b"").unwrap();
+    wait(&mut terminal, "Type yes to move them");
+    fs::remove_file(&gate).unwrap();
+    // A megabyte arrives while the question waits. `yes` measures again,
+    // beside the viewer, before anything moves.
+    grow(&a, 1024 * 1024);
+    send(&mut terminal, "yes");
+    wait(&mut terminal, "yes▌");
+    terminal.send(Key::Enter).unwrap();
+    wait(&mut terminal, "measuring 1 item again before the move");
+    fs::write(&gate, b"").unwrap();
+    wait(
+        &mut terminal,
+        "while the question waited, what the plan frees went from",
+    );
+    assert!(!terminal.screen().text().contains("moved 1 item"));
+    assert_eq!(fs::metadata(&a).unwrap().len(), (512 + 1024) * 1024);
+    terminal.send(Key::Esc).unwrap();
+    wait_gone(&mut terminal, "mark pane");
+    wait(&mut terminal, "1 marked");
+    // Asked again, and given up while it measures again: `Esc` moves
+    // nothing, whenever the plan it gave up on would have landed.
+    terminal.send(Key::Char('D')).unwrap();
+    wait(&mut terminal, "Type yes to move them");
+    fs::remove_file(&gate).unwrap();
+    send(&mut terminal, "yes");
+    wait(&mut terminal, "yes▌");
+    terminal.send(Key::Enter).unwrap();
+    wait(&mut terminal, "measuring 1 item again before the move");
+    terminal.send(Key::Esc).unwrap();
+    wait_gone(&mut terminal, "mark pane");
+    fs::write(&gate, b"").unwrap();
+    wait(&mut terminal, "1 marked");
+    terminal.send(Key::Char('q')).unwrap();
+    wait(&mut terminal, "exit=0");
+    assert!(!terminal.screen().full_text().contains("moved 1 item"));
+    assert_eq!(fs::metadata(&a).unwrap().len(), (512 + 1024) * 1024);
 }

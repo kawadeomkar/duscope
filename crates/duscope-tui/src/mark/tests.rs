@@ -2050,3 +2050,81 @@ fn p5_sec_20_a_plan_given_up_on_after_its_read_failed_keeps_that_read() {
         "{failed:?}"
     );
 }
+
+#[test]
+fn p5_core_19_yes_makes_the_plan_again_and_a_mark_grown_meanwhile_moves_nothing() {
+    let env = TestEnv::new();
+    let (root, index) = on_disk(&env);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let (mut app, jobs, mut terminal) = marked(&index, &mocha, &classes);
+    press(&mut app, &mut terminal, &char('D'));
+    land(&mut app, &mut terminal, &jobs);
+    let text = text_of(terminal.backend().buffer());
+    assert!(
+        text.contains("Type yes to move them to the Trash"),
+        "{text}"
+    );
+    // A megabyte arrives while the question waits.
+    let big = root.join("big.bin");
+    let mut grown = fs::read(&big).unwrap();
+    grown.extend(vec![6u8; 1024 * 1024]);
+    fs::write(&big, &grown).unwrap();
+    for c in ['y', 'e', 's'] {
+        press(&mut app, &mut terminal, &char(c));
+    }
+    // `yes` measures again beside the viewer before anything moves.
+    assert_eq!(
+        press(&mut app, &mut terminal, &key(KeyCode::Enter)),
+        Flow::Redraw
+    );
+    assert!(app.pane_open());
+    assert_eq!(jobs.borrow().len(), 1);
+    let text = text_of(terminal.backend().buffer());
+    assert!(
+        text.contains("measuring 1 item again before the move…"),
+        "{text}"
+    );
+    assert!(text.contains("Esc gives up, moving nothing"), "{text}");
+    assert!(!text.contains("Type yes"), "{text}");
+    land(&mut app, &mut terminal, &jobs);
+    let text = text_of(terminal.backend().buffer());
+    assert!(
+        text.contains("while the question waited, what the plan frees went from "),
+        "{text}"
+    );
+    assert!(!text.contains("Type yes"), "{text}");
+    assert!(app.pane_open());
+    assert_eq!(app.marked_ids(), [id_of(&index, "big.bin")]);
+    assert_eq!(fs::read(&big).unwrap().len(), grown.len());
+    // Nothing typed or `⏎` acts on it.
+    for c in ['y', 'e', 's'] {
+        assert_eq!(press(&mut app, &mut terminal, &char(c)), Flow::Wait);
+    }
+    press(&mut app, &mut terminal, &key(KeyCode::Enter));
+    assert!(jobs.borrow().is_empty());
+    assert_eq!(fs::read(&big).unwrap().len(), grown.len());
+}
+
+#[test]
+fn p5_core_19_a_yes_that_cannot_measure_again_moves_nothing() {
+    let env = TestEnv::new();
+    let (root, index) = on_disk(&env);
+    let mut marks = Marks::default();
+    marks.toggle(&index, id_of(&index, "big.bin"));
+    let mut pane = planned_pane(&marks, &index);
+    assert!("yes".chars().all(|c| pane.typed(c)));
+    assert_eq!(pane.answer(&iec), Answer::Confirmed);
+    // No planner to make the plan again: the pane says so, and asks no
+    // more.
+    pane.check(None);
+    let State::Unplanned(why) = &pane.state else {
+        panic!("not unplanned: {:?}", pane.state);
+    };
+    assert_eq!(
+        why,
+        "the plan could not be made again before the move: the plan cannot be made here"
+    );
+    assert!(!pane.asks());
+    assert_eq!(pane.moved(&iec), None);
+    assert!(root.join("big.bin").exists());
+}
