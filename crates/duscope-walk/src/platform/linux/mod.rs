@@ -13,7 +13,7 @@ mod statx;
 pub(in crate::platform) mod trash;
 
 pub(super) use mounts::{Mounts, checked_mount_point, fd_path, mount_point, mount_point_under};
-pub(super) use statx::from_stat;
+pub(super) use statx::{automount_point, from_stat, untriggered_automount};
 #[cfg(test)]
 mod tests;
 
