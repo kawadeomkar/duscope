@@ -1,8 +1,9 @@
 //! The files the scanning user's processes hold open for writing (P5-CORE-11,
-//! DEV-214). `FSEvents` reports a change to a file's contents when the file
-//! is closed, not when it is written, so an incremental rescan reads again
-//! the directory of each file still open for writing. libproc lists them
-//! with no privilege and opens no file: the processes of one effective user
+//! DEV-214), or, for root, every process's. `FSEvents` reports a change to a
+//! file's contents when the file is closed, not when it is written, so an
+//! incremental rescan reads again the directory of each file still open for
+//! writing. libproc lists them and opens no file: the processes of one
+//! effective user, which takes no privilege, or for root every process
 //! (`proc_listpids`), each one's descriptors (`PROC_PIDLISTFDS`), and each
 //! vnode descriptor's open flags, volume, inode and path
 //! (`PROC_PIDFDVNODEPATHINFO`). A process that exits, or a descriptor
@@ -28,10 +29,11 @@ use std::path::{Path, PathBuf};
 
 use super::{DATA_MOUNT, ffi, firmlinks};
 
-/// The regular files below `under` that the processes whose effective user
-/// is `uid` hold open for writing, each once, in order.
+/// The regular files below `under` that the processes of the user `uid`
+/// hold open for writing, or, when `uid` is root (0), every process this
+/// one may read: each once, in order.
 pub(super) fn open_for_write(under: &Path, uid: u32) -> Vec<PathBuf> {
-    let pids = match ffi::pids_of_user(uid) {
+    let pids = match ffi::pids_for(uid) {
         Ok(pids) => pids,
         Err(e) => {
             log::debug!("cannot list the processes of user {uid}: {e}");
