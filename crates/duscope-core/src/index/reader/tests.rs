@@ -4434,3 +4434,294 @@ fn p5_sec_11_the_open_stack_in_a_child_process() {
         other => panic!("{other:?}"),
     }
 }
+
+/// A read of a view's ids as one range, for a test to run.
+type RangeRead<'r> = &'r dyn Fn(&Subtree<'_, Index>);
+
+/// `/t` holding `a` (1), which holds `b` (2) holding `f` (3) and `d` (4)
+/// holding `g` (5), and `c` (6), under `dir`; then changed by `sql`.
+fn nested(dir: &Path, sql: &str) -> PathBuf {
+    let mut tree = MemProvider::new("/t");
+    tree.file("a/b/f", 100).file("a/d/g", 200).dir("c");
+    let file = small_index(dir, &tree, "abcdef012345", 1);
+    let db = Connection::open(&file).unwrap();
+    let dirs: Vec<(u32, String)> = db
+        .prepare("SELECT id, CAST(name AS TEXT) FROM dirs WHERE id > 0 ORDER BY id")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let names = |ids: &[(u32, &str)]| -> Vec<(u32, String)> {
+        ids.iter().map(|(id, n)| (*id, (*n).to_owned())).collect()
+    };
+    assert_eq!(dirs, names(&[(1, "a"), (2, "b"), (4, "d"), (6, "c")]));
+    db.execute_batch(sql).unwrap();
+    drop(db);
+    file
+}
+
+/// A read of a directory's ids as one range, by SQL, through a view of
+/// the directory ([`Subtree`]) as every verb asked about it reads it, holds
+/// the rows of `dirs` in those ids to the layout first, so that a directory
+/// whose `last_id` takes in its later siblings fails, where its verbs read
+/// their rows as its own: `top --files`, `by-type` and `summary` counted
+/// `c`'s files as `a`'s, under paths that do not exist. Each way the rows
+/// can break the layout inside the ids is the index's failed read, worded
+/// as a walk of the tree words it, whichever range read meets it first; the
+/// root's ids are the scan's, and hold nothing more.
+#[test]
+fn p5_core_18_a_range_read_holds_its_directorys_rows_to_the_layout_first() {
+    let env = TestEnv::new();
+    let dir = env.tmp_dir();
+    for (case, sql, failure) in [
+        (
+            "stretched",
+            "UPDATE dirs SET last_id = 6 WHERE id = 1",
+            "dirs row 6: its parent_id 0 and last_id 6 put it outside the subtree of the entry \
+             1, which ends at 6",
+        ),
+        (
+            "adopted",
+            "UPDATE dirs SET parent_id = 2 WHERE id = 4",
+            "dirs row 1: its last_id takes in id 4 as a directory, which is not a directory \
+             whose parent_id is 1",
+        ),
+        (
+            "as-a-file",
+            "UPDATE dirs SET files_end = 2 WHERE id = 1",
+            "dirs row 1: its files_end takes in id 2 as a file, which is not a file whose \
+             parent_id is 1",
+        ),
+        (
+            "unfilled",
+            "UPDATE dirs SET files_end = 2 WHERE id = 2",
+            "dirs row 2: the subtrees of its subdirectories do not fill its ids from \
+             files_end + 1 to last_id (files_end 2, last_id 3)",
+        ),
+    ] {
+        let file = nested(&dir.join(case), sql);
+        let reads: [(&str, RangeRead<'_>); 5] = [
+            ("largest files", &|a| {
+                assert!(query::ranked_files(a, 0, 10, None).is_none());
+            }),
+            ("volume roots", &|a| {
+                let _ = a.volume_roots(0);
+            }),
+            ("subvolume roots", &|a| {
+                let _ = a.subvolume_roots(0);
+            }),
+            ("automount points", &|a| {
+                let _ = a.automount_points(0);
+            }),
+            ("dataless", &|a| {
+                let _ = a.dataless(0);
+            }),
+        ];
+        for (read, by) in reads {
+            let index = Index::open(&file).unwrap();
+            // The view reads `a`'s row and its path alone.
+            let a = Subtree::new(&index, 1);
+            assert_eq!(index.failure(), None, "{case} {read}");
+            by(&a);
+            assert!(
+                index.failure().is_some_and(|f| f.starts_with(failure)),
+                "{case} {read}: {:?}",
+                index.failure()
+            );
+            // Every read after it is the failed one's: no row of `c` is
+            // `a`'s.
+            let c = a.node(5);
+            assert_eq!(
+                (c.kind, c.file_count, c.allocated),
+                (Kind::Unknown, 0, 0),
+                "{case} {read}"
+            );
+            match index.held_subtree(1) {
+                Ok(()) => {}
+                other => panic!("{case} {read}: {other:?}"),
+            }
+        }
+    }
+    // The sound rows: held once, and read as they were.
+    let index = Index::open(&nested(&dir.join("sound"), "")).unwrap();
+    let a = Subtree::new(&index, 1);
+    assert_eq!(a.len(), 5);
+    assert_eq!(
+        query::ranked_files(&a, 0, 10, None).map(|r| r.total_count),
+        Some(2)
+    );
+    assert!(index.held_subtree(1).is_ok());
+    assert!(index.held_subtree(4).is_ok());
+    assert_eq!(index.failure(), None);
+}
+
+/// [`Index::held_subtree`] answers the rows' failure as `index_corrupt`,
+/// for a reader that fails where it reads (`explain`, `clean`); a read
+/// that failed before is left to whoever made it.
+#[test]
+fn p5_core_18_a_held_subtree_answers_index_corrupt() {
+    let env = TestEnv::new();
+    let file = nested(&env.tmp_dir(), "UPDATE dirs SET last_id = 6 WHERE id = 1");
+    let index = Index::open(&file).unwrap();
+    match index.held_subtree(1) {
+        Err(CoreError::IndexCorrupt { message, .. }) => assert!(
+            message.starts_with("dirs row 6: its parent_id 0 and last_id 6"),
+            "{message}"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The path of an entry is built from its parents' names: each step held
+/// to lie where its parent's ids place it, as a walk down the tree holds
+/// it, so that a path names the entry its row describes. `f` naming `a`,
+/// whose ids hold no file, as its parent read as `t/a/f`, which does not
+/// exist; `c` naming `d`, whose subtree ends before it, as `t/a/d/c`.
+///
+/// A step is held to its parent's ids alone: `b` naming the root, whose
+/// ids take it in too, breaks the layout only against `a`'s row, which the
+/// path does not read. A read of `a`'s ids holds its rows, and `scans
+/// --check` and `tree` read them all.
+#[test]
+fn p5_core_18_a_path_holds_each_step_to_its_parents_ids() {
+    let env = TestEnv::new();
+    let dir = env.tmp_dir();
+    for (case, sql, id, failure) in [
+        (
+            "file",
+            "UPDATE files SET parent_id = 1 WHERE id = 3",
+            3,
+            "files row 3: its parent_id 1 does not place it: that directory's own files end at \
+             1 and its subtree at 5",
+        ),
+        (
+            "dir",
+            "UPDATE dirs SET parent_id = 4 WHERE id = 6",
+            6,
+            "dirs row 6: its parent_id 4 does not place it: that directory's own files end at 5 \
+             and its subtree at 5",
+        ),
+    ] {
+        let index = Index::open(&nested(&dir.join(case), sql)).unwrap();
+        let _ = index.path(id);
+        assert!(
+            index.failure().is_some_and(|f| f.starts_with(failure)),
+            "{case}: {:?}",
+            index.failure()
+        );
+    }
+    let index = Index::open(&nested(
+        &dir.join("ancestor"),
+        "UPDATE dirs SET parent_id = 0 WHERE id = 2",
+    ))
+    .unwrap();
+    assert_eq!(index.path(3), b"b/f");
+    assert_eq!(index.failure(), None);
+    let _ = query::ranked_files(&Subtree::new(&index, 1), 0, 10, None);
+    assert!(
+        index.failure().is_some_and(|f| f.starts_with(
+            "dirs row 2: its parent_id 0 and last_id 3 put it outside the subtree of the entry 1"
+        )),
+        "{:?}",
+        index.failure()
+    );
+    let index = Index::open(&nested(&dir.join("sound"), "")).unwrap();
+    assert_eq!(index.path(3), b"a/b/f");
+    assert_eq!(index.path(6), b"c");
+    assert_eq!(index.failure(), None);
+}
+
+/// A row of `files` is never a directory: one of kind `dir` is the
+/// index's failed read, where `top --files` listed it as a directory, with
+/// a directory's handle and none of its files.
+#[test]
+fn p5_core_18_a_file_row_of_kind_dir_is_refused() {
+    let env = TestEnv::new();
+    let file = nested(&env.tmp_dir(), "UPDATE files SET kind = 'dir' WHERE id = 3");
+    let index = Index::open(&file).unwrap();
+    let node = index.node(3);
+    assert!(!node.is_dir(), "{node:?}");
+    assert!(
+        index.failure().is_some_and(
+            |f| f.starts_with("files row 3: its kind is dir, and files holds no directory")
+        ),
+        "{:?}",
+        index.failure()
+    );
+}
+
+/// A name below the root that would name another entry joined to a path,
+/// which no directory lists and the importer refuses, is the index's
+/// failed read: `..` named `t/a/b/..`, the directory `a`; a `/` names an
+/// entry further down. A NUL is read as stored; `scans --check` refuses
+/// it. A root that is relative or holds a NUL or a `.` or `..` component
+/// is refused when the file opens.
+#[test]
+fn p5_core_18_names_and_the_root_name_the_entries_their_rows_describe() {
+    let env = TestEnv::new();
+    let dir = env.tmp_dir();
+    for (case, sql, id, failure) in [
+        (
+            "dot-dot",
+            "UPDATE files SET name = CAST('..' AS BLOB) WHERE id = 3",
+            3,
+            "files row 3: its name is . or ..",
+        ),
+        (
+            "dot",
+            "UPDATE dirs SET name = CAST('.' AS BLOB) WHERE id = 2",
+            2,
+            "dirs row 2: its name is . or ..",
+        ),
+        (
+            "slash",
+            "UPDATE files SET name = CAST('x/y' AS BLOB) WHERE id = 5",
+            5,
+            "files row 5: its name holds a /",
+        ),
+        (
+            "empty",
+            "UPDATE files SET name = X'' WHERE id = 5",
+            5,
+            "files row 5: its name is empty",
+        ),
+    ] {
+        let index = Index::open(&nested(&dir.join(case), sql)).unwrap();
+        let _ = index.path(id);
+        assert!(
+            index.failure().is_some_and(|f| f.starts_with(failure)),
+            "{case}: {:?}",
+            index.failure()
+        );
+    }
+    let index = Index::open(&nested(
+        &dir.join("nul"),
+        "UPDATE files SET name = X'670068' WHERE id = 5",
+    ))
+    .unwrap();
+    assert_eq!(index.path(5), b"a/d/g\0h");
+    assert_eq!(index.failure(), None);
+    for (case, root, why) in [
+        ("relative", "t", "is not absolute"),
+        ("up", "/t/../etc", "holds a . or .. component"),
+        ("here", "/./t", "holds a . or .. component"),
+        ("nul", "/t\u{0}x", "holds a NUL byte"),
+    ] {
+        let file = nested(
+            &dir.join(format!("root-{case}")),
+            &format!(
+                "UPDATE scan_meta SET value = CAST(X'{}' AS BLOB) WHERE key = 'root'",
+                root.bytes().fold(String::new(), |mut hex, b| {
+                    let _ = write!(hex, "{b:02x}");
+                    hex
+                })
+            ),
+        );
+        assert_eq!(
+            refused(&file),
+            format!("scan_meta.root {root:?} {why}"),
+            "{case}"
+        );
+    }
+}

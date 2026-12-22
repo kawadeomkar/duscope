@@ -2650,3 +2650,48 @@ fn p5_mcp_03_trash_unavailable_under_a_tool_call_names_no_flag() {
         assert!(hint.contains("the person"), "{hint}");
     }
 }
+
+/// A directory priced from the scan is priced at its stored totals, held
+/// to the rows the walk was just compared with: a saved scan whose rows
+/// match the tree but whose stored `cum_allocated` was lowered priced
+/// `proj` at that figure, `exact`, and is now `index_corrupt`. Its rows are
+/// held to the layout before they are read as one range: `proj`'s
+/// `last_id` stretched over its sibling is refused too.
+#[test]
+fn p5_core_18_a_plan_holds_a_directorys_stored_totals_to_its_rows() {
+    for (case, sql, failure) in [
+        (
+            "lowered",
+            "UPDATE dirs SET cum_allocated = cum_allocated - 4096 \
+             WHERE name = CAST('proj' AS BLOB)",
+            "dirs row 1: its cum_allocated ",
+        ),
+        (
+            "stretched",
+            "UPDATE dirs SET last_id = (SELECT max(id) FROM files) \
+             WHERE name = CAST('proj' AS BLOB)",
+            "dirs row 4: its parent_id 0 and last_id 5 put it outside the subtree of the entry 1",
+        ),
+    ] {
+        let env = TestEnv::new();
+        let top = fs::canonicalize(env.tmp_dir()).unwrap().join("deep");
+        fs::create_dir_all(top.join("proj/sub")).unwrap();
+        fs::create_dir_all(top.join("zz")).unwrap();
+        fs::write(top.join("proj/sub/deep.bin"), vec![3u8; 9000]).unwrap();
+        fs::write(top.join("zz/other.bin"), vec![4u8; 9000]).unwrap();
+        let index = scan_of(&env, &top);
+        let caches = Caches::vendored();
+        let q = query(&caches);
+        let proj = top.join("proj");
+        let plan = clean_plan(&[item(proj.clone())], &index, &q, Method::Trash).unwrap();
+        assert_eq!(plan.changed_count(), 0, "{case}");
+        assert_eq!(plan.plan.items[0].frees_kind, Some("exact"), "{case}");
+        let index = edited(index, sql);
+        match clean_plan(&[item(proj.clone())], &index, &q, Method::Trash) {
+            Err(CoreError::IndexCorrupt { message, .. }) => {
+                assert!(message.starts_with(failure), "{case}: {message}");
+            }
+            other => panic!("{case}: {other:?}"),
+        }
+    }
+}

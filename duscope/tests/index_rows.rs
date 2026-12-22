@@ -542,3 +542,151 @@ fn p5_sec_04_an_entry_count_past_the_rows_is_index_corrupt() {
         render_is_index_corrupt(&env, &dir, case, &["--scan", &id], reported);
     }
 }
+
+/// The message of `args`'s `index_corrupt` answer, exit 5.
+fn corrupt_message(env: &TestEnv, dir: &Path, case: &str, args: &[&str]) -> String {
+    let (code, envelope) = answer(env, dir, args);
+    assert_eq!(code, Some(5), "{case} {args:?}: {envelope}");
+    assert_eq!(
+        envelope["error"]["code"], "index_corrupt",
+        "{case} {args:?}"
+    );
+    envelope["error"]["message"].as_str().unwrap().to_owned()
+}
+
+/// `a`'s `last_id` takes in its sibling `c` and `c/g`: each row passes its
+/// own check, and the verbs that read `a`'s ids as one range read `c`'s
+/// rows as `a`'s, exit 0: `top --files t/a` listed `g` under a path that
+/// does not exist, and `by-type` and `summary` counted it. Such a read
+/// holds the directory's rows to the layout first; a walk (`top`, `tree`)
+/// holds each directory's children as it lists them. The root's view,
+/// whose ids are the scan's, answers as it did, each path held to its
+/// parents' ids.
+#[test]
+fn p5_core_18_a_directory_whose_last_id_takes_in_its_siblings_is_index_corrupt() {
+    let env = TestEnv::new();
+    let root = tree_root(&env);
+    fs::create_dir_all(root.join("a/b")).unwrap();
+    fs::create_dir_all(root.join("c")).unwrap();
+    fs::write(root.join("root.txt"), [7; 100]).unwrap();
+    fs::write(root.join("a/b/f"), [7; 8192]).unwrap();
+    fs::write(root.join("c/g"), vec![7; 65_536]).unwrap();
+    let id = scan_saved(&env, &root);
+    let case = "stretched";
+    let dir = broken_ids(
+        &env,
+        &id,
+        case,
+        "UPDATE dirs SET last_id = 6 WHERE id = 2",
+        &[(2, "a"), (3, "b"), (5, "c")],
+    );
+    let a = root.join("a");
+    let a = a.to_str().unwrap();
+    let reported = "dirs row 5: its parent_id 0 and last_id 6 put it outside the subtree of the \
+                    entry 2, which ends at 6";
+    for args in [
+        &["top", "--files", a, "--scan", &id][..],
+        &["top", a, "--scan", &id],
+        &["by-type", a, "--scan", &id],
+        &["summary", a, "--scan", &id],
+        &["explain", a, "--scan", &id],
+        &["tree", a, "--scan", &id],
+    ] {
+        let message = corrupt_message(&env, &dir, case, args);
+        let walks = args[0] == "tree" || args[1] == a;
+        assert!(message.ends_with(reported) || walks, "{args:?}: {message}");
+    }
+    corrupt_message(&env, &dir, case, &["scans", "--check", &id]);
+    let (code, envelope) = answer(&env, &dir, &["top", "--files", "--scan", &id]);
+    assert_eq!(code, Some(0), "{envelope}");
+    let mut paths: Vec<&str> = envelope["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    paths.sort_unstable();
+    let real = |path: &str| root.join(path).to_str().unwrap().to_owned();
+    assert_eq!(paths, [real("a/b/f"), real("c/g"), real("root.txt")]);
+}
+
+/// `scans --check` holds each directory's stored totals, counts and newest
+/// time to the rows of its subtree, `type_stats` to the files, each file's
+/// kind and extension to the ones a scan writes, and each name below the
+/// root to a name: a saved scan edited after its save fails at the first
+/// row that breaks one, where it passed. The other verbs read the figures
+/// as stored.
+#[test]
+fn p5_core_18_scans_check_holds_the_figures_to_the_rows() {
+    let env = TestEnv::new();
+    let id = saved(&env);
+    for (case, sql, reported) in [
+        (
+            "total",
+            "UPDATE dirs SET cum_allocated = cum_allocated + 1 WHERE id = 3",
+            "dirs row 3: its cum_allocated ",
+        ),
+        (
+            "count",
+            "UPDATE dirs SET n_files = 7 WHERE id = 2",
+            "dirs row 2: its n_files 7 is not its subtree's, 1",
+        ),
+        (
+            "type-stats",
+            "UPDATE type_stats SET n = n + 1",
+            "type_stats: its row for ",
+        ),
+        (
+            "nul",
+            "UPDATE files SET name = X'660066' WHERE id = 4",
+            "files row 4: its name holds a NUL byte",
+        ),
+    ] {
+        let dir = broken(&env, &id, case, sql);
+        let message = corrupt_message(&env, &dir, case, &["scans", "--check", &id]);
+        assert!(message.contains(reported), "{case}: {message}");
+        let (code, envelope) = answer(&env, &dir, &["summary", "--scan", &id]);
+        assert_eq!(code, Some(0), "{case}: {envelope}");
+    }
+}
+
+/// A row of `files` of kind `dir`, a name below the root that would name
+/// another entry joined to a path, and a root with a `..` component are
+/// each `index_corrupt` where a verb reads them: `top --files` listed the
+/// first as a directory, and paths built from the others named entries
+/// other than the rows describe.
+#[test]
+fn p5_core_18_rows_that_name_other_entries_are_index_corrupt() {
+    let env = TestEnv::new();
+    let id = saved(&env);
+    let root = tree_root(&env);
+    let parent = root.parent().unwrap().to_str().unwrap();
+    for (case, sql, reported) in [
+        (
+            "kind-dir",
+            "UPDATE files SET kind = 'dir' WHERE id = 4".to_owned(),
+            "files row 4: its kind is dir, and files holds no directory".to_owned(),
+        ),
+        (
+            "dot-dot",
+            "UPDATE files SET name = CAST('..' AS BLOB) WHERE id = 4".to_owned(),
+            "files row 4: its name is . or ..".to_owned(),
+        ),
+        (
+            "slash",
+            "UPDATE dirs SET name = CAST('x/y' AS BLOB) WHERE id = 3".to_owned(),
+            "dirs row 3: its name holds a /".to_owned(),
+        ),
+        (
+            "root",
+            format!(
+                "UPDATE scan_meta SET value = CAST('{parent}/t/../t' AS BLOB) WHERE key = 'root'"
+            ),
+            "holds a . or .. component".to_owned(),
+        ),
+    ] {
+        let dir = broken(&env, &id, case, &sql);
+        let message = corrupt_message(&env, &dir, case, &["top", "--files", "--scan", &id]);
+        assert!(message.ends_with(&reported), "{case}: {message}");
+    }
+}

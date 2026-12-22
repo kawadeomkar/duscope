@@ -29,6 +29,7 @@ use super::{TreeView, abs_path, flag_names, kind_name, timegrammar::iso8601};
 use crate::CoreError;
 use crate::envelope::{Explain, ExplainGit, name_fields, path_fields};
 use crate::git;
+use crate::index::reader::not_a_name;
 use crate::index::writer::{EXCLUDED, EXCLUDED_CACHE};
 use crate::index::{Index, LATER_LINK};
 use crate::rules::Caches;
@@ -52,6 +53,11 @@ impl std::fmt::Debug for ExplainQuery<'_> {
 pub fn explain(index: &Index, id: u32, q: &ExplainQuery<'_>) -> Result<Explain, CoreError> {
     let corrupt = |e: rusqlite::Error| index.corrupt(&e);
     let node = index.node(id);
+    // A directory's facts are its subtree's: its ids held to the layout
+    // first, as every read of a range of ids holds them (`Index::hold_subtree`).
+    if node.is_dir() {
+        index.held_subtree(id)?;
+    }
     // Clone facts where the scan recorded clone ids: it counted clones (the
     // default), on a filesystem that has them (APFS). Elsewhere it does not
     // know, rather than knows none.
@@ -498,7 +504,8 @@ const NAME_BYTES: usize = 1024;
 /// # Errors
 ///
 /// [`CoreError::IndexCorrupt`] where a row cannot be read, holds a name
-/// longer than [`NAME_BYTES`], or lies where no writer puts it: its
+/// longer than [`NAME_BYTES`] or no name a directory lists
+/// ([`not_a_name`]), or lies where no writer puts it: its
 /// directory not before it, the row past its directory's `files_end`, or
 /// its directory outside `id`'s subtree or under a directory the rows
 /// before it have left.
@@ -537,6 +544,9 @@ fn files_under(
                 "files row {file} holds a name of {} bytes, past the {NAME_BYTES} a name may hold",
                 name.len()
             )));
+        }
+        if let Some(why) = not_a_name(name) {
+            return Err(corrupt(format!("files row {file}: its name {why}")));
         }
         if parent >= file {
             return Err(corrupt(format!(

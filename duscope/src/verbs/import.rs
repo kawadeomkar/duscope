@@ -19,7 +19,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -162,11 +162,13 @@ fn unless_stopped<T>(read: Result<T, Failure>, stop: &AtomicBool) -> Result<T, F
     }
 }
 
-/// The tree in `file` (`-` for stdin), and its root, absolute: one the
-/// file gives relative is taken from the working directory. The root's
-/// path is refused, as the file's names are, where it is longer than a
-/// saved scan's reader reads, once it is the path the scan is saved
-/// with: before anything is written or saved.
+/// The tree in `file` (`-` for stdin), and its root, absolute and normal:
+/// one the file gives relative is taken from the working directory, and
+/// its `.` and `..` components are resolved by name ([`normal`]), since a
+/// saved scan's root holds neither. The root's path is refused, as the
+/// file's names are, where it is longer than a saved scan's reader reads,
+/// once it is the path the scan is saved with: before anything is written
+/// or saved.
 fn read(
     file: &Path,
     shown: &str,
@@ -202,8 +204,26 @@ fn read(
     } else {
         std::env::current_dir().map_err(cannot)?.join(root)
     };
+    let root = normal(&root);
     import::check_root(root.as_os_str().as_bytes()).map_err(failure)?;
     Ok((imported, root))
+}
+
+/// `path`, absolute, without `.` or `..` components: a `..` takes off the
+/// name before it, by name alone, as the file that gives the root named it
+/// (nothing here reads the tree it describes).
+fn normal(path: &Path) -> PathBuf {
+    let mut out = PathBuf::from("/");
+    for part in path.components() {
+        match part {
+            Component::Normal(name) => out.push(name),
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
+    out
 }
 
 /// What `input` is, by its descriptor: a regular file, whose size bounds
@@ -258,7 +278,7 @@ mod tests {
 
     use duscope_testkit::TestEnv;
 
-    use super::{read, unless_stopped};
+    use super::{normal, read, unless_stopped};
     use crate::verbs::Exit;
 
     /// An ncdu export of `/srv/imported` and one file, cut after the file
@@ -303,5 +323,30 @@ mod tests {
         let (imported, root) = unless_stopped(read(&whole, "whole.json", None), &set).unwrap();
         assert_eq!(root, Path::new("/srv/imported"));
         assert_eq!(imported.arena.len(), 2);
+    }
+
+    /// P5-CORE-18: an import saves its root as a scan does, absolute and
+    /// with no `.` or `..` component, which a saved scan's reader refuses:
+    /// each is resolved by name, and nothing climbs above `/`.
+    #[test]
+    fn p5_core_18_an_imports_root_is_saved_without_dot_components() {
+        for (given, saved) in [
+            ("/srv/./imported/", "/srv/imported"),
+            ("/srv/a/../imported", "/srv/imported"),
+            ("//srv//imported/.", "/srv/imported"),
+            ("/../..", "/"),
+            ("/", "/"),
+        ] {
+            assert_eq!(normal(Path::new(given)), Path::new(saved), "{given}");
+        }
+        let env = TestEnv::new();
+        let file = env.work_dir().join("dots.json");
+        std::fs::write(
+            &file,
+            export(true).replace("\"/srv/imported\"", "\"/srv/x/../imported/.\""),
+        )
+        .unwrap();
+        let (_, root) = read(&file, "dots.json", None).unwrap();
+        assert_eq!(root, Path::new("/srv/imported"));
     }
 }

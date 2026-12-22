@@ -35,6 +35,12 @@
 //! so a damaged row it never reaches goes unreported; here it does not, and
 //! the verb fails `index_corrupt` with nothing read from the tree.
 //!
+//! `scans --check` holds the rows to more than their layout first
+//! ([`checked`]): every directory's stored totals, counts and newest time
+//! against its subtree's rows, `type_stats` against the files, each file's
+//! kind and extension, every name below the root, and the link and clone
+//! groups' first ids (`rows::rows_keep_their_promises`).
+//!
 //! The answer is only ever reported: nothing reads it to skip work.
 
 use std::ffi::OsStr;
@@ -45,8 +51,14 @@ use std::time::Instant;
 use crate::CoreError;
 use crate::ancestry::Ancestry;
 use crate::index::Index;
-use crate::index::reader::{dir_ids, file_ids, layout_error, misplaced, missing, name_of};
+use crate::index::reader::{
+    dir_ids, file_ids, layout_error, misplaced, missing, name_length, not_a_name,
+};
+
+mod rows;
+
 use crate::query::TreeView;
+pub(crate) use rows::hold_totals;
 
 /// Directories read per call to [`duscope_walk::stamp_dirs`]: the paths of
 /// a chunk are held at once, never a whole scan's.
@@ -140,10 +152,11 @@ impl Chunk {
 }
 
 /// Whether a directory listing can return `name`: not empty, `.` or `..`,
-/// and without a slash. A name it cannot comes from a file no scan wrote,
-/// and would lead the sweep outside the root.
+/// and without a slash, as a verb that reads it holds it ([`not_a_name`]).
+/// A name it cannot comes from a file no scan wrote, and would lead the
+/// sweep outside the root.
 fn listable(name: &[u8]) -> bool {
-    !name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/')
+    not_a_name(name).is_none()
 }
 
 /// Sweeps every directory `index` holds, but those strictly under its root
@@ -161,6 +174,26 @@ pub fn sweep(index: &Index, leave_out: &[PathBuf]) -> Result<Sweep, CoreError> {
     swept(index, leave_out).map(|(found, _)| found)
 }
 
+/// [`sweep`], after every row of `index` is held to what the format
+/// promises of it beyond its layout: each directory's `cum_apparent`,
+/// `cum_allocated`, `cum_du_compatible`, `n_files`, `n_dirs`, `max_mtime`
+/// and `depth` to what the rows of its subtree make, `type_stats` to the
+/// files, each file's `kind` to those a row of `files` holds and its `ext`
+/// to its name's, every name below the root to a name a directory lists,
+/// and each link and clone group's `first_id` to its lowest member. What
+/// `scans --check` runs.
+///
+/// # Errors
+///
+/// As [`sweep`]'s, and [`CoreError::IndexCorrupt`] for the first row that
+/// breaks one of those promises.
+pub fn checked(index: &Index, leave_out: &[PathBuf]) -> Result<Sweep, CoreError> {
+    let corrupt = |e: rusqlite::Error| index.corrupt(&e);
+    rows_keep_the_layout(index).map_err(corrupt)?;
+    rows::rows_keep_their_promises(index).map_err(corrupt)?;
+    swept_from(index, leave_out).map(|(found, _)| found)
+}
+
 /// [`sweep`], and the most bytes of paths it held at once: the path it is
 /// at, what puts that path back on the way up, and the chunk waiting to be
 /// read, as allocated. They are the depth times a name, and a chunk of
@@ -170,9 +203,14 @@ pub fn sweep(index: &Index, leave_out: &[PathBuf]) -> Result<Sweep, CoreError> {
 /// square of a chain's depth: `stamp_dirs` reads a path, and each must be
 /// whole when it does. What is held at once stays the chunk's.
 fn swept(index: &Index, leave_out: &[PathBuf]) -> Result<(Sweep, usize), CoreError> {
+    rows_keep_the_layout(index).map_err(|e| index.corrupt(&e))?;
+    swept_from(index, leave_out)
+}
+
+/// [`swept`], on an index whose layout holds.
+fn swept_from(index: &Index, leave_out: &[PathBuf]) -> Result<(Sweep, usize), CoreError> {
     let started = Instant::now();
     let corrupt = |e: rusqlite::Error| index.corrupt(&e);
-    rows_keep_the_layout(index).map_err(corrupt)?;
     let (options, _) = crate::rescan::options(index)?;
     let meta = index.meta();
     // Touched while the scan ran, with the margin on either side.
@@ -219,7 +257,8 @@ fn swept(index: &Index, leave_out: &[PathBuf]) -> Result<(Sweep, usize), CoreErr
         if below {
             // An id that does not fit is refused by the layout's check.
             let entry = u32::try_from(id).unwrap_or(u32::MAX);
-            let name = name_of("dirs", entry, row.get(2).map_err(corrupt)?).map_err(corrupt)?;
+            let name: Vec<u8> = row.get(2).map_err(corrupt)?;
+            name_length("dirs", entry, &name).map_err(corrupt)?;
             if unread_to.is_none() && !listable(&name) {
                 unread_to = Some(last_id);
             }

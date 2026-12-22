@@ -747,12 +747,26 @@ fn volume_rows(tx: &Transaction<'_>, arena: &Arena) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// One extension's tally for `type_stats`.
+/// One extension's tally for `type_stats`, its sizes summed as the
+/// roll-up sums a directory's: a sum past 2^64 - 1 stays there, so that
+/// the table and the totals agree on a tree of sparse files that large.
 #[derive(Default)]
 struct Tally {
     n: u64,
     allocated: u64,
     apparent: u64,
+}
+
+impl Tally {
+    /// Counts a file of `apparent` bytes, and its `allocated` bytes where
+    /// it is charged with them.
+    fn add(&mut self, apparent: u64, allocated: Option<u64>) {
+        self.n = self.n.saturating_add(1);
+        self.apparent = self.apparent.saturating_add(apparent);
+        if let Some(allocated) = allocated {
+            self.allocated = self.allocated.saturating_add(allocated);
+        }
+    }
 }
 
 /// `dirs`, `files` and `type_stats`, in pre-order.
@@ -834,11 +848,7 @@ fn entry_rows(
         // disk once and its apparent bytes at every member.
         if !later_link {
             let tally = types.entry(suffix.clone()).or_default();
-            tally.n += 1;
-            tally.apparent += view.apparent;
-            if is_charged {
-                tally.allocated += view.allocated;
-            }
+            tally.add(view.apparent, is_charged.then_some(view.allocated));
         }
         file_row.execute(params![
             id,

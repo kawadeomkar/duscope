@@ -611,6 +611,17 @@ impl<'v, V: TreeView + ?Sized> Entries<'v, V> {
     fn new(view: &'v V, last: u32, wanted: &'v [&'v [u8]]) -> Entries<'v, V> {
         if let Some((index, base)) = view.as_index() {
             let end = base.saturating_add(last);
+            // One range of ids: held to the layout first. Past a failed
+            // read, the walk reads nothing.
+            index.hold_subtree(base);
+            if index.failed() {
+                return Entries::Every {
+                    view,
+                    next: None,
+                    last,
+                    wanted,
+                };
+            }
             if let Some(files) = index.files_named(base, end, wanted) {
                 let mut dirs = index.dirs_in(base, end);
                 return Entries::Saved(Box::new(Saved {
