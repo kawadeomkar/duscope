@@ -15,7 +15,9 @@
 //! A total the roll-up adds past 2^64 - 1 stays there (it saturates), and
 //! the bytes it then takes away for later links and clones come off that:
 //! the rule worked out here is `max(min(sum, 2^64 - 1) - taken, 0)`, which
-//! is the exact sum wherever no total saturates.
+//! is the exact sum wherever no total saturates. A directory the excludes
+//! kept the scan out of counts none of its own bytes, as this release
+//! writes it ([`written_as_before`] writes a scan as earlier releases did).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -29,7 +31,7 @@ use proptest::prelude::*;
 use rusqlite::{Connection, OpenFlags, params};
 
 use super::{IndexWriter, ScanMeta, index_path};
-use crate::arena::Arena;
+use crate::arena::{Arena, DirRec};
 use crate::index::{Index, ScanId};
 use crate::query::{self, ArenaView, ByTypeQuery, Subtree, TreeView};
 use crate::rollup::{RollUp, roll_up};
@@ -37,6 +39,10 @@ use crate::rules::Classes;
 
 /// `files.flags`' later-link bit.
 const LATER_LINK: i64 = 4096;
+
+/// `dirs.flags`' bits of a directory the excludes kept the scan out of
+/// (bit 13, a container, is always set beside bit 10).
+const EXCLUDED_ROW: i64 = 3072;
 
 /// The device of the tree, and of an overlay mounted in it, whose links
 /// the scan does not deduplicate.
@@ -376,6 +382,24 @@ pub(crate) fn written(nodes: &[Node], seed: u64, dir: &Path) -> (Arena, RollUp, 
     (arena, rollup, index_path(dir, &id))
 }
 
+/// The scan of `nodes` written under `dir` as v0.4.0 and every earlier
+/// release wrote it: rolled up with each excluded directory counting its
+/// own size (the mark the roll-up reads cleared; the rows keep their
+/// flags), every other row as now. Its file.
+pub(crate) fn written_as_before(nodes: &[Node], seed: u64, dir: &Path) -> PathBuf {
+    let mut arena = Arena::new(Attrs::Basic);
+    for event in events(nodes, seed) {
+        arena.push(event).unwrap();
+    }
+    let excluded: Vec<DirId> = arena.skipped().keys().copied().collect();
+    for dir in excluded {
+        arena.dir_mut(dir).flags &= !DirRec::EXCLUDED;
+    }
+    let rollup = roll_up(&mut arena);
+    let id = IndexWriter::write(&arena, &rollup, &meta(), dir).unwrap();
+    index_path(dir, &id)
+}
+
 /// A value of the file as the index stores a size: the unsigned 64-bit
 /// value with the same bits.
 fn bits(value: i64) -> u64 {
@@ -392,6 +416,9 @@ struct DirRow {
     mtime: i64,
     stored: [u64; 5],
     max_mtime: i64,
+    /// The excludes kept the scan out of it: it counts none of its own
+    /// bytes in any total.
+    excluded: bool,
 }
 
 /// What lies in a directory's subtree, itself included, summed in 128 bits:
@@ -431,7 +458,7 @@ pub(crate) fn disagreements(path: &Path) -> Vec<String> {
     let dirs: Vec<DirRow> = db
         .prepare(
             "SELECT id, parent_id, last_id, apparent, allocated, mtime, cum_apparent, \
-             cum_allocated, cum_du_compatible, n_files, n_dirs, max_mtime FROM dirs ORDER BY id",
+             cum_allocated, cum_du_compatible, n_files, n_dirs, max_mtime, flags FROM dirs ORDER BY id",
         )
         .unwrap()
         .query_map([], |row| {
@@ -450,6 +477,7 @@ pub(crate) fn disagreements(path: &Path) -> Vec<String> {
                     bits(row.get(10)?),
                 ],
                 max_mtime: row.get(11)?,
+                excluded: row.get::<_, i64>(12)? & EXCLUDED_ROW != 0,
             })
         })
         .unwrap()
@@ -478,6 +506,11 @@ pub(crate) fn disagreements(path: &Path) -> Vec<String> {
     };
     for d in &dirs {
         let (apparent, allocated, mtime) = (d.apparent, d.allocated, d.mtime);
+        let (apparent, allocated) = if d.excluded {
+            (0, 0)
+        } else {
+            (apparent, allocated)
+        };
         up(d.id, &|s: &mut Sums| {
             s.apparent += u128::from(apparent);
             s.allocated += u128::from(allocated);

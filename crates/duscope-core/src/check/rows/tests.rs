@@ -6,10 +6,10 @@ use duscope_testkit::TestEnv;
 use proptest::prelude::*;
 use rusqlite::Connection;
 
-use super::rows_keep_their_promises;
+use super::{hold_totals, rows_keep_their_promises};
 use crate::check::rows_keep_the_layout;
 use crate::index::Index;
-use crate::index::writer::totals::{every_case, tree, written};
+use crate::index::writer::totals::{every_case, tree, written, written_as_before};
 
 /// What the checks make of the index at `file`: the layout's first, then
 /// the promises'.
@@ -17,6 +17,79 @@ fn checked(file: &Path) -> Result<(), String> {
     let index = Index::open(file).map_err(|e| e.to_string())?;
     rows_keep_the_layout(&index).map_err(|e| e.to_string())?;
     rows_keep_their_promises(&index).map_err(|e| e.to_string())
+}
+
+/// What `clean`'s hold of each directory's totals makes of the index at
+/// `file`: the first directory it refuses, with why.
+fn held(file: &Path) -> Result<(), String> {
+    let index = Index::open(file).map_err(|e| e.to_string())?;
+    let ids: Vec<u32> = index
+        .db()
+        .prepare("SELECT id FROM dirs ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for id in ids {
+        hold_totals(&index, id).map_err(|e| format!("{id}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Each excluded directory's own sizes and stored totals in the index at
+/// `file`, in id order.
+fn excluded_rows(file: &Path) -> Vec<(u32, [i64; 2], [i64; 3])> {
+    Connection::open(file)
+        .unwrap()
+        .prepare(
+            "SELECT id, apparent, allocated, cum_apparent, cum_allocated, cum_du_compatible \
+             FROM dirs WHERE flags & 3072 != 0 ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                [row.get(1)?, row.get(2)?],
+                [row.get(3)?, row.get(4)?, row.get(5)?],
+            ))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// A tree with two excluded directories, one in a subdirectory and one
+/// beside it, a file in each read directory, and no total near 2^63.
+fn two_excluded() -> Vec<crate::index::writer::totals::Node> {
+    tree(&[
+        (0, 0, 1, 0),
+        (1, 4, 2, 0),
+        (0, 4, 3, 0),
+        (1, 5, 700, 1),
+        (0, 5, 900, 0),
+    ])
+}
+
+/// `file`'s last excluded directory, and every directory above it, given
+/// its own size in their totals once more (`+`) or once less (`-`): the
+/// other excluded directory counts as the writer counted it.
+fn recount_the_last_excluded(file: &Path, sign: char) {
+    let changed = Connection::open(file)
+        .unwrap()
+        .execute(
+            &format!(
+                "UPDATE dirs SET cum_apparent = cum_apparent {sign} e.apparent, \
+                 cum_allocated = cum_allocated {sign} e.allocated, \
+                 cum_du_compatible = cum_du_compatible {sign} e.allocated \
+                 FROM (SELECT id, apparent, allocated FROM dirs WHERE flags & 3072 != 0 \
+                   ORDER BY id DESC LIMIT 1) AS e \
+                 WHERE dirs.id <= e.id AND dirs.last_id >= e.id"
+            ),
+            [],
+        )
+        .unwrap();
+    assert!(changed >= 2, "{changed} rows");
 }
 
 proptest! {
@@ -37,6 +110,133 @@ proptest! {
         let (_, _, file) = written(&tree(&picks), seed, &env.tmp_dir());
         prop_assert_eq!(checked(&file), Ok(()));
     }
+
+    /// So does every index written as v0.4.0 and the releases before it
+    /// wrote one, each excluded directory counting its own size, both in
+    /// `scans --check` and in `clean`'s hold of each directory's totals.
+    #[test]
+    fn p5_core_18_scans_check_passes_every_index_an_earlier_release_wrote(
+        picks in prop::collection::vec(
+            (any::<u16>(), any::<u8>(), 1u16..5000, any::<u8>()),
+            0..120,
+        ),
+        seed in any::<u64>(),
+    ) {
+        let env = TestEnv::new();
+        let file = written_as_before(&tree(&picks), seed, &env.tmp_dir());
+        prop_assert_eq!(checked(&file), Ok(()));
+        prop_assert_eq!(held(&file), Ok(()));
+    }
+}
+
+/// An index this release writes counts nothing of a directory the
+/// excludes kept the scan out of: each such row keeps its own size and
+/// stores totals of 0, its parent's totals leave it out, and both
+/// `scans --check` and `clean`'s hold of each directory's totals pass it.
+#[test]
+fn p5_core_18_an_index_this_release_writes_counts_nothing_of_an_excluded_directory() {
+    let env = TestEnv::new();
+    let (_, _, file) = written(&every_case(), 1, &env.tmp_dir());
+    let rows = excluded_rows(&file);
+    assert!(rows.len() >= 2, "{rows:?}");
+    for (id, own, totals) in rows {
+        assert_eq!((own, totals), ([64, 4096], [0; 3]), "dirs row {id}");
+    }
+    assert_eq!(checked(&file), Ok(()));
+    assert_eq!(held(&file), Ok(()));
+}
+
+/// An index v0.4.0 or an earlier release wrote counts an excluded
+/// directory's own size in its totals and its parents', and passes both
+/// checks as it stands: one written so, and the one v0.3.0 wrote
+/// (`tests/fixtures/index/v2.1.db`, whose excluded container holds no
+/// bytes of its own, so either rule reads it alike).
+#[test]
+fn p5_core_18_an_index_an_earlier_release_wrote_counts_an_excluded_directorys_own_size() {
+    let env = TestEnv::new();
+    let file = written_as_before(&every_case(), 1, &env.tmp_dir());
+    let rows = excluded_rows(&file);
+    assert!(rows.len() >= 2, "{rows:?}");
+    for (id, own, totals) in rows {
+        assert_eq!(
+            (own, totals),
+            ([64, 4096], [64, 4096, 4096]),
+            "dirs row {id}"
+        );
+    }
+    assert_eq!(checked(&file), Ok(()));
+    assert_eq!(held(&file), Ok(()));
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/index/v2.1.db");
+    let copy = env.tmp_dir().join("v2.1.db");
+    std::fs::copy(fixture, &copy).unwrap();
+    assert_eq!(excluded_rows(&copy), [(4, [0, 0], [0; 3])]);
+    assert_eq!(checked(&copy), Ok(()));
+    assert_eq!(held(&copy), Ok(()));
+}
+
+/// A file holds one of the two rules throughout: an excluded directory
+/// that counts its own size where the one before it counts nothing (in
+/// its own totals and every total above it alike) is refused, and so is
+/// one that counts nothing where the one before it counts its own size.
+/// Each check refuses it at that directory's row; `clean`'s hold, which
+/// reads one directory's subtree, refuses it in a directory that holds
+/// both.
+#[test]
+fn p5_core_18_a_file_whose_excluded_directories_count_two_ways_is_refused() {
+    let env = TestEnv::new();
+    let (_, _, now) = written(&two_excluded(), 1, &env.tmp_dir().join("now"));
+    let before = written_as_before(&two_excluded(), 1, &env.tmp_dir().join("before"));
+    assert_eq!(
+        excluded_rows(&now),
+        [(4, [64, 4096], [0; 3]), (5, [64, 4096], [0; 3])]
+    );
+    assert_eq!(excluded_rows(&before)[1], (5, [64, 4096], [64, 4096, 4096]));
+    for (file, sign) in [(&now, '+'), (&before, '-')] {
+        assert_eq!((checked(file), held(file)), (Ok(()), Ok(())));
+        recount_the_last_excluded(file, sign);
+    }
+    let counts_nothing = ": an excluded directory counts nothing in this file, as dirs row 4 does";
+    let counts_its_own =
+        ": an excluded directory counts its own size in this file, as dirs row 4 does";
+    assert_eq!(
+        checked(&now),
+        Err(format!(
+            "dirs row 5: its cum_apparent 64 is not what the rows of its subtree make, 0{counts_nothing}"
+        ))
+    );
+    assert_eq!(
+        held(&now),
+        Err(format!(
+            "0: dirs row 5: its cum_apparent 64 is not what the rows of its subtree make, 0{counts_nothing}"
+        ))
+    );
+    assert_eq!(
+        checked(&before),
+        Err(format!(
+            "dirs row 5: its cum_apparent 0 is not what the rows of its subtree make, 64{counts_its_own}"
+        ))
+    );
+    assert!(
+        held(&before).is_err_and(|e| e.starts_with("0: dirs row 5: its cum_apparent 0")),
+        "{:?}",
+        held(&before)
+    );
+    // Stored as neither rule makes it, an excluded directory is refused
+    // with both figures.
+    let neither = env.tmp_dir().join("neither.db");
+    std::fs::copy(&now, &neither).unwrap();
+    Connection::open(&neither)
+        .unwrap()
+        .execute("UPDATE dirs SET cum_apparent = 7 WHERE id = 4", [])
+        .unwrap();
+    assert_eq!(
+        checked(&neither),
+        Err(
+            "dirs row 4: its cum_apparent 7 is not what the rows of its subtree make, 0, or 64 with \
+             its own size"
+                .to_owned()
+        )
+    );
 }
 
 /// Each promise broken alone, as an edit after the save or a writer that

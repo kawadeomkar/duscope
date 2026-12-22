@@ -37,7 +37,7 @@ use super::{
     CleanItem, Method, clean_execute, clean_plan, removal_error, trash_error, within_one_percent,
 };
 use crate::CoreError;
-use crate::arena::Arena;
+use crate::arena::{Arena, DirRec};
 use crate::envelope::PlanItem;
 use crate::index::{AUTOMOUNT, Index, IndexWriter, ScanId, ScanMeta, index_path};
 use crate::live::tests::{Deep, Limit, bound, counted};
@@ -2693,5 +2693,108 @@ fn p5_core_18_a_plan_holds_a_directorys_stored_totals_to_its_rows() {
             }
             other => panic!("{case}: {other:?}"),
         }
+    }
+}
+
+/// A saved scan v0.4.0 or an earlier release wrote counts a directory the
+/// excludes kept it out of at its own size in every total above it, where
+/// one this release writes counts nothing of it and the plan adds its
+/// blocks back: a plan prices the folder that holds two of them at the
+/// same figures from either. A file whose two count one each way is
+/// `index_corrupt`.
+#[test]
+fn p5_core_18_a_plan_prices_an_earlier_releases_excluded_directories_alike() {
+    let env = TestEnv::new();
+    let top = fs::canonicalize(env.tmp_dir()).unwrap().join("proj");
+    fs::create_dir_all(top.join("app/cache")).unwrap();
+    fs::create_dir_all(top.join("app/out")).unwrap();
+    fs::write(top.join("app/main.rs"), vec![1u8; 3000]).unwrap();
+    fs::write(top.join("app/cache/blob.bin"), vec![2u8; 9000]).unwrap();
+    fs::write(top.join("app/out/obj.o"), vec![3u8; 5000]).unwrap();
+    let opts = WalkOptions {
+        excludes: duscope_walk::glob::Set::new(
+            [
+                &globset::Glob::new("app/cache").unwrap(),
+                &globset::Glob::new("app/out").unwrap(),
+            ],
+            duscope_walk::glob::Limits::Shell,
+        )
+        .unwrap(),
+        ..WalkOptions::default()
+    };
+    // The scan saved under `name`, rolled up as this release does or, with
+    // `as_before`, as earlier releases did.
+    let saved = |name: &str, as_before: bool| {
+        let mut arena = Arena::new(Attrs::Basic);
+        walk(&top, &opts, |e| arena.push(e).unwrap()).unwrap();
+        if as_before {
+            let excluded: Vec<DirId> = arena.skipped().keys().copied().collect();
+            for dir in excluded {
+                arena.dir_mut(dir).flags &= !DirRec::EXCLUDED;
+            }
+        }
+        let rollup = roll_up(&mut arena);
+        let meta = meta(&top);
+        let dir = env.tmp_dir().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        IndexWriter::write(&arena, &rollup, &meta, &dir).unwrap();
+        Index::open(&index_path(&dir, &meta.scan_id)).unwrap()
+    };
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    let app = top.join("app");
+    let figures = |index: &Index| {
+        let plan = clean_plan(&[signed(&app)], index, &q, Method::Trash).unwrap();
+        let item = &plan.plan.items[0];
+        (
+            plan.changed_count(),
+            item.allocated_bytes,
+            item.frees_bytes,
+            item.frees_kind,
+            plan.plan.total_frees_bytes,
+        )
+    };
+    let now = saved("now", false);
+    let before = saved("before", true);
+    let excluded = "SELECT cum_apparent FROM dirs WHERE flags & 3072 != 0 ORDER BY id";
+    let stored = |index: &Index| -> Vec<i64> {
+        let mut stmt = index.db().prepare(excluded).unwrap();
+        stmt.query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert_eq!(stored(&now), [0, 0]);
+    assert!(
+        stored(&before).iter().all(|&t| t > 0),
+        "{:?}",
+        stored(&before)
+    );
+    // What the scan read, the two excluded folders' own blocks included,
+    // and what lies in them, which a walk finds.
+    let all = ["", "main.rs", "cache", "out", "cache/blob.bin", "out/obj.o"]
+        .iter()
+        .map(|p| blocks(&app.join(p)))
+        .sum::<u64>();
+    let want = (0, all, Some(all), Some("upper_bound"), all);
+    assert_eq!(figures(&now), want);
+    assert_eq!(figures(&before), want);
+    // `app/out`, the later, counts its own size in its totals and every
+    // total above it, where `app/cache` counts nothing.
+    let mixed = edited(
+        now,
+        "UPDATE dirs SET cum_apparent = cum_apparent + e.apparent, \
+         cum_allocated = cum_allocated + e.allocated, \
+         cum_du_compatible = cum_du_compatible + e.allocated \
+         FROM (SELECT id, apparent, allocated FROM dirs WHERE flags & 3072 != 0 \
+           ORDER BY id DESC LIMIT 1) AS e \
+         WHERE dirs.id <= e.id AND dirs.last_id >= e.id",
+    );
+    match clean_plan(&[signed(&app)], &mixed, &q, Method::Trash) {
+        Err(CoreError::IndexCorrupt { message, .. }) => assert!(
+            message.contains("an excluded directory counts nothing in this file, as dirs row"),
+            "{message}"
+        ),
+        other => panic!("{other:?}"),
     }
 }
