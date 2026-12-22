@@ -177,7 +177,7 @@ pub trait TreeView {
     /// The path of `id` relative to the root, `/`-separated; empty for the
     /// root. On a saved scan each entry on the way, `id`'s own included, is
     /// held to lie where its parent's ids place it, as a walk down the tree
-    /// holds it ([`own_child`]): one that does not is the index's failed
+    /// holds it (`own_child`): one that does not is the index's failed
     /// read, and the path would name another entry than its row describes.
     fn path(&self, id: u32) -> Vec<u8> {
         let saved = self.as_index().is_some();
@@ -554,7 +554,7 @@ impl TreeView for ArenaView<'_> {
 /// The queries read a saved scan's subtree as one range of ids, by SQL, and
 /// build each entry's path from its parents. Each read of a range holds the
 /// rows of `dirs` in it to the layout first, once for each directory
-/// ([`Index::hold_subtree`]): a directory whose `last_id` took in its later
+/// (`Index::hold_subtree`): a directory whose `last_id` took in its later
 /// siblings would otherwise have the verb count their files as its own,
 /// under paths that name no entry. A walk of the view holds each
 /// directory's children as it lists them, and a path climbs through
