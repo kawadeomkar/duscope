@@ -268,15 +268,25 @@ mod tests {
 
     #[test]
     fn p4_tui_05_no_command_line_hands_the_entry_to_an_opener() {
-        let entry = Path::new("/home/alex/Downloads/Tool.AppImage");
-        for commands in [finder(entry), freedesktop(entry)] {
+        // The folder is made, so there is an `xdg-open` line to check: only
+        // a folder that is one is opened (P5-WALK-10's tests). That line
+        // takes a `file://` URI, so the entry's URI counts as the entry.
+        let env = TestEnv::new();
+        let entry = folders(&env, "home/alex/Downloads").join("Tool.AppImage");
+        let entry_uri = file_uri(&entry);
+        let mut opener_met = false;
+        for commands in [finder(&entry), freedesktop(&entry)] {
             for line in &commands {
                 let (program, args) = line.split_first().unwrap();
-                let opens_entry = args.iter().any(|arg| arg == entry.as_os_str());
+                opener_met |= program == "xdg-open";
+                let opens_entry = args
+                    .iter()
+                    .any(|arg| arg == entry.as_os_str() || arg == entry_uri.as_str());
                 let reveals = args.first().is_some_and(|arg| arg == "-R");
                 assert!(!opens_entry || (program == "open" && reveals), "{line:?}");
             }
         }
+        assert!(opener_met);
     }
 
     #[test]
