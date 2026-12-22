@@ -10,6 +10,35 @@ markers, patterns and case), see CAVEATS in `duscope man`.
 
 ## Shared blocks
 
+### A hard link charged outside the path
+
+A file with several hard links counts once in a scan, at the link the scan
+meets first in its own order: names sorted bytewise, a directory's files before
+its subdirectories. Every total above that link holds the file's bytes, and a
+directory that holds only later links of it holds none of them. So `summary`'s
+`allocated_bytes` and `du_compatible_bytes` for a path are its share of the
+scan of the root, as on the path's line in one `du` run over the root, and not
+what `du -s` counts when run on the path alone:
+
+```
+$ mkdir -p t/a t/b && head -c 1048576 /dev/zero > t/a/f && ln t/a/f t/b/f
+$ du -sk t/b          # alone: the file counts here
+1024    t/b
+$ du -k t             # one run over t: charged to t/a/f
+1024    t/a
+0       t/b
+1024    t
+```
+
+(On APFS, where a directory allocates no blocks of its own; on ext4 each line
+adds 4 for each directory.) `duscope summary t/b` after a scan of `t` gives
+what the second `du` prints for `t/b`. `du` charges a file to the link it meets first in
+the order the directories list their names, which need not be the scan's, so on
+another tree the two may charge different links; the root's total is the same
+either way. A scan of `t/b` itself counts the file there. A file's own
+`summary` counts it in full, and `explain` says what deleting a path frees,
+links that keep the data elsewhere left out.
+
 ### APFS clones written to since they were cloned
 
 duscope counts an APFS clone once, by default: files that share all their

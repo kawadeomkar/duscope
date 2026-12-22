@@ -35,6 +35,17 @@ GNU
 .B du \-x
 leaves it out.
 .PP
+A file with several hard links counts once, at the link the scan meets
+first in its own order (names sorted bytewise, a directory's files before
+its subdirectories), and every total above that link holds it.
+A path's figures are its share of the scan of its root, as on the path's
+line in one
+.B du
+run over the root: a directory that holds only later links of a file
+counts nothing for it, where
+.B du \-s
+run on that directory alone counts the file.
+.PP
 On macOS the privacy protections keep folders of the home such as
 .I ~/Library/Mail
 and

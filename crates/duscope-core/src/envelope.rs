@@ -1116,7 +1116,11 @@ pub struct Summary {
     pub allocated_bytes: u64,
     /// Apparent bytes.
     pub apparent_bytes: u64,
-    /// Bytes on disk as `du` counts them: hard links once, clones each.
+    /// Bytes on disk as `du` counts them: hard links once, clones each. A
+    /// hard-linked file counts at the link the scan charges, as on the
+    /// path's line in one `du` run over the scan's root: a directory
+    /// holding only later links of a file counts nothing for it, where
+    /// `du -s` of the directory alone counts it.
     pub du_compatible_bytes: u64,
     /// Where the path is a mount point, what the volume uses that the scan
     /// did not find (its total less its free space, less its bytes found);

@@ -154,7 +154,7 @@ One row per directory, the root included.
 | `allocated` | INTEGER | no | the directory's own allocated size, not its contents' |
 | `cum_apparent` | INTEGER | no | apparent bytes of the subtree, itself included, a hard-linked file counted once (as GNU `du --apparent-size`); 0 for a directory the excludes kept the scan out of ([Accounting](#accounting)) |
 | `cum_allocated` | INTEGER | no | allocated bytes of the subtree, itself included, each hard link and clone group counted once, at its charged member; 0 for a directory the excludes kept the scan out of |
-| `cum_du_compatible` | INTEGER | no | allocated bytes of the subtree, hard links counted once and clones not deduplicated: what `du` prints on APFS and ext4; 0 for a directory the excludes kept the scan out of |
+| `cum_du_compatible` | INTEGER | no | allocated bytes of the subtree, hard links counted once and clones not deduplicated: what `du` prints for it on APFS and ext4 in a run over the scan's root ([Accounting](#accounting)); 0 for a directory the excludes kept the scan out of |
 | `n_files` | INTEGER | no | entries in the subtree that are not directories |
 | `n_dirs` | INTEGER | no | directories in the subtree, itself excluded |
 | `mtime` | INTEGER | no | modification time |
@@ -326,7 +326,11 @@ stays 0; bits 7 to 11, 13 and 14 are set on directories only, and bit 12 on file
   makes its directories' totals an upper bound.
 - **`du` compatibility.** `cum_du_compatible` counts hard links once and
   clones at every member, which is what `du` reports on both APFS and ext4.
-  `cum_apparent` counts hard links once, as GNU `du --apparent-size` does.
+  `cum_apparent` counts hard links once, as GNU `du --apparent-size` does. A
+  hard-linked file counts at its charged link, so a directory's figure is its
+  line in one `du` run over the scan's root (where `du` meets the links in the
+  same order), not what `du -s` counts for the directory alone: a directory
+  that holds only later links of a file counts nothing for it.
 - **Excluded directories.** A directory the excludes kept the scan out of
   (flag bit 10, 11 or 13) keeps its own `apparent` and `allocated` on its row
   and counts in no total, as `du --exclude` leaves it out whole: its `cum_*`
