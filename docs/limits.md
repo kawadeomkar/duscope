@@ -180,11 +180,10 @@ moved below a directory whose entries the history reports. The history of the
 startup disk's volumes may hold nothing above the root, so a scan also records
 the status-change times of the root and of each directory above it up to its
 volume's root: where two of them next to each other both moved, one may have
-been renamed away and back, and the rescan reads the whole tree. Where the
-history reports a change above the root and the root's own status-change time
-moved, it reads the whole tree too, as `post_check_failed` when the root's own
-entries did not change. The cost: a tree whose root and its parent both changed
-since the scan is read whole.
+been renamed away and back, and the rescan reads the whole tree. The cost: a
+tree is read whole where any two directories next to each other on that path
+both changed since the scan, as the root and its parent, or a project
+directory and the home directory it is in, often do.
 
 FSEvents records a change to a file's contents when the file is closed, not as
 it is written, so a file that grows while its writer holds it open (a virtual

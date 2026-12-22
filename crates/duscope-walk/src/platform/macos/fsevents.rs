@@ -389,11 +389,12 @@ pub(in crate::platform) fn path_ctimes(dir: &Path) -> Option<Vec<i64>> {
 
     let place = locate(dir).ok()?;
     let path = ffi::nofirmlink_path(open_dir(dir).ok()?.as_fd()).ok()?;
-    let depth = if place.watched.is_empty() {
-        0
-    } else {
-        place.watched.iter().filter(|&&c| c == b'/').count() + 1
-    };
+    // One level for each name of the path below the volume's root.
+    let depth = place
+        .watched
+        .split(|&c| c == b'/')
+        .filter(|name| !name.is_empty())
+        .count();
     let mut ctimes = Vec::with_capacity(depth + 1);
     let mut at: &[u8] = &path;
     for level in 0..=depth {

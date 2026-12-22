@@ -104,7 +104,7 @@ check-full: check
 # job) only when it is listed. They mount filesystems, attach images and scan /, need root
 # and skip without it; CI runs each test binary under `sudo -E`. Built in release for the
 # scan of /, and for the test that a release build ignores the test variables (P5-SEC-06),
-# and for the one that `query --sql` keeps its deadline (P5-CORE-14), but for the two FSEvents
+# and for the one that `query --sql` keeps its deadline (P5-CORE-14), but for the three FSEvents
 # equality tests, built in debug: there the test clock dates every scan, as a release build does
 # not, so the tree a test has just made lies years before its scan and outside the incremental
 # rescan's volatile window (DEV-227).

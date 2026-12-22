@@ -294,8 +294,7 @@ fn p5_core_20_a_renamed_directory_whose_own_entries_changed_too_is_read_whole() 
     let replay = |under: &Path| Ok(reporting(under, &["", "D", "E/sub/deep"]));
     let history = script(&replay);
     let now = settled_ns() + 3_600_000_000_000;
-    let (merged, read) =
-        rescanned_at(&parent, &root, &base.join("merged"), &history, now).unwrap();
+    let (merged, read) = rescanned_at(&parent, &root, &base.join("merged"), &history, now).unwrap();
     let (fresh, _) = full(&root, &base.join("fresh"), "fresh", settled_ns(), "{}");
     assert_same(&merged, &fresh);
     // The root, keep, pad, D and its three directories: the 61 below keep
@@ -318,8 +317,7 @@ fn p5_core_20_a_directory_whose_ctime_stayed_is_not_read_whole() {
     let replay = |under: &Path| Ok(reporting(under, &["", "pad/p001"]));
     let history = script(&replay);
     let now = settled_ns() + 3_600_000_000_000;
-    let (merged, read) =
-        rescanned_at(&parent, &root, &base.join("merged"), &history, now).unwrap();
+    let (merged, read) = rescanned_at(&parent, &root, &base.join("merged"), &history, now).unwrap();
     let (fresh, _) = full(&root, &base.join("fresh"), "fresh", settled_ns(), "{}");
     assert_same(&merged, &fresh);
     // The root, its three subdirectories, and pad/p001: pad's other 59 and
@@ -335,7 +333,11 @@ fn p5_core_20_two_neighbours_on_the_path_both_moved_is_a_rename() {
     assert_eq!(at(&[1, 2, 3], &[9, 2, 3]), None);
     assert_eq!(at(&[1, 2, 3], &[9, 2, 9]), None);
     assert!(at(&[1, 2, 3], &[9, 9, 3]).unwrap().contains("its parent"));
-    assert!(at(&[1, 2, 3, 4], &[1, 9, 9, 4]).unwrap().contains("2 and 1"));
+    assert!(
+        at(&[1, 2, 3, 4], &[1, 9, 9, 4])
+            .unwrap()
+            .contains("2 and 1")
+    );
     // Another path, or none read: nothing to compare, so read whole.
     assert!(at(&[1, 2, 3], &[1, 2]).is_some());
     assert!(path_moved(&[1, 2], None).is_some());
@@ -419,15 +421,27 @@ fn p5_core_20_max_age_bounds_the_time_since_the_last_full_read() {
     let (parent, _) = full(&root, &base.join("index"), "parent", started, &options);
     let quiet = |under: &Path| Ok(reporting(under, &[]));
     let history = script(&quiet);
-    let (day6, _) =
-        rescanned_at(&parent, &root, &base.join("day6"), &history, started + 6 * DAY).unwrap();
+    let (day6, _) = rescanned_at(
+        &parent,
+        &root,
+        &base.join("day6"),
+        &history,
+        started + 6 * DAY,
+    )
+    .unwrap();
     assert_eq!(
         crate::rescan::baseline(&day6).full_read_started_at,
         Some(started),
         "the link carries the last full read on"
     );
     // Two days after the link, eight after the full read.
-    let stopped = rescanned_at(&day6, &root, &base.join("day8"), &history, started + 8 * DAY);
+    let stopped = rescanned_at(
+        &day6,
+        &root,
+        &base.join("day8"),
+        &history,
+        started + 8 * DAY,
+    );
     assert!(
         matches!(stopped, Err(Stop::Fallback(Fallback::IndexTooOld, ref detail)) if detail.contains("last read whole")),
         "{stopped:?}"
