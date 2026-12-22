@@ -334,7 +334,10 @@ stays 0; bits 7 to 11, 13 and 14 are set on directories only, and bit 12 on file
 - **Excluded directories.** A directory the excludes kept the scan out of
   (flag bit 10, 11 or 13) keeps its own `apparent` and `allocated` on its row
   and counts in no total, as `du --exclude` leaves it out whole: its `cum_*`
-  columns are 0, and its parent's leave it out. A file v0.4.0 or an earlier
+  columns are 0, and its parent's leave it out. Deleting the directory
+  that holds it frees those blocks all the same, so `explain`'s
+  `freeable_now_bytes` and `clean`'s plan add them back (`allocated` less
+  `cum_allocated` of each such row under it). A file v0.4.0 or an earlier
   release wrote counts its own size in its totals. A directory listed and
   not entered for any other reason (a mount under `-x`, a network or kernel
   filesystem, an automount point) counts its own size, as BSD `du -x` counts

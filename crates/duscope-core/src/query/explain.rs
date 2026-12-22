@@ -29,6 +29,7 @@ use super::{TreeView, abs_path, flag_names, kind_name, timegrammar::iso8601};
 use crate::CoreError;
 use crate::envelope::{Explain, ExplainGit, name_fields, path_fields};
 use crate::git;
+use crate::index::writer::{EXCLUDED, EXCLUDED_CACHE};
 use crate::index::{Index, LATER_LINK};
 use crate::rules::Caches;
 
@@ -89,7 +90,8 @@ pub fn explain(index: &Index, id: u32, q: &ExplainQuery<'_>) -> Result<Explain, 
             shared.clone_groups.len()
         ));
     }
-    let (freeable, freeable_kind) = freeable(index, &node, &shared, &mut evidence);
+    let excluded = excluded_bytes(index, id, node.last_id).map_err(corrupt)?;
+    let (freeable, freeable_kind) = freeable(index, &node, &shared, excluded, &mut evidence);
     let cache = node.is_dir().then(|| {
         cache_facts(q.caches, &path, |dir, marker| {
             holds_file(index, dir, marker)
@@ -154,21 +156,25 @@ pub fn explain(index: &Index, id: u32, q: &ExplainQuery<'_>) -> Result<Explain, 
 }
 
 /// The bytes deleting `node` frees now, and how exact that is: its total,
-/// less what a link or clone member outside it keeps (the bytes of each such
-/// group charged under it) and less what its dataless files hold, cloud
-/// placeholders whose deletion frees nothing on this disk (a dataless file
-/// frees 0); an upper bound where blocks may be shared without a clone id
-/// or a directory under it could not be read, a lower bound where a link or
-/// member lies outside.
+/// with the `excluded` bytes of the directories under it the excludes kept
+/// the scan out of ([`excluded_bytes`]), less what a link or clone member
+/// outside it keeps (the bytes of each such group charged under it) and
+/// less what its dataless files hold, cloud placeholders whose deletion
+/// frees nothing on this disk (a dataless file frees 0); an upper bound
+/// where blocks may be shared without a clone id or a directory under it
+/// could not be read, a lower bound where a link or member lies outside.
 fn freeable(
     index: &Index,
     node: &super::Node,
     shared: &Shared,
+    excluded: u64,
     evidence: &mut Vec<String>,
 ) -> (u64, &'static str) {
     let dataless = index.dataless(node.id);
     let total = if node.is_dir() {
-        node.allocated.saturating_sub(dataless.allocated)
+        node.allocated
+            .saturating_add(excluded)
+            .saturating_sub(dataless.allocated)
     } else if node.charged && !node.flags.contains(Flags::DATALESS) {
         node.allocated
     } else {
@@ -212,6 +218,32 @@ fn freeable(
         ));
     }
     (total.saturating_sub(kept), kind)
+}
+
+/// The bytes on disk of the directories with ids from `first` to `last`
+/// (none in a file's) that the excludes kept the scan out of (an exclude,
+/// a cache rule, a container): their own blocks, which the totals of the
+/// directories holding them leave out, as `du --exclude` does, and which
+/// deleting those directories frees. What lies under them the scan never
+/// read. An index an earlier release wrote counts these blocks in its
+/// totals already, and gives 0: an excluded directory's total is its own
+/// size there, and 0 now.
+pub(crate) fn excluded_bytes(index: &Index, first: u32, last: u32) -> rusqlite::Result<u64> {
+    // The mask as the partial index `dirs_excluded` spells it, so the
+    // database reads that index rather than every row.
+    const _: () = assert!(EXCLUDED | EXCLUDED_CACHE == 3072);
+    if index.meta().excluded_count == 0 {
+        return Ok(0);
+    }
+    index
+        .db()
+        .query_row(
+            "SELECT COALESCE(SUM(MAX(allocated - cum_allocated, 0)), 0) FROM dirs \
+             WHERE flags & 3072 != 0 AND id BETWEEN ?1 AND ?2",
+            [first, last],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|bytes| u64::try_from(bytes).unwrap_or(0))
 }
 
 /// The facts of `path`, which no saved scan holds, from a fresh `stat`: its
