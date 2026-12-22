@@ -804,8 +804,8 @@ virtual tables and crafted pages.
       row describes; a name holding a NUL is read as stored, and makes a path no system call
       takes whole. A row of `files` is never a directory. Each step is held to its parent's ids
       alone: a directory that names as its parent one further up, whose ids take it in too,
-      breaks the layout only against the rows between, which such a verb need not read; a view
-      of a directory above it (the first point), `tree` and `scans --check` refuse it.
+      breaks the layout only against the rows between, which such a verb need not read; a range
+      read of a directory above it (the first point), `tree` and `scans --check` refuse it.
     - The root: `scan_meta.root` is absolute, without a NUL or a `.` or `..` component, or the
       file is refused when it opens. So is an `n_entries` past the highest id + 1.
 
@@ -815,10 +815,11 @@ virtual tables and crafted pages.
     ids place it, every name below the root is a name (without a NUL too), each directory's
     totals, counts, newest time and depth are what the rows of its subtree make, `type_stats`
     is what the files make, each file's kind and extension are ones a scan writes, and each
-    hard-link and clone group's `first_id` is its lowest member. `clean` holds the totals of each directory it prices from
-    the scan to that directory's rows, which it has just compared with the tree; it still
-    trusts the scan's `charged` flags, its link and clone groups and its dataless flags, so a
-    file whose rows match the tree but mark a file uncharged prices the directory lower.
+    hard-link and clone group's `first_id` is its lowest member. `clean` holds the totals of each
+    directory it prices from the scan to that directory's rows, which it has just compared with
+    the tree; it still trusts the scan's `charged` flags, its link and clone groups and its
+    dataless flags, so a file whose rows match the tree but mark a file uncharged prices the
+    directory lower.
 - **Indexes are snapshots.** Each index is written to a temporary file and renamed into place.
   Nothing edits an index after that.
 - **Permissions.** The index directory and its `scans`, `out` and `mcp` directories are 0700.
