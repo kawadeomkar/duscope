@@ -355,6 +355,10 @@ fn usable_with(walk: &WalkArgs, excludes: &[String], index: &Index) -> bool {
         if let Some(map) = value.as_object_mut() {
             map.remove("threads");
             map.remove("size_kind");
+            // What a rescan checks the scan against, not how it read.
+            for key in ["full_read_started_at", "path_ctimes", "option_files"] {
+                map.remove(key);
+            }
         }
         value
     };

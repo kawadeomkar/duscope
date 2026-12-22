@@ -190,3 +190,20 @@ fn p5_core_01_only_apfs_and_hfs_histories_stand_in_for_a_read() {
         assert!(!reusable(fs_type), "{fs_type}");
     }
 }
+
+/// P5-CORE-20: a rescan tells a directory changed since the scan by its
+/// times on APFS alone, whose times are nanoseconds; HFS+ keeps whole
+/// seconds, and no other volume's history is reused at all.
+#[test]
+fn p5_core_20_only_apfs_times_tell_a_directory_from_one_put_in_its_place() {
+    use super::{exact_times, reusable};
+    assert!(exact_times("apfs"));
+    for fs_type in ["hfs", "msdos", "exfat", "smbfs", "nfs", "ext4", ""] {
+        assert!(!exact_times(fs_type), "{fs_type}");
+    }
+    let reused: Vec<&str> = ["apfs", "hfs", "msdos", "exfat", "smbfs"]
+        .into_iter()
+        .filter(|fs_type| reusable(fs_type) && exact_times(fs_type))
+        .collect();
+    assert_eq!(reused, ["apfs"]);
+}

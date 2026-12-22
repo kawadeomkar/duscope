@@ -18,7 +18,7 @@ use duscope_core::config::{CHECKED_GLOB_TEXT, CHECKED_GLOBS, CHECKED_THREADS};
 use duscope_core::envelope::{ExcludedEntry, ScanBlock, VolumeEntry, Warning};
 use duscope_core::index::{IndexWriter, ScanId, ScanMeta, index_path, random_bytes};
 use duscope_core::query::{self, ArenaView, Dataless, SizeKind, TreeView, clock, timegrammar};
-use duscope_core::rescan::ScanOptions;
+use duscope_core::rescan::{self, Baseline, ScanOptions};
 use duscope_core::resolve::{ResolvedPath, resolve_path};
 use duscope_core::rollup::{RollUp, roll_up};
 use duscope_core::rules::Caches;
@@ -80,6 +80,10 @@ pub struct Scanned {
     /// read, it stops the index write ([`write_index`]), which then leaves
     /// nothing.
     pub stop: Arc<AtomicBool>,
+    /// What the next rescan checks this scan against, recorded with its
+    /// options: when the tree was last read whole, the root's path's times
+    /// and the option files, each read before the walk.
+    pub baseline: Baseline,
 }
 
 /// Set while `duscope mcp` serves: the Full Disk Access warning then names
@@ -386,7 +390,7 @@ pub(super) fn write_index(
         root_as_given: scanned.root_as_given.as_os_str().as_bytes().to_vec(),
         started_at: scanned.started_ns,
         finished_at: scanned.finished_ns,
-        options: saved_options(walk, excludes),
+        options: scan_options(walk, excludes).to_json_with(&scanned.baseline),
         platform: duscope_walk::system(),
         scanning_uid: duscope_walk::effective_uid(),
         thread_count: scanned.summary.threads as u64,
@@ -795,6 +799,14 @@ pub(super) fn scan_by<E>(
     let cwd = std::env::current_dir().unwrap_or_default();
     let (root, held_root) = walk_root(&cwd, &given)?;
     let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
+    // Before the option files are read and before the walk samples the
+    // history's event id: a file changed, or a directory on the path
+    // renamed, after this, is one the next rescan sees.
+    let mut baseline = Baseline {
+        full_read_started_at: None,
+        path_ctimes: duscope_walk::fsevents::path_ctimes(&root),
+        option_files: rescan::option_files(&scan_options(walk_args, excludes)),
+    };
     let mut opts = options(walk_args, excludes, home.as_deref())?;
     super::source::between_reads();
     opts.held_root = match held_root {
@@ -829,6 +841,7 @@ pub(super) fn scan_by<E>(
     let stop = Arc::clone(&interrupts.flag);
     let started = Instant::now();
     let started_ns = now(walk_args)?;
+    baseline.full_read_started_at = Some(started_ns);
     let mut arena = Arena::new(opts.attrs);
     let mut push_error = None;
     let mut errors = log::log_enabled!(log::Level::Debug).then(|| DirErrors::new(&root));
@@ -895,6 +908,7 @@ pub(super) fn scan_by<E>(
         source: "scan",
         full_disk_access_missing,
         stop,
+        baseline,
     };
     phases(&scanned, walk_time, rollup_time);
     Ok(Ok(scanned))
@@ -1577,6 +1591,7 @@ pub(super) mod tests {
             source: "scan",
             full_disk_access_missing: false,
             stop: std::sync::Arc::default(),
+            baseline: duscope_core::rescan::Baseline::default(),
         }
     }
 
@@ -1640,6 +1655,7 @@ pub(super) mod tests {
             source: "scan",
             full_disk_access_missing: false,
             stop: std::sync::Arc::default(),
+            baseline: duscope_core::rescan::Baseline::default(),
         };
         let Some(Verb::Scan(args)) = Cli::try_parse_from(["duscope", "scan", "/"]).unwrap().verb
         else {
@@ -1730,6 +1746,7 @@ pub(super) mod tests {
             source: "scan",
             full_disk_access_missing: false,
             stop: std::sync::Arc::default(),
+            baseline: duscope_core::rescan::Baseline::default(),
         };
         let found = warnings(&placeholders);
         let dataless = found.iter().find(|w| w.code == "dataless_present").unwrap();
@@ -1943,6 +1960,7 @@ pub(super) mod tests {
             source: "scan",
             full_disk_access_missing: false,
             stop: std::sync::Arc::default(),
+            baseline: duscope_core::rescan::Baseline::default(),
         };
         let Some(Verb::Scan(args)) = Cli::try_parse_from(["duscope", "scan", "/t"]).unwrap().verb
         else {
