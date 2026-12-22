@@ -23,7 +23,7 @@
     },
     "one_file_system": {
       "type": "boolean",
-      "description": "Stay on the root's filesystem. Default: false"
+      "description": "Stay on the root's mount. Default: false"
     },
     "max_age": {
       "type": "string",

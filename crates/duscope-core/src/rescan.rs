@@ -31,7 +31,7 @@ pub struct ScanOptions {
     /// Whether clones were counted.
     #[serde(default = "counted")]
     pub clones: bool,
-    /// Whether the scan stayed on the root's filesystem (`-x`).
+    /// Whether the scan stayed on the root's mount (`-x`).
     #[serde(default)]
     pub one_file_system: bool,
     /// Whether it entered network filesystems.
