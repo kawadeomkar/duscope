@@ -1,6 +1,7 @@
 //! P1-WALK-02: the Linux provider against `lstat`, its `statx` count, and
 //! a wide directory spread over every worker; P5-WALK-04: listing timed
-//! apart from `statx`.
+//! apart from `statx`; P5-WALK-13 (`mid_walk`): a mount made during the
+//! walk.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -21,6 +22,8 @@ use crate::{
     Counters, DirHandle, DirId, Entry, Kind, NameRef, Provider, STAT_BATCH, ScanError, ScanEvent,
     VolumeInfo, WalkOptions, walk_with,
 };
+
+mod mid_walk;
 
 /// Every entry of a walk by its path.
 fn walk_paths(
