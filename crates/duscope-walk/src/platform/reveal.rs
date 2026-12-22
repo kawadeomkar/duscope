@@ -4,13 +4,16 @@
 //! handler, so an application, a script or an installer would run; these
 //! reveal it instead, a folder as much as a file.
 //!
-//! - macOS: Finder's reveal, `open -R`.
+//! - macOS: Finder's reveal, `open -R`, alone: it reveals what is at the
+//!   path, or fails, whatever the folder holding it has become.
 //! - Elsewhere: the freedesktop file manager interface's `ShowItems`
 //!   (`org.freedesktop.FileManager1`, which Nautilus, Dolphin, Nemo and
 //!   Thunar own), called through `dbus-send`; then, when that cannot
 //!   start or the call fails (no session bus, or no file manager owns or can
 //!   start the name), `xdg-open` on the folder that holds the entry, which
-//!   opens that folder, never the entry.
+//!   opens that folder, never the entry. Only a folder that is a directory
+//!   when the key is pressed, named without `..`, is handed to `xdg-open`:
+//!   the folder is the scan's, and may be a file by now.
 //!
 //! Both are built on every platform, and `super::reveal_commands` picks one
 //! with `cfg!`, so the command lines of either are built and tested on the
@@ -24,7 +27,7 @@
 
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Component, Path};
 
 /// Finder's reveal: `open -R <path>`; none for a path that is not
 /// absolute.
@@ -37,7 +40,8 @@ pub(super) fn finder(path: &Path) -> Vec<Vec<OsString>> {
 
 /// The freedesktop file manager interface's `ShowItems`, through
 /// `dbus-send`, then `xdg-open` on the folder holding `path` (`path` itself
-/// when nothing holds it: the root); none for a path that is not absolute.
+/// when nothing holds it: the root) where [`is_folder`] says it is one; none
+/// for a path that is not absolute.
 ///
 /// `--print-reply` makes `dbus-send` wait for the answer, so a call that
 /// fails exits with a failure and the folder is opened instead. The startup
@@ -50,20 +54,42 @@ pub(super) fn freedesktop(path: &Path) -> Vec<Vec<OsString>> {
         .parent()
         .filter(|folder| !folder.as_os_str().is_empty())
         .unwrap_or(path);
-    vec![
-        vec![
-            "dbus-send".into(),
-            "--session".into(),
-            "--print-reply".into(),
-            "--type=method_call".into(),
-            "--dest=org.freedesktop.FileManager1".into(),
-            "/org/freedesktop/FileManager1".into(),
-            "org.freedesktop.FileManager1.ShowItems".into(),
-            format!("array:string:{}", file_uri(path)).into(),
-            "string:".into(),
-        ],
-        vec!["xdg-open".into(), folder.into()],
-    ]
+    let mut lines = vec![vec![
+        "dbus-send".into(),
+        "--session".into(),
+        "--print-reply".into(),
+        "--type=method_call".into(),
+        "--dest=org.freedesktop.FileManager1".into(),
+        "/org/freedesktop/FileManager1".into(),
+        "org.freedesktop.FileManager1.ShowItems".into(),
+        format!("array:string:{}", file_uri(path)).into(),
+        "string:".into(),
+    ]];
+    if is_folder(folder) {
+        lines.push(vec!["xdg-open".into(), folder.into()]);
+    }
+    lines
+}
+
+/// Whether `xdg-open` would open `folder` as a folder: a directory now, a
+/// link to one followed as `xdg-open` follows it, and named without `..`.
+///
+/// `xdg-open` opens anything else with its default handler, and the folder
+/// is the scan's: the tree may have changed since, and a saved or imported
+/// scan may name a file as a folder. A `..` is refused because a handler of
+/// `xdg-open`'s may drop it with the name before it, as GIO does, where the
+/// system goes up from wherever a link at that name leads, so the folder
+/// checked need not be the one opened. A root duscope scans is resolved
+/// first, so only a scan from elsewhere names one.
+///
+/// The check is made as the key is pressed, so someone who can replace the
+/// folder between then and `xdg-open`'s start, after `dbus-send`'s call
+/// fails, still has what they put there opened. The stat runs on the thread
+/// that asks for the lines, the viewer's: on a mount that does not answer,
+/// `o` waits for it.
+fn is_folder(folder: &Path) -> bool {
+    !folder.components().any(|part| part == Component::ParentDir)
+        && std::fs::metadata(folder).is_ok_and(|meta| meta.is_dir())
 }
 
 /// `path` as a `file://` URI, every byte but `/` and RFC 3986's unreserved
@@ -271,10 +297,10 @@ mod tests {
 
     #[test]
     fn p5_walk_10_a_folder_named_through_dot_dot_is_never_handed_to_xdg_open() {
-        // `xdg-open`'s handlers (GIO's, KDE's) drop a `..` with the name
+        // GIO, which `xdg-open` runs on GNOME, drops a `..` with the name
         // before it; the system goes up from where a link at that name
         // leads. So through `link/..` the folder the system finds, a
-        // directory here, is not the one `xdg-open` would open, a file.
+        // directory here, is not the one GIO would open, a file.
         let env = TestEnv::new();
         let top = folders(&env, "top");
         let deeper = folders(&env, "top/sub/deeper");
