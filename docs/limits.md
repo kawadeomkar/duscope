@@ -658,6 +658,51 @@ in, and at the item's own name when what was moved proves to be another entry
 and is moved back. Only a program writing in that same directory at that
 moment can bring this about.
 
+### A volume's own Trash (Linux)
+
+An item that is not on the home Trash's filesystem goes to its volume's own
+Trash, as the XDG Trash specification says: `.Trash/<uid>` where the volume's
+top folder holds a `.Trash` with the sticky bit that is not a symbolic link,
+otherwise `.Trash-<uid>`, each made when missing. The top folder is the highest
+folder on the way to the item that is on the item's device. duscope reaches it,
+and the Trash below it, through the folders it opened on the way to the item,
+one at a time and never through a symbolic link, so a folder on the item's path
+swapped for a link while `clean` runs leads no part of the move elsewhere.
+
+duscope uses a Trash folder there, and its `files` and `info`, only when it is
+yours, you may read, write and search it, and no one else may write it: another
+user who could write it could put entries of theirs in your Trash, or
+`.trashinfo` files that send an item, when it is put back, where they say. The
+specification asks none of this of `.Trash-<uid>`, so another program may have
+made one that others may write (under a umask of 002, say). A `.Trash/<uid>`
+that fails is passed over for `.Trash-<uid>`; a `.Trash-<uid>` that fails
+leaves the item where it is (`trash_unavailable`), and the message says why.
+Another user who makes your `.Trash-<uid>` first, on a volume you both may
+write, keeps your items out of that volume's Trash.
+
+Where neither `XDG_DATA_HOME` nor `HOME` names a home Trash, every item goes to
+its volume's own. A value that is not an absolute path names none: the XDG Base
+Directory specification has a relative `XDG_DATA_HOME` ignored.
+
+### Inside a folder, `clean` checks what it reads, not the plan
+
+`clean` holds each item to the plan: its device and inode are read again
+through its folder, opened from `/` without following a link, just before the
+item is moved or deleted. What is inside a folder item is not held to the plan.
+`--permanent` checks each entry under it against what it has just read there,
+never following a link and never crossing into a mount, as `rm -r` does: a
+folder that a program which may write inside the item moves there after the
+plan is deleted with it. A move to the Trash renames the folder whole, with
+whatever it holds then.
+
+The mount table is read again just before each folder is moved to the Trash,
+and a folder with a volume mounted inside it stays where it is (`refused_path`).
+A volume mounted inside the folder after that read and before the rename goes
+to the Trash with it, still mounted there. Only one who may mount a volume on a
+folder inside the item can bring this about, such as that folder's owner
+through FUSE on Linux or `hdiutil attach -mountpoint` on macOS. Nothing of the
+item is lost; unmount the volume before you empty the Trash.
+
 ## The MCP server
 
 ### What a tool reads of the tree, it reads through descriptors

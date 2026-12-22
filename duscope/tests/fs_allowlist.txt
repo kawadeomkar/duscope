@@ -296,23 +296,16 @@ statx_with: libc::SYS_statx
 ## crates/duscope-walk/src/platform/linux/trash.rs
 
 nearest_dev: fs::metadata x2
-  The home Trash ($XDG_DATA_HOME, else $HOME/.local/share/Trash) or its nearest
-  existing ancestor, and `/`: a stat for the device.
-open: .metadata(), DirBuilder::new, OpenOptions::new
-  The Trash chosen for an item clean moves: the home Trash made 0700 if
-  missing; opened O_DIRECTORY, a volume's Trash O_NOFOLLOW too and refused
-  unless this user's; its `files` and `info` made 0700 and opened through its
-  descriptor.
-topdir: fs::metadata
-  The directories above an item's directory, stat'ed for their device, to find
-  the top of its volume.
-usable: DirBuilder::new, fs::symlink_metadata
-  A volume's Trash (.Trash/$uid or .Trash-$uid at its top), made 0700 if
-  missing and used only when an lstat shows a directory of this user's, not a
-  link.
-volume_trash: fs::symlink_metadata
-  The volume's shared .Trash: an lstat, used only as a sticky directory, never
-  a link (the freedesktop specification's rule).
+  The home Trash (an absolute $XDG_DATA_HOME, else an absolute
+  $HOME/.local/share/Trash) or its nearest existing ancestor, and `/`: a stat
+  for the device, which tells whether an item goes to the home Trash.
+open: DirBuilder::new, OpenOptions::new
+  The home Trash, for an item clean moves on its filesystem: made 0700 if
+  missing and opened O_DIRECTORY, following a link, since $XDG_DATA_HOME may
+  be one (the user's own setting); its `files` and `info` made 0700 and opened
+  through its descriptor, O_NOFOLLOW. A volume's Trash is never reached by
+  path: from the top directory held by the walk to the item's directory
+  (unlink.rs CheckedDir::open_with_top), through descriptors.
 
 ## crates/duscope-walk/src/platform/macos/ffi.rs
 
@@ -519,7 +512,10 @@ open_with: libc::openat
   (crate::live), CheckedDir::hold's of the root a scan or a plan's walk reads,
   and the regular files CheckedDir::read reads (git's files, CACHEDIR.TAG),
   O_NOFOLLOW|O_NONBLOCK; open_child's of a volume a checked walk enters,
-  through its parent's descriptor.
+  through its parent's descriptor; for clean's move to a Linux volume's Trash,
+  CheckedDir::open_with_top's way to the item's directory, holding the top of
+  its volume, and CheckedDir::open_dir's of `.Trash`, `.Trash/$uid` and
+  `.Trash-$uid` below that top (linux/trash.rs volume_trash).
 read_regular: .metadata(), OpenOptions::new, fs::metadata, fs::symlink_metadata
   explain's reads of git's files (DEV-154), and the files a scan's options name
   (--exclude-from, --ignore-from, [caches] extra: a person's, or on rescan the
@@ -533,11 +529,6 @@ statvfs: libc::statvfs
   statvfs(3) of a path: on Linux each volume the walk meets, for its size and
   free bytes, and duscope_walk::read_only_volume's, which no verb calls.
   Nothing read or changed.
-writable: libc::access
-  Linux: access(2) with W_OK of the `files` and `info` of a volume's Trash that
-  an lstat showed is this user's directory, to tell whether the move can be
-  made. Follows links; it decides only whether to try, and the move still checks
-  the entry itself (unlink.rs). Nothing read or changed.
 
 ## crates/duscope-walk/src/platform/posix/output.rs
 
@@ -573,9 +564,14 @@ create_in: libc::openat
   directory's `scans`, and each spill (duscope/src/out/spill.rs write_in) in its
   `out`, both opened from `/` without following a link (CheckedDir::open), the
   name checked to be one name there.
-make_dir_at: libc::mkdirat
-  A Trash's `files` and `info`, made 0700 through the Trash's descriptor and
-  opened O_NOFOLLOW.
+mkdir_at: libc::mkdirat
+  The Linux Trash's directories, each made 0700 where nothing is at its name,
+  through the descriptor of the directory above, then opened O_NOFOLLOW: a
+  Trash's `files` and `info` (make_dir_at), and a volume's `.Trash/$uid` or
+  `.Trash-$uid` under the top directory the walk to the item held
+  (CheckedDir::make_dir); a volume's are then checked through their own
+  descriptors to be the user's alone (linux/trash.rs held). mkdirat never
+  follows a link at the name.
 mount_id_at: libc::SYS_name_to_handle_at
   Linux: the mount id of a directory clean reaches through descriptors, or of
   a name in it, not following a final link nor triggering an automount, to
