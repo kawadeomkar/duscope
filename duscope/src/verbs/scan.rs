@@ -802,7 +802,8 @@ pub(super) fn scan_by<E>(
     // Before the option files are read and before the walk samples the
     // history's event id: a file changed, or a directory on the path
     // renamed, after this, is one the next rescan sees.
-    let mut baseline = Baseline {
+    let baseline = Baseline {
+        // A scan reads the whole tree: --max-age counts from its own start.
         full_read_started_at: None,
         path_ctimes: duscope_walk::fsevents::path_ctimes(&root),
         option_files: rescan::option_files(&scan_options(walk_args, excludes)),
@@ -841,7 +842,6 @@ pub(super) fn scan_by<E>(
     let stop = Arc::clone(&interrupts.flag);
     let started = Instant::now();
     let started_ns = now(walk_args)?;
-    baseline.full_read_started_at = Some(started_ns);
     let mut arena = Arena::new(opts.attrs);
     let mut push_error = None;
     let mut errors = log::log_enabled!(log::Level::Debug).then(|| DirErrors::new(&root));

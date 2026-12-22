@@ -115,9 +115,11 @@ impl ScanOptions {
 /// where it is known, and a file without it reads as unknown.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Baseline {
-    /// When the last read of the whole tree started, Unix nanoseconds: the
-    /// scan's own start, or for an incremental rescan its saved scan's.
-    /// `--max-age` is measured from it.
+    /// When the last read of the whole tree started, Unix nanoseconds,
+    /// written by an incremental rescan that read only what changed: its
+    /// saved scan's, carried on. Absent, the scan read the whole tree, and
+    /// `--max-age` is measured from its own start; so a scan and the full
+    /// rescan of it hold the same options.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_read_started_at: Option<i64>,
     /// The status-change times, Unix nanoseconds, of the root and of each

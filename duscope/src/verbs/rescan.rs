@@ -467,7 +467,9 @@ fn incremental(
         )));
     }
     scanned.started_ns = began;
-    scanned.baseline.full_read_started_at = plan.full_read_started_at().or(Some(began));
+    // Carried on from the saved scan, unless this rescan read the whole
+    // tree itself: then --max-age counts from its own start.
+    scanned.baseline.full_read_started_at = plan.full_read_started_at();
     scanned.baseline.path_ctimes = plan.path_ctimes().map(<[i64]>::to_vec);
     scanned.incremental = Some(read_again);
     scanned.volatile = Some(plan.volatile() as u64);
