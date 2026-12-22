@@ -1,10 +1,12 @@
 //! P5-WALK-10: `o` in the viewer the binary runs, on a saved scan that names
-//! a file as a folder: its root, or a folder below it. The command lines `o`
+//! a file as a folder (its root, or a folder below it), or spells its root
+//! so that `xdg-open` would read it as another path. The command lines `o`
 //! would start go through the test knob, which writes them to a file; none
 //! may hand that file to `xdg-open`, which would open it with its default
 //! application. On macOS the one line is `open -R`, which only reveals.
 
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -85,18 +87,32 @@ fn press_o(terminal: &mut Terminal, opened: &Path) -> String {
     log
 }
 
+/// `path` as a `file://` URI: every byte but `/` and RFC 3986's unreserved
+/// characters as `%XX`.
+fn uri(path: &Path) -> String {
+    let mut uri = String::from("file://");
+    for &byte in path.as_os_str().as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
+}
+
 /// What `o` writes for `selection` when its folder is never opened: the
-/// file manager asked to show it (`ShowItems`, the path every byte of it
-/// as itself here) and nothing after it; on macOS, Finder's reveal.
+/// file manager asked to show it (`ShowItems`) and nothing after it; on
+/// macOS, Finder's reveal.
 fn shown_only(selection: &Path) -> String {
-    let path = selection.to_str().unwrap();
     if cfg!(target_os = "macos") {
-        format!("open -R {path}\n")
+        format!("open -R {}\n", selection.to_str().unwrap())
     } else {
         format!(
             "dbus-send --session --print-reply --type=method_call \
              --dest=org.freedesktop.FileManager1 /org/freedesktop/FileManager1 \
-             org.freedesktop.FileManager1.ShowItems array:string:file://{path} string:\n"
+             org.freedesktop.FileManager1.ShowItems array:string:{} string:\n",
+            uri(selection)
         )
     }
 }
@@ -151,6 +167,43 @@ fn p5_walk_10_a_saved_scan_naming_a_file_as_a_folder_below_its_root_never_has_it
     let log = press_o(&mut terminal, &opened);
     assert!(!log.contains("xdg-open"), "{log}");
     assert_eq!(log, shown_only(&jar.join("x.bin")));
+    terminal.send(Key::Char('q')).unwrap();
+    wait(&mut terminal, "exit=0");
+}
+
+#[test]
+fn p5_walk_10_a_saved_scan_whose_root_holds_a_newline_has_xdg_open_given_that_folder_alone() {
+    // The root is a directory of someone else's, spelled with a newline and
+    // then `file:///…%2E…`, and beside it is their jar. `xdg-open` with no
+    // desktop it knows read that path as the URI on its second line: the
+    // jar. It gets the folder's own `file://` URI, one line, which names the
+    // directory alone.
+    let env = TestEnv::new();
+    let att = fs::canonicalize(env.work_dir()).unwrap().join("att");
+    fs::create_dir_all(att.join("q\nfile:/payload%2Ejar")).unwrap();
+    fs::write(att.join("q\nfile:/payload.jar"), b"PK\x03\x04").unwrap();
+    let root = att.join("q\nfile:///payload%2Ejar");
+    let id = import(
+        &env,
+        &ncdu_dir(root.to_str().unwrap(), vec![ncdu_file("x.bin")]),
+    );
+    let opened = env.work_dir().join("opened");
+    let mut terminal = viewer(&env, &id, &opened);
+    let log = press_o(&mut terminal, &opened);
+    let selection = root.join("x.bin");
+    if cfg!(target_os = "macos") {
+        assert_eq!(log, shown_only(&selection));
+    } else {
+        let folder = uri(&root);
+        assert!(
+            folder.ends_with("/q%0Afile%3A///payload%252Ejar"),
+            "{folder}"
+        );
+        assert_eq!(
+            log,
+            format!("{}xdg-open {folder}\n", shown_only(&selection))
+        );
+    }
     terminal.send(Key::Char('q')).unwrap();
     wait(&mut terminal, "exit=0");
 }

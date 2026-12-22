@@ -162,13 +162,42 @@ mod tests {
         dir
     }
 
-    /// The command lines for `path` when its folder is opened, `folder`,
-    /// should the file manager not show it.
+    /// The command lines for `path` when its folder, `folder`, is opened
+    /// should the file manager not show it: `xdg-open` with the folder's
+    /// `file://` URI.
     fn shown_else_opened(path: &Path, folder: &Path) -> Vec<Vec<String>> {
         vec![
             show_items(&file_uri(path)),
-            vec!["xdg-open".to_owned(), folder.to_str().unwrap().to_owned()],
+            vec!["xdg-open".to_owned(), file_uri(folder)],
         ]
+    }
+
+    /// The path `uri` names, read back as RFC 3986 reads it: what follows
+    /// `file://`, each `%XX` the byte it stands for. Fails on any byte left
+    /// raw but `/` and the unreserved characters, and on lowercase hex.
+    fn uri_path(uri: &str) -> Vec<u8> {
+        let rest = uri.strip_prefix("file://").unwrap().as_bytes();
+        let mut path = Vec::new();
+        let mut at = 0;
+        while let Some(&byte) = rest.get(at) {
+            if byte == b'%' {
+                let hex = std::str::from_utf8(&rest[at + 1..at + 3]).unwrap();
+                assert!(
+                    hex.bytes().all(|h| matches!(h, b'0'..=b'9' | b'A'..=b'F')),
+                    "{uri}"
+                );
+                path.push(u8::from_str_radix(hex, 16).unwrap());
+                at += 3;
+            } else {
+                assert!(
+                    byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte),
+                    "{uri}"
+                );
+                path.push(byte);
+                at += 1;
+            }
+        }
+        path
     }
 
     /// The command lines for `path` when its folder is never opened: the
@@ -214,7 +243,7 @@ mod tests {
             lines(&freedesktop(Path::new("/"))),
             [
                 show_items("file:///"),
-                ["xdg-open", "/"].map(String::from).to_vec(),
+                ["xdg-open", "file:///"].map(String::from).to_vec(),
             ]
         );
     }
@@ -331,6 +360,83 @@ mod tests {
                 "{path:?}"
             );
         }
+    }
+
+    #[test]
+    fn p5_walk_10_xdg_open_gets_the_folder_as_a_file_uri_that_reads_back_as_it() {
+        // With no desktop it knows (i3, sway, SSH), `xdg-open` reads a path
+        // line by line: one whose second line starts `file://` is a URI to
+        // it, `%2E` a `.`, so the directory `q⏎file:///payload%2Ejar` was
+        // opened as the jar `q⏎file:///payload.jar` beside it, and
+        // `a⏎https:` was handed to the `https` handler. The folder's URI is
+        // one line, every byte but `/` and the unreserved encoded, and names
+        // it alone.
+        let env = TestEnv::new();
+        let att = folders(&env, "att");
+        folders(&env, "att/q\nfile:/payload%2Ejar");
+        fs::write(att.join("q\nfile:/payload.jar"), b"PK\x03\x04").unwrap();
+        folders(&env, "att/a\nhttps:");
+        // Every ASCII byte but `/` and `\`, a newline among them, and one
+        // that is not ASCII.
+        let every: String = (1..=0x7f_u8)
+            .filter(|byte| !b"/\\".contains(byte))
+            .map(char::from)
+            .chain(['é'])
+            .collect();
+        folders(&env, &format!("att/{every}"));
+        for (folder, spelled) in [
+            (
+                att.join("q\nfile:///payload%2Ejar"),
+                "/q%0Afile%3A///payload%252Ejar",
+            ),
+            (att.join("a\nhttps:"), "/a%0Ahttps%3A"),
+            (att.join(&every), "%7B%7C%7D~%7F%C3%A9"),
+        ] {
+            let path = folder.join("x");
+            let commands = lines(&freedesktop(&path));
+            assert_eq!(commands.len(), 2, "{commands:?}");
+            assert_eq!(commands[0], show_items(&file_uri(&path)));
+            let [program, uri] = &commands[1][..] else {
+                panic!("{commands:?}")
+            };
+            assert_eq!(program, "xdg-open");
+            assert!(
+                uri.starts_with("file:///") && uri.ends_with(spelled),
+                "{uri}"
+            );
+            assert_eq!(uri_path(uri), folder.as_os_str().as_bytes(), "{uri}");
+        }
+    }
+
+    #[test]
+    fn p5_walk_10_a_folder_xdg_open_would_read_as_another_is_never_handed_to_it() {
+        // `xdg-open` with no desktop it knows turns a `file://` URI back
+        // into a path in the shell, which keeps every byte but two: `echo`
+        // in dash, Debian's and Ubuntu's `sh`, reads a backslash as an
+        // escape (`\c` ends the path there), and a command substitution
+        // drops newlines at the end. Beside the jar, each of these
+        // directories would be opened as the jar, or as another path.
+        let env = TestEnv::new();
+        let att = folders(&env, "att");
+        fs::write(att.join("payload.jar"), b"PK\x03\x04").unwrap();
+        for name in [
+            "payload.jar\\cZ",
+            "payload.jar\n",
+            "payload.jar\n\n",
+            "a\\\\b",
+        ] {
+            let folder = folders(&env, &format!("att/{name}"));
+            assert!(fs::metadata(&folder).unwrap().is_dir());
+            let path = folder.join("x");
+            assert_eq!(lines(&freedesktop(&path)), shown_only(&path), "{path:?}");
+        }
+        // A newline that is not at the end reads back as itself.
+        let folder = folders(&env, "att/payload.jar\nZ");
+        let path = folder.join("x");
+        assert_eq!(
+            lines(&freedesktop(&path)),
+            shown_else_opened(&path, &folder)
+        );
     }
 
     #[test]
