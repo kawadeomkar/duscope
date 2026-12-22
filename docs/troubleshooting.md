@@ -458,7 +458,10 @@ not hold the layout duscope writes ([index-format.md](index-format.md)). A verb
 checks only the rows it reads, so a file damaged elsewhere can answer with no
 warning. `duscope scans --check SCAN` reads the whole file: SQLite's
 `PRAGMA quick_check`, then every row of `dirs` and `files` held to the layout,
-before it compares the tree ([`index_stale`](#index_stale)). When duscope looks
+each directory's totals, counts and newest time to the rows of its subtree,
+`type_stats` to the files, and every name below the root to a name a directory
+lists, before it compares the tree ([`index_stale`](#index_stale)). The
+message names the first row that fails. When duscope looks
 for the newest saved scan it passes over a file it cannot open, and
 `duscope scans` names such a file on stderr.
 

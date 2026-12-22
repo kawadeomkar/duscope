@@ -93,11 +93,19 @@ duscope query ~ --sql "SELECT path(id), human_size(allocated) FROM files
 - **Sizes** are bytes. `apparent` is the length of the data (`st_size`);
   `allocated` the space the filesystem allocated for it (`st_blocks × 512` on
   Linux, every fork's allocation on macOS, which is what `du` adds up).
+  Sizes, totals and counts are unsigned 64-bit values. A sum of sizes (a
+  directory's `cum_*`, a `type_stats` row) that would pass 2⁶⁴ − 1, which only
+  sparse files that large make, stays at 2⁶⁴ − 1, and the bytes the
+  [accounting](#accounting) takes off for later links and clones come off
+  that; no warning says so. One file's `apparent`, a signed `st_size`, stays
+  below 2⁶³.
 - **Times** are signed nanoseconds since the Unix epoch, UTC.
 - **Names and paths** are the bytes the filesystem returned, stored as BLOBs:
   Linux names need not be UTF-8.
-- **Unsigned 64-bit values** (`dev`, `ino`, `clone_id`) are stored as the signed
-  64-bit integer with the same bits, so a value above 2⁶³ − 1 reads as negative.
+- **Unsigned 64-bit values** (`dev`, `ino`, `clone_id`, and the sizes, totals
+  and counts above) are stored as the signed 64-bit integer with the same bits,
+  so a value above 2⁶³ − 1 reads as negative: SQL sorts it before 0, and its
+  `SUM` stops with `integer overflow`.
 - **Booleans** are integers, 0 or 1.
 - **Platform columns.** A column marked macOS or Linux is NULL, or a flag bit
   stays 0, on the other platform.
@@ -203,7 +211,7 @@ WITHOUT ROWID.
 | --- | --- | --- | --- |
 | `dev` | INTEGER | no | device id |
 | `ino` | INTEGER | no | inode number |
-| `first_id` | INTEGER | no | the lowest id among its links: the one charged with its bytes |
+| `first_id` | INTEGER | no | the lowest id among its links: the one charged with its bytes, unless the inode is also a clone member (its row in `shared_members` has a `clone_first`), which is charged at its clone group's `first_id` instead |
 | `nlink` | INTEGER | no | links to the inode |
 | `seen` | INTEGER | no | links the scan met; fewer than `nlink` when some lie outside the scan |
 
@@ -216,7 +224,7 @@ macOS scans with `--clones` (the default) only. WITHOUT ROWID.
 | --- | --- | --- | --- |
 | `dev` | INTEGER | no | device id |
 | `clone_id` | INTEGER | no | the clone id APFS reports for the group |
-| `first_id` | INTEGER | no | the lowest id in the group: the member charged with its bytes |
+| `first_id` | INTEGER | no | the lowest id in the group: the member charged with its bytes, for every member, hard-linked ones included |
 
 ### `shared_members`
 
@@ -228,7 +236,7 @@ inside a subtree from those outside it.
 | --- | --- | --- | --- |
 | `id` | INTEGER | no | the file's id |
 | `link_first` | INTEGER | yes | `hardlinks.first_id` of its inode; NULL when it has one link |
-| `clone_first` | INTEGER | yes | `clones.first_id` of its clone group; NULL when it is not a clone |
+| `clone_first` | INTEGER | yes | `clones.first_id` of its clone group; NULL when it is not a clone, and for every link of a cloned inode but its lowest, whose bytes count once, at the group |
 
 ### `scan_errors`
 
@@ -320,7 +328,10 @@ stays 0; bits 7 to 11, 13 and 14 are set on directories only, and bit 12 on file
   lowest id, so two scans of an unchanged tree charge the same directory. Every
   link's row keeps the inode's own `allocated`; `charged` says which one counts
   in the totals. `SUM(allocated)` over a subtree is the per-path view,
-  `SUM(allocated * charged)` the deduplicated one.
+  `SUM(allocated * charged)` the deduplicated one. An inode that is also a
+  member of a clone group is charged at the clone group's `first_id`, as a
+  clone, and none of its links is: `shared_members` tells which applies (its
+  lowest link's row names both groups), and `charged` is right either way.
 - **Clones.** A clone group is charged to its member with the lowest id; the
   others have `charged = 0`. A file flagged `may_share` without a clone id
   makes its directories' totals an upper bound.
@@ -505,8 +516,31 @@ duscope opens every index file the same way, trusted or not ([SECURITY.md](../SE
   row that breaks the rest never makes a verb read for ever, and a walk down
   the tree reads each entry once. A verb that reads such a row, or meets an id
   that no row holds, fails `index_corrupt`, exit 5; a verb that does not may
-  answer from the rows it read, with no warning. `scans --check` reads every
-  row.
+  answer from the rows it read, with no warning. A verb that reads the ids
+  of a directory below the root as one range holds every row of `dirs` in
+  them to this layout first: a directory whose `last_id` took in its later
+  siblings would lend it their files. A walk holds each directory's
+  children as it lists them. Each entry whose path a verb builds, and each directory on the way
+  up, must lie where its parent's ids place it (each step against its
+  parent's row alone). A `files` row of kind `dir` is refused. `scans --check` reads every row.
+- **Names and the root.** A name below the root that would name another
+  entry joined to a path (empty, `.` or `..`, or holding a `/`) is refused
+  where a verb reads it, as `import` refuses it; `scan_errors` names too. A
+  name holding a NUL, which no listing returns either, is read as stored and
+  makes a path no system call takes whole; `scans --check` refuses it.
+  `scan_meta.root` must be absolute, with no NUL and no `.` or `..`
+  component, or the file is refused when it opens.
+- **What the rows add up to.** `scans --check` also holds each directory's
+  `cum_apparent`, `cum_allocated`, `cum_du_compatible`, `n_files`, `n_dirs`,
+  `max_mtime` and `depth` to the rows of its subtree, by the
+  [accounting](#accounting) above (and the sizes' rule past 2⁶⁴ − 1),
+  `type_stats` to the files, each file's `kind` to those listed under
+  [`files`](#files) or `other`, and its `ext` to its name's, every name
+  below the root to one without a NUL, and each
+  `hardlinks` and `clones` row's `first_id` to the lowest of its members in
+  `shared_members` (and `seen` to their count). Another verb trusts them as
+  stored, but for `clean`, which holds the totals of a directory it prices
+  from the scan to that directory's rows.
 
 A scan whose `started_at` or `finished_at` lies more than an hour after now
 is never taken as the latest scan of a path, and `scans --prune` removes it.

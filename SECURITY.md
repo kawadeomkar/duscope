@@ -787,9 +787,38 @@ virtual tables and crafted pages.
   - **Rows:** a row whose ids break the index's layout never makes a verb read for ever, and a
     walk down the tree reads each entry once however the rows lie. A verb that reads such a row
     fails `index_corrupt`, exit 5, and so does one that meets an id no row holds, at the first;
-    a verb that does not may answer from the rows it read, with no warning. An `n_entries` past
-    the highest id + 1 is refused when the file opens. `scans --check` reads every row: the ids
-    run from 0 with none left out, and each entry lies where its parent's ids place it.
+    a verb that does not may answer from the rows it read, with no warning. What a verb reads,
+    and so holds, is this:
+    - Asked about a directory below the root (`top --files DIR`, `by-type DIR`, `summary DIR`,
+      `explain DIR`, `clean DIR` and the rest), a verb that reads the directory's ids as one
+      range holds every row of `dirs` in them first: each nests under it, its parent among those
+      ids and its own ids inside its parent's, after its parent's files, and the
+      subdirectories' subtrees fill each directory's ids after its files. A verb that walks the
+      directory instead (`tree DIR`) holds each directory's children as it lists them. A
+      directory whose `last_id` takes in its later siblings fails either way, so their files are
+      never counted, listed or priced as its own. A sum over the directory then takes in each
+      row of `files` whose id lies in its ids, which the layout makes the directory's.
+    - Each entry it lists by path, and each directory that path climbs through: each lies where
+      its parent's ids place it, and its name is at most 1 KiB and would name no other entry
+      joined to a path (not empty, `.` or `..`, without a `/`), so a path names the entry its
+      row describes; a name holding a NUL is read as stored, and makes a path no system call
+      takes whole. A row of `files` is never a directory. Each step is held to its parent's ids
+      alone: a directory that names as its parent one further up, whose ids take it in too,
+      breaks the layout only against the rows between, which such a verb need not read; a view
+      of a directory above it (the first point), `tree` and `scans --check` refuse it.
+    - The root: `scan_meta.root` is absolute, without a NUL or a `.` or `..` component, or the
+      file is refused when it opens. So is an `n_entries` past the highest id + 1.
+
+    The figures a verb shows (a directory's `cum_*` totals and counts, `type_stats`) are read as
+    stored, and `query --sql` reads rows as they are: none of this checks them. `scans --check`
+    reads every row: the ids run from 0 with none left out, each entry lies where its parent's
+    ids place it, every name below the root is a name (without a NUL too), each directory's
+    totals, counts, newest time and depth are what the rows of its subtree make, `type_stats`
+    is what the files make, each file's kind and extension are ones a scan writes, and each
+    hard-link and clone group's `first_id` is its lowest member. `clean` holds the totals of each directory it prices from
+    the scan to that directory's rows, which it has just compared with the tree; it still
+    trusts the scan's `charged` flags, its link and clone groups and its dataless flags, so a
+    file whose rows match the tree but mark a file uncharged prices the directory lower.
 - **Indexes are snapshots.** Each index is written to a temporary file and renamed into place.
   Nothing edits an index after that.
 - **Permissions.** The index directory and its `scans`, `out` and `mcp` directories are 0700.
