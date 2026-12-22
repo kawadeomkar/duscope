@@ -360,13 +360,24 @@ impl Set {
         match &self.engine {
             // Most names match no glob, and asking whether any does is
             // cheaper than asking which.
-            Some(Engine::Regex(re)) if re.is_match(text) => re.matches(text).into_iter().collect(),
+            Some(Engine::Regex(re)) if !re.is_match(text) => Vec::new(),
+            _ => self.matching(text),
+        }
+    }
+
+    /// [`matches`](Self::matches), asked without first asking whether any
+    /// glob matches: for a `text` that [`is_match`](Self::is_match) has
+    /// already said one does, so that it is read once more, not twice.
+    pub fn matching(&self, text: impl AsRef<[u8]>) -> Vec<usize> {
+        let text = text.as_ref();
+        match &self.engine {
+            Some(Engine::Regex(re)) => re.matches(text).into_iter().collect(),
             // Sorted by extension, then by number.
             Some(Engine::Extensions(exts)) => Engine::ending(exts, text)
                 .iter()
                 .map(|&(_, number)| number)
                 .collect(),
-            _ => Vec::new(),
+            None => Vec::new(),
         }
     }
 }

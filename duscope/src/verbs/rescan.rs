@@ -23,7 +23,7 @@ use duscope_core::index::{Index, ScanId, index_path};
 use duscope_core::query::{
     ScanQuery, ScanSelector, TreeView, clock, resolve_scan, short_id, timegrammar,
 };
-use duscope_core::rescan::{self, Checks, Costs, Fallback, FsEvents, ScanOptions, Stop};
+use duscope_core::rescan::{self, Checks, Costs, Fallback, FsEvents, History, ScanOptions, Stop};
 use duscope_core::resolve::resolve_path;
 use duscope_walk::{ScanEvent, Skip, WalkOptions};
 
@@ -398,6 +398,22 @@ fn incremental(
         costs: matches!(mode, Mode::Auto).then(Costs::default),
     };
     let history = FsEvents;
+    // A saved scan that read a pattern ending in `/` as a gitignore line may
+    // hold what its options leave out now, or lack what they keep: none of
+    // its tree is taken on trust. Without a history every rescan reads the
+    // whole tree anyway, and says nothing of why.
+    if history.now().is_some()
+        && scan::excludes_read_otherwise(&parent.options, &parent.index.meta().options)
+    {
+        return Ok(Err(Stop::Fallback(
+            Fallback::OptionsChanged,
+            format!(
+                "saved scan {} read its exclude patterns ending in `/` as gitignore lines, \
+                 not as globs",
+                parent.id
+            ),
+        )));
+    }
     // This platform's provider, the one a rescan reads with: the plan asks
     // it for the files held open for writing, and the merge walks with it.
     let provider = match duscope_walk::provider(&WalkOptions::default()) {
