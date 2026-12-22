@@ -29,7 +29,8 @@
 //! `under(id, root_id)` whether an entry is `root_id` or below it.
 //! `:root_id` and `:root_last` name the entry the verb was asked about and
 //! the last id below it; a statement that names another parameter, which
-//! would read NULL, is refused.
+//! would read NULL (or one of theirs, as a `?1` after `:root_id` reads
+//! `:root_id`), is refused.
 //!
 //! In an MCP tool call confined to roots none of which is `/`
 //! (`crate::live::anything_outside`), a statement reads no `scan_meta`
@@ -131,9 +132,16 @@ const LIMIT_WORDS: [&str; 8] = [
     "too many FROM clause terms",
 ];
 
-/// `SQLite`'s words for a statement that names more parameters, or a higher
-/// number, than its limit: always ones that [`PARAMETERS`] does not have.
-const PARAMETER_WORDS: [&str; 2] = ["too many SQL variables", "variable number must be between "];
+/// `SQLite`'s words for a `?` numbered outside 1 to its limit of 10 (`?0`,
+/// `?11`): its error points at the `?`.
+const NUMBER_WORDS: &str = "variable number must be between ";
+
+/// `SQLite`'s words for a statement whose parameters it numbers past its
+/// limit of 10: one at a time, a name or a `?` taking the next number at
+/// its first sight, a `?7` the number 7. Its error points at the parameter
+/// that took the eleventh, which may be one of [`PARAMETERS`] (`?10,
+/// :root_id`): the refusal names none, and gives `SQLite`'s words.
+const COUNT_WORDS: &str = "too many SQL variables";
 
 /// Virtual-machine steps between looks at the clock.
 const PROGRESS_OPS: i32 = 1_000;
@@ -252,9 +260,12 @@ pub const FUNCTIONS: &[&str] = &[
 /// `SQLite`'s limits for the statement: a value, a statement and its
 /// wrapper, its columns, its expressions' depth, its compound terms, its
 /// program, a function's arguments, attached databases, a LIKE pattern,
-/// parameters, triggers, worker threads. The program's 50,000 instructions
-/// are the room `SQLite` may grow it to, by doubling: a program of 39,000
-/// runs, and one of 50,500 does not, as `tests/sql.rs` measures.
+/// parameters, triggers, worker threads. `SQLite` grows the program's room
+/// by doubling it from 1,024 bytes, and never past 50,000 instructions: the
+/// last room below that, about 43,000 instructions (43,008 where the
+/// allocator gives the bytes asked, more where it rounds them up, as
+/// macOS's does), is the program's limit. A program of 42,000 instructions
+/// runs, and one of 45,000 does not, as `tests/sql.rs` measures.
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 const LIMITS: [(Limit, i32); 12] = [
     (Limit::SQLITE_LIMIT_LENGTH, VALUE_BYTES as i32),
@@ -363,7 +374,7 @@ fn rows(
     if q.sql.len() > STATEMENT_BYTES {
         return Err(statement_too_long());
     }
-    let (body, limited) = statement(q.sql);
+    let (body, limited, numbered) = statement(q.sql);
     let limit = limit(limited, q.max_rows);
     let (mut db, reader) = sandbox(file, scan, deadline)?;
     // Why the authorizer denied what it denied first: SQLite says only
@@ -389,7 +400,13 @@ fn rows(
             "query runs a statement that reads, and this one writes".to_owned(),
         ));
     }
-    if let Some(name) = unbound(&alone) {
+    // SQLite names a place by the parameter that takes it first, so a `?1`
+    // after `:root_id` takes `:root_id`'s place unseen: the text says it is
+    // there. It counts where SQLite read a parameter at all, so that a `?`
+    // `statement` read where SQLite's tokens hold none (it skips the same
+    // quotes and comments) cannot refuse a statement that names none.
+    let other = unbound(&alone).or_else(|| numbered.filter(|_| alone.parameter_count() > 0));
+    if let Some(name) = other {
         return Err(not_bound(name));
     }
     // The statement's own names: the wrapper's `*` would rename a second
@@ -515,6 +532,36 @@ fn not_bound(name: &str) -> CoreError {
         "query binds {} and {} only, and {name} is not one of them",
         PARAMETERS[0], PARAMETERS[1]
     ))
+}
+
+/// The usage error of a statement whose parameters `SQLite` refused in
+/// `message`, its own words, where it points at none `query` could name.
+fn not_numbered(message: &str) -> CoreError {
+    CoreError::SqlInvalid(format!(
+        "{message}: query binds {} and {} only",
+        PARAMETERS[0], PARAMETERS[1]
+    ))
+}
+
+/// The `?` parameter that `rest` starts with, its number's digits with it,
+/// as `SQLite` reads it.
+fn numbered(rest: &str) -> Option<&str> {
+    let digits = rest
+        .strip_prefix('?')?
+        .bytes()
+        .take_while(u8::is_ascii_digit);
+    rest.get(..=digits.count())
+}
+
+/// The `?` parameter `SQLite`'s error `e` points at, if it points at one.
+fn numbered_at(e: &rusqlite::Error) -> Option<&str> {
+    match e {
+        rusqlite::Error::SqlInputError { sql, offset, .. } => usize::try_from(*offset)
+            .ok()
+            .and_then(|at| sql.get(at..))
+            .and_then(numbered),
+        _ => None,
+    }
 }
 
 /// `sql_denied` for an answer past [`ANSWER_BYTES`].
@@ -762,14 +809,17 @@ fn authorize(
     Authorization::Deny
 }
 
-/// The statement before its first `;`, and whether it has a `LIMIT` of its
-/// own: one outside parentheses, quotes and comments. `SQLite` has prepared
-/// the whole by now, so only a statement it reads as one comes here.
-fn statement(sql: &str) -> (&str, bool) {
+/// The statement before its first `;`, whether it has a `LIMIT` of its
+/// own: one outside parentheses, quotes and comments, and the first `?`
+/// parameter outside quotes and comments, with its number or without.
+/// `SQLite` has prepared the whole by now, so only a statement it reads as
+/// one comes here: past its first `;` are only comments.
+fn statement(sql: &str) -> (&str, bool, Option<&str>) {
     let bytes = sql.as_bytes();
     let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80;
     let mut depth = 0i32;
     let mut limited = false;
+    let mut question = None;
     let mut at = 0;
     while at < bytes.len() {
         let rest = &bytes[at..];
@@ -783,7 +833,7 @@ fn statement(sql: &str) -> (&str, bool) {
                     // A comment `SQLite` ends at the end of the input
                     // would swallow the wrapper's parenthesis: the
                     // statement ends where it starts.
-                    None => return (&sql[..at], limited),
+                    None => return (&sql[..at], limited, question),
                 }
             }
             quote @ (b'\'' | b'"' | b'`' | b'[') => {
@@ -810,9 +860,12 @@ fn statement(sql: &str) -> (&str, bool) {
                 depth -= 1;
                 at += 1;
             }
-            b';' => return (&sql[..at], limited),
+            b';' => return (&sql[..at], limited, question),
             // A parameter's name is not a keyword.
             b':' | b'@' | b'$' | b'?' => {
+                if question.is_none() {
+                    question = sql.get(at..).and_then(numbered);
+                }
                 at += 1;
                 while at < bytes.len() && word(bytes[at]) {
                     at += 1;
@@ -830,7 +883,7 @@ fn statement(sql: &str) -> (&str, bool) {
             _ => at += 1,
         }
     }
-    (sql, limited)
+    (sql, limited, question)
 }
 
 /// A value of a row, as the envelope writes it.
@@ -981,17 +1034,22 @@ fn failure(
         // SQLite's own check of the length, which the statement's bytes,
         // checked first, and the wrapper's room leave unreached.
         Some(ErrorCode::TooBig) if message == "statement too long" => statement_too_long(),
+        // A value a function makes, or a row SQLite writes as a record to
+        // sort or store it (ORDER BY, GROUP BY, DISTINCT, UNION, a
+        // materialized table), with the sort key it sorts by, which may
+        // repeat a column: SQLite says "string or blob too big" for both.
         Some(ErrorCode::TooBig) => CoreError::SqlDenied(format!(
-            "a value passed the {VALUE_BYTES} bytes query allows"
+            "a value, or a row that SQLite sorts or stores, its sort key counted, passed the \
+             {VALUE_BYTES} bytes query allows"
         )),
         // `like` and `glob` are duscope's, and say it in SQLite's words.
         _ if message == "LIKE or GLOB pattern too complex" => CoreError::SqlDenied(format!(
             "a LIKE or GLOB pattern passed the {PATTERN_BYTES} bytes query allows"
         )),
-        _ if starts(&PARAMETER_WORDS) => CoreError::SqlInvalid(format!(
-            "query binds {} and {} only, and the statement names others",
-            PARAMETERS[0], PARAMETERS[1]
-        )),
+        _ if message.starts_with(NUMBER_WORDS) => {
+            numbered_at(e).map_or_else(|| not_numbered(&message), not_bound)
+        }
+        _ if message.starts_with(COUNT_WORDS) => not_numbered(&message),
         _ if message.starts_with("no such function") => CoreError::SqlDenied(format!(
             "{message}: query allows SQLite's core, date and JSON functions and duscope's"
         )),
