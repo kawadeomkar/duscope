@@ -15,10 +15,10 @@
 # fmt; clippy, test (default and locale legs), platform and bench-regression on
 # ubuntu-24.04 and ubuntu-24.04-arm; checks (macos-26), which is macOS's clippy
 # and both test legs, and platform and bench-regression on macos-26; msrv (pinned)
-# and msrv (stable); deny; fuzz-smoke for each fuzz target; mcp-conformance on
-# ubuntu-24.04 and macos-26; docs; schemas; size on macos-26 and ubuntu-24.04,
-# and size-comment; build-time; repro; pixels on macos-26 and ubuntu-24.04;
-# changelog. Not required: intel-mac (best effort), quick, and mcp-smoke, which
+# and msrv (stable); sqlite-crates-io; deny; fuzz-smoke for each fuzz target;
+# mcp-conformance on ubuntu-24.04 and macos-26; docs; schemas; size on macos-26
+# and ubuntu-24.04, and size-comment; build-time; repro; pixels on macos-26 and
+# ubuntu-24.04; changelog. Not required: intel-mac (best effort), quick, and mcp-smoke, which
 # runs on a dispatch alone until its vendor keys are set (phase 5).
 #
 # Scope (DEV-73): a stack of pull requests runs every job of each of them again
@@ -233,6 +233,37 @@ jobs:
       # sparse files fully allocated, its clones as copies and its compressed files
       # uncompressed, and drop its socket, so a restored tree would not be the tree
       # its record describes. The du parity tests on the fixture tree run here.
+
+  sqlite-crates-io:
+    # The tests of a hostile saved scan, against the SQLite a crates.io build
+    # compiles: `cargo install duscope` does not read .cargo/config.toml, so
+    # its SQLite has libsqlite3-sys's defaults, full-text search, R-trees,
+    # dbstat and stat4 in, which this repository's LIBSQLITE3_FLAGS leave out.
+    # Set empty, the variable replaces the config's value. The first test
+    # checks that the build has those modules, so the job tests what it says.
+    # Its own cache: the flags change every crate that links SQLite.
+    name: sqlite-crates-io
+    if: github.event_name != 'pull_request' || github.base_ref == 'main' || contains(github.event.pull_request.labels.*.name, 'full-ci')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      LIBSQLITE3_FLAGS: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install --profile minimal && rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: sqlite-crates-io
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Check that Cargo.lock is current
+        run: cargo fetch --locked
+      - name: The SQLite modules of a crates.io build
+        run: cargo test --locked -p duscope-core --lib -- --exact check::rows::tests::p5_core_18_the_sqlite_modules_are_those_the_build_asked_for
+      - name: The hostile-index tests
+        run: cargo test --locked -p duscope-core --lib -- p2_sec_01_ p5_sec_04_ p5_sec_11_ p5_core_18_
 
   platform:
     # The tests that mount filesystems (loop devices, tmpfs, bind mounts, an exFAT

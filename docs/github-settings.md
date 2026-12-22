@@ -30,6 +30,9 @@ under [Auditing](#auditing) read it again.
   - `platform` on the three runners, `platform (macos-26)` with 30 minutes
   - `bench-regression` on the three runners
   - `msrv (pinned)` and `msrv (stable)`
+  - `sqlite-crates-io`: the tests of a hostile saved scan, against the SQLite a
+    crates.io build compiles (`LIBSQLITE3_FLAGS` set empty), whose modules it
+    checks first
   - `deny`
   - `fuzz-smoke` for each fuzz target (`sql`, `ncdu`, `gdu`, `gpscan`, `args`,
     `jsonrpc`, `index_rows`)
@@ -90,7 +93,8 @@ under [Auditing](#auditing) read it again.
   `fuzz-smoke` checks, 39, P3-MCP-01 `fuzz-smoke (jsonrpc)`, 40, P4-TUI-07
   `pixels (macos-26)` and `pixels (ubuntu-24.04)`, 42, P3-MCP-06
   `mcp-conformance (ubuntu-24.04)` and `mcp-conformance (macos-26)`, 44, and
-  P5-SEC-04 `fuzz-smoke (index_rows)`, 45 in all below, once they merge.
+  P5-SEC-04 `fuzz-smoke (index_rows)`, 45, and P5-CORE-18
+  `sqlite-crates-io`, 46 in all below, once they merge.
 
   These checks run on a pull request into `main`, and on one labelled
   `full-ci`. GitHub's stacked pull requests run as if into `main`: the pull
@@ -125,6 +129,7 @@ under [Auditing](#auditing) read it again.
         { "context": "bench-regression (ubuntu-24.04-arm)", "app_id": 15368 },
         { "context": "msrv (pinned)", "app_id": 15368 },
         { "context": "msrv (stable)", "app_id": 15368 },
+        { "context": "sqlite-crates-io", "app_id": 15368 },
         { "context": "deny", "app_id": 15368 },
         { "context": "fuzz-smoke (sql)", "app_id": 15368 },
         { "context": "fuzz-smoke (ncdu)", "app_id": 15368 },

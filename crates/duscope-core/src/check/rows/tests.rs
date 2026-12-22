@@ -148,3 +148,36 @@ fn p5_core_18_scans_check_refuses_each_broken_promise() {
         );
     }
 }
+
+/// The `SQLite` these tests run against is the one the build asked for, so
+/// that CI's `sqlite-crates-io` job, which runs the hostile-index tests
+/// with `LIBSQLITE3_FLAGS` set empty, tests the `SQLite` a crates.io build
+/// compiles: `libsqlite3-sys`'s defaults, with full-text search, R-trees
+/// and `dbstat`, whose modules a saved scan's schema could name. This
+/// repository's flags (`.cargo/config.toml`) leave every one of them out.
+#[test]
+fn p5_core_18_the_sqlite_modules_are_those_the_build_asked_for() {
+    let db = Connection::open_in_memory().unwrap();
+    let modules: Vec<String> = db
+        .prepare("SELECT name FROM pragma_module_list ORDER BY name")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let defaults = ["dbstat", "fts3", "fts4", "fts5", "rtree"];
+    let built: Vec<&str> = defaults
+        .into_iter()
+        .filter(|module| modules.iter().any(|m| m == module))
+        .collect();
+    let flags = option_env!("LIBSQLITE3_FLAGS").unwrap_or_default();
+    if flags.trim().is_empty() {
+        assert_eq!(built, defaults, "crates.io's build: {modules:?}");
+    } else {
+        assert_eq!(
+            built,
+            Vec::<&str>::new(),
+            "this repository's build: {modules:?}"
+        );
+    }
+}

@@ -35,6 +35,7 @@ CFLAGS_x86_64_unknown_linux_musl = "-DMI_DEFAULT_ARENA_EAGER_COMMIT=0 -DMI_DEFAU
 # SQLite with libsqlite3-sys's defaults, full-text search, R-trees and dbstat
 # in. The reader refuses a saved scan with any virtual table without connecting
 # it, so no module is connected to a file's data in either build (P5-SEC-11); its
-# hostile-index tests pass on such a build too:
-#   LIBSQLITE3_FLAGS= cargo test -p duscope-core --lib -- p2_sec_01_ p5_sec_11_
+# hostile-index tests pass on such a build too, as CI's sqlite-crates-io job
+# runs them (P5-CORE-18), after a test that the build has those modules:
+#   LIBSQLITE3_FLAGS= cargo test -p duscope-core --lib -- p2_sec_01_ p5_sec_04_ p5_sec_11_ p5_core_18_
 LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_COLUMN_METADATA -USQLITE_SOUNDEX -USQLITE_ENABLE_STAT4 -USQLITE_ENABLE_LOAD_EXTENSION -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_SHARED_CACHE"
