@@ -1393,7 +1393,7 @@ struct Walk<'a, P: ?Sized> {
     /// The identities, `(dev, ino)`, of the containers the walk lists
     /// without entering ([`WalkOptions::skip_containers`]).
     containers: Vec<(u64, u64)>,
-    /// The directories read through links, under `--follow-symlinks`.
+    /// The directories met through links, under `--follow-symlinks`.
     linked: Option<LinkedDirs>,
     /// What the walk counts: [`WalkOptions::counters`], or nothing when it
     /// asks for listing times alone and the provider cannot tell them apart.
