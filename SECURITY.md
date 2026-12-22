@@ -819,7 +819,10 @@ virtual tables and crafted pages.
     directory it prices from the scan to that directory's rows, which it has just compared with
     the tree; it still trusts the scan's `charged` flags, its link and clone groups and its
     dataless flags, so a file whose rows match the tree but mark a file uncharged prices the
-    directory lower.
+    directory lower. A directory the excludes kept the scan out of counts nothing in the totals
+    above it, or its own size in a file v0.4.0 or an earlier release wrote, and nothing in a file
+    says which: both checks hold the rows they read to one of the two throughout, and either
+    prices a plan alike.
 - **Indexes are snapshots.** Each index is written to a temporary file and renamed into place.
   Nothing edits an index after that.
 - **Permissions.** The index directory and its `scans`, `out` and `mcp` directories are 0700.

@@ -1,6 +1,6 @@
 ### Changed
 
-- `scans --check` now also holds each directory's stored totals (`cum_apparent`, `cum_allocated`, `cum_du_compatible`), counts, newest time and depth to the rows of its subtree, `type_stats` to the files, each file's kind and extension to the ones a scan writes, every name below the root to a name a directory lists, and each hard-link and clone group's first id to its members. A saved scan edited after its save, or written wrong, fails `index_corrupt` (exit 5) at the first row that breaks one of them, where it passed.
+- `scans --check` now also holds each directory's stored totals (`cum_apparent`, `cum_allocated`, `cum_du_compatible`), counts, newest time and depth to the rows of its subtree, `type_stats` to the files, each file's kind and extension to the ones a scan writes, every name below the root to a name a directory lists, and each hard-link and clone group's first id to its members. A saved scan edited after its save, or written wrong, fails `index_corrupt` (exit 5) at the first row that breaks one of them, where it passed. A directory the excludes kept the scan out of counts nothing in those totals, or its own size in a scan v0.4.0 or an earlier release saved, the same way throughout a file.
 - `import` saves a root its file gives with `.` or `..` components, or relative, as an absolute path without them, as a scan saves its root.
 
 ### Fixed
