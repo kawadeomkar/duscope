@@ -128,7 +128,7 @@ fn rescanned_at(
     Ok((write(arena, &meta, dir), merged.rescanned_dirs))
 }
 
-/// V1's tree (`rename.sh`): `base/up/tree`, with `D/sub/deep/file.bin`
+/// The sequences' tree: `base/up/tree`, with `D/sub/deep/file.bin`
 /// two levels below a directory the sequences move, and 60 directories
 /// beside it, so that the few the history reports stay under 15%.
 fn v1_tree(base: &Path) -> PathBuf {
@@ -158,7 +158,7 @@ fn change(now: &Path, how: &str) {
     }
 }
 
-/// What came of one of V1's sequences: the rescan's index equals a full
+/// What came of one of the rename sequences: the rescan's index equals a full
 /// scan's (`None`), or it fell back for a reason (`Some`).
 fn sequence(how: &str, what: &str) -> Option<Fallback> {
     let env = TestEnv::new();
@@ -343,7 +343,7 @@ fn p5_core_20_two_neighbours_on_the_path_both_moved_is_a_rename() {
     assert!(path_moved(&[1, 2], None).is_some());
 }
 
-/// V1 C2: the file `--exclude-from` named, replaced by an older one with
+/// The file `--exclude-from` named, replaced by an older one with
 /// other patterns (`mv`), passes no check that compares modification times.
 #[test]
 fn p5_core_20_an_option_file_replaced_by_an_older_one_is_options_changed() {
@@ -405,7 +405,7 @@ fn p5_core_20_an_option_file_replaced_by_an_older_one_is_options_changed() {
     assert_eq!(checked(&unstamped), Some(Fallback::OptionsChanged));
 }
 
-/// V1 C5: a chain of incremental rescans, each younger than `--max-age`,
+/// A chain of incremental rescans, each younger than `--max-age`,
 /// never read the whole tree. `--max-age` now bounds the time since the
 /// tree was last read whole, which each link carries on.
 #[test]
@@ -488,7 +488,7 @@ fn p5_core_20_a_rescan_that_reads_the_whole_tree_is_a_full_read() {
     );
 }
 
-/// V1 C6: with whole-second times (HFS+), a directory put in another's
+/// With whole-second times (HFS+), a directory put in another's
 /// place within one second passes for it. The system's history is reused
 /// on APFS alone; an HFS+ volume is read whole, `fsevents_disabled`.
 #[test]
