@@ -469,3 +469,143 @@ proptest! {
         prop_assert_eq!(order, names);
     }
 }
+
+/// One directory holding `names`, as files or as subdirectories, delivered
+/// in the order given.
+fn siblings(names: &[&[u8]], dirs: bool) -> Arena {
+    let mut arena = Arena::new(Attrs::Basic);
+    let root = Node {
+        path: Vec::new(),
+        dir: true,
+        apparent: 0,
+        allocated: 0,
+        mtime: 0,
+    };
+    arena
+        .push(ScanEvent::Entry(entry(
+            &root,
+            DirId::ROOT,
+            Some(DirId::ROOT),
+        )))
+        .unwrap();
+    for (i, name) in names.iter().enumerate() {
+        let node = Node {
+            path: vec![name.to_vec()],
+            dir: dirs,
+            apparent: 0,
+            allocated: 0,
+            mtime: 0,
+        };
+        let id = dirs.then(|| DirId::new(u32::try_from(i).unwrap() + 1));
+        arena
+            .push(ScanEvent::Entry(entry(&node, DirId::ROOT, id)))
+            .unwrap();
+    }
+    for i in (1..=names.len()).filter(|_| dirs) {
+        let dir = DirId::new(u32::try_from(i).unwrap());
+        arena
+            .push(ScanEvent::DirClosed { dir, errno: None })
+            .unwrap();
+    }
+    arena
+        .push(ScanEvent::DirClosed {
+            dir: DirId::ROOT,
+            errno: None,
+        })
+        .unwrap();
+    arena
+}
+
+/// P5-CORE-17: two siblings whose 8-byte sort keys tie, beside one that shares
+/// no leading byte with them, so the sort strips nothing and only the whole
+/// names tell the two apart. They are numbered by name in every delivery
+/// order, as files and as subdirectories: the ids `diff` and the charging
+/// rest on do not follow the order the scan read them in.
+#[test]
+fn p5_core_17_siblings_whose_sort_keys_tie_are_numbered_by_their_whole_names() {
+    let (a, b, c): (&[u8], &[u8], &[u8]) =
+        (b"IMG_2024_0000123.jpg", b"IMG_2024_0000124.jpg", b"README");
+    let orders: [[&[u8]; 3]; 6] = [
+        [a, b, c],
+        [a, c, b],
+        [b, a, c],
+        [b, c, a],
+        [c, a, b],
+        [c, b, a],
+    ];
+    for dirs in [false, true] {
+        for delivered in &orders {
+            let mut arena = siblings(delivered, dirs);
+            let rollup = roll_up(&mut arena);
+            let numbered: Vec<Vec<u8>> = rollup
+                .preorder()
+                .skip(1)
+                .map(|idx| arena.entry(idx).name.to_vec())
+                .collect();
+            let shown: Vec<String> = delivered
+                .iter()
+                .map(|name| name.escape_ascii().to_string())
+                .collect();
+            assert_eq!(
+                numbered,
+                [a.to_vec(), b.to_vec(), c.to_vec()],
+                "delivered {shown:?}, as {}",
+                if dirs { "directories" } else { "files" }
+            );
+        }
+    }
+}
+
+/// A byte a name may hold: any but NUL and `/`.
+fn name_byte() -> impl Strategy<Value = u8> {
+    (1u8..=255).prop_map(|b| if b == b'/' { b'.' } else { b })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// P5-CORE-17: a group of siblings that share a run of 8 bytes or more and
+    /// differ only in a short tail, beside one sibling that shares no first
+    /// byte with them: the sort keys of the group tie, and the siblings
+    /// still come out in bytewise order whatever order they arrive in.
+    #[test]
+    fn p5_core_17_siblings_that_tie_on_the_sort_key_sort_bytewise(
+        run in prop::collection::vec(name_byte(), 8..20),
+        tails in prop::collection::vec(prop::collection::vec(name_byte(), 0..4), 2..40),
+        outsider in prop::collection::vec(name_byte(), 1..12),
+        seed in any::<u64>(),
+    ) {
+        let mut names: Vec<Vec<u8>> = tails
+            .into_iter()
+            .map(|tail| {
+                let mut name = run.clone();
+                name.extend(tail);
+                name
+            })
+            .collect();
+        // The outsider shares no first byte with the run, so the leading run
+        // every sibling shares is empty and the keys hold the run itself.
+        let mut lone = outsider;
+        lone[0] = if run[0] == b'a' { b'b' } else { b'a' };
+        names.push(lone);
+        names.sort();
+        names.dedup();
+        let mut delivered = names.clone();
+        let mut rng = seed | 1;
+        for i in (1..delivered.len()).rev() {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            delivered.swap(i, usize::try_from(rng % (i as u64 + 1)).unwrap());
+        }
+        let mut arena = flat(&delivered);
+        let rollup = roll_up(&mut arena);
+        let order: Vec<Vec<u8>> = rollup
+            .preorder()
+            .skip(1)
+            .map(|idx| arena.entry(idx).name.to_vec())
+            .collect();
+        prop_assert_eq!(order, names);
+    }
+}
+
