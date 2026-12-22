@@ -947,16 +947,13 @@ fn p5_sec_08_an_ignore_pattern_whose_bracket_colon_opens_no_class_exits_2_from_a
         ];
         for (config, args) in cases {
             let (exit, counted, said) = scan_counting(&env, &config, &args);
-            match files {
-                Some(files) => {
-                    assert_eq!((exit, counted), (Some(0), Some(files)), "{args:?}: {said}");
-                }
-                None => {
-                    assert_eq!(exit, Some(2), "{args:?}: {said}");
-                    assert!(said.contains(&format!("{pattern:?}: ")), "{said}");
-                    assert!(said.contains(backwards), "{said}");
-                    assert!(!said.contains(opens), "{said}");
-                }
+            if let Some(files) = files {
+                assert_eq!((exit, counted), (Some(0), Some(files)), "{args:?}: {said}");
+            } else {
+                assert_eq!(exit, Some(2), "{args:?}: {said}");
+                assert!(said.contains(&format!("{pattern:?}: ")), "{said}");
+                assert!(said.contains(backwards), "{said}");
+                assert!(!said.contains(opens), "{said}");
             }
         }
     }

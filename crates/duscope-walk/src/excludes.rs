@@ -950,15 +950,15 @@ mod tests {
     /// first asks whether any does.
     #[test]
     fn p5_cli_06_a_glob_ending_in_a_slash_leaves_out_directories_only() {
+        // Each path with its kind (`None`: unknown), and whether it is left
+        // out.
+        type Cases<'c> = &'c [(&'c str, Option<bool>, bool)];
         let glob = |g: &str| {
             globset::GlobBuilder::new(g)
                 .literal_separator(true)
                 .build()
                 .unwrap()
         };
-        // Each path with its kind (`None`: unknown), and whether it is left
-        // out.
-        type Cases<'c> = &'c [(&'c str, Option<bool>, bool)];
         let sets: [(&[&str], &[bool], Cases<'_>); 4] = [
             (
                 &["**/build", "**/*.tmp", "**/b*", "top"],
