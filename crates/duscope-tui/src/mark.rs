@@ -58,7 +58,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use duscope_core::CoreError;
 use duscope_core::clean::{
     CleanItem, CleanOutcome, Drift, Method, Plan, clean_execute, clean_plan_until,
-    clean_recheck_until,
+    clean_recheck_until, plan_acts,
 };
 use duscope_core::envelope::{CleanPlan, PlanItem};
 use duscope_core::index::Index;
@@ -688,7 +688,7 @@ impl Body {
         roles: &Roles,
     ) -> Body {
         let (rows, line) = plan_rows(plan, size);
-        let refused = refused_count(plan) > 0 || plan.items.is_empty();
+        let refused = !plan_acts(plan, false);
         let mut under = vec![(line, roles.text)];
         if refused {
             under.push((refused_note(plan), roles.red));
@@ -976,9 +976,10 @@ impl Pane {
     }
 
     /// Whether `yes` is what the pane is waiting for: a plan with nothing
-    /// refused and something to move.
+    /// refused and something to move ([`Plan::acts`]), as the pane draws it
+    /// ([`Body::planned`]).
     fn asks(&self) -> bool {
-        matches!(&self.state, State::Planned(plan) if plan.refused_count() == 0 && plan.acting_count() > 0)
+        matches!(&self.state, State::Planned(plan) if plan.acts(false))
     }
 
     /// A character typed into the answer; true when it counted.

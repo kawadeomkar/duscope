@@ -2128,3 +2128,40 @@ fn p5_core_19_a_yes_that_cannot_measure_again_moves_nothing() {
     assert_eq!(pane.moved(&iec), None);
     assert!(root.join("big.bin").exists());
 }
+
+#[test]
+fn p5_core_19_a_plan_refusing_one_mark_takes_no_yes_and_starts_nothing() {
+    let env = TestEnv::new();
+    let (root, index) = on_disk(&env);
+    let mut marks = Marks::default();
+    marks.toggle(&index, id_of(&index, "big.bin"));
+    marks.toggle(&index, id_of(&index, "small.bin"));
+    let mut pane = planned_pane(&marks, &index);
+    // One of the two refused, the other one the plan would move.
+    let State::Planned(plan) = &mut pane.state else {
+        panic!("no plan: {:?}", pane.state);
+    };
+    plan.plan.items[0].action = "refused";
+    plan.plan.items[0].reason = Some("mount_point");
+    assert_eq!(plan.acting_count(), 1);
+    let roles = Pack::named("mocha").unwrap().roles;
+    let body = Body::planned(&plan.plan, 2, "", &iec, &roles);
+    assert_eq!(body.answer, None);
+    // Nothing typed counts, `yes⏎` is no answer, and nothing is measured
+    // again or moved.
+    for c in "yes".chars() {
+        assert!(!pane.typed(c));
+    }
+    assert_eq!(pane.answer(&iec), Answer::Unasked);
+    let started = Rc::new(Cell::new(0));
+    let counted = Rc::clone(&started);
+    let mut start: Planner<'_> = Box::new(move |_| {
+        counted.set(counted.get() + 1);
+        Ok(())
+    });
+    pane.check(Some(&mut start));
+    assert_eq!(started.get(), 0);
+    assert!(matches!(pane.state, State::Planned(_)), "{:?}", pane.state);
+    assert_eq!(pane.moved(&iec), None);
+    assert!(root.join("big.bin").exists() && root.join("small.bin").exists());
+}

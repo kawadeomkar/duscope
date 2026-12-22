@@ -220,6 +220,11 @@ impl Plan {
             .count()
     }
 
+    /// Whether the plan may act ([`plan_acts`]).
+    pub fn acts(&self, skip_refused: bool) -> bool {
+        plan_acts(&self.plan, skip_refused)
+    }
+
     /// The items the plan would move or delete: those not refused.
     pub fn acting_count(&self) -> usize {
         self.plan
@@ -405,6 +410,16 @@ pub struct CleanOutcome {
     pub freed_bytes: u64,
     /// The items that could not be moved or deleted, or not wholly.
     pub failed_count: u64,
+}
+
+/// Whether `plan` may act: it holds an item to move or delete, and refuses
+/// none, unless the run skips the refused ones (`--skip-refused`). One
+/// refused item moves nothing: each front end asks this before it asks a
+/// person, and acts on no plan of which it says false.
+pub fn plan_acts(plan: &CleanPlan, skip_refused: bool) -> bool {
+    let refused = |item: &PlanItem| item.action == "refused";
+    plan.items.iter().any(|item| !refused(item))
+        && (skip_refused || !plan.items.iter().any(refused))
 }
 
 /// The plan for `items` against `index`, the saved scan whose root they
