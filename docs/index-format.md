@@ -540,7 +540,14 @@ duscope opens every index file the same way, trusted or not ([SECURITY.md](../SE
   `hardlinks` and `clones` row's `first_id` to the lowest of its members in
   `shared_members` (and `seen` to their count). Another verb trusts them as
   stored, but for `clean`, which holds the totals of a directory it prices
-  from the scan to that directory's rows.
+  from the scan to that directory's rows. A directory the excludes kept the
+  scan out of counts nothing in those totals, or its own size in a file
+  v0.4.0 or an earlier release wrote ([Excluded
+  directories](#accounting)). Nothing in a file says which (both are
+  `index_version` 2.1), so each check holds the rows it reads to one of
+  the two throughout: the first such directory whose totals differ under
+  the two settles which, by what it stores, and one that counts the other
+  way is refused. Either prices a plan alike.
 
 A scan whose `started_at` or `finished_at` lies more than an hour after now
 is never taken as the latest scan of a path, and `scans --prune` removes it.
