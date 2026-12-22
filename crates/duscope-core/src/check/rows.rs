@@ -13,10 +13,19 @@
 //! adds up its subtree as the rows go by; when its subtree ends, what it
 //! added up is held to what it stores, and added to its parent's. What it
 //! holds at once is the depth of the tree, and one entry an extension.
+//!
+//! A directory the excludes kept the scan out of (flag bit 10 or 11)
+//! counts nothing in the totals of a file this release writes, and its own
+//! size in one v0.4.0 or an earlier release wrote. Both files are
+//! `index_version` 2.1, with the same keys and flags, so nothing a file
+//! records says which it holds: a pass holds the file to one of the two
+//! throughout, and the first excluded directory whose two readings differ
+//! settles which, by what it stores ([`Excluded`]).
 
 use std::collections::BTreeMap;
 
 use crate::index::reader::{layout_error, misplaced, name_fits};
+use crate::index::writer::{EXCLUDED, EXCLUDED_CACHE};
 use crate::index::{Index, LATER_LINK};
 use crate::rules::ext;
 
@@ -105,12 +114,6 @@ impl Sums {
     }
 }
 
-impl Default for Sums {
-    fn default() -> Sums {
-        Sums::dir(0, 0, i64::MIN)
-    }
-}
-
 /// A directory whose subtree the pass is in: its id, last id and depth,
 /// what its row stores, and what its subtree's rows have added up to.
 struct Open {
@@ -119,6 +122,78 @@ struct Open {
     depth: i64,
     stored: Stored,
     sums: Sums,
+    /// For a directory the excludes kept the scan out of, its own apparent
+    /// and allocated bytes, which `sums` leaves out and which the file
+    /// counts or not ([`Excluded`]).
+    excluded: Option<(u64, u64)>,
+}
+
+/// How the directories the excludes kept a scan out of count in the
+/// totals of the rows a pass reads: settled by the first whose subtree
+/// makes two different totals with its own size and without it, from what
+/// it stores, and held for the rest. Each variant names that directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Excluded {
+    /// No excluded directory has settled it yet.
+    Unsettled,
+    /// Each counts nothing, as a file this release writes counts it.
+    Nothing(u32),
+    /// Each counts its own size, as a file v0.4.0 or an earlier release
+    /// wrote counts it.
+    OwnSize(u32),
+}
+
+/// Why an excluded directory's stored totals are held to the figures they
+/// are, for the message when one is not.
+enum Rule {
+    /// The rule an earlier excluded directory settled: what one counts,
+    /// and that directory's id.
+    Settled(&'static str, u32),
+    /// Unsettled, the totals that counting its own size would make, which
+    /// its stored totals are not either.
+    Neither([u64; 3]),
+}
+
+impl Excluded {
+    /// What excluded directory `id`, which stores `stored`, adds up to:
+    /// `bare`, its subtree's rows without its own `size`, or the same with
+    /// it, as the rule counts it, which it settles if it is the first whose
+    /// two differ. With why, when the rule decided it.
+    fn counted(
+        &mut self,
+        id: u32,
+        stored: [u64; 3],
+        bare: Sums,
+        (apparent, allocated): (u64, u64),
+    ) -> (Sums, Option<Rule>) {
+        let mut own = bare;
+        own.apparent = own.apparent.saturating_add(apparent);
+        own.allocated = own.allocated.saturating_add(allocated);
+        match *self {
+            Excluded::Nothing(by) => (bare, Some(Rule::Settled("nothing", by))),
+            Excluded::OwnSize(by) => (own, Some(Rule::Settled("its own size", by))),
+            Excluded::Unsettled if bare.totals() == own.totals() => (bare, None),
+            Excluded::Unsettled if stored == own.totals() => {
+                *self = Excluded::OwnSize(id);
+                (own, None)
+            }
+            Excluded::Unsettled if stored == bare.totals() => {
+                *self = Excluded::Nothing(id);
+                (bare, None)
+            }
+            Excluded::Unsettled => (bare, Some(Rule::Neither(own.totals()))),
+        }
+    }
+}
+
+/// What a pass holds the rows it reads to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    /// Every promise of every row (`scans --check`).
+    All,
+    /// The totals of the first directory, and of each excluded directory
+    /// in its subtree, which say how the first counts them (`clean`).
+    Totals,
 }
 
 /// What a directory's row stores of its subtree.
@@ -147,20 +222,37 @@ fn bits(value: i64) -> u64 {
 /// (`super::rows_keep_the_layout`), to what the format promises of them;
 /// the first that breaks a promise is the error.
 pub(crate) fn rows_keep_their_promises(index: &Index) -> rusqlite::Result<()> {
+    let types = pass(index, (0, u32::MAX), Hold::All)?;
+    type_stats(index, types)?;
+    groups(index)
+}
+
+/// One pass over the rows of `dirs` and `files` whose ids lie in `range`,
+/// in id order, holding them as `hold` says: with [`Hold::All`], the
+/// files' tallies by extension, for `type_stats`.
+#[allow(clippy::too_many_lines)] // a directory's row, then a file's
+fn pass(
+    index: &Index,
+    (first, last): (u32, u32),
+    hold: Hold,
+) -> rusqlite::Result<BTreeMap<String, Tally>> {
     let db = index.db();
     let mut dir_rows = db.prepare(
         "SELECT id, depth, name, apparent, allocated, mtime, cum_apparent, cum_allocated, \
-         cum_du_compatible, n_files, n_dirs, max_mtime, last_id FROM dirs NOT INDEXED ORDER BY id",
+         cum_du_compatible, n_files, n_dirs, max_mtime, last_id, flags FROM dirs NOT INDEXED \
+         WHERE id BETWEEN ?1 AND ?2 ORDER BY id",
     )?;
-    let mut dirs = dir_rows.query([])?;
+    let mut dirs = dir_rows.query([first, last])?;
     let mut file_rows = db.prepare(
         "SELECT id, name, kind, ext, apparent, allocated, charged, mtime, flags \
-         FROM files NOT INDEXED ORDER BY id",
+         FROM files NOT INDEXED WHERE id BETWEEN ?1 AND ?2 ORDER BY id",
     )?;
-    let mut files = file_rows.query([])?;
+    let mut files = file_rows.query([first, last])?;
     let mut open: Vec<Open> = Vec::new();
+    let mut excluded = Excluded::Unsettled;
     let mut types: BTreeMap<String, Tally> = BTreeMap::new();
     let mut kept = index.kept("type_stats");
+    let all = hold == Hold::All;
     let (mut dir, mut file) = (dirs.next()?, files.next()?);
     loop {
         let dir_id: Option<u32> = dir.map(|row| row.get(0)).transpose()?;
@@ -171,22 +263,27 @@ pub(crate) fn rows_keep_their_promises(index: &Index) -> rusqlite::Result<()> {
             (Some(id), None) | (None, Some(id)) => id,
         };
         while open.last().is_some_and(|o| o.last < id) {
-            close(&mut open)?;
+            close(&mut open, &mut excluded, hold)?;
         }
         if dir_id == Some(id) {
             let Some(row) = dir else { break };
-            let name: Vec<u8> = row.get(2)?;
-            is_a_name("dirs", id, &name)?;
-            let depth: i64 = row.get(1)?;
-            let want = open.last().map_or(0, |o| o.depth.saturating_add(1));
-            if depth != want {
-                return Err(misplaced(
-                    "dirs",
-                    id,
-                    &format!("its depth {depth} is not one more than its parent's, {want}"),
-                ));
+            let mut depth = 0;
+            if all {
+                let name: Vec<u8> = row.get(2)?;
+                is_a_name("dirs", id, &name)?;
+                depth = row.get(1)?;
+                let want = open.last().map_or(0, |o| o.depth.saturating_add(1));
+                if depth != want {
+                    return Err(misplaced(
+                        "dirs",
+                        id,
+                        &format!("its depth {depth} is not one more than its parent's, {want}"),
+                    ));
+                }
             }
+            let (apparent, allocated) = (bits(row.get(3)?), bits(row.get(4)?));
             let mtime: i64 = row.get(5)?;
+            let left_out = row.get::<_, i64>(13)? & i64::from(EXCLUDED | EXCLUDED_CACHE) != 0;
             open.push(Open {
                 id,
                 last: row.get(12)?,
@@ -197,29 +294,38 @@ pub(crate) fn rows_keep_their_promises(index: &Index) -> rusqlite::Result<()> {
                     dirs: bits(row.get(10)?),
                     newest: row.get(11)?,
                 },
-                sums: Sums::dir(bits(row.get(3)?), bits(row.get(4)?), mtime),
+                sums: if left_out {
+                    Sums::dir(0, 0, mtime)
+                } else {
+                    Sums::dir(apparent, allocated, mtime)
+                },
+                excluded: left_out.then_some((apparent, allocated)),
             });
             dir = dirs.next()?;
         } else {
             let Some(row) = file else { break };
-            let name: Vec<u8> = row.get(1)?;
-            is_a_name("files", id, &name)?;
-            let kind = row.get_ref(2)?.as_str()?;
-            if !FILE_KINDS.contains(&kind) {
-                return Err(misplaced(
-                    "files",
-                    id,
-                    &format!("its kind {kind:?} is none a row of files holds"),
-                ));
-            }
-            let suffix: String = row.get(3)?;
-            // The root's row of a scan of one file holds its whole path.
-            if id != 0 && suffix != ext(&name) {
-                return Err(misplaced(
-                    "files",
-                    id,
-                    &format!("its ext {suffix:?} is not its name's, {:?}", ext(&name)),
-                ));
+            let mut suffix = None;
+            if all {
+                let name: Vec<u8> = row.get(1)?;
+                is_a_name("files", id, &name)?;
+                let kind = row.get_ref(2)?.as_str()?;
+                if !FILE_KINDS.contains(&kind) {
+                    return Err(misplaced(
+                        "files",
+                        id,
+                        &format!("its kind {kind:?} is none a row of files holds"),
+                    ));
+                }
+                let text: String = row.get(3)?;
+                // The root's row of a scan of one file holds its whole path.
+                if id != 0 && text != ext(&name) {
+                    return Err(misplaced(
+                        "files",
+                        id,
+                        &format!("its ext {text:?} is not its name's, {:?}", ext(&name)),
+                    ));
+                }
+                suffix = Some(text);
             }
             let (apparent, allocated) = (bits(row.get(4)?), bits(row.get(5)?));
             let charged: bool = row.get(6)?;
@@ -229,7 +335,7 @@ pub(crate) fn rows_keep_their_promises(index: &Index) -> rusqlite::Result<()> {
                 dir.sums.file(apparent, allocated, charged, later);
                 dir.sums.newest = dir.sums.newest.max(mtime);
             }
-            if !later {
+            if let Some(suffix) = suffix.filter(|_| !later) {
                 if !types.contains_key(&suffix) {
                     kept.row(suffix.len())?;
                 }
@@ -244,10 +350,9 @@ pub(crate) fn rows_keep_their_promises(index: &Index) -> rusqlite::Result<()> {
         }
     }
     while !open.is_empty() {
-        close(&mut open)?;
+        close(&mut open, &mut excluded, hold)?;
     }
-    type_stats(index, types)?;
-    groups(index)
+    Ok(types)
 }
 
 /// Holds the name of entry `id` in `table`, below the root, to a name a
@@ -265,73 +370,74 @@ fn is_a_name(table: &str, id: u32, name: &[u8]) -> rusqlite::Result<()> {
 /// and `cum_du_compatible`, to what the rows of its subtree make: what a
 /// plan that prices the directory from the scan reads (`clean`), held so
 /// that a file whose rows match the tree cannot price it at another figure.
-/// One pass over the subtree's rows of `dirs` and of `files`; an entry that
-/// is not a directory holds no totals.
+/// So are the stored totals of each excluded directory in the subtree,
+/// whose own blocks the plan adds back where its total leaves them out
+/// (`excluded_bytes`): the subtree counts them one way throughout
+/// ([`Excluded`]). One pass over the subtree's rows of `dirs` and of
+/// `files`; an entry that is not a directory holds no totals.
 pub(crate) fn hold_totals(index: &Index, id: u32) -> rusqlite::Result<()> {
-    let db = index.db();
-    let stored: Option<(u32, [i64; 3])> = db
-        .query_row(
-            "SELECT last_id, cum_apparent, cum_allocated, cum_du_compatible FROM dirs \
-             WHERE id = ?1",
-            [id],
-            |row| Ok((row.get(0)?, [row.get(1)?, row.get(2)?, row.get(3)?])),
-        )
+    let last: Option<u32> = index
+        .db()
+        .query_row("SELECT last_id FROM dirs WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })
         .map(Some)
         .or_else(|e| match e {
             rusqlite::Error::QueryReturnedNoRows => Ok(None),
             e => Err(e),
         })?;
-    let Some((last, stored)) = stored else {
-        return Ok(());
-    };
-    let mut sums = Sums::default();
-    let mut dirs = db.prepare("SELECT apparent, allocated FROM dirs WHERE id BETWEEN ?1 AND ?2")?;
-    let mut rows = dirs.query([id, last])?;
-    while let Some(row) = rows.next()? {
-        sums.apparent = sums.apparent.saturating_add(bits(row.get(0)?));
-        sums.allocated = sums.allocated.saturating_add(bits(row.get(1)?));
+    match last {
+        Some(last) => pass(index, (id, last), Hold::Totals).map(drop),
+        None => Ok(()),
     }
-    let mut files = db.prepare(
-        "SELECT apparent, allocated, charged, flags FROM files WHERE id BETWEEN ?1 AND ?2",
-    )?;
-    let mut rows = files.query([id, last])?;
-    while let Some(row) = rows.next()? {
-        let later = row.get::<_, i64>(3)? & i64::from(LATER_LINK) != 0;
-        sums.file(bits(row.get(0)?), bits(row.get(1)?), row.get(2)?, later);
-    }
-    let names = ["cum_apparent", "cum_allocated", "cum_du_compatible"];
-    for ((name, stored), made) in names.iter().zip(stored.map(bits)).zip(sums.totals()) {
-        if stored != made {
-            return Err(misplaced(
-                "dirs",
-                id,
-                &format!("its {name} {stored} is not what the rows of its subtree make, {made}"),
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// Holds the innermost open directory to what its subtree's rows add up
-/// to, and adds them to its parent's.
-fn close(open: &mut Vec<Open>) -> rusqlite::Result<()> {
+/// to, as `hold` says, and adds them to its parent's; an excluded one, as
+/// the rows read so far count one (`excluded`).
+fn close(open: &mut Vec<Open>, excluded: &mut Excluded, hold: Hold) -> rusqlite::Result<()> {
     let Some(dir) = open.pop() else {
         return Ok(());
     };
-    let made = dir.sums.totals();
-    let names = ["cum_apparent", "cum_allocated", "cum_du_compatible"];
-    for ((name, stored), made) in names.iter().zip(dir.stored.totals).zip(made) {
-        if stored != made {
+    let (sums, rule) = match dir.excluded {
+        Some(own) => excluded.counted(dir.id, dir.stored.totals, dir.sums, own),
+        None => (dir.sums, None),
+    };
+    if hold == Hold::All || open.is_empty() || dir.excluded.is_some() {
+        let names = ["cum_apparent", "cum_allocated", "cum_du_compatible"];
+        for (i, (name, (stored, made))) in names
+            .iter()
+            .zip(dir.stored.totals.into_iter().zip(sums.totals()))
+            .enumerate()
+        {
+            if stored == made {
+                continue;
+            }
+            let why = match &rule {
+                None => String::new(),
+                Some(Rule::Settled(counts, by)) => format!(
+                    ": an excluded directory counts {counts} in this file, as dirs row {by} does"
+                ),
+                Some(Rule::Neither(own)) => format!(", or {} with its own size", own[i]),
+            };
             return Err(misplaced(
                 "dirs",
                 dir.id,
-                &format!("its {name} {stored} is not what the rows of its subtree make, {made}"),
+                &format!(
+                    "its {name} {stored} is not what the rows of its subtree make, {made}{why}"
+                ),
             ));
         }
     }
+    if hold == Hold::Totals {
+        if let Some(parent) = open.last_mut() {
+            parent.sums.subtree(&sums);
+        }
+        return Ok(());
+    }
     for (name, stored, made) in [
-        ("n_files", dir.stored.files, dir.sums.files),
-        ("n_dirs", dir.stored.dirs, dir.sums.dirs),
+        ("n_files", dir.stored.files, sums.files),
+        ("n_dirs", dir.stored.dirs, sums.dirs),
     ] {
         if stored != made {
             return Err(misplaced(
@@ -341,18 +447,18 @@ fn close(open: &mut Vec<Open>) -> rusqlite::Result<()> {
             ));
         }
     }
-    if dir.stored.newest != dir.sums.newest {
+    if dir.stored.newest != sums.newest {
         return Err(misplaced(
             "dirs",
             dir.id,
             &format!(
                 "its max_mtime {} is not its subtree's newest, {}",
-                dir.stored.newest, dir.sums.newest
+                dir.stored.newest, sums.newest
             ),
         ));
     }
     if let Some(parent) = open.last_mut() {
-        parent.sums.subtree(&dir.sums);
+        parent.sums.subtree(&sums);
     }
     Ok(())
 }
