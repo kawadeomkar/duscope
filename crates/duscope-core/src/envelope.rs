@@ -289,7 +289,7 @@ pub struct ScanBlock {
     /// The root volume's filesystem type; null when the scan recorded no
     /// volume.
     pub fs_type: Option<String>,
-    /// Whether the scan stayed on the root's filesystem (`-x`).
+    /// Whether the scan stayed on the root's mount (`-x`).
     pub device_confined: bool,
     /// Bytes on disk, hard links and clones counted once.
     pub total_allocated_bytes: u64,

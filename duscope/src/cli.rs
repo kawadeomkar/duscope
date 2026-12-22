@@ -407,7 +407,7 @@ pub struct WalkArgs {
     #[arg(long, env = "DUSCOPE_THREADS", value_parser = parse_threads, value_name = "N")]
     pub threads: Option<usize>,
 
-    /// Stay on the root's filesystem
+    /// Stay on the root's mount
     #[arg(short = 'x', long)]
     pub one_file_system: bool,
 

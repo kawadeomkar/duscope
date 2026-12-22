@@ -45,7 +45,7 @@ Scan:
           [env: DUSCOPE_THREADS=]
 
   -x, --one-file-system
-          Stay on the root's filesystem
+          Stay on the root's mount
 
       --include-network
           Enter network filesystems (NFS, SMB, FUSE, …)

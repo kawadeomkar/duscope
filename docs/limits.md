@@ -474,6 +474,26 @@ the listing and the open and given its id, is read. Linux before 5.8 gives no
 mount id; there such a root is read only under the rule above, on the
 filesystems it names.
 
+### `-x` keeps to the root's mount, not its device (Linux)
+
+`-x` keeps a scan on the root's mount, where GNU `du -x` keeps it on the root's
+device. On a tree with no mount below its root the two count alike; with mounts
+they differ in three ways:
+
+- A mount point the scan does not enter counts its own size, the size of the
+  root of what is mounted there as the listing reads it, as BSD `du -x` counts
+  it; GNU `du -x` leaves the mount point out.
+- A bind mount of a directory on the root's own filesystem is a mount of its
+  own, which `-x` does not enter; GNU `du -x` sees the root's device and enters
+  it.
+- A btrfs subvolume that is only a directory inside the root's mount is
+  entered; it has a device of its own, so GNU `du -x` leaves it out.
+
+To compare a scan with `du -x`, pick a tree with none of these below its root:
+`scan.volumes` names every volume the scan met, and the saved scan's
+`scan_volumes` table and the `mount_root` and `subvolume` flag bits of its rows
+([index-format.md](index-format.md#flags)) tell where.
+
 ### No `--one-subvolume` (Linux)
 
 `-x` keeps a scan on the root's mount. A btrfs subvolume or a ZFS dataset

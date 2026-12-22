@@ -81,8 +81,28 @@ fn du(env: &TestEnv, flags: &[&str], root: &Path) -> u64 {
 /// to `du` by P1-WALK-02's and P1-WALK-03's provider tests, which know
 /// where the `du`s differ (coreutils 9.4 left a directory's own size out
 /// of `--apparent-size`; Apple's `-A` rounds each entry to 512 bytes).
+///
+/// `-x` keeps a scan on the root's mount, and `du -x` on the root's
+/// device: they count alike only in a tree with no mount and no subvolume
+/// below its root. A mount point counts its own blocks in duscope (and in
+/// BSD `du`) and not in GNU `du`, a bind mount of the root's own
+/// filesystem is entered by GNU `du -x` and not by `-x`, and a btrfs
+/// subvolume inside the root's mount the other way round. So the scan is
+/// saved, and its tables are asked first whether the tree holds any.
 fn assert_du_parity(env: &TestEnv, root: &Path) {
-    let scan = &scan_json(env, &["-x", "--no-clones", "--treemap", "never"], root)["scan"];
+    let scan = &scan_json(
+        env,
+        &["-x", "--no-clones", "--treemap", "never", "--save"],
+        root,
+    )["scan"];
+    let below = mounts_below_the_root(env, root, scan["id"].as_str().unwrap());
+    assert_eq!(
+        below,
+        0,
+        "{} holds {below} volumes, mount points or subvolumes below its root, which \
+         -x (the root's mount) and du -x (the root's device) count differently",
+        root.display()
+    );
     assert_eq!(
         scan["error_count"],
         0,
@@ -102,6 +122,30 @@ fn assert_du_parity(env: &TestEnv, root: &Path) {
         .unwrap()
         .div_ceil(1024);
     assert_eq!(kib, du(env, &["-skx"], root), "du -skx {}", root.display());
+}
+
+/// The volumes other than the root's, the mount points and the subvolumes
+/// below the root of the saved scan `id`: the `scan_volumes` rows past the
+/// root's own, and the rows below the root flagged `mount_root` (bit 6; a
+/// file mounted on its own carries it too) or `subvolume` (bit 7).
+fn mounts_below_the_root(env: &TestEnv, root: &Path, id: &str) -> u64 {
+    let sql = "SELECT (SELECT count(*) FROM scan_volumes) - 1 \
+               + (SELECT count(*) FROM dirs WHERE id > 0 AND flags & 192 != 0) \
+               + (SELECT count(*) FROM files WHERE flags & 64 != 0)";
+    let out = Command::from_std(env.command(shipped(env)))
+        .args(["query", "--no-scan", "--scan", id, "--json", "--sql", sql])
+        .arg(root)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let answer: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    answer["result"]["rows"][0][0]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{answer}"))
 }
 
 #[test]

@@ -15,6 +15,26 @@ measures what
 .B du \-x /
 does.
 .PP
+On Linux,
+.B \-x
+keeps a scan on the root's mount, where GNU
+.B du \-x
+keeps to the root's device, so the two differ where a tree holds mounts.
+A mount point the scan does not enter counts its own size (the root of
+what is mounted there), as BSD
+.B du \-x
+counts it, where GNU
+.B du \-x
+leaves it out; a bind mount of a directory on the root's own filesystem
+is a mount, which
+.B \-x
+does not enter and GNU
+.B du \-x
+does; and a btrfs subvolume inside the root's mount is entered, where
+GNU
+.B du \-x
+leaves it out.
+.PP
 On macOS the privacy protections keep folders of the home such as
 .I ~/Library/Mail
 and
