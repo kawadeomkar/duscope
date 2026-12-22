@@ -359,7 +359,6 @@ impl DirHandle {
         DirHandle {
             id,
             name: entry.name.clone(),
-            base,
             depth: parent.as_ref().map_or(0, |p| p.depth + 1),
             dev: entry.dev,
             ino: entry.ino,
@@ -368,7 +367,9 @@ impl DirHandle {
             automount: false,
             mount_root: entry.flags.contains(Flags::MOUNT_ROOT),
             on_automounter: false,
-            linked: parent.as_ref().is_some_and(|p| p.linked),
+            // Below the root, a base is where a followed link led.
+            linked: parent.as_ref().is_some_and(|p| p.linked || base.is_some()),
+            base,
             parent,
             parent_fd: Mutex::new(parent_fd),
             fd: Mutex::new(None),
@@ -1416,8 +1417,11 @@ struct Walk<'a, P: ?Sized> {
 /// workers rarely wait on each other: a directory below a followed link
 /// takes one lock, once.
 struct LinkedDirs {
-    shards: Box<[Mutex<HashSet<(u64, u64)>>]>,
+    shards: Box<[Mutex<HashSet<DevIno>>]>,
 }
+
+/// A directory's device and inode.
+type DevIno = (u64, u64);
 
 impl LinkedDirs {
     /// The shards: a power of two, several per worker at the most threads
@@ -2097,19 +2101,8 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
                     continue;
                 }
             }
-            // Below a followed link, a directory the walk has met through
-            // another link is left out; one a link here leads to was looked
-            // up when the link was followed.
-            let via_link = resolved.get(i).is_some_and(Option::is_some);
-            if is_dir
-                && excluded.is_none()
-                && dir.linked
-                && !via_link
-                && self
-                    .linked
-                    .as_ref()
-                    .is_some_and(|linked| !linked.first(entry.dev, entry.ino))
-            {
+            let followed = resolved.get(i).is_some_and(Option::is_some);
+            if is_dir && excluded.is_none() && self.met_again(dir, entry, followed) {
                 left_out.push(i);
                 continue;
             }
@@ -2165,10 +2158,8 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
                 } else {
                     dir.on_automounter
                 };
-                let linked = target.is_some();
                 let mut handle =
                     DirHandle::new(id, target, entry, Some(Arc::clone(dir)), parent_fd);
-                handle.linked |= linked;
                 handle.automount = self.mounts_on_open(dir, entry, on_automounter, &automounts);
                 handle.on_automounter = on_automounter;
                 jobs.push(Job::ReadDir(Arc::new(handle)));
@@ -2186,6 +2177,20 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
             error.dir = dir.id;
         }
         Some(adopted)
+    }
+
+    /// Whether `entry`, a directory of `dir` reached through a link
+    /// (`followed`) or listed there, is one the walk leaves out: below a
+    /// followed link, a directory it has met through another link
+    /// ([`LinkedDirs`]). One a link of `dir` leads to was looked up when the
+    /// link was followed.
+    fn met_again(&self, dir: &DirHandle, entry: &Entry, followed: bool) -> bool {
+        dir.linked
+            && !followed
+            && self
+                .linked
+                .as_ref()
+                .is_some_and(|linked| !linked.first(entry.dev, entry.ino))
     }
 
     /// Replaces each symbolic link among `entries` with the entry it leads
