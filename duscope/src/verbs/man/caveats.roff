@@ -46,6 +46,19 @@ counts nothing for it, where
 .B du \-s
 run on that directory alone counts the file.
 .PP
+Under
+.BR \-\-follow\-symlinks ,
+a directory reached through links is read once however many links lead
+to it, as
+.B du \-L
+counts it once: a second link to it stays a link, and below a followed
+link a directory already reached through another link is left out.
+A link to a directory of the scanned tree still reads what it leads to
+beside the tree's own copy, and a link to a file counts the file at the
+link and where it lies, unless the file has several hard links; GNU
+.B du \-L
+counts each of those once.
+.PP
 On macOS the privacy protections keep folders of the home such as
 .I ~/Library/Mail
 and
