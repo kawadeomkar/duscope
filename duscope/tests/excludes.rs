@@ -284,7 +284,8 @@ fn left_out_by(
 ) -> (u64, Vec<String>) {
     let mut seen = None;
     for (source, name) in every_source(env, pattern) {
-        let mut all: Vec<&std::ffi::OsStr> = source.iter().map(|a| a.as_os_str()).collect();
+        let mut all: Vec<&std::ffi::OsStr> =
+            source.iter().map(std::ffi::OsString::as_os_str).collect();
         all.extend(args);
         let (code, reply) = scan_reply(env, root, &all);
         assert_eq!(code, Some(0), "{name} {pattern:?}: {reply}");
@@ -410,7 +411,7 @@ fn p5_cli_06_a_trailing_slash_leaves_out_no_link_but_one_followed_to_a_directory
     let tree = tree_of(&env, &["real/a.o", "src/main.rs"]);
     std::os::unix::fs::symlink("real", tree.join("build")).unwrap();
     let with = |args: &[&str]| {
-        let args: Vec<&std::ffi::OsStr> = args.iter().map(|a| a.as_ref()).collect();
+        let args: Vec<&std::ffi::OsStr> = args.iter().map(AsRef::as_ref).collect();
         scan_json(&env, &tree, &args)
     };
     let kept = with(&["--exclude", "build/"]);
