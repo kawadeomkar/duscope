@@ -2914,7 +2914,8 @@ fn p5_core_18_rows_no_walk_compares_price_a_directory_from_the_walk() {
 /// A file marked a later link, or charged none of its bytes, that no
 /// hard-link or clone group places after another member is refused: the
 /// directories above it, their totals lowered by its bytes, priced the
-/// directory that holds it short of what deleting it frees, `exact`.
+/// directory that holds it short of what deleting it frees, `exact`. So
+/// is one that is its own group's first member.
 #[test]
 fn p5_core_18_a_plan_refuses_a_file_uncharged_outside_its_groups() {
     let later = "UPDATE files SET flags = flags | 4096, charged = 0 WHERE id = 2;
@@ -2927,23 +2928,33 @@ fn p5_core_18_a_plan_refuses_a_file_uncharged_outside_its_groups() {
          UPDATE dirs SET cum_allocated = cum_allocated - f.allocated
              FROM (SELECT allocated FROM files WHERE id = 2) AS f
              WHERE dirs.id IN (0, 1);";
+    let not_a_link = "files row 2: it is a later link (flag bit 12) of no hard-link group \
+                      whose first link comes before it";
+    let not_a_clone = "files row 2: it is charged none of its bytes, and is neither a later \
+                       link nor a clone of a group whose first member comes before it";
     for (case, sql, refused) in [
+        ("later link", later.to_owned(), not_a_link),
         (
-            "later link",
-            later,
-            "files row 2: it is a later link (flag bit 12) of no hard-link group whose first \
-             link comes before it",
+            "later link, its own group's first",
+            format!(
+                "{later} INSERT INTO shared_members VALUES (2, 2, NULL);
+                 INSERT INTO hardlinks VALUES (1, 2, 2, 2, 1);"
+            ),
+            not_a_link,
         ),
+        ("uncharged", uncharged.to_owned(), not_a_clone),
         (
-            "uncharged",
-            uncharged,
-            "files row 2: it is charged none of its bytes, and is neither a later link nor a \
-             clone of a group whose first member comes before it",
+            "uncharged, its own clone group's first",
+            format!(
+                "{uncharged} INSERT INTO shared_members VALUES (2, NULL, 2);
+                 INSERT INTO clones VALUES (1, 2, 2);"
+            ),
+            not_a_clone,
         ),
     ] {
         let env = TestEnv::new();
         let (top, index) = small_tree(&env, true);
-        let index = forged(index, sql);
+        let index = forged(index, &sql);
         let caches = Caches::vendored();
         let q = query(&caches);
         match clean_plan(&[item(top.join("p"))], &index, &q, Method::Trash) {
