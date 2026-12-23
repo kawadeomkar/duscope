@@ -614,6 +614,37 @@ mod tests {
     }
 
     #[test]
+    fn p5_walk_10_the_file_manager_is_asked_alone_whatever_the_folder_is() {
+        // Nothing follows `ShowItems`: an opener would open the folder with
+        // the default handler of folders, and the folder is the scan's, a
+        // file by now perhaps, or spelled so that a program reads another
+        // path. A directory, a link to one, a file, a folder gone, one named
+        // through `..`, one spelled with a newline and `file:`, one with a
+        // backslash: the one line each, as for the root.
+        let env = TestEnv::new();
+        let downloads = folders(&env, "Downloads");
+        let jar = downloads.join("report.jar");
+        fs::write(&jar, b"PK\x03\x04").unwrap();
+        let link = env.tmp_dir().join("dl");
+        symlink(&downloads, &link).unwrap();
+        for folder in [
+            downloads.clone(),
+            link,
+            jar,
+            env.tmp_dir().join("gone"),
+            downloads.join("../Downloads"),
+            folders(&env, "att/q\nfile:/payload%2Ejar"),
+            folders(&env, "att/payload.jar\\cZ"),
+        ] {
+            let path = folder.join("setup.sh");
+            assert_eq!(lines(&freedesktop(&path)), shown_only(&path), "{path:?}");
+        }
+        for path in [Path::new("/"), &downloads] {
+            assert_eq!(lines(&freedesktop(path)), shown_only(path), "{path:?}");
+        }
+    }
+
+    #[test]
     fn p5_walk_10_finder_reveals_whatever_the_folder_is() {
         // macOS has no fallback that opens: `open -R` reveals its argument
         // and never opens it, so its line is the same whatever the folder
