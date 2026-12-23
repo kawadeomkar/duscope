@@ -9,7 +9,11 @@
 //! bytewise, as the index numbers them), read from the index's two entry
 //! tables in id order and merged, so an export holds a row in memory at a
 //! time; a format that names each row by its path builds it in one buffer,
-//! cut back on the way up, so that it holds the depth times a name.
+//! cut back on the way up, so that the path takes the depth times a name,
+//! the depth the rows' last ids nest to ([`Paths`]). The row's text beside
+//! it takes a few times the path: in CSV, for a path that is not UTF-8,
+//! about eight (the path as text, three bytes for each byte that is not
+//! UTF-8, its base64, and the record).
 
 pub mod flat;
 pub mod gpscan;
@@ -328,7 +332,9 @@ fn unentered(index: &Index) -> HashMap<u32, &'static str> {
 /// path, grown by a name on the way down and cut back on the way up, as
 /// `scans --check` holds the directories above the one it has reached
 /// ([`crate::ancestry`]), so that what it holds is the depth times a name,
-/// never a path for each directory open.
+/// never a path for each directory open. The depth is how deep the rows'
+/// last ids nest, whatever their `depth` column says: directories a file
+/// calls siblings nest here when each one's last id covers the next.
 #[derive(Debug, Default)]
 pub(crate) struct Paths {
     /// The path of the row read last.
