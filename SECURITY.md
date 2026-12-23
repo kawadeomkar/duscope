@@ -794,13 +794,15 @@ virtual tables and crafted pages.
       range holds every row of `dirs` in them first: each nests under it, its parent among those
       ids and its own ids inside its parent's, after its parent's files, and the
       subdirectories' subtrees fill each directory's ids after its files. A verb that walks the
-      directory instead (`tree DIR`) holds each directory's children as it lists them. A
+      directory instead (`tree DIR`, and `diff`, which walks both scans from the root or from
+      `--under DIR`) holds each directory's children as it lists them. A
       directory whose `last_id` takes in its later siblings fails either way, so their files are
       never counted, listed or priced as its own. A sum over the directory then takes in each
       row of `files` whose id lies in its ids, which the layout makes the directory's. A
       directory the scan listed without entering (excluded, a cache, an automount) holds no
-      rows; one that does fails in the same range read, and `clean` prices a directory with
-      rows under one it does not compare from its walk of the tree, `upper_bound`.
+      rows; one that does fails in the same range read (`diff` reads no range, and lists such
+      rows as stored), and `clean` prices a directory with rows under one it does not compare
+      from its walk of the tree, `upper_bound`.
     - Asked about the root, a verb that reads every row as one range (`by-type`, `caches`,
       `export`) holds each row it reads to where the rows before it place it: its parent the
       innermost directory whose ids take it in, a file within that directory's files, a
