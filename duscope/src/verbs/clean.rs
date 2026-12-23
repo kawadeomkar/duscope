@@ -307,48 +307,67 @@ fn stopped_first(act: &mut bool) -> bool {
 /// act reads before each item ([`clean_execute_until`]), and the watcher
 /// says once on stderr that the run stops after the item under way, then
 /// gives SIGINT its usual action back, so a second Ctrl-C ends the run at
-/// once. Dropped once the act is over, it stands the watcher down and gives
+/// once. Dropped once the act is over, it stands the watcher down, waits
+/// for it, so that its line is written before the run's answer, says the
+/// line itself if SIGINT came after the watcher stood down, and gives
 /// SIGINT its usual action back. Where SIGINT was inherited ignored (a
 /// background job) nothing is installed, and where the watcher cannot be
 /// started SIGINT gets its action back at once: Ctrl-C then has its usual
 /// effect, as for the scan's [`scan::Interrupts`].
 struct Interrupt {
     flag: Arc<AtomicBool>,
-    armed: bool,
+    /// The watcher, which returns whether it said the line.
+    watcher: Option<thread::JoinHandle<bool>>,
 }
 
 impl Interrupt {
     fn arm() -> Interrupt {
         let flag = Arc::new(AtomicBool::new(false));
-        let armed = matches!(duscope_walk::cancel_on_interrupt(&flag), Ok(true));
-        if armed {
-            let watcher = thread::Builder::new()
-                .name("interrupt".to_owned())
-                .spawn(|| {
-                    if duscope_walk::wait_for_interrupt() {
-                        out::stderr_line(
-                            "duscope: interrupted: clean stops once the item under way is done \
-                             (Ctrl-C again stops it at once)",
-                        );
-                        let _ = duscope_walk::restore_interrupt();
-                    }
-                });
-            if watcher.is_err() {
-                let _ = duscope_walk::restore_interrupt();
-                return Interrupt { flag, armed: false };
-            }
+        if !matches!(duscope_walk::cancel_on_interrupt(&flag), Ok(true)) {
+            return Interrupt {
+                flag,
+                watcher: None,
+            };
         }
-        Interrupt { flag, armed }
+        let watcher = thread::Builder::new()
+            .name("interrupt".to_owned())
+            .spawn(|| {
+                let interrupted = duscope_walk::wait_for_interrupt();
+                if interrupted {
+                    stopping();
+                    let _ = duscope_walk::restore_interrupt();
+                }
+                interrupted
+            });
+        if watcher.is_err() {
+            let _ = duscope_walk::restore_interrupt();
+        }
+        Interrupt {
+            flag,
+            watcher: watcher.ok(),
+        }
     }
 }
 
 impl Drop for Interrupt {
     fn drop(&mut self) {
-        if self.armed {
+        if let Some(watcher) = self.watcher.take() {
             duscope_walk::stand_down_interrupt();
+            let said = watcher.join().unwrap_or(false);
             let _ = duscope_walk::restore_interrupt();
+            if !said && self.flag.load(Ordering::Relaxed) {
+                stopping();
+            }
         }
     }
+}
+
+/// The line on stderr that says Ctrl-C was heard.
+fn stopping() {
+    out::stderr_line(
+        "duscope: interrupted: clean stops once the item under way is done (Ctrl-C again \
+         stops it at once)",
+    );
 }
 
 /// The failure of a run Ctrl-C stopped between two items: how many went,
