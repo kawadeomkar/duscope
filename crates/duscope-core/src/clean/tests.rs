@@ -3080,11 +3080,22 @@ fn p5_sec_19_a_plan_holds_no_path_for_each_directory_the_scan_did_not_enter() {
     let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
     fs::create_dir_all(root.join("item")).unwrap();
     let scans = env.tmp_dir().join("scans");
-    unread_below(&root, &scans, 10, 200, 0, 20_000);
+    // A plan of a small one first, so that what a process's first plan
+    // brings in (the code it runs, the allocator's first pools) is not
+    // counted against the large one.
+    unread_below(&root, &scans.join("warm"), 2, 200, 0, 20);
+    unread_below(&root, &scans.join("deep"), 10, 200, 0, 20_000);
     let child = "clean::tests::p5_sec_19_a_plan_in_a_child_process";
     let out = env
         .command(std::env::current_exe().unwrap())
-        .args(["--exact", child, "--ignored", "--test-threads", "1"])
+        .args([
+            "--exact",
+            child,
+            "--ignored",
+            "--test-threads",
+            "1",
+            "--nocapture",
+        ])
         .env(DEEP_SCANS, &scans)
         .output()
         .unwrap();
@@ -3098,6 +3109,8 @@ fn p5_sec_19_a_plan_holds_no_path_for_each_directory_the_scan_did_not_enter() {
         stdout.contains("1 passed"),
         "the child did not run: {stdout}"
     );
+    // What the child measured, for a run with `--nocapture`.
+    eprint!("{}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[test]
@@ -3107,17 +3120,25 @@ fn p5_sec_19_a_plan_in_a_child_process() {
     let Some(scans) = std::env::var_os(DEEP_SCANS).map(PathBuf::from) else {
         return;
     };
-    let index = Index::open(&index_path(&scans, &meta(Path::new("/")).scan_id)).unwrap();
+    let opened = |which: &str| {
+        let id = meta(Path::new("/")).scan_id;
+        Index::open(&index_path(&scans.join(which), &id)).unwrap()
+    };
     let caches = Caches::vendored();
     let q = query(&caches);
+    let plan =
+        |index: &Index| clean_plan(&[item(unread_item(index))], index, &q, Method::Trash).unwrap();
+    plan(&opened("warm"));
+    let index = opened("deep");
     let before = duscope_walk::peak_resident().unwrap();
-    let plan = clean_plan(&[item(unread_item(&index))], &index, &q, Method::Trash).unwrap();
+    let plan = plan(&index);
     let grew = duscope_walk::peak_resident()
         .unwrap()
         .saturating_sub(before);
     // The folder on disk is empty: what the scan found under it has gone.
     assert_eq!(plan.plan.items[0].kind, "dir");
     assert_eq!(plan.changed_count(), 1);
+    eprintln!("the plan raised the peak by {grew} bytes");
     assert!(grew < 12 << 20, "the plan raised the peak by {grew} bytes");
 }
 
@@ -3167,6 +3188,7 @@ fn p5_sec_19_a_plans_time_grows_less_than_the_square_of_the_depth() {
             break;
         }
     }
+    eprintln!("{shallow:?} at 150 levels, {took:?} at 300");
     assert!(
         took < shallow * 4,
         "{shallow:?} at 150 levels, {took:?} at 300"
@@ -3239,4 +3261,47 @@ fn p5_sec_19_a_plan_finds_each_directory_the_scan_did_not_enter_by_name() {
     fs::write(top.join("a/d/x"), vec![3u8; 9000]).unwrap();
     let plan = clean_plan(&[item(top.join("a"))], &index, &q, Method::Trash).unwrap();
     assert_eq!(plan.changed_count(), 1);
+}
+
+/// The walk of [`super::walked_by`], told the directories the scan did not
+/// enter by their paths below `path`, as a test names them: each directory
+/// on the way to one numbered as a scan numbers its directories, the
+/// walk's root 0.
+pub(super) fn walked(
+    path: &Path,
+    unentered: &std::collections::HashSet<Vec<u8>>,
+    stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    held: Option<&std::sync::Arc<duscope_walk::HeldRoot>>,
+) -> super::Walked {
+    let mut next: Vec<super::Next> = vec![super::Next::new()];
+    for below in unentered {
+        let names: Vec<&[u8]> = below.split(|&b| b == b'/').collect();
+        let mut at = 0;
+        for (i, name) in names.iter().enumerate() {
+            if i + 1 == names.len() {
+                next[at].insert(name.to_vec(), None);
+                break;
+            }
+            let fresh = u32::try_from(next.len()).unwrap();
+            match *next[at].entry(name.to_vec()).or_insert(Some(fresh)) {
+                Some(id) => {
+                    if id == fresh {
+                        next.push(super::Next::new());
+                    }
+                    at = usize::try_from(id).unwrap();
+                }
+                // Under a directory not entered already.
+                None => break,
+            }
+        }
+    }
+    let ways = super::Ways {
+        root: 0,
+        next: Box::new(move |at| {
+            next.get(usize::try_from(at).unwrap())
+                .cloned()
+                .unwrap_or_default()
+        }),
+    };
+    super::walked_by(path, (!unentered.is_empty()).then_some(&ways), stop, held)
 }

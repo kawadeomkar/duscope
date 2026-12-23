@@ -1301,12 +1301,11 @@ pub fn ranked(
 
 /// [`ranked`], with `size_of` giving the size [`SortKey::Size`] reads.
 ///
-/// With a limit, the candidates are ranked as they are counted: a heap
-/// keeps the `limit` best sort keys and a list the candidates that tie
-/// with the worst of them, so only those are sorted, and their paths
-/// (which decide among equal keys) spelled. Memory stays near the limit,
-/// not the number of candidates, unless the keys tie (`--sort path`, which
-/// sorts them all).
+/// With a limit, the candidates are ranked as they are counted ([`Best`]):
+/// a candidate's path, which decides among equal keys, is spelled only when
+/// its key ties with the worst of those kept or beats it, and at most
+/// `limit` paths are held, whatever the keys. The rows are those the full
+/// sort ([`sort_ids_by`]) lists first, in its order.
 pub fn ranked_by(
     view: &(impl TreeView + ?Sized),
     candidates: impl IntoIterator<Item = u32>,
@@ -1321,40 +1320,131 @@ pub fn ranked_by(
         let total = ids.len() as u64;
         return (ids, total);
     };
-    let mut best: BinaryHeap<(i128, u32)> = BinaryHeap::with_capacity(limit.saturating_add(1));
-    let mut ties: Vec<u32> = Vec::new();
-    let mut total = 0u64;
+    if limit == 0 {
+        return (Vec::new(), candidates.into_iter().count() as u64);
+    }
+    let mut best = Best::new(limit, reverse && key == SortKey::Path);
     for id in candidates {
-        total += 1;
-        if limit == 0 {
-            continue;
-        }
         let value = sort_value(&view.node(id), key, reverse, &size_of);
-        let Some(&(worst, _)) = best.peek().filter(|_| best.len() >= limit) else {
-            best.push((value, id));
-            continue;
+        best.offer(value, best.offered(), id, || rel_path(view, id));
+    }
+    let total = best.offered();
+    (
+        best.into_sorted().into_iter().map(|(_, id)| id).collect(),
+        total,
+    )
+}
+
+/// The first `limit` of the rows offered to it, in the order of a full
+/// sort of every one by a key, then a path (bytewise, or from the last
+/// when the paths are reversed), then the order given with each: a heap
+/// whose top is the worst row kept. A row's path is spelled only when its
+/// key ties with that row's or beats it, so a heap of `limit` rows holds
+/// at most `limit` paths, however many rows are offered and however many
+/// keys tie.
+pub(crate) struct Best<K, P, T> {
+    limit: usize,
+    paths_reversed: bool,
+    kept: BinaryHeap<Kept<K, P, T>>,
+    offered: u64,
+}
+
+/// A row [`Best`] keeps: where it sorts, and the row.
+struct Kept<K, P, T> {
+    key: K,
+    path: P,
+    seq: u64,
+    paths_reversed: bool,
+    row: T,
+}
+
+impl<K: Ord, P: Ord, T> Ord for Kept<K, P, T> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let paths = if self.paths_reversed {
+            other.path.cmp(&self.path)
+        } else {
+            self.path.cmp(&other.path)
         };
-        match value.cmp(&worst) {
+        self.key
+            .cmp(&other.key)
+            .then(paths)
+            .then(self.seq.cmp(&other.seq))
+    }
+}
+
+impl<K: Ord, P: Ord, T> PartialOrd for Kept<K, P, T> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<K: Ord, P: Ord, T> PartialEq for Kept<K, P, T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl<K: Ord, P: Ord, T> Eq for Kept<K, P, T> {}
+
+impl<K: Ord, P: Ord, T> Best<K, P, T> {
+    /// Keeps the first `limit` rows; `paths_reversed` sorts their paths
+    /// from the last.
+    pub(crate) fn new(limit: usize, paths_reversed: bool) -> Best<K, P, T> {
+        Best {
+            limit,
+            paths_reversed,
+            kept: BinaryHeap::new(),
+            offered: 0,
+        }
+    }
+
+    /// How many rows have been offered.
+    pub(crate) fn offered(&self) -> u64 {
+        self.offered
+    }
+
+    /// Offers `row`, which sorts by `key`, then the path `path` spells,
+    /// then `seq`, the order of rows whose keys and paths are equal.
+    pub(crate) fn offer(&mut self, key: K, seq: u64, row: T, path: impl FnOnce() -> P) {
+        self.offered += 1;
+        if self.limit == 0 {
+            return;
+        }
+        let paths_reversed = self.paths_reversed;
+        let kept = |key, path| Kept {
+            key,
+            path,
+            seq,
+            paths_reversed,
+            row,
+        };
+        if self.kept.len() < self.limit {
+            self.kept.push(kept(key, path()));
+            return;
+        }
+        let Some(mut worst) = self.kept.peek_mut() else {
+            return;
+        };
+        match key.cmp(&worst.key) {
             Ordering::Greater => {}
-            Ordering::Equal => ties.push(id),
-            Ordering::Less => {
-                best.push((value, id));
-                if let Some((_, out)) = best.pop() {
-                    // `out` ties with the worst kept key, or the worst kept
-                    // key is now better than every tie.
-                    if best.peek().is_some_and(|&(kept, _)| kept == worst) {
-                        ties.push(out);
-                    } else {
-                        ties.clear();
-                    }
+            Ordering::Less => *worst = kept(key, path()),
+            Ordering::Equal => {
+                let row = kept(key, path());
+                if row < *worst {
+                    *worst = row;
                 }
             }
         }
     }
-    let mut ids: Vec<u32> = best.into_iter().map(|(_, id)| id).chain(ties).collect();
-    sort_ids_by(view, &mut ids, key, reverse, size_of);
-    ids.truncate(limit);
-    (ids, total)
+
+    /// The rows kept, in order, each with its path.
+    pub(crate) fn into_sorted(self) -> Vec<(P, T)> {
+        self.kept
+            .into_sorted_vec()
+            .into_iter()
+            .map(|kept| (kept.path, kept.row))
+            .collect()
+    }
 }
 
 /// A page of rows: what `--limit` kept, and how many matched.

@@ -1378,6 +1378,23 @@ pub(super) fn chain(dir: &Path, levels: u32, name: usize, beside: Beside) -> Pat
 /// The directory of saved scans a `p5_sec_19` child process reads.
 pub(super) const DEEP_SCANS: &str = "DUSCOPE_TEST_DEEP_SCANS";
 
+/// Writes under `scans` the two chains a `p5_sec_19` child reads, each
+/// level holding `beside`: `deep`, of [`DEEP`], and `warm`, 3 levels deep,
+/// which the child asks first, so that what a process's first query brings
+/// in (the code it runs, the allocator's first pools) is not counted
+/// against the deep one.
+pub(super) fn chains(scans: &Path, beside: Beside) {
+    chain(&scans.join("warm"), 3, DEEP.1, beside);
+    chain(&scans.join("deep"), DEEP.0, DEEP.1, beside);
+}
+
+/// The chain `which`, `warm` or `deep`, that [`chains`] wrote under
+/// `scans`.
+pub(super) fn opened(scans: &Path, which: &str) -> crate::index::Index {
+    let id = ScanId::new(b"chain", 1, [0; 8]);
+    crate::index::Index::open(&index_path(&scans.join(which), &id)).unwrap()
+}
+
 /// Whether this platform says how much memory a process held at most;
 /// where it does not, the test that asked is skipped.
 pub(super) fn measurable() -> bool {
@@ -1395,7 +1412,14 @@ pub(super) fn measurable() -> bool {
 pub(super) fn in_a_child(env: &TestEnv, child: &str, scans: &Path) {
     let out = env
         .command(std::env::current_exe().unwrap())
-        .args(["--exact", child, "--ignored", "--test-threads", "1"])
+        .args([
+            "--exact",
+            child,
+            "--ignored",
+            "--test-threads",
+            "1",
+            "--nocapture",
+        ])
         .env(DEEP_SCANS, scans)
         .output()
         .unwrap();
@@ -1409,6 +1433,8 @@ pub(super) fn in_a_child(env: &TestEnv, child: &str, scans: &Path) {
         stdout.contains("1 passed"),
         "the child did not run: {stdout}"
     );
+    // What the child measured, for a run with `--nocapture`.
+    eprint!("{}", String::from_utf8_lossy(&out.stderr));
 }
 
 /// What `f` returned, and how much the most this process held resident
@@ -1422,20 +1448,21 @@ pub(super) fn grown<T>(f: impl FnOnce() -> T) -> (T, u64) {
     (out, grew)
 }
 
-/// The chains the `p5_sec_19` children read: their depth, and the bytes of
-/// their directories' names. Their paths take 36 MB together, and the
-/// deepest 121 KB.
-pub(super) const DEEP: (u32, usize) = (600, 200);
+/// The deep chain the `p5_sec_19` children read: its depth, and the bytes
+/// of its directories' names. Their paths take 64 MB together, and the
+/// deepest 161 KB.
+pub(super) const DEEP: (u32, usize) = (800, 200);
 
-/// The most a `p5_sec_19` child may raise its peak by: a few of the
-/// deepest paths, and the index's own reads, where a path held for each
-/// candidate row takes the 36 MB of the chain's paths.
-pub(super) const DEEP_GROWTH: u64 = 12 << 20;
+/// The most a `p5_sec_19` child may raise its peak by: the index's own
+/// caches of what it read, which took 7.8 to 9.2 MB in a debug build on
+/// macOS, and a few of the deepest paths; a path held for each candidate
+/// row takes the 64 MB of the chain's paths, once or twice.
+pub(super) const DEEP_GROWTH: u64 = 24 << 20;
 
 /// P5-SEC-19: `top --files` and `stale`, ranked by keys that tie (every
 /// path under `--sort path`, every file's count, equal sizes reversed),
 /// hold the paths of the rows they list, not one for each file of a chain
-/// of 600 directories of 200-byte names with an empty file in each:
+/// of 800 directories of 200-byte names with an empty file in each:
 /// measured from outside, in a child process.
 #[test]
 fn p5_sec_19_top_and_stale_hold_the_paths_of_the_rows_they_list() {
@@ -1444,7 +1471,7 @@ fn p5_sec_19_top_and_stale_hold_the_paths_of_the_rows_they_list() {
     }
     let env = TestEnv::new();
     let scans = env.tmp_dir().join("scans");
-    chain(&scans, DEEP.0, DEEP.1, Beside::File);
+    chains(&scans, Beside::File);
     in_a_child(
         &env,
         "query::tests::p5_sec_19_top_and_stale_in_a_child_process",
@@ -1459,11 +1486,9 @@ fn p5_sec_19_top_and_stale_in_a_child_process() {
     let Some(scans) = std::env::var_os(DEEP_SCANS).map(PathBuf::from) else {
         return;
     };
-    let index =
-        crate::index::Index::open(&index_path(&scans, &ScanId::new(b"chain", 1, [0; 8]))).unwrap();
     let files = u64::from(DEEP.0) + 1;
     let deepest = CHAIN_ROOT.len() + usize::try_from(DEEP.0).unwrap() * (DEEP.1 + 1) + 2;
-    let ((by_path, by_count, stale_reversed), grew) = grown(|| {
+    let run = |index: &crate::index::Index| {
         let ranked = |sort, reverse| TopQuery {
             files: true,
             sort,
@@ -1471,10 +1496,10 @@ fn p5_sec_19_top_and_stale_in_a_child_process() {
             limit: Some(5),
             ..TopQuery::default()
         };
-        let by_path = top(&index, &ranked(SortKey::Path, false));
-        let by_count = top(&index, &ranked(SortKey::Count, false));
+        let by_path = top(index, &ranked(SortKey::Path, false));
+        let by_count = top(index, &ranked(SortKey::Count, false));
         let stale_reversed = stale(
-            &index,
+            index,
             &StaleQuery {
                 now: 1,
                 older_than: 0,
@@ -1486,7 +1511,10 @@ fn p5_sec_19_top_and_stale_in_a_child_process() {
         )
         .unwrap();
         (by_path, by_count, stale_reversed)
-    });
+    };
+    run(&opened(&scans, "warm"));
+    let deep = opened(&scans, "deep");
+    let ((by_path, by_count, stale_reversed), grew) = grown(|| run(&deep));
     // In path order the deepest file comes first: `d…/f` sorts before `f`,
     // and a directory's `d` before its own file's `f`.
     for page in [&by_path, &by_count] {
@@ -1496,6 +1524,7 @@ fn p5_sec_19_top_and_stale_in_a_child_process() {
     }
     assert_eq!(stale_reversed.total_count, files);
     assert_eq!(stale_reversed.entries[0].path.len(), deepest);
+    eprintln!("top and stale raised the peak by {grew} bytes");
     assert!(
         grew < DEEP_GROWTH,
         "the ranking raised the peak by {grew} bytes"

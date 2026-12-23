@@ -16,7 +16,7 @@
 
 use std::cmp::Ordering;
 
-use super::{Node, Page, SizeKind, TreeView, joined, kind_name, rel_path, remain};
+use super::{Best, Node, Page, SizeKind, TreeView, joined, kind_name, rel_path, remain};
 use crate::envelope::{DiffEntry, DiffTotals, name_fields, path_fields};
 
 /// `diff`'s default `--min-delta`: 1 MiB.
@@ -58,8 +58,8 @@ impl What {
     }
 }
 
-/// A change found, before it is spelled as a row: 40 bytes, since every
-/// change of a tree is held until they are ranked.
+/// A change found, before it is spelled as a row: 40 bytes, held for
+/// each change ranked among the first `--limit` so far.
 #[derive(Debug, Clone)]
 struct Change {
     what: What,
@@ -90,7 +90,7 @@ impl Change {
 }
 
 /// `diff`'s rows, ranked and not yet built: each change in order, with
-/// its path below the root, and what the page says of them. Rows are built one at a time
+/// its path, and what the page says of them. Rows are built one at a time
 /// from it ([`DiffRows::rows`]), each read from the scan its entry is in,
 /// for a writer that streams them, or all at once ([`DiffRows::page`]).
 #[derive(Debug, Clone)]
@@ -99,9 +99,11 @@ pub struct DiffRows {
     pub total_count: u64,
     /// Whether rows remain after these.
     pub truncated: bool,
-    /// The changes listed, in order, each with its path relative to its
-    /// scan's root.
+    /// The changes listed, in order, each with its path: relative to its
+    /// scan's root, or whole when the two scans' roots differ.
     changes: Vec<(Box<[u8]>, Change)>,
+    /// Whether the paths are whole.
+    whole: bool,
 }
 
 impl DiffRows {
@@ -123,13 +125,17 @@ impl DiffRows {
         new: &(impl TreeView + ?Sized),
         at: usize,
     ) -> DiffEntry {
-        let (rel, c) = &self.changes[at];
+        let (spelled, c) = &self.changes[at];
         let (node, name, root) = if c.what == What::Removed {
             (old.node(c.id), old.name(c.id), old.root_path())
         } else {
             (new.node(c.id), new.name(c.id), new.root_path())
         };
-        let path_bytes = joined(root, rel);
+        let path_bytes = if self.whole {
+            spelled.to_vec()
+        } else {
+            joined(root, spelled)
+        };
         let (name, name_raw) = name_fields(&name);
         let (path, path_raw) = path_fields(&path_bytes);
         DiffEntry {
@@ -188,52 +194,44 @@ pub fn diff_rows(
     new: &(impl TreeView + ?Sized),
     q: &DiffQuery,
 ) -> (DiffRows, DiffTotals) {
-    let mut found = Found::default();
+    // Largest first, the path deciding among equal changes, and the order
+    // the walk found them in among equal paths. The two roots are one path,
+    // two scans of one tree, and then the paths below it order the rows as
+    // the whole paths do.
+    let whole = old.root_path().as_os_str() != new.root_path().as_os_str();
+    let mut found = Found {
+        best: Best::new(q.limit.unwrap_or(usize::MAX), false),
+        whole,
+        totals: DiffTotals::default(),
+    };
     if !old.is_empty() && !new.is_empty() {
         walk(old, new, q, &mut found);
     }
     let mut totals = found.totals;
     totals.net_bytes = signed(size_of(new, 0, q.size)) - signed(size_of(old, 0, q.size));
-    // Largest first, the path deciding among equal changes. The two roots
-    // are one path, two scans of one tree, and then the paths below it
-    // order the rows as the whole paths do.
-    let roots = (old.root_path(), new.root_path());
-    let one_root = roots.0.as_os_str() == roots.1.as_os_str();
-    let whole = |(rel, c): &(Box<[u8]>, Change)| {
-        let root = if c.what == What::Removed {
-            roots.0
-        } else {
-            roots.1
-        };
-        joined(root, rel)
-    };
-    let mut changes = found.changes;
-    changes.sort_by(|a, b| {
-        b.1.delta().abs().cmp(&a.1.delta().abs()).then_with(|| {
-            if one_root {
-                a.0.cmp(&b.0)
-            } else {
-                whole(a).cmp(&whole(b))
-            }
-        })
-    });
-    let total_count = changes.len() as u64;
-    if let Some(limit) = q.limit {
-        changes.truncate(limit);
-    }
+    let total_count = found.best.offered();
+    let changes: Vec<(Box<[u8]>, Change)> = found
+        .best
+        .into_sorted()
+        .into_iter()
+        .map(|(path, change)| (path.into_boxed_slice(), change))
+        .collect();
     let rows = DiffRows {
         truncated: remain(0, changes.len(), total_count),
         total_count,
         changes,
+        whole,
     };
     (rows, totals)
 }
 
 /// What the walk has found so far.
-#[derive(Debug, Default)]
 struct Found {
-    /// Each change, with its path relative to its scan's root.
-    changes: Vec<(Box<[u8]>, Change)>,
+    /// The changes ranked first so far, largest first, each with its path.
+    best: Best<i128, Vec<u8>, Change>,
+    /// Whether the paths are whole, the two scans' roots differing; else
+    /// relative to the roots.
+    whole: bool,
     totals: DiffTotals,
 }
 
@@ -291,11 +289,19 @@ fn children(view: &(impl TreeView + ?Sized), dir: u32) -> (Named, Named) {
 
 impl Found {
     /// Notes `change`, of an entry of `view` (the old scan for `removed`,
-    /// else the new), with its path below the root, which every change
-    /// shares.
+    /// else the new): its path is spelled only if it ranks among the
+    /// first `--limit` so far.
     fn push(&mut self, view: &(impl TreeView + ?Sized), change: Change) {
-        let path = rel_path(view, change.id).into_boxed_slice();
-        self.changes.push((path, change));
+        let (id, whole) = (change.id, self.whole);
+        let seq = self.best.offered();
+        self.best.offer(-change.delta().abs(), seq, change, || {
+            let rel = rel_path(view, id);
+            if whole {
+                joined(view.root_path(), &rel)
+            } else {
+                rel
+            }
+        });
     }
 
     /// `id` of `old`, removed; a row when `report`.

@@ -26,6 +26,7 @@
 //! it.
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::ffi::OsStr;
@@ -36,7 +37,7 @@ use duscope_walk::glob::Set;
 use globset::Glob;
 
 use super::{
-    After, Filters, Page, SizeKind, SortKey, TreeView, failed, next_after, pct, ranked_after,
+    After, Best, Filters, Page, SizeKind, SortKey, TreeView, failed, next_after, pct, ranked_after,
     remain, timegrammar::iso8601,
 };
 use crate::envelope::{CacheEntry, ProjectEntry, name_fields, path_fields};
@@ -90,12 +91,11 @@ impl std::fmt::Debug for CachesQuery<'_> {
     }
 }
 
-/// A cache found: the rule that names it, and its project.
+/// A cache found: the rule that names it, and its project. Its path, and
+/// its project's, are spelled for its row alone ([`spelled`]).
 #[derive(Debug, Clone)]
 struct Found {
     id: u32,
-    /// Its absolute path.
-    path: Vec<u8>,
     rule: String,
     regenerable_by: &'static str,
     project: Option<Project>,
@@ -108,12 +108,53 @@ struct Found {
 }
 
 /// The directory holding a cache's marker.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Project {
-    /// Its absolute path.
-    path: Vec<u8>,
-    /// Its id, when the view holds it.
-    id: Option<u32>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Project {
+    /// The root's ancestor with this many components ([`Above`]).
+    Above(usize),
+    /// The directory of the view with this id.
+    Inside(u32),
+}
+
+impl Project {
+    /// Its absolute path, as the pass spells it.
+    fn path(self, view: &(impl TreeView + ?Sized)) -> Vec<u8> {
+        match self {
+            Project::Above(k) => {
+                let mut dirs: Vec<&Path> = view.root_path().ancestors().skip(1).collect();
+                dirs.reverse();
+                dirs.get(k)
+                    .map_or_else(Vec::new, |d| d.as_os_str().as_bytes().to_vec())
+            }
+            Project::Inside(id) => spelled(view, id),
+        }
+    }
+}
+
+/// The absolute path of directory `id` of `view` as the pass spells it
+/// ([`Open::enter`]): the root's path, then each name below it, after a
+/// `/` unless the path so far ends in one.
+fn spelled(view: &(impl TreeView + ?Sized), id: u32) -> Vec<u8> {
+    let mut names = Vec::new();
+    let mut at = id;
+    while at != 0 {
+        names.push(view.name(at));
+        let parent = view.node(at).parent;
+        // A parent at or after its child is a damaged row, which the
+        // view has reported; the climb ends there.
+        if parent >= at {
+            break;
+        }
+        at = parent;
+    }
+    let mut path = view.root_path().as_os_str().as_bytes().to_vec();
+    for name in names.iter().rev() {
+        if path.last() != Some(&b'/') {
+            path.push(b'/');
+        }
+        path.extend_from_slice(name);
+    }
+    path
 }
 
 /// `caches`' rows, ranked and not yet built: the caches listed, in order,
@@ -152,15 +193,16 @@ impl CacheRows {
         let f = &self.caches[at];
         let node = view.node(f.id);
         let (name, name_raw) = name_fields(&view.name(f.id));
-        let project = f.project.as_ref().map(|p| p.path.clone());
-        let (path, path_raw) = path_fields(&f.path);
+        let project = f.project.map(|p| p.path(view));
+        let path_bytes = spelled(view, f.id);
+        let (path, path_raw) = path_fields(&path_bytes);
         let (project_root, project_root_raw) = project
             .as_deref()
             .map(path_fields)
             .map_or((None, None), |(p, raw)| (Some(p), raw));
         CacheEntry {
             path,
-            path_bytes: f.path.clone(),
+            path_bytes,
             name,
             name_raw,
             rule: f.rule.clone(),
@@ -240,8 +282,20 @@ struct Group {
     allocated: u64,
     apparent: u64,
     newest_ns: i64,
-    /// Each cache's size and path.
-    caches: Vec<(u64, Vec<u8>)>,
+    /// Each cache's size and id.
+    caches: Vec<(u64, u32)>,
+}
+
+/// A project as its row lists it.
+#[derive(Debug, Clone)]
+struct Listed {
+    allocated: u64,
+    apparent: u64,
+    newest_ns: i64,
+    /// How many caches it holds.
+    count: u64,
+    /// The paths of the largest, largest first ([`PROJECT_CACHES`]).
+    largest: Vec<Vec<u8>>,
 }
 
 /// `caches --by-project`'s rows, ranked and not yet built: each project
@@ -257,7 +311,7 @@ pub struct ProjectRows {
     pub truncated: bool,
     /// The projects listed, in order: each one's path (`None` for the
     /// caches no marker confirms) and caches.
-    projects: Vec<(Option<Vec<u8>>, Group)>,
+    projects: Vec<(Option<Vec<u8>>, Listed)>,
 }
 
 impl ProjectRows {
@@ -283,13 +337,12 @@ impl ProjectRows {
             path_bytes: project.clone().unwrap_or_default(),
             allocated_bytes: group.allocated,
             apparent_bytes: group.apparent,
-            cache_count: group.caches.len() as u64,
+            cache_count: group.count,
             max_mtime: iso8601(group.newest_ns),
             caches: group
-                .caches
+                .largest
                 .iter()
-                .take(PROJECT_CACHES)
-                .map(|(_, p)| String::from_utf8_lossy(p).into_owned())
+                .map(|p| String::from_utf8_lossy(p).into_owned())
                 .collect(),
             project_root_raw,
         }
@@ -336,44 +389,66 @@ pub fn project_rows(view: &(impl TreeView + ?Sized), q: &CachesQuery<'_>) -> Pro
         group.allocated += node.allocated;
         group.apparent += node.apparent;
         group.newest_ns = group.newest_ns.max(node.max_mtime_ns);
-        group.caches.push((node.size(q.size), f.path));
+        group.caches.push((node.size(q.size), f.id));
     }
     let size = |g: &Group| match q.size {
         SizeKind::Allocated => g.allocated,
         SizeKind::Apparent => g.apparent,
     };
-    let mut rows: Vec<(Option<Vec<u8>>, Group)> = groups
-        .into_iter()
-        .map(|(project, mut group)| {
-            // The project's newest time is recursive over the project
-            // where the view holds it, else over its caches.
-            if let Some(id) = project.as_ref().and_then(|p| p.id) {
-                group.newest_ns = group.newest_ns.max(view.node(id).max_mtime_ns);
-            }
-            group
-                .caches
-                .sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            (project.map(|p| p.path), group)
-        })
-        .filter(|(_, group)| size(group) >= q.min_size)
-        .collect();
-    rows.sort_by(|(pa, a), (pb, b)| {
-        let order = match q.sort {
-            SortKey::Size => size(b).cmp(&size(a)),
-            SortKey::Count => b.caches.len().cmp(&a.caches.len()),
-            SortKey::Mtime => b.newest_ns.cmp(&a.newest_ns),
-            SortKey::Path => pa.cmp(pb),
+    // By the key, then the project's path, spelled only for a project that
+    // ranks among the first `--limit` so far; then as the groups' map
+    // orders projects of one path: the caches no marker confirms, and the
+    // directories above the root, before the directories of the view by id.
+    let paths_reversed = q.reverse && q.sort == SortKey::Path;
+    let mut best = Best::new(q.limit.unwrap_or(usize::MAX), paths_reversed);
+    for (project, mut group) in groups {
+        // The project's newest time is recursive over the project where
+        // the view holds it, else over its caches.
+        if let Some(Project::Inside(id)) = project {
+            group.newest_ns = group.newest_ns.max(view.node(id).max_mtime_ns);
+        }
+        if size(&group) < q.min_size {
+            continue;
+        }
+        let value = match q.sort {
+            SortKey::Size => -i128::from(size(&group)),
+            SortKey::Count => -(group.caches.len() as i128),
+            SortKey::Mtime => -i128::from(group.newest_ns),
+            SortKey::Path => 0,
         };
-        if q.reverse { order.reverse() } else { order }.then_with(|| pa.cmp(pb))
-    });
-    let total_count = rows.len() as u64;
-    if let Some(limit) = q.limit {
-        rows.truncate(limit);
+        let value = if q.reverse { -value } else { value };
+        let seq = match project {
+            Some(Project::Inside(id)) => u64::from(id) + 1,
+            _ => 0,
+        };
+        best.offer(value, seq, group, || project.map(|p| p.path(view)));
     }
+    let total_count = best.offered();
+    let projects: Vec<(Option<Vec<u8>>, Listed)> = best
+        .into_sorted()
+        .into_iter()
+        .map(|(path, group)| (path, listed(view, &group)))
+        .collect();
     ProjectRows {
-        truncated: remain(0, rows.len(), total_count),
+        truncated: remain(0, projects.len(), total_count),
         total_count,
-        projects: rows,
+        projects,
+    }
+}
+
+/// `group` as its row lists it: its largest caches, path among equals,
+/// each path spelled only if it ranks among the first so far.
+fn listed(view: &(impl TreeView + ?Sized), group: &Group) -> Listed {
+    let mut largest = Best::new(PROJECT_CACHES, false);
+    for (seq, &(bytes, id)) in (0u64..).zip(&group.caches) {
+        largest.offer(Reverse(bytes), seq, (), || spelled(view, id));
+    }
+    Listed {
+        allocated: group.allocated,
+        apparent: group.apparent,
+        newest_ns: group.newest_ns,
+        count: group.caches.len() as u64,
+        largest: largest.into_sorted().into_iter().map(|(p, ())| p).collect(),
     }
 }
 
@@ -877,7 +952,6 @@ impl Judge<'_> {
         };
         let found = |rule: &crate::rules::CacheRule, project, confirmed| Found {
             id: dir.id,
-            path: path.to_vec(),
             rule: rule.name.clone().unwrap_or_else(|| TAG_RULE.to_owned()),
             regenerable_by: rule.regenerable_by.as_str(),
             project,
@@ -887,21 +961,11 @@ impl Judge<'_> {
             dropped: false,
         };
         if let Some((rule, at)) = self.q.caches.taking(&components, holds, holds_tag) {
-            let project = at.map(|k| match k.checked_sub(root_len) {
-                Some(j) => Project {
-                    path: outer
-                        .get(j)
-                        .map_or_else(Vec::new, |o| path[..o.len].to_vec()),
-                    id: outer.get(j).map(|o| o.id),
-                },
-                None => Project {
-                    path: self
-                        .above
-                        .dirs
-                        .get(k)
-                        .map_or_else(Vec::new, |d| d.as_os_str().as_bytes().to_vec()),
-                    id: None,
-                },
+            // The marker's directory is one the rule asked of: open above
+            // this one, or above the root.
+            let project = at.and_then(|k| match k.checked_sub(root_len) {
+                Some(j) => outer.get(j).map(|o| Project::Inside(o.id)),
+                None => Some(Project::Above(k)),
             });
             return Some(found(rule, project, true));
         }

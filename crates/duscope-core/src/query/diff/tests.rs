@@ -9,9 +9,8 @@ use proptest::prelude::*;
 use super::{DEFAULT_MIN_DELTA, DiffQuery, diff};
 use crate::arena::Arena;
 use crate::envelope::{DiffEntry, DiffTotals};
-use crate::index::{Index, ScanId, index_path};
 use crate::query::tests::{
-    Beside, DEEP, DEEP_GROWTH, DEEP_SCANS, chain, grown, in_a_child, measurable,
+    Beside, DEEP, DEEP_GROWTH, DEEP_SCANS, chains, grown, in_a_child, measurable, opened,
 };
 use crate::query::{ArenaView, Page, SizeKind, Subtree};
 use crate::rollup::{RollUp, roll_up};
@@ -207,10 +206,10 @@ fn p2_qry_06_roots_that_are_files_compare_as_files() {
     assert_eq!(page.entries[0].delta_bytes, 2 * DELTA_MIB);
 }
 
-/// P5-SEC-19: `diff --limit 5` of two scans of a chain of 600
+/// P5-SEC-19: `diff --limit 5` of two scans of a chain of 800
 /// directories of 200-byte names, between which every level gained an
 /// empty file, holds the paths of the five rows it lists, not one for each
-/// of the 601 changes it found: measured from outside, in a child process.
+/// of the 801 changes it found: measured from outside, in a child process.
 #[test]
 fn p5_sec_19_diff_holds_the_paths_of_the_rows_it_lists() {
     if !measurable() {
@@ -218,8 +217,8 @@ fn p5_sec_19_diff_holds_the_paths_of_the_rows_it_lists() {
     }
     let env = TestEnv::new();
     let scans = env.tmp_dir().join("scans");
-    chain(&scans.join("old"), DEEP.0, DEEP.1, Beside::Nothing);
-    chain(&scans.join("new"), DEEP.0, DEEP.1, Beside::File);
+    chains(&scans.join("old"), Beside::Nothing);
+    chains(&scans.join("new"), Beside::File);
     in_a_child(
         &env,
         "query::diff::tests::p5_sec_19_diff_in_a_child_process",
@@ -234,13 +233,13 @@ fn p5_sec_19_diff_in_a_child_process() {
     let Some(scans) = std::env::var_os(DEEP_SCANS).map(PathBuf::from) else {
         return;
     };
-    let id = ScanId::new(b"chain", 1, [0; 8]);
-    let old = Index::open(&index_path(&scans.join("old"), &id)).unwrap();
-    let new = Index::open(&index_path(&scans.join("new"), &id)).unwrap();
     let q = DiffQuery {
         limit: Some(5),
         ..query()
     };
+    let (old, new) = (scans.join("old"), scans.join("new"));
+    diff(&opened(&old, "warm"), &opened(&new, "warm"), &q);
+    let (old, new) = (opened(&old, "deep"), opened(&new, "deep"));
     let ((page, totals), grew) = grown(|| diff(&old, &new, &q));
     assert_eq!(page.total_count, u64::from(DEEP.0) + 1);
     assert_eq!(page.entries.len(), 5);
@@ -248,6 +247,7 @@ fn p5_sec_19_diff_in_a_child_process() {
     // Equal changes by path: the deepest file first.
     let deepest = "/t".len() + usize::try_from(DEEP.0).unwrap() * (DEEP.1 + 1) + 2;
     assert_eq!(page.entries[0].path.len(), deepest);
+    eprintln!("diff raised the peak by {grew} bytes");
     assert!(grew < DEEP_GROWTH, "diff raised the peak by {grew} bytes");
 }
 

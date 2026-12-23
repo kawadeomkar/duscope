@@ -14,7 +14,8 @@ use super::{CachesQuery, Entries, caches, looked_for, projects, rule_markers};
 use crate::arena::Arena;
 use crate::index::{Index, IndexWriter, ScanId, ScanMeta, index_path};
 use crate::query::tests::{
-    Beside, CHAIN_ROOT, DEEP, DEEP_GROWTH, DEEP_SCANS, chain, grown, in_a_child, measurable,
+    Beside, CHAIN_ROOT, DEEP, DEEP_GROWTH, DEEP_SCANS, chains, grown, in_a_child, measurable,
+    opened,
 };
 use crate::query::{ArenaView, Filters, SizeKind, SortKey, Subtree, TreeView};
 use crate::rollup::{RollUp, roll_up};
@@ -1004,9 +1005,9 @@ fn p5_cli_01_a_cache_under_a_non_utf8_directory_carries_path_raw() {
 }
 
 /// P5-SEC-19: `caches` and `caches --by-project`, `--limit 5`, of a
-/// chain of 600 directories of 200-byte names, each the project of a
+/// chain of 800 directories of 200-byte names, each the project of a
 /// `node_modules` of one byte beside a `package.json`, hold the paths of
-/// the rows they list, not two for each of the 601 caches they find:
+/// the rows they list, not two for each of the 801 caches they find:
 /// measured from outside, in a child process.
 #[test]
 fn p5_sec_19_caches_hold_the_paths_of_the_rows_they_list() {
@@ -1015,7 +1016,7 @@ fn p5_sec_19_caches_hold_the_paths_of_the_rows_they_list() {
     }
     let env = TestEnv::new();
     let scans = env.tmp_dir().join("scans");
-    chain(&scans, DEEP.0, DEEP.1, Beside::Cache);
+    chains(&scans, Beside::Cache);
     in_a_child(
         &env,
         "query::caches::tests::p5_sec_19_caches_in_a_child_process",
@@ -1030,7 +1031,6 @@ fn p5_sec_19_caches_in_a_child_process() {
     let Some(scans) = std::env::var_os(DEEP_SCANS).map(PathBuf::from) else {
         return;
     };
-    let index = Index::open(&index_path(&scans, &ScanId::new(b"chain", 1, [0; 8]))).unwrap();
     let vendored = Caches::vendored();
     let q = CachesQuery {
         limit: Some(5),
@@ -1044,13 +1044,16 @@ fn p5_sec_19_caches_in_a_child_process() {
         limit: Some(5),
         ..by_path
     };
-    let ((each, by_path, grouped), grew) = grown(|| {
+    let run = |index: &Index| {
         (
-            caches(&index, &q),
-            caches(&index, &by_path),
-            projects(&index, &q),
+            caches(index, &q),
+            caches(index, &by_path),
+            projects(index, &q),
         )
-    });
+    };
+    run(&opened(&scans, "warm"));
+    let deep = opened(&scans, "deep");
+    let ((each, by_path, grouped), grew) = grown(|| run(&deep));
     let levels = u64::from(DEEP.0) + 1;
     let deep = CHAIN_ROOT.len() + usize::try_from(DEEP.0).unwrap() * (DEEP.1 + 1);
     // Equal sizes by path: the deepest first.
@@ -1071,6 +1074,7 @@ fn p5_sec_19_caches_in_a_child_process() {
         grouped.entries[1].caches,
         [format!("{CHAIN_ROOT}/{}/node_modules", "d".repeat(DEEP.1))]
     );
+    eprintln!("caches raised the peak by {grew} bytes");
     assert!(grew < DEEP_GROWTH, "caches raised the peak by {grew} bytes");
 }
 
