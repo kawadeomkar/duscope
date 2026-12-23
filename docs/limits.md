@@ -147,7 +147,8 @@ checks:
   event ids went back or wrapped, the volume was mounted again since, the
   history was not read to its end within 30 seconds under `--incremental`
   (each place the scan entered a volume has its own 30 seconds), the scan
-  followed symbolic links, or the scan entered its root's volume at more than
+  followed symbolic links, the mount table could not be read, or the scan
+  entered its root's volume at more than
   64 directories, or its volumes at more than 256 in all, the most whose
   histories are replayed (a volume below the root past 64 is read whole).
 - `events_dropped`: FSEvents dropped events since the scan.
@@ -184,6 +185,18 @@ been renamed away and back, and the rescan reads the whole tree. The cost: a
 tree is read whole where any two directories next to each other on that path
 both changed since the scan, as the root and its parent, or a project
 directory and the home directory it is in, often do.
+
+Mounting a volume on a directory, or unmounting one, changes no directory the
+history records: the directory it covers keeps its times, and so does the one
+that holds it. So an incremental rescan reads the system's mount table once,
+before it plans, and reads whole each mount point below the root where the
+saved scan did not hold the volume mounted there now (one mounted since, on a
+directory the scan read), and each place below the root where the scan crossed
+onto a volume no longer mounted. The cost: a mount the scan held where it is
+costs nothing; one it cannot tell from a change costs its parent's listing and
+the volume's read at each rescan: a bind mount of the root's own filesystem
+below the root, and two mounts stacked on one directory, of which the table
+does not say which is seen.
 
 FSEvents records a change to a file's contents when the file is closed, not as
 it is written, so a file that grows while its writer holds it open (a virtual

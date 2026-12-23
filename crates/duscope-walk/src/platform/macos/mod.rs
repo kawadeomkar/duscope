@@ -17,8 +17,8 @@ mod volume;
 
 pub(super) use stat::from_stat;
 pub(super) use volume::{
-    fd_path, full_disk_access_missing, host_app, mount_info, mount_point_under, of as volume,
-    reaches,
+    fd_path, full_disk_access_missing, host_app, mount_info, mount_point_under, mounts,
+    of as volume, reaches,
 };
 
 use std::cell::RefCell;
@@ -38,8 +38,8 @@ use ffi::AttrBuf;
 use crate::platform::fallback::FallbackProvider;
 use crate::platform::posix;
 use crate::{
-    Boundary, DirHandle, Entry, Flush, NameRef, Provider, STREAM_CHUNK, ScanError, Skip,
-    VolumeInfo, WalkOptions,
+    Boundary, DirHandle, Entry, Flush, MountPoint, NameRef, Provider, STREAM_CHUNK, ScanError,
+    Skip, VolumeInfo, WalkOptions,
 };
 
 thread_local! {
@@ -472,6 +472,12 @@ impl Provider for MacProvider {
 
     fn mount_info(&self, path: &Path, dev: u64) -> io::Result<VolumeInfo> {
         volume::mount_info(path, dev)
+    }
+
+    /// The kernel's record of its mounts, read without asking any volume
+    /// ([`volume::mounts`]).
+    fn mounts(&self, dir: &Path) -> io::Result<Vec<MountPoint>> {
+        volume::mounts(dir)
     }
 
     fn root(&self, path: &Path, opts: &WalkOptions) -> io::Result<Entry> {

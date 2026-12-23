@@ -48,8 +48,8 @@ use crossbeam_utils::CachePadded;
 
 pub use counters::{WalkPhases, WorkerCounts};
 pub use entry::{
-    Boundary, DirId, Entry, EntryStat, Extents, Flags, FsEventsMark, FullAttrs, Kind, NameRef,
-    Normalization, ScanEvent, Share, Skip, VolumeClass, VolumeInfo,
+    Boundary, DirId, Entry, EntryStat, Extents, Flags, FsEventsMark, FullAttrs, Kind, MountPoint,
+    NameRef, Normalization, ScanEvent, Share, Skip, VolumeClass, VolumeInfo,
 };
 pub use errors::{FsEventsError, RemoveError, ScanError, TrashError, WalkError};
 pub use excludes::{
@@ -208,6 +208,26 @@ pub trait Provider: Send + Sync {
     fn mount_info(&self, path: &Path, dev: u64) -> io::Result<VolumeInfo> {
         let _ = dev;
         self.volume(path)
+    }
+
+    /// Every mount the system's mount table lists, read once, without
+    /// asking any mounted filesystem: a mount below `dir` once for each path
+    /// it has there, spelled as `dir` is (on macOS a directory of the Data
+    /// volume has one through a firmlink and one under the volume's mount
+    /// point, and the table records a mount by the one it was mounted at),
+    /// any other as the table spells it. A stack of mounts on one point is
+    /// listed once for each. Mounting a volume changes no directory a
+    /// change history records, so an incremental rescan compares the mounts
+    /// below its root with the volumes its saved scan entered. A provider
+    /// that wraps another forwards it. The default, for one that reads no
+    /// mount table, fails with `ErrorKind::Unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// The error of reading the table.
+    fn mounts(&self, dir: &Path) -> io::Result<Vec<MountPoint>> {
+        let _ = dir;
+        Err(io::ErrorKind::Unsupported.into())
     }
 
     /// The entry of the walk root itself, not following a final symlink. Its

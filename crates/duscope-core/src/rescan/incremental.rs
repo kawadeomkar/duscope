@@ -67,8 +67,8 @@ use std::time::{Duration, Instant};
 use duscope_walk::fsevents::{self, REPLAY_TIMEOUT, Replay};
 use duscope_walk::{
     Attrs, Boundary, DirHandle, DirId, Entry, Flags, Flush, FsEventsError, FsEventsMark, FullAttrs,
-    Kind, NameRef, Provider, ScanError, ScanEvent, Share, Skip, VolumeClass, VolumeInfo, WalkError,
-    WalkOptions, WalkSummary, stamp_dirs,
+    Kind, MountPoint, NameRef, Provider, ScanError, ScanEvent, Share, Skip, VolumeClass,
+    VolumeInfo, WalkError, WalkOptions, WalkSummary, stamp_dirs,
 };
 use rusqlite::{Connection, Row, Statement};
 
@@ -515,6 +515,9 @@ pub fn plan(
         );
         changes.whole = true;
     }
+    if !changes.whole {
+        mounts_now(provider, &saved, &root, &mut changes)?;
+    }
     let reported = changes.count(&saved);
     let total = saved.dirs.len().max(1);
     if reported.saturating_mul(100) > total.saturating_mul(MOST_CHANGED_PERCENT) {
@@ -914,6 +917,109 @@ fn lost(replayed: &Replay, under: &Path, bound: Option<Duration>) -> Option<(Fal
         return Some((Fallback::HistoryGone, detail));
     }
     None
+}
+
+/// Mounting a volume, or unmounting one, changes no directory of the volume
+/// that holds the mount point: the history reports nothing, and the mount
+/// point's parent, its times unchanged, would be taken from the saved scan
+/// with what the scan found there. The mount table, read once through
+/// `provider`, shows where the saved scan cannot speak for what is mounted
+/// now ([`mounted`]). A provider that reads no table leaves the history
+/// alone; one whose table cannot be read stops the plan, as a history that
+/// cannot be read does.
+fn mounts_now(
+    provider: &dyn Provider,
+    saved: &Saved,
+    root: &Path,
+    changes: &mut Changes,
+) -> Result<(), Stop> {
+    match provider.mounts(root) {
+        Ok(mounts) => {
+            mounted(saved, root, &mounts, changes);
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => Ok(()),
+        Err(e) => Err(Stop::fallback(
+            Fallback::HistoryGone,
+            format!("the mount table cannot be read, so the history cannot narrow the rescan: {e}"),
+        )),
+    }
+}
+
+/// Marks for reading what the mount table, `mounts`, shows the saved scan
+/// cannot speak for below `root`, as a full walk would read it now:
+///
+/// - each mount point whose parent the scan read, unless the scan held it
+///   as the boundary of a volume on the device mounted there now, read
+///   without error (entered or not: the options are unchanged, and the walk
+///   decides the same way): the scan holds it as an ordinary directory
+///   (mounted on since, or a bind mount of the same filesystem, whose
+///   device does not change), on another device, unread, or not at all; or
+///   the table lists a stack of mounts there, of which only the top one is
+///   seen and the table does not say which. The point is read whole, by its
+///   path, and its parent with it, whose listing finds the boundary as a
+///   full walk's does, entering the volume or not by the walk's rules. A
+///   mount below a directory the scan did not read is reached as that
+///   directory is, or not at all;
+/// - each place below the root where the scan crossed onto a volume whose
+///   device the table no longer lists, unmounted since: it is read whole,
+///   by its id, so the directory the volume covered is read as it is now.
+///   A history replayed there finds another device and asks the same; the
+///   table answers without one, and for a volume the scan did not enter,
+///   whose history no one replays. A device number given since to another
+///   mount is left to that check.
+///
+/// The table lists a handful of mounts; the places where the scan crossed
+/// onto a volume that went are found in one pass over the saved
+/// directories, and no path is built for them.
+fn mounted(saved: &Saved, root: &Path, mounts: &[MountPoint], changes: &mut Changes) {
+    let mut points: HashMap<Vec<u8>, Vec<u64>> = HashMap::new();
+    for mount in mounts {
+        if let Some(rel) = relative(root, &mount.path).filter(|rel| !rel.is_empty()) {
+            points.entry(rel).or_default().push(mount.dev);
+        }
+    }
+    for (rel, devs) in points {
+        let (parent, name) = match rel.iter().rposition(|&c| c == b'/') {
+            Some(slash) => (&rel[..slash], &rel[slash + 1..]),
+            None => (&b""[..], &rel[..]),
+        };
+        let Some(parent) = saved.at(parent).filter(|dir| saved.entered(dir)) else {
+            continue;
+        };
+        let held = saved.child(parent.id, name).is_some_and(|dir| {
+            saved.crossing(dir) && dir.errors.is_none() && devs.iter().all(|&dev| dev == dir.dev)
+        });
+        if !held {
+            log::info!(
+                "{}: read whole: the saved scan did not hold the volume mounted there now",
+                absolute(root, &rel).display()
+            );
+            changes.deep.insert(rel);
+        }
+    }
+    let listed: HashSet<u64> = mounts.iter().map(|mount| mount.dev).collect();
+    let root_dev = saved.dirs.first().map(|dir| dir.dev);
+    let gone: HashSet<u64> = saved
+        .volumes
+        .iter()
+        .map(|volume| volume.dev)
+        .filter(|&dev| Some(dev) != root_dev && !listed.contains(&dev))
+        .collect();
+    if gone.is_empty() {
+        return;
+    }
+    let mut points = 0usize;
+    for dir in &saved.dirs {
+        if gone.contains(&dir.dev) && saved.crossing(dir) {
+            changes.deep_saved.insert(dir.id);
+            points += 1;
+        }
+    }
+    log::info!(
+        "read whole: {points} directories where the saved scan crossed onto a volume that is no \
+         longer mounted"
+    );
 }
 
 /// Where two directories next to each other on the root's path both moved
@@ -1762,6 +1868,10 @@ impl Provider for Pruning<'_> {
 
     fn mount_info(&self, path: &Path, dev: u64) -> io::Result<VolumeInfo> {
         self.inner.mount_info(path, dev)
+    }
+
+    fn mounts(&self, dir: &Path) -> io::Result<Vec<MountPoint>> {
+        self.inner.mounts(dir)
     }
 
     fn root(&self, path: &Path, opts: &WalkOptions) -> io::Result<Entry> {
