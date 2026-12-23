@@ -928,3 +928,89 @@ fn p5_core_18_a_root_saved_with_dot_components_opens_as_its_directory() {
         assert_eq!(envelope["entries"][0]["quick_check"], "ok", "{case}");
     }
 }
+
+/// A saved scan says `index_version` 2.2, and its excluded directory
+/// counts nothing in its totals. A copy whose excluded directory counts its
+/// own size in its totals and every total above it, as v0.4.0 wrote them,
+/// is `index_corrupt`, exit 5, for `scans --check` and for `clean`'s plan
+/// of the folder that holds it. The same copy marked 2.1, as v0.4.0 marked
+/// it, opens and passes `scans --check`, and `clean` prices the folder as
+/// from the saved scan.
+#[test]
+fn p5_core_18_a_saved_scans_excluded_totals_are_held_to_its_index_version() {
+    let env = TestEnv::new();
+    let root = tree_root(&env);
+    fs::create_dir_all(root.join("app/cache")).unwrap();
+    fs::write(root.join("app/main.rs"), [7; 3000]).unwrap();
+    fs::write(root.join("app/cache/blob.bin"), vec![7; 9000]).unwrap();
+    let out = env
+        .cmd()
+        .args(["scan", root.to_str().unwrap(), "--exclude", "app/cache"])
+        .args(["--save", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let scan: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let id = scan["scan"]["id"].as_str().unwrap().to_owned();
+    let (code, listed) = answer(&env, &env.index_dir(), &["scans"]);
+    assert_eq!(code, Some(0), "{listed}");
+    assert_eq!(listed["entries"][0]["index_version"], "2.2", "{listed}");
+    let counts_its_own = "UPDATE dirs SET cum_apparent = cum_apparent + e.apparent, \
+         cum_allocated = cum_allocated + e.allocated, \
+         cum_du_compatible = cum_du_compatible + e.allocated \
+         FROM (SELECT id, apparent, allocated FROM dirs WHERE flags & 3072 != 0) AS e \
+         WHERE dirs.id <= e.id AND dirs.last_id >= e.id;";
+    let as_2_2 = broken_ids(
+        &env,
+        &id,
+        "as-2-2",
+        counts_its_own,
+        &[(1, "app"), (3, "cache")],
+    );
+    let as_2_1 = broken_ids(
+        &env,
+        &id,
+        "as-2-1",
+        &format!(
+            "{counts_its_own} UPDATE scan_meta SET value = '2.1' WHERE key = 'index_version';"
+        ),
+        &[(1, "app"), (3, "cache")],
+    );
+    let (excluded, own): (u32, i64) = copy(&env, &id, &env.tmp_dir().join("read"))
+        .query_row(
+            "SELECT id, apparent FROM dirs WHERE flags & 3072 != 0",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(own > 0, "{own}");
+    let reported = format!(
+        "dirs row {excluded}: its cum_apparent {own} is not what the rows of its subtree make, \
+         0: an excluded directory counts nothing in a file of index_version 2.2 or later"
+    );
+    let app = root.join("app");
+    let app = app.to_str().unwrap();
+    for args in [
+        &["scans", "--check", &id][..],
+        &["clean", app, "--scan", &id],
+    ] {
+        let message = corrupt_message(&env, &as_2_2, "as-2-2", args);
+        assert!(message.ends_with(&reported), "{args:?}: {message}");
+    }
+    let (code, envelope) = answer(&env, &as_2_1, &["scans", "--check", &id]);
+    assert_eq!(code, Some(0), "{envelope}");
+    assert_eq!(envelope["entries"][0]["quick_check"], "ok");
+    let (code, envelope) = answer(&env, &as_2_1, &["summary", "--scan", &id]);
+    assert_eq!(code, Some(0), "{envelope}");
+    let plan = |dir: &Path| {
+        let (code, envelope) = answer(&env, dir, &["clean", app, "--scan", &id]);
+        assert_eq!(code, Some(1), "{envelope}");
+        assert_eq!(envelope["error"]["code"], "confirmation_required");
+        envelope["result"]["plan"].clone()
+    };
+    assert_eq!(plan(&as_2_1), plan(&env.index_dir()));
+}

@@ -2723,7 +2723,7 @@ fn p5_core_18_a_plan_prices_an_earlier_releases_excluded_directories_alike() {
         ..WalkOptions::default()
     };
     // The scan saved under `name`, rolled up as this release does or, with
-    // `as_before`, as earlier releases did.
+    // `as_before`, as earlier releases did and marked 2.1, as they marked it.
     let saved = |name: &str, as_before: bool| {
         let mut arena = Arena::new(Attrs::Basic);
         walk(&top, &opts, |e| arena.push(e).unwrap()).unwrap();
@@ -2738,7 +2738,11 @@ fn p5_core_18_a_plan_prices_an_earlier_releases_excluded_directories_alike() {
         let dir = env.tmp_dir().join(name);
         fs::create_dir_all(&dir).unwrap();
         IndexWriter::write(&arena, &rollup, &meta, &dir).unwrap();
-        Index::open(&index_path(&dir, &meta.scan_id)).unwrap()
+        let file = index_path(&dir, &meta.scan_id);
+        if as_before {
+            crate::index::writer::totals::marked(&file, "2.1");
+        }
+        Index::open(&file).unwrap()
     };
     let caches = Caches::vendored();
     let q = query(&caches);
@@ -2780,7 +2784,12 @@ fn p5_core_18_a_plan_prices_an_earlier_releases_excluded_directories_alike() {
     assert_eq!(figures(&now), want);
     assert_eq!(figures(&before), want);
     // `app/out`, the later, counts its own size in its totals and every
-    // total above it, where `app/cache` counts nothing.
+    // total above it, where `app/cache` counts nothing, in a file marked
+    // 2.1, as a build before 2.2 marked one that counts nothing.
+    let now = edited(
+        now,
+        "UPDATE scan_meta SET value = '2.1' WHERE key = 'index_version'",
+    );
     let mixed = edited(
         now,
         "UPDATE dirs SET cum_apparent = cum_apparent + e.apparent, \
