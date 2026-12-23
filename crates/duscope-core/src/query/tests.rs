@@ -1454,9 +1454,10 @@ pub(super) fn grown<T>(f: impl FnOnce() -> T) -> (T, u64) {
 pub(super) const DEEP: (u32, usize) = (800, 200);
 
 /// The most a `p5_sec_19` child may raise its peak by: the index's own
-/// caches of what it read, which took 7.8 to 9.2 MB in a debug build on
-/// macOS, and a few of the deepest paths; a path held for each candidate
-/// row takes the 64 MB of the chain's paths, once or twice.
+/// caches of what it read and a few of the deepest paths, which took 7.0
+/// to 10.1 MB in three debug runs of each child on macOS; a path held for
+/// each candidate row takes the 64 MB of the chain's paths, once or
+/// twice (74 to 170 MB with each fix undone).
 pub(super) const DEEP_GROWTH: u64 = 24 << 20;
 
 /// P5-SEC-19: `top --files` and `stale`, ranked by keys that tie (every
