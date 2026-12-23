@@ -127,10 +127,14 @@ upgrade.
   `open -R` with the entry's path, which reveals it and never opens it; on Linux `dbus-send`,
   which asks the file manager (`org.freedesktop.FileManager1`'s `ShowItems`) to show the entry's
   `file://` URI selected in its folder. Neither hands the entry or its folder to an opener, which
-  would start its default application. Where the call fails (on Linux no session bus, no owner of
-  the name or an error reply; on macOS nothing at the path), nothing else is started: the
+  would start its default application. Where the call fails or its program cannot start (on Linux
+  no `dbus-send` installed, no session bus, no owner of the name or an error reply; on macOS
+  `open -R` exiting with any failure, such as nothing at the path), nothing else is started: the
   viewer's key line shows the path of the folder holding the entry, to open by hand, each control
-  character in it as its escape (`\x1b`), as names are shown.
+  character in it as its escape (`\x1b`), as names are shown. A path holding any character but
+  ASCII letters, digits and `/._-+,:@%` is shown in single quotes (`'\''` for a quote, `'\\'` for
+  a backslash), cut from the front inside them where it is longer than the line, so that pasted
+  into a shell it is one word and runs nothing a name in it holds.
   Each untrusted input's memory and time are bounded by a fixed limit or by the size of the tree
   or saved scan it asked about, as [Limits on memory and time](#limits-on-memory-and-time) sets
   out.

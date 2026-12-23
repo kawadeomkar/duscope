@@ -9,9 +9,9 @@
 //! - Elsewhere: the freedesktop file manager interface's `ShowItems`
 //!   (`org.freedesktop.FileManager1`, which Nautilus, Dolphin, Nemo and
 //!   Thunar own), called through `dbus-send`, alone. Where no file manager
-//!   answers (no session bus, no owner of the name, an error reply),
-//!   nothing else is started: the viewer shows the path of the folder that
-//!   holds the entry instead.
+//!   answers (no session bus, no owner of the name, an error reply), or
+//!   `dbus-send` cannot start, nothing else is started: the viewer shows
+//!   the path of the folder that holds the entry instead.
 //!
 //! Both are built on every platform, and `super::reveal_commands` picks one
 //! with `cfg!`, so the command lines of either are built and tested on the
