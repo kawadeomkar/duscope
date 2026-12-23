@@ -619,7 +619,12 @@ fn largest_by_class(
         return Ok(false);
     }
     for (tally, uncharged) in tallies.iter_mut().zip(uncharged) {
-        if tally.largest.len() >= examples || uncharged.is_empty() {
+        // A class the pass filled with files that count bytes has no room
+        // left for an uncharged one; one it left short, or filled partly
+        // with empty files, ranks the uncharged among those, by id.
+        let full =
+            tally.largest.len() >= examples && tally.largest.iter().all(|&(size, _)| size > 0);
+        if full || uncharged.is_empty() {
             continue;
         }
         // The empty files the pass kept, and the uncharged ones, by id.
