@@ -271,10 +271,10 @@ struct Shared<'a> {
     plan_tx: mpsc::Sender<Planned>,
     /// The plans still running, those given up on included.
     planning: Cell<u32>,
-    /// The path `o` asked the file manager to show last, while its command
-    /// lines run, and the thread that runs them, which ends with whether
-    /// one succeeded.
-    revealing: RefCell<Option<(PathBuf, thread::JoinHandle<bool>)>>,
+    /// The path `o` asked the file manager to show last, until its outcome
+    /// is read, and the thread that runs its command lines, which ends with
+    /// whether one succeeded; no thread where none of them could start.
+    revealing: RefCell<Option<(PathBuf, Option<thread::JoinHandle<bool>>)>>,
 }
 
 /// What a rescan has to show for itself.
@@ -613,28 +613,34 @@ fn next_input(shared: &Shared<'_>, root: &Path, landed: &mut Option<Shown>) -> i
 
 /// `o`: the command lines that show `path` in the file manager, started
 /// detached; what they end with is read by [`next_input`]. A press while an
-/// earlier reveal still runs starts nothing.
+/// earlier reveal still runs starts nothing. Where none of them can start
+/// (no `dbus-send` installed, say), nothing showed it, as where no file
+/// manager answers: [`next_input`] says so at once.
+#[allow(clippy::unnecessary_wraps)] // the viewer's opener; a start that failed is answered here
 fn start_reveal(path: &Path, shared: &Shared<'_>) -> io::Result<()> {
-    if let Some(thread) = duscope_tui::open_detached(duscope_walk::reveal_commands(path))? {
-        *shared.revealing.borrow_mut() = Some((path.to_owned(), thread));
+    match duscope_tui::open_detached(duscope_walk::reveal_commands(path)) {
+        Ok(Some(thread)) => *shared.revealing.borrow_mut() = Some((path.to_owned(), Some(thread))),
+        Ok(None) => {}
+        Err(_) => *shared.revealing.borrow_mut() = Some((path.to_owned(), None)),
     }
     Ok(())
 }
 
 /// The path of the reveal that has ended with no command line succeeded
-/// (no file manager answered), forgotten once read; `None` while it runs,
-/// and once one succeeded (forgotten then too).
+/// (no file manager answered, or none could start), forgotten once read;
+/// `None` while it runs, and once one succeeded (forgotten then too).
 fn unanswered(shared: &Shared<'_>) -> Option<PathBuf> {
     let mut revealing = shared.revealing.borrow_mut();
-    if !revealing
+    if revealing
         .as_ref()
-        .is_some_and(|(_, thread)| thread.is_finished())
+        .is_some_and(|(_, thread)| thread.as_ref().is_some_and(|t| !t.is_finished()))
     {
         return None;
     }
     let (path, thread) = revealing.take()?;
     // A thread that panicked showed nothing.
-    (!thread.join().unwrap_or(false)).then_some(path)
+    let shown = thread.is_some_and(|thread| thread.join().unwrap_or(false));
+    (!shown).then_some(path)
 }
 
 /// `D`: the plan of the marks beside the viewer, on a thread of its own, so
