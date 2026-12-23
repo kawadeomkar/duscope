@@ -232,10 +232,11 @@ shows the path either way.
 .TP
 .B o
 Show the selection in the file manager, selected in its folder and never
-opened: Finder on macOS; elsewhere the freedesktop file manager, else
-.B xdg\-open
-on its folder's file:// URI, only when that is a directory as the key
-is pressed.
+opened: Finder on macOS; elsewhere the freedesktop file manager, over
+D\-Bus. Where none answers, nothing else is started, and the key line
+shows the path of the folder holding the selection, to open by hand, until
+the next key: control characters as escapes, and a path longer than the
+line cut from the front, its end shown.
 .TP
 .B d
 Mark the selection for the Trash, or unmark it.
