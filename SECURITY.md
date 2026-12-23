@@ -126,14 +126,20 @@ upgrade.
   the system's file manager to show an entry, when a person presses `o` in the viewer: on macOS
   `open -R` with the entry's path, which reveals it and never opens it; on Linux `dbus-send`
   with the entry's `file://` URI, and, when that call fails, `xdg-open` with the `file://` URI of
-  the folder holding the entry, only if that folder is a directory as the key is pressed and its
-  path holds no `..`, no backslash and no newline at its end, since `xdg-open` opens a file with
-  its default application. `xdg-open` reads that URI, every byte but `/` and the unreserved
-  encoded, back as the folder, where with no desktop it knows it read a bare path line by line,
-  so a newline followed by `file://` named another path; its decoding changes only the two
-  spellings refused. A folder that someone else can replace, such as one in a directory they may
-  write, may be opened as what they put there, at any press and with no timing needed: the folder
-  is checked as the key is pressed, and `xdg-open` and the program it starts find it again later.
+  the folder holding the entry, every byte but `/` and the unreserved encoded. `xdg-open` opens a
+  file with its default application, so it gets the URI only if the folder is a directory as the
+  key is pressed, its path holds no `..`, and that path, and the one its links lead to, are UTF-8
+  with no Unicode noncharacter and hold no backslash and no newline at their end. Those rules are
+  what `xdg-open`, and the program it hands the URI to, need to read it back as the folder: with
+  no desktop it knows, `xdg-open` decodes the URI in the shell, which changes a backslash and
+  newlines at the end, and asks `xdg-mime` for the folder's type, which drops newlines at the end
+  of the path its links lead to (a bare path, which it read line by line, named another path
+  after a newline followed by `file://`); elsewhere it hands the URI on, and Qt's readers
+  (`kde-open`, `qtxdg-mat`) and Python's read each byte that is not UTF-8, and Qt a
+  noncharacter, as U+FFFD. A folder that someone else can replace, such as one in a directory
+  they may write, may be opened as what they put there, at any press and with no timing needed:
+  the folder is checked as the key is pressed, and `xdg-open` and the program it starts find it
+  again later.
   Each untrusted input's memory and time are bounded by a fixed limit or by the size of the tree
   or saved scan it asked about, as [Limits on memory and time](#limits-on-memory-and-time) sets
   out.
