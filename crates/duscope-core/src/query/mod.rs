@@ -1301,7 +1301,7 @@ pub fn ranked(
 
 /// [`ranked`], with `size_of` giving the size [`SortKey::Size`] reads.
 ///
-/// With a limit, the candidates are ranked as they are counted ([`Best`]):
+/// With a limit, the candidates are ranked as they are counted, in a heap:
 /// a candidate's path, which decides among equal keys, is spelled only when
 /// its key ties with the worst of those kept or beats it, and at most
 /// `limit` paths are held, whatever the keys. The rows are those the full
