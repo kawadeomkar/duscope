@@ -13,9 +13,9 @@
 //!   start the name), `xdg-open` on the `file://` URI of the folder that
 //!   holds the entry, which opens that folder, never the entry. Only a
 //!   folder that is a directory when the key is pressed, named without `..`
-//!   and spelled so that `xdg-open` reads its URI back as that folder, is
-//!   handed to `xdg-open`: the folder is the scan's, and may be a file by
-//!   now.
+//!   and spelled, as is the path its links lead to, so that `xdg-open` and
+//!   the program it hands the URI to read it back as that folder, is handed
+//!   to `xdg-open`: the folder is the scan's, and may be a file by now.
 //!
 //! Both are built on every platform, and `super::reveal_commands` picks one
 //! with `cfg!`, so the command lines of either are built and tested on the
@@ -75,8 +75,9 @@ pub(super) fn freedesktop(path: &Path) -> Vec<Vec<OsString>> {
 
 /// Whether `xdg-open`, given `folder`'s `file://` URI, would open `folder`
 /// as a folder: a directory now (a link to one followed, as `xdg-open`
-/// follows it), named without `..`, and with no backslash and no newline at
-/// the end.
+/// follows it), named without `..`, and spelled, as is the path its links
+/// lead to, so that each program on the way reads it back as itself
+/// ([`reads_back`]).
 ///
 /// `xdg-open` opens anything else with its default handler, and the folder
 /// is the scan's: the tree may have changed since, and a saved or imported
@@ -86,27 +87,54 @@ pub(super) fn freedesktop(path: &Path) -> Vec<Vec<OsString>> {
 /// checked need not be the one opened. A root duscope scans is resolved
 /// first, so only a scan from elsewhere names one.
 ///
-/// The URI is one line, every byte but `/` and the unreserved encoded: with
-/// no desktop it knows (i3, sway, SSH), `xdg-open` reads a bare path line
-/// by line, and a second line that starts `file://` made it a URI to decode
-/// into another path. Its own decoding of a URI, in the shell, keeps every
-/// byte but two, and a folder spelled with either is refused: a backslash,
-/// which `echo` in dash (Debian's and Ubuntu's `sh`) reads as an escape
-/// (`\c` ends the path there), and newlines at the end, which a command
-/// substitution drops.
+/// The path the folder's links lead to is held to the same rules: with no
+/// desktop it knows, `xdg-open` asks `xdg-mime` for the folder's type, and
+/// `xdg-mime` resolves the links in a command substitution, which drops
+/// newlines at the end, then gives the type of the path left, a file's
+/// perhaps, whose handler `xdg-open` would start on the folder.
 ///
 /// The check is made as the key is pressed, and `xdg-open` and the program
 /// it starts find the folder again later, after `dbus-send`'s call has
 /// failed: a folder that someone else can replace may be opened as what
-/// they put there, at any press, with no timing needed. The stat runs on
-/// the thread that asks for the lines, the viewer's: on a mount that does
-/// not answer, `o` waits for it.
+/// they put there, at any press, with no timing needed. The resolution and
+/// the stat run on the thread that asks for the lines, the viewer's: on a
+/// mount that does not answer, `o` waits for it.
 fn is_folder(folder: &Path) -> bool {
-    let spelling = folder.as_os_str().as_bytes();
+    reads_back(folder)
+        && !folder.components().any(|part| part == Component::ParentDir)
+        && std::fs::canonicalize(folder).is_ok_and(|resolved| reads_back(&resolved))
+        && std::fs::metadata(folder).is_ok_and(|meta| meta.is_dir())
+}
+
+/// Whether the programs that read `path` after `xdg-open` is handed its
+/// `file://` URI read it back as `path`: UTF-8 with no Unicode
+/// noncharacter, and with no backslash and no newline at the end.
+///
+/// The URI is one line, every byte but `/` and the unreserved encoded: with
+/// no desktop it knows (i3, sway, SSH), `xdg-open` reads a bare path line
+/// by line, and a second line that starts `file://` made it a URI to decode
+/// into another path. Its own decoding of a URI, in the shell, keeps every
+/// byte but two: a backslash, which `echo` in dash (Debian's and Ubuntu's
+/// `sh`) reads as an escape (`\c` ends the path there), and newlines at the
+/// end, which a command substitution drops. Elsewhere it hands the URI to
+/// another program, which reads it itself: GIO's reader (GNOME, XFCE) keeps
+/// every byte, but Qt's (KDE's `kde-open`, `qtxdg-mat`) and Python's (a
+/// handler such as kitty's) read each byte that is not UTF-8, and Qt a
+/// noncharacter, as U+FFFD, which names another path.
+fn reads_back(path: &Path) -> bool {
+    let spelling = path.as_os_str().as_bytes();
     !spelling.contains(&b'\\')
         && !spelling.ends_with(b"\n")
-        && !folder.components().any(|part| part == Component::ParentDir)
-        && std::fs::metadata(folder).is_ok_and(|meta| meta.is_dir())
+        && path
+            .to_str()
+            .is_some_and(|text| !text.chars().any(is_noncharacter))
+}
+
+/// One of Unicode's 66 noncharacters: U+FDD0 to U+FDEF, and the last two
+/// code points of each plane (U+FFFE, U+FFFF, U+1FFFE, … U+10FFFF).
+fn is_noncharacter(c: char) -> bool {
+    let c = u32::from(c);
+    (0xFDD0..=0xFDEF).contains(&c) || c & 0xFFFE == 0xFFFE
 }
 
 /// `path` as a `file://` URI, every byte but `/` and RFC 3986's unreserved

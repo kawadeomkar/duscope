@@ -973,7 +973,8 @@ pub fn process_alive(pid: u32) -> bool {
 /// elsewhere the freedesktop file manager interface's `ShowItems` through
 /// `dbus-send`, then `xdg-open` on the `file://` URI of the folder holding
 /// the entry, only when that is a directory as this is called, named without
-/// `..` and spelled so that `xdg-open` reads the URI back as it. None for a
+/// `..` and spelled, as is the path its links lead to, so that `xdg-open` and
+/// the program it hands the URI to read it back as that folder. None for a
 /// path that is not absolute, which a command line could read as an option
 /// or a URL.
 #[must_use]
