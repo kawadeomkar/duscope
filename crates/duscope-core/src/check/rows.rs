@@ -22,7 +22,9 @@
 //! throughout, and the first excluded directory whose two readings differ
 //! settles which, by what it stores ([`Excluded`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+
+use rusqlite::{Connection, OptionalExtension, Statement};
 
 use crate::index::reader::{layout_error, misplaced, name_fits};
 use crate::index::writer::{EXCLUDED, EXCLUDED_CACHE};
@@ -218,13 +220,122 @@ fn bits(value: i64) -> u64 {
     value.cast_unsigned()
 }
 
+/// The size in column `at` of entry `id`'s row of `table`, its `what`. A
+/// negative one is refused: no writer stores one (a scan's sizes come from
+/// `stat`'s signed fields, up to 2^63 - 1, and an import caps its sizes
+/// there), and its bits, read as an unsigned size, would add up past 2^64
+/// - 1 where its signed value takes bytes off a sum.
+fn size(
+    row: &rusqlite::Row<'_>,
+    at: usize,
+    table: &str,
+    id: u32,
+    what: &str,
+) -> rusqlite::Result<u64> {
+    let value: i64 = row.get(at)?;
+    if value < 0 {
+        return Err(misplaced(
+            table,
+            id,
+            &format!("its {what} {value} is negative"),
+        ));
+    }
+    Ok(bits(value))
+}
+
+/// Why a later link (flag bit 12) that no hard-link group places after its
+/// first link is refused.
+const NOT_A_LATER_LINK: &str =
+    "it is a later link (flag bit 12) of no hard-link group whose first link comes before it";
+
+/// Why a file charged none of its bytes, not a later link, that no clone
+/// group places after its first member is refused.
+const NOT_A_LATER_CLONE: &str = "it is charged none of its bytes, and is neither a later link nor \
+                                 a clone of a group whose first member comes before it";
+
+/// The groups the uncharged files a pass reads belong to. Every writer
+/// leaves a file's bytes out of the totals above it (`charged` 0) only for
+/// a later link of a hard-link group or a later member of a clone group
+/// (`shared_members`, whose `link_first` or `clone_first` is the group's
+/// first member, a lower id); a file that is neither would hide its bytes
+/// from every total, the rows and the totals still agreeing.
+struct Members<'a> {
+    /// A file's row of `shared_members`.
+    stmt: Statement<'a>,
+    /// The first ids of the hard-link groups the later links name, and of
+    /// the clone groups the other uncharged files name, each with the
+    /// first file that names it: held to a group of `hardlinks` or
+    /// `clones` once the pass is over.
+    links: HashMap<i64, u32>,
+    clones: HashMap<i64, u32>,
+}
+
+impl<'a> Members<'a> {
+    fn new(db: &'a Connection) -> rusqlite::Result<Members<'a>> {
+        Ok(Members {
+            stmt: db.prepare("SELECT link_first, clone_first FROM shared_members WHERE id = ?1")?,
+            links: HashMap::new(),
+            clones: HashMap::new(),
+        })
+    }
+
+    /// Holds file `id`, a later link (`later`) or charged none of its
+    /// bytes, to a member of a group whose first member comes before it.
+    fn hold(&mut self, id: u32, later: bool) -> rusqlite::Result<()> {
+        let (link, clone): (Option<i64>, Option<i64>) = self
+            .stmt
+            .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?
+            .unwrap_or_default();
+        let (first, firsts, why) = if later {
+            (link, &mut self.links, NOT_A_LATER_LINK)
+        } else {
+            (clone, &mut self.clones, NOT_A_LATER_CLONE)
+        };
+        match first.filter(|&first| first < i64::from(id)) {
+            Some(first) => {
+                firsts.entry(first).or_insert(id);
+                Ok(())
+            }
+            None => Err(misplaced("files", id, why)),
+        }
+    }
+
+    /// Holds each group the files named to a group of its table: one
+    /// read of `hardlinks`, and of `clones`, when a file named one.
+    fn exist(self, db: &Connection) -> rusqlite::Result<()> {
+        for (table, mut firsts, why) in [
+            ("hardlinks", self.links, NOT_A_LATER_LINK),
+            ("clones", self.clones, NOT_A_LATER_CLONE),
+        ] {
+            if firsts.is_empty() {
+                continue;
+            }
+            let mut stmt = db.prepare(&format!("SELECT first_id FROM {table}"))?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                firsts.remove(&row.get::<_, i64>(0)?);
+                if firsts.is_empty() {
+                    break;
+                }
+            }
+            if let Some(&id) = firsts.values().min() {
+                return Err(misplaced("files", id, why));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Holds the rows of `index`, whose layout holds
 /// (`super::rows_keep_the_layout`), to what the format promises of them;
 /// the first that breaks a promise is the error.
 pub(crate) fn rows_keep_their_promises(index: &Index) -> rusqlite::Result<()> {
+    // The groups first, so that one whose first_id is not its lowest
+    // member's is named as such, not by a member it no longer holds.
+    groups(index)?;
     let types = pass(index, (0, u32::MAX), Hold::All)?;
-    type_stats(index, types)?;
-    groups(index)
+    type_stats(index, types)
 }
 
 /// One pass over the rows of `dirs` and `files` whose ids lie in `range`,
@@ -249,6 +360,7 @@ fn pass(
     )?;
     let mut files = file_rows.query([first, last])?;
     let mut open: Vec<Open> = Vec::new();
+    let mut members = Members::new(db)?;
     let mut excluded = Excluded::Unsettled;
     let mut types: BTreeMap<String, Tally> = BTreeMap::new();
     let mut kept = index.kept("type_stats");
@@ -281,7 +393,8 @@ fn pass(
                     ));
                 }
             }
-            let (apparent, allocated) = (bits(row.get(3)?), bits(row.get(4)?));
+            let apparent = size(row, 3, "dirs", id, "apparent")?;
+            let allocated = size(row, 4, "dirs", id, "allocated")?;
             let mtime: i64 = row.get(5)?;
             let left_out = row.get::<_, i64>(13)? & i64::from(EXCLUDED | EXCLUDED_CACHE) != 0;
             open.push(Open {
@@ -327,10 +440,14 @@ fn pass(
                 }
                 suffix = Some(text);
             }
-            let (apparent, allocated) = (bits(row.get(4)?), bits(row.get(5)?));
+            let apparent = size(row, 4, "files", id, "apparent")?;
+            let allocated = size(row, 5, "files", id, "allocated")?;
             let charged: bool = row.get(6)?;
             let mtime: i64 = row.get(7)?;
             let later = row.get::<_, i64>(8)? & i64::from(LATER_LINK) != 0;
+            if later || !charged {
+                members.hold(id, later)?;
+            }
             if let Some(dir) = open.last_mut() {
                 dir.sums.file(apparent, allocated, charged, later);
                 dir.sums.newest = dir.sums.newest.max(mtime);
@@ -352,6 +469,7 @@ fn pass(
     while !open.is_empty() {
         close(&mut open, &mut excluded, hold)?;
     }
+    members.exist(db)?;
     Ok(types)
 }
 
