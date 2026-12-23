@@ -1195,15 +1195,17 @@ impl Index {
     /// the root, to the layout, once for each `base`: each one's parent in
     /// the subtree and its own subtree inside it, each after its parent's
     /// files, and the subtrees of each directory's subdirectories filling
-    /// its ids after its files, in order. A verb asked about the directory
-    /// reads its ids as one range, by SQL, and builds its entries' paths
-    /// from their parents: a row of the range that lies outside it (a
-    /// directory whose `last_id` takes in its later siblings) would have
-    /// the verb count those siblings' files as the directory's, under
-    /// paths that name no entry. The first row that does not hold is the
-    /// failed read ([`Index::failure`]), worded as a walk of the tree words
-    /// it. One pass over the subtree's rows of `dirs`, in id order; what it
-    /// holds at once is the subtree's depth.
+    /// its ids after its files, in order; and none, the directory itself
+    /// included, that the scan listed without entering holding rows
+    /// ([`unentered_ids`]). A verb asked about the directory reads its ids
+    /// as one range, by SQL, and builds its entries' paths from their
+    /// parents: a row of the range that lies outside it (a directory whose
+    /// `last_id` takes in its later siblings) would have the verb count
+    /// those siblings' files as the directory's, under paths that name no
+    /// entry. The first row that does not hold is the failed read
+    /// ([`Index::failure`]), worded as a walk of the tree words it. One
+    /// pass over the subtree's rows of `dirs`, in id order; what it holds
+    /// at once is the subtree's depth.
     pub(crate) fn hold_subtree(&self, base: u32) {
         if base == 0 || self.failed() || self.held_subtrees.borrow().contains(&base) {
             return;
@@ -1272,13 +1274,17 @@ impl Index {
             next: u64::from(files_end) + 1,
         }];
         let mut stmt = self.db.prepare(
-            "SELECT id, parent_id, files_end, last_id FROM dirs \
+            "SELECT id, parent_id, files_end, last_id, flags FROM dirs \
              WHERE id BETWEEN ?1 AND ?2 ORDER BY id",
         )?;
-        let mut rows = stmt.query([base.saturating_add(1), last])?;
+        let mut rows = stmt.query([base, last])?;
         while let Some(row) = rows.next()? {
             let (id, parent, end, sub_last): (u32, Option<u32>, u32, u32) =
                 (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
+            unentered_ids(id, row.get(4)?, end, sub_last)?;
+            if id == base {
+                continue;
+            }
             dir_ids(id, parent, end, sub_last, self.len)?;
             // `dir_ids` holds the parent of every row but the root's.
             let parent = parent.unwrap_or(0);
@@ -2244,6 +2250,38 @@ pub(crate) fn dir_ids(
             &format!(
                 "id <= files_end <= last_id < n_entries fails (files_end {files_end}, \
                  last_id {last_id}, n_entries {len})"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The flags of a directory the scan listed without entering: an exclude
+/// kept the walk out of it (bits 10 and 11; bit 13 goes with bit 10), or it
+/// is an automount point the kernel had not mounted (bit 14). Every writer
+/// sets them on a directory the walk skipped alone, which it never reads,
+/// and the importer on one with nothing under it.
+const UNENTERED: u32 = EXCLUDED | EXCLUDED_CACHE | AUTOMOUNT;
+
+/// Refuses the row of directory `id`, whose flags are `flags`, when they
+/// say the scan listed it without entering it ([`UNENTERED`]) and its
+/// `files_end` or `last_id` puts rows under it: rows no scan wrote, which
+/// a verb would count in the totals above it, and which `clean`'s walk,
+/// leaving such a directory out of what it compares with the rows, would
+/// never compare with the tree.
+pub(crate) fn unentered_ids(
+    id: u32,
+    flags: u32,
+    files_end: u32,
+    last_id: u32,
+) -> rusqlite::Result<()> {
+    if flags & UNENTERED != 0 && (files_end != id || last_id != id) {
+        return Err(misplaced(
+            "dirs",
+            id,
+            &format!(
+                "the scan listed it without entering it, yet its files_end {files_end} and \
+                 last_id {last_id} put rows under it"
             ),
         ));
     }

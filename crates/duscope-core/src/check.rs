@@ -52,7 +52,7 @@ use crate::CoreError;
 use crate::ancestry::Ancestry;
 use crate::index::Index;
 use crate::index::reader::{
-    dir_ids, file_ids, layout_error, misplaced, missing, name_length, not_a_name,
+    dir_ids, file_ids, layout_error, misplaced, missing, name_length, not_a_name, unentered_ids,
 };
 
 mod rows;
@@ -311,12 +311,14 @@ fn swept_from(index: &Index, leave_out: &[PathBuf]) -> Result<(Sweep, usize), Co
 /// tables, and each entry below the root must lie where its parent's ids
 /// place it (a file up to the parent's `files_end`, a directory after it
 /// with its subtree inside the parent's), so that a walk over the ids or
-/// down the tree meets nothing the reader would refuse.
+/// down the tree meets nothing the reader would refuse. A directory the
+/// scan listed without entering holds no rows ([`unentered_ids`]).
 pub(crate) fn rows_keep_the_layout(index: &Index) -> rusqlite::Result<()> {
     let db = index.db();
     let len = index.len();
-    let mut dir_rows =
-        db.prepare("SELECT id, parent_id, files_end, last_id FROM dirs NOT INDEXED ORDER BY id")?;
+    let mut dir_rows = db.prepare(
+        "SELECT id, parent_id, files_end, last_id, flags FROM dirs NOT INDEXED ORDER BY id",
+    )?;
     let mut dirs = dir_rows.query([])?;
     let mut next_dir = || -> rusqlite::Result<Option<Row>> {
         let Some(row) = dirs.next()? else {
@@ -324,6 +326,7 @@ pub(crate) fn rows_keep_the_layout(index: &Index) -> rusqlite::Result<()> {
         };
         let (id, parent, files_end, last) = (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
         dir_ids(id, parent, files_end, last, len)?;
+        unentered_ids(id, row.get(4)?, files_end, last)?;
         Ok(Some(Row {
             id,
             parent,
