@@ -845,8 +845,9 @@ impl Index {
     /// What the scan could not read: each unreadable directory (its id, no
     /// name, and the error number), and each entry a directory listed but
     /// could not examine (the directory's id, the entry's name, the error
-    /// number). Together they hold no more than the file does (`Kept`), each
-    /// name no more than `NAME_BYTES`.
+    /// number), each such directory a row of `dirs` ([`error_dir`]).
+    /// Together they hold no more than the file does (`Kept`), each name no
+    /// more than `NAME_BYTES`.
     pub fn scan_errors(&self) -> Result<Vec<ScanErrorRow>, CoreError> {
         let read = || -> rusqlite::Result<Vec<ScanErrorRow>> {
             let mut kept = self.kept("dirs and scan_errors");
@@ -858,11 +859,13 @@ impl Index {
                     Ok((row.get(0)?, None, row.get(1)?))
                 })?
                 .collect::<rusqlite::Result<_>>()?;
-            let mut stmt = self
-                .db
-                .prepare("SELECT dir_id, name, errno FROM scan_errors")?;
+            let mut stmt = self.db.prepare(
+                "SELECT e.dir_id, e.name, e.errno, d.id IS NOT NULL FROM scan_errors AS e \
+                 LEFT JOIN dirs AS d ON d.id = e.dir_id",
+            )?;
             let entries = stmt.query_map([], |row| {
                 let dir: u32 = row.get(0)?;
+                error_dir(dir, row.get(3)?)?;
                 let name = error_name(dir, row.get(1)?)?;
                 kept.row(name.len())?;
                 Ok((dir, Some(name), row.get(2)?))
@@ -2485,6 +2488,19 @@ pub(crate) fn not_a_root(root: &[u8]) -> Option<&'static str> {
         Some("holds a . or .. component")
     } else {
         None
+    }
+}
+
+/// Refuses a row of `scan_errors` whose `dir_id`, `dir`, names no row of
+/// `dirs` (`is_dir`): the entry would be named under a file, or under the
+/// root for an id no row holds.
+pub(crate) fn error_dir(dir: u32, is_dir: bool) -> rusqlite::Result<()> {
+    if is_dir {
+        Ok(())
+    } else {
+        Err(layout_error(format!(
+            "scan_errors: its row for dir_id {dir} names no directory"
+        )))
     }
 }
 

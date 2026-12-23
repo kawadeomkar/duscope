@@ -407,6 +407,14 @@ fn errors(index: &Index, output: &Output) -> Result<(), Failure> {
             }
         })
         .collect();
+    // A path built from rows the reader refused names no entry.
+    if let Some(message) = index.failure() {
+        return Err(core_failure(duscope_core::CoreError::IndexCorrupt {
+            file: index.file().display().to_string(),
+            message,
+            budget_cut: index.budget_cut(),
+        }));
+    }
     entries.sort_by(|a, b| a.path_bytes.cmp(&b.path_bytes));
     let block = read_block(index, &[0], SizeKind::Allocated, Some(LISTED_EXCLUDED));
     let warnings = excluded_truncated(&block, Some(&block.root))

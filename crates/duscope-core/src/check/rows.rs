@@ -2,8 +2,9 @@
 //! layout (`docs/index-format.md`): every directory's stored totals,
 //! counts, newest time and depth against the rows of its subtree, the
 //! scan's `type_stats` against its files, each file's kind and extension,
-//! every name below the root, and the hard-link and clone groups' first
-//! ids against their members. A writer that got one of them wrong, or a
+//! every name below the root, the hard-link and clone groups' first ids
+//! against their members, each uncharged file against its group, and each
+//! row of `scan_errors` against a directory. A writer that got one of them wrong, or a
 //! file edited after its save, fails `index_corrupt`, as a query fails on a
 //! row it cannot read.
 //!
@@ -26,7 +27,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use rusqlite::{Connection, OptionalExtension, Statement};
 
-use crate::index::reader::{layout_error, misplaced, name_fits};
+use crate::index::reader::{error_dir, error_name, layout_error, misplaced, name_fits};
 use crate::index::writer::{EXCLUDED, EXCLUDED_CACHE};
 use crate::index::{Index, LATER_LINK};
 use crate::rules::ext;
@@ -334,7 +335,8 @@ pub(crate) fn rows_keep_their_promises(index: &Index) -> rusqlite::Result<()> {
     // member's is named as such, not by a member it no longer holds.
     groups(index)?;
     let types = pass(index, (0, u32::MAX), Hold::All)?;
-    type_stats(index, types)
+    type_stats(index, types)?;
+    scan_errors(index)
 }
 
 /// One pass over the rows of `dirs` and `files` whose ids lie in `range`,
@@ -650,6 +652,27 @@ fn groups(index: &Index) -> rusqlite::Result<()> {
             };
             return Err(layout_error(format!(
                 "{table}: the group whose first_id is {first} has its lowest member at {lowest}{what}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Holds each row of `scan_errors` to a directory of `dirs` and an entry's
+/// name, as the reader holds one ([`error_dir`], [`error_name`]), and to a
+/// name without a NUL, which no listing returns.
+fn scan_errors(index: &Index) -> rusqlite::Result<()> {
+    let mut stmt = index.db().prepare(
+        "SELECT e.dir_id, e.name, d.id IS NOT NULL FROM scan_errors AS e \
+         LEFT JOIN dirs AS d ON d.id = e.dir_id",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let dir: u32 = row.get(0)?;
+        error_dir(dir, row.get(2)?)?;
+        if error_name(dir, row.get(1)?)?.contains(&0) {
+            return Err(layout_error(format!(
+                "scan_errors: a name directory {dir} listed holds a NUL byte"
             )));
         }
     }
