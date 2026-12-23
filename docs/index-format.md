@@ -6,7 +6,7 @@ directory, mode 0600. The index directory is the one `--index-dir`,
 `$XDG_CACHE_HOME/duscope` (an absolute `XDG_CACHE_HOME`), else
 `~/Library/Caches/duscope` on macOS and `~/.cache/duscope` on Linux. duscope writes the file once,
 after the scan, and never changes it: a rescan writes a new file. This page
-describes `index_version` 2.1, whose DDL is
+describes `index_version` 2.2, whose DDL is
 [schemas/index/v2.sql](../schemas/index/v2.sql).
 
 ## Reading the file
@@ -348,8 +348,10 @@ stays 0; bits 7 to 11, 13 and 14 are set on directories only, and bit 12 on file
   columns are 0, and its parent's leave it out. Deleting the directory
   that holds it frees those blocks all the same, so `explain`'s
   `freeable_now_bytes` and `clean`'s plan add them back (`allocated` less
-  `cum_allocated` of each such row under it). A file v0.4.0 or an earlier
-  release wrote counts its own size in its totals. A directory listed and
+  `cum_allocated` of each such row under it). That is the rule of
+  `index_version` 2.2 and later; a 2.0 or 2.1 file, as v0.4.0 and the
+  releases before it wrote one, counts its own size in its totals
+  ([2.2](#22)). A directory listed and
   not entered for any other reason (a mount under `-x`, a network or kernel
   filesystem, an automount point) counts its own size, as BSD `du -x` counts
   a mount point.
@@ -358,7 +360,7 @@ stays 0; bits 7 to 11, 13 and 14 are set on directories only, and bit 12 on file
 
 | Key | Value | Meaning |
 | --- | --- | --- |
-| `index_version` | TEXT | this file's version, `major.minor`: `2.1` (`2.0` before v0.3.0) |
+| `index_version` | TEXT | this file's version, `major.minor`: `2.2` (`2.1` from v0.3.0, `2.0` before it) |
 | `scan_id` | TEXT | the scan's id: the first 12 lowercase hex digits of SHA-256(root ‖ `started_at` ‖ 8 random bytes), and the file's name |
 | `root` | BLOB | the scanned root, symbolic links resolved |
 | `root_as_given` | BLOB | the root as it was typed |
@@ -403,9 +405,12 @@ through masks of the bits it knows. A minor version only adds plain nullable
 columns (without a default, not generated, in no key), tables, keys or flag
 bits, and each addition takes one; adding or dropping a
 secondary index changes no version. A change to what an existing column means
-is a new major version. A reader refuses a file of any other major, older or
-newer, and an `index_version` that is not `major.minor`, before it reads the
-other tables: `index_version_mismatch`, exit 5, with a hint to scan again.
+is a new major version, but for 2.2's: it changed what an excluded
+directory's totals count, which duscope prices alike either way, and its
+minor tells the two apart ([2.2](#22)). A reader refuses a file of any other
+major, older or newer, and an `index_version` that is not `major.minor`,
+before it reads the other tables: `index_version_mismatch`, exit 5, with a
+hint to scan again.
 
 A reader relies on no secondary index. duscope names `files_allocated`
 (`INDEXED BY`, for `top --files`, `stale` and `by-type`'s examples) only when
@@ -549,13 +554,16 @@ duscope opens every index file the same way, trusted or not ([SECURITY.md](../SE
   stored, but for `clean`, which holds the totals of a directory it prices
   from the scan to that directory's rows, and those rows to the same rules.
   A directory the excludes kept the
-  scan out of counts nothing in those totals, or its own size in a file
-  v0.4.0 or an earlier release wrote ([Excluded
-  directories](#accounting)). Nothing in a file says which (both are
-  `index_version` 2.1), so each check holds the rows it reads to one of
-  the two throughout: the first such directory whose totals differ under
-  the two settles which, by what it stores, and one that counts the other
-  way is refused. Either prices a plan alike.
+  scan out of counts nothing in those totals ([Excluded
+  directories](#accounting)): in a file of `index_version` 2.2 or later,
+  which records it, one that counts its own size is refused, from the
+  first such row. A 2.0 or 2.1 file does not say which it holds (v0.4.0
+  and the releases before it counted its own size, and builds of `main`
+  before 2.2 may have counted nothing), so each check holds the rows it
+  reads of such a file to one of the two throughout: the first such
+  directory whose totals differ under the two settles which, by what it
+  stores, and one that counts the other way is refused. Either prices a
+  plan alike.
 
 A scan whose `started_at` or `finished_at` lies more than an hour after now
 is never taken as the latest scan of a path, and `scans --prune` removes it.
@@ -563,6 +571,27 @@ is never taken as the latest scan of a path, and `scans --prune` removes it.
 A program that writes index files for duscope to read keeps within these.
 
 ## Changelog
+
+### 2.2
+
+A directory the excludes kept the scan out of (flag bit 10, 11 or 13)
+counts nothing in its totals: its `cum_apparent`,
+`cum_allocated` and `cum_du_compatible` are 0, and its parents' leave it
+out, as `du --exclude` leaves it out whole. Its row keeps its own
+`apparent` and `allocated`. No column, table, key or flag bit changed.
+
+In 2.0 and 2.1 such a directory counts its own size in those totals, as
+v0.4.0 and the releases before it wrote them. Builds of `main` before 2.2
+may have written 2.1 files that count nothing, so a 2.0 or 2.1 file does
+not say which it holds. duscope holds a 2.2 file to counting nothing from
+its first row, and a 2.0 or 2.1 file to one of the two throughout,
+settled by the first excluded directory whose totals differ under the two
+([What duscope opens](#what-duscope-opens)). `explain`'s
+`freeable_now_bytes` and `clean`'s plan add an excluded directory's own
+blocks back where a total leaves them out, so either prices alike.
+
+A reader of 2.0 or 2.1 opens a 2.2 file and reads its totals as stored:
+each excluded directory's own size is left out of them.
 
 ### 2.1
 
