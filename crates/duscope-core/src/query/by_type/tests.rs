@@ -1,9 +1,10 @@
 //! P2-QRY-02: `by-type` from the index's own tables answers as the walk;
-//! P2-QRY-09: so does a subtree's; P2-QRY-12: so does a scan with modes.
+//! P2-QRY-09: so does a subtree's; P2-QRY-12: so does a scan with modes;
+//! P5-CORE-18: so do the empty files among a class's examples.
 
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use duscope_testkit::TestEnv;
 use duscope_walk::{Attrs, MemProvider, WalkOptions, walk, walk_with};
@@ -11,8 +12,9 @@ use proptest::prelude::*;
 
 use super::{ByTypeQuery, Kept, from_index, index, keep_largest, largest_first, tally};
 use crate::arena::Arena;
+use crate::index::writer::totals::{tree, written};
 use crate::index::{Index, IndexWriter, ScanId, ScanMeta, index_path};
-use crate::query::{Filters, SizeKind, SortKey, Subtree, TreeView};
+use crate::query::{ArenaView, Filters, SizeKind, SortKey, Subtree, TreeView};
 use crate::rollup::roll_up;
 use crate::rules::{Class, Classes};
 
@@ -431,6 +433,129 @@ fn p2_qry_10_by_type_answers_from_the_tables_without_the_size_index() {
         }
         assert!(index.failure().is_none(), "{what}: {:?}", index.failure());
     }
+}
+
+/// The examples of class `class` in `by-type`'s page of `view`: each
+/// one's name and bytes on disk, in the page's order.
+fn examples_of(
+    view: &(impl TreeView + ?Sized),
+    q: &ByTypeQuery<'_>,
+    class: Class,
+) -> Vec<(String, u64)> {
+    super::by_type(view, q)
+        .entries
+        .into_iter()
+        .find(|entry| entry.class == class.as_str())
+        .map(|entry| {
+            entry
+                .largest
+                .into_iter()
+                .map(|example| (example.name, example.allocated_bytes))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// What differs where `by-type` of the tree `picks` makes, from the scan
+/// and from its saved scan (written under a directory named `what`), names
+/// class `class`'s examples: for each count of examples in `wants`, the
+/// examples named other than as it gives them (each one's name and bytes
+/// on disk), and a saved scan's tables that answer otherwise than its walk.
+fn examples_differ(
+    env: &TestEnv,
+    what: &str,
+    picks: &[(u16, u8, u16, u8)],
+    class: Class,
+    wants: &[(usize, &[(&str, u64)])],
+) -> Vec<String> {
+    let classes = Classes::vendored();
+    let (arena, rollup, file) = written(&tree(picks), 0, &env.tmp_dir().join(what));
+    let scan = ArenaView::new(&arena, &rollup, PathBuf::from("/r"));
+    let index = Index::open(&file).unwrap();
+    let mut wrong = Vec::new();
+    for &(examples, want) in wants {
+        let q = query(&classes, examples);
+        let want: Vec<(String, u64)> = want
+            .iter()
+            .map(|&(name, bytes)| (name.to_owned(), bytes))
+            .collect();
+        for (who, view) in [
+            ("the scan", &scan as &dyn TreeView),
+            ("the saved scan", &index),
+        ] {
+            let named = examples_of(view, &q, class);
+            if named != want {
+                wrong.push(format!("{what}, {examples}: {who} names {named:?}"));
+            }
+        }
+        // The saved scan answers from its tables, not by walking.
+        if from_index(&index, &q) != Some(walked(&index, &q)) {
+            wrong.push(format!("{what}, {examples}: the tables answer otherwise"));
+        }
+    }
+    assert!(index.failure().is_none(), "{what}: {:?}", index.failure());
+    wrong
+}
+
+/// A class the charged files fill though some of them count no bytes: an
+/// uncharged clone member, which counts none either whatever its own bytes
+/// on disk, ranks among those empty files by id, as the walk ranks it, so a
+/// saved scan names the same examples as the scan. In each tree below the
+/// member's id is smaller than that of an empty file the pass down the
+/// charged files keeps. Every file lies in the root, whose files take ids
+/// in name order.
+#[test]
+fn p5_core_18_an_uncharged_file_ranks_by_id_among_a_full_classs_empty_files() {
+    let env = TestEnv::new();
+    // (pick, what, size, group), as `tree` reads them. Files without an
+    // extension, `other`: b-0 the charged member of a clone group, b-1 a
+    // plain file, b-2 the group's uncharged member, b-3 a symbolic link,
+    // which counts no bytes. At three examples the pass fills the class
+    // with its every charged file, b-3 last.
+    let other = [(0, 9, 1, 2), (0, 5, 1, 2), (0, 9, 1, 2), (0, 7, 176, 2)];
+    let mut wrong = examples_differ(
+        &env,
+        "other",
+        &other,
+        Class::Other,
+        &[
+            (2, &[("b-0", 512), ("b-1", 512)]),
+            (3, &[("b-0", 512), ("b-1", 512), ("b-2", 512)]),
+            (4, &[("b-0", 512), ("b-1", 512), ("b-2", 512), ("b-3", 0)]),
+        ],
+    );
+    // `.bin` files, `binaries`: a-1 the charged member of a clone group,
+    // the sockets b-0, e-3 and e-4, which count no bytes, and c-2 the
+    // group's uncharged member, with 1,024 bytes of its own on disk. At
+    // three and four examples the pass fills the class with e-3 last, or
+    // e-4.
+    let bin = [
+        (0, 7, 1, 1),
+        (0, 9, 1000, 1),
+        (0, 9, 1002, 1),
+        (0, 7, 4, 1),
+        (0, 7, 9, 1),
+    ];
+    let (a, b, c, e3, e4) = (
+        ("a-1.bin", 1024),
+        ("b-0.bin", 0),
+        ("c-2.bin", 1024),
+        ("e-3.bin", 0),
+        ("e-4.bin", 0),
+    );
+    wrong.extend(examples_differ(
+        &env,
+        "bin",
+        &bin,
+        Class::Binaries,
+        &[
+            (2, &[a, b]),
+            (3, &[a, b, c]),
+            (4, &[a, b, c, e3]),
+            (5, &[a, b, c, e3, e4]),
+        ],
+    ));
+    assert_eq!(wrong, Vec::<String>::new());
 }
 
 /// A tree with one entry per pick: a path of directories from a set that
