@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use duscope_testkit::{TestEnv, duscope_bin};
 use serde_json::{Value, json};
@@ -77,15 +77,26 @@ fn wait(terminal: &mut Terminal, what: &str) {
 }
 
 /// Presses `o` and returns the command lines it would have started, once
-/// written.
+/// written. The file is polled until a deadline: `o` draws nothing, and a
+/// wait on the terminal looks again only when the screen changes, so it
+/// could miss a write made after its first look.
 fn press_o(terminal: &mut Terminal, opened: &Path) -> String {
     terminal.send(Key::Char('o')).unwrap();
-    terminal
-        .wait_until(|_| fs::read_to_string(opened).is_ok_and(|log| !log.is_empty()))
-        .unwrap_or_else(|e| panic!("{e}: nothing written:\n{}", terminal.screen().text()));
-    let log = fs::read_to_string(opened).unwrap();
-    fs::remove_file(opened).unwrap();
-    log
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Ok(log) = fs::read_to_string(opened)
+            && !log.is_empty()
+        {
+            fs::remove_file(opened).unwrap();
+            return log;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "nothing written:\n{}",
+            terminal.screen().text()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// `path` as a `file://` URI: every byte but `/` and RFC 3986's unreserved
