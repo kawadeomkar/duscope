@@ -2229,7 +2229,7 @@ fn quoted_char(ch: char) -> String {
 /// backslash's spelling kept whole or left out, never split. Whole or cut,
 /// a shell reads it as one word and runs nothing in it. Control characters
 /// are spelled as escapes when drawn, inside the quotes.
-fn folder_line(canvas: &Canvas<'_>, folder: &str, room: u16) -> String {
+pub(crate) fn folder_line(canvas: &Canvas<'_>, folder: &str, room: u16) -> String {
     if folder.chars().all(shell_plain) {
         return canvas.cut_left(folder, room);
     }

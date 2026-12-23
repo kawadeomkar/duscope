@@ -23,7 +23,7 @@ use ratatui_core::buffer::Buffer;
 use ratatui_core::style::Color as Shown;
 use ratatui_core::terminal::Terminal;
 
-use crate::app::{clipboard_allowed, osc52};
+use crate::app::{clipboard_allowed, folder_line, osc52};
 use crate::cursor::tests::{char, first_frame, key, press};
 use crate::cursor::{Dir, Nav};
 use crate::keys::{ALL, Action};
@@ -1811,6 +1811,182 @@ fn p5_walk_10_the_folder_line_is_shell_quoted_where_the_path_holds_a_metacharact
             "{shell}"
         );
     }
+}
+
+#[test]
+fn p5_walk_10_each_character_outside_the_plain_set_has_the_folder_line_quoted() {
+    // The folder line shows a path as it is only where every character is
+    // an ASCII letter or digit or one of `/._-+,:@%`, which no shell reads
+    // as anything but itself inside a word; any other character has it
+    // quoted. Among them `!`, which an interactive bash or zsh expands from
+    // its history in a pasted line too (`cd /x/a!!` runs the command line
+    // before it again), `~`, `=`, `#` and `^` (zsh), `{` and `}` (brace
+    // expansion), a tab, the rest of ASCII's punctuation, its control
+    // characters, DEL, and anything outside ASCII. Each character of ASCII
+    // in turn, and six beyond it, in a name between two letters.
+    let env = duscope_testkit::TestEnv::new();
+    let tree = mockup();
+    let view = mockup_view(&tree);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let mut app = viewer(&view, &mocha, &classes);
+    let mut terminal = first_frame(&app, 120, 40);
+    let shells: Vec<&str> = SHELLS
+        .into_iter()
+        .filter(|shell| Path::new(shell).exists())
+        .collect();
+    let plain = |c: char| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '/' | '.' | '_' | '-' | '+' | ',' | ':' | '@' | '%')
+    };
+    for c in "!~=#^{}\t \"'\\$`;|&<>()*?[]\x7f".chars() {
+        assert!(!plain(c), "{c:?}");
+    }
+    // As drawn: a control character, or a bidi one, as its escape.
+    let drawn = |c: char| {
+        if c.is_control() || c == '\u{202e}' {
+            format!("\\x{:02x}", u32::from(c))
+        } else {
+            c.to_string()
+        }
+    };
+    let beyond = [
+        '\u{e9}', '\u{a0}', '\u{430}', '\u{fffd}', '\u{85}', '\u{202e}',
+    ];
+    let mut quoted = 0;
+    for c in (0..=0x7f_u8).map(char::from).chain(beyond) {
+        let folder = format!("/t/a{c}b");
+        let read = format!("/t/a{}b", drawn(c));
+        let line = if plain(c) {
+            read.clone()
+        } else {
+            quoted += 1;
+            let spelled = match c {
+                '\'' => r"'\''".to_owned(),
+                '\\' => r"'\\'".to_owned(),
+                c => drawn(c),
+            };
+            format!("'/t/a{spelled}b'")
+        };
+        app.input(Input::NotShown(Path::new(&folder).join("x")));
+        terminal
+            .draw(|f| app.draw(f.area(), f.buffer_mut()))
+            .unwrap();
+        let key_row = row(terminal.backend().buffer(), 39);
+        assert_eq!(
+            key_row.trim_end(),
+            format!(" not shown · folder {line}"),
+            "{c:?}"
+        );
+        for shell in &shells {
+            assert_eq!(
+                pasted(&env, shell, &line),
+                (format!("[{read}]"), String::new()),
+                "{shell}: {c:?}"
+            );
+        }
+    }
+    // ASCII's 128 less its 62 letters and digits and the 9 above, and the
+    // six beyond it.
+    assert_eq!(quoted, 128 - 62 - 9 + beyond.len());
+}
+
+/// The folder line of a path cut to fit, in `glyphs` (whose mark of the
+/// cut is `mark`): at 40 columns, and on the key row of the smallest
+/// terminal the viewer draws (80 columns, 60 of them for the path). In
+/// single quotes, the mark inside them, plain path or not; pasted, one
+/// word, the mark as it is.
+fn cut_folder_lines(glyphs: Glyphs, mark: &str) {
+    let env = duscope_testkit::TestEnv::new();
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let shells: Vec<&str> = SHELLS
+        .into_iter()
+        .filter(|shell| Path::new(shell).exists())
+        .collect();
+    // Plain paths, each cut where a `/` follows the mark: `~/` is the home
+    // folder to every shell.
+    let plain_40 = "/Volumes/Backup/Users/alex/x/projects/duscope/target/debug/build1";
+    let plain_60 = "/mnt/x/Volumes/Backup/Users/alex/projects/duscope/target/debug1";
+    let quoted = "/Volumes/Backup/Users/alex/x/projects/it's a $(dir)/duscope/target/debug/build";
+    // The folder, its line, and what a shell reads from that line.
+    let at_40 = [
+        (
+            plain_40,
+            format!("'{mark}/projects/duscope/target/debug/build1'"),
+            format!("{mark}/projects/duscope/target/debug/build1"),
+        ),
+        (
+            quoted,
+            format!("'{mark}s a $(dir)/duscope/target/debug/build'"),
+            format!("{mark}s a $(dir)/duscope/target/debug/build"),
+        ),
+    ];
+    let at_60 = [
+        (
+            plain_60,
+            format!("'{mark}/Volumes/Backup/Users/alex/projects/duscope/target/debug1'"),
+            format!("{mark}/Volumes/Backup/Users/alex/projects/duscope/target/debug1"),
+        ),
+        (
+            quoted,
+            format!(r"'{mark}ex/x/projects/it'\''s a $(dir)/duscope/target/debug/build'"),
+            format!("{mark}ex/x/projects/it's a $(dir)/duscope/target/debug/build"),
+        ),
+    ];
+    let canvas = Canvas::new(40, 1, &mocha, glyphs);
+    for (folder, line, _) in &at_40 {
+        assert_eq!(folder_line(&canvas, folder, 40), *line, "{folder}");
+    }
+    let tree = mockup();
+    let view = mockup_view(&tree);
+    let mut app = App::new(
+        &view,
+        duscope_treemap::paint::PaintOpts {
+            glyphs,
+            ..opts(&mocha, &classes, ColorBy::Type)
+        },
+        Depth::TrueColor,
+        Some(Path::new("/Users/alex")),
+        status(&view),
+        None,
+    );
+    let mut terminal = first_frame(&app, 80, 24);
+    let word = if glyphs == Glyphs::Ascii {
+        " not shown - folder "
+    } else {
+        " not shown · folder "
+    };
+    for (folder, line, _) in &at_60 {
+        app.input(Input::NotShown(Path::new(folder).join("x")));
+        terminal
+            .draw(|f| app.draw(f.area(), f.buffer_mut()))
+            .unwrap();
+        let key_row = row(terminal.backend().buffer(), 23);
+        assert_eq!(key_row.trim_end(), format!("{word}{line}"), "{folder}");
+    }
+    for (_, line, read) in at_40.iter().chain(&at_60) {
+        for shell in &shells {
+            assert_eq!(
+                pasted(&env, shell, line),
+                (format!("[{read}]"), String::new()),
+                "{shell}: {line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn p5_walk_10_without_utf_8_a_cut_folder_line_keeps_its_mark_inside_the_quotes() {
+    // Without UTF-8 the cut's mark is `~`, which a shell reads at a word's
+    // start as a home folder (`~/` the user's, `~+/` the working folder,
+    // `~-/` the one before): a cut line is quoted, a plain path's too.
+    cut_folder_lines(Glyphs::Ascii, "~");
+}
+
+#[test]
+fn p5_walk_10_a_cut_folder_line_keeps_its_mark_inside_the_quotes() {
+    // With UTF-8 the mark is `…`, which no shell reads; a cut line is
+    // quoted all the same, one rule in both glyphs.
+    cut_folder_lines(Glyphs::Unicode, "…");
 }
 
 #[test]
