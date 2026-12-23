@@ -1,8 +1,10 @@
 //! The exports' paths: what the formats that write each row's path hold
 //! for it as the depth grows.
 
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
 use duscope_testkit::TestEnv;
 use duscope_walk::MemProvider;
@@ -21,14 +23,17 @@ const FORMATS: [&str; 3] = ["csv", "ndjson", "qdirstat"];
 
 /// A saved scan under `dir`, taken with `--attrs full`, that is a chain of
 /// `d` directories: [`ROOT`] and below it, each the only entry of the one
-/// before, a directory named `name` bytes of `d`, with no file. Its rows
-/// are in the writer's layout, as a scan that deep writes them (the
-/// reader's tests build the same chain).
-fn chain(dir: &Path, d: u32, name: usize) -> PathBuf {
+/// before, a directory named `name`, with no file. Its rows are in the
+/// writer's layout, as a scan that deep writes them (the reader's tests
+/// build the same chain).
+fn chain(dir: &Path, d: u32, name: &[u8]) -> PathBuf {
     let mut tree = MemProvider::new(ROOT);
     tree.dir("x");
     let file = small_index(dir, &tree, "abcdef012345", 1);
-    let name = "d".repeat(name);
+    let name = name.iter().fold(String::new(), |mut hex, b| {
+        let _ = write!(hex, "{b:02x}");
+        hex
+    });
     let db = rusqlite::Connection::open(&file).unwrap();
     db.execute_batch(&format!(
         "DELETE FROM files; DELETE FROM type_stats; \
@@ -39,7 +44,7 @@ fn chain(dir: &Path, d: u32, name: usize) -> PathBuf {
          cum_apparent, cum_allocated, cum_du_compatible, n_files, n_dirs, mtime, ctime, \
          max_mtime, dev, flags, errors) \
          SELECT i, {d} - 1, i, CASE WHEN i = 0 THEN NULL ELSE i - 1 END, i, \
-         CASE WHEN i = 0 THEN (SELECT name FROM r) ELSE CAST('{name}' AS BLOB) END, \
+         CASE WHEN i = 0 THEN (SELECT name FROM r) ELSE x'{name}' END, \
          0, 0, 0, ({d} - i) * 4096, ({d} - i) * 4096, 0, {d} - 1 - i, 0, 0, 0, \
          (SELECT dev FROM r), 0, NULL FROM k; \
          UPDATE scan_meta SET value = {d} WHERE key = 'n_entries'; \
@@ -105,7 +110,8 @@ fn p5_sec_18_an_exports_paths_grow_with_the_depth_not_its_square() {
     let env = TestEnv::new();
     let mut held = Vec::new();
     for d in [250u32, 1_000] {
-        let index = Index::open(&chain(&env.tmp_dir().join(d.to_string()), d, NAME)).unwrap();
+        let index =
+            Index::open(&chain(&env.tmp_dir().join(d.to_string()), d, &[b'd'; NAME])).unwrap();
         let (all, deepest) = paths_of(d, NAME);
         let levels = usize::try_from(d).unwrap();
         let bound = 2 * (deepest + levels * std::mem::size_of::<(u32, usize)>());
@@ -152,7 +158,7 @@ fn p5_sec_18_a_deep_chains_exports_are_measured_from_outside() {
         return;
     }
     let env = TestEnv::new();
-    let file = chain(&env.tmp_dir(), DEEP.0, DEEP.1);
+    let file = chain(&env.tmp_dir(), DEEP.0, &[b'd'; DEEP.1]);
     let child = "interchange::tests::p5_sec_18_the_exports_in_a_child_process";
     let out = env
         .command(std::env::current_exe().unwrap())
@@ -198,5 +204,108 @@ fn p5_sec_18_the_exports_in_a_child_process() {
     assert!(
         grew < 16 << 20,
         "the exports raised the peak by {grew} bytes"
+    );
+}
+
+/// The format the child process of
+/// [`p5_sec_18_rows_not_utf_8_build_their_text_in_buffers_they_reuse`]
+/// exports.
+const EXPORT_FORMAT: &str = "DUSCOPE_TEST_EXPORT_FORMAT";
+
+/// The chain whose rows' text the child processes export: its depth, and
+/// its names' bytes, each 0xff, which is not UTF-8. Its deepest path is
+/// 615 KB, 1.8 MB as text.
+const NOT_UTF_8: (u32, usize) = (600, 1_024);
+
+/// The most one export of [`NOT_UTF_8`] may raise its child's peak by.
+const TEXT_PEAK: u64 = 24 << 20;
+
+/// Each format's export of a chain of 600 directories whose names are 1 KiB
+/// of the byte 0xff, each in a child process of its own, measured from
+/// outside: what a row writes beside its path (the path as text, its
+/// `path_raw`, the CSV record, the `QDirStat` line) is built in buffers
+/// every row reuses, so that no export raises its peak by 24 MiB. A row of
+/// this chain needs megabytes of text, a little more than the row before;
+/// built anew for each row, the copies the rows freed stay resident with
+/// macOS's allocator, and raised the peaks of a debug build by 51 to 60 MiB
+/// (CSV), 40 to 48 (NDJSON) and 110 to 116 (`QDirStat`'s) in every run
+/// measured, where the buffers reused raise them by 12 at most. No count of the bytes
+/// the code holds sees those copies, and Linux's allocator gives them back,
+/// so the check runs on macOS only. The three run at once: the test takes
+/// as long as the slowest, 24 to 36 s in a debug build on a loaded Mac.
+#[test]
+fn p5_sec_18_rows_not_utf_8_build_their_text_in_buffers_they_reuse() {
+    if !cfg!(target_os = "macos") {
+        eprintln!("not run: only macOS's allocator keeps the rows' copies resident");
+        return;
+    }
+    if duscope_walk::peak_resident().is_none() {
+        duscope_testkit::skip("this platform does not say how much memory a process held");
+        return;
+    }
+    let env = TestEnv::new();
+    let file = chain(&env.tmp_dir(), NOT_UTF_8.0, &[0xff; NOT_UTF_8.1]);
+    let child = "interchange::tests::p5_sec_18_an_export_in_a_child_process";
+    let children: Vec<_> = FORMATS
+        .into_iter()
+        .map(|format| {
+            let child = env
+                .command(std::env::current_exe().unwrap())
+                .args(["--exact", child, "--ignored", "--test-threads", "1"])
+                .arg("--nocapture")
+                .env(EXPORT_INDEX, &file)
+                .env(EXPORT_FORMAT, format)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            (format, child)
+        })
+        .collect();
+    let outs: Vec<_> = children
+        .into_iter()
+        .map(|(format, child)| (format, child.wait_with_output().unwrap()))
+        .collect();
+    // Every format's result, so that a failure shows them all.
+    let mut failed = Vec::new();
+    for (format, out) in outs {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        eprint!("{stderr}");
+        if !out.status.success() || !stdout.contains("1 passed") {
+            failed.push(format!("{format}: {stdout}{stderr}"));
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+#[test]
+#[ignore = "run in a child process by p5_sec_18_rows_not_utf_8_build_their_text_in_buffers_they_reuse"]
+fn p5_sec_18_an_export_in_a_child_process() {
+    // `--ignored` runs (the platform job) reach it without its parent.
+    let (Some(file), Ok(format)) = (
+        std::env::var_os(EXPORT_INDEX).map(PathBuf::from),
+        std::env::var(EXPORT_FORMAT),
+    ) else {
+        return;
+    };
+    let index = Index::open(&file).unwrap();
+    let (all, _) = paths_of(NOT_UTF_8.0, NOT_UTF_8.1);
+    let before = duscope_walk::peak_resident().unwrap();
+    let mut out = Count::default();
+    match format.as_str() {
+        "csv" => flat::write(&index, 0, Flat::Csv, &mut out),
+        "ndjson" => flat::write(&index, 0, Flat::Ndjson, &mut out),
+        _ => qdirstat::write(&index, 0, "0.0.0", &mut out),
+    }
+    .unwrap();
+    assert!(out.0 > all, "{format}: {} bytes written", out.0);
+    let grew = duscope_walk::peak_resident()
+        .unwrap()
+        .saturating_sub(before);
+    eprintln!("{format}: the export raised the peak by {grew} bytes");
+    assert!(
+        grew < TEXT_PEAK,
+        "{format}: the export raised the peak by {grew} bytes"
     );
 }
