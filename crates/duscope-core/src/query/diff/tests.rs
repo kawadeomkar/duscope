@@ -382,6 +382,41 @@ proptest! {
     }
 }
 
+/// P5-SEC-19: below a directory of an empty name, which only a damaged
+/// scan holds, a file removed from the old scan, read below its directory
+/// `x`, and one of its size added in the new scan of `x` are listed in the
+/// order of their paths, under a limit as in the whole list: the removed
+/// file's path keeps the `/` the empty name leaves (`/b`), which sorts it
+/// before the added one's (`a`), where its name alone would sort it after.
+#[test]
+fn p5_sec_19_diff_orders_a_change_below_an_empty_name_by_its_path() {
+    // ODD_NAMES: 0 is `a`, 1 the empty name, 6 `b`.
+    let (old_arena, old_rollup) = odd_scan(&[(0, 1, true, 0), (1, 6, false, 0)], true);
+    let (new_arena, new_rollup) = odd_scan(&[(0, 1, true, 0), (1, 0, false, 0)], false);
+    let whole_old = ArenaView::new(&old_arena, &old_rollup, PathBuf::from(CHAIN_ROOT));
+    let old = Subtree::new(&whole_old, 1);
+    let new = ArenaView::new(&new_arena, &new_rollup, PathBuf::from(format!("{CHAIN_ROOT}/x")));
+    let q = DiffQuery {
+        min_delta: 1,
+        ..query()
+    };
+    let rows = |limit| -> Vec<(&'static str, Vec<u8>)> {
+        let (page, _) = diff(&old, &new, &DiffQuery { limit, ..q.clone() });
+        page.entries
+            .iter()
+            .filter(|e| e.kind == "file")
+            .map(|e| (e.change, e.path_bytes.clone()))
+            .collect()
+    };
+    let all = rows(None);
+    let changes: Vec<&str> = all.iter().map(|(change, _)| *change).collect();
+    assert_eq!(changes, ["removed", "added"], "{all:?}");
+    for limit in 1..=4 {
+        let page = rows(Some(limit));
+        assert_eq!(&page[..], &all[..page.len()], "limit {limit}");
+    }
+}
+
 /// P5-SEC-19: `diff --limit 5` of a chain of 100 directories against the
 /// same chain with 1,000 files added at its bottom, each larger than the
 /// one the walk found before it, reads no more names than with the files
