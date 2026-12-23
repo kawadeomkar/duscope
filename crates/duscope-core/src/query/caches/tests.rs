@@ -14,8 +14,8 @@ use super::{CachesQuery, Entries, caches, looked_for, projects, rule_markers};
 use crate::arena::Arena;
 use crate::index::{Index, IndexWriter, ScanId, ScanMeta, index_path};
 use crate::query::tests::{
-    Beside, CHAIN_ROOT, DEEP, DEEP_GROWTH, DEEP_SCANS, chains, grown, in_a_child, measurable,
-    opened,
+    BROOM, Beside, CHAIN_ROOT, DEEP, DEEP_GROWTH, NamesRead, chains, grown, in_a_child, measurable,
+    measuring, opened,
 };
 use crate::query::{ArenaView, Filters, SizeKind, SortKey, Subtree, TreeView};
 use crate::rollup::{RollUp, roll_up};
@@ -1027,8 +1027,7 @@ fn p5_sec_19_caches_hold_the_paths_of_the_rows_they_list() {
 #[test]
 #[ignore = "run in a child process by p5_sec_19_caches_hold_the_paths_of_the_rows_they_list"]
 fn p5_sec_19_caches_in_a_child_process() {
-    // `--ignored` runs (the platform job) reach it without its parent.
-    let Some(scans) = std::env::var_os(DEEP_SCANS).map(PathBuf::from) else {
+    let Some(scans) = measuring("query::caches::tests::p5_sec_19_caches_in_a_child_process") else {
         return;
     };
     let vendored = Caches::vendored();
@@ -1188,5 +1187,141 @@ proptest! {
                 }
             }
         }
+    }
+}
+
+/// A chain of 100 directories of 20-byte names below [`CHAIN_ROOT`], and
+/// at its bottom 1,000 directories, found in their order, each holding a
+/// `node_modules` with a file of 1 block, 2 blocks, … when `rising`, else
+/// 1,000 blocks, 999, …; each beside a `package.json`, its project, when
+/// `confirmed`.
+fn projects_broom(rising: bool, confirmed: bool) -> MemProvider {
+    let (levels, name, files) = BROOM;
+    let mut tree = MemProvider::new(CHAIN_ROOT);
+    let chain = vec!["d".repeat(name); levels].join("/");
+    for i in 0..files {
+        let blocks = if rising { i + 1 } else { files - i };
+        if confirmed {
+            tree.file(format!("{chain}/p{i:06}/package.json"), 0);
+        }
+        tree.file(
+            format!("{chain}/p{i:06}/node_modules/f"),
+            blocks as u64 * 4096,
+        );
+    }
+    tree
+}
+
+/// P5-SEC-19: `caches`, `caches --by-project` and a project's ten largest
+/// caches, `--limit 5`, over caches each larger than the one the pass
+/// found before it, at the bottom of a chain of 100 directories, read no
+/// more names than over caches each smaller: they spell the paths of the
+/// rows they list, not one for each cache or project that ranks first
+/// when it is found (a path of 102 names for each of the 1,000).
+#[test]
+fn p5_sec_19_caches_spell_no_path_for_each_row_that_ranks_first_when_found() {
+    let (levels, _, files) = BROOM;
+    let vendored = Caches::vendored();
+    let read = |rising| {
+        let mut names = Vec::new();
+        for confirmed in [true, false] {
+            let tree = projects_broom(rising, confirmed);
+            let (arena, rollup) = scan(&tree);
+            let view = ArenaView::new(&arena, &rollup, PathBuf::from(CHAIN_ROOT));
+            let counted = NamesRead::new(&view);
+            let q = CachesQuery {
+                loose: !confirmed,
+                limit: Some(5),
+                ..query(&vendored, &nothing_above)
+            };
+            let largest = if rising { files - 1 } else { 0 };
+            let each = caches(&counted, &q);
+            names.push(counted.take());
+            assert_eq!(each.total_count, files as u64);
+            assert!(
+                each.entries[0].path.ends_with(&format!("/p{largest:06}/node_modules")),
+                "{}",
+                each.entries[0].path
+            );
+            let grouped = projects(&counted, &q);
+            names.push(counted.take());
+            let first = &grouped.entries[0];
+            if confirmed {
+                assert_eq!(grouped.total_count, files as u64);
+                assert!(first.caches[0].ends_with(&format!("/p{largest:06}/node_modules")));
+            } else {
+                // One group, of the caches no marker confirms: its ten
+                // largest.
+                assert_eq!(grouped.total_count, 1);
+                assert_eq!(first.cache_count, files as u64);
+                assert_eq!(first.caches.len(), 10);
+                assert!(first.caches[0].ends_with(&format!("/p{largest:06}/node_modules")));
+            }
+        }
+        names
+    };
+    let (rising, falling) = (read(true), read(false));
+    eprintln!("names read, sizes rising {rising:?}, falling {falling:?}");
+    for (rising, falling) in rising.iter().zip(&falling) {
+        assert!(
+            *rising <= falling + levels + 3,
+            "{rising} names read against {falling}"
+        );
+    }
+}
+
+/// P5-SEC-19: `caches` and `caches --by-project` of a scan whose root
+/// is `/` spell each path with one `/` between its names: the root's own
+/// `/` is not doubled.
+#[test]
+fn p5_sec_19_caches_of_a_scan_of_the_root_spell_one_slash() {
+    let mut tree = MemProvider::new("/");
+    tree.file("alpha/package.json", 0)
+        .file("alpha/node_modules/x", 4096)
+        .file("beta/gamma/Cargo.toml", 0)
+        .file("beta/gamma/target/y", 8192)
+        .file("node_modules/z", 4096)
+        .file("package.json", 0);
+    let (arena, rollup) = scan(&tree);
+    let view = ArenaView::new(&arena, &rollup, PathBuf::from("/"));
+    let vendored = Caches::vendored();
+    for limit in [None, Some(2)] {
+        let q = CachesQuery {
+            limit,
+            ..query(&vendored, &nothing_above)
+        };
+        let each: Vec<(String, Option<String>)> = caches(&view, &q)
+            .entries
+            .into_iter()
+            .map(|e| (e.path, e.project_root))
+            .collect();
+        let all = [
+            ("/beta/gamma/target", Some("/beta/gamma")),
+            ("/alpha/node_modules", Some("/alpha")),
+            ("/node_modules", Some("/")),
+        ];
+        let expected: Vec<(String, Option<String>)> = all
+            .iter()
+            .take(limit.unwrap_or(all.len()))
+            .map(|(p, r)| ((*p).to_owned(), r.map(str::to_owned)))
+            .collect();
+        assert_eq!(each, expected, "limit {limit:?}");
+        let grouped: Vec<(Option<String>, Vec<String>)> = projects(&view, &q)
+            .entries
+            .into_iter()
+            .map(|p| (p.project_root, p.caches))
+            .collect();
+        // Projects of equal sizes by path: `/` before `/alpha`.
+        let by_project = [
+            ("/beta/gamma", "/beta/gamma/target"),
+            ("/", "/node_modules"),
+            ("/alpha", "/alpha/node_modules"),
+        ];
+        let expected: Vec<(Option<String>, Vec<String>)> = by_project
+            .iter()
+            .take(limit.unwrap_or(by_project.len()))
+            .map(|(r, p)| (Some((*r).to_owned()), vec![(*p).to_owned()]))
+            .collect();
+        assert_eq!(grouped, expected, "limit {limit:?}");
     }
 }

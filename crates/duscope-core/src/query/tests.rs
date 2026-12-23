@@ -1342,6 +1342,38 @@ pub(super) fn chain(dir: &Path, levels: u32, name: usize, beside: Beside) -> Pat
             next += 1;
         }
     }
+    written(dir, events)
+}
+
+/// A saved scan of a broom, written under `dir`: a chain of `levels`
+/// directories below [`CHAIN_ROOT`], each named `name` bytes of `d`, and at
+/// its bottom `files` files, each named after the one before it
+/// (`f000000`, …), so the walk finds them in that order, and each larger
+/// and newer than the one before it: 1 KiB and 1 ns, 2 KiB and 2 ns, …
+pub(super) fn broom(dir: &Path, levels: u32, name: usize, files: u32) -> PathBuf {
+    written(dir, broom_events(levels, name, files))
+}
+
+fn broom_events(levels: u32, name: usize, files: u32) -> Vec<ScanEvent> {
+    let long = vec![b'd'; name];
+    let mut events = vec![chain_entry(b"t", 0, Some(0), 0)];
+    for level in 0..levels {
+        events.push(chain_entry(&long, level, Some(level + 1), 0));
+    }
+    for i in 0..files {
+        let order = u64::from(i) + 1;
+        let mut file = chain_entry(format!("f{i:06}").as_bytes(), levels, None, order << 10);
+        if let ScanEvent::Entry(entry) = &mut file {
+            entry.mtime_ns = i64::from(i) + 1;
+        }
+        events.push(file);
+    }
+    events
+}
+
+/// A saved scan of `events`, a stream of a tree below [`CHAIN_ROOT`],
+/// written under `dir`.
+fn written(dir: &Path, events: Vec<ScanEvent>) -> PathBuf {
     let mut arena = Arena::new(Attrs::Basic);
     for event in events {
         arena.push(event).unwrap();
@@ -1376,7 +1408,7 @@ pub(super) fn chain(dir: &Path, levels: u32, name: usize, beside: Beside) -> Pat
 }
 
 /// The directory of saved scans a `p5_sec_19` child process reads.
-pub(super) const DEEP_SCANS: &str = "DUSCOPE_TEST_DEEP_SCANS";
+const DEEP_SCANS: &str = "DUSCOPE_TEST_DEEP_SCANS";
 
 /// Writes under `scans` the two chains a `p5_sec_19` child reads, each
 /// level holding `beside`: `deep`, of [`DEEP`], and `warm`, 3 levels deep,
@@ -1397,7 +1429,7 @@ pub(super) fn opened(scans: &Path, which: &str) -> crate::index::Index {
 
 /// Whether this platform says how much memory a process held at most;
 /// where it does not, the test that asked is skipped.
-pub(super) fn measurable() -> bool {
+pub(crate) fn measurable() -> bool {
     if duscope_walk::peak_resident().is_some() {
         return true;
     }
@@ -1405,13 +1437,45 @@ pub(super) fn measurable() -> bool {
     false
 }
 
-/// Runs `child`, an ignored test of this binary, alone in a process of its
-/// own that reads the saved scans in `scans`, and asserts that it ran and
-/// passed. A process that does nothing else measures the most it holds
-/// from outside the code it measures.
-pub(super) fn in_a_child(env: &TestEnv, child: &str, scans: &Path) {
-    let out = env
-        .command(std::env::current_exe().unwrap())
+/// Set, beside [`DEEP_SCANS`], in the process that measures: the one a
+/// `p5_sec_19` child starts ([`measuring`]).
+const DEEP_MEASURES: &str = "DUSCOPE_TEST_DEEP_MEASURES";
+
+/// Runs `child`, an ignored test of this binary, in a process of its own
+/// that reads the saved scans in `scans`, and asserts that it ran and
+/// passed. That process starts the test again in a process of its own,
+/// which measures ([`measuring`]): one that does nothing else measures
+/// the most it holds from outside the code it measures.
+pub(crate) fn in_a_child(env: &TestEnv, child: &str, scans: &Path) {
+    let mut test = env.command(std::env::current_exe().unwrap());
+    test.env(DEEP_SCANS, scans);
+    ran(test, child);
+}
+
+/// In `child`, the ignored test [`in_a_child`] runs: the saved scans to
+/// read, in the process that measures; `None` in any other. The process
+/// [`in_a_child`] starts measures nothing: on Linux a process's peak, as
+/// the system counts it, starts at the most the process that started it
+/// had held, and for the test harness that is the peak of every test it
+/// ran before. So that process runs `child` again in a process of its
+/// own, in the same environment, whose peak starts at the few MiB of one
+/// that has run nothing; that one measures.
+pub(crate) fn measuring(child: &str) -> Option<PathBuf> {
+    // `--ignored` runs (the platform job) reach `child` without its parent.
+    let scans = PathBuf::from(std::env::var_os(DEEP_SCANS)?);
+    if std::env::var_os(DEEP_MEASURES).is_some() {
+        return Some(scans);
+    }
+    let mut test = std::process::Command::new(std::env::current_exe().unwrap());
+    test.env(DEEP_MEASURES, "1");
+    ran(test, child);
+    None
+}
+
+/// Runs `child`, an ignored test of this binary, alone with `test`'s
+/// environment, and asserts that it ran and passed.
+fn ran(mut test: std::process::Command, child: &str) {
+    let out = test
         .args([
             "--exact",
             child,
@@ -1420,7 +1484,6 @@ pub(super) fn in_a_child(env: &TestEnv, child: &str, scans: &Path) {
             "1",
             "--nocapture",
         ])
-        .env(DEEP_SCANS, scans)
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1438,15 +1501,27 @@ pub(super) fn in_a_child(env: &TestEnv, child: &str, scans: &Path) {
 }
 
 /// What `f` returned, and how much the most this process held resident
-/// grew while it ran.
-pub(super) fn grown<T>(f: impl FnOnce() -> T) -> (T, u64) {
+/// grew while it ran. The most it held before is asserted to be its own
+/// ([`OWN_PEAK`]): a peak started at another process's would read growth
+/// only past that peak.
+pub(crate) fn grown<T>(f: impl FnOnce() -> T) -> (T, u64) {
     let before = duscope_walk::peak_resident().unwrap();
+    eprintln!("the peak before: {before} bytes");
+    assert!(
+        before < OWN_PEAK,
+        "the peak before is {before} bytes, not this process's own"
+    );
     let out = f();
     let grew = duscope_walk::peak_resident()
         .unwrap()
         .saturating_sub(before);
     (out, grew)
 }
+
+/// The most a `p5_sec_19` child that measures can have held before it
+/// measures: the test binary, its first queries of the small chains, and
+/// the reader's caches.
+pub(crate) const OWN_PEAK: u64 = 64 << 20;
 
 /// The deep chain the `p5_sec_19` children read: its depth, and the bytes
 /// of its directories' names. Their paths take 64 MB together, and the
@@ -1483,8 +1558,7 @@ fn p5_sec_19_top_and_stale_hold_the_paths_of_the_rows_they_list() {
 #[test]
 #[ignore = "run in a child process by p5_sec_19_top_and_stale_hold_the_paths_of_the_rows_they_list"]
 fn p5_sec_19_top_and_stale_in_a_child_process() {
-    // `--ignored` runs (the platform job) reach it without its parent.
-    let Some(scans) = std::env::var_os(DEEP_SCANS).map(PathBuf::from) else {
+    let Some(scans) = measuring("query::tests::p5_sec_19_top_and_stale_in_a_child_process") else {
         return;
     };
     let files = u64::from(DEEP.0) + 1;
@@ -1591,6 +1665,253 @@ proptest! {
                     prop_assert_eq!(&kept[..], first, "{:?} reverse={} limit={}", key, reverse, limit);
                 }
             }
+        }
+    }
+}
+
+/// A view of `view` that counts the names read through it: each name a
+/// query reads, and each level of each path it spells.
+pub(crate) struct NamesRead<'a, V: TreeView + ?Sized> {
+    view: &'a V,
+    names: Cell<usize>,
+}
+
+impl<'a, V: TreeView + ?Sized> NamesRead<'a, V> {
+    pub(crate) fn new(view: &'a V) -> NamesRead<'a, V> {
+        NamesRead {
+            view,
+            names: Cell::new(0),
+        }
+    }
+
+    /// The names read since the last call.
+    pub(crate) fn take(&self) -> usize {
+        self.names.replace(0)
+    }
+}
+
+impl<V: TreeView + ?Sized> TreeView for NamesRead<'_, V> {
+    fn len(&self) -> u32 {
+        self.view.len()
+    }
+
+    fn node(&self, id: u32) -> Node {
+        self.view.node(id)
+    }
+
+    fn root_path(&self) -> &Path {
+        self.view.root_path()
+    }
+
+    fn full_attrs(&self) -> bool {
+        self.view.full_attrs()
+    }
+
+    fn name(&self, id: u32) -> Cow<'_, [u8]> {
+        self.names.set(self.names.get() + 1);
+        self.view.name(id)
+    }
+}
+
+/// A chain of `levels` directories of `name`-byte names below
+/// [`CHAIN_ROOT`], and at its bottom `files` files, named so that the
+/// walk finds them in their order (`f000000`, …): each larger than the
+/// one before (1 block, 2 blocks, …) when `rising`, else smaller.
+pub(crate) fn broom_tree(levels: usize, name: usize, files: usize, rising: bool) -> MemProvider {
+    let mut tree = MemProvider::new(CHAIN_ROOT);
+    let chain = vec!["d".repeat(name); levels].join("/");
+    if levels > 0 {
+        tree.dir(&chain);
+    }
+    for i in 0..files {
+        let blocks = if rising { i + 1 } else { files - i };
+        tree.file(format!("{chain}/f{i:06}"), blocks as u64 * 4096);
+    }
+    tree
+}
+
+/// The [`broom_tree`] of the `p5_sec_19` tests that count names: 100
+/// levels of 20-byte names, and 1,000 files.
+pub(crate) const BROOM: (usize, usize, usize) = (100, 20, 1_000);
+
+/// P5-SEC-19: `top --files` and `stale`, `--limit 5`, over files each
+/// larger than the one the walk found before it, at the bottom of a chain
+/// of 100 directories, read no more names than over the same files each
+/// smaller: they spell the paths of the rows they list, not one for each
+/// file that ranks among the first five when it is found (a path of 101
+/// names for each of the 1,000).
+#[test]
+fn p5_sec_19_top_and_stale_spell_no_path_for_each_row_that_ranks_first_when_found() {
+    let (levels, name, files) = BROOM;
+    let read = |rising| {
+        let tree = broom_tree(levels, name, files, rising);
+        let (arena, rollup) = scan(&tree);
+        let view = view(&arena, &rollup, &tree);
+        let counted = NamesRead::new(&view);
+        let by_size = top(
+            &counted,
+            &TopQuery {
+                files: true,
+                limit: Some(5),
+                ..TopQuery::default()
+            },
+        );
+        let top_names = counted.take();
+        let stale_rows = stale(
+            &counted,
+            &StaleQuery {
+                now: 1_800_000_000_000_000_000,
+                limit: Some(5),
+                ..StaleQuery::default()
+            },
+        )
+        .unwrap();
+        let stale_names = counted.take();
+        assert_eq!(by_size.total_count, files as u64);
+        assert_eq!(stale_rows.total_count, files as u64);
+        let largest = if rising { files - 1 } else { 0 };
+        let expected = format!("f{largest:06}");
+        assert_eq!(by_size.entries[0].name, expected);
+        assert_eq!(stale_rows.entries[0].name, expected);
+        (top_names, stale_names)
+    };
+    let (rising, falling) = (read(true), read(false));
+    eprintln!("names read, sizes rising {rising:?}, falling {falling:?}");
+    let path = levels + 1;
+    assert!(rising.0 <= falling.0 + path, "top: {rising:?} against {falling:?}");
+    assert!(rising.1 <= falling.1 + path, "stale: {rising:?} against {falling:?}");
+}
+
+/// P5-SEC-19: `top --files --sort mtime --limit 5` of a saved scan of
+/// 2,000 files, each newer than the one the walk found before it, at the
+/// bottom of a chain of 1,000 directories of 20-byte names, takes less
+/// than four times as long as with `-r`, oldest first, where no file
+/// found after the first five ranks among them (the least of five runs of
+/// each, taken in turns): a ranking that spells a path for each file that
+/// ranks first when it is found reads 1,001 names for each of the 2,000
+/// newest-first, and five paths' oldest-first.
+#[test]
+fn p5_sec_19_a_ranking_takes_no_longer_when_each_row_found_ranks_first() {
+    use std::time::{Duration, Instant};
+    const FILES: u32 = 2_000;
+    let env = TestEnv::new();
+    let index = crate::index::Index::open(&broom(&env.tmp_dir().join("broom"), 1_000, 20, FILES))
+        .unwrap();
+    let timed = |reverse| {
+        let start = Instant::now();
+        let page = top(
+            &index,
+            &TopQuery {
+                files: true,
+                sort: SortKey::Mtime,
+                reverse,
+                limit: Some(5),
+                ..TopQuery::default()
+            },
+        );
+        let took = start.elapsed();
+        assert_eq!(page.total_count, u64::from(FILES));
+        let first = if reverse { 0 } else { FILES - 1 };
+        assert_eq!(page.entries[0].name, format!("f{first:06}"));
+        took
+    };
+    // The least of five runs of each, after one of each that fills the
+    // reader's caches.
+    timed(false);
+    timed(true);
+    let (mut newest, mut oldest) = (Duration::MAX, Duration::MAX);
+    for _ in 0..5 {
+        newest = newest.min(timed(false));
+        oldest = oldest.min(timed(true));
+    }
+    eprintln!("newest first {newest:?}, oldest first {oldest:?}");
+    assert!(
+        newest < oldest * 4,
+        "newest first {newest:?}, oldest first {oldest:?}"
+    );
+}
+
+/// P5-SEC-19: `tree` down to the bottom of a chain of 100 directories
+/// holding 1,000 files sorts each directory's entries by their names,
+/// below the one directory: in every sort, reversed or not, it reads a
+/// few names for each entry, not a path for each entry of each directory
+/// it sorts (101 names for each of the 1,000 files).
+#[test]
+fn p5_sec_19_tree_sorts_a_directory_by_its_entries_names_not_their_paths() {
+    let (levels, name, files) = BROOM;
+    let tree_of = broom_tree(levels, name, files, true);
+    let (arena, rollup) = scan(&tree_of);
+    let view = view(&arena, &rollup, &tree_of);
+    let counted = NamesRead::new(&view);
+    let entries = levels + files + 1;
+    for sort in [SortKey::Size, SortKey::Count, SortKey::Mtime, SortKey::Path] {
+        for reverse in [false, true] {
+            let q = TreeQuery {
+                depth: Some(u32::try_from(levels).unwrap() + 2),
+                sort,
+                reverse,
+                limit: Some(5),
+                ..TreeQuery::default()
+            };
+            let page = tree(&counted, &q);
+            let names = counted.take();
+            assert_eq!(page.total_count, entries as u64);
+            eprintln!("{sort:?} reverse={reverse}: {names} names read");
+            assert!(
+                names < 2 * entries,
+                "{sort:?} reverse={reverse}: {names} names read for {entries} entries"
+            );
+        }
+    }
+}
+
+/// P5-SEC-19: rows of one key and one path, which only a damaged scan
+/// holds (two files of one name in one directory), are listed under a
+/// limit in the order the ranking is offered them, as the full sort, a
+/// stable one, lists them: by `top --files`, in id order.
+#[test]
+fn p5_sec_19_rows_of_one_key_and_one_path_keep_the_order_they_were_found_in() {
+    let mut arena = Arena::new(Attrs::Basic);
+    arena.push(chain_entry(b"t", 0, Some(0), 0)).unwrap();
+    for bytes in [3_000, 1_000, 2_000] {
+        arena.push(chain_entry(b"f", 0, None, bytes)).unwrap();
+    }
+    arena.push(chain_entry(b"g", 0, None, 4_000)).unwrap();
+    let rollup = roll_up(&mut arena);
+    let view = ArenaView::new(&arena, &rollup, PathBuf::from(CHAIN_ROOT));
+    let named_f: Vec<u32> = (1..view.len()).filter(|&id| &*view.name(id) == b"f").collect();
+    assert_eq!(named_f.len(), 3);
+    let size = SizeKind::Apparent;
+    for reverse in [false, true] {
+        for key in [SortKey::Path, SortKey::Count] {
+            let page = top(
+                &view,
+                &TopQuery {
+                    files: true,
+                    sort: key,
+                    reverse,
+                    limit: Some(3),
+                    size,
+                    ..TopQuery::default()
+                },
+            );
+            let listed: Vec<u64> = page.entries.iter().map(|e| e.apparent_bytes).collect();
+            let ids: Vec<u32> = if reverse && key == SortKey::Path {
+                // `g` first, then the three of one path.
+                vec![named_f[0], named_f[1]]
+            } else {
+                named_f.clone()
+            };
+            let expected: Vec<u64> = ids.iter().map(|&id| view.node(id).apparent).collect();
+            let skip = usize::from(reverse && key == SortKey::Path);
+            assert_eq!(listed[skip..], expected[..], "{key:?} reverse={reverse}");
+            // Offered in another order, the limit lists what the full sort
+            // of that order lists first.
+            let offered: Vec<u32> = (0..view.len()).rev().collect();
+            let mut sorted = offered.clone();
+            sort_ids(&view, &mut sorted, key, size, reverse);
+            let (kept, _) = ranked(&view, offered, key, size, reverse, Some(3));
+            assert_eq!(kept, sorted[..3], "{key:?} reverse={reverse}");
         }
     }
 }

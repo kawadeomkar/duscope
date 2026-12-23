@@ -3315,3 +3315,76 @@ fn p5_tui_04_help_draws_its_second_column_in_a_short_pane() {
         }
     }
 }
+
+/// A chain of `levels` folders of 20-byte names under `/deep`, and at its
+/// bottom a folder of `files` files of sizes and times that follow
+/// neither their names nor each other.
+fn deep_folder(levels: usize, files: usize) -> (Arena, RollUp) {
+    let mut json = String::from(r#"[1,2,{"progname":"ncdu"},[{"name":"/deep"}"#);
+    let name = "d".repeat(20);
+    for _ in 0..levels {
+        let _ = write!(json, r#",[{{"name":"{name}"}}"#);
+    }
+    for i in 0..files {
+        let size = (i * 7919 % 10_007 + 1) * 64;
+        let mtime = 1_000_000 + i * 104_729 % 99_991;
+        let _ = write!(
+            json,
+            r#",{{"name":"f{i:06}","asize":{size},"dsize":{size},"mtime":{mtime}}}"#
+        );
+    }
+    json.push_str(&"]".repeat(levels));
+    json.push_str("]]");
+    let mut arena = import(json.as_bytes(), Some(ImportFormat::Ncdu))
+        .unwrap()
+        .arena;
+    let rollup = roll_up(&mut arena);
+    (arena, rollup)
+}
+
+#[test]
+fn p5_sec_19_a_sort_of_a_deep_folder_reads_its_entries_names_not_their_paths() {
+    // A folder of 1,000 at the bottom of a chain of 100: sorted by name,
+    // time or count, its entries are ordered by their names, which below
+    // one folder order them as their paths do, not by a path of 101 names
+    // for each.
+    const LEVELS: usize = 100;
+    const N: usize = 1_000;
+    let tree = deep_folder(LEVELS, N);
+    let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/deep"));
+    let reads = PerEntry::new(&view);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let mut app = App::new(
+        &reads,
+        opts(&mocha, &classes, ColorBy::Type),
+        Depth::TrueColor,
+        None,
+        String::new(),
+        None,
+    );
+    let mut terminal = first_frame(&app, 120, 40);
+    let bottom = (0..view.len())
+        .find(|&id| &*view.name(id) == b"f000000")
+        .unwrap();
+    app.jump(bottom);
+    assert_eq!(
+        press(&mut app, &mut terminal, &key(KeyCode::Tab)),
+        Flow::Redraw
+    );
+    for sort in ["name", "newest", "count"] {
+        reads.names.set(0);
+        assert_eq!(
+            press(&mut app, &mut terminal, &char('s')),
+            Flow::Redraw,
+            "{sort}"
+        );
+        let text = text_of(terminal.backend().buffer());
+        assert!(text.contains(&format!("s sort {sort}")), "{text}");
+        let names = reads.names.get();
+        eprintln!("by {sort}: {names} names read");
+        assert!(
+            (names as usize) < 4 * N,
+            "by {sort}: {names} names read for {N} entries"
+        );
+    }
+}

@@ -43,6 +43,7 @@ use crate::envelope::PlanItem;
 use crate::index::{AUTOMOUNT, Index, IndexWriter, ScanId, ScanMeta, index_path};
 use crate::live::tests::{Deep, Limit, bound, counted};
 use crate::query::{ExplainQuery, TreeView};
+use crate::query::tests::{grown, in_a_child, measurable, measuring};
 use crate::rollup::roll_up;
 use crate::rules::Caches;
 
@@ -3058,9 +3059,6 @@ fn unread_below(
     index_path(scans, &meta.scan_id)
 }
 
-/// The directory of saved scans a `p5_sec_19` child process reads.
-const DEEP_SCANS: &str = "DUSCOPE_TEST_DEEP_SCANS";
-
 /// The plan's item in a scan [`unread_below`] made: `item` under its root.
 fn unread_item(index: &Index) -> PathBuf {
     Path::new(OsStr::from_bytes(&index.meta().root)).join("item")
@@ -3072,8 +3070,7 @@ fn unread_item(index: &Index) -> PathBuf {
 /// outside, in a child process.
 #[test]
 fn p5_sec_19_a_plan_holds_no_path_for_each_directory_the_scan_did_not_enter() {
-    if duscope_walk::peak_resident().is_none() {
-        duscope_testkit::skip("this platform does not say how much memory a process held");
+    if !measurable() {
         return;
     }
     let env = TestEnv::new();
@@ -3085,39 +3082,17 @@ fn p5_sec_19_a_plan_holds_no_path_for_each_directory_the_scan_did_not_enter() {
     // counted against the large one.
     unread_below(&root, &scans.join("warm"), 2, 200, 0, 20);
     unread_below(&root, &scans.join("deep"), 10, 200, 0, 20_000);
-    let child = "clean::tests::p5_sec_19_a_plan_in_a_child_process";
-    let out = env
-        .command(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            child,
-            "--ignored",
-            "--test-threads",
-            "1",
-            "--nocapture",
-        ])
-        .env(DEEP_SCANS, &scans)
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success(),
-        "{stdout}{}",
-        String::from_utf8_lossy(&out.stderr)
+    in_a_child(
+        &env,
+        "clean::tests::p5_sec_19_a_plan_in_a_child_process",
+        &scans,
     );
-    assert!(
-        stdout.contains("1 passed"),
-        "the child did not run: {stdout}"
-    );
-    // What the child measured, for a run with `--nocapture`.
-    eprint!("{}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[test]
 #[ignore = "run in a child process by p5_sec_19_a_plan_holds_no_path_for_each_directory_the_scan_did_not_enter"]
 fn p5_sec_19_a_plan_in_a_child_process() {
-    // `--ignored` runs (the platform job) reach it without its parent.
-    let Some(scans) = std::env::var_os(DEEP_SCANS).map(PathBuf::from) else {
+    let Some(scans) = measuring("clean::tests::p5_sec_19_a_plan_in_a_child_process") else {
         return;
     };
     let opened = |which: &str| {
@@ -3130,11 +3105,7 @@ fn p5_sec_19_a_plan_in_a_child_process() {
         |index: &Index| clean_plan(&[item(unread_item(index))], index, &q, Method::Trash).unwrap();
     plan(&opened("warm"));
     let index = opened("deep");
-    let before = duscope_walk::peak_resident().unwrap();
-    let plan = plan(&index);
-    let grew = duscope_walk::peak_resident()
-        .unwrap()
-        .saturating_sub(before);
+    let (plan, grew) = grown(|| plan(&index));
     // The folder on disk is empty: what the scan found under it has gone.
     assert_eq!(plan.plan.items[0].kind, "dir");
     assert_eq!(plan.changed_count(), 1);
@@ -3144,34 +3115,32 @@ fn p5_sec_19_a_plan_in_a_child_process() {
 
 /// P5-SEC-19: a plan for a directory under which the scan did not enter a
 /// directory at each level of a chain takes a time that grows with the
-/// depth, not with its cube: twice as deep, 300 levels of 200-byte names
-/// against 150, takes less than four times as long (the least of five
-/// plans each; eight times as long and more when every prefix of every
-/// such directory's path is hashed).
+/// depth, not with its square: eight times as deep, 1,600 levels of
+/// 200-byte names against 200, takes less than 16 times as long, where a
+/// plan that spells the path of each such directory takes 64 times as
+/// long, and one that hashes every prefix of each of them 512. The least
+/// of up to ten plans each, taken in turns, so that a load that comes and
+/// goes slows both alike.
 #[test]
 fn p5_sec_19_a_plans_time_grows_less_than_the_square_of_the_depth() {
     use std::time::Instant;
+    const SHALLOW: u32 = 200;
+    const DEEP: u32 = 1_600;
     let env = TestEnv::new();
     let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
     fs::create_dir_all(root.join("item")).unwrap();
-    let shallow = Index::open(&unread_below(
-        &root,
-        &env.tmp_dir().join("a"),
-        150,
-        200,
-        1,
-        1,
-    ))
-    .unwrap();
-    let deep = Index::open(&unread_below(
-        &root,
-        &env.tmp_dir().join("b"),
-        300,
-        200,
-        1,
-        1,
-    ))
-    .unwrap();
+    let opened = |levels: u32, dir: &str| {
+        Index::open(&unread_below(
+            &root,
+            &env.tmp_dir().join(dir),
+            levels,
+            200,
+            1,
+            1,
+        ))
+        .unwrap()
+    };
+    let (shallow_index, deep_index) = (opened(SHALLOW, "a"), opened(DEEP, "b"));
     let caches = Caches::vendored();
     let q = query(&caches);
     let timed = |index: &Index| {
@@ -3180,18 +3149,20 @@ fn p5_sec_19_a_plans_time_grows_less_than_the_square_of_the_depth() {
         assert_eq!(plan.changed_count(), 1);
         start.elapsed()
     };
-    let shallow = (0..5).map(|_| timed(&shallow)).min().unwrap();
-    let mut took = Duration::MAX;
-    for _ in 0..5 {
-        took = took.min(timed(&deep));
-        if took < shallow * 4 {
+    timed(&shallow_index);
+    let (mut shallow, mut deep) = (Duration::MAX, Duration::MAX);
+    for _ in 0..10 {
+        shallow = shallow.min(timed(&shallow_index));
+        deep = deep.min(timed(&deep_index));
+        // Within the bound, or so far past it that no load explains it.
+        if deep < shallow * 16 || deep > shallow * 64 {
             break;
         }
     }
-    eprintln!("{shallow:?} at 150 levels, {took:?} at 300");
+    eprintln!("{shallow:?} at {SHALLOW} levels, {deep:?} at {DEEP}");
     assert!(
-        took < shallow * 4,
-        "{shallow:?} at 150 levels, {took:?} at 300"
+        deep < shallow * 16,
+        "{shallow:?} at {SHALLOW} levels, {deep:?} at {DEEP}"
     );
 }
 

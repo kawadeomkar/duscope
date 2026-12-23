@@ -1554,4 +1554,4 @@ pub(crate) fn attrs_not_collected(what: &'static str) -> CoreError {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

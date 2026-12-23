@@ -10,7 +10,8 @@ use super::{DEFAULT_MIN_DELTA, DiffQuery, diff};
 use crate::arena::Arena;
 use crate::envelope::{DiffEntry, DiffTotals};
 use crate::query::tests::{
-    Beside, DEEP, DEEP_GROWTH, DEEP_SCANS, chains, grown, in_a_child, measurable, opened,
+    BROOM, Beside, CHAIN_ROOT, DEEP, DEEP_GROWTH, NamesRead, broom_tree, chains, grown, in_a_child,
+    measurable, measuring, opened,
 };
 use crate::query::{ArenaView, Page, SizeKind, Subtree};
 use crate::rollup::{RollUp, roll_up};
@@ -229,8 +230,7 @@ fn p5_sec_19_diff_holds_the_paths_of_the_rows_it_lists() {
 #[test]
 #[ignore = "run in a child process by p5_sec_19_diff_holds_the_paths_of_the_rows_it_lists"]
 fn p5_sec_19_diff_in_a_child_process() {
-    // `--ignored` runs (the platform job) reach it without its parent.
-    let Some(scans) = std::env::var_os(DEEP_SCANS).map(PathBuf::from) else {
+    let Some(scans) = measuring("query::diff::tests::p5_sec_19_diff_in_a_child_process") else {
         return;
     };
     let q = DiffQuery {
@@ -314,4 +314,40 @@ proptest! {
             prop_assert_eq!(&at_limit, &totals);
         }
     }
+}
+
+/// P5-SEC-19: `diff --limit 5` of a chain of 100 directories against the
+/// same chain with 1,000 files added at its bottom, each larger than the
+/// one the walk found before it, reads no more names than with the files
+/// each smaller: it spells the paths of the rows it lists, not one for
+/// each change that ranks among the first five when it is found (a path
+/// of 101 names for each of the 1,000).
+#[test]
+fn p5_sec_19_diff_spells_no_path_for_each_change_that_ranks_first_when_found() {
+    let (levels, name, files) = BROOM;
+    let empty = broom_tree(levels, name, 0, true);
+    let (old_arena, old_rollup) = scan(&empty);
+    let old = ArenaView::new(&old_arena, &old_rollup, PathBuf::from(CHAIN_ROOT));
+    let read = |rising| {
+        let tree = broom_tree(levels, name, files, rising);
+        let (arena, rollup) = scan(&tree);
+        let new = ArenaView::new(&arena, &rollup, PathBuf::from(CHAIN_ROOT));
+        let (old, new) = (NamesRead::new(&old), NamesRead::new(&new));
+        let q = DiffQuery {
+            limit: Some(5),
+            ..query()
+        };
+        let (page, totals) = diff(&old, &new, &q);
+        assert_eq!(totals.added_count, files as u64);
+        assert_eq!(page.entries.len(), 5);
+        let largest = if rising { files - 1 } else { 0 };
+        assert_eq!(page.entries[0].name, format!("f{largest:06}"));
+        old.take() + new.take()
+    };
+    let (rising, falling) = (read(true), read(false));
+    eprintln!("names read, sizes rising {rising}, falling {falling}");
+    assert!(
+        rising <= falling + levels + 1,
+        "{rising} names read against {falling}"
+    );
 }
