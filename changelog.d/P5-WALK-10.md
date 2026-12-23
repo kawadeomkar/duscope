@@ -4,4 +4,4 @@
 
 ### Changed
 
-- Where the file manager does not show the selection (on macOS, `open -R` finding nothing at the path), the viewer's key line shows the path of the folder holding it, `not shown · folder <path>`, until the next key, to open by hand: each control character as its escape, as names are shown, and a path longer than the line cut from the front, its end shown.
+- Where the file manager does not show the selection, or the program that asks it cannot start (on Linux no `dbus-send` installed; on macOS any failure of `open -R`, such as nothing at the path), the viewer's key line shows the path of the folder holding it, `not shown · folder <path>`, until the next key, to open by hand: each control character as its escape, as names are shown, and a path longer than the line cut from the front, its end shown. A path holding any character but ASCII letters, digits and `/._-+,:@%` is shown in single quotes (a quote as `'\''`, a backslash as `'\\'`), and cut inside them, so that pasted into a shell it is one word and runs nothing a name in it holds.
