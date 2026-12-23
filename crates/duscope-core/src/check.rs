@@ -52,7 +52,8 @@ use crate::CoreError;
 use crate::ancestry::Ancestry;
 use crate::index::Index;
 use crate::index::reader::{
-    dir_ids, file_ids, layout_error, misplaced, missing, name_length, not_a_name, unentered_ids,
+    Nesting, Placed, dir_ids, file_ids, layout_error, missing, name_length, not_a_name,
+    unentered_ids,
 };
 
 mod rows;
@@ -320,14 +321,14 @@ pub(crate) fn rows_keep_the_layout(index: &Index) -> rusqlite::Result<()> {
         "SELECT id, parent_id, files_end, last_id, flags FROM dirs NOT INDEXED ORDER BY id",
     )?;
     let mut dirs = dir_rows.query([])?;
-    let mut next_dir = || -> rusqlite::Result<Option<Row>> {
+    let mut next_dir = || -> rusqlite::Result<Option<Placed>> {
         let Some(row) = dirs.next()? else {
             return Ok(None);
         };
         let (id, parent, files_end, last) = (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
         dir_ids(id, parent, files_end, last, len)?;
         unentered_ids(id, row.get(4)?, files_end, last)?;
-        Ok(Some(Row {
+        Ok(Some(Placed {
             id,
             parent,
             dir: Some((files_end, last)),
@@ -335,22 +336,21 @@ pub(crate) fn rows_keep_the_layout(index: &Index) -> rusqlite::Result<()> {
     };
     let mut file_rows = db.prepare("SELECT id, parent_id FROM files NOT INDEXED ORDER BY id")?;
     let mut files = file_rows.query([])?;
-    let mut next_file = || -> rusqlite::Result<Option<Row>> {
+    let mut next_file = || -> rusqlite::Result<Option<Placed>> {
         let Some(row) = files.next()? else {
             return Ok(None);
         };
         let (id, parent) = (row.get(0)?, row.get(1)?);
         file_ids(id, parent)?;
-        Ok(Some(Row {
+        Ok(Some(Placed {
             id,
             parent: Some(parent),
             dir: None,
         }))
     };
     let (mut dir, mut file) = (next_dir()?, next_file()?);
-    // The directories whose subtrees hold the id reached, the innermost
-    // last: each one's id, `files_end` and `last_id`.
-    let mut open: Vec<(u32, u32, u32)> = Vec::new();
+    // The directories whose subtrees hold the id reached.
+    let mut nesting = Nesting::new(0);
     // The id the rows have reached.
     let mut expected = 0u32;
     loop {
@@ -376,7 +376,7 @@ pub(crate) fn rows_keep_the_layout(index: &Index) -> rusqlite::Result<()> {
                 row.id
             )));
         }
-        nests(&row, &mut open)?;
+        nesting.hold(&row)?;
         if row.dir.is_some() {
             dir = next_dir()?;
         } else {
@@ -386,52 +386,6 @@ pub(crate) fn rows_keep_the_layout(index: &Index) -> rusqlite::Result<()> {
     }
     if expected < len {
         return Err(missing(expected, len));
-    }
-    Ok(())
-}
-
-/// A row of `dirs` or `files` as the check reads it: its id, its parent,
-/// and a directory's `files_end` and `last_id`.
-struct Row {
-    id: u32,
-    parent: Option<u32>,
-    dir: Option<(u32, u32)>,
-}
-
-/// Holds `row`, the next in id order, to where the directories `open`
-/// (each one's id, `files_end` and `last_id`, the innermost last) place
-/// it, and opens it when it is a directory.
-fn nests(row: &Row, open: &mut Vec<(u32, u32, u32)>) -> rusqlite::Result<()> {
-    let id = row.id;
-    let table = if row.dir.is_some() { "dirs" } else { "files" };
-    while open.last().is_some_and(|&(_, _, last)| last < id) {
-        open.pop();
-    }
-    let what = match (open.last(), row.dir) {
-        // The root.
-        (None, _) if id == 0 => None,
-        (None, _) => Some("it lies past the root's last_id".to_owned()),
-        (Some(&(parent, ..)), _) if row.parent != Some(parent) => Some(format!(
-            "its parent_id {} is not {parent}, the directory whose subtree its id lies in",
-            row.parent
-                .map_or_else(|| "NULL".to_owned(), |p| p.to_string())
-        )),
-        (Some(&(_, files_end, _)), None) if id > files_end => Some(format!(
-            "it is a file past its parent's files_end, {files_end}"
-        )),
-        (Some(&(_, files_end, _)), Some(_)) if id <= files_end => Some(format!(
-            "it is a directory that its parent's files_end, {files_end}, takes in as a file"
-        )),
-        (Some(&(.., end)), Some((_, last))) if last > end => {
-            Some(format!("its last_id {last} is past its parent's, {end}"))
-        }
-        _ => None,
-    };
-    if let Some(what) = what {
-        return Err(misplaced(table, id, &what));
-    }
-    if let Some((files_end, last)) = row.dir {
-        open.push((id, files_end, last));
     }
     Ok(())
 }

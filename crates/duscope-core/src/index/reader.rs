@@ -1344,7 +1344,7 @@ impl Index {
     }
 
     /// Keeps the first failed read.
-    fn fail(&self, e: &rusqlite::Error) {
+    pub(crate) fn fail(&self, e: &rusqlite::Error) {
         let mut failed = self.failed.borrow_mut();
         if failed.is_none() {
             *failed = Some(self.budget.explain(read_error(e)));
@@ -1820,6 +1820,8 @@ const NAMES: usize = 256;
 pub(crate) struct DirRow {
     /// Its id.
     pub id: u32,
+    /// Its parent's id; 0 for the root.
+    pub parent: u32,
     /// The id of its last own file; its own id when it has none.
     pub files_end: u32,
     /// The last id of its subtree.
@@ -1828,11 +1830,14 @@ pub(crate) struct DirRow {
     pub name: Vec<u8>,
 }
 
-/// A non-directory's row as such a pass reads it: its id and its name.
+/// A non-directory's row as such a pass reads it: its id, its parent's and
+/// its name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FileRow {
     /// Its id.
     pub id: u32,
+    /// Its parent's id.
+    pub parent: u32,
     /// Its name.
     pub name: Vec<u8>,
 }
@@ -1872,6 +1877,7 @@ impl PagedRow for DirRow {
         }
         Ok(DirRow {
             id,
+            parent,
             files_end,
             last_id,
             name: name_of("dirs", id, row.get(4)?)?,
@@ -1898,6 +1904,7 @@ impl PagedRow for FileRow {
         }
         Ok(FileRow {
             id,
+            parent,
             name: name_of("files", id, row.get(2)?)?,
         })
     }
@@ -2286,6 +2293,91 @@ pub(crate) fn unentered_ids(
         ));
     }
     Ok(())
+}
+
+/// A row of `dirs` or `files` as a pass in id order holds it to where the
+/// rows before it place it ([`Nesting`]): its id, its parent, and a
+/// directory's `files_end` and `last_id`.
+pub(crate) struct Placed {
+    pub(crate) id: u32,
+    pub(crate) parent: Option<u32>,
+    pub(crate) dir: Option<(u32, u32)>,
+}
+
+/// The directories whose subtrees hold the id a pass over the rows in id
+/// order has reached, from the pass's first row, the innermost last: each
+/// row the pass reads must lie where they place it, its parent the
+/// innermost, a file up to that one's `files_end`, a directory after it
+/// with its subtree inside that one's. A pass may read every row (`scans
+/// --check`) or some of them (the directories alone, held to no
+/// `files_end`, or those and the files of some names), and holds each it
+/// reads: a directory whose `last_id` takes in a later sibling fails at the
+/// first row of the sibling's that the pass reads, whose parent it is not.
+pub(crate) struct Nesting {
+    /// The id of the pass's first row, which nothing before it places.
+    first: u32,
+    /// Each open directory's id, `files_end` and `last_id`.
+    open: Vec<(u32, u32, u32)>,
+    /// Whether a row is held to its parent's `files_end`: not by a pass
+    /// over the directories alone, which reads no file by it.
+    files: bool,
+}
+
+impl Nesting {
+    /// A pass whose first row is `first`'s.
+    pub(crate) fn new(first: u32) -> Nesting {
+        Nesting {
+            first,
+            open: Vec::new(),
+            files: true,
+        }
+    }
+
+    /// A pass over the directories alone, whose first row is `first`'s:
+    /// each held to its parent and to its parent's `last_id`.
+    pub(crate) fn dirs_only(first: u32) -> Nesting {
+        Nesting {
+            files: false,
+            ..Nesting::new(first)
+        }
+    }
+
+    /// Holds `row`, the next the pass reads, to where the open directories
+    /// place it, and opens it when it is a directory.
+    pub(crate) fn hold(&mut self, row: &Placed) -> rusqlite::Result<()> {
+        let id = row.id;
+        let table = if row.dir.is_some() { "dirs" } else { "files" };
+        while self.open.last().is_some_and(|&(_, _, last)| last < id) {
+            self.open.pop();
+        }
+        let what = match (self.open.last(), row.dir) {
+            (None, _) if id == self.first => None,
+            (None, _) if self.first == 0 => Some("it lies past the root's last_id".to_owned()),
+            (None, _) => Some(format!("it lies past the last_id of entry {}", self.first)),
+            (Some(&(parent, ..)), _) if row.parent != Some(parent) => Some(format!(
+                "its parent_id {} is not {parent}, the directory whose subtree its id lies in",
+                row.parent
+                    .map_or_else(|| "NULL".to_owned(), |p| p.to_string())
+            )),
+            (Some(&(_, files_end, _)), None) if self.files && id > files_end => Some(format!(
+                "it is a file past its parent's files_end, {files_end}"
+            )),
+            (Some(&(_, files_end, _)), Some(_)) if self.files && id <= files_end => Some(format!(
+                "it is a directory that its parent's files_end, {files_end}, takes in as a file"
+            )),
+            (Some(&(.., end)), Some((_, last))) if last > end => {
+                Some(format!("its last_id {last} is past its parent's, {end}"))
+            }
+            _ => None,
+        };
+        if let Some(what) = what {
+            return Err(misplaced(table, id, &what));
+        }
+        if let Some((files_end, last)) = row.dir {
+            self.open.push((id, files_end, last));
+        }
+        Ok(())
+    }
 }
 
 /// Refuses the row of file `id` unless its parent comes before it, as a

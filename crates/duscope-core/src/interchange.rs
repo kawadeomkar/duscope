@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::os::unix::ffi::OsStringExt;
 
 use crate::CoreError;
-use crate::index::reader::name_of;
+use crate::index::reader::{Nesting, Placed, name_of};
 use crate::index::{AUTOMOUNT, EXCLUDED, EXCLUDED_CACHE, Index, LATER_LINK};
 use crate::query::TreeView;
 
@@ -154,36 +154,59 @@ pub fn walk(
     let mut dirs = db
         .prepare(
             "SELECT id, last_id, name, apparent, allocated, cum_apparent, cum_allocated, \
-             mtime, atime, btime, mode, uid, gid, flags, errors IS NOT NULL, dev, depth \
-             FROM dirs WHERE id BETWEEN ?1 AND ?2 ORDER BY id",
+             mtime, atime, btime, mode, uid, gid, flags, errors IS NOT NULL, dev, depth, \
+             parent_id, files_end FROM dirs WHERE id BETWEEN ?1 AND ?2 ORDER BY id",
         )
         .map_err(corrupt)?;
     let mut files = db
         .prepare(
             "SELECT f.id, f.name, f.apparent, f.allocated, f.charged, f.mtime, f.atime, \
-             f.btime, f.mode, f.uid, f.gid, f.nlink, f.kind, f.flags, d.depth + 1 \
+             f.btime, f.mode, f.uid, f.gid, f.nlink, f.kind, f.flags, d.depth + 1, f.parent_id \
              FROM files AS f JOIN dirs AS d ON d.id = f.parent_id \
              WHERE f.id BETWEEN ?1 AND ?2 ORDER BY f.id",
         )
         .map_err(corrupt)?;
     let mut dir_rows = dirs.query([base, last]).map_err(corrupt)?;
     let mut file_rows = files.query([base, last]).map_err(corrupt)?;
-    let mut next_dir =
-        || -> rusqlite::Result<Option<Row>> { dir_rows.next()?.map(|r| facts.dir(r)).transpose() };
-    let mut next_file = || -> rusqlite::Result<Option<Row>> {
-        file_rows.next()?.map(|r| facts.file(r)).transpose()
+    // Each row with where it lies, which is held before it is written: at
+    // the root, whose rows no hold took first, a directory whose `last_id`
+    // takes in a later sibling fails at the sibling.
+    let mut next_dir = || -> rusqlite::Result<Option<(Row, Placed)>> {
+        let Some(r) = dir_rows.next()? else {
+            return Ok(None);
+        };
+        let placed = Placed {
+            id: r.get(0)?,
+            parent: r.get(17)?,
+            dir: Some((r.get(18)?, r.get(1)?)),
+        };
+        Ok(Some((facts.dir(r)?, placed)))
     };
+    let mut next_file = || -> rusqlite::Result<Option<(Row, Placed)>> {
+        let Some(r) = file_rows.next()? else {
+            return Ok(None);
+        };
+        let placed = Placed {
+            id: r.get(0)?,
+            parent: r.get(15)?,
+            dir: None,
+        };
+        Ok(Some((facts.file(r)?, placed)))
+    };
+    let mut nesting = Nesting::new(base);
     let mut dir = next_dir().map_err(corrupt)?;
     let mut file = next_file().map_err(corrupt)?;
     // The two tables share one id sequence: the smaller id comes first.
     loop {
         match (dir.take(), file.take()) {
-            (Some(d), f) if f.as_ref().is_none_or(|f| d.id < f.id) => {
+            (Some((d, at)), f) if f.as_ref().is_none_or(|(f, _)| d.id < f.id) => {
+                nesting.hold(&at).map_err(corrupt)?;
                 each(&d)?;
                 dir = next_dir().map_err(corrupt)?;
                 file = f;
             }
-            (d, Some(f)) => {
+            (d, Some((f, at))) => {
+                nesting.hold(&at).map_err(corrupt)?;
                 each(&f)?;
                 file = next_file().map_err(corrupt)?;
                 dir = d;
