@@ -520,3 +520,114 @@ proptest! {
         prop_assert_eq!(walked, reference);
     }
 }
+
+/// An ncdu export of a folder `/w` holding `files` files and `folders`
+/// folders of `files` files each, at the end of a chain of `depth` folders
+/// `d`. The files' sizes are within a tenth of each other, so in a picture
+/// of 640×480 each has a tile of its own.
+fn wide(depth: usize, folders: usize, files: usize) -> String {
+    let add_files = |json: &mut String| {
+        for i in 0..files {
+            let size = 1_000_000 + 1_000 * (i % 97);
+            let _ = write!(json, r#",{{"name":"f{i}","asize":{size},"dsize":{size}}}"#);
+        }
+    };
+    let mut json = String::from(r#"[1,2,{"progname":"ncdu","timestamp":2114380800},"#);
+    json.push_str(r#"[{"name":"/w","asize":0,"dsize":0}"#);
+    for _ in 0..depth {
+        json.push_str(r#",[{"name":"d","asize":0,"dsize":0}"#);
+    }
+    add_files(&mut json);
+    for k in 0..folders {
+        let _ = write!(json, r#",[{{"name":"s{k}","asize":0,"dsize":0}}"#);
+        add_files(&mut json);
+        json.push(']');
+    }
+    json.push_str(&"]".repeat(depth));
+    json.push_str("]]");
+    json
+}
+
+/// A folder of thousands of entries puts thousands of tiles on the walk's
+/// stack at once, beside every later sibling of the folders above it, and
+/// each is painted. A folder holding 1,000 files and three folders of 1,000
+/// files each is drawn tile for tile as the recursive walk drew it, 4,000
+/// tiles; a folder of 3,000 files at the end of a chain of 5,000 folders
+/// is 3,000 tiles in `render`'s SVG and PNG, and 3,000 leaves under the
+/// chain's 5,000 open boxes in the viewer's picture.
+#[test]
+fn p5_sec_21_every_tile_of_a_wide_folder_is_drawn() {
+    const FILES: usize = 1_000;
+    const DEPTH: usize = 5_000;
+    const BRISTLES: usize = 3_000;
+    let (pack, classes) = (Pack::mocha(), Classes::vendored());
+    let paint = paint_opts(&pack, &classes);
+    let opts = |algorithm| PictureOpts {
+        paint: paint.clone(),
+        algorithm,
+        width: 640,
+        height: 480,
+        title: "/w".to_owned(),
+        legend: vec![(Class::Other, 100.0)],
+        summary: String::new(),
+    };
+
+    // Thousands of tiles at one level, and three folders of as many.
+    let mut arena = import(wide(0, 3, FILES).as_bytes(), Some(ImportFormat::Ncdu))
+        .unwrap()
+        .arena;
+    let rollup = roll_up(&mut arena);
+    let view = ArenaView::new(&arena, &rollup, PathBuf::from("/w"));
+    let within = Within {
+        note: true,
+        ..Within::default()
+    };
+    for algorithm in [Algorithm::Squarify, Algorithm::Gp] {
+        let opts = opts(algorithm);
+        let walked = painted(&view, &opts, &within, false);
+        let reference = painted(&view, &opts, &within, true);
+        assert_eq!(reference.tiles, 4 * FILES as u64, "{algorithm:?}");
+        assert_eq!(walked.tiles, reference.tiles, "{algorithm:?}");
+        assert!(
+            walked == reference,
+            "{algorithm:?}: not the recursive walk's picture"
+        );
+    }
+
+    // A chain with a wide end: thousands of tiles at the bottom of a deep
+    // tree, which the recursive walk cannot reach on a test's stack.
+    let mut arena = import(
+        wide(DEPTH, 0, BRISTLES).as_bytes(),
+        Some(ImportFormat::Ncdu),
+    )
+    .unwrap()
+    .arena;
+    let rollup = roll_up(&mut arena);
+    let view = ArenaView::new(&arena, &rollup, PathBuf::from("/w"));
+    for algorithm in [Algorithm::Squarify, Algorithm::Gp] {
+        let opts = opts(algorithm);
+        let mut svg = Vec::new();
+        let tiles = write_svg(&view, &opts, &mut svg).unwrap();
+        assert_eq!(tiles, BRISTLES as u64, "{algorithm:?} svg");
+        let mut png = Vec::new();
+        let tiles = write_png(&view, &opts, &mut png).unwrap();
+        assert_eq!(tiles, BRISTLES as u64, "{algorithm:?} png");
+    }
+    let picture = Picture::draw(&view, &paint, 80, 30, (8, 16), None, Base::default()).unwrap();
+    let drawn = picture.tiles();
+    assert_eq!(drawn.len(), DEPTH + BRISTLES);
+    let last = u32::try_from(DEPTH).unwrap();
+    for (level, tile) in drawn[..DEPTH].iter().enumerate() {
+        assert_eq!(tile.kind, DrawnKind::Box { open: true }, "{level}");
+    }
+    let mut leaves: Vec<u32> = drawn[DEPTH..]
+        .iter()
+        .map(|tile| {
+            assert_eq!((tile.kind, tile.parent), (DrawnKind::Leaf, last));
+            tile.id
+        })
+        .collect();
+    leaves.sort_unstable();
+    let bristles = u32::try_from(BRISTLES).unwrap();
+    assert!(leaves.into_iter().eq(last + 1..=last + bristles));
+}
