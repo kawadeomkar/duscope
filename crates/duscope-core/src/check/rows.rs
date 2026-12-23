@@ -16,12 +16,14 @@
 //! holds at once is the depth of the tree, and one entry an extension.
 //!
 //! A directory the excludes kept the scan out of (flag bit 10 or 11)
-//! counts nothing in the totals of a file this release writes, and its own
-//! size in one v0.4.0 or an earlier release wrote. Both files are
-//! `index_version` 2.1, with the same keys and flags, so nothing a file
-//! records says which it holds: a pass holds the file to one of the two
-//! throughout, and the first excluded directory whose two readings differ
-//! settles which, by what it stores ([`Excluded`]).
+//! counts nothing in the totals of a file of `index_version` 2.2 or later,
+//! which records it: a pass holds such a file to that from its first row.
+//! A 2.0 or 2.1 file, with the same keys and flags, does not say which it
+//! holds: v0.4.0 and the releases before it counted the directory's own
+//! size, and builds before 2.2 may have counted nothing. A pass holds such
+//! a file to one of the two throughout, and the first excluded directory
+//! whose two readings differ settles which, by what it stores
+//! ([`Excluded`]).
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -131,14 +133,20 @@ struct Open {
 }
 
 /// How the directories the excludes kept a scan out of count in the
-/// totals of the rows a pass reads: settled by the first whose subtree
+/// totals of the rows a pass reads: nothing, where the file's
+/// `index_version` records it; otherwise settled by the first whose subtree
 /// makes two different totals with its own size and without it, from what
-/// it stores, and held for the rest. Each variant names that directory.
+/// it stores, and held for the rest. Each settled variant names that
+/// directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Excluded {
+    /// Each counts nothing, as the file's `index_version`, 2.2 or later,
+    /// records ([`Index::excluded_count_nothing`]).
+    Recorded,
     /// No excluded directory has settled it yet.
     Unsettled,
-    /// Each counts nothing, as a file this release writes counts it.
+    /// Each counts nothing, as a 2.1 file a build before 2.2 wrote may
+    /// count it.
     Nothing(u32),
     /// Each counts its own size, as a file v0.4.0 or an earlier release
     /// wrote counts it.
@@ -148,6 +156,8 @@ enum Excluded {
 /// Why an excluded directory's stored totals are held to the figures they
 /// are, for the message when one is not.
 enum Rule {
+    /// The file's `index_version` records that each counts nothing.
+    Recorded,
     /// The rule an earlier excluded directory settled: what one counts,
     /// and that directory's id.
     Settled(&'static str, u32),
@@ -172,6 +182,7 @@ impl Excluded {
         own.apparent = own.apparent.saturating_add(apparent);
         own.allocated = own.allocated.saturating_add(allocated);
         match *self {
+            Excluded::Recorded => (bare, Some(Rule::Recorded)),
             Excluded::Nothing(by) => (bare, Some(Rule::Settled("nothing", by))),
             Excluded::OwnSize(by) => (own, Some(Rule::Settled("its own size", by))),
             Excluded::Unsettled if bare.totals() == own.totals() => (bare, None),
@@ -362,7 +373,11 @@ fn pass(
     let mut files = file_rows.query([first, last])?;
     let mut open: Vec<Open> = Vec::new();
     let mut members = Members::new(db)?;
-    let mut excluded = Excluded::Unsettled;
+    let mut excluded = if index.excluded_count_nothing() {
+        Excluded::Recorded
+    } else {
+        Excluded::Unsettled
+    };
     let mut types: BTreeMap<String, Tally> = BTreeMap::new();
     let mut kept = index.kept("type_stats");
     let all = hold == Hold::All;
@@ -534,6 +549,9 @@ fn close(open: &mut Vec<Open>, excluded: &mut Excluded, hold: Hold) -> rusqlite:
             }
             let why = match &rule {
                 None => String::new(),
+                Some(Rule::Recorded) => ": an excluded directory counts nothing in a file of \
+                                         index_version 2.2 or later"
+                    .to_owned(),
                 Some(Rule::Settled(counts, by)) => format!(
                     ": an excluded directory counts {counts} in this file, as dirs row {by} does"
                 ),

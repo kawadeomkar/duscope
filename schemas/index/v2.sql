@@ -1,9 +1,10 @@
--- duscope index schema, index_version 2.1: the DDL of the SQLite file each scan writes.
+-- duscope index schema, index_version 2.2: the DDL of the SQLite file each scan writes.
 --
 -- docs/index-format.md describes every column. A new nullable column is a minor
 -- version, which older readers open and ignore; a change of meaning is a major one,
--- which they refuse with the rescan hint. crates/duscope-core/src/index/schema.sql
--- is this file, byte for byte, for the writer to run.
+-- which they refuse with the rescan hint, but for 2.2's, which duscope prices alike
+-- (docs/index-format.md, Changelog). crates/duscope-core/src/index/schema.sql is
+-- this file, byte for byte, for the writer to run.
 --
 -- Entries are numbered in pre-order from 0, the root, in one id space across `dirs`
 -- and `files`: a directory's subtree is `id .. last_id` and its own files are
@@ -127,7 +128,7 @@ CREATE TABLE type_stats (
     apparent  INTEGER NOT NULL
 );
 
-INSERT INTO scan_meta (key, value) VALUES ('index_version', '2.1');
+INSERT INTO scan_meta (key, value) VALUES ('index_version', '2.2');
 
 -- Indexes, created after the bulk insert.
 CREATE INDEX dirs_parent_name ON dirs (parent_id, name);
