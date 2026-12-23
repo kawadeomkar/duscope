@@ -10,7 +10,7 @@
 //! tables in id order and merged, so an export holds a row in memory at a
 //! time; a format that names each row by its path builds it in one buffer,
 //! cut back on the way up, so that the path takes the depth times a name,
-//! the depth the rows' last ids nest to ([`Paths`]). The row's text beside
+//! the depth the rows' last ids nest to (`Paths`). The row's text beside
 //! it takes a few times the path: in CSV, for a path that is not UTF-8,
 //! about eight (the path as text, three bytes for each byte that is not
 //! UTF-8, its base64, and the record).
