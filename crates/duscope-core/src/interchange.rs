@@ -103,9 +103,9 @@ pub struct Row {
 }
 
 /// Holds the rows an export of entry `base` reads to the layout, before it
-/// writes anything: those of a directory's subtree below the root
-/// ([`Index::held_subtree`]). The root's, the whole scan's, are held one by
-/// one as [`walk`] reads them.
+/// writes anything: those of a directory's subtree below the root, as a
+/// verb asked about the directory holds them. The root's, the whole scan's,
+/// are held one by one as [`walk`] reads them.
 ///
 /// # Errors
 ///

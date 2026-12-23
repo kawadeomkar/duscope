@@ -845,7 +845,7 @@ impl Index {
     /// What the scan could not read: each unreadable directory (its id, no
     /// name, and the error number), and each entry a directory listed but
     /// could not examine (the directory's id, the entry's name, the error
-    /// number), each such directory a row of `dirs` ([`error_dir`]).
+    /// number), each such directory a row of `dirs`.
     /// Together they hold no more than the file does (`Kept`), each name no
     /// more than `NAME_BYTES`.
     pub fn scan_errors(&self) -> Result<Vec<ScanErrorRow>, CoreError> {
