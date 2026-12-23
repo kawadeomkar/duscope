@@ -1401,7 +1401,8 @@ fn p5_sec_19_caches_order_tied_rows_by_a_name_each() {
 
 /// P5-SEC-19: the paths `caches` and `caches --by-project` hold, each
 /// row's, its project's and a project's caches', are built at their exact
-/// lengths, whatever the limit.
+/// lengths, whatever the limit, and a project's caches hold only the part
+/// of their paths below the project's.
 #[test]
 fn p5_sec_19_caches_build_paths_at_their_exact_length() {
     let tree = tied_projects_broom(20, true);
@@ -1420,8 +1421,9 @@ fn p5_sec_19_caches_build_paths_at_their_exact_length() {
         for (path, listed) in super::project_rows(&view, &q).projects {
             let path = path.unwrap();
             assert_eq!(path.capacity(), path.len());
-            for cache in listed.largest {
-                assert_eq!(cache.capacity(), cache.len());
+            for (shared, rest) in listed.largest {
+                assert_eq!(shared, path.len());
+                assert_eq!(rest.capacity(), rest.len());
             }
         }
     }

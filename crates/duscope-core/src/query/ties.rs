@@ -85,14 +85,18 @@ impl Speller {
             });
         }
         // Up to the deepest directory of the last path: ids grow down a
-        // path, so the chain is sorted.
-        let mut names: Vec<(u32, Cow<'_, [u8]>)> = Vec::new();
+        // path, so the chain is sorted. The names read on the way, from the
+        // row up, one after another, and each one's id and length.
+        let mut names: Vec<u8> = Vec::new();
+        let mut climbed: Vec<(u32, usize)> = Vec::new();
         let mut at = id;
         let shared = loop {
             if let Ok(shared) = self.chain.binary_search_by_key(&at, |link| link.id) {
                 break shared;
             }
-            names.push((at, view.name(at)));
+            let name = view.name(at);
+            names.extend_from_slice(&name);
+            climbed.push((at, name.len()));
             let parent = view.node(at).parent;
             // A parent at or after its child is a damaged row, which the
             // view reports: the path is the view's own.
@@ -106,7 +110,11 @@ impl Speller {
             return self.whole(view, id);
         };
         self.buf.truncate(len);
-        for (at, name) in names.iter().rev() {
+        let mut end = names.len();
+        for &(at, name_len) in climbed.iter().rev() {
+            let start = end.saturating_sub(name_len);
+            let name = names.get(start..end).unwrap_or_default();
+            end = start;
             let slash = match self.spell {
                 Spell::Rel => !self.buf.is_empty(),
                 Spell::Abs => self.buf.last() != Some(&b'/'),
@@ -117,7 +125,7 @@ impl Speller {
             self.buf.extend_from_slice(name);
             blank |= name.is_empty();
             self.chain.push(Link {
-                id: *at,
+                id: at,
                 len: self.buf.len(),
                 blank,
             });

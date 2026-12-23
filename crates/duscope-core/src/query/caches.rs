@@ -317,8 +317,10 @@ struct Listed {
     newest_ns: i64,
     /// How many caches it holds.
     count: u64,
-    /// The paths of the largest, largest first ([`PROJECT_CACHES`]).
-    largest: Vec<Vec<u8>>,
+    /// The paths of the largest, largest first ([`PROJECT_CACHES`]):
+    /// each the bytes of the project's path it starts with, and the rest
+    /// of it, so that a row holds its project's path once.
+    largest: Vec<(usize, Vec<u8>)>,
 }
 
 /// `caches --by-project`'s rows, ranked and not yet built: each project
@@ -351,6 +353,7 @@ impl ProjectRows {
     /// The row at `at`, counted from 0.
     pub fn row(&self, at: usize) -> ProjectEntry {
         let (project, group) = &self.projects[at];
+        let above = project.as_deref().unwrap_or_default();
         let (project_root, project_root_raw) = project
             .as_deref()
             .map(path_fields)
@@ -365,7 +368,12 @@ impl ProjectRows {
             caches: group
                 .largest
                 .iter()
-                .map(|p| String::from_utf8_lossy(p).into_owned())
+                .map(|(shared, rest)| {
+                    let mut path = Vec::with_capacity(shared + rest.len());
+                    path.extend_from_slice(above.get(..*shared).unwrap_or_default());
+                    path.extend_from_slice(rest);
+                    String::from_utf8_lossy(&path).into_owned()
+                })
                 .collect(),
             project_root_raw,
         }
@@ -456,7 +464,8 @@ pub fn project_rows(view: &(impl TreeView + ?Sized), q: &CachesQuery<'_>) -> Pro
     };
     let mut projects: Vec<(Option<Vec<u8>>, Listed)> = Vec::new();
     best.each_sorted(&places, |path, (_, group)| {
-        projects.push((path, listed(view, &speller, &group)));
+        let listed = listed(view, &speller, &group, path.as_deref());
+        projects.push((path, listed));
     });
     ProjectRows {
         truncated: remain(0, projects.len(), total_count),
@@ -467,8 +476,14 @@ pub fn project_rows(view: &(impl TreeView + ?Sized), q: &CachesQuery<'_>) -> Pro
 
 /// `group` as its row lists it: its largest caches, path among equals,
 /// each path spelled only for a cache listed, or kept beside another of
-/// its size.
-fn listed(view: &(impl TreeView + ?Sized), speller: &RefCell<Speller>, group: &Group) -> Listed {
+/// its size, and held as the part of it after `project`'s path where it
+/// starts with it.
+fn listed(
+    view: &(impl TreeView + ?Sized),
+    speller: &RefCell<Speller>,
+    group: &Group,
+    project: Option<&[u8]>,
+) -> Listed {
     let mut largest = Best::new(PROJECT_CACHES, false);
     for (seq, &(bytes, id)) in (0u64..).zip(&group.caches) {
         largest.offer(Reverse(bytes), seq, id);
@@ -481,7 +496,12 @@ fn listed(view: &(impl TreeView + ?Sized), speller: &RefCell<Speller>, group: &G
         largest: largest
             .into_sorted(&Ids { view, speller })
             .into_iter()
-            .map(|(path, _)| path)
+            .map(|(path, _)| {
+                let shared = project
+                    .filter(|project| path.starts_with(project))
+                    .map_or(0, <[u8]>::len);
+                (shared, path.get(shared..).unwrap_or_default().to_vec())
+            })
             .collect(),
     }
 }
