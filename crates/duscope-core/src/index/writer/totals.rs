@@ -385,7 +385,8 @@ pub(crate) fn written(nodes: &[Node], seed: u64, dir: &Path) -> (Arena, RollUp, 
 /// The scan of `nodes` written under `dir` as v0.4.0 and every earlier
 /// release wrote it: rolled up with each excluded directory counting its
 /// own size (the mark the roll-up reads cleared; the rows keep their
-/// flags), every other row as now. Its file.
+/// flags), every other row as now, and `index_version` 2.1, as v0.4.0
+/// marked it. Its file.
 pub(crate) fn written_as_before(nodes: &[Node], seed: u64, dir: &Path) -> PathBuf {
     let mut arena = Arena::new(Attrs::Basic);
     for event in events(nodes, seed) {
@@ -397,7 +398,22 @@ pub(crate) fn written_as_before(nodes: &[Node], seed: u64, dir: &Path) -> PathBu
     }
     let rollup = roll_up(&mut arena);
     let id = IndexWriter::write(&arena, &rollup, &meta(), dir).unwrap();
-    index_path(dir, &id)
+    let file = index_path(dir, &id);
+    marked(&file, "2.1");
+    file
+}
+
+/// The index at `file` marked `index_version` `version`, as a release that
+/// writes that version marks it.
+pub(crate) fn marked(file: &Path, version: &str) {
+    let changed = Connection::open(file)
+        .unwrap()
+        .execute(
+            "UPDATE scan_meta SET value = ?1 WHERE key = 'index_version'",
+            [version],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "{}", file.display());
 }
 
 /// A value of the file as the index stores a size: the unsigned 64-bit

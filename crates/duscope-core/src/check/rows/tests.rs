@@ -9,7 +9,7 @@ use rusqlite::Connection;
 use super::{hold_totals, rows_keep_their_promises};
 use crate::check::rows_keep_the_layout;
 use crate::index::Index;
-use crate::index::writer::totals::{every_case, tree, written, written_as_before};
+use crate::index::writer::totals::{every_case, marked, tree, written, written_as_before};
 
 /// What the checks make of the index at `file`: the layout's first, then
 /// the promises'.
@@ -174,17 +174,19 @@ fn p5_core_18_an_index_an_earlier_release_wrote_counts_an_excluded_directorys_ow
     assert_eq!(held(&copy), Ok(()));
 }
 
-/// A file holds one of the two rules throughout: an excluded directory
+/// A 2.1 file holds one of the two rules throughout: an excluded directory
 /// that counts its own size where the one before it counts nothing (in
 /// its own totals and every total above it alike) is refused, and so is
 /// one that counts nothing where the one before it counts its own size.
 /// Each check refuses it at that directory's row; `clean`'s hold, which
 /// reads one directory's subtree, refuses it in a directory that holds
-/// both.
+/// both. (A file this release writes, marked 2.1 as a build before 2.2
+/// marked one that counts nothing.)
 #[test]
 fn p5_core_18_a_file_whose_excluded_directories_count_two_ways_is_refused() {
     let env = TestEnv::new();
     let (_, _, now) = written(&two_excluded(), 1, &env.tmp_dir().join("now"));
+    marked(&now, "2.1");
     let before = written_as_before(&two_excluded(), 1, &env.tmp_dir().join("before"));
     assert_eq!(
         excluded_rows(&now),
@@ -237,6 +239,124 @@ fn p5_core_18_a_file_whose_excluded_directories_count_two_ways_is_refused() {
                 .to_owned()
         )
     );
+}
+
+/// What the file a reader opens says its `index_version` is, and what its
+/// `scan_meta` row stores.
+fn version(file: &Path) -> (String, String) {
+    let index = Index::open(file).unwrap();
+    let stored = index
+        .db()
+        .query_row(
+            "SELECT value FROM scan_meta WHERE key = 'index_version'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    (index.version().to_owned(), stored)
+}
+
+/// The message with which a 2.2 file's excluded directory `id` is refused
+/// for storing `apparent`, its own size, in its `cum_apparent`.
+fn counts_its_own_in_2_2(id: u32, apparent: u64) -> String {
+    format!(
+        "dirs row {id}: its cum_apparent {apparent} is not what the rows of its subtree make, 0: \
+         an excluded directory counts nothing in a file of index_version 2.2 or later"
+    )
+}
+
+/// Every index this release writes says `index_version` 2.2, the first
+/// whose excluded directories count nothing in their totals.
+#[test]
+fn p5_core_18_an_index_this_release_writes_says_2_2() {
+    let env = TestEnv::new();
+    assert_eq!(crate::index::INDEX_VERSION, "2.2");
+    let (_, _, file) = written(&every_case(), 1, &env.tmp_dir());
+    assert_eq!(version(&file), ("2.2".to_owned(), "2.2".to_owned()));
+    assert_eq!(checked(&file), Ok(()));
+}
+
+/// A file marked 2.2 is held to counting nothing of an excluded directory
+/// from its first row: one that counts its own size, in its totals and
+/// every total above it, is refused at its row by `scans --check` and by
+/// `clean`'s hold of a directory that holds it, though no other excluded
+/// directory settled anything before it. An excluded directory whose own
+/// size is 0 counts alike either way, and passes.
+#[test]
+fn p5_core_18_a_2_2_file_whose_excluded_directory_holds_totals_is_index_corrupt() {
+    let env = TestEnv::new();
+    let file = written_as_before(&two_excluded(), 1, &env.tmp_dir().join("before"));
+    marked(&file, "2.2");
+    assert_eq!(
+        excluded_rows(&file),
+        [
+            (4, [64, 4096], [64, 4096, 4096]),
+            (5, [64, 4096], [64, 4096, 4096])
+        ]
+    );
+    assert_eq!(checked(&file), Err(counts_its_own_in_2_2(4, 64)));
+    assert_eq!(
+        held(&file),
+        Err(format!("0: {}", counts_its_own_in_2_2(4, 64)))
+    );
+    // The last one alone counting its own size is refused at its row, the
+    // first counting nothing as the file says.
+    let (_, _, now) = written(&two_excluded(), 1, &env.tmp_dir().join("now"));
+    recount_the_last_excluded(&now, '+');
+    assert_eq!(checked(&now), Err(counts_its_own_in_2_2(5, 64)));
+    assert_eq!(
+        held(&now),
+        Err(format!("0: {}", counts_its_own_in_2_2(5, 64)))
+    );
+    // v0.3.0's fixture marked 2.2: its excluded container holds no bytes
+    // of its own.
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/index/v2.1.db");
+    let copy = env.tmp_dir().join("v2.1.db");
+    std::fs::copy(fixture, &copy).unwrap();
+    marked(&copy, "2.2");
+    assert_eq!(excluded_rows(&copy), [(4, [0, 0], [0; 3])]);
+    assert_eq!((checked(&copy), held(&copy)), (Ok(()), Ok(())));
+}
+
+/// The same rows in a file marked 2.1 or 2.0, as v0.4.0 and the releases
+/// before it marked theirs, open and are held as before 2.2: to one rule
+/// throughout, which the first excluded directory whose two readings
+/// differ settles by what it stores. Each counting its own size passes;
+/// the last counting nothing where the first counts its own size is
+/// refused, naming the row that settled it. Marked 2.2, the same rows are
+/// refused.
+#[test]
+fn p5_core_18_a_2_1_file_with_the_same_rows_opens_and_settles_as_before() {
+    let env = TestEnv::new();
+    let file = written_as_before(&two_excluded(), 1, &env.tmp_dir().join("before"));
+    let mixed = env.tmp_dir().join("mixed.db");
+    std::fs::copy(&file, &mixed).unwrap();
+    recount_the_last_excluded(&mixed, '-');
+    let counts_its_own =
+        ": an excluded directory counts its own size in this file, as dirs row 4 does";
+    for marking in ["2.2", "2.1", "2.0"] {
+        marked(&file, marking);
+        marked(&mixed, marking);
+        assert_eq!(version(&file).0, marking);
+        if marking == "2.2" {
+            assert_eq!(checked(&file), Err(counts_its_own_in_2_2(4, 64)));
+            continue;
+        }
+        assert_eq!((checked(&file), held(&file)), (Ok(()), Ok(())), "{marking}");
+        assert_eq!(
+            checked(&mixed),
+            Err(format!(
+                "dirs row 5: its cum_apparent 0 is not what the rows of its subtree make, \
+                 64{counts_its_own}"
+            )),
+            "{marking}"
+        );
+        assert!(
+            held(&mixed).is_err_and(|e| e.starts_with("0: dirs row 5: its cum_apparent 0")),
+            "{marking}: {:?}",
+            held(&mixed)
+        );
+    }
 }
 
 /// Each promise broken alone, as an edit after the save or a writer that
