@@ -104,7 +104,7 @@ check-full: check
 # job) only when it is listed. They mount filesystems, attach images and scan /, need root
 # and skip without it; CI runs each test binary under `sudo -E`. Built in release for the
 # scan of /, and for the test that a release build ignores the test variables (P5-SEC-06),
-# and for the one that `query --sql` keeps its deadline (P5-CORE-14), but for the three FSEvents
+# and for the one that `query --sql` keeps its deadline (P5-CORE-14), but for the four FSEvents
 # equality tests, built in debug: there the test clock dates every scan, as a release build does
 # not, so the tree a test has just made lies years before its scan and outside the incremental
 # rescan's volatile window (DEV-227).
@@ -197,6 +197,7 @@ platform-tests:
       p5_test_01_linux_iso_9660_and_erofs_images_are_read_only
       p5_test_01_linux_f2fs_is_local_with_links_and_btime_as_statx_reports
       p5_test_01_linux_hfsplus_is_foreign_with_links_and_case_unknown
+      rescan::incremental::tests::mounts::linux::p5_core_20_linux_a_volume_mounted_below_the_root_is_read
       tests::p5_test_01_macos_an_image_left_attached_in_a_test_directory_is_kept
     )
     # The FSEvents equality tests, from a debug build (above); macOS only.
@@ -204,15 +205,16 @@ platform-tests:
       macos::p5_core_01_macos_an_incremental_rescan_equals_a_full_scan_of_the_fixture_tree
       macos::p5_core_11_macos_an_incremental_rescan_equals_a_full_scan_with_a_file_held_open
       macos::p5_core_20_macos_a_directory_renamed_away_and_back_is_read_again
+      macos::p5_core_20_macos_a_volume_mounted_below_the_root_is_read
     )
     cargo_test() { DUSCOPE_TEST_PLATFORM=1 cargo test --release --workspace --locked "$@"; }
     debug_test() { DUSCOPE_TEST_PLATFORM=1 cargo test -p duscope --test incremental --locked "$@"; }
-    # Each platform builds its own share of the lists: forty-nine in release and three in debug
-    # on macOS, thirty-eight in release on Linux. A renamed test must not drop out unnoticed. A
+    # Each platform builds its own share of the lists: forty-nine in release and four in debug
+    # on macOS, thirty-nine in release on Linux. A renamed test must not drop out unnoticed. A
     # build that fails says so (cargo's errors are above), not that the tests were not found.
     case "$(uname -s)" in
-      Darwin) expected=49 debug_expected=3 ;;
-      *) expected=38 debug_expected=0 ;;
+      Darwin) expected=49 debug_expected=4 ;;
+      *) expected=39 debug_expected=0 ;;
     esac
     listed=$(cargo_test --quiet -- --ignored --exact --list "${tests[@]}") \
       || { echo "platform-tests: the tests did not build" >&2; exit 1; }
