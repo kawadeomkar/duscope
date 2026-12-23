@@ -468,6 +468,109 @@ mod tests {
     }
 
     #[test]
+    fn p5_walk_10_a_folder_qt_or_python_would_read_as_another_is_never_handed_to_xdg_open() {
+        // Outside the shell `xdg-open` hands the URI on, and the program it
+        // hands it to reads it: Qt's (`kde-open` in KDE, `qtxdg-mat` in
+        // LXQt) and Python's readers (a handler such as kitty's) read each
+        // byte that is not UTF-8, and Qt a Unicode noncharacter, as U+FFFD.
+        // Beside the script `a<U+FFFD>`, each of these directories would be
+        // opened as the script, and so would a link to one. APFS refuses
+        // such names, so they are made on Linux alone.
+        let env = TestEnv::new();
+        let att = folders(&env, "att");
+        if cfg!(target_os = "linux") {
+            fs::write(att.join("a\u{FFFD}"), b"#!/bin/sh\n").unwrap();
+            let mut refused: Vec<PathBuf> = [
+                b"a\xff".as_slice(),
+                b"a\xc3",
+                b"a\xed\xa0\x80",
+                b"a\xc0\xaf",
+                "a\u{FFFE}".as_bytes(),
+                "a\u{FFFF}".as_bytes(),
+                "a\u{FDD0}".as_bytes(),
+                "a\u{FDEF}".as_bytes(),
+                "a\u{1FFFE}".as_bytes(),
+                "a\u{10FFFF}".as_bytes(),
+            ]
+            .into_iter()
+            .map(|name| att.join(OsStr::from_bytes(name)))
+            .collect();
+            for folder in &refused {
+                fs::create_dir(folder).unwrap();
+            }
+            // A folder below one, its own name plain, and a plain link to
+            // one, which `xdg-mime` resolves.
+            let below = refused[0].join("sub");
+            fs::create_dir(&below).unwrap();
+            let link = att.join("plain-link");
+            symlink(&refused[4], &link).unwrap();
+            refused.extend([below, link]);
+            for folder in refused {
+                assert!(fs::metadata(&folder).unwrap().is_dir());
+                let path = folder.join("x");
+                assert_eq!(lines(&freedesktop(&path)), shown_only(&path), "{path:?}");
+            }
+        }
+        // The characters beside those, which every reader reads back as
+        // themselves, are still opened.
+        for name in [
+            "b\u{FFFD}",
+            "a\u{FDCF}",
+            "a\u{FDF0}",
+            "a\u{FFFC}",
+            "a\u{10FFFD}",
+        ] {
+            let folder = folders(&env, &format!("att/{name}"));
+            let path = folder.join("x");
+            assert_eq!(
+                lines(&freedesktop(&path)),
+                shown_else_opened(&path, &folder),
+                "{path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn p5_walk_10_a_link_to_a_folder_xdg_open_would_read_as_another_is_never_handed_to_it() {
+        // With no desktop it knows, `xdg-open` asks `xdg-mime` for the
+        // folder's type, and `xdg-mime` resolves links in a command
+        // substitution, which drops newlines at the end, then gives the
+        // type of what is left: through a link spelled plainly to the
+        // directory `tool.sh⏎` beside the script `tool.sh`, the script's
+        // handler would be started on the folder. The path a link leads to
+        // is held to the folder's own rules.
+        let env = TestEnv::new();
+        let att = folders(&env, "att");
+        fs::write(att.join("tool.sh"), b"#!/bin/sh\n").unwrap();
+        folders(&env, "att/tool.sh\n");
+        folders(&env, "att/tool.sh\\cZ");
+        symlink("tool.sh\n", att.join("clean-link")).unwrap();
+        symlink(att.join("tool.sh\n"), att.join("absolute-link")).unwrap();
+        symlink("clean-link", att.join("link-to-link")).unwrap();
+        symlink("tool.sh\\cZ", att.join("backslash-link")).unwrap();
+        for link in [
+            "clean-link",
+            "absolute-link",
+            "link-to-link",
+            "backslash-link",
+        ] {
+            let folder = att.join(link);
+            assert!(fs::metadata(&folder).unwrap().is_dir());
+            let path = folder.join("x");
+            assert_eq!(lines(&freedesktop(&path)), shown_only(&path), "{path:?}");
+        }
+        // A newline at the end of a name the path goes through, and not at
+        // the end of the path, reads back as itself.
+        folders(&env, "att/tool.sh\n/sub");
+        let folder = att.join("clean-link/sub");
+        let path = folder.join("x");
+        assert_eq!(
+            lines(&freedesktop(&path)),
+            shown_else_opened(&path, &folder)
+        );
+    }
+
+    #[test]
     fn p5_walk_10_finder_reveals_whatever_the_folder_is() {
         // macOS has no fallback that opens: `open -R` reveals its argument
         // and never opens it, so its line is the same whatever the folder
