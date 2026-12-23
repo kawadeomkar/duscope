@@ -350,4 +350,99 @@ fn p5_sec_19_diff_spells_no_path_for_each_change_that_ranks_first_when_found() {
         rising <= falling + levels + 1,
         "{rising} names read against {falling}"
     );
+    // And at most the names the walk reads, each child's of each
+    // directory both scans hold (the chain's 100 in each, and the 1,000
+    // files), and the paths of the five rows listed, a path's 101 names
+    // and the row's own name each, and one to spare for each. A path
+    // spelled for each change found is 101,000 more.
+    let walk = 2 * levels + files;
+    let bound = walk + 5 * (levels + 3);
+    for (names, what) in [(rising, "rising"), (falling, "falling")] {
+        assert!(
+            names <= bound,
+            "{what}: diff read {names} names, more than {bound}"
+        );
+    }
+}
+
+/// Two scans of a chain of 100 directories of 20-byte names below
+/// [`CHAIN_ROOT`], at whose bottom the old scan holds the files `f000000`,
+/// `f000002`, … and the new one `f000001`, `f000003`, … (`files` in all),
+/// each of one block: changes of one size, `removed` and `added` in turn in
+/// path order.
+fn tied_changes(files: usize) -> (MemProvider, MemProvider) {
+    let (levels, name, _) = BROOM;
+    let chain = vec!["d".repeat(name); levels].join("/");
+    let mut old = MemProvider::new(CHAIN_ROOT);
+    let mut new = MemProvider::new(CHAIN_ROOT);
+    old.dir(&chain);
+    new.dir(&chain);
+    for i in 0..files {
+        let tree = if i % 2 == 0 { &mut old } else { &mut new };
+        tree.file(format!("{chain}/f{i:06}"), 4096);
+    }
+    (old, new)
+}
+
+/// P5-SEC-19: `diff`, over 1,000 changes of one size at the bottom of a
+/// chain of 100 directories, `removed` and `added` in turn, orders the
+/// changes whose sizes tie by one name of each, below the directory they
+/// share: `--limit 5` reads as many names and entries over the 1,000 as
+/// over 10 of them, but for the walk's and a few for each change more;
+/// and the whole list spells the chain's 100 names once for the order,
+/// not once for each change (101 names for each of the 1,000).
+#[test]
+fn p5_sec_19_diff_orders_tied_changes_by_a_name_each() {
+    let (levels, _, files) = BROOM;
+    let read = |n: usize, limit: Option<usize>| {
+        let (old, new) = tied_changes(n);
+        let (old_arena, old_rollup) = scan(&old);
+        let (new_arena, new_rollup) = scan(&new);
+        let old = ArenaView::new(&old_arena, &old_rollup, PathBuf::from(CHAIN_ROOT));
+        let new = ArenaView::new(&new_arena, &new_rollup, PathBuf::from(CHAIN_ROOT));
+        let (old, new) = (NamesRead::new(&old), NamesRead::new(&new));
+        let q = DiffQuery {
+            min_delta: 0,
+            limit,
+            ..query()
+        };
+        let (page, totals) = diff(&old, &new, &q);
+        assert_eq!(totals.added_count + totals.removed_count, n as u64);
+        let listed = limit.unwrap_or(n).min(n);
+        assert_eq!(page.entries.len(), listed);
+        // In path order, `removed` and `added` in turn.
+        for (i, row) in page.entries.iter().enumerate() {
+            assert_eq!(row.name, format!("f{i:06}"));
+            assert_eq!(row.change, if i % 2 == 0 { "removed" } else { "added" });
+        }
+        (old.take() + new.take(), old.take_nodes() + new.take_nodes())
+    };
+    let (few, many) = (read(10, Some(5)), read(files, Some(5)));
+    eprintln!("--limit 5: 10 changes {few:?}, 1,000 changes {many:?}");
+    // The walk reads each file's name once and its entry a few times; to
+    // place a change beside the others costs a name and a few entries
+    // more. A path for each is 101 names and 101 entries.
+    assert!(
+        many.0 <= few.0 + 3 * (files - 10),
+        "{} names over {files} changes, {} over 10",
+        many.0,
+        few.0
+    );
+    assert!(
+        many.1 <= few.1 + 12 * (files - 10),
+        "{} entries over {files} changes, {} over 10",
+        many.1,
+        few.1
+    );
+    let all = read(files, None);
+    eprintln!("--all, 1,000 changes {all:?}");
+    // The walk's names (the chain's 100 in each scan and the 1,000 files),
+    // each row's own name, and each path's: the chain's 100 names once and
+    // a name for each row, and a few to spare for each.
+    let bound = 2 * levels + files + 2 * (levels + 1) + 4 * files;
+    assert!(
+        all.0 <= bound,
+        "--all read {} names, more than {bound}",
+        all.0
+    );
 }

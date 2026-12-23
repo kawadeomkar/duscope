@@ -1294,7 +1294,7 @@ pub(super) const CHAIN_ROOT: &str = "/t";
 
 /// One entry of a [`chain`]'s stream: a directory when `dir` numbers it,
 /// else a file of `bytes`, every time 0.
-fn chain_entry(name: &[u8], parent: u32, dir: Option<u32>, bytes: u64) -> ScanEvent {
+pub(crate) fn chain_entry(name: &[u8], parent: u32, dir: Option<u32>, bytes: u64) -> ScanEvent {
     ScanEvent::Entry(Entry {
         name: NameRef::from(name),
         parent: DirId::new(parent),
@@ -1373,7 +1373,7 @@ fn broom_events(levels: u32, name: usize, files: u32) -> Vec<ScanEvent> {
 
 /// A saved scan of `events`, a stream of a tree below [`CHAIN_ROOT`],
 /// written under `dir`.
-fn written(dir: &Path, events: Vec<ScanEvent>) -> PathBuf {
+pub(crate) fn written(dir: &Path, events: Vec<ScanEvent>) -> PathBuf {
     let mut arena = Arena::new(Attrs::Basic);
     for event in events {
         arena.push(event).unwrap();
@@ -1666,6 +1666,8 @@ proptest! {
                     prop_assert_eq!(total, all.len() as u64);
                     prop_assert_eq!(&kept[..], first, "{:?} reverse={} limit={}", key, reverse, limit);
                 }
+                let (every, _) = ranked(&view, offered.iter().copied(), key, size, reverse, None);
+                prop_assert_eq!(&every[..], &sorted[..], "{:?} reverse={} --all", key, reverse);
                 for &dir in &all {
                     let node = view.node(dir);
                     if !node.is_dir() {
@@ -1683,13 +1685,76 @@ proptest! {
             }
         }
     }
+
+    /// P5-SEC-19: the ranking, under a limit and without one, lists what
+    /// the full sort lists first, in its order, for random trees of names
+    /// only a damaged scan holds beside those a file system gives (empty,
+    /// holding a `/`, or twice in one directory), which keys tie, under each
+    /// sort, reversed or not, in the whole scan and below each directory
+    /// ([`Subtree`]).
+    #[test]
+    fn p5_sec_19_a_ranking_of_odd_names_lists_what_the_full_sort_lists_first(
+        picks in prop::collection::vec((any::<u8>(), any::<u8>(), any::<bool>(), any::<u8>()), 1..24),
+    ) {
+        let (arena, rollup) = odd_arena(&picks);
+        let whole = ArenaView::new(&arena, &rollup, PathBuf::from(CHAIN_ROOT));
+        let size = SizeKind::Allocated;
+        let dirs: Vec<u32> = (0..whole.len()).filter(|&id| whole.node(id).is_dir()).collect();
+        for base in dirs {
+            let view = super::Subtree::new(&whole, base);
+            let all: Vec<u32> = (0..view.len()).collect();
+            for key in [SortKey::Size, SortKey::Count, SortKey::Path] {
+                for reverse in [false, true] {
+                    let mut sorted = all.clone();
+                    sort_ids(&view, &mut sorted, key, size, reverse);
+                    for limit in (0..=all.len() + 1).map(Some).chain([None]) {
+                        let first = &sorted[..limit.unwrap_or(usize::MAX).min(sorted.len())];
+                        let (kept, _) = ranked(&view, all.iter().copied(), key, size, reverse, limit);
+                        prop_assert_eq!(&kept[..], first, "{:?} reverse={} limit={:?} base={}", key, reverse, limit, base);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Names a damaged scan may hold, beside those a file system gives: empty,
+/// holding a `/`, ending in one, and names that sort apart once a `/`
+/// follows them.
+const ODD_NAMES: [&[u8]; 10] = [
+    b"a", b"a.b", b"a/b", b"", b"a b", b"ab", b"a/", b"/", b"b", b"a-b",
+];
+
+/// A tree below [`CHAIN_ROOT`] of the entries `picks` name: each a file,
+/// or a directory, of one of [`ODD_NAMES`] (two of a directory may share
+/// one), in a directory made before it, the files of a size from a few.
+fn odd_arena(picks: &[(u8, u8, bool, u8)]) -> (Arena, RollUp) {
+    let mut arena = Arena::new(Attrs::Basic);
+    arena.push(chain_entry(b"t", 0, Some(0), 0)).unwrap();
+    let mut dirs = vec![0u32];
+    for &(parent, name, is_dir, size) in picks {
+        let parent = dirs[usize::from(parent) % dirs.len()];
+        let name = ODD_NAMES[usize::from(name) % ODD_NAMES.len()];
+        if is_dir {
+            let id = u32::try_from(dirs.len()).unwrap();
+            arena.push(chain_entry(name, parent, Some(id), 0)).unwrap();
+            dirs.push(id);
+        } else {
+            let bytes = u64::from(size % 3) * 4096;
+            arena.push(chain_entry(name, parent, None, bytes)).unwrap();
+        }
+    }
+    let rollup = roll_up(&mut arena);
+    (arena, rollup)
 }
 
 /// A view of `view` that counts the names read through it: each name a
-/// query reads, and each level of each path it spells.
+/// query reads, and each level of each path it spells; and the entries
+/// read ([`NamesRead::take_nodes`]).
 pub(crate) struct NamesRead<'a, V: TreeView + ?Sized> {
     view: &'a V,
     names: Cell<usize>,
+    nodes: Cell<usize>,
 }
 
 impl<'a, V: TreeView + ?Sized> NamesRead<'a, V> {
@@ -1697,12 +1762,24 @@ impl<'a, V: TreeView + ?Sized> NamesRead<'a, V> {
         NamesRead {
             view,
             names: Cell::new(0),
+            nodes: Cell::new(0),
         }
     }
 
     /// The names read since the last call.
     pub(crate) fn take(&self) -> usize {
         self.names.replace(0)
+    }
+
+    /// The entries read since the last call, each of a climb to a parent
+    /// among them.
+    pub(crate) fn take_nodes(&self) -> usize {
+        self.nodes.replace(0)
+    }
+
+    /// The names and entries read since the last call of each.
+    pub(crate) fn take_reads(&self) -> usize {
+        self.take() + self.take_nodes()
     }
 }
 
@@ -1712,6 +1789,7 @@ impl<V: TreeView + ?Sized> TreeView for NamesRead<'_, V> {
     }
 
     fn node(&self, id: u32) -> Node {
+        self.nodes.set(self.nodes.get() + 1);
         self.view.node(id)
     }
 
@@ -1802,6 +1880,181 @@ fn p5_sec_19_top_and_stale_spell_no_path_for_each_row_that_ranks_first_when_foun
         rising.1 <= falling.1 + path,
         "stale: {rising:?} against {falling:?}"
     );
+    // And at most the paths of the five rows listed, whatever the order:
+    // a path's 101 names each, and two more for each row (its own name,
+    // which the row reads, and one to spare). A path spelled for each file
+    // found, in every order, is 101,000 more.
+    let listed = 5;
+    let bound = listed * path + 2 * listed;
+    for (names, what) in [(rising, "rising"), (falling, "falling")] {
+        assert!(
+            names.0 <= bound && names.1 <= bound,
+            "{what}: top and stale read {names:?} names, more than {bound}"
+        );
+    }
+}
+
+/// P5-SEC-19: each path a query builds, relative, absolute, below a
+/// directory ([`super::Subtree`]) or a row's, is built at its exact length:
+/// its names are gathered before they are joined, so none holds a buffer
+/// grown by doubling, up to twice its length, for each row a list holds.
+#[test]
+fn p5_sec_19_paths_are_built_at_their_exact_length() {
+    let (levels, name, files) = (30, 7, 3);
+    let tree = tied_broom_tree(levels, name, files);
+    let (arena, rollup) = scan(&tree);
+    let view = view(&arena, &rollup, &tree);
+    let exact = |path: &[u8], capacity: usize, what: &str| {
+        assert_eq!(
+            capacity,
+            path.len(),
+            "{what} {:?}",
+            String::from_utf8_lossy(path)
+        );
+    };
+    for id in 0..view.len() {
+        let rel = super::rel_path(&view, id);
+        exact(&rel, rel.capacity(), "relative");
+        let abs = super::abs_path(&view, id);
+        exact(&abs, abs.capacity(), "absolute");
+        let below = super::Subtree::new(&view, id.min(levels as u32 / 2));
+        if id < below.len() {
+            let path = below.path(id);
+            exact(&path, path.capacity(), "below a directory");
+        }
+    }
+    for limit in [None, Some(2)] {
+        let q = TopQuery {
+            files: true,
+            limit,
+            ..TopQuery::default()
+        };
+        for row in top(&view, &q).entries {
+            exact(&row.path_bytes, row.path_bytes.capacity(), "top's row");
+        }
+        let q = StaleQuery {
+            now: 1_800_000_000_000_000_000,
+            limit,
+            ..StaleQuery::default()
+        };
+        for row in stale(&view, &q).unwrap().entries {
+            exact(&row.path_bytes, row.path_bytes.capacity(), "stale's row");
+        }
+    }
+}
+
+/// The [`broom_tree`] of the `p5_sec_19` tests whose keys tie: `files`
+/// files of one block each, of one time, at the bottom of a chain of
+/// `levels` directories of `name`-byte names.
+pub(crate) fn tied_broom_tree(levels: usize, name: usize, files: usize) -> MemProvider {
+    let mut tree = MemProvider::new(CHAIN_ROOT);
+    let chain = vec!["d".repeat(name); levels].join("/");
+    if levels > 0 {
+        tree.dir(&chain);
+    }
+    for i in 0..files {
+        tree.file(format!("{chain}/f{i:06}"), 4096);
+    }
+    tree
+}
+
+/// P5-SEC-19: `top --files` and `stale`, over 1,000 files of one size and
+/// one time at the bottom of a chain of 100 directories, order the files
+/// whose keys tie by one name of each, below the directory they share: in
+/// every sort, reversed or not, `--limit 5` reads as many names and entries
+/// over the 1,000 as over 5 of them, but for a few for each file more; and
+/// `--all` spells the chain's 100 names once for the order, not once for
+/// each file (101 names for each of the 1,000), and then each row's path.
+#[test]
+fn p5_sec_19_top_and_stale_order_tied_rows_by_a_name_each() {
+    let (levels, name, files) = BROOM;
+    let path = levels + 1;
+    // The names and entries `top --files` and `stale` read over `n` files,
+    // in each sort, reversed or not, at `limit`, and the rows listed.
+    let read = |n: usize, limit: Option<usize>| {
+        let tree = tied_broom_tree(levels, name, n);
+        let (arena, rollup) = scan(&tree);
+        let view = view(&arena, &rollup, &tree);
+        let counted = NamesRead::new(&view);
+        let mut reads = Vec::new();
+        for sort in [SortKey::Size, SortKey::Count, SortKey::Mtime, SortKey::Path] {
+            for reverse in [false, true] {
+                let by_top = top(
+                    &counted,
+                    &TopQuery {
+                        files: true,
+                        sort,
+                        reverse,
+                        limit,
+                        ..TopQuery::default()
+                    },
+                );
+                let top_reads = (counted.take(), counted.take_nodes());
+                let by_stale = stale(
+                    &counted,
+                    &StaleQuery {
+                        now: 1_800_000_000_000_000_000,
+                        sort,
+                        reverse,
+                        limit,
+                        ..StaleQuery::default()
+                    },
+                )
+                .unwrap();
+                let stale_reads = (counted.take(), counted.take_nodes());
+                assert_eq!(by_top.total_count, n as u64);
+                assert_eq!(by_stale.total_count, n as u64);
+                // In path order, each sort's tie: the first file first,
+                // the last under `--sort path -r`.
+                let first = if sort == SortKey::Path && reverse {
+                    n - 1
+                } else {
+                    0
+                };
+                assert_eq!(by_top.entries[0].name, format!("f{first:06}"));
+                assert_eq!(by_stale.entries[0].name, format!("f{first:06}"));
+                reads.push((sort, reverse, top_reads, stale_reads));
+            }
+        }
+        reads
+    };
+    let (few, many) = (read(5, Some(5)), read(files, Some(5)));
+    for (few, many) in few.iter().zip(&many) {
+        eprintln!("--limit 5, 5 files {few:?}, 1,000 files {many:?}");
+        let (sort, reverse, _, _) = few;
+        for ((names_few, nodes_few), (names, nodes)) in [(few.2, many.2), (few.3, many.3)] {
+            // The rows listed are the same five: what more files cost is a
+            // name and a few entries for each, to place it beside the
+            // others; a path for each is 101 names and 101 entries.
+            assert!(
+                names <= names_few + 3 * (files - 5),
+                "{sort:?} reverse={reverse}: {names} names over {files} files, {names_few} over 5"
+            );
+            assert!(
+                nodes <= nodes_few + 6 * (files - 5),
+                "{sort:?} reverse={reverse}: {nodes} entries over {files} files, {nodes_few} over 5"
+            );
+            // And the paths of the five rows listed, but for those few.
+            assert!(
+                names <= 5 * (path + 2) + 3 * files,
+                "{sort:?} reverse={reverse}: {names} names"
+            );
+        }
+    }
+    for (sort, reverse, top_reads, stale_reads) in read(files, None) {
+        eprintln!(
+            "--all, 1,000 files: {sort:?} reverse={reverse} top {top_reads:?}, stale {stale_reads:?}"
+        );
+        // Each row's path and name, which the rows read, and the chain's
+        // names once and a few for each file to order them.
+        let bound = files * (path + 1) + path + 3 * files;
+        for (names, _) in [top_reads, stale_reads] {
+            assert!(
+                names <= bound,
+                "{sort:?} reverse={reverse}: --all read {names} names, more than {bound}"
+            );
+        }
+    }
 }
 
 /// P5-SEC-19: `top --files --sort mtime --limit 5` of a saved scan of
