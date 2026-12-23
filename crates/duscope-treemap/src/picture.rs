@@ -272,6 +272,25 @@ enum Item {
     Files(u32, u64),
 }
 
+/// A tile laid out and not yet painted, on the stack of tiles
+/// [`Walk::block`] keeps.
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    /// Entry `id`'s tile in folder `parent`'s block: a folder opens in it,
+    /// anything else is one leaf; `folder` is the rank of the top-level
+    /// folder above.
+    Entry {
+        id: u32,
+        parent: u32,
+        rect: Rect,
+        folder: Option<usize>,
+    },
+    /// Folder `dir`'s `count` files as one tile, under `--pool-files`.
+    Files { dir: u32, count: u64, rect: Rect },
+    /// Folder `dir`'s `+N small` tile, of `count` children.
+    Small { dir: u32, count: usize, rect: Rect },
+}
+
 impl Walk<'_, '_, '_> {
     /// The class holding most of the bytes under directory `id`, only its
     /// own files' with `own_files`: the viewer's, where it worked it out.
@@ -289,8 +308,15 @@ impl Walk<'_, '_, '_> {
         }
     }
 
-    /// Lays out `dir`'s children in `area` and paints each; `depth` is
-    /// `dir`'s, `folder` the rank of the top-level folder above.
+    /// Lays out `dir`'s children in `area` and paints each, a folder that
+    /// opens by laying out its own children in its tile, before the tile
+    /// after it; `depth` is `dir`'s, `folder` the rank of the top-level
+    /// folder above.
+    ///
+    /// The tiles laid out and not yet painted wait on a stack of the walk's
+    /// own, the next on top, not on the call stack: a folder that is its
+    /// parent's only child gets its parent's whole tile, so a chain of
+    /// folders opens down to its last, however deep the tree.
     fn block(
         &mut self,
         dir: &Node,
@@ -298,6 +324,72 @@ impl Walk<'_, '_, '_> {
         depth: u32,
         folder: Option<usize>,
     ) -> io::Result<()> {
+        let mut steps = Vec::new();
+        self.open(dir, area, depth, folder, &mut steps);
+        let opts = self.opts;
+        let paint = &opts.paint;
+        while let Some(step) = steps.pop() {
+            match step {
+                Step::Entry {
+                    id,
+                    parent,
+                    rect,
+                    folder,
+                } => {
+                    let node = self.view.node(id);
+                    // A directory with nothing under it (empty, or unread)
+                    // is a leaf, whatever it weighs.
+                    let open = paint.depth.is_none_or(|cap| node.depth < cap.max(1))
+                        && node.last_id > node.id;
+                    if node.is_dir() && open && rect.w >= 2 && rect.h >= 2 {
+                        self.note(id, parent, rect, DrawnKind::Box { open: true });
+                        self.open(&node, rect, node.depth, folder, &mut steps);
+                    } else {
+                        self.note(id, parent, rect, DrawnKind::Leaf);
+                        // `get`: the view keeps every id below its length,
+                        // and a class past it would be a damaged index's,
+                        // which the verb reports.
+                        let class = if node.is_dir() {
+                            self.dominant(id, false)
+                        } else {
+                            self.class_of
+                                .get(id as usize)
+                                .copied()
+                                .unwrap_or(Class::Other)
+                        };
+                        let depth = node.depth + self.base.depth;
+                        let color = tile_color(self.view, paint, &node, class, depth, folder);
+                        let name = name_of(self.view, &node);
+                        self.leaf(rect, color, &name, Some(node.size(paint.size)))?;
+                    }
+                }
+                Step::Files { dir, count, rect } => {
+                    self.note(dir, dir, rect, DrawnKind::Files);
+                    let class = self.dominant(dir, true);
+                    let color = paint.pack.class(class);
+                    self.leaf(rect, color, &format!("{count} files"), None)?;
+                }
+                Step::Small { dir, count, rect } => {
+                    self.note(dir, dir, rect, DrawnKind::Small);
+                    let color = paint.pack.class(Class::Other);
+                    self.leaf(rect, color, &format!("+{count} small"), None)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Lays out `dir`'s children in `area` and puts their tiles on `steps`,
+    /// the first on top; `depth` is `dir`'s, `folder` the rank of the
+    /// top-level folder above.
+    fn open(
+        &self,
+        dir: &Node,
+        area: Rect,
+        depth: u32,
+        folder: Option<usize>,
+        steps: &mut Vec<Step>,
+    ) {
         let size = self.opts.paint.size;
         let mut files: Vec<(Item, u64)> = Vec::new();
         let mut dirs: Vec<(Item, u64)> = Vec::new();
@@ -340,86 +432,65 @@ impl Walk<'_, '_, '_> {
         let files_n = files.len();
         let file_weight: u64 = files.iter().map(|&(_, w)| w).sum();
         let dir_weight: u64 = dirs.iter().map(|&(_, w)| w).sum();
+        // The tiles in the order they are painted, then turned over so that
+        // the first is on top.
+        let first = steps.len();
         // A half that weighs nothing is not cut off: laid out with the
         // rest, its entries go to the pool.
         if self.opts.algorithm == Algorithm::Gp && file_weight > 0 && dir_weight > 0 {
             let whole = u128::from(file_weight) + u128::from(dir_weight);
             let (files_area, dirs_area) = cut(area, u128::from(file_weight), whole);
-            self.lay(dir.id, &files, files_area, &|i| rank(i))?;
-            self.lay(dir.id, &dirs, dirs_area, &|i| rank(files_n + i))?;
+            self.lay(dir.id, &files, files_area, &|i| rank(i), steps);
+            self.lay(dir.id, &dirs, dirs_area, &|i| rank(files_n + i), steps);
         } else {
             let all: Vec<(Item, u64)> = files.into_iter().chain(dirs).collect();
-            self.lay(dir.id, &all, area, &rank)?;
+            self.lay(dir.id, &all, area, &rank, steps);
         }
-        Ok(())
+        steps[first..].reverse();
     }
 
     /// Lays `items`, children of directory `dir`, out in `area` with the
-    /// algorithm asked for and paints each tile, then the pool; `folder`
-    /// gives an item's top-level folder.
+    /// algorithm asked for, and adds their tiles to `laid` in order, then
+    /// the pool's; `folder` gives an item's top-level folder.
     fn lay(
-        &mut self,
+        &self,
         dir: u32,
         items: &[(Item, u64)],
         area: Rect,
         folder: &dyn Fn(usize) -> Option<usize>,
-    ) -> io::Result<()> {
+        laid: &mut Vec<Step>,
+    ) {
         if items.is_empty() || area.w == 0 || area.h == 0 {
-            return Ok(());
+            return;
         }
         let weights: Vec<(u64, usize)> = items
             .iter()
             .enumerate()
             .map(|(i, &(_, w))| (w, i))
             .collect();
-        let laid = layout(&weights, area, self.opts.algorithm, 1);
-        let paint = &self.opts.paint;
-        for tile in &laid.tiles {
-            match items[tile.id].0 {
-                Item::Entry(id) => {
-                    let node = self.view.node(id);
-                    let folder = folder(tile.id);
-                    // A directory with nothing under it (empty, or unread)
-                    // is a leaf, whatever it weighs.
-                    let open = paint.depth.is_none_or(|cap| node.depth < cap.max(1))
-                        && node.last_id > node.id;
-                    if node.is_dir() && open && tile.rect.w >= 2 && tile.rect.h >= 2 {
-                        self.note(id, dir, tile.rect, DrawnKind::Box { open: true });
-                        self.block(&node, tile.rect, node.depth, folder)?;
-                    } else {
-                        self.note(id, dir, tile.rect, DrawnKind::Leaf);
-                        // `get`: the view keeps every id below its length,
-                        // and a class past it would be a damaged index's,
-                        // which the verb reports.
-                        let class = if node.is_dir() {
-                            self.dominant(id, false)
-                        } else {
-                            self.class_of
-                                .get(id as usize)
-                                .copied()
-                                .unwrap_or(Class::Other)
-                        };
-                        let depth = node.depth + self.base.depth;
-                        let color = tile_color(self.view, paint, &node, class, depth, folder);
-                        let name = name_of(self.view, &node);
-                        self.leaf(tile.rect, color, &name, Some(node.size(paint.size)))?;
-                    }
-                }
-                Item::Files(dir, count) => {
-                    self.note(dir, dir, tile.rect, DrawnKind::Files);
-                    let class = self.dominant(dir, true);
-                    let color = paint.pack.class(class);
-                    self.leaf(tile.rect, color, &format!("{count} files"), None)?;
-                }
-            }
+        let layout = layout(&weights, area, self.opts.algorithm, 1);
+        for tile in &layout.tiles {
+            laid.push(match items[tile.id].0 {
+                Item::Entry(id) => Step::Entry {
+                    id,
+                    parent: dir,
+                    rect: tile.rect,
+                    folder: folder(tile.id),
+                },
+                Item::Files(dir, count) => Step::Files {
+                    dir,
+                    count,
+                    rect: tile.rect,
+                },
+            });
         }
-        if let Some(small) = &laid.small {
-            self.note(dir, dir, small.rect, DrawnKind::Small);
-            let color = paint.pack.class(Class::Other);
-            let label = format!("+{} small", small.ids.len());
-            self.leaf(small.rect, color, &label, None)?;
+        if let Some(small) = &layout.small {
+            laid.push(Step::Small {
+                dir,
+                count: small.ids.len(),
+                rect: small.rect,
+            });
         }
-        Ok(())
     }
 
     /// Notes a tile laid out, when the tiles are noted: `id`'s own, or
