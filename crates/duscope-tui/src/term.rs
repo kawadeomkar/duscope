@@ -238,20 +238,23 @@ pub fn size() -> io::Result<(u16, u16)> {
 /// waits for the first to start, never for it to end. One call's command
 /// lines run at a time: while an earlier call's are still running (a
 /// `dbus-send` waits up to its reply timeout), nothing is started and the
-/// call is ignored. An error says none could be started, or the thread
-/// could not be; what they do with the path is their own business.
-pub fn open_detached(commands: Vec<Vec<OsString>>) -> io::Result<()> {
-    run_down(commands, &REVEALING)?;
-    Ok(())
+/// call is ignored (`None`). Otherwise the thread, which ends, once they
+/// are done, with whether one of them succeeded: the viewer looks at it
+/// without waiting for it ([`JoinHandle::is_finished`]), and where none
+/// succeeded shows the path another way. An error says none could be
+/// started, or the thread could not be; what they do with the path is
+/// their own business.
+pub fn open_detached(commands: Vec<Vec<OsString>>) -> io::Result<Option<JoinHandle<bool>>> {
+    run_down(commands, &REVEALING)
 }
 
 /// [`open_detached`], with `busy` saying whether an earlier call's command
-/// lines are running: the thread that waits, which a test joins; `None`,
-/// and nothing started, while they are.
+/// lines are running: the thread that waits, which ends with whether one of
+/// them succeeded; `None`, and nothing started, while they are.
 fn run_down(
     commands: Vec<Vec<OsString>>,
     busy: &'static AtomicBool,
-) -> io::Result<Option<JoinHandle<()>>> {
+) -> io::Result<Option<JoinHandle<bool>>> {
     if busy.swap(true, Ordering::SeqCst) {
         return Ok(None);
     }
@@ -265,17 +268,23 @@ fn run_down(
                 Err(e) => {
                     busy.store(false, Ordering::SeqCst);
                     let _ = started.send(Err(e));
-                    return;
+                    return false;
                 }
             };
             let _ = started.send(Ok(()));
-            while child.wait().is_ok_and(|status| !status.success()) {
-                match start_next(&mut rest) {
-                    Ok(next) => child = next,
-                    Err(_) => break,
+            // A wait that fails leaves the outcome unknown: not succeeded.
+            let succeeded = loop {
+                match child.wait() {
+                    Ok(status) if status.success() => break true,
+                    Ok(_) => match start_next(&mut rest) {
+                        Ok(next) => child = next,
+                        Err(_) => break false,
+                    },
+                    Err(_) => break false,
                 }
-            }
+            };
             busy.store(false, Ordering::SeqCst);
+            succeeded
         });
     let waiting = match waiting {
         Ok(waiting) => waiting,
@@ -490,6 +499,37 @@ mod tests {
             .join()
             .unwrap();
         assert_eq!(fs::read_to_string(&log).unwrap(), "only\n");
+    }
+
+    #[test]
+    fn p5_walk_10_the_reveal_ends_with_whether_a_command_line_succeeded() {
+        // The viewer reads it: where no line succeeded (the file manager
+        // did not answer), it shows the path on the key line.
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        let env = TestEnv::new();
+        let log = env.work_dir().join("ran");
+        for (commands, succeeded) in [
+            (vec![record(&log, "failed", 1)], false),
+            (
+                vec![
+                    record(&log, "failed", 1),
+                    line(&["/nonexistent/duscope-no-such-program"]),
+                ],
+                false,
+            ),
+            (
+                vec![record(&log, "failed", 1), record(&log, "shown", 0)],
+                true,
+            ),
+            (vec![record(&log, "shown", 0)], true),
+        ] {
+            let thread = run_down(commands, &BUSY).unwrap().unwrap();
+            assert_eq!(thread.join().unwrap(), succeeded);
+        }
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "failed\nfailed\nfailed\nshown\nshown\n"
+        );
     }
 
     #[test]

@@ -13,7 +13,9 @@
 //!
 //! `y` writes OSC 52 straight to the terminal, between frames; `o` starts
 //! the command lines that show the selection in the file manager
-//! (`duscope_walk::reveal_commands`), detached from the terminal.
+//! (`duscope_walk::reveal_commands`), detached from the terminal, and when
+//! none of them succeeds (no file manager answered), the viewer is told,
+//! and puts the folder's path on the key line.
 //!
 //! `D` plans against the saved scan the viewer shows, or the one a scan run
 //! for it was saved as. `r` runs a rescan beside the viewer, on a thread of
@@ -45,8 +47,8 @@ use duscope_core::rules::{Caches, Classes};
 use duscope_treemap::packs::Pack;
 use duscope_treemap::pixels::Pixels;
 use duscope_tui::{
-    App, Background, Carried, Effects, Ended, Input, MIN_SIZE, PlanJob, Planned, Planner, Rescan,
-    ScanFacts, Session, Sources, Tui,
+    App, Background, Carried, Effects, Ended, Input, MIN_SIZE, Opener, PlanJob, Planned, Planner,
+    Rescan, ScanFacts, Session, Sources, Tui,
 };
 
 use super::scan::Scanned;
@@ -269,6 +271,10 @@ struct Shared<'a> {
     plan_tx: mpsc::Sender<Planned>,
     /// The plans still running, those given up on included.
     planning: Cell<u32>,
+    /// The path `o` asked the file manager to show last, while its command
+    /// lines run, and the thread that runs them, which ends with whether
+    /// one succeeded.
+    revealing: RefCell<Option<(PathBuf, thread::JoinHandle<bool>)>>,
 }
 
 /// What a rescan has to show for itself.
@@ -357,6 +363,7 @@ fn show(
         plan_rx,
         plan_tx,
         planning: Cell::new(0),
+        revealing: RefCell::new(None),
     };
     let mut shown = Shown { source, file };
     let mut carried = None;
@@ -489,15 +496,17 @@ fn viewer(
     app.with_ls_colors(shared.style.ls_colors());
     let start: Rescan<'_> = Box::new(|| start_rescan(shown, shared));
     let plan: Planner<'_> = Box::new(|job| start_plan(job, shared));
+    let open: Opener<'_> = match test_opener() {
+        Some(knob) => knob,
+        None => Box::new(|path| start_reveal(path, shared)),
+    };
     app.with_effects(Effects {
         write: Box::new(|bytes| {
             let mut out = io::stdout();
             out.write_all(bytes)?;
             out.flush()
         }),
-        open: test_opener().unwrap_or_else(|| {
-            Box::new(|path| duscope_tui::open_detached(duscope_walk::reveal_commands(path)))
-        }),
+        open,
         env: Box::new(|name| std::env::var_os(name)),
         size: Box::new(|bytes| output.units.size(bytes)),
         rescan: Some(start),
@@ -540,17 +549,24 @@ fn viewer(
 }
 
 /// The next thing the viewer answers: a terminal event, waited for without
-/// waking while nothing is running; while `r`'s rescan or `D`'s plan runs,
-/// what it ends with, the terminal polled between looks at their channels.
+/// waking while nothing is running; while `r`'s rescan, `D`'s plan or
+/// `o`'s reveal runs, what it ends with, the terminal polled between looks
+/// at their channels and at the reveal's thread.
 fn next_input(shared: &Shared<'_>, root: &Path, landed: &mut Option<Shown>) -> io::Result<Input> {
     assert!(
         !shared.test_panic,
         "DUSCOPE_TEST_PANIC: a panic after the first frame"
     );
-    if !shared.running.get() && shared.planning.get() == 0 {
-        return duscope_tui::next_event().map(Input::Event);
-    }
     loop {
+        if !shared.running.get()
+            && shared.planning.get() == 0
+            && shared.revealing.borrow().is_none()
+        {
+            return duscope_tui::next_event().map(Input::Event);
+        }
+        if let Some(path) = unanswered(shared) {
+            return Ok(Input::NotShown(path));
+        }
         if shared.planning.get() > 0
             && let Ok(planned) = shared.plan_rx.try_recv()
         {
@@ -593,6 +609,32 @@ fn next_input(shared: &Shared<'_>, root: &Path, landed: &mut Option<Shown>) -> i
             return duscope_tui::next_event().map(Input::Event);
         }
     }
+}
+
+/// `o`: the command lines that show `path` in the file manager, started
+/// detached; what they end with is read by [`next_input`]. A press while an
+/// earlier reveal still runs starts nothing.
+fn start_reveal(path: &Path, shared: &Shared<'_>) -> io::Result<()> {
+    if let Some(thread) = duscope_tui::open_detached(duscope_walk::reveal_commands(path))? {
+        *shared.revealing.borrow_mut() = Some((path.to_owned(), thread));
+    }
+    Ok(())
+}
+
+/// The path of the reveal that has ended with no command line succeeded
+/// (no file manager answered), forgotten once read; `None` while it runs,
+/// and once one succeeded (forgotten then too).
+fn unanswered(shared: &Shared<'_>) -> Option<PathBuf> {
+    let mut revealing = shared.revealing.borrow_mut();
+    if !revealing
+        .as_ref()
+        .is_some_and(|(_, thread)| thread.is_finished())
+    {
+        return None;
+    }
+    let (path, thread) = revealing.take()?;
+    // A thread that panicked showed nothing.
+    (!thread.join().unwrap_or(false)).then_some(path)
 }
 
 /// `D`: the plan of the marks beside the viewer, on a thread of its own, so
