@@ -102,7 +102,34 @@ pub struct Row {
     pub dir: Option<DirFacts>,
 }
 
-/// Calls `each` with every entry from `base` down, in pre-order.
+/// Holds the rows an export of entry `base` reads to the layout, before it
+/// writes anything: those of a directory's subtree below the root
+/// ([`Index::held_subtree`]). The root's, the whole scan's, are held one by
+/// one as [`walk`] reads them.
+///
+/// # Errors
+///
+/// [`CoreError::IndexCorrupt`] when a row breaks the layout, or when a read
+/// of the index failed before.
+pub fn held(index: &Index, base: u32) -> Result<(), CoreError> {
+    index.held_subtree(base)?;
+    sound(index)
+}
+
+/// The index's failed read, if one failed, as [`CoreError::IndexCorrupt`].
+fn sound(index: &Index) -> Result<(), CoreError> {
+    match index.failure() {
+        Some(message) => Err(CoreError::IndexCorrupt {
+            file: index.file().display().to_string(),
+            message,
+            budget_cut: index.budget_cut(),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Calls `each` with every entry from `base` down, in pre-order, its rows
+/// held to the layout first ([`held`]).
 ///
 /// # Errors
 ///
@@ -113,6 +140,7 @@ pub fn walk(
     base: u32,
     mut each: impl FnMut(&Row) -> Result<(), CoreError>,
 ) -> Result<(), CoreError> {
+    held(index, base)?;
     let corrupt = |e: rusqlite::Error| index.corrupt(&e);
     let last = index.node(base).last_id;
     let facts = Facts {
@@ -163,14 +191,7 @@ pub fn walk(
             _ => break,
         }
     }
-    if let Some(message) = index.failure() {
-        return Err(CoreError::IndexCorrupt {
-            file: index.file().display().to_string(),
-            message,
-            budget_cut: index.budget_cut(),
-        });
-    }
-    Ok(())
+    sound(index)
 }
 
 /// What turns the index's rows into [`Row`] values.
