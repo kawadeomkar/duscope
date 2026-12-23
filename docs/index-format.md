@@ -528,8 +528,9 @@ duscope opens every index file the same way, trusted or not ([SECURITY.md](../SE
   where a verb reads it, as `import` refuses it; `scan_errors` names too. A
   name holding a NUL, which no listing returns either, is read as stored and
   makes a path no system call takes whole; `scans --check` refuses it.
-  `scan_meta.root` must be absolute, with no NUL and no `.` or `..`
-  component, or the file is refused when it opens.
+  `scan_meta.root` must be absolute, with no NUL and no `..` component, or
+  the file is refused when it opens; a `.` component, which v0.4.0 kept in
+  an imported root as the file gave it, is read as the directory it names.
 - **What the rows add up to.** `scans --check` also holds each directory's
   `cum_apparent`, `cum_allocated`, `cum_du_compatible`, `n_files`, `n_dirs`,
   `max_mtime` and `depth` to the rows of its subtree, by the

@@ -2459,33 +2459,46 @@ pub(crate) fn not_a_name(name: &[u8]) -> Option<&'static str> {
 }
 
 /// `root`, a scan's root as `scan_meta` holds it, refused when it is no
-/// root a scan saves ([`not_a_root`]).
+/// root a scan saves ([`not_a_root`]), and read without its `.`
+/// components: v0.4.0 saved the root of an import as the file gave it
+/// (`/srv/./data`, or `.` made absolute as `/cwd/.`), and it names the
+/// directory it does without them.
 fn held_root(root: Vec<u8>) -> Result<Vec<u8>, String> {
     match not_a_root(&root) {
         Some(why) => Err(format!(
             "scan_meta.root {:?} {why}",
             String::from_utf8_lossy(&root)
         )),
+        None if root.split(|&b| b == b'/').any(|part| part == b".") => {
+            let mut held = Vec::with_capacity(root.len());
+            for part in root
+                .split(|&b| b == b'/')
+                .filter(|part| !part.is_empty() && *part != b".")
+            {
+                held.push(b'/');
+                held.extend_from_slice(part);
+            }
+            if held.is_empty() {
+                held.push(b'/');
+            }
+            Ok(held)
+        }
         None => Ok(root),
     }
 }
 
 /// Why `root`, a scan's root as `scan_meta` holds it, is no root a scan
-/// saves: not absolute, or holding a NUL or a `.` or `..` component. A scan
-/// saves its root resolved, and an import makes its root absolute and
-/// normal; every path a verb gives is the root joined to names, which
-/// would otherwise name another directory than the scan's. `None` for a
-/// root.
+/// saves: not absolute, or holding a NUL or a `..` component. A scan saves
+/// its root resolved, and an import makes its root absolute and normal;
+/// every path a verb gives is the root joined to names, which would
+/// otherwise name another directory than the scan's. `None` for a root.
 pub(crate) fn not_a_root(root: &[u8]) -> Option<&'static str> {
     if root.first() != Some(&b'/') {
         Some("is not absolute")
     } else if root.contains(&0) {
         Some("holds a NUL byte")
-    } else if root
-        .split(|&b| b == b'/')
-        .any(|part| part == b"." || part == b"..")
-    {
-        Some("holds a . or .. component")
+    } else if root.split(|&b| b == b'/').any(|part| part == b"..") {
+        Some("holds a .. component")
     } else {
         None
     }
