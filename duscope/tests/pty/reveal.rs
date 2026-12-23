@@ -4,8 +4,11 @@
 //! none may hand that file to `xdg-open`, which would open it with its
 //! default application. Where the file manager does not answer, `o` starts
 //! the stand-ins on a `PATH` of their own: nothing follows the failed
-//! call, and the key line shows the folder's path. On macOS the one line is
-//! `open -R`, which only reveals.
+//! call, and the key line shows the folder's path, shell-quoted where it
+//! holds a shell's metacharacter. Where it answers, the keys stay; while it
+//! has not, the viewer answers its keys; where no program can start, the
+//! key line shows the folder too. On macOS the one line is `open -R`, which
+//! only reveals.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -197,6 +200,12 @@ const NOT_SHOWN: &str = " not shown · folder ";
 /// manager answers: no session bus, no owner of
 /// `org.freedesktop.FileManager1`, or an error reply.
 fn stand_ins(env: &TestEnv, log: &Path) -> PathBuf {
+    stand_ins_ending(env, log, "exit 1")
+}
+
+/// [`stand_ins`] that, once they have written their line, run `ending`
+/// (shell), which ends them.
+fn stand_ins_ending(env: &TestEnv, log: &Path, ending: &str) -> PathBuf {
     let bin = env.work_dir().join("bin");
     fs::create_dir_all(&bin).unwrap();
     for program in ["dbus-send", "xdg-open", "open"] {
@@ -204,7 +213,7 @@ fn stand_ins(env: &TestEnv, log: &Path) -> PathBuf {
         fs::write(
             &stand_in,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"${{0##*/}} $*\" >> '{}'\nexit 1\n",
+                "#!/bin/sh\nprintf '%s\\n' \"${{0##*/}} $*\" >> '{}'\n{ending}\n",
                 log.display()
             ),
         )
@@ -217,13 +226,18 @@ fn stand_ins(env: &TestEnv, log: &Path) -> PathBuf {
 /// `duscope view <tree>` in a 120×40 pseudo-terminal with `bin` alone on
 /// its `PATH` and no test knob: `o` starts what `bin` holds.
 fn viewer_on(env: &TestEnv, tree: &Path, bin: &Path) -> Terminal {
+    viewer_wide(env, tree, bin, 120)
+}
+
+/// [`viewer_on`], `columns` wide.
+fn viewer_wide(env: &TestEnv, tree: &Path, bin: &Path, columns: u16) -> Terminal {
     let script = format!(
         "'{}' view '{}'; echo \"exit=$?\"",
         duscope_bin().display(),
         tree.display()
     );
     let mut terminal = Terminal::builder()
-        .size(120, 40)
+        .size(columns, 40)
         .timeout(Duration::from_secs(60))
         .env_clear()
         .envs(env.vars())
@@ -305,14 +319,7 @@ fn p5_walk_10_where_the_file_manager_does_not_answer_the_key_line_shows_the_fold
     let shown = key_line
         .strip_prefix(NOT_SHOWN)
         .unwrap_or_else(|| panic!("{key_line}\n{ran}"));
-    let folder = tree.to_str().unwrap();
-    assert!(
-        shown == folder
-            || shown
-                .strip_prefix('…')
-                .is_some_and(|tail| tail.len() > 40 && folder.ends_with(tail)),
-        "{shown}"
-    );
+    assert!(is_folder(shown, tree.to_str().unwrap()), "{shown}");
     terminal.send(Key::Char('x')).unwrap();
     terminal
         .wait_until(|screen| !screen.row_text(39).starts_with(NOT_SHOWN))
@@ -325,7 +332,9 @@ fn p5_walk_10_a_control_character_in_the_folder_reaches_the_key_line_as_its_esca
     // The folder's name holds the escape sequence that sets the terminal's
     // title, and a bell; its path is longer than the key line. The key line
     // spells it as the viewer spells names, each control character as its
-    // escape, and cuts it from the front, so that its end shows.
+    // escape, in single quotes (a control character, like `;`, has it
+    // quoted), and cuts it from the front inside them, so that its end
+    // shows.
     let env = TestEnv::new();
     let padding = "a-folder-name-long-enough-to-pass-the-end-of-the-key-line-".repeat(2);
     let tree = fs::canonicalize(env.work_dir())
@@ -346,11 +355,191 @@ fn p5_walk_10_a_control_character_in_the_folder_reaches_the_key_line_as_its_esca
         .replace('\x1b', "\\x1b")
         .replace('\x07', "\\x07");
     let tail = shown
-        .strip_prefix('…')
-        .unwrap_or_else(|| panic!("not cut: {shown}"));
+        .strip_prefix("'…")
+        .and_then(|shown| shown.strip_suffix('\''))
+        .unwrap_or_else(|| panic!("not quoted and cut: {shown}"));
     assert!(tail.ends_with("/odd\\x1b]0;PWNED\\x07name"), "{shown}");
     assert!(spelled.ends_with(tail), "{shown}");
     let screen = terminal.screen();
     assert!(!screen.title().contains("PWNED"), "{}", screen.title());
     quit(terminal);
+}
+
+/// Whether `shown`, a key line's path, is `folder`, or its end where the
+/// line cut it from the front.
+fn is_folder(shown: &str, folder: &str) -> bool {
+    shown == folder
+        || shown
+            .strip_prefix('…')
+            .is_some_and(|tail| tail.len() > 40 && folder.ends_with(tail))
+}
+
+/// Waits until `log` holds `what`, polled every 10 ms to a 60 s deadline:
+/// the stand-ins write it without a change to the screen. What it holds.
+fn poll_log(log: &Path, what: &str, terminal: &Terminal) -> String {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let ran = fs::read_to_string(log).unwrap_or_default();
+        if ran.contains(what) {
+            return ran;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what:?} not in {ran:?}:\n{}",
+            terminal.screen().text()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn p5_walk_10_where_the_reveals_program_cannot_start_the_key_line_shows_the_folder() {
+    // No `dbus-send` (a container, a server with no desktop), no `open`:
+    // nothing showed the selection, as where no file manager answers, so
+    // the key line shows its folder, not why the program did not start.
+    let env = TestEnv::new();
+    let tree = fs::canonicalize(env.work_dir()).unwrap().join("tree");
+    tree_at(&tree);
+    let bin = env.work_dir().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let mut terminal = viewer_on(&env, &tree, &bin);
+    terminal.send(Key::Char('o')).unwrap();
+    terminal
+        .wait_until(|screen| {
+            let key_line = screen.row_text(39);
+            key_line.starts_with(NOT_SHOWN) || key_line.contains("could not show it")
+        })
+        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().text()));
+    let key_line = terminal.screen().row_text(39).trim_end().to_owned();
+    let shown = key_line
+        .strip_prefix(NOT_SHOWN)
+        .unwrap_or_else(|| panic!("{key_line}"));
+    assert!(is_folder(shown, tree.to_str().unwrap()), "{shown}");
+    quit(terminal);
+}
+
+#[test]
+fn p5_walk_10_where_the_file_manager_shows_the_selection_the_keys_stay() {
+    // `dbus-send`, or `open -R`, succeeds: the file manager showed the
+    // selection, and the key line keeps the keys. The viewer looks at the
+    // reveal at least every 100 ms; once the stand-in has ended, it has 3 s
+    // to show a folder line it must not show.
+    let env = TestEnv::new();
+    let tree = fs::canonicalize(env.work_dir()).unwrap().join("tree");
+    let selection = tree_at(&tree);
+    let log = env.work_dir().join("ran");
+    let ending = format!("printf 'ended\\n' >> '{}'\nexit 0", log.display());
+    let bin = stand_ins_ending(&env, &log, &ending);
+    let mut terminal = viewer_on(&env, &tree, &bin);
+    wait(&mut terminal, "q quit");
+    terminal.send(Key::Char('o')).unwrap();
+    let ran = poll_log(&log, "ended\n", &terminal);
+    assert_eq!(ran, format!("{}ended\n", shown_only(&selection)));
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        let key_line = terminal.screen().row_text(39);
+        assert!(
+            !key_line.starts_with(NOT_SHOWN) && key_line.contains("q quit"),
+            "{key_line}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    quit(terminal);
+}
+
+#[test]
+fn p5_walk_10_a_key_is_answered_while_the_file_manager_has_not_answered() {
+    // A file manager that owns the name but has not answered: `dbus-send`
+    // waits for its reply. The viewer answers `y` meanwhile. The stand-in
+    // waits for the test's word (a file), at most a minute; `y`'s answer is
+    // waited for 30 s, hundreds of times what it takes. Once the stand-in
+    // ends with a failure, the folder line comes: the reveal was still read.
+    let env = TestEnv::new();
+    let tree = fs::canonicalize(env.work_dir()).unwrap().join("tree");
+    tree_at(&tree);
+    let log = env.work_dir().join("ran");
+    let answer = env.work_dir().join("answer");
+    let ending = format!(
+        "i=0\nwhile [ ! -e '{answer}' ] && [ $i -lt 1200 ]; do /bin/sleep 0.05; i=$((i + 1)); done\n\
+         printf 'ended\\n' >> '{log}'\nexit 1",
+        answer = answer.display(),
+        log = log.display()
+    );
+    let bin = stand_ins_ending(&env, &log, &ending);
+    let mut terminal = viewer_on(&env, &tree, &bin);
+    terminal.send(Key::Char('o')).unwrap();
+    poll_log(&log, "\n", &terminal);
+    terminal.send(Key::Char('y')).unwrap();
+    let answered = terminal.wait_until_for(
+        |screen| {
+            let key_line = screen.row_text(39);
+            key_line.starts_with(" copied ") || key_line.starts_with(" path ")
+        },
+        Duration::from_secs(30),
+    );
+    let ran = fs::read_to_string(&log).unwrap();
+    fs::write(&answer, b"").unwrap();
+    answered.unwrap_or_else(|e| panic!("`y` not answered: {e}:\n{}", terminal.screen().text()));
+    assert!(!ran.contains("ended"), "{ran}");
+    terminal
+        .wait_until(|screen| screen.row_text(39).starts_with(NOT_SHOWN))
+        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().text()));
+    quit(terminal);
+}
+
+/// The shells a test pastes into, where they are installed: `sh` always.
+const SHELLS: [&str; 5] = ["/bin/sh", "/bin/bash", "/bin/dash", "/bin/zsh", "/bin/ksh"];
+
+#[test]
+fn p5_walk_10_the_folder_line_pasted_into_a_shell_runs_nothing_its_name_holds() {
+    // A scanned folder's name holds a command three ways: `$(…)`, backticks
+    // and `;`. The key line shows its path in single quotes; pasted after
+    // `cd` into each shell here, it is one word: the shell goes to the
+    // folder and runs nothing. 240 columns: the whole path is on the line.
+    let env = TestEnv::new();
+    let tree = fs::canonicalize(env.work_dir())
+        .unwrap()
+        .join("pkg$(touch dollar) `touch tick`;touch semi");
+    tree_at(&tree);
+    let log = env.work_dir().join("ran");
+    let bin = stand_ins(&env, &log);
+    let mut terminal = viewer_wide(&env, &tree, &bin, 240);
+    let (ran, key_line) = press_o_unanswered(&mut terminal, &log);
+    quit(terminal);
+    let shown = key_line
+        .strip_prefix(NOT_SHOWN)
+        .unwrap_or_else(|| panic!("{key_line}\n{ran}"));
+    let pasted_in = env.work_dir().join("pasted");
+    fs::create_dir_all(&pasted_in).unwrap();
+    let shells: Vec<&str> = SHELLS
+        .into_iter()
+        .filter(|shell| Path::new(shell).exists())
+        .collect();
+    assert!(shells.contains(&"/bin/sh"), "{shells:?}");
+    for shell in shells {
+        let out = std::process::Command::new(shell)
+            .arg("-c")
+            .arg(format!("cd {shown} && pwd"))
+            .env_clear()
+            .envs(env.vars())
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(&pasted_in)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let made: Vec<_> = fs::read_dir(&pasted_in)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(made.is_empty(), "{shell} ran {made:?}");
+        assert_eq!(
+            (
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned()
+            ),
+            (format!("{}\n", tree.display()), String::new()),
+            "{shell}"
+        );
+    }
+    assert_eq!(shown, format!("'{}'", tree.display()));
 }

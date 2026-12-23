@@ -1601,8 +1601,9 @@ fn p5_walk_10_where_no_file_manager_answered_the_key_line_shows_the_folder() {
     let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
     let mut app = viewer(&view, &mocha, &classes);
     let mut terminal = first_frame(&app, 120, 40);
-    // Past the row: the escapes' columns count, and the 99 after `…` (120
-    // columns, less the first, the words and `…`) are the spelled end.
+    // Past the row: the escapes' columns count, and the 97 after `'…` (120
+    // columns, less the first, the words, the quotes and `…`) are the
+    // spelled end. A control character, like `;`, has the path quoted.
     let long = format!("/{}", "a-long-folder-name/".repeat(6));
     let spelled = format!("{long}odd\\x1b]0;PWNED\\x07name");
     for (path, shown) in [
@@ -1613,11 +1614,11 @@ fn p5_walk_10_where_no_file_manager_answered_the_key_line_shows_the_folder() {
         ("/".to_owned(), " not shown · folder /".to_owned()),
         (
             "/Users/alex/odd\x1b]0;PWNED\x07name/x".to_owned(),
-            " not shown · folder /Users/alex/odd\\x1b]0;PWNED\\x07name".to_owned(),
+            " not shown · folder '/Users/alex/odd\\x1b]0;PWNED\\x07name'".to_owned(),
         ),
         (
             format!("{long}odd\x1b]0;PWNED\x07name/x"),
-            format!(" not shown · folder …{}", &spelled[spelled.len() - 99..]),
+            format!(" not shown · folder '…{}'", &spelled[spelled.len() - 97..]),
         ),
     ] {
         let flow = app.input(Input::NotShown(PathBuf::from(&path)));
@@ -1628,16 +1629,188 @@ fn p5_walk_10_where_no_file_manager_answered_the_key_line_shows_the_folder() {
         let key_row = row(terminal.backend().buffer(), 39);
         assert_eq!(key_row.trim_end(), shown, "{path:?}");
     }
-    // A byte that is not UTF-8 shows as U+FFFD, as in names on the map.
+    // A byte that is not UTF-8 shows as U+FFFD, as in names on the map;
+    // outside ASCII, it has the path quoted.
     let path = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"/tmp/a\xff/x");
     app.input(Input::NotShown(PathBuf::from(path)));
     terminal
         .draw(|f| app.draw(f.area(), f.buffer_mut()))
         .unwrap();
     let key_row = row(terminal.backend().buffer(), 39);
-    assert_eq!(key_row.trim_end(), " not shown · folder /tmp/a\u{FFFD}");
+    assert_eq!(key_row.trim_end(), " not shown · folder '/tmp/a\u{FFFD}'");
     assert_eq!(press(&mut app, &mut terminal, &char('x')), Flow::Redraw);
     assert!(row(terminal.backend().buffer(), 39).contains("q quit"));
+}
+
+/// The shells a test pastes into, where they are installed: `sh` always.
+const SHELLS: [&str; 5] = ["/bin/sh", "/bin/bash", "/bin/dash", "/bin/zsh", "/bin/ksh"];
+
+/// What `shell` gives for `line` pasted after `printf '[%s]'`, run in
+/// `env`'s work folder: each word it reads in brackets, and anything else
+/// it wrote (on stderr).
+fn pasted(env: &duscope_testkit::TestEnv, shell: &str, line: &str) -> (String, String) {
+    let out = std::process::Command::new(shell)
+        .arg("-c")
+        .arg(format!("printf '[%s]' {line}"))
+        .env_clear()
+        .envs(env.vars())
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir(env.work_dir())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    (
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn p5_walk_10_the_folder_line_is_shell_quoted_where_the_path_holds_a_metacharacter() {
+    // The folder line is there to be pasted into a shell. A path with any
+    // character but ASCII letters, digits and `/._-+,:@%` is shown in single
+    // quotes, a quote as `'\''` and a backslash as `'\\'`; a plain one as it
+    // is. Pasted, each is one word, the folder's own spelling, and runs
+    // nothing its names hold.
+    let env = duscope_testkit::TestEnv::new();
+    let tree = mockup();
+    let view = mockup_view(&tree);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let mut app = viewer(&view, &mocha, &classes);
+    let mut terminal = first_frame(&app, 120, 40);
+    let shells: Vec<&str> = SHELLS
+        .into_iter()
+        .filter(|shell| Path::new(shell).exists())
+        .collect();
+    assert!(shells.contains(&"/bin/sh"), "{shells:?}");
+    let b = |n: usize| "b".repeat(n);
+    let a = "a".repeat(120);
+    let long = format!("/{}pkg$(echo PWNED >&2)", "a-long-folder-name/".repeat(6));
+    let same = |path: &str| (path.to_owned(), path.to_owned(), path.to_owned());
+    // The folder, its line, and what a shell reads from that line.
+    let cases: Vec<(String, String, String)> = vec![
+        same("/Users/alex/Library/Caches/com.apple.Safari"),
+        same("/srv/a-b_c.d+e,f:g@h%i"),
+        (
+            "/tmp/pkg$(echo PWNED >&2)".into(),
+            "'/tmp/pkg$(echo PWNED >&2)'".into(),
+            "/tmp/pkg$(echo PWNED >&2)".into(),
+        ),
+        (
+            "/tmp/a`echo PWNED >&2`b".into(),
+            "'/tmp/a`echo PWNED >&2`b'".into(),
+            "/tmp/a`echo PWNED >&2`b".into(),
+        ),
+        (
+            "/tmp/a;echo PWNED >&2".into(),
+            "'/tmp/a;echo PWNED >&2'".into(),
+            "/tmp/a;echo PWNED >&2".into(),
+        ),
+        (
+            "/tmp/my folder".into(),
+            "'/tmp/my folder'".into(),
+            "/tmp/my folder".into(),
+        ),
+        (
+            "/tmp/it's".into(),
+            r"'/tmp/it'\''s'".into(),
+            "/tmp/it's".into(),
+        ),
+        (
+            "/tmp/x';echo PWNED >&2;'".into(),
+            r"'/tmp/x'\'';echo PWNED >&2;'\'''".into(),
+            "/tmp/x';echo PWNED >&2;'".into(),
+        ),
+        (
+            r"/tmp/a\';echo PWNED >&2;'b".into(),
+            r"'/tmp/a'\\''\'';echo PWNED >&2;'\''b'".into(),
+            r"/tmp/a\';echo PWNED >&2;'b".into(),
+        ),
+        ("/tmp/*".into(), "'/tmp/*'".into(), "/tmp/*".into()),
+        ("/tmp/café".into(), "'/tmp/café'".into(), "/tmp/café".into()),
+        (
+            "/tmp/a\nb".into(),
+            r"'/tmp/a\x0ab'".into(),
+            r"/tmp/a\x0ab".into(),
+        ),
+        // Cut: the end inside the quotes, `…` where the cut is; a quote's
+        // spelling whole or gone, wherever the cut falls (97 columns).
+        (
+            long.clone(),
+            format!("'…{}'", &long[long.len() - 97..]),
+            format!("…{}", &long[long.len() - 97..]),
+        ),
+        (
+            format!("/d/{a}'{}", b(93)),
+            format!(r"'…'\''{}'", b(93)),
+            format!("…'{}", b(93)),
+        ),
+        (
+            format!("/d/{a}'{}", b(94)),
+            format!("'…{}'", b(94)),
+            format!("…{}", b(94)),
+        ),
+        (
+            format!("/d/{a}'{}", b(95)),
+            format!("'…{}'", b(95)),
+            format!("…{}", b(95)),
+        ),
+        (
+            format!("/d/{a}'{}", b(96)),
+            format!("'…{}'", b(96)),
+            format!("…{}", b(96)),
+        ),
+    ];
+    for (folder, line, read) in &cases {
+        app.input(Input::NotShown(Path::new(folder).join("x")));
+        terminal
+            .draw(|f| app.draw(f.area(), f.buffer_mut()))
+            .unwrap();
+        let key_row = row(terminal.backend().buffer(), 39);
+        assert_eq!(
+            key_row.trim_end(),
+            format!(" not shown · folder {line}"),
+            "{folder:?}"
+        );
+        for shell in &shells {
+            assert_eq!(
+                pasted(&env, shell, line),
+                (format!("[{read}]"), String::new()),
+                "{shell}: {line}"
+            );
+        }
+    }
+    // Without UTF-8 the cut is `~`, inside the quotes too: no home folder.
+    let opts_ascii = duscope_treemap::paint::PaintOpts {
+        glyphs: Glyphs::Ascii,
+        ..opts(&mocha, &classes, ColorBy::Type)
+    };
+    let mut app = App::new(
+        &view,
+        opts_ascii,
+        Depth::TrueColor,
+        Some(Path::new("/Users/alex")),
+        status(&view),
+        None,
+    );
+    let mut terminal = first_frame(&app, 120, 40);
+    app.input(Input::NotShown(PathBuf::from(format!(
+        "/d/{a}'{}/x",
+        b(96)
+    ))));
+    terminal
+        .draw(|f| app.draw(f.area(), f.buffer_mut()))
+        .unwrap();
+    let key_row = row(terminal.backend().buffer(), 39);
+    let line = format!("'~{}'", b(96));
+    assert_eq!(key_row.trim_end(), format!(" not shown - folder {line}"));
+    for shell in &shells {
+        assert_eq!(
+            pasted(&env, shell, &line),
+            (format!("[~{}]", b(96)), String::new()),
+            "{shell}"
+        );
+    }
 }
 
 #[test]
