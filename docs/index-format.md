@@ -198,7 +198,7 @@ sockets, FIFOs and devices.
 | `uid` | INTEGER | yes | owner's user id; NULL unless `--attrs full` |
 | `gid` | INTEGER | yes | owner's group id; NULL unless `--attrs full` |
 | `nlink` | INTEGER | no | hard links to the inode |
-| `kind` | TEXT | no | `file`, `symlink`, `socket`, `fifo`, `char`, `block` or `unknown` |
+| `kind` | TEXT | no | `file`, `symlink` or `other` (a socket, a pipe, a device, or a kind the system does not name) |
 | `flags` | INTEGER | no | [flag bits](#flags) |
 | `ext` | TEXT | no | the extension by-type classifies by: the last suffix of the name, lower-cased, at most 16 bytes of letters, digits, `+`, `~` and `-`, with `tar.gz`, `tar.bz2`, `tar.xz`, `tar.zst` and `tar.lz4` kept whole; empty for a dotfile, an undotted name and a trailing dot |
 
@@ -535,7 +535,7 @@ duscope opens every index file the same way, trusted or not ([SECURITY.md](../SE
   `max_mtime` and `depth` to the rows of its subtree, by the
   [accounting](#accounting) above (and the sizes' rule past 2⁶⁴ − 1),
   `type_stats` to the files, each file's `kind` to those listed under
-  [`files`](#files) or `other`, and its `ext` to its name's, every name
+  [`files`](#files), and its `ext` to its name's, every name
   below the root to one without a NUL, and each
   `hardlinks` and `clones` row's `first_id` to the lowest of its members in
   `shared_members` (and `seen` to their count). Another verb trusts them as
