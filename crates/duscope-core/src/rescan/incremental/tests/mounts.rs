@@ -68,13 +68,13 @@ mod linux {
             .unwrap()
     }
 
-    /// A tree of 1,241 directories, an ext4 image mounted after its scan on
-    /// `d10/s10`, two levels below the root, and nothing else changed: the
-    /// rescan reads the volume and equals a full scan. Then the volume is
-    /// unmounted, and the rescan of the full scan that entered it reads
-    /// the directory it covered instead. More than 1,000 directories are
-    /// taken from the saved scan, so the post-check's sample need not read
-    /// the covered one.
+    /// A tree of 10,101 directories, an ext4 image mounted after its scan
+    /// on `d10/s10`, two levels below the root, and nothing else changed:
+    /// the rescan reads the volume and equals a full scan. Then the volume
+    /// is unmounted, and the rescan of the full scan that entered it reads
+    /// the directory it covered instead. The post-check reads 1,000 of the
+    /// directories taken from the saved scan, a tenth, so it seldom finds
+    /// the covered one in the rescan's place.
     #[test]
     #[ignore = "mounts an ext4 image as root; DUSCOPE_TEST_PLATFORM=1"]
     fn p5_core_20_linux_a_volume_mounted_below_the_root_is_read() {
@@ -84,8 +84,8 @@ mod linux {
         }
         let base = fs::canonicalize(env.tmp_dir()).unwrap();
         let root = base.join("tree");
-        for d in 0..40 {
-            for s in 0..30 {
+        for d in 0..100 {
+            for s in 0..100 {
                 fs::create_dir_all(root.join(format!("d{d:02}/s{s:02}"))).unwrap();
             }
         }
@@ -110,7 +110,8 @@ mod linux {
             })
         };
 
-        let (merged, done) = incremental(&parent, &root, &index, &script(&quiet)).unwrap();
+        let (merged, done) =
+            incremental(&parent, &root, &base.join("mounted"), &script(&quiet)).unwrap();
         let (fresh, _) = full(&root, &index, "fresh", settled_ns(), "{}");
         assert_same(&merged, &fresh);
         assert_eq!(named(&merged, "payload.bin"), 1);
@@ -121,9 +122,10 @@ mod linux {
         );
 
         drop(mounted);
-        let (unmounted, _) = incremental(&fresh, &root, &index, &script(&quiet)).unwrap();
-        let (bare, _) = full(&root, &index, "bare", settled_ns(), "{}");
-        assert_same(&unmounted, &bare);
+        let (unmounted, _) =
+            incremental(&fresh, &root, &base.join("unmounted"), &script(&quiet)).unwrap();
+        let (uncovered, _) = full(&root, &index, "uncovered", settled_ns(), "{}");
+        assert_same(&unmounted, &uncovered);
         assert_eq!(named(&unmounted, "payload.bin"), 0);
     }
 }

@@ -865,8 +865,9 @@ mod macos {
     /// directory's parent, its times unchanged, would be taken from the
     /// saved scan with the directory it covers, the volume left out. Then
     /// the volume is detached, and the rescan of the one that read it finds
-    /// the covered directory again. The tree holds 1,641 directories, so
-    /// the post-check's sample of 1,000 need not read the covered one.
+    /// the covered directory again. The tree holds 10,101 directories, of
+    /// which the post-check reads 1,000 taken from the saved scan, so it
+    /// seldom finds the covered one in the rescan's place.
     #[test]
     #[ignore = "attaches two disk images and replays the FSEvents history of one; DUSCOPE_TEST_PLATFORM=1"]
     fn p5_core_20_macos_a_volume_mounted_below_the_root_is_read() {
@@ -882,12 +883,12 @@ mod macos {
         let work = fs::canonicalize(env.tmp_dir()).unwrap().join("image");
         let mount = work.join("mnt");
         fs::create_dir_all(&mount).unwrap();
-        let image = image(&env, &work, "128m");
+        let image = image(&env, &work, "256m");
         attach(&env, &image, &mount);
         let detach = Detach(&env, mount.clone());
         let tree = mount.join("tree");
-        for d in 0..40 {
-            for s in 0..40 {
+        for d in 0..100 {
+            for s in 0..100 {
                 fs::create_dir_all(tree.join(format!("d{d:02}/s{s:02}"))).unwrap();
             }
         }
