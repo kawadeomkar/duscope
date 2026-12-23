@@ -519,8 +519,11 @@ duscope opens every index file the same way, trusted or not ([SECURITY.md](../SE
   answer from the rows it read, with no warning. A verb that reads the ids
   of a directory below the root as one range holds every row of `dirs` in
   them to this layout first: a directory whose `last_id` took in its later
-  siblings would lend it their files. A walk holds each directory's
-  children as it lists them. Each entry whose path a verb builds, and each directory on the way
+  siblings would lend it their files. A directory the scan listed without
+  entering (flag bits 10, 11 and 14) holds no rows. A verb that reads every
+  row from the root as one range (`by-type`, `caches`, `export`) holds each
+  row it reads to where the rows before it place it. A walk holds each
+  directory's children as it lists them. Each entry whose path a verb builds, and each directory on the way
   up, must lie where its parent's ids place it (each step against its
   parent's row alone). A `files` row of kind `dir` is refused. `scans --check` reads every row.
 - **Names and the root.** A name below the root that would name another
@@ -537,11 +540,15 @@ duscope opens every index file the same way, trusted or not ([SECURITY.md](../SE
   [accounting](#accounting) above (and the sizes' rule past 2⁶⁴ − 1),
   `type_stats` to the files, each file's `kind` to those listed under
   [`files`](#files), and its `ext` to its name's, every name
-  below the root to one without a NUL, and each
+  below the root to one without a NUL, each
   `hardlinks` and `clones` row's `first_id` to the lowest of its members in
-  `shared_members` (and `seen` to their count). Another verb trusts them as
+  `shared_members` (and `seen` to their count), each file a later link
+  (flag bit 12) or charged none of its bytes to a later member of a group
+  whose first member comes before it, each size to one not negative, and
+  each `scan_errors` row to a directory and a name without a NUL. Another verb trusts them as
   stored, but for `clean`, which holds the totals of a directory it prices
-  from the scan to that directory's rows. A directory the excludes kept the
+  from the scan to that directory's rows, and those rows to the same rules.
+  A directory the excludes kept the
   scan out of counts nothing in those totals, or its own size in a file
   v0.4.0 or an earlier release wrote ([Excluded
   directories](#accounting)). Nothing in a file says which (both are
