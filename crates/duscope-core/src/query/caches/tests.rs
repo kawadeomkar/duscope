@@ -13,6 +13,9 @@ use rusqlite::Connection;
 use super::{CachesQuery, Entries, caches, looked_for, projects, rule_markers};
 use crate::arena::Arena;
 use crate::index::{Index, IndexWriter, ScanId, ScanMeta, index_path};
+use crate::query::tests::{
+    Beside, CHAIN_ROOT, DEEP, DEEP_GROWTH, DEEP_SCANS, chain, grown, in_a_child, measurable,
+};
 use crate::query::{ArenaView, Filters, SizeKind, SortKey, Subtree, TreeView};
 use crate::rollup::{RollUp, roll_up};
 use crate::rules::{Caches, Confirm};
@@ -998,4 +1001,188 @@ fn p5_cli_01_a_cache_under_a_non_utf8_directory_carries_path_raw() {
             (Some("/p/ok".to_owned()), None),
         ]
     );
+}
+
+/// P5-SEC-19: `caches` and `caches --by-project`, `--limit 5`, of a
+/// chain of 600 directories of 200-byte names, each the project of a
+/// `node_modules` of one byte beside a `package.json`, hold the paths of
+/// the rows they list, not two for each of the 601 caches they find:
+/// measured from outside, in a child process.
+#[test]
+fn p5_sec_19_caches_hold_the_paths_of_the_rows_they_list() {
+    if !measurable() {
+        return;
+    }
+    let env = TestEnv::new();
+    let scans = env.tmp_dir().join("scans");
+    chain(&scans, DEEP.0, DEEP.1, Beside::Cache);
+    in_a_child(
+        &env,
+        "query::caches::tests::p5_sec_19_caches_in_a_child_process",
+        &scans,
+    );
+}
+
+#[test]
+#[ignore = "run in a child process by p5_sec_19_caches_hold_the_paths_of_the_rows_they_list"]
+fn p5_sec_19_caches_in_a_child_process() {
+    // `--ignored` runs (the platform job) reach it without its parent.
+    let Some(scans) = std::env::var_os(DEEP_SCANS).map(PathBuf::from) else {
+        return;
+    };
+    let index = Index::open(&index_path(&scans, &ScanId::new(b"chain", 1, [0; 8]))).unwrap();
+    let vendored = Caches::vendored();
+    let q = CachesQuery {
+        limit: Some(5),
+        ..query(&vendored, &nothing_above)
+    };
+    let by_path = CachesQuery {
+        sort: SortKey::Path,
+        ..query(&vendored, &nothing_above)
+    };
+    let by_path = CachesQuery {
+        limit: Some(5),
+        ..by_path
+    };
+    let ((each, by_path, grouped), grew) = grown(|| {
+        (
+            caches(&index, &q),
+            caches(&index, &by_path),
+            projects(&index, &q),
+        )
+    });
+    let levels = u64::from(DEEP.0) + 1;
+    let deep = CHAIN_ROOT.len() + usize::try_from(DEEP.0).unwrap() * (DEEP.1 + 1);
+    // Equal sizes by path: the deepest first.
+    for page in [&each, &by_path] {
+        assert_eq!(page.total_count, levels);
+        assert_eq!(page.entries.len(), 5);
+        assert_eq!(page.entries[0].path.len(), deep + "/node_modules".len());
+        assert_eq!(
+            page.entries[0].project_root.as_ref().map(String::len),
+            Some(deep)
+        );
+    }
+    // Equal projects by path: the root first, a prefix of every other.
+    assert_eq!(grouped.total_count, levels);
+    assert_eq!(grouped.entries.len(), 5);
+    assert_eq!(grouped.entries[0].project_root.as_deref(), Some(CHAIN_ROOT));
+    assert_eq!(
+        grouped.entries[1].caches,
+        [format!("{CHAIN_ROOT}/{}/node_modules", "d".repeat(DEEP.1))]
+    );
+    assert!(grew < DEEP_GROWTH, "caches raised the peak by {grew} bytes");
+}
+
+/// A tree of the projects and caches `picks` name: each under up to three
+/// directories whose names sort apart once a `/` follows them, a cache of
+/// a size from a few, with its marker or without, so that projects and
+/// caches of equal sizes, which paths order, are many.
+fn projects_tree(picks: &[(Vec<u8>, u8, u8)]) -> MemProvider {
+    const DIRS: [&str; 4] = ["a", "a.b", "a-b", "a b"];
+    // A cache and the marker that confirms it, if any.
+    const CACHES: [(&str, Option<&str>); 4] = [
+        ("node_modules", Some("package.json")),
+        ("target", Some("Cargo.toml")),
+        ("__pycache__", Some("pyproject.toml")),
+        ("node_modules", None),
+    ];
+    let mut tree = MemProvider::new("/r");
+    for (i, (dirs, cache, size)) in picks.iter().enumerate() {
+        let project: Vec<&str> = dirs
+            .iter()
+            .map(|&d| DIRS[usize::from(d) % DIRS.len()])
+            .collect();
+        let project = project.join("/");
+        let (name, marker) = CACHES[usize::from(*cache) % CACHES.len()];
+        let at = |rest: &str| {
+            if project.is_empty() {
+                rest.to_owned()
+            } else {
+                format!("{project}/{rest}")
+            }
+        };
+        if let Some(marker) = marker {
+            tree.file(at(marker), 0);
+        }
+        tree.file(at(&format!("{name}/f{i}")), MIB * u64::from(size % 3));
+    }
+    tree
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// P5-SEC-19: under a limit, `caches` and `caches --by-project`,
+    /// which hold a path for at most as many rows as the limit, list the
+    /// rows the whole list gives first, in its order; the whole list of
+    /// projects is ranked by its key, path among equals, and each project
+    /// names its largest caches, path among equals, for random trees with
+    /// many equal sizes, under each sort, reversed or not.
+    #[test]
+    fn p5_sec_19_a_limits_caches_list_what_the_whole_list_lists_first(
+        picks in prop::collection::vec(
+            (prop::collection::vec(any::<u8>(), 0..3), any::<u8>(), any::<u8>()),
+            1..30,
+        ),
+    ) {
+        let tree = projects_tree(&picks);
+        let (arena, rollup) = scan(&tree);
+        let view = ArenaView::new(&arena, &rollup, PathBuf::from("/r"));
+        let vendored = Caches::vendored();
+        for sort in [SortKey::Size, SortKey::Count, SortKey::Mtime, SortKey::Path] {
+            for reverse in [false, true] {
+                let q = CachesQuery { sort, reverse, ..query(&vendored, &nothing_above) };
+                let each = caches(&view, &q);
+                let grouped = projects(&view, &q);
+                // The order a full sort gives the projects.
+                let key = |p: &crate::envelope::ProjectEntry| match sort {
+                    SortKey::Size => i128::from(p.apparent_bytes).wrapping_neg(),
+                    SortKey::Count => i128::from(p.cache_count).wrapping_neg(),
+                    SortKey::Mtime | SortKey::Path => 0,
+                };
+                let mut sorted = grouped.entries.clone();
+                sorted.sort_by(|a, b| {
+                    let (ka, kb) = if reverse { (key(b), key(a)) } else { (key(a), key(b)) };
+                    let paths = if reverse && sort == SortKey::Path {
+                        b.project_root.cmp(&a.project_root)
+                    } else {
+                        a.project_root.cmp(&b.project_root)
+                    };
+                    ka.cmp(&kb).then(paths)
+                });
+                let order = |e: &[crate::envelope::ProjectEntry]| -> Vec<Option<String>> {
+                    e.iter().map(|p| p.project_root.clone()).collect()
+                };
+                if sort != SortKey::Mtime {
+                    prop_assert_eq!(order(&grouped.entries), order(&sorted));
+                }
+                // Each project's caches: the largest ten, path among equals.
+                for project in &grouped.entries {
+                    let mut own: Vec<(u64, String)> = each
+                        .entries
+                        .iter()
+                        .filter(|c| c.project_root == project.project_root)
+                        .map(|c| (c.apparent_bytes, c.path.clone()))
+                        .collect();
+                    own.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    let named: Vec<String> = own.into_iter().take(super::PROJECT_CACHES).map(|c| c.1).collect();
+                    prop_assert_eq!(&project.caches, &named);
+                    prop_assert_eq!(project.cache_count, each.entries.iter().filter(|c| c.project_root == project.project_root).count() as u64);
+                }
+                for limit in 0..=grouped.entries.len() + 1 {
+                    let at_limit = CachesQuery { limit: Some(limit), ..CachesQuery { sort, reverse, ..query(&vendored, &nothing_above) } };
+                    let page = projects(&view, &at_limit);
+                    prop_assert_eq!(&page.entries[..], &grouped.entries[..limit.min(grouped.entries.len())]);
+                    prop_assert_eq!(page.total_count, grouped.total_count);
+                }
+                for limit in 0..=each.entries.len() + 1 {
+                    let at_limit = CachesQuery { limit: Some(limit), ..CachesQuery { sort, reverse, ..query(&vendored, &nothing_above) } };
+                    let page = caches(&view, &at_limit);
+                    prop_assert_eq!(&page.entries[..], &each.entries[..limit.min(each.entries.len())]);
+                    prop_assert_eq!(page.total_count, each.total_count);
+                }
+            }
+        }
+    }
 }

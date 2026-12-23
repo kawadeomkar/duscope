@@ -1,10 +1,18 @@
 //! P2-QRY-06: `diff` on trees in memory.
 
+use std::path::PathBuf;
+
+use duscope_testkit::TestEnv;
 use duscope_walk::{Attrs, MemProvider, WalkOptions, walk_with};
+use proptest::prelude::*;
 
 use super::{DEFAULT_MIN_DELTA, DiffQuery, diff};
 use crate::arena::Arena;
 use crate::envelope::{DiffEntry, DiffTotals};
+use crate::index::{Index, ScanId, index_path};
+use crate::query::tests::{
+    Beside, DEEP, DEEP_GROWTH, DEEP_SCANS, chain, grown, in_a_child, measurable,
+};
 use crate::query::{ArenaView, Page, SizeKind, Subtree};
 use crate::rollup::{RollUp, roll_up};
 
@@ -197,4 +205,113 @@ fn p2_qry_06_roots_that_are_files_compare_as_files() {
     assert_eq!(page.entries.len(), 1);
     assert_eq!(page.entries[0].change, "grown");
     assert_eq!(page.entries[0].delta_bytes, 2 * DELTA_MIB);
+}
+
+/// P5-SEC-19: `diff --limit 5` of two scans of a chain of 600
+/// directories of 200-byte names, between which every level gained an
+/// empty file, holds the paths of the five rows it lists, not one for each
+/// of the 601 changes it found: measured from outside, in a child process.
+#[test]
+fn p5_sec_19_diff_holds_the_paths_of_the_rows_it_lists() {
+    if !measurable() {
+        return;
+    }
+    let env = TestEnv::new();
+    let scans = env.tmp_dir().join("scans");
+    chain(&scans.join("old"), DEEP.0, DEEP.1, Beside::Nothing);
+    chain(&scans.join("new"), DEEP.0, DEEP.1, Beside::File);
+    in_a_child(
+        &env,
+        "query::diff::tests::p5_sec_19_diff_in_a_child_process",
+        &scans,
+    );
+}
+
+#[test]
+#[ignore = "run in a child process by p5_sec_19_diff_holds_the_paths_of_the_rows_it_lists"]
+fn p5_sec_19_diff_in_a_child_process() {
+    // `--ignored` runs (the platform job) reach it without its parent.
+    let Some(scans) = std::env::var_os(DEEP_SCANS).map(PathBuf::from) else {
+        return;
+    };
+    let id = ScanId::new(b"chain", 1, [0; 8]);
+    let old = Index::open(&index_path(&scans.join("old"), &id)).unwrap();
+    let new = Index::open(&index_path(&scans.join("new"), &id)).unwrap();
+    let q = DiffQuery {
+        limit: Some(5),
+        ..query()
+    };
+    let ((page, totals), grew) = grown(|| diff(&old, &new, &q));
+    assert_eq!(page.total_count, u64::from(DEEP.0) + 1);
+    assert_eq!(page.entries.len(), 5);
+    assert_eq!(totals.added_count, u64::from(DEEP.0) + 1);
+    // Equal changes by path: the deepest file first.
+    let deepest = "/t".len() + usize::try_from(DEEP.0).unwrap() * (DEEP.1 + 1) + 2;
+    assert_eq!(page.entries[0].path.len(), deepest);
+    assert!(grew < DEEP_GROWTH, "diff raised the peak by {grew} bytes");
+}
+
+/// A tree of the paths `picks` name under `root`, each a file under up to
+/// three directories whose names sort apart once a `/` follows them, of a
+/// size from a few: changes of equal size, which paths order.
+fn changes_tree(root: &str, picks: &[(Vec<u8>, u8, u8)]) -> MemProvider {
+    const DIRS: [&str; 5] = ["a", "a.b", "a-b", "a b", "b"];
+    const FILES: [&str; 5] = ["a.c", "f", "f.x", "f-x", "g"];
+    let mut tree = MemProvider::new(root);
+    for (dirs, file, size) in picks {
+        let mut path: Vec<&str> = dirs
+            .iter()
+            .map(|&d| DIRS[usize::from(d) % DIRS.len()])
+            .collect();
+        path.push(FILES[usize::from(*file) % FILES.len()]);
+        tree.file(path.join("/"), MIB * u64::from(size % 3));
+    }
+    tree
+}
+
+/// Each row's delta and path.
+fn ranked_rows(page: &Page<DiffEntry>) -> Vec<(i64, String)> {
+    page.entries
+        .iter()
+        .map(|e| (e.delta_bytes, e.path.clone()))
+        .collect()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// P5-SEC-19: under a limit, `diff`, which holds a path for at
+    /// most as many changes as the limit, lists the changes the whole list
+    /// gives first, in its order; and the whole list is ranked largest
+    /// change first, path among equals, for random trees with many equal
+    /// changes, of one root or of two.
+    #[test]
+    fn p5_sec_19_a_limits_diff_lists_what_the_whole_list_lists_first(
+        old in prop::collection::vec(
+            (prop::collection::vec(any::<u8>(), 0..4), any::<u8>(), any::<u8>()),
+            0..20,
+        ),
+        new in prop::collection::vec(
+            (prop::collection::vec(any::<u8>(), 0..4), any::<u8>(), any::<u8>()),
+            0..20,
+        ),
+        two_roots in any::<bool>(),
+    ) {
+        let old = changes_tree("/r", &old);
+        let new = changes_tree(if two_roots { "/s" } else { "/r" }, &new);
+        let q = DiffQuery { min_delta: 1, ..query() };
+        let (whole, totals) = run(&old, &new, &q);
+        let rows = ranked_rows(&whole);
+        let mut sorted = rows.clone();
+        sorted.sort_by(|a, b| b.0.unsigned_abs().cmp(&a.0.unsigned_abs()).then_with(|| a.1.cmp(&b.1)));
+        prop_assert_eq!(&rows, &sorted);
+        prop_assert_eq!(whole.total_count, rows.len() as u64);
+        for limit in 0..=rows.len() + 1 {
+            let (page, at_limit) = run(&old, &new, &DiffQuery { limit: Some(limit), ..q.clone() });
+            prop_assert_eq!(&ranked_rows(&page)[..], &rows[..limit.min(rows.len())]);
+            prop_assert_eq!(page.total_count, whole.total_count);
+            prop_assert_eq!(page.truncated, limit < rows.len());
+            prop_assert_eq!(&at_limit, &totals);
+        }
+    }
 }
