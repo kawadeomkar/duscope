@@ -349,6 +349,151 @@ fn p5_core_18_scans_check_refuses_each_broken_promise() {
     }
 }
 
+/// A tree of a directory and two files, one in each: `a-2.txt` (1) in the
+/// root, `b-0.txt` (2) holding `a-1.bin` (3), no link, clone or total near
+/// 2^63, written; and a copy of it changed by `sql`, which `checked` reads.
+fn changed_small(env: &TestEnv, name: &str, sql: &str) -> Result<(), String> {
+    let (_, _, file) = written(
+        &tree(&[(0, 0, 1, 0), (1, 5, 700, 1), (0, 5, 900, 0)]),
+        1,
+        &env.tmp_dir().join(name),
+    );
+    assert_eq!(checked(&file), Ok(()));
+    let rows: Vec<(u32, Vec<u8>)> = Connection::open(&file)
+        .unwrap()
+        .prepare("SELECT id, name FROM dirs UNION ALL SELECT id, name FROM files ORDER BY id")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let names: Vec<&[u8]> = rows
+        .iter()
+        .skip(1)
+        .map(|(_, name)| name.as_slice())
+        .collect();
+    assert_eq!(names, [&b"a-2.txt"[..], b"b-0.txt", b"a-1.bin"]);
+    Connection::open(&file).unwrap().execute_batch(sql).unwrap();
+    checked(&file)
+}
+
+/// A file marked a later link (flag bit 12), or charged none of its bytes,
+/// is one of a hard-link or clone group whose first member comes before it
+/// (`shared_members`, the group in `hardlinks` or `clones`): one that is
+/// not hides its bytes from every total above it, and from `type_stats`,
+/// and the rest of the rows, made to agree, passed the check.
+#[test]
+fn p5_core_18_scans_check_refuses_a_file_uncharged_outside_its_groups() {
+    let env = TestEnv::new();
+    let later = "UPDATE files SET flags = flags | 4096, charged = 0 WHERE id = 1;
+        UPDATE dirs SET cum_apparent = cum_apparent - f.apparent,
+            cum_allocated = cum_allocated - f.allocated,
+            cum_du_compatible = cum_du_compatible - f.allocated
+            FROM (SELECT apparent, allocated FROM files WHERE id = 1) AS f WHERE dirs.id = 0;
+        DELETE FROM type_stats WHERE ext = 'txt';";
+    let not_a_link = "files row 1: it is a later link (flag bit 12) of no hard-link group whose \
+                      first link comes before it";
+    let not_a_clone = "files row 1: it is charged none of its bytes, and is neither a later link \
+                       nor a clone of a group whose first member comes before it";
+    for (case, sql, refused) in [
+        ("later link", later.to_owned(), not_a_link),
+        (
+            "member of no group",
+            format!("{later} INSERT INTO shared_members VALUES (1, 0, 0);"),
+            not_a_link,
+        ),
+        (
+            "uncharged",
+            "UPDATE files SET charged = 0 WHERE id = 1;
+             UPDATE dirs SET cum_allocated = cum_allocated - f.allocated
+                 FROM (SELECT allocated FROM files WHERE id = 1) AS f WHERE dirs.id = 0;
+             UPDATE type_stats SET allocated = 0 WHERE ext = 'txt';"
+                .to_owned(),
+            not_a_clone,
+        ),
+        (
+            "uncharged member of no group",
+            "UPDATE files SET charged = 0 WHERE id = 1;
+             UPDATE dirs SET cum_allocated = cum_allocated - f.allocated
+                 FROM (SELECT allocated FROM files WHERE id = 1) AS f WHERE dirs.id = 0;
+             UPDATE type_stats SET allocated = 0 WHERE ext = 'txt';
+             INSERT INTO shared_members VALUES (1, NULL, 0);"
+                .to_owned(),
+            not_a_clone,
+        ),
+    ] {
+        assert_eq!(
+            changed_small(&env, case, &sql),
+            Err(refused.to_owned()),
+            "{case}"
+        );
+    }
+}
+
+/// No row holds a negative size: the writer stores sizes up to 2^63 - 1
+/// (`st_size` and `st_blocks` are signed, and an import caps its sizes
+/// there), and a negative one read as unsigned bits sums past 2^64 - 1.
+#[test]
+fn p5_core_18_scans_check_refuses_a_negative_size() {
+    let env = TestEnv::new();
+    for (case, sql, refused) in [
+        (
+            "file allocated",
+            "UPDATE files SET allocated = -5 WHERE id = 3",
+            "files row 3: its allocated -5 is negative",
+        ),
+        (
+            "file apparent",
+            "UPDATE files SET apparent = -5 WHERE id = 1",
+            "files row 1: its apparent -5 is negative",
+        ),
+        (
+            "directory allocated",
+            "UPDATE dirs SET allocated = -1 WHERE id = 2",
+            "dirs row 2: its allocated -1 is negative",
+        ),
+        (
+            "directory apparent",
+            "UPDATE dirs SET apparent = -1 WHERE id = 0",
+            "dirs row 0: its apparent -1 is negative",
+        ),
+    ] {
+        assert_eq!(
+            changed_small(&env, case, sql),
+            Err(refused.to_owned()),
+            "{case}"
+        );
+    }
+}
+
+/// A file's kind is one a scan writes: `file`, `symlink` or `other` (every
+/// release stores any kind it does not name as `other`).
+#[test]
+fn p5_core_18_scans_check_holds_a_files_kind_to_those_a_scan_writes() {
+    let env = TestEnv::new();
+    for kind in ["socket", "fifo", "char", "block", "unknown"] {
+        assert_eq!(
+            changed_small(
+                &env,
+                kind,
+                &format!("UPDATE files SET kind = '{kind}' WHERE id = 1")
+            ),
+            Err(format!(
+                "files row 1: its kind {kind:?} is none a row of files holds"
+            )),
+            "{kind}"
+        );
+    }
+    assert_eq!(
+        changed_small(
+            &env,
+            "other",
+            "UPDATE files SET kind = 'other' WHERE id = 1"
+        ),
+        Ok(())
+    );
+}
+
 /// The `SQLite` these tests run against is the one the build asked for, so
 /// that CI's `sqlite-crates-io` job, which runs the hostile-index tests
 /// with `LIBSQLITE3_FLAGS` set empty, tests the `SQLite` a crates.io build

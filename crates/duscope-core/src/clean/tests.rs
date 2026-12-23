@@ -2798,3 +2798,179 @@ fn p5_core_18_a_plan_prices_an_earlier_releases_excluded_directories_alike() {
         other => panic!("{other:?}"),
     }
 }
+
+/// `t3` holding `p` (1), which holds `f.txt` (2) and the empty `e` (3), or
+/// with `two_files` `f.txt` (2), `g.txt` (3) and `e` (4), saved.
+fn small_tree(env: &TestEnv, two_files: bool) -> (PathBuf, Index) {
+    let top = fs::canonicalize(env.tmp_dir()).unwrap().join("t3");
+    fs::create_dir_all(top.join("p/e")).unwrap();
+    fs::write(top.join("p/f.txt"), vec![7u8; 5000]).unwrap();
+    if two_files {
+        fs::write(top.join("p/g.txt"), vec![8u8; 7000]).unwrap();
+    }
+    let index = scan_of(env, &top);
+    (top, index)
+}
+
+/// `index` changed by the statements of `sql`.
+fn forged(index: Index, sql: &str) -> Index {
+    let file = index.file().to_owned();
+    drop(index);
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute_batch(sql)
+        .unwrap();
+    Index::open(&file).unwrap()
+}
+
+/// A row of 100 GB, `ghost.bin` (4), put under `e` (3) of [`small_tree`],
+/// which gets `e_change` (a flag the scan sets on a directory it did not
+/// enter, or an error); `e`, `p` and the root take it in and count it, and
+/// `type_stats` and `scan_meta` too, so that every figure agrees.
+fn ghost_under_e(e_change: &str) -> String {
+    format!(
+        "UPDATE dirs SET {e_change}, files_end = 4, last_id = 4 WHERE id = 3;
+         UPDATE dirs SET last_id = 4 WHERE id IN (0, 1);
+         UPDATE dirs SET cum_apparent = cum_apparent + 100000000000,
+             cum_allocated = cum_allocated + 100000000000,
+             cum_du_compatible = cum_du_compatible + 100000000000,
+             n_files = n_files + 1 WHERE id IN (0, 1, 3);
+         INSERT INTO files VALUES (4, 3, CAST('ghost.bin' AS BLOB), 100000000000, 100000000000,
+             1, 1700000000000000000, 1700000000000000000, NULL, NULL, NULL, NULL, NULL, 1,
+             'file', 0, 'bin');
+         INSERT INTO type_stats VALUES ('bin', 1, 100000000000, 100000000000);
+         UPDATE scan_meta SET value = 5 WHERE key = 'n_entries';"
+    )
+}
+
+/// A directory the scan listed without entering (an exclude kept it out,
+/// or it is an automount point the kernel had not mounted) holds no rows:
+/// one whose `files_end` and `last_id` take in a row of 100 GB under it is
+/// refused by `scans --check` and by a plan of the directory above it,
+/// where the plan priced that directory at 100 GB `exact` from a tree of a
+/// few KiB.
+#[test]
+fn p5_core_18_a_directory_the_scan_did_not_enter_holds_no_rows() {
+    for (case, flag) in [
+        ("excluded", 1 << 10),
+        ("excluded cache", 1 << 11),
+        ("automount", AUTOMOUNT),
+    ] {
+        let env = TestEnv::new();
+        let (top, index) = small_tree(&env, false);
+        let index = forged(index, &ghost_under_e(&format!("flags = flags | {flag}")));
+        let refused = "dirs row 3: the scan listed it without entering it, yet its files_end 4 \
+                       and last_id 4 put rows under it";
+        let layout = crate::check::rows_keep_the_layout(&index).map_err(|e| e.to_string());
+        assert_eq!(layout, Err(refused.to_owned()), "{case}");
+        let caches = Caches::vendored();
+        let q = query(&caches);
+        match clean_plan(&[item(top.join("p"))], &index, &q, Method::Trash) {
+            Err(CoreError::IndexCorrupt { message, .. }) => {
+                assert!(message.ends_with(refused), "{case}: {message}");
+            }
+            other => panic!("{case}: {other:?}"),
+        }
+    }
+}
+
+/// Rows under a directory the scan did not read whole (a wide
+/// directory's read can fail part way, after the entries read before it
+/// were saved) are left out of what a plan's walk compares with the rows,
+/// so the plan cannot price the directory above them from its stored
+/// totals: it prices it from the walk, as one the scan did not read,
+/// `upper_bound`, where it priced it at the 100 GB of a row no walk
+/// compared.
+#[test]
+fn p5_core_18_rows_no_walk_compares_price_a_directory_from_the_walk() {
+    let env = TestEnv::new();
+    let (top, index) = small_tree(&env, false);
+    let index = forged(index, &ghost_under_e("errors = 13"));
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    let plan = clean_plan(&[item(top.join("p"))], &index, &q, Method::Trash).unwrap();
+    let walked: u64 = ["p", "p/f.txt", "p/e"]
+        .iter()
+        .map(|p| blocks(&top.join(p)))
+        .sum();
+    let item = &plan.plan.items[0];
+    assert_eq!(
+        (item.allocated_bytes, item.frees_bytes, item.frees_kind),
+        (walked, Some(walked), Some("upper_bound"))
+    );
+    assert!(plan.unmeasured(0));
+    assert_eq!(plan.changed_count(), 0);
+}
+
+/// A file marked a later link, or charged none of its bytes, that no
+/// hard-link or clone group places after another member is refused: the
+/// directories above it, their totals lowered by its bytes, priced the
+/// directory that holds it short of what deleting it frees, `exact`.
+#[test]
+fn p5_core_18_a_plan_refuses_a_file_uncharged_outside_its_groups() {
+    let later = "UPDATE files SET flags = flags | 4096, charged = 0 WHERE id = 2;
+         UPDATE dirs SET cum_apparent = cum_apparent - f.apparent,
+             cum_allocated = cum_allocated - f.allocated,
+             cum_du_compatible = cum_du_compatible - f.allocated
+             FROM (SELECT apparent, allocated FROM files WHERE id = 2) AS f
+             WHERE dirs.id IN (0, 1);";
+    let uncharged = "UPDATE files SET charged = 0 WHERE id = 2;
+         UPDATE dirs SET cum_allocated = cum_allocated - f.allocated
+             FROM (SELECT allocated FROM files WHERE id = 2) AS f
+             WHERE dirs.id IN (0, 1);";
+    for (case, sql, refused) in [
+        (
+            "later link",
+            later,
+            "files row 2: it is a later link (flag bit 12) of no hard-link group whose first \
+             link comes before it",
+        ),
+        (
+            "uncharged",
+            uncharged,
+            "files row 2: it is charged none of its bytes, and is neither a later link nor a \
+             clone of a group whose first member comes before it",
+        ),
+    ] {
+        let env = TestEnv::new();
+        let (top, index) = small_tree(&env, true);
+        let index = forged(index, sql);
+        let caches = Caches::vendored();
+        let q = query(&caches);
+        match clean_plan(&[item(top.join("p"))], &index, &q, Method::Trash) {
+            Err(CoreError::IndexCorrupt { message, .. }) => {
+                assert!(message.ends_with(refused), "{case}: {message}");
+            }
+            other => panic!("{case}: {other:?}"),
+        }
+    }
+}
+
+/// A row with a negative size is refused: `f.txt` holding `g.txt`'s bytes
+/// and a million more and `g.txt` minus a million add up, as signed values,
+/// to what the walk finds, and the totals stored as 2^64 - 1 are what the
+/// unsigned sum makes, so the plan priced the directory at 2^64 - 1 bytes,
+/// `exact`.
+#[test]
+fn p5_core_18_a_plan_refuses_a_negative_size() {
+    let env = TestEnv::new();
+    let (top, index) = small_tree(&env, true);
+    let index = forged(
+        index,
+        "UPDATE files SET allocated = allocated + 1000000 + (SELECT allocated FROM files
+             WHERE id = 3) WHERE id = 2;
+         UPDATE files SET allocated = -1000000 WHERE id = 3;
+         UPDATE dirs SET cum_allocated = -1, cum_du_compatible = -1 WHERE id IN (0, 1);",
+    );
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    match clean_plan(&[item(top.join("p"))], &index, &q, Method::Trash) {
+        Err(CoreError::IndexCorrupt { message, .. }) => {
+            assert!(
+                message.ends_with("files row 3: its allocated -1000000 is negative"),
+                "{message}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}

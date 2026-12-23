@@ -682,11 +682,228 @@ fn p5_core_18_rows_that_name_other_entries_are_index_corrupt() {
             format!(
                 "UPDATE scan_meta SET value = CAST('{parent}/t/../t' AS BLOB) WHERE key = 'root'"
             ),
-            "holds a . or .. component".to_owned(),
+            "holds a .. component".to_owned(),
         ),
     ] {
         let dir = broken(&env, &id, case, &sql);
         let message = corrupt_message(&env, &dir, case, &["top", "--files", "--scan", &id]);
         assert!(message.ends_with(&reported), "{case}: {message}");
+    }
+}
+
+/// `root` holding `node_modules` (1) with `a.js` (2), and `src` (3) with
+/// `Cargo.toml` (4), `big.bin` (5) and `target` (6) holding `obj.o` (7),
+/// saved, and a copy whose `node_modules` has a `last_id` that takes in
+/// `src`: the scan's id and the copy's index directory.
+fn root_stretched(env: &TestEnv) -> (PathBuf, String, PathBuf) {
+    let root = tree_root(env);
+    fs::create_dir_all(root.join("node_modules")).unwrap();
+    fs::create_dir_all(root.join("src/target")).unwrap();
+    fs::write(root.join("node_modules/a.js"), [7; 4096]).unwrap();
+    fs::write(root.join("src/big.bin"), vec![7; 1 << 20]).unwrap();
+    fs::write(root.join("src/target/obj.o"), [7; 8192]).unwrap();
+    fs::write(root.join("src/Cargo.toml"), []).unwrap();
+    let id = scan_saved(env, &root);
+    let dir = broken_ids(
+        env,
+        &id,
+        "root-stretched",
+        "UPDATE dirs SET last_id = 7 WHERE id = 1",
+        &[(1, "node_modules"), (3, "src"), (6, "target")],
+    );
+    (root, id, dir)
+}
+
+/// Asked about the root, whose subtree is the scan's, a verb that reads
+/// a directory's rows as a range of ids holds each row it reads to its
+/// parent: `by-type`'s directory rules, `caches` and `export` read `src`
+/// as part of `node_modules`, whose `last_id` takes it in, and answered
+/// with `node_modules/src/target` as a cache and a path, exit 0.
+#[test]
+fn p5_core_18_asked_about_the_root_a_stretched_directory_is_index_corrupt() {
+    let env = TestEnv::new();
+    let (root, id, dir) = root_stretched(&env);
+    let root = root.to_str().unwrap();
+    let case = "root-stretched";
+    let reported = "dirs row 3: its parent_id 0 is not 1, the directory whose subtree its id lies \
+                    in";
+    for args in [
+        &["by-type", root, "--scan", &id][..],
+        &["caches", root, "--min-size", "0", "--scan", &id],
+    ] {
+        let message = corrupt_message(&env, &dir, case, args);
+        assert!(message.ends_with(reported), "{args:?}: {message}");
+    }
+    // The scan holds no owners, which qdirstat's format needs.
+    for format in ["ndjson", "csv", "ncdu", "gpscan"] {
+        let file = dir.with_extension(format!("export.{format}"));
+        let file = file.to_str().unwrap();
+        let args = [
+            "export", root, "--scan", &id, "--format", format, "-o", file,
+        ];
+        let (code, stdout, stderr) = run(&env, &dir, &args);
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        );
+        assert_eq!(code, Some(5), "{format}: {said}");
+        assert!(said.contains(reported), "{format}: {said}");
+        assert!(!Path::new(file).exists(), "{format}");
+    }
+}
+
+/// An export of a directory whose rows break the layout (`a`'s `last_id`
+/// takes in its sibling `c`) is `index_corrupt`, exit 5, before it writes
+/// anything: the tree formats said `a` was a file (`usage`, exit 2), and
+/// the flat ones wrote a row of `a` before they failed.
+#[test]
+fn p5_core_18_export_of_a_directory_whose_rows_break_the_layout_is_index_corrupt() {
+    let env = TestEnv::new();
+    let root = tree_root(&env);
+    fs::create_dir_all(root.join("a/b")).unwrap();
+    fs::create_dir_all(root.join("c")).unwrap();
+    fs::write(root.join("root.txt"), [7; 100]).unwrap();
+    fs::write(root.join("a/b/f"), [7; 8192]).unwrap();
+    fs::write(root.join("c/g"), vec![7; 65_536]).unwrap();
+    let id = scan_saved(&env, &root);
+    let case = "export-stretched";
+    let dir = broken_ids(
+        &env,
+        &id,
+        case,
+        "UPDATE dirs SET last_id = 6 WHERE id = 2",
+        &[(2, "a"), (3, "b"), (5, "c")],
+    );
+    let a = root.join("a");
+    let a = a.to_str().unwrap();
+    let reported = "dirs row 5: its parent_id 0 and last_id 6 put it outside the subtree of the \
+                    entry 2, which ends at 6";
+    // To a file: nothing written.
+    for format in ["ncdu", "gpscan", "qdirstat", "ndjson", "csv"] {
+        let file = dir.with_extension(format!("export.{format}"));
+        let file = file.to_str().unwrap();
+        let args = ["export", a, "--scan", &id, "--format", format, "-o", file];
+        let (code, stdout, stderr) = run(&env, &dir, &args);
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        );
+        assert_eq!(code, Some(5), "{format}: {said}");
+        assert!(said.contains(reported), "{format}: {said}");
+        assert!(!Path::new(file).exists(), "{format}");
+    }
+    // To stdout: the error envelope alone (ndjson), or nothing (the
+    // others, whose failure goes to stderr).
+    for format in ["ndjson", "csv", "ncdu", "qdirstat"] {
+        let args = ["export", a, "--scan", &id, "--format", format];
+        let (code, stdout, stderr) = run(&env, &dir, &args);
+        let stderr = String::from_utf8_lossy(&stderr);
+        assert_eq!(code, Some(5), "{format}: {stderr}");
+        if format == "ndjson" {
+            let envelope: Value = serde_json::from_slice(&stdout)
+                .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&stdout)));
+            assert_eq!(envelope["error"]["code"], "index_corrupt", "{envelope}");
+            let message = envelope["error"]["message"].as_str().unwrap();
+            assert!(message.ends_with(reported), "{message}");
+        } else {
+            assert_eq!(String::from_utf8_lossy(&stdout), "", "{format}");
+            assert!(stderr.contains(reported), "{format}: {stderr}");
+        }
+    }
+}
+
+/// Each row of `scan_errors` names a directory of `dirs`, and an entry by
+/// a name a directory lists: one under a file, under an id no row holds,
+/// or with a NUL or a `/` in its name fails `scans --check`, which passed
+/// the first three, and the first two fail `explain --errors`, which named
+/// an entry under a file, or under the root for an id no row holds.
+#[test]
+fn p5_core_18_scan_errors_rows_are_held_to_a_directory_and_a_name() {
+    let env = TestEnv::new();
+    let id = saved(&env);
+    for (case, row, reported, explain) in [
+        (
+            "under-a-file",
+            "4, CAST('x' AS BLOB)",
+            "scan_errors: its row for dir_id 4 names no directory",
+            true,
+        ),
+        (
+            "under-no-row",
+            "999, CAST('evil' AS BLOB)",
+            "scan_errors: its row for dir_id 999 names no directory",
+            true,
+        ),
+        (
+            "nul",
+            "2, X'610062'",
+            "scan_errors: a name directory 2 listed holds a NUL byte",
+            false,
+        ),
+        (
+            "slash",
+            "2, CAST('../../../etc' AS BLOB)",
+            "scan_errors: a name directory 2 listed holds a /",
+            false,
+        ),
+    ] {
+        let dir = broken(
+            &env,
+            &id,
+            case,
+            &format!("INSERT INTO scan_errors (dir_id, name, errno) VALUES ({row}, 13)"),
+        );
+        let message = corrupt_message(&env, &dir, case, &["scans", "--check", &id]);
+        assert!(message.ends_with(reported), "{case}: {message}");
+        if explain {
+            let message = corrupt_message(&env, &dir, case, &["explain", "--errors", &id]);
+            assert!(message.ends_with(reported), "{case}: {message}");
+        }
+    }
+}
+
+/// v0.4.0 saved the root of an import as the file gave it: one with a `.`
+/// component (`/srv/./imported`), or a relative `.` made absolute
+/// (`/cwd/.`). Such a saved scan reads as the directory its root names,
+/// where it was `index_corrupt` from the release that holds the root to a
+/// path; a `..` component is still refused.
+#[test]
+fn p5_core_18_a_root_saved_with_dot_components_opens_as_its_directory() {
+    let env = TestEnv::new();
+    let id = saved(&env);
+    let root = tree_root(&env);
+    let parent = root.parent().unwrap().to_str().unwrap();
+    let real = |path: &str| root.join(path).to_str().unwrap().to_owned();
+    for (case, saved_root) in [
+        ("inside", format!("{parent}/./t")),
+        ("at-the-end", format!("{parent}/t/.")),
+    ] {
+        let dir = broken(
+            &env,
+            &id,
+            case,
+            &format!(
+                "UPDATE scan_meta SET value = CAST('{saved_root}' AS BLOB) WHERE key = 'root';
+                 UPDATE dirs SET name = CAST('{saved_root}' AS BLOB) WHERE id = 0;"
+            ),
+        );
+        let (code, envelope) = answer(&env, &dir, &["summary", "--scan", &id]);
+        assert_eq!(code, Some(0), "{case}: {envelope}");
+        assert_eq!(envelope["result"]["path"], root.to_str().unwrap(), "{case}");
+        let (code, envelope) = answer(&env, &dir, &["top", "--files", "--scan", &id]);
+        assert_eq!(code, Some(0), "{case}: {envelope}");
+        let mut paths: Vec<&str> = envelope["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["path"].as_str().unwrap())
+            .collect();
+        paths.sort_unstable();
+        assert_eq!(paths, [real("a/b/f"), real("root.txt")], "{case}");
+        let (code, envelope) = answer(&env, &dir, &["scans", "--check", &id]);
+        assert_eq!(code, Some(0), "{case}: {envelope}");
+        assert_eq!(envelope["entries"][0]["quick_check"], "ok", "{case}");
     }
 }

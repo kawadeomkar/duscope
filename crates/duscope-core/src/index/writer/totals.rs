@@ -847,3 +847,30 @@ fn p5_core_18_a_link_group_inside_a_clone_group_is_charged_at_the_groups_first_m
         .unwrap();
     assert_eq!(firsts, (2, 1));
 }
+
+/// An export writes a directory's totals past 2^63 - 1 as the index holds
+/// them, the signed value's bits read as unsigned, where it wrote 0: two
+/// sparse files of nearly 2^63 bytes, apparent and allocated.
+#[test]
+fn p5_core_18_export_writes_totals_past_2_to_the_63_as_stored() {
+    use crate::interchange::flat::{self, Flat};
+    let env = TestEnv::new();
+    let nodes = tree(&[(0, 13, 1, 0), (0, 13, 2, 0)]);
+    let (_, _, file) = written(&nodes, 3, &env.tmp_dir());
+    assert_eq!(disagreements(&file), Vec::<String>::new());
+    let index = Index::open(&file).unwrap();
+    let root = index.node(0);
+    assert!(root.allocated > HUGE && root.apparent > HUGE, "{root:?}");
+    let mut out = Vec::new();
+    flat::write(&index, 0, Flat::Ndjson, &mut out).unwrap();
+    let line = out.split(|&b| b == b'\n').next().unwrap();
+    let row: serde_json::Value = serde_json::from_slice(line).unwrap();
+    assert_eq!(
+        (
+            row["subtree_allocated_bytes"].as_u64(),
+            row["subtree_apparent_bytes"].as_u64()
+        ),
+        (Some(root.allocated), Some(root.apparent)),
+        "{row}"
+    );
+}

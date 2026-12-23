@@ -4655,8 +4655,9 @@ fn p5_core_18_a_file_row_of_kind_dir_is_refused() {
 /// which no directory lists and the importer refuses, is the index's
 /// failed read: `..` named `t/a/b/..`, the directory `a`; a `/` names an
 /// entry further down. A NUL is read as stored; `scans --check` refuses
-/// it. A root that is relative or holds a NUL or a `.` or `..` component
-/// is refused when the file opens.
+/// it. A root that is relative or holds a NUL or a `..` component is
+/// refused when the file opens; one with a `.` component reads as the
+/// directory it names.
 #[test]
 fn p5_core_18_names_and_the_root_name_the_entries_their_rows_describe() {
     let env = TestEnv::new();
@@ -4702,13 +4703,8 @@ fn p5_core_18_names_and_the_root_name_the_entries_their_rows_describe() {
     .unwrap();
     assert_eq!(index.path(5), b"a/d/g\0h");
     assert_eq!(index.failure(), None);
-    for (case, root, why) in [
-        ("relative", "t", "is not absolute"),
-        ("up", "/t/../etc", "holds a . or .. component"),
-        ("here", "/./t", "holds a . or .. component"),
-        ("nul", "/t\u{0}x", "holds a NUL byte"),
-    ] {
-        let file = nested(
+    let with_root = |case: &str, root: &str| {
+        nested(
             &dir.join(format!("root-{case}")),
             &format!(
                 "UPDATE scan_meta SET value = CAST(X'{}' AS BLOB) WHERE key = 'root'",
@@ -4717,11 +4713,31 @@ fn p5_core_18_names_and_the_root_name_the_entries_their_rows_describe() {
                     hex
                 })
             ),
-        );
+        )
+    };
+    for (case, root, why) in [
+        ("relative", "t", "is not absolute"),
+        ("up", "/t/../etc", "holds a .. component"),
+        ("up-at-the-end", "/t/..", "holds a .. component"),
+        ("nul", "/t\u{0}x", "holds a NUL byte"),
+    ] {
         assert_eq!(
-            refused(&file),
+            refused(&with_root(case, root)),
             format!("scan_meta.root {root:?} {why}"),
             "{case}"
         );
+    }
+    // v0.4.0 saved the root of an import as the file gave it, a `.`
+    // component and all: it is the directory it names.
+    for (case, root, read) in [
+        ("here", "/./t", "/t"),
+        ("here-at-the-end", "/t/.", "/t"),
+        ("here-inside", "/t/./u/.", "/t/u"),
+        ("only-here", "/.", "/"),
+    ] {
+        let index = Index::open(&with_root(case, root)).unwrap();
+        assert_eq!(index.meta().root, read.as_bytes(), "{case}");
+        assert_eq!(index.root_path(), Path::new(read), "{case}");
+        assert_eq!(index.failure(), None, "{case}");
     }
 }
