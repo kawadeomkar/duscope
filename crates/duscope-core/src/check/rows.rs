@@ -31,11 +31,10 @@ use crate::index::writer::{EXCLUDED, EXCLUDED_CACHE};
 use crate::index::{Index, LATER_LINK};
 use crate::rules::ext;
 
-/// The kinds a `files` row may hold: those `docs/index-format.md` lists,
-/// and `other`, which the writer stores for any kind it does not name.
-pub(crate) const FILE_KINDS: [&str; 8] = [
-    "file", "symlink", "other", "socket", "fifo", "char", "block", "unknown",
-];
+/// The kinds a `files` row holds: every release's writer stores `file`,
+/// `symlink`, and `other` for any other kind (a socket, a pipe, a device),
+/// as `docs/index-format.md` lists them.
+pub(crate) const FILE_KINDS: [&str; 3] = ["file", "symlink", "other"];
 
 /// What the rows of a directory's subtree add up to, the directory's own
 /// included: sizes summed as the roll-up sums them, a sum past 2^64 - 1
