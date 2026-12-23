@@ -645,3 +645,6 @@ mod tests {
         assert_eq!(shown("a\u{1b}b"), "a\\x1bb");
     }
 }
+
+#[cfg(test)]
+mod p5_sec_21;

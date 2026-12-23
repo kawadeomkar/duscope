@@ -362,3 +362,84 @@ fn p2_map_02_golden_pngs_by_their_perceptual_hash() {
     );
     assert_eq!(out.status.code(), Some(2));
 }
+
+/// An ncdu export of a chain of `depth` folders `d` under `/deep`, a file
+/// of 1 MB at its bottom: the shape a scan saves of a chain made by `mkdir`
+/// and `chdir` in a loop.
+fn chain(depth: usize) -> String {
+    let mut json = String::from(r#"[1,2,{"progname":"ncdu","timestamp":2114380800},"#);
+    json.push_str(r#"[{"name":"/deep","asize":0,"dsize":0}"#);
+    for _ in 0..depth {
+        json.push_str(r#",[{"name":"d","asize":0,"dsize":0}"#);
+    }
+    json.push_str(r#",{"name":"leaf.bin","asize":1000000,"dsize":1000000}"#);
+    json.push_str(&"]".repeat(depth));
+    json.push_str("]]\n");
+    json
+}
+
+#[test]
+fn p5_sec_21_render_draws_a_deep_chain_and_leaves_no_temporary_file() {
+    let env = TestEnv::new();
+    let pictures = env.tmp_dir().join("pictures");
+    fs::create_dir_all(&pictures).unwrap();
+    let mut written = Vec::new();
+    // Past the depth at which the recursive walk overflowed the main
+    // thread's 8 MiB stack: about 2,200 levels in a debug build, 9,000 in a
+    // release build.
+    for depth in [5_000, 20_000] {
+        let export = env.tmp_dir().join(format!("chain-{depth}.json"));
+        fs::write(&export, chain(depth)).unwrap();
+        let imported: serde_json::Value = serde_json::from_slice(&ok(&run(
+            &env,
+            &["import", export.to_str().unwrap(), "--json"],
+        )))
+        .unwrap();
+        let id = imported["scan"]["id"].as_str().unwrap().to_owned();
+        for format in ["svg", "png"] {
+            let name = format!("chain-{depth}.{format}");
+            let file = pictures.join(&name);
+            let out = run(
+                &env,
+                &[
+                    "render",
+                    "/deep",
+                    "--scan",
+                    &id,
+                    "--width",
+                    "320",
+                    "--height",
+                    "200",
+                    "-o",
+                    file.to_str().unwrap(),
+                ],
+            );
+            ok(&out);
+            // The chain is one tile, the file at its bottom, from the root
+            // down.
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains(&format!("rendered 320×200 {format}, 1 tiles")),
+                "{name}: {stderr}"
+            );
+            let picture = fs::read(&file).unwrap();
+            if format == "svg" {
+                let svg = String::from_utf8(picture).unwrap();
+                assert!(svg.contains(">leaf.bin</text>"), "{name}");
+                assert!(svg.ends_with("</svg>\n"), "{name}");
+            } else {
+                let (width, height, _) = decode(&picture);
+                assert_eq!((width, height), (320, 200), "{name}");
+            }
+            written.push(name);
+        }
+    }
+    // Beside the pictures, no temporary `.NAME.PID.DIGITS.part` file.
+    let mut found: Vec<String> = fs::read_dir(&pictures)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    found.sort();
+    written.sort();
+    assert_eq!(found, written);
+}
