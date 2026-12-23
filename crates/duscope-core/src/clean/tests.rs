@@ -2974,3 +2974,26 @@ fn p5_core_18_a_plan_refuses_a_negative_size() {
         other => panic!("{other:?}"),
     }
 }
+
+/// An export's walk of a directory holds the directory's rows to the
+/// layout before it hands one to the writer, for a caller other than the
+/// `export` verb (which holds them before its own checks): `e` (3) naming
+/// the root as its parent, though it lies in `p`'s ids, fails
+/// `index_corrupt` with no row of `p`'s written, where the walk wrote `p`
+/// and `f.txt` before it met `e`.
+#[test]
+fn p5_core_18_an_export_of_a_directory_writes_no_row_of_a_broken_layout() {
+    use crate::interchange::flat::{self, Flat};
+    let env = TestEnv::new();
+    let (_, index) = small_tree(&env, false);
+    let index = forged(index, "UPDATE dirs SET parent_id = 0 WHERE id = 3;");
+    let mut out = Vec::new();
+    let err = flat::write(&index, 1, Flat::Ndjson, &mut out).unwrap_err();
+    match err {
+        CoreError::IndexCorrupt { message, .. } => {
+            assert!(message.starts_with("dirs row 3: "), "{message}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(String::from_utf8_lossy(&out), "");
+}

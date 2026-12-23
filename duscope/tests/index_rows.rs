@@ -862,6 +862,27 @@ fn p5_core_18_scan_errors_rows_are_held_to_a_directory_and_a_name() {
             assert!(message.ends_with(reported), "{case}: {message}");
         }
     }
+    // A row naming a directory whose own row its parent's ids do not place
+    // (`b`, 3, naming `c` as its parent though it lies in `a`'s ids): the
+    // path explain --errors builds for it climbs through rows that break
+    // the layout, and fails where it did not.
+    let dir = broken(
+        &env,
+        &id,
+        "under-a-misplaced-directory",
+        "UPDATE dirs SET parent_id = 5 WHERE id = 3;
+         INSERT INTO scan_errors (dir_id, name, errno) VALUES (3, CAST('x' AS BLOB), 13);",
+    );
+    let message = corrupt_message(
+        &env,
+        &dir,
+        "under-a-misplaced-directory",
+        &["explain", "--errors", &id],
+    );
+    assert!(
+        message.ends_with("dirs row 3: its parent_id 5 is not below its id"),
+        "{message}"
+    );
 }
 
 /// v0.4.0 saved the root of an import as the file gave it: one with a `.`
