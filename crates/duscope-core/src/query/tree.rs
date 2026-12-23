@@ -11,7 +11,7 @@ use crate::envelope::{TreeEntry, name_fields, path_fields};
 
 use super::{
     Filters, Node, Page, SizeKind, SortKey, TreeView, abs_path, children, flag_names, kind_name,
-    pct, remain, sort_ids_by, timegrammar::iso8601,
+    pct, remain, sort_siblings_by, timegrammar::iso8601,
 };
 
 /// What `tree` was asked.
@@ -140,7 +140,7 @@ pub fn tree_rows(view: &(impl TreeView + ?Sized), q: &TreeQuery) -> TreeRows {
         }
         if node.is_dir() && node.depth < depth {
             let mut kids: Vec<u32> = children(view, &node).collect();
-            sort_ids_by(view, &mut kids, q.sort, q.reverse, |n| n.counted(q.size));
+            sort_siblings_by(view, &mut kids, q.sort, q.reverse, |n| n.counted(q.size));
             let total = node.size(q.size);
             stack.extend(kids.into_iter().rev().map(|kid| (kid, total)));
         }

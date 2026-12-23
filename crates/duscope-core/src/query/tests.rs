@@ -13,7 +13,7 @@ use proptest::prelude::*;
 
 use super::{
     ArenaView, ByTypeQuery, Filters, Node, SizeKind, SortKey, StaleQuery, TopQuery, TreeQuery,
-    TreeView, by_type, globs, ranked, sort_ids, stale, top, tree,
+    TreeView, by_type, children, globs, ranked, sort_ids, sort_siblings, stale, top, tree,
 };
 use crate::CoreError;
 use crate::arena::Arena;
@@ -1632,7 +1632,9 @@ proptest! {
     /// P5-SEC-19: the ranking under a limit, which holds a path for at
     /// most as many rows as the limit, lists the rows a full sort lists
     /// first, in its order, for random trees whose keys tie, under each
-    /// sort, reversed or not, whatever order the candidates come in.
+    /// sort, reversed or not, whatever order the candidates come in; and
+    /// the sort of a directory's entries by their names orders them as the
+    /// full sort does by their paths.
     #[test]
     fn p5_sec_19_a_limits_ranking_lists_what_the_full_sort_lists_first(
         picks in prop::collection::vec(
@@ -1663,6 +1665,20 @@ proptest! {
                         ranked(&view, offered.iter().copied(), key, size, reverse, Some(limit));
                     prop_assert_eq!(total, all.len() as u64);
                     prop_assert_eq!(&kept[..], first, "{:?} reverse={} limit={}", key, reverse, limit);
+                }
+                for &dir in &all {
+                    let node = view.node(dir);
+                    if !node.is_dir() {
+                        continue;
+                    }
+                    let kids: Vec<u32> = children(&view, &node).collect();
+                    // The entries in the order the candidates were offered.
+                    let mut by_name: Vec<u32> =
+                        offered.iter().copied().filter(|id| kids.contains(id)).collect();
+                    let mut by_path = by_name.clone();
+                    sort_siblings(&view, &mut by_name, key, size, reverse);
+                    sort_ids(&view, &mut by_path, key, size, reverse);
+                    prop_assert_eq!(by_name, by_path, "{:?} reverse={} dir={}", key, reverse, dir);
                 }
             }
         }

@@ -201,7 +201,6 @@ pub fn diff_rows(
     let whole = old.root_path().as_os_str() != new.root_path().as_os_str();
     let mut found = Found {
         best: Best::new(q.limit.unwrap_or(usize::MAX), false),
-        whole,
         totals: DiffTotals::default(),
     };
     if !old.is_empty() && !new.is_empty() {
@@ -210,9 +209,22 @@ pub fn diff_rows(
     let mut totals = found.totals;
     totals.net_bytes = signed(size_of(new, 0, q.size)) - signed(size_of(old, 0, q.size));
     let total_count = found.best.offered();
+    // A change's path, of its entry of the old scan (`removed`) or the new.
+    let spell = |change: &Change| {
+        let rel = if change.what == What::Removed {
+            rel_path(old, change.id)
+        } else {
+            rel_path(new, change.id)
+        };
+        match (whole, change.what) {
+            (false, _) => rel,
+            (true, What::Removed) => joined(old.root_path(), &rel),
+            (true, _) => joined(new.root_path(), &rel),
+        }
+    };
     let changes: Vec<(Box<[u8]>, Change)> = found
         .best
-        .into_sorted()
+        .into_sorted(spell)
         .into_iter()
         .map(|(path, change)| (path.into_boxed_slice(), change))
         .collect();
@@ -227,11 +239,8 @@ pub fn diff_rows(
 
 /// What the walk has found so far.
 struct Found {
-    /// The changes ranked first so far, largest first, each with its path.
-    best: Best<i128, Vec<u8>, Change>,
-    /// Whether the paths are whole, the two scans' roots differing; else
-    /// relative to the roots.
-    whole: bool,
+    /// The changes ranked first so far, largest first.
+    best: Best<i128, Change>,
     totals: DiffTotals,
 }
 
@@ -288,20 +297,12 @@ fn children(view: &(impl TreeView + ?Sized), dir: u32) -> (Named, Named) {
 }
 
 impl Found {
-    /// Notes `change`, of an entry of `view` (the old scan for `removed`,
-    /// else the new): its path is spelled only if it ranks among the
-    /// first `--limit` so far.
-    fn push(&mut self, view: &(impl TreeView + ?Sized), change: Change) {
-        let (id, whole) = (change.id, self.whole);
+    /// Notes `change`, of an entry of the old scan (`removed`) or the new,
+    /// by the size of the change: its path is spelled once the walk is
+    /// done, if it is listed.
+    fn push(&mut self, change: Change) {
         let seq = self.best.offered();
-        self.best.offer(-change.delta().abs(), seq, change, || {
-            let rel = rel_path(view, id);
-            if whole {
-                joined(view.root_path(), &rel)
-            } else {
-                rel
-            }
-        });
+        self.best.offer(-change.delta().abs(), seq, change);
     }
 
     /// `id` of `old`, removed; a row when `report`.
@@ -318,7 +319,7 @@ impl Found {
                 new_bytes: 0,
                 collapsed: node.is_dir().then(|| entries(&node)),
             };
-            self.push(old, removed);
+            self.push(removed);
         }
     }
 
@@ -336,7 +337,7 @@ impl Found {
                 new_bytes: bytes,
                 collapsed: node.is_dir().then(|| entries(&node)),
             };
-            self.push(new, added);
+            self.push(added);
         }
     }
 
@@ -369,19 +370,13 @@ impl Found {
                 new_bytes,
                 collapsed: None,
             };
-            self.push(new, changed);
+            self.push(changed);
         }
     }
 
-    /// A change of size of `is` of `new`, from `old_bytes` to `new_bytes`:
-    /// `grown` or `shrunk` when it reaches `--min-delta`.
-    fn resized(
-        &mut self,
-        (new, is): (&(impl TreeView + ?Sized), u32),
-        old_bytes: u64,
-        new_bytes: u64,
-        q: &DiffQuery,
-    ) {
+    /// A change of size of `is` of the new scan, from `old_bytes` to
+    /// `new_bytes`: `grown` or `shrunk` when it reaches `--min-delta`.
+    fn resized(&mut self, is: u32, old_bytes: u64, new_bytes: u64, q: &DiffQuery) {
         if old_bytes.abs_diff(new_bytes) >= q.min_delta {
             let resized = Change {
                 what: if new_bytes > old_bytes {
@@ -394,7 +389,7 @@ impl Found {
                 new_bytes,
                 collapsed: None,
             };
-            self.push(new, resized);
+            self.push(resized);
         }
     }
 }
@@ -510,7 +505,7 @@ fn pair(
         let whole = q.depth.is_some_and(|d| depth >= d);
         if whole && report {
             let (ob, nb) = (size_of(old, was, q.size), size_of(new, is, q.size));
-            found.resized((new, is), ob, nb, q);
+            found.resized(is, ob, nb, q);
         }
         stack.push(Open {
             was,
@@ -527,7 +522,7 @@ fn pair(
     }
     found.totals.changed_count += 1;
     if report {
-        found.resized((new, is), ob, nb, q);
+        found.resized(is, ob, nb, q);
     }
 }
 

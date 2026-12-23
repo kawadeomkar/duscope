@@ -395,8 +395,8 @@ pub fn project_rows(view: &(impl TreeView + ?Sized), q: &CachesQuery<'_>) -> Pro
         SizeKind::Allocated => g.allocated,
         SizeKind::Apparent => g.apparent,
     };
-    // By the key, then the project's path, spelled only for a project that
-    // ranks among the first `--limit` so far; then as the groups' map
+    // By the key, then the project's path, spelled only for a project
+    // listed, or kept beside another of its key; then as the groups' map
     // orders projects of one path: the caches no marker confirms, and the
     // directories above the root, before the directories of the view by id.
     let paths_reversed = q.reverse && q.sort == SortKey::Path;
@@ -421,13 +421,13 @@ pub fn project_rows(view: &(impl TreeView + ?Sized), q: &CachesQuery<'_>) -> Pro
             Some(Project::Inside(id)) => u64::from(id) + 1,
             _ => 0,
         };
-        best.offer(value, seq, group, || project.map(|p| p.path(view)));
+        best.offer(value, seq, (project, group));
     }
     let total_count = best.offered();
     let projects: Vec<(Option<Vec<u8>>, Listed)> = best
-        .into_sorted()
+        .into_sorted(|(project, _)| project.map(|p| p.path(view)))
         .into_iter()
-        .map(|(path, group)| (path, listed(view, &group)))
+        .map(|(path, (_, group))| (path, listed(view, &group)))
         .collect();
     ProjectRows {
         truncated: remain(0, projects.len(), total_count),
@@ -437,18 +437,23 @@ pub fn project_rows(view: &(impl TreeView + ?Sized), q: &CachesQuery<'_>) -> Pro
 }
 
 /// `group` as its row lists it: its largest caches, path among equals,
-/// each path spelled only if it ranks among the first so far.
+/// each path spelled only for a cache listed, or kept beside another of
+/// its size.
 fn listed(view: &(impl TreeView + ?Sized), group: &Group) -> Listed {
     let mut largest = Best::new(PROJECT_CACHES, false);
     for (seq, &(bytes, id)) in (0u64..).zip(&group.caches) {
-        largest.offer(Reverse(bytes), seq, (), || spelled(view, id));
+        largest.offer(Reverse(bytes), seq, id);
     }
     Listed {
         allocated: group.allocated,
         apparent: group.apparent,
         newest_ns: group.newest_ns,
         count: group.caches.len() as u64,
-        largest: largest.into_sorted().into_iter().map(|(p, ())| p).collect(),
+        largest: largest
+            .into_sorted(|&id| spelled(view, id))
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect(),
     }
 }
 
