@@ -349,12 +349,11 @@ stays 0; bits 7 to 11, 13 and 14 are set on directories only, and bit 12 on file
   that holds it frees those blocks all the same, so `explain`'s
   `freeable_now_bytes` and `clean`'s plan add them back (`allocated` less
   `cum_allocated` of each such row under it). That is the rule of
-  `index_version` 2.2 and later; a 2.0 or 2.1 file, as v0.4.0 and the
-  releases before it wrote one, counts its own size in its totals
-  ([2.2](#22)). A directory listed and
-  not entered for any other reason (a mount under `-x`, a network or kernel
-  filesystem, an automount point) counts its own size, as BSD `du -x` counts
-  a mount point.
+  `index_version` 2.2 and later; a 2.0 or 2.1 file that a release wrote
+  counts the directory's own size in its totals ([2.2](#22)). A directory
+  listed and not entered for any other reason (a mount under `-x`, a
+  network or kernel filesystem, an automount point) counts its own size, as
+  BSD `du -x` counts a mount point.
 
 ## `scan_meta` keys
 
@@ -557,13 +556,16 @@ duscope opens every index file the same way, trusted or not ([SECURITY.md](../SE
   scan out of counts nothing in those totals ([Excluded
   directories](#accounting)): in a file of `index_version` 2.2 or later,
   which records it, one that counts its own size is refused, from the
-  first such row. A 2.0 or 2.1 file does not say which it holds (v0.4.0
-  and the releases before it counted its own size, and builds of `main`
-  before 2.2 may have counted nothing), so each check holds the rows it
-  reads of such a file to one of the two throughout: the first such
-  directory whose totals differ under the two settles which, by what it
-  stores, and one that counts the other way is refused. Either prices a
-  plan alike.
+  first such row. A 2.0 or 2.1 file does not say which it holds (a release
+  that writes one counts its own size, and builds of `main` before 2.2 may
+  have counted nothing), so each check holds the rows it reads of such a
+  file to one of the two throughout: the first such directory whose totals
+  differ under the two settles which, by what it stores, and one that
+  counts the other way is refused. Either prices a plan alike. The rule is
+  the one the file's `index_version` names, a row like any other: a 2.2
+  file whose excluded directory was edited to count its own size is
+  refused, but one whose `index_version` was edited to 2.1 as well is held
+  as a 2.1 file, and prices a plan alike.
 
 A scan whose `started_at` or `finished_at` lies more than an hour after now
 is never taken as the latest scan of a path, and `scans --prune` removes it.
@@ -580,10 +582,10 @@ counts nothing in its totals: its `cum_apparent`,
 out, as `du --exclude` leaves it out whole. Its row keeps its own
 `apparent` and `allocated`. No column, table, key or flag bit changed.
 
-In 2.0 and 2.1 such a directory counts its own size in those totals, as
-v0.4.0 and the releases before it wrote them. Builds of `main` before 2.2
-may have written 2.1 files that count nothing, so a 2.0 or 2.1 file does
-not say which it holds. duscope holds a 2.2 file to counting nothing from
+In a 2.0 or 2.1 file that a release wrote, such a directory counts its
+own size in those totals. Builds of `main` before 2.2 may have written
+2.1 files that count nothing, so a 2.0 or 2.1 file does not say which it
+holds. duscope holds a 2.2 file to counting nothing from
 its first row, and a 2.0 or 2.1 file to one of the two throughout,
 settled by the first excluded directory whose totals differ under the two
 ([What duscope opens](#what-duscope-opens)). `explain`'s

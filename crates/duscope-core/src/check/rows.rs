@@ -19,8 +19,8 @@
 //! counts nothing in the totals of a file of `index_version` 2.2 or later,
 //! which records it: a pass holds such a file to that from its first row.
 //! A 2.0 or 2.1 file, with the same keys and flags, does not say which it
-//! holds: v0.4.0 and the releases before it counted the directory's own
-//! size, and builds before 2.2 may have counted nothing. A pass holds such
+//! holds: a release that writes one counts the directory's own size, and
+//! builds before 2.2 may have counted nothing. A pass holds such
 //! a file to one of the two throughout, and the first excluded directory
 //! whose two readings differ settles which, by what it stores
 //! ([`Excluded`]).
@@ -148,8 +148,8 @@ enum Excluded {
     /// Each counts nothing, as a 2.1 file a build before 2.2 wrote may
     /// count it.
     Nothing(u32),
-    /// Each counts its own size, as a file v0.4.0 or an earlier release
-    /// wrote counts it.
+    /// Each counts its own size, as a 2.0 or 2.1 file a release wrote
+    /// counts it.
     OwnSize(u32),
 }
 
