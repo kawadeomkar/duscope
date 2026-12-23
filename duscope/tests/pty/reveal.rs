@@ -366,11 +366,12 @@ fn p5_walk_10_a_control_character_in_the_folder_reaches_the_key_line_as_its_esca
 }
 
 /// Whether `shown`, a key line's path, is `folder`, or its end where the
-/// line cut it from the front.
+/// line cut it from the front, quoted.
 fn is_folder(shown: &str, folder: &str) -> bool {
     shown == folder
         || shown
-            .strip_prefix('…')
+            .strip_prefix("'…")
+            .and_then(|shown| shown.strip_suffix('\''))
             .is_some_and(|tail| tail.len() > 40 && folder.ends_with(tail))
 }
 
