@@ -129,8 +129,8 @@ pub enum Input {
     /// The plan `D` asked for, made beside the viewer.
     Planned(mark::Planned),
     /// `o` asked the file manager to show this path, and none of the
-    /// command lines succeeded (no file manager answered): the key line
-    /// shows the folder holding it, to open by hand.
+    /// command lines succeeded (no file manager answered) or could start:
+    /// the key line shows the folder holding it, to open by hand.
     NotShown(PathBuf),
 }
 
@@ -1121,9 +1121,10 @@ impl<'a> App<'a> {
 
     /// The last row: the prompt (a refused glob's reason beside it), the
     /// path `y` or an unanswered `o` left on it (cut from the front, its
-    /// end shown, where it is longer than the row), or the keys and the
-    /// first message where there is room. Once a read of the saved scan has
-    /// failed, that is the message, under the pane and beside the prompt too
+    /// end shown, where it is longer than the row; `o`'s shell-quoted where
+    /// it needs it, [`folder_line`]), or the keys and the first message
+    /// where there is room. Once a read of the saved scan has failed, that
+    /// is the message, under the pane and beside the prompt too
     /// ([`mark::failed_read`]), before the marks' count and the scan's
     /// warning, and after only the word the last key or a landing left,
     /// which lasts until the next key: a failed rescan's, a refused glob's,
@@ -1163,7 +1164,10 @@ impl<'a> App<'a> {
                 Said::NotShown => ("not shown · folder ", roles.red),
             };
             let room = end.saturating_sub(1 + canvas.width(word));
-            let text = canvas.cut_left(&line.text, room);
+            let text = match line.said {
+                Said::NotShown => folder_line(canvas, &line.text, room),
+                Said::Copied | Said::Path => canvas.cut_left(&line.text, room),
+            };
             canvas.spans(
                 1,
                 y,
@@ -2194,6 +2198,65 @@ pub(crate) fn osc52(path: &[u8]) -> Vec<u8> {
     out.extend_from_slice(base64(path).as_bytes());
     out.extend_from_slice(b"\x1b\\");
     out
+}
+
+/// The characters the folder line shows as they are: ASCII letters and
+/// digits and `/._-+,:@%`, which no shell reads as anything but themselves
+/// inside a word. A folder with any other (a space, a quote, a backslash,
+/// `$`, a backtick, `;`, `|`, `&`, `<`, `(`, a glob, `~`, `#`, `!`, `=`, a
+/// control character, anything outside ASCII) is shown shell-quoted.
+fn shell_plain(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || "/._-+,:@%".contains(ch)
+}
+
+/// `ch` inside a shell's single quotes: itself, but for a quote and a
+/// backslash, each closing the quotes, escaped and opening them again
+/// (`'\''`, `'\\'`): a POSIX shell reads nothing else in single quotes,
+/// and fish reads `\'` and `\\` there too.
+fn quoted_char(ch: char) -> String {
+    match ch {
+        '\'' => r"'\''".to_owned(),
+        '\\' => r"'\\'".to_owned(),
+        _ => ch.to_string(),
+    }
+}
+
+/// `o`'s folder on the key line, in `room` columns, to be pasted into a
+/// shell. Where every character is plain ([`shell_plain`]), as it is, cut
+/// from the front like `y`'s path. Else in single quotes ([`quoted_char`]);
+/// where that is longer than the room, the end kept inside the quotes, the
+/// cut's `…` its first character (`'…end'`), and a quote's or a
+/// backslash's spelling kept whole or left out, never split. Whole or cut,
+/// a shell reads it as one word and runs nothing in it. Control characters
+/// are spelled as escapes when drawn, inside the quotes.
+fn folder_line(canvas: &Canvas<'_>, folder: &str, room: u16) -> String {
+    if folder.chars().all(shell_plain) {
+        return canvas.cut_left(folder, room);
+    }
+    let quoted: Vec<String> = folder.chars().map(quoted_char).collect();
+    let whole = format!("'{}'", quoted.concat());
+    if canvas.width(&whole) <= room {
+        return whole;
+    }
+    let more = if canvas.glyphs == Glyphs::Ascii {
+        "~"
+    } else {
+        "…"
+    };
+    let Some(budget) = room.checked_sub(canvas.width(more) + 2) else {
+        return String::new();
+    };
+    let mut used = 0u16;
+    let mut tail = Vec::new();
+    for spelled in quoted.iter().rev() {
+        used = used.saturating_add(canvas.width(spelled));
+        if used > budget {
+            break;
+        }
+        tail.push(spelled.as_str());
+    }
+    tail.reverse();
+    format!("'{more}{}'", tail.concat())
 }
 
 /// The root's path as the header writes it: under `home`, `~` and the rest.
