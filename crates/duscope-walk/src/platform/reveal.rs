@@ -526,13 +526,21 @@ mod tests {
             for folder in &refused {
                 fs::create_dir(folder).unwrap();
             }
-            // A folder below one, its own name plain, and a plain link to
-            // one, which `xdg-mime` resolves.
+            // A folder below one, its own name plain; a plain link to one,
+            // which `xdg-mime` resolves; and links so named to a plain
+            // folder, whose URI is what the readers read.
             let below = refused[0].join("sub");
             fs::create_dir(&below).unwrap();
             let link = att.join("plain-link");
             symlink(&refused[4], &link).unwrap();
+            let plain = folders(&env, "att/plain");
+            let named = [b"l\xff".as_slice(), "l\u{FFFE}".as_bytes()]
+                .map(|name| att.join(OsStr::from_bytes(name)));
+            for link in &named {
+                symlink(&plain, link).unwrap();
+            }
             refused.extend([below, link]);
+            refused.extend(named);
             for folder in refused {
                 assert!(fs::metadata(&folder).unwrap().is_dir());
                 let path = folder.join("x");
@@ -576,11 +584,18 @@ mod tests {
         symlink(att.join("tool.sh\n"), att.join("absolute-link")).unwrap();
         symlink("clean-link", att.join("link-to-link")).unwrap();
         symlink("tool.sh\\cZ", att.join("backslash-link")).unwrap();
+        // A link is held to them by its own name too: its URI is what
+        // `xdg-open` decodes.
+        let plain = folders(&env, "att/plain");
+        symlink(&plain, att.join("named-link\n")).unwrap();
+        symlink(&plain, att.join("named-link\\cZ")).unwrap();
         for link in [
             "clean-link",
             "absolute-link",
             "link-to-link",
             "backslash-link",
+            "named-link\n",
+            "named-link\\cZ",
         ] {
             let folder = att.join(link);
             assert!(fs::metadata(&folder).unwrap().is_dir());
