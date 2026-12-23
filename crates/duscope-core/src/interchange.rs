@@ -317,9 +317,11 @@ impl Facts<'_> {
     }
 }
 
-/// A size or count the index stores as an integer, which is never negative.
+/// A size, count or device the index stores as the signed 64-bit integer
+/// with the same bits (`docs/index-format.md`): a total past 2^63 - 1 reads
+/// back as itself, not as 0.
 fn unsigned(n: i64) -> u64 {
-    u64::try_from(n).unwrap_or(0)
+    n.cast_unsigned()
 }
 
 /// Each hard-linked file's device and inode between `first` and `last`.
