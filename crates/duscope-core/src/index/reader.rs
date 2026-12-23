@@ -708,7 +708,7 @@ impl Index {
     /// Whether the file records that a directory the excludes kept the scan
     /// out of counts nothing in its totals, its own and every total above
     /// it: `index_version` 2.2 or later. A 2.0 or 2.1 file does not say:
-    /// v0.4.0 and the releases before it counted its own size there.
+    /// a release that writes one counts its own size there.
     pub(crate) fn excluded_count_nothing(&self) -> bool {
         minor(&self.version).is_some_and(|minor| minor >= EXCLUDED_COUNT_NOTHING)
     }

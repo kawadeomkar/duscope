@@ -835,9 +835,9 @@ virtual tables and crafted pages.
     that match the tree but put a file in a group it is not in, after the group's first member,
     price the directory lower. A directory the excludes kept the scan out of counts nothing in the totals
     above it, which a file of `index_version` 2.2 or later records: both checks hold such a file's
-    rows to that from the first. A 2.0 or 2.1 file does not say which it holds (v0.4.0 and the
-    releases before it counted the directory's own size there): both checks hold its rows to one
-    of the two throughout. Either prices a plan alike.
+    rows to that from the first. A 2.0 or 2.1 file does not say which it holds (a release that
+    writes one counts the directory's own size there): both checks hold its rows to one of the
+    two throughout. Either prices a plan alike.
 - **Indexes are snapshots.** Each index is written to a temporary file and renamed into place.
   Nothing edits an index after that.
 - **Permissions.** The index directory and its `scans`, `out` and `mcp` directories are 0700.
