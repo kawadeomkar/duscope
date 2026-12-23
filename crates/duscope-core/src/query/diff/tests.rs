@@ -395,7 +395,11 @@ fn p5_sec_19_diff_orders_a_change_below_an_empty_name_by_its_path() {
     let (new_arena, new_rollup) = odd_scan(&[(0, 1, true, 0), (1, 0, false, 0)], false);
     let whole_old = ArenaView::new(&old_arena, &old_rollup, PathBuf::from(CHAIN_ROOT));
     let old = Subtree::new(&whole_old, 1);
-    let new = ArenaView::new(&new_arena, &new_rollup, PathBuf::from(format!("{CHAIN_ROOT}/x")));
+    let new = ArenaView::new(
+        &new_arena,
+        &new_rollup,
+        PathBuf::from(format!("{CHAIN_ROOT}/x")),
+    );
     let q = DiffQuery {
         min_delta: 1,
         ..query()
