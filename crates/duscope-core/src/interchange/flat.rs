@@ -150,8 +150,8 @@ fn kind(row: &Row) -> &'static str {
     }
 }
 
-/// `bytes` as text in `text`, each run of bytes that is not UTF-8 as one
-/// U+FFFD, as [`String::from_utf8_lossy`] gives it.
+/// `bytes` as text in `text`, one U+FFFD for each byte that is not UTF-8
+/// or character cut short, as [`String::from_utf8_lossy`] gives it.
 fn lossy_into(text: &mut String, bytes: &[u8]) {
     text.clear();
     for chunk in bytes.utf8_chunks() {

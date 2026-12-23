@@ -232,14 +232,20 @@ const TEXT_PEAK: u64 = 24 << 20;
 /// built anew for each row, the copies the rows freed stay resident with
 /// macOS's allocator, and raised the peaks of a debug build by 51 to 60 MiB
 /// (CSV), 40 to 48 (NDJSON) and 110 to 116 (`QDirStat`'s) in every run
-/// measured, where the buffers reused raise them by 12 at most. No count of the bytes
-/// the code holds sees those copies, and Linux's allocator gives them back,
-/// so the check runs on macOS only. The three run at once: the test takes
-/// as long as the slowest, 24 to 36 s in a debug build on a loaded Mac.
+/// measured, where the buffers reused raise them by 12 at most. No count of
+/// the bytes the code holds sees those copies; only the child's peak does,
+/// and on Linux it cannot: a test binary there allocates with glibc, under
+/// which the copies raised the peaks by 3.3 MiB at most (none in NDJSON)
+/// and the buffers reused by 0.5, in three debug runs of this test each
+/// with the `cfg!` below removed, too close for any limit. So the check runs
+/// on macOS only. glibc is the test binaries' allocator, not the release
+/// builds': those for Linux allocate with mimalloc, which this test does
+/// not measure. The three run at once: the test takes as long as the
+/// slowest, 24 to 36 s in a debug build on a loaded Mac.
 #[test]
 fn p5_sec_18_rows_not_utf_8_build_their_text_in_buffers_they_reuse() {
     if !cfg!(target_os = "macos") {
-        eprintln!("not run: only macOS's allocator keeps the rows' copies resident");
+        eprintln!("not run: with glibc the rows' copies barely raise a test binary's peak");
         return;
     }
     if duscope_walk::peak_resident().is_none() {
@@ -365,11 +371,12 @@ fn paths_and_raw(ndjson: &str) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
-/// A path that is not UTF-8 is written as text, each run of bytes that is
-/// not UTF-8 as U+FFFD, in CSV (quoted when the text needs it) and in
-/// NDJSON, which adds its bytes in base64 as `path_raw`; a path that is
-/// UTF-8 has no `path_raw`. `QDirStat`'s format writes the byte as `%FF`.
-/// Every format is compared at once, so that a failure shows them all.
+/// A path that is not UTF-8 is written as text, one U+FFFD for each byte
+/// that is not UTF-8 or character cut short, in CSV (quoted when the text
+/// needs it) and in NDJSON, which adds its bytes in base64 as `path_raw`;
+/// a path that is UTF-8 has no `path_raw`. `QDirStat`'s format writes the
+/// byte as `%FF`. Every format is compared at once, so that a failure shows
+/// them all.
 #[test]
 fn p5_sec_18_a_path_not_utf_8_exports_as_text_and_its_path_raw() {
     let env = TestEnv::new();
