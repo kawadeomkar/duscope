@@ -40,6 +40,18 @@ patch release (`v0.2.1`) carries `Fixed` and `Security` entries only, never feat
    `fuzz/Cargo.lock` names the workspace crates too, at their versions; without the second
    update it keeps the previous release's, which `cargo fuzz` rewrites on every run.
 
+   A release that first writes a new `index_version` names itself in the same commit. When
+   `INDEX_VERSION` differs from the previous release's, add "Written from vX.Y.Z." as the
+   first line of that version's entry in the Changelog of
+   [index-format.md](index-format.md#changelog), as the 2.1 entry has, and name the release
+   beside the version in its `scan_meta` table's `index_version` row. The spec's compatibility
+   row takes the same release with step 7's spec edits.
+
+   ```sh
+   git show vPREVIOUS:crates/duscope-core/src/index.rs | grep 'const INDEX_VERSION'
+   grep 'const INDEX_VERSION' crates/duscope-core/src/index.rs
+   ```
+
 3. **Within budget.** On the release commit:
 
    ```sh
