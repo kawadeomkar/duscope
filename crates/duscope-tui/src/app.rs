@@ -2222,16 +2222,18 @@ fn quoted_char(ch: char) -> String {
 }
 
 /// `o`'s folder on the key line, in `room` columns, to be pasted into a
-/// shell. Where every character is plain ([`shell_plain`]), as it is, cut
-/// from the front like `y`'s path. Else in single quotes ([`quoted_char`]);
-/// where that is longer than the room, the end kept inside the quotes, the
-/// cut's `…` its first character (`'…end'`), and a quote's or a
-/// backslash's spelling kept whole or left out, never split. Whole or cut,
-/// a shell reads it as one word and runs nothing in it. Control characters
+/// shell. Where every character is plain ([`shell_plain`]) and the path
+/// fits, as it is. Else in single quotes ([`quoted_char`]); where that is
+/// longer than the room, the end kept inside the quotes, the cut's mark
+/// its first character (`'…end'`, `'~end'` in ASCII glyphs), and a
+/// quote's or a backslash's spelling kept whole or left out, never split.
+/// So a cut line is quoted, a plain path's too: the mark is not plain, and
+/// a `~` that starts a word is a home folder to a shell. Whole or cut, a
+/// shell reads it as one word and runs nothing in it. Control characters
 /// are spelled as escapes when drawn, inside the quotes.
 pub(crate) fn folder_line(canvas: &Canvas<'_>, folder: &str, room: u16) -> String {
-    if folder.chars().all(shell_plain) {
-        return canvas.cut_left(folder, room);
+    if folder.chars().all(shell_plain) && canvas.width(folder) <= room {
+        return folder.to_owned();
     }
     let quoted: Vec<String> = folder.chars().map(quoted_char).collect();
     let whole = format!("'{}'", quoted.concat());
