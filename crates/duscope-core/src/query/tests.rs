@@ -1794,8 +1794,14 @@ fn p5_sec_19_top_and_stale_spell_no_path_for_each_row_that_ranks_first_when_foun
     let (rising, falling) = (read(true), read(false));
     eprintln!("names read, sizes rising {rising:?}, falling {falling:?}");
     let path = levels + 1;
-    assert!(rising.0 <= falling.0 + path, "top: {rising:?} against {falling:?}");
-    assert!(rising.1 <= falling.1 + path, "stale: {rising:?} against {falling:?}");
+    assert!(
+        rising.0 <= falling.0 + path,
+        "top: {rising:?} against {falling:?}"
+    );
+    assert!(
+        rising.1 <= falling.1 + path,
+        "stale: {rising:?} against {falling:?}"
+    );
 }
 
 /// P5-SEC-19: `top --files --sort mtime --limit 5` of a saved scan of
@@ -1811,8 +1817,8 @@ fn p5_sec_19_a_ranking_takes_no_longer_when_each_row_found_ranks_first() {
     use std::time::{Duration, Instant};
     const FILES: u32 = 2_000;
     let env = TestEnv::new();
-    let index = crate::index::Index::open(&broom(&env.tmp_dir().join("broom"), 1_000, 20, FILES))
-        .unwrap();
+    let index =
+        crate::index::Index::open(&broom(&env.tmp_dir().join("broom"), 1_000, 20, FILES)).unwrap();
     let timed = |reverse| {
         let start = Instant::now();
         let page = top(
@@ -1895,7 +1901,9 @@ fn p5_sec_19_rows_of_one_key_and_one_path_keep_the_order_they_were_found_in() {
     arena.push(chain_entry(b"g", 0, None, 4_000)).unwrap();
     let rollup = roll_up(&mut arena);
     let view = ArenaView::new(&arena, &rollup, PathBuf::from(CHAIN_ROOT));
-    let named_f: Vec<u32> = (1..view.len()).filter(|&id| &*view.name(id) == b"f").collect();
+    let named_f: Vec<u32> = (1..view.len())
+        .filter(|&id| &*view.name(id) == b"f")
+        .collect();
     assert_eq!(named_f.len(), 3);
     let size = SizeKind::Apparent;
     for reverse in [false, true] {

@@ -1239,7 +1239,9 @@ fn p5_sec_19_caches_spell_no_path_for_each_row_that_ranks_first_when_found() {
             names.push(counted.take());
             assert_eq!(each.total_count, files as u64);
             assert!(
-                each.entries[0].path.ends_with(&format!("/p{largest:06}/node_modules")),
+                each.entries[0]
+                    .path
+                    .ends_with(&format!("/p{largest:06}/node_modules")),
                 "{}",
                 each.entries[0].path
             );
