@@ -129,6 +129,10 @@ moved below one the history reports; and, by the status\-change times a
 scan records of the root and of each directory above it, the whole tree
 where two of them next to each other both changed, as a project directory
 and the home directory that holds it often do.
+Mounting or unmounting a volume changes no directory that history records,
+so a rescan reads the mount table and reads whole each mount point below
+the root where the saved scan did not hold the volume mounted there now,
+and each place where a volume the scan crossed onto is no longer mounted.
 Only an APFS volume's history is used: HFS+ times are whole seconds.
 The age limit
 .RB ( \-\-max\-age ,

@@ -264,6 +264,10 @@ mnt_id_of: fs::canonicalize
 mount_point_under: fs::read
   /proc/self/mountinfo, read again before each move to the Trash and by
   --permanent (DEV-163).
+mount_table: fs::read
+  /proc/self/mountinfo, a fixed path: the kernel's table of the layout, read once
+  by an incremental rescan to compare the mounts below its root with the
+  volumes its saved scan entered.
 real: fs::canonicalize
   The walk's root (a person's path), resolved once per root, to find in the
   table the mount of an entry whose statx gave no mount id (before Linux 5.8)

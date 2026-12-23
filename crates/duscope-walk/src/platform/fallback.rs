@@ -24,12 +24,14 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::path::Path;
 
 use crate::platform::posix;
-use crate::{DirHandle, Entry, NameRef, Provider, STAT_BATCH, ScanError, VolumeInfo, WalkOptions};
+use crate::{
+    DirHandle, Entry, MountPoint, NameRef, Provider, STAT_BATCH, ScanError, VolumeInfo, WalkOptions,
+};
 
 #[cfg(target_os = "linux")]
-use super::linux::{Mounts, automount_point, from_stat, untriggered_automount};
+use super::linux::{Mounts, automount_point, from_stat, mount_table, untriggered_automount};
 #[cfg(target_os = "macos")]
-use super::macos::{from_stat, mount_info, volume};
+use super::macos::{from_stat, mount_info, mounts, volume};
 #[cfg(target_os = "linux")]
 use crate::{Boundary, Kind};
 
@@ -116,6 +118,16 @@ impl Provider for FallbackProvider {
     #[cfg(target_os = "macos")]
     fn mount_info(&self, path: &Path, dev: u64) -> io::Result<VolumeInfo> {
         mount_info(path, dev)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mounts(&self, _dir: &Path) -> io::Result<Vec<MountPoint>> {
+        mount_table()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mounts(&self, dir: &Path) -> io::Result<Vec<MountPoint>> {
+        mounts(dir)
     }
 
     fn root(&self, path: &Path, opts: &WalkOptions) -> io::Result<Entry> {

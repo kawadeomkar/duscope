@@ -12,7 +12,9 @@ pub(in crate::platform) mod openat2;
 mod statx;
 pub(in crate::platform) mod trash;
 
-pub(super) use mounts::{Mounts, checked_mount_point, fd_path, mount_point, mount_point_under};
+pub(super) use mounts::{
+    Mounts, checked_mount_point, fd_path, mount_point, mount_point_under, mount_table,
+};
 pub(super) use statx::{automount_point, from_stat, untriggered_automount};
 #[cfg(test)]
 mod tests;
@@ -28,8 +30,8 @@ use dents::DentBuf;
 use crate::counters::{self, Timer};
 use crate::platform::posix;
 use crate::{
-    Boundary, Counters, DirHandle, Entry, Flags, Flush, Kind, NameRef, Provider, STAT_BATCH,
-    STREAM_CHUNK, ScanError, VolumeInfo, WalkOptions,
+    Boundary, Counters, DirHandle, Entry, Flags, Flush, Kind, MountPoint, NameRef, Provider,
+    STAT_BATCH, STREAM_CHUNK, ScanError, VolumeInfo, WalkOptions,
 };
 
 /// The character majors of Linux's raw disks, in the kernel's `major.h`:
@@ -325,6 +327,11 @@ impl Provider for LinuxProvider {
 
     fn mount_info(&self, path: &Path, _dev: u64) -> io::Result<VolumeInfo> {
         self.mounts.mount_info(path)
+    }
+
+    /// `/proc/self/mountinfo` ([`mount_table`]).
+    fn mounts(&self, _dir: &Path) -> io::Result<Vec<MountPoint>> {
+        mount_table()
     }
 
     fn root(&self, path: &Path, opts: &WalkOptions) -> io::Result<Entry> {

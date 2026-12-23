@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::{DATA_MOUNT, Firmlink, bulk, ffi, firmlinks};
 use crate::platform::posix::{self, unlink};
-use crate::{Normalization, VolumeClass, VolumeInfo, WalkOptions};
+use crate::{MountPoint, Normalization, VolumeClass, VolumeInfo, WalkOptions};
 
 /// The volume holding `path`. Free bytes are `f_bavail × f_bsize`, what an
 /// unprivileged user can still write.
@@ -120,6 +120,68 @@ fn nearest_under(
         .filter(|point| spellings.iter().any(|path| point.starts_with(path)))
         .min_by_key(|point| point.components().count())
         .cloned())
+}
+
+/// Every mount in the kernel's record of its mounts (`getfsstat(2)` with
+/// `MNT_NOWAIT`), read now without asking any volume: its device, and where
+/// it is mounted, below `dir` as [`spelled_below`] spells it.
+pub(in crate::platform) fn mounts(dir: &Path) -> io::Result<Vec<MountPoint>> {
+    let mounted = ffi::mounted_volumes()?;
+    Ok(spelled_below(
+        firmlinks(),
+        mounted.iter().map(|fs| MountPoint {
+            path: PathBuf::from(OsStr::from_bytes(&c_chars(&fs.f_mntonname))),
+            dev: ffi::fsid_dev(fs),
+        }),
+        dir,
+    ))
+}
+
+/// `mounts`, each one below `dir` by any of its paths and any of `dir`'s
+/// (a directory of the Data volume has one through a firmlink of `table`
+/// and one under the volume's mount point, [`data_paths`]) once for each
+/// path it has there, spelled below `dir` as `dir` is; any other as it is.
+/// A walk of `/` reaches a mount on the Data volume through the firmlink,
+/// whatever path it was mounted at.
+fn spelled_below(
+    table: &[Firmlink],
+    mounts: impl IntoIterator<Item = MountPoint>,
+    dir: &Path,
+) -> Vec<MountPoint> {
+    let spellings = |path: &Path| {
+        let mut all = vec![path.to_owned()];
+        if let Some((through, data)) = data_paths(table, path) {
+            all.extend(through);
+            all.push(data);
+        }
+        all
+    };
+    let dirs = spellings(dir);
+    let mut listed = Vec::new();
+    for mount in mounts {
+        let mut below: Vec<PathBuf> = spellings(&mount.path)
+            .iter()
+            .flat_map(|path| {
+                dirs.iter().filter_map(move |at| {
+                    path.strip_prefix(at)
+                        .ok()
+                        .filter(|rest| !rest.as_os_str().is_empty())
+                        .map(|rest| dir.join(rest))
+                })
+            })
+            .collect();
+        below.sort();
+        below.dedup();
+        if below.is_empty() {
+            listed.push(mount);
+        } else {
+            listed.extend(below.into_iter().map(|path| MountPoint {
+                path,
+                dev: mount.dev,
+            }));
+        }
+    }
+    listed
 }
 
 /// A volume record from its `statfs`, case sensitivity not read.
@@ -406,6 +468,88 @@ mod tests {
             super::mount_point_under(Path::new("/System/Volumes"))
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn p5_core_20_macos_a_mount_below_a_folder_is_listed_by_each_of_its_paths_there() {
+        use crate::MountPoint;
+        let table: Vec<super::Firmlink> = [b"/Users\tUsers".as_slice(), b"/private\tprivate"]
+            .into_iter()
+            .filter_map(super::Firmlink::parse)
+            .collect();
+        let mounts = [
+            ("/", 1),
+            ("/System/Volumes/Data", 2),
+            // Mounted at the firmlink's path, and at the Data volume's.
+            ("/private/tmp/a/m", 3),
+            ("/System/Volumes/Data/Users/u/b/m", 4),
+            // Two stacked on one point.
+            ("/private/tmp/a/s", 5),
+            ("/private/tmp/a/s", 6),
+            ("/Volumes/USB", 7),
+        ]
+        .map(|(path, dev)| MountPoint {
+            path: PathBuf::from(path),
+            dev,
+        });
+        let listed = |dir: &str| -> Vec<(String, u64)> {
+            super::spelled_below(&table, mounts.clone(), Path::new(dir))
+                .into_iter()
+                .map(|m| (m.path.to_string_lossy().into_owned(), m.dev))
+                .collect()
+        };
+        let pair = |path: &str, dev| (path.to_owned(), dev);
+        // Below the folder, by either of its paths, as the folder is spelled.
+        for dir in ["/private/tmp/a", "/System/Volumes/Data/private/tmp/a"] {
+            let all = listed(dir);
+            for (rest, dev) in [("m", 3), ("s", 5), ("s", 6)] {
+                let below = pair(&format!("{dir}/{rest}"), dev);
+                assert_eq!(all.iter().filter(|m| **m == below).count(), 1, "{dir}");
+            }
+            // The others as the table spells them.
+            assert!(all.contains(&pair("/Volumes/USB", 7)), "{dir}");
+            assert!(all.contains(&pair("/", 1)), "{dir}");
+            assert_eq!(all.len(), mounts.len(), "{dir}: {all:?}");
+        }
+        for dir in ["/Users/u", "/System/Volumes/Data/Users/u"] {
+            assert!(
+                listed(dir).contains(&pair(&format!("{dir}/b/m"), 4)),
+                "{dir}"
+            );
+        }
+        // Below /, a mount on the Data volume once by each path it has there.
+        let root = listed("/");
+        for path in ["/private/tmp/a/m", "/System/Volumes/Data/private/tmp/a/m"] {
+            assert!(root.contains(&pair(path, 3)), "{path}");
+        }
+        for path in ["/Users/u/b/m", "/System/Volumes/Data/Users/u/b/m"] {
+            assert!(root.contains(&pair(path, 4)), "{path}");
+        }
+        // Whole components: nothing is below a folder whose name it extends,
+        // and the folder itself is not below it.
+        assert!(
+            !listed("/private/tmp/ab")
+                .iter()
+                .any(|m| m.0.contains("/ab/"))
+        );
+        assert!(listed("/private/tmp/a/m").contains(&pair("/private/tmp/a/m", 3)));
+        // The kernel's own record: / on the device the walk reports for it
+        // (its own volume's, which `stat` does not give: it reports the
+        // volume group's), and nothing below a fresh folder.
+        let env = duscope_testkit::TestEnv::new();
+        let fresh = std::fs::canonicalize(env.tmp_dir()).unwrap();
+        let real = super::mounts(&fresh).unwrap();
+        assert!(!real.iter().any(|m| m.path.starts_with(&fresh)), "{real:?}");
+        let opts = WalkOptions::default();
+        let walked =
+            crate::Provider::root(&*crate::provider(&opts).unwrap(), Path::new("/"), &opts)
+                .unwrap()
+                .dev;
+        assert!(
+            real.iter()
+                .any(|m| m.path == Path::new("/") && m.dev == walked),
+            "{walked}: {real:?}"
         );
     }
 
