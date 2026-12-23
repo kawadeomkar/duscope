@@ -3342,6 +3342,10 @@ fn deep_folder(levels: usize, files: usize) -> (Arena, RollUp) {
     (arena, rollup)
 }
 
+/// P5-SEC-19: sorted by name, newest and count, the folder of 1,000
+/// files at the bottom of a chain of 100 folders reads fewer than four
+/// names for each of its entries, not a path of 101 names for each: the
+/// viewer sorts a folder's entries by their names.
 #[test]
 fn p5_sec_19_a_sort_of_a_deep_folder_reads_its_entries_names_not_their_paths() {
     // A folder of 1,000 at the bottom of a chain of 100: sorted by name,
