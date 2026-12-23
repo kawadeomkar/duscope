@@ -1,8 +1,11 @@
 //! The exports' paths: what the formats that write each row's path hold
-//! for it as the depth grows.
+//! for it as the depth grows, and the paths they write for a name that is
+//! not UTF-8 and for a scan of the root.
 
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -307,5 +310,136 @@ fn p5_sec_18_an_export_in_a_child_process() {
     assert!(
         grew < TEXT_PEAK,
         "{format}: the export raised the peak by {grew} bytes"
+    );
+}
+
+/// A saved scan of `/`, taken with `--attrs full`, holding a directory
+/// whose name is not UTF-8, `ab` and the byte 0xff, a file in it whose name
+/// a CSV field quotes, `x,"y"` and a line break, and a directory `c`.
+fn odd_names(dir: &Path) -> Index {
+    let mut tree = MemProvider::new("/");
+    tree.dir(OsStr::from_bytes(b"ab\xff"));
+    tree.file(OsStr::from_bytes(b"ab\xff/x,\"y\"\n"), 1);
+    tree.dir("c");
+    let file = small_index(dir, &tree, "abcdef012345", 1);
+    let db = rusqlite::Connection::open(&file).unwrap();
+    db.execute(
+        "UPDATE scan_meta SET value = 'full' WHERE key = 'attrs'",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    Index::open(&file).unwrap()
+}
+
+/// `index` from its root in `format`, through the writers the binary calls.
+fn exported(index: &Index, format: &str) -> String {
+    let mut out = Vec::new();
+    match format {
+        "csv" => flat::write(index, 0, Flat::Csv, &mut out),
+        "ndjson" => flat::write(index, 0, Flat::Ndjson, &mut out),
+        _ => qdirstat::write(index, 0, "0.0.0", &mut out),
+    }
+    .unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+/// The rows of `text` among `rows`, each found by its start: those an
+/// export wrote, in its format.
+fn written<'a>(text: &str, rows: &[&'a str]) -> Vec<&'a str> {
+    rows.iter()
+        .copied()
+        .filter(|row| text.contains(row))
+        .collect()
+}
+
+/// Each NDJSON row's `path` and `path_raw`.
+fn paths_and_raw(ndjson: &str) -> Vec<(String, Option<String>)> {
+    ndjson
+        .lines()
+        .map(|line| {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            let text = |field: &str| row.get(field).and_then(|v| v.as_str()).map(str::to_owned);
+            (text("path").unwrap(), text("path_raw"))
+        })
+        .collect()
+}
+
+/// A path that is not UTF-8 is written as text, each run of bytes that is
+/// not UTF-8 as U+FFFD, in CSV (quoted when the text needs it) and in
+/// NDJSON, which adds its bytes in base64 as `path_raw`; a path that is
+/// UTF-8 has no `path_raw`. `QDirStat`'s format writes the byte as `%FF`.
+/// Every format is compared at once, so that a failure shows them all.
+#[test]
+fn p5_sec_18_a_path_not_utf_8_exports_as_text_and_its_path_raw() {
+    let env = TestEnv::new();
+    let index = odd_names(&env.tmp_dir());
+    let csv_rows = [
+        "\n/ab\u{fffd},dir,1,",
+        "\n\"/ab\u{fffd}/x,\"\"y\"\"\n\",file,2,",
+        "\n/c,dir,1,",
+    ];
+    let qdirstat_lines = ["\nD\t/ab%FF\t", "\nF\tx,\"y\"%0A\t"];
+    let row = |path: &str, raw: Option<&str>| (path.to_owned(), raw.map(str::to_owned));
+    assert_eq!(
+        (
+            written(&exported(&index, "csv"), &csv_rows),
+            paths_and_raw(&exported(&index, "ndjson")),
+            written(&exported(&index, "qdirstat"), &qdirstat_lines),
+        ),
+        (
+            csv_rows.to_vec(),
+            vec![
+                row("/", None),
+                row("/ab\u{fffd}", Some("L2Fi/w==")),
+                row("/ab\u{fffd}/x,\"y\"\n", Some("L2Fi/y94LCJ5Igo=")),
+                row("/c", None),
+            ],
+            qdirstat_lines.to_vec(),
+        )
+    );
+}
+
+/// A scan of `/` writes its rows' paths with one `/` between the root and
+/// a name, as below it, in every format that names a row by its path:
+/// `/ab…` and `/c`, never `//ab…`. Every format is compared at once.
+#[test]
+fn p5_sec_18_a_scan_of_the_root_exports_one_slash_after_it() {
+    let env = TestEnv::new();
+    let index = odd_names(&env.tmp_dir());
+    let csv = exported(&index, "csv");
+    // The directories' records; the file's, quoted, holds a line break.
+    let csv_dirs: Vec<&str> = csv
+        .lines()
+        .filter_map(|line| line.split_once(",dir,").map(|(path, _)| path))
+        .collect();
+    let ndjson: Vec<String> = paths_and_raw(&exported(&index, "ndjson"))
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    let qdirstat = exported(&index, "qdirstat");
+    let qdirstat_dirs: Vec<&str> = qdirstat
+        .lines()
+        .filter_map(|line| line.strip_prefix("D\t"))
+        .filter_map(|line| line.split('\t').next())
+        .collect();
+    assert_eq!(
+        (
+            csv_dirs,
+            written(&csv, &["\n\"/ab\u{fffd}/x,"]),
+            ndjson,
+            qdirstat_dirs
+        ),
+        (
+            vec!["/", "/ab\u{fffd}", "/c"],
+            vec!["\n\"/ab\u{fffd}/x,"],
+            vec![
+                "/".to_owned(),
+                "/ab\u{fffd}".to_owned(),
+                "/ab\u{fffd}/x,\"y\"\n".to_owned(),
+                "/c".to_owned(),
+            ],
+            vec!["/", "/ab%FF", "/c"],
+        )
     );
 }
