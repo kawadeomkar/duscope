@@ -17,6 +17,7 @@ pub mod resolve;
 pub mod sql;
 mod stale;
 pub mod summary;
+mod ties;
 pub mod timegrammar;
 mod top;
 mod tree;
@@ -208,7 +209,12 @@ pub trait TreeView {
             at = child.parent;
             node = Some(parent);
         }
-        let mut path = Vec::new();
+        // Built at its exact length, which the names give.
+        let len = names.iter().rev().fold(0, |len, name| match len {
+            0 => name.len(),
+            len => len + 1 + name.len(),
+        });
+        let mut path = Vec::with_capacity(len);
         for name in names.iter().rev() {
             if !path.is_empty() {
                 path.push(b'/');
@@ -899,13 +905,17 @@ pub fn abs_path(view: &(impl TreeView + ?Sized), id: u32) -> Vec<u8> {
 /// The path `rel`, relative to `root` ([`rel_path`]), made absolute:
 /// `root` itself when `rel` is empty.
 pub fn joined(root: &Path, rel: &[u8]) -> Vec<u8> {
-    let mut path = root.as_os_str().as_bytes().to_vec();
-    if !rel.is_empty() {
-        if path.last() != Some(&b'/') {
-            path.push(b'/');
-        }
-        path.extend_from_slice(rel);
+    let root = root.as_os_str().as_bytes();
+    if rel.is_empty() {
+        return root.to_vec();
     }
+    let slash = root.last() != Some(&b'/');
+    let mut path = Vec::with_capacity(root.len() + usize::from(slash) + rel.len());
+    path.extend_from_slice(root);
+    if slash {
+        path.push(b'/');
+    }
+    path.extend_from_slice(rel);
     path
 }
 
@@ -1345,11 +1355,14 @@ pub fn ranked(
 
 /// [`ranked`], with `size_of` giving the size [`SortKey::Size`] reads.
 ///
-/// With a limit, the candidates are ranked as they are counted, by their
-/// keys alone: a path, which decides among equal keys, is spelled only
-/// once every candidate is counted, and only for a row kept whose key
-/// another kept row shares, and at most `limit` paths are held, whatever
-/// the keys. The rows are those the full sort ([`sort_ids_by`])
+/// The candidates are ranked as they are counted, by their keys alone:
+/// with a limit, only the rows that can be listed are held. A path,
+/// which decides among equal keys, is read only for the rows that share a
+/// key, and among them a row is placed by a name of its own path and of
+/// the other's, below the directory both lie below; a path is spelled
+/// whole only for a row of a damaged scan's names, and, where every row
+/// that shares a key is listed, for each of them, from what it shares with
+/// the one before it. The rows are those the full sort ([`sort_ids_by`])
 /// lists first, in its order.
 pub fn ranked_by(
     view: &(impl TreeView + ?Sized),
@@ -1359,22 +1372,21 @@ pub fn ranked_by(
     limit: Option<usize>,
     size_of: impl Fn(&Node) -> u64,
 ) -> (Vec<u32>, u64) {
-    let Some(limit) = limit else {
-        let mut ids: Vec<u32> = candidates.into_iter().collect();
-        sort_ids_by(view, &mut ids, key, reverse, size_of);
-        let total = ids.len() as u64;
-        return (ids, total);
-    };
-    if limit == 0 {
+    if limit == Some(0) {
         return (Vec::new(), candidates.into_iter().count() as u64);
     }
-    let mut best = Best::new(limit, reverse && key == SortKey::Path);
+    let mut best = Best::new(limit.unwrap_or(usize::MAX), reverse && key == SortKey::Path);
     for id in candidates {
         let value = sort_value(&view.node(id), key, reverse, &size_of);
         best.offer(value, best.offered(), id);
     }
     let total = best.offered();
-    (best.into_rows(|&id| rel_path(view, id)), total)
+    let speller = std::cell::RefCell::new(ties::Speller::new(ties::Spell::Rel));
+    let ids = ties::Ids {
+        view,
+        speller: &speller,
+    };
+    (best.into_rows(&ids), total)
 }
 
 /// The first `limit` of the rows offered to it, in the order of a full
@@ -1386,10 +1398,11 @@ pub fn ranked_by(
 /// worst of them, and beside it the rows whose key equals that worst one,
 /// which only their paths could place among those kept. A row whose key
 /// beats the worst kept takes its place, and a row worse than that is
-/// dropped, both without a path. Paths are spelled at the end
-/// ([`Best::into_rows`], [`Best::into_sorted`]), only to order the rows
-/// kept that share a key, and at most `limit` of them are held at once
-/// (and the one weighed), however many keys tie.
+/// dropped, both without a path. The rows kept that share a key are
+/// ordered at the end ([`Best::into_rows`], [`Best::into_sorted`]), by
+/// their places in the tree ([`ties::order`]): a name of each below the
+/// directory two share decides, and a path is spelled whole only where it
+/// does not, or where every row of the key is listed.
 pub(crate) struct Best<K, T> {
     limit: usize,
     paths_reversed: bool,
@@ -1426,40 +1439,6 @@ impl<K: Ord, T> PartialEq for Keyed<K, T> {
 }
 
 impl<K: Ord, T> Eq for Keyed<K, T> {}
-
-/// A row of a key that other rows [`Best`] kept share: its path, its
-/// order among equal paths, and the row. Ordered by path, then that order.
-struct Spelled<P, T> {
-    path: P,
-    seq: u64,
-    paths_reversed: bool,
-    row: T,
-}
-
-impl<P: Ord, T> Ord for Spelled<P, T> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        let paths = if self.paths_reversed {
-            other.path.cmp(&self.path)
-        } else {
-            self.path.cmp(&other.path)
-        };
-        paths.then(self.seq.cmp(&other.seq))
-    }
-}
-
-impl<P: Ord, T> PartialOrd for Spelled<P, T> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<P: Ord, T> PartialEq for Spelled<P, T> {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl<P: Ord, T> Eq for Spelled<P, T> {}
 
 impl<K: Ord, T> Best<K, T> {
     /// Keeps the first `limit` rows; `paths_reversed` sorts their paths
@@ -1510,29 +1489,44 @@ impl<K: Ord, T> Best<K, T> {
         }
     }
 
-    /// The rows kept, in order, without their paths: a path is spelled by
-    /// `spell` only for a row whose key another row kept shares.
-    pub(crate) fn into_rows<P: Ord>(self, spell: impl Fn(&T) -> P) -> Vec<T> {
+    /// The rows kept, in order, without their paths; `places` places the
+    /// rows that share a key.
+    pub(crate) fn into_rows<P: ties::Places<Row = T>>(self, places: &P) -> Vec<T> {
         let mut rows = Vec::new();
-        self.ordered(&spell, |_, row| rows.push(row));
+        self.ordered(places, |_, row| rows.push(row));
         rows
     }
 
-    /// The rows kept, in order, each with its path, which `spell` spells.
-    pub(crate) fn into_sorted<P: Ord>(self, spell: impl Fn(&T) -> P) -> Vec<(P, T)> {
+    /// The rows kept, in order, each with its path, which `places` spells
+    /// in that order (those that share a key, as it places them).
+    pub(crate) fn into_sorted<P: ties::Places<Row = T>>(self, places: &P) -> Vec<(P::Path, T)> {
         let mut rows = Vec::new();
-        self.ordered(&spell, |path, row| {
-            let path = path.unwrap_or_else(|| spell(&row));
-            rows.push((path, row));
-        });
+        self.each_sorted(places, |path, row| rows.push((path, row)));
         rows
+    }
+
+    /// Hands `each` the rows kept, in order, each with its path, which
+    /// `places` spells in that order (those that share a key, as it places
+    /// them).
+    pub(crate) fn each_sorted<P: ties::Places<Row = T>>(
+        self,
+        places: &P,
+        mut each: impl FnMut(P::Path, T),
+    ) {
+        self.ordered(places, |path, row| {
+            let path = path.unwrap_or_else(|| places.spell(&row));
+            each(path, row);
+        });
     }
 
     /// Hands `each` the rows kept, in order: by key, then among a key's
-    /// rows by path, in a heap of the first so far, of at most the rows
-    /// still to list, each with the path spelled to place it; a row
-    /// alone with its key, with none.
-    fn ordered<P: Ord>(self, spell: &impl Fn(&T) -> P, mut each: impl FnMut(Option<P>, T)) {
+    /// rows by path ([`ties::order`]), each with its path when it was
+    /// spelled to place it; a row alone with its key, with none.
+    fn ordered<P: ties::Places<Row = T>>(
+        self,
+        places: &P,
+        mut each: impl FnMut(Option<P::Path>, T),
+    ) {
         let Best {
             limit,
             paths_reversed,
@@ -1562,22 +1556,9 @@ impl<K: Ord, T> Best<K, T> {
                 left -= 1;
                 continue;
             }
-            let mut placed: BinaryHeap<Spelled<P, T>> = BinaryHeap::new();
-            for (seq, row) in same {
-                placed.push(Spelled {
-                    path: spell(&row),
-                    seq,
-                    paths_reversed,
-                    row,
-                });
-                if placed.len() > left {
-                    placed.pop();
-                }
-            }
-            left -= placed.len();
-            for row in placed.into_sorted_vec() {
-                each(Some(row.path), row.row);
-            }
+            let listed = same.len().min(left);
+            ties::order(places, same, left, paths_reversed, &mut each);
+            left -= listed;
         }
     }
 }

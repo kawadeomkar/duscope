@@ -26,7 +26,8 @@
 //! it.
 
 use std::borrow::Cow;
-use std::cmp::Reverse;
+use std::cell::RefCell;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::ffi::OsStr;
@@ -36,9 +37,10 @@ use std::path::Path;
 use duscope_walk::glob::Set;
 use globset::Glob;
 
+use super::ties::{Decided, Ids, Place, Places, Shared, Spell, Speller};
 use super::{
-    After, Best, Filters, Page, SizeKind, SortKey, TreeView, failed, next_after, pct, ranked_after,
-    remain, timegrammar::iso8601,
+    After, Best, Filters, Node, Page, SizeKind, SortKey, TreeView, failed, next_after, pct,
+    ranked_after, remain, timegrammar::iso8601,
 };
 use crate::envelope::{CacheEntry, ProjectEntry, name_fields, path_fields};
 use crate::index::reader::{DirRow, FileRow, Nesting, Paged, Placed};
@@ -134,7 +136,7 @@ impl Project {
 /// The absolute path of directory `id` of `view` as the pass spells it
 /// ([`Open::enter`]): the root's path, then each name below it, after a
 /// `/` unless the path so far ends in one.
-fn spelled(view: &(impl TreeView + ?Sized), id: u32) -> Vec<u8> {
+pub(super) fn spelled(view: &(impl TreeView + ?Sized), id: u32) -> Vec<u8> {
     let mut names = Vec::new();
     let mut at = id;
     while at != 0 {
@@ -147,7 +149,19 @@ fn spelled(view: &(impl TreeView + ?Sized), id: u32) -> Vec<u8> {
         }
         at = parent;
     }
-    let mut path = view.root_path().as_os_str().as_bytes().to_vec();
+    let root = view.root_path().as_os_str().as_bytes();
+    // Built at its exact length, which the names give.
+    let (mut len, mut last) = (root.len(), root.last().copied());
+    for name in names.iter().rev() {
+        if last != Some(b'/') {
+            len += 1;
+            last = Some(b'/');
+        }
+        len += name.len();
+        last = name.last().copied().or(last);
+    }
+    let mut path = Vec::with_capacity(len);
+    path.extend_from_slice(root);
     for name in names.iter().rev() {
         if path.last() != Some(&b'/') {
             path.push(b'/');
@@ -175,6 +189,9 @@ pub struct CacheRows {
     root_total: u64,
     /// The size rows are shown by.
     size: SizeKind,
+    /// The rows' paths, each spelled from the last one's as it is built,
+    /// and its project's from its own.
+    paths: Shared,
 }
 
 impl CacheRows {
@@ -193,8 +210,13 @@ impl CacheRows {
         let f = &self.caches[at];
         let node = view.node(f.id);
         let (name, name_raw) = name_fields(&view.name(f.id));
-        let project = f.project.map(|p| p.path(view));
-        let path_bytes = spelled(view, f.id);
+        let path_bytes = self.paths.spell(view, f.id);
+        // A project inside the view holds the cache: its path is one the
+        // cache's climbed.
+        let project = f.project.map(|p| match p {
+            Project::Inside(id) => self.paths.above(id).unwrap_or_else(|| spelled(view, id)),
+            Project::Above(_) => p.path(view),
+        });
         let (path, path_raw) = path_fields(&path_bytes);
         let (project_root, project_root_raw) = project
             .as_deref()
@@ -273,6 +295,7 @@ pub fn cache_rows(view: &(impl TreeView + ?Sized), q: &CachesQuery<'_>) -> Cache
         caches,
         root_total,
         size: q.size,
+        paths: Shared::new(Spell::Abs),
     }
 }
 
@@ -424,11 +447,17 @@ pub fn project_rows(view: &(impl TreeView + ?Sized), q: &CachesQuery<'_>) -> Pro
         best.offer(value, seq, (project, group));
     }
     let total_count = best.offered();
-    let projects: Vec<(Option<Vec<u8>>, Listed)> = best
-        .into_sorted(|(project, _)| project.map(|p| p.path(view)))
-        .into_iter()
-        .map(|(path, (_, group))| (path, listed(view, &group)))
-        .collect();
+    // Each project's path, then its caches', from what each shares with
+    // the path spelled before it.
+    let speller = RefCell::new(Speller::new(Spell::Abs));
+    let places = Projects {
+        view,
+        speller: &speller,
+    };
+    let mut projects: Vec<(Option<Vec<u8>>, Listed)> = Vec::new();
+    best.each_sorted(&places, |path, (_, group)| {
+        projects.push((path, listed(view, &speller, &group)));
+    });
     ProjectRows {
         truncated: remain(0, projects.len(), total_count),
         total_count,
@@ -439,7 +468,7 @@ pub fn project_rows(view: &(impl TreeView + ?Sized), q: &CachesQuery<'_>) -> Pro
 /// `group` as its row lists it: its largest caches, path among equals,
 /// each path spelled only for a cache listed, or kept beside another of
 /// its size.
-fn listed(view: &(impl TreeView + ?Sized), group: &Group) -> Listed {
+fn listed(view: &(impl TreeView + ?Sized), speller: &RefCell<Speller>, group: &Group) -> Listed {
     let mut largest = Best::new(PROJECT_CACHES, false);
     for (seq, &(bytes, id)) in (0u64..).zip(&group.caches) {
         largest.offer(Reverse(bytes), seq, id);
@@ -450,10 +479,81 @@ fn listed(view: &(impl TreeView + ?Sized), group: &Group) -> Listed {
         newest_ns: group.newest_ns,
         count: group.caches.len() as u64,
         largest: largest
-            .into_sorted(|&id| spelled(view, id))
+            .into_sorted(&Ids { view, speller })
             .into_iter()
             .map(|(path, _)| path)
             .collect(),
+    }
+}
+
+/// The projects `caches --by-project` ranks, as rows of one key are placed
+/// by their paths: the caches no marker confirms first, which have none;
+/// then the root's ancestors, whose paths are a prefix of the root's and
+/// are spelled from it; then the directories of the view, by their places.
+struct Projects<'a, V: TreeView + ?Sized> {
+    view: &'a V,
+    speller: &'a RefCell<Speller>,
+}
+
+impl<V: TreeView + ?Sized> Projects<'_, V> {
+    /// How the path of the root's ancestor `k` compares with a
+    /// directory's of the view, which starts with the root's.
+    fn above_root(&self, k: usize) -> Decided {
+        let above = Project::Above(k).path(self.view);
+        let root = self.view.root_path().as_os_str().as_bytes();
+        let n = above.len().min(root.len());
+        match above.get(..n).cmp(&root.get(..n)) {
+            Ordering::Equal if above.len() < root.len() => Decided::Order(Ordering::Less),
+            Ordering::Equal => Decided::Spell,
+            order => Decided::Order(order),
+        }
+    }
+}
+
+impl<V: TreeView + ?Sized> Places for Projects<'_, V> {
+    type Row = (Option<Project>, Group);
+    type Path = Option<Vec<u8>>;
+
+    fn place(&self, (project, _): &Self::Row) -> Place {
+        match project {
+            Some(Project::Inside(id)) => Place::Node { tree: 0, id: *id },
+            _ => Place::Apart,
+        }
+    }
+
+    fn decide(&self, (a, _): &Self::Row, (b, _): &Self::Row) -> Decided {
+        match (a, b) {
+            (None, None) => Decided::Order(Ordering::Equal),
+            (None, Some(_)) => Decided::Order(Ordering::Less),
+            (Some(_), None) => Decided::Order(Ordering::Greater),
+            (Some(Project::Inside(_)), Some(Project::Inside(_))) => Decided::Tree,
+            // Spelled from the root's path, with no read of the view.
+            (Some(Project::Above(_)), Some(Project::Above(_))) => Decided::Spell,
+            (Some(Project::Above(k)), Some(Project::Inside(_))) => self.above_root(*k),
+            (Some(Project::Inside(_)), Some(Project::Above(k))) => match self.above_root(*k) {
+                Decided::Order(order) => Decided::Order(order.reverse()),
+                decided => decided,
+            },
+        }
+    }
+
+    fn node(&self, _: u8, id: u32) -> Node {
+        self.view.node(id)
+    }
+
+    fn name(&self, _: u8, id: u32) -> Cow<'_, [u8]> {
+        self.view.name(id)
+    }
+
+    fn leaf_name(&self, _: &Self::Row) -> Cow<'_, [u8]> {
+        Cow::Borrowed(&[])
+    }
+
+    fn spell(&self, (project, _): &Self::Row) -> Option<Vec<u8>> {
+        project.map(|p| match p {
+            Project::Inside(id) => self.speller.borrow_mut().spell(self.view, id),
+            Project::Above(_) => p.path(self.view),
+        })
     }
 }
 

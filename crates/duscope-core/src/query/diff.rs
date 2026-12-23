@@ -14,9 +14,13 @@
 //! from its original leaves the original unchanged. There is no rename
 //! detection: a renamed directory is one `removed` and one `added` entry.
 
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::cmp::Ordering;
+use std::os::unix::ffi::OsStrExt;
 
-use super::{Best, Node, Page, SizeKind, TreeView, joined, kind_name, rel_path, remain};
+use super::ties::{Decided, Place, Places, Spell, Speller};
+use super::{Best, Node, Page, SizeKind, TreeView, joined, kind_name, remain};
 use crate::envelope::{DiffEntry, DiffTotals, name_fields, path_fields};
 
 /// `diff`'s default `--min-delta`: 1 MiB.
@@ -58,13 +62,16 @@ impl What {
     }
 }
 
-/// A change found, before it is spelled as a row: 40 bytes, held for
+/// A change found, before it is spelled as a row: 48 bytes, held for
 /// each change ranked among the first `--limit` so far.
 #[derive(Debug, Clone)]
 struct Change {
     what: What,
     /// The entry in the new scan, or the old one for `removed`.
     id: u32,
+    /// For `removed`, the directory of the new scan at its parent's path,
+    /// which the walk matched with that parent.
+    under: u32,
     /// Its bytes in the old scan; 0 for `added`, which has none.
     old_bytes: u64,
     /// Its bytes in the new scan; 0 for `removed`, which has none.
@@ -202,6 +209,7 @@ pub fn diff_rows(
     let mut found = Found {
         best: Best::new(q.limit.unwrap_or(usize::MAX), false),
         totals: DiffTotals::default(),
+        odd: false,
     };
     if !old.is_empty() && !new.is_empty() {
         walk(old, new, q, &mut found);
@@ -209,25 +217,18 @@ pub fn diff_rows(
     let mut totals = found.totals;
     totals.net_bytes = signed(size_of(new, 0, q.size)) - signed(size_of(old, 0, q.size));
     let total_count = found.best.offered();
-    // A change's path, of its entry of the old scan (`removed`) or the new.
-    let spell = |change: &Change| {
-        let rel = if change.what == What::Removed {
-            rel_path(old, change.id)
-        } else {
-            rel_path(new, change.id)
-        };
-        match (whole, change.what) {
-            (false, _) => rel,
-            (true, What::Removed) => joined(old.root_path(), &rel),
-            (true, _) => joined(new.root_path(), &rel),
-        }
+    let places = Changes {
+        old,
+        new,
+        whole,
+        odd: found.odd,
+        old_paths: RefCell::new(Speller::new(Spell::Rel)),
+        new_paths: RefCell::new(Speller::new(Spell::Rel)),
     };
-    let changes: Vec<(Box<[u8]>, Change)> = found
-        .best
-        .into_sorted(spell)
-        .into_iter()
-        .map(|(path, change)| (path.into_boxed_slice(), change))
-        .collect();
+    let mut changes: Vec<(Box<[u8]>, Change)> = Vec::new();
+    found.best.each_sorted(&places, |path, change| {
+        changes.push((path.into_boxed_slice(), change));
+    });
     let rows = DiffRows {
         truncated: remain(0, changes.len(), total_count),
         total_count,
@@ -242,6 +243,112 @@ struct Found {
     /// The changes ranked first so far, largest first.
     best: Best<i128, Change>,
     totals: DiffTotals,
+    /// Whether a name the walk read is empty or holds a `/`, which only a
+    /// damaged scan's are: then a removed entry's path may not be its
+    /// parent's in the new scan and its name, and changes of one size are
+    /// placed by their paths spelled whole.
+    odd: bool,
+}
+
+/// The changes `diff` ranks, as changes of one size are placed by their
+/// paths. With the two scans' roots one path, each change is placed in
+/// the new scan, a removed entry by its name below the new scan's
+/// directory at its parent's path; with two roots, each in its own scan,
+/// and a removed entry against another by the roots where they differ.
+struct Changes<'a, O: TreeView + ?Sized, N: TreeView + ?Sized> {
+    old: &'a O,
+    new: &'a N,
+    whole: bool,
+    odd: bool,
+    old_paths: RefCell<Speller>,
+    new_paths: RefCell<Speller>,
+}
+
+/// The new scan's tree, and the old one's.
+const NEW: u8 = 0;
+const OLD: u8 = 1;
+
+impl<O: TreeView + ?Sized, N: TreeView + ?Sized> Places for Changes<'_, O, N> {
+    type Row = Change;
+    type Path = Vec<u8>;
+
+    fn place(&self, change: &Change) -> Place {
+        match (change.what, self.whole) {
+            (What::Removed, false) => Place::Leaf {
+                tree: NEW,
+                under: change.under,
+            },
+            (What::Removed, true) => Place::Node {
+                tree: OLD,
+                id: change.id,
+            },
+            _ => Place::Node {
+                tree: NEW,
+                id: change.id,
+            },
+        }
+    }
+
+    fn decide(&self, a: &Change, b: &Change) -> Decided {
+        if self.odd {
+            return Decided::Spell;
+        }
+        let removed = (a.what == What::Removed, b.what == What::Removed);
+        if !self.whole || removed.0 == removed.1 {
+            return Decided::Tree;
+        }
+        // A path of each scan: each starts with its root's, which may
+        // differ before either ends.
+        let old_root = self.old.root_path().as_os_str().as_bytes();
+        let new_root = self.new.root_path().as_os_str().as_bytes();
+        let (a_root, b_root) = if removed.0 {
+            (old_root, new_root)
+        } else {
+            (new_root, old_root)
+        };
+        let n = a_root.len().min(b_root.len());
+        match a_root.get(..n).cmp(&b_root.get(..n)) {
+            Ordering::Equal => Decided::Spell,
+            order => Decided::Order(order),
+        }
+    }
+
+    fn node(&self, tree: u8, id: u32) -> Node {
+        if tree == OLD {
+            self.old.node(id)
+        } else {
+            self.new.node(id)
+        }
+    }
+
+    fn name(&self, tree: u8, id: u32) -> Cow<'_, [u8]> {
+        if tree == OLD {
+            self.old.name(id)
+        } else {
+            self.new.name(id)
+        }
+    }
+
+    fn leaf_name(&self, change: &Change) -> Cow<'_, [u8]> {
+        self.old.name(change.id)
+    }
+
+    /// A change's path, of its entry of the old scan (`removed`) or the
+    /// new.
+    fn spell(&self, change: &Change) -> Vec<u8> {
+        let (rel, root) = if change.what == What::Removed {
+            (
+                self.old_paths.borrow_mut().spell(self.old, change.id),
+                self.old.root_path(),
+            )
+        } else {
+            (
+                self.new_paths.borrow_mut().spell(self.new, change.id),
+                self.new.root_path(),
+            )
+        };
+        if self.whole { joined(root, &rel) } else { rel }
+    }
 }
 
 /// The bytes of entry `id` as its parent's total counts them.
@@ -305,8 +412,15 @@ impl Found {
         self.best.offer(-change.delta().abs(), seq, change);
     }
 
-    /// `id` of `old`, removed; a row when `report`.
-    fn removed(&mut self, old: &(impl TreeView + ?Sized), id: u32, q: &DiffQuery, report: bool) {
+    /// `id` of `old`, removed from `under` of the new scan, the directory
+    /// at its parent's path; a row when `report`.
+    fn removed(
+        &mut self,
+        old: &(impl TreeView + ?Sized),
+        (id, under): (u32, u32),
+        q: &DiffQuery,
+        report: bool,
+    ) {
         let node = old.node(id);
         let bytes = size_of(old, id, q.size);
         self.totals.removed_count += entries(&node);
@@ -315,6 +429,7 @@ impl Found {
             let removed = Change {
                 what: What::Removed,
                 id,
+                under,
                 old_bytes: bytes,
                 new_bytes: 0,
                 collapsed: node.is_dir().then(|| entries(&node)),
@@ -333,6 +448,7 @@ impl Found {
             let added = Change {
                 what: What::Added,
                 id,
+                under: 0,
                 old_bytes: 0,
                 new_bytes: bytes,
                 collapsed: node.is_dir().then(|| entries(&node)),
@@ -366,6 +482,7 @@ impl Found {
             let changed = Change {
                 what: What::KindChanged,
                 id: is,
+                under: 0,
                 old_bytes,
                 new_bytes,
                 collapsed: None,
@@ -385,6 +502,7 @@ impl Found {
                     What::Shrunk
                 },
                 id: is,
+                under: 0,
                 old_bytes,
                 new_bytes,
                 collapsed: None,
@@ -454,6 +572,10 @@ fn walk(
     {
         let (old_files, old_dirs) = children(old, was);
         let (new_files, new_dirs) = children(new, is);
+        found.odd |= [&old_files, &old_dirs, &new_files, &new_dirs]
+            .into_iter()
+            .flatten()
+            .any(|(_, name)| name.is_empty() || name.contains(&b'/'));
         // Files against files, directories against directories; a name
         // that is a file in one and a directory in the other is found as
         // one of each, and matched after.
@@ -468,7 +590,7 @@ fn walk(
             found.kind_changed((old, gone), (new, came), q, report);
         }
         for id in removed {
-            found.removed(old, id, q, report);
+            found.removed(old, (id, is), q, report);
         }
         for id in added {
             found.added(new, id, q, report);
