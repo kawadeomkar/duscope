@@ -797,7 +797,15 @@ virtual tables and crafted pages.
       directory instead (`tree DIR`) holds each directory's children as it lists them. A
       directory whose `last_id` takes in its later siblings fails either way, so their files are
       never counted, listed or priced as its own. A sum over the directory then takes in each
-      row of `files` whose id lies in its ids, which the layout makes the directory's.
+      row of `files` whose id lies in its ids, which the layout makes the directory's. A
+      directory the scan listed without entering (excluded, a cache, an automount) holds no
+      rows; one that does fails in the same range read, and `clean` prices a directory with
+      rows under one it does not compare from its walk of the tree, `upper_bound`.
+    - Asked about the root, a verb that reads every row as one range (`by-type`, `caches`,
+      `export`) holds each row it reads to where the rows before it place it: its parent the
+      innermost directory whose ids take it in, a file within that directory's files, a
+      directory with its ids inside its parent's. `export DIR` holds the directory's rows
+      first, as the verbs above do, and writes nothing of a file that fails.
     - Each entry it lists by path, and each directory that path climbs through: each lies where
       its parent's ids place it, and its name is at most 1 KiB and would name no other entry
       joined to a path (not empty, `.` or `..`, without a `/`), so a path names the entry its
@@ -806,20 +814,26 @@ virtual tables and crafted pages.
       alone: a directory that names as its parent one further up, whose ids take it in too,
       breaks the layout only against the rows between, which such a verb need not read; a range
       read of a directory above it (the first point), `tree` and `scans --check` refuse it.
-    - The root: `scan_meta.root` is absolute, without a NUL or a `.` or `..` component, or the
-      file is refused when it opens. So is an `n_entries` past the highest id + 1.
+    - The root: `scan_meta.root` is absolute, without a NUL or a `..` component, or the file is
+      refused when it opens; a `.` component, which v0.4.0 kept in an imported root, is read as
+      the directory it names. So is an `n_entries` past the highest id + 1 refused.
+    - `explain --errors`: each row of `scan_errors` names a directory of `dirs`, and an entry's
+      name as the first point holds one.
 
     The figures a verb shows (a directory's `cum_*` totals and counts, `type_stats`) are read as
     stored, and `query --sql` reads rows as they are: none of this checks them. `scans --check`
     reads every row: the ids run from 0 with none left out, each entry lies where its parent's
     ids place it, every name below the root is a name (without a NUL too), each directory's
     totals, counts, newest time and depth are what the rows of its subtree make, `type_stats`
-    is what the files make, each file's kind and extension are ones a scan writes, and each
-    hard-link and clone group's `first_id` is its lowest member. `clean` holds the totals of each
-    directory it prices from the scan to that directory's rows, which it has just compared with
-    the tree; it still trusts the scan's `charged` flags, its link and clone groups and its
-    dataless flags, so a file whose rows match the tree but mark a file uncharged prices the
-    directory lower. A directory the excludes kept the scan out of counts nothing in the totals
+    is what the files make, each file's kind (`file`, `symlink` or `other`) and extension are
+    ones a scan writes, no size is negative, each hard-link and clone group's `first_id` is its
+    lowest member, each file charged none of its bytes is a later member of a group whose first
+    member comes before it, and each row of `scan_errors` names a directory and a name without
+    a NUL. `clean` holds the totals of each directory it prices from the scan to that
+    directory's rows, which it has just compared with the tree, and those rows to the same
+    rules; it still trusts which group the scan puts a file in, and its dataless flags, so rows
+    that match the tree but put a file in a group it is not in, after the group's first member,
+    price the directory lower. A directory the excludes kept the scan out of counts nothing in the totals
     above it, or its own size in a file v0.4.0 or an earlier release wrote, and nothing in a file
     says which: both checks hold the rows they read to one of the two throughout, and either
     prices a plan alike.
