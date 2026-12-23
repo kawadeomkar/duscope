@@ -359,6 +359,31 @@ fn p5_core_18_a_2_1_file_with_the_same_rows_opens_and_settles_as_before() {
     }
 }
 
+/// A later minor of 2 (2.3, 2.10) keeps what 2.2 records, as each minor
+/// keeps what the ones before it record: rows whose excluded directories
+/// count their own size, in a file marked so, are refused from the first
+/// such row by `scans --check` and by `clean`'s hold, as in a file marked
+/// 2.2.
+#[test]
+fn p5_core_18_a_later_minor_is_held_as_2_2_is() {
+    let env = TestEnv::new();
+    let file = written_as_before(&two_excluded(), 1, &env.tmp_dir().join("before"));
+    for marking in ["2.3", "2.10"] {
+        marked(&file, marking);
+        assert_eq!(version(&file).0, marking);
+        assert_eq!(
+            checked(&file),
+            Err(counts_its_own_in_2_2(4, 64)),
+            "{marking}"
+        );
+        assert_eq!(
+            held(&file),
+            Err(format!("0: {}", counts_its_own_in_2_2(4, 64))),
+            "{marking}"
+        );
+    }
+}
+
 /// Each promise broken alone, as an edit after the save or a writer that
 /// got it wrong would leave it, fails the check at the row that breaks it.
 #[test]
@@ -501,7 +526,8 @@ fn changed_small(env: &TestEnv, name: &str, sql: &str) -> Result<(), String> {
 /// is one of a hard-link or clone group whose first member comes before it
 /// (`shared_members`, the group in `hardlinks` or `clones`): one that is
 /// not hides its bytes from every total above it, and from `type_stats`,
-/// and the rest of the rows, made to agree, passed the check.
+/// and the rest of the rows, made to agree, passed the check. So does one
+/// that is its own group's first member, its group's rows holding.
 #[test]
 fn p5_core_18_scans_check_refuses_a_file_uncharged_outside_its_groups() {
     let env = TestEnv::new();
@@ -523,6 +549,14 @@ fn p5_core_18_scans_check_refuses_a_file_uncharged_outside_its_groups() {
             not_a_link,
         ),
         (
+            "later link, its own group's first",
+            format!(
+                "{later} INSERT INTO shared_members VALUES (1, 1, NULL);
+                 INSERT INTO hardlinks VALUES (1, 1, 1, 2, 1);"
+            ),
+            not_a_link,
+        ),
+        (
             "uncharged",
             "UPDATE files SET charged = 0 WHERE id = 1;
              UPDATE dirs SET cum_allocated = cum_allocated - f.allocated
@@ -538,6 +572,17 @@ fn p5_core_18_scans_check_refuses_a_file_uncharged_outside_its_groups() {
                  FROM (SELECT allocated FROM files WHERE id = 1) AS f WHERE dirs.id = 0;
              UPDATE type_stats SET allocated = 0 WHERE ext = 'txt';
              INSERT INTO shared_members VALUES (1, NULL, 0);"
+                .to_owned(),
+            not_a_clone,
+        ),
+        (
+            "uncharged, its own clone group's first",
+            "UPDATE files SET charged = 0 WHERE id = 1;
+             UPDATE dirs SET cum_allocated = cum_allocated - f.allocated
+                 FROM (SELECT allocated FROM files WHERE id = 1) AS f WHERE dirs.id = 0;
+             UPDATE type_stats SET allocated = 0 WHERE ext = 'txt';
+             INSERT INTO shared_members VALUES (1, NULL, 1);
+             INSERT INTO clones VALUES (1, 1, 1);"
                 .to_owned(),
             not_a_clone,
         ),
