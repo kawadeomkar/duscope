@@ -31,7 +31,7 @@ use crate::panes::tests::{classes, mockup, opts, status};
 use crate::views::Tab;
 use crate::widgets::Canvas;
 use crate::zoom::Map;
-use crate::{App, Effects, Flow, snapshot};
+use crate::{App, Effects, Flow, Input, snapshot};
 
 fn id_of(view: &dyn TreeView, path: &str) -> u32 {
     (0..view.len())
@@ -1587,6 +1587,57 @@ fn p4_tui_05_o_shows_the_selection_through_the_effect_it_was_given() {
     assert!(row(terminal.backend().buffer(), 39).contains("could not show it: no file manager"));
     assert_eq!(press(&mut app, &mut terminal, &char('x')), Flow::Redraw);
     assert!(!row(terminal.backend().buffer(), 39).contains("could not show"));
+}
+
+#[test]
+fn p5_walk_10_where_no_file_manager_answered_the_key_line_shows_the_folder() {
+    // The binary says `o`'s command lines are done and none succeeded: the
+    // folder holding the path, to copy, in place of the keys until the next
+    // key; the root, which nothing holds, itself. Spelled as names are: a
+    // control character as its escape. Longer than the row: cut from the
+    // front, its end shown.
+    let tree = mockup();
+    let view = mockup_view(&tree);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let mut app = viewer(&view, &mocha, &classes);
+    let mut terminal = first_frame(&app, 120, 40);
+    // Past the row: the escapes' columns count, and the 99 after `…` (120
+    // columns, less the first, the words and `…`) are the spelled end.
+    let long = format!("/{}", "a-long-folder-name/".repeat(6));
+    let spelled = format!("{long}odd\\x1b]0;PWNED\\x07name");
+    for (path, shown) in [
+        (
+            "/Users/alex/Library/Caches/com.apple.Safari/Cache.db-wal".to_owned(),
+            " not shown · folder /Users/alex/Library/Caches/com.apple.Safari".to_owned(),
+        ),
+        ("/".to_owned(), " not shown · folder /".to_owned()),
+        (
+            "/Users/alex/odd\x1b]0;PWNED\x07name/x".to_owned(),
+            " not shown · folder /Users/alex/odd\\x1b]0;PWNED\\x07name".to_owned(),
+        ),
+        (
+            format!("{long}odd\x1b]0;PWNED\x07name/x"),
+            format!(" not shown · folder …{}", &spelled[spelled.len() - 99..]),
+        ),
+    ] {
+        let flow = app.input(Input::NotShown(PathBuf::from(&path)));
+        assert_eq!(flow, Flow::Redraw, "{path:?}");
+        terminal
+            .draw(|f| app.draw(f.area(), f.buffer_mut()))
+            .unwrap();
+        let key_row = row(terminal.backend().buffer(), 39);
+        assert_eq!(key_row.trim_end(), shown, "{path:?}");
+    }
+    // A byte that is not UTF-8 shows as U+FFFD, as in names on the map.
+    let path = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"/tmp/a\xff/x");
+    app.input(Input::NotShown(PathBuf::from(path)));
+    terminal
+        .draw(|f| app.draw(f.area(), f.buffer_mut()))
+        .unwrap();
+    let key_row = row(terminal.backend().buffer(), 39);
+    assert_eq!(key_row.trim_end(), " not shown · folder /tmp/a\u{FFFD}");
+    assert_eq!(press(&mut app, &mut terminal, &char('x')), Flow::Redraw);
+    assert!(row(terminal.backend().buffer(), 39).contains("q quit"));
 }
 
 #[test]

@@ -27,7 +27,8 @@
 //! `?` lists the key map over the panes; `y` copies the selection's path
 //! with OSC 52 where the terminal takes it, the path on the key line
 //! either way; `o` shows the selection in the file manager, selected in
-//! the folder that holds it, never opened.
+//! the folder that holds it, never opened, and where no file manager
+//! answers, that folder's path is on the key line instead.
 //!
 //! `d` marks the selection and `D` opens the mark pane, the plan of the
 //! marks as `clean` prints it, which `yes` moves to the Trash
@@ -55,7 +56,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::num::NonZeroU16;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -112,7 +113,7 @@ pub enum Flow {
 }
 
 /// What [`run_session`] waits for: the next terminal event, or what the
-/// binary's rescan has to say.
+/// binary's rescan, plan or reveal has to say.
 #[derive(Debug)]
 pub enum Input {
     /// A key, a mouse event or a resize.
@@ -127,6 +128,10 @@ pub enum Input {
     RescanReadFailed(CoreError),
     /// The plan `D` asked for, made beside the viewer.
     Planned(mark::Planned),
+    /// `o` asked the file manager to show this path, and none of the
+    /// command lines succeeded (no file manager answered): the key line
+    /// shows the folder holding it, to open by hand.
+    NotShown(PathBuf),
 }
 
 /// Why [`run_session`] returned.
@@ -227,13 +232,25 @@ impl Default for Effects<'_> {
 }
 
 /// A key line in place of the keys, until the next key: the path `y` copied
-/// or, where the terminal takes no OSC 52, the path to read.
+/// or, where the terminal takes no OSC 52, the path to read; or the folder
+/// holding what `o` asked the file manager to show, where none answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PathLine {
-    /// Whether OSC 52 carried it to the clipboard.
-    copied: bool,
+    /// What the path is.
+    said: Said,
     /// The path.
     text: String,
+}
+
+/// What a [`PathLine`]'s path is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Said {
+    /// `y`'s, which OSC 52 carried to the clipboard.
+    Copied,
+    /// `y`'s, to read: the terminal takes no OSC 52.
+    Path,
+    /// `o`'s folder: the file manager did not show the selection.
+    NotShown,
 }
 
 /// The viewer.
@@ -290,7 +307,8 @@ pub struct App<'a> {
     facts_open: bool,
     /// A message on the key line until the next key.
     notice: Option<Message>,
-    /// The path `y` puts on the key line, until the next key.
+    /// The path `y`, or an `o` no file manager answered, puts on the key
+    /// line, until the next key.
     path_line: Option<PathLine>,
     /// The packs `p` cycles through, this viewer's first.
     packs: &'a [Pack],
@@ -1102,13 +1120,15 @@ impl<'a> App<'a> {
     }
 
     /// The last row: the prompt (a refused glob's reason beside it), the
-    /// path `y` left on it, or the keys and the first message where there
-    /// is room. Once a read of the saved scan has failed, that is the
-    /// message, under the pane and beside the prompt too
+    /// path `y` or an unanswered `o` left on it (cut from the front, its
+    /// end shown, where it is longer than the row), or the keys and the
+    /// first message where there is room. Once a read of the saved scan has
+    /// failed, that is the message, under the pane and beside the prompt too
     /// ([`mark::failed_read`]), before the marks' count and the scan's
     /// warning, and after only the word the last key or a landing left,
     /// which lasts until the next key: a failed rescan's, a refused glob's,
-    /// `y`'s path. Drawn last, so a read this frame's panes made counts.
+    /// `y`'s path or an unanswered `o`'s folder. Drawn last, so a read this
+    /// frame's panes made counts.
     fn draw_key_row(&self, canvas: &mut Canvas<'_>, y: u16, end: u16, focus: Focus) {
         let roles = canvas.pack.roles;
         let failed = || {
@@ -1137,10 +1157,10 @@ impl<'a> App<'a> {
                 );
             }
         } else if let Some(line) = &self.path_line {
-            let (word, color) = if line.copied {
-                ("copied ", roles.green)
-            } else {
-                ("path ", roles.overlay1)
+            let (word, color) = match line.said {
+                Said::Copied => ("copied ", roles.green),
+                Said::Path => ("path ", roles.overlay1),
+                Said::NotShown => ("not shown · folder ", roles.red),
             };
             let room = end.saturating_sub(1 + canvas.width(word));
             let text = canvas.cut_left(&line.text, room);
@@ -1279,6 +1299,19 @@ impl<'a> App<'a> {
                 } else {
                     Flow::Wait
                 }
+            }
+            Input::NotShown(path) => {
+                // The folder holding it, as the file manager would have
+                // shown it; the root, which nothing holds, itself.
+                let folder = path
+                    .parent()
+                    .filter(|folder| !folder.as_os_str().is_empty())
+                    .unwrap_or(&path);
+                self.path_line = Some(PathLine {
+                    said: Said::NotShown,
+                    text: String::from_utf8_lossy(folder.as_os_str().as_bytes()).into_owned(),
+                });
+                Flow::Redraw
             }
         }
     }
@@ -1940,13 +1973,14 @@ impl<'a> App<'a> {
         let copied =
             clipboard_allowed(&self.effects.env) && (self.effects.write)(&osc52(&path)).is_ok();
         self.path_line = Some(PathLine {
-            copied,
+            said: if copied { Said::Copied } else { Said::Path },
             text: String::from_utf8_lossy(&path).into_owned(),
         });
         Flow::Redraw
     }
 
-    /// `o`: the selection shown in the file manager, detached. A path that
+    /// `o`: the selection shown in the file manager, detached; where no
+    /// file manager answers, [`Input::NotShown`] comes later. A path that
     /// is not absolute is refused: it can only come from the scan's root,
     /// which a saved scan names for itself and any file may claim, and a
     /// command line would read it as an option (`-a`) or a URL. So is any
