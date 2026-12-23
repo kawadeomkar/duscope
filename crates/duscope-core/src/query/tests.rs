@@ -1917,7 +1917,7 @@ fn p5_sec_19_paths_are_built_at_their_exact_length() {
         exact(&rel, rel.capacity(), "relative");
         let abs = super::abs_path(&view, id);
         exact(&abs, abs.capacity(), "absolute");
-        let below = super::Subtree::new(&view, id.min(levels as u32 / 2));
+        let below = super::Subtree::new(&view, id.min(15));
         if id < below.len() {
             let path = below.path(id);
             exact(&path, path.capacity(), "below a directory");
@@ -2045,9 +2045,11 @@ fn p5_sec_19_top_and_stale_order_tied_rows_by_a_name_each() {
         eprintln!(
             "--all, 1,000 files: {sort:?} reverse={reverse} top {top_reads:?}, stale {stale_reads:?}"
         );
-        // Each row's path and name, which the rows read, and the chain's
-        // names once and a few for each file to order them.
-        let bound = files * (path + 1) + path + 3 * files;
+        // The chain's names once to order the rows and once to build them,
+        // and for each row its own name, read for the order, for its path
+        // and for the row, and one to spare. A path for each row is 101
+        // names more for each.
+        let bound = 2 * path + 4 * files;
         for (names, _) in [top_reads, stale_reads] {
             assert!(
                 names <= bound,

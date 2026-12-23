@@ -1377,7 +1377,7 @@ fn p5_sec_19_caches_order_tied_rows_by_a_name_each() {
                 "{confirmed} {sort:?} reverse={reverse}: {names} names over {files}, {names_few} over 10"
             );
             assert!(
-                nodes <= nodes_few + 40 * (files - 10),
+                nodes <= nodes_few + 12 * (files - 10),
                 "{confirmed} {sort:?} reverse={reverse}: {nodes} entries over {files}, {nodes_few} over 10"
             );
         }
@@ -1504,8 +1504,12 @@ fn p5_sec_19_caches_of_tied_projects_below_a_deep_chain_climb_it_once() {
     for (one, many) in one.iter().zip(&many) {
         // The pass reads each project's four entries, and the rows each a
         // few; to place a project beside the others costs a name and a few
-        // entries more, a path's climb 16,400.
-        let bound = one + 200 * (n as usize - 1);
+        // entries more, where a path's climb is 16,402. Tied rows are
+        // ordered by one climb of the chain for all of them (the whole list
+        // spells their paths, and its rows spell them again), where one
+        // project has none to order.
+        let chain = 2 * (DEEP_TIED as usize + 1);
+        let bound = one + chain + 40 * (n as usize - 1);
         assert!(
             *many <= bound,
             "{many} names and entries over {n} projects, more than {bound}"

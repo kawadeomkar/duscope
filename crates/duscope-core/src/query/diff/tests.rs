@@ -10,8 +10,8 @@ use super::{DEFAULT_MIN_DELTA, DiffQuery, diff};
 use crate::arena::Arena;
 use crate::envelope::{DiffEntry, DiffTotals};
 use crate::query::tests::{
-    BROOM, Beside, CHAIN_ROOT, DEEP, DEEP_GROWTH, NamesRead, broom_tree, chains, grown, in_a_child,
-    measurable, measuring, opened,
+    BROOM, Beside, CHAIN_ROOT, DEEP, DEEP_GROWTH, NamesRead, broom_tree, chain_entry, chains,
+    grown, in_a_child, measurable, measuring, opened,
 };
 use crate::query::{ArenaView, Page, SizeKind, Subtree};
 use crate::rollup::{RollUp, roll_up};
@@ -316,6 +316,72 @@ proptest! {
     }
 }
 
+/// Names a damaged scan may hold, beside those a file system gives.
+const ODD_NAMES: [&[u8]; 8] = [b"a", b"", b"a/b", b"ab", b"a b", b"/", b"b", b"a."];
+
+/// A scan of the entries `picks` name, each a file or a directory of one
+/// of [`ODD_NAMES`] in a directory made before it, the files of a size
+/// from a few; below a directory `x` of the root when `in_x`.
+fn odd_scan(picks: &[(u8, u8, bool, u8)], in_x: bool) -> (Arena, RollUp) {
+    let mut arena = Arena::new(Attrs::Basic);
+    arena.push(chain_entry(b"t", 0, Some(0), 0)).unwrap();
+    let mut dirs = vec![0u32];
+    if in_x {
+        arena.push(chain_entry(b"x", 0, Some(1), 0)).unwrap();
+        dirs = vec![1];
+    }
+    let mut next = dirs[0] + 1;
+    for &(parent, name, is_dir, size) in picks {
+        let parent = dirs[usize::from(parent) % dirs.len()];
+        let name = ODD_NAMES[usize::from(name) % ODD_NAMES.len()];
+        if is_dir {
+            arena
+                .push(chain_entry(name, parent, Some(next), 0))
+                .unwrap();
+            dirs.push(next);
+            next += 1;
+        } else {
+            let bytes = u64::from(size % 3 + 1) * 4096;
+            arena.push(chain_entry(name, parent, None, bytes)).unwrap();
+        }
+    }
+    let rollup = roll_up(&mut arena);
+    (arena, rollup)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// P5-SEC-19: under a limit, `diff` lists the changes the whole list
+    /// lists first, in its order, for scans of names only a damaged scan
+    /// holds (empty, holding a `/`, or twice in a directory), the old one
+    /// read below its directory `x` ([`Subtree`]), whose paths are cut from
+    /// the scan's, and the new one a scan of `x` alone: one path, whose
+    /// removed entries' paths are not the new scan's directories' joined
+    /// with their names.
+    #[test]
+    fn p5_sec_19_a_limits_diff_of_odd_names_lists_what_the_whole_list_lists_first(
+        old in prop::collection::vec((any::<u8>(), any::<u8>(), any::<bool>(), any::<u8>()), 0..16),
+        new in prop::collection::vec((any::<u8>(), any::<u8>(), any::<bool>(), any::<u8>()), 0..16),
+    ) {
+        let (old_arena, old_rollup) = odd_scan(&old, true);
+        let (new_arena, new_rollup) = odd_scan(&new, false);
+        let whole_old = ArenaView::new(&old_arena, &old_rollup, PathBuf::from(CHAIN_ROOT));
+        let old = Subtree::new(&whole_old, 1);
+        let new = ArenaView::new(&new_arena, &new_rollup, PathBuf::from(format!("{CHAIN_ROOT}/x")));
+        let q = DiffQuery { min_delta: 1, ..query() };
+        let (whole, _) = diff(&old, &new, &q);
+        let rows = |page: &Page<DiffEntry>| -> Vec<(Vec<u8>, &'static str)> {
+            page.entries.iter().map(|e| (e.path_bytes.clone(), e.change)).collect()
+        };
+        let all = rows(&whole);
+        for limit in 0..=all.len() + 1 {
+            let (page, _) = diff(&old, &new, &DiffQuery { limit: Some(limit), ..q.clone() });
+            prop_assert_eq!(&rows(&page)[..], &all[..limit.min(all.len())], "limit {}", limit);
+        }
+    }
+}
+
 /// P5-SEC-19: `diff --limit 5` of a chain of 100 directories against the
 /// same chain with 1,000 files added at its bottom, each larger than the
 /// one the walk found before it, reads no more names than with the files
@@ -429,7 +495,7 @@ fn p5_sec_19_diff_orders_tied_changes_by_a_name_each() {
         few.0
     );
     assert!(
-        many.1 <= few.1 + 12 * (files - 10),
+        many.1 <= few.1 + 6 * (files - 10),
         "{} entries over {files} changes, {} over 10",
         many.1,
         few.1
