@@ -1,13 +1,16 @@
-//! P5-WALK-10: `o` in the viewer the binary runs, on a saved scan that names
-//! a file as a folder (its root, or a folder below it), or spells its root
-//! so that `xdg-open` would read it as another path. The command lines `o`
-//! would start go through the test knob, which writes them to a file; none
-//! may hand that file to `xdg-open`, which would open it with its default
-//! application. On macOS the one line is `open -R`, which only reveals.
+//! P5-WALK-10: `o` in the viewer the binary runs. On a saved scan that names
+//! a file as a folder (its root, or a folder below it), the command lines
+//! `o` would start go through the test knob, which writes them to a file;
+//! none may hand that file to `xdg-open`, which would open it with its
+//! default application. Where the file manager does not answer, `o` starts
+//! the stand-ins on a `PATH` of their own: nothing follows the failed
+//! call, and the key line shows the folder's path. On macOS the one line is
+//! `open -R`, which only reveals.
 
 use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -181,6 +184,175 @@ fn p5_walk_10_a_saved_scan_naming_a_file_as_a_folder_below_its_root_never_has_it
     assert_eq!(log, shown_only(&jar.join("x.bin")));
     terminal.send(Key::Char('q')).unwrap();
     wait(&mut terminal, "exit=0");
+}
+
+/// What the key line starts with once the file manager did not show the
+/// selection: the folder's path follows.
+const NOT_SHOWN: &str = " not shown · folder ";
+
+/// A folder of stand-ins for the programs `o` may start (`dbus-send`,
+/// `xdg-open`, `open`), to be the only folder on the viewer's `PATH`, so
+/// that no real one starts. Each writes its name and arguments to `log`,
+/// one line, and exits with a failure, as `dbus-send` does where no file
+/// manager answers: no session bus, no owner of
+/// `org.freedesktop.FileManager1`, or an error reply.
+fn stand_ins(env: &TestEnv, log: &Path) -> PathBuf {
+    let bin = env.work_dir().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    for program in ["dbus-send", "xdg-open", "open"] {
+        let stand_in = bin.join(program);
+        fs::write(
+            &stand_in,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"${{0##*/}} $*\" >> '{}'\nexit 1\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    bin
+}
+
+/// `duscope view <tree>` in a 120×40 pseudo-terminal with `bin` alone on
+/// its `PATH` and no test knob: `o` starts what `bin` holds.
+fn viewer_on(env: &TestEnv, tree: &Path, bin: &Path) -> Terminal {
+    let script = format!(
+        "'{}' view '{}'; echo \"exit=$?\"",
+        duscope_bin().display(),
+        tree.display()
+    );
+    let mut terminal = Terminal::builder()
+        .size(120, 40)
+        .timeout(Duration::from_secs(60))
+        .env_clear()
+        .envs(env.vars())
+        .envs([("PATH", bin.as_os_str())])
+        .current_dir(env.work_dir())
+        .args(["-c", &script])
+        .spawn("/bin/sh")
+        .unwrap();
+    wait(&mut terminal, "treemap · ");
+    terminal
+}
+
+/// A folder `tree` holding one file, the selection when the viewer opens.
+fn tree_at(tree: &Path) -> PathBuf {
+    fs::create_dir_all(tree).unwrap();
+    let file = tree.join("setup.sh");
+    fs::write(&file, vec![b'x'; 64 * 1024]).unwrap();
+    file
+}
+
+/// Presses `o` and waits for the reveal to be over: the key line says the
+/// file manager did not show the selection, or an `xdg-open` started.
+/// Polled, as `press_o` polls: no screen change need come. The stand-ins'
+/// log, and the key line.
+fn press_o_unanswered(terminal: &mut Terminal, log: &Path) -> (String, String) {
+    terminal.send(Key::Char('o')).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let ran = fs::read_to_string(log).unwrap_or_default();
+        let key_line = terminal.screen().row_text(39).trim_end().to_owned();
+        if ran.contains("xdg-open") || key_line.starts_with(NOT_SHOWN) {
+            return (ran, key_line);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no answer: {ran:?}\n{}",
+            terminal.screen().text()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn quit(mut terminal: Terminal) {
+    terminal.send(Key::Char('q')).unwrap();
+    wait(&mut terminal, "exit=0");
+}
+
+#[test]
+fn p5_walk_10_where_the_file_manager_does_not_answer_nothing_else_is_started() {
+    // The call to the file manager fails. Nothing follows it: `xdg-open`
+    // opened the folder with the default handler of folders, which need not
+    // be a file manager, and a program on its way could read the folder's
+    // path as another path. The folder is a plain directory, which
+    // `xdg-open` was handed before.
+    let env = TestEnv::new();
+    let tree = fs::canonicalize(env.work_dir()).unwrap().join("tree");
+    let selection = tree_at(&tree);
+    let log = env.work_dir().join("ran");
+    let bin = stand_ins(&env, &log);
+    let mut terminal = viewer_on(&env, &tree, &bin);
+    let (ran, key_line) = press_o_unanswered(&mut terminal, &log);
+    assert!(!ran.contains("xdg-open"), "{ran}");
+    assert_eq!(ran, shown_only(&selection), "{key_line}");
+    quit(terminal);
+}
+
+#[test]
+fn p5_walk_10_where_the_file_manager_does_not_answer_the_key_line_shows_the_folder() {
+    // The person is at a terminal: the folder holding the selection is on
+    // the key line to copy, cut from the front where it is longer than the
+    // line, until the next key.
+    let env = TestEnv::new();
+    let tree = fs::canonicalize(env.work_dir()).unwrap().join("tree");
+    tree_at(&tree);
+    let log = env.work_dir().join("ran");
+    let bin = stand_ins(&env, &log);
+    let mut terminal = viewer_on(&env, &tree, &bin);
+    let (ran, key_line) = press_o_unanswered(&mut terminal, &log);
+    let shown = key_line
+        .strip_prefix(NOT_SHOWN)
+        .unwrap_or_else(|| panic!("{key_line}\n{ran}"));
+    let folder = tree.to_str().unwrap();
+    assert!(
+        shown == folder
+            || shown
+                .strip_prefix('…')
+                .is_some_and(|tail| tail.len() > 40 && folder.ends_with(tail)),
+        "{shown}"
+    );
+    terminal.send(Key::Char('x')).unwrap();
+    terminal
+        .wait_until(|screen| !screen.row_text(39).starts_with(NOT_SHOWN))
+        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().text()));
+    quit(terminal);
+}
+
+#[test]
+fn p5_walk_10_a_control_character_in_the_folder_reaches_the_key_line_as_its_escape() {
+    // The folder's name holds the escape sequence that sets the terminal's
+    // title, and a bell; its path is longer than the key line. The key line
+    // spells it as the viewer spells names, each control character as its
+    // escape, and cuts it from the front, so that its end shows.
+    let env = TestEnv::new();
+    let padding = "a-folder-name-long-enough-to-pass-the-end-of-the-key-line-".repeat(2);
+    let tree = fs::canonicalize(env.work_dir())
+        .unwrap()
+        .join(padding)
+        .join("odd\x1b]0;PWNED\x07name");
+    tree_at(&tree);
+    let log = env.work_dir().join("ran");
+    let bin = stand_ins(&env, &log);
+    let mut terminal = viewer_on(&env, &tree, &bin);
+    let (ran, key_line) = press_o_unanswered(&mut terminal, &log);
+    let shown = key_line
+        .strip_prefix(NOT_SHOWN)
+        .unwrap_or_else(|| panic!("{key_line}\n{ran}"));
+    let spelled = tree
+        .to_str()
+        .unwrap()
+        .replace('\x1b', "\\x1b")
+        .replace('\x07', "\\x07");
+    let tail = shown
+        .strip_prefix('…')
+        .unwrap_or_else(|| panic!("not cut: {shown}"));
+    assert!(tail.ends_with("/odd\\x1b]0;PWNED\\x07name"), "{shown}");
+    assert!(spelled.ends_with(tail), "{shown}");
+    let screen = terminal.screen();
+    assert!(!screen.title().contains("PWNED"), "{}", screen.title());
+    quit(terminal);
 }
 
 #[test]
