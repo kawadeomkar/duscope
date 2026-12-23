@@ -21,7 +21,7 @@ use std::path::Path;
 
 use crate::CoreError;
 use crate::envelope::{ByTypeEntry, Example, name_fields, path_fields};
-use crate::index::reader::name_fits;
+use crate::index::reader::{Nesting, Placed, dir_ids, name_fits};
 use crate::index::writer::LATER_LINK;
 use crate::rules::{Class, Classes, ext};
 
@@ -648,7 +648,8 @@ fn largest_by_class(
 /// The outermost directories under the root of a saved scan's view that a
 /// directory rule matches, as (first id, last id, class) in the view's ids,
 /// in id order, read from the view's range of `dirs` in pre-order as
-/// [`classify`] reads the tree; a rule matching a directory above the root
+/// [`classify`] reads the tree, each row held to where the rows before it
+/// place it ([`Nesting`]); a rule matching a directory above the root
 /// covers everything.
 fn rule_ranges(
     view: &(impl TreeView + ?Sized),
@@ -668,15 +669,27 @@ fn rule_ranges(
     // are the path; the buffers past them are kept for the next names.
     let mut components: Vec<Vec<u8>> = above_root.iter().map(|c| c.to_vec()).collect();
     let mut open: Vec<u32> = Vec::new();
-    let mut stmt = saved
-        .db()
-        .prepare("SELECT id, last_id, name FROM dirs WHERE id BETWEEN ?1 AND ?2 ORDER BY id")?;
+    let mut stmt = saved.db().prepare(
+        "SELECT id, last_id, name, parent_id, files_end FROM dirs \
+         WHERE id BETWEEN ?1 AND ?2 ORDER BY id",
+    )?;
     let mut rows = stmt.query([base, base.saturating_add(view_last)])?;
     let mut inside: Option<u32> = None;
+    // Each row held to its parent: one that a directory's `last_id` takes
+    // in but that is not under it would make its files the directory's.
+    let mut nesting = Nesting::dirs_only(base);
     while let Some(row) = rows.next()? {
         let row_id = row.get::<_, u32>(0)?;
+        let row_last = row.get::<_, u32>(1)?;
+        let (parent, files_end) = (row.get(3)?, row.get(4)?);
+        dir_ids(row_id, parent, files_end, row_last, saved.len())?;
+        nesting.hold(&Placed {
+            id: row_id,
+            parent,
+            dir: Some((files_end, row_last)),
+        })?;
         let id = row_id.saturating_sub(base);
-        let last = row.get::<_, u32>(1)?.saturating_sub(base);
+        let last = row_last.saturating_sub(base);
         while open.last().is_some_and(|&l| id > l) {
             open.pop();
         }
