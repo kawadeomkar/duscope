@@ -5,6 +5,7 @@
 mod clean;
 mod facts;
 mod marks;
+mod names;
 mod nav_eval;
 mod nav_redraw;
 mod output;

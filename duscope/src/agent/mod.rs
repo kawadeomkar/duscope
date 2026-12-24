@@ -26,7 +26,7 @@ use clap::CommandFactory;
 use duscope_core::envelope::{ERROR_CODES, SCHEMA_VERSION};
 
 use crate::cli::{AgentArgs, Cli, visible_verbs};
-use crate::out::emit_bytes;
+use crate::out::{emit_bytes, printable};
 use crate::verbs::{Exit, Failure};
 
 /// The briefing, with `{{verbs}}`, `{{exit_codes}}`, `{{error_codes}}` and
@@ -72,9 +72,11 @@ pub fn run(args: &AgentArgs) -> Result<(), Failure> {
         })?,
     };
     let written = write_skill(&base, args.force)?;
+    // The files written, for people: control characters in the folder's
+    // path shown as escapes (`\x1b`), as the tables show them.
     let mut listing = String::new();
     for path in written {
-        let _ = writeln!(listing, "{}", path.display());
+        let _ = writeln!(listing, "{}", printable(&path.display().to_string()));
     }
     emit_bytes(listing.as_bytes())
 }

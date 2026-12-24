@@ -1,0 +1,3 @@
+### Security
+
+- In the table format, the default at a terminal, the line under a table and `clean`'s line for each item that failed wrote the control characters of the file names they hold to the terminal as they were: the first directory `scans --check` found changed, the file `import` read, `scans`' index directory, and the item `clean` could not move or delete, or a path under it. A name in a scanned tree could so set the terminal's title, change its colours or clear its screen. These lines now show control characters as escapes (`\x1b`), as the table's rows do, and so do the paths `agent --skill` lists. (GHSA-2gcv-vfrf-q327)

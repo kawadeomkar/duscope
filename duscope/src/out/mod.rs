@@ -48,7 +48,7 @@ pub use units::{Units, iso8601, thousands};
 use crate::cli::TreemapWhen;
 use crate::verbs::{Exit, Failure};
 use format::{EnvVars, emit};
-use table::printable;
+pub use table::printable;
 
 /// A format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -792,12 +792,18 @@ impl Output {
                     let columns = ["action", "size", "frees", "path"];
                     write!(out, "{}", table::grid(&columns, &cells, self.color))?;
                 }
+                // The message names the item, or a path under it, again.
                 for item in items {
                     if let Some(error) = &item.error {
-                        writeln!(out, "failed: {}: {}", printable(&item.path), error.message)?;
+                        writeln!(
+                            out,
+                            "failed: {}: {}",
+                            printable(&item.path),
+                            printable(&error.message)
+                        )?;
                     }
                 }
-                writeln!(out, "{footer}")
+                under(out, "", footer)
             }),
         };
         self.footer(footer);
@@ -866,7 +872,7 @@ impl Output {
                     })
                     .collect();
                 let grid = table::grid(&columns, &cells, self.color);
-                self.sink(|out| writeln!(out, "{grid}{footer}"))
+                self.sink(|out| under(out, &grid, footer))
             }
         };
         self.footer(footer);
@@ -916,7 +922,7 @@ impl Output {
             }
             (Format::Table | Format::Treemap, _) => {
                 let table = table::table(&listing.entries, self.units, "allocated", self.color);
-                self.sink(|out| writeln!(out, "{table}{footer}"))
+                self.sink(|out| under(out, &table, footer))
             }
         };
         self.footer(footer);
@@ -994,7 +1000,7 @@ impl Output {
             (Format::Table | Format::Treemap, _) => {
                 let size_kind = envelope.scan.size_kind;
                 let table = table::table(&envelope.entries, self.units, size_kind, self.color);
-                self.sink(|out| writeln!(out, "{table}{footer}"))
+                self.sink(|out| under(out, &table, footer))
             }
         };
         self.footer(footer);
@@ -1265,6 +1271,14 @@ impl Output {
     }
 }
 
+/// Writes `table`, then `footer`, the one line for people under it, its
+/// control characters shown as escapes (`\x1b`) as the table's rows show
+/// them: a footer may name a path (the directory that changed first, the
+/// file imported, the index directory).
+fn under(out: &mut dyn Write, table: &str, footer: &str) -> std::io::Result<()> {
+    writeln!(out, "{table}{}", printable(footer))
+}
+
 /// The error envelope of `failure` as `--json` writes it, without the
 /// newline.
 pub fn error_json(failure: &Failure) -> String {
@@ -1439,5 +1453,19 @@ mod tests {
             reported(&table, true),
             (None, Some(failure.message.clone()))
         );
+    }
+
+    #[test]
+    fn p5_sec_15_the_line_under_a_table_shows_its_control_characters_escaped() {
+        // A table whose heading is bold, as `--color always` draws it.
+        let table = super::table::grid(&["size", "path"], &[vec!["1".into(), "a".into()]], true);
+        assert!(table.starts_with("\x1b[1m"), "{table:?}");
+        // ESC, an operating system command ended by BEL, and U+009B (CSI).
+        let footer = "first changed: /t/evil-\x1b[31mRED\x1b]0;PWNED\x07-\u{9b}2J-end";
+        let mut out = Vec::new();
+        super::under(&mut out, &table, footer).unwrap();
+        // The table keeps its own escape; the footer's show as `\xNN`.
+        let shown = "first changed: /t/evil-\\x1b[31mRED\\x1b]0;PWNED\\x07-\\x9b2J-end";
+        assert_eq!(String::from_utf8(out).unwrap(), format!("{table}{shown}\n"));
     }
 }

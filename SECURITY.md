@@ -752,9 +752,10 @@ A tree is anyone's: its names, links and sizes are input, as are the files of ot
 `import` reads.
 
 - **Names are bytes.** The index stores them as BLOBs. JSON carries invalid UTF-8 as a lossy
-  `name` and the bytes in base64 (`name_raw`). Output for people (tables, the treemap, and
-  messages and logs on stderr) shows control characters as escapes (`\x1b`), so a file name in
-  it cannot drive the terminal.
+  `name` and the bytes in base64 (`name_raw`). Output for people (every line of the table
+  format, the line under a table and `clean`'s line for each item that failed among them; the
+  files `agent --skill` lists; the treemap; and messages and logs on stderr) shows control
+  characters as escapes (`\x1b`), so a file name in it cannot drive the terminal.
   SVG output escapes names as XML. Names reach an agent as they are, in JSON: a client should
   read them as data, whatever they say.
 - **Links.** The scanner never follows symbolic links unless `--follow-symlinks` is given. It
