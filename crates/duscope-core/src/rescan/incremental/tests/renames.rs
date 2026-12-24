@@ -17,8 +17,8 @@ use duscope_walk::{Attrs, FsEventsError, FsEventsMark, WalkOptions, provider};
 
 use super::super::{FsEvents, path_moved};
 use super::{
-    Answer, Checks, Fallback, History, Index, MAX_AGE_NS, Stop, assert_same, file, full, merge,
-    meta, opts, plan, reporting, scan_mark, script, settled_ns, write,
+    Answer, Checks, Fallback, History, Index, MAX_AGE_NS, Stop, assert_same, file, full, full_with,
+    globs, merge, meta, opts, plan, reporting, scan_mark, script, settled_ns, write,
 };
 use crate::arena::Arena;
 use crate::rescan::{Baseline, ScanOptions, option_files};
@@ -446,6 +446,84 @@ fn p5_core_20_two_neighbours_on_the_path_both_moved_is_a_rename() {
     assert!(path_moved(&[1, 2], None).is_some());
 }
 
+/// What the plan's checks make of `index`, a scan of [`v1_tree`] the
+/// history reports nothing of since: `None` where it goes on.
+fn options_checked(index: &Index) -> Option<Fallback> {
+    let quiet = |under: &Path| Ok(reporting(under, &[]));
+    let history = script(&quiet);
+    let checks = Checks {
+        now_ns: settled_ns() + 3_600_000_000_000,
+        max_age_ns: MAX_AGE_NS,
+        tool_version: "0.0.0",
+        costs: None,
+    };
+    match plan(index, &checks, &history, &*provider(&opts()).unwrap()) {
+        Ok(_) => None,
+        Err(Stop::Fallback(reason, _)) => Some(reason),
+        Err(other) => panic!("{other:?}"),
+    }
+}
+
+/// A scan of [`v1_tree`] under `base` whose options name `excludes`,
+/// stamped as the scan read it.
+fn excluding(base: &Path, root: &Path, excludes: &Path) -> Index {
+    let mut options: ScanOptions = serde_json::from_str("{}").unwrap();
+    options.exclude_files = vec![excludes.to_str().unwrap().to_owned()];
+    let baseline = Baseline {
+        option_files: option_files(&options),
+        ..Baseline::default()
+    };
+    assert_eq!(baseline.option_files.len(), 1);
+    full(
+        root,
+        &base.join("index"),
+        "parent",
+        settled_ns(),
+        &options.to_json_with(&baseline),
+    )
+    .0
+}
+
+/// The file `--exclude-from` named, rewritten in place with other
+/// patterns and its modification time put back: the same file, by device
+/// and inode, whose status-change time moved.
+#[test]
+fn p5_core_20_an_option_file_rewritten_in_place_is_options_changed() {
+    let env = TestEnv::new();
+    let base = fs::canonicalize(env.tmp_dir()).unwrap();
+    let root = v1_tree(&base);
+    let excludes = base.join("excludes.txt");
+    fs::write(
+        &excludes, "*.tmp
+",
+    )
+    .unwrap();
+    let modified = fs::metadata(&excludes).unwrap().modified().unwrap();
+    let parent = excluding(&base, &root, &excludes);
+    assert_eq!(
+        options_checked(&parent),
+        None,
+        "the file as the scan read it"
+    );
+    std::thread::sleep(Duration::from_millis(20));
+    fs::write(
+        &excludes, "*.bin
+",
+    )
+    .unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&excludes)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert_eq!(
+        fs::metadata(&excludes).unwrap().modified().unwrap(),
+        modified
+    );
+    assert_eq!(options_checked(&parent), Some(Fallback::OptionsChanged));
+}
+
 /// The file `--exclude-from` named, replaced by an older one with
 /// other patterns (`mv`), passes no check that compares modification times.
 #[test]
@@ -464,40 +542,18 @@ fn p5_core_20_an_option_file_replaced_by_an_older_one_is_options_changed() {
         .unwrap()
         .set_modified(day_ago)
         .unwrap();
-    let mut options: ScanOptions = serde_json::from_str("{}").unwrap();
-    options.exclude_files = vec![excludes.to_str().unwrap().to_owned()];
-    let baseline = Baseline {
-        option_files: option_files(&options),
-        ..Baseline::default()
-    };
-    assert_eq!(baseline.option_files.len(), 1);
-    let (parent, _) = full(
-        &root,
-        &base.join("index"),
-        "parent",
-        settled_ns(),
-        &options.to_json_with(&baseline),
+    let parent = excluding(&base, &root, &excludes);
+    assert_eq!(
+        options_checked(&parent),
+        None,
+        "the file as the scan read it"
     );
-    let quiet = |under: &Path| Ok(reporting(under, &[]));
-    let history = script(&quiet);
-    let checked = |index: &Index| {
-        let checks = Checks {
-            now_ns: settled_ns() + 3_600_000_000_000,
-            max_age_ns: MAX_AGE_NS,
-            tool_version: "0.0.0",
-            costs: None,
-        };
-        match plan(index, &checks, &history, &*provider(&opts()).unwrap()) {
-            Ok(_) => None,
-            Err(Stop::Fallback(reason, _)) => Some(reason),
-            Err(other) => panic!("{other:?}"),
-        }
-    };
-    assert_eq!(checked(&parent), None, "the file as the scan read it");
     fs::rename(&older, &excludes).unwrap();
-    assert_eq!(checked(&parent), Some(Fallback::OptionsChanged));
+    assert_eq!(options_checked(&parent), Some(Fallback::OptionsChanged));
     // A scan that recorded no stamp for a file its options name cannot
     // tell it unchanged.
+    let mut options: ScanOptions = serde_json::from_str("{}").unwrap();
+    options.exclude_files = vec![excludes.to_str().unwrap().to_owned()];
     let (unstamped, _) = full(
         &root,
         &base.join("index"),
@@ -505,7 +561,7 @@ fn p5_core_20_an_option_file_replaced_by_an_older_one_is_options_changed() {
         settled_ns(),
         &options.to_json(),
     );
-    assert_eq!(checked(&unstamped), Some(Fallback::OptionsChanged));
+    assert_eq!(options_checked(&unstamped), Some(Fallback::OptionsChanged));
 }
 
 /// A chain of incremental rescans, each younger than `--max-age`,
@@ -590,6 +646,63 @@ fn p5_core_20_a_rescan_that_reads_the_whole_tree_is_a_full_read() {
     // (`p5_core_20_max_age_bounds_the_time_since_the_last_full_read`).
     assert_eq!(crate::rescan::baseline(&merged).full_read_started_at, None);
     assert_eq!(merged.meta().started_at, now);
+}
+
+/// A rescan that read the whole tree counts what the excludes left out as
+/// its walk counted it: a file left out since the scan with the rest.
+#[test]
+fn p5_core_20_a_rescan_that_reads_the_whole_tree_counts_the_excluded_as_it_walked() {
+    let env = TestEnv::new();
+    let base = fs::canonicalize(env.tmp_dir()).unwrap();
+    let root = v1_tree(&base);
+    file(&root.join("keep/a/left.log"), 10);
+    let walk = WalkOptions {
+        excludes: globs(&["*.log"]),
+        ..opts()
+    };
+    let started = settled_ns();
+    let options = recorded(&Baseline {
+        path_ctimes: ctimes_up_to(&root, &base),
+        ..Baseline::default()
+    });
+    let (parent, saved) = full_with(
+        &walk,
+        &root,
+        &base.join("index"),
+        "parent",
+        started,
+        &options,
+    );
+    assert_eq!(saved.excluded, 1);
+    file(&root.join("pad/p007/later.log"), 10);
+    std::thread::sleep(Duration::from_millis(20));
+    fs::rename(base.join("up"), base.join("up2")).unwrap();
+    fs::rename(base.join("up2"), base.join("up")).unwrap();
+    let above = |under: &Path| {
+        Ok(Replay {
+            ancestors_changed: true,
+            ..reporting(under, &["pad/p007"])
+        })
+    };
+    let history = Pathed {
+        script: script(&above),
+        top: base.clone(),
+    };
+    let (merged, read) = rescanned_by(
+        &walk,
+        &parent,
+        &root,
+        &base.join("m"),
+        &history,
+        started + DAY,
+        || {},
+    )
+    .unwrap();
+    let (fresh, walked) = full_with(&walk, &root, &base.join("fresh"), "fresh", started, "{}");
+    assert_eq!(read, walked.dirs, "every directory read");
+    assert_same(&merged, &fresh);
+    assert_eq!(walked.excluded, 2);
+    assert_eq!(merged.meta().excluded_count, walked.excluded);
 }
 
 /// With whole-second times (HFS+), a directory put in another's
