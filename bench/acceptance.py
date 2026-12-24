@@ -53,7 +53,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import compare
@@ -156,7 +156,7 @@ class Verdict:
     target: Target
     tree: str
     value: Optional[float]
-    status: str  # met | MISSED | not measured
+    status: str  # met | MISSED | not measured | VOID
     note: str = ""
 
 
@@ -330,10 +330,30 @@ def _nightly(target: Target, tree: str, chosen: str, note: str, run_value: float
     return Verdict(target, tree, round(median, 9), "met" if median <= target.limit else "MISSED", text)
 
 
+# The status of a figure from a file that is not the acceptance run (`void`):
+# shown, neither met nor missed.
+VOID = "not the acceptance run"
+
+
 def verdicts(docs: Dict[str, Optional[dict]], nightlies: Optional["Nightlies"] = None) -> List[Verdict]:
     """Every target on every tree it names, from each platform's file (None
-    when there is none), Linux's goal 1 on the nightlies when given."""
-    return [judge_one(t, tree, docs.get(t.platform), nightlies) for t in TARGETS for tree in t.trees]
+    when there is none), Linux's goal 1 on the nightlies when given; a figure
+    from a void file is VOID."""
+    found = []
+    for t in TARGETS:
+        voided = bool(void(docs.get(t.platform)))
+        for tree in t.trees:
+            v = judge_one(t, tree, docs.get(t.platform), nightlies)
+            found.append(replace(v, status=VOID) if voided and v.status in ("met", "MISSED") else v)
+    return found
+
+
+def alone(docs: Dict[str, Optional[dict]], nightlies: Optional["Nightlies"]) -> Optional[str]:
+    """What the judge says when Linux's goal 1 is judged on the run alone."""
+    if docs.get("linux") is None or nightlies is not None or void(docs.get("linux")):
+        return None
+    return (f"goal 1 judged on this run alone: no {NIGHTLIES}/ beside the files, and Gate 5 judges it on "
+            f"the median of the quiet Linux nightlies (bench/README.md, \"Judging it\")")
 
 
 def void(doc: Optional[dict]) -> List[str]:
@@ -517,6 +537,8 @@ def report(
         lines += [f"  note: {n}" for n in void(doc)]
         if plat == "linux" and nightlies is not None:
             lines += nightly_lines(nightlies)
+        if plat == "linux" and alone(docs, nightlies):
+            lines.append(f"  note: {alone(docs, nightlies)}")
     found = [v for v in verdicts(docs, nightlies) if v.target.platform in platforms]
     current = None
     for v in found:
@@ -532,10 +554,11 @@ def report(
     if share is not None:
         lines.append(f"goal 2: the write's share of a cold T2 scan on Linux, recorded and no target (DEV-108): {share:.3f}")
     voided = {plat: void(docs.get(plat)) for plat in platforms}
-    met = sum(v.status == "met" and not voided[v.target.platform] for v in found)
+    met = sum(v.status == "met" for v in found)
     missed = sum(v.status == "MISSED" for v in found)
     unmeasured = sum(v.status == "not measured" for v in found)
-    last = f"{met} of {len(found)} targets met, {missed} missed, {unmeasured} not measured"
+    off = sum(v.status == VOID for v in found)
+    last = f"{met} of {len(found)} targets met, {missed} missed, {unmeasured} not measured" + (f", {off} {VOID}" if off else "")
     for plat, why in voided.items():
         if why:
             last += f"; {plat}: not the acceptance run, so none of its targets is met ({'; '.join(why)})"
@@ -560,7 +583,7 @@ def _cell(v: Verdict) -> str:
     if v.value is None:
         return "not measured"
     unit = " µs" if not v.target.against else "×"
-    return f"{v.value:.2f}{unit} {'met' if v.status == 'met' else '**missed**'}"
+    return f"{v.value:.2f}{unit} {'met' if v.status == 'met' else VOID if v.status == VOID else '**missed**'}"
 
 
 def _md(text: object) -> str:
@@ -591,6 +614,7 @@ def summary(docs: Dict[str, Optional[dict]], names: Dict[str, str], nightlies: O
         version = (doc.get("duscope") or {}).get("version")
         out.append(f"| {plat} | `{names[plat]}` | {doc.get('date')} | {_md(machine)} | {version} at `{commit}` |")
     notes = [f"{plat}: {n}" for plat in PLATFORMS for n in void(docs.get(plat))]
+    notes += [f"linux: {alone(docs, nightlies)}"] if alone(docs, nightlies) else []
     if notes:
         out += ["", *[f"- {n}" for n in notes]]
     if nightlies is not None and docs.get("linux") is not None:
@@ -645,7 +669,7 @@ def summary(docs: Dict[str, Optional[dict]], names: Dict[str, str], nightlies: O
                 reasons.setdefault((plat, str(t["reason"])), []).append(str(t.get("name")))
     if reasons:
         out += ["", *[f"- {plat} {', '.join(names_)}: {_md(reason)}" for (plat, reason), names_ in reasons.items()]]
-    met = sum(v.status == "met" and not void(docs.get(v.target.platform)) for v in found)
+    met = sum(v.status == "met" for v in found)
     out += ["", f"{met} of {len(found)} targets met.", ""]
     return "\n".join(out)
 

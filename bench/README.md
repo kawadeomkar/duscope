@@ -770,7 +770,8 @@ rounds of its own, and the line says what (`against fdu, the faster`; `diskus at
 fastest of its default, -j 10 and -j 20`): taking the largest of the ratios instead would read
 each ratio's noise as the choice, high every time. A file whose run failed somewhere
 (`failures`) or was not measured as the targets name it (a scaled run, Linux trees off ext4,
-macOS trees off APFS or a Mac off Apple silicon) meets no target, and the judge says why.
+macOS trees off APFS or a Mac off Apple silicon) meets no target, and the judge says why: each of
+its figures reads `not the acceptance run`, neither met nor missed, and the count says how many.
 
 Linux's goal 1 is judged on the nightlies (plan/SPEC.md, Gate 5 → 1.0): with a directory
 `nightlies/` beside the files (`results/1.0/nightlies/`: a checkout of `bench-results`, or a copy
@@ -786,6 +787,7 @@ scan fell between 13.2% and 20.9% over that bound. Fewer than three quiet nights
 nothing, and so does a `pick` that chose diskus at a count the nightlies do not time (they run its
 default alone). The judge lists every nightly it read, quiet or noisy, by its file name and run,
 and the commit when the directory is a checkout of `bench-results`: what Gate 5's line cites.
+Without `nightlies/`, Linux's goal 1 is judged on the run alone, and a note says so.
 Goal 2's other half, that the write starts only after the treemap or
 JSON is out, is no number: `p2_idx_02_the_write_starts_after_the_output` holds it on every
 platform. The write's share of a cold scan is printed and holds no target (DEV-108). A missed
