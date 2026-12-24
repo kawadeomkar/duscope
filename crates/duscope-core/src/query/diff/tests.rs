@@ -11,7 +11,7 @@ use crate::arena::Arena;
 use crate::envelope::{DiffEntry, DiffTotals};
 use crate::query::tests::{
     BROOM, Beside, CHAIN_ROOT, DEEP, DEEP_GROWTH, NamesRead, broom_tree, chain_entry, chains,
-    grown, in_a_child, measurable, measuring, opened,
+    grown, in_a_child, measurable, measuring, opened, written,
 };
 use crate::query::{ArenaView, Page, SizeKind, Subtree};
 use crate::rollup::{RollUp, roll_up};
@@ -250,6 +250,87 @@ fn p5_sec_19_diff_in_a_child_process() {
     eprintln!("diff raised the peak by {grew} bytes");
     assert!(grew < DEEP_GROWTH, "diff raised the peak by {grew} bytes");
 }
+
+/// A saved scan, written under `scans` as `which`, of 100 directories
+/// `d000`, … below [`CHAIN_ROOT`], each of `files` files of 4 KiB,
+/// `f00000`, ….
+fn wide(scans: &std::path::Path, which: &str, files: u32) {
+    let mut events = vec![chain_entry(b"t", 0, Some(0), 0)];
+    for dir in 0..100 {
+        events.push(chain_entry(
+            format!("d{dir:03}").as_bytes(),
+            0,
+            Some(dir + 1),
+            0,
+        ));
+        for file in 0..files {
+            let name = format!("f{file:05}");
+            events.push(chain_entry(name.as_bytes(), dir + 1, None, 4096));
+        }
+    }
+    written(&scans.join(which), events);
+}
+
+/// The files in each directory of the [`wide`] scan the child below
+/// reads: 100,000 files in all.
+const WIDE: u32 = 1_000;
+
+/// P5-SEC-19: `diff` with no limit, of a scan of 100 empty directories
+/// and one of 100,000 files of one size in them, holds each change and
+/// its path, as many as it lists, and nothing to rank them by: each
+/// change listed takes its 48 bytes, the 16 of its path's place, its
+/// path's bytes, and its row. Measured from outside, in a child process,
+/// it raised the peak by 43.4 to 44.8 MiB in three debug runs on macOS;
+/// ranking the changes as a limit does, which holds each one's key and
+/// place in the ranking beside it, raised it by 57.9 to 59.7 MiB.
+#[test]
+fn p5_sec_19_diff_with_no_limit_holds_each_change_and_its_path() {
+    if !measurable() {
+        return;
+    }
+    let env = TestEnv::new();
+    let scans = env.tmp_dir().join("scans");
+    wide(&scans, "warm-old", 0);
+    wide(&scans, "warm-new", 2);
+    wide(&scans, "old", 0);
+    wide(&scans, "new", WIDE);
+    in_a_child(
+        &env,
+        "query::diff::tests::p5_sec_19_diff_of_wide_ties_in_a_child_process",
+        &scans,
+    );
+}
+
+#[test]
+#[ignore = "run in a child process by p5_sec_19_diff_with_no_limit_holds_each_change_and_its_path"]
+fn p5_sec_19_diff_of_wide_ties_in_a_child_process() {
+    let Some(scans) =
+        measuring("query::diff::tests::p5_sec_19_diff_of_wide_ties_in_a_child_process")
+    else {
+        return;
+    };
+    let q = DiffQuery {
+        min_delta: 0,
+        ..query()
+    };
+    diff(&opened(&scans, "warm-old"), &opened(&scans, "warm-new"), &q);
+    let (old, new) = (opened(&scans, "old"), opened(&scans, "new"));
+    let ((page, totals), grew) = grown(|| diff(&old, &new, &q));
+    let files = u64::from(WIDE) * 100;
+    assert_eq!(totals.added_count, files);
+    assert_eq!(page.total_count, files);
+    assert_eq!(page.entries.len(), usize::try_from(files).unwrap());
+    // Changes of one size, by path.
+    assert_eq!(page.entries[0].path, format!("{CHAIN_ROOT}/d000/f00000"));
+    assert_eq!(page.entries[1].path, format!("{CHAIN_ROOT}/d000/f00001"));
+    assert_eq!(page.entries[1000].path, format!("{CHAIN_ROOT}/d001/f00000"));
+    eprintln!("diff raised the peak by {grew} bytes");
+    assert!(grew < WIDE_GROWTH, "diff raised the peak by {grew} bytes");
+}
+
+/// The most [`p5_sec_19_diff_of_wide_ties_in_a_child_process`] may raise
+/// its peak by: between what it holds and what a ranking would.
+const WIDE_GROWTH: u64 = 52 << 20;
 
 /// A tree of the paths `picks` name under `root`, each a file under up to
 /// three directories whose names sort apart once a `/` follows them, of a
