@@ -250,7 +250,7 @@ class Compare(unittest.TestCase):
 
 
 class Drift(unittest.TestCase):
-    """P5-BENCH-09: a slowdown in steps each within the tolerance of the
+    """P5-BENCH-09a: a slowdown in steps each within the tolerance of the
     rolling baseline is caught against the oldest results, only results of
     the current file's kind are baselines, and the nightly's publish job
     compares every tree with warnings."""
