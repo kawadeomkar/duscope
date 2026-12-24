@@ -202,7 +202,7 @@ fn indexes(len: usize) -> impl Iterator<Item = u32> {
 /// Its time is linear in the entries, beside the sorts of the links and of
 /// the clone members: the bytes leaving the totals are summed at each
 /// entry's directory and carried up in one pass over the directories
-/// ([`Takeout`]), and a mark climbs from an entry only to the first
+/// (`Takeout`), and a mark climbs from an entry only to the first
 /// directory that holds it. Walking from each entry to the root took the
 /// entries times their depth: 268 million steps for 65,536 links of one
 /// inode below 4,096 directories.
