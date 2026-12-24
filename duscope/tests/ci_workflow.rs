@@ -141,6 +141,41 @@ fn read(relative: &str) -> String {
     fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
+/// The event whose checks branch protection reads.
+const PULL_REQUEST: &str = "pull_request";
+
+/// The entry of a job's matrix that adds its macos-26 leg on the schedule
+/// alone (P5-CI-01): on any other event it is the macos-15 leg again, which
+/// adds no job.
+const SCHEDULE_ADDS_MACOS_26: &str =
+    "- os: ${{ github.event_name == 'schedule' && 'macos-26' || 'macos-15' }}";
+
+/// The jobs whose macOS leg the schedule runs on macos-26 too (P5-CI-01).
+/// bench-regression has none: its baselines are the results of pushes to
+/// main on its own runner label, and no push runs macos-26.
+const SCHEDULE_MACOS_26_JOBS: &[&str] = &["checks", "platform", "pixels", "mcp-conformance", "size"];
+
+/// The parts of the one expression ci.yml puts in a matrix,
+/// `${{ github.event_name == 'E' && 'A' || 'B' }}`: A on the event E, B on
+/// any other.
+fn event_choice(value: &str) -> Option<(&str, &str, &str)> {
+    let inner = value
+        .strip_prefix("${{ github.event_name == '")?
+        .strip_suffix("' }}")?;
+    let (event, rest) = inner.split_once("' && '")?;
+    let (then, otherwise) = rest.split_once("' || '")?;
+    Some((event, then, otherwise))
+}
+
+/// A matrix value as GitHub reads it on `event`.
+fn on_event(value: &str, event: &str) -> String {
+    match event_choice(value) {
+        Some((when, then, _)) if when == event => then.to_owned(),
+        Some((_, _, otherwise)) => otherwise.to_owned(),
+        None => value.to_owned(),
+    }
+}
+
 struct Job {
     id: String,
     lines: Vec<String>,
@@ -148,7 +183,8 @@ struct Job {
 
 impl Job {
     /// The `(key, value)` pairs of the job's `strategy.matrix`, from both the
-    /// `key: [a, b]` and the `include: - key: value` forms.
+    /// `key: [a, b]` and the `include: - key: value` forms; a value that
+    /// depends on the event gives a pair for each of its values.
     fn matrix(&self) -> Vec<(String, String)> {
         let mut pairs = Vec::new();
         let mut indent = None;
@@ -167,7 +203,11 @@ impl Job {
                     let value = value.split(" #").next().unwrap_or_default().trim();
                     for value in value.trim_matches(['[', ']']).split(',') {
                         let value = value.trim();
-                        if !value.is_empty() {
+                        let values = match event_choice(value) {
+                            Some((_, then, otherwise)) => vec![then, otherwise],
+                            None => vec![value],
+                        };
+                        for value in values.into_iter().filter(|v| !v.is_empty()) {
                             pairs.push((key.trim().to_owned(), value.to_owned()));
                         }
                     }
@@ -179,11 +219,17 @@ impl Job {
         pairs
     }
 
-    /// The combinations of the job's `strategy.matrix`: the cross product of
-    /// its `key: [a, b]` lists, with its `include:` entries (`- key: value`
-    /// with the entry's other keys below) expanded as GitHub does; one empty
-    /// combination without a matrix. Values lose their quotes.
+    /// The combinations of the job's `strategy.matrix` on a pull request.
     fn combinations(&self) -> Vec<BTreeMap<String, String>> {
+        self.combinations_on(PULL_REQUEST)
+    }
+
+    /// The combinations of the job's `strategy.matrix` on `event`: the cross
+    /// product of its `key: [a, b]` lists, with its `include:` entries
+    /// (`- key: value` with the entry's other keys below) expanded as GitHub
+    /// does; one empty combination without a matrix. Values lose their
+    /// quotes, and a value that depends on the event is its value on `event`.
+    fn combinations_on(&self, event: &str) -> Vec<BTreeMap<String, String>> {
         let mut lists: Vec<(String, Vec<String>)> = Vec::new();
         let mut include: Vec<BTreeMap<String, String>> = Vec::new();
         let mut matrix_depth = None;
@@ -215,14 +261,14 @@ impl Job {
                     if entry.starts_with("- ") {
                         include.push(BTreeMap::new());
                     }
-                    let value = value.trim_matches('"').to_owned();
+                    let value = on_event(value.trim_matches('"'), event);
                     include.last_mut().unwrap().insert(key, value);
                 }
                 _ => {
                     let values = value
                         .trim_matches(['[', ']'])
                         .split(',')
-                        .map(|v| v.trim().trim_matches('"').to_owned())
+                        .map(|v| on_event(v.trim().trim_matches('"'), event))
                         .filter(|v| !v.is_empty())
                         .collect();
                     lists.push((key, values));
@@ -267,11 +313,16 @@ impl Job {
         combinations
     }
 
-    /// The check names the job reports: its `name:` with each
+    /// The check names the job reports on a pull request.
+    fn check_names(&self) -> Vec<String> {
+        self.check_names_on(PULL_REQUEST)
+    }
+
+    /// The check names the job reports on `event`: its `name:` with each
     /// `${{ matrix.<key> }}` filled in, once per matrix combination. A job
     /// without a name and without a matrix reports its id.
-    fn check_names(&self) -> Vec<String> {
-        let combinations = self.combinations();
+    fn check_names_on(&self, event: &str) -> Vec<String> {
+        let combinations = self.combinations_on(event);
         let template = match job_key(self, "name") {
             Some(name) => name.to_owned(),
             None if combinations.len() == 1 && combinations[0].is_empty() => self.id.clone(),
@@ -1307,4 +1358,131 @@ fn p5_test_01_coverage_runs_nightly_on_hosted_runners_and_is_no_check() {
         ),
         "{SETTINGS} does not say the coverage job is no check"
     );
+}
+
+/// The runner `job` starts on `event`, one for each matrix combination.
+fn runners_on(job: &Job, event: &str) -> Vec<String> {
+    let runs_on =
+        job_key(job, "runs-on").unwrap_or_else(|| panic!("job `{}` has no runs-on", job.id));
+    job.combinations_on(event)
+        .into_iter()
+        .map(|combination| match runs_on {
+            "${{ matrix.os }}" => combination["os"].clone(),
+            runner => runner.to_owned(),
+        })
+        .collect()
+}
+
+/// P5-CI-01: GitHub's macos-26 runners are short, and a required check that
+/// no runner takes holds up every merge. No job a pull request or a push
+/// runs is on macos-26: the required macOS checks run on macos-15, and the
+/// size comment names that runner.
+#[test]
+fn p5_ci_01_pull_requests_and_pushes_run_nothing_on_macos_26() {
+    let jobs = jobs(&read(WORKFLOW));
+    for event in [PULL_REQUEST, "push"] {
+        for job in &jobs {
+            let runners = runners_on(job, event);
+            assert!(
+                !runners.iter().any(|runner| runner == "macos-26"),
+                "job `{}` runs on macos-26 on a {event}: {runners:?}",
+                job.id
+            );
+        }
+    }
+    let macos: Vec<&str> = REQUIRED_CHECKS
+        .iter()
+        .copied()
+        .filter(|check| check.contains("(macos-"))
+        .collect();
+    assert_eq!(
+        macos,
+        [
+            "checks (macos-15)",
+            "platform (macos-15)",
+            "bench-regression (macos-15)",
+            "mcp-conformance (macos-15)",
+            "size (macos-15)",
+            "pixels (macos-15)",
+        ]
+    );
+    let size_comment = jobs.iter().find(|job| job.id == "size-comment").unwrap();
+    let script = step_script(size_comment, "Post or update the size comment");
+    assert!(
+        script.contains("| macos-15 | ${MACOS:-not reported} |"),
+        "{script}"
+    );
+}
+
+/// P5-CI-01: the schedule still runs the macOS jobs on macos-26, the newest
+/// macOS, as one more leg of each but bench-regression, and none of those
+/// legs is a required check. The schedule runs every leg a pull request runs
+/// too, since the seven green days are judged on its run, and no leg twice.
+#[test]
+fn p5_ci_01_the_schedule_adds_macos_26_legs_that_no_merge_waits_for() {
+    let jobs = jobs(&read(WORKFLOW));
+    let mut added = BTreeSet::new();
+    for job in &jobs {
+        let on_pull_request = job.check_names_on(PULL_REQUEST);
+        let on_schedule = job.check_names_on("schedule");
+        for names in [&on_pull_request, &on_schedule] {
+            let distinct: BTreeSet<&String> = names.iter().collect();
+            assert_eq!(
+                distinct.len(),
+                names.len(),
+                "job `{}` runs a leg twice: {names:?}",
+                job.id
+            );
+        }
+        for name in &on_pull_request {
+            assert!(on_schedule.contains(name), "the schedule does not run {name}");
+        }
+        added.extend(
+            on_schedule
+                .into_iter()
+                .filter(|name| !on_pull_request.contains(name)),
+        );
+        let listed = SCHEDULE_MACOS_26_JOBS.contains(&job.id.as_str());
+        let entries = job
+            .lines
+            .iter()
+            .filter(|line| line.trim() == SCHEDULE_ADDS_MACOS_26)
+            .count();
+        assert_eq!(entries, usize::from(listed), "job `{}`", job.id);
+        assert_eq!(
+            runners_on(job, "schedule").contains(&"macos-26".to_owned()),
+            listed,
+            "job `{}`",
+            job.id
+        );
+    }
+    let expected: BTreeSet<String> = SCHEDULE_MACOS_26_JOBS
+        .iter()
+        .map(|id| format!("{id} (macos-26)"))
+        .collect();
+    assert_eq!(added, expected);
+    for name in &added {
+        assert!(
+            !REQUIRED_CHECKS.contains(&name.as_str()),
+            "{name} is a required check"
+        );
+    }
+}
+
+/// P5-CI-01: outside comments, ci.yml names macos-26 only in the schedule's
+/// entries (and in intel-mac's macos-26-intel), so no artifact, timeout or
+/// table of the jobs pull requests run still names it.
+#[test]
+fn p5_ci_01_only_the_schedules_entries_name_macos_26() {
+    for (n, line) in read(WORKFLOW).lines().enumerate() {
+        let code = line.trim();
+        if code.starts_with('#') || !code.contains("macos-26") {
+            continue;
+        }
+        assert!(
+            code == SCHEDULE_ADDS_MACOS_26 || code == "runs-on: macos-26-intel",
+            "ci.yml:{}: {code}",
+            n + 1
+        );
+    }
 }
