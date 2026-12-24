@@ -704,3 +704,99 @@ fn p5_sec_19_diff_orders_tied_changes_by_a_name_each() {
         all.0
     );
 }
+
+/// The levels of [`zigzag_added`]'s chain.
+const ZIGZAG: usize = 400;
+
+/// Two scans of a chain of [`ZIGZAG`] directories of one-byte names below
+/// [`CHAIN_ROOT`]: the old one bare, the new one with a file `g` added in
+/// each of them, whose size ranks the directories by depth in zigzag order,
+/// the deepest first, then the shallowest, then the second deepest, …; and
+/// the depths of the files, in that order.
+fn zigzag_added() -> (MemProvider, MemProvider, Vec<usize>) {
+    let levels = ZIGZAG;
+    let chain = vec!["d"; levels].join("/");
+    let mut old = MemProvider::new(CHAIN_ROOT);
+    let mut new = MemProvider::new(CHAIN_ROOT);
+    old.dir(&chain);
+    new.dir(&chain);
+    let depths: Vec<usize> = (0..levels)
+        .map(|rank| {
+            if rank % 2 == 0 {
+                levels - rank / 2
+            } else {
+                1 + rank / 2
+            }
+        })
+        .collect();
+    for (rank, &depth) in depths.iter().enumerate() {
+        let dir = vec!["d"; depth].join("/");
+        new.file(format!("{dir}/g"), (levels - rank) as u64 * 4096);
+    }
+    (old, new, depths)
+}
+
+/// P5-SEC-19: `diff` of a chain of 400 directories against the same chain
+/// with a file added in each, whose sizes rank them in zigzag order (the
+/// deepest, the shallowest, the second deepest, …), both ways (`added` and
+/// `removed`), with no limit and `--limit 100`, spells the paths it lists
+/// in the order of the scans, not of the ranking: beyond what it reads
+/// with nothing to list, at most a name and an entry for each directory on
+/// the paths listed and three of each for each row. With no limit it
+/// builds them in the order the walk found the changes; each path spelled
+/// from the one listed before it in the ranking's order would climb about
+/// half the chain: 80,000 names and entries.
+#[test]
+fn p5_sec_19_diff_spells_the_paths_it_lists_in_the_scans_order() {
+    let (bare, added, depths) = zigzag_added();
+    let (bare_arena, bare_rollup) = scan(&bare);
+    let (added_arena, added_rollup) = scan(&added);
+    let bare = ArenaView::new(&bare_arena, &bare_rollup, PathBuf::from(CHAIN_ROOT));
+    let added = ArenaView::new(&added_arena, &added_rollup, PathBuf::from(CHAIN_ROOT));
+    let (bare, added) = (NamesRead::new(&bare), NamesRead::new(&added));
+    for (forward, change) in [(true, "added"), (false, "removed")] {
+        let (old, new) = if forward {
+            (&bare, &added)
+        } else {
+            (&added, &bare)
+        };
+        let reads = || bare.take_reads() + added.take_reads();
+        for limit in [None, Some(100)] {
+            let q = |limit| DiffQuery {
+                min_delta: 0,
+                limit,
+                ..query()
+            };
+            diff(old, new, &q(Some(0)));
+            let nothing = reads();
+            let (page, totals) = diff(old, new, &q(limit));
+            let read = reads() - nothing;
+            let listed = limit.unwrap_or(ZIGZAG);
+            let depths = &depths[..listed];
+            // The directories on the paths listed: the chain down to the
+            // deepest file listed.
+            let dirs = depths.iter().max().copied().unwrap_or(0);
+            eprintln!(
+                "{change} limit={limit:?}: {read} reads beyond {nothing}, {dirs} directories"
+            );
+            assert_eq!(totals.added_count + totals.removed_count, ZIGZAG as u64);
+            let rows: Vec<(&str, String)> = page
+                .entries
+                .iter()
+                .map(|e| (e.change, e.path.clone()))
+                .collect();
+            let expected: Vec<(&str, String)> = depths
+                .iter()
+                .map(|&d| (change, format!("{CHAIN_ROOT}{}/g", "/d".repeat(d))))
+                .collect();
+            assert_eq!(rows, expected, "{change} limit={limit:?}");
+            // A row reads its own name and entry to be built, and again to
+            // spell its path, with one of each to spare.
+            let bound = 2 * dirs + 6 * listed;
+            assert!(
+                read <= bound,
+                "{change} limit={limit:?}: {read} reads, more than {bound}"
+            );
+        }
+    }
+}
