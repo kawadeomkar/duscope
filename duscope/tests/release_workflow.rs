@@ -1014,10 +1014,9 @@ impl Sandbox {
                 "# Changelog\n\n## [0.0.1] - 2026-10-25\n\n### Added\n\n- A probe.\n",
             );
             for (n, step) in steps.iter().enumerate() {
-                let fragment: String = sections
-                    .iter()
-                    .map(|section| format!("### {section}\n\n- {section}, in {step}.\n\n"))
-                    .collect();
+                let fragment = sections.iter().fold(String::new(), |text, section| {
+                    text + &format!("### {section}\n\n- {section}, in {step}.\n\n")
+                });
                 write(&format!("changelog.d/P9-X-{n:02}.md"), &fragment);
                 let out = Command::new(python())
                     .arg(root().join("scripts/changelog.py"))
@@ -1047,6 +1046,36 @@ impl Sandbox {
         self.git(work, &["commit", "-q", "-m", "A release"]);
     }
 
+    /// Writes what the `gh` stub answers for `release`: the releases in two
+    /// pages, as `gh api --paginate` prints them (an older release and one
+    /// under a tag that names no version first), and the open issues
+    /// labelled fuzz.
+    fn answer_for(&self, release: Release) {
+        let newer = |draft: bool, prerelease: bool| {
+            format!(r#"[{{"tag_name": "v0.1.0", "draft": {draft}, "prerelease": {prerelease}}}]"#)
+        };
+        let page = match release {
+            Release::Superseded => newer(false, false),
+            Release::Newer(Newer::Draft) => newer(true, false),
+            Release::Newer(Newer::Pulled) => newer(false, true),
+            _ => "[]".to_owned(),
+        };
+        fs::write(
+            self.dir.join("releases.json"),
+            format!(
+                "[{{\"tag_name\": \"v0.0.0\", \"draft\": false, \"prerelease\": false}}, \
+                 {{\"tag_name\": \"nightly\", \"draft\": false, \"prerelease\": false}}]\n{page}\n"
+            ),
+        )
+        .unwrap();
+        let issues = if release == Release::FuzzOpen {
+            r#"[{"number": 12}, {"number": 15}]"#
+        } else {
+            "[]"
+        };
+        fs::write(self.dir.join("issues.json"), issues).unwrap();
+    }
+
     /// Builds `release` and runs release.yml's verify-tag script on it;
     /// returns what the script did and what it wrote to `$GITHUB_OUTPUT`.
     fn verify(release: Release) -> (Output, String) {
@@ -1060,32 +1089,7 @@ impl Sandbox {
             sb.dir.join("work"),
             sb.dir.join("ci"),
         );
-        // GitHub's answers: the releases in two pages, as `gh api --paginate`
-        // prints them (an older release and one under a tag that names no
-        // version first), and the open issues labelled fuzz.
-        let newer = |draft: bool, prerelease: bool| {
-            format!(r#"[{{"tag_name": "v0.1.0", "draft": {draft}, "prerelease": {prerelease}}}]"#)
-        };
-        let page = match release {
-            Release::Superseded => newer(false, false),
-            Release::Newer(Newer::Draft) => newer(true, false),
-            Release::Newer(Newer::Pulled) => newer(false, true),
-            _ => "[]".to_owned(),
-        };
-        fs::write(
-            sb.dir.join("releases.json"),
-            format!(
-                "[{{\"tag_name\": \"v0.0.0\", \"draft\": false, \"prerelease\": false}}, \
-                 {{\"tag_name\": \"nightly\", \"draft\": false, \"prerelease\": false}}]\n{page}\n"
-            ),
-        )
-        .unwrap();
-        let issues = if release == Release::FuzzOpen {
-            r#"[{"number": 12}, {"number": 15}]"#
-        } else {
-            "[]"
-        };
-        fs::write(sb.dir.join("issues.json"), issues).unwrap();
+        sb.answer_for(release);
         sb.git(&sb.dir, &["init", "-q", "--bare", &origin]);
         sb.git(&sb.dir, &["init", "-q", work.to_str().unwrap()]);
         sb.git(&work, &["remote", "add", "origin", &origin]);
