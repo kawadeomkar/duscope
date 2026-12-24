@@ -243,6 +243,89 @@ pub struct Extents {
     pub shared: u64,
 }
 
+/// One entry as [`CheckedDir::stat`](crate::CheckedDir::stat) reads it,
+/// through its directory's descriptor and without following a link: a
+/// symbolic link is the link. The device is `st_dev`, as
+/// `std::os::unix::fs::MetadataExt::dev` reports it, which a handle
+/// carries and `clean` compares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryStat {
+    /// Its device.
+    pub dev: u64,
+    /// Its inode number.
+    pub ino: u64,
+    /// Its kind.
+    pub kind: Kind,
+    /// `st_mode`: the kind and the permission bits.
+    pub mode: u32,
+    /// Its hard-link count.
+    pub nlink: u64,
+    /// Its owner.
+    pub uid: u32,
+    /// Its group.
+    pub gid: u32,
+    /// Its length in bytes.
+    pub size: u64,
+    /// Its 512-byte blocks on disk.
+    pub blocks: u64,
+    /// The last access, Unix nanoseconds.
+    pub atime_ns: i64,
+    /// The last change to its content.
+    pub mtime_ns: i64,
+    /// The last change to its inode.
+    pub ctime_ns: i64,
+    /// Its creation, where the system records it.
+    pub btime_ns: Option<i64>,
+}
+
+impl EntryStat {
+    /// Its device and inode: what a handle names an object by.
+    pub fn ident(&self) -> (u64, u64) {
+        (self.dev, self.ino)
+    }
+
+    /// `meta`, read by path (`std::fs::symlink_metadata`), as it holds it.
+    pub fn from_metadata(meta: &std::fs::Metadata) -> EntryStat {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let kind = meta.file_type();
+        let ns = |secs: i64, nsec: i64| secs.saturating_mul(1_000_000_000).saturating_add(nsec);
+        EntryStat {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            kind: if kind.is_dir() {
+                Kind::Dir
+            } else if kind.is_file() {
+                Kind::File
+            } else if kind.is_symlink() {
+                Kind::Symlink
+            } else if kind.is_socket() {
+                Kind::Socket
+            } else if kind.is_fifo() {
+                Kind::Fifo
+            } else if kind.is_char_device() {
+                Kind::Char
+            } else if kind.is_block_device() {
+                Kind::Block
+            } else {
+                Kind::Unknown
+            },
+            mode: meta.mode(),
+            nlink: meta.nlink(),
+            uid: meta.uid(),
+            gid: meta.gid(),
+            size: meta.len(),
+            blocks: meta.blocks(),
+            atime_ns: ns(meta.atime(), meta.atime_nsec()),
+            mtime_ns: ns(meta.mtime(), meta.mtime_nsec()),
+            ctime_ns: ns(meta.ctime(), meta.ctime_nsec()),
+            btime_ns: meta.created().ok().and_then(|t| {
+                let since = t.duration_since(std::time::UNIX_EPOCH).ok()?;
+                i64::try_from(since.as_nanos()).ok()
+            }),
+        }
+    }
+}
+
 /// One directory entry, as a provider reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {

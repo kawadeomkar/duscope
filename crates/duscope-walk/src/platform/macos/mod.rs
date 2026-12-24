@@ -5,6 +5,8 @@
 mod bulk;
 mod ffi;
 pub(in crate::platform) mod fsevents;
+pub(in crate::platform) mod held;
+pub(in crate::platform) mod nofollow;
 mod open_files;
 mod stat;
 #[cfg(test)]

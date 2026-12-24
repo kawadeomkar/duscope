@@ -803,7 +803,7 @@ impl Judge<'_> {
         if !named && !dir.tag {
             return None;
         }
-        let holds_tag = dir.tag && duscope_walk::cachedir_tag(Path::new(OsStr::from_bytes(path)));
+        let holds_tag = dir.tag && crate::live::cachedir_tag(Path::new(OsStr::from_bytes(path)));
         let components: Vec<&[u8]> = path
             .split(|&b| b == b'/')
             .filter(|c| !c.is_empty())

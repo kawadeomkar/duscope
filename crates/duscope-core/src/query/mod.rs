@@ -46,7 +46,8 @@ pub use caches::{CacheRows, CachesQuery, ProjectRows, cache_rows, caches, projec
 pub use cursor::{After, Cursor, query_hash};
 pub use diff::{DEFAULT_MIN_DELTA, DiffQuery, DiffRows, diff, diff_rows};
 pub use explain::{
-    ExplainQuery, explain, explain_unindexed, fs_holds_file, holds_file, shared_extents,
+    ExplainQuery, explain, explain_stat, explain_unindexed, fs_holds_file, holds_file,
+    shared_extents,
 };
 pub use plan::{Cut, Plan, Ranked};
 /// The regular expressions `--regex` takes, matched against path bytes.
@@ -179,6 +180,8 @@ pub trait TreeView {
         let mut at = id;
         while at != 0 {
             names.push(self.name(at));
+            #[cfg(test)]
+            tests::PATH_NAMES.set(tests::PATH_NAMES.get() + 1);
             at = self.node(at).parent;
         }
         let mut path = Vec::new();

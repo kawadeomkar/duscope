@@ -19,7 +19,7 @@ use std::sync::{Arc, Once};
 use std::thread;
 use std::time::Duration;
 
-use crate::DirHandle;
+use crate::{DirHandle, DirId};
 
 /// The descriptor limit a scan asks for (spec: `min(hard, 65536)`).
 const NOFILE_TARGET: libc::rlim_t = 65_536;
@@ -62,6 +62,12 @@ pub(crate) fn raise_nofile_limit() {
             grow_fd_table(FD_TABLE.min(soft));
         }
     });
+}
+
+/// The soft descriptor limit, once [`raise_nofile_limit`] has raised it.
+pub(crate) fn descriptor_limit() -> Option<usize> {
+    raise_nofile_limit();
+    nofile().map(|limit| usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX))
 }
 
 /// Grows the descriptor table to at least `entries`, by placing a
@@ -304,7 +310,11 @@ fn open_at(dir: Option<BorrowedFd<'_>>, path: &CStr) -> io::Result<OwnedFd> {
 /// [`open_at`] with `flags` in place of [`OPEN_DIR`]: the sweep of a scan
 /// that followed symbolic links opens the pieces of a long path through
 /// them.
-fn open_with(dir: Option<BorrowedFd<'_>>, path: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
+pub(crate) fn open_with(
+    dir: Option<BorrowedFd<'_>>,
+    path: &CStr,
+    flags: libc::c_int,
+) -> io::Result<OwnedFd> {
     let dir = dir.map_or(libc::AT_FDCWD, |dir| dir.as_raw_fd());
     // SAFETY: `dir` is open for the borrow or is AT_FDCWD, and `path` is a
     // NUL-terminated C string that outlives the call.
@@ -316,12 +326,27 @@ fn open_with(dir: Option<BorrowedFd<'_>>, path: &CStr, flags: libc::c_int) -> io
 /// reached through a link, a subdirectory of one opened beyond the limit),
 /// which only then is built. The descriptor is kept in the handle while
 /// fewer than [`KEEP_LIMIT`] are.
+///
+/// The root of a checked walk
+/// ([`WalkOptions::held_root`](crate::WalkOptions::held_root)) was
+/// opened through descriptors before the walk
+/// ([`CheckedDir::hold`](crate::CheckedDir::hold)), and is read through that
+/// descriptor. Below it, a directory such a walk opens by path
+/// is read only when it is the directory its parent listed, and fails as
+/// vanished (`ENOENT`) otherwise: a directory on the way swapped for a link
+/// since cannot lead it elsewhere.
 pub(crate) fn open_handle(dir: &DirHandle) -> io::Result<Arc<DirFd>> {
+    if dir.checked
+        && dir.id() == DirId::ROOT
+        && let Some(fd) = dir.kept_fd()
+    {
+        return Ok(fd);
+    }
     let fd = match dir.take_parent_fd() {
         Some(parent) => with_c_name(dir.name().as_bytes(), |name| {
             open_at(Some(parent.as_fd()), name)
         })?,
-        None => open_dir(&dir.path())?,
+        None => checked_by_path(dir)?,
     };
     let limit = KEEP_LIMIT.load(Ordering::Relaxed);
     let kept = KEPT
@@ -349,8 +374,81 @@ pub(crate) fn open_handle(dir: &DirHandle) -> io::Result<Arc<DirFd>> {
 pub(crate) fn reopen(dir: &DirHandle) -> io::Result<OwnedFd> {
     match dir.kept_fd() {
         Some(fd) => open_at(Some(fd.as_fd()), c"."),
-        None => open_dir(&dir.path()),
+        None => checked_by_path(dir),
     }
+}
+
+/// Opens `dir` by its path; under
+/// [`WalkOptions::held_root`](crate::WalkOptions::held_root), with no
+/// symbolic link followed in any component on macOS ([`no_link_flag`]), and
+/// only when it is the directory its parent listed, else `ENOENT`, as a
+/// directory that vanished.
+fn checked_by_path(dir: &DirHandle) -> io::Result<OwnedFd> {
+    if !dir.checked {
+        return open_dir(&dir.path());
+    }
+    let fd = open_no_link(&dir.path(), no_link_flag())?;
+    if !same_dir(fd.as_fd(), dir)? {
+        return Err(io::Error::from_raw_os_error(libc::ENOENT));
+    }
+    Ok(fd)
+}
+
+/// The flag a checked walk adds to a by-path open so that no link in any
+/// component is followed: macOS's `O_NOFOLLOW_ANY`, `None` where the kernel
+/// does not honour it.
+#[cfg(target_os = "macos")]
+fn no_link_flag() -> Option<libc::c_int> {
+    super::macos::nofollow::nofollow_any()
+}
+
+/// The flag a checked walk adds to a by-path open: none on Linux, where the
+/// directory opened is the one listed only when its device and inode are
+/// ([`same_dir`]), and a device there is the file system's own.
+#[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_wraps)] // macOS's is `None` where unsupported
+fn no_link_flag() -> Option<libc::c_int> {
+    Some(0)
+}
+
+/// Opens the directory at `path` as [`OPEN_DIR`] does, with `flag` added in
+/// place of `O_NOFOLLOW`, which it covers (macOS refuses the two together
+/// with `EINVAL`); with no flag (a macOS that does not honour
+/// `O_NOFOLLOW_ANY`), refused (`ENOTSUP`), unopened.
+fn open_no_link(path: &Path, flag: Option<libc::c_int>) -> io::Result<OwnedFd> {
+    let Some(flag) = flag else {
+        return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
+    };
+    let flags = if flag == 0 {
+        OPEN_DIR
+    } else {
+        (OPEN_DIR & !libc::O_NOFOLLOW) | flag
+    };
+    open_with(None, &c_path(path)?, flags)
+}
+
+/// Whether the directory open on `fd` is the one `dir`'s entry was read
+/// from: the same inode, and on Linux the same device. A macOS entry's
+/// device is its volume's own (`FSOPT_RETURN_REALDEV`), which `fstat`'s
+/// `st_dev` is not on a volume group's volumes.
+fn same_dir(fd: BorrowedFd<'_>, dir: &DirHandle) -> io::Result<bool> {
+    let (dev, ino) = unlink::fd_ident(fd)?;
+    let _ = dev;
+    #[cfg(target_os = "linux")]
+    if dev != dir.dev {
+        return Ok(false);
+    }
+    Ok(ino == dir.ino)
+}
+
+/// Opens the directory `name` of `dir` to read, relative to a descriptor of
+/// `dir` ([`reopen`]) and without following a link: how a checked walk
+/// reads the volume of a directory it enters through descriptors.
+pub(crate) fn open_child(dir: &DirHandle, name: &crate::NameRef) -> io::Result<OwnedFd> {
+    let parent = reopen(dir)?;
+    with_c_name(name.as_bytes(), |c_name| {
+        open_at(Some(parent.as_fd()), c_name)
+    })
 }
 
 /// The descriptor `open` returns, retrying on `EINTR` and parking on
@@ -393,6 +491,18 @@ pub(crate) fn statvfs(path: &CStr) -> io::Result<libc::statvfs> {
     Ok(unsafe { buf.assume_init() })
 }
 
+/// `fstatvfs(3)` of the filesystem holding the file open on `fd`.
+pub(crate) fn fstatvfs(fd: BorrowedFd<'_>) -> io::Result<libc::statvfs> {
+    let mut buf = MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `fd` is open for the borrow and `buf` is writable for one
+    // `struct statvfs`.
+    if unsafe { libc::fstatvfs(fd.as_raw_fd(), buf.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: fstatvfs succeeded, so it filled the struct.
+    Ok(unsafe { buf.assume_init() })
+}
+
 /// Whether this process may create entries in the directory `path`
 /// (`access(2)` with `W_OK`): whether the Trash can move an entry out of
 /// it, or make its own directories in it.
@@ -407,6 +517,12 @@ pub(crate) fn writable(path: &Path) -> bool {
 /// Whether the volume holding `path` is mounted read-only.
 pub(crate) fn read_only(path: &Path) -> io::Result<bool> {
     let vfs = statvfs(&c_path(path)?)?;
+    Ok(vfs.f_flag & libc::ST_RDONLY != 0)
+}
+
+/// Whether the volume holding the file open on `fd` is mounted read-only.
+pub(crate) fn fd_read_only(fd: BorrowedFd<'_>) -> io::Result<bool> {
+    let vfs = fstatvfs(fd)?;
     Ok(vfs.f_flag & libc::ST_RDONLY != 0)
 }
 
@@ -984,5 +1100,110 @@ mod tests {
         }
         let nul = with_c_name(b"a\0b", |_| Ok(()));
         assert_eq!(nul.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn p5_sec_07_a_checked_by_path_open_follows_no_link_on_the_way() {
+        let env = TestEnv::new();
+        let base = env.tmp_dir().canonicalize().unwrap();
+        std::fs::create_dir_all(base.join("real/sub")).unwrap();
+        std::os::unix::fs::symlink(base.join("real"), base.join("via")).unwrap();
+        let flag = super::no_link_flag();
+        assert!(flag.is_some(), "this kernel honours the flag");
+        super::open_no_link(&base.join("real/sub"), flag).unwrap();
+        // macOS refuses a link in any component; Linux leaves it to the
+        // device and inode check, which follows.
+        #[cfg(target_os = "macos")]
+        {
+            let error = super::open_no_link(&base.join("via/sub"), flag).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::ELOOP), "{error}");
+            // And so does a checked walk's open by path, before its inode check.
+            let mut through = DirHandle::detached(base.join("via/sub"), 0);
+            through.checked = true;
+            let error = super::checked_by_path(&through).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::ELOOP), "{error}");
+            assert!(super::super::macos::nofollow::refuses_link(c"/tmp"));
+            // A directory, not a link, opens: what a kernel that ignores the
+            // flag answers, refused as unsupported.
+            let real =
+                std::ffi::CString::new(base.join("real").into_os_string().into_encoded_bytes())
+                    .unwrap();
+            assert!(!super::super::macos::nofollow::refuses_link(&real));
+        }
+        // Without the flag nothing is opened.
+        let error = super::open_no_link(&base.join("real/sub"), None).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOTSUP), "{error}");
+    }
+
+    #[test]
+    fn p5_sec_07_a_checked_walk_past_its_kept_descriptors_reads_the_whole_tree() {
+        // The spine of p1_walk_02_kept_descriptors_stay_under_half_the_limit,
+        // walked from a held root under the same limit: the directories past
+        // the 32 kept open by path, O_NOFOLLOW_ANY on macOS, and are read.
+        let env = TestEnv::new();
+        let mut dir = env.tmp_dir().canonicalize().unwrap().join("spine");
+        let root = dir.clone();
+        std::fs::create_dir(&dir).unwrap();
+        for level in 0..100 {
+            for side in ["a", "m", "z"] {
+                std::fs::create_dir(dir.join(format!("{side}{level:03}"))).unwrap();
+            }
+            dir.push(format!("m{level:03}"));
+        }
+        let child = "platform::posix::tests::p5_sec_07_checked_keep_child_process";
+        let out = env
+            .command(std::env::current_exe().unwrap())
+            .args(["--exact", child, "--ignored", "--test-threads", "1"])
+            .env(KEEP_DIR, &root)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "the child did not run: {stdout}"
+        );
+    }
+
+    #[test]
+    #[ignore = "run in a child process by p5_sec_07_a_checked_walk_past_its_kept_descriptors_reads_the_whole_tree"]
+    fn p5_sec_07_checked_keep_child_process() {
+        let Some(root) = std::env::var_os(KEEP_DIR).map(PathBuf::from) else {
+            return;
+        };
+        let limit = libc::rlimit {
+            rlim_cur: 64,
+            rlim_max: 64,
+        };
+        // SAFETY: `limit` is a valid rlimit that setrlimit only reads.
+        assert_eq!(
+            unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) },
+            0
+        );
+        let parent = crate::CheckedDir::open(root.parent().unwrap()).unwrap();
+        let held = parent.hold(root.file_name().unwrap()).unwrap();
+        drop(parent);
+        let opts = WalkOptions {
+            threads: 1,
+            held_root: Some(std::sync::Arc::new(held)),
+            ..WalkOptions::default()
+        };
+        let (entries, errors, unreadable) = walk_counts(&root, &opts);
+        assert!(
+            unreadable.is_empty(),
+            "directories closed with {unreadable:?}"
+        );
+        assert_eq!(errors, 0);
+        assert_eq!(entries, 1 + 100 * 3);
+        assert_eq!(KEEP_LIMIT.load(Ordering::Relaxed), 32);
+        assert_eq!(
+            KEPT_PEAK.load(Ordering::Relaxed),
+            32,
+            "the most kept at once"
+        );
     }
 }

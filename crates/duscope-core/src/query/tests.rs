@@ -1,6 +1,7 @@
 //! P1-CLI-03: the queries on in-memory trees.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
 use duscope_walk::{
@@ -16,6 +17,13 @@ use crate::CoreError;
 use crate::arena::Arena;
 use crate::rollup::{RollUp, roll_up};
 use crate::rules::Classes;
+
+thread_local! {
+    /// How many names the paths built on this thread have copied, one for
+    /// each level: [`TreeView::path`]'s, and the directories'
+    /// `explain --clones` builds (`explain::files_under`).
+    pub(super) static PATH_NAMES: Cell<usize> = const { Cell::new(0) };
+}
 
 const MIB: u64 = 1 << 20;
 

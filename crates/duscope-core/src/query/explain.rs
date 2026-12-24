@@ -19,11 +19,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
+use std::ops::ControlFlow;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use duscope_walk::Flags;
+use duscope_walk::{EntryStat, Extents, Flags, Kind};
 
 use super::{TreeView, abs_path, flag_names, kind_name, timegrammar::iso8601};
 use crate::CoreError;
@@ -224,21 +224,27 @@ pub fn explain_unindexed(path: &Path, q: &ExplainQuery<'_>) -> Result<Explain, C
             CoreError::ScanNotFound(format!("cannot stat {}: {e}", path.display()))
         }
     })?;
-    let kind = if meta.is_dir() {
-        "dir"
-    } else if meta.is_file() {
-        "file"
-    } else if meta.file_type().is_symlink() {
-        "symlink"
-    } else {
-        "other"
+    Ok(explain_stat(path, &EntryStat::from_metadata(&meta), q))
+}
+
+/// The facts of `path`, which no saved scan holds, from `stat`, read of it
+/// just now without following a link: [`explain_unindexed`]'s, for a caller
+/// that read the entry itself, through descriptors
+/// ([`duscope_walk::CheckedDir::stat`]), as `explain` run for an MCP tool
+/// does.
+pub fn explain_stat(path: &Path, stat: &EntryStat, q: &ExplainQuery<'_>) -> Explain {
+    let kind = match stat.kind {
+        Kind::Dir => "dir",
+        Kind::File => "file",
+        Kind::Symlink => "symlink",
+        _ => "other",
     };
-    let is_dir = meta.is_dir();
+    let is_dir = stat.kind == Kind::Dir;
     let name_bytes = path.file_name().unwrap_or(path.as_os_str()).as_bytes();
     let (name, name_raw) = name_fields(name_bytes);
     let mut evidence = vec!["stat: no saved scan holds the path".to_owned()];
-    let nlink = meta.nlink();
-    let allocated = meta.blocks().saturating_mul(512);
+    let nlink = stat.nlink;
+    let allocated = stat.blocks.saturating_mul(512);
     // One link, its bytes are its own unless it is a clone, which a stat
     // cannot tell: an upper bound. More links: they keep the bytes.
     let (freeable, freeable_kind) = if is_dir {
@@ -257,30 +263,25 @@ pub fn explain_unindexed(path: &Path, q: &ExplainQuery<'_>) -> Result<Explain, C
         evidence.push(cache);
     }
     let (git, _) = git_facts(path, is_dir, q, &mut evidence);
-    let ns = |secs: i64, nsec: i64| secs.saturating_mul(1_000_000_000).saturating_add(nsec);
-    let btime = meta.created().ok().and_then(|t| {
-        let since = t.duration_since(std::time::UNIX_EPOCH).ok()?;
-        i64::try_from(since.as_nanos()).ok()
-    });
     let path_bytes = path.as_os_str().as_bytes().to_vec();
     let (path_text, path_raw) = path_fields(&path_bytes);
-    Ok(Explain {
+    Explain {
         path: path_text,
         path_bytes,
         name,
         name_raw,
         kind,
-        apparent_bytes: meta.len(),
+        apparent_bytes: stat.size,
         allocated_bytes: allocated,
         file_count: None,
         dir_count: None,
-        mtime: iso8601(ns(meta.mtime(), meta.mtime_nsec())),
-        ctime: iso8601(ns(meta.ctime(), meta.ctime_nsec())),
-        atime: Some(iso8601(ns(meta.atime(), meta.atime_nsec()))),
-        btime: btime.map(iso8601),
-        mode: Some(meta.mode()),
-        uid: Some(meta.uid()),
-        gid: Some(meta.gid()),
+        mtime: iso8601(stat.mtime_ns),
+        ctime: iso8601(stat.ctime_ns),
+        atime: Some(iso8601(stat.atime_ns)),
+        btime: stat.btime_ns.map(iso8601),
+        mode: Some(stat.mode),
+        uid: Some(stat.uid),
+        gid: Some(stat.gid),
         nlink: (!is_dir).then_some(nlink),
         links_outside_subtree: (!is_dir).then_some(nlink.saturating_sub(1)),
         is_clone: None,
@@ -296,7 +297,7 @@ pub fn explain_unindexed(path: &Path, q: &ExplainQuery<'_>) -> Result<Explain, C
         evidence,
         handle: None,
         path_raw,
-    })
+    }
 }
 
 /// What `explain --clones` adds where the scan recorded no clone ids (a
@@ -304,30 +305,48 @@ pub fn explain_unindexed(path: &Path, q: &ExplainQuery<'_>) -> Result<Explain, C
 /// now with read access only ([`duscope_walk::extents`]: btrfs and XFS
 /// reflinks, deduplicated ranges and snapshots' data, as
 /// `FIEMAP_EXTENT_SHARED` marks them). `index` lists the files under a
-/// directory, each inode once; without one, only a file is read. A file
-/// with shared extents `is_clone`; the clone group's size and its members
-/// outside the path stay null, since the map does not say with whom an
-/// extent is shared. What deleting the path frees loses the shared bytes,
-/// as a lower bound, where it was exact or a lower bound; where a file
-/// could not be read it is an upper bound. A path the scan recorded is
-/// read only as it was: through no symbolic link put in place of one of
-/// its directories since, and only if it is still a regular file. Where
-/// the scan recorded clone ids (APFS) their facts stand and nothing is
-/// read.
+/// directory, each inode once, and each is read as its row is: a system
+/// that reads no extent map (macOS) answers at the first. Without an
+/// index, only a file is read. A file with shared extents `is_clone`; the
+/// clone group's size and its members outside the path stay null, since
+/// the map does not say with whom an extent is shared. What deleting the
+/// path frees loses the shared bytes, as a lower bound, where it was exact
+/// or a lower bound; where a file could not be read it is an upper bound.
+/// A path the scan recorded is read only as it was: through no symbolic
+/// link put in place of one of its directories since, and only if it is
+/// still a regular file. Where the scan recorded clone ids (APFS) their
+/// facts stand and nothing is read.
+///
+/// # Errors
+///
+/// [`CoreError::IndexCorrupt`] where a row of the files under the path
+/// cannot be read, or holds a name longer than 1,024 bytes.
 pub fn shared_extents(
     index: Option<&Index>,
     id: u32,
     path: &Path,
     facts: &mut Explain,
 ) -> Result<(), CoreError> {
+    shared_extents_by(index, id, path, facts, duscope_walk::extents)
+}
+
+/// [`shared_extents`], each file's extents read by `read`.
+fn shared_extents_by(
+    index: Option<&Index>,
+    id: u32,
+    path: &Path,
+    facts: &mut Explain,
+    mut read: impl FnMut(&Path) -> std::io::Result<Option<Extents>>,
+) -> Result<(), CoreError> {
     if facts.clone_members_outside.is_some() {
         return Ok(());
     }
-    let files: Vec<(PathBuf, u64)> = match index {
-        Some(index) if facts.kind == "dir" => {
-            files_under(index, id).map_err(|e| index.corrupt(&e))?
-        }
-        _ if facts.kind == "file" => vec![(path.to_owned(), facts.allocated_bytes)],
+    let mut tally = Tally::default();
+    let all = match index {
+        Some(index) if facts.kind == "dir" => files_under(index, id, |file, allocated| {
+            tally.add(read(file), allocated)
+        })?,
+        _ if facts.kind == "file" => tally.add(read(path), facts.allocated_bytes),
         _ => {
             facts.evidence.push(
                 "clones: no saved scan lists the files under the path, so none was read".to_owned(),
@@ -335,28 +354,19 @@ pub fn shared_extents(
             return Ok(());
         }
     };
-    let (mut read, mut sharing, mut shared, mut failed, mut no_map) =
-        (0u64, 0u64, 0u64, 0u64, 0u64);
-    for (file, allocated) in &files {
-        match duscope_walk::extents(file) {
-            Ok(Some(extents)) => {
-                read += 1;
-                if extents.shared > 0 {
-                    sharing += 1;
-                    shared += extents.shared.min(*allocated);
-                }
-            }
-            Ok(None) => {
-                facts.evidence.push(
-                    "clones: this system reads no extent map; the scan recorded no clone ids"
-                        .to_owned(),
-                );
-                return Ok(());
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => no_map += 1,
-            Err(_) => failed += 1,
-        }
+    if all.is_break() {
+        facts.evidence.push(
+            "clones: this system reads no extent map; the scan recorded no clone ids".to_owned(),
+        );
+        return Ok(());
     }
+    let Tally {
+        read,
+        sharing,
+        shared,
+        failed,
+        no_map,
+    } = tally;
     if facts.kind == "file" && read == 1 {
         facts.is_clone = Some(sharing == 1);
     }
@@ -388,31 +398,241 @@ pub fn shared_extents(
     Ok(())
 }
 
-/// The regular files with ids `id ..= last_id` of `index`, by path, each
-/// inode once (a later link left out), with their bytes on disk.
-fn files_under(index: &Index, id: u32) -> rusqlite::Result<Vec<(PathBuf, u64)>> {
-    let last = index.node(id).last_id;
-    let mut stmt = index.db().prepare(&format!(
-        "SELECT parent_id, name, allocated FROM files \
-         WHERE id BETWEEN ?1 AND ?2 AND kind = 'file' AND flags & {LATER_LINK} = 0 ORDER BY id"
-    ))?;
-    let rows = stmt.query_map([id, last], |row| {
-        Ok((
-            row.get::<_, u32>(0)?,
-            row.get::<_, Vec<u8>>(1)?,
-            u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
-        ))
-    })?;
-    let mut dirs: BTreeMap<u32, PathBuf> = BTreeMap::new();
-    let mut files = Vec::new();
-    for row in rows {
-        let (parent, name, allocated) = row?;
-        let dir = dirs
-            .entry(parent)
-            .or_insert_with(|| PathBuf::from(OsStr::from_bytes(&abs_path(index, parent))));
-        files.push((dir.join(OsStr::from_bytes(&name)), allocated));
+/// What the extents of the files read so far say.
+#[derive(Debug, Default)]
+struct Tally {
+    /// Files whose map was read.
+    read: u64,
+    /// Of those, the files with shared extents.
+    sharing: u64,
+    /// Their shared bytes, each file's at most its bytes on disk.
+    shared: u64,
+    /// Files that could not be read.
+    failed: u64,
+    /// Files on a filesystem whose map is not read.
+    no_map: u64,
+}
+
+impl Tally {
+    /// Counts a file of `allocated` bytes whose extents read as `extents`;
+    /// stops where the system reads no extent map, for no file's will be.
+    fn add(
+        &mut self,
+        extents: std::io::Result<Option<Extents>>,
+        allocated: u64,
+    ) -> ControlFlow<()> {
+        match extents {
+            Ok(Some(extents)) => {
+                self.read += 1;
+                if extents.shared > 0 {
+                    self.sharing += 1;
+                    self.shared += extents.shared.min(allocated);
+                }
+            }
+            Ok(None) => return ControlFlow::Break(()),
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => self.no_map += 1,
+            Err(_) => self.failed += 1,
+        }
+        ControlFlow::Continue(())
     }
-    Ok(files)
+}
+
+/// The longest name a `files` row may hold, in bytes. An honest name is
+/// at most 255 bytes on Linux, and 765 on macOS, where a filesystem counts
+/// 255 UTF-16 units; a longer one is a saved scan's damage, refused. It is
+/// the bound P5-SEC-11 puts on every name the index reader decodes: when
+/// both are in, this is the reader's constant. Keep the check below as it
+/// is then, against the constant for every row, not `name_fits`, which
+/// lets row 0 of every table pass.
+const NAME_BYTES: usize = 1024;
+
+/// Hands `each` the regular files with ids `id ..= last_id` of `index`, in
+/// id order, each inode once (a later link left out), by path, with its
+/// bytes on disk: each before the next row is read, until `each` breaks,
+/// which is what this returns.
+///
+/// A file's path is its directory's, then its name, and a directory's path
+/// is built from the last one. The read keeps the directories from `id`
+/// down to the last file's, each with the length of its path; for a new
+/// directory it walks up to one of those, lets the ones below it go, and
+/// appends the names on the way back down. The writer numbers a directory
+/// before its files, its files `dir + 1 ..= files_end` before its
+/// subdirectories, and each subtree whole, so the directories a file lies
+/// under are the kept ones and some that come after the last file read.
+/// The read copies each directory's name once, and holds one path, two
+/// numbers for each level and one row, whatever the subtree holds. A row
+/// out of that order, which no writer makes, is refused, so a saved scan
+/// cannot make the read climb to the same directories again and again.
+///
+/// # Errors
+///
+/// [`CoreError::IndexCorrupt`] where a row cannot be read, holds a name
+/// longer than [`NAME_BYTES`], or lies where no writer puts it: its
+/// directory not before it, the row past its directory's `files_end`, or
+/// its directory outside `id`'s subtree or under a directory the rows
+/// before it have left.
+fn files_under(
+    index: &Index,
+    id: u32,
+    mut each: impl FnMut(&Path, u64) -> ControlFlow<()>,
+) -> Result<ControlFlow<()>, CoreError> {
+    // The clones' own refusals of what a row holds, which no budget stopped.
+    let corrupt = |message: String| CoreError::IndexCorrupt {
+        file: index.file().display().to_string(),
+        message,
+        budget_cut: false,
+    };
+    let last = index.node(id).last_id;
+    let mut stmt = index
+        .db()
+        .prepare(&format!(
+            "SELECT id, parent_id, name, allocated FROM files \
+             WHERE id BETWEEN ?1 AND ?2 AND kind = 'file' AND flags & {LATER_LINK} = 0 \
+             ORDER BY id"
+        ))
+        .map_err(|e| index.corrupt(&e))?;
+    let mut rows = stmt.query([id, last]).map_err(|e| index.corrupt(&e))?;
+    // The path of the file last read, built from the last directory's.
+    let mut paths = DirPath::new(index, id);
+    // The last file's directory, that directory's `files_end`, and the last
+    // row read (`id` before the first).
+    let (mut dir, mut files_end, mut read) = (None, id, id);
+    while let Some(row) = rows.next().map_err(|e| index.corrupt(&e))? {
+        #[cfg(test)]
+        tests::ROWS.set(tests::ROWS.get() + 1);
+        let (file, parent, name, allocated) = file_row(row).map_err(|e| index.corrupt(&e))?;
+        if name.len() > NAME_BYTES {
+            return Err(corrupt(format!(
+                "files row {file} holds a name of {} bytes, past the {NAME_BYTES} a name may hold",
+                name.len()
+            )));
+        }
+        if parent >= file {
+            return Err(corrupt(format!(
+                "files row {file}: its parent_id {parent} is not below its id"
+            )));
+        }
+        if dir != Some(parent) {
+            let entered = paths.enter(index, parent, read);
+            files_end = index.node(parent).files_end;
+            // From a row the reader refuses on, it reads every entry as
+            // empty, the root's child: the row it refused is the answer,
+            // with whether a budget cut to the pages the file holds stopped
+            // the read.
+            if let Some(message) = index.failure() {
+                return Err(CoreError::IndexCorrupt {
+                    file: index.file().display().to_string(),
+                    message,
+                    budget_cut: index.budget_cut(),
+                });
+            }
+            entered.map_err(|at| {
+                corrupt(match at {
+                    at if at < id => format!(
+                        "files row {file}: its parent_id {parent} lies outside the subtree of \
+                         entry {id}, ids {id} to {last}"
+                    ),
+                    at if at == parent => format!(
+                        "files row {file}: its parent_id {parent} names a directory the rows \
+                         before it have left"
+                    ),
+                    at => format!(
+                        "files row {file}: its parent_id {parent} lies under dirs row {at}, \
+                         which the rows before it have left"
+                    ),
+                })
+            })?;
+            dir = Some(parent);
+        }
+        if file > files_end {
+            return Err(corrupt(format!(
+                "files row {file}: it is a file past its parent's files_end, {files_end}"
+            )));
+        }
+        if each(paths.file(name), allocated).is_break() {
+            return Ok(ControlFlow::Break(()));
+        }
+        read = file;
+    }
+    Ok(ControlFlow::Continue(()))
+}
+
+/// A `files` row as [`files_under`] reads it: its id, its directory's, its
+/// name and its bytes on disk.
+fn file_row<'r>(row: &'r rusqlite::Row<'_>) -> rusqlite::Result<(u32, u32, &'r [u8], u64)> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get_ref(2)?.as_blob()?,
+        u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+    ))
+}
+
+/// The path [`files_under`] hands on: a directory's, built from the last
+/// one, then a file's name.
+struct DirPath {
+    /// The directory's path, then the name of the file last named.
+    path: Vec<u8>,
+    /// The directories from the first down to the one entered last, ids
+    /// rising, each with the length of its path in `path`.
+    kept: Vec<(u32, usize)>,
+}
+
+impl DirPath {
+    /// Directory `id` of `index`, its path read whole.
+    fn new(index: &Index, id: u32) -> Self {
+        let path = abs_path(index, id);
+        let kept = vec![(id, path.len())];
+        Self { path, kept }
+    }
+
+    /// Makes the path directory `dir`'s: walks up from `dir` through the
+    /// directories after `read`, the last row read, to one it keeps, lets
+    /// the ones below that go, and appends the names on the way back down.
+    /// `Err` holds the directory, at or before `read`, where the walk met
+    /// none it keeps.
+    fn enter(&mut self, index: &Index, dir: u32, read: u32) -> Result<(), u32> {
+        let fresh = self.kept.len();
+        let mut at = dir;
+        // Each step goes to a lower id, so the walk ends: the reader holds
+        // every entry's parent but the root's below it (`dir_ids`,
+        // `file_ids`), and reads an entry it cannot read as empty, its
+        // parent the root. The walk never steps up from the root itself.
+        while at > read {
+            self.kept.push((at, 0));
+            at = index.node(at).parent;
+        }
+        let meet = self.kept[..fresh]
+            .iter()
+            .rposition(|&(id, _)| id == at)
+            .ok_or(at)?;
+        self.kept.drain(meet + 1..fresh);
+        self.kept[meet + 1..].reverse();
+        self.path.truncate(self.kept[meet].1);
+        for (id, len) in &mut self.kept[meet + 1..] {
+            if !self.path.ends_with(b"/") {
+                self.path.push(b'/');
+            }
+            self.path.extend_from_slice(&index.name(*id));
+            *len = self.path.len();
+            #[cfg(test)]
+            super::tests::PATH_NAMES.set(super::tests::PATH_NAMES.get() + 1);
+        }
+        Ok(())
+    }
+
+    /// The path of the file `name` in the directory entered last.
+    fn file(&mut self, name: &[u8]) -> &Path {
+        self.path
+            .truncate(self.kept.last().map_or(0, |&(_, len)| len));
+        if !self.path.ends_with(b"/") {
+            self.path.push(b'/');
+        }
+        self.path.extend_from_slice(name);
+        #[cfg(test)]
+        tests::PATH_BYTES.set(tests::PATH_BYTES.get().max(self.path.len()));
+        Path::new(OsStr::from_bytes(&self.path))
+    }
 }
 
 /// The hard-link and clone groups of the files with ids `first ..= last`.
@@ -506,11 +726,10 @@ impl Shared {
 
 /// Whether the directory at `dir` holds an entry `name` that is not a
 /// directory, as a scan would list it: a symbolic link counts and is not
-/// followed.
+/// followed. For an MCP tool call, read through descriptors
+/// ([`crate::live::holds_file`]).
 pub fn fs_holds_file(dir: &Path, name: &str) -> bool {
-    dir.join(name)
-        .symlink_metadata()
-        .is_ok_and(|meta| !meta.is_dir())
+    crate::live::holds_file(dir, name)
 }
 
 /// Whether the directory at `dir` holds a file named `marker`, read from
@@ -534,7 +753,7 @@ fn cache_facts(
     path: &Path,
     has_marker: impl Fn(&Path, &str) -> bool,
 ) -> (Option<&'static str>, bool, bool) {
-    let tag = duscope_walk::cachedir_tag(path);
+    let tag = crate::live::cachedir_tag(path);
     let components: Vec<&[u8]> = path
         .components()
         .filter_map(|c| match c {

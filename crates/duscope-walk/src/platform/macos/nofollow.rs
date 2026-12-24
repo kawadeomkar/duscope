@@ -1,0 +1,50 @@
+//! `O_NOFOLLOW_ANY`: an open that follows no symbolic link in any component
+//! of its path, so a directory on the way swapped for a link fails the open
+//! (`ELOOP`) whatever the link's target is. macOS 11 and later, and not in
+//! `libc` 0.2.191. A checked walk
+//! ([`WalkOptions::held_root`](crate::WalkOptions::held_root)) opens a
+//! directory by path with it, past the descriptors it keeps.
+
+use std::io;
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::sync::OnceLock;
+
+/// `O_NOFOLLOW_ANY` of `sys/fcntl.h` (macOS 11).
+pub(in crate::platform) const O_NOFOLLOW_ANY: libc::c_int = 0x2000_0000;
+
+/// `O_NOFOLLOW_ANY` where this kernel honours it, and `None` where it does
+/// not: an older system ignores an unknown open flag, and a checked walk
+/// then refuses its by-path opens rather than follow a link. Asked once
+/// per process, of `/tmp`, a symbolic link on every macOS.
+pub(in crate::platform) fn nofollow_any() -> Option<libc::c_int> {
+    static HONOURED: OnceLock<bool> = OnceLock::new();
+    let honoured = *HONOURED.get_or_init(|| {
+        let honoured = refuses_link(c"/tmp");
+        if !honoured {
+            log::warn!(
+                "this system does not refuse a symbolic link in a path opened with \
+                 O_NOFOLLOW_ANY (macOS 11 or later): an MCP tool call's scan reads no \
+                 directory by its path"
+            );
+        }
+        honoured
+    });
+    honoured.then_some(O_NOFOLLOW_ANY)
+}
+
+/// Whether opening `link`, a symbolic link to a directory, with
+/// `O_NOFOLLOW_ANY` fails with `ELOOP`, as a kernel that honours the flag
+/// fails it.
+pub(in crate::platform) fn refuses_link(link: &std::ffi::CStr) -> bool {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | O_NOFOLLOW_ANY;
+    // SAFETY: `link` is a NUL-terminated C string that outlives the call;
+    // open reads it and returns a new descriptor or -1.
+    let fd = unsafe { libc::open(link.as_ptr(), flags) };
+    if fd >= 0 {
+        // SAFETY: `fd` was just returned by open and is owned by no one
+        // else; it is closed when dropped.
+        drop(unsafe { OwnedFd::from_raw_fd(fd) });
+        return false;
+    }
+    io::Error::last_os_error().raw_os_error() == Some(libc::ELOOP)
+}

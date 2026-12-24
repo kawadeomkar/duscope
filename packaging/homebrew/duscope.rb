@@ -17,6 +17,8 @@ class Duscope < Formula
   end
 
   depends_on "rust" => :build
+  # macOS 11 is the oldest macOS duscope runs on (.cargo/config.toml, P5-SEC-07).
+  depends_on macos: ">= :big_sur"
   deny_network_access!
 
   def fetch

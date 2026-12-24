@@ -165,6 +165,19 @@ pub fn running_call() -> Option<CallSignals> {
     RUNNING_CALL.with(|call| call.borrow().clone())
 }
 
+/// The roots the tool call whose verb runs on this thread was bound to, if
+/// one does (P5-SEC-07). Such a verb reads its path as the server bound it,
+/// resolved already, and never resolves it again
+/// ([`super::source::real_path`]); reads only the saved scans the roots
+/// show, choosing among them by the rules its `latest` chooses by
+/// ([`super::source::resolve_saved`]); and reads the tree itself through
+/// descriptors, failing `path_changed` where a directory on the way is no
+/// longer one ([`super::source::live_stat`]). `None` for a verb run from a
+/// shell, which resolves and chooses as it always has.
+pub fn bound_roots() -> Option<Roots> {
+    RUNNING_CALL.with(|call| call.borrow().as_ref().and_then(|call| call.roots.clone()))
+}
+
 /// Runs a tool's verb in this process, as the shell command would.
 #[derive(Debug)]
 struct VerbRunner {
@@ -218,7 +231,13 @@ impl Runner for VerbRunner {
 
     fn run_call(&self, invocation: &Invocation, call: &CallSignals) -> Outcome {
         let outer = RUNNING_CALL.with(|running| running.replace(Some(call.clone())));
-        let outcome = self.run_verb(invocation);
+        // A call bound to the roots reads the tree itself through
+        // descriptors (P5-SEC-07).
+        let outcome = if call.roots.is_some() {
+            duscope_core::live::checked_until(&call.cancel, || self.run_verb(invocation))
+        } else {
+            self.run_verb(invocation)
+        };
         RUNNING_CALL.with(|running| running.replace(outer));
         outcome
     }
@@ -241,6 +260,8 @@ impl Runner for VerbRunner {
 
 #[cfg(test)]
 mod mapping;
+#[cfg(test)]
+mod roots_tests;
 #[cfg(test)]
 mod tests;
 

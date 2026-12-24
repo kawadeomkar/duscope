@@ -34,7 +34,6 @@ use duscope_core::query::{
     ScanQuery, ScanSelector, TreeView, clock, index_files, resolve_scan, shortest_prefix,
     timegrammar,
 };
-use duscope_core::resolve::resolve_path;
 use duscope_walk::{Attrs, CheckedDir, RemoveError};
 
 use super::next::{self, Hints};
@@ -140,7 +139,10 @@ fn list(dir: &Path, paths: &[PathBuf], output: &Output) -> Result<(), Failure> {
                 format!("cannot read the working directory: {e}"),
             )
         })?;
-        let under: Vec<PathBuf> = paths.iter().map(|p| resolve_path(&cwd, p).real).collect();
+        let under: Vec<PathBuf> = paths
+            .iter()
+            .map(|p| super::source::real_path(&cwd, p))
+            .collect();
         scans.retain(|index| under.iter().any(|p| index.root_path().starts_with(p)));
     }
     let ids: Vec<&str> = files.iter().map(|(id, _)| id.as_str()).collect();

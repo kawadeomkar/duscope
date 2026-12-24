@@ -397,3 +397,52 @@ fn p5_sec_05_a_search_the_tree_changed_under_stops_at_a_part_that_resolves() {
     });
     assert_eq!(resolved, Path::new("/real/a/b/c"));
 }
+
+// P5-SEC-07: what a bound call reads is held to the same length.
+
+#[test]
+fn p5_sec_07_a_path_that_resolves_past_the_limit_is_refused() {
+    let tree = Tree::new();
+    let roots = tree.roots();
+    let root = tree.path("root");
+    // A link inside the root to a directory with a longer path than its own.
+    let far = root.join("f".repeat(200)).join("g".repeat(200));
+    fs::create_dir_all(&far).unwrap();
+    symlink(&far, root.join("l")).unwrap();
+    let named = long_path(&root.join("l"), MAX_PATH_BYTES);
+    let refused = roots.bound_path(&named, None).unwrap_err();
+    assert_eq!(refused.code, "refused_path");
+    assert!(
+        refused.message.contains(&format!(
+            "resolves to one of {} bytes",
+            MAX_PATH_BYTES + 400
+        )),
+        "{refused}"
+    );
+    assert!(refused.message.len() < 200, "not repeated: {refused}");
+    // Named where it lies, the same depth is read.
+    let at = long_path(&far, MAX_PATH_BYTES);
+    assert!(roots.bound_path(&at, None).unwrap().starts_with(&far));
+}
+
+#[test]
+fn p5_sec_07_a_path_that_resolves_outside_is_refused_as_outside_whatever_its_length() {
+    let tree = Tree::new();
+    let roots = tree.roots();
+    let root = tree.path("root");
+    // A link inside the root to a directory outside it with a longer path.
+    let far = tree
+        .path("elsewhere")
+        .join("f".repeat(200))
+        .join("g".repeat(200));
+    fs::create_dir_all(&far).unwrap();
+    symlink(&far, root.join("away")).unwrap();
+    let named = long_path(&root.join("away"), MAX_PATH_BYTES);
+    let refused = roots.bound_path(&named, None).unwrap_err();
+    assert_eq!(refused.code, "refused_path");
+    assert!(
+        refused.message.contains("is outside the roots"),
+        "{refused}"
+    );
+    assert!(!refused.message.contains("bytes, past"), "{refused}");
+}

@@ -18,8 +18,21 @@ directories the client may reach, and it can be given several:
   holding `..`.
 - A path is resolved as the file system resolves it before it is compared with
   the roots, so a link inside a root that leads out of it is refused too.
+- It is resolved once: the tool reads the path as it was resolved then. Where a
+  directory on it has become a symbolic link or a file by the time a tool that
+  reads the tree itself opens it (`duscope_explain`, `duscope_schema`,
+  `duscope_scan`, `duscope_delete`), the call fails with `path_changed`, reads
+  nothing past it, and saves or moves nothing; call again with the path as it
+  is now. A directory on it that is gone reads as nothing there: explain then
+  answers from the saved scan, and schema with `scan_not_found`. Once
+  `duscope_scan` or `duscope_delete` holds the directory it measures, it reads
+  that directory, whatever the path leads to after. The other tools read the
+  saved scan at the path as it was resolved.
 - A saved scan of a directory under a root is visible as it is; one of a
-  directory above a root is read at that root; any other is invisible.
+  directory above a root is read at that root; any other is invisible, whether
+  named by id or not. With no `scan_id`, or `latest`, a tool reads the newest
+  saved scan that the roots show and that holds the path, chosen as `latest`
+  chooses on the command line.
 - A result read at a path names the excluded directories (`scan.excluded`) and
   the volumes (`scan.volumes`) within that path alone: no excluded directory
   outside a root, and of the volumes those the root lies on, each at its own
@@ -104,7 +117,11 @@ than they finish meets these limits:
   the JSON-RPC error `-31000` ("the server is busy"), whose `data` gives `max_queued_requests` and
   `max_queued_bytes`. Send it again once some of the requests before it are answered. `ping`,
   `tools/list`, `server/discover` and cancellations are read and handled at once, even then.
-- A path is at most 4096 bytes; a longer one is refused with `refused_path`.
+- A path is at most 4096 bytes, as named and once resolved: the cap applies to the path the
+  server resolves, in the system's spelling, so a path under macOS's `/tmp`, which resolves to
+  `/private/tmp`, costs 8 bytes more than it is named with. A longer one is refused with
+  `refused_path`, and a path that resolves outside the roots is refused as outside them,
+  whatever its length.
 - `duscope_scan` has 10 minutes and the other tools 30 seconds, counted from before the call's
   arguments are checked; a call past its deadline is answered `deadline_exceeded`. A scan past
   its deadline, or cancelled (`notifications/cancelled`, which gets no answer), stops whether it

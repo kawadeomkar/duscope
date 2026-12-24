@@ -85,14 +85,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use duscope_walk::{
-    CheckedDir, DirId, Flags, Kind, RemoveError, ScanEvent, Skip, TrashError, WalkOptions,
+    CheckedDir, DirId, EntryStat, Flags, HeldRoot, Kind, RemoveError, ScanEvent, Skip, TrashError,
+    WalkOptions,
 };
 
 use crate::CoreError;
 use crate::envelope::{CleanPlan, ErrorObject, Explain, PlanItem, name_fields, path_fields};
 use crate::index::Index;
 use crate::index::writer::{AUTOMOUNT, EXCLUDED, EXCLUDED_CACHE, FIRMLINK};
-use crate::query::{ExplainQuery, TreeView, explain, explain_unindexed, kind_name};
+use crate::live::Unread;
+use crate::query::{ExplainQuery, TreeView, explain, explain_stat, kind_name};
 
 /// An item to plan: its path, absolute, with every symbolic link above its
 /// last component resolved and the last one kept, and, for an item from a
@@ -316,40 +318,35 @@ pub fn clean_plan_until(
     method: Method,
     stop: &Arc<AtomicBool>,
 ) -> Result<Plan, CoreError> {
-    let mut metas = Vec::with_capacity(items.len());
-    for item in items {
-        let meta = std::fs::symlink_metadata(&item.path).map_err(|e| {
-            CoreError::ScanNotFound(if e.kind() == std::io::ErrorKind::NotFound {
-                format!("{} does not exist", item.path.display())
-            } else {
-                format!("cannot stat {}: {e}", item.path.display())
-            })
-        })?;
-        if item
-            .handle
-            .is_some_and(|signed| signed != (meta.dev(), meta.ino()))
-        {
-            return Err(CoreError::PathChanged(format!(
-                "{} is not the entry its handle names: it has been replaced since explain read it",
-                item.path.display()
-            )));
+    // A read cut short by the stop (an MCP tool call's, crate::live::checked_until)
+    // fails as the plan stopped, not as an entry that cannot be read.
+    let stopped = |e| {
+        if stop.load(Ordering::Relaxed) {
+            CoreError::PlanStopped
+        } else {
+            e
         }
-        metas.push(meta);
-    }
-    overlap(items, &metas)?;
+    };
+    let founds = items
+        .iter()
+        .map(read_item)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(stopped)?;
+    overlap(items, &founds)?;
     let mut planned = Vec::with_capacity(items.len());
     let mut ids = Vec::with_capacity(items.len());
     let mut priced = Vec::with_capacity(items.len());
     let mut unentered_bytes = Vec::with_capacity(items.len());
     let mut linked = HashSet::new();
-    for (item, meta) in items.iter().zip(&metas) {
+    for (item, found) in items.iter().zip(&founds) {
         if stop.load(Ordering::Relaxed) {
             return Err(CoreError::PlanStopped);
         }
+        let stat = &found.stat;
         let below = index.below_root(&item.path);
         let under_root = below.is_some();
         let id = below.and_then(|rel| index.lookup(rel));
-        let (reason, from, walk) = judged(item, meta, index, (id, under_root), method, stop)?;
+        let (reason, from, walk) = judged(item, found, index, (id, under_root), method, stop)?;
         if from == Priced::Changed && item.handle.is_some() {
             return Err(CoreError::PathChanged(format!(
                 "{} has changed since the saved scan its handle was read from: it is not what \
@@ -362,7 +359,7 @@ pub fn clean_plan_until(
         let from_scan = matches!(from, Priced::Scan | Priced::Partly);
         let mut facts = match id {
             Some(id) if from_scan => explain(index, id, q)?,
-            _ => explain_unindexed(&item.path, q)?,
+            _ => explain_stat(&item.path, stat, q),
         };
         if let Some(walk) = &walk
             && matches!(from, Priced::Unscanned | Priced::Changed)
@@ -373,8 +370,8 @@ pub fn clean_plan_until(
         }
         // Its other links may be in this plan, or gone: it frees its bytes
         // at most, and two links of one inode free them once.
-        if from == Priced::Changed && !meta.is_dir() && meta.nlink() > 1 {
-            let first = linked.insert((meta.dev(), meta.ino()));
+        if from == Priced::Changed && stat.kind != Kind::Dir && stat.nlink > 1 {
+            let first = linked.insert(stat.ident());
             facts.freeable_now_bytes = Some(if first { facts.allocated_bytes } else { 0 });
             facts.freeable_kind = Some("upper_bound");
         }
@@ -382,7 +379,7 @@ pub fn clean_plan_until(
             facts.freeable_now_bytes = None;
             facts.freeable_kind = None;
         }
-        planned.push(plan_item(&item.path, meta, &facts, reason, method));
+        planned.push(plan_item(&item.path, stat, &facts, reason, method));
         ids.push(id.filter(|_| from_scan));
         priced.push(from);
         unentered_bytes.push(
@@ -405,33 +402,195 @@ pub fn clean_plan_until(
             confirmation_required: true,
         },
         method,
-        idents: metas.iter().map(|m| (m.dev(), m.ino())).collect(),
+        idents: founds.iter().map(|found| found.stat.ident()).collect(),
         priced,
     })
 }
 
-/// Why `item`, found with `meta`, is refused, if it is, where its figures
+/// An item of a plan as [`read_item`] read it.
+struct Found {
+    /// The entry at the item's path, not following a final link: the
+    /// item's facts where the scan has none, and what its rows are
+    /// compared with.
+    stat: EntryStat,
+    /// Whether it is a mount point, and on a read-only volume.
+    volume: Volume,
+    /// The device and inode of each directory above it, nearest first,
+    /// where they can be read: what tells an item inside another.
+    above: Vec<(u64, u64)>,
+    /// For an MCP tool call, a directory held open through descriptors: the
+    /// root of the walk that measures it.
+    held: Option<Arc<HeldRoot>>,
+}
+
+/// How [`refusal`] tells whether an item is a mount point and on a
+/// read-only volume.
+enum Volume {
+    /// From a shell: by its path, as read (`meta`), when it is asked.
+    ByPath(Metadata),
+    /// For an MCP tool call: read through descriptors when the item was.
+    Read {
+        /// Whether it is a mount point ([`CheckedDir::mount_point`]).
+        mount_point: bool,
+        /// Whether its volume is mounted read-only
+        /// ([`HeldRoot::read_only`], [`CheckedDir::read_only`]).
+        read_only: bool,
+    },
+}
+
+/// Reads `item` for its plan, and checks it against its handle's device and
+/// inode: the one read of an item the plan makes before it measures it.
+/// From a shell, by path. For an MCP tool call
+/// ([`crate::live::checked`]), through descriptors, every directory on the
+/// way opened without following a link ([`crate::live::stat_in_dir`]), and
+/// nothing of the item read by path after: a directory is held open
+/// ([`crate::live::hold_in`], within the call's share of the descriptor
+/// limit) from the directory the entry was read in, so that the walk that
+/// measures it reads the directory checked, whatever its path leads to by
+/// then (P5-SEC-07), and a hold that fails other than by the item's being
+/// replaced fails the plan with its cause ([`CoreError::PlanHold`]); whether it is a mount point is read
+/// through that directory's descriptor, whether its volume is read-only
+/// through the held directory's or that one's (`fstatvfs`), and each
+/// directory above it through the call's descent. The item is judged by
+/// that read alone.
+fn read_item(item: &CleanItem) -> Result<Found, CoreError> {
+    let gone = || CoreError::ScanNotFound(format!("{} does not exist", item.path.display()));
+    let replaced = || {
+        CoreError::PathChanged(format!(
+            "{} is not the entry its handle names: it has been replaced since explain read it",
+            item.path.display()
+        ))
+    };
+    let above = item.path.ancestors().skip(1);
+    if !crate::live::is_checked() {
+        let meta = std::fs::symlink_metadata(&item.path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                gone()
+            } else {
+                CoreError::ScanNotFound(format!("cannot stat {}: {e}", item.path.display()))
+            }
+        })?;
+        if item
+            .handle
+            .is_some_and(|signed| signed != (meta.dev(), meta.ino()))
+        {
+            return Err(replaced());
+        }
+        after_read();
+        return Ok(Found {
+            stat: EntryStat::from_metadata(&meta),
+            volume: Volume::ByPath(meta),
+            above: above
+                .filter_map(|dir| std::fs::metadata(dir).ok())
+                .map(|meta| (meta.dev(), meta.ino()))
+                .collect(),
+            held: None,
+        });
+    }
+    let (stat, dir) = match crate::live::stat_in_dir(&item.path) {
+        Ok(Some(found)) => found,
+        Ok(None) => return Err(gone()),
+        Err(Unread::Changed { at }) => {
+            return Err(CoreError::PathChanged(format!(
+                "{} is no longer the path it was: a symbolic link or a file stands in the \
+                 place of {}, a directory",
+                item.path.display(),
+                at.display()
+            )));
+        }
+        Err(Unread::Io { source, .. }) => {
+            return Err(CoreError::ScanNotFound(format!(
+                "cannot stat {}: {source}",
+                item.path.display()
+            )));
+        }
+    };
+    if item.handle.is_some_and(|signed| signed != stat.ident()) {
+        return Err(replaced());
+    }
+    // `/` has no directory: it is refused as the root, and never held.
+    let in_dir = dir.as_deref().zip(item.path.file_name());
+    let held = match in_dir {
+        Some((dir, name)) if stat.kind == Kind::Dir => {
+            // Gone, no longer a directory or another one: replaced. Any
+            // other failure says why.
+            let unheld = |source: std::io::Error| {
+                if source.kind() == std::io::ErrorKind::NotFound {
+                    replaced()
+                } else {
+                    CoreError::PlanHold {
+                        path: item.path.display().to_string(),
+                        source,
+                    }
+                }
+            };
+            let held = crate::live::hold_in(dir, name).map_err(unheld)?;
+            match held.stat() {
+                Ok(now) if held.is_dir() && now.ident() == stat.ident() => Some(held),
+                Ok(_) => return Err(replaced()),
+                Err(source) => return Err(unheld(source)),
+            }
+        }
+        None if stat.kind == Kind::Dir => return Err(replaced()),
+        _ => None,
+    };
+    let mount_point = in_dir.is_some_and(|(dir, name)| dir.mount_point(name, &stat));
+    let read_only = match (&held, in_dir) {
+        (Some(held), _) => held.read_only(),
+        (None, Some((dir, _))) => dir.read_only(),
+        (None, None) => Ok(false),
+    };
+    after_read();
+    Ok(Found {
+        stat,
+        volume: Volume::Read {
+            mount_point,
+            read_only: read_only.unwrap_or(false),
+        },
+        above: above
+            .filter_map(|dir| crate::live::stat(dir).ok().flatten())
+            .map(|stat| stat.ident())
+            .collect(),
+        held,
+    })
+}
+
+/// What a test does to the tree once the plan has read an item, before it
+/// reads the directories above it ([`tests::AFTER_READ`]).
+#[cfg(test)]
+fn after_read() {
+    if let Some(change) = tests::AFTER_READ.with(|hook| hook.borrow_mut().take()) {
+        change();
+    }
+}
+
+#[cfg(not(test))]
+fn after_read() {}
+
+/// Why `item`, found as `found`, is refused, if it is, where its figures
 /// come from, and the walk that measured it, if one did. `id` is its entry
 /// in `index`, and `under_root` whether the scan's root holds it.
 fn judged(
     item: &CleanItem,
-    meta: &Metadata,
+    found: &Found,
     index: &Index,
     (id, under_root): (Option<u32>, bool),
     method: Method,
     stop: &Arc<AtomicBool>,
 ) -> Result<(Option<&'static str>, Priced, Option<Walked>), CoreError> {
-    let reason = refusal(&item.path, meta, index, id, under_root, method);
+    let held = found.held.as_ref();
+    let reason = refusal(&item.path, found, index, id, under_root, method);
     let (from, walk) = match id {
         // Made since the scan: a directory with what is under it, not its
         // inode alone.
         None => (
             Priced::Unscanned,
-            (under_root && meta.is_dir()).then(|| walked(&item.path, &HashSet::new(), stop)),
+            (under_root && found.stat.kind == Kind::Dir)
+                .then(|| walked(&item.path, &HashSet::new(), stop, held)),
         ),
         // A refused item moves nothing: the scan's figures stand.
         Some(_) if reason.is_some() => (Priced::Scan, None),
-        Some(id) => compared(index, id, &item.path, meta, stop)?,
+        Some(id) => compared(index, id, &item.path, found, stop)?,
     };
     // A mount the walk met under it, which the mount table missed: by
     // another spelling of its path, say. Refused as one the table lists,
@@ -460,7 +619,7 @@ fn add_unentered(planned: &mut [PlanItem], unentered: &[u64]) {
     }
 }
 
-/// Whether the indexed entry `id`, found at `path` with `meta`, is still
+/// Whether the indexed entry `id`, found at `path` as `found`, is still
 /// what the scan saw, and the walk that prices it where the scan's figures
 /// do not cover it. A file (any entry not a directory) is compared with its
 /// row: its kind, modification and change times, apparent and allocated
@@ -476,36 +635,41 @@ fn compared(
     index: &Index,
     id: u32,
     path: &Path,
-    meta: &Metadata,
+    found: &Found,
     stop: &Arc<AtomicBool>,
 ) -> Result<(Priced, Option<Walked>), CoreError> {
+    let (stat, held) = (&found.stat, found.held.as_ref());
+    let is_dir = stat.kind == Kind::Dir;
     let node = index.node(id);
-    if node.is_dir() != meta.is_dir() {
-        let walk = meta.is_dir().then(|| walked(path, &HashSet::new(), stop));
+    if node.is_dir() != is_dir {
+        let walk = is_dir.then(|| walked(path, &HashSet::new(), stop, held));
         return Ok((Priced::Changed, walk));
     }
     if !node.is_dir() {
         // As the walk reads them: devices, sockets and pipes hold no
         // blocks of their own.
-        let allocated = if kind_of(meta) == "other" {
+        let allocated = if kind_of(stat) == "other" {
             0
         } else {
-            meta.blocks().saturating_mul(512)
+            stat.blocks.saturating_mul(512)
         };
-        let same = kind_name(node.kind) == kind_of(meta)
-            && node.mtime_ns == nanos(meta.mtime(), meta.mtime_nsec())
-            && node.ctime_ns == nanos(meta.ctime(), meta.ctime_nsec())
-            && node.apparent == meta.len()
+        let same = kind_name(node.kind) == kind_of(stat)
+            && node.mtime_ns == stat.mtime_ns
+            && node.ctime_ns == stat.ctime_ns
+            && node.apparent == stat.size
             && node.allocated == allocated
-            && u64::from(node.nlink) == meta.nlink();
+            && u64::from(node.nlink) == stat.nlink;
         return Ok((if same { Priced::Scan } else { Priced::Changed }, None));
     }
     if !index.entered(id) {
-        return Ok((Priced::Unscanned, Some(walked(path, &HashSet::new(), stop))));
+        return Ok((
+            Priced::Unscanned,
+            Some(walked(path, &HashSet::new(), stop, held)),
+        ));
     }
     let skipped = unentered(index, id, node.last_id)?;
     let below: HashSet<Vec<u8>> = skipped.iter().map(|dir| dir.below.clone()).collect();
-    let walk = walked(path, &below, stop);
+    let walk = walked(path, &below, stop, held);
     if walk.tally != rows(index, id, node.last_id, &skipped)? {
         Ok((Priced::Changed, Some(walk)))
     } else if walk.failed || walk.unentered > 0 {
@@ -516,23 +680,14 @@ fn compared(
     }
 }
 
-/// A time in Unix nanoseconds, as the walk and the index hold it.
-fn nanos(secs: i64, nsec: i64) -> i64 {
-    secs.saturating_mul(1_000_000_000).saturating_add(nsec)
-}
-
-/// The kind of entry `meta` describes, by its name in the plan and the
+/// The kind of entry `stat` describes, by its name in the plan and the
 /// index: `dir`, `file`, `symlink` or `other`.
-fn kind_of(meta: &Metadata) -> &'static str {
-    let file_type = meta.file_type();
-    if file_type.is_dir() {
-        "dir"
-    } else if file_type.is_file() {
-        "file"
-    } else if file_type.is_symlink() {
-        "symlink"
-    } else {
-        "other"
+fn kind_of(stat: &EntryStat) -> &'static str {
+    match stat.kind {
+        Kind::Dir => "dir",
+        Kind::File => "file",
+        Kind::Symlink => "symlink",
+        _ => "other",
     }
 }
 
@@ -716,13 +871,13 @@ fn unentered(index: &Index, id: u32, last: u32) -> Result<Vec<Unentered>, CoreEr
 /// other would move it, and its bytes would count twice. A directory is
 /// known by its device and inode, so another path to it (a firmlink, a name
 /// in another case) is the same item; anything else by its path.
-fn overlap(items: &[CleanItem], metas: &[Metadata]) -> Result<(), CoreError> {
+fn overlap(items: &[CleanItem], founds: &[Found]) -> Result<(), CoreError> {
     let mut dirs: HashMap<(u64, u64), &Path> = HashMap::new();
     let mut others: HashSet<&Path> = HashSet::new();
-    for (item, meta) in items.iter().zip(metas) {
+    for (item, stat) in items.iter().zip(founds.iter().map(|found| &found.stat)) {
         let path = item.path.as_path();
-        let first = if meta.is_dir() {
-            dirs.insert((meta.dev(), meta.ino()), path)
+        let first = if stat.kind == Kind::Dir {
+            dirs.insert(stat.ident(), path)
         } else {
             (!others.insert(path)).then_some(path)
         };
@@ -738,12 +893,9 @@ fn overlap(items: &[CleanItem], metas: &[Metadata]) -> Result<(), CoreError> {
             }));
         }
     }
-    for item in items {
-        for ancestor in item.path.ancestors().skip(1) {
-            let Ok(meta) = std::fs::metadata(ancestor) else {
-                continue;
-            };
-            if let Some(outer) = dirs.get(&(meta.dev(), meta.ino())) {
+    for (item, found) in items.iter().zip(founds) {
+        for ident in &found.above {
+            if let Some(outer) = dirs.get(ident) {
                 return Err(CoreError::CleanOverlap(format!(
                     "{} lies inside {}, which the plan moves already",
                     item.path.display(),
@@ -794,18 +946,32 @@ fn leading(unentered: &HashSet<Vec<u8>>) -> HashSet<&[u8]> {
         .collect()
 }
 
+/// The options of [`walked`]'s walk: one volume, clones not read, stopped by
+/// `stop`, reading `held` where an MCP tool call held the item open.
+fn walk_options(stop: &Arc<AtomicBool>, held: Option<&Arc<HeldRoot>>) -> WalkOptions {
+    WalkOptions {
+        one_file_system: true,
+        clones: false,
+        cancel: Arc::clone(stop),
+        held_root: held.cloned(),
+        ..WalkOptions::default()
+    }
+}
+
 /// Walks the directory `path` and what is under it on its volume. The
 /// tally leaves out what lies under each directory named in `unentered`
 /// (paths below `path`, as [`unentered`] gives them); the bytes on disk
 /// count everything. A walk stopped by `stop` has failed, as one that
-/// could not read part of the tree has.
-fn walked(path: &Path, unentered: &HashSet<Vec<u8>>, stop: &Arc<AtomicBool>) -> Walked {
-    let opts = WalkOptions {
-        one_file_system: true,
-        clones: false,
-        cancel: Arc::clone(stop),
-        ..WalkOptions::default()
-    };
+/// could not read part of the tree has. A walk of `held`, the directory held
+/// open for an MCP tool call, reads that directory, whatever `path` leads to
+/// by then ([`WalkOptions::held_root`]).
+fn walked(
+    path: &Path,
+    unentered: &HashSet<Vec<u8>>,
+    stop: &Arc<AtomicBool>,
+    held: Option<&Arc<HeldRoot>>,
+) -> Walked {
+    let opts = walk_options(stop, held);
     let mut seen = HashSet::new();
     let mut allocated = 0u64;
     let mut under_unentered = 0u64;
@@ -918,13 +1084,13 @@ fn walked(path: &Path, unentered: &HashSet<Vec<u8>>, stop: &Arc<AtomicBool>) -> 
 /// never crosses a mount, and stops at one ([`clean_execute`]).
 fn refusal(
     path: &Path,
-    meta: &Metadata,
+    found: &Found,
     index: &Index,
     id: Option<u32>,
     under_root: bool,
     method: Method,
 ) -> Option<&'static str> {
-    if meta.file_type().is_symlink() {
+    if found.stat.kind == Kind::Symlink {
         return Some("symlink");
     }
     let flags: u32 = match id {
@@ -944,19 +1110,27 @@ fn refusal(
     // As the system tells a mount point: on Linux a directory on another
     // device than its parent, or the root of a mount, and not a file whose
     // device alone is another, as overlayfs reports a merged directory's.
-    if duscope_walk::is_mount_point(path, meta) || flags & Flags::MOUNT_ROOT.bits() != 0 {
+    let mount_point = match &found.volume {
+        Volume::ByPath(meta) => duscope_walk::is_mount_point(path, meta),
+        Volume::Read { mount_point, .. } => *mount_point,
+    };
+    if mount_point || flags & Flags::MOUNT_ROOT.bits() != 0 {
         return Some("mount_point");
     }
     if path.parent().is_none() || id == Some(0) {
         return Some("root");
     }
     if method == Method::Trash
-        && meta.is_dir()
+        && found.stat.kind == Kind::Dir
         && !duscope_walk::mount_point_under(path).is_ok_and(|point| point.is_none())
     {
         return Some("mount_point");
     }
-    if duscope_walk::read_only_volume(path).unwrap_or(false) {
+    let read_only = match &found.volume {
+        Volume::ByPath(_) => duscope_walk::read_only_volume(path).unwrap_or(false),
+        Volume::Read { read_only, .. } => *read_only,
+    };
+    if read_only {
         return Some("read_only_volume");
     }
     if !under_root {
@@ -1070,7 +1244,7 @@ fn plan_frees(
 /// The plan's row for `path`: its facts, and its action.
 fn plan_item(
     path: &Path,
-    meta: &std::fs::Metadata,
+    stat: &EntryStat,
     facts: &Explain,
     reason: Option<&'static str>,
     method: Method,
@@ -1084,7 +1258,7 @@ fn plan_item(
         path_bytes,
         name,
         name_raw,
-        kind: kind_of(meta),
+        kind: kind_of(stat),
         allocated_bytes: facts.allocated_bytes,
         frees_bytes: facts.freeable_now_bytes,
         frees_kind: facts.freeable_kind,

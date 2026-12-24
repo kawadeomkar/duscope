@@ -15,13 +15,15 @@ use std::path::{Path, PathBuf};
 
 use duscope_core::envelope::{Envelope, ExcludedEntry, ScanBlock, VolumeEntry, Warning};
 use duscope_core::index::{Index, IndexVolume, ScanId, index_path};
+use duscope_core::live::{self, Unread};
 use duscope_core::query::{
     self, Resolved, ScanQuery, ScanSelector, SizeKind, Subtree, TreeView, clock, resolve_scan,
     short_id, timegrammar,
 };
 use duscope_core::resolve::resolve_path;
 use duscope_core::{CoreError, TimedOut};
-use duscope_walk::Attrs;
+use duscope_mcp::roots::Visibility;
+use duscope_walk::{Attrs, EntryStat, HeldRoot};
 
 use super::scan::{self, Scanned};
 use super::treemap::shell_quote;
@@ -87,7 +89,7 @@ pub fn source(
             format!("cannot read the working directory: {e}"),
         )
     })?;
-    let path = walk.path.as_ref().map(|p| resolve_path(&cwd, p).real);
+    let path = walk.path.as_ref().map(|p| real_path(&cwd, p));
     // An index file needs no index directory, though without one it is
     // outside it, so --trust must name it; a prefix needs one, and latest
     // without one has nothing to find.
@@ -114,7 +116,7 @@ pub fn source(
             trust: &index_args.trust,
         };
         let resolved =
-            resolve_scan(&selector, &q, |index| usable(walk, index)).map_err(core_failure)?;
+            resolve_saved(&selector, &q, |index| usable(walk, index)).map_err(core_failure)?;
         if let Some(r) = resolved {
             let stale = r.stale.then(|| stale_index(&r.index, max_age));
             let unreadable = r
@@ -150,6 +152,127 @@ pub fn source(
     })
 }
 
+/// `given`, a path the command line named, as the verb reads it: absolute,
+/// its symbolic links resolved, as from a shell. A verb run for an MCP tool
+/// call ([`super::mcp::bound_roots`]) reads it as the server bound it,
+/// absolute and resolved already: the one resolution the roots were checked
+/// on is the one the verb reads (P5-SEC-07). Resolving it again would read
+/// whatever a link put in a directory's place since leads to.
+pub(super) fn real_path(cwd: &Path, given: &Path) -> PathBuf {
+    if super::mcp::bound_roots().is_some() {
+        cwd.join(given)
+    } else {
+        resolve_path(cwd, given).real
+    }
+}
+
+/// [`resolve_scan`], as a verb resolves `--scan`. For an MCP tool call the
+/// candidates are the saved scans the call's roots show
+/// ([`Roots::visibility`](duscope_mcp::roots::Roots::visibility), a scan of a directory under a root or above one): `latest` chooses among
+/// them in its order and by its `usable` and entered rules, and none there
+/// is `Ok(None)` as with no scan at all; a scan named by id or file that the
+/// roots hide is `scan_not_found`, as one that does not exist. A hidden scan
+/// is reached by no selector (P5-SEC-07).
+pub(super) fn resolve_saved(
+    selector: &ScanSelector,
+    q: &ScanQuery<'_>,
+    usable: impl Fn(&Index) -> bool,
+) -> Result<Option<Resolved>, CoreError> {
+    let Some(roots) = super::mcp::bound_roots() else {
+        return resolve_scan(selector, q, usable);
+    };
+    let shown = |index: &Index| roots.visibility(index.root_path()) != Visibility::Hidden;
+    match resolve_scan(selector, q, |index| shown(index) && usable(index))? {
+        Some(resolved) if !shown(&resolved.index) => Err(CoreError::ScanNotFound(format!(
+            "no saved scan {} under the roots",
+            resolved.index.meta().scan_id
+        ))),
+        resolved => Ok(resolved),
+    }
+}
+
+/// The entry at `path`, absolute, read now through descriptors: each
+/// directory on the way opened from `/` without following a link, the entry
+/// read without following one ([`duscope_core::live::stat`]), so what is
+/// read is the object at the path itself, never one a link leads to. `None`
+/// where the entry is not there, or a directory on the way is gone. What a
+/// verb run for an MCP tool call reads of the tree at the path the server
+/// bound (P5-SEC-07).
+///
+/// # Errors
+///
+/// `path_changed` where a directory on the way is no longer a directory (a
+/// symbolic link or a file in its place); `permission_denied` or `io_error`
+/// where one cannot be opened or the entry read.
+pub(super) fn live_stat(path: &Path) -> Result<Option<EntryStat>, Failure> {
+    live::stat(path).map_err(|e| unread(path, e))
+}
+
+/// `path`, absolute, held open through descriptors as the root of a walk
+/// that must read it and nothing else ([`duscope_core::live::hold`]): how a
+/// verb run for an MCP tool call walks the path the server bound. `None`
+/// where the entry is not there, or for `/`.
+///
+/// # Errors
+///
+/// As [`live_stat`].
+pub(super) fn live_hold(path: &Path) -> Result<Option<HeldRoot>, Failure> {
+    live::hold(path).map_err(|e| unread(path, e))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test does to the tree between a bound verb's first read of it
+    /// and the rest ([`between_reads`]).
+    pub(super) static BETWEEN_READS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Where a test changes the tree under a verb run for an MCP tool call:
+/// after `explain` first reads the bound path, and after `scan` holds its
+/// root, before the walk. Nothing outside the tests.
+pub(super) fn between_reads() {
+    #[cfg(test)]
+    if let Some(change) = BETWEEN_READS.with(|hook| hook.borrow_mut().take()) {
+        change();
+    }
+}
+
+/// The failure of a read through descriptors of `path`.
+fn unread(path: &Path, error: Unread) -> Failure {
+    match error {
+        Unread::Changed { at } => Failure::new(
+            Exit::Runtime,
+            "path_changed",
+            format!(
+                "{} is no longer the path it was: a symbolic link or a file stands in the \
+                 place of {}, a directory",
+                path.display(),
+                at.display()
+            ),
+        )
+        .hint("Name the path again as it is now"),
+        Unread::Io { source, .. } => io_failure(path, &source),
+    }
+}
+
+/// The failure of a read of `path` that failed with `error`.
+fn io_failure(path: &Path, error: &std::io::Error) -> Failure {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        Failure::new(
+            Exit::Permission,
+            "permission_denied",
+            format!("permission denied reading {}", path.display()),
+        )
+    } else {
+        Failure::new(
+            Exit::Runtime,
+            "io_error",
+            format!("cannot read {}: {error}", path.display()),
+        )
+    }
+}
+
 /// Whether `index` is a scan, which `latest` may name, rather than a tree
 /// `import` read from another tool's file, which describes another machine
 /// or another time and is read only where `--scan` names it.
@@ -183,7 +306,7 @@ pub fn reusable(
             format!("cannot read the working directory: {e}"),
         )
     })?;
-    let path = resolve_path(&cwd, walk.path.as_deref().unwrap_or(Path::new("."))).real;
+    let path = real_path(&cwd, walk.path.as_deref().unwrap_or(Path::new(".")));
     let q = ScanQuery {
         index_dir: &dir,
         path: Some(&path),
@@ -197,7 +320,7 @@ pub fn reusable(
             && now.saturating_sub(index.meta().finished_at) <= age_ns
             && usable_with(walk, excludes, index)
     };
-    let resolved = resolve_scan(&ScanSelector::Latest, &q, fresh).map_err(core_failure)?;
+    let resolved = resolve_saved(&ScanSelector::Latest, &q, fresh).map_err(core_failure)?;
     Ok(resolved.map(|r| {
         let unreadable = r
             .index
@@ -335,7 +458,7 @@ impl Lookup {
             now: self.now,
             trust: &self.trust,
         };
-        resolve_scan(selector, &q, scanned).map_err(core_failure)
+        resolve_saved(selector, &q, scanned).map_err(core_failure)
     }
 }
 
@@ -1012,6 +1135,14 @@ pub fn core_failure(error: CoreError) -> Failure {
                  again for a handle of what is there now",
             ),
         CoreError::PlanStopped => Failure::new(Exit::Interrupted, "interrupted", error.to_string()),
+        // A directory a tool call's plan could not hold open: refused as
+        // the system refused it, never as replaced.
+        CoreError::PlanHold { ref source, .. }
+            if source.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            Failure::new(Exit::Permission, "permission_denied", error.to_string())
+                .hint("Run duscope clean on a directory you can read")
+        }
         CoreError::CleanOverlap(_) => Failure::new(Exit::Usage, "usage", error.to_string())
             .hint("Rerun duscope clean naming each item once, and none inside another"),
         CoreError::ImportInvalid(_) => Failure::new(Exit::Usage, "usage", error.to_string())
@@ -1076,6 +1207,30 @@ mod tests {
             })
             .map(|&(mount, _, _)| mount)
             .collect()
+    }
+
+    #[test]
+    fn p5_sec_07_a_directory_a_plan_cannot_hold_fails_as_the_system_refused_it() {
+        use duscope_core::CoreError;
+
+        use super::core_failure;
+        use crate::verbs::Exit;
+
+        let held = |kind: std::io::ErrorKind| {
+            core_failure(CoreError::PlanHold {
+                path: "/r/dir".to_owned(),
+                source: std::io::Error::from(kind),
+            })
+        };
+        let denied = held(std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            (denied.exit, denied.code),
+            (Exit::Permission, "permission_denied")
+        );
+        assert!(denied.message.contains("/r/dir"), "{}", denied.message);
+        let other = held(std::io::ErrorKind::Other);
+        assert_eq!((other.exit, other.code), (Exit::Runtime, "io_error"));
+        assert!(!other.message.contains("replaced"), "{}", other.message);
     }
 
     #[test]

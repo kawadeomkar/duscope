@@ -19,6 +19,13 @@
 //! or fill its memory. Links are followed (a `~/.gitconfig` is often one),
 //! except to an in-tree `.gitignore`, which git has not followed since
 //! 2.32: a `.gitignore` that is a link reads as absent.
+//!
+//! For an MCP tool call ([`crate::live::checked`]) every read at or below
+//! the repository's root, and each look for `.git` above the path, goes
+//! through descriptors with no link in any component: a link there, the
+//! file's own included, reads as absent, so a directory swapped for a link
+//! while the call runs leads no read elsewhere. The user's configuration
+//! and excludes file elsewhere are read as from a shell.
 
 use std::cell::Cell;
 use std::ffi::OsString;
@@ -52,17 +59,49 @@ const IGNORE_BUDGET: u64 = 1 << 20;
 /// index.
 const INDEX_CAP: u64 = 1 << 30;
 
-/// `path` read whole as text, following links, at most `cap` bytes.
-fn read_text(path: &Path, cap: u64) -> std::io::Result<String> {
-    String::from_utf8(duscope_walk::read_regular(path, cap, true)?)
+/// The regular file at `path`, at most `cap` bytes, following a final link
+/// when `follow`: through descriptors, no link followed, where it lies at or
+/// below `tree`, the repository's root, under [`crate::live::checked`].
+fn read_file(path: &Path, cap: u64, follow: bool, tree: Option<&Path>) -> std::io::Result<Vec<u8>> {
+    if tree.is_some_and(|tree| path.starts_with(tree)) {
+        crate::live::read_regular(path, cap, follow)
+    } else {
+        duscope_walk::read_regular(path, cap, follow)
+    }
+}
+
+/// `path` read whole as text, following links, at most `cap` bytes; at or
+/// below `tree` as [`read_file`] reads it.
+fn read_text(path: &Path, cap: u64, tree: Option<&Path>) -> std::io::Result<String> {
+    String::from_utf8(read_file(path, cap, true, tree)?)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Whether something is at `path`, a link followed (`Path::exists`); under
+/// [`crate::live::checked`], through descriptors and not followed.
+fn exists(path: &Path) -> bool {
+    if crate::live::is_checked() {
+        matches!(crate::live::kind(path), Ok(Some(_)))
+    } else {
+        path.exists()
+    }
+}
+
+/// Whether `path` is a directory, a link followed (`Path::is_dir`); under
+/// [`crate::live::checked`], through descriptors and not followed.
+fn is_dir(path: &Path) -> bool {
+    if crate::live::is_checked() {
+        matches!(crate::live::kind(path), Ok(Some(duscope_walk::Kind::Dir)))
+    } else {
+        path.is_dir()
+    }
 }
 
 /// The ignore file at `file`, read within what is `left` of its lookup's
 /// [`IGNORE_BUDGET`], which loses what was read. A file longer than what is
 /// left is refused by its length, unopened, as `FileTooLarge`.
-fn read_ignore(file: &Path, left: &mut u64, follow: bool) -> std::io::Result<Vec<u8>> {
-    let text = duscope_walk::read_regular(file, *left, follow).map_err(|e| {
+fn read_ignore(file: &Path, left: &mut u64, follow: bool, tree: &Path) -> std::io::Result<Vec<u8>> {
+    let text = read_file(file, *left, follow, Some(tree)).map_err(|e| {
         if e.kind() == std::io::ErrorKind::FileTooLarge {
             std::io::Error::new(
                 e.kind(),
@@ -107,7 +146,7 @@ pub fn index_reads() -> usize {
 /// a file naming one).
 pub fn repo_root(path: &Path) -> Option<PathBuf> {
     path.ancestors()
-        .find(|dir| dir.join(".git").exists())
+        .find(|dir| exists(&dir.join(".git")))
         .map(Path::to_owned)
 }
 
@@ -125,9 +164,9 @@ pub fn facts(
     let git_dir = git_dir(&root)?;
     // A linked worktree keeps its own index; the shared exclude file and
     // configuration are in the common directory.
-    let common = read_text(&git_dir.join("commondir"), DOT_GIT_CAP)
-        .map_or_else(|_| git_dir.clone(), |named| git_dir.join(named.trim()));
-    let config = Config::read(&common, &env);
+    let common = read_text(&git_dir.join("commondir"), DOT_GIT_CAP, Some(&root))
+        .map_or_else(|_| git_dir.clone(), |named| joined(&git_dir, named.trim()));
+    let config = Config::read_in(&common, &env, Some(&root));
     let rel: Vec<&[u8]> = path
         .strip_prefix(&root)
         .map_err(|e| e.to_string())?
@@ -138,7 +177,7 @@ pub fn facts(
         })
         .collect();
     let (ignored, precious) = ignored(&root, &common, &config, &rel, is_dir)?;
-    let tracked_inside = tracked_inside(&git_dir, &config, &rel)?;
+    let tracked_inside = tracked_inside(&git_dir, &config, &rel, &root)?;
     Ok(Some(GitFacts {
         repo_root: root,
         ignored,
@@ -151,17 +190,48 @@ pub fn facts(
 /// names (`gitdir: <path>`, as a worktree or submodule has).
 fn git_dir(root: &Path) -> Result<PathBuf, String> {
     let dot_git = root.join(".git");
-    if dot_git.is_dir() {
+    if is_dir(&dot_git) {
         return Ok(dot_git);
     }
-    let text =
-        read_text(&dot_git, DOT_GIT_CAP).map_err(|e| format!("{}: {e}", dot_git.display()))?;
+    let text = read_text(&dot_git, DOT_GIT_CAP, Some(root))
+        .map_err(|e| format!("{}: {e}", dot_git.display()))?;
     let named = text
         .lines()
         .find_map(|line| line.strip_prefix("gitdir:"))
         .map(str::trim)
         .ok_or_else(|| format!("{}: no gitdir line", dot_git.display()))?;
-    Ok(root.join(named))
+    Ok(joined(root, named))
+}
+
+/// `named`, a path a `.git` file's `gitdir:` or a `commondir` names, joined
+/// onto `base`, then resolved as [`lexical`] resolves it:
+/// `sub/../.git/modules/sub`, a submodule's, is `.git/modules/sub`.
+fn joined(base: &Path, named: &str) -> PathBuf {
+    lexical(base.join(named))
+}
+
+/// `path`, a path a repository's files name: under
+/// [`crate::live::checked`], when absolute, with its `.` and `..` resolved
+/// by name, as a descent through descriptors needs. A `..` so resolved
+/// follows no link, where git resolves a link before it, and the descent
+/// opens each name without following one, where the path then lies within
+/// the repository; outside it, the path so resolved is read by path. From a
+/// shell, or relative, as written.
+fn lexical(path: PathBuf) -> PathBuf {
+    if !crate::live::is_checked() || !path.is_absolute() {
+        return path;
+    }
+    let mut resolved = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::CurDir => {}
+            other => resolved.push(other),
+        }
+    }
+    resolved
 }
 
 /// What git's configuration says that these facts read: the ignore file
@@ -179,13 +249,24 @@ impl Config {
     /// user's (`$XDG_CONFIG_HOME/git/config`, `~/.gitconfig`), the
     /// repository's winning; the excludes file defaults to
     /// `$XDG_CONFIG_HOME/git/ignore`.
+    #[cfg(test)]
     fn read(common: &Path, env: &impl Fn(&str) -> Option<OsString>) -> Config {
+        Config::read_in(common, env, None)
+    }
+
+    /// [`Config::read`], each file at or below `tree`, the repository's
+    /// root, read as [`read_file`] reads it.
+    fn read_in(
+        common: &Path,
+        env: &impl Fn(&str) -> Option<OsString>,
+        tree: Option<&Path>,
+    ) -> Config {
         let home = env("HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
         let xdg = env("XDG_CONFIG_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| home.as_ref().map(|h| h.join(".config")));
-        let read = |file: Option<PathBuf>| file.and_then(|f| read_text(&f, CONFIG_CAP).ok());
+        let read = |file: Option<PathBuf>| file.and_then(|f| read_text(&f, CONFIG_CAP, tree).ok());
         let repo = read(Some(common.join("config"))).unwrap_or_default();
         let user = [
             read(home.as_ref().map(|h| h.join(".gitconfig"))),
@@ -202,6 +283,7 @@ impl Config {
         Config {
             excludes_file: value("excludesfile")
                 .map(expand)
+                .map(lexical)
                 .or_else(|| xdg.map(|x| x.join("git").join("ignore"))),
             ignore_case: value("ignorecase").is_some_and(|v| v.eq_ignore_ascii_case("true")),
             sha256: repo.lines().any(|line| {
@@ -258,7 +340,7 @@ fn ignored(
         Some(common.join("info").join("exclude")),
     ];
     for file in global.into_iter().flatten() {
-        match read_ignore(&file, &mut left, true) {
+        match read_ignore(&file, &mut left, true, root) {
             Ok(text) => search
                 .add_patterns_buffer(&text, file, None, parse)
                 .map_err(|e| e.to_string())?,
@@ -286,7 +368,7 @@ fn ignored(
         }
         // Not followed through a link, which reads as absent.
         let file = dir.join(".gitignore");
-        match read_ignore(&file, &mut left, false) {
+        match read_ignore(&file, &mut left, false, root) {
             Ok(text) => search
                 .add_patterns_buffer(&text, file, Some(root), parse)
                 .map_err(|e| e.to_string())?,
@@ -315,9 +397,14 @@ fn ignored(
 }
 
 /// Whether the repository's index tracks a file at or under `rel`.
-fn tracked_inside(git_dir: &Path, config: &Config, rel: &[&[u8]]) -> Result<bool, String> {
+fn tracked_inside(
+    git_dir: &Path,
+    config: &Config,
+    rel: &[&[u8]],
+    tree: &Path,
+) -> Result<bool, String> {
     let file = git_dir.join("index");
-    if !file.exists() {
+    if !exists(&file) {
         return Ok(false);
     }
     // SHA-256 repositories say so in their configuration.
@@ -336,8 +423,7 @@ fn tracked_inside(git_dir: &Path, config: &Config, rel: &[&[u8]]) -> Result<bool
     };
     let read = |file: &Path| {
         INDEX_READS.set(INDEX_READS.get() + 1);
-        duscope_walk::read_regular(file, INDEX_CAP, true)
-            .map_err(|e| format!("{}: {e}", file.display()))
+        read_file(file, INDEX_CAP, true, Some(tree)).map_err(|e| format!("{}: {e}", file.display()))
     };
     let bytes = read(&file)?;
     let index = read_index(&bytes, hash_len, &mut inside)

@@ -439,13 +439,14 @@ impl Prepared<'_> {
     }
 
     /// What the call's verb writes, run by `runner` for the call `call`
-    /// signals, once its arguments pass; or, for a call refused before its
-    /// verb runs, the error envelope the verb would have written. A call
-    /// stopped while its arguments were checked still reaches its verb,
-    /// which finds it stopped.
+    /// signals, bound to the roots its arguments were checked against
+    /// ([`CallSignals::bound`]), once they pass; or, for a call refused
+    /// before its verb runs, the error envelope the verb would have
+    /// written. A call stopped while its arguments were checked still
+    /// reaches its verb, which finds it stopped.
     pub fn run(&self, runner: &dyn Runner, call: &CallSignals) -> Outcome {
         match self.invocation.get_or_init(|| self.check()) {
-            Ok(invocation) => runner.run_call(invocation, call),
+            Ok(invocation) => runner.run_call(invocation, &call.bound(self.context.roots)),
             Err(refusal) => runner.refuse(refusal),
         }
     }

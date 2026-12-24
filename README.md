@@ -38,12 +38,13 @@ are both first-class, with one binary, one set of commands and one JSON format.
 
 GitHub Releases and crates.io carry each release from v0.1.0 (v0.0.1 was the
 pre-release placeholder). The other channels open with the release each one
-names.
+names. On macOS, duscope needs macOS 11 (Big Sur) or later, on Apple silicon or
+Intel.
 
 ### GitHub Releases
 
-Prebuilt binaries for macOS (Apple silicon and Intel) and Linux (x86_64 and
-arm64, statically linked with musl), built by cargo-dist with build
+Prebuilt binaries for macOS 11 and later (Apple silicon and Intel) and Linux
+(x86_64 and arm64, statically linked with musl), built by cargo-dist with build
 attestations. The shell installer picks the archive for the machine and
 installs `duscope` into `~/.cargo/bin`:
 

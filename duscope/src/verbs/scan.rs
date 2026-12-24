@@ -22,8 +22,8 @@ use duscope_core::resolve::{ResolvedPath, resolve_path};
 use duscope_core::rollup::{RollUp, roll_up};
 use duscope_core::rules::Caches;
 use duscope_walk::{
-    Attrs, Counters, DirId, IgnoreRules, NameRef, ScanEvent, Skip, WalkError, WalkOptions,
-    WalkPhases, WalkSummary, walk,
+    Attrs, Counters, DirId, HeldRoot, IgnoreRules, NameRef, ScanEvent, Skip, WalkError,
+    WalkOptions, WalkPhases, WalkSummary, walk,
 };
 use globset::{Glob, GlobBuilder, GlobSetBuilder};
 
@@ -735,13 +735,12 @@ pub(super) fn scan_by<E>(
             )
         })?,
     };
-    // A root given as a symbolic link, or through one, is read as the path
-    // it leads to; the envelope keeps the path as given beside it.
     let cwd = std::env::current_dir().unwrap_or_default();
-    let ResolvedPath { real: root, .. } = resolve_path(&cwd, &given);
-    unresolved_link(&root, &given)?;
+    let (root, held_root) = walk_root(&cwd, &given)?;
     let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
     let mut opts = options(walk_args, excludes, home.as_deref())?;
+    opts.held_root = held_root;
+    super::source::between_reads();
     // The probe of the home's protected folders, when the root holds them,
     // before the walk meets them.
     let full_disk_access_missing = home.as_deref().is_some_and(|home| {
@@ -1094,6 +1093,7 @@ fn options(
         } else {
             Counters::Off
         },
+        held_root: None,
     })
 }
 
@@ -1229,6 +1229,7 @@ fn walk_failure(root: &Path, error: WalkError) -> Failure {
         WalkError::Cancelled => {
             Failure::new(Exit::Interrupted, "interrupted", "the scan was interrupted")
         }
+        WalkError::RootChanged { .. } => root_changed(root),
         WalkError::NoProvider => Failure::new(
             Exit::Usage,
             "not_available",
@@ -1324,6 +1325,54 @@ pub fn report_interrupt() {
     if !REPORTED.swap(true, Ordering::SeqCst) {
         crate::out::stderr_line("duscope: interrupted");
     }
+}
+
+/// The root a scan walks, absolute, of `given` (relative to `cwd`), and
+/// the hold on it. A root given as a symbolic link, or through one, is read
+/// as the path it leads to; the envelope keeps the path as given beside it.
+/// A root an MCP tool call bound is resolved already, and read as bound: it
+/// is held open through descriptors ([`super::source::live_hold`]), and the
+/// walk reads what it holds, its entry, its volume and its tree, whatever
+/// its path leads to by then (P5-SEC-07). One that is gone is
+/// `scan_not_found`, as a walk of it would be; one with a symbolic link or a
+/// file in a directory's place on the way, `path_changed`, as is one that is
+/// itself a symbolic link once the walk reads it ([`root_changed`]).
+fn walk_root(cwd: &Path, given: &Path) -> Result<(PathBuf, Option<Arc<HeldRoot>>), Failure> {
+    if super::mcp::bound_roots().is_some() {
+        let root = cwd.join(given);
+        let held = match super::source::live_hold(&root)? {
+            Some(held) => Some(Arc::new(held)),
+            // `/`, which no link can stand in for.
+            None if root.parent().is_none() => None,
+            None => {
+                return Err(Failure::new(
+                    Exit::NotFound,
+                    "scan_not_found",
+                    format!("{} does not exist", root.display()),
+                )
+                .hint("Check the path, or run duscope scan in the directory to measure"));
+            }
+        };
+        return Ok((root, held));
+    }
+    let ResolvedPath { real: root, .. } = resolve_path(cwd, given);
+    unresolved_link(&root, given)?;
+    Ok((root, None))
+}
+
+/// `path_changed`: the root a tool call bound is no longer the directory it
+/// was.
+fn root_changed(root: &Path) -> Failure {
+    Failure::new(
+        Exit::Runtime,
+        "path_changed",
+        format!(
+            "{} is no longer the directory it was: a symbolic link stands in its place, or in \
+             a directory's on the way to it; nothing was scanned",
+            root.display()
+        ),
+    )
+    .hint("Name the directory again as it is now")
 }
 
 /// The failure of a root that is still a symbolic link once resolved: one

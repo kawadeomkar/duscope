@@ -19,6 +19,14 @@ pub enum WalkError {
         /// The error reading it.
         source: io::Error,
     },
+    /// The root [`WalkOptions::held_root`](crate::WalkOptions::held_root)
+    /// holds is gone, or is no longer of the kind it was held as (a
+    /// directory, or not), or is a symbolic link. Nothing under it was read.
+    #[error("{} is no longer the directory it was", path.display())]
+    RootChanged {
+        /// The root as given.
+        path: PathBuf,
+    },
     /// A worker thread could not be started.
     #[error("cannot start a scanner thread: {0}")]
     Spawn(#[source] io::Error),

@@ -4,6 +4,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -213,10 +214,16 @@ impl Mounts {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no mount holds the path"))
     }
 
-    /// The real path of `name` in `dir`: the walk root's real path, read
-    /// once, joined with the names below it. A directory reached through a
-    /// link followed under `--follow-symlinks` has its resolved path already.
-    fn real(&self, dir: &DirHandle, name: &[u8]) -> io::Result<PathBuf> {
+    /// The real path of `name` in `dir`, open on `fd`: the walk root's real
+    /// path, read once, joined with the names below it. A directory reached
+    /// through a link followed under `--follow-symlinks` has its resolved
+    /// path already. In a checked walk (an MCP tool call's, whose root is
+    /// held) nothing is resolved by path: the kernel's name for `fd`, the
+    /// directory the walk holds open, joined with `name`.
+    fn real(&self, dir: &DirHandle, fd: BorrowedFd<'_>, name: &[u8]) -> io::Result<PathBuf> {
+        if dir.checked {
+            return Ok(fd_path(fd)?.join(OsStr::from_bytes(name)));
+        }
         let path = dir.path();
         let given = dir
             .ancestors()
@@ -237,14 +244,19 @@ impl Mounts {
         Ok(real_root.join(below).join(OsStr::from_bytes(name)))
     }
 
-    /// Whether the mount root `name` in `dir` is another subvolume of the
-    /// filesystem `dir` is on ([`subvolume_of`]): a btrfs subvolume or a
-    /// ZFS dataset mounted on its own. Both mounts are found by path in the
-    /// table, which the mount root's own `statx` cannot name (its unique
-    /// mount id is not the one mountinfo lists); false where either is not
-    /// found.
-    pub(in crate::platform) fn subvolume_mount(&self, dir: &DirHandle, name: &[u8]) -> bool {
-        let Ok(inner) = self.real(dir, name) else {
+    /// Whether the mount root `name` in `dir`, open on `fd`, is another
+    /// subvolume of the filesystem `dir` is on ([`subvolume_of`]): a btrfs
+    /// subvolume or a ZFS dataset mounted on its own. Both mounts are found
+    /// by path in the table, which the mount root's own `statx` cannot name
+    /// (its unique mount id is not the one mountinfo lists); false where
+    /// either is not found.
+    pub(in crate::platform) fn subvolume_mount(
+        &self,
+        dir: &DirHandle,
+        fd: BorrowedFd<'_>,
+        name: &[u8],
+    ) -> bool {
+        let Ok(inner) = self.real(dir, fd, name) else {
             return false;
         };
         let Some(outer) = inner.parent() else {
@@ -260,27 +272,33 @@ impl Mounts {
     }
 
     /// The mount id of the mount holding `path`, by path, for kernels whose
-    /// `statx` reports none (before 5.8) and for the fallback provider; 0
-    /// when it cannot be found.
+    /// `statx` reports none (before 5.8) and for the fallback provider: a
+    /// provider's root, read by path; a held root's comes from its
+    /// descriptor. 0 when it cannot be found.
     pub(in crate::platform) fn mnt_id_of(&self, path: &Path) -> u64 {
         fs::canonicalize(path)
             .and_then(|real| self.lookup(&real, None, false))
             .map_or(0, |m| m.id)
     }
 
-    /// Gives an entry whose mount id `statx` did not report (before Linux
-    /// 5.8, or read by `stat`) its mount's id. A directory is looked up by
-    /// path, so a bind mount on the same device is still a mount of its
-    /// own; any other entry on its directory's device takes its
-    /// directory's.
-    pub(in crate::platform) fn fill_mnt_id(&self, entry: &mut Entry, dir: &DirHandle) {
+    /// Gives an entry of `dir`, open on `fd`, whose mount id `statx` did
+    /// not report (before Linux 5.8, or read by `stat`) its mount's id. A
+    /// directory is looked up by path ([`Mounts::real`]), so a bind mount on
+    /// the same device is still a mount of its own; any other entry on its
+    /// directory's device takes its directory's.
+    pub(in crate::platform) fn fill_mnt_id(
+        &self,
+        entry: &mut Entry,
+        dir: &DirHandle,
+        fd: BorrowedFd<'_>,
+    ) {
         if entry.mnt_id != 0 {
             return;
         }
         entry.mnt_id = if entry.kind != Kind::Dir && entry.dev == dir.dev() {
             dir.mnt_id()
         } else {
-            self.real(dir, entry.name.as_bytes())
+            self.real(dir, fd, entry.name.as_bytes())
                 .and_then(|real| self.lookup(&real, None, false))
                 .map_or(dir.mnt_id(), |m| m.id)
         };
@@ -335,6 +353,81 @@ impl Mounts {
     }
 }
 
+/// The volume holding the file open on `fd`, read through it: `statx` of
+/// the descriptor for its device and mount id, the mount table's line of
+/// that id (by the descriptor's own path, from `/proc/self/fd`, on a kernel
+/// before 5.8 that gives none), and `fstatvfs` for its sizes. What
+/// [`Mounts::volume`] reads of a path, of the object the descriptor holds,
+/// whatever its path leads to now.
+pub(in crate::platform) fn volume_of_fd(fd: BorrowedFd<'_>) -> io::Result<VolumeInfo> {
+    let stx = statx::statx_fd(fd, statx::BASIC & !libc::STATX_MNT_ID_UNIQUE)?;
+    let mnt_id = (stx.stx_mask & libc::STATX_MNT_ID != 0).then_some(stx.stx_mnt_id);
+    let real = match mnt_id {
+        Some(_) => PathBuf::new(),
+        None => fd_path(fd)?,
+    };
+    let mount = Mounts::default().lookup(&real, mnt_id, false)?;
+    let (total, free) = fd_sizes(fd)?;
+    Ok(describe(
+        libc::makedev(stx.stx_dev_major, stx.stx_dev_minor),
+        mount,
+        total,
+        free,
+    ))
+}
+
+/// The volume mounted at `name` in the directory open on `parent`, as
+/// [`Mounts::mount_info`] reads one at a path, through descriptors: the
+/// entry's mount id from `statx` relative to `parent`, without triggering an
+/// automount, the mount table's line of that id, and for a quiet class the
+/// sizes from `fstatvfs` of a descriptor of the entry opened as a path only.
+pub(in crate::platform) fn mount_info_at(
+    parent: BorrowedFd<'_>,
+    name: &NameRef,
+) -> io::Result<VolumeInfo> {
+    let stx = statx::statx_at(parent, name, libc::STATX_MNT_ID | libc::STATX_INO)?;
+    let mnt_id = (stx.stx_mask & libc::STATX_MNT_ID != 0).then_some(stx.stx_mnt_id);
+    let real = match mnt_id {
+        Some(_) => PathBuf::new(),
+        None => fd_path(parent)?.join(OsStr::from_bytes(name.as_bytes())),
+    };
+    let mount = Mounts::default().lookup(&real, mnt_id, mnt_id.is_none())?;
+    let quiet = !matches!(
+        class(&mount.fs_type.to_lowercase()),
+        VolumeClass::Network | VolumeClass::Kernel
+    );
+    let (total, free) = if quiet {
+        posix::with_c_name(name.as_bytes(), |c_name| {
+            posix::open_with(
+                Some(parent),
+                c_name,
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        })
+        .and_then(|fd| fd_sizes(fd.as_fd()))
+        .unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
+    Ok(describe(
+        libc::makedev(stx.stx_dev_major, stx.stx_dev_minor),
+        mount,
+        total,
+        free,
+    ))
+}
+
+/// The path the kernel holds for the file open on `fd`, as `/proc` gives
+/// it.
+fn fd_path(fd: BorrowedFd<'_>) -> io::Result<PathBuf> {
+    fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+}
+
+/// [`sizes`] of the filesystem holding the file open on `fd`.
+fn fd_sizes(fd: BorrowedFd<'_>) -> io::Result<(u64, u64)> {
+    Ok(vfs_sizes(&posix::fstatvfs(fd)?))
+}
+
 /// The mount point nearest `dir` at it or under it in this process's
 /// mount table, read now: how `clean --permanent` tells a bind mount of
 /// the same device under a directory where neither `statx` nor a file
@@ -376,6 +469,24 @@ pub(in crate::platform) fn mount_point(path: &Path, meta: &fs::Metadata) -> bool
     is_mount_point(meta.is_dir(), other_device, root)
 }
 
+/// [`mount_point`], for `name` in `dir`, read there as `stat`, with nothing
+/// read by path: its device against the directory's, read through the
+/// directory's descriptor when it was opened, and what
+/// [`CheckedDir::mount_root`] reads through that descriptor. What a delete
+/// plan judges an item by for an MCP tool call.
+pub(in crate::platform) fn checked_mount_point(
+    dir: &CheckedDir,
+    name: &std::ffi::OsStr,
+    stat: &crate::EntryStat,
+) -> bool {
+    let is_dir = stat.kind == crate::Kind::Dir;
+    let other_device = stat.dev != dir.dev();
+    if is_dir && other_device {
+        return true;
+    }
+    is_mount_point(is_dir, other_device, dir.mount_root(name))
+}
+
 /// [`mount_point`]'s rule, for an entry that is a directory (`dir`) or not,
 /// on another device than its directory or not, and the root of a mount by
 /// what the system tells (`root`, `None` where nothing answers).
@@ -402,7 +513,11 @@ fn nearest_under(table: &[Mount], dir: &Path) -> io::Result<Option<PathBuf>> {
 /// The size and the bytes free of the filesystem holding `path`, from
 /// `statvfs`: free bytes are `f_bavail × f_frsize`.
 fn sizes(path: &std::ffi::CStr) -> io::Result<(u64, u64)> {
-    let vfs = posix::statvfs(path)?;
+    Ok(vfs_sizes(&posix::statvfs(path)?))
+}
+
+/// The size and the bytes free of a `statvfs` record.
+fn vfs_sizes(vfs: &libc::statvfs) -> (u64, u64) {
     // The fields are 32-bit on 32-bit targets.
     #[allow(clippy::useless_conversion)]
     let (frsize, blocks, avail) = (
@@ -410,7 +525,7 @@ fn sizes(path: &std::ffi::CStr) -> io::Result<(u64, u64)> {
         u64::from(vfs.f_blocks),
         u64::from(vfs.f_bavail),
     );
-    Ok((blocks.saturating_mul(frsize), avail.saturating_mul(frsize)))
+    (blocks.saturating_mul(frsize), avail.saturating_mul(frsize))
 }
 
 /// A volume record from a mount and its sizes.
@@ -439,11 +554,42 @@ fn describe(dev: u64, mount: Mount, total_bytes: u64, free_bytes: u64) -> Volume
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::AsFd;
     use std::path::Path;
 
+    use duscope_testkit::TestEnv;
+
     use super::{
-        Mount, case_sensitive, is_mount_point, nearest_under, parse_mountinfo, subvolume_of,
+        Mount, Mounts, case_sensitive, is_mount_point, nearest_under, parse_mountinfo, subvolume_of,
     };
+    use crate::DirHandle;
+
+    #[test]
+    fn p5_sec_07_a_checked_walk_takes_a_real_path_from_the_directory_it_holds() {
+        // A held walk's directory, its path swapped for a link once held: the
+        // mount lookups of its entries (a kernel before 5.8, a subvolume's
+        // mount) start from the directory held, not from the path.
+        let env = TestEnv::new();
+        let base = env.tmp_dir().canonicalize().unwrap();
+        std::fs::create_dir_all(base.join("tree")).unwrap();
+        std::fs::create_dir_all(base.join("elsewhere")).unwrap();
+        let held = std::fs::File::open(base.join("tree")).unwrap();
+        std::fs::rename(base.join("tree"), base.join("tree.d")).unwrap();
+        std::os::unix::fs::symlink(base.join("elsewhere"), base.join("tree")).unwrap();
+        let mut dir = DirHandle::detached(base.join("tree"), 0);
+        dir.checked = true;
+        let mounts = Mounts::default();
+        assert_eq!(
+            mounts.real(&dir, held.as_fd(), b"x").unwrap(),
+            base.join("tree.d/x")
+        );
+        // A walk from a shell resolves its root's path, as it always has.
+        dir.checked = false;
+        assert_eq!(
+            mounts.real(&dir, held.as_fd(), b"x").unwrap(),
+            base.join("elsewhere/x")
+        );
+    }
 
     /// The mounts of a pool `tank` (its root dataset, a child, a snapshot
     /// mounted under `.zfs`, and a bind mount of the child), a second pool,

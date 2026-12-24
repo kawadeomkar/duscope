@@ -7,6 +7,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
+use std::os::fd::BorrowedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -26,6 +27,27 @@ pub(in crate::platform) fn of(path: &Path) -> io::Result<VolumeInfo> {
         .and_then(|c| ffi::pathconf(&c, libc::_PC_CASE_SENSITIVE))
         .map(|value| value != 0);
     Ok(volume)
+}
+
+/// The volume holding the file open on `fd`, read through it: `fstatfs`,
+/// and `fpathconf` for its case sensitivity. What [`of`] reads of a path,
+/// of the object the descriptor holds, whatever its path leads to now.
+pub(in crate::platform) fn of_fd(fd: BorrowedFd<'_>) -> io::Result<VolumeInfo> {
+    let fs = ffi::fstatfs(fd)?;
+    let mut volume = describe(&fs, ffi::fsid_dev(&fs));
+    volume.case_sensitive = ffi::fpathconf(fd, libc::_PC_CASE_SENSITIVE).map(|value| value != 0);
+    Ok(volume)
+}
+
+/// The volume whose own device is `dev` in the kernel's record of its
+/// mounts, as [`mount_info`] finds it first, never reading a path: `NotFound`
+/// where the record has none.
+pub(in crate::platform) fn mount_info_of_dev(dev: u64) -> io::Result<VolumeInfo> {
+    ffi::mounted_volumes()?
+        .iter()
+        .find(|fs| ffi::fsid_dev(fs) == dev)
+        .map(|fs| describe(fs, 0))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no mount of the device"))
 }
 
 /// The volume mounted at `path` from the kernel's record of its mounts,

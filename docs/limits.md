@@ -37,6 +37,12 @@ each file under the path read-only for its extent map (FIEMAP), without reading
 the file, and takes the shared bytes off what deleting the path frees, as a
 lower bound. The map says that an extent is shared, not with which file.
 
+On a directory, `explain --clones` refuses a damaged saved scan only where the
+damage lies in the rows it reads: on Linux it reads the row of each file under
+the directory, so the damage fails with `index_corrupt` (exit 5), while on
+macOS, which reads no extent map, it stops at the first file, so the same scan
+can be answered.
+
 ### Snapshots
 
 Deleting a file frees nothing that a snapshot still holds, and duscope reads
@@ -81,6 +87,20 @@ never to duscope.
 Some folders macOS keeps from every process but its own, root included (its
 data vaults). A scan counts them as unreadable (`partial_read`), and their
 bytes are not in the totals.
+
+### A folder that may be searched but not read, on macOS 11 and 12
+
+Where duscope reads or removes through descriptors (`clean --permanent`,
+`scans --prune`, and what an MCP tool call reads of the tree), it opens each
+directory on the way from `/` without following a link. On Linux (`O_PATH`)
+and on macOS 13 and later (`O_SEARCH`) that open needs only the permission to
+search the directory, as a lookup by path does. macOS 11 and 12 have no such
+open: their kernel takes `O_SEARCH`'s bit as no flag at all and opens the
+directory to read it. So on those systems a directory on the way that may be
+searched but not read (mode `0711`, another user's) stops each of them below
+it: `clean --permanent` and `scans --prune` fail with `io_error` and remove
+nothing, and a tool call reads nothing below it: the call fails, or leaves
+the fact it would have read unread.
 
 ### `~/Library/Containers` can be slow (macOS)
 
@@ -359,6 +379,99 @@ program makes under that name in between is replaced: in the Trash, on the way
 in, and at the item's own name when what was moved proves to be another entry
 and is moved back. Only a program writing in that same directory at that
 moment can bring this about.
+
+## The MCP server
+
+### What a tool reads of the tree, it reads through descriptors
+
+A tool call's path is resolved once, when the call is checked against
+`--roots`, and what a tool then reads of the tree itself is read with no
+symbolic link followed in any component (SECURITY.md, "Agent paths and
+handles"). These differences from the command line follow from that.
+
+- In `duscope_explain`, a configuration or ignore file of the repository that
+  is a symbolic link, at or below its root (`.git/config`, `info/exclude`, a
+  `.gitignore`), reads as absent, where `duscope explain` in a shell follows
+  it. A `.git` or an index that is a link makes the git lookup fail, which the
+  reply reports as low confidence: a repository whose `.git` is a link to its
+  git directory has no git facts through the server. The user's own
+  configuration and the excludes file it names elsewhere are read as in a
+  shell, and so is a git directory outside the repository that a `.git` file's
+  `gitdir:` or a worktree's `commondir` names: by path, links followed. A `..`
+  in the path either names, or in an absolute `core.excludesFile`, is resolved
+  by name before it is read, where git resolves a symbolic link before it: a
+  submodule's `gitdir: ../.git/modules/sub` names the superproject's
+  `.git/modules/sub`, outside the submodule, read by path, and its files
+  answer as in a shell, while a `..` that follows a link names the directory
+  that holds the link, not the one git reads.
+- Each fact is of an entry under the roots, with one exception: the cache
+  markers that make a directory a cache (`caches` in the reply) are looked for
+  in every directory above the path up to `/`, as on the command line, so a
+  reply about a path under a root can say whether a marker's name is present in
+  a directory above the roots. Nothing else of those directories comes back.
+- A call opens each directory on its path once, the first time one of its reads
+  needs it, and every later read of the call goes through that descriptor while
+  the call keeps it (below). A directory moved or swapped for a link while the
+  call runs is still read where the call first opened it, until the call lets
+  it go; one that is gone reads as nothing there, so `duscope_explain` answers
+  from the saved scan and `duscope_schema` with `scan_not_found`.
+- A call keeps at most 4,096 directories open, and never more than a quarter
+  of the process's soft descriptor limit, since a scan the call runs keeps up
+  to half for its walk. When it keeps that many, it closes them all and keeps
+  what it opens next, so a read below what it keeps opens the directories
+  between again, still without following a link, and finds what stands at
+  each of those names by then. A low limit costs the reads of one path time,
+  not the answer: `duscope_explain`'s reads of a directory 2,008 levels down
+  in a repository take 0.3 s under a limit of 4,096 descriptors, 1.6 s under
+  256 and 6 s under 64, and a delete plan of three items 2,011 levels down in
+  three branches 0.4 s under the default limit. A plan of many deep items
+  pays it for each item, whose walk up opens the directories above it from
+  `/` again each time it passes what the call keeps: 100 file items in one
+  directory 2,011 levels down take 2.4 s under the default limit, 26 s under
+  a hard limit of 1,024 and 95 s under 256, near and past the 30 s a call may
+  run (`deadline_exceeded`), where a plan of 10 of them takes 2.6 s and
+  9.6 s; 100 file items each at the bottom of its own branch 2,011 levels
+  deep take 8.3 s, 36 s and 151 s, and a plan of 10 of them 3.2 s and 14 s
+  (release builds on an Apple M5 Pro, other builds running). A call
+  cancelled or past its deadline opens nothing more through descriptors:
+  its remaining reads of the tree fail at once, while git's files outside
+  the repository, which it reads by path (above), are still read, each one
+  file under its cap. No read opens a directory whose path is longer than
+  4,096 bytes, the most a tool call may name, so a file read lies at most one
+  name past that. A path a repository's files name (a `.git` file's `gitdir:`, a
+  worktree's `commondir`, `core.excludesFile` within the repository) in such
+  a directory is not read, and the git lookup fails, which the reply reports
+  as low confidence.
+- `duscope_explain` reads its facts one after another, and checks after the
+  last that the entry is the one it read first, by device and inode. A tree
+  that changes during the call can give facts from before and after the
+  change, as two calls would. That second read goes through the directories
+  the first opened, while the call keeps them (above), so it sees a change of
+  the entry's own name, and of a directory above it renamed or swapped during
+  the call only where the call let that directory go and opened its path
+  again. The facts are still those of one entry, reached through the
+  directories the call opened.
+- `duscope_scan` and `duscope_delete`'s plan hold the directory they measure
+  open once it is read, and walk that directory whatever its path leads to by
+  then; the volumes a scan reports are those of the directories it holds. The
+  plan's held directories, two descriptors each, count against the call's
+  share above, and take at most half of it: past that the plan fails with
+  `io_error`. A plan of 100 directories, the most a call names, fits under a
+  soft limit of 1,600 descriptors or more, and the server raises its own to
+  the hard limit, up to 65,536. A directory the plan may search but not list
+  fails it with `permission_denied`, where the command line plans it without
+  a figure.
+  Where such a walk looks a mount up in the mount table by its path (on Linux
+  before 5.8, whose `statx` gives no mount id, and on any kernel for a btrfs
+  subvolume or ZFS dataset mounted below the root), it takes the path from the
+  kernel's name for the directory it holds (`/proc/self/fd`) and the entry's
+  name, never from the path it was given.
+- On macOS a walk opens by path the directories it reaches while it already
+  holds 1,024 descriptors open. For a tool call those opens follow no link in
+  any component (`O_NOFOLLOW_ANY`, macOS 11), and each is read only when its
+  inode is the one its parent listed. On a system that does not refuse a link
+  with that flag, such a scan reads none of those directories: each counts as
+  unreadable.
 
 ## The interactive viewer
 

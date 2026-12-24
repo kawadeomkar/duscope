@@ -20,14 +20,18 @@
 
 ## crates/duscope-core/src/clean.rs
 
-clean_plan_until: fs::symlink_metadata
-  Each item clean or duscope_delete names (a person's path, or the path a
-  handle that verified names; an agent's only within --roots): an lstat, so the
-  entry itself and never what a link leads to, whose (dev, ino) must match the
-  handle's. Reads no contents and changes nothing.
-overlap: fs::metadata
-  The directories above each item of a plan, to find an item inside another the
-  plan moves: a stat of each, as the path resolves. Reads no contents.
+read_item: fs::symlink_metadata, fs::metadata
+  From a shell, each item clean names (a person's path, or the path a handle
+  that verified names): an lstat, so the entry itself and never what a link
+  leads to, whose (dev, ino) must match the handle's; and the directories above
+  it, to find an item inside another the plan moves: a stat of each, as the
+  path resolves. For an MCP tool call (duscope_delete, an agent's item only
+  within --roots) neither runs: the item and each directory above it are read
+  through descriptors (crate::live::stat_in_dir, crate::live::stat, no link
+  followed in any component), a directory is held open from the directory it
+  was read in (CheckedDir::hold), and the plan judges the item by that read
+  alone: its device against that directory's, the volume by fstatvfs of the
+  descriptors (P5-SEC-07). Reads no contents and changes nothing.
 
 ## crates/duscope-core/src/config.rs
 
@@ -38,13 +42,15 @@ load: fs::read_to_string
 
 ## crates/duscope-core/src/git.rs
 
-repo_root: .exists()
+exists: .exists()
   explain: `.git` in each directory above the path explained (a person's, or an
-  agent's within --roots). A stat; what `.git` holds is read only through
-  duscope_walk::read_regular, a regular file under a cap (DEV-154).
-tracked_inside: .exists()
-  The repository's `index` in the git directory found: a stat before its read,
-  which goes through read_regular, 1 GiB at most (DEV-154).
+  agent's within --roots), and the repository's `index` in the git directory
+  found, before its read: a stat. What `.git` holds is read only as a regular
+  file under a cap (DEV-154): from a shell through duscope_walk::read_regular,
+  by path; for an MCP tool call (crate::live::checked) through
+  duscope_walk::CheckedDir::read, every directory on the way opened without
+  following a link. For an MCP tool call this stat is not made either:
+  crate::live::kind reads the entry through descriptors instead (P5-SEC-07).
 
 ## crates/duscope-core/src/handle.rs
 
@@ -148,14 +154,29 @@ read: .metadata()
   Not a filesystem call: the import parser's own `metadata`, which reads the
   export's metadata object from the stream.
 
+## crates/duscope-core/src/live.rs
+
+holds_file: .symlink_metadata()
+  A marker's name (from the vendored cache rules or a person's [caches] extra)
+  in a directory above a saved scan's root, or beside a path no saved scan
+  holds (a person's, or an agent's within --roots): an lstat, not followed.
+  For an MCP tool call, CheckedDir::open and CheckedDir::stat instead, no link
+  followed in any component (P5-SEC-07).
+stat_in_dir: fs::symlink_metadata
+  `/` alone, which has no directory to read it from and no link can stand in
+  for, when an MCP tool call reads it (an agent's path, within --roots; and
+  clean.rs read_item's): an lstat. Every other path is read through
+  descriptors, each directory on the way opened O_NOFOLLOW from the one above
+  it and kept for the call's later reads within its bound; no read opens a
+  directory whose path is longer than 4,096 bytes (P5-SEC-07). Metadata only.
+
 ## crates/duscope-core/src/query/explain.rs
 
 explain_unindexed: fs::symlink_metadata
-  explain of a path no saved scan holds (a person's, or an agent's within
-  --roots): an lstat, the facts of the entry itself.
-fs_holds_file: .symlink_metadata()
-  A marker's name (from the vendored cache rules or a person's [caches] extra)
-  in a directory above a saved scan's root: an lstat, not followed.
+  explain of a path no saved scan holds, run from a shell (a person's path: an
+  agent's is read through descriptors, query/explain.rs explain_stat; clean
+  prices an item the scan does not from the entry clean.rs read_item read): an
+  lstat, the facts of the entry itself.
 
 ## crates/duscope-core/src/query/resolve.rs
 
@@ -245,13 +266,25 @@ walk: .metadata()
 
 lookup: fs::read
   /proc/self/mountinfo, a fixed path: the kernel's table of the layout.
+fd_path: fs::read_link
+  /proc/self/fd/<n> of a directory a checked walk holds open (an MCP tool
+  call's root, a volume it enters, a directory whose entries' mounts it looks
+  up in the table: Mounts::real), on a kernel whose statx gives no mount id or
+  for a subvolume's mount root: the kernel's name for that descriptor, to find
+  its mount in /proc/self/mountinfo. Nothing is opened or followed by it.
 mnt_id_of: fs::canonicalize
-  A directory the walk reached, resolved to find its mount in the table.
+  A provider's root (a person's path; a held root, an MCP tool call's, is read
+  through its descriptor), resolved to find its mount in the table, on a
+  kernel whose statx gives no mount id and for the fallback provider.
 mount_point_under: fs::read
   /proc/self/mountinfo, read again before each move to the Trash and by
   --permanent (DEV-163).
 real: fs::canonicalize
-  The walk's root (a person's or an agent's path), resolved once per root.
+  The walk's root (a person's path), resolved once per root, to find in the
+  table the mount of an entry whose statx gave no mount id (before Linux 5.8)
+  and of a subvolume's mount root below it. Not in a held walk (an MCP tool
+  call's): its real path is the kernel's name for the directory it holds
+  (fd_path), and nothing is resolved by path.
 volume: fs::canonicalize
   The root of each volume the walk enters, resolved to find its mount.
 
@@ -324,6 +357,14 @@ firmlinks: fs::read
 real_root: fs::canonicalize
   The walk's root, resolved once per root for the firmlink decisions.
 
+## crates/duscope-walk/src/platform/macos/nofollow.rs
+
+refuses_link: libc::open
+  `/tmp`, a fixed path (a symbolic link on every macOS), opened once per process
+  O_DIRECTORY|O_NOFOLLOW_ANY to learn whether the kernel refuses a link in a
+  path with that flag (ELOOP); a descriptor it returns instead is closed
+  unread. Nothing is read.
+
 ## crates/duscope-walk/src/platform/macos/trash.rs
 
 move_item: .trashItemAtURL_resultingItemURL_error(..)
@@ -349,7 +390,9 @@ open_regular: .metadata(), File::open
   on Linux and macOS): opened to read, its type checked through the descriptor.
   Reads no contents.
 other_device: fs::metadata
-  The directory above an item clean plans (macOS): a stat for its device.
+  The directory above an item clean plans from a shell (a person's item): a
+  stat for its device. For an MCP tool call the plan reads that device through
+  the directory's descriptor (CheckedDir::mount_point), nothing by path.
 
 ## crates/duscope-walk/src/platform/posix/data.rs
 
@@ -381,7 +424,9 @@ lstat_at: libc::fstatat
   link: each entry for the fallback provider and an entry macOS's attribute
   read cannot answer for; clean's check that an entry is still the one the
   plan saw (unlink.rs stat_at on macOS, and on Linux without statx), and the
-  same check of each file scans --prune removes; the Linux Trash's look for a
+  same check of each file scans --prune removes; CheckedDir::stat and
+  CheckedDir::hold's read of a root that is not a directory, for an MCP tool
+  call (on macOS, and on Linux without statx); the Linux Trash's look for a
   name before a plain rename (DEV-181); scans --check's sweep. Metadata only:
   nothing opened.
 open_with: libc::openat
@@ -393,7 +438,12 @@ open_with: libc::openat
   `scans` and `out` scans --prune removes from, to the `out` a spill is
   written into, and to the `scans` a save writes into, opened again as `.` from
   its own descriptor to be synced (sync_checked); and the `out` a spill gives
-  its mode, by its path (duscope_walk::open_directory).
+  its mode, by its path (duscope_walk::open_directory); for an MCP tool call,
+  CheckedDir::open_dir's each directory on the way to a bound path
+  (crate::live), CheckedDir::hold's of the root a scan or a plan's walk reads,
+  and the regular files CheckedDir::read reads (git's files, CACHEDIR.TAG),
+  O_NOFOLLOW|O_NONBLOCK; open_child's of a volume a checked walk enters,
+  through its parent's descriptor.
 read_regular: .metadata(), OpenOptions::new, fs::metadata, fs::symlink_metadata
   explain's reads of git's files (DEV-154), and the files a scan's options name
   (--exclude-from, --ignore-from, [caches] extra: a person's, or on rescan the
@@ -460,6 +510,18 @@ renameat: libc::renameat
 renameat2_noreplace: libc::SYS_renameat2
   The Linux Trash's move: through descriptors, never over an entry already
   there.
+entry_stat_at: libc::SYS_statx
+  Linux: CheckedDir::stat, one name in a directory CheckedDir::open reached
+  from `/` without following a link, not following a final link nor
+  triggering an automount: an MCP tool call's bound path as explain and scan
+  read it (duscope/src/verbs/source.rs live_stat), and a marker or `.git` in a
+  directory beside it (crates/duscope-core/src/live.rs). Metadata only.
+open_regular: .metadata()
+  An fstat of the file CheckedDir::read and CheckedDir::cachedir_tag opened
+  from the directory's descriptor with O_NOFOLLOW|O_NONBLOCK, refusing all but
+  a regular file, and one longer than the read's cap, before reading: git's
+  files and a CACHEDIR.TAG at an MCP tool call's path, under the caps
+  read_regular has (P5-SEC-07). The 43-byte tag check reads nothing more.
 statx: libc::SYS_statx
   Linux: clean's check of each entry it moves or deletes, by name in its
   directory's descriptor (or the descriptor itself), not following a final
@@ -514,9 +576,10 @@ open_out: DirBuilder::new, fs::canonicalize, fs::symlink_metadata
 
 ## duscope/src/verbs/explain.rs
 
-handle: fs::symlink_metadata
-  The path a handle is issued for (a person's, or an agent's within --roots):
-  an lstat for the (dev, ino) the handle signs.
+found: fs::symlink_metadata
+  The path a handle is issued for, a person's: an lstat for the (dev, ino) the
+  handle signs. An agent's, bound within --roots, is read through descriptors
+  instead (source.rs live_stat), before the facts and again after them.
 
 ## duscope/src/verbs/export.rs
 
@@ -554,8 +617,9 @@ folder_alone: fs::canonicalize
 ## duscope/src/verbs/scan.rs
 
 unresolved_link: fs::metadata, fs::symlink_metadata
-  The scan's root (a person's or an agent's path): an lstat and a stat, to tell
-  a link that leads nowhere or loops.
+  The scan's root (a person's path; an agent's is held open through
+  descriptors, source.rs live_hold): an lstat and a stat, to tell a link that
+  leads nowhere or loops.
 
 ## duscope/src/verbs/scans.rs
 
@@ -594,8 +658,8 @@ stray_temporaries: fs::read_dir
 ## duscope/src/verbs/schema.rs
 
 run: .symlink_metadata()
-  The path schema describes (a person's, or an agent's within --roots): an
-  lstat, to tell that it exists.
+  The path schema describes (a person's; an agent's is read through
+  descriptors, source.rs live_stat): an lstat, to tell that it exists.
 
 ## duscope/src/verbs/source.rs
 

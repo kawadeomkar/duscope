@@ -3,7 +3,6 @@
 //! saved scan could not read.
 
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use duscope_core::envelope::{
@@ -13,14 +12,15 @@ use duscope_core::envelope::{
 use duscope_core::handle::{Handle, HandlePayload, Key, LIFETIME_NS};
 use duscope_core::index::Index;
 use duscope_core::query::{
-    ExplainQuery, ScanSelector, SizeKind, abs_path, clock, explain, explain_unindexed,
-    shared_extents, timegrammar,
+    ExplainQuery, ScanSelector, SizeKind, abs_path, clock, explain, explain_stat,
+    explain_unindexed, shared_extents, timegrammar,
 };
 use duscope_core::resolve::resolve_path;
+use duscope_walk::{EntryStat, Kind};
 
 use super::next::Hints;
 use super::source::{
-    LISTED_EXCLUDED, Lookup, core_failure, excluded_truncated, read_block, stale_index,
+    LISTED_EXCLUDED, Lookup, core_failure, excluded_truncated, live_stat, read_block, stale_index,
 };
 use super::{Exit, Failure, scan};
 use crate::cli::ExplainArgs;
@@ -60,6 +60,15 @@ pub fn run(args: &ExplainArgs, index_dir: Option<&Path>, output: &Output) -> Res
         caches: &caches,
         env: &env,
     };
+    // For an MCP tool call, the entry at the bound path read now through
+    // descriptors: every fact and the handle are of the object at the path
+    // itself, never one a link put on the way leads to (P5-SEC-07).
+    let live = if super::mcp::bound_roots().is_some() {
+        Live::Bound(live_stat(&path)?)
+    } else {
+        Live::ByPath
+    };
+    super::source::between_reads();
     let resolved = lookup.resolve(&selector, Some(&path))?;
     let (scan, file, mut result, warnings) = if let Some(r) = resolved {
         let mut facts = explain(&r.index, r.base, &q).map_err(core_failure)?;
@@ -86,13 +95,21 @@ pub fn run(args: &ExplainArgs, index_dir: Option<&Path>, output: &Output) -> Res
             warnings,
         )
     } else {
-        let mut facts = explain_unindexed(&path, &q).map_err(core_failure)?;
+        let mut facts = live.unindexed(&path, &q)?;
         if args.clones {
             shared_extents(None, 0, &path, &mut facts).map_err(core_failure)?;
         }
         (None, None, facts, Vec::new())
     };
-    result.handle = handle(output, lookup.dir.as_deref(), &path, &result, scan.as_ref());
+    let found = live.found(&path)?;
+    result.handle = handle(
+        output,
+        lookup.dir.as_deref(),
+        &path,
+        found.as_ref(),
+        &result,
+        scan.as_ref(),
+    );
     let path = path.to_string_lossy().into_owned();
     let next = next(scan.as_ref(), file.as_deref(), &path, result.kind);
     let envelope = ObjectEnvelope {
@@ -112,9 +129,65 @@ pub fn run(args: &ExplainArgs, index_dir: Option<&Path>, output: &Output) -> Res
     output.object(&envelope, &plain(&envelope.result), &lines)
 }
 
+/// How `explain` reads the entry at its path.
+enum Live {
+    /// By path, as from a shell.
+    ByPath,
+    /// For an MCP tool call, through descriptors before the facts: the
+    /// entry, or `None` where nothing is there.
+    Bound(Option<EntryStat>),
+}
+
+impl Live {
+    /// The facts of `path`, which no saved scan holds: from the entry read
+    /// through descriptors, for an MCP tool call, else from a fresh `lstat`.
+    fn unindexed(&self, path: &Path, q: &ExplainQuery<'_>) -> Result<Explain, Failure> {
+        match self {
+            Live::Bound(Some(stat)) => Ok(explain_stat(path, stat, q)),
+            Live::Bound(None) => Err(Failure::new(
+                Exit::NotFound,
+                "scan_not_found",
+                format!("{} does not exist", path.display()),
+            )),
+            Live::ByPath => explain_unindexed(path, q).map_err(core_failure),
+        }
+    }
+
+    /// The entry at `path` a handle is issued for: for an MCP tool call,
+    /// the one read through descriptors before the facts, once a second read
+    /// finds the same object there (else the facts may mix what was there
+    /// with what is now, and the call fails `path_changed`); else an `lstat`
+    /// now.
+    fn found(&self, path: &Path) -> Result<Option<EntryStat>, Failure> {
+        match self {
+            Live::Bound(found) => {
+                let now = live_stat(path)?;
+                if now.map(|stat| stat.ident()) != found.map(|stat| stat.ident()) {
+                    return Err(changed(path));
+                }
+                Ok(*found)
+            }
+            Live::ByPath => Ok(std::fs::symlink_metadata(path)
+                .ok()
+                .map(|meta| EntryStat::from_metadata(&meta))),
+        }
+    }
+}
+
+/// `path_changed`: the object at `path` changed while `explain` read it.
+fn changed(path: &Path) -> Failure {
+    Failure::new(
+        Exit::Runtime,
+        "path_changed",
+        format!("{} changed while it was read", path.display()),
+    )
+    .hint("Run the same command again")
+}
+
 /// A handle for `path` as `explain` found it, for `--json` alone, which
-/// prints it: its device and inode now (`lstat`: the path itself, not what
-/// a link leads to), its bytes on disk in `result`, the scan, fifteen
+/// prints it: its device and inode now (`found`, read without following a
+/// final link: the path itself, not what a link leads to; for an MCP tool
+/// call, through descriptors), its bytes on disk in `result`, the scan, fifteen
 /// minutes from now by the clock; signed with the key in the index
 /// directory `dir`. A saved scan's facts are signed only for the entry it
 /// saw: the same kind, and for a non-directory the same modification time.
@@ -124,6 +197,7 @@ fn handle(
     output: &Output,
     dir: Option<&Path>,
     path: &Path,
+    found: Option<&EntryStat>,
     result: &Explain,
     scan: Option<&ScanBlock>,
 ) -> Option<String> {
@@ -131,22 +205,14 @@ fn handle(
         return None;
     }
     let dir = dir?;
-    let found = std::fs::symlink_metadata(path).ok()?;
-    let kind = if found.is_dir() {
-        "dir"
-    } else if found.is_file() {
-        "file"
-    } else if found.file_type().is_symlink() {
-        "symlink"
-    } else {
-        "other"
+    let found = found?;
+    let kind = match found.kind {
+        Kind::Dir => "dir",
+        Kind::File => "file",
+        Kind::Symlink => "symlink",
+        _ => "other",
     };
-    let mtime = timegrammar::iso8601(
-        found
-            .mtime()
-            .saturating_mul(1_000_000_000)
-            .saturating_add(found.mtime_nsec()),
-    );
+    let mtime = timegrammar::iso8601(found.mtime_ns);
     if scan.is_some() && (kind != result.kind || (kind != "dir" && mtime != result.mtime)) {
         log::warn!("no handle: {} has changed since the scan", path.display());
         return None;
@@ -160,8 +226,8 @@ fn handle(
     };
     let payload = HandlePayload {
         path: path.as_os_str().as_bytes().to_vec(),
-        dev: found.dev(),
-        ino: found.ino(),
+        dev: found.dev,
+        ino: found.ino,
         allocated: result.allocated_bytes,
         scan_id: scan.and_then(|s| s.id.clone()).unwrap_or_default(),
         // The clock, not --test-now: a handle holds fifteen minutes.
@@ -190,7 +256,13 @@ fn next(scan: Option<&ScanBlock>, file: Option<&Path>, path: &str, kind: &str) -
 /// `given`, absolute, with every symbolic link above its last component
 /// resolved and the last one kept: `explain` speaks of a link, not of what
 /// it leads to.
+///
+/// For an MCP tool call, `given` as the server bound it, which is not
+/// resolved again ([`super::source::real_path`]).
 pub(super) fn unresolved_last(cwd: &Path, given: &Path) -> PathBuf {
+    if super::mcp::bound_roots().is_some() {
+        return cwd.join(given);
+    }
     let absolute: PathBuf = cwd.join(given).components().collect();
     match (absolute.parent(), absolute.file_name()) {
         (Some(parent), Some(name)) => resolve_path(cwd, parent).real.join(name),

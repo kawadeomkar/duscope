@@ -335,7 +335,9 @@ it inside the tree).
 
 Exit 4. The directory to scan cannot be listed by this user; or a list verb was
 given `--strict` and directories under the path could not be read
-([`partial_read`](#partial_read)).
+([`partial_read`](#partial_read)); or, through `duscope mcp`, `duscope_delete`'s
+plan could not hold open a directory it was given, which this user may search
+but not list.
 
 What to do: scan a directory you can read, or scan as a user who can read it;
 without `--strict` the list verbs answer with the readable part.

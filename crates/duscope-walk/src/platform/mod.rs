@@ -17,14 +17,88 @@ use std::sync::Once;
 
 use crate::Provider;
 
+#[cfg(target_os = "linux")]
+pub(crate) use linux::held::{checked_mount_info, checked_volume, held_entry, held_volume};
+#[cfg(target_os = "macos")]
+pub(crate) use macos::held::{checked_mount_info, checked_volume, held_entry, held_volume};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use posix::DirFd;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use posix::unlink::CheckedDir;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use posix::unlink::HeldRoot;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use posix::unlink::sync_checked;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use posix::unlink::{create_checked, remove_dir_checked, unlink_checked};
+
+/// A walk's root held open through descriptors: none is held on this
+/// platform.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[derive(Debug)]
+pub enum HeldRoot {}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl HeldRoot {
+    /// The root's path: there is none.
+    pub fn path(&self) -> &std::path::Path {
+        match *self {}
+    }
+
+    /// Whether the root is a directory: there is none.
+    pub fn is_dir(&self) -> bool {
+        match *self {}
+    }
+
+    /// Whether the root's volume is read-only: there is none.
+    ///
+    /// # Errors
+    ///
+    /// Never: no root is held on this platform.
+    pub fn read_only(&self) -> std::io::Result<bool> {
+        match *self {}
+    }
+
+    /// The root's descriptor: there is none.
+    pub(crate) fn dir_fd(&self) -> Option<std::sync::Arc<DirFd>> {
+        match *self {}
+    }
+}
+
+/// The entry of a held walk root: none is held on this platform.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn held_entry(
+    held: &HeldRoot,
+    _opts: &crate::WalkOptions,
+) -> std::io::Result<crate::Entry> {
+    match *held {}
+}
+
+/// The volume of a held walk root: none is held on this platform.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn held_volume(held: &HeldRoot) -> std::io::Result<crate::VolumeInfo> {
+    match *held {}
+}
+
+/// The volume of a directory a checked walk enters: there is no checked
+/// walk on this platform.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn checked_volume(
+    _dir: &crate::DirHandle,
+    _name: &crate::NameRef,
+) -> std::io::Result<crate::VolumeInfo> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// The volume mounted at a directory a checked walk meets: there is no
+/// checked walk on this platform.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn checked_mount_info(
+    _dir: &crate::DirHandle,
+    _entry: &crate::Entry,
+) -> std::io::Result<crate::VolumeInfo> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
 
 /// A directory's open descriptor: none is opened on this platform.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -42,6 +116,18 @@ pub(crate) fn setup() {
         #[cfg(target_os = "macos")]
         macos::keep_dataless_files();
     });
+}
+
+/// The soft descriptor limit, raised as a walk raises it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn descriptor_limit() -> Option<usize> {
+    posix::descriptor_limit()
+}
+
+/// The soft descriptor limit: not read on this platform.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn descriptor_limit() -> Option<usize> {
+    None
 }
 
 /// Sets the process up for walking: nothing to do on this platform.
@@ -383,6 +469,29 @@ pub(crate) fn mount_point(path: &std::path::Path, meta: &std::fs::Metadata) -> b
         .is_some_and(|parent| other_device(parent, meta.dev()))
 }
 
+/// Whether `name` in `dir`, read there as `stat`, is a mount point, read
+/// through `dir`'s descriptor (see [`linux::checked_mount_point`]).
+#[cfg(target_os = "linux")]
+pub(crate) fn checked_mount_point(
+    dir: &CheckedDir,
+    name: &std::ffi::OsStr,
+    stat: &crate::EntryStat,
+) -> bool {
+    linux::checked_mount_point(dir, name, stat)
+}
+
+/// Whether `name` in `dir`, read there as `stat`, is a mount point: when
+/// its device is not the directory's, read through its descriptor, as
+/// [`mount_point`] tells one here.
+#[cfg(target_os = "macos")]
+pub(crate) fn checked_mount_point(
+    dir: &CheckedDir,
+    _name: &std::ffi::OsStr,
+    stat: &crate::EntryStat,
+) -> bool {
+    stat.dev != dir.dev()
+}
+
 /// Whether the directory `dir` is on another device than `dev`; false where
 /// it cannot be read.
 pub(crate) fn other_device(dir: &std::path::Path, dev: u64) -> bool {
@@ -613,6 +722,43 @@ impl CheckedDir {
 
     /// The directory's path.
     pub fn path(&self) -> &std::path::Path {
+        match self.never {}
+    }
+
+    /// An entry in the directory: there is none here.
+    ///
+    /// # Errors
+    ///
+    /// Never: no directory is opened on this platform.
+    pub fn stat(&self, _name: &std::ffi::OsStr) -> std::io::Result<crate::EntryStat> {
+        match self.never {}
+    }
+
+    /// A file in the directory: there is none here.
+    ///
+    /// # Errors
+    ///
+    /// Never: no directory is opened on this platform.
+    pub fn read(&self, _name: &std::ffi::OsStr, _cap: u64) -> std::io::Result<Vec<u8>> {
+        match self.never {}
+    }
+
+    /// Whether the directory holds a `CACHEDIR.TAG`: there is none here.
+    pub fn cachedir_tag(&self) -> bool {
+        match self.never {}
+    }
+
+    /// Whether an entry is a mount point: there is none here.
+    pub fn mount_point(&self, _name: &std::ffi::OsStr, _stat: &crate::EntryStat) -> bool {
+        match self.never {}
+    }
+
+    /// Whether the directory's volume is read-only: there is none here.
+    ///
+    /// # Errors
+    ///
+    /// Never: no directory is opened on this platform.
+    pub fn read_only(&self) -> std::io::Result<bool> {
         match self.never {}
     }
 }

@@ -95,7 +95,8 @@ A fixed limit bounds what a client or a file can make duscope hold or do:
 | --- | --- |
 | An MCP message | 1 MiB; a longer line is refused and skipped. Parsing one holds more than its length while it lasts: about 100 MB for 1 MiB of very small JSON objects (`{"":0}`), the most a single message can cost. With a running call holding such a message, a full queue and another such message being parsed, the server peaked at 232 MB (both measured on arm64 macOS) |
 | Requests waiting behind a running call | 64, holding 32 MiB between them once parsed, ids included; past either a request is answered "busy" and never runs |
-| A path a client names | 4096 bytes, refused before anything resolves it |
+| A path a client names | 4096 bytes, refused before anything resolves it, and again once resolved |
+| What a tool call keeps open as it reads the tree | 4,096 directories, or a quarter of the soft descriptor limit when that is less, two for each directory `duscope_delete`'s plan holds to measure it counted; with that many kept, it closes them all and keeps what it opens next; a plan holds directories in at most half of it, and fails with `io_error` past that; no read opens a directory whose path is longer than 4,096 bytes, so a repository's files cannot make a call hold more |
 | A running tool call | 10 minutes for `duscope_scan`, 30 seconds for the other tools, counted from before its arguments are checked. The answer comes at the deadline; a verb that reads a saved scan has no point at which to stop and runs to its end, and the next call waits for it. A FIFO, a device or a symbolic link at the saved scan's path is refused unopened, and duscope waits 10 s at most for SQLite's open of it: on Linux a FIFO renamed in during that open costs the call the 10 s and leaves the open waiting on a thread, 1,024 of them at most in the process at once, past which every open of a saved scan is refused at once and the tools answer as if there were none (`scan_not_found`). Each read the verb makes of the scan stops at the step budget under [Index files](#3-index-files), so the file cannot hold it for ever, but the verb's time is bounded only by the file's size: a verb makes more reads of a larger file |
 | SQL | 5 s by default, 60 s at most, and SQLite's heap capped at 256 MiB for the whole process. The answer comes by the deadline, or a quarter of a second after it, whatever the statement is doing; the statement itself can run on after its answer for several minutes, about seven on a recent Mac and more on slower hardware, holding the memory it took. Over MCP every later call waits for it to end before its verb runs, since they would share that heap, each within its own deadline: one still waiting at its deadline, even a scan, is answered `deadline_exceeded`, saying it did not run |
 | git's files, for `explain` | The caps under [The scanned tree](#4-the-scanned-tree) |
@@ -197,6 +198,11 @@ with one exception a person opts into: a server started with `--allow-delete` of
     handle is read.
   - **Rejection:** a handle that was changed or has expired is refused, with `handle_invalid`
     or `handle_expired`.
+  - **What it names:** `duscope_explain`'s handle names the path the server bound and the
+    device and inode of the entry found there through descriptors (below), read again after
+    the facts, so no handle names or identifies an object outside the roots.
+    `duscope_delete` checks the handle's path against the roots again, and `clean` refuses an
+    entry whose device and inode are no longer the handle's.
 - **Paths.** The server's `--roots` are canonicalised when it starts, and each path an agent
   supplies goes through one check (`crates/duscope-mcp/src/roots.rs`).
   - A path holding a `..` component is refused. A relative path is read from the root of the
@@ -206,9 +212,55 @@ with one exception a person opts into: a server started with `--allow-delete` of
     to, and a root given as a link is the directory it leads to.
   - A part of a path that does not exist (a file deleted since the scan) is kept as written,
     below the deepest part that does.
+  - **One resolution.** The path is resolved once, by that check. The verb a tool runs reads
+    the path as the check resolved it and never resolves it again, so a directory on the way
+    that becomes a symbolic link after the check leads the verb nowhere else.
+  - **Reads of the tree go through descriptors.** Where a tool reads the tree itself rather
+    than a saved scan, each directory on the way is opened from `/` one name at a time without
+    following a link, once per call, within its bound, and the entry is read without following
+    one: `duscope_explain`'s facts and handle, `duscope_schema`'s entry, `duscope_delete`'s
+    items, and, beside any tool's path, the cache markers, `CACHEDIR.TAG` and git's files at or
+    below the repository's root. A directory on the way that has become a link or a file fails the
+    call with `path_changed`, or leaves the fact it would have given unread; nothing past it is
+    read. One that is gone reads as nothing there. A call keeps the directories it opens within
+    the bound under [Limits on memory and time](#limits-on-memory-and-time); when it keeps that
+    many it closes them all and keeps what it opens next, so a read below what it keeps opens
+    the directories between again, the same way. A low descriptor limit costs the reads of one
+    path time, not the answer: `duscope_explain`'s reads of a directory 2,008 levels down take
+    6 s under a limit of 64 descriptors and 0.3 s under 4,096 (`docs/limits.md`). A
+    `duscope_delete` plan of many deep items pays it for each item: 100 file items in one
+    directory 2,011 levels down take 2.4 s under the default limit, 26 s under a hard limit of
+    1,024 and 95 s under 256, near and past the call's 30 s (`deadline_exceeded`), where a plan
+    of 10 of them takes 2.6 s and 9.6 s; 100 file items each at the bottom of its own branch
+    2,011 levels deep take 8.3 s, 36 s and 151 s, and a plan of 10 of them 3.2 s and 14 s. Once
+    a call is cancelled or past its deadline, its reads through descriptors open nothing more;
+    git's files it reads by path outside the work tree (a submodule's `.git/modules/<name>`,
+    `~/.gitconfig`, an excludes file outside the repository) are still read, each one file under
+    its cap.
+  - **The plan judges what it read.** `duscope_delete`'s plan judges each item by that one read
+    and reads nothing of it by path after: whether it is a mount point, through the descriptor
+    of the directory it was read in, whether its volume is read-only, through that descriptor
+    or the item's own (`fstatvfs`), and whether it lies under another item, from the
+    directories above it read through the same descent.
+  - **Scans of the bound directory.** `duscope_scan` opens the bound directory that way and
+    hands the descriptor to its walk, which lists that directory and reads its entry and its
+    volume through it: whatever the path leads to by then, the walk reads the directory that
+    was bound. Below it, the walk opens each directory relative to its parent's descriptor and
+    reads each volume it enters through one; past the 1,024 descriptors it keeps open it opens
+    a directory by path, read only when it is the directory its parent listed (by device and
+    inode on Linux; on macOS with `O_NOFOLLOW_ANY`, so no link on the way is followed, and by
+    inode). The saved scan's root is the bound path, so the server never saves a scan its roots
+    hide. `duscope_delete`'s plan holds and walks each directory it measures the same way. A
+    directory it cannot hold fails the plan with its cause: `path_changed` only where the
+    directory is gone, no longer a directory or another one; `permission_denied` where it may
+    be searched but not listed; `io_error` otherwise.
 - **Saved scans.** A client names a saved scan by its id, a prefix of it or `latest`, never by an
   index file, so it cannot reach `--trust`.
-  - A saved scan whose root lies outside every root is invisible to it: `scan_not_found`.
+  - A saved scan whose root lies outside every root is invisible to it, by any route:
+    `scan_not_found`. With no scan named, or `latest`, the server takes the scan a command
+    line's `latest` would take, by the same order and rules, from the saved scans the roots
+    show; when none of them holds the path, a tool that reads a saved scan answers
+    `scan_not_found` (`duscope_explain` then answers from the entry itself).
   - A saved scan whose root lies above a root is read at that root, as `--under` reads a
     subtree. Its rows stop at the root; the result's `scan` block still names the scan's own
     root and its totals.
@@ -574,7 +626,17 @@ A tree is anyone's: its names, links and sizes are input, as are the files of ot
   A repository's own `core.excludesFile` is honoured even when it names a file outside the
   server's roots, as git honours it. A tree that sets it learns at most whether that file holds a
   pattern matching the item, and whether the pattern marks it precious, or, when the file cannot
-  be read, why: its text never comes back.
+  be read, why: its text never comes back. The same holds for a git directory outside the
+  repository that a `.git` file's `gitdir:` or a worktree's `commondir` names: it is read by
+  path, links followed, its `..` resolved by name first, as a `..` in `core.excludesFile` is: a
+  submodule's `gitdir: ../.git/modules/sub` is the superproject's `.git/modules/sub`, outside
+  the submodule.
+  Within the repository a tool call reads them through descriptors, and no read opens a
+  directory whose path is longer than 4,096 bytes: a file one of them names in such a directory
+  is not read, and the git lookup fails. And
+  `explain` looks for the cache markers that make a directory a cache in every directory above
+  the path up to `/`, so a reply can say whether a marker's name is present in a directory above
+  the roots; nothing else of it comes back.
 - **Imports.** `import` reads ncdu's and gdu's JSON and GrandPerspective's XML with in-tree
   streaming parsers.
   - Gzip is decompressed through a 1 GiB cap.
@@ -622,9 +684,9 @@ characters shown as escapes.
   at a time, in the order they came. At most 64 requests, holding 32 MiB between them once parsed,
   ids included, wait behind the running call: a request past either is answered at once with the
   JSON-RPC error `-31000` and never runs, and the server keeps reading, so a client can still
-  cancel. A path is
-  at most 4096 bytes. `duscope_scan` has 10 minutes and the other tools 30 seconds before the call
-  is answered `deadline_exceeded`, counted from before its arguments are checked;
+  cancel. A path is at most 4096 bytes, as named and once resolved. `duscope_scan` has 10
+  minutes and the other tools 30 seconds before the call is answered `deadline_exceeded`,
+  counted from before its arguments are checked;
   `duscope_query`'s statement keeps the sandbox's 5 seconds. A cancelled or expired scan stops
   within one directory per walk worker. The verbs that read saved scans have no point at which
   to stop: one runs to its end, and the next call waits for it.

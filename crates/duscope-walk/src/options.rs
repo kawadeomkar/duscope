@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 
 use globset::{Glob, GlobSet};
 
-use crate::IgnoreRules;
+use crate::{HeldRoot, IgnoreRules};
 
 /// Which attribute set a scan collects.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -94,6 +94,20 @@ pub struct WalkOptions {
     /// What the walk counts beside its entries, reported in the
     /// [`WalkSummary`](crate::WalkSummary).
     pub counters: Counters,
+    /// The root held open through descriptors
+    /// ([`CheckedDir::hold`](crate::CheckedDir::hold)), for a walk that must
+    /// read that root and nothing else: an MCP tool's scan of the root it
+    /// bound, and the plan of its delete. The walk then reads the root's
+    /// entry, its volume and, for a directory, its entries through those
+    /// descriptors, whatever the root's path leads to by then, and fails
+    /// with [`WalkError::RootChanged`](crate::WalkError::RootChanged) where
+    /// the entry is no longer of the kind it was held as; each directory
+    /// below it that it opens by path, not relative to its parent's
+    /// descriptor, only when it is the directory its parent listed, else
+    /// reports it vanished; and the volume of each mount it meets through a
+    /// descriptor of the directory listing it. `None`, the default, reads
+    /// whatever the path names.
+    pub held_root: Option<Arc<HeldRoot>>,
 }
 
 impl Default for WalkOptions {
@@ -113,6 +127,7 @@ impl Default for WalkOptions {
             cancel: Arc::default(),
             fallback: false,
             counters: Counters::Off,
+            held_root: None,
         }
     }
 }

@@ -52,6 +52,11 @@ pub(super) fn statx_through(path: &CStr, mask: u32) -> io::Result<libc::statx> {
     statx_with(None, path, mask, FLAGS & !libc::AT_NO_AUTOMOUNT)
 }
 
+/// `statx(2)` of the file open on `fd` itself (`AT_EMPTY_PATH`).
+pub(super) fn statx_fd(fd: BorrowedFd<'_>, mask: u32) -> io::Result<libc::statx> {
+    statx_with(Some(fd), c"", mask, FLAGS | libc::AT_EMPTY_PATH)
+}
+
 fn statx_with(
     dir: Option<BorrowedFd<'_>>,
     name: &CStr,

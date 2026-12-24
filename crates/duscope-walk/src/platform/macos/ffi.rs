@@ -242,6 +242,14 @@ pub(super) fn pathconf(path: &CStr, name: c_int) -> Option<libc::c_long> {
     (value >= 0).then_some(value)
 }
 
+/// `fpathconf(2)` of the file open on `fd`; `None` when the value is
+/// unknown or the call fails.
+pub(super) fn fpathconf(fd: BorrowedFd<'_>, name: c_int) -> Option<libc::c_long> {
+    // SAFETY: `fd` is open for the borrow.
+    let value = unsafe { libc::fpathconf(fd.as_raw_fd(), name) };
+    (value >= 0).then_some(value)
+}
+
 /// The device a `statfs` record's `f_fsid` names: its first word, which
 /// macOS fills with the volume's own device (the device bulk reads report
 /// under `FSOPT_RETURN_REALDEV`).

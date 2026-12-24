@@ -29,8 +29,10 @@ use duscope_core::query::{TreeView, index_files};
 /// The longest path a client may name, in bytes: 4096, Linux's `PATH_MAX`
 /// and four times macOS's. One figure, so that a call means the same on both
 /// platforms. A deeper entry stays readable through the listings of a
-/// directory above it.
-pub const MAX_PATH_BYTES: usize = 4096;
+/// directory above it. A path is held to it as named and as resolved, the
+/// path a bound call reads, and a call's reads through descriptors descend
+/// no longer one ([`duscope_core::live::MAX_PATH_BYTES`], the same figure).
+pub const MAX_PATH_BYTES: usize = duscope_core::live::MAX_PATH_BYTES;
 
 /// A path or scan a client may not reach, and why: the error a tool answers
 /// with in place of running its verb.
@@ -221,6 +223,17 @@ impl Roots {
             };
             return Err(Refusal::path(format!(
                 "{shown} is outside the roots{through}"
+            )));
+        }
+        // A link on the way, or the system's own spelling of a root
+        // (macOS's `/tmp` is `/private/tmp`), may lengthen it: what the call
+        // reads is held to the same bound, and, as there, not repeated.
+        // Checked once the path is known to lie inside, so a path outside
+        // gets that refusal whatever its length.
+        if resolved.as_os_str().len() > MAX_PATH_BYTES {
+            return Err(Refusal::path(format!(
+                "the path resolves to one of {} bytes, past the {MAX_PATH_BYTES} a call reads",
+                resolved.as_os_str().len()
             )));
         }
         Ok(resolved)

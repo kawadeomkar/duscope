@@ -10,8 +10,7 @@ use std::path::{Path, PathBuf};
 
 use duscope_core::envelope::{ObjectEnvelope, ObjectQuery, SCHEMA_VERSION, SchemaInfo, Tool};
 use duscope_core::index::{INDEX_VERSION, Index, SCHEMA, layout};
-use duscope_core::query::{ScanQuery, ScanSelector, SizeKind, clock, resolve_scan};
-use duscope_core::resolve::resolve_path;
+use duscope_core::query::{ScanQuery, ScanSelector, SizeKind, clock};
 
 use super::source::{core_failure, saved_block, scanned};
 use super::{Exit, Failure};
@@ -56,8 +55,15 @@ pub fn run(args: &SchemaArgs, index_dir: Option<&Path>, output: &Output) -> Resu
     let path = args
         .path
         .as_deref()
-        .map_or_else(|| cwd.clone(), |p| resolve_path(&cwd, p).real);
-    if path.symlink_metadata().is_err() {
+        .map_or_else(|| cwd.clone(), |p| super::source::real_path(&cwd, p));
+    // For an MCP tool call, the path as it is through descriptors: no link
+    // put in a directory's place since it was bound is followed.
+    let exists = if super::mcp::bound_roots().is_some() {
+        super::source::live_stat(&path)?.is_some()
+    } else {
+        path.symlink_metadata().is_ok()
+    };
+    if !exists {
         return Err(Failure::new(
             Exit::NotFound,
             "scan_not_found",
@@ -195,7 +201,7 @@ fn saved(
         now: clock::now(),
         trust: &args.trust,
     };
-    let resolved = resolve_scan(&selector, &q, scanned).map_err(core_failure)?;
+    let resolved = super::source::resolve_saved(&selector, &q, scanned).map_err(core_failure)?;
     Ok(resolved.map(|r| r.index))
 }
 

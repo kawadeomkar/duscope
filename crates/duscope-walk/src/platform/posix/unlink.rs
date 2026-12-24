@@ -121,11 +121,197 @@ impl CheckedDir {
         &self.path
     }
 
+    /// The entry `name` in this directory, read through its descriptor
+    /// without following a link (a symbolic link is reported as the link)
+    /// nor triggering an automount: with [`CheckedDir::open`], what is at a
+    /// path with no symbolic link in any of its components, at one instant.
+    /// An MCP tool's live reads of the path it bound go through it.
+    ///
+    /// # Errors
+    ///
+    /// [`io::ErrorKind::InvalidInput`] when `name` is not one name in the
+    /// directory; otherwise the read's, [`io::ErrorKind::NotFound`] for an
+    /// entry that is not there.
+    pub fn stat(&self, name: &OsStr) -> io::Result<crate::EntryStat> {
+        if !one_name(name.as_bytes()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not one name in the directory",
+            ));
+        }
+        super::with_c_name(name.as_bytes(), |c_name| {
+            entry_stat_at(self.fd.as_fd(), c_name)
+        })
+    }
+
+    /// The regular file `name` in the directory, read whole, at most `cap`
+    /// bytes, as [`read_regular`](crate::read_regular) reads one without
+    /// following a link: opened from the directory's descriptor without
+    /// following a link and without blocking, and checked through its own
+    /// descriptor. What is read is the file in this directory, whatever its
+    /// path leads to now.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` where `name` is not one name or the entry is not a
+    /// regular file; `NotFound` where it is absent or a symbolic link;
+    /// `IsADirectory`; `FileTooLarge` past `cap`; or the system's error.
+    pub fn read(&self, name: &OsStr, cap: u64) -> io::Result<Vec<u8>> {
+        let (file, len) = self.open_regular(name, cap)?;
+        super::read_capped(file, len, cap)
+    }
+
+    /// Whether the directory holds a valid `CACHEDIR.TAG`, as
+    /// [`cachedir_tag`](crate::cachedir_tag) reads one: a regular file, not
+    /// a link, whose first 43 bytes are the signature, opened from the
+    /// directory's descriptor. Nothing past the signature is read.
+    pub fn cachedir_tag(&self) -> bool {
+        use std::io::Read;
+
+        let signature = super::CACHEDIR_SIGNATURE;
+        let Ok((mut tag, len)) = self.open_regular(OsStr::new("CACHEDIR.TAG"), u64::MAX) else {
+            return false;
+        };
+        let mut head = [0u8; 43];
+        len >= signature.len() as u64 && tag.read_exact(&mut head).is_ok() && &head == signature
+    }
+
+    /// The directory `name` in this directory, opened relative to its
+    /// descriptor as [`CheckedDir::open`] opens each directory on the way:
+    /// with `open`, what is at a path with no symbolic link in any of its
+    /// components, one name further down.
+    ///
+    /// `None` where nothing is there.
+    ///
+    /// # Errors
+    ///
+    /// [`RemoveError::Changed`] where a symbolic link or a file stands
+    /// there; [`RemoveError::Io`] where `name` is not one name, or the
+    /// directory cannot be opened.
+    pub fn open_dir(&self, name: &OsStr) -> Result<Option<CheckedDir>, RemoveError> {
+        let path = self.path.join(name);
+        let io = |source| RemoveError::Io {
+            path: path.clone(),
+            source,
+        };
+        if !one_name(name.as_bytes()) {
+            return Err(io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not one name in the directory",
+            )));
+        }
+        let fd = match open_at(self.fd.as_fd(), name.as_bytes(), &path, ON_THE_WAY) {
+            Ok(fd) => fd,
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
+            Err(e) => return Err(classify(e, &path)),
+        };
+        let dev = stat_fd(fd.as_fd()).map_err(io)?.dev;
+        Ok(Some(CheckedDir { fd, path, dev }))
+    }
+
+    /// `name` in this directory held open as the root of a walk that must
+    /// read it and nothing else
+    /// ([`WalkOptions::held_root`](crate::WalkOptions::held_root)): a
+    /// directory is opened to read, relative to this directory's
+    /// descriptor and without following a link, and the walk reads that
+    /// descriptor; anything else (a file, a symbolic link) is read by name
+    /// in this directory, through its descriptor. Whatever the path leads
+    /// to once it is held, the walk reads the entry that was in this
+    /// directory.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` where `name` is not one name; `NotFound` where nothing
+    /// is there; otherwise the open's.
+    pub fn hold(&self, name: &OsStr) -> io::Result<HeldRoot> {
+        if !one_name(name.as_bytes()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not one name in the directory",
+            ));
+        }
+        let parent = self.fd.try_clone()?;
+        let dir = match super::with_c_name(name.as_bytes(), |c_name| {
+            super::open_with(Some(self.fd.as_fd()), c_name, super::OPEN_DIR)
+        }) {
+            Ok(fd) => Some(std::sync::Arc::new(super::DirFd { fd, kept: false })),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) => {
+                // Not a directory: read by name, which must then not be one.
+                super::with_c_name(name.as_bytes(), |c_name| {
+                    super::lstat_at(self.fd.as_fd(), c_name)
+                })?;
+                None
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(HeldRoot {
+            parent,
+            name: name.to_owned(),
+            path: self.path.join(name),
+            dir,
+        })
+    }
+
+    /// The regular file `name` in the directory, opened without following a
+    /// link nor blocking, and its length, at most `cap`.
+    fn open_regular(&self, name: &OsStr, cap: u64) -> io::Result<(std::fs::File, u64)> {
+        if !one_name(name.as_bytes()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not one name in the directory",
+            ));
+        }
+        let flags =
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
+        let fd = super::with_c_name(name.as_bytes(), |c_name| {
+            super::open_with(Some(self.fd.as_fd()), c_name, flags)
+        })
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => {
+                io::Error::new(io::ErrorKind::NotFound, "a symbolic link, not followed")
+            }
+            _ => e,
+        })?;
+        let file = std::fs::File::from(fd);
+        let meta = file.metadata()?;
+        if meta.is_dir() {
+            return Err(io::ErrorKind::IsADirectory.into());
+        }
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        if meta.len() > cap {
+            return Err(super::too_large(cap));
+        }
+        Ok((file, meta.len()))
+    }
+
     /// The directory's device, read through its descriptor when it was
     /// opened.
-    #[cfg(target_os = "linux")]
     pub(crate) fn dev(&self) -> u64 {
         self.dev
+    }
+
+    /// Whether `name` in this directory, read there as `stat`, is a mount
+    /// point, as [`is_mount_point`](crate::is_mount_point) tells one, with
+    /// nothing read by path: its device against this directory's, read
+    /// through the descriptor when it was opened, and on Linux the system's
+    /// word read through the descriptor (`CheckedDir::mount_root`).
+    pub fn mount_point(&self, name: &OsStr, stat: &crate::EntryStat) -> bool {
+        crate::platform::checked_mount_point(self, name, stat)
+    }
+
+    /// Whether this directory's volume is mounted read-only (`fstatvfs`'s
+    /// `ST_RDONLY`), read through its descriptor.
+    ///
+    /// # Errors
+    ///
+    /// The system's.
+    pub fn read_only(&self) -> io::Result<bool> {
+        super::fd_read_only(self.fd.as_fd())
     }
 
     /// Whether `name` in this directory is the root of a mount, or an
@@ -144,6 +330,94 @@ impl CheckedDir {
         let stat = super::with_c_name(name.as_bytes(), |c_name| stat_at(up, c_name)).ok()?;
         stat.mount.or_else(|| mount_root_unflagged(up, name, &path))
     }
+}
+
+/// A walk's root held open through descriptors ([`CheckedDir::hold`]): the
+/// directory it names, opened, or for anything else its directory and its
+/// name. A walk given it
+/// ([`WalkOptions::held_root`](crate::WalkOptions::held_root)) reads its
+/// root, the root's volume and the directory's entries through these
+/// descriptors, and so cannot start anywhere else.
+#[derive(Debug)]
+pub struct HeldRoot {
+    /// The directory holding the root.
+    parent: OwnedFd,
+    name: std::ffi::OsString,
+    /// The root's path, as opened.
+    path: PathBuf,
+    /// The root's own descriptor, when it is a directory.
+    dir: Option<std::sync::Arc<super::DirFd>>,
+}
+
+impl HeldRoot {
+    /// The root's path, as its directory was opened.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether the root was a directory when it was held.
+    pub fn is_dir(&self) -> bool {
+        self.dir.is_some()
+    }
+
+    /// The root as held, read through its descriptor (a directory) or by
+    /// name in its directory (anything else), without following a link.
+    ///
+    /// # Errors
+    ///
+    /// The read's; `NotFound` where a root that was not a directory is gone.
+    pub fn stat(&self) -> io::Result<crate::EntryStat> {
+        match &self.dir {
+            Some(dir) => fd_entry_stat(dir.as_fd()),
+            None => super::with_c_name(self.name.as_bytes(), |c_name| {
+                entry_stat_at(self.parent.as_fd(), c_name)
+            }),
+        }
+    }
+
+    /// Whether the root's volume is mounted read-only (`fstatvfs`'s
+    /// `ST_RDONLY`), read through its descriptor (a directory) or its
+    /// directory's (anything else).
+    ///
+    /// # Errors
+    ///
+    /// The system's.
+    pub fn read_only(&self) -> io::Result<bool> {
+        match &self.dir {
+            Some(dir) => super::fd_read_only(dir.as_fd()),
+            None => super::fd_read_only(self.parent.as_fd()),
+        }
+    }
+
+    /// The descriptor of the directory holding the root.
+    pub(crate) fn parent_fd(&self) -> BorrowedFd<'_> {
+        self.parent.as_fd()
+    }
+
+    /// The root's name in its directory.
+    pub(crate) fn name(&self) -> &OsStr {
+        &self.name
+    }
+
+    /// The root's own descriptor, when it is a directory.
+    pub(crate) fn dir_fd(&self) -> Option<std::sync::Arc<super::DirFd>> {
+        self.dir.clone()
+    }
+}
+
+/// The object open on `fd`, as [`CheckedDir::stat`] reports an entry.
+fn fd_entry_stat(fd: BorrowedFd<'_>) -> io::Result<crate::EntryStat> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fd` is open for the borrow and `stat` is writable for one
+    // `struct stat`.
+    super::retry(|| unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) })?;
+    // SAFETY: fstat succeeded, so it filled the struct.
+    let stat = unsafe { stat.assume_init() };
+    #[cfg(target_os = "linux")]
+    let btime = None;
+    #[cfg(not(target_os = "linux"))]
+    let btime = Some(nanos(stat.st_birthtime, stat.st_birthtime_nsec));
+    Ok(entry_stat(&stat, btime))
 }
 
 /// Whether `name`, at `path`, in the directory open on `up` is the root of
@@ -762,6 +1036,15 @@ const ON_THE_WAY: c_int = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | 
 /// as the directory of `*at` calls (`openat`, `fstatat`, `unlinkat`) and
 /// `fstat` of itself; a directory to be emptied is opened to read
 /// ([`open_child`]).
+///
+/// macOS 11 and 12 have no `O_SEARCH`: their `open` takes `O_EXEC`'s bit
+/// (0x40000000) as no flag, neither refused nor honoured (xnu-7195 and
+/// xnu-8020, `bsd/sys/fcntl.h` defines no `O_EXEC`; `open1` takes
+/// `FFLAGS(oflags)`, `FREAD` for a mode of 0, and `FMASK` drops the bit),
+/// so each directory on the way is opened to read: it then needs read
+/// permission, and a 0711 directory stops the descent (`EACCES`), as
+/// docs/limits.md says. Nothing else differs: such a descriptor serves the
+/// same `*at` calls.
 #[cfg(not(target_os = "linux"))]
 const ON_THE_WAY: c_int = libc::O_SEARCH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
@@ -858,6 +1141,12 @@ fn dev_of(dev: libc::dev_t) -> u64 {
     dev
 }
 
+/// The device and inode of what is open on `fd`, the device as
+/// [`CheckedDir::stat`] reports it.
+pub(super) fn fd_ident(fd: BorrowedFd<'_>) -> io::Result<(u64, u64)> {
+    fstat(fd).map(|stat| stat.ident())
+}
+
 /// `fstat(2)` of the descriptor `fd`.
 fn fstat(fd: BorrowedFd<'_>) -> io::Result<Stat> {
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -878,6 +1167,114 @@ fn stat_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<Stat> {
 #[cfg(not(target_os = "linux"))]
 fn stat_fd(fd: BorrowedFd<'_>) -> io::Result<Stat> {
     fstat(fd)
+}
+
+/// The kind `st_mode` names.
+// `mode_t` is narrower on macOS than on Linux.
+#[allow(clippy::useless_conversion)]
+fn kind_of(mode: u32) -> crate::Kind {
+    match mode & u32::from(libc::S_IFMT) {
+        m if m == u32::from(libc::S_IFDIR) => crate::Kind::Dir,
+        m if m == u32::from(libc::S_IFREG) => crate::Kind::File,
+        m if m == u32::from(libc::S_IFLNK) => crate::Kind::Symlink,
+        m if m == u32::from(libc::S_IFSOCK) => crate::Kind::Socket,
+        m if m == u32::from(libc::S_IFIFO) => crate::Kind::Fifo,
+        m if m == u32::from(libc::S_IFCHR) => crate::Kind::Char,
+        m if m == u32::from(libc::S_IFBLK) => crate::Kind::Block,
+        _ => crate::Kind::Unknown,
+    }
+}
+
+/// Unix nanoseconds from seconds and nanoseconds.
+fn nanos(secs: i64, nsec: i64) -> i64 {
+    secs.saturating_mul(1_000_000_000).saturating_add(nsec)
+}
+
+/// `stat` as [`CheckedDir::stat`] reports it, with `btime_ns`.
+// `st_nlink` and `st_mode` are narrower on macOS than on Linux.
+#[allow(clippy::useless_conversion)]
+fn entry_stat(stat: &libc::stat, btime_ns: Option<i64>) -> crate::EntryStat {
+    let mode = u32::from(stat.st_mode);
+    crate::EntryStat {
+        dev: dev_of(stat.st_dev),
+        ino: stat.st_ino,
+        kind: kind_of(mode),
+        mode,
+        nlink: u64::from(stat.st_nlink),
+        uid: stat.st_uid,
+        gid: stat.st_gid,
+        size: u64::try_from(stat.st_size).unwrap_or(0),
+        blocks: u64::try_from(stat.st_blocks).unwrap_or(0),
+        atime_ns: nanos(stat.st_atime, stat.st_atime_nsec),
+        mtime_ns: nanos(stat.st_mtime, stat.st_mtime_nsec),
+        ctime_ns: nanos(stat.st_ctime, stat.st_ctime_nsec),
+        btime_ns,
+    }
+}
+
+/// `name` in the directory open on `dir`, as [`CheckedDir::stat`] reads
+/// it: `fstatat` without following a final link, its creation time from
+/// `st_birthtime`.
+#[cfg(not(target_os = "linux"))]
+fn entry_stat_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<crate::EntryStat> {
+    let stat = super::lstat_at(dir, name)?;
+    let btime = nanos(stat.st_birthtime, stat.st_birthtime_nsec);
+    Ok(entry_stat(&stat, Some(btime)))
+}
+
+/// `name` in the directory open on `dir`, as [`CheckedDir::stat`] reads
+/// it: `statx` without following a final link nor triggering an
+/// automount, for the creation time where the filesystem records it;
+/// `fstatat`, without one, on a kernel without `statx`.
+#[cfg(target_os = "linux")]
+fn entry_stat_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<crate::EntryStat> {
+    const MASK: u32 = libc::STATX_BASIC_STATS | libc::STATX_BTIME;
+    let mut buf = std::mem::MaybeUninit::<libc::statx>::uninit();
+    loop {
+        // The system call itself, as `statx` above makes it.
+        // SAFETY: `dir` is open for the borrow, `name` is NUL-terminated,
+        // and `buf` is writable for one statx; the arguments are the system
+        // call's, in its order.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_statx,
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT,
+                MASK,
+                buf.as_mut_ptr(),
+            )
+        };
+        if rc == 0 {
+            // SAFETY: statx succeeded, so it filled the struct.
+            let stx = unsafe { buf.assume_init() };
+            let time = |t: libc::statx_timestamp| nanos(t.tv_sec, i64::from(t.tv_nsec));
+            let mode = u32::from(stx.stx_mode);
+            return Ok(crate::EntryStat {
+                dev: libc::makedev(stx.stx_dev_major, stx.stx_dev_minor),
+                ino: stx.stx_ino,
+                kind: kind_of(mode),
+                mode,
+                nlink: u64::from(stx.stx_nlink),
+                uid: stx.stx_uid,
+                gid: stx.stx_gid,
+                size: stx.stx_size,
+                blocks: stx.stx_blocks,
+                atime_ns: time(stx.stx_atime),
+                mtime_ns: time(stx.stx_mtime),
+                ctime_ns: time(stx.stx_ctime),
+                btime_ns: (stx.stx_mask & libc::STATX_BTIME != 0).then(|| time(stx.stx_btime)),
+            });
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => {}
+            Some(libc::ENOSYS) => {
+                return super::lstat_at(dir, name).map(|stat| entry_stat(&stat, None));
+            }
+            _ => return Err(error),
+        }
+    }
 }
 
 /// `name` in the directory open on `dir`, not following a final link nor

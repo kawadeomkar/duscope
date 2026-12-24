@@ -8,9 +8,9 @@ use duscope_core::envelope::{DiffEntry, DiffTotals, Envelope, QueryBlock, SCHEMA
 use duscope_core::index::Index;
 use duscope_core::query::{
     self, DEFAULT_MIN_DELTA, DiffQuery, DiffRows, Page, ScanQuery, ScanSelector, SizeKind, Subtree,
-    TreeView, clock, resolve_scan,
+    TreeView, clock,
 };
-use duscope_core::resolve::{resolve_in_index, resolve_path};
+use duscope_core::resolve::resolve_in_index;
 
 use super::next::Hints;
 use super::source::{self, LISTED_EXCLUDED, core_failure, read_block, scanned};
@@ -93,7 +93,7 @@ fn compare(
     let under = args
         .under
         .as_deref()
-        .map(|path| resolve_path(&cwd, path).real);
+        .map(|path| source::real_path(&cwd, path));
     let old = open(&args.old, &dir, &cwd, under.as_deref(), &args.trust)?;
     let new = open(&args.new, &dir, &cwd, under.as_deref(), &args.trust)?;
     // The entry each scan compares from: the root, or the path both hold.
@@ -294,7 +294,7 @@ fn open(
         now: clock::now(),
         trust,
     };
-    let resolved = resolve_scan(&selector, &q, scanned)
+    let resolved = source::resolve_saved(&selector, &q, scanned)
         .map_err(core_failure)?
         .ok_or_else(|| {
             Failure::new(

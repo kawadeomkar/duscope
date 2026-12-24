@@ -127,6 +127,17 @@ pub enum CoreError {
     /// `clean` was given an item twice, or one inside another.
     #[error("{0}")]
     CleanOverlap(String),
+    /// A directory an MCP tool call's delete plan holds open to measure it
+    /// could not be held, for a reason other than its being replaced: the
+    /// path cannot be listed, or the call holds as many directories as its
+    /// share of the descriptor limit allows.
+    #[error("cannot hold {path} open to measure it: {source}")]
+    PlanHold {
+        /// The item's path.
+        path: String,
+        /// Why.
+        source: std::io::Error,
+    },
     /// An index file outside the index directory that `--trust` does not
     /// name.
     #[error("the index {0} is outside the index directory, and --trust does not name it")]

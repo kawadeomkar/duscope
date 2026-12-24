@@ -1,19 +1,32 @@
 //! P2-QRY-04: `explain`'s facts against the reference fixture tree.
 
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::fs;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 use duscope_testkit::TestEnv;
 use duscope_walk::{Attrs, MemProvider, WalkOptions, walk, walk_with};
 
 use super::{ExplainQuery, explain, explain_unindexed};
+use crate::CoreError;
 use crate::arena::Arena;
 use crate::git;
+use crate::index::reader::tests::{Figures, small_index};
 use crate::index::{Index, IndexWriter, ScanId, ScanMeta, index_path};
+use crate::query::tests::PATH_NAMES;
 use crate::resolve::resolve_in_index;
 use crate::rollup::roll_up;
 use crate::rules::Caches;
+
+thread_local! {
+    /// How many `files` rows `explain --clones` has read on this thread
+    /// ([`super::files_under`]).
+    pub(super) static ROWS: Cell<usize> = const { Cell::new(0) };
+    /// The most bytes of path it has held at once on this thread.
+    pub(super) static PATH_BYTES: Cell<usize> = const { Cell::new(0) };
+}
 
 fn meta(root: &Path) -> ScanMeta {
     ScanMeta {
@@ -418,4 +431,446 @@ fn p5_walk_02_clones_read_nothing_through_a_link_put_in_after_the_scan() {
         assert!(last.ends_with("; 1 could not be read"), "{last}");
         assert_eq!(facts.freeable_kind, Some("upper_bound"));
     }
+}
+
+/// An index of `tree`, a scan with no clone ids (a Linux scan's).
+fn linux_index(env: &TestEnv, tree: &MemProvider) -> Index {
+    linux_index_in(env, tree, "index", "")
+}
+
+/// An index of `tree`, a scan with no clone ids, written in the directory
+/// `name` of the test's own and then changed by the statements `forge`.
+fn linux_index_in(env: &TestEnv, tree: &MemProvider, name: &str, forge: &str) -> Index {
+    let mut arena = Arena::new(Attrs::Basic);
+    walk_with(tree, tree.root_path(), &WalkOptions::default(), |e| {
+        arena.push(e).unwrap();
+    })
+    .unwrap();
+    let rollup = roll_up(&mut arena);
+    let mut scan = meta(tree.root_path());
+    scan.clones_unavailable = true;
+    let dir = env.tmp_dir().join(name);
+    IndexWriter::write(&arena, &rollup, &scan, &dir).unwrap();
+    let file = index_path(&dir, &scan.scan_id);
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute_batch(forge)
+        .unwrap();
+    Index::open(&file).unwrap()
+}
+
+#[test]
+fn p5_sec_07_clones_hold_one_directory_path_and_one_name_at_a_time() {
+    // A chain of 2,000 directories with 8-byte names and a file at each
+    // level, from the writer: a list of every file's path held some 18 MB,
+    // and each directory's path built from the root copied some 2,000,000
+    // names.
+    const LEVELS: usize = 2000;
+    let env = TestEnv::new();
+    let mut tree = MemProvider::new("/chain");
+    let mut rel = PathBuf::new();
+    let mut listed = 0;
+    for level in 0..LEVELS {
+        rel.push(format!("d{level:07}"));
+        let file = rel.join(format!("f{level:07}"));
+        listed += tree.root_path().join(&file).as_os_str().len();
+        tree.file(file, 1);
+    }
+    let deepest = tree
+        .root_path()
+        .join(&rel)
+        .join(format!("f{:07}", LEVELS - 1));
+    let index = linux_index(&env, &tree);
+    let caches = Caches::vendored();
+    let q = ExplainQuery {
+        caches: &caches,
+        env: &no_env,
+    };
+    let root = tree.root_path().to_owned();
+    let mut facts = explain(&index, 0, &q).unwrap();
+    ROWS.set(0);
+    PATH_BYTES.set(0);
+    PATH_NAMES.set(0);
+    // Each file is asked as its row is read, before the next one, by its
+    // own path.
+    let mut asked = 0;
+    let mut dir = root.as_os_str().to_owned();
+    super::shared_extents_by(Some(&index), 0, &root, &mut facts, |file| {
+        assert_eq!(ROWS.get(), asked + 1, "{}", file.display());
+        dir.push(format!("/d{asked:07}"));
+        assert_eq!(file, Path::new(&dir).join(format!("f{asked:07}")));
+        asked += 1;
+        Err(std::io::ErrorKind::Unsupported.into())
+    })
+    .unwrap();
+    assert_eq!(asked, LEVELS);
+    // Counted, not timed: the read held at most the deepest directory's
+    // path and one name, the deepest file's path, and copied each
+    // directory's name once.
+    let held = PATH_BYTES.get();
+    let names = PATH_NAMES.get();
+    eprintln!(
+        "{LEVELS} levels: held at most {held} bytes of path at once (a list held {listed}); \
+         copied {names} names"
+    );
+    assert_eq!(held, deepest.as_os_str().len());
+    assert!(held < 20_000 && listed > 18_000_000, "{held} {listed}");
+    assert!(
+        names <= LEVELS,
+        "{names} names copied for {LEVELS} directories"
+    );
+    assert_eq!(
+        facts.evidence.last().map(String::as_str),
+        Some(
+            "fiemap: 0 of 0 files read now share 0 bytes of extents with other files or \
+             snapshots (with which, the map does not say); 2000 on a filesystem whose extent \
+             map is not read"
+        )
+    );
+    // From the directory 1,000 levels down: its path, then each directory
+    // under it, one name each.
+    let start = root.join(rel.iter().take(1000).collect::<PathBuf>());
+    let id = resolve_in_index(&index, &start).unwrap();
+    PATH_NAMES.set(0);
+    let mut level = 999;
+    let mut dir = start.as_os_str().to_owned();
+    let read = super::files_under(&index, id, |file, _| {
+        if level > 999 {
+            dir.push(format!("/d{level:07}"));
+        }
+        assert_eq!(file, Path::new(&dir).join(format!("f{level:07}")));
+        level += 1;
+        ControlFlow::Continue(())
+    })
+    .unwrap();
+    assert!(read.is_continue());
+    assert_eq!(level, LEVELS);
+    let names = PATH_NAMES.get();
+    eprintln!("from 1,000 levels down: copied {names} names");
+    assert!(names <= 1000 + 1000, "{names} names copied");
+}
+
+#[test]
+fn p5_sec_07_clones_read_one_row_where_the_system_reads_no_extent_map() {
+    let env = TestEnv::new();
+    let mut tree = MemProvider::new("/no-map");
+    for n in 0..5 {
+        tree.file(format!("dir/f{n}"), 4096);
+    }
+    let index = linux_index(&env, &tree);
+    let caches = Caches::vendored();
+    let q = ExplainQuery {
+        caches: &caches,
+        env: &no_env,
+    };
+    let dir = tree.root_path().join("dir");
+    let id = resolve_in_index(&index, &dir).unwrap();
+    let mut facts = explain(&index, id, &q).unwrap();
+    ROWS.set(0);
+    super::shared_extents(Some(&index), id, &dir, &mut facts).unwrap();
+    let last = facts.evidence.last().cloned().unwrap_or_default();
+    if matches!(duscope_walk::extents(&dir.join("f0")), Ok(None)) {
+        // macOS: one row, then the answer that no map is read.
+        assert_eq!(ROWS.get(), 1);
+        assert_eq!(
+            last,
+            "clones: this system reads no extent map; the scan recorded no clone ids"
+        );
+    } else {
+        // Linux: every row, each file asked (none is on the disk).
+        assert_eq!(ROWS.get(), 5);
+        assert!(last.ends_with("; 5 could not be read"), "{last}");
+    }
+}
+
+/// What [`super::files_under`] answers for directory `id` of `index`: the
+/// paths it handed on, then its refusal's message or `None`.
+fn files_or_refusal(index: &Index, id: u32) -> (Vec<PathBuf>, Option<String>) {
+    let mut handed = Vec::new();
+    let read = super::files_under(index, id, |file, _| {
+        handed.push(file.to_owned());
+        ControlFlow::Continue(())
+    });
+    match read {
+        Ok(read) => {
+            assert!(read.is_continue());
+            (handed, None)
+        }
+        Err(CoreError::IndexCorrupt { message, .. }) => (handed, Some(message)),
+        Err(e) => panic!("{e:?}"),
+    }
+}
+
+#[test]
+fn p5_sec_07_clones_refuse_files_out_of_the_writers_order() {
+    // A chain of 64 directories,
+    // ids 0 to 63, the root first, and 300 files in the deepest, ids 64 to
+    // 363, the last of them past the reader's first block of 256 ids.
+    let env = TestEnv::new();
+    let mut tree = MemProvider::new("/alt");
+    let mut deepest = PathBuf::from("/alt");
+    for level in 1..64 {
+        deepest.push(format!("d{level:02}"));
+    }
+    let paths: Vec<PathBuf> = (0..300).map(|n| deepest.join(format!("f{n:03}"))).collect();
+    for path in &paths {
+        tree.file(path.strip_prefix("/alt").unwrap(), 1);
+    }
+    let alt = |name: &str, forge: &str| linux_index_in(&env, &tree, name, forge);
+    // As the writer lays them out: every file, by its path.
+    let (handed, refused) = files_or_refusal(&alt("honest", ""), 0);
+    assert_eq!(refused, None);
+    assert_eq!(handed, paths);
+    // Through `explain --clones`, as before.
+    let index = alt("honest-explain", "");
+    let caches = Caches::vendored();
+    let q = ExplainQuery {
+        caches: &caches,
+        env: &no_env,
+    };
+    let mut facts = explain(&index, 0, &q).unwrap();
+    super::shared_extents_by(Some(&index), 0, Path::new("/alt"), &mut facts, |_| {
+        Err(std::io::ErrorKind::Unsupported.into())
+    })
+    .unwrap();
+    assert_eq!(
+        facts.evidence.last().map(String::as_str),
+        Some(
+            "fiemap: 0 of 0 files read now share 0 bytes of extents with other files or \
+             snapshots (with which, the map does not say); 300 on a filesystem whose extent \
+             map is not read"
+        )
+    );
+    // `alt`: every second file in the directory above the deepest, whose
+    // own files end at its own id. Refused at the first such row, 65, after
+    // one file.
+    let (handed, refused) = files_or_refusal(
+        &alt(
+            "alt",
+            "UPDATE files SET parent_id = 62 WHERE (id - 64) % 2 = 1",
+        ),
+        0,
+    );
+    assert_eq!(handed, paths[..1]);
+    assert_eq!(
+        refused.as_deref(),
+        Some("files row 65: it is a file past its parent's files_end, 62")
+    );
+    // `altroot`: every second file in the root.
+    let (handed, refused) = files_or_refusal(
+        &alt(
+            "altroot",
+            "UPDATE files SET parent_id = 0 WHERE (id - 64) % 2 = 1",
+        ),
+        0,
+    );
+    assert_eq!(handed, paths[..1]);
+    assert_eq!(
+        refused.as_deref(),
+        Some("files row 65: it is a file past its parent's files_end, 0")
+    );
+    // `altroot` with the root's files_end forged to take them in: the
+    // deepest directory, left for the root at row 65, does not come back.
+    let (handed, refused) = files_or_refusal(
+        &alt(
+            "altroot-files-end",
+            "UPDATE files SET parent_id = 0 WHERE (id - 64) % 2 = 1; \
+             UPDATE dirs SET files_end = last_id WHERE id = 0",
+        ),
+        0,
+    );
+    assert_eq!(handed.len(), 2);
+    assert_eq!(
+        refused.as_deref(),
+        Some("files row 66: its parent_id 63 names a directory the rows before it have left")
+    );
+    // A file whose directory lies outside the directory read, d01.
+    let (handed, refused) = files_or_refusal(
+        &alt("outside", "UPDATE files SET parent_id = 0 WHERE id = 67"),
+        1,
+    );
+    assert_eq!(handed, paths[..3]);
+    assert_eq!(
+        refused.as_deref(),
+        Some("files row 67: its parent_id 0 lies outside the subtree of entry 1, ids 1 to 363")
+    );
+    // A file whose directory comes after it, in a block of ids the reader
+    // has not read; and in one it has, where the reader refuses it first.
+    let (handed, refused) = files_or_refusal(
+        &alt("after", "UPDATE files SET parent_id = 310 WHERE id = 300"),
+        0,
+    );
+    assert_eq!(handed, paths[..236]);
+    assert_eq!(
+        refused.as_deref(),
+        Some("files row 300: its parent_id 310 is not below its id")
+    );
+    let (handed, refused) = files_or_refusal(
+        &alt(
+            "after-read",
+            "UPDATE files SET parent_id = 69 WHERE id = 67",
+        ),
+        0,
+    );
+    assert!(handed.is_empty());
+    assert_eq!(
+        refused.as_deref(),
+        Some("files row 67: its parent_id 69 is not below its id")
+    );
+}
+
+#[test]
+fn p5_sec_07_clones_refuse_a_directory_under_one_the_rows_have_left() {
+    // Ids: the root 0, a 1, a/a1 2, its file 3, b 4, its file 5, c 6, its
+    // file 7; then c put under a/a1, whose files the rows have passed.
+    let env = TestEnv::new();
+    let mut tree = MemProvider::new("/left");
+    tree.file("a/a1/f", 1);
+    tree.file("b/f", 1);
+    tree.file("c/f", 1);
+    let left = |name: &str, forge: &str| linux_index_in(&env, &tree, name, forge);
+    let (handed, refused) = files_or_refusal(&left("honest", ""), 0);
+    assert_eq!(refused, None);
+    assert_eq!(
+        handed,
+        ["/left/a/a1/f", "/left/b/f", "/left/c/f"].map(PathBuf::from)
+    );
+    let (handed, refused) = files_or_refusal(
+        &left("forged", "UPDATE dirs SET parent_id = 2 WHERE id = 6"),
+        0,
+    );
+    assert_eq!(handed.len(), 2);
+    assert_eq!(
+        refused.as_deref(),
+        Some(
+            "files row 7: its parent_id 6 lies under dirs row 2, which the rows before it have left"
+        )
+    );
+}
+
+#[test]
+fn p5_sec_07_clones_read_every_file_under_a_directory_with_no_files_of_its_own() {
+    // x has no files of its own and holds two directories that have, b and
+    // c, read from the root; the same shape lies under z, a start directory
+    // other than the root, read from z. Ids: the root 0, x 1, x/b 2, its
+    // file 3, x/c 4, its file 5, y 6, its file 7, z 8, z/x 9, z/x/b 10, its
+    // file 11, z/x/c 12, its file 13, z/y 14, its file 15.
+    let env = TestEnv::new();
+    let mut tree = MemProvider::new("/bare");
+    for under in ["", "z/"] {
+        tree.file(format!("{under}x/b/f"), 1);
+        tree.file(format!("{under}x/c/f"), 1);
+        tree.file(format!("{under}y/f"), 1);
+    }
+    let index = linux_index(&env, &tree);
+    let (handed, refused) = files_or_refusal(&index, 0);
+    assert_eq!(refused, None);
+    assert_eq!(
+        handed,
+        [
+            "/bare/x/b/f",
+            "/bare/x/c/f",
+            "/bare/y/f",
+            "/bare/z/x/b/f",
+            "/bare/z/x/c/f",
+            "/bare/z/y/f",
+        ]
+        .map(PathBuf::from)
+    );
+    let z = resolve_in_index(&index, Path::new("/bare/z")).unwrap();
+    assert_eq!(z, 8);
+    let (handed, refused) = files_or_refusal(&index, z);
+    assert_eq!(refused, None);
+    assert_eq!(
+        handed,
+        ["/bare/z/x/b/f", "/bare/z/x/c/f", "/bare/z/y/f"].map(PathBuf::from)
+    );
+}
+
+#[test]
+fn p5_sec_07_clones_read_a_files_name_of_1_kib_and_refuse_one_past_it() {
+    // Ids: the root 0, dir 1, its file 2.
+    let env = TestEnv::new();
+    let mut tree = MemProvider::new("/names");
+    tree.file("dir/a", 1);
+    for (len, refused) in [(1024, false), (1025, true)] {
+        let forge = format!(
+            "UPDATE files SET name = x'{}' WHERE id = 2",
+            "6e".repeat(len)
+        );
+        let index = linux_index_in(&env, &tree, &format!("names-{len}"), &forge);
+        let (handed, message) = files_or_refusal(&index, 1);
+        if refused {
+            assert!(handed.is_empty());
+            assert_eq!(
+                message.as_deref(),
+                Some("files row 2 holds a name of 1025 bytes, past the 1024 a name may hold")
+            );
+        } else {
+            assert_eq!(message, None);
+            assert_eq!(handed, [Path::new("/names/dir").join("n".repeat(1024))]);
+        }
+    }
+}
+
+/// A directory's path is read through the reader, which keeps the first
+/// read it could not make: one stopped at a budget cut to the pages the
+/// file holds, fewer than it claims, fails the clones `index_corrupt` with
+/// the reader's message and its `budget_cut`, which chooses the hint for a
+/// sparse or planted file. Test figures cut the budget to 8 pages, and a
+/// check of the whole file spends it; the path of `a/b/c` then walks from
+/// `c` to `b` beside it, a block of entries that the spent budget stops.
+#[test]
+fn p5_sec_07_clones_report_a_read_stopped_at_a_cut_budget_as_cut() {
+    let env = TestEnv::new();
+    let mut tree = MemProvider::new("/cut");
+    tree.file("a/b/c/f", 1);
+    for d in 0..200u64 {
+        for f in 0..250u64 {
+            tree.file(format!("z/d{d}/f{f}.txt"), d * 250 + f);
+        }
+    }
+    let file = small_index(&env.tmp_dir(), &tree, "000000000001", 0);
+    let pages = fs::metadata(&file).unwrap().len() / 4096;
+    let c = Index::open(&file)
+        .unwrap()
+        .lookup(["a", "b", "c"].map(str::as_bytes))
+        .unwrap();
+    let unmapped = Figures::new(1, Some(0));
+    let index = Index::open_on(&file, Some(&unmapped)).unwrap();
+    let spent = index.quick_check();
+    assert!(
+        matches!(
+            spent,
+            Err(CoreError::IndexCorrupt {
+                budget_cut: true,
+                ..
+            })
+        ),
+        "{spent:?}"
+    );
+    assert_eq!(index.failure(), None);
+    let mut handed = Vec::new();
+    let read = super::files_under(&index, c, |file, _| {
+        handed.push(file.to_owned());
+        ControlFlow::Continue(())
+    });
+    match read {
+        Err(CoreError::IndexCorrupt {
+            message,
+            budget_cut,
+            ..
+        }) => {
+            assert_eq!(
+                message,
+                format!(
+                    "a read ran past 1048576 steps, more than a file holding 8 pages needs: it \
+                     claims {pages} pages, but its blocks on disk and the data it holds give 8"
+                )
+            );
+            assert!(budget_cut, "the reader's cut, as its message says");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(handed, Vec::<PathBuf>::new());
 }

@@ -121,7 +121,7 @@ use serde_json::{Map, Value, json};
 use crate::discover::ServerConfig;
 use crate::jsonrpc::{self, Id, Request, RpcError};
 use crate::progress::{self, PROGRESS, PROGRESS_EVERY, Reporter};
-use crate::roots::Refusal;
+use crate::roots::{Refusal, Roots};
 use crate::server::{self, Revision, Tools};
 use crate::tools::{CallResult, Context, Prepared, Runner};
 use crate::transport::{Responder, lock_briefly};
@@ -198,6 +198,12 @@ pub struct CallSignals {
     /// [`COMMITTED`] or [`STOPPED`], each change claimed by one
     /// compare-and-swap so that the verb and the worker cannot both win.
     stage: Arc<AtomicU8>,
+    /// The roots the call's paths were bound to, set for a call the
+    /// registry runs ([`CallSignals::bound`]): its verb reads the path it is
+    /// given as bound, never resolving it again, reads only the saved scans
+    /// the roots show, and reads the tree itself through descriptors.
+    /// `None` for a verb run as from a shell.
+    pub roots: Option<Roots>,
 }
 
 /// The worker of the server this process runs, for [`answer_before_abort`]:
@@ -221,6 +227,16 @@ const BEGUN: u8 = 2;
 const NEVER: u8 = 3;
 
 impl CallSignals {
+    /// The call's signals, shared with these, for its verb to run bound to
+    /// `roots`.
+    #[must_use]
+    pub fn bound(&self, roots: &Roots) -> CallSignals {
+        CallSignals {
+            roots: Some(roots.clone()),
+            ..self.clone()
+        }
+    }
+
     /// Claims the call's point of no return, for a verb about to change
     /// what it cannot take back: true when the call is committed, now or
     /// before, and is then answered with the verb's result whatever comes

@@ -46,14 +46,14 @@ use crossbeam_utils::CachePadded;
 
 pub use counters::{WalkPhases, WorkerCounts};
 pub use entry::{
-    Boundary, DirId, Entry, Extents, Flags, FsEventsMark, FullAttrs, Kind, NameRef, Normalization,
-    ScanEvent, Share, Skip, VolumeClass, VolumeInfo,
+    Boundary, DirId, Entry, EntryStat, Extents, Flags, FsEventsMark, FullAttrs, Kind, NameRef,
+    Normalization, ScanEvent, Share, Skip, VolumeClass, VolumeInfo,
 };
 pub use errors::{FsEventsError, RemoveError, ScanError, TrashError, WalkError};
 pub use excludes::IgnoreRules;
 pub use mem::MemProvider;
 pub use options::{Attrs, CONTAINERS, CacheRule, Counters, WalkOptions};
-pub use platform::CheckedDir;
+pub use platform::{CheckedDir, HeldRoot};
 
 use counters::{Flushing, Slot, Timer};
 use excludes::Excludes;
@@ -298,6 +298,10 @@ pub struct DirHandle {
     /// This directory's descriptor, from its first open until the walk has
     /// read the directory whole.
     fd: Mutex<Option<Arc<platform::DirFd>>>,
+    /// Whether a walk under [`WalkOptions::held_root`] reads it: opened by
+    /// path, it is read only when it is the directory its parent listed,
+    /// and the volumes it holds are read through descriptors.
+    checked: bool,
 }
 
 impl DirHandle {
@@ -320,6 +324,7 @@ impl DirHandle {
             dev: entry.dev,
             ino: entry.ino,
             mnt_id: entry.mnt_id,
+            checked: parent.as_ref().is_some_and(|p| p.checked),
             parent,
             parent_fd: Mutex::new(parent_fd),
             fd: Mutex::new(None),
@@ -385,6 +390,7 @@ impl DirHandle {
             parent,
             parent_fd: Mutex::new(None),
             fd: Mutex::new(None),
+            checked: false,
         }
     }
 
@@ -402,6 +408,7 @@ impl DirHandle {
             parent: Some(parent),
             parent_fd: Mutex::new(None),
             fd: Mutex::new(None),
+            checked: false,
         }
     }
 
@@ -985,6 +992,15 @@ pub fn remove_dir_checked(
     platform::remove_dir_checked(parent, name, expect, freed)
 }
 
+/// The process's soft descriptor limit, raised first as a walk raises it
+/// (to the hard limit or 65,536, or macOS's 10,240 where that is refused);
+/// `None` where it cannot be read. A walk keeps up to half of it (at most
+/// 1,024): a caller keeping descriptors of its own beside a walk sizes its
+/// share by the rest.
+pub fn descriptor_limit() -> Option<usize> {
+    platform::descriptor_limit()
+}
+
 /// Whether `path` itself is a macOS firmlink, by the system's table of them
 /// (`/usr/share/firmlinks`): `clean` refuses one. Never elsewhere.
 pub fn is_firmlink(path: &Path) -> bool {
@@ -1310,6 +1326,56 @@ struct Met {
     reported: bool,
 }
 
+/// The entry of the root `held` holds, read through its descriptors
+/// ([`WalkOptions::held_root`]): `Err` inside for a read that failed,
+/// [`WalkError::RootChanged`] for a root no longer of the kind it was held
+/// as, or a symbolic link.
+fn held_root_entry(
+    root: &Path,
+    held: &platform::HeldRoot,
+    opts: &WalkOptions,
+) -> Result<io::Result<Entry>, WalkError> {
+    let entry = match platform::held_entry(held, opts) {
+        Ok(entry) => entry,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(WalkError::RootChanged {
+                path: root.to_owned(),
+            });
+        }
+        Err(e) => return Ok(Err(e)),
+    };
+    if entry.kind == Kind::Symlink || (entry.kind == Kind::Dir) != held.is_dir() {
+        return Err(WalkError::RootChanged {
+            path: root.to_owned(),
+        });
+    }
+    Ok(Ok(entry))
+}
+
+/// The volume of the walk's root, whose entry has the device and mount id
+/// `ident`: read through the descriptors of a held root
+/// ([`WalkOptions::held_root`]), by path otherwise; `None` where it cannot
+/// be read.
+fn root_volume<P: Provider + ?Sized>(
+    provider: &P,
+    root: &Path,
+    opts: &WalkOptions,
+    (dev, mnt_id): (u64, u64),
+) -> Option<VolumeInfo> {
+    let mut volume = match opts.held_root.as_deref() {
+        Some(held) => platform::held_volume(held),
+        None => provider.volume(root),
+    }
+    .ok()?;
+    // The root's own identity, as every other volume row takes its entry's:
+    // on macOS a volume's statfs device can be its volume group's, shared by
+    // every volume in the group.
+    volume.dev = dev;
+    volume.mnt_id = mnt_id;
+    volume.reason = None;
+    Some(volume)
+}
+
 /// Walks `root` with `provider`, delivering every entry to `sink` on this
 /// thread. See [`ScanEvent`] for the order of events.
 ///
@@ -1320,19 +1386,23 @@ struct Met {
 /// # Errors
 ///
 /// The root cannot be read, a worker thread cannot start, the walk was
-/// cancelled ([`WalkError::Cancelled`]), or directory ids ran out.
+/// cancelled ([`WalkError::Cancelled`]), directory ids ran out, or the root
+/// [`WalkOptions::held_root`] holds is not of the kind it was held as
+/// ([`WalkError::RootChanged`]).
 pub fn walk_with<P: Provider + ?Sized>(
     provider: &P,
     root: &Path,
     opts: &WalkOptions,
     mut sink: impl FnMut(ScanEvent),
 ) -> Result<WalkSummary, WalkError> {
-    let mut entry = provider
-        .root(root, opts)
-        .map_err(|source| WalkError::Root {
-            path: root.to_owned(),
-            source,
-        })?;
+    let mut entry = match &opts.held_root {
+        Some(held) => held_root_entry(root, held, opts)?,
+        None => provider.root(root, opts),
+    }
+    .map_err(|source| WalkError::Root {
+        path: root.to_owned(),
+        source,
+    })?;
     let is_dir = entry.kind == Kind::Dir;
     entry.parent = DirId::ROOT;
     entry.dir = is_dir.then_some(DirId::ROOT);
@@ -1346,16 +1416,18 @@ pub fn walk_with<P: Provider + ?Sized>(
         threads,
         ..WalkSummary::default()
     };
-    let root_dir = DirHandle::new(DirId::ROOT, Some(root.to_owned()), &entry, None, None);
+    let mut root_dir = DirHandle::new(DirId::ROOT, Some(root.to_owned()), &entry, None, None);
+    root_dir.checked = opts.held_root.is_some();
+    if let Some(fd) = opts
+        .held_root
+        .as_deref()
+        .and_then(platform::HeldRoot::dir_fd)
+    {
+        root_dir.keep_fd(fd);
+    }
     let (root_dev, root_mnt_id) = (entry.dev, entry.mnt_id);
     sink(ScanEvent::Entry(entry));
-    if let Ok(mut volume) = provider.volume(root) {
-        // The root's own identity, as every other volume row takes its
-        // entry's: on macOS a volume's statfs device can be its volume
-        // group's, shared by every volume in the group.
-        volume.dev = root_dev;
-        volume.mnt_id = root_mnt_id;
-        volume.reason = None;
+    if let Some(volume) = root_volume(provider, root, opts, (root_dev, root_mnt_id)) {
         summary.volumes += 1;
         sink(ScanEvent::Volume(volume));
     }
@@ -1807,6 +1879,15 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
         Self::finish_part(split, shared);
     }
 
+    /// Whether the directory at `path` holds the `CACHEDIR.TAG` that
+    /// --exclude-caches leaves out, when it asks: read by path. A checked
+    /// walk never asks: it is an MCP tool call's scan, which never takes
+    /// --exclude-caches, or a delete plan's walk, which has no excludes.
+    fn tagged(&self, path: &ChildPath<'_>) -> bool {
+        self.excludes.as_ref().is_some_and(Excludes::wants_tags)
+            && self.provider.cachedir_tag(path.get())
+    }
+
     /// Sets the parent of `dir`'s new entries and errors, follows its
     /// symbolic links under `--follow-symlinks`, leaves out what the
     /// excludes match, numbers its subdirectories and queues a read of each
@@ -1886,10 +1967,7 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
                     skip = self.decide(dir, entry, &path, &mut adopted.volumes);
                     // The tag is read only in a directory the walk would
                     // enter, so a skipped mount is never touched.
-                    if skip.is_none()
-                        && self.excludes.as_ref().is_some_and(Excludes::wants_tags)
-                        && self.provider.cachedir_tag(path.get())
-                    {
+                    if skip.is_none() && self.tagged(&path) {
                         adopted.excluded += 1;
                         for volume in &mut adopted.volumes[met..] {
                             volume.reason = Some(Skip::ExcludedCache);
@@ -2051,7 +2129,7 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
                 self.provider.skip(dir, entry, self.opts)
             };
         }
-        let met = self.met(entry, path);
+        let met = self.met(dir, entry, path);
         let class = met.as_ref().map(|info| info.class);
         let skip = match class {
             _ if cycle => Some(Skip::BindCycle),
@@ -2070,6 +2148,7 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
         let provider_skip = skip.is_some_and(|s| s == Skip::Firmlinked);
         if !provider_skip && self.claim(entry.mnt_id) {
             let volume = match skip {
+                None if dir.checked => platform::checked_volume(dir, &entry.name).ok(),
                 None => self.provider.volume(path.get()).ok(),
                 Some(_) => met,
             };
@@ -2083,10 +2162,11 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
         skip
     }
 
-    /// What [`Provider::mount_info`] says of the mount `entry` crossed into
-    /// at `path`, read the first time the mount is met; `None` when it
-    /// cannot be read.
-    fn met(&self, entry: &Entry, path: &ChildPath<'_>) -> Option<VolumeInfo> {
+    /// What [`Provider::mount_info`] says of the mount `entry` of `dir`
+    /// crossed into at `path`, read the first time the mount is met; `None`
+    /// when it cannot be read. A checked walk reads it through `dir`'s
+    /// descriptor, never by path ([`WalkOptions::held_root`]).
+    fn met(&self, dir: &DirHandle, entry: &Entry, path: &ChildPath<'_>) -> Option<VolumeInfo> {
         if let Some(met) = self
             .mounts
             .lock()
@@ -2095,7 +2175,11 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
         {
             return met.info.clone();
         }
-        let info = self.provider.mount_info(path.get(), entry.dev).ok();
+        let info = if dir.checked {
+            platform::checked_mount_info(dir, entry).ok()
+        } else {
+            self.provider.mount_info(path.get(), entry.dev).ok()
+        };
         self.mounts
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

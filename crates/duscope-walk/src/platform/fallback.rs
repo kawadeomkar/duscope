@@ -157,7 +157,7 @@ impl FallbackProvider {
                     #[allow(unused_mut)] // only Linux fills in the mount id
                     let mut entry = from_stat(name, &stat, opts.attrs);
                     #[cfg(target_os = "linux")]
-                    self.mounts.fill_mnt_id(&mut entry, dir);
+                    self.mounts.fill_mnt_id(&mut entry, dir, fd);
                     out.push(entry);
                 }
                 Err(e) => errs.push(ScanError {

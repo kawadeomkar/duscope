@@ -31,6 +31,7 @@ use super::{
 use crate::CoreError;
 use crate::arena::Arena;
 use crate::index::{AUTOMOUNT, Index, IndexWriter, ScanId, ScanMeta, index_path};
+use crate::live::tests::{Deep, Limit, bound, counted};
 use crate::query::ExplainQuery;
 use crate::rollup::roll_up;
 use crate::rules::Caches;
@@ -1288,7 +1289,7 @@ fn p5_core_04_a_walk_keeps_only_the_paths_that_can_still_match() {
     }
     fs::write(root.join("x/excluded/in0/blob"), vec![1u8; 8192]).unwrap();
     let unentered = HashSet::from([b"x/excluded".to_vec()]);
-    let walk = super::walked(&root, &unentered, &Arc::default());
+    let walk = super::walked(&root, &unentered, &Arc::default(), None);
     assert!(!walk.failed);
     // What lies under it is left out of the tally, and counted apart.
     assert_eq!(walk.tally.dirs, 1 + 2 + 600);
@@ -1383,4 +1384,513 @@ fn p5_core_04_macos_a_change_under_a_future_change_time_is_seen() {
     // nothing there.
     env.hdiutil(&[&"detach", &mount]);
     drop(attached);
+}
+
+thread_local! {
+    /// What a test does to the tree once the plan has read its first item,
+    /// before it reads the directories above it, the items after it, and
+    /// measures them.
+    pub(super) static AFTER_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[test]
+fn p5_sec_07_a_bound_plan_measures_the_item_it_read_whatever_its_path_leads_to_after() {
+    let env = TestEnv::new();
+    let (root, index) = saved(&env);
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    // `sub/fresh`, made since the scan, so the plan walks it; and outside
+    // the tree, `elsewhere/sub/fresh`, far larger.
+    let fresh = root.join("dir/fresh");
+    fs::create_dir_all(&fresh).unwrap();
+    fs::write(fresh.join("small.bin"), vec![1u8; 3000]).unwrap();
+    let walked = blocks(&fresh) + blocks(&fresh.join("small.bin"));
+    let elsewhere = env.tmp_dir().canonicalize().unwrap().join("elsewhere/dir");
+    fs::create_dir_all(elsewhere.join("fresh")).unwrap();
+    fs::write(elsewhere.join("fresh/big.bin"), vec![2u8; 777_777]).unwrap();
+    let item = CleanItem {
+        path: fresh.clone(),
+        handle: Some({
+            let meta = fs::symlink_metadata(&fresh).unwrap();
+            (meta.dev(), meta.ino())
+        }),
+    };
+    // Once the item is read, `dir` is swapped for a link to `elsewhere`.
+    let swap = {
+        let (dir, elsewhere) = (root.join("dir"), elsewhere.clone());
+        move || {
+            fs::rename(&dir, dir.with_extension("d")).unwrap();
+            symlink(&elsewhere, &dir).unwrap();
+        }
+    };
+    AFTER_READ.with(|hook| *hook.borrow_mut() = Some(Box::new(swap)));
+    let plan = crate::live::checked(|| clean_plan(&[item], &index, &q, Method::Trash)).unwrap();
+    assert_eq!(
+        plan.plan.items[0].allocated_bytes, walked,
+        "{:?}",
+        plan.plan
+    );
+    assert_eq!(plan.plan.items[0].frees_bytes, Some(walked));
+    // From a shell, the plan reads what the path leads to, as before.
+    let item = CleanItem {
+        path: fresh.clone(),
+        handle: None,
+    };
+    let plan = clean_plan(&[item], &index, &q, Method::Trash).unwrap();
+    assert!(
+        plan.plan.items[0].allocated_bytes >= 777_777,
+        "{:?}",
+        plan.plan
+    );
+}
+
+#[test]
+fn p5_sec_07_a_bound_plan_refuses_an_item_with_a_link_on_its_path() {
+    let env = TestEnv::new();
+    let (root, index) = saved(&env);
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    let elsewhere = env.tmp_dir().canonicalize().unwrap().join("elsewhere");
+    fs::create_dir_all(elsewhere.join("b")).unwrap();
+    symlink(&elsewhere, root.join("via")).unwrap();
+    let item = CleanItem {
+        path: root.join("via/b"),
+        handle: None,
+    };
+    let planned = crate::live::checked(|| clean_plan(&[item], &index, &q, Method::Trash));
+    assert!(
+        matches!(planned, Err(CoreError::PathChanged(_))),
+        "{planned:?}"
+    );
+}
+
+#[test]
+fn p5_sec_07_a_bound_plan_prices_a_new_file_from_the_entry_it_read() {
+    // A file made since the scan, its directory swapped
+    // for a link once the plan has read it; outside, a far larger file of
+    // the same name.
+    let env = TestEnv::new();
+    let (root, index) = saved(&env);
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    let fresh = root.join("dir/fresh.bin");
+    fs::write(&fresh, vec![1u8; 3000]).unwrap();
+    let inside = blocks(&fresh);
+    let elsewhere = env.tmp_dir().canonicalize().unwrap().join("elsewhere/dir");
+    fs::create_dir_all(&elsewhere).unwrap();
+    fs::write(elsewhere.join("fresh.bin"), vec![2u8; 777_777]).unwrap();
+    let item = CleanItem {
+        path: fresh.clone(),
+        handle: Some({
+            let meta = fs::symlink_metadata(&fresh).unwrap();
+            (meta.dev(), meta.ino())
+        }),
+    };
+    let swap = {
+        let (dir, elsewhere) = (root.join("dir"), elsewhere.clone());
+        move || {
+            fs::rename(&dir, dir.with_extension("d")).unwrap();
+            symlink(&elsewhere, &dir).unwrap();
+        }
+    };
+    AFTER_READ.with(|hook| *hook.borrow_mut() = Some(Box::new(swap)));
+    let plan = crate::live::checked(|| clean_plan(&[item], &index, &q, Method::Trash)).unwrap();
+    assert_eq!(
+        plan.plan.items[0].allocated_bytes, inside,
+        "{:?}",
+        plan.plan
+    );
+    assert_eq!(plan.plan.items[0].frees_bytes, Some(inside));
+}
+
+/// What a plan says of its one item: its action, reason, bytes and kind.
+fn verdict(plan: &super::Plan) -> (&'static str, Option<&'static str>, u64, Option<u64>) {
+    let item = &plan.plan.items[0];
+    (
+        item.action,
+        item.reason,
+        item.allocated_bytes,
+        item.frees_bytes,
+    )
+}
+
+#[test]
+fn p5_sec_07_a_bound_plan_judges_the_item_it_read_whatever_its_path_leads_to_after() {
+    // `dir/bin`, made since the scan; once the plan has read it, `dir` or
+    // the item itself is swapped for a link to somewhere else: another
+    // volume (`/dev`, and where there is one `/proc`, another mount on
+    // Linux), the read-only system volume on macOS (`/usr`, which holds
+    // `bin`), a directory on the item's volume holding `bin`, and a path
+    // that does not exist. The plan's item is judged as unswapped: by what
+    // it read, not by where its path leads after.
+    let env = TestEnv::new();
+    let (root, index) = saved(&env);
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    let dir = root.join("dir");
+    let fresh = dir.join("bin");
+    fs::create_dir_all(&fresh).unwrap();
+    fs::write(fresh.join("small.bin"), vec![1u8; 3000]).unwrap();
+    let elsewhere = env.tmp_dir().canonicalize().unwrap().join("elsewhere");
+    fs::create_dir_all(elsewhere.join("bin")).unwrap();
+    fs::write(elsewhere.join("bin/big.bin"), vec![2u8; 777_777]).unwrap();
+    let handle = {
+        let meta = fs::symlink_metadata(&fresh).unwrap();
+        Some((meta.dev(), meta.ino()))
+    };
+    let plan = || {
+        let item = CleanItem {
+            path: fresh.clone(),
+            handle,
+        };
+        crate::live::checked(|| clean_plan(&[item], &index, &q, Method::Trash)).unwrap()
+    };
+    let unswapped = plan();
+    assert_eq!(unswapped.plan.items[0].reason, None, "{:?}", unswapped.plan);
+    let expected = verdict(&unswapped);
+    let missing = env.tmp_dir().join("nothing-here");
+    let mut targets = vec![
+        (dir.clone(), PathBuf::from("/dev")),
+        (dir.clone(), PathBuf::from("/usr")),
+        (dir.clone(), elsewhere.clone()),
+        (dir.clone(), missing.clone()),
+        (fresh.clone(), PathBuf::from("/usr/bin/true")),
+        (fresh.clone(), PathBuf::from("/dev/null")),
+        (fresh.clone(), missing),
+    ];
+    if Path::new("/proc/self").exists() {
+        targets.push((dir.clone(), PathBuf::from("/proc")));
+    }
+    for (swapped, to) in targets {
+        let swap = {
+            let (swapped, to) = (swapped.clone(), to.clone());
+            move || {
+                fs::rename(&swapped, swapped.with_extension("d")).unwrap();
+                symlink(&to, &swapped).unwrap();
+            }
+        };
+        AFTER_READ.with(|hook| *hook.borrow_mut() = Some(Box::new(swap)));
+        let planned = plan();
+        fs::remove_file(&swapped).unwrap();
+        fs::rename(swapped.with_extension("d"), &swapped).unwrap();
+        assert_eq!(
+            verdict(&planned),
+            expected,
+            "{} -> {}: {:?}",
+            swapped.display(),
+            to.display(),
+            planned.plan
+        );
+    }
+}
+
+/// Exchanges the entries at its first two arguments, in one system call
+/// each time (`renamex_np`'s `RENAME_SWAP` on macOS, `renameat2`'s
+/// `RENAME_EXCHANGE` on Linux), until a file at its third exists; then
+/// leaves them as they began.
+const EXCHANGER: &str = r#"
+import ctypes, os, sys
+a, b, stop = (p.encode() for p in sys.argv[1:4])
+if sys.platform == "darwin":
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    exchange = lambda: libc.renamex_np(a, b, 0x2)
+else:
+    libc = ctypes.CDLL(None, use_errno=True)
+    exchange = lambda: libc.renameat2(-100, a, -100, b, 0x2)
+n = 0
+while n % 2 or not os.path.exists(stop):
+    if exchange() != 0:
+        sys.exit(os.strerror(ctypes.get_errno()))
+    n += 1
+"#;
+
+#[test]
+#[ignore = "a race loop, run by hand"]
+fn p5_sec_07_stress_no_plan_differs_with_where_its_path_leads() {
+    // The race: `dir` and a link to somewhere outside the
+    // tree exchanged in one system call, as fast as the system does it,
+    // while bound plans of `dir/fresh` run. With the exchange `dir` is
+    // always there, a directory or the link, so a plan can only be made or
+    // find the link on its way (`path_changed`); anything else (an item that
+    // does not exist, not the one its handle names, a mount point, a
+    // read-only volume) would be read from where the link leads. Run with
+    //
+    //   cargo test --release -p duscope-core --lib p5_sec_07_stress -- --ignored --nocapture
+    let env = TestEnv::new();
+    let (root, index) = saved(&env);
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    let dir = root.join("dir");
+    let fresh = dir.join("fresh");
+    fs::create_dir_all(&fresh).unwrap();
+    let handle = {
+        let meta = fs::symlink_metadata(&fresh).unwrap();
+        Some((meta.dev(), meta.ino()))
+    };
+    let base = env.tmp_dir().canonicalize().unwrap();
+    let holding = base.join("holding");
+    fs::create_dir_all(holding.join("fresh")).unwrap();
+    let empty = base.join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    let mut targets = vec![
+        ("an outside directory holding fresh", holding),
+        ("an outside directory without it", empty),
+        ("a path that does not exist", base.join("nothing-here")),
+        ("/dev, another volume", PathBuf::from("/dev")),
+    ];
+    if Path::new("/proc/self").exists() {
+        targets.push(("/proc, another mount", PathBuf::from("/proc")));
+    }
+    let rounds = 3000;
+    let mut odd = Vec::new();
+    for (what, to) in targets {
+        let link = root.join("lnk");
+        symlink(&to, &link).unwrap();
+        let stop = base.join("stop");
+        let mut exchanger = env
+            .command("/usr/bin/python3")
+            .args(["-I", "-c", EXCHANGER])
+            .arg(&dir)
+            .arg(&link)
+            .arg(&stop)
+            .spawn()
+            .unwrap();
+        let mut tally = std::collections::BTreeMap::<String, usize>::new();
+        for _ in 0..rounds {
+            let item = CleanItem {
+                path: fresh.clone(),
+                handle,
+            };
+            let planned = crate::live::checked(|| clean_plan(&[item], &index, &q, Method::Trash));
+            let kind = match planned {
+                Ok(plan) => format!(
+                    "ok action={} reason={:?}",
+                    plan.plan.items[0].action, plan.plan.items[0].reason
+                ),
+                Err(CoreError::PathChanged(m)) if m.contains("no longer the path it was") => {
+                    "path_changed: a link on the way".to_owned()
+                }
+                Err(other) => format!("other: {other}"),
+            };
+            *tally.entry(kind).or_default() += 1;
+        }
+        fs::write(&stop, b"").unwrap();
+        let status = exchanger.wait().unwrap();
+        fs::remove_file(&stop).unwrap();
+        fs::remove_file(&link).unwrap();
+        assert!(status.success(), "the exchanger failed");
+        assert!(fs::symlink_metadata(&dir).unwrap().is_dir());
+        eprintln!("{what}: {rounds} plans");
+        for (kind, count) in &tally {
+            eprintln!("  {count:6}  {kind}");
+            if kind != "ok action=trash reason=None" && kind != "path_changed: a link on the way" {
+                odd.push(format!("{what}: {count} {kind}"));
+            }
+        }
+    }
+    assert!(
+        odd.is_empty(),
+        "plans that read where the link leads: {odd:#?}"
+    );
+}
+
+#[test]
+fn p5_sec_07_a_bound_plan_of_deep_items_in_three_branches_opens_each_level_a_few_times() {
+    // Three files in distinct branches, each about 2,000 levels down: more
+    // directories than a call keeps under the process's limit.
+    let env = TestEnv::new();
+    let (root, index) = saved(&env);
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    let levels = (crate::live::MAX_PATH_BYTES - root.as_os_str().len() - "/b0/x/f".len()) / 2 - 2;
+    let branches: Vec<Deep> = (0..3)
+        .map(|b| Deep::new(&root.join(format!("b{b}")), levels, "x"))
+        .collect();
+    let items: Vec<CleanItem> = branches
+        .iter()
+        .map(|deep| item(deep.leaf.join("f")))
+        .collect();
+    let (plan, opened, reads) = crate::live::checked(|| {
+        assert!(bound() < 3 * levels, "the call keeps {}", bound());
+        counted(|| clean_plan(&items, &index, &q, Method::Trash))
+    });
+    let plan = plan.unwrap();
+    assert_eq!(plan.plan.items.len(), 3);
+    // A call that lets what it keeps go when it holds all it may opens each
+    // level a few times. One that keeps the first it opens for good opens
+    // the levels below what it kept again for every read past them: about
+    // levels² / 2 for each of the third branch's reads of its levels.
+    eprintln!("3 x {levels} levels: {reads} reads, {opened} directories opened");
+    assert!(
+        opened < 3 * levels * 8,
+        "{opened} directories opened in {reads} reads of 3 x {levels} levels"
+    );
+}
+
+/// Leaves a directory only to be searched (mode 0111) until dropped; `None`
+/// as root, whom no mode stops.
+struct SearchOnly(PathBuf);
+
+impl SearchOnly {
+    fn new(path: &Path) -> Option<SearchOnly> {
+        if duscope_walk::effective_uid() == 0 {
+            return None;
+        }
+        fs::set_permissions(path, fs::Permissions::from_mode(0o111)).unwrap();
+        Some(SearchOnly(path.to_owned()))
+    }
+}
+
+impl Drop for SearchOnly {
+    fn drop(&mut self) {
+        fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
+fn p5_sec_07_a_bound_plan_says_why_it_cannot_hold_a_directory() {
+    let env = TestEnv::new();
+    let (root, index) = saved(&env);
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    let dir = root.join("dir");
+    let Some(_search_only) = SearchOnly::new(&dir) else {
+        return;
+    };
+    // The call may search `dir`, so it reads the entry, but not list it,
+    // so it cannot hold it: refused as the system refused it, not as an
+    // entry replaced.
+    let planned =
+        crate::live::checked(|| clean_plan(&[item(dir.clone())], &index, &q, Method::Trash));
+    match planned {
+        Err(CoreError::PlanHold { path, source }) => {
+            assert_eq!(path, dir.display().to_string());
+            assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
+        }
+        other => panic!("{other:?}"),
+    }
+    // From a shell the plan reads it by path, as before: its walk cannot
+    // list it, so it has no figure.
+    let plan = clean_plan(&[item(dir)], &index, &q, Method::Trash).unwrap();
+    assert_eq!(plan.unread_count(), 1);
+}
+
+#[test]
+fn p5_sec_07_a_bound_plan_holds_its_directories_within_the_calls_share() {
+    let env = TestEnv::new();
+    let (root, index) = saved(&env);
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    let made: Vec<CleanItem> = (0..100)
+        .map(|n| {
+            let dir = root.join(format!("made-{n}"));
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("f"), b"f").unwrap();
+            item(dir)
+        })
+        .collect();
+    // A call that keeps 16 holds 4 directories, 8 descriptors, at most:
+    // a fifth is refused, saying so. Once a plan ends, what it held no
+    // longer counts.
+    {
+        let _limit = Limit::set(16);
+        crate::live::checked(|| {
+            for _ in 0..2 {
+                let plan = clean_plan(&made[..4], &index, &q, Method::Trash).unwrap();
+                assert_eq!(plan.plan.items.len(), 4);
+            }
+            match clean_plan(&made[..5], &index, &q, Method::Trash) {
+                Err(CoreError::PlanHold { path, source }) => {
+                    assert_eq!(path, made[4].path.display().to_string());
+                    assert_eq!(source.kind(), io::ErrorKind::Other);
+                    assert!(
+                        source.to_string().contains("holds 4 directories"),
+                        "{source}"
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+        });
+    }
+    // Under the process's limit, the most items a tool call names fit.
+    let plan = crate::live::checked(|| {
+        assert!(bound() >= 4 * made.len(), "the call keeps {}", bound());
+        clean_plan(&made, &index, &q, Method::Trash)
+    })
+    .unwrap();
+    assert_eq!(plan.plan.items.len(), 100);
+}
+
+#[test]
+fn p5_sec_07_a_bound_plan_counts_its_held_directories_when_it_holds_them() {
+    // Sibling directory items under a parent the call keeps: each item's
+    // read finds every directory on its way kept, so no keep runs between
+    // its holds. The call keeps the parent's whole chain, one short of its
+    // share, so the first hold alone takes it past.
+    let env = TestEnv::new();
+    let (root, index) = saved(&env);
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    let mut parent = root.join("p");
+    while parent.components().count() < 15 {
+        parent.push("p");
+    }
+    fs::create_dir_all(&parent).unwrap();
+    let made: Vec<CleanItem> = (0..4)
+        .map(|n| {
+            let dir = parent.join(format!("made-{n}"));
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("f"), b"f").unwrap();
+            item(dir)
+        })
+        .collect();
+    let limit = parent.components().count() + 1;
+    let _limit = Limit::set(limit);
+    crate::live::tests::IN_USE.set(0);
+    let plan = crate::live::checked(|| clean_plan(&made, &index, &q, Method::Trash)).unwrap();
+    assert_eq!(plan.plan.items.len(), 4);
+    // At each keep and each hold, the directories kept and two for each
+    // directory held stay within the share.
+    let in_use = crate::live::tests::IN_USE.get();
+    assert!(in_use <= limit, "in use {in_use}, share {limit}");
+    assert!(in_use > limit - 2, "in use {in_use}, share {limit}");
+}
+
+#[test]
+fn p5_sec_07_a_bound_plan_reads_the_directories_above_an_item_through_its_descent() {
+    let env = TestEnv::new();
+    let (root, index) = saved(&env);
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    // A, `x/a`, a file, and B, `y`, a directory holding an `a` of its own,
+    // both made since the scan.
+    let (x, y) = (root.join("x"), root.join("y"));
+    for dir in [&x, &y] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("a"), b"a").unwrap();
+    }
+    let items = [item(x.join("a")), item(y.clone())];
+    // Once A is read, `x` is swapped for a link to B.
+    let swap = {
+        let (x, y) = (x.clone(), y.clone());
+        move || {
+            fs::rename(&x, x.with_extension("d")).unwrap();
+            symlink(&y, &x).unwrap();
+        }
+    };
+    AFTER_READ.with(|hook| *hook.borrow_mut() = Some(Box::new(swap)));
+    // Bound, the directories above A are read through the descent that read
+    // it, where `x` is the link itself: A does not lie inside B, as it did
+    // not when it was read.
+    let plan = crate::live::checked(|| clean_plan(&items, &index, &q, Method::Trash)).unwrap();
+    assert_eq!(plan.plan.items.len(), 2);
+    assert_eq!(plan.plan.items[0].path, x.join("a").to_str().unwrap());
+    // From a shell, `x` is followed by path, and A lies inside B now.
+    match clean_plan(&items, &index, &q, Method::Trash) {
+        Err(CoreError::CleanOverlap(message)) => {
+            assert!(message.contains("lies inside"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
 }

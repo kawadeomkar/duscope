@@ -5,11 +5,12 @@
 
 mod dents;
 pub(in crate::platform) mod fiemap;
+pub(in crate::platform) mod held;
 mod mounts;
 mod statx;
 pub(in crate::platform) mod trash;
 
-pub(super) use mounts::{Mounts, mount_point, mount_point_under};
+pub(super) use mounts::{Mounts, checked_mount_point, mount_point, mount_point_under};
 pub(super) use statx::from_stat;
 #[cfg(test)]
 mod tests;
@@ -110,7 +111,7 @@ impl LinuxProvider {
             match statx::statx_at(fd, &name, mask) {
                 Ok(stx) => {
                     let mut entry = statx::entry(name, &stx, opts.attrs);
-                    self.mounts.fill_mnt_id(&mut entry, dir);
+                    self.mounts.fill_mnt_id(&mut entry, dir, fd);
                     if entry.kind == Kind::Dir && self.subvolume(fd, dir, &entry, &stx, &dir_subvol)
                     {
                         entry.boundary = Boundary::Subvolume;
@@ -146,7 +147,7 @@ impl LinuxProvider {
         if entry.boundary == Boundary::Mount {
             return entry.flags.contains(Flags::MOUNT_ROOT)
                 && entry.mnt_id != dir.mnt_id()
-                && self.mounts.subvolume_mount(dir, entry.name.as_bytes());
+                && self.mounts.subvolume_mount(dir, fd, entry.name.as_bytes());
         }
         if stx.stx_mask & libc::STATX_SUBVOL != 0
             && let Some(parent) = *dir_subvol.get_or_init(|| {

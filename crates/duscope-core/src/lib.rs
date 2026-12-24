@@ -19,6 +19,7 @@ pub mod git;
 pub mod handle;
 pub mod index;
 pub mod interchange;
+pub mod live;
 pub mod query;
 pub mod rescan;
 pub mod resolve;
