@@ -129,9 +129,9 @@ class Files(unittest.TestCase):
             self.assertIn("ANSWER:", prompt)
         self.assertEqual([t["id"] for t in tasks if t["fixture"] == "two-scans"], ["diff-growth"])
 
-    # Each held-out task, and the duscope flags that answer it, which the
-    # briefing must not name for the task to stay held out.
-    HELD_OUT = {"oldest-file": ("--sort", "ORDER BY mtime"), "recent-largest": ("--newer-than", "--since")}
+    # Each held-out task, and the duscope flags and SQL that answer it, which
+    # the briefing must not name for the task to stay held out.
+    HELD_OUT = {"oldest-file": ("--sort", "ORDER BY mtime"), "untouched-dir": ("--sort", "JOIN", "max(")}
 
     def test_p5_bench_08_held_out_tasks_are_marked_and_kept_apart_from_the_row(self):
         meta, tasks = agent_eval.load_tasks()
@@ -310,15 +310,22 @@ class Tree(unittest.TestCase):
         path, mtime = t.data["runner_up"]
         self.assertGreater(mtime - os.lstat(t.expected["path"]).st_mtime, 30 * evaltree.DAY, path)
 
-        task = next(x for x in self.tasks if x["id"] == "recent-largest")
-        t = self.truth("recent-largest")
-        self.assertEqual(self.rel(t.expected["path"]), "Projects/rust-cli/target/debug/rust-cli")
-        self.assertGreater(t.expected["bytes"], 3 * t.data["runner_up"][0])
-        # No file was modified within a day of the question's bound, so the
-        # minutes a run takes cannot move a file across it.
-        for path, size, mtime, _ in self.ctx.files():
-            age = (self.now - mtime) / evaltree.DAY
-            self.assertFalse(abs(age - task["params"]["days"]) < 1, path)
+    def test_p5_bench_08b_the_untouched_directory_stands_clear_of_the_next(self):
+        t = self.truth("untouched-dir")
+        self.assertEqual(self.rel(t.expected["path"]), "Music/khruangbin")
+        self.assertEqual(t.expected["bytes"], self.ctx.sizes()[t.expected["path"]])
+        # Its newest file is 1,013 days old; the next directory's, 752 days.
+        later, runner_up = t.data["runner_up"]
+        self.assertGreater(later - t.data["newest"], 180 * evaltree.DAY, runner_up)
+        # Neither shortcut gives it: the folder of the oldest file, or the
+        # directory directly inside the root whose newest file is the oldest.
+        self.assertEqual(self.rel(os.path.dirname(self.truth("oldest-file").expected["path"])), "Music/the-national")
+        newest = {}
+        for path, _, mtime, _ in self.ctx.files():
+            top = self.rel(path).split(os.sep)[0]
+            if os.path.isdir(os.path.join(self.root, top)):
+                newest[top] = max(newest.get(top, mtime), mtime)
+        self.assertEqual(min(newest, key=newest.get), "Music")
 
     def test_p3_agt_03_every_cache_is_listed_by_cachess_default_min_size(self):
         for path in self.ctx.caches():
@@ -1217,21 +1224,119 @@ class Fake(unittest.TestCase):
 
     def test_p5_bench_08_the_fake_agent_answers_the_held_out_tasks_and_the_summary_keeps_them_apart(self):
         result, _ = self.run_eval("--fake", "right", "--cells", "skill-json,no-skill-json",
-                                  "--tasks", "largest-dir,oldest-file,recent-largest")
+                                  "--tasks", "largest-dir,oldest-file,untouched-dir")
         self.assertTrue(result["complete"])
         self.assertEqual([r["task"] for r in result["runs"] if r["completed"]],
-                         ["largest-dir"] * 2 + ["oldest-file"] * 2 + ["recent-largest"] * 2)
+                         ["largest-dir"] * 2 + ["oldest-file"] * 2 + ["untouched-dir"] * 2)
         self.assertEqual([t["held_out"] for t in result["tasks"]], [False, True, True])
         self.assertEqual(result["tasks"][1]["row"], None)
         summary = result["summary"]
-        self.assertEqual(summary["held_out"]["tasks"], ["oldest-file", "recent-largest"])
+        self.assertEqual(summary["held_out"]["tasks"], ["oldest-file", "untouched-dir"])
         self.assertEqual((summary["decisions"]["skill"]["with"]["runs"], summary["held_out"]["with"]["runs"]), (1, 2))
         self.assertTrue(summary["checklist"][4].startswith(
-            "Held out (tasks the briefing was not written for, read by no decision: oldest-file, recent-largest): "
+            "Held out (tasks the briefing was not written for, read by no decision: oldest-file, untouched-dir): "
             "completion with/without 2/2 (100.0%) / 2/2 (100.0%)"), summary["checklist"][4])
         text = agent_eval.format_summary(result)
         self.assertIn("held out, read by no decision:", text)
         self.assertIn("oldest-file (held out)", text)
+
+    def test_p5_bench_08b_a_resume_that_selects_fewer_tasks_keeps_the_held_out_runs_apart(self):
+        common = ("--fake", "right", "--cells", "skill-json,no-skill-json")
+        result, d = self.run_eval(*common, "--tasks", "largest-dir,oldest-file")
+        first = os.path.join(d, "result.json")
+        # The eval stopped before one run of the row's task; it is resumed
+        # with a --tasks that leaves the held-out task out.
+        left = [r for r in result["runs"] if (r["task"], r["cell"]) != ("largest-dir", "no-skill-json")]
+        with open(first, "w", encoding="utf-8") as f:
+            json.dump(dict(result, runs=left, complete=False), f)
+        again, _ = self.run_eval(*common, "--tasks", "largest-dir", "--resume", first, d=d)
+        self.assertEqual(self.err.count("eval: ["), 1)
+        self.assertEqual(sorted((r["task"], r["cell"]) for r in again["runs"]),
+                         sorted((r["task"], r["cell"]) for r in result["runs"]))
+        # The file still describes the held-out task its runs are of, and the
+        # decisions read the row's runs alone.
+        self.assertEqual([(t["id"], t["held_out"]) for t in again["tasks"]], [("largest-dir", False), ("oldest-file", True)])
+        self.assertEqual(set(again["prompts"]), {"largest-dir", "oldest-file"})
+        for summary in (result["summary"], again["summary"]):
+            self.assertEqual(summary["held_out"]["tasks"], ["oldest-file"])
+            self.assertEqual((summary["held_out"]["with"]["runs"], summary["held_out"]["without"]["runs"]), (1, 1))
+            skill = summary["decisions"]["skill"]
+            self.assertEqual((skill["with"]["runs"], skill["without"]["runs"]), (1, 1))
+            self.assertEqual(summary["decisions"]["format"]["json"]["runs"], 2)
+            self.assertEqual(summary["decisions"]["jq"]["runs"], 2)
+            self.assertEqual(len(summary["checklist"]), 5)
+            self.assertTrue(summary["checklist"][4].startswith("Held out ("), summary["checklist"][4])
+        # `summary FILE` reads the file the same way.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(agent_eval.main(["summary", first], {"PATH": "/usr/bin:/bin"}), 0)
+        self.assertIn("held out, read by no decision: oldest-file", out.getvalue())
+        self.assertIn("- Held out (", out.getvalue())
+        self.assertNotIn("this harness's reading", out.getvalue())
+
+    def test_p5_bench_08b_resume_compares_every_file_of_the_skill(self):
+        common = ("--fake", "right", "--cells", "skill-json", "--tasks", "largest-dir")
+        result, d = self.run_eval(*common)
+        skill = result["duscope"]["skill"]
+        self.assertEqual(sorted(skill), ["SKILL.md", "references/sql.md"])
+        # The same binary, so only the skill's files can tell the file apart.
+        for name, recorded, said in (
+            ("sql", dict(skill, **{"references/sql.md": "0" * 64}),
+             "references/sql.md sha256 %s; this binary writes %s" % ("0" * 64, skill["references/sql.md"])),
+            ("fewer", {"SKILL.md": skill["SKILL.md"]},
+             "references/sql.md sha256 none; this binary writes %s" % skill["references/sql.md"]),
+            ("more", dict(skill, **{"references/more.md": "0" * 64}),
+             "references/more.md sha256 %s; this binary writes none" % ("0" * 64)),
+        ):
+            old = json.loads(json.dumps(result))
+            old["duscope"]["skill"] = recorded
+            path = os.path.join(d, "old-%s.json" % name)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(old, f)
+            self.run_eval(*common, "--resume", path, "--out", path, status=2, d=d)
+            self.assertIn("was run with another skill (" + said, self.err)
+            self.assertNotIn("eval: [", self.err)
+
+    def test_p5_bench_08b_duscope_answers_each_held_out_task(self):
+        d = scratch()
+        self.addCleanup(shutil.rmtree, d)
+        root = os.path.join(os.path.realpath(d), "alex")
+        now = time.time()
+        evaltree.build(root, now, 0.015625)
+        ctx = evalchecks.Context(root, now, 0.015625)
+        env = {"PATH": "/usr/bin:/bin", "HOME": os.path.join(d, "home"), "TMPDIR": d}
+        for name in ("CACHE", "CONFIG", "DATA", "STATE"):
+            env["XDG_%s_HOME" % name] = os.path.join(d, name.lower())
+        os.makedirs(env["HOME"])
+
+        def duscope(*args):
+            return agent_eval.run_duscope(duscope_binary(), list(args), env, d)
+
+        def query(sql):
+            result = duscope("query", root, "--sql", sql)["result"]
+            return [dict(zip(result["columns"], row)) for row in result["rows"]]
+
+        def check(task_id, answer):
+            task = next(t for t in agent_eval.load_tasks()[1] if t["id"] == task_id)
+            self.assertTrue(task["held_out"], task_id)
+            truth = evalchecks.TRUTHS[task["truth"]](ctx, task["params"])
+            self.assertEqual(evalchecks.CHECKS[task["check"]](answer, truth, task["tolerance"], ctx), [], task_id)
+
+        duscope("scan", root, "--save", "--treemap", "never")
+        # The oldest file: top's files sorted by modification time, oldest first.
+        (row,) = duscope("top", root, "--files", "--sort", "mtime", "-r", "--limit", "1")["entries"]
+        check("oldest-file", {"path": row["path"], "bytes": row["allocated_bytes"]})
+        # The directory left untouched longest: the newest file under each
+        # directory, in SQL that joins dirs to files.
+        sql = ("SELECT path(d.id) AS path, d.cum_allocated AS bytes FROM dirs d JOIN files f "
+               "ON f.id BETWEEN d.id AND d.last_id WHERE d.id > :root_id AND d.id <= :root_last "
+               "GROUP BY d.id ORDER BY max(f.mtime) LIMIT 1")
+        (row,) = query(sql)
+        check("untouched-dir", {"path": row["path"], "bytes": row["bytes"]})
+        # A directory's max_mtime counts its own modification time, the
+        # build's: it cannot tell the directories apart on this tree.
+        (row,) = query("SELECT min(max_mtime) AS oldest FROM dirs")
+        self.assertGreater(row["oldest"], (now - evaltree.DAY) * 1e9)
 
     def test_p3_agt_03_an_outage_is_recorded_apart_and_left_out_of_the_figures(self):
         result, _ = self.run_eval("--fake", "right", "--cells", "skill-json", "--jobs", "1",
