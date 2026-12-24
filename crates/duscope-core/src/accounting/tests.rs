@@ -932,6 +932,7 @@ fn p5_core_17_links_at_depth_roll_up_in_about_the_time_of_plain_files() {
         assert_eq!(charges.du_compatible(&arena, DirId::new(level)), 4096);
         assert_eq!(rec.flags & DirRec::UPPER_BOUND, 0, "level {level}");
     }
+    eprintln!("the links rolled up in {linked:?}, the plain files in {plain:?}");
     assert!(
         linked <= 4 * plain + Duration::from_secs(1),
         "the links took {linked:?}, the plain files {plain:?}"
@@ -972,6 +973,7 @@ fn p5_core_17_clones_at_depth_roll_up_in_about_the_time_of_plain_files() {
         );
         assert_eq!(rec.flags & DirRec::UPPER_BOUND, 0, "level {level}");
     }
+    eprintln!("the clones rolled up in {cloned:?}, the plain files in {plain:?}");
     assert!(
         cloned <= 4 * plain + Duration::from_secs(1),
         "the clones took {cloned:?}, the plain files {plain:?}"
@@ -1016,6 +1018,7 @@ fn p5_core_17_files_that_may_share_at_depth_roll_up_in_about_the_time_of_plain_f
         );
         assert_ne!(rec.flags & DirRec::UPPER_BOUND, 0, "level {level}");
     }
+    eprintln!("the files that may share rolled up in {shared:?}, the plain files in {plain:?}");
     assert!(
         shared <= 4 * plain + Duration::from_secs(1),
         "the files that may share took {shared:?}, the plain files {plain:?}"
