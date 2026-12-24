@@ -446,7 +446,8 @@ impl Cursor {
                 keep -= 1;
             }
         }
-        let top = places.top(tree);
+        // Where a climb stops: the directory every row lies below.
+        let stop = places.top(tree);
         let mut climbed: Vec<(u32, u32)> = Vec::new();
         let mut at = to;
         loop {
@@ -462,13 +463,13 @@ impl Cursor {
                 }
             }
             // Ids grow down a path: a climb past the top is not below it.
-            if at < top {
+            if at < stop {
                 self.cut(keep);
                 return false;
             }
             let node = places.node(tree, at);
             climbed.push((at, node.last_id));
-            if at == top {
+            if at == stop {
                 break;
             }
             if node.parent >= at {
