@@ -270,13 +270,21 @@ pub(crate) trait Places {
     fn leaf_name(&self, row: &Self::Row) -> Cow<'_, [u8]>;
     /// `row`'s path, spelled whole.
     fn spell(&self, row: &Self::Row) -> Self::Path;
+    /// The directory of tree `tree` that every row's place lies below (or
+    /// is): their paths are one down to it, so a climb from a row stops
+    /// there. The root, unless the rows are of one directory's.
+    fn top(&self, _tree: u8) -> u32 {
+        0
+    }
 }
 
 /// The ids of a view, as a ranking of its entries places them, each path
-/// spelled by `speller`.
+/// spelled by `speller`: entries below `top`, the root or a directory
+/// that holds every one of them.
 pub(crate) struct Ids<'a, V: TreeView + ?Sized> {
     pub(crate) view: &'a V,
     pub(crate) speller: &'a RefCell<Speller>,
+    pub(crate) top: u32,
 }
 
 impl<V: TreeView + ?Sized> Places for Ids<'_, V> {
@@ -305,6 +313,10 @@ impl<V: TreeView + ?Sized> Places for Ids<'_, V> {
 
     fn spell(&self, &id: &u32) -> Vec<u8> {
         self.speller.borrow_mut().spell(self.view, id)
+    }
+
+    fn top(&self, _: u8) -> u32 {
+        self.top
     }
 }
 
@@ -356,7 +368,7 @@ pub(crate) fn order<P: Places + ?Sized>(
     }
 }
 
-/// The ids of the directories above a row's place, from its tree's root
+/// The ids of the directories above a row's place, from its tree's top
 /// down (for a leaf, down to its `under`): the first `len` of `ids`, which
 /// rows taken one after another share.
 #[derive(Debug, Clone)]
@@ -365,10 +377,11 @@ struct Chain {
     len: usize,
 }
 
-/// The directories above the row taken last, from the root down, each
-/// with the last id of its subtree: the next row, taken in the order of
-/// their places, climbs only to the deepest of them above it, so that
-/// each directory is read once for all the rows below it.
+/// The directories above the row taken last, from the tree's top down,
+/// each with the last id of its subtree: the next row, taken in the order
+/// of their places, climbs only to the deepest of them above it, so that
+/// each directory is read once for all the rows below it, and none above
+/// the top.
 #[derive(Debug, Default)]
 struct Cursor {
     tree: Option<u8>,
@@ -386,7 +399,7 @@ impl Cursor {
     fn chain<P: Places + ?Sized>(&mut self, places: &P, place: Place) -> Option<Chain> {
         let (tree, to) = match place {
             Place::Apart => return None,
-            Place::Node { tree, id: 0 } => (tree, None),
+            Place::Node { tree, id } if id == places.top(tree) => (tree, None),
             Place::Node { tree, id } => {
                 let parent = places.node(tree, id).parent;
                 if parent >= id {
@@ -410,8 +423,10 @@ impl Cursor {
         })
     }
 
-    /// Makes the cursor the directories from the root down to `to` (none,
-    /// for the root's own row); false where the climb met a damaged row.
+    /// Makes the cursor the directories from the tree's top
+    /// ([`Places::top`]) down to `to` (none, for the top's own row); false
+    /// where the climb met a damaged row, or passed the top without
+    /// meeting it, which only a damaged scan's rows do.
     fn reach<P: Places + ?Sized>(&mut self, places: &P, tree: u8, to: Option<u32>) -> bool {
         let Some(to) = to else {
             self.cut(0);
@@ -431,6 +446,7 @@ impl Cursor {
                 keep -= 1;
             }
         }
+        let top = places.top(tree);
         let mut climbed: Vec<(u32, u32)> = Vec::new();
         let mut at = to;
         loop {
@@ -445,9 +461,14 @@ impl Cursor {
                     _ => {}
                 }
             }
+            // Ids grow down a path: a climb past the top is not below it.
+            if at < top {
+                self.cut(keep);
+                return false;
+            }
             let node = places.node(tree, at);
             climbed.push((at, node.last_id));
-            if at == 0 {
+            if at == top {
                 break;
             }
             if node.parent >= at {

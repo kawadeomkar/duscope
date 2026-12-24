@@ -118,6 +118,15 @@ enum Project {
     Inside(u32),
 }
 
+/// The directory of the view that a project's caches all lie below: the
+/// project's, or the root for none, or one above the root.
+fn holding(project: Option<Project>) -> u32 {
+    match project {
+        Some(Project::Inside(id)) => id,
+        _ => 0,
+    }
+}
+
 impl Project {
     /// Its absolute path, as the pass spells it.
     fn path(self, view: &(impl TreeView + ?Sized)) -> Vec<u8> {
@@ -505,10 +514,6 @@ pub fn project_rows(view: &(impl TreeView + ?Sized), q: &CachesQuery<'_>) -> Pro
         view,
         speller: &speller,
     };
-    let ids = Ids {
-        view,
-        speller: &speller,
-    };
     // The projects listed, in order, each with its largest caches, path
     // among equals; then the paths of both, spelled in the scan's order.
     let mut listing = best.listing(&places).map(|(project, group)| {
@@ -516,6 +521,13 @@ pub fn project_rows(view: &(impl TreeView + ?Sized), q: &CachesQuery<'_>) -> Pro
         for (seq, &(bytes, id)) in (0u64..).zip(&group.caches) {
             largest.offer(Reverse(bytes), seq, id);
         }
+        // Caches of one size are placed from their project down, so that
+        // the directories above it are read for none of them.
+        let ids = Ids {
+            view,
+            speller: &speller,
+            top: holding(project),
+        };
         let caches = largest.listing(&ids).map(|id| (id, None));
         (project, group, caches)
     });

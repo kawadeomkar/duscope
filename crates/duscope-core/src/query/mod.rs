@@ -1386,6 +1386,7 @@ pub fn ranked_by(
     let ids = ties::Ids {
         view,
         speller: &speller,
+        top: 0,
     };
     (best.into_rows(&ids), total)
 }
