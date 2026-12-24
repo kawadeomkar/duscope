@@ -23,9 +23,13 @@
 //! nothing was saved. The viewer reloads on the new index; the terminal
 //! stays the viewer's, so nothing is logged while it runs. When the viewer
 //! closes, what it moved to the Trash is printed on stderr, and the
-//! `index_untouched` warning with it.
+//! `index_untouched` warning with it. A read of a saved scan the session
+//! showed that failed ends it as any verb that met it ends, `index_corrupt`
+//! (exit 5), also when `r` has shown a new scan since, and whichever read
+//! met it: the viewer's own, `i`'s, the plan's `D` asked for, or the
+//! rescan's `r` ran.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -33,6 +37,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use duscope_core::CoreError;
 use duscope_core::envelope::{ScanBlock, Warning};
 use duscope_core::index::{Index, index_path};
 use duscope_core::query::{self, ScanSelector, TreeView};
@@ -254,8 +259,8 @@ struct Shared<'a> {
     packs: &'a [Pack],
     pixels: Option<Pixels>,
     /// What the rescan thread sends when it ends.
-    rx: mpsc::Receiver<Result<Landing, Failure>>,
-    tx: mpsc::Sender<Result<Landing, Failure>>,
+    rx: mpsc::Receiver<Result<Landing, rescan::Stopped>>,
+    tx: mpsc::Sender<Result<Landing, rescan::Stopped>>,
     /// A rescan is running beside the viewer.
     running: Cell<bool>,
     /// What each plan of the mark pane comes back on.
@@ -274,16 +279,22 @@ enum Landing {
     Walked(Box<Scanned>),
 }
 
-/// How the viewer got to its next state.
+/// How the viewer got to its next state, and the read of a saved scan it
+/// showed that failed while it ran, if one did ([`read_failure`]).
 enum Next {
     /// `q` or `Ctrl-C`: the warnings of what it showed last, and what the
     /// session moved.
     Quit {
         warnings: Vec<Warning>,
         session: Session,
+        failed: Option<Failure>,
     },
     /// `r` landed: what the viewer kept and the new scan.
-    Reload { carried: Box<Carried>, shown: Shown },
+    Reload {
+        carried: Box<Carried>,
+        shown: Shown,
+        failed: Option<Failure>,
+    },
 }
 
 /// Runs the viewer on `source` until `q` or `Ctrl-C`: takes the terminal
@@ -349,13 +360,23 @@ fn show(
     };
     let mut shown = Shown { source, file };
     let mut carried = None;
+    let mut first_failed = None;
     let (warnings, session) = loop {
         match viewer(&mut tui, &shown, carried.take(), &shared)? {
-            Next::Quit { warnings, session } => break (warnings, session),
+            Next::Quit {
+                warnings,
+                session,
+                failed,
+            } => {
+                first_failed = first_failed.or(failed);
+                break (warnings, session);
+            }
             Next::Reload {
                 carried: kept,
                 shown: next,
+                failed,
             } => {
+                first_failed = first_failed.or(failed);
                 carried = Some(*kept);
                 shown = next;
             }
@@ -373,8 +394,34 @@ fn show(
         }
     }
     // A saved scan whose rows the viewer found damaged as it walked them
-    // fails as any verb's would, once the terminal is given back.
-    shown.source.check()
+    // fails as any verb's would, once the terminal is given back: the first
+    // such read of the session, also when `r` has shown a new scan since.
+    first_failed.map_or(Ok(()), Err)
+}
+
+/// The failed read, if one failed, as any verb fails on it,
+/// `index_corrupt`: the one the viewer kept from a read that returned its
+/// error (`returned`), which is the first when there is one; else of the
+/// scan `shown` holds or of the saved scan its facts read (`facts`, for a
+/// scan run for the viewer).
+fn read_failure(
+    shown: &Shown,
+    facts: Option<&Index>,
+    returned: Option<CoreError>,
+) -> Option<Failure> {
+    if let Some(e) = returned {
+        return Some(core_failure(e));
+    }
+    shown.source.check().err().or_else(|| {
+        let index = facts?;
+        index.failure().map(|message| {
+            core_failure(CoreError::IndexCorrupt {
+                file: index.file().display().to_string(),
+                message,
+                budget_cut: index.budget_cut(),
+            })
+        })
+    })
 }
 
 /// One viewer of `shown` on the terminal, until `q`, `Ctrl-C` or a landed
@@ -436,6 +483,7 @@ fn viewer(
         caches: shared.caches.clone(),
         env: Box::new(|name| std::env::var_os(name)),
         scan: facts.scan,
+        failed: RefCell::default(),
     });
     app.with_packs(shared.packs);
     app.with_ls_colors(shared.style.ls_colors());
@@ -467,23 +515,27 @@ fn viewer(
         next_input(shared, &root, &mut landed)
     })
     .map_err(|e| terminal_failure(&e))?;
-    match ended {
-        Ended::Quit => Ok(Next::Quit {
+    // What a reload keeps first: the cursor's paths it reads can meet the
+    // session's first failed read, which the status then reports.
+    let carried = (ended == Ended::Reload).then(|| Box::new(app.carry()));
+    let failed = read_failure(shown, saved.as_ref(), app.take_failed_read());
+    match (carried, landed) {
+        (None, _) => Ok(Next::Quit {
             warnings,
             session: app.session(),
+            failed,
         }),
-        Ended::Reload => {
-            let carried = Box::new(app.carry());
-            match landed {
-                Some(shown) => Ok(Next::Reload { carried, shown }),
-                // The landing is what made the viewer return: there is one.
-                None => Err(Failure::new(
-                    Exit::Runtime,
-                    "io_error",
-                    "the rescan ended without a scan to show",
-                )),
-            }
-        }
+        (Some(carried), Some(next)) => Ok(Next::Reload {
+            carried,
+            shown: next,
+            failed,
+        }),
+        // The landing is what made the viewer return: there is one.
+        (Some(_), None) => Err(Failure::new(
+            Exit::Runtime,
+            "io_error",
+            "the rescan ended without a scan to show",
+        )),
     }
 }
 
@@ -509,12 +561,20 @@ fn next_input(shared: &Shared<'_>, root: &Path, landed: &mut Option<Shown>) -> i
             match shared.rx.try_recv() {
                 Ok(result) => {
                     shared.running.set(false);
-                    return Ok(match result.and_then(|landing| shown_of(landing, root)) {
-                        Ok(shown) => {
-                            *landed = Some(shown);
-                            Input::Landed
+                    return Ok(match result {
+                        Ok(landing) => match shown_of(landing, root) {
+                            Ok(shown) => {
+                                *landed = Some(shown);
+                                Input::Landed
+                            }
+                            Err(failure) => Input::RescanFailed(failure.message),
+                        },
+                        // A read of the saved scan shown, which the viewer
+                        // keeps as its own failed read.
+                        Err(rescan::Stopped::Read(e)) => Input::RescanReadFailed(e),
+                        Err(rescan::Stopped::Failed(failure)) => {
+                            Input::RescanFailed(failure.message)
                         }
-                        Err(failure) => Input::RescanFailed(failure.message),
                     });
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -606,7 +666,9 @@ enum Job {
 }
 
 impl Job {
-    fn run(self, dir: Option<&Path>) -> Result<Landing, Failure> {
+    /// The rescan, or why it stopped: a read of the saved scan shown that
+    /// failed is told apart from any other failure.
+    fn run(self, dir: Option<&Path>) -> Result<Landing, rescan::Stopped> {
         match self {
             Job::Saved { file, root } => {
                 let dir = dir.ok_or_else(|| {
@@ -620,7 +682,7 @@ impl Job {
                 rescan::in_viewer(&file, dir, &root).map(Landing::Saved)
             }
             Job::Walked(walk, excludes) => {
-                scan::scan(&walk, &excludes).map(|scanned| Landing::Walked(Box::new(scanned)))
+                Ok(Landing::Walked(Box::new(scan::scan(&walk, &excludes)?)))
             }
         }
     }

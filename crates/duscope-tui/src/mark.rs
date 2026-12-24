@@ -25,8 +25,17 @@
 //! only the pane that asked for it takes it, by its serial number, so a
 //! plan given up on can never stand for marks made since.
 //!
-//! The marks cross a reload by their absolute paths: each lands on the
-//! entry at the same path in the new scan, or is dropped.
+//! A mark keeps the absolute path its entry had when `d` marked it, and
+//! the plan is of those paths: none is built again from the saved scan's
+//! rows when `D` is pressed. Once a read of the saved scan the viewer reads
+//! has failed, every entry of it reads as empty and the path of any entry
+//! as the viewer's root ([`failed_read`]): `d` marks nothing then and `D`
+//! plans nothing, each saying why, as the key line does from then on. A
+//! read that returns its error, the plan's own and the rescan's included,
+//! counts the same ([`keep_failed_read`]).
+//!
+//! The marks cross a reload by those paths: each lands on the entry at the
+//! same path in the new scan, or is dropped.
 //!
 //! What moved stays on the map for the session as a freed tile (the saved
 //! scan is not changed; a rescan measures the tree again) and is counted for
@@ -34,7 +43,7 @@
 //! folder that holds it can be marked again before a rescan: the saved
 //! scan still counts its bytes, which a second move would count twice.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::os::unix::ffi::OsStrExt;
@@ -42,6 +51,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use duscope_core::CoreError;
 use duscope_core::clean::{CleanItem, CleanOutcome, Method, Plan, clean_execute, clean_plan_until};
 use duscope_core::envelope::{CleanPlan, PlanItem};
 use duscope_core::index::Index;
@@ -61,7 +71,7 @@ use crate::widgets::{Canvas, Span, thousands};
 use crate::zoom::Map;
 
 /// What `d` found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Toggled {
     /// The entry is marked now.
     Marked,
@@ -71,50 +81,55 @@ pub enum Toggled {
     Root,
     /// Nothing changed: this marked folder covers the entry.
     Inside(u32),
+    /// Nothing changed: a read of the saved scan has failed, and the
+    /// entry's path would be the root's; why ([`failed_read`]).
+    Unread(String),
 }
 
-/// The marked entries, each a subtree no other mark is inside.
+/// The marked entries, each a subtree no other mark is inside, with the
+/// absolute path each had when it was marked.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Marks {
-    ids: BTreeSet<u32>,
+    marks: BTreeMap<u32, Vec<u8>>,
 }
 
 impl Marks {
     /// Whether nothing is marked.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.ids.is_empty()
+        self.marks.is_empty()
     }
 
     /// How many marks there are.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.ids.len()
+        self.marks.len()
     }
 
     /// Whether `id` itself carries a mark.
     #[must_use]
     pub fn holds(&self, id: u32) -> bool {
-        self.ids.contains(&id)
+        self.marks.contains_key(&id)
     }
 
     /// The marked ids, in pre-order: the plan's order.
     #[must_use]
     pub fn ids(&self) -> Vec<u32> {
-        self.ids.iter().copied().collect()
+        self.marks.keys().copied().collect()
     }
 
     /// Takes the mark off `id`, when it has one.
     pub fn remove(&mut self, id: u32) {
-        self.ids.remove(&id);
+        self.marks.remove(&id);
     }
 
-    /// The marks as absolute paths, to carry them across a reload: a new
-    /// scan may be rooted elsewhere than `view`, and a path relative to a
-    /// root would name another entry there.
+    /// The marks' absolute paths, each as it was when its entry was marked,
+    /// in the order of [`Marks::ids`]: what `D` plans, and what a reload
+    /// carries (a new scan may be rooted elsewhere than the view, and a
+    /// path relative to a root would name another entry there).
     #[must_use]
-    pub fn paths(&self, view: &dyn TreeView) -> Vec<Vec<u8>> {
-        self.ids.iter().map(|&id| abs_path(view, id)).collect()
+    pub fn paths(&self) -> Vec<Vec<u8>> {
+        self.marks.values().cloned().collect()
     }
 
     /// Marks the entry of `view` at each of `paths` (absolute, as
@@ -126,7 +141,7 @@ impl Marks {
         for path in paths {
             match entry_at(view, path) {
                 Some(id) => {
-                    self.ids.insert(id);
+                    self.marks.insert(id, path.clone());
                 }
                 None => dropped += 1,
             }
@@ -134,38 +149,54 @@ impl Marks {
         dropped
     }
 
-    /// `d` on `id`: the entry is marked, or unmarked if it was; a folder's
-    /// mark replaces the marks inside it. The root and an entry inside a
-    /// marked folder are left as they are.
+    /// `d` on `id`: the entry is marked, with its absolute path, or
+    /// unmarked if it was; a folder's mark replaces the marks inside it.
+    /// The root and an entry inside a marked folder are left as they are,
+    /// and so is every mark when a read of the saved scan `view` reads has
+    /// failed, before or during this one's reads: the entry's path would be
+    /// the root's, or a path cut short. Taking a mark off reads nothing.
     pub fn toggle(&mut self, view: &dyn TreeView, id: u32) -> Toggled {
         if id == 0 {
             return Toggled::Root;
         }
-        if self.ids.remove(&id) {
+        if self.marks.remove(&id).is_some() {
             return Toggled::Unmarked;
         }
         let node = view.node(id);
         let mut at = node.parent;
+        let mut inside = None;
         while at != 0 {
-            if self.ids.contains(&at) {
-                return Toggled::Inside(at);
+            if self.marks.contains_key(&at) {
+                inside = Some(at);
+                break;
             }
             at = view.node(at).parent;
         }
+        let path = abs_path(view, id);
+        if let Some(why) = view.as_index().and_then(|(index, _)| unreadable(index)) {
+            return Toggled::Unread(why);
+        }
+        if let Some(folder) = inside {
+            return Toggled::Inside(folder);
+        }
         if node.last_id > id {
-            let inside: Vec<u32> = self.ids.range(id + 1..=node.last_id).copied().collect();
-            for marked in inside {
-                self.ids.remove(&marked);
+            let below: Vec<u32> = self
+                .marks
+                .range(id + 1..=node.last_id)
+                .map(|(&marked, _)| marked)
+                .collect();
+            for marked in below {
+                self.marks.remove(&marked);
             }
         }
-        self.ids.insert(id);
+        self.marks.insert(id, path);
         Toggled::Marked
     }
 
     /// The bytes the marks cover, in `size`.
     #[must_use]
     pub fn total(&self, view: &dyn TreeView, size: SizeKind) -> u64 {
-        self.ids.iter().map(|&id| view.node(id).size(size)).sum()
+        self.marks.keys().map(|&id| view.node(id).size(size)).sum()
     }
 
     /// Outlines the marked tiles of `map`, drawn in `area`, in the pack's
@@ -177,7 +208,7 @@ impl Marks {
         } else {
             " ✕ "
         };
-        for &id in &self.ids {
+        for &id in self.marks.keys() {
             let Some(index) = map.own(id) else {
                 continue;
             };
@@ -188,6 +219,57 @@ impl Marks {
             }
         }
     }
+}
+
+/// What the viewer says once a read of a saved scan it reads has failed,
+/// of its rows (`view`'s) or of its facts and plans (`sources`', which for
+/// a scan run for the viewer are of the copy it saved): the read's own
+/// error, the first. From then on every entry of that scan reads as empty,
+/// and the path of any entry of the view as its root, or one cut short:
+/// `d`, `D`, `y` and `o` act on none, `i` gives no figure, and the key line
+/// says this. A read that returned its error rather than leave the entries
+/// empty counts the same once kept ([`keep_failed_read`]). One rule for
+/// both scans: a scan held in memory keeps its paths, but its saved copy is
+/// what `D` plans against. `None` while every read has worked.
+#[must_use]
+pub fn failed_read(view: &dyn TreeView, sources: &Sources<'_>) -> Option<String> {
+    // Kept only while none of the indexes had failed: the first, if kept.
+    let returned = sources.failed.borrow().as_ref().map(|e| match e {
+        CoreError::IndexCorrupt { message, .. } => message.clone(),
+        e => e.to_string(),
+    });
+    let viewed = view.as_index().map(|(index, _)| index);
+    let read = sources.index.map(|(index, _)| index);
+    returned
+        .or_else(|| viewed.into_iter().chain(read).find_map(Index::failure))
+        .as_deref()
+        .map(said)
+}
+
+/// Keeps `e`, the error a read of the saved scan in `sources` returned
+/// where a read the index keeps as failed would leave its entries empty
+/// (one of `explain`'s own statements for `i`, the plan's own open and
+/// reads of the file for `D`, the rescan's for `r`), as the viewer's failed
+/// read, when it is the first: from then on it stands as one the index
+/// keeps does ([`failed_read`]), and the binary ends the session with it.
+/// Any other error than a failed read of a saved scan
+/// ([`CoreError::IndexCorrupt`]) is not kept. True when it was kept.
+pub fn keep_failed_read(view: &dyn TreeView, sources: &Sources<'_>, e: CoreError) -> bool {
+    if !matches!(e, CoreError::IndexCorrupt { .. }) || failed_read(view, sources).is_some() {
+        return false;
+    }
+    *sources.failed.borrow_mut() = Some(e);
+    true
+}
+
+/// The failed read of `index`, as the viewer says it; `None` if none failed.
+fn unreadable(index: &Index) -> Option<String> {
+    index.failure().as_deref().map(said)
+}
+
+/// A failed read's error, as the viewer says it.
+fn said(failure: &str) -> String {
+    format!("cannot read the saved scan: {failure}")
 }
 
 /// The entry of `view` at the absolute path `path`: `None` where `view`'s
@@ -735,7 +817,10 @@ impl Pane {
     /// The pane of the marks in `view`, its plan against the saved scan in
     /// `sources` asked of `start` under the number `serial`, or saying why
     /// it cannot be planned. The pane holds the marks as they are now, and
-    /// the plan is of those, each at its own path ([`marked_item`]).
+    /// the plan is of the paths they were made with, each at its own path
+    /// ([`marked_item`]); none is read from `view` again. After a failed
+    /// read of the saved scan nothing is planned, and the pane says why
+    /// ([`failed_read`]).
     pub fn open(
         marks: &Marks,
         view: &dyn TreeView,
@@ -744,19 +829,21 @@ impl Pane {
         start: Option<&mut Planner<'_>>,
     ) -> Pane {
         let ids = marks.ids();
-        let state = match (sources.index, start) {
-            (None, _) => State::Unplanned(format!(
+        let failed = failed_read(view, sources);
+        let state = match (failed, sources.index, start) {
+            (Some(why), _, _) => State::Unplanned(why),
+            (None, None, _) => State::Unplanned(format!(
                 "no saved scan holds this map, and clean plans from a saved scan: run duscope \
                  scan --save {}",
                 view.root_path().display()
             )),
-            (Some(_), None) => State::Unplanned("the plan cannot be made here".to_owned()),
-            (Some((index, _)), Some(start)) => {
+            (None, Some(_), None) => State::Unplanned("the plan cannot be made here".to_owned()),
+            (None, Some((index, _)), Some(start)) => {
                 let stop = Arc::new(AtomicBool::new(false));
                 let job = PlanJob {
                     serial,
                     file: index.file().to_owned(),
-                    paths: ids.iter().map(|&id| abs_path(view, id)).collect(),
+                    paths: marks.paths(),
                     caches: sources.caches.clone(),
                     stop: Arc::clone(&stop),
                 };
@@ -893,7 +980,7 @@ pub struct PlanJob {
     serial: u64,
     /// The saved scan.
     file: PathBuf,
-    /// The marks' absolute paths, in the pane's order.
+    /// The marks' absolute paths, as they were marked, in the pane's order.
     paths: Vec<Vec<u8>>,
     /// The cache rules.
     caches: Caches,
@@ -913,7 +1000,9 @@ impl PlanJob {
     /// own path (`marked_item`), and a mark whose folder leads elsewhere
     /// now fails the plan, as a changed item from a handle fails `clean`'s.
     /// The saved scan holds no entry's inode, so the plan checks what is at
-    /// the path as it runs, as `clean` does for a path.
+    /// the path as it runs, as `clean` does for a path. A read of the file
+    /// that fails fails the plan, and goes back with it for the viewer to
+    /// keep (`keep_failed_read`).
     #[must_use]
     pub fn run(self, env: &dyn Fn(&str) -> Option<OsString>) -> Planned {
         let query = ExplainQuery {
@@ -922,17 +1011,51 @@ impl PlanJob {
         };
         let items: Result<Vec<CleanItem>, String> =
             self.paths.iter().map(|path| marked_item(path)).collect();
+        let mut failed = None;
         let plan = items.and_then(|items| {
-            Index::open(&self.file)
-                .and_then(|index| {
-                    clean_plan_until(&items, &index, &query, Method::Trash, &self.stop)
-                })
-                .map(Box::new)
-                .map_err(|e| e.to_string())
+            self.plan(&items, &query).map(Box::new).map_err(|e| {
+                let why = e.to_string();
+                if matches!(e, CoreError::IndexCorrupt { .. }) {
+                    failed = Some(e);
+                }
+                why
+            })
         });
         Planned {
             serial: self.serial,
             plan,
+            failed,
+        }
+    }
+
+    /// The plan of `items` against the saved scan, opened again: its error
+    /// where a read of the file fails, whether the read returned it or the
+    /// index kept it and read the entry as empty, which would price the item
+    /// from nothing.
+    ///
+    /// The failure the connection kept is asked for on every return, the
+    /// plan's own errors included, and wins over them: a plan stopped once
+    /// its pane has gone (`PlanStopped`) may have met a failed read first.
+    ///
+    /// Every plan the pane makes goes through here, a plan made again
+    /// before acting included (after `yes`, say), so that a read of the
+    /// saved scan that fails fails it and goes back to be kept as the
+    /// viewer's. `clean_plan_until` stays public, as the `clean` verb plans
+    /// with it too, so nothing but this rule keeps the pane from calling it
+    /// on its own: a plan that did would miss the failure its connection
+    /// keeps. A plan made again or a check made again after `yes` keeps
+    /// the same rule: it asks for its connection's failure whatever it
+    /// returns, stopped or refused included.
+    fn plan(&self, items: &[CleanItem], query: &ExplainQuery<'_>) -> Result<Plan, CoreError> {
+        let index = Index::open(&self.file)?;
+        let plan = clean_plan_until(items, &index, query, Method::Trash, &self.stop);
+        match index.failure() {
+            Some(message) => Err(CoreError::IndexCorrupt {
+                file: index.file().display().to_string(),
+                message,
+                budget_cut: index.budget_cut(),
+            }),
+            None => plan,
         }
     }
 }
@@ -942,6 +1065,22 @@ impl PlanJob {
 pub struct Planned {
     serial: u64,
     plan: Result<Box<Plan>, String>,
+    /// The failed read of the saved scan that failed the plan, if one did.
+    failed: Option<CoreError>,
+}
+
+impl Planned {
+    /// Takes the failed read of the saved scan the plan met, if it met
+    /// one: the viewer keeps it as its own (`keep_failed_read`), whether
+    /// or not the pane that asked is still there.
+    pub fn take_failed_read(&mut self) -> Option<CoreError> {
+        self.failed.take()
+    }
+
+    /// The number of the pane that asked for the plan.
+    pub(crate) fn serial(&self) -> u64 {
+        self.serial
+    }
 }
 
 /// The item to plan for the mark at `path`, absolute as the scan names it,

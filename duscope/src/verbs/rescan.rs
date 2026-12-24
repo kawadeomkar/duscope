@@ -17,6 +17,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use duscope_core::CoreError;
 use duscope_core::envelope::TopEntry;
 use duscope_core::index::{Index, ScanId, index_path};
 use duscope_core::query::{
@@ -123,6 +124,34 @@ pub fn run(args: &RescanArgs, index_dir: Option<&Path>, output: &Output) -> Resu
     })
 }
 
+/// Why a rescan stopped: a read of the saved scan it renews that failed,
+/// with the read's error, or any other failure (the walk's, or the write's
+/// of the new scan). `r` in the viewer hands the read's error to the
+/// viewer, which keeps it as its own failed read ([`in_viewer`]); a verb
+/// fails with either as with any failure.
+#[derive(Debug)]
+pub enum Stopped {
+    /// A read of the saved scan failed: its error.
+    Read(CoreError),
+    /// Anything else.
+    Failed(Failure),
+}
+
+impl From<Failure> for Stopped {
+    fn from(failure: Failure) -> Stopped {
+        Stopped::Failed(failure)
+    }
+}
+
+impl From<Stopped> for Failure {
+    fn from(stopped: Stopped) -> Failure {
+        match stopped {
+            Stopped::Read(e) => core_failure(e),
+            Stopped::Failed(failure) => failure,
+        }
+    }
+}
+
 /// Reads the tree of `parent` again as `mode` asks, the `parent` and
 /// fallback recorded on the scan: its new scan, the fallback it took and how
 /// long the checks, the replays and the roll-up took (the footer's
@@ -133,13 +162,14 @@ fn read_again(
     excludes: &[String],
     mode: Mode,
     max_age_ns: i64,
-) -> Result<(Scanned, Option<Fallback>, Duration), Failure> {
+) -> Result<(Scanned, Option<Fallback>, Duration), Stopped> {
     let began = Instant::now();
     let (mut scanned, fallback) = match mode {
         Mode::Full => (scan::scan(walk, excludes)?, None),
         Mode::Auto | Mode::Incremental => {
             match incremental(parent, walk, excludes, mode, max_age_ns)? {
                 Ok(scanned) => (scanned, None),
+                Err(Stop::Index(e)) => return Err(Stopped::Read(e)),
                 Err(stop) => {
                     let fallback = refused(mode, stop, parent)?;
                     (scan::scan(walk, excludes)?, fallback)
@@ -162,12 +192,27 @@ fn read_again(
 /// saved scan is carried into the new index. Otherwise the saved scan is
 /// read again as `rescan` reads it (only what changed where it can, else
 /// the whole tree). The new index's file.
-pub fn in_viewer(file: &Path, dir: &Path, shown: &Path) -> Result<PathBuf, Failure> {
-    let index = Index::open(file).map_err(core_failure)?;
+///
+/// A read of the saved scan that fails stops it, with the read's error
+/// ([`Stopped::Read`]), whether the read returned it or the index kept it
+/// and read the entry as empty: the viewer keeps it as its own failed read.
+/// A failed walk or write of the new scan reads nothing of the saved one.
+pub fn in_viewer(file: &Path, dir: &Path, shown: &Path) -> Result<PathBuf, Stopped> {
+    let index = Index::open(file).map_err(Stopped::Read)?;
     let parent = Parent::of(index)?;
     let mut walk = walk_args(&parent);
     let excludes = parent.options.excludes.clone();
-    let scanned = match folder_alone(&parent, shown) {
+    let alone = folder_alone(&parent, shown);
+    // `folder_alone` reads through the index, which keeps a read that
+    // fails; the reads of a rescan of what changed return their errors.
+    if let Some(message) = parent.index.failure() {
+        return Err(Stopped::Read(CoreError::IndexCorrupt {
+            file: parent.index.file().display().to_string(),
+            message,
+            budget_cut: parent.index.budget_cut(),
+        }));
+    }
+    let scanned = match alone {
         Some(folder) => {
             walk.path = Some(folder);
             scan::scan(&walk, &excludes)?
@@ -485,13 +530,13 @@ fn parent(args: &RescanArgs, dir: &Path) -> Result<Parent, Failure> {
         )
         .hint(format!("Run duscope scan --save {} first", path.display()))
     })?;
-    Parent::of(index)
+    Parent::of(index).map_err(Failure::from)
 }
 
 impl Parent {
     /// The saved scan `index` as a rescan's parent: its id, root and
     /// options. An imported tree has no scan options to scan with.
-    fn of(index: Index) -> Result<Parent, Failure> {
+    fn of(index: Index) -> Result<Parent, Stopped> {
         if !scanned(&index) {
             let source = &index.meta().source;
             return Err(Failure::new(
@@ -505,9 +550,10 @@ impl Parent {
             .hint(format!(
                 "Run duscope scan --save {} to scan the tree here",
                 index.root_path().display()
-            )));
+            ))
+            .into());
         }
-        let (options, attrs) = rescan::options(&index).map_err(core_failure)?;
+        let (options, attrs) = rescan::options(&index).map_err(Stopped::Read)?;
         Ok(Parent {
             id: index.meta().scan_id.clone(),
             root: index.root_path().to_owned(),

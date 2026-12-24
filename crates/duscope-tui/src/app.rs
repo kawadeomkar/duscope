@@ -32,7 +32,12 @@
 //! `d` marks the selection and `D` opens the mark pane, the plan of the
 //! marks as `clean` prints it, which `yes` moves to the Trash
 //! ([`crate::mark`]). What moved stays on the map as a freed tile for the
-//! session. `r` rescans the view's root (not the zoom's, which a reload
+//! session. Once a read of the saved scan has failed, every entry of it
+//! reads as empty and a path built from its rows names the view's root:
+//! the key line says so from then on, after the word the last key left
+//! until the next key, `d`, `D`, `y` and `o` act on none and say why, and
+//! `i` gives no figure ([`mark::failed_read`]). `r`
+//! rescans the view's root (not the zoom's, which a reload
 //! carries) with the saved scan's options; the binary runs it beside the
 //! viewer and the viewer reloads when the new index lands, keeping the
 //! view, the mask and the cursor's path. A click
@@ -57,6 +62,7 @@ use std::time::Instant;
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use duscope_core::CoreError;
 use duscope_core::envelope::base64;
 use duscope_core::query::{Subtree, TreeView, abs_path, human_size};
 use duscope_core::rules::Class;
@@ -115,6 +121,10 @@ pub enum Input {
     Landed,
     /// The rescan `r` started failed: why.
     RescanFailed(String),
+    /// The rescan `r` started failed on a read of the saved scan it renews:
+    /// the read's error, said as [`Input::RescanFailed`] says why, and kept
+    /// as the viewer's failed read, as one the plan meets is.
+    RescanReadFailed(CoreError),
     /// The plan `D` asked for, made beside the viewer.
     Planned(mark::Planned),
 }
@@ -309,6 +319,14 @@ pub struct App<'a> {
     /// How many panes have asked for a plan, which numbers each one; kept
     /// across a reload, as the plans' channel is.
     plans: u64,
+    /// How many of those the viewers before this one asked for: an answer
+    /// numbered up to this is theirs, of the saved scan they showed.
+    plans_before: u64,
+    /// A failed read of the saved scan a viewer before this one showed,
+    /// which a plan it asked for met after the reload: it ends the session
+    /// as this viewer's own would, and this viewer, which shows another
+    /// scan, refuses nothing for it.
+    failed_before: Option<CoreError>,
     /// The last click, which a second one on its cell makes a double click.
     clicks: Clicks,
     /// A rescan is running beside the viewer.
@@ -476,6 +494,8 @@ impl<'a> App<'a> {
             freed: Freed::default(),
             pane: None,
             plans: 0,
+            plans_before: 0,
+            failed_before: None,
             clicks: Clicks::default(),
             rescanning: false,
             landed: false,
@@ -528,7 +548,7 @@ impl<'a> App<'a> {
             color_by: self.opts.color_by.clone(),
             pack: self.opts.pack.name.clone(),
             cursor: self.cursor.paths(self.view),
-            marks: self.marks.paths(self.view),
+            marks: self.marks.paths(),
             session: self.session,
             plans: self.plans,
         }
@@ -554,6 +574,7 @@ impl<'a> App<'a> {
         }
         self.session = carried.session;
         self.plans = carried.plans;
+        self.plans_before = carried.plans;
         self.cursor.set_labels(self.labels);
         self.cursor.restore(self.view, &carried.cursor);
         let dropped = self.marks.restore(self.view, &carried.marks);
@@ -578,6 +599,11 @@ impl<'a> App<'a> {
 
     /// The facts of `id`: read once, then kept, as many as [`KEPT_FACTS`].
     fn facts_of(&self, id: u32) -> Rc<Facts> {
+        // After a failed read none, not even those read before it: the
+        // panes beside them read the entry as empty now.
+        if let Some(why) = self.failed_read() {
+            return Rc::new(Facts::unread(why));
+        }
         if let Some(facts) = self.facts.borrow().get(&id) {
             return Rc::clone(facts);
         }
@@ -1077,15 +1103,27 @@ impl<'a> App<'a> {
 
     /// The last row: the prompt (a refused glob's reason beside it), the
     /// path `y` left on it, or the keys and the first message where there
-    /// is room.
+    /// is room. Once a read of the saved scan has failed, that is the
+    /// message, under the pane and beside the prompt too
+    /// ([`mark::failed_read`]), before the marks' count and the scan's
+    /// warning, and after only the word the last key or a landing left,
+    /// which lasts until the next key: a failed rescan's, a refused glob's,
+    /// `y`'s path. Drawn last, so a read this frame's panes made counts.
     fn draw_key_row(&self, canvas: &mut Canvas<'_>, y: u16, end: u16, focus: Focus) {
         let roles = canvas.pack.roles;
+        let failed = || {
+            self.failed_read().map(|text| Message {
+                text,
+                kind: Notice::Warning,
+            })
+        };
         if self.pane.is_some() {
             let items = keys::pane_line(self.opts.glyphs == Glyphs::Ascii);
-            canvas.key_items(1, y, end, &items, None);
+            canvas.key_items(1, y, end, &items, failed().as_ref());
         } else if let Some(input) = &self.prompt {
             canvas.prompt(0, y, end, input);
-            if let Some(message) = &self.notice {
+            let failed = failed();
+            if let Some(message) = self.notice.as_ref().or(failed.as_ref()) {
                 let text = canvas.cut(&message.text, end / 2);
                 let x = end.saturating_sub(canvas.width(&text));
                 canvas.message(
@@ -1121,7 +1159,7 @@ impl<'a> App<'a> {
                 ),
                 kind: Notice::Success,
             });
-            let message = self.notice.clone().or(marked).or_else(|| {
+            let message = self.notice.clone().or_else(failed).or(marked).or_else(|| {
                 self.warning.as_ref().map(|text| Message {
                     text: text.clone(),
                     kind: Notice::Warning,
@@ -1193,10 +1231,11 @@ impl<'a> App<'a> {
 
     /// What `input` does: an event as [`App::on`] answers it; the rescan's
     /// landing reloads (or waits for the filter prompt to close, whose text
-    /// it would lose); its failure is said on the key line. The mark pane
-    /// cannot be open then: `D` waits for a running rescan, and `r` is a
-    /// letter of the answer in the pane. A plan goes to the pane that asked
-    /// for it, and is dropped if that pane has gone.
+    /// it would lose); its failure is said on the key line, and a failed
+    /// read of the saved scan it met kept. The mark pane cannot be open
+    /// then: `D` waits for a running rescan, and `r` is a letter of the
+    /// answer in the pane. A plan goes to the pane that asked for it, and is
+    /// dropped if that pane has gone.
     pub fn input(&mut self, input: Input) -> Flow {
         match input {
             Input::Event(event) => self.on(&event),
@@ -1217,8 +1256,25 @@ impl<'a> App<'a> {
                 });
                 Flow::Redraw
             }
-            Input::Planned(planned) => {
-                if self.pane.as_mut().is_some_and(|pane| pane.land(planned)) {
+            // A read of the saved scan the rescan met is the viewer's failed
+            // read from then on, as the plan's is.
+            Input::RescanReadFailed(e) => {
+                let why = e.to_string();
+                mark::keep_failed_read(self.view, &self.sources, e);
+                self.input(Input::RescanFailed(why))
+            }
+            Input::Planned(mut planned) => {
+                // A read of the saved scan that failed the plan is the
+                // viewer's failed read from then on, whoever asked; one a
+                // plan of a viewer before this one met only ends the session.
+                let failed = planned.take_failed_read();
+                let kept = if planned.serial() > self.plans_before {
+                    failed.is_some_and(|e| mark::keep_failed_read(self.view, &self.sources, e))
+                } else {
+                    self.failed_before = self.failed_before.take().or(failed);
+                    false
+                };
+                if self.pane.as_mut().is_some_and(|pane| pane.land(planned)) || kept {
                     Flow::Redraw
                 } else {
                     Flow::Wait
@@ -1231,6 +1287,18 @@ impl<'a> App<'a> {
     #[must_use]
     pub fn session(&self) -> Session {
         self.session
+    }
+
+    /// The failed read of a saved scan the viewer kept from a read that
+    /// returned its error (`i`'s, the plan's, the rescan's:
+    /// `mark::keep_failed_read`), taken: the binary ends the session with
+    /// it, as with one the index keeps. When there is one, it was the
+    /// viewer's first. Else one a plan of a viewer before this one met.
+    pub fn take_failed_read(&mut self) -> Option<CoreError> {
+        self.sources
+            .failed
+            .take()
+            .or_else(|| self.failed_before.take())
     }
 
     fn key(&mut self, key: &KeyEvent) -> Flow {
@@ -1361,6 +1429,13 @@ impl<'a> App<'a> {
             return self
                 .warn("this holds what was moved to the Trash: r rescans it first".to_owned());
         }
+        // A mark keeps the path it is made with: none once a read of the
+        // saved scan has failed. Taking one off reads nothing.
+        if !self.marks.holds(id)
+            && let Some(why) = self.failed_read()
+        {
+            return self.warn(why);
+        }
         match self.marks.toggle(self.view, id) {
             Toggled::Marked | Toggled::Unmarked => Flow::Redraw,
             Toggled::Root => self.warn("the root of the scan cannot be marked".to_owned()),
@@ -1368,7 +1443,14 @@ impl<'a> App<'a> {
                 let name = String::from_utf8_lossy(&self.view.name(folder)).into_owned();
                 self.warn(format!("{name}/ is marked and holds this"))
             }
+            Toggled::Unread(why) => self.warn(why),
         }
+    }
+
+    /// Why no path or fact of the saved scan is acted on or shown: a read
+    /// of it has failed ([`mark::failed_read`]).
+    fn failed_read(&self) -> Option<String> {
+        mark::failed_read(self.view, &self.sources)
     }
 
     /// A warning on the key line until the next key.
@@ -1847,9 +1929,14 @@ impl<'a> App<'a> {
     }
 
     /// `y`: the selection's absolute path, to the clipboard through OSC 52
-    /// where the terminal takes it; on the key line either way.
+    /// where the terminal takes it; on the key line either way. After a
+    /// failed read of the saved scan, during the path's reads or before,
+    /// the path would be the root's: the key line says why instead.
     fn copy(&mut self) -> Flow {
         let path = abs_path(self.view, self.selected());
+        if let Some(why) = self.failed_read() {
+            return self.warn(why);
+        }
         let copied =
             clipboard_allowed(&self.effects.env) && (self.effects.write)(&osc52(&path)).is_ok();
         self.path_line = Some(PathLine {
@@ -1862,9 +1949,13 @@ impl<'a> App<'a> {
     /// `o`: the selection shown in the file manager, detached. A path that
     /// is not absolute is refused: it can only come from the scan's root,
     /// which a saved scan names for itself and any file may claim, and a
-    /// command line would read it as an option (`-a`) or a URL.
+    /// command line would read it as an option (`-a`) or a URL. So is any
+    /// path after a failed read of the saved scan, as `y` refuses it.
     fn open_selection(&mut self) -> Flow {
         let path = abs_path(self.view, self.selected());
+        if let Some(why) = self.failed_read() {
+            return self.warn(why);
+        }
         let path = Path::new(OsStr::from_bytes(&path));
         let opened = if path.is_absolute() {
             (self.effects.open)(path)

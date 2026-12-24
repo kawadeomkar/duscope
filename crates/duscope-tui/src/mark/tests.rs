@@ -12,16 +12,19 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::fs;
+use std::io::{Seek, SeekFrom, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crossterm::event::{Event, KeyCode};
+use duscope_core::CoreError;
 use duscope_core::arena::Arena;
 use duscope_core::clean::CleanOutcome;
 use duscope_core::envelope::{CleanPlan, ErrorObject, PlanItem};
 use duscope_core::index::{Index, IndexWriter, ScanId, ScanMeta, index_path};
 use duscope_core::interchange::import::{ImportFormat, import};
-use duscope_core::query::{ArenaView, SizeKind, TreeView};
+use duscope_core::query::{ArenaView, SizeKind, Subtree, TreeView, abs_path};
 use duscope_core::rollup::{RollUp, roll_up};
 use duscope_core::rules::Classes;
 use duscope_testkit::{TestEnv, golden};
@@ -1231,5 +1234,819 @@ fn p5_core_04_the_pane_says_what_it_could_not_read() {
     assert_eq!(
         unread_note(2).as_deref(),
         Some("2 items could not be read whole, so what they free is not known")
+    );
+}
+
+// P5-SEC-20: after a failed read of the saved scan the viewer reads, every
+// entry reads as empty, so the path of any id is the view's root. `d`, `D`,
+// `y` and `o` refuse then, and say why; a mark keeps the path it was made
+// with, and a reload carries that path.
+
+/// Makes a read of the saved scan `index` fail, as a damaged page does when
+/// a pane reads it: an id past its last entry. From then on every entry of
+/// it reads as empty, and a path built from its rows is its view's root.
+fn fail_a_read(index: &Index) {
+    let _ = index.node(index.len());
+    assert!(index.failed());
+}
+
+/// What the viewer says of the failed read of `index`.
+fn unreadable(index: &Index) -> String {
+    format!("cannot read the saved scan: {}", index.failure().unwrap())
+}
+
+/// A viewer of `view` with no home and no status.
+fn viewer_of<'a>(view: &'a dyn TreeView, pack: &'a Pack, classes: &'a Classes) -> App<'a> {
+    App::new(
+        view,
+        opts(pack, classes, ColorBy::Type),
+        Depth::TrueColor,
+        None,
+        String::new(),
+        None,
+    )
+}
+
+/// The paths of the plans `jobs` holds, for a message.
+fn job_paths(jobs: &Jobs) -> Vec<String> {
+    jobs.borrow()
+        .iter()
+        .flat_map(|job| job.paths.iter())
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect()
+}
+
+#[test]
+fn p5_sec_20_cap_d_plans_nothing_after_a_failed_read_and_says_why() {
+    let env = TestEnv::new();
+    let (root, first) = on_disk(&env);
+    let second = Index::open(first.file()).unwrap();
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    // The viewer rooted at `dir`, below the scan's root, as `view dir` over
+    // the saved scan of the tree is, where `clean`'s refusal of the scan's
+    // root does not apply; and the viewer at the scan's root.
+    let below = Subtree::new(&first, id_of(&first, "dir"));
+    let views: [(&dyn TreeView, &Index, &str); 2] =
+        [(&below, &first, "b.bin"), (&second, &second, "dir/b.bin")];
+    for (view, index, marked) in views {
+        let mut app = viewer_of(view, &mocha, &classes);
+        let jobs = planning(&mut app);
+        let mut terminal = first_frame(&app, 120, 40);
+        let id = id_of(view, marked);
+        app.jump(id);
+        press(&mut app, &mut terminal, &char('d'));
+        assert_eq!(app.marked_ids(), [id]);
+        fail_a_read(index);
+        // What the failed read leaves: the mark's id names the view's root.
+        assert_eq!(
+            abs_path(view, id),
+            view.root_path().as_os_str().as_bytes(),
+            "{}",
+            root.display()
+        );
+        // `D` opens the pane, which plans nothing, asks nothing and says
+        // why: the read's own error.
+        assert_eq!(press(&mut app, &mut terminal, &char('D')), Flow::Redraw);
+        assert!(app.pane_open());
+        assert!(
+            jobs.borrow().is_empty(),
+            "a plan was asked of {:?}",
+            job_paths(&jobs)
+        );
+        let text = text_of(terminal.backend().buffer());
+        assert!(text.contains(&unreadable(index)), "{text}");
+        assert!(text.contains("nothing was moved"), "{text}");
+        assert!(!text.contains("Type yes"), "{text}");
+        assert!(!text.contains("measuring"), "{text}");
+        assert!(!text.contains("refused"), "{text}");
+        // Typed and answered, nothing reaches a move.
+        for c in "yes".chars() {
+            assert_eq!(press(&mut app, &mut terminal, &char(c)), Flow::Wait);
+        }
+        press(&mut app, &mut terminal, &key(KeyCode::Enter));
+        assert!(jobs.borrow().is_empty());
+        assert_eq!(app.session().moved_count, 0);
+    }
+    assert!(root.join("dir/b.bin").exists());
+}
+
+#[test]
+fn p5_sec_20_d_marks_nothing_after_a_failed_read_and_unmarks_as_before() {
+    let env = TestEnv::new();
+    let (_root, index) = on_disk(&env);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let mut app = viewer_of(&index, &mocha, &classes);
+    let mut terminal = first_frame(&app, 200, 40);
+    let big = id_of(&index, "big.bin");
+    let small = id_of(&index, "small.bin");
+    app.jump(big);
+    press(&mut app, &mut terminal, &char('d'));
+    assert_eq!(app.marked_ids(), [big]);
+    app.jump(small);
+    fail_a_read(&index);
+    // A mark made now would hold the path of the view's root: `d` marks
+    // nothing and says why.
+    assert_eq!(press(&mut app, &mut terminal, &char('d')), Flow::Redraw);
+    assert_eq!(app.marked_ids(), [big]);
+    let text = text_of(terminal.backend().buffer());
+    assert!(text.contains(&unreadable(&index)), "{text}");
+    // Taking a mark off reads nothing, and still works; marking it again
+    // does not.
+    let other_env = TestEnv::new();
+    let (_other_root, other) = on_disk(&other_env);
+    let b = id_of(&other, "dir/b.bin");
+    let mut marks = Marks::default();
+    assert_eq!(marks.toggle(&other, b), Toggled::Marked);
+    fail_a_read(&other);
+    assert_eq!(marks.toggle(&other, b), Toggled::Unmarked);
+    assert!(marks.is_empty());
+    assert_ne!(marks.toggle(&other, b), Toggled::Marked);
+    assert!(marks.is_empty());
+}
+
+#[test]
+fn p5_sec_20_a_mark_keeps_the_path_it_was_made_with() {
+    let env = TestEnv::new();
+    let (root, index) = on_disk(&env);
+    let b = id_of(&index, "dir/b.bin");
+    let mut marks = Marks::default();
+    marks.toggle(&index, b);
+    // A view that reads another path for the mark's id when `D` is
+    // pressed than when `d` was: the plan is of the path the mark was made
+    // with, never one built again from rows read since.
+    let file =
+        |name: &str, bytes: u64| format!(r#"{{"name":"{name}","asize":{bytes},"dsize":{bytes}}}"#);
+    let kids = format!(
+        ",{},[{{\"name\":\"elsewhere\"}},{}],{}",
+        file("big.bin", 64 * 1024),
+        file("c.bin", 16 * 1024),
+        file("small.bin", 4 * 1024)
+    );
+    let other = tree_at(root.to_str().unwrap(), &kids);
+    let other_view = ArenaView::new(&other.0, &other.1, root.clone());
+    assert_eq!(other_view.path(b), b"elsewhere/c.bin");
+    let jobs: Jobs = Rc::default();
+    let kept = Rc::clone(&jobs);
+    let mut start: Planner<'_> = Box::new(move |job| {
+        kept.borrow_mut().push(job);
+        Ok(())
+    });
+    let mut pane = Pane::open(
+        &marks,
+        &other_view,
+        &Sources::of(&index),
+        1,
+        Some(&mut start),
+    );
+    let marked = root.join("dir/b.bin");
+    assert_eq!(job_paths(&jobs), [marked.to_string_lossy()]);
+    let job = jobs.borrow_mut().remove(0);
+    assert!(pane.land(job.run(&no_env)));
+    assert_eq!(planned(&pane).items[0].path, marked.to_string_lossy());
+}
+
+#[test]
+fn p5_sec_20_a_reload_after_a_failed_read_keeps_each_mark_at_its_path() {
+    let env = TestEnv::new();
+    let (_root, index) = on_disk(&env);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let mut app = viewer_of(&index, &mocha, &classes);
+    let mut terminal = first_frame(&app, 120, 40);
+    let b = id_of(&index, "dir/b.bin");
+    app.jump(b);
+    press(&mut app, &mut terminal, &char('d'));
+    fail_a_read(&index);
+    let carried = app.carry();
+    // The new scan, read through a connection that met no failed read: the
+    // mark lands on the entry at the path it was made with, neither dropped
+    // nor moved onto the root.
+    let fresh = Index::open(index.file()).unwrap();
+    let mut app = viewer_of(&fresh, &mocha, &classes);
+    app.restore(carried);
+    assert_eq!(app.marked_ids(), [id_of(&fresh, "dir/b.bin")]);
+    let terminal = first_frame(&app, 120, 40);
+    let text = text_of(terminal.backend().buffer());
+    assert!(text.contains("rescanned"), "{text}");
+    assert!(!text.contains("dropped"), "{text}");
+}
+
+#[test]
+fn p5_sec_20_y_and_o_refuse_after_a_failed_read() {
+    let env = TestEnv::new();
+    let (root, index) = on_disk(&env);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let below = Subtree::new(&index, id_of(&index, "dir"));
+    let mut app = viewer_of(&below, &mocha, &classes);
+    let written: Rc<RefCell<Vec<Vec<u8>>>> = Rc::default();
+    let opened: Rc<RefCell<Vec<PathBuf>>> = Rc::default();
+    let (w, o) = (Rc::clone(&written), Rc::clone(&opened));
+    app.with_effects(Effects {
+        write: Box::new(move |bytes| {
+            w.borrow_mut().push(bytes.to_vec());
+            Ok(())
+        }),
+        open: Box::new(move |path| {
+            o.borrow_mut().push(path.to_owned());
+            Ok(())
+        }),
+        ..Effects::default()
+    });
+    let mut terminal = first_frame(&app, 200, 40);
+    app.jump(id_of(&below, "b.bin"));
+    // Before the failed read: the path of the selection.
+    press(&mut app, &mut terminal, &char('y'));
+    press(&mut app, &mut terminal, &char('o'));
+    let b = root.join("dir/b.bin");
+    assert_eq!(opened.borrow().as_slice(), std::slice::from_ref(&b));
+    assert_eq!(written.borrow().len(), 1);
+    fail_a_read(&index);
+    // After it, the selection's path would be `dir`, the view's root:
+    // neither key copies or shows it, and each says why.
+    for c in ['y', 'o'] {
+        assert_eq!(press(&mut app, &mut terminal, &char(c)), Flow::Redraw);
+        let text = text_of(terminal.backend().buffer());
+        assert!(text.contains(&unreadable(&index)), "{c}: {text}");
+        assert!(!text.contains("copied "), "{c}: {text}");
+        press(&mut app, &mut terminal, &char('x'));
+    }
+    assert_eq!(written.borrow().len(), 1, "{:?}", written.borrow());
+    assert_eq!(opened.borrow().as_slice(), [b], "{:?}", opened.borrow());
+}
+
+/// The last row of `terminal`'s frame: the key line.
+fn key_line(terminal: &Terminal<TestBackend>) -> String {
+    let text = text_of(terminal.backend().buffer());
+    text.lines().last().unwrap_or_default().to_owned()
+}
+
+#[test]
+fn p5_sec_20_the_key_line_names_a_failed_read_from_then_on() {
+    let env = TestEnv::new();
+    let (_root, index) = on_disk(&env);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let packs: Vec<Pack> = ["mocha", "dracula"]
+        .iter()
+        .map(|n| Pack::named(n).unwrap())
+        .collect();
+    let mut app = viewer_of(&index, &mocha, &classes);
+    app.with_packs(&packs);
+    let mut terminal = first_frame(&app, 200, 40);
+    app.jump(id_of(&index, "big.bin"));
+    press(&mut app, &mut terminal, &char('d'));
+    assert!(key_line(&terminal).contains("1 marked"));
+    press(&mut app, &mut terminal, &char('p'));
+    assert!(key_line(&terminal).contains("theme: dracula"));
+    press(&mut app, &mut terminal, &char('j'));
+    // A read fails, here before a frame a resize draws: from that frame on,
+    // the key line says it, before any key that would act on a path, in
+    // place of the marks' count, beside the filter's prompt and under the
+    // mark pane. Only the word a key leaves until the next key comes before
+    // it, on the frames that key draws
+    // (`p5_sec_20_the_key_just_pressed_keeps_its_notice_after_a_failed_read`).
+    fail_a_read(&index);
+    press(&mut app, &mut terminal, &Event::Resize(200, 40));
+    let named = unreadable(&index);
+    assert!(key_line(&terminal).contains(&named));
+    for c in ['j', '3', '1'] {
+        press(&mut app, &mut terminal, &char(c));
+        let line = key_line(&terminal);
+        assert!(line.contains(&named), "{c}: {line}");
+        assert!(!line.contains("1 marked"), "{c}: {line}");
+    }
+    press(&mut app, &mut terminal, &char('/'));
+    assert!(key_line(&terminal).contains(&named));
+    press(&mut app, &mut terminal, &key(KeyCode::Esc));
+    press(&mut app, &mut terminal, &char('D'));
+    assert!(app.pane_open());
+    let line = key_line(&terminal);
+    assert!(line.contains(&named) && line.contains("confirm"), "{line}");
+}
+
+#[test]
+fn p5_sec_20_i_claims_nothing_exact_for_an_entry_it_could_not_read() {
+    let env = TestEnv::new();
+    let (_root, index) = on_disk(&env);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let mut app = viewer_of(&index, &mocha, &classes);
+    let mut terminal = first_frame(&app, 200, 40);
+    let entries = [id_of(&index, "big.bin"), id_of(&index, "small.bin")];
+    app.jump(entries[0]);
+    // Read before the failure, `i` says how exact the freeable figure is.
+    press(&mut app, &mut terminal, &char('i'));
+    let text = text_of(terminal.backend().buffer());
+    assert!(text.contains("· exact"), "{text}");
+    press(&mut app, &mut terminal, &key(KeyCode::Esc));
+    fail_a_read(&index);
+    // After it, of an entry first read now (where 0 B read as exact) and
+    // of the one read before, `i` gives no figure of `explain` and says why.
+    for id in [entries[1], entries[0]] {
+        app.jump(id);
+        press(&mut app, &mut terminal, &char('i'));
+        assert!(app.facts_open());
+        let text = text_of(terminal.backend().buffer());
+        assert!(text.contains("freeable"), "{id}: {text}");
+        assert!(!text.contains("exact"), "{id}: {text}");
+        assert!(text.contains(&unreadable(&index)), "{id}: {text}");
+        press(&mut app, &mut terminal, &key(KeyCode::Esc));
+    }
+}
+
+#[test]
+fn p5_sec_20_a_scan_in_memory_acts_on_no_path_once_its_saved_copy_fails() {
+    let env = TestEnv::new();
+    let (root, index) = on_disk(&env);
+    // The scan a viewer ran, held in memory, and the copy it saved, which
+    // `i` and `D` read.
+    let file =
+        |name: &str, bytes: u64| format!(r#"{{"name":"{name}","asize":{bytes},"dsize":{bytes}}}"#);
+    let kids = format!(
+        ",{},[{{\"name\":\"dir\"}},{}],{}",
+        file("big.bin", 64 * 1024),
+        file("b.bin", 16 * 1024),
+        file("small.bin", 4 * 1024)
+    );
+    let tree = tree_at(root.to_str().unwrap(), &kids);
+    let view = ArenaView::new(&tree.0, &tree.1, root.clone());
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let mut app = viewer_of(&view, &mocha, &classes);
+    app.with_sources(Sources {
+        index: Some((&index, 0)),
+        ..Sources::of(&view)
+    });
+    let jobs: Jobs = Rc::default();
+    let written: Rc<RefCell<Vec<Vec<u8>>>> = Rc::default();
+    let opened: Rc<RefCell<Vec<PathBuf>>> = Rc::default();
+    let (kept, w, o) = (Rc::clone(&jobs), Rc::clone(&written), Rc::clone(&opened));
+    app.with_effects(Effects {
+        write: Box::new(move |bytes| {
+            w.borrow_mut().push(bytes.to_vec());
+            Ok(())
+        }),
+        open: Box::new(move |path| {
+            o.borrow_mut().push(path.to_owned());
+            Ok(())
+        }),
+        plan: Some(Box::new(move |job| {
+            kept.borrow_mut().push(job);
+            Ok(())
+        })),
+        ..Effects::default()
+    });
+    let mut terminal = first_frame(&app, 200, 40);
+    let (big, small) = (id_of(&view, "big.bin"), id_of(&view, "small.bin"));
+    app.jump(big);
+    press(&mut app, &mut terminal, &char('d'));
+    assert_eq!(app.marked_ids(), [big]);
+    fail_a_read(&index);
+    // One rule for both: once a read of the saved copy has failed, the key
+    // line says so, `d` marks nothing, `y` and `o` act on no path, and `D`
+    // plans nothing, each saying why.
+    let named = unreadable(&index);
+    app.jump(small);
+    for c in ['d', 'y', 'o'] {
+        assert_eq!(press(&mut app, &mut terminal, &char(c)), Flow::Redraw);
+        let line = key_line(&terminal);
+        assert!(line.contains(&named), "{c}: {line}");
+    }
+    assert_eq!(app.marked_ids(), [big]);
+    assert!(written.borrow().is_empty() && opened.borrow().is_empty());
+    press(&mut app, &mut terminal, &char('D'));
+    assert!(app.pane_open());
+    assert!(jobs.borrow().is_empty(), "{:?}", job_paths(&jobs));
+    let text = text_of(terminal.backend().buffer());
+    assert!(text.contains("nothing was moved"), "{text}");
+}
+
+#[test]
+fn p5_sec_20_i_says_why_when_a_read_fails_during_its_own() {
+    let env = TestEnv::new();
+    let (_root, index) = on_disk(&env);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let mut app = viewer_of(&index, &mocha, &classes);
+    // Facts read at ids past the scan's last entry: the first read of
+    // them, `i`'s own, fails, as a damaged page only `explain` reads would.
+    app.with_sources(Sources {
+        index: Some((&index, index.len())),
+        ..Sources::of(&index)
+    });
+    let mut terminal = first_frame(&app, 200, 40);
+    app.jump(id_of(&index, "big.bin"));
+    assert!(!index.failed());
+    press(&mut app, &mut terminal, &char('i'));
+    assert!(index.failed());
+    let text = text_of(terminal.backend().buffer());
+    assert!(!text.contains("exact"), "{text}");
+    // The pane's column cuts the read's own error short.
+    assert!(
+        text.lines()
+            .any(|line| line.contains("explain") && line.contains("cannot read the saved scan")),
+        "{text}"
+    );
+}
+
+/// `index`, read as the viewer reads it, except that the first name read
+/// after [`FailsMidPath::arm`] fails a read of `index` first, as a damaged
+/// page met on the way up from an entry does: in the middle of the path a
+/// key builds, after every check made before the key.
+struct FailsMidPath<'a> {
+    index: &'a Index,
+    armed: Cell<bool>,
+}
+
+impl<'a> FailsMidPath<'a> {
+    fn new(index: &'a Index) -> FailsMidPath<'a> {
+        FailsMidPath {
+            index,
+            armed: Cell::new(false),
+        }
+    }
+
+    fn arm(&self) {
+        self.armed.set(true);
+    }
+}
+
+impl TreeView for FailsMidPath<'_> {
+    fn len(&self) -> u32 {
+        self.index.len()
+    }
+    fn node(&self, id: u32) -> duscope_core::query::Node {
+        self.index.node(id)
+    }
+    fn root_path(&self) -> &Path {
+        self.index.root_path()
+    }
+    fn full_attrs(&self) -> bool {
+        self.index.full_attrs()
+    }
+    fn name(&self, id: u32) -> std::borrow::Cow<'_, [u8]> {
+        if self.armed.replace(false) {
+            fail_a_read(self.index);
+        }
+        self.index.name(id)
+    }
+    fn child_dirs(&self, dir: u32) -> Vec<(u32, u32)> {
+        self.index.child_dirs(dir)
+    }
+    fn as_index(&self) -> Option<(&Index, u32)> {
+        self.index.as_index()
+    }
+}
+
+#[test]
+fn p5_sec_20_d_marks_nothing_when_its_own_path_meets_the_failed_read() {
+    // `toggle` itself: the read of `dir`'s name, on the way up from
+    // `dir/b.bin`, fails. The path it read would be cut short at the top
+    // (`<root>/b.bin`), which a reload would carry onto another entry.
+    let env = TestEnv::new();
+    let (_root, index) = on_disk(&env);
+    let view = FailsMidPath::new(&index);
+    let b = id_of(&index, "dir/b.bin");
+    let mut marks = Marks::default();
+    view.arm();
+    let toggled = marks.toggle(&view, b);
+    assert!(index.failed(), "the read did not fail inside d");
+    let held: Vec<String> = marks
+        .paths()
+        .iter()
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect();
+    assert!(
+        matches!(toggled, Toggled::Unread(_)),
+        "{toggled:?}, holds {held:?}"
+    );
+    assert!(marks.is_empty(), "holds {held:?}");
+
+    // Through the viewer, as the user presses it: every check made before
+    // the key passes, and the read fails inside `d`'s own path.
+    let env = TestEnv::new();
+    let (_root, index) = on_disk(&env);
+    let view = FailsMidPath::new(&index);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let mut app = viewer_of(&view, &mocha, &classes);
+    let mut terminal = first_frame(&app, 200, 40);
+    app.jump(id_of(&index, "dir/b.bin"));
+    assert!(!index.failed());
+    view.arm();
+    press(&mut app, &mut terminal, &char('d'));
+    assert!(index.failed(), "the read did not fail inside d");
+    assert_eq!(app.marked_ids(), Vec::<u32>::new());
+    let line = key_line(&terminal);
+    assert!(line.contains(&unreadable(&index)), "{line}");
+}
+
+#[test]
+fn p5_sec_20_y_and_o_act_on_no_path_when_their_own_path_meets_the_failed_read() {
+    for c in ['y', 'o'] {
+        let env = TestEnv::new();
+        let (_root, index) = on_disk(&env);
+        let view = FailsMidPath::new(&index);
+        let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+        let mut app = viewer_of(&view, &mocha, &classes);
+        let written: Rc<RefCell<Vec<Vec<u8>>>> = Rc::default();
+        let opened: Rc<RefCell<Vec<PathBuf>>> = Rc::default();
+        let (w, o) = (Rc::clone(&written), Rc::clone(&opened));
+        app.with_effects(Effects {
+            write: Box::new(move |bytes| {
+                w.borrow_mut().push(bytes.to_vec());
+                Ok(())
+            }),
+            open: Box::new(move |path| {
+                o.borrow_mut().push(path.to_owned());
+                Ok(())
+            }),
+            ..Effects::default()
+        });
+        let mut terminal = first_frame(&app, 200, 40);
+        app.jump(id_of(&index, "dir/b.bin"));
+        view.arm();
+        press(&mut app, &mut terminal, &char(c));
+        assert!(index.failed(), "{c}: the read did not fail inside the key");
+        // The path it read is `<root>/b.bin`: neither copied nor shown.
+        assert!(written.borrow().is_empty(), "{c}: {:?}", written.borrow());
+        assert!(opened.borrow().is_empty(), "{c}: {:?}", opened.borrow());
+        let line = key_line(&terminal);
+        assert!(line.contains(&unreadable(&index)), "{c}: {line}");
+    }
+}
+
+#[test]
+fn p5_sec_20_d_takes_a_mark_off_through_the_viewer_after_a_failed_read() {
+    let env = TestEnv::new();
+    let (_root, index) = on_disk(&env);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let mut app = viewer_of(&index, &mocha, &classes);
+    let mut terminal = first_frame(&app, 200, 40);
+    let big = id_of(&index, "big.bin");
+    app.jump(big);
+    press(&mut app, &mut terminal, &char('d'));
+    assert_eq!(app.marked_ids(), [big]);
+    fail_a_read(&index);
+    // Through the viewer, as the user presses it: taking the mark off
+    // reads nothing and is not refused (the selection is still `big`).
+    assert_eq!(press(&mut app, &mut terminal, &char('d')), Flow::Redraw);
+    assert_eq!(app.marked_ids(), Vec::<u32>::new());
+}
+
+#[test]
+fn p5_sec_20_a_failed_read_the_plan_meets_stands_as_the_viewers() {
+    let env = TestEnv::new();
+    let (root, index) = on_disk(&env);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let mut app = viewer_of(&index, &mocha, &classes);
+    let written: Rc<RefCell<Vec<Vec<u8>>>> = Rc::default();
+    let jobs: Jobs = Rc::default();
+    let (w, kept) = (Rc::clone(&written), Rc::clone(&jobs));
+    app.with_effects(Effects {
+        write: Box::new(move |bytes| {
+            w.borrow_mut().push(bytes.to_vec());
+            Ok(())
+        }),
+        plan: Some(Box::new(move |job| {
+            kept.borrow_mut().push(job);
+            Ok(())
+        })),
+        ..Effects::default()
+    });
+    let mut terminal = first_frame(&app, 200, 40);
+    let (big, small) = (id_of(&index, "big.bin"), id_of(&index, "small.bin"));
+    app.jump(big);
+    press(&mut app, &mut terminal, &char('d'));
+    press(&mut app, &mut terminal, &char('D'));
+    assert_eq!(jobs.borrow().len(), 1);
+    // The saved scan is gone from its path when the plan opens it: the
+    // viewer's own connection reads on, and the plan's open fails. That
+    // read returns its error rather than leaving entries empty; it is the
+    // viewer's failed read all the same.
+    fs::remove_file(index.file()).unwrap();
+    let job = jobs.borrow_mut().remove(0);
+    app.input(Input::Planned(job.run(&no_env)));
+    terminal
+        .draw(|f| app.draw(f.area(), f.buffer_mut()))
+        .unwrap();
+    let text = text_of(terminal.backend().buffer());
+    assert!(text.contains("nothing was moved"), "{text}");
+    press(&mut app, &mut terminal, &key(KeyCode::Esc));
+    let named = "cannot read the saved scan: it is not a saved scan's file";
+    let line = key_line(&terminal);
+    assert!(line.contains(named), "{line}");
+    // From then on, as after any failed read: `d` marks nothing, `y`
+    // copies nothing, `D` plans nothing, each saying why.
+    app.jump(small);
+    for c in ['d', 'y'] {
+        assert_eq!(press(&mut app, &mut terminal, &char(c)), Flow::Redraw);
+        let line = key_line(&terminal);
+        assert!(line.contains(named), "{c}: {line}");
+    }
+    assert_eq!(app.marked_ids(), [big]);
+    assert!(written.borrow().is_empty());
+    press(&mut app, &mut terminal, &char('D'));
+    assert!(jobs.borrow().is_empty(), "{:?}", job_paths(&jobs));
+    let text = text_of(terminal.backend().buffer());
+    assert!(text.contains(named), "{text}");
+    assert!(root.join("big.bin").exists());
+}
+
+#[test]
+fn p5_sec_20_the_key_just_pressed_keeps_its_notice_after_a_failed_read() {
+    let env = TestEnv::new();
+    let (_root, index) = on_disk(&env);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let packs: Vec<Pack> = ["mocha", "dracula"]
+        .iter()
+        .map(|n| Pack::named(n).unwrap())
+        .collect();
+    let mut app = viewer_of(&index, &mocha, &classes);
+    app.with_packs(&packs);
+    let mut terminal = first_frame(&app, 200, 40);
+    app.jump(id_of(&index, "big.bin"));
+    press(&mut app, &mut terminal, &char('d'));
+    // `y` leaves the path on the key line until the next key: a read that
+    // fails before then (here, in a frame a resize draws) waits for it.
+    press(&mut app, &mut terminal, &char('y'));
+    assert!(key_line(&terminal).contains("big.bin"));
+    fail_a_read(&index);
+    press(&mut app, &mut terminal, &Event::Resize(200, 40));
+    assert!(key_line(&terminal).contains("big.bin"));
+    let named = unreadable(&index);
+    press(&mut app, &mut terminal, &char('j'));
+    assert!(key_line(&terminal).contains(&named));
+    // A rescan that fails says so, the remedy the key line points to
+    // having failed; the failed read takes the line back at the next key.
+    let draw = |app: &App<'_>, terminal: &mut Terminal<TestBackend>| {
+        terminal
+            .draw(|f| app.draw(f.area(), f.buffer_mut()))
+            .unwrap();
+    };
+    app.input(Input::RescanFailed(
+        "cannot write the index: read-only".to_owned(),
+    ));
+    draw(&app, &mut terminal);
+    let line = key_line(&terminal);
+    assert!(
+        line.contains("rescan failed: cannot write the index"),
+        "{line}"
+    );
+    assert!(!line.contains(&named), "{line}");
+    press(&mut app, &mut terminal, &char('j'));
+    assert!(key_line(&terminal).contains(&named));
+    // Any key's own word: the theme `p` chose.
+    press(&mut app, &mut terminal, &char('p'));
+    let line = key_line(&terminal);
+    assert!(line.contains("theme: dracula"), "{line}");
+    press(&mut app, &mut terminal, &char('j'));
+    assert!(key_line(&terminal).contains(&named));
+    // Beside the filter's prompt: the failed read, then a refused glob's
+    // reason, then the failed read again.
+    press(&mut app, &mut terminal, &char('/'));
+    assert!(key_line(&terminal).contains(&named));
+    for c in "[a".chars() {
+        press(&mut app, &mut terminal, &char(c));
+    }
+    press(&mut app, &mut terminal, &key(KeyCode::Enter));
+    let line = key_line(&terminal);
+    assert!(line.contains("not a filter"), "{line}");
+    press(&mut app, &mut terminal, &key(KeyCode::Backspace));
+    assert!(key_line(&terminal).contains(&named));
+    press(&mut app, &mut terminal, &key(KeyCode::Esc));
+    // The marks' count and the scan's warning never come before it.
+    let line = key_line(&terminal);
+    assert!(
+        line.contains(&named) && !line.contains("1 marked"),
+        "{line}"
+    );
+}
+
+#[test]
+fn p5_sec_20_a_late_plan_of_the_viewer_before_a_reload_fails_only_the_session() {
+    let env = TestEnv::new();
+    let (_root, index) = on_disk(&env);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let (mut app, jobs, mut terminal) = marked(&index, &mocha, &classes);
+    // `D`, then `Esc`: the plan is given up on, and answers once `r`'s scan
+    // has landed, on the channel the terminal session keeps.
+    press(&mut app, &mut terminal, &char('D'));
+    press(&mut app, &mut terminal, &key(KeyCode::Esc));
+    let old = jobs.borrow_mut().remove(0);
+    let carried = app.carry();
+    drop(app);
+    let mut app = viewer_of(&index, &mocha, &classes);
+    app.restore(carried);
+    let mut terminal = first_frame(&app, 120, 40);
+    // Its read of the saved scan it was asked of fails. The reloaded viewer
+    // shows a scan its own reads read well: it names no failure, and acts.
+    fs::remove_file(index.file()).unwrap();
+    app.input(Input::Planned(old.run(&no_env)));
+    terminal
+        .draw(|f| app.draw(f.area(), f.buffer_mut()))
+        .unwrap();
+    let line = key_line(&terminal);
+    assert!(!line.contains("cannot read"), "{line}");
+    app.jump(id_of(&index, "small.bin"));
+    press(&mut app, &mut terminal, &char('d'));
+    let line = key_line(&terminal);
+    assert!(!line.contains("cannot read"), "{line}");
+    assert_eq!(app.marked_ids().len(), 2);
+    // The session still ends with that read, a saved scan it showed.
+    let failed = app.take_failed_read().map(|e| e.to_string());
+    assert!(
+        failed
+            .as_deref()
+            .is_some_and(|e| e.contains("not a saved scan's file")),
+        "{failed:?}"
+    );
+}
+
+/// Overwrites the first 8 bytes of the one index page of the saved scan
+/// `file` that holds a folder's name with `0xFF`, as a damaged page would:
+/// the index of folders by name (`dirs_parent_name`), the only index of
+/// names, whose root is its one page in a scan as small as [`on_disk`]'s.
+/// A lookup through it then fails, the connection that read it keeps the
+/// failure, and the entry reads as not in the scan.
+fn damage_folders_by_name(file: &Path) {
+    let bytes = fs::read(file).unwrap();
+    let size = match u16::from_be_bytes([bytes[16], bytes[17]]) {
+        1 => 65_536,
+        n => usize::from(n),
+    };
+    // Page 1 holds the schema; an index's leaf page starts with 0x0A.
+    let pages: Vec<usize> = (1..bytes.len() / size)
+        .filter(|&n| {
+            let page = &bytes[n * size..][..size];
+            page[0] == 0x0A && page.windows(3).any(|w| w == b"dir")
+        })
+        .collect();
+    assert_eq!(pages.len(), 1, "{pages:?}");
+    let mut out = fs::OpenOptions::new().write(true).open(file).unwrap();
+    let at = u64::try_from(pages[0] * size).unwrap();
+    out.seek(SeekFrom::Start(at)).unwrap();
+    out.write_all(&[0xFF; 8]).unwrap();
+}
+
+#[test]
+fn p5_sec_20_a_plan_given_up_on_after_its_read_failed_keeps_that_read() {
+    let env = TestEnv::new();
+    let (root, index) = on_disk(&env);
+    // A repository holds the tree: the plan asks for the environment, for
+    // git's configuration, once it has looked the mark up and walked it.
+    fs::create_dir(root.join(".git")).unwrap();
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let mut app = viewer_of(&index, &mocha, &classes);
+    let written: Rc<RefCell<Vec<Vec<u8>>>> = Rc::default();
+    let jobs: Jobs = Rc::default();
+    let (w, kept) = (Rc::clone(&written), Rc::clone(&jobs));
+    app.with_effects(Effects {
+        write: Box::new(move |bytes| {
+            w.borrow_mut().push(bytes.to_vec());
+            Ok(())
+        }),
+        plan: Some(Box::new(move |job| {
+            kept.borrow_mut().push(job);
+            Ok(())
+        })),
+        ..Effects::default()
+    });
+    let mut terminal = first_frame(&app, 200, 40);
+    let (dir, small) = (id_of(&index, "dir"), id_of(&index, "small.bin"));
+    app.jump(dir);
+    press(&mut app, &mut terminal, &char('d'));
+    press(&mut app, &mut terminal, &char('D'));
+    let job = jobs.borrow_mut().remove(0);
+    // The index of folders by name is damaged once the viewer has read what
+    // it shows: the plan's own connection meets the damage looking the mark
+    // up, keeps that read, and walks the folder as one made since the scan.
+    damage_folders_by_name(index.file());
+    // `Esc` lands after that, at the plan's first read of the environment:
+    // the pane goes, and the plan, given up on, stops before it ends.
+    let (app, terminal) = (RefCell::new(app), RefCell::new(terminal));
+    let gave_up = Cell::new(false);
+    let env_then_esc = |_: &str| -> Option<OsString> {
+        if !gave_up.replace(true) {
+            let esc = key(KeyCode::Esc);
+            press(&mut app.borrow_mut(), &mut terminal.borrow_mut(), &esc);
+        }
+        None
+    };
+    let planned = job.run(&env_then_esc);
+    let (mut app, mut terminal) = (app.into_inner(), terminal.into_inner());
+    assert!(gave_up.get() && !app.pane_open());
+    // The viewer's own connection read nothing damaged: the failed read is
+    // the plan's, and the viewer keeps it as after any failed read.
+    assert!(!index.failed());
+    app.input(Input::Planned(planned));
+    app.jump(small);
+    press(&mut app, &mut terminal, &char('j'));
+    let named = "cannot read the saved scan: ";
+    for c in ['d', 'y'] {
+        press(&mut app, &mut terminal, &char(c));
+        let line = key_line(&terminal);
+        assert!(line.contains(named), "{c}: {line}");
+    }
+    assert_eq!(app.marked_ids(), [dir]);
+    assert!(written.borrow().is_empty());
+    let failed = app.take_failed_read();
+    assert!(
+        matches!(failed, Some(CoreError::IndexCorrupt { .. })),
+        "{failed:?}"
     );
 }

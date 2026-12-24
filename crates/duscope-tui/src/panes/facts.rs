@@ -8,7 +8,10 @@
 //! answer for it ([`duscope_core::query::explain`]): of the saved scan the
 //! viewer reads, or the one a scan run for it was saved as, read once per
 //! entry; for a scan not saved, what a fresh `stat` tells, as `explain` of
-//! a path no saved scan holds answers.
+//! a path no saved scan holds answers. Once a read of that saved scan has
+//! failed, `i` gives none of these and says why: a read the index keeps as
+//! failed, or one of `explain`'s own that returns its error, which is kept
+//! here as the viewer's ([`Sources::failed`]).
 //!
 //! - the other size measure (`apparent`, or `on disk` under `--size
 //!   apparent`);
@@ -32,10 +35,12 @@
 //!   the scan did not find, when the scan ran and for how long, the size
 //!   measure and the threads.
 
+use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
+use duscope_core::CoreError;
 use duscope_core::envelope::Explain;
 use duscope_core::index::Index;
 use duscope_core::query::{
@@ -68,6 +73,13 @@ pub struct Sources<'a> {
     pub env: Env<'a>,
     /// The scan as a whole.
     pub scan: ScanFacts,
+    /// The first read of the saved scan in `index` that failed and returned
+    /// its error, where a read the index keeps as failed leaves its entries
+    /// empty instead ([`Index::failure`]): one of `explain`'s own statements
+    /// for `i`, or the plan's own open and reads of the file for `D`. Kept
+    /// here, it stands as one the index keeps does
+    /// (`mark::failed_read`). Empty to begin with.
+    pub failed: RefCell<Option<CoreError>>,
 }
 
 impl std::fmt::Debug for Sources<'_> {
@@ -94,6 +106,7 @@ impl<'a> Sources<'a> {
             caches: Caches::vendored(),
             env: Box::new(|_| None),
             scan: index.map_or_else(ScanFacts::default, |(index, _)| ScanFacts::of_index(index)),
+            failed: RefCell::default(),
         }
     }
 }
@@ -152,9 +165,28 @@ pub struct Facts {
 }
 
 impl Facts {
+    /// The facts of an entry of a saved scan a read of which has failed:
+    /// none, and `why` in their place. Every entry of it reads as empty
+    /// then, and `explain` of one would call its 0 B freeable exact.
+    #[must_use]
+    pub fn unread(why: String) -> Facts {
+        Facts {
+            explain: Err(why),
+            saved: true,
+            largest: None,
+            oldest: None,
+            first_link: None,
+            unreadable: None,
+            dataless: None,
+            not_entered: None,
+        }
+    }
+
     /// The facts of entry `id` of `ctx`'s view: its children's in one pass
     /// over them, and `explain`'s of the saved scan in `sources`, or of a
-    /// fresh `stat`.
+    /// fresh `stat`; none once a read of that scan has failed, before or
+    /// during these, `explain`'s own included, which is kept in `sources`
+    /// ([`Facts::unread`], [`crate::mark::keep_failed_read`]).
     #[must_use]
     pub fn read(ctx: &Context<'_>, sources: &Sources<'_>, id: u32) -> Facts {
         let view = ctx.view;
@@ -196,7 +228,11 @@ impl Facts {
         };
         let at = base + id;
         facts.saved = true;
-        facts.explain = explain(index, at, &q).map_err(|e| e.to_string());
+        facts.explain = explain(index, at, &q).map_err(|e| {
+            let why = e.to_string();
+            crate::mark::keep_failed_read(view, sources, e);
+            why
+        });
         if node.is_dir() {
             facts.unreadable = Some(index.unreadable_dirs(at, base + node.last_id));
             facts.dataless = Some(index.dataless(at));
@@ -212,7 +248,10 @@ impl Facts {
                     _ => String::from_utf8_lossy(&abs_path(index, first)).into_owned(),
                 });
         }
-        facts
+        match crate::mark::failed_read(view, sources) {
+            Some(why) => Facts::unread(why),
+            None => facts,
+        }
     }
 }
 

@@ -294,6 +294,41 @@ does without
 The viewer never deletes: it has no
 .BR \-\-permanent .
 .PP
+A mark keeps the path its entry had when
+.B d
+marked it, and the plan is of those paths;
+.B r
+carries each mark to the same path in the new scan, or drops it.
+When a read of the saved scan fails while the viewer runs, as one of a
+damaged or unreadable file does, the entries read after it are empty and
+a path built from them would name the viewer's root.
+Whichever read fails (the viewer's own, one
+.B i
+makes, one of the plan
+.B D
+asks for, or one of the rescan
+.B r
+starts),
+.BR d ,
+.BR D ,
+.B y
+and
+.B o
+then mark, plan, copy and show nothing, and say why;
+.B i
+shows the error in place of what it reads from the saved scan, as how
+much is freeable and how exact that is; the key line names the failed
+read from then on, after only what the last key said there (a failed
+rescan's word, for one), which stays until the next key; and the viewer
+exits with that read's error,
+.B index_corrupt
+(exit status 5), also after
+.B r
+has shown a new scan.
+A plan the mark pane showed before the read failed still asks
+.BR yes :
+its paths are the ones marked.
+.PP
 What moved stays on the map as a freed tile until
 .B r
 reloads the map from a new scan or the viewer closes, and until then
