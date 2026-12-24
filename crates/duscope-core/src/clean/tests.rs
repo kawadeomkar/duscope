@@ -781,10 +781,11 @@ fn p5_core_04_a_directory_the_scan_did_not_enter_is_measured_and_has_not_changed
     // Scanned with app/cache listed and not entered.
     let mut arena = Arena::new(Attrs::Basic);
     let opts = WalkOptions {
-        excludes: globset::GlobSetBuilder::new()
-            .add(globset::Glob::new("app/cache").unwrap())
-            .build()
-            .unwrap(),
+        excludes: duscope_walk::glob::Set::new(
+            [&globset::Glob::new("app/cache").unwrap()],
+            duscope_walk::glob::Limits::Shell,
+        )
+        .unwrap(),
         ..WalkOptions::default()
     };
     walk(&top, &opts, |e| arena.push(e).unwrap()).unwrap();
@@ -861,10 +862,11 @@ fn p5_core_04_a_folder_the_scan_did_not_enter_with_nothing_under_it_changes_no_f
     fs::write(top.join("app/main.rs"), vec![1u8; 3000]).unwrap();
     let mut arena = Arena::new(Attrs::Basic);
     let opts = WalkOptions {
-        excludes: globset::GlobSetBuilder::new()
-            .add(globset::Glob::new("app/cache").unwrap())
-            .build()
-            .unwrap(),
+        excludes: duscope_walk::glob::Set::new(
+            [&globset::Glob::new("app/cache").unwrap()],
+            duscope_walk::glob::Limits::Shell,
+        )
+        .unwrap(),
         ..WalkOptions::default()
     };
     walk(&top, &opts, |e| arena.push(e).unwrap()).unwrap();

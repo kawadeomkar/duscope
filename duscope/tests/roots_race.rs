@@ -17,8 +17,8 @@
 //!   another process makes appear and disappear; a saved scan holds it.
 //!
 //! The outside tree's names hold `private-outside` and `secret`, and each of
-//! its files is 777,777 bytes. A refusal's message that names where a path
-//! resolves (a separate matter) is counted apart, not as a leak.
+//! its files is 777,777 bytes. Every reply is counted, refusals included: a
+//! refusal that names where a path resolves is a leak too (P5-SEC-08).
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
@@ -197,10 +197,6 @@ impl Tally {
             None => "other".to_owned(),
         };
         *self.kinds.entry(kind).or_default() += 1;
-        // A refusal's message names where the path resolves: a separate matter.
-        if code == Some("refused_path") {
-            return;
-        }
         let text = result.to_string();
         if OUTSIDE.iter().any(|mark| text.contains(mark)) {
             self.leaks += 1;

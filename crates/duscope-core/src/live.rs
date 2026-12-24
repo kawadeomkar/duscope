@@ -19,8 +19,12 @@
 //! every level, and each look is one call relative to a directory already
 //! open, not a new descent from `/`. Once the call's cancel flag is set
 //! ([`checked_until`]), a read through descriptors opens nothing more: it
-//! fails at once. git's files outside the repository are read by path
-//! ([`crate::git`]), each one file under its cap, cancelled or not.
+//! fails at once.
+//!
+//! **What a file names.** git's files name others ([`crate::git`]), and a
+//! client may write those in its roots. A call is confined to its roots
+//! ([`confine`]), and [`leads`] finds the file such a name leads to: within
+//! the roots, or not at all, where the client may have written the name.
 //!
 //! **Bounded.** A call keeps at most 4,096 directories, and never
 //! more than a quarter of the process's soft descriptor limit: a scan the
@@ -56,7 +60,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -81,13 +85,16 @@ const KEEP_MAX: usize = 4096;
 /// The directories a checked call keeps open, each under the hash of its
 /// path ([`prefixes`]) seeded with `seed`, drawn for the call; the
 /// directories it holds to measure them ([`hold_in`]); the most it keeps;
-/// and its cancel flag.
+/// its cancel flag; and the roots it is confined to ([`confine`]), with the
+/// device and inode of each one's directory.
 struct Chain {
     dirs: HashMap<u64, Rc<CheckedDir>>,
     seed: u64,
     held: Vec<Weak<HeldRoot>>,
     limit: usize,
     cancel: Option<Arc<AtomicBool>>,
+    roots: Vec<PathBuf>,
+    root_ids: Vec<((u64, u64), PathBuf)>,
 }
 
 /// The most directories a call keeps: [`KEEP_MAX`], or a quarter of the
@@ -124,12 +131,13 @@ pub enum Unread {
 
 impl Unread {
     /// The error as an [`io::Error`]: `NotFound` for a directory on the way
-    /// that is no longer one, so that a read through it reads as absent.
+    /// that is no longer one, so that a read through it reads as absent. It
+    /// names no path: the caller's may be built from a file's text.
     fn into_io(self) -> io::Error {
         match self {
-            Unread::Changed { at } => io::Error::new(
+            Unread::Changed { .. } => io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("{} is no longer a directory", at.display()),
+                "a directory on the way is no longer one",
             ),
             Unread::Io { source, .. } => source,
         }
@@ -165,6 +173,8 @@ fn scoped<R>(cancel: Option<Arc<AtomicBool>>, f: impl FnOnce() -> R) -> R {
         held: Vec::new(),
         limit: keep_limit(),
         cancel,
+        roots: vec![PathBuf::from("/")],
+        root_ids: Vec::new(),
     };
     let _restore = Restore(CHAIN.with(|outer| outer.borrow_mut().replace(chain)));
     f()
@@ -176,32 +186,175 @@ pub fn is_checked() -> bool {
     CHAIN.with(|chain| chain.borrow().is_some())
 }
 
+/// Confines the checked call on this thread to `roots`, resolved: what a
+/// file names is then read only within them ([`leads`]). Until then the
+/// whole file system is. Each root's directory is opened once here and
+/// known by its device and inode too, so that a walk reaching it by another
+/// spelling than the root's (a firmlink, a bind mount, a name a volume
+/// folds) is within it. A file the person also reaches by a hard link, or
+/// through a bind mount below a root or a second mount of the same volume,
+/// cannot be known this way.
+pub fn confine(roots: &[PathBuf]) {
+    let ids: Vec<_> = roots
+        .iter()
+        .filter_map(|root| Some((open_io(root).ok()?.ident().ok()?, root.clone())))
+        .collect();
+    CHAIN.with(|chain| {
+        if let Some(chain) = chain.borrow_mut().as_mut() {
+            chain.roots = roots.to_vec();
+            chain.root_ids = ids;
+        }
+    });
+}
+
+/// The root whose directory `dir` is, by device and inode, whatever path it
+/// was reached by.
+fn root_of_dir(dir: &CheckedDir) -> Option<PathBuf> {
+    let id = dir.ident().ok()?;
+    CHAIN.with(|chain| {
+        let chain = chain.borrow();
+        let ids = &chain.as_ref()?.root_ids;
+        ids.iter()
+            .find(|(root, _)| *root == id)
+            .map(|(_, root)| root.clone())
+    })
+}
+
+/// Whether `path`, absolute and free of `..` and links, is a root of the
+/// checked call on this thread or lies below one: where its client may
+/// write. Nothing does outside [`checked`].
+pub fn within(path: &Path) -> bool {
+    any_root(|root| path.starts_with(root))
+}
+
+/// Whether anything lies outside the roots of the checked call on this
+/// thread: whether it was confined to roots other than `/`, the whole file
+/// system that a call not confined reads as within ([`confine`]).
+pub fn anything_outside() -> bool {
+    any_root(|root| root.parent().is_some())
+}
+
+fn any_root(matches: impl Fn(&Path) -> bool) -> bool {
+    CHAIN.with(|chain| {
+        chain
+            .borrow()
+            .as_ref()
+            .is_some_and(|chain| chain.roots.iter().any(|root| matches(root)))
+    })
+}
+
+/// The path a file's text gives, as a read through descriptors needs it:
+/// the same entry's, with no link nor `..` on the way. From a shell, `path`
+/// as it is.
+///
+/// In a checked call the way is walked one name at a time, through
+/// descriptors: a link is read and its target walked in its place. Where the
+/// call's client may have written the text (`theirs`), every name on the way
+/// must lie within the call's roots or above one. A text of the user's own
+/// may lead anywhere, until a name on the way lies within the roots, where a
+/// client may have made the link found there: it then leads only within them
+/// too. The first name that does not is not there, whatever is, and nothing
+/// below it is looked at. A root is its directory, known by its device and
+/// inode ([`confine`]), not by its spelling: a walk that reaches it by another
+/// (a firmlink, a bind mount, a name a volume folds) goes on spelled as the
+/// root, and so lies within it.
+///
+/// # Errors
+///
+/// `NotFound` where nothing is there, or it lies outside the roots;
+/// `InvalidFilename` for a path longer than [`MAX_PATH_BYTES`]; otherwise
+/// the read's. The error names no path.
+pub fn leads(path: &Path, mut theirs: bool) -> io::Result<PathBuf> {
+    if !is_checked() {
+        return Ok(path.to_owned());
+    }
+    let parts = |path: &Path| -> Vec<OsString> {
+        let parts = path.components().rev();
+        parts.map(|part| part.as_os_str().to_owned()).collect()
+    };
+    let path = if path.is_relative() {
+        // As it is read by path.
+        std::env::current_dir()?.join(path)
+    } else {
+        path.to_owned()
+    };
+    if path.as_os_str().len() > MAX_PATH_BYTES {
+        return Err(too_long());
+    }
+    let outside = || io::Error::from(io::ErrorKind::NotFound);
+    let (mut left, mut at, mut links) = (parts(&path), PathBuf::from("/"), 0);
+    while let Some(name) = left.pop() {
+        match name.as_bytes() {
+            b"/" => at = PathBuf::from("/"),
+            b"." => {}
+            b".." => {
+                at.pop();
+            }
+            _ => {
+                let dir = open_io(&at)?;
+                if let Some(root) = root_of_dir(&dir) {
+                    at = root;
+                    theirs |= within(&at);
+                }
+                let looked = dir.lookup(&name).and_then(|(kind, stored)| {
+                    let link = kind == Kind::Symlink;
+                    Ok((stored, link.then(|| dir.read_link(&name)).transpose()?))
+                });
+                let stored = match looked {
+                    Ok((_, Some(_))) if links == CheckedDir::LINK_LIMIT => return Err(outside()),
+                    Ok((_, Some(target))) => {
+                        links += 1;
+                        left.extend(parts(&target));
+                        continue;
+                    }
+                    Ok((stored, None)) => stored,
+                    Err(_) if theirs && !within(&at) => return Err(outside()),
+                    Err(e) => return Err(e),
+                };
+                at.push(stored);
+                theirs |= within(&at);
+                if theirs && !within(&at) && !any_root(|root| root.starts_with(&at)) {
+                    return Err(outside());
+                }
+            }
+        }
+    }
+    if theirs && !within(&at) {
+        return Err(outside());
+    }
+    Ok(at)
+}
+
+/// The refusal of a path longer than [`MAX_PATH_BYTES`]. Not `NotFound`: a
+/// file git needs that is not read fails its lookup, where an absent one
+/// would read as nothing there.
+fn too_long() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidFilename,
+        format!("a path past the {MAX_PATH_BYTES} bytes a checked read descends"),
+    )
+}
+
 /// The directory at `dir`, absolute, without `..` and at most
 /// [`MAX_PATH_BYTES`] long, opened with no link in any component: under
 /// [`checked`], from the nearest directory above it the call has opened,
 /// kept for the call's later reads; otherwise from `/`. `None` where a
 /// directory on the way is not there.
 fn open(dir: &Path) -> Result<Option<Rc<CheckedDir>>, Unread> {
-    let refused = |kind, why: String| Unread::Io {
-        at: dir.to_owned(),
-        source: io::Error::new(kind, why),
-    };
     if !dir.is_absolute() || dir.components().any(|c| c == Component::ParentDir) {
-        return Err(refused(
-            io::ErrorKind::InvalidInput,
-            "not an absolute path without ..".to_owned(),
-        ));
+        return Err(Unread::Io {
+            at: dir.to_owned(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not an absolute path without ..",
+            ),
+        });
     }
     if dir.as_os_str().len() > MAX_PATH_BYTES {
-        // Not `NotFound`: a file git needs that is not read fails its
-        // lookup, where an absent one would read as nothing there.
-        return Err(refused(
-            io::ErrorKind::InvalidFilename,
-            format!(
-                "a path of {} bytes, past the {MAX_PATH_BYTES} a checked read descends",
-                dir.as_os_str().len()
-            ),
-        ));
+        return Err(Unread::Io {
+            at: dir.to_owned(),
+            source: too_long(),
+        });
     }
     let interrupted = |at: &Path| Unread::Io {
         at: at.to_owned(),
@@ -346,8 +499,13 @@ fn keep(dir: Rc<CheckedDir>, key: Option<u64>) -> Rc<CheckedDir> {
     dir
 }
 
-/// Whether the checked call's cancel flag is set.
-fn cancelled() -> bool {
+/// Whether the checked call on this thread is stopped: cancelled, past its
+/// deadline, or its client gone. The MCP worker sets the flag only as it
+/// claims the call's stop, so the call's answer has gone or is not owed, and
+/// its verb can commit nothing more: what the verb finds after goes nowhere,
+/// and a verb that matches globs matches no more of them (P5-SEC-08). False
+/// from a shell.
+pub fn cancelled() -> bool {
     CHAIN.with(|chain| {
         chain
             .borrow()
@@ -365,7 +523,7 @@ fn open_io(dir: &Path) -> io::Result<Rc<CheckedDir>> {
         Ok(Some(dir)) => Ok(dir),
         Ok(None) => Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("{} is gone", dir.display()),
+            "a directory on the way is gone",
         )),
         Err(e) => Err(e.into_io()),
     }

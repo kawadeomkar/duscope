@@ -111,7 +111,8 @@ fn execute(mut cli: Cli, matches: &ArgMatches, capture: Option<&Capture>) -> u8 
     let source = ConfigSource::locate(cli.global.config.as_deref(), |name| std::env::var_os(name));
     let configured = Config::load(&source)
         .map_err(|e| config_failure(&e))
-        .and_then(|config| cli::apply_config(&mut cli, matches, &config));
+        .and_then(|config| cli::apply_config(&mut cli, matches, &config))
+        .map_err(|failure| verbs::mcp::unquoted(failure, verbs::mcp::CONFIGURATION));
     if let Err(failure) = configured {
         // Reported as the flags ask, without the file's own format.
         match Output::decide(&cli.output, treemap) {

@@ -5,8 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use globset::{Glob, GlobSet};
-
+use crate::glob::{Matcher, Set};
 use crate::{HeldRoot, IgnoreRules};
 
 /// Which attribute set a scan collects.
@@ -41,8 +40,9 @@ pub enum Counters {
 /// listing holds one of `markers` is a cache.
 #[derive(Debug, Clone)]
 pub struct CacheRule {
-    /// The directory name pattern.
-    pub name: Glob,
+    /// The directory name pattern, compiled
+    /// ([`glob::Matcher`](crate::glob::Matcher)).
+    pub name: Matcher,
     /// Marker files, any one of which confirms the match.
     pub markers: Vec<OsString>,
 }
@@ -72,8 +72,10 @@ pub struct WalkOptions {
     pub clones: bool,
     /// Paths to leave out (`--exclude`, `--exclude-from`), matched against
     /// each entry's path relative to the root, `/`-separated: a directory
-    /// that matches is listed but not entered, a file is left out.
-    pub excludes: GlobSet,
+    /// that matches is listed but not entered, a file is left out. Each
+    /// worker keeps the set's lazy DFA of its own
+    /// ([`glob::Set`](crate::glob::Set)).
+    pub excludes: Set,
     /// Gitignore-syntax patterns to leave out (`--ignore-from`), matched the
     /// same way.
     pub ignore: IgnoreRules,
@@ -85,7 +87,9 @@ pub struct WalkOptions {
     /// their identity, so a walk that reaches them by another path (a
     /// firmlink, a link it follows) skips them too.
     pub skip_containers: Option<PathBuf>,
-    /// Set to stop the walk. Workers poll it once per directory.
+    /// Set to stop the walk. Workers poll it before each directory, and
+    /// before each entry they match against the excludes, which then leave
+    /// it out unmatched.
     pub cancel: Arc<AtomicBool>,
     /// Read every directory with the fallback provider, `readdir` and
     /// `fstatat`, instead of this platform's own (`--provider fallback`, a
@@ -120,7 +124,7 @@ impl Default for WalkOptions {
             include_network: false,
             attrs: Attrs::Basic,
             clones: true,
-            excludes: GlobSet::empty(),
+            excludes: Set::empty(),
             ignore: IgnoreRules::default(),
             exclude_caches: Vec::new(),
             skip_containers: None,

@@ -608,3 +608,70 @@ fn p5_sec_07_low_limit_child_process() {
         );
     });
 }
+
+/// P5-SEC-08: a link a client made that names itself and one more name
+/// (`loop -> loop/loop`) adds a name each turn, so nothing but the link limit
+/// ends the walk of a path through it: it answers `NotFound` at once, well
+/// before the call is cancelled.
+#[test]
+fn p5_sec_08_a_link_loop_a_file_names_ends_at_the_link_limit() {
+    let env = TestEnv::new();
+    let root = env.tmp_dir().canonicalize().unwrap().join("served");
+    fs::create_dir_all(&root).unwrap();
+    symlink("loop/loop", root.join("loop")).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&cancel);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        stop.store(true, Ordering::Relaxed);
+    });
+    let found = checked_until(&cancel, || {
+        super::confine(std::slice::from_ref(&root));
+        super::leads(&root.join("loop/x"), true)
+    });
+    assert!(!cancel.load(Ordering::Relaxed), "it ran until cancelled");
+    let kind = found.map_err(|e| e.kind());
+    assert_eq!(kind, Err(std::io::ErrorKind::NotFound));
+}
+
+/// `dir` in the other spelling macOS gives it, below `/System/Volumes/Data`
+/// (a firmlink, which no `realpath` undoes), where that names the same
+/// directory; `None` elsewhere. Only the test's own directory is named so.
+fn firmlinked(dir: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let other = Path::new("/System/Volumes/Data").join(dir.strip_prefix("/").ok()?);
+    let (a, b) = (fs::metadata(dir).ok()?, fs::metadata(&other).ok()?);
+    ((a.dev(), a.ino()) == (b.dev(), b.ino())).then_some(other)
+}
+
+/// P5-SEC-08: a root is its directory, however a path reaches it. A walk of
+/// the user's own path that passes the root's directory by another spelling
+/// goes on as within the root, so a link a client made there leads nowhere
+/// out of the roots, and the user's own file is still read.
+#[test]
+fn p5_sec_08_a_root_reached_by_another_spelling_leads_only_within_it() {
+    let env = TestEnv::new();
+    let base = env.tmp_dir().canonicalize().unwrap();
+    let (root, out) = (base.join("served"), base.join("elsewhere"));
+    fs::create_dir_all(root.join("dot")).unwrap();
+    fs::create_dir_all(&out).unwrap();
+    fs::write(out.join("secret"), "f\n").unwrap();
+    fs::write(root.join("dot/mine"), "f\n").unwrap();
+    symlink(out.join("secret"), root.join("dot/theirs")).unwrap();
+    // A spelling of the root that no link makes: macOS's firmlink. Linux's
+    // bind mounts and case-folding directories need root, and are proved by
+    // hand.
+    let Some(other) = firmlinked(&root) else {
+        return;
+    };
+    checked(|| {
+        super::confine(std::slice::from_ref(&root));
+        for spelled in [&root, &other] {
+            let found = super::leads(&spelled.join("dot/theirs"), false);
+            let kind = found.map_err(|e| e.kind());
+            assert_eq!(kind, Err(std::io::ErrorKind::NotFound), "{spelled:?}");
+        }
+        let mine = super::leads(&other.join("dot/mine"), false).unwrap();
+        assert_eq!(mine, root.join("dot/mine"));
+    });
+}

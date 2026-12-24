@@ -2362,11 +2362,8 @@ fn p5_mcp_01_an_item_whose_folder_became_a_link_out_of_the_roots_is_refused() {
             .unwrap()
             .to_owned();
         assert!(
-            message.contains(&format!(
-                "resolves to {}",
-                moved.join("victim.bin").display()
-            )),
-            "{message}"
+            !message.contains(&base.join("elsewhere").display().to_string()),
+            "the message names nothing of where the item now is: {message}"
         );
         assert!(moved.join("victim.bin").exists());
     }

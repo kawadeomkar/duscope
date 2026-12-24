@@ -12,8 +12,9 @@ use duscope_core::index::{
 use duscope_core::query::{ArenaView, Dataless, TreeView};
 use duscope_core::rollup::roll_up;
 use duscope_testkit::TestEnv;
+use duscope_walk::glob::{Limits, Set};
 use duscope_walk::{Attrs, MemProvider, WalkOptions, walk_with};
-use globset::{Glob, GlobSetBuilder};
+use globset::Glob;
 
 fn meta(root: &Path, excluded_count: u64) -> ScanMeta {
     ScanMeta {
@@ -51,10 +52,9 @@ fn p5_walk_03_a_saved_scan_keeps_the_skipped_containers() {
         .file("drop/y", 4096)
         .dataless("Documents/cloud.pages", 1 << 20)
         .file("Documents/local.txt", 100);
-    let mut globs = GlobSetBuilder::new();
-    globs.add(Glob::new("drop").unwrap());
+    let drop = Glob::new("drop").unwrap();
     let opts = WalkOptions {
-        excludes: globs.build().unwrap(),
+        excludes: Set::new([&drop], Limits::Shell).unwrap(),
         skip_containers: Some(PathBuf::from("/u")),
         ..WalkOptions::default()
     };

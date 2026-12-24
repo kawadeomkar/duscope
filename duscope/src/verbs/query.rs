@@ -6,6 +6,7 @@
 use std::path::Path;
 
 use duscope_core::CoreError;
+use duscope_core::config::{CHECKED_CAP, CHECKED_GLOB_TEXT, CHECKED_GLOBS};
 use duscope_core::envelope::{
     ByTypeEntry, CacheEntry, Envelope, ProjectEntry, QueryBlock, SCHEMA_VERSION, StaleEntry, Tool,
     TopEntry, TreeEntry, Warning,
@@ -532,15 +533,34 @@ pub fn classes(file: Option<&Path>, label: &str) -> Result<Classes, Failure> {
     let Some(file) = file else {
         return Ok(Classes::vendored());
     };
-    let text = std::fs::read_to_string(file).map_err(|e| {
-        Failure::new(
-            Exit::Usage,
-            "usage",
-            format!("{label} {}: {e}", file.display()),
-        )
-    })?;
+    let what = if label.starts_with('[') {
+        format!("the file the configuration's {label} names")
+    } else {
+        format!("the file {label} names")
+    };
+    let refused = |message: String| {
+        let failure = Failure::new(Exit::Usage, "usage", message);
+        super::mcp::unquoted(failure, &what)
+    };
+    // In an MCP tool call through descriptors, a regular file of at most
+    // CHECKED_CAP bytes, where the configuration led (Config::load); from a
+    // shell by path.
+    let text = if duscope_core::live::is_checked() {
+        duscope_core::live::read_regular(file, CHECKED_CAP, true).and_then(|bytes| {
+            String::from_utf8(bytes).map_err(|_| {
+                // What read_to_string says.
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "stream did not contain valid UTF-8",
+                )
+            })
+        })
+    } else {
+        std::fs::read_to_string(file)
+    }
+    .map_err(|e| refused(format!("{label} {}: {e}", file.display())))?;
     let user = Classes::parse(&text, &file.display().to_string())
-        .map_err(|e| Failure::new(Exit::Usage, "usage", format!("{label} {e}")))?;
+        .map_err(|e| refused(format!("{label} {e}")))?;
     Ok(Classes::vendored().merged(user))
 }
 
@@ -903,7 +923,7 @@ fn prepare(
     }
     let now = scan::now(walk)?;
     let (filters, tz_unavailable) = match args {
-        Some(args) => filters(args, now, depth, owns)?,
+        Some(args) => glob_budget(args).and_then(|()| filters(args, now, depth, owns))?,
         None => (Filters::default(), false),
     };
     if filters.needs_full() && !source.view().full_attrs() {
@@ -966,6 +986,46 @@ fn limit(args: Option<&QueryArgs>, output: &Output) -> Result<Option<usize>, Fai
 fn regex_mistake(text: &str) -> &str {
     let last = text.rsplit('\n').next().unwrap_or(text);
     last.strip_prefix("error: ").unwrap_or(last)
+}
+
+/// A tool call's own globs, counted before any is compiled: at most
+/// [`CHECKED_GLOBS`] of them and [`CHECKED_GLOB_TEXT`] bytes, `--glob` and
+/// `--exclude` together. What they hold while they are parsed grows with
+/// their number, about 5 KiB a glob however short, and with their text, as
+/// does the time matching them takes (P5-SEC-08). The tools' schemas refuse
+/// more than 1,024 in one argument before they become arguments. From a
+/// shell nothing is counted.
+fn glob_budget(args: &QueryArgs) -> Result<(), Failure> {
+    let globs = args.glob.len() + args.exclude.len();
+    if globs > CHECKED_GLOBS && duscope_core::live::is_checked() {
+        return Err(Failure::new(
+            Exit::Usage,
+            "usage",
+            format!(
+                "--glob and --exclude hold {globs} globs together, more than the \
+                 {CHECKED_GLOBS} an MCP tool call compiles"
+            ),
+        )
+        .hint("Send fewer globs in exclude and glob"));
+    }
+    let text = args
+        .glob
+        .iter()
+        .chain(&args.exclude)
+        .map(String::len)
+        .sum::<usize>();
+    if text > CHECKED_GLOB_TEXT && duscope_core::live::is_checked() {
+        return Err(Failure::new(
+            Exit::Usage,
+            "usage",
+            format!(
+                "--glob and --exclude hold {text} bytes of globs together, more than the \
+                 {CHECKED_GLOB_TEXT} an MCP tool call compiles"
+            ),
+        )
+        .hint("Send fewer or shorter globs in exclude and glob"));
+    }
+    Ok(())
 }
 
 /// The shared filters the flags ask for, with each as given; and whether

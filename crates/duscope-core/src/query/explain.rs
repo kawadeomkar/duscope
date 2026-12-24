@@ -727,20 +727,35 @@ impl Shared {
 /// Whether the directory at `dir` holds an entry `name` that is not a
 /// directory, as a scan would list it: a symbolic link counts and is not
 /// followed. For an MCP tool call, read through descriptors
-/// ([`crate::live::holds_file`]).
+/// ([`crate::live::holds_file`]), and only where `asks` lets it.
 pub fn fs_holds_file(dir: &Path, name: &str) -> bool {
-    crate::live::holds_file(dir, name)
+    asks(dir, name) && crate::live::holds_file(dir, name)
 }
 
 /// Whether the directory at `dir` holds a file named `marker`, read from
 /// the index where the scan holds `dir`, from the filesystem above its
-/// root.
+/// root. For an MCP tool call, only where `asks` lets it, whichever
+/// answers.
 pub fn holds_file(index: &Index, dir: &Path, marker: &str) -> bool {
+    if !asks(dir, marker) {
+        return false;
+    }
     match crate::resolve::resolve_in_index(index, dir) {
         Some(_) => crate::resolve::resolve_in_index(index, &dir.join(marker))
             .is_some_and(|id| !index.node(id).is_dir()),
         None => fs_holds_file(dir, marker),
     }
+}
+
+/// Whether a marker lookup asks `dir` whether it holds `name`. In an MCP
+/// tool call a directory outside the roots is asked only for a vendored
+/// rule's marker. A client that writes within the roots may have written the
+/// rules that name any other (a configuration there, or a table there that
+/// the person's own configuration names), and would learn which names lie
+/// in the directories above the roots, the home itself under a root below
+/// it. A saved scan whose root lies above the roots is asked as the tree is.
+fn asks(dir: &Path, name: &str) -> bool {
+    !crate::live::is_checked() || crate::live::within(dir) || Caches::vendored_marker(name)
 }
 
 /// The cache facts of the directory at `path`: the command that regenerates

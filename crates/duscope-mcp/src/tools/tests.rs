@@ -529,3 +529,55 @@ fn p5_sec_05_the_largest_real_requests_fit_in_a_message() {
     let query = line("duscope_query", json!({"sql": sql, "scan_id": "latest"}));
     assert!(query < limit, "duscope_query: {query} bytes of {limit}");
 }
+
+/// What a tool answers a cursor that pages `scan`, and how many saved scans
+/// it opened for that.
+fn paged(env: &TestEnv, scan: &str) -> (Option<&'static str>, usize) {
+    let cursor = Cursor {
+        scan: scan.to_owned(),
+        after: duscope_core::query::cursor::After {
+            value: 0,
+            id: 0,
+            seen: 0,
+        },
+        filters: "0".repeat(16),
+    };
+    let arguments = json!({"cursor": cursor.encode()});
+    let context = Context {
+        roots: &Roots::new([env.work_dir()]).unwrap(),
+        index_dir: &env.index_dir(),
+    };
+    let before = crate::roots::hook::opened();
+    let refusal = paged_scan(arguments.as_object().unwrap(), &context).err();
+    let opened = crate::roots::hook::opened() - before;
+    (refusal.map(|refusal| refusal.code), opened)
+}
+
+#[test]
+fn p5_sec_08_a_cursor_opens_no_saved_scan_unless_it_gives_a_whole_id() {
+    let env = TestEnv::new();
+    let scans = env.index_dir().join("scans");
+    std::fs::create_dir_all(&scans).unwrap();
+    std::fs::write(scans.join("0123456789ab.db"), b"a scan the roots hide").unwrap();
+    for scan in [
+        "0123",
+        "0123456789a",
+        "0123456789abc",
+        "0123456789AB",
+        "latest",
+        "",
+    ] {
+        assert_eq!(paged(&env, scan), (Some("invalid_cursor"), 0), "{scan:?}");
+    }
+    assert_eq!(paged(&env, "0123456789ab"), (Some("invalid_cursor"), 1));
+}
+
+#[test]
+fn p5_sec_08_a_cursor_does_not_hide_an_index_directory_that_is_not_trusted() {
+    let env = TestEnv::new();
+    std::fs::create_dir_all(env.index_dir()).unwrap();
+    std::os::unix::fs::symlink(env.work_dir(), env.index_dir().join("scans")).unwrap();
+    assert_eq!(paged(&env, "0123456789ab"), (Some("untrusted_index"), 0));
+    // One refused unread says nothing of that directory.
+    assert_eq!(paged(&env, "0123"), (Some("invalid_cursor"), 0));
+}

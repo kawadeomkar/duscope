@@ -1115,3 +1115,161 @@ fn p5_cli_01_rows_under_a_non_utf8_directory_carry_path_raw() {
     let json = serde_json::to_value(&page.entries[0].largest[1]).unwrap();
     assert!(json.get("path_raw").is_none(), "{json}");
 }
+
+/// P5-SEC-08: a tool call stopped (cancelled, past its deadline, or its
+/// client gone) matches no more of its globs, whose answer has gone:
+/// `--glob` keeps no row, and `--exclude` leaves out every path. A call
+/// still running, or a shell, matches them.
+#[test]
+fn p5_sec_08_a_stopped_call_matches_no_more_of_its_globs() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let tree = home();
+    let (arena, rollup) = scan(&tree);
+    let view = view(&arena, &rollup, &tree);
+    let last = view.node(0).last_id;
+    let mov = (0..=last)
+        .find(|&id| view.name(id).as_ref() == b"a.mov")
+        .map(|id| view.node(id))
+        .unwrap();
+    let glob = Filters {
+        glob: Some(globs(["*.mov"]).unwrap()),
+        ..Filters::default()
+    };
+    let exclude = Filters {
+        exclude: Some(globs(["*.txt"]).unwrap()),
+        ..Filters::default()
+    };
+    let answers = || {
+        (
+            glob.keeps(&view, &mov, SizeKind::Allocated),
+            exclude.excludes(&view, &mov),
+        )
+    };
+    assert_eq!(answers(), (true, false));
+    let running = Arc::new(AtomicBool::new(false));
+    assert_eq!(crate::live::checked_until(&running, answers), (true, false));
+    let stopped = Arc::new(AtomicBool::new(true));
+    assert_eq!(crate::live::checked_until(&stopped, answers), (false, true));
+}
+
+/// A tree with paths past what a tool call may name: `f.mov` at the
+/// bottom of 25 directories of 200-byte names (5,031 bytes), `h.mov` in
+/// `x.dir` below 21 of them (`x.dir` itself 4,225 bytes), and `near/g.mov`.
+/// The nodes `f.mov`, `g.mov` and `h.mov`, in that order.
+fn past_a_calls_paths() -> (MemProvider, [&'static [u8]; 3]) {
+    let mut tree = MemProvider::new("/home");
+    let deep = |levels: usize| vec!["d".repeat(200); levels].join("/");
+    tree.file(format!("{}/f.mov", deep(25)), MIB)
+        .file(format!("{}/x.dir/h.mov", deep(21)), MIB)
+        .file("near/g.mov", MIB);
+    (tree, [b"f.mov", b"g.mov", b"h.mov"])
+}
+
+/// P5-SEC-08: in a tool call `--glob` and `--exclude` match no path longer
+/// than a call may name (4,096 bytes), whose one match could take minutes
+/// past the call's stop, whatever the globs: under `--glob` its row is left
+/// out, under `--exclude` it is kept unless a directory above it within
+/// that length is excluded. From a shell every path is matched.
+#[test]
+fn p5_sec_08_a_call_matches_no_path_longer_than_it_may_name() {
+    let (tree, names) = past_a_calls_paths();
+    let (arena, rollup) = scan(&tree);
+    let view = view(&arena, &rollup, &tree);
+    let nodes = names.map(|name| {
+        (0..view.len())
+            .find(|&id| &*view.name(id) == name)
+            .map(|id| view.node(id))
+            .unwrap()
+    });
+    let [far, near, below] = &nodes;
+    assert!(view.path(far.id).len() > crate::live::MAX_PATH_BYTES);
+    assert!(view.path(below.id).len() > crate::live::MAX_PATH_BYTES);
+    assert!(view.path(near.id).len() <= crate::live::MAX_PATH_BYTES);
+    // For each node: kept under `--glob` of `?.mov` (a regex) and of `*.mov`
+    // (matched by its extension), left out by `--exclude` of each, and by
+    // `--exclude` of `d*` (every directory above `f.mov` and `h.mov`) and of
+    // `?.dir` (`x.dir` alone, past the length).
+    let answers = || {
+        let glob = |pattern: &str| Filters {
+            glob: Some(globs([pattern]).unwrap()),
+            ..Filters::default()
+        };
+        let exclude = |pattern: &str| Filters {
+            exclude: Some(globs([pattern]).unwrap()),
+            ..Filters::default()
+        };
+        let keeping = [glob("?.mov"), glob("*.mov")];
+        let leaving = ["?.mov", "*.mov", "d*", "?.dir"].map(exclude);
+        nodes.each_ref().map(|node| {
+            let kept = keeping
+                .each_ref()
+                .map(|f| f.keeps(&view, node, SizeKind::Allocated));
+            let left_out = leaving.each_ref().map(|f| f.excludes(&view, node));
+            (kept, left_out)
+        })
+    };
+    assert_eq!(
+        answers(),
+        [
+            ([true, true], [true, true, true, false]),
+            ([true, true], [true, true, false, false]),
+            ([true, true], [true, true, true, true]),
+        ]
+    );
+    assert_eq!(
+        crate::live::checked(answers),
+        [
+            ([false, false], [false, false, true, false]),
+            ([true, true], [true, true, false, false]),
+            ([false, false], [false, false, true, false]),
+        ]
+    );
+}
+
+/// P5-SEC-08: a stopped tool call builds no more paths, each a name a
+/// level: over a chain 8,192 levels deep with a file in each, the rows left
+/// after the stop took 18 s with no costly glob. `--glob` keeps no row and
+/// `--exclude` leaves out every one, their paths unbuilt.
+#[test]
+fn p5_sec_08_a_stopped_call_builds_no_more_paths() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let (tree, [far, ..]) = past_a_calls_paths();
+    let (arena, rollup) = scan(&tree);
+    let view = view(&arena, &rollup, &tree);
+    let far = (0..view.len())
+        .find(|&id| &*view.name(id) == far)
+        .map(|id| view.node(id))
+        .unwrap();
+    // The answers of `--glob` and `--exclude` of `zzz`, and the names each
+    // read to build a path.
+    let answers = || {
+        let glob = Filters {
+            glob: Some(globs(["zzz"]).unwrap()),
+            ..Filters::default()
+        };
+        let exclude = Filters {
+            exclude: Some(globs(["zzz"]).unwrap()),
+            ..Filters::default()
+        };
+        let before = PATH_NAMES.get();
+        let kept = glob.keeps(&view, &far, SizeKind::Allocated);
+        let read = PATH_NAMES.get();
+        let excluded = exclude.excludes(&view, &far);
+        let after = PATH_NAMES.get();
+        ((kept, read - before), (excluded, after - read))
+    };
+    let running = Arc::new(AtomicBool::new(false));
+    assert_eq!(
+        crate::live::checked_until(&running, answers),
+        ((false, 26), (false, 26))
+    );
+    let stopped = Arc::new(AtomicBool::new(true));
+    assert_eq!(
+        crate::live::checked_until(&stopped, answers),
+        ((false, 0), (true, 0))
+    );
+}

@@ -64,10 +64,10 @@ fn p3_mcp_03_roots_refuse_a_link_that_leads_out() {
     let roots = tree.roots();
     let refusal = refused(roots.bound_path(&tree.path("root/outside_link/secret"), None));
     assert!(
-        refusal
+        !refusal
             .message
-            .contains(&tree.path("elsewhere/secret").display().to_string()),
-        "the message names where the link leads: {refusal}"
+            .contains(&tree.path("elsewhere").display().to_string()),
+        "the message names nothing of where the link leads: {refusal}"
     );
     refused(roots.bound_path(&tree.path("root/outside_link"), None));
     // A link that stays inside resolves to its target.
@@ -252,11 +252,10 @@ fn p5_mcp_01_an_item_whose_folder_became_a_link_out_of_the_roots_is_refused() {
     let refusal = roots.bound_item(&item).expect_err("the item lies outside");
     assert_eq!(refusal.code, "refused_path", "{refusal}");
     assert!(
-        refusal.message.contains(&format!(
-            "resolves to {}",
-            tree.path("elsewhere/inside/file").display()
-        )),
-        "{refusal}"
+        !refusal
+            .message
+            .contains(&tree.path("elsewhere").display().to_string()),
+        "the message names nothing of where the item now is: {refusal}"
     );
     // The link itself lies inside, and is judged there.
     assert_eq!(roots.bound_item(&tree.path("root/inside")), Ok(()));
@@ -445,4 +444,810 @@ fn p5_sec_07_a_path_that_resolves_outside_is_refused_as_outside_whatever_its_len
         "{refused}"
     );
     assert!(!refused.message.contains("bytes, past"), "{refused}");
+}
+
+// P5-SEC-08: a refusal says nothing the file system told the server about
+// the outside: not what a path resolves to, not its stored spelling, not
+// where a link leads, and not whether anything is there.
+
+/// The one refusal of a path outside the roots: `sent`, as the client sent
+/// it, and nothing else.
+fn outside(sent: &Path) -> Refusal {
+    Refusal {
+        code: "refused_path",
+        message: format!("{} is outside the roots", sent.display()),
+        hint: "Name a path under one of the roots, or start duscope mcp with its directory in \
+               --roots, spelled as the path spells it"
+            .to_owned(),
+    }
+}
+
+/// Asserts that `roots` refuse `sent` as a path and as a handle's item with
+/// [`outside`] alone, and that no part of the refusal names `marks`.
+fn refused_as_sent(roots: &Roots, sent: &Path, marks: &[&str]) {
+    for refusal in [
+        roots.bound_path(sent, None).map(|_| ()),
+        roots.bound_item(sent),
+    ] {
+        let refusal = refusal.expect_err(&sent.display().to_string());
+        assert_eq!(refusal, outside(sent));
+        let shown = refusal.to_string().replace(&sent.display().to_string(), "");
+        for mark in marks {
+            assert!(!shown.contains(mark), "{mark}: {refusal}");
+        }
+    }
+}
+
+/// Whether names in `dir` are compared without case: macOS's default
+/// volume.
+fn folds_case(dir: &Path) -> bool {
+    fs::write(dir.join("Folds"), b"").unwrap();
+    let folds = dir.join("FOLDS").exists();
+    fs::remove_file(dir.join("Folds")).unwrap();
+    folds
+}
+
+#[test]
+fn p5_sec_08_an_outside_path_in_another_case_is_refused_as_sent() {
+    let tree = Tree::new();
+    if !folds_case(&tree.base) {
+        eprintln!("skipped: this volume compares names with their case");
+        return;
+    }
+    let roots = tree.roots();
+    let base = &tree.base;
+    // The stored spelling of what exists outside never comes back, nor
+    // where the link inside the root leads.
+    for sent in [
+        base.join("ELSEWHERE/SECRET"),
+        base.join("ELSEWHERE/NO-SUCH-FILE"),
+        base.join("Elsewhere"),
+        base.join("root/OUTSIDE_LINK/SECRET"),
+        base.join("root/OUTSIDE_LINK/NO-SUCH-FILE"),
+    ] {
+        refused_as_sent(&roots, &sent, &["elsewhere", "secret"]);
+    }
+}
+
+#[test]
+fn p5_sec_08_an_outside_path_is_refused_alike_whether_it_exists_or_not() {
+    let tree = Tree::new();
+    let roots = tree.roots();
+    for (there, not_there) in [
+        ("elsewhere/secret", "elsewhere/gone"),
+        ("elsewhere", "nowhere/at/all"),
+        ("root/outside_link/secret", "root/outside_link/gone/deeper"),
+        ("rootish", "rootish/gone"),
+    ] {
+        refused_as_sent(&roots, &tree.path(there), &["resolves"]);
+        refused_as_sent(&roots, &tree.path(not_there), &["resolves"]);
+    }
+}
+
+#[test]
+fn p5_sec_08_a_link_out_of_the_roots_is_refused_alike_whether_its_target_exists_or_not() {
+    let tree = Tree::new();
+    let roots = tree.roots();
+    let probe = tree.path("root/probe");
+    let elsewhere = tree.path("elsewhere");
+    // Where `root/probe` leads: what exists outside, then what does not,
+    // named absolute, relative, past a part that does not exist, and
+    // through another link inside the root that leads nowhere.
+    let targets: [PathBuf; 7] = [
+        elsewhere.join("secret"),
+        elsewhere.clone(),
+        elsewhere.join("nothing"),
+        tree.path("nowhere/at/all"),
+        PathBuf::from("../elsewhere/nothing"),
+        PathBuf::from("missing/../../elsewhere/nothing"),
+        PathBuf::from("hop"),
+    ];
+    symlink(elsewhere.join("nothing"), tree.path("root/hop")).unwrap();
+    for target in &targets {
+        let _ = fs::remove_file(&probe);
+        symlink(target, &probe).unwrap();
+        let marks = ["elsewhere", "nowhere", "resolves"];
+        assert_eq!(
+            roots.bound_path(&probe, None),
+            Err(outside(&probe)),
+            "{}",
+            target.display()
+        );
+        refused_as_sent(&roots, &probe.join("x"), &marks);
+        refused_as_sent(&roots, &probe.join("x/y"), &marks);
+        // The link itself lies inside, and a handle's item is judged where
+        // it lies.
+        assert_eq!(roots.bound_item(&probe), Ok(()), "{}", target.display());
+    }
+}
+
+#[test]
+fn p5_sec_08_a_link_that_leads_nowhere_inside_the_roots_is_read_as_written() {
+    let tree = Tree::new();
+    let roots = tree.roots();
+    let root = tree.path("root");
+    symlink(root.join("inside/gone"), root.join("dangling")).unwrap();
+    symlink("inside/gone/deeper", root.join("relative")).unwrap();
+    symlink("loop", root.join("loop")).unwrap();
+    symlink("ping", root.join("pong")).unwrap();
+    symlink("pong", root.join("ping")).unwrap();
+    for name in ["dangling", "relative", "loop", "ping"] {
+        for path in [root.join(name), root.join(name).join("x")] {
+            assert_eq!(roots.bound_path(&path, None), Ok(path.clone()));
+            assert_eq!(roots.bound_item(&path), Ok(()));
+        }
+    }
+}
+
+#[test]
+fn p5_sec_08_an_outside_link_is_refused_without_its_target() {
+    let tree = Tree::new();
+    let roots = tree.roots();
+    let elsewhere = tree.path("elsewhere");
+    symlink(tree.path("rootish"), elsewhere.join("away")).unwrap();
+    symlink(tree.path("rootish/deep/nothing"), elsewhere.join("astray")).unwrap();
+    for sent in [
+        elsewhere.join("away"),
+        elsewhere.join("away/x"),
+        elsewhere.join("astray"),
+        elsewhere.join("astray/x"),
+    ] {
+        refused_as_sent(&roots, &sent, &["rootish", "resolves"]);
+    }
+    // One that leads into a root lies outside, and is refused where it
+    // lies, as the directory it is in would be.
+    symlink(tree.path("root/inside"), elsewhere.join("in")).unwrap();
+    refused_as_sent(&roots, &elsewhere.join("in/file"), &["inside", "resolves"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn p5_sec_08_linux_a_refusal_of_a_proc_link_names_only_the_path_sent() {
+    use std::os::fd::AsRawFd;
+    let tree = Tree::new();
+    let roots = tree.roots();
+    // The working directory and an open file of a process of the user's,
+    // here this one, each outside the roots.
+    let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+    assert!(roots.root_of(&cwd).is_none(), "{}", cwd.display());
+    let open = fs::File::open(tree.path("elsewhere/secret")).unwrap();
+    let pid = std::process::id();
+    let fd = open.as_raw_fd();
+    let cwd_shown = cwd.display().to_string();
+    let marks = [cwd_shown.as_str(), "elsewhere", "secret", "resolves"];
+    for sent in [
+        PathBuf::from("/proc/self/cwd"),
+        PathBuf::from("/proc/self/cwd/x"),
+        PathBuf::from(format!("/proc/{pid}/cwd")),
+        PathBuf::from(format!("/proc/{pid}/cwd/x")),
+        PathBuf::from(format!("/proc/self/fd/{fd}")),
+        PathBuf::from(format!("/proc/{pid}/fd/{fd}")),
+    ] {
+        refused_as_sent(&roots, &sent, &marks);
+    }
+    drop(open);
+}
+
+// P5-SEC-08: a path is walked part by part, through
+// descriptors, and refused at the first part that lies neither under a
+// root, nor above one, nor on the way to one as it was given, before
+// anything below that part is looked at.
+
+/// A tree: the root `root/inside`, and outside the roots
+/// `out/dir/a/b`, `out/file`, and `out/lnk`, a link to `out/dir/a/b`.
+struct Verified {
+    _env: TestEnv,
+    base: PathBuf,
+    root: PathBuf,
+    out: PathBuf,
+}
+
+fn out_tree() -> Verified {
+    let env = TestEnv::new();
+    let base = env.work_dir().canonicalize().unwrap();
+    fs::create_dir_all(base.join("root/inside")).unwrap();
+    fs::create_dir_all(base.join("out/dir/a/b")).unwrap();
+    fs::write(base.join("out/file"), b"").unwrap();
+    symlink(base.join("out/dir/a/b"), base.join("out/lnk")).unwrap();
+    Verified {
+        _env: env,
+        root: base.join("root"),
+        out: base.join("out"),
+        base,
+    }
+}
+
+/// What a client reads of `link`: as a path, below it, and as the folder of
+/// a handle's item.
+fn answers(roots: &Roots, link: &Path) -> String {
+    let below = link.join("x");
+    format!(
+        "{:?} {:?} {:?}",
+        roots.bound_path(link, None),
+        roots.bound_path(&below, None),
+        roots.bound_item(&below)
+    )
+}
+
+/// `link`, made again to lead to `target`.
+fn relink(target: &Path, link: &Path) {
+    let _ = fs::remove_file(link);
+    symlink(target, link).unwrap();
+}
+
+/// A chain of `n` links in `dir`, `c1` to `cn`, each to the next by a
+/// relative name and the last to `target`: `c1`.
+fn chain(dir: &Path, n: usize, target: &Path) -> PathBuf {
+    for i in 1..n {
+        relink(
+            Path::new(&format!("c{}", i + 1)),
+            &dir.join(format!("c{i}")),
+        );
+    }
+    relink(target, &dir.join(format!("c{n}")));
+    dir.join("c1")
+}
+
+#[test]
+fn p5_sec_08_a_link_that_passes_outside_and_comes_back_is_answered_alike() {
+    let t = out_tree();
+    let roots = Roots::new([&t.root]).unwrap();
+    let probe = t.root.join("probe");
+    let back = "../".repeat(40)
+        + t.root
+            .join("inside")
+            .strip_prefix("/")
+            .unwrap()
+            .to_str()
+            .unwrap();
+    let of = |name: &str| {
+        relink(&t.out.join(name).join(&back), &probe);
+        answers(&roots, &probe)
+    };
+    let gone = of("gone");
+    for name in [
+        "dir",
+        "dir/a",
+        "dir/gone",
+        "lnk",
+        "lnk/../../a",
+        "lnk/../../gone",
+    ] {
+        assert_eq!(of(name), gone, "{name}");
+    }
+    // And that answer is the refusal of the path as sent.
+    refused_as_sent(&roots, &probe.join("x"), &[]);
+    assert_eq!(roots.bound_path(&probe, None), Err(outside(&probe)));
+}
+
+#[test]
+fn p5_sec_08_a_chain_of_links_out_is_answered_alike_whatever_its_length() {
+    let t = out_tree();
+    let roots = Roots::new([&t.root]).unwrap();
+    for n in [1, 2, 31, 32, 33, 39, 40, 41, 42, 60, 73, 74, 81, 90] {
+        let of = |name: &str| answers(&roots, &chain(&t.root, n, &t.out.join(name)));
+        assert_eq!(of("dir"), of("gone"), "{n} links");
+    }
+}
+
+#[test]
+fn p5_sec_08_a_target_that_passes_the_path_limit_once_joined_is_answered_alike() {
+    let t = out_tree();
+    let roots = Roots::new([&t.root]).unwrap();
+    symlink(t.out.join("dir"), t.root.join("away")).unwrap();
+    let probe = t.root.join("probe");
+    // The longest target a link may hold.
+    let max = if symlink("a".repeat(1100), t.base.join("long")).is_ok() {
+        4095
+    } else {
+        1023
+    };
+    let of = |name: &str| {
+        let end = format!("away/../{name}");
+        let padded = "inside/../".repeat((max - 8 - end.len()) / 10) + &end;
+        relink(Path::new(&padded), &probe);
+        answers(&roots, &probe)
+    };
+    assert_eq!(of("file"), of("gone"));
+}
+
+#[test]
+fn p5_sec_08_past_the_link_limit_a_path_is_read_as_written() {
+    let t = out_tree();
+    let roots = Roots::new([&t.root]).unwrap();
+    let limit = duscope_walk::CheckedDir::LINK_LIMIT;
+    // As many links as the system follows, the last leading out: refused
+    // there, as the system would reach it.
+    let first = chain(&t.root, limit, &t.out.join("dir"));
+    assert!(first.is_dir(), "the system follows {limit} links");
+    refused_as_sent(&roots, &first.join("x"), &[]);
+    assert_eq!(roots.bound_path(&first, None), Err(outside(&first)));
+    // One more, which the system does not follow: the path as written,
+    // whatever the last link leads to.
+    for target in [t.out.join("dir"), t.out.join("gone"), t.root.join("inside")] {
+        let first = chain(&t.root, limit + 1, &target);
+        assert!(!first.is_dir(), "the system follows no more than {limit}");
+        for sent in [first.clone(), first.join("x")] {
+            assert_eq!(roots.bound_path(&sent, None), Ok(sent.clone()));
+            assert_eq!(roots.bound_item(&sent), Ok(()));
+        }
+    }
+}
+
+/// The device and inode of `path`, not following a link, as
+/// [`CheckedDir::ident`] gives them.
+fn ident(path: &Path) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path).unwrap();
+    (meta.dev(), meta.ino())
+}
+
+/// The directories a walk under `roots` may look in, by device and inode:
+/// each one under a root or a root, each above one, and each of `ways`.
+fn admitted(roots: &[PathBuf], ways: &[PathBuf]) -> std::collections::HashSet<(u64, u64)> {
+    let mut admitted = std::collections::HashSet::new();
+    for root in roots {
+        admitted.extend(root.ancestors().skip(1).map(ident));
+        let mut dirs = vec![root.clone()];
+        while let Some(dir) = dirs.pop() {
+            admitted.insert(ident(&dir));
+            for entry in fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    dirs.push(entry.path());
+                }
+            }
+        }
+    }
+    admitted.extend(ways.iter().map(|way| ident(way)));
+    admitted
+}
+
+/// A look the walk made: the directory it looked in, by device and inode
+/// and by the path it was opened at, and the name it looked at.
+type Look = ((u64, u64), PathBuf, std::ffi::OsString);
+
+/// The looks the walk makes while `f` runs.
+fn looks(f: impl FnOnce()) -> Vec<Look> {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let seen: Rc<RefCell<Vec<Look>>> = Rc::default();
+    let record = Rc::clone(&seen);
+    let guard = hook::on_look(move |dir, name| {
+        let look = (dir.ident().unwrap(), dir.path().to_owned(), name.to_owned());
+        record.borrow_mut().push(look);
+    });
+    f();
+    drop(guard);
+    seen.take()
+}
+
+#[test]
+fn p5_sec_08_every_look_is_at_a_name_in_a_directory_the_roots_admit() {
+    let t = out_tree();
+    let limit = duscope_walk::CheckedDir::LINK_LIMIT;
+    // The root, and the same root given through a link in a directory
+    // neither above it nor under it.
+    fs::create_dir_all(t.base.join("home/u")).unwrap();
+    symlink(&t.root, t.base.join("home/u/proj")).unwrap();
+    let walked = std::cell::Cell::new(0);
+    let ways = [t.base.join("home"), t.base.join("home/u")];
+    for (roots, ways) in [
+        (Roots::new([&t.root]).unwrap(), &[][..]),
+        (Roots::new([t.base.join("home/u/proj")]).unwrap(), &ways[..]),
+    ] {
+        let admitted = admitted(std::slice::from_ref(&t.root), ways);
+        let probe = t.root.join("probe");
+        let mut sent: Vec<PathBuf> = Vec::new();
+        let mut call = |path: PathBuf| {
+            let seen = looks(|| {
+                let _ = roots.bound_path(&path, None);
+                let _ = roots.bound_item(&path);
+                let _ = roots.bound_path(&path.join("x/y"), None);
+                let _ = roots.bound_item(&path.join("x/y"));
+            });
+            walked.set(walked.get() + seen.len());
+            for (dir, at, name) in seen {
+                assert!(
+                    admitted.contains(&dir),
+                    "{}: a look at {name:?} in {}",
+                    path.display(),
+                    at.display()
+                );
+            }
+            sent.push(path);
+        };
+        // Paths outside, named directly, in another case, and through
+        // links outside, in it and in a directory above it.
+        for path in [
+            "out/dir/a/b",
+            "out/gone",
+            "OUT/DIR",
+            "out/lnk/c",
+            "home/u/other",
+        ] {
+            call(t.base.join(path));
+        }
+        relink(&t.out.join("dir"), &t.base.join("up"));
+        call(t.base.join("up/a"));
+        // A link in the root that passes outside and comes back.
+        let back = "../".repeat(40)
+            + t.root
+                .join("inside")
+                .strip_prefix("/")
+                .unwrap()
+                .to_str()
+                .unwrap();
+        for name in ["dir", "dir/a", "gone", "lnk/../../a"] {
+            relink(&t.out.join(name).join(&back), &probe);
+            call(probe.clone());
+        }
+        // Chains up to the limit and past it, and a padded target.
+        for n in [1, limit, limit + 1, limit + 10] {
+            call(chain(&t.root, n, &t.out.join("dir/a")));
+        }
+        relink(
+            Path::new(&("inside/../".repeat(90) + "../out/dir/a")),
+            &probe,
+        );
+        call(probe.clone());
+        // A link in the root to a deep path outside, and to one through
+        // a link there.
+        relink(&t.out.join("dir/a/b/c/d/e"), &probe);
+        call(probe.clone());
+        relink(&t.out.join("lnk/../../a/b"), &probe);
+        call(probe.clone());
+        assert!(sent.len() > 10);
+    }
+    assert!(walked.get() > 100, "{} looks", walked.get());
+}
+
+/// A call a client makes, named, and its answer.
+type Call<'a> = (&'static str, Box<dyn Fn() -> String + 'a>);
+
+#[test]
+fn p5_sec_08_a_directory_swapped_for_a_link_out_mid_walk_is_read_where_it_was() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let t = out_tree();
+    let roots = Roots::new([&t.root]).unwrap();
+    let d = t.root.join("d");
+    let moved = t.root.join("d-moved");
+    fs::create_dir(&d).unwrap();
+    fs::create_dir(t.out.join("dir/present")).unwrap();
+    let probe = t.root.join("probe");
+    // `root/probe -> d/N/../../inside`. Just as the walk is to look at `N`
+    // in `root/d`, `root/d` is swapped for a link to `out/dir`, where
+    // `present` is and `missing` is not.
+    let answer = |name: &'static str, call: &dyn Fn() -> String| {
+        if fs::symlink_metadata(&moved).is_ok() {
+            fs::remove_file(&d).unwrap();
+            fs::rename(&moved, &d).unwrap();
+        }
+        relink(Path::new(&format!("d/{name}/../../inside")), &probe);
+        let swapped = Rc::new(Cell::new(false));
+        let guard = {
+            let (swapped, d, moved, out) = (
+                Rc::clone(&swapped),
+                d.clone(),
+                moved.clone(),
+                t.out.join("dir"),
+            );
+            hook::on_look(move |_, looked| {
+                if looked == name && !swapped.get() {
+                    swapped.set(true);
+                    fs::rename(&d, &moved).unwrap();
+                    symlink(&out, &d).unwrap();
+                }
+            })
+        };
+        let answer = call();
+        drop(guard);
+        assert!(swapped.get(), "{name}: the walk looked at it");
+        answer
+    };
+    let calls: [Call<'_>; 3] = [
+        (
+            "path",
+            Box::new(|| format!("{:?}", roots.bound_path(&probe, None))),
+        ),
+        (
+            "below",
+            Box::new(|| format!("{:?}", roots.bound_path(&probe.join("x"), None))),
+        ),
+        (
+            "item",
+            Box::new(|| format!("{:?}", roots.bound_item(&probe.join("x")))),
+        ),
+    ];
+    for (what, call) in &calls {
+        let present = answer("present", call.as_ref());
+        let missing = answer("missing", call.as_ref());
+        assert_eq!(present, missing, "{what}");
+    }
+    // The walk read the directory it had opened, where `N` is not: the
+    // path as written.
+    assert_eq!(
+        answer("present", calls[0].1.as_ref()),
+        format!("{:?}", Ok::<_, Refusal>(probe.clone()))
+    );
+}
+
+#[test]
+fn p5_sec_08_a_root_given_through_a_link_is_read_in_that_spelling() {
+    let env = TestEnv::new();
+    let base = env.work_dir().canonicalize().unwrap();
+    let real = base.join("vol/proj");
+    fs::create_dir_all(real.join("inside/sub")).unwrap();
+    fs::write(real.join("inside/file"), b"x").unwrap();
+    fs::create_dir_all(base.join("home/u/other")).unwrap();
+    let given = base.join("home/u/proj");
+    symlink(&real, &given).unwrap();
+    let roots = Roots::new([&given]).unwrap();
+    assert_eq!(roots.paths(), std::slice::from_ref(&real));
+    // Named as it was given: read where it is.
+    assert_eq!(
+        roots.bound_path(&given.join("inside/file"), None),
+        Ok(real.join("inside/file"))
+    );
+    assert_eq!(roots.bound_path(&given, None), Ok(real.clone()));
+    assert_eq!(roots.bound_item(&given.join("inside/file")), Ok(()));
+    // A link in the root written in that spelling.
+    symlink(given.join("inside/sub"), real.join("alias")).unwrap();
+    assert_eq!(
+        roots.bound_path(&real.join("alias/x"), None),
+        Ok(real.join("inside/sub/x"))
+    );
+    // The way leads to the root, and to nothing beside it.
+    let marks = [real.display().to_string()];
+    let marks: Vec<&str> = marks.iter().map(String::as_str).collect();
+    for sent in [
+        base.join("home/u"),
+        base.join("home/u/other"),
+        base.join("home/u/other/x"),
+        base.join("home/gone"),
+    ] {
+        refused_as_sent(&roots, &sent, &marks);
+    }
+    // Given where it is, the link's spelling lies outside.
+    let canonical = Roots::new([&real]).unwrap();
+    refused_as_sent(&canonical, &given.join("inside/file"), &marks);
+    // Given in another case, where the volume folds it: the way is the
+    // volume's spelling.
+    if folds_case(&base) {
+        let roots = Roots::new([base.join("HOME/U/PROJ")]).unwrap();
+        assert_eq!(
+            roots.bound_path(&given.join("inside/file"), None),
+            Ok(real.join("inside/file"))
+        );
+        assert_eq!(
+            roots.bound_path(&base.join("Home/u/Proj/inside"), None),
+            Ok(real.join("inside"))
+        );
+    }
+}
+
+#[test]
+fn p5_sec_08_a_directory_above_a_root_may_be_named_in_another_case_or_form() {
+    let env = TestEnv::new();
+    let base = env.work_dir().canonicalize().unwrap();
+    // Stored decomposed, as a Mac's keyboard need not type it.
+    let root = base.join("Cafe\u{301}/Proj");
+    fs::create_dir_all(root.join("inside")).unwrap();
+    fs::write(root.join("inside/file"), b"x").unwrap();
+    let roots = Roots::new([&root]).unwrap();
+    for sent in [
+        base.join("Caf\u{e9}/Proj/inside/file"),
+        base.join("CAFE\u{301}/Proj/inside/file"),
+        base.join("Cafe\u{301}/PROJ/inside/file"),
+    ] {
+        if fs::symlink_metadata(&sent).is_ok() {
+            // The volume's spelling, which the saved scans hold.
+            assert_eq!(
+                roots.bound_path(&sent, None),
+                Ok(root.join("inside/file")),
+                "{}",
+                sent.display()
+            );
+            assert_eq!(roots.bound_item(&sent), Ok(()));
+        } else {
+            refused_as_sent(&roots, &sent, &[]);
+        }
+    }
+}
+
+#[test]
+fn p5_sec_08_paths_answered_by_the_first_round_and_refused_now() {
+    let tree = Tree::new();
+    let roots = tree.roots();
+    let base = &tree.base;
+    let marks = [
+        tree.path("root").display().to_string(),
+        tree.path("elsewhere").display().to_string(),
+    ];
+    let marks: Vec<&str> = marks.iter().map(String::as_str).collect();
+    // A root named through a link it was not given by...
+    fs::create_dir_all(base.join("home")).unwrap();
+    symlink(tree.path("root"), base.join("home/proj")).unwrap();
+    refused_as_sent(&roots, &base.join("home/proj/inside/file"), &marks);
+    // ... read once it is given in that spelling as well.
+    let both = Roots::new([tree.path("root"), base.join("home/proj")]).unwrap();
+    assert_eq!(both.paths(), [tree.path("root")]);
+    assert_eq!(
+        both.bound_path(&base.join("home/proj/inside/file"), None),
+        Ok(tree.path("root/inside/file"))
+    );
+    // A link outside the roots that leads in...
+    symlink(tree.path("root/inside"), tree.path("elsewhere/in")).unwrap();
+    refused_as_sent(&roots, &tree.path("elsewhere/in/file"), &marks);
+    // ... unless it lies directly in a directory above a root.
+    symlink(tree.path("root/inside"), base.join("in")).unwrap();
+    assert_eq!(
+        roots.bound_path(&base.join("in/file"), None),
+        Ok(tree.path("root/inside/file"))
+    );
+    // A link in a root that goes out and comes back in: to a directory
+    // outside that links back (`npm link`), or by `..`.
+    symlink(tree.path("elsewhere/in"), tree.path("root/npm")).unwrap();
+    symlink("../elsewhere/../root/inside", tree.path("root/dots")).unwrap();
+    for sent in ["root/npm", "root/npm/file", "root/dots", "root/dots/file"] {
+        assert_eq!(
+            roots.bound_path(&tree.path(sent), None),
+            Err(outside(&tree.path(sent)))
+        );
+    }
+    refused_as_sent(&roots, &tree.path("root/npm/file"), &marks);
+    refused_as_sent(&roots, &tree.path("root/dots/file"), &marks);
+}
+
+#[test]
+fn p5_sec_08_a_walk_looks_a_few_times_per_part() {
+    let tree = Tree::new();
+    let roots = tree.roots();
+    let deep = (0..300).fold(tree.path("root/inside"), |path, _| path.join("d"));
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("file"), b"x").unwrap();
+    // Down and back up by a link's `..`, 300 levels.
+    symlink("../".repeat(300) + "file", deep.join("up")).unwrap();
+    for sent in [deep.join("file"), deep.join("gone/x/y"), deep.join("up")] {
+        let parts = sent.components().count() + 300;
+        let seen = looks(|| {
+            roots.bound_path(&sent, None).unwrap();
+        });
+        assert!(seen.len() >= 300, "{} looks: it walked", seen.len());
+        assert!(
+            seen.len() <= 3 * parts,
+            "{} looks for {parts} parts",
+            seen.len()
+        );
+    }
+}
+
+// The walk goes up only to the directory it came by. Here the directory it
+// stands in moves within the root, as a confined client may have it moved.
+#[test]
+fn p5_sec_08_r2_a_directory_moved_up_mid_walk_does_not_lead_the_walk_out() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let t = out_tree();
+    let roots = Roots::new([&t.root]).unwrap();
+    let (d, moved) = (t.root.join("1/2/3/d"), t.root.join("d-moved"));
+    fs::create_dir_all(&d).unwrap();
+    let probe = t.root.join("probe");
+    // `probe -> 1/2/3/d/../../out/NAME`: by name that is `root/1/2/out/NAME`. Just as the walk is to go up
+    // from `d`, `d` is moved to `root/d-moved`, from which `../..` is the root's parent, where `out` lies.
+    let answer = |name: &str| {
+        if fs::symlink_metadata(&moved).is_ok() {
+            fs::rename(&moved, &d).unwrap();
+        }
+        relink(Path::new(&format!("1/2/3/d/../../out/{name}")), &probe);
+        let done = Rc::new(Cell::new(false));
+        let outside = Rc::new(Cell::new(0));
+        let guard = {
+            let (done, outside, d, moved) = (
+                Rc::clone(&done),
+                Rc::clone(&outside),
+                d.clone(),
+                moved.clone(),
+            );
+            let out = ident(&t.out);
+            hook::on_look(move |dir, looked| {
+                if looked == ".." && !done.get() {
+                    done.set(true);
+                    fs::rename(&d, &moved).unwrap();
+                }
+                if dir.ident().unwrap() == out {
+                    outside.set(outside.get() + 1);
+                }
+            })
+        };
+        let answer = format!("{:?}", roots.bound_path(&probe, None));
+        drop(guard);
+        assert!(done.get(), "the walk went up");
+        (answer, outside.get())
+    };
+    let there = answer("dir");
+    let gone = answer("gone");
+    eprintln!("there: {there:?}\ngone:  {gone:?}");
+    assert_eq!(there, gone);
+    assert_eq!(there.1, 0, "a look in `out`");
+}
+
+#[test]
+fn p5_sec_08_r2_the_path_read_is_spelled_byte_for_byte() {
+    let tree = Tree::new();
+    let roots = tree.roots();
+    let root = tree.path("root").display().to_string();
+    for (sent, read) in [
+        ("inside/file", "inside/file"),
+        ("inside//gone/./deeper", "inside/gone/deeper"),
+        ("inside/./file/", "inside/file"),
+        // A part that is not there, below a link inside the root.
+        ("inside_link/gone/deeper", "inside/gone/deeper"),
+    ] {
+        let answer = roots
+            .bound_path(Path::new(&format!("{root}//{sent}")), None)
+            .unwrap();
+        assert_eq!(
+            answer.as_os_str(),
+            format!("{root}/{read}").as_str(),
+            "{sent}"
+        );
+    }
+}
+
+#[test]
+fn p5_sec_08_r2_a_directory_gone_between_its_lookup_and_its_opening_is_read_as_written() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let tree = Tree::new();
+    let roots = tree.roots();
+    let d = tree.path("root/d");
+    fs::create_dir_all(&d).unwrap();
+    let looks = Rc::new(Cell::new(0));
+    let guard = {
+        let (looks, d) = (Rc::clone(&looks), d.clone());
+        hook::on_look(move |_, name| {
+            if name == "d" {
+                looks.set(looks.get() + 1);
+                if looks.get() == 2 {
+                    fs::remove_dir(&d).unwrap();
+                }
+            }
+        })
+    };
+    assert_eq!(roots.bound_path(&d.join("x"), None), Ok(d.join("x")));
+    drop(guard);
+    assert_eq!(looks.get(), 2, "looked at, then opened");
+}
+
+#[test]
+fn p5_sec_08_r2_nothing_is_looked_at_below_a_missing_part() {
+    let tree = Tree::new();
+    let roots = tree.roots();
+    let gone = tree.path("root/inside/gone");
+    let near = looks(|| drop(roots.bound_path(&gone, None))).len();
+    let far = looks(|| drop(roots.bound_path(&gone.join("x/".repeat(1000)), None))).len();
+    assert_eq!(far, near);
+}
+
+#[test]
+fn p5_sec_08_r2_a_path_below_a_file_or_an_empty_link_is_read_as_written() {
+    let tree = Tree::new();
+    let roots = tree.roots();
+    let root = tree.path("root");
+    // Below a file, `inside_link` is not the link beside the file.
+    fs::write(root.join("file"), b"x").unwrap();
+    let below = root.join("file/inside_link");
+    assert_eq!(roots.bound_path(&below, None), Ok(below));
+    // A link to the file, with a part below it: the link as written.
+    symlink("file", root.join("tofile")).unwrap();
+    let below = root.join("tofile/x");
+    assert_eq!(roots.bound_path(&below, None), Ok(below));
+    // macOS makes a link with an empty target, which leads nowhere; Linux
+    // makes none.
+    let empty = root.join("empty");
+    let made = symlink("", &empty).is_ok();
+    assert_eq!(made, cfg!(target_os = "macos"));
+    assert_eq!(roots.bound_path(&empty, None), Ok(empty));
 }

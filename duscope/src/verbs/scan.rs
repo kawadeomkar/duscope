@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use duscope_core::CoreError;
 use duscope_core::arena::Arena;
+use duscope_core::config::{CHECKED_GLOB_TEXT, CHECKED_GLOBS, CHECKED_THREADS};
 use duscope_core::envelope::{ExcludedEntry, ScanBlock, VolumeEntry, Warning};
 use duscope_core::index::{IndexWriter, ScanId, ScanMeta, index_path, random_bytes};
 use duscope_core::query::{self, ArenaView, Dataless, SizeKind, TreeView, clock, timegrammar};
@@ -21,11 +22,12 @@ use duscope_core::rescan::ScanOptions;
 use duscope_core::resolve::{ResolvedPath, resolve_path};
 use duscope_core::rollup::{RollUp, roll_up};
 use duscope_core::rules::Caches;
+use duscope_walk::glob::{Limits, Set, nesting};
 use duscope_walk::{
-    Attrs, Counters, DirId, HeldRoot, IgnoreRules, NameRef, ScanEvent, Skip, WalkError,
-    WalkOptions, WalkPhases, WalkSummary, walk,
+    Attrs, Counters, DirId, HeldRoot, IgnoreRules, LINE_BYTES, NameRef, Past, STAR_STARS,
+    ScanEvent, Skip, WalkError, WalkOptions, WalkPhases, WalkSummary, refused_line, walk,
 };
-use globset::{Glob, GlobBuilder, GlobSetBuilder};
+use globset::{Glob, GlobBuilder};
 
 use super::{Exit, Failure};
 use crate::cli::{AttrsArg, ProviderArg, ScanArgs, WalkArgs};
@@ -992,22 +994,58 @@ fn holds_protected_folders(root: &Path, home: &Path, opts: &WalkOptions) -> bool
     duscope_walk::reaches(root, &home.join("Library"), opts)
 }
 
+/// In an MCP tool call, whether the configuration's `[excludes]` hold at
+/// most [`CHECKED_GLOBS`] patterns and [`CHECKED_GLOB_TEXT`] bytes, counted
+/// before any is compiled: each glob of a set holds about 5 KiB while the
+/// set is parsed, however short, and its text about 0.9 KiB a byte. The
+/// count takes in the patterns ending in `/`, which the gitignore rules
+/// match. From a shell nothing is counted.
+fn excludes_budget(args: &WalkArgs, checked: bool) -> Result<(), Failure> {
+    if checked && args.config_excludes.len() > CHECKED_GLOBS {
+        let failure = Failure::new(
+            Exit::Usage,
+            "usage",
+            format!(
+                "the configuration's [excludes] hold more than {CHECKED_GLOBS} globs, the most \
+                 an MCP tool call compiles"
+            ),
+        );
+        return Err(super::mcp::unquoted(failure, super::mcp::CONFIGURATION));
+    }
+    let configured: usize = args.config_excludes.iter().map(String::len).sum();
+    if checked && configured > CHECKED_GLOB_TEXT {
+        let failure = Failure::new(
+            Exit::Usage,
+            "usage",
+            format!(
+                "the configuration's [excludes] hold more than {CHECKED_GLOB_TEXT} bytes of \
+                 globs, the most an MCP tool call compiles"
+            ),
+        );
+        return Err(super::mcp::unquoted(failure, super::mcp::CONFIGURATION));
+    }
+    Ok(())
+}
+
 /// The walk options the flags ask for; `home` is the directory whose
-/// containers `--skip-containers` leaves out.
+/// containers `--skip-containers` leaves out. In an MCP tool call the
+/// configuration's `[excludes]` hold at most [`CHECKED_GLOBS`] patterns and
+/// [`CHECKED_GLOB_TEXT`] bytes and are compiled within a tool call's
+/// [`Limits`], and the walk runs at most [`CHECKED_THREADS`] workers.
 fn options(
     args: &WalkArgs,
     excludes: &[String],
     home: Option<&std::ffi::OsStr>,
 ) -> Result<WalkOptions, Failure> {
-    let mut globs = GlobSetBuilder::new();
+    let checked = duscope_core::live::is_checked();
+    excludes_budget(args, checked)?;
+    let mut globs: Vec<Glob> = Vec::new();
     // Patterns ending in `/`, which leave out directories only, go to the
     // gitignore rules, which tell a directory from a file.
     let mut dirs_only = String::new();
     let mut add = |pattern: &str, flag: &str| -> Result<(), Failure> {
         match exclude_pattern(pattern, flag)? {
-            Exclude::Glob(glob) => {
-                globs.add(glob);
-            }
+            Exclude::Glob(glob) => globs.push(glob),
             Exclude::DirsOnly(line) => {
                 dirs_only.push_str(&line);
                 dirs_only.push('\n');
@@ -1019,7 +1057,8 @@ fn options(
         add(pattern, "--exclude")?;
     }
     for pattern in &args.config_excludes {
-        add(pattern, "the configuration's [excludes]")?;
+        add(pattern, "the configuration's [excludes]")
+            .map_err(|failure| super::mcp::unquoted(failure, super::mcp::CONFIGURATION))?;
     }
     for file in &args.exclude_from {
         let text = read_flag_file(file, "--exclude-from")?;
@@ -1032,9 +1071,11 @@ fn options(
             }
         }
     }
-    let excludes = globs
-        .build()
-        .map_err(|e| Failure::new(Exit::Usage, "usage", format!("--exclude: {e}")))?;
+    // In a tool call the walk's globs are the configuration's alone.
+    let excludes = Set::new(&globs, Limits::of(checked)).map_err(|e| {
+        let failure = Failure::new(Exit::Usage, "usage", format!("--exclude: {e}"));
+        super::mcp::unquoted(failure, super::mcp::CONFIGURATION)
+    })?;
     let mut ignore = IgnoreRules::new();
     for file in &args.ignore_from {
         let text = read_flag_file(file, "--ignore-from")?;
@@ -1070,7 +1111,10 @@ fn options(
         None
     };
     Ok(WalkOptions {
-        threads: args.threads.unwrap_or(0),
+        // Each worker keeps the excludes' lazy DFA of its own.
+        threads: args
+            .threads
+            .map_or(0, |n| if checked { n.min(CHECKED_THREADS) } else { n }),
         follow_symlinks: args.follow_symlinks,
         one_file_system: args.one_file_system,
         include_network: args.include_network,
@@ -1121,10 +1165,13 @@ pub(super) fn cache_rules(extra: Option<&Path>) -> Result<Caches, Failure> {
         return Ok(Caches::vendored());
     };
     let refused = |message: String| {
-        Failure::new(Exit::Usage, "usage", format!("[caches] extra {message}"))
-            .hint("Fix the configuration file, or run duscope with --config none")
+        let failure = Failure::new(Exit::Usage, "usage", format!("[caches] extra {message}"))
+            .hint("Fix the configuration file, or run duscope with --config none");
+        super::mcp::unquoted(failure, "the file the configuration's [caches] extra names")
     };
-    let text = duscope_walk::read_regular(file, OPTION_FILE_CAP, true)
+    // In an MCP tool call through descriptors, where the configuration led
+    // (Config::load); from a shell by path.
+    let text = duscope_core::live::read_regular(file, OPTION_FILE_CAP, true)
         .and_then(|bytes| {
             // What read_to_string said.
             String::from_utf8(bytes).map_err(|_| {
@@ -1154,8 +1201,11 @@ enum Exclude {
 /// any other matches at every depth (`*.tmp` matches `a/b/c.tmp`). `*` stays
 /// within a path component and `**` crosses them. A trailing `/` leaves out
 /// directories only (`build/` leaves out a directory named build, not a
-/// file of that name), as in gitignore. A pattern naming nothing below the
-/// root (empty, `/` or `.`) is a usage error.
+/// file of that name), as in gitignore, and holds at most [`STAR_STARS`]
+/// `**` and [`LINE_BYTES`] bytes as gitignore reads it, an unanchored one's
+/// `**/` counted, and no class member `[:` that opens no named class. A
+/// pattern naming nothing below the root (empty, `/` or `.`), or past those
+/// caps, is a usage error.
 fn exclude_pattern(pattern: &str, flag: &str) -> Result<Exclude, Failure> {
     let dirs_only = pattern.ends_with('/');
     let trimmed = pattern.trim_end_matches('/');
@@ -1173,15 +1223,40 @@ fn exclude_pattern(pattern: &str, flag: &str) -> Result<Exclude, Failure> {
     }
     if dirs_only {
         // The same anchoring in gitignore's terms; the prefix also keeps a
-        // leading `!` or `#` from reading as a negation or a comment.
+        // leading `!` or `#` from reading as a negation or a comment. The
+        // line holds at most `STAR_STARS` `**` and `LINE_BYTES` bytes, its
+        // prefix's counted, and no `[:` that opens no class: each `**` may
+        // double what a match costs, a class costs its length each time it
+        // is tried, and such a `[:` sends wildmatch back over the rest of
+        // the pattern (P5-SEC-08).
         let prefix = if anchored { "/" } else { "**/" };
-        return Ok(Exclude::DirsOnly(format!("{prefix}{rest}/")));
+        let line = format!("{prefix}{rest}/");
+        if let Err(refused) = refused_line(line.as_bytes(), false) {
+            let past = match refused.past {
+                Past::StarStars => format!("holds more than {STAR_STARS} `**`"),
+                Past::LineBytes => format!("is longer than {LINE_BYTES} bytes"),
+                Past::NoClass => "holds a `[:` that opens no character class".to_owned(),
+            };
+            let counted = if anchored || refused.past == Past::NoClass {
+                ""
+            } else {
+                ", the `**/` that lets it match at any depth counted"
+            };
+            return Err(Failure::new(
+                Exit::Usage,
+                "usage",
+                format!("{flag} {pattern:?}: the pattern {past}{counted}"),
+            ));
+        }
+        return Ok(Exclude::DirsOnly(line));
     }
     let glob = if anchored {
         rest.to_owned()
     } else {
         format!("**/{rest}")
     };
+    nesting(&glob)
+        .map_err(|e| Failure::new(Exit::Usage, "usage", format!("{flag} {pattern:?}: {e}")))?;
     GlobBuilder::new(&glob)
         .literal_separator(true)
         .build()
@@ -1479,10 +1554,9 @@ pub(super) mod tests {
     fn p4_tui_06_a_scan_of_slash_spells_the_paths_it_left_out_with_one_slash() {
         let mut tree = MemProvider::new("/");
         tree.file("skip/a", 10).file("keep/b", 10);
-        let mut globs = globset::GlobSetBuilder::new();
-        globs.add(globset::Glob::new("skip").unwrap());
+        let skip = globset::Glob::new("skip").unwrap();
         let opts = WalkOptions {
-            excludes: globs.build().unwrap(),
+            excludes: super::Set::new([&skip], super::Limits::Shell).unwrap(),
             ..WalkOptions::default()
         };
         let mut arena = Arena::new(Attrs::Basic);

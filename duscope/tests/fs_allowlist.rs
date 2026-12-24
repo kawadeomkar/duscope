@@ -30,8 +30,9 @@
 //!   `openat`, `mkdirat`, `unlinkat`, `renameat`, and the `renameat2` and
 //!   `openat2` system calls) and those that read its metadata or ask about it
 //!   (`access`, `lstat`, `fstatat`, `statfs`, `statvfs`, `pathconf`,
-//!   `getattrlist`, `getattrlistat`, and the `statx` and `name_to_handle_at`
-//!   system calls), which only `duscope-walk`'s platform modules make; and
+//!   `getattrlist`, `getattrlistat`, `readlinkat`, and the `statx` and
+//!   `name_to_handle_at` system calls), which only `duscope-walk`'s platform
+//!   modules make; and
 //!   macOS's move to the Trash, `NSFileManager`'s
 //!   `trashItemAtURL:resultingItemURL:error:`.
 //!
@@ -87,7 +88,7 @@ const METHOD_TYPES: [&str; 3] = ["Path", "PathBuf", "DirEntry"];
 /// The libc calls that take a path, or a name in a directory open on a
 /// descriptor: those that open, make, rename or remove an entry, and those
 /// that read its metadata or ask about it.
-const LIBC: [&str; 13] = [
+const LIBC: [&str; 14] = [
     "open",
     "openat",
     "mkdirat",
@@ -101,6 +102,7 @@ const LIBC: [&str; 13] = [
     "pathconf",
     "getattrlist",
     "getattrlistat",
+    "readlinkat",
 ];
 /// The system calls of the same kinds libc may have no wrapper for.
 const SYSCALLS: [&str; 4] = [
@@ -962,6 +964,7 @@ fn p5_sec_01_the_audit_sees_calls_by_value_programs_and_libc_by_name() {
             let _ = unsafe { libc::getattrlist(path.as_ptr(), a, b, 0, 0) };
             let _ = unsafe { libc::getattrlistat(dir, name.as_ptr(), a, b, 0, 0) };
             let _ = unsafe { libc::fstatat(dir, name.as_ptr(), stat, 0) };
+            let _ = unsafe { libc::readlinkat(dir, name.as_ptr(), buf, len) };
             let _ = unsafe { libc::syscall(libc::SYS_statx, dir, name.as_ptr()) };
             let _ = unsafe { libc::syscall(libc::SYS_name_to_handle_at, dir, name.as_ptr()) };
             let _ = unsafe { libc::fstat(dir, stat) };
@@ -995,6 +998,7 @@ fn p5_sec_01_the_audit_sees_calls_by_value_programs_and_libc_by_name() {
             ("by_name", "libc::getattrlist"),
             ("by_name", "libc::getattrlistat"),
             ("by_name", "libc::fstatat"),
+            ("by_name", "libc::readlinkat"),
             ("by_name", "libc::SYS_statx"),
             ("by_name", "libc::SYS_name_to_handle_at"),
             ("move_item", ".trashItemAtURL_resultingItemURL_error(..)"),

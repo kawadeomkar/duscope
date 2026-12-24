@@ -12,8 +12,9 @@ use duscope_core::index::{Index, IndexWriter, ScanId, ScanMeta, index_path};
 use duscope_core::query::TreeView;
 use duscope_core::rollup::roll_up;
 use duscope_testkit::TestEnv;
+use duscope_walk::glob::{Limits, Set};
 use duscope_walk::{Attrs, MemProvider, WalkOptions, walk_with};
-use globset::{Glob, GlobSetBuilder};
+use globset::Glob;
 
 fn meta(root: &Path) -> ScanMeta {
     ScanMeta {
@@ -51,10 +52,9 @@ fn p2_qry_02_an_index_without_the_partial_indexes_answers_alike() {
         .file("skip/z.txt", 10)
         .file("b/c/w.txt", 10)
         .unreadable("locked", 13);
-    let mut excludes = GlobSetBuilder::new();
-    excludes.add(Glob::new("**/skip").unwrap());
+    let skip = Glob::new("**/skip").unwrap();
     let opts = WalkOptions {
-        excludes: excludes.build().unwrap(),
+        excludes: Set::new([&skip], Limits::Shell).unwrap(),
         ..WalkOptions::default()
     };
     let mut arena = Arena::new(Attrs::Basic);

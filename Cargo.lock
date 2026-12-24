@@ -655,6 +655,7 @@ version = "0.4.0"
 dependencies = [
  "duscope-core",
  "duscope-testkit",
+ "duscope-walk",
  "log",
  "rmcp",
  "serde",
@@ -718,6 +719,7 @@ dependencies = [
  "objc2",
  "objc2-foundation",
  "proptest",
+ "regex",
  "thiserror 2.0.21",
 ]
 

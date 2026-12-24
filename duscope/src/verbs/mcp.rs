@@ -24,7 +24,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use duscope_core::config::{Config, ConfigSource};
-use duscope_core::index;
+use duscope_core::{index, live};
 use duscope_mcp::discover::ServerConfig;
 use duscope_mcp::roots::{Refusal, Roots};
 use duscope_mcp::server::{Server, Tools};
@@ -178,6 +178,28 @@ pub fn bound_roots() -> Option<Roots> {
     RUNNING_CALL.with(|call| call.borrow().as_ref().and_then(|call| call.roots.clone()))
 }
 
+/// duscope's configuration file, as a tool call's reply calls it.
+pub(crate) const CONFIGURATION: &str = "duscope's configuration file";
+
+/// `failure`, of a verb that cannot use duscope's configuration or a file it
+/// names, `what`. From a shell, as it is. A tool call's reply ([`bound_roots`])
+/// quotes neither the file's text nor its path (P5-SEC-08): either may lie
+/// outside the roots, a configuration within them may be a link a client
+/// made, and what it names may be any file. It names the file's role. The
+/// whole failure goes to the log at debug level alone, as where a refused
+/// path led does, since a client may keep the server's stderr; run from a
+/// shell, duscope says it all.
+pub(crate) fn unquoted(failure: Failure, what: &str) -> Failure {
+    if bound_roots().is_none() {
+        return failure;
+    }
+    log::debug!("a tool call cannot use {what}: {}", failure.message);
+    Failure::new(failure.exit, failure.code, format!("{what} cannot be used")).hint(
+        "Ask the person who runs the server to fix it: duscope, run from a shell, says what \
+         is wrong",
+    )
+}
+
 /// Runs a tool's verb in this process, as the shell command would.
 #[derive(Debug)]
 struct VerbRunner {
@@ -232,9 +254,13 @@ impl Runner for VerbRunner {
     fn run_call(&self, invocation: &Invocation, call: &CallSignals) -> Outcome {
         let outer = RUNNING_CALL.with(|running| running.replace(Some(call.clone())));
         // A call bound to the roots reads the tree itself through
-        // descriptors (P5-SEC-07).
-        let outcome = if call.roots.is_some() {
-            duscope_core::live::checked_until(&call.cancel, || self.run_verb(invocation))
+        // descriptors (P5-SEC-07), and what a file names only within the
+        // roots (P5-SEC-08).
+        let outcome = if let Some(roots) = &call.roots {
+            live::checked_until(&call.cancel, || {
+                live::confine(roots.paths());
+                self.run_verb(invocation)
+            })
         } else {
             self.run_verb(invocation)
         };

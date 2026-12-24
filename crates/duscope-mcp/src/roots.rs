@@ -3,14 +3,43 @@
 //!
 //! The roots are canonicalised once, at startup. A path a client sends is
 //! refused (`refused_path`) when it holds a `..`, which could climb out of a
-//! root, and otherwise resolved as the file system resolves it, links
-//! included, before it is compared with the roots component by component: a
-//! link inside a root that leads out of it is refused like the path it leads
-//! to. A part of the path that does not exist (a file deleted since the scan)
-//! is taken as written below the deepest part that does. A path longer than
-//! [`MAX_PATH_BYTES`] is refused before any of that: a client's message may
-//! hold hundreds of thousands of components, and each costs the file system
-//! a look.
+//! root. Otherwise it is walked from `/` one part at a time, through
+//! descriptors (`Roots::walk`): each directory opened relative to the one
+//! above without following a link, each name looked at where it lies, and
+//! each symbolic link read there (`readlinkat`), never followed, its
+//! target's parts walked in its place, a `..` among them back up to the
+//! directory the walk came by. A part that is not a link must lie under a
+//! root or be one, lie above one, or lie on the way to one as the person
+//! gave it (`--roots ~/proj`, where `~/proj` is a link: the directories that
+//! spelling passes, recorded at startup, and for `--roots .` those of `$PWD`
+//! where it names the working directory). At the first part that is none of
+//! these the path is refused, before anything below that part is looked at.
+//! So each look is at a name directly in such a directory, and a path that
+//! leads outside is refused alike whatever lies there, even one that would
+//! lead back into a root (P5-SEC-08). A path is read when it ends under a
+//! root.
+//!
+//! The path read is the one the walk reached, each part as `realpath` spells
+//! it ([`CheckedDir::lookup`]), as the saved scans do: on macOS in the
+//! spelling the volume stores, so a directory above a root may be named in
+//! another case or Unicode form; on Linux as given, so there it may not. A
+//! part that is not there (a file deleted since the scan), and a symbolic
+//! link the system would not follow (it leads to nothing, in a loop, or past
+//! [`CheckedDir::LINK_LIMIT`] links in one path), end what the walk looks at:
+//! the path read is then the deepest of the client's own parts the walk
+//! resolved, with the rest as written, and the parts left are judged by name
+//! alone, a `..` taking off the name before it. So does a file where parts
+//! follow; a link to one is then read as written. A path longer than [`MAX_PATH_BYTES`] is refused before any of
+//! that: a client's message may hold hundreds of thousands of components,
+//! and each costs the file system a look; the walk's looks are a few per
+//! part.
+//!
+//! A refusal names the path as the client sent it, or as its handle names
+//! it, and nothing the file system told the server about the outside: not
+//! what the path resolves to, not the spelling the volume stores, not where
+//! a link leads, and not whether anything is there. Every path outside the
+//! roots gets the same refusal. Where it led goes to the server's log, at
+//! debug level alone, for a person setting up `--roots`.
 //!
 //! A saved scan is named by its id or `latest`, never by an index file, so a
 //! client cannot point a tool at a file outside the index directory. A saved
@@ -18,6 +47,8 @@
 //! above a root is read at that root, as `--under` reads a subtree; any other
 //! is invisible, as if it did not exist.
 
+use std::collections::VecDeque;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -25,6 +56,7 @@ use std::path::{Component, Path, PathBuf};
 use duscope_core::index::{Index, LINKED_SCANS_HINT};
 use duscope_core::query::resolve::MIN_PREFIX;
 use duscope_core::query::{TreeView, index_files};
+use duscope_walk::{CheckedDir, Kind};
 
 /// The longest path a client may name, in bytes: 4096, Linux's `PATH_MAX`
 /// and four times macOS's. One figure, so that a call means the same on both
@@ -67,6 +99,22 @@ impl Refusal {
             message,
             hint: "Name a path under one of the roots, or start duscope mcp with its directory in \
                    --roots"
+                .to_owned(),
+        }
+    }
+
+    /// The refusal of `sent`, a path outside every root: one refusal for
+    /// all of them, naming `sent` as the client sent it and nothing of what
+    /// is there. A path through a link outside the roots, or through a root
+    /// in a spelling it was not given in, is refused too; the hint says what
+    /// makes it readable, the root given in that spelling as well. A link to
+    /// a directory below a root, so given, is a root of its own.
+    fn outside(sent: &Path) -> Refusal {
+        Refusal {
+            code: "refused_path",
+            message: format!("{} is outside the roots", sent.display()),
+            hint: "Name a path under one of the roots, or start duscope mcp with its directory in \
+                   --roots, spelled as the path spells it"
                 .to_owned(),
         }
     }
@@ -137,18 +185,27 @@ pub struct SavedScan {
     pub visibility: Visibility,
 }
 
-/// The canonical `--roots` directories, without duplicates, in order.
+/// The canonical `--roots` directories, without duplicates, in order, and
+/// the ways to them as given.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Roots {
     roots: Vec<PathBuf>,
+    /// The directories on the way to a root as the person gave it that lie
+    /// neither under nor above one, each in the volume's spelling, sorted:
+    /// where a client may name a root in the spelling it was given in.
+    ways: Vec<PathBuf>,
 }
 
 impl Roots {
     /// The roots `paths` name, each canonicalised: every one must be a
     /// directory there is. A root given twice, or through a link to another,
-    /// is kept once.
+    /// is kept once. The directories each spelling passes on its way to its
+    /// root are recorded (`Roots::way`); a relative one's from the working
+    /// directory, and from `$PWD` too where it names the working directory,
+    /// as a shell that reached it through a link sets it.
     pub fn new<P: AsRef<Path>>(paths: impl IntoIterator<Item = P>) -> Result<Roots, RootError> {
         let mut roots: Vec<PathBuf> = Vec::new();
+        let mut given: Vec<PathBuf> = Vec::new();
         for path in paths {
             let path = path.as_ref();
             let failed = |source| RootError {
@@ -162,12 +219,48 @@ impl Roots {
                     "not a directory",
                 )));
             }
+            given.push(path.to_owned());
             if !roots.contains(&canonical) {
                 roots.push(canonical);
             }
         }
         roots.sort();
-        Ok(Roots { roots })
+        let mut roots = Roots {
+            roots,
+            ways: Vec::new(),
+        };
+        let mut bases: Vec<PathBuf> = Vec::new();
+        if given.iter().any(|path| path.is_relative()) {
+            let cwd = std::env::current_dir().ok();
+            let here = cwd
+                .as_deref()
+                .and_then(|cwd| CheckedDir::open(cwd).ok())
+                .and_then(|dir| dir.ident().ok());
+            let pwd = std::env::var_os("PWD")
+                .map(PathBuf::from)
+                .filter(|pwd| pwd.is_absolute());
+            bases.extend(cwd);
+            if let Some(pwd) = pwd.filter(|pwd| here.is_some() && roots.way(pwd).1 == here) {
+                bases.push(pwd);
+            }
+        }
+        let mut ways: Vec<PathBuf> = Vec::new();
+        for path in &given {
+            if path.is_absolute() {
+                ways.extend(roots.way(path).0);
+            } else {
+                for base in &bases {
+                    ways.extend(roots.way(&base.join(path)).0);
+                }
+            }
+        }
+        ways.retain(|way| {
+            roots.root_of(way).is_none() && !roots.roots.iter().any(|root| root.starts_with(way))
+        });
+        ways.sort();
+        ways.dedup();
+        roots.ways = ways;
+        Ok(roots)
     }
 
     /// The roots, canonical and sorted.
@@ -193,9 +286,10 @@ impl Roots {
             .map(PathBuf::as_path)
     }
 
-    /// The canonical path `path` names, absolute or relative to `base` (a
-    /// scan's root), refused when it holds a `..`, is relative with no base,
-    /// or resolves outside every root.
+    /// The path `path` names, absolute or relative to `base` (a scan's
+    /// root), as the walk reads it (`Roots::walk`): refused when it holds
+    /// a `..`, is relative with no base, passes a part outside the roots, or
+    /// does not end under a root.
     pub fn bound_path(&self, path: &Path, base: Option<&Path>) -> Result<PathBuf, Refusal> {
         check_length(path.as_os_str().len())?;
         let shown = path.display();
@@ -214,17 +308,13 @@ impl Roots {
             )));
         };
         check_length(joined.as_os_str().len())?;
-        let resolved = resolve(&joined);
-        if self.root_of(&resolved).is_none() {
-            let through = if resolved == joined {
-                String::new()
-            } else {
-                format!(" (it resolves to {})", resolved.display())
-            };
-            return Err(Refusal::path(format!(
-                "{shown} is outside the roots{through}"
-            )));
-        }
+        let resolved = match self.walk(&joined) {
+            Ok(resolved) if self.root_of(&resolved).is_some() => resolved,
+            Ok(leads) | Err(leads) => {
+                log_outside(path, &leads);
+                return Err(Refusal::outside(path));
+            }
+        };
         // A link on the way, or the system's own spelling of a root
         // (macOS's `/tmp` is `/private/tmp`), may lengthen it: what the call
         // reads is held to the same bound, and, as there, not repeated.
@@ -240,11 +330,11 @@ impl Roots {
     }
 
     /// Checks `path`, the entry a handle names and a tool may remove: it must
-    /// be absolute and free of `..`, and lie under a root, its parent read
-    /// as the file system resolves it and its last component as written, so
-    /// a symbolic link is checked where it lies, never where it leads. A
-    /// root itself is refused: a client may remove what lies under a root,
-    /// not the root.
+    /// be absolute and free of `..`, and lie under a root, its parent walked
+    /// as [`Roots::bound_path`] walks a path and its last component taken as
+    /// written, so a symbolic link is checked where it lies, never where it
+    /// leads. A root itself is refused: a client may remove what lies under
+    /// a root, not the root.
     pub fn bound_item(&self, path: &Path) -> Result<(), Refusal> {
         check_length(path.as_os_str().len())?;
         let shown = path.display();
@@ -256,23 +346,147 @@ impl Roots {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return Err(Refusal::path(format!("{shown} is not an entry")));
         };
-        let resolved = resolve(parent).join(name);
+        let resolved = match self.walk(parent) {
+            Ok(parent) => parent.join(name),
+            Err(leads) => {
+                log_outside(path, &leads.join(name));
+                return Err(Refusal::outside(path));
+            }
+        };
         if self.roots.contains(&resolved) {
             return Err(Refusal::path(format!(
                 "{shown} is one of the roots: a client may remove only what lies under them"
             )));
         }
         if self.root_of(&resolved).is_none() {
-            let through = if resolved == path {
-                String::new()
-            } else {
-                format!(" (it resolves to {})", resolved.display())
-            };
-            return Err(Refusal::path(format!(
-                "{shown} is outside the roots{through}"
-            )));
+            log_outside(path, &resolved);
+            return Err(Refusal::outside(path));
         }
         Ok(())
+    }
+
+    /// Walks `path`, absolute, from `/`, one part at a time ([`Walk`]):
+    /// each symbolic link read where it lies and its target's parts walked
+    /// in its place, and each other part held to the roots before anything
+    /// below it is looked at. The path read, under the rule of the module's
+    /// docs; or, refused at a part outside the roots, that part and the
+    /// parts left after it by name, for the log alone.
+    ///
+    /// Where the walk stops looking (a part that is not there, a link the
+    /// system would not follow), the path read is where the walk stood at
+    /// the deepest of `path`'s own parts it resolved, with the rest of them
+    /// as written; the parts left, of `path` and of the links' targets, are
+    /// still held to the roots, by name.
+    fn walk(&self, path: &Path) -> Result<PathBuf, PathBuf> {
+        if !path.is_absolute() {
+            return Err(path.to_owned());
+        }
+        let names: Vec<&OsStr> = path
+            .components()
+            .filter_map(|part| match part {
+                Component::Normal(name) => Some(name),
+                _ => None,
+            })
+            .collect();
+        let mut next = 0;
+        let mut queue: VecDeque<(Part, Option<usize>)> = parts(path)
+            .map(|part| {
+                let index = matches!(part, Part::Name(_)).then(|| {
+                    next += 1;
+                    next - 1
+                });
+                (part, index)
+            })
+            .collect();
+        let mut walk = Walk::new(self, true);
+        // While the walk follows a link that is one of `path`'s own parts:
+        // where it stood when it met the link, and the part's index.
+        let mut following: Option<(PathBuf, usize)> = None;
+        // Once the walk no longer looks: the path read is this one, with
+        // `path`'s own parts from the index on, as written.
+        let mut written: Option<(PathBuf, usize)> = None;
+        while let Some((part, index)) = queue.pop_front() {
+            if index.is_some() {
+                following = None;
+            }
+            let more = !queue.is_empty();
+            let mut step = walk.step(&part, more);
+            if let Step::Stuck = step {
+                written = written.or_else(|| {
+                    following
+                        .clone()
+                        .or_else(|| index.map(|index| (walk.at.clone(), index)))
+                });
+                walk.stop();
+                step = walk.step(&part, more);
+            }
+            match step {
+                // By name, nothing is stuck.
+                Step::On | Step::Stuck => {}
+                Step::Ends => {
+                    let below = queue.front().and_then(|(_, index)| *index);
+                    written = written.or_else(|| {
+                        following
+                            .clone()
+                            .or_else(|| below.map(|index| (walk.at.clone(), index)))
+                    });
+                    walk.stop();
+                }
+                Step::Link(target) => {
+                    if let Some(index) = index {
+                        following = Some((walk.at.clone(), index));
+                    }
+                    for part in parts(&target).rev() {
+                        queue.push_front((part, None));
+                    }
+                }
+                Step::Out(name) => {
+                    let mut leads = walk.at.join(name);
+                    for (part, _) in queue {
+                        match part {
+                            Part::Top => leads.push("/"),
+                            Part::Up => leads.push(".."),
+                            Part::Name(name) => leads.push(name),
+                        }
+                    }
+                    return Err(leads);
+                }
+            }
+        }
+        Ok(match written {
+            Some((mut read, index)) => {
+                read.extend(&names[index..]);
+                read
+            }
+            None => walk.at,
+        })
+    }
+
+    /// The way to a root as the person gave it, `path`, absolute: the
+    /// directories the walk of it stands in, each in the volume's spelling,
+    /// up to where it stops looking; and the device and inode of the
+    /// directory it ends in, where it opened it.
+    fn way(&self, path: &Path) -> (Vec<PathBuf>, Option<(u64, u64)>) {
+        let mut walk = Walk::new(self, false);
+        let mut passed = Vec::new();
+        let mut queue: VecDeque<Part> = parts(path).collect();
+        while let Some(part) = queue.pop_front() {
+            match walk.step(&part, !queue.is_empty()) {
+                Step::On => passed.push(walk.at.clone()),
+                Step::Link(target) => {
+                    for part in parts(&target).rev() {
+                        queue.push_front(part);
+                    }
+                }
+                Step::Ends | Step::Stuck | Step::Out(_) => return (passed, None),
+            }
+        }
+        let end = walk
+            .dir
+            .as_ref()
+            .filter(|_| walk.above.len() == walk.depth)
+            .and_then(|dir| dir.ident().ok());
+        (passed, end)
     }
 
     /// A scan selector a client sent: `latest`, or an id prefix of at least
@@ -330,6 +544,7 @@ impl Roots {
             .into_iter()
             .filter(|(id, _)| id.to_string().starts_with(prefix))
             .filter_map(|(id, file)| {
+                hook::open();
                 let root = Index::open(&file).ok()?.root_path().to_owned();
                 let visibility = self.visibility(&root);
                 (visibility != Visibility::Hidden).then(|| SavedScan {
@@ -351,32 +566,341 @@ impl Roots {
     }
 }
 
+/// Logs, at debug level alone, where `sent`, refused as outside the roots,
+/// leads: what a person setting up `--roots` may need, and a client may
+/// not see.
+fn log_outside(sent: &Path, leads: &Path) {
+    log::debug!(
+        "refused {}: it leads to {}, outside the roots",
+        sent.display(),
+        leads.display()
+    );
+}
+
+/// A part of a path, as a walk takes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Part {
+    /// `/`: the walk starts again from the top.
+    Top,
+    /// `..`: back up to the directory the walk came by.
+    Up,
+    /// A name.
+    Name(OsString),
+}
+
+/// The parts of `path`, its `.` left out.
+fn parts(path: &Path) -> impl DoubleEndedIterator<Item = Part> + '_ {
+    path.components().filter_map(|part| match part {
+        Component::RootDir => Some(Part::Top),
+        Component::ParentDir => Some(Part::Up),
+        Component::Normal(name) => Some(Part::Name(name.to_owned())),
+        Component::CurDir | Component::Prefix(_) => None,
+    })
+}
+
+/// What one step of a walk found.
+#[derive(Debug)]
+enum Step {
+    /// The walk stands on the part.
+    On,
+    /// The part is a symbolic link the walk follows: where it leads.
+    Link(PathBuf),
+    /// The walk stands on the part, and can look at nothing below it: it is
+    /// not a directory, and parts follow.
+    Ends,
+    /// The walk cannot look at the part: it is not there, or the system
+    /// would not follow it, or it could not be read. It is taken by name.
+    Stuck,
+    /// The part, by this name, lies outside the roots.
+    Out(OsString),
+}
+
+/// A walk from `/`, one part at a time, through descriptors: every look is
+/// at a name directly in the directory it holds open, which it reached from
+/// `/` without following a link, and each part is held to the roots before
+/// anything below it is looked at ([`Walk::admits`]).
+struct Walk<'r> {
+    roots: &'r Roots,
+    /// Whether each part is held to the roots; not on the way to a root as
+    /// given, which [`Roots::way`] records.
+    checked: bool,
+    /// Whether it still looks; once not, it takes the parts by name.
+    looking: bool,
+    /// The directory it stands in, open, while it looks.
+    dir: Option<CheckedDir>,
+    /// Where it stands, each part in the volume's spelling.
+    at: PathBuf,
+    /// The names in `at`.
+    depth: usize,
+    /// The device and inode of each directory above `dir`, from `/` down:
+    /// where a `..` must lead, or the walk stops looking.
+    above: Vec<(u64, u64)>,
+    /// The depth of the root `at` lies under, while it lies under one.
+    inside: Option<usize>,
+    /// The symbolic links it has followed.
+    links: usize,
+}
+
+impl<'r> Walk<'r> {
+    fn new(roots: &'r Roots, checked: bool) -> Walk<'r> {
+        Walk {
+            roots,
+            checked,
+            looking: true,
+            dir: None,
+            at: PathBuf::from("/"),
+            depth: 0,
+            above: Vec::new(),
+            inside: None,
+            links: 0,
+        }
+    }
+
+    /// Takes the parts by name from now on.
+    fn stop(&mut self) {
+        self.looking = false;
+        self.dir = None;
+    }
+
+    /// One step, by `part`; `more` when parts follow it.
+    fn step(&mut self, part: &Part, more: bool) -> Step {
+        match part {
+            Part::Top => self.top(),
+            Part::Up => self.up(),
+            Part::Name(name) => self.name(name, more),
+        }
+    }
+
+    /// Back to `/`, open.
+    fn top(&mut self) -> Step {
+        if self.looking {
+            match CheckedDir::open(Path::new("/")) {
+                Ok(dir) => self.dir = Some(dir),
+                Err(_) => return Step::Stuck,
+            }
+        }
+        self.at = PathBuf::from("/");
+        self.depth = 0;
+        self.above.clear();
+        self.inside = self.roots.roots.binary_search(&self.at).ok().map(|_| 0);
+        Step::On
+    }
+
+    /// Up, to the directory the walk came by: through the open directory's
+    /// `..`, which must be that directory still.
+    fn up(&mut self) -> Step {
+        if self.depth == 0 {
+            // `/..` is `/`.
+            return Step::On;
+        }
+        if self.looking {
+            let (Some(dir), Some(&came_by)) = (&self.dir, self.above.last()) else {
+                return Step::Stuck;
+            };
+            hook::look(dir, OsStr::new(".."));
+            match dir.open_parent() {
+                Ok(parent) if parent.ident().is_ok_and(|ident| ident == came_by) => {
+                    self.above.pop();
+                    self.dir = Some(parent);
+                }
+                _ => return Step::Stuck,
+            }
+        }
+        self.at.pop();
+        self.depth -= 1;
+        if self.inside.is_some_and(|depth| self.depth < depth) {
+            self.inside = None;
+        }
+        Step::On
+    }
+
+    /// `name`, in the directory the walk stands in: a link is read and
+    /// followed; anything else must lie where the roots admit it, and then
+    /// the walk stands on it, inside it when it is a directory and parts
+    /// follow.
+    fn name(&mut self, name: &OsStr, more: bool) -> Step {
+        let Some(dir) = self.dir.as_ref().filter(|_| self.looking) else {
+            if !self.admits(name) {
+                return Step::Out(name.to_owned());
+            }
+            self.push(name);
+            return Step::On;
+        };
+        hook::look(dir, name);
+        let Ok((kind, stored)) = dir.lookup(name) else {
+            return Step::Stuck;
+        };
+        if kind == Kind::Symlink {
+            if self.links == CheckedDir::LINK_LIMIT {
+                return Step::Stuck;
+            }
+            hook::look(dir, name);
+            return match dir.read_link(name) {
+                Ok(target) if !target.as_os_str().is_empty() => {
+                    self.links += 1;
+                    Step::Link(target)
+                }
+                _ => Step::Stuck,
+            };
+        }
+        if !self.admits(&stored) {
+            return Step::Out(stored);
+        }
+        // The way to a root as given ends in a directory, opened: its
+        // device and inode are `$PWD`'s.
+        if kind == Kind::Dir && (more || !self.checked) {
+            hook::look(dir, name);
+            let (Ok(Some(child)), Ok(ident)) = (dir.open_dir(name), dir.ident()) else {
+                return Step::Stuck;
+            };
+            self.above.push(ident);
+            self.dir = Some(child);
+            self.push(&stored);
+            return Step::On;
+        }
+        self.push(&stored);
+        if more && kind != Kind::Dir {
+            Step::Ends
+        } else {
+            Step::On
+        }
+    }
+
+    /// Whether `name`, in the directory the walk stands in, lies where the
+    /// roots admit a part: under a root or a root, above one, or on the way
+    /// to one as given. Under a root, every part below is.
+    fn admits(&self, name: &OsStr) -> bool {
+        if !self.checked || self.inside.is_some() {
+            return true;
+        }
+        let path = self.at.join(name);
+        self.roots.root_of(&path).is_some()
+            || self.roots.roots.iter().any(|root| root.starts_with(&path))
+            || self.roots.ways.binary_search(&path).is_ok()
+    }
+
+    /// Stands on `name`, in the directory the walk stood in.
+    fn push(&mut self, name: &OsStr) {
+        self.at.push(name);
+        self.depth += 1;
+        if self.inside.is_none() && self.roots.roots.binary_search(&self.at).is_ok() {
+            self.inside = Some(self.depth);
+        }
+    }
+}
+
+/// Each look a walk makes, for the tests: the directory it looks in and the
+/// name it looks at, `..` for the way back up. And how many saved scans
+/// [`Roots::saved_scan`] opened.
+#[cfg(test)]
+pub(crate) mod hook {
+    use std::cell::{Cell, RefCell};
+    use std::ffi::OsStr;
+
+    use duscope_walk::CheckedDir;
+
+    type Look = Box<dyn FnMut(&CheckedDir, &OsStr)>;
+
+    thread_local! {
+        static LOOK: RefCell<Option<Look>> = const { RefCell::new(None) };
+        static OPENED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// How many saved scans this thread has opened.
+    pub(crate) fn opened() -> usize {
+        OPENED.get()
+    }
+
+    pub(super) fn open() {
+        OPENED.set(OPENED.get() + 1);
+    }
+
+    /// Calls `look` before each look a walk on this thread makes, until the
+    /// guard is dropped.
+    pub(crate) fn on_look(look: impl FnMut(&CheckedDir, &OsStr) + 'static) -> Guard {
+        LOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(look)));
+        Guard
+    }
+
+    /// Takes the hook away when dropped.
+    pub(crate) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            LOOK.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    pub(super) fn look(dir: &CheckedDir, name: &OsStr) {
+        let taken = LOOK.with(|slot| slot.borrow_mut().take());
+        if let Some(mut look) = taken {
+            look(dir, name);
+            LOOK.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(look);
+                }
+            });
+        }
+    }
+}
+
+/// Each look and each scan opened: nothing outside the tests.
+#[cfg(not(test))]
+mod hook {
+    use std::ffi::OsStr;
+
+    use duscope_walk::CheckedDir;
+
+    #[inline]
+    pub(super) fn look(_: &CheckedDir, _: &OsStr) {}
+
+    #[inline]
+    pub(super) fn open() {}
+}
+
 /// `path`, absolute and free of `..`, with its links resolved: the deepest
-/// part that exists canonicalised, and the rest below it as written.
+/// part that exists canonicalised, and the rest below it as written. What
+/// P5-SEC-05 resolved a path by, kept for its tests; the server walks a
+/// path instead ([`Roots::walk`]).
+#[cfg(test)]
 fn resolve(path: &Path) -> PathBuf {
     resolve_with(path, Path::canonicalize)
 }
 
-/// [`resolve`], asking `canonicalize` about each part. A part that resolves
-/// has parts above it that all do, so the deepest is found by bisection, in a
-/// number of calls logarithmic in the path's components: each call walks the
-/// whole part, so a call per component would be quadratic at best. Should
-/// the tree change under the search, the parts above the one it stopped at
-/// are tried in turn; `/` always canonicalises.
-fn resolve_with(
+/// [`resolve`], asking `canonicalize` about each part ([`split_with`]).
+#[cfg(test)]
+fn resolve_with(path: &Path, canonicalize: impl FnMut(&Path) -> io::Result<PathBuf>) -> PathBuf {
+    match split_with(path, canonicalize) {
+        Some((mut resolved, rest)) => {
+            resolved.extend(rest.components());
+            resolved
+        }
+        // A path that gets here is not absolute.
+        None => path.to_owned(),
+    }
+}
+
+/// `path`, absolute, in two, asking `canonicalize` about each part: its
+/// deepest part that exists, canonicalised, and the rest below it as
+/// written; `None` for a path that is not absolute. A part that resolves has
+/// parts above it that all do, so the deepest is found by bisection, in a
+/// number of calls logarithmic in the path's components. Should the tree
+/// change under the search, the parts above the one it stopped at are tried
+/// in turn; `/` always canonicalises.
+#[cfg(test)]
+fn split_with(
     path: &Path,
     mut canonicalize: impl FnMut(&Path) -> io::Result<PathBuf>,
-) -> PathBuf {
+) -> Option<(PathBuf, &Path)> {
     let parts: Vec<&Path> = path.ancestors().collect();
     let deepest = parts.partition_point(|part| canonicalize(part).is_err());
     for part in &parts[deepest..] {
-        if let (Ok(mut resolved), Ok(rest)) = (canonicalize(part), path.strip_prefix(part)) {
-            resolved.extend(rest.components());
-            return resolved;
+        if let (Ok(resolved), Ok(rest)) = (canonicalize(part), path.strip_prefix(part)) {
+            return Some((resolved, rest));
         }
     }
-    // A path that gets here is not absolute.
-    path.to_owned()
+    None
 }
 
 #[cfg(test)]

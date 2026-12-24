@@ -20,6 +20,7 @@ mod entry;
 mod errors;
 mod excludes;
 pub mod fsevents;
+pub mod glob;
 mod mem;
 mod options;
 mod platform;
@@ -50,7 +51,9 @@ pub use entry::{
     Normalization, ScanEvent, Share, Skip, VolumeClass, VolumeInfo,
 };
 pub use errors::{FsEventsError, RemoveError, ScanError, TrashError, WalkError};
-pub use excludes::IgnoreRules;
+pub use excludes::{
+    IgnoreRules, LINE_BYTES, Past, RefusedLine, STAR_STARS, Stopped, deciding, refused_line,
+};
 pub use mem::MemProvider;
 pub use options::{Attrs, CONTAINERS, CacheRule, Counters, WalkOptions};
 pub use platform::{CheckedDir, HeldRoot};

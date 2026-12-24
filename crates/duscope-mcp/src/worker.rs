@@ -189,7 +189,10 @@ impl Default for Timing {
 #[derive(Debug, Clone, Default)]
 pub struct CallSignals {
     /// Set when the call is cancelled or runs past its deadline: a scan's
-    /// walk polls it before each directory and stops.
+    /// walk polls it before each directory and each entry it matches
+    /// against the excludes, and stops; a verb reading a saved scan, before
+    /// each glob it matches (`duscope_core::live::cancelled`), and matches
+    /// no more.
     pub cancel: Arc<AtomicBool>,
     /// The entries the verb has counted so far, which the call's progress
     /// reports: a scan adds each entry its walk reads.

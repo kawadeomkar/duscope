@@ -9,11 +9,12 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use duscope_testkit::TestEnv;
+use duscope_walk::glob::{Limits, Matcher, Set};
 use duscope_walk::{
     CacheRule, DirId, IgnoreRules, MemProvider, ScanEvent, Skip, WalkOptions, WalkSummary, walk,
     walk_with,
 };
-use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobBuilder};
 
 /// Entries delivered and directories skipped, by path relative to the root.
 fn walked(
@@ -55,21 +56,26 @@ fn mem_walk(
 
 /// Globs as the binary compiles `--exclude`: `/` anchors, anything else
 /// matches at every depth, `*` within a component.
-fn globs(patterns: &[&str]) -> GlobSet {
-    let mut set = GlobSetBuilder::new();
+fn globs(patterns: &[&str]) -> Set {
+    let mut globs = Vec::new();
     for p in patterns {
         let glob = match p.strip_prefix('/') {
             Some(anchored) => anchored.to_owned(),
             None => format!("**/{p}"),
         };
-        set.add(
+        globs.push(
             GlobBuilder::new(&glob)
                 .literal_separator(true)
                 .build()
                 .unwrap(),
         );
     }
-    set.build().unwrap()
+    Set::new(&globs, Limits::Shell).unwrap()
+}
+
+/// A cache rule's name as the binary compiles it.
+fn name(glob: &str) -> Matcher {
+    Matcher::new(Glob::new(glob).unwrap(), Limits::Shell).unwrap()
 }
 
 fn tree() -> MemProvider {
@@ -136,7 +142,7 @@ fn p1_walk_09_ignore_files_honour_negations() {
 fn p1_walk_09_cache_rules_need_their_marker_in_the_parent_listing() {
     let opts = WalkOptions {
         exclude_caches: vec![CacheRule {
-            name: Glob::new("node_modules").unwrap(),
+            name: name("node_modules"),
             markers: vec![OsString::from("package.json")],
         }],
         ..WalkOptions::default()
@@ -162,7 +168,7 @@ fn p1_walk_09_a_marker_left_for_a_later_batch_still_counts() {
     tree.file("wide/zz.marker", 1);
     let opts = WalkOptions {
         exclude_caches: vec![CacheRule {
-            name: Glob::new("aaa_cache").unwrap(),
+            name: name("aaa_cache"),
             markers: vec![OsString::from("zz.marker")],
         }],
         ..WalkOptions::default()
@@ -181,7 +187,7 @@ fn p1_walk_09_a_valid_cachedir_tag_keeps_the_scan_out() {
     let opts = WalkOptions {
         // Any cache rule turns the CACHEDIR.TAG check on.
         exclude_caches: vec![CacheRule {
-            name: Glob::new("never-matches").unwrap(),
+            name: name("never-matches"),
             markers: vec![OsString::from("x")],
         }],
         ..WalkOptions::default()
@@ -235,7 +241,7 @@ fn p1_walk_09_an_excluded_link_is_not_followed() {
         ..WalkOptions::default()
     };
     let (_, _, all) = walked(&root, |sink| {
-        walk(&root, &follow(GlobSet::empty()), sink).unwrap()
+        walk(&root, &follow(Set::empty()), sink).unwrap()
     });
     let (entries, _, kept) = walked(&root, |sink| {
         walk(&root, &follow(globs(&["loop-*", "self"])), sink).unwrap()
@@ -264,7 +270,7 @@ fn p1_walk_09_a_fifo_named_cachedir_tag_does_not_stall_the_walk() {
     assert!(made.success());
     let opts = WalkOptions {
         exclude_caches: vec![CacheRule {
-            name: Glob::new("never-matches").unwrap(),
+            name: name("never-matches"),
             markers: vec![OsString::from("x")],
         }],
         ..WalkOptions::default()
@@ -286,7 +292,7 @@ fn p1_walk_09_a_tagged_directory_in_memory_is_kept_out() {
         .cachedir_tag("build");
     let opts = WalkOptions {
         exclude_caches: vec![CacheRule {
-            name: Glob::new("never-matches").unwrap(),
+            name: name("never-matches"),
             markers: vec![OsString::from("x")],
         }],
         ..WalkOptions::default()

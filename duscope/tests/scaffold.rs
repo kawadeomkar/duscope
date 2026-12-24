@@ -19,7 +19,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
     ("duscope-core", &["duscope-walk"]),
     ("duscope-treemap", &["duscope-core"]),
     ("duscope-tui", &["duscope-treemap", "duscope-core"]),
-    ("duscope-mcp", &["duscope-core"]),
+    ("duscope-mcp", &["duscope-walk", "duscope-core"]),
     (
         "duscope",
         &[

@@ -3,6 +3,7 @@
 //! columns.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use duscope_core::envelope::{Envelope, Listing};
 use serde::Serialize;
@@ -31,16 +32,19 @@ impl Fields {
     pub fn from_flags(fields: Option<&str>, detail: bool) -> Option<Fields> {
         match fields.map(str::trim) {
             Some("help") => Some(Fields::Help),
-            // Each name once, in the order first given.
-            Some(list) => Some(Fields::Named(list.split(',').map(str::trim).fold(
-                Vec::new(),
-                |mut names: Vec<String>, f| {
-                    if !f.is_empty() && !names.iter().any(|n| n == f) {
-                        names.push(f.to_owned());
-                    }
-                    names
-                },
-            ))),
+            // Each name once, in the order first given: an MCP client's
+            // `fields` is any number of names, and searching those kept for
+            // each took tens of seconds over a 1 MiB message (P5-SEC-08).
+            Some(list) => {
+                let mut seen = HashSet::new();
+                Some(Fields::Named(
+                    list.split(',')
+                        .map(str::trim)
+                        .filter(|f| !f.is_empty() && seen.insert(*f))
+                        .map(str::to_owned)
+                        .collect(),
+                ))
+            }
             None => detail.then_some(Fields::Detail),
         }
     }
@@ -221,5 +225,38 @@ fn text(value: &Value) -> String {
         Value::String(s) => s.clone(),
         Value::Array(items) => items.iter().map(text).collect::<Vec<_>>().join(","),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::Fields;
+
+    /// P5-SEC-08: each name once, in the order first given, in time linear
+    /// in the names: an MCP client's `fields` of 150,000 distinct names (a
+    /// 1 MiB message) took 23 s when each was searched for among those kept,
+    /// and 50,000 given twice took 26 s in a debug build.
+    #[test]
+    fn p5_sec_08_fields_are_deduplicated_in_linear_time() {
+        assert_eq!(
+            Fields::from_flags(Some(" size, path,,size ,name,path"), false),
+            Some(Fields::Named(vec![
+                "size".into(),
+                "path".into(),
+                "name".into()
+            ]))
+        );
+        let names: Vec<String> = (0..50_000).map(|n| format!("f{n}")).collect();
+        let list = names.join(",") + "," + &names.join(",");
+        let began = Instant::now();
+        let fields = Fields::from_flags(Some(&list), false);
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            began.elapsed()
+        );
+        assert_eq!(fields, Some(Fields::Named(names)));
     }
 }

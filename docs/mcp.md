@@ -15,9 +15,32 @@ directories the client may reach, and it can be given several:
 `--roots ~/dev ~/Downloads`. The recipes use `~`; narrower is safer.
 
 - A path outside the roots is refused with `refused_path`, as is any path
-  holding `..`.
-- A path is resolved as the file system resolves it before it is compared with
-  the roots, so a link inside a root that leads out of it is refused too.
+  holding `..`. The refusal names the path as it was sent and says only that
+  it is outside the roots: not what it resolves to, nor whether anything is
+  there. At debug level (`--log-level debug`, or `DUSCOPE_LOG` or `RUST_LOG`
+  set to `debug`) the server logs where it led, for the person setting up
+  `--roots`.
+- A path is walked from `/` one part at a time, through descriptors, and
+  each symbolic link on it is read where it lies and its target walked in its
+  place. Every part that is not a link must lie under a root, above one, or
+  on the way to one as it was given: the path is refused at the first that
+  does not, before anything below it is looked at. So a link inside a root
+  that leads out of it is refused, whether or not what it leads to exists, by
+  `duscope_explain` too, which on the command line explains such a link
+  itself; and a path that leads into a root may still be refused for what it
+  passes: a link outside the roots that leads to a root or into one (unless it
+  lies directly in a directory above a root or on the way to one as given), a
+  link in a root that goes out and comes back in, as `npm link` makes.
+  To read such a path, give the root in that spelling too, `--roots ~/proj`
+  beside or in place of the directory it leads to: each spelling's way is
+  recorded, and the root is kept once. A link to a directory below a root,
+  given too, is a second root of its own, and a tool called without a path
+  then answers `usage`. `--roots .` also records the way `$PWD` names the
+  working directory by, where the shell reached it through a link.
+- A part that is not there, a link that leads nowhere, in a loop or past the
+  links the system follows in one path (32 on macOS, 40 on Linux), and a link
+  to a file where the path goes on below it, end the walk: the path is read
+  as written from there, and what is left of it is held to the roots by name.
 - It is resolved once: the tool reads the path as it was resolved then. Where a
   directory on it has become a symbolic link or a file by the time a tool that
   reads the tree itself opens it (`duscope_explain`, `duscope_schema`,
@@ -30,7 +53,10 @@ directories the client may reach, and it can be given several:
   saved scan at the path as it was resolved.
 - A saved scan of a directory under a root is visible as it is; one of a
   directory above a root is read at that root; any other is invisible, whether
-  named by id or not. With no `scan_id`, or `latest`, a tool reads the newest
+  named by id or not. A `cursor` pages only a saved scan the roots show, by
+  its whole id, as the server wrote it: any other cursor, whatever it names, a
+  prefix of an id among them, is refused with `invalid_cursor`, the same
+  refusal for each. With no `scan_id`, or `latest`, a tool reads the newest
   saved scan that the roots show and that holds the path, chosen as `latest`
   chooses on the command line.
 - A result read at a path names the excluded directories (`scan.excluded`) and
@@ -120,7 +146,7 @@ than they finish meets these limits:
 - A path is at most 4096 bytes, as named and once resolved: the cap applies to the path the
   server resolves, in the system's spelling, so a path under macOS's `/tmp`, which resolves to
   `/private/tmp`, costs 8 bytes more than it is named with. A longer one is refused with
-  `refused_path`, and a path that resolves outside the roots is refused as outside them,
+  `refused_path`, and a path that leads outside the roots is refused as outside them,
   whatever its length.
 - `duscope_scan` has 10 minutes and the other tools 30 seconds, counted from before the call's
   arguments are checked; a call past its deadline is answered `deadline_exceeded`. A scan past

@@ -2,6 +2,7 @@
 //! errors, the compiled cache rules and the examples in `docs/rules.md`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -10,6 +11,7 @@ use duscope_walk::{DirId, Kind, ScanEvent, WalkOptions, walk};
 
 use super::{Caches, Class, Classes, Confirm, Regenerable, ext};
 use crate::CoreError;
+use crate::config::{CHECKED_GLOB_TEXT, CHECKED_GLOBS};
 
 /// The fixture tree: every directory as its path's components below the
 /// root, and the names of the files in each directory.
@@ -288,6 +290,161 @@ fn p1_core_04_a_malformed_user_table_fails_with_a_line_number() {
 }
 
 #[test]
+fn p5_sec_08_a_classes_table_past_its_globs_fails_a_checked_call_before_compiling() {
+    // Keys of 16 path components: 64 of them are the 1,024 a checked call
+    // compiles at most. The key past them, last in the table's order, is
+    // no glob.
+    assert_eq!(CHECKED_GLOBS, 1024);
+    let mut keys = String::new();
+    for i in 0..CHECKED_GLOBS / 16 {
+        writeln!(keys, "\"k{i:03}{}\" = \"media\"", "/*".repeat(15)).unwrap();
+    }
+    let at_bound = format!("[dir]\n{keys}");
+    assert!(crate::live::checked(|| Classes::parse(&at_bound, "user.toml")).is_ok());
+    let past = format!("{at_bound}\"z/[\" = \"media\"\n");
+    // In a checked call the bound fails the table at the key past it,
+    // which is not compiled.
+    let checked = crate::live::checked(|| Classes::parse(&past, "user.toml"));
+    let (line, message) = rules_error(checked);
+    assert_eq!(line, CHECKED_GLOBS / 16 + 2, "{message}");
+    assert!(
+        message.contains("more than 1024 path components"),
+        "{message}"
+    );
+    // From a shell the whole table is compiled, as before: that key fails
+    // as no glob, and a table past the bound is read.
+    let (line, message) = rules_error(Classes::parse(&past, "user.toml"));
+    assert_eq!(line, CHECKED_GLOBS / 16 + 2, "{message}");
+    assert!(!message.contains("1024"), "{message}");
+    let past = format!("{at_bound}\"z/x\" = \"media\"\n");
+    assert!(Classes::parse(&past, "user.toml").is_ok());
+}
+
+/// `n` keys or names of `len` bytes each, `x` then digits then `y`s, each a
+/// glob of no wildcard.
+fn plain(n: usize, len: usize) -> Vec<String> {
+    (0..n)
+        .map(|i| {
+            let mut name = format!("x{i}");
+            name.push_str(&"y".repeat(len - name.len()));
+            name
+        })
+        .collect()
+}
+
+fn classes_table(keys: &[String]) -> String {
+    let mut table = String::from("[dir]\n");
+    for key in keys {
+        writeln!(table, "\"{key}\" = \"media\"").unwrap();
+    }
+    table
+}
+
+fn caches_table(names: &[String]) -> String {
+    let mut table = String::new();
+    for name in names {
+        writeln!(
+            table,
+            "[[rule]]\nname = \"{name}\"\nmarkers = [\"m\"]\nregenerable_by = \"unknown\""
+        )
+        .unwrap();
+    }
+    table
+}
+
+#[test]
+fn p5_sec_08_a_table_past_its_glob_text_fails_a_checked_call_before_compiling() {
+    assert_eq!(CHECKED_GLOB_TEXT, 64 << 10);
+    // 64 KiB of keys, of 256 bytes each, then one byte more; and 64 KiB
+    // of cache names in 1,024 rules, then one byte more.
+    let mut keys = plain(256, 256);
+    let at_bound = classes_table(&keys);
+    assert!(crate::live::checked(|| Classes::parse(&at_bound, "user.toml")).is_ok());
+    keys.push("z".to_owned());
+    let past = classes_table(&keys);
+    let (line, message) = rules_error(crate::live::checked(|| Classes::parse(&past, "user.toml")));
+    assert_eq!(line, 258, "{message}");
+    assert!(
+        message.contains("more than 65536 bytes of globs"),
+        "{message}"
+    );
+    assert!(Classes::parse(&past, "user.toml").is_ok());
+
+    let mut names = plain(CHECKED_GLOBS, 64);
+    let at_bound = caches_table(&names);
+    assert!(crate::live::checked(|| Caches::parse(&at_bound, "user.toml")).is_ok());
+    names[0].push('y');
+    let past = caches_table(&names);
+    let (line, message) = rules_error(crate::live::checked(|| Caches::parse(&past, "user.toml")));
+    assert_eq!(line, 4 * (CHECKED_GLOBS - 1) + 1, "{message}");
+    assert!(
+        message.contains("more than 65536 bytes of globs"),
+        "{message}"
+    );
+    assert!(Caches::parse(&past, "user.toml").is_ok());
+}
+
+#[test]
+fn p5_sec_08_a_caches_table_past_its_names_fails_a_checked_call_before_compiling() {
+    // 1,024 named rules, and a CACHEDIR.TAG rule, which names nothing; one
+    // more named rule is past the bound.
+    let mut names = plain(CHECKED_GLOBS, 8);
+    let tag = "[[rule]]\ncachedir_tag = true\nregenerable_by = \"unknown\"\n";
+    let at_bound = format!("{tag}{}", caches_table(&names));
+    assert!(crate::live::checked(|| Caches::parse(&at_bound, "user.toml")).is_ok());
+    names.push("[".to_owned());
+    let past = format!("{tag}{}", caches_table(&names));
+    // In a checked call the rule past the bound fails the table, its name
+    // not compiled (it is no glob).
+    let (line, message) = rules_error(crate::live::checked(|| Caches::parse(&past, "user.toml")));
+    assert_eq!(line, 4 * CHECKED_GLOBS + 4, "{message}");
+    assert!(message.contains("more than 1024 names"), "{message}");
+    // From a shell the whole table is compiled, as before.
+    let (line, message) = rules_error(Caches::parse(&past, "user.toml"));
+    assert_eq!(line, 4 * CHECKED_GLOBS + 4, "{message}");
+    assert!(!message.contains("1024"), "{message}");
+    names.pop();
+    names.push("z".to_owned());
+    assert!(Caches::parse(&format!("{tag}{}", caches_table(&names)), "user.toml").is_ok());
+}
+
+#[test]
+fn p5_sec_08_a_glob_past_the_nfa_limit_fails_the_table_and_panics_nothing() {
+    // `*a` repeated takes about 50 bytes of automaton for each byte. Of
+    // 240 KB, past a shell's 10 MiB (and past a tool call's 64 KiB of glob
+    // text, which fails first); of 2 KB, past a tool call's limit of 16 KiB
+    // for a glob, within a shell's.
+    for (units, shell) in [(120_000, false), (1_000, true)] {
+        let glob = format!("g{}", "*a".repeat(units));
+        let classes = format!("[dir]\n\"{glob}\" = \"media\"\n");
+        let caches = caches_table(&[glob]);
+        for checked in [true, false] {
+            let parse = || {
+                (
+                    Classes::parse(&classes, "user.toml").map(drop),
+                    Caches::parse(&caches, "user.toml").map(drop),
+                )
+            };
+            let (classes, caches) = if checked {
+                crate::live::checked(parse)
+            } else {
+                parse()
+            };
+            if checked || !shell {
+                let (line, message) = rules_error(classes);
+                assert_eq!(line, 2, "{message}");
+                assert!(message.contains("bytes"), "{message}");
+                let (line, message) = rules_error(caches);
+                assert_eq!(line, 1, "{message}");
+                assert!(message.contains("bytes"), "{message}");
+            } else {
+                assert!(classes.is_ok() && caches.is_ok());
+            }
+        }
+    }
+}
+
+#[test]
 fn p1_core_04_user_tables_merge_over_the_vendored_ones() {
     let user = Classes::parse(
         "[ext]\nrs = \"docs\"\n\n[dir]\nnode_modules = \"data\"\n",
@@ -331,9 +488,13 @@ fn p1_core_04_compiled_cache_rules_match_the_walker_contract() {
     };
     assert_eq!(compiled.len(), with_markers().count());
     assert!(compiled.iter().all(|r| !r.markers.is_empty()));
-    assert!(!compiled.iter().any(|r| r.name.glob() == "DerivedData"));
+    assert!(
+        !compiled
+            .iter()
+            .any(|r| r.name.glob().glob() == "DerivedData")
+    );
     for (rule, walk_rule) in with_markers().zip(&compiled) {
-        assert_eq!(Some(walk_rule.name.glob()), rule.name.as_deref());
+        assert_eq!(Some(walk_rule.name.glob().glob()), rule.name.as_deref());
         let markers: Vec<String> = walk_rule
             .markers
             .iter()
@@ -343,12 +504,7 @@ fn p1_core_04_compiled_cache_rules_match_the_walker_contract() {
             unreachable!()
         };
         assert_eq!(&markers, expected);
-        assert!(
-            walk_rule
-                .name
-                .compile_matcher()
-                .is_match(rule.name.as_deref().unwrap())
-        );
+        assert!(walk_rule.name.is_match(rule.name.as_deref().unwrap()));
     }
 }
 
@@ -558,4 +714,35 @@ mod last_components {
             }
         }
     }
+}
+
+/// P5-SEC-08: a tool call stopped (cancelled, past its deadline, or its
+/// client gone) matches no more of a table's globs, whose answer has gone:
+/// no directory rule and no cache rule. A call still running, or a shell,
+/// matches them all.
+#[test]
+fn p5_sec_08_a_stopped_call_matches_no_more_of_a_tables_globs() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let classes = Classes::vendored();
+    let caches = Caches::vendored();
+    let dir = path("x/node_modules");
+    let markers = |m: &str| m == "package.json";
+    let answers = || {
+        (
+            classes.of_dir(&dir),
+            caches.named(b"node_modules").count(),
+            caches.matching(&dir, markers, false).is_some(),
+        )
+    };
+    let matched = (Some(Class::Code), 1, true);
+    assert_eq!(answers(), matched);
+    let running = Arc::new(AtomicBool::new(false));
+    assert_eq!(crate::live::checked_until(&running, answers), matched);
+    let stopped = Arc::new(AtomicBool::new(true));
+    assert_eq!(
+        crate::live::checked_until(&stopped, answers),
+        (None, 0, false)
+    );
 }

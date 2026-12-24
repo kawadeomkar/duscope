@@ -33,8 +33,9 @@ use std::collections::BinaryHeap;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use duscope_walk::glob::{Limits, Set, nesting};
 use duscope_walk::{Flags, Kind};
-use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobBuilder};
 
 use crate::CoreError;
 use crate::arena::{Arena, DirRec, EntryIdx};
@@ -982,14 +983,14 @@ impl TimeField {
 #[derive(Debug, Clone, Default)]
 pub struct Filters {
     /// `--glob`: rows whose path relative to the root matches.
-    pub glob: Option<GlobSet>,
+    pub glob: Option<Set>,
     /// `--regex`: rows whose path relative to the root matches.
     pub regex: Option<Regex>,
     /// `--invert`: the rows `--glob` and `--regex` would leave out instead.
     pub invert: bool,
     /// `--exclude`: rows whose path relative to the root, and the paths of
     /// whose ancestors, do not match.
-    pub exclude: Option<GlobSet>,
+    pub exclude: Option<Set>,
     /// `--type`: the kinds kept, by [`kind_name`]; empty keeps all.
     pub kinds: Vec<&'static str>,
     /// `--min-size`, in the size kind of the query.
@@ -1059,34 +1060,72 @@ impl Filters {
         if self.glob.is_none() && self.regex.is_none() && self.exclude.is_none() {
             return true;
         }
-        let rel = rel_path(view, node.id);
-        if self.excluded(&rel) {
+        // A stopped tool call keeps nothing more (P5-SEC-08): its answer
+        // has gone, and its globs could take hours over a large scan. Asked
+        // before the path is built, which reads a name a level: over a chain
+        // 8,192 levels deep with a file in each, the rows left took 18 s.
+        if crate::live::cancelled() {
             return false;
         }
-        let path = Path::new(std::ffi::OsStr::from_bytes(&rel));
-        let matched = self.glob.as_ref().is_none_or(|set| set.is_match(path))
+        let rel = rel_path(view, node.id);
+        let longest = matched_length();
+        if self.excluded(&rel, longest) || crate::live::cancelled() {
+            return false;
+        }
+        let matched = self
+            .glob
+            .as_ref()
+            .is_none_or(|set| rel.len() <= longest && set.is_match(&rel))
             && self.regex.as_ref().is_none_or(|re| re.is_match(&rel));
         matched != (self.invert && (self.glob.is_some() || self.regex.is_some()))
     }
 
     /// Whether `--exclude` leaves out `node`: it, or a directory above it,
-    /// matches.
+    /// matches; every node, its path unbuilt, once the tool call is stopped.
     pub fn excludes(&self, view: &(impl TreeView + ?Sized), node: &Node) -> bool {
-        self.exclude.is_some() && self.excluded(&rel_path(view, node.id))
+        self.exclude.is_some()
+            && (crate::live::cancelled()
+                || self.excluded(&rel_path(view, node.id), matched_length()))
     }
 
-    /// Whether `--exclude` matches `rel`, or a directory above it.
-    fn excluded(&self, rel: &[u8]) -> bool {
+    /// Whether `--exclude` matches `rel`, or a directory above it, each
+    /// path matched only if at most `longest` bytes long ([`matched_length`]);
+    /// every path, unmatched, once the tool call is stopped.
+    fn excluded(&self, rel: &[u8], longest: usize) -> bool {
         let Some(set) = &self.exclude else {
             return false;
         };
+        // Shortest first, and none longer than `longest`.
         let mut ancestors = rel
             .iter()
             .enumerate()
             .filter(|&(_, &b)| b == b'/')
-            .map(|(i, _)| Path::new(std::ffi::OsStr::from_bytes(&rel[..i])));
-        set.is_match(Path::new(std::ffi::OsStr::from_bytes(rel)))
-            || ancestors.any(|a| set.is_match(a))
+            .map(|(i, _)| &rel[..i])
+            .take_while(|a| a.len() <= longest);
+        // One match may take long, and a path has as many as it has
+        // directories above it (P5-SEC-08): a stopped call stops before each.
+        let stopped = crate::live::cancelled;
+        stopped()
+            || (rel.len() <= longest && set.is_match(rel))
+            || ancestors.any(|a| stopped() || set.is_match(a))
+    }
+}
+
+/// The longest path `--glob` and `--exclude` match, in bytes: any from a
+/// shell; in an MCP tool call, the most a call may name
+/// ([`crate::live::MAX_PATH_BYTES`]). A saved scan's paths have no bound (a
+/// client that can make directories in a root has a call's own scan record
+/// paths of megabytes), and one match of globs at a call's caps took about
+/// 0.26 s for each KiB of path on arm64 macOS, which a stopped call
+/// finishes and the next call waits for (P5-SEC-08). Past it a path
+/// matches no glob: a row is left out under `--glob` and kept under
+/// `--exclude`, unless a directory above it within the length is excluded.
+/// A scan's `[excludes]` are not these: its walk matches them at any depth.
+fn matched_length() -> usize {
+    if crate::live::is_checked() {
+        crate::live::MAX_PATH_BYTES
+    } else {
+        usize::MAX
     }
 }
 
@@ -1094,9 +1133,11 @@ impl Filters {
 /// relative to the root: a pattern starting with `/` or `./` is anchored at
 /// the root, any other matches at every depth; `*` stays within a component
 /// and `**` crosses them; a trailing `/` is dropped. A pattern naming no
-/// path below the root (empty, `/` or `.`) is refused.
-pub fn globs<'a>(patterns: impl IntoIterator<Item = &'a str>) -> Result<GlobSet, String> {
-    let mut set = GlobSetBuilder::new();
+/// path below the root (empty, `/` or `.`) is refused, as is one whose braces
+/// nest too deep ([`nesting`]). In an MCP tool call the set is compiled
+/// within a tool call's [`Limits`].
+pub fn globs<'a>(patterns: impl IntoIterator<Item = &'a str>) -> Result<Set, String> {
+    let mut set: Vec<Glob> = Vec::new();
     for pattern in patterns {
         let trimmed = pattern.trim_end_matches('/');
         let (anchored, rest) = match trimmed.strip_prefix("./") {
@@ -1114,14 +1155,15 @@ pub fn globs<'a>(patterns: impl IntoIterator<Item = &'a str>) -> Result<GlobSet,
         } else {
             format!("**/{rest}")
         };
-        set.add(
+        nesting(&glob).map_err(|e| format!("{pattern:?}: {e}"))?;
+        set.push(
             GlobBuilder::new(&glob)
                 .literal_separator(true)
                 .build()
                 .map_err(|e| format!("{pattern:?}: {e}"))?,
         );
     }
-    set.build().map_err(|e| e.to_string())
+    Set::new(&set, Limits::of(crate::live::is_checked())).map_err(|e| e.to_string())
 }
 
 /// `--sort`.

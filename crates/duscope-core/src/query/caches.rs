@@ -32,7 +32,8 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use duscope_walk::glob::Set;
+use globset::Glob;
 
 use super::{
     After, Filters, Page, SizeKind, SortKey, TreeView, failed, next_after, pct, ranked_after,
@@ -440,7 +441,7 @@ struct Judge<'a> {
     q: &'a CachesQuery<'a>,
     /// The rules' names: a directory none matches is judged only for a
     /// `CACHEDIR.TAG`.
-    names: Option<GlobSet>,
+    names: Option<Set>,
     /// The marker names of the rules.
     markers: Vec<&'a str>,
     above: Above<'a>,
@@ -476,16 +477,16 @@ fn find(view: &(impl TreeView + ?Sized), q: &CachesQuery<'_>) -> Vec<Found> {
     }
     let markers = rule_markers(q.caches);
     let wanted = looked_for(&markers);
-    let mut names = GlobSetBuilder::new();
-    for rule in q.caches.rules() {
-        if let Some(glob) = rule.name.as_deref().and_then(|n| Glob::new(n).ok()) {
-            names.add(glob);
-        }
-    }
+    let names: Vec<Glob> = q
+        .caches
+        .rules()
+        .iter()
+        .filter_map(|rule| rule.name.as_deref().and_then(|n| Glob::new(n).ok()))
+        .collect();
     let mut judge = Judge {
         q,
         // Without the set, every directory is judged.
-        names: names.build().ok(),
+        names: Set::new(&names, q.caches.limits()).ok(),
         markers,
         above: Above::new(view.root_path(), q.above),
     };
@@ -789,6 +790,12 @@ impl Judge<'_> {
         outer: &[Open],
         path: &[u8],
     ) -> Option<Found> {
+        // A table's names may take long to match (P5-SEC-08): a stopped
+        // call, whose answer has gone, matches no more of them. Each rule's
+        // own name stops too (`CacheRule::name_matches`).
+        if crate::live::cancelled() {
+            return None;
+        }
         // The root's name as the view gives it; any other's is the end of
         // its path.
         let name = if dir.id == 0 {
@@ -799,7 +806,7 @@ impl Judge<'_> {
         let named = self
             .names
             .as_ref()
-            .is_none_or(|set| set.is_match(String::from_utf8_lossy(&name).as_ref()));
+            .is_none_or(|set| set.is_match(String::from_utf8_lossy(&name).as_bytes()));
         if !named && !dir.tag {
             return None;
         }

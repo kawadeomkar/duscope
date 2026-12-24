@@ -14,10 +14,12 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::OnceLock;
 
-use globset::{Glob, GlobMatcher, GlobSet, GlobSetBuilder};
+use duscope_walk::glob::{Limits, Matcher, Set, nesting};
+use globset::Glob;
 use serde::Deserialize;
 
 use crate::CoreError;
+use crate::config::{CHECKED_GLOB_TEXT, CHECKED_GLOBS};
 
 /// The vendored `classes.toml`.
 pub const CLASSES_TOML: &str = include_str!("classes.toml");
@@ -113,20 +115,20 @@ pub fn ext(name: &[u8]) -> String {
 #[derive(Debug, Clone)]
 struct DirPattern {
     source: String,
-    components: Vec<GlobMatcher>,
+    components: Vec<Matcher>,
 }
 
 impl DirPattern {
-    fn new(source: &str) -> Result<DirPattern, String> {
+    fn new(source: &str, limits: Limits) -> Result<DirPattern, String> {
         let components = source
             .split('/')
             .map(|part| {
                 if part.is_empty() {
                     return Err(format!("{source:?} has an empty path component"));
                 }
-                Glob::new(part)
-                    .map(|glob| glob.compile_matcher())
-                    .map_err(|e| format!("{source:?}: {e}"))
+                nesting(part).map_err(|e| format!("{source:?}: {e}"))?;
+                let glob = Glob::new(part).map_err(|e| format!("{source:?}: {e}"))?;
+                Matcher::new(glob, limits).map_err(|e| format!("{source:?}: {e}"))
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(DirPattern {
@@ -154,7 +156,9 @@ impl DirPattern {
                 .iter()
                 .rev()
                 .zip(path.iter().rev())
-                .all(|(glob, part)| glob.is_match(String::from_utf8_lossy(part.as_ref()).as_ref()))
+                .all(|(glob, part)| {
+                    glob.is_match(String::from_utf8_lossy(part.as_ref()).as_bytes())
+                })
     }
 }
 
@@ -169,7 +173,10 @@ pub struct Classes {
     /// asked: a directory whose name matches none of them matches no rule,
     /// and one pass over the set names the rules worth trying. `None` when
     /// the set could not be built: every rule is tried.
-    last: OnceLock<Option<GlobSet>>,
+    last: OnceLock<Option<Set>>,
+    /// What the rules' globs may hold: a tool call's when the table, or
+    /// one merged into it, was read in one.
+    limits: Limits,
 }
 
 /// A classes table as read, every key with its place in the text so an
@@ -194,7 +201,11 @@ impl Classes {
         Classes::parse(CLASSES_TOML, "classes.toml").unwrap_or_else(|e| panic!("{e}"))
     }
 
-    /// A table read from TOML text; `file` names it in errors.
+    /// A table read from TOML text; `file` names it in errors. In an MCP
+    /// tool call its directory rules hold at most [`CHECKED_GLOBS`] path
+    /// components and [`CHECKED_GLOB_TEXT`] bytes, and each is compiled
+    /// within a tool call's [`Limits`]: the table fails at the key that
+    /// passes a bound, before that key is compiled.
     pub fn parse(text: &str, file: &str) -> Result<Classes, CoreError> {
         let parsed: ClassesFile = toml::from_str(text).map_err(|e| toml_error(text, file, &e))?;
         let mut ext_map = BTreeMap::new();
@@ -212,8 +223,35 @@ impl Classes {
             ext_map.insert(key, class);
         }
         let mut dir = Vec::with_capacity(parsed.dir.len());
+        let bounded = crate::live::is_checked();
+        let limits = Limits::of(bounded);
+        let (mut components, mut bytes) = (0_usize, 0_usize);
         for (key, class) in parsed.dir {
-            let pattern = DirPattern::new(key.as_ref())
+            components = components.saturating_add(key.as_ref().split('/').count());
+            bytes = bytes.saturating_add(key.as_ref().len());
+            if bounded && bytes > CHECKED_GLOB_TEXT {
+                return Err(span_error(
+                    text,
+                    file,
+                    &key.span(),
+                    format!(
+                        "the directory rules hold more than {CHECKED_GLOB_TEXT} bytes of globs, \
+                         the most an MCP tool call compiles"
+                    ),
+                ));
+            }
+            if bounded && components > CHECKED_GLOBS {
+                return Err(span_error(
+                    text,
+                    file,
+                    &key.span(),
+                    format!(
+                        "the directory rules hold more than {CHECKED_GLOBS} path components, \
+                         the most an MCP tool call compiles"
+                    ),
+                ));
+            }
+            let pattern = DirPattern::new(key.as_ref(), limits)
                 .map_err(|message| span_error(text, file, &key.span(), message))?;
             dir.push((pattern, class));
         }
@@ -224,6 +262,7 @@ impl Classes {
             ext: ext_map,
             dir,
             last: OnceLock::new(),
+            limits,
         })
     }
 
@@ -238,6 +277,7 @@ impl Classes {
             ext: self.ext,
             dir,
             last: OnceLock::new(),
+            limits: tighter(self.limits, user.limits),
         }
     }
 
@@ -248,23 +288,27 @@ impl Classes {
     }
 
     /// The class of a directory whose path, as components, is `path`; `None`
-    /// when no directory rule matches.
+    /// when no directory rule matches, or once the tool call is stopped.
     pub fn of_dir<C: AsRef<[u8]>>(&self, path: &[C]) -> Option<Class> {
-        let found = |(pattern, _): &&(DirPattern, Class)| pattern.matches(path);
+        // A table's globs may take long to match (P5-SEC-08): a stopped
+        // call, whose answer has gone, matches no more of them.
+        let stopped = crate::live::cancelled;
+        let found = |(pattern, _): &&(DirPattern, Class)| !stopped() && pattern.matches(path);
         let last = self.last.get_or_init(|| {
-            let mut set = GlobSetBuilder::new();
-            for (pattern, _) in &self.dir {
-                if let Some(matcher) = pattern.components.last() {
-                    set.add(matcher.glob().clone());
-                }
-            }
-            set.build().ok()
+            let lasts = self
+                .dir
+                .iter()
+                .filter_map(|(pattern, _)| pattern.components.last());
+            Set::new(lasts.map(Matcher::glob), self.limits).ok()
         });
         let Some(last) = last else {
             return self.dir.iter().find(found).map(|&(_, class)| class);
         };
+        if stopped() {
+            return None;
+        }
         // The rules whose last component matches, in precedence order.
-        let mut tried = last.matches(String::from_utf8_lossy(path.last()?.as_ref()).as_ref());
+        let mut tried = last.matches(String::from_utf8_lossy(path.last()?.as_ref()).as_bytes());
         tried.sort_unstable();
         tried
             .into_iter()
@@ -353,16 +397,20 @@ pub struct CacheRule {
     pub confirm: Confirm,
     /// What regenerates the cache.
     pub regenerable_by: Regenerable,
-    matcher: Option<GlobMatcher>,
+    matcher: Option<Matcher>,
 }
 
 impl CacheRule {
     /// Whether a directory's name matches the rule's name; never for the
-    /// `CACHEDIR.TAG` rule.
+    /// `CACHEDIR.TAG` rule, nor once the tool call is stopped: a table's
+    /// names may take long to match, and each directory asks every rule
+    /// about every directory above it (P5-SEC-08).
     pub fn name_matches(&self, name: &[u8]) -> bool {
-        self.matcher
-            .as_ref()
-            .is_some_and(|m| m.is_match(String::from_utf8_lossy(name).as_ref()))
+        !crate::live::cancelled()
+            && self
+                .matcher
+                .as_ref()
+                .is_some_and(|m| m.is_match(String::from_utf8_lossy(name).as_bytes()))
     }
 
     /// Whether the rule takes a directory whose path, as components, is
@@ -431,6 +479,9 @@ impl CacheRule {
 pub struct Caches {
     /// In precedence order: a user table's rules come first.
     rules: Vec<CacheRule>,
+    /// What the rules' names may hold: a tool call's when the table, or
+    /// one merged into it, was read in one.
+    limits: Limits,
 }
 
 #[derive(Deserialize)]
@@ -469,10 +520,17 @@ impl Caches {
         Caches::parse(CACHES_TOML, "caches.toml").unwrap_or_else(|e| panic!("{e}"))
     }
 
-    /// A table read from TOML text; `file` names it in errors.
+    /// A table read from TOML text; `file` names it in errors. In an MCP
+    /// tool call its rules hold at most [`CHECKED_GLOBS`] names and
+    /// [`CHECKED_GLOB_TEXT`] bytes of them, and each is compiled within a
+    /// tool call's [`Limits`]: the table fails at the rule that passes a
+    /// bound, before its name is compiled.
     pub fn parse(text: &str, file: &str) -> Result<Caches, CoreError> {
         let parsed: CachesFile = toml::from_str(text).map_err(|e| toml_error(text, file, &e))?;
         let mut rules = Vec::with_capacity(parsed.rule.len());
+        let bounded = crate::live::is_checked();
+        let limits = Limits::of(bounded);
+        let (mut names, mut bytes) = (0_usize, 0_usize);
         for spanned in parsed.rule {
             let span = spanned.span();
             let rule = spanned.into_inner();
@@ -518,11 +576,25 @@ impl Caches {
                 Some(name) if name.contains('/') || name.is_empty() => {
                     return Err(fail("a rule's name is one path component"));
                 }
-                Some(name) => Some(
-                    Glob::new(name)
-                        .map_err(|e| fail(&e.to_string()))?
-                        .compile_matcher(),
-                ),
+                Some(name) => {
+                    names = names.saturating_add(1);
+                    bytes = bytes.saturating_add(name.len());
+                    if bounded && names > CHECKED_GLOBS {
+                        return Err(fail(&format!(
+                            "the rules hold more than {CHECKED_GLOBS} names, the most an MCP \
+                             tool call compiles"
+                        )));
+                    }
+                    if bounded && bytes > CHECKED_GLOB_TEXT {
+                        return Err(fail(&format!(
+                            "the rules' names hold more than {CHECKED_GLOB_TEXT} bytes of \
+                             globs, the most an MCP tool call compiles"
+                        )));
+                    }
+                    nesting(name).map_err(|e| fail(&format!("{name:?}: {e}")))?;
+                    let glob = Glob::new(name).map_err(|e| fail(&e.to_string()))?;
+                    Some(Matcher::new(glob, limits).map_err(|e| fail(&format!("{name:?}: {e}")))?)
+                }
                 None => None,
             };
             rules.push(CacheRule {
@@ -532,7 +604,7 @@ impl Caches {
                 matcher,
             });
         }
-        Ok(Caches { rules })
+        Ok(Caches { rules, limits })
     }
 
     /// This table with `user`'s rules tried first.
@@ -541,12 +613,35 @@ impl Caches {
         let mut rules = user.rules;
         rules.append(&mut self.rules);
         self.rules = rules;
+        self.limits = tighter(self.limits, user.limits);
         self
+    }
+
+    /// What the rules' names may hold, for a set built of them.
+    pub fn limits(&self) -> Limits {
+        self.limits
     }
 
     /// The rules, in precedence order.
     pub fn rules(&self) -> &[CacheRule] {
         &self.rules
+    }
+
+    /// Whether `name` is the marker of a vendored rule (`package.json`,
+    /// `Cargo.toml` and the others in `caches.toml`), whatever table is in
+    /// force.
+    pub fn vendored_marker(name: &str) -> bool {
+        static MARKERS: OnceLock<Vec<String>> = OnceLock::new();
+        let markers = MARKERS.get_or_init(|| {
+            let rules = Caches::vendored().rules.into_iter();
+            rules
+                .flat_map(|rule| match rule.confirm {
+                    Confirm::Markers(markers) => markers,
+                    Confirm::Under(_) | Confirm::CachedirTag => Vec::new(),
+                })
+                .collect()
+        });
+        markers.iter().any(|marker| marker == name)
     }
 
     /// The first rule a directory matches: `path` is its path as
@@ -609,12 +704,21 @@ impl Caches {
                 // The glob the loader compiled, not a second compile whose
                 // failure would drop the rule.
                 (Confirm::Markers(markers), Some(matcher)) => Some(duscope_walk::CacheRule {
-                    name: matcher.glob().clone(),
+                    name: matcher.clone(),
                     markers: markers.iter().map(OsString::from).collect(),
                 }),
                 _ => None,
             })
             .collect()
+    }
+}
+
+/// A tool call's limits if either is one, else a shell's.
+fn tighter(a: Limits, b: Limits) -> Limits {
+    if a == Limits::Call || b == Limits::Call {
+        Limits::Call
+    } else {
+        Limits::Shell
     }
 }
 

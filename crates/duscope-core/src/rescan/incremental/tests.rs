@@ -1060,17 +1060,17 @@ fn p5_core_01_the_post_check_sample_is_distinct_and_in_order() {
 }
 
 /// Globs as the binary compiles `--exclude`: anywhere below the root.
-fn globs(patterns: &[&str]) -> globset::GlobSet {
-    let mut set = globset::GlobSetBuilder::new();
+fn globs(patterns: &[&str]) -> duscope_walk::glob::Set {
+    let mut set = Vec::new();
     for pattern in patterns {
-        set.add(
+        set.push(
             globset::GlobBuilder::new(&format!("**/{pattern}"))
                 .literal_separator(true)
                 .build()
                 .unwrap(),
         );
     }
-    set.build().unwrap()
+    duscope_walk::glob::Set::new(&set, duscope_walk::glob::Limits::Shell).unwrap()
 }
 
 #[test]

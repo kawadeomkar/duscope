@@ -5,7 +5,7 @@
 //! client (the conformance oracle) observes a call's progress, and cancels a
 //! running call once it has seen its progress. The binary's tests
 //! (`duscope/src/verbs/mcp/tests.rs`) cancel a real walk this way, since
-//! duscope-walk lies outside this crate's dependencies.
+//! the verbs that walk lie outside this crate.
 //!
 //! P3-MCP-08: what the panic hook answers before the process ends, on a
 //! worker started here and an output the test reads, and a panicked verb

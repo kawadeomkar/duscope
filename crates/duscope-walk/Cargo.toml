@@ -18,6 +18,7 @@ gix-ignore.workspace = true
 globset.workspace = true
 libc.workspace = true
 log.workspace = true
+regex.workspace = true
 thiserror.workspace = true
 
 # The macOS Trash, NSFileManager's trashItemAtURL (platform/macos/trash.rs);

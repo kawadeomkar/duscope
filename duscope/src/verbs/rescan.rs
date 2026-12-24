@@ -585,10 +585,10 @@ mod tests {
             .file("nowhere/bound/c", 10)
             .dir("nowhere/bound/loop")
             .dir("System/Volumes/Data");
-        let mut globs = globset::GlobSetBuilder::new();
-        globs.add(globset::Glob::new("**/skip").unwrap());
+        let skip = globset::Glob::new("**/skip").unwrap();
         let opts = WalkOptions {
-            excludes: globs.build().unwrap(),
+            excludes: duscope_walk::glob::Set::new([&skip], duscope_walk::glob::Limits::Shell)
+                .unwrap(),
             ..WalkOptions::default()
         };
         let mut arena = Arena::new(Attrs::Basic);

@@ -214,13 +214,14 @@ resolve_path: fs::canonicalize
 
 new: .canonicalize()
   The server's --roots, named by the person who starts duscope mcp: resolved
-  once at start; each must be a directory.
-resolve: Path::canonicalize
-  Every path an agent supplies, once its length and its `..` components have
-  passed: passed to resolve_with, which asks it of the path and the parts above
-  it, by bisection, for the deepest part that exists; the path so resolved is
-  then held to --roots. A realpath of each part: links followed, nothing
-  opened to read, nothing changed.
+  once at start; each must be a directory. The way each spelling the person
+  gave passes to its root is then walked through descriptors, as an agent's
+  path is (Roots::walk, through CheckedDir::lookup, read_link and open_dir),
+  and $PWD's for a relative one where it names the working directory: no
+  link followed by the system, nothing read but names and link targets.
+  Every path an agent supplies is walked the same way, one name at a time,
+  never by path and never canonicalised: a part is looked at only in a
+  directory under, above or on the way to a root (P5-SEC-08).
 
 ## crates/duscope-tui/src/term.rs
 
@@ -547,6 +548,26 @@ statx: libc::SYS_statx
   link nor triggering an automount: its (dev, ino) against the plan's, and
   the mount-root attribute that tells a bind mount; scans --prune's of each
   file it removes, against the listing's. Metadata only.
+
+## crates/duscope-walk/src/platform/posix/unlink/lookup.rs
+
+read_link: libc::readlinkat
+  CheckedDir::read_link: the target of a name lookup has found to be a
+  symbolic link, in a directory CheckedDir::open or open_dir reached without
+  following a link; read, never followed, into a buffer that grows until the
+  whole target fits. Each link on an agent's path as duscope-mcp's roots.rs
+  walks it, in a directory under, above or on the way to a root (P5-SEC-08):
+  the walk then holds every part of the target to the roots in turn. Reads a
+  link's text only, nothing it leads to.
+
+stored: libc::getattrlistat
+  macOS: CheckedDir::lookup, one name in a directory CheckedDir::open or
+  open_dir reached without following a link: its type and the name the volume
+  stores, FSOPT_NOFOLLOW, so a final link is reported, never followed. Each
+  part of an agent's path as duscope-mcp's roots.rs walks it, in a directory
+  under, above or on the way to a root, before anything below it is looked at
+  (P5-SEC-08); with open_parent (`..` through the descriptor, checked against
+  the directory the walk came by). Metadata only.
 
 ## duscope/src/agent/mod.rs
 

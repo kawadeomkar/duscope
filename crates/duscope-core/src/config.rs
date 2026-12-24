@@ -10,6 +10,14 @@
 //!
 //! There is no per-tree configuration file: one found inside a scanned tree
 //! would be configuration read from untrusted data.
+//!
+//! In an MCP tool call ([`crate::live::checked`]) the file may lie within the
+//! server's roots, where a client may have written it, or made it a link or a
+//! FIFO. It is then found and read as the user's git configuration is: walked
+//! to through [`crate::live::leads`], so that one within the roots leads only
+//! within them, and read through descriptors, a regular file of at most
+//! [`CHECKED_CAP`] bytes. Where it lies within the roots, the files it names
+//! lead only within them too.
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -157,15 +165,52 @@ struct ExtraFile {
     extra: Option<PathBuf>,
 }
 
+/// The most read of the configuration, and of a file it names, in an MCP
+/// tool call: what a scan's option files are read to, a hundred times the
+/// largest real one.
+pub const CHECKED_CAP: u64 = 1 << 20;
+
+/// The most path components the directory rules of a classes table may
+/// hold in an MCP tool call, and the most names a caches table's rules may
+/// ([`crate::rules::Classes::parse`], [`crate::rules::Caches::parse`]). Each
+/// is compiled to its own matcher, which holds up to about 160 KiB once
+/// matched (P5-SEC-08): at 4,096, over 600 MiB through one call. The
+/// vendored tables hold 12 and 19, a real one tens. Also the most globs a
+/// call's `exclude` and `glob` arguments hold together, and the
+/// configuration's `[excludes]` in a call: each glob of a set holds about
+/// 5 KiB while the set is parsed, however short, so 65,536 one-byte globs
+/// held over 300 MiB. From a shell a table is compiled whole, and nothing is
+/// counted.
+pub const CHECKED_GLOBS: usize = 1024;
+
+/// The most glob text an MCP tool call compiles from one source, in bytes:
+/// its own `exclude` and `glob` arguments together, a classes table's
+/// directory rules, a caches table's names, and the configuration's
+/// `[excludes]`. Counted before anything is compiled, so that it bounds
+/// what parsing the globs holds, about 0.9 KiB for each byte, as well as
+/// the time a call's matching takes. A real source holds a few KiB at most.
+/// From a shell nothing is counted.
+pub const CHECKED_GLOB_TEXT: usize = 64 << 10;
+
+/// The most workers a scan runs in an MCP tool call, whatever the
+/// configuration's `threads` asks: the most a platform's default picks.
+/// Each keeps a lazy DFA of the configuration's `[excludes]`, so the
+/// workers multiply what they hold.
+pub const CHECKED_THREADS: usize = 32;
+
 impl Config {
     /// Reads the configuration `source` names. A missing default file is
-    /// the built-in defaults; a missing named file is an error.
+    /// the built-in defaults; a missing named file is an error. In an MCP
+    /// tool call, as `load_checked` reads it.
     pub fn load(source: &ConfigSource) -> Result<Config, CoreError> {
         let (path, required) = match source {
             ConfigSource::None => return Ok(Config::default()),
             ConfigSource::Default(path) => (path, false),
             ConfigSource::Named(path) => (path, true),
         };
+        if crate::live::is_checked() {
+            return Config::load_checked(path, required);
+        }
         match std::fs::read_to_string(path) {
             Ok(text) => Config::parse(&text, path),
             Err(e) if !required && e.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
@@ -174,6 +219,63 @@ impl Config {
                 source: e,
             }),
         }
+    }
+
+    /// [`Config::load`] in an MCP tool call. `path` is walked to as the
+    /// user's git configuration is ([`crate::live::leads`]): wherever it
+    /// lies, until a name on the way lies within the roots, from where it
+    /// leads only within them. It is then read through descriptors, a
+    /// regular file of at most [`CHECKED_CAP`] bytes.
+    ///
+    /// A default file that leads out of the roots, or is not a regular file,
+    /// is the built-in defaults, as a missing one is; a named file that does
+    /// is the one [`CoreError::ConfigRead`]. Where the file lies within the
+    /// roots a client may have written it, so each file it names
+    /// (`[classes] extra`, `[caches] extra`) must lead only within them too,
+    /// and one that does not is the configuration's one error, whatever its
+    /// path. The user's own names one as it is, to be read as its verb reads
+    /// it.
+    ///
+    /// A call stopped before the file is read reads nothing more: it goes on
+    /// with the built-in defaults to its verb's own point of no return, its
+    /// answer already sent or not owed.
+    fn load_checked(path: &Path, required: bool) -> Result<Config, CoreError> {
+        let stopped = |e: &io::Error| e.kind() == io::ErrorKind::Interrupted;
+        let failed = |source| CoreError::ConfigRead {
+            file: path.display().to_string(),
+            source,
+        };
+        let read = crate::live::leads(path, false).and_then(|found| {
+            let bytes = crate::live::read_regular(&found, CHECKED_CAP, true)?;
+            let text = String::from_utf8(bytes).map_err(|_| {
+                // What read_to_string says.
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "stream did not contain valid UTF-8",
+                )
+            })?;
+            Ok((found, text))
+        });
+        let (found, text) = match read {
+            Ok(read) => read,
+            Err(e) if stopped(&e) => return Ok(Config::default()),
+            Err(e) if !required && absent(&e) => return Ok(Config::default()),
+            Err(e) => return Err(failed(e)),
+        };
+        let mut config = Config::parse(&text, path)?;
+        let theirs = crate::live::within(&found);
+        for extra in [&mut config.classes_extra, &mut config.caches_extra]
+            .into_iter()
+            .flatten()
+        {
+            match crate::live::leads(extra, theirs) {
+                Ok(found) => *extra = found,
+                Err(e) if stopped(&e) => return Ok(Config::default()),
+                Err(_) if !theirs => {}
+                Err(_) => return Err(failed(io::ErrorKind::NotFound.into())),
+            }
+        }
+        Ok(config)
     }
 
     /// Parses the text of the file at `path`; relative paths in it are
@@ -229,6 +331,17 @@ impl Config {
             .map_or_else(|| "config.toml".to_owned(), |f| f.display().to_string());
         format!("{file}:{line}")
     }
+}
+
+/// Whether a read of the default file in an MCP tool call found no regular
+/// file to read: nothing there, a way out of the roots, a directory, or
+/// another kind of file (a FIFO, a device), as
+/// [`crate::live::read_regular`] refuses them.
+fn absent(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::IsADirectory | io::ErrorKind::InvalidInput
+    )
 }
 
 /// A value of the file with the line its key is on.

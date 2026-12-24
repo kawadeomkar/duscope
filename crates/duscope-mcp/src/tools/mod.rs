@@ -37,7 +37,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use duscope_core::index::ScanId;
 use duscope_core::query::Regex;
+use duscope_core::query::cursor::Cursor;
 use duscope_core::query::sql;
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -1166,15 +1168,58 @@ fn read_only(
     flags: impl FnOnce(&mut CommandLine<'_>),
 ) -> Result<Invocation, Refusal> {
     let scan = scan_argument(arguments, "scan_id", context)?;
+    let paged = match scan {
+        Some(_) => None,
+        None => paged_scan(arguments, context)?,
+    };
     let path = path_argument(arguments, "path", scan.as_ref(), context.roots)?;
     let mut line = CommandLine::new(arguments);
     line.push("--no-scan");
-    if let Some(scan) = scan {
-        line.push("--scan").push(scan.selector);
+    if let Some(selector) = scan.map(|scan| scan.selector).or(paged) {
+        line.push("--scan").push(selector);
     }
     flags(&mut line);
     line.push(path);
     Ok(line.invocation(verb))
+}
+
+/// The id of the saved scan the call's `cursor` pages, for a call that
+/// names no `scan_id`. A verb reads the scan a cursor names, and a cursor is
+/// the client's to write, so its scan is held to what `scan_id` is held to,
+/// and more: one the roots show, by its whole id, as the server wrote it in
+/// the cursor it issued. Any other (a prefix, a scan they hide, one that
+/// does not exist, a file, `latest`) gets one refusal, which names none of
+/// it. A cursor that does not decode is the verb's to refuse.
+fn paged_scan(
+    arguments: &Map<String, Value>,
+    context: &Context<'_>,
+) -> Result<Option<String>, Refusal> {
+    let Some(text) = arguments.get("cursor").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let Ok(cursor) = Cursor::decode(text) else {
+        return Ok(None);
+    };
+    let forged = || Refusal {
+        code: "invalid_cursor",
+        message: "the cursor pages no saved scan under the roots".to_owned(),
+        hint: "Call the tool again without cursor for the first page".to_owned(),
+    };
+    // Before any saved scan is looked for: the time that takes would tell
+    // whether the id of one the roots hide starts with these digits.
+    let Some(id) = ScanId::parse(&cursor.scan) else {
+        return Err(forged());
+    };
+    let saved = context
+        .roots
+        .saved_scan(context.index_dir, id.as_str())
+        .map_err(|refusal| match refusal.code {
+            // The index directory's own fault, which every call that reads
+            // a saved scan meets.
+            "untrusted_index" => refusal,
+            _ => forged(),
+        })?;
+    Ok(Some(saved.id))
 }
 
 /// The text of a list verb's envelope: how many rows of how many, under

@@ -236,6 +236,44 @@ decompressed. A scan has no such limit: nothing caps its depth, nor its
 entries short of what the arena holds (above), and the time a chain of very
 deep directories takes grows faster than its depth.
 
+A pattern in gitignore syntax holds at most 8 `**` as git's matcher reads
+them: a run of `*` that begins the pattern or follows a `/`, and ends it or
+comes before a `/`; in a pattern holding `[:`, every run of two or more `*`.
+Its line holds at most 4,096 bytes as written, a negation's `!`, an escape's
+`\` and trailing blanks counted, its line ending not. And it holds no class
+member `[` followed by `:` that opens no named class: one whose next `]` comes
+at once (`[[:]`) or after a byte other than `:` (`[a[:digit]]`). The class is
+read as git's matcher, as duscope uses it, reads it: a class whose first
+member is `:` (`[:a]`) holds no such `[`, nor does a range that ends at `[`
+(`[a-[:]`), and an escaped member is read both as the start of a range and as
+not, as the matcher reads it either way. Each `**` may double the time one
+match takes, the rest of the pattern adds to it in proportion to its length,
+and such a `[:` makes the matcher read the rest of the pattern again from
+offsets that double each time, and answer otherwise than git; git takes any
+number and any length, and reads such a `[` as a member of its class. The caps
+cover each line of
+an `--ignore-from` file; an `--exclude`, `--exclude-from` or `[excludes]`
+pattern ending in `/`, where one not anchored by a leading `/` is matched
+below a `**/` of its own, which counts; and, for `explain`, each line of a
+`.gitignore`, `info/exclude` and git's excludes file. Past any of them a scan
+fails with `usage` (exit 2) before it reads the tree, from a shell as in a
+tool call, and so does a `rescan` whose saved scan names a file that now holds
+such a line, saving nothing; `explain`'s git lookup fails, which its answer
+reports as low confidence: from a shell it names the line and the cap, in a
+tool call it says only that the file holds a pattern past these caps, the same
+for every line, cap and file. One match of a pattern within them takes time
+in proportion to the path's length: over a path of 4,096 bytes, up to about
+7 ms on arm64 macOS (an 18-core Mac) and 25 ms on Linux x86_64 (a 6-vCPU VM,
+whose times varied by up to 1.8 times with its host's load) for short lines
+of 8 `**`, and up to about 2 s and 8 s for the costliest lines of 4,096 bytes
+found, in a search of about a million shapes and a timing of each kind of
+class member with case folding and without. A scan, and `explain`'s lookup,
+try their patterns one at a time, and once their tool call is stopped try no
+more: the next call waits for one match at most, of the deepest path the scan
+has reached (under [The MCP server](#the-mcp-server) below), or of the path
+`explain` was given, at most 4,096 bytes: up to one match of the costliest
+accepted line, about 2 s on arm64 macOS and 8 s on Linux x86_64.
+
 ## Filesystems
 
 ### Automount points (Linux)
@@ -389,26 +427,170 @@ A tool call's path is resolved once, when the call is checked against
 symbolic link followed in any component (SECURITY.md, "Agent paths and
 handles"). These differences from the command line follow from that.
 
-- In `duscope_explain`, a configuration or ignore file of the repository that
-  is a symbolic link, at or below its root (`.git/config`, `info/exclude`, a
-  `.gitignore`), reads as absent, where `duscope explain` in a shell follows
-  it. A `.git` or an index that is a link makes the git lookup fail, which the
-  reply reports as low confidence: a repository whose `.git` is a link to its
-  git directory has no git facts through the server. The user's own
-  configuration and the excludes file it names elsewhere are read as in a
-  shell, and so is a git directory outside the repository that a `.git` file's
-  `gitdir:` or a worktree's `commondir` names: by path, links followed. A `..`
-  in the path either names, or in an absolute `core.excludesFile`, is resolved
-  by name before it is read, where git resolves a symbolic link before it: a
-  submodule's `gitdir: ../.git/modules/sub` names the superproject's
-  `.git/modules/sub`, outside the submodule, read by path, and its files
-  answer as in a shell, while a `..` that follows a link names the directory
-  that holds the link, not the one git reads.
-- Each fact is of an entry under the roots, with one exception: the cache
-  markers that make a directory a cache (`caches` in the reply) are looked for
-  in every directory above the path up to `/`, as on the command line, so a
-  reply about a path under a root can say whether a marker's name is present in
-  a directory above the roots. Nothing else of those directories comes back.
+- In `duscope_explain`, a file of a git directory or a `.gitignore` that is a
+  symbolic link (`.git/config`, `info/exclude`) reads as absent, where
+  `duscope explain` in a shell follows it. A `.git` or an index that is a link
+  makes the git lookup fail, which the reply reports as low confidence: a
+  repository whose `.git` is a link to its git directory has no git facts
+  through the server.
+- What a file names (a `.git` file's `gitdir:`, a worktree's `commondir`,
+  `core.excludesFile`) is followed one name at a time, links included. What a
+  repository's files within the roots name is read only within them, since a
+  client that can write there may have set it: a server rooted at a submodule
+  or a linked worktree whose git directory lies outside the roots has no git
+  facts ("its git directory is outside the server's roots, or is not there"),
+  and a repository's own `core.excludesFile` outside the roots is ignored,
+  wherever its configuration lies. A `.git` or `commondir` outside the roots is
+  followed as written, as from a shell, so a server rooted inside a submodule
+  or a linked worktree has the same facts as a shell. The user's own
+  configuration and the excludes file it names are read wherever they lie,
+  except that one within the roots leads only within them: a `~/.gitconfig`
+  under a root that links out of it, as a dotfile manager's may, is not read,
+  and the default ignore file (`$XDG_CONFIG_HOME/git/ignore`) is then used
+  where git would use the one it names. What such a configuration names must
+  stay within the roots on the way, not only end there: under
+  `--roots ~/proj ~/dotfiles`, with `~/.gitconfig` and `~/.config/git` links
+  into the dotfiles, the ignore file the configuration names as
+  `~/.config/git/ignore` is not read, since that way passes `~/.config`,
+  outside the roots. A worktree whose git directory is gone fails the
+  lookup, where a shell's still gives facts.
+- Within the roots is within a root's directory, known by its device and
+  inode, however a path spells it: macOS's `/System/Volumes/Data`, a bind
+  mount at or above a root, or another case of its name. What duscope cannot
+  know is a second name for a file within the roots: a hard link, a bind
+  mount below a root, or a second mount of the same volume. A file the user
+  names (`~/.gitconfig`, the ignore file) that is also one of those is read
+  as the user's own, wherever a client may have written it; and a hard link
+  a client makes within the roots to a file outside them, where the system
+  lets it link a file it cannot read, is read as a file within them: as an
+  ignore file it answers whole-line guesses (below), and never gives its
+  text. A client that can write the user's git configuration can make git
+  run its commands (`core.fsmonitor`, `core.hooksPath`) the next time the
+  user runs git, which duscope never does.
+- The ignore files of one lookup may hold 1 MiB within the roots and 1 MiB
+  outside them, where a shell's lookup holds 1 MiB in all, so that what lies
+  outside never decides whether a file a client wrote still fits.
+- A failed git lookup names a `.git` or a `.gitignore` within the roots by its
+  path, and any other file by what it is (`the index`, `the excludes file`),
+  without the text where it stopped being text or the version an index gives.
+  An ignore file holding a pattern past the caps on gitignore patterns fails
+  it with one text, whichever line and cap, within the roots as outside them.
+  A git directory a client may have named fails the lookup with one text,
+  whatever stopped it. What is left: git's files outside the roots, read
+  through a `.git` above them, and the user's own ignore file wherever it
+  lies, still decide whether a path a client names under the roots is ignored
+  or tracked, or that the file cannot be read or holds a pattern past those
+  caps. A client that writes names
+  under the roots can guess at the whole lines of such an ignore file: a call
+  tests as many names as its path holds, so a line among N candidates takes
+  about log2 N calls; no text of it comes back.
+- Those rules hold for a client that writes nothing outside the roots. A
+  client whose own writes reach further (its working directory holds a root,
+  or it writes through a link the user made in a root to a directory outside)
+  can write files duscope reads as outside. Through such a link it can write
+  the user's own configuration or ignore file, if the user keeps them there,
+  which then lead where it says. Above the roots it can write a `.git` naming
+  any directory, so that a reply tells whether that directory is a git
+  directory (facts) or not (the lookup fails), and a `.gitignore` that fills
+  the 1 MiB allowed to what lies outside, so that a reply tells the size of
+  the user's own ignore file.
+- duscope's own configuration is found and read in a tool call as the user's
+  git configuration is: followed one name at a time, and where it lies
+  within the roots (under `--roots ~`, or a `--config` in a root) only within
+  them, as a client may have written it; then read as a regular file of at
+  most 1 MiB, opened without waiting. A default configuration that is not a
+  regular file, or one within the roots that links out of them, is no
+  configuration, where a shell reads it; a `--config` that is either fails
+  every call. The files such a configuration names (`[classes] extra`, `[caches]
+  extra`) must lead only within the roots too, or every call fails with
+  `usage`, so a configuration kept in a served root that names a rules table
+  outside the roots works from a shell, not through the server. The user's
+  own configuration outside the roots names any file, and each is read as a
+  regular file of at most 1 MiB. A configuration or `[classes] extra` table
+  over 1 MiB works from a shell only, and a FIFO as the server's
+  configuration, which a shell waits on, is no configuration to a tool call.
+- A tool call compiles fewer globs than a shell, and each with less memory,
+  so that what a client writes or sends bounds what one call holds
+  ([SECURITY.md](../SECURITY.md#limits-on-memory-and-time) gives the
+  figures). What a glob matches does not change.
+  - A `[classes] extra` or `[caches] extra` table holds at most 1,024 path
+    components or names and 64 KiB of glob text, the configuration's
+    `[excludes]` at most 1,024 globs and 64 KiB, and a call's own `exclude`
+    and `glob` arguments as many between them, counted before any is compiled;
+    a tool's schema refuses an `exclude` or `glob` of more than 1,024 globs
+    before the call runs. Past any of these the call fails with `usage`; a
+    shell takes them.
+  - A glob matched on its own compiles to at most 16 KiB of automaton, and a
+    set of globs (the `[excludes]`, a call's `exclude` or its `glob`, a
+    table's names) to at most 4 MiB, or the call fails with `usage`. From a
+    shell either may take 10 MiB, past which the command fails with `usage`.
+  - A call's scan runs at most 32 workers, whatever `[defaults] threads` or
+    the platform's default would pick.
+  - The lazy DFA that makes matching fast holds 32 KiB for a glob and 256 KiB
+    for a set in a call; from a shell a set's grows with its globs. A set of
+    more than about 500 short globs does not fit in a call's and is matched
+    without it, far more slowly: 700 globs such as `word12` and `*.ext12` took
+    about a minute over 200,000 paths on arm64 macOS and over two on Linux
+    x86_64, where a shell took 6 to 13 ms. Costly globs take time as well, in
+    proportion to the paths they are matched against: one run of 34,000 `*`
+    took about 0.3 s for each KiB of path on arm64 macOS and 0.95 s on a busy
+    Linux x86_64 host, so a call over 1,024 directories of 250-byte names ran
+    to the 30 s it may run, and a call's scan with `[excludes]` at its cap
+    took 39 s over 3,000 directories of 125-byte names on arm64 macOS and 57 s
+    on that Linux host, within its 10 minutes. And 15 `[excludes]` patterns
+    ending in `/`, each the costliest of 4,096 bytes, took up to about 68 s
+    over 100 directories of 125-byte names in one directory on arm64 macOS
+    and 165 s on Linux x86_64: a directory's entries are matched one after
+    another, so that about 880 such directories (360 on Linux) take a call's
+    scan to its 10-minute deadline.
+  - In a tool call the `exclude` and `glob` of `duscope_top`, `duscope_stale`
+    and `duscope_by_type` match no path longer than 4,096 bytes, the most a
+    call may name, though a call's own scan records longer ones: under `glob`
+    such a row is left out, under `exclude` it is kept unless a directory above
+    it within 4,096 bytes is excluded. Nothing warns of it. A call's scan
+    matches `[excludes]` against every path, as a shell's does, and from a
+    shell every path is matched.
+  - A call past its deadline, cancelled, or whose client has gone matches no
+    more of its globs or its configuration's, and builds no more paths, where
+    before the next call waited for every path left: it waits for the one
+    match in progress, of at most 4,096 bytes in `duscope_top`,
+    `duscope_stale` and `duscope_by_type`, and in a scan, for each of the
+    walk's workers, of the deepest path it has reached, which grows only as
+    the square root of the time as it matches each directory on its way
+    down. Workers that share a core each match on a share of it, so each
+    reaches less depth but its one match takes longer, about as the square
+    root of the workers per core (more where the cores are of two speeds, as
+    on the Mac measured). A call's scan with `[excludes]` of 34,000 `*` down
+    one chain, stopped at its 10-minute deadline, had reached 32 KiB of path
+    over 255-byte names on arm64 macOS (54 KiB over 751-byte names, APFS's
+    longest) and 24 KiB on Linux x86_64; one match of that path takes 10 s
+    (16 s) on macOS and up to 21 s on Linux. With that glob or a dirs-only
+    `[excludes]` line of the costliest shape within the caps on gitignore
+    patterns, and a chain of 255-byte names under every worker, the next call
+    waits up to about 15 s (25 s over 751-byte names) at the default 16
+    workers on an 18-core arm64 Mac and 20 s (35 s) at a call's 32, and up to
+    about 35 s at the default 12 workers on a 6-vCPU Linux x86_64 VM and 60 s
+    at 32. A call over 200,000 paths, of 700 globs as above, ends within a
+    second of its deadline.
+  - A glob whose braces nest more than 80 deep fails with `usage`, from a
+    shell as in a tool call: the regex parser nests at most 250 levels and a
+    brace is up to three of them, so every glob within 80 compiles and the
+    deepest shapes stop compiling at 82; one nested a few thousand deep
+    overflowed the stack and aborted duscope.
+- Each fact is of an entry under the roots, with one exception: the markers
+  that make a directory a cache (`caches` in `duscope_explain`'s reply,
+  `project_root` in `duscope_caches`') are looked for in every directory above
+  the path up to `/`, as on the command line, but outside the roots only the
+  vendored rules' markers: `package.json`, `Cargo.toml`, `pyproject.toml`,
+  `setup.py`, `requirements.txt`, `build.gradle`, `build.gradle.kts`,
+  `CMakeLists.txt`, `Podfile` and `composer.json`. So a reply about a path
+  under a root can say whether one of those names is present in a directory
+  above the roots, and which; nothing else of those directories comes back. Any
+  other name, a marker of a `[caches] extra` table, is looked for only within
+  the roots, whoever's configuration names the table: a client that writes
+  there may have written it, and would choose the names. A project of your own
+  whose marker is not a vendored one and lies above the roots is not found in a
+  tool call; from a shell it is.
 - A call opens each directory on its path once, the first time one of its reads
   needs it, and every later read of the call goes through that descriptor while
   the call keeps it (below). A directory moved or swapped for a link while the
@@ -434,13 +616,12 @@ handles"). These differences from the command line follow from that.
   deep take 8.3 s, 36 s and 151 s, and a plan of 10 of them 3.2 s and 14 s
   (release builds on an Apple M5 Pro, other builds running). A call
   cancelled or past its deadline opens nothing more through descriptors:
-  its remaining reads of the tree fail at once, while git's files outside
-  the repository, which it reads by path (above), are still read, each one
-  file under its cap. No read opens a directory whose path is longer than
+  its remaining reads of the tree fail at once, git's files included. No read
+  opens a directory whose path is longer than
   4,096 bytes, the most a tool call may name, so a file read lies at most one
-  name past that. A path a repository's files name (a `.git` file's `gitdir:`, a
-  worktree's `commondir`, `core.excludesFile` within the repository) in such
-  a directory is not read, and the git lookup fails, which the reply reports
+  name past that. A path a file names (a `.git` file's `gitdir:`, a
+  worktree's `commondir`, `core.excludesFile`) in such a directory is not
+  read, and the git lookup fails, which the reply reports
   as low confidence.
 - `duscope_explain` reads its facts one after another, and checks after the
   last that the entry is the one it read first, by device and inode. A tree
@@ -472,6 +653,50 @@ handles"). These differences from the command line follow from that.
   inode is the one its parent listed. On a system that does not refuse a link
   with that flag, such a scan reads none of those directories: each counts as
   unreadable.
+
+### What a refusal outside the roots still tells a client
+
+A path outside the roots is refused with the path as sent and nothing else
+(SECURITY.md, "The MCP server"), the same refusal whatever is there. The
+server walks a path one part at a time and refuses it at the first part that
+lies neither under a root, nor above one, nor on the way to one as it was
+given, before it looks at anything below that part. What it looks at, and so
+what can still differ, is the names directly in a directory above a root, or
+on the way to one:
+
+- A link of such a name is followed, so a client that names it learns, by the
+  reply, whether it leads into a root, to a directory above one or on the way
+  to one (the path is then read, or walked on) or not (refused). A file, a
+  directory, a link that leads elsewhere and nothing at all get the same
+  refusal, but for a directory on the way to a root as it was given: the walk
+  goes on through it. So a client that has a link in a root lead through a
+  guessed name and back learns which names are on that way, one at a time, and
+  with them the spelling the root was given in.
+- Looking at that name is one file system lookup and, where it is a link, a
+  read of the link and the walk of its target, which looks at names of the
+  same kind; that time is the only difference between such a refusal and
+  another. One call tells little of a file or a directory (measured on macOS:
+  the chance that one call for a name there took longer than one for a name
+  not there was 0.50 to 0.58, over 1,500 calls each), but a client that times
+  many calls may tell them apart. A link tells more, since its target is
+  walked too: 0.78 for one to an absolute path outside, 0.90 for one whose
+  target goes through `..` eight times, so a few calls may tell it from
+  nothing. The walk looks no deeper than such names, so no path a client sends
+  makes the difference grow.
+
+One more differs by time, beside paths: `scan_id` takes a prefix of a saved
+scan's id and opens each saved scan whose id starts with it before it hides
+those the roots hide, so a client that times many calls may tell whether a
+hidden scan's id starts with given digits. It learns nothing else of the scan.
+A `cursor` takes only a whole id: any other is refused before a saved scan is
+looked for.
+
+And one reply that is not a refusal: `duscope_stale` with `atime` over a saved
+scan taken above a root warns `atime_unreliable` of the volumes that scan
+entered that are mounted `noatime`, `relatime` or `lazytime`, naming the one
+mount point where there is one. It judges every volume the scan entered, not
+those within the path read, so the mount point it names may lie outside the
+roots, where `scan.volumes` in the same reply leaves that volume out.
 
 ## The interactive viewer
 

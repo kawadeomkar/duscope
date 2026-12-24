@@ -27,6 +27,7 @@
     },
     "glob": {
       "type": "array",
+      "maxItems": 1024,
       "items": {
         "type": "string"
       },
@@ -34,6 +35,7 @@
     },
     "exclude": {
       "type": "array",
+      "maxItems": 1024,
       "items": {
         "type": "string"
       },

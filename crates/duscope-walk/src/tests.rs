@@ -1189,9 +1189,8 @@ fn p5_walk_06_a_skipped_automount_point_is_marked_on_its_event() {
         ],
     );
     provider.automounts = vec!["/mem/auto", "/mem/disk/auto", "/mem/skip"];
-    let mut excludes = globset::GlobSetBuilder::new();
-    excludes.add(globset::Glob::new("**/skip").unwrap());
-    let excludes = excludes.build().unwrap();
+    let skip = globset::Glob::new("**/skip").unwrap();
+    let excludes = crate::glob::Set::new([&skip], crate::glob::Limits::Shell).unwrap();
     let (auto, inner) = (PathBuf::from("/mem/auto"), PathBuf::from("/mem/disk/auto"));
     // The volumes not entered: the network mount, and under -x the disk.
     for (one_file_system, include_network, marked, volumes) in [
@@ -1742,16 +1741,13 @@ fn p5_walk_05_globs_below_a_followed_link_match_the_path_it_was_reached_by() {
     tree.file("real/sub/drop/a", 10)
         .file("real/sub/keep/b", 10)
         .link("via", "real");
-    let mut excludes = globset::GlobSetBuilder::new();
-    excludes.add(
-        globset::GlobBuilder::new("via/sub/drop")
-            .literal_separator(true)
-            .build()
-            .unwrap(),
-    );
+    let drop = globset::GlobBuilder::new("via/sub/drop")
+        .literal_separator(true)
+        .build()
+        .unwrap();
     let opts = WalkOptions {
         follow_symlinks: true,
-        excludes: excludes.build().unwrap(),
+        excludes: crate::glob::Set::new([&drop], crate::glob::Limits::Shell).unwrap(),
         ..WalkOptions::default()
     };
     let (result, events) = walk_events(&tree, tree.root_path(), &opts);
