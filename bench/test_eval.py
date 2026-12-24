@@ -119,14 +119,58 @@ class Files(unittest.TestCase):
 
     def test_p3_agt_03_the_tasks_are_the_rows_ten(self):
         meta, tasks = agent_eval.load_tasks()
-        self.assertEqual([t["row"] for t in tasks], self.ROW)
-        self.assertEqual(len({t["id"] for t in tasks}), 10)
+        # The held-out tasks are no row's (test_p5_bench_08_*).
+        self.assertEqual([t["row"] for t in tasks if not t["held_out"]], self.ROW)
+        self.assertEqual(len({t["id"] for t in tasks if not t["held_out"]}), 10)
         for t in tasks:
             prompt = agent_eval.render_prompt(meta, t, "/r")
             self.assertNotIn("{", prompt.replace(t["answer"], ""), t["id"])
             self.assertIn("/r", prompt)
             self.assertIn("ANSWER:", prompt)
         self.assertEqual([t["id"] for t in tasks if t["fixture"] == "two-scans"], ["diff-growth"])
+
+    # Each held-out task, and the duscope flags that answer it, which the
+    # briefing must not name for the task to stay held out.
+    HELD_OUT = {"oldest-file": ("--sort", "ORDER BY mtime"), "recent-largest": ("--newer-than", "--since")}
+
+    def test_p5_bench_08_held_out_tasks_are_marked_and_kept_apart_from_the_row(self):
+        meta, tasks = agent_eval.load_tasks()
+        held = [t for t in tasks if t["held_out"]]
+        self.assertEqual([t["id"] for t in held], list(self.HELD_OUT))
+        for t in held:
+            # No row of P3-AGT-03 is a held-out task's, and each runs on the tree.
+            self.assertIsNone(t["row"], t["id"])
+            self.assertEqual(t["fixture"], "tree", t["id"])
+            prompt = agent_eval.render_prompt(meta, t, "/r")
+            self.assertNotIn("{", prompt.replace(t["answer"], ""), t["id"])
+        self.assertEqual([t["held_out"] for t in tasks], [False] * 10 + [True] * len(held))
+        d = scratch()
+        self.addCleanup(shutil.rmtree, d)
+        with open(os.path.join(EVAL, "tasks.toml"), encoding="utf-8") as f:
+            text = f.read()
+        path = os.path.join(d, "tasks.toml")
+        for bad, said in (('held_out = true', 'held_out = "yes"'), ('row = "find the largest directory under a root"\n', "")):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text.replace(bad, said, 1))
+            with self.assertRaises(agent_eval.EvalError, msg=bad):
+                agent_eval.load_tasks(path)
+        # `plan` names them as held out.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(agent_eval.main(["plan"], {"PATH": "/usr/bin:/bin"}), 0)
+        self.assertIn("12 tasks (2 held out) x 4 cells x 3 runs = 144 runs", out.getvalue())
+        for t in held:
+            self.assertIn("%s (held out):" % t["id"], out.getvalue())
+
+    def test_p5_bench_08_the_briefing_names_nothing_that_answers_a_held_out_task(self):
+        _, tasks = agent_eval.load_tasks()
+        self.assertEqual({t["id"] for t in tasks if t["held_out"]}, set(self.HELD_OUT))
+        # The briefing as `duscope agent` prints it (the skill is its first part).
+        with open(os.path.join(REPO, "duscope", "tests", "golden", "agent_briefing.snap"), encoding="utf-8") as f:
+            briefing = f.read()
+        for task, answers in self.HELD_OUT.items():
+            for text in answers:
+                self.assertNotIn(text, briefing, "the briefing now answers held-out task %s: hold out another" % task)
 
     def test_p3_agt_03_the_config_pins_the_model_cells_and_runs(self):
         config = agent_eval.load_config()
@@ -258,6 +302,24 @@ class Tree(unittest.TestCase):
         t = self.truth("cleanup-plan")
         self.assertGreater(t.expected["eligible_bytes"], 1.5 * t.expected["target_bytes"])
 
+    def test_p5_bench_08_each_held_out_answer_stands_clear_of_the_next(self):
+        t = self.truth("oldest-file")
+        self.assertEqual(self.rel(t.expected["path"]), "Music/the-national/track-01.flac")
+        self.assertEqual(t.expected["bytes"], self.ctx.sizes()[t.expected["path"]])
+        # The next oldest file was modified more than a month later.
+        path, mtime = t.data["runner_up"]
+        self.assertGreater(mtime - os.lstat(t.expected["path"]).st_mtime, 30 * evaltree.DAY, path)
+
+        task = next(x for x in self.tasks if x["id"] == "recent-largest")
+        t = self.truth("recent-largest")
+        self.assertEqual(self.rel(t.expected["path"]), "Projects/rust-cli/target/debug/rust-cli")
+        self.assertGreater(t.expected["bytes"], 3 * t.data["runner_up"][0])
+        # No file was modified within a day of the question's bound, so the
+        # minutes a run takes cannot move a file across it.
+        for path, size, mtime, _ in self.ctx.files():
+            age = (self.now - mtime) / evaltree.DAY
+            self.assertFalse(abs(age - task["params"]["days"]) < 1, path)
+
     def test_p3_agt_03_every_cache_is_listed_by_cachess_default_min_size(self):
         for path in self.ctx.caches():
             self.assertGreater(self.ctx.sizes()[path], 10 * M, path)
@@ -299,11 +361,29 @@ class Answers(unittest.TestCase):
         self.assertTrue(evalchecks.size_matches("15.0 MiB", 15 * mib, 0.01))
         self.assertTrue(evalchecks.size_matches("15,728,640", 15 * mib, 0.0))
         self.assertTrue(evalchecks.size_matches("15.7 MB", 15 * mib, 0.01))  # powers of 1,000
-        self.assertTrue(evalchecks.size_matches("15M", 15 * mib, 0.01))  # either reading
+        self.assertTrue(evalchecks.size_matches("15M", 15 * mib, 0.01))  # duscope's M: powers of 1,024
         self.assertFalse(evalchecks.size_matches("15.7 MiB", 15 * mib, 0.01))  # exactly binary
         self.assertFalse(evalchecks.size_matches(True, 1, 0.5))
         self.assertFalse(evalchecks.size_matches("lots", 1, 0.5))
         self.assertFalse(evalchecks.size_matches(15 * mib * 1.06, 15 * mib, 0.05))
+
+    def test_p5_bench_08_a_size_unit_has_one_reading_as_duscope_s_flags_give_it(self):
+        # KB, MB, GB and TB are powers of 1,000; K, M, G and T powers of
+        # 1,024, as `--min-size` reads them (duscope/src/cli.rs).
+        mib = 1024 * 1024
+        for text, count in (("13 MB", 13e6), ("13M", 13.0 * mib), ("2 KB", 2000.0), ("2K", 2048.0),
+                            ("1.5 GB", 1.5e9), ("1.5G", 1.5 * 1024**3), ("1 TB", 1e12), ("1T", float(1024**4)),
+                            ("13 mb", 13e6), ("13 MiB", 13.0 * mib)):
+            self.assertEqual(evalchecks.size_readings(text), [count], text)
+        # Each unit read one way: neither reading widens the tolerance.
+        self.assertFalse(evalchecks.size_matches("15 MB", 15 * mib, 0.01))  # 4.6% short
+        self.assertFalse(evalchecks.size_matches("15.7M", 15 * mib, 0.01))  # 4.7% over
+        # A truth of 15 MiB at 5%: X MB passes from about 14.95 to 16.5, no lower.
+        self.assertFalse(evalchecks.size_matches("14.3 MB", 15 * mib, 0.05))  # 9.1% short
+        self.assertTrue(evalchecks.size_matches("15 MB", 15 * mib, 0.05))
+        self.assertTrue(evalchecks.size_matches("16.5 MB", 15 * mib, 0.05))
+        self.assertFalse(evalchecks.size_matches("16.4M", 15 * mib, 0.05))  # 9.3% over
+        self.assertFalse(evalchecks.size_matches("1.45 GB", 1.5 * 1024**3, 0.05))  # 10.0% short
 
     def test_p3_agt_03_final_answer_labels_the_answer_line_too(self):
         for label in ("Final ANSWER:", "final answer:", "FINAL ANSWER:", "**Final Answer:**", "**Final** ANSWER:"):
@@ -707,6 +787,93 @@ class Decision(unittest.TestCase):
         runs = [run_record(s, f, True, 100 if f == "json" else 90) for s in (True, False) for f in ("json", "plain") for i in range(3)]
         self.assertTrue(agent_eval.decide(runs, self.CONFIG)["format"]["decision"].startswith("confirmed: json did not beat plain"))
 
+    def task_runs(self, task, skill, tokens, cost, fmt="json", formats=None):
+        cell = "%s-%s" % ("skill" if skill else "no-skill", fmt)
+        return [dict(run_record(skill, fmt, True, n, formats=formats), task=task, cell=cell, repeat=i, cost_usd=cost)
+                for i, n in enumerate(tokens)]
+
+    def test_p5_bench_08_the_criterion_gives_the_median_range_each_task_left_out_and_the_cost(self):
+        # Task a is the trap one: without the skill its runs take ten times the tokens.
+        runs = []
+        for task, without in (("a", [1000, 1000]), ("b", [120, 120]), ("c", [130, 130])):
+            runs += self.task_runs(task, True, [100, 100], 0.05) + self.task_runs(task, False, without, 0.06)
+        d = agent_eval.decide(runs, self.CONFIG)
+        spread = d["skill"]["criterion"]["spread"]
+        self.assertEqual(spread["tokens_mean"], [100.0, 416.7])
+        self.assertEqual(spread["reduction_mean"], 0.76)
+        self.assertEqual((spread["tokens_median"], spread["reduction_median"]), ([100, 130], 0.2308))
+        self.assertEqual(spread["tokens_range"], [[100, 100], [120, 1000]])
+        self.assertEqual(spread["leave_one_task_out"], {"a": 0.2, "b": 0.823, "c": 0.8214})
+        self.assertEqual((spread["cost_mean_usd"], spread["cost_reduction"], spread["cost_usd"]),
+                         ([0.05, 0.06], 0.1667, [0.3, 0.36]))
+        # The verdict and its reason read the mean, as the row's criterion says.
+        self.assertEqual(d["skill"]["criterion"]["reason"], "completion 0 runs apart, within the margin of 3; 76.0% fewer tokens")
+        lines = agent_eval.checklist_lines(d)
+        self.assertEqual(
+            lines[3],
+            "Skill recommendation, the spread (P3-AGT-03, model `claude-sonnet-5-5`): tokens of a completed run "
+            "with/without the skill, mean 100 / 417 (76.0% fewer), median 100 / 130 (23.1% fewer), range 100 to 100 "
+            "/ 120 to 1,000; leaving one task out, 20.0% (without a) to 82.3% (without b); cost of a completed run "
+            "$0.0500 / $0.0600 (16.7% less), $0.30 / $0.36 in all",
+        )
+        # One task leaves nothing to leave out; no cost reads n/a; more is said as more.
+        runs = self.task_runs("a", True, [300], None) + self.task_runs("a", False, [200], None)
+        line = agent_eval.checklist_lines(agent_eval.decide(runs, self.CONFIG))[3]
+        self.assertIn("mean 300 / 200 (50.0% more)", line)
+        self.assertIn("leaving one task out, n/a (one task)", line)
+        self.assertTrue(line.endswith("cost of a completed run n/a"), line)
+
+    def test_p5_bench_08_d27_is_read_from_the_runs_that_took_the_default(self):
+        default, passed = {"default": 2}, {"json": 1, "default": 1}
+        # The json cells' runs that passed --json are cheap, those that took
+        # the default as dear as plain's: pooled, json is 45% cheaper.
+        runs = (self.task_runs("a", False, [100, 100, 100], 0.1, "json", default)
+                + self.task_runs("b", False, [10, 10, 10], 0.1, "json", passed)
+                + self.task_runs("a", False, [100, 100, 100], 0.1, "plain", default)
+                + self.task_runs("b", False, [100, 100, 100], 0.1, "plain", passed))
+        fm = agent_eval.decide(runs, self.CONFIG)["format"]
+        self.assertEqual(fm["decision"], "confirmed: json did not beat plain "
+                                         "(completion 0 runs apart, within the margin of 3; only 0.0% fewer tokens)")
+        self.assertEqual((fm["json_default"]["runs"], fm["plain_default"]["runs"]), (3, 3))
+        self.assertEqual((fm["json"]["runs"], fm["json"]["tokens_mean"]), (6, 55))
+        line = agent_eval.checklist_lines(agent_eval.decide(runs, self.CONFIG))[1]
+        self.assertTrue(line.endswith("; read from the runs that passed no format: json 3/3 (100.0%), 100 tokens; "
+                                      "plain 3/3 (100.0%), 100 tokens"), line)
+        # No run of a format's cells took the default: nothing to read.
+        runs = [r for r in runs if not (r["format"] == "plain" and r["task"] == "a")]
+        self.assertEqual(agent_eval.decide(runs, self.CONFIG)["format"]["decision"],
+                         "undecided: no run of the plain cells passed no format")
+
+    def test_p5_bench_08_the_summary_keeps_held_out_tasks_apart(self):
+        tasks = [{"id": "a", "held_out": False}, {"id": "h", "held_out": True}]
+        cells = [{"id": "skill-json", "skill": True, "format": "json"},
+                 {"id": "no-skill-json", "skill": False, "format": "json"}]
+        runs = (self.task_runs("a", True, [100], 0.1) + self.task_runs("a", False, [100], 0.1)
+                + self.task_runs("h", True, [10], 0.01) + self.task_runs("h", False, [100], 0.1))
+        summary = agent_eval.summarize(runs, cells, tasks, self.CONFIG)
+        # No decision, and no cell's figures, read the held-out task.
+        self.assertEqual(summary["decisions"]["skill"]["criterion"]["reason"],
+                         "completion 0 runs apart, within the margin of 3; only 0.0% fewer tokens")
+        self.assertEqual(summary["decisions"]["skill"]["decision"], self.OPTIONAL)
+        self.assertEqual([summary["cells"][c["id"]]["runs"] for c in cells], [1, 1])
+        self.assertEqual(summary["decisions"]["jq"]["runs"], 2)
+        held = summary["held_out"]
+        self.assertEqual(held["tasks"], ["h"])
+        self.assertEqual((held["with"]["tokens_mean"], held["without"]["tokens_mean"]), (10, 100))
+        self.assertEqual([held["cells"][c["id"]]["runs"] for c in cells], [1, 1])
+        self.assertEqual(summary["tasks"], {"a": {"skill-json": "1/1", "no-skill-json": "1/1"},
+                                            "h": {"skill-json": "1/1", "no-skill-json": "1/1"}})
+        self.assertEqual(
+            summary["checklist"][4],
+            "Held out (tasks the briefing was not written for, read by no decision: h): completion with/without "
+            "1/1 (100.0%) / 1/1 (100.0%) ; tokens 10 / 100 (mean per completed run, 90.0% fewer) ; cost of a "
+            "completed run $0.0100 / $0.1000 (90.0% less)",
+        )
+        # Without held-out tasks there is no such block or line.
+        summary = agent_eval.summarize([r for r in runs if r["task"] == "a"], cells, tasks[:1], self.CONFIG)
+        self.assertIsNone(summary["held_out"])
+        self.assertEqual(len(summary["checklist"]), 4)
+
     def test_p3_agt_03_one_run_passing_jq_revisits_its_absence(self):
         runs = [run_record(True, "json", True, 100, pipe=True) for _ in range(4)]
         d = agent_eval.decide(runs, self.CONFIG)["jq"]
@@ -729,6 +896,61 @@ class Decision(unittest.TestCase):
         self.assertTrue(lines[0].endswith("; both arms completed 58 of 60 or more: the eval measured tokens alone"), lines[0])
         self.assertNotIn("measured tokens alone", agent_eval.checklist_lines(
             agent_eval.decide(self.runs(59, 57, 100, 100, n=60), self.CONFIG))[0])
+
+
+class Committed(unittest.TestCase):
+    """The committed result of 2026-11-16, read by this harness: the figures
+    its runs give, apart from those its own summary holds."""
+
+    PATH = os.path.join(EVAL, "results", "2026-11-16.json")
+
+    @classmethod
+    def setUpClass(cls):
+        with open(cls.PATH, encoding="utf-8") as f:
+            cls.result = json.load(f)
+        r = cls.result
+        cls.summary = agent_eval.summarize(r["runs"], r["cells"], r["tasks"], r["config"])
+
+    def test_p5_bench_08_the_committed_result_gives_its_spread_and_its_cost(self):
+        spread = self.summary["decisions"]["skill"]["criterion"]["spread"]
+        self.assertEqual((spread["reduction_mean"], spread["reduction_median"]), (0.2953, 0.216))
+        self.assertEqual(spread["tokens_range"], [[55290, 240985], [49202, 392140]])
+        loto = spread["leave_one_task_out"]
+        self.assertEqual(min(loto.items(), key=lambda kv: kv[1]), ("largest-files", 0.2062))
+        self.assertEqual(max(loto.items(), key=lambda kv: kv[1]), ("explain-dir", 0.3231))
+        self.assertEqual(spread["cost_reduction"], 0.0511)
+        self.assertEqual(
+            self.summary["checklist"][3],
+            "Skill recommendation, the spread (P3-AGT-03, model `claude-sonnet-5-5`): tokens of a completed run "
+            "with/without the skill, mean 103,684 / 147,133 (29.5% fewer), median 104,766 / 133,621 (21.6% fewer), "
+            "range 55,290 to 240,985 / 49,202 to 392,140; leaving one task out, 20.6% (without largest-files) to "
+            "32.3% (without explain-dir); cost of a completed run $0.0707 / $0.0745 (5.1% less), $4.24 / $4.47 in all",
+        )
+        # The verdict is the one the file records.
+        self.assertEqual(self.summary["checklist"][0], self.result["summary"]["checklist"][0])
+
+    def test_p5_bench_08_the_committed_result_reads_d27_from_the_runs_that_took_the_default(self):
+        fm = self.summary["decisions"]["format"]
+        self.assertEqual((fm["json_default"]["runs"], fm["plain_default"]["runs"]), (10, 19))
+        self.assertEqual(fm["decision"], "confirmed: json did not beat plain "
+                                         "(completion 0 runs apart, within the margin of 3; only 12.7% fewer tokens)")
+        self.assertTrue(self.summary["checklist"][1].endswith(
+            "; read from the runs that passed no format: json 10/10 (100.0%), 108,850 tokens; "
+            "plain 19/19 (100.0%), 124,718 tokens"), self.summary["checklist"][1])
+        # The file's own line read every run of the cells.
+        self.assertIn("only 6.8% fewer tokens", self.result["summary"]["checklist"][1])
+
+    def test_p5_bench_08_a_file_without_the_hashes_is_read_and_called_unidentified(self):
+        self.assertNotIn("sha256", self.result["duscope"])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(agent_eval.main(["summary", self.PATH], {"PATH": "/usr/bin:/bin"}), 0)
+        text = out.getvalue()
+        self.assertIn("duscope 0.2.0 at commit 0065d7a2cfd2: binary and skill unidentified "
+                      "(the file records no SHA-256 of them)", text)
+        # Its runs are read again by this harness, which says so.
+        self.assertIn("leaving one task out, 20.6% (without largest-files)", text)
+        self.assertIn("the decisions are this harness's reading of the runs; the file's own summary differs", text)
 
 
 class Setup(unittest.TestCase):
@@ -828,7 +1050,8 @@ class Fake(unittest.TestCase):
         result, d = self.run_eval("--fake", "right", "--cells", "skill-json,no-skill-plain")
         self.assertTrue(result["complete"])
         self.assertEqual(result["mode"], "fake-right")
-        self.assertEqual(len(result["runs"]), 20)
+        # The row's ten tasks and the two held out, in two cells.
+        self.assertEqual(len(result["runs"]), 24)
         for r in result["runs"]:
             self.assertTrue(r["completed"], (r["task"], r["cell"], r["check"]))
             self.assertEqual(r["skill_invoked"], r["skill"])
@@ -892,7 +1115,8 @@ class Fake(unittest.TestCase):
 
     def test_p3_agt_03_the_fake_agent_answering_wrong_completes_none(self):
         result, _ = self.run_eval("--fake", "wrong", "--cells", "no-skill-json")
-        self.assertEqual(len(result["runs"]), 10)
+        # The row's ten tasks and the two held out; the decisions read the ten.
+        self.assertEqual(len(result["runs"]), 12)
         for r in result["runs"]:
             self.assertFalse(r["completed"], r["task"])
             self.assertEqual(r["failure"], "wrong answer")
@@ -954,6 +1178,60 @@ class Fake(unittest.TestCase):
             self.run_eval(*common, "--resume", path, "--out", path, status=2, d=d)
             self.assertIn(said, self.err)
             self.assertNotIn("eval: [", self.err)
+
+    def test_p5_bench_08_the_header_identifies_the_binary_copy_and_the_skill_it_wrote(self):
+        result, d = self.run_eval("--fake", "right", "--cells", "skill-json", "--tasks", "largest-dir", "--keep-work")
+        self.assertEqual(result["duscope"]["sha256"], agent_eval.sha256_file(duscope_binary()))
+        # The skill the run found in its HOME is the one the header names.
+        (work,) = [w for w in os.listdir(d) if w.startswith("duscope-eval-")]
+        skill = os.path.join(d, work, "home", ".claude", "skills", "duscope")
+        self.assertEqual(result["duscope"]["skill"], {
+            "SKILL.md": agent_eval.sha256_file(os.path.join(skill, "SKILL.md")),
+            "references/sql.md": agent_eval.sha256_file(os.path.join(skill, "references", "sql.md")),
+        })
+        text = agent_eval.format_summary(result)
+        self.assertIn("binary sha256 %s; SKILL.md sha256 %s" % (result["duscope"]["sha256"], result["duscope"]["skill"]["SKILL.md"]), text)
+        self.assertNotIn("this harness's reading", text)
+
+    def test_p5_bench_08_resume_refuses_another_binary_or_skill(self):
+        common = ("--fake", "right", "--cells", "skill-json", "--tasks", "largest-dir,sql-own-files")
+        result, d = self.run_eval(*common)
+        other = {"SKILL.md": "0" * 64, "references/sql.md": result["duscope"]["skill"]["references/sql.md"]}
+        for name, change, said in (
+            ("binary", {"sha256": "0" * 64}, "was run with another duscope binary (sha256 " + "0" * 64),
+            ("skill", {"skill": other}, "was run with another skill (SKILL.md sha256 " + "0" * 64),
+            ("unidentified", None, "does not identify the duscope binary and skill it measured"),
+        ):
+            old = json.loads(json.dumps(result))
+            old["runs"] = old["runs"][:1]
+            if change is None:
+                del old["duscope"]["sha256"], old["duscope"]["skill"]
+            else:
+                old["duscope"].update(change)
+            path = os.path.join(d, "old-%s.json" % name)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(old, f)
+            self.run_eval(*common, "--resume", path, "--out", path, status=2, d=d)
+            self.assertIn(said, self.err)
+            self.assertNotIn("eval: [", self.err)
+
+    def test_p5_bench_08_the_fake_agent_answers_the_held_out_tasks_and_the_summary_keeps_them_apart(self):
+        result, _ = self.run_eval("--fake", "right", "--cells", "skill-json,no-skill-json",
+                                  "--tasks", "largest-dir,oldest-file,recent-largest")
+        self.assertTrue(result["complete"])
+        self.assertEqual([r["task"] for r in result["runs"] if r["completed"]],
+                         ["largest-dir"] * 2 + ["oldest-file"] * 2 + ["recent-largest"] * 2)
+        self.assertEqual([t["held_out"] for t in result["tasks"]], [False, True, True])
+        self.assertEqual(result["tasks"][1]["row"], None)
+        summary = result["summary"]
+        self.assertEqual(summary["held_out"]["tasks"], ["oldest-file", "recent-largest"])
+        self.assertEqual((summary["decisions"]["skill"]["with"]["runs"], summary["held_out"]["with"]["runs"]), (1, 2))
+        self.assertTrue(summary["checklist"][4].startswith(
+            "Held out (tasks the briefing was not written for, read by no decision: oldest-file, recent-largest): "
+            "completion with/without 2/2 (100.0%) / 2/2 (100.0%)"), summary["checklist"][4])
+        text = agent_eval.format_summary(result)
+        self.assertIn("held out, read by no decision:", text)
+        self.assertIn("oldest-file (held out)", text)
 
     def test_p3_agt_03_an_outage_is_recorded_apart_and_left_out_of_the_figures(self):
         result, _ = self.run_eval("--fake", "right", "--cells", "skill-json", "--jobs", "1",
