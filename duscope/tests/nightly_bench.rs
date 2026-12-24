@@ -1137,8 +1137,15 @@ impl Origin {
 fn p0_bench_02_publish_commits_the_result_files_to_bench_results() {
     let origin = Origin::new();
     let main_before = origin.query(&["rev-parse", "main"]);
+    // A published file is the file as measured, with the run the publish
+    // step adds to it.
     let shown = |name: &str| -> Value {
-        serde_json::from_str(&origin.query(&["show", &format!("bench-results:{name}")])).unwrap()
+        let mut file: Value =
+            serde_json::from_str(&origin.query(&["show", &format!("bench-results:{name}")]))
+                .unwrap();
+        assert!(file["github_run"]["id"].is_u64(), "{file}");
+        file.as_object_mut().unwrap().remove("github_run");
+        file
     };
 
     // The first run creates the branch with its README and both files, each
@@ -1156,7 +1163,8 @@ fn p0_bench_02_publish_commits_the_result_files_to_bench_results() {
         "1\n",
         "a branch of its own history"
     );
-    assert_eq!(shown("2026-10-25-macos-100.json")["m"], 1);
+    assert_eq!(shown("2026-10-25-macos-100.json"), json!({"m": 1}));
+    assert_eq!(shown("2026-10-25-linux-100.json"), json!({"l": 1}));
     let message = origin.query(&["log", "-1", "--format=%B", "bench-results"]);
     assert!(message.contains("2026-10-25-macos-100.json"), "{message}");
     assert!(
@@ -1177,8 +1185,8 @@ fn p0_bench_02_publish_commits_the_result_files_to_bench_results() {
         origin.query(&["rev-list", "--count", "bench-results"]),
         "3\n"
     );
-    assert_eq!(shown("2026-10-26-macos-101.json")["m"], 2);
-    assert_eq!(shown("2026-10-26-macos-102.json")["m"], 3);
+    assert_eq!(shown("2026-10-26-macos-101.json"), json!({"m": 2}));
+    assert_eq!(shown("2026-10-26-macos-102.json"), json!({"m": 3}));
 
     // Publishing what is there already, or nothing, commits nothing.
     let stdout = origin.publish_run("102", &[("2026-10-26-macos.json", "{\"m\": 3}\n")]);
