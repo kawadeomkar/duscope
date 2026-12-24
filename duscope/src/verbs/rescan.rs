@@ -456,11 +456,14 @@ fn incremental(
         Ok(scanned) => scanned,
         Err(stop) => return Ok(Err(stop)),
     };
-    // The option files as the walk read them, stamped before it did, must
-    // be the saved scan's, which the plan checked: one changed since would
-    // leave the new index with two sets of excludes.
+    // The option files as the walk read them must be the saved scan's,
+    // which the plan checked: one changed since would leave the new index
+    // with two sets of excludes. They are stamped before the walk reads
+    // them and again once it is done, so that one changed between the
+    // stamp and its read is found too.
     let saved = rescan::baseline(&parent.index);
-    if scanned.baseline.option_files != saved.option_files {
+    let after = rescan::option_files(&scan::scan_options(walk, excludes));
+    if scanned.baseline.option_files != saved.option_files || after != saved.option_files {
         return Ok(Err(Stop::Fallback(
             Fallback::OptionsChanged,
             "a file the scan's options name changed while the rescan read the tree".to_owned(),
