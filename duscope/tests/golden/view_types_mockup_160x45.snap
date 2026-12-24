@@ -9,7 +9,7 @@
 │  ■ other      │    31G │ █████░░░  64% │       103 │ Messages (.emlx)                                          │ │parent    ████████░░░░░░░░  51.7%          │
 │                                                                                                                │ │scan      █░░░░░░░░░░░░░░░   3.8%          │
 │                                                                                                                │ │type      ● data · db, cache, blobs, json  │
-│                                                                                                                │ │modified  2026-10-21 23:14                 │
+│                                                                                                                │ │modified  2026-10-21 23:14Z                │
 │                                                                                                                │ │mode      —                                │
 │                                                                                                                │ ╰───────────────────────────────────────────╯
 │                                                                                                                │ ╭─ in com.apple.Safari · 3.56 GiB · 11 fi… ─╮
@@ -55,7 +55,7 @@
 8: 1 #b4befe #1e1e2e | 2 #f9e2af #1e1e2e | 2 #6c7086 #1e1e2e | 5 #a6adc8 #1e1e2e | 5 - #1e1e2e | 3 #585b70 #1e1e2e | 3 - #1e1e2e | 3 #cdd6f4 #1e1e2e | 3 #585b70 #1e1e2e | 5 #6c7086 #1e1e2e | 3 #585b70 #1e1e2e | 5 #a6adc8 #1e1e2e | 3 #585b70 #1e1e2e | 6 - #1e1e2e | 3 #a6adc8 #1e1e2e | 3 #585b70 #1e1e2e | 16 #a6adc8 #1e1e2e | 42 - #1e1e2e | 1 #b4befe #1e1e2e | 1 - #1e1e2e | 1 #585b70 #1e1e2e | 10 #7f849c #1e1e2e | 8 #94e2d5 #1e1e2e | 8 #585b70 #1e1e2e | 7 #a6adc8 #1e1e2e | 10 - #1e1e2e | 1 #585b70 #1e1e2e
 9: 1 #b4befe #1e1e2e | 112 - #1e1e2e | 1 #b4befe #1e1e2e | 1 - #1e1e2e | 1 #585b70 #1e1e2e | 10 #7f849c #1e1e2e | 1 #94e2d5 #1e1e2e | 15 #585b70 #1e1e2e | 7 #a6adc8 #1e1e2e | 10 - #1e1e2e | 1 #585b70 #1e1e2e
 10: 1 #b4befe #1e1e2e | 112 - #1e1e2e | 1 #b4befe #1e1e2e | 1 - #1e1e2e | 1 #585b70 #1e1e2e | 10 #7f849c #1e1e2e | 2 #94e2d5 #1e1e2e | 29 #cdd6f4 #1e1e2e | 2 - #1e1e2e | 1 #585b70 #1e1e2e
-11: 1 #b4befe #1e1e2e | 112 - #1e1e2e | 1 #b4befe #1e1e2e | 1 - #1e1e2e | 1 #585b70 #1e1e2e | 10 #7f849c #1e1e2e | 16 #cdd6f4 #1e1e2e | 17 - #1e1e2e | 1 #585b70 #1e1e2e
+11: 1 #b4befe #1e1e2e | 112 - #1e1e2e | 1 #b4befe #1e1e2e | 1 - #1e1e2e | 1 #585b70 #1e1e2e | 10 #7f849c #1e1e2e | 17 #cdd6f4 #1e1e2e | 16 - #1e1e2e | 1 #585b70 #1e1e2e
 12: 1 #b4befe #1e1e2e | 112 - #1e1e2e | 1 #b4befe #1e1e2e | 1 - #1e1e2e | 1 #585b70 #1e1e2e | 10 #7f849c #1e1e2e | 1 #cdd6f4 #1e1e2e | 32 - #1e1e2e | 1 #585b70 #1e1e2e
 13: 1 #b4befe #1e1e2e | 112 - #1e1e2e | 1 #b4befe #1e1e2e | 1 - #1e1e2e | 45 #585b70 #1e1e2e
 14: 1 #b4befe #1e1e2e | 112 - #1e1e2e | 1 #b4befe #1e1e2e | 1 - #1e1e2e | 2 #585b70 #1e1e2e | 41 #b4befe #1e1e2e b | 2 #585b70 #1e1e2e

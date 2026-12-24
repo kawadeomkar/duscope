@@ -297,7 +297,7 @@ this table does (`⏎` is Enter, `⌫` Backspace and `⇥` Tab):
 | `G` `End` | The last sibling, or the last row |
 | `PgUp` `PgDn` | A page of siblings or rows |
 | `1` `2` `3` `4` | The views: the treemap, the folder as a list, the largest files, the file types |
-| `s` | The next sort of the siblings and the list: size, name, modified, count |
+| `s` | The next sort of the siblings and the list: size, name, newest, count |
 | `t` | Labels on the tiles of at least 8×2 cells, on or off |
 | `c` | The next colour mode: by type, folder, level, age or `LS_COLORS` |
 | `p` | The next theme pack |

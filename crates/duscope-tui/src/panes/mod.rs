@@ -43,6 +43,10 @@ pub use selected::{folded, selected};
 use siblings::list_rows;
 pub use siblings::{siblings, siblings_row};
 
+/// The label's field in a key–value row, as [`Canvas::key_value`] writes
+/// it.
+const LABEL: u16 = 10;
+
 /// What the panes read: the scan, how it is painted, and what the viewer
 /// worked out once.
 pub struct Context<'a> {
@@ -182,6 +186,9 @@ pub(crate) enum Row {
     Text(Vec<Span>),
     /// A key–value row: the label in its 10-column field, then the value.
     Fact(&'static str, Vec<Span>),
+    /// A key–value row with a shorter form of its value: the value where
+    /// it fits whole beside the label, else the shorter form.
+    Fitted(&'static str, Vec<Span>, Vec<Span>),
     /// An empty row.
     Blank,
 }
@@ -193,6 +200,14 @@ pub(crate) fn draw_rows(canvas: &mut Canvas<'_>, area: Rect, rows: &[Row]) {
         let y = area.y + dy;
         match row {
             Row::Fact(label, value) => {
+                canvas.key_value(area.x, y, end, label, value);
+            }
+            Row::Fitted(label, value, short) => {
+                let room = end.saturating_sub(area.x.saturating_add(LABEL));
+                let width = value.iter().fold(0u16, |sum, span| {
+                    sum.saturating_add(canvas.width(&span.text))
+                });
+                let value = if width <= room { value } else { short };
                 canvas.key_value(area.x, y, end, label, value);
             }
             Row::Text(value) => {
@@ -212,10 +227,15 @@ pub(crate) fn parent_path(ctx: &Context<'_>, node: &Node) -> String {
     ctx.path(node.parent)
 }
 
-/// A time to the minute, in UTC: `2026-10-21 23:14`.
+/// A time to the minute, in UTC and marked so: `2026-10-21 23:14Z`.
 pub(crate) fn minute(ns: i64) -> String {
+    // `2026-10-21T23:14:05Z`: the year has four digits in all of `i64`'s
+    // nanoseconds.
     let iso = iso8601(ns);
-    iso.get(..16).unwrap_or(&iso).replace('T', " ")
+    match iso.get(..16) {
+        Some(to_minute) => format!("{}Z", to_minute.replace('T', " ")),
+        None => iso,
+    }
 }
 
 #[cfg(test)]

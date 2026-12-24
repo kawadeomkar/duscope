@@ -44,7 +44,8 @@ use duscope_core::CoreError;
 use duscope_core::envelope::Explain;
 use duscope_core::index::Index;
 use duscope_core::query::{
-    Dataless, ExplainQuery, SizeKind, TreeView, abs_path, children, explain, explain_unindexed,
+    Dataless, ExplainQuery, Node, SizeKind, TreeView, abs_path, children, explain,
+    explain_unindexed,
 };
 use duscope_core::rules::Caches;
 use ratatui_core::layout::Rect;
@@ -160,8 +161,18 @@ pub struct Facts {
     pub unreadable: Option<u64>,
     /// The dataless files under a folder.
     pub dataless: Option<Dataless>,
-    /// Why the scan did not enter a folder, as the envelope names it.
-    pub not_entered: Option<String>,
+    /// Whether the scan did not enter a folder, and why.
+    pub not_entered: Option<NotEntered>,
+}
+
+/// Why the scan did not enter a folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotEntered {
+    /// For the reason the envelope names: `excluded`, `unreadable`,
+    /// `automount`, `one_file_system`, ….
+    Because(String),
+    /// For no reason the scan recorded.
+    Unrecorded,
 }
 
 impl Facts {
@@ -237,7 +248,7 @@ impl Facts {
             facts.unreadable = Some(index.unreadable_dirs(at, base + node.last_id));
             facts.dataless = Some(index.dataless(at));
             if !index.entered(at) {
-                facts.not_entered = Some(not_entered(index, at, node.unreadable));
+                facts.not_entered = Some(not_entered(index, at, &node));
             }
         } else if node.nlink > 1 {
             facts.first_link = index
@@ -255,16 +266,21 @@ impl Facts {
     }
 }
 
-/// Why the scan did not enter folder `at` of `index`, as the envelope
-/// names it: an exclude's reason (`excluded`, `excluded_cache`,
-/// `skipped_containers`), `unreadable`, or the reason of the volume
-/// mounted there (`one_file_system`, `network`, …).
-fn not_entered(index: &Index, at: u32, unreadable: bool) -> String {
+/// Why the scan did not enter folder `node`, `at` in `index`, as the
+/// envelope names it: an exclude's reason (`excluded`, `excluded_cache`,
+/// `skipped_containers`), `unreadable`, `automount` for an automount point
+/// it listed and did not mount (the row's flag, which no volume row
+/// records), or the reason of the volume mounted there (`one_file_system`,
+/// `network`, …); [`NotEntered::Unrecorded`] where the scan recorded none.
+fn not_entered(index: &Index, at: u32, node: &Node) -> NotEntered {
     if let Some((_, reason)) = index.excluded().into_iter().find(|&(id, _)| id == at) {
-        return reason.to_owned();
+        return NotEntered::Because(reason.to_owned());
     }
-    if unreadable {
-        return "unreadable".to_owned();
+    if node.unreadable {
+        return NotEntered::Because("unreadable".to_owned());
+    }
+    if node.automount {
+        return NotEntered::Because("automount".to_owned());
     }
     let path = abs_path(index, at);
     index
@@ -272,7 +288,7 @@ fn not_entered(index: &Index, at: u32, unreadable: bool) -> String {
         .into_iter()
         .find(|v| !v.entered && v.mount_point == path)
         .and_then(|v| v.reason)
-        .unwrap_or_else(|| "mount_point".to_owned())
+        .map_or(NotEntered::Unrecorded, NotEntered::Because)
 }
 
 /// The rows `i` adds for `id`.
@@ -362,7 +378,8 @@ fn item_rows(canvas: &Canvas<'_>, ctx: &Context<'_>, facts: &Facts, id: u32) -> 
             text(format!("{} · {}", full_size(bytes), kind.replace('_', " ")))
         }
         _ => match &facts.not_entered {
-            Some(why) => hinted("—", &format!("not entered ({why})")),
+            Some(NotEntered::Because(why)) => hinted("—", &format!("not entered ({why})")),
+            Some(NotEntered::Unrecorded) => hinted("—", "not entered"),
             None => dash(),
         },
     };
@@ -438,9 +455,11 @@ fn item_rows(canvas: &Canvas<'_>, ctx: &Context<'_>, facts: &Facts, id: u32) -> 
             node.btime_ns.map_or_else(dash, |ns| text(minute(ns))),
         ));
     } else {
-        rows.push(Row::Fact(
+        // Where the hint does not fit whole, its flag does.
+        rows.push(Row::Fitted(
             "attrs",
             hinted("basic", "rerun with --attrs full"),
+            hinted("basic", "--attrs full"),
         ));
     }
     if !facts.saved {
@@ -455,8 +474,8 @@ fn item_rows(canvas: &Canvas<'_>, ctx: &Context<'_>, facts: &Facts, id: u32) -> 
     rows
 }
 
-/// The scan's rows: its volume, what it did not find, when it ran, the
-/// size measure and the threads.
+/// The scan's rows: its volume, what it did not find, when it ran and for
+/// how long, the size measure and the threads.
 fn scan_rows(canvas: &Canvas<'_>, ctx: &Context<'_>, scan: &ScanFacts) -> Vec<Row> {
     let roles = canvas.pack.roles;
     let text = |s: String| vec![Span::new(s, roles.text)];
@@ -470,13 +489,20 @@ fn scan_rows(canvas: &Canvas<'_>, ctx: &Context<'_>, scan: &ScanFacts) -> Vec<Ro
     if let Some(bytes) = scan.unaccounted_bytes {
         rows.push(Row::Fact("not found", text(full_size(bytes))));
     }
+    // When and for how long, a row each: the time with its zone fills the
+    // right column's row.
     rows.push(Row::Fact(
         "scanned",
+        scan.times
+            .map_or_else(dash, |(started, _)| text(minute(started))),
+    ));
+    rows.push(Row::Fact(
+        "took",
         scan.times.map_or_else(dash, |(started, finished)| {
             // Nanoseconds as f64: exact to far beyond any scan's length.
             #[allow(clippy::cast_precision_loss)]
             let seconds = finished.saturating_sub(started).max(0) as f64 / 1e9;
-            text(format!("{} · {seconds:.1}s", minute(started)))
+            text(format!("{seconds:.1}s"))
         }),
     ));
     rows.push(Row::Fact(
