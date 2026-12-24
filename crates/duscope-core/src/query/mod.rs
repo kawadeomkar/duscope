@@ -1547,36 +1547,41 @@ impl<K: Ord, T> Best<K, T> {
         let mut ties = Some(ties);
         let mut left = limit;
         let mut sorted = kept.into_sorted_vec().into_iter().peekable();
+        // The rows of one key, in no order: those of a key listed whole
+        // are sorted by their paths once spelled, the others by their
+        // places, then their order.
+        let mut same: Vec<(u64, T)> = Vec::new();
         while left > 0 {
             let Some(first) = sorted.next() else {
                 break;
             };
-            let start = rows.len();
-            rows.push((None, first.seq, first.row));
+            same.push((first.seq, first.row));
             while let Some(next) = sorted.next_if(|next| next.key == first.key) {
-                rows.push((None, next.seq, next.row));
+                same.push((next.seq, next.row));
             }
-            // The rows that tie with the worst kept are of the last key.
-            if sorted.peek().is_none() {
-                let beside = ties.take().into_iter().flatten();
-                rows.extend(beside.map(|(seq, row)| (None, seq, row)));
+            // The rows that tie with the worst kept are of the last key:
+            // the kept ones join them, at most `limit`, not the reverse.
+            if sorted.peek().is_none()
+                && let Some(mut beside) = ties.take()
+            {
+                if beside.len() > same.len() {
+                    std::mem::swap(&mut same, &mut beside);
+                }
+                same.append(&mut beside);
             }
-            let count = rows.len() - start;
-            if count <= left {
-                if count > 1 {
+            if same.len() <= left {
+                let start = rows.len();
+                left -= same.len();
+                rows.extend(same.drain(..).map(|(seq, row)| (None, seq, row)));
+                if rows.len() - start > 1 {
                     runs.push(start..rows.len());
                 }
-                left -= count;
                 continue;
             }
-            let same: Vec<(u64, T)> = rows
-                .drain(start..)
-                .map(|(_, seq, row)| (seq, row))
-                .collect();
             ties::order(places, same, left, paths_reversed, |path, row| {
                 rows.push((path, 0, row));
             });
-            left = 0;
+            break;
         }
         listing
     }
