@@ -110,7 +110,19 @@ fn p2_idx_05_a_rescan_is_a_fresh_scan_with_the_parents_options() {
             .clone()
     };
     assert_eq!(meta(&child, "parent_scan_id"), parent.as_str());
-    assert_eq!(meta(&child, "options"), meta(&parent, "options"));
+    // How each read the tree, without what each records for the next
+    // rescan to check it against: the ctimes of the root's path, which a
+    // directory on it made or renamed meanwhile moves (macOS), and the
+    // stamps of its option files.
+    let options = |scan: &str| {
+        let mut options: Value =
+            serde_json::from_str(meta(scan, "options").as_str().unwrap()).unwrap();
+        for key in ["full_read_started_at", "path_ctimes", "option_files"] {
+            options.as_object_mut().unwrap().remove(key);
+        }
+        options
+    };
+    assert_eq!(options(&child), options(&parent));
     assert!(meta(&parent, "parent_scan_id").is_null());
     // The dirs totals of a fresh scan with the same options.
     let fresh = save(&env, &home);
