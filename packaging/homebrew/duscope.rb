@@ -30,6 +30,9 @@ class Duscope < Formula
     system "cargo", "install", *std_cargo_args(path: "duscope")
     generate_completions_from_executable(bin/"duscope", "completions")
     (man1/"duscope.1").write Utils.safe_popen_read(bin/"duscope", "man")
+    # The licence texts of the crates the binary holds, beside the licence
+    # files Homebrew copies into the keg itself.
+    prefix.install "THIRD-PARTY-NOTICES"
   end
 
   test do

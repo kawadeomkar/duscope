@@ -455,7 +455,7 @@ fn p5_pkg_02_each_licence_file_is_listed_and_each_text_held_once() {
     let musl = notices.find("\nmusl libc (MIT)").expect("musl");
     assert!(notices.find("\nC CODE THAT IS NOT A CRATE\n").unwrap() < musl);
     assert!(musl < notices.find("\nLICENCE TEXTS\n").unwrap());
-    assert!(notices.contains("  Copyright (c) 2005-2020 Rich Felker, et al.\n"));
+    assert!(notices.contains("  Copyright © 2005-2020 Rich Felker, et al.\n"));
 }
 
 #[test]
