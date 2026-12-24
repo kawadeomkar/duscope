@@ -722,61 +722,87 @@ virtual tables and crafted pages.
     directory's subdirectories are read up to the first row that does not follow the one before.
     What a verb returns, its rows and their paths, still grows with what it lists, and a path
     with its depth: each name in it is at most 1 KiB, held in the file once. What it holds to
-    choose them does not, but for each row that ties with the last row kept: `top`, `stale`,
-    `diff` and `caches` (`--by-project` too, with the ten largest caches of each project it
-    lists) rank the rows they find by their sort keys alone, keeping the `--limit` rows ranked
-    first so far, and those whose key ties with the last of them, without their paths. Once
-    every row is counted, they order the rows kept that share a key by their places in the scan:
-    two rows' paths are one down to the deepest directory both lie below, and a name of each
-    below it decides between them, so a row kept holds the ids of the directories above it (four
-    bytes a level, shared with the rows kept beside it) and a directory above many rows is read
-    once to order them all. Two scans of different roots, and a damaged scan's names (empty,
-    holding a `/`, or one name twice in a directory), leave two rows to their paths, spelled
-    whole, as do two projects above the scanned root, whose paths are parts of its own. They
-    hold the paths of `--limit` rows, however many keys tie, and build none for a row they rank
-    and pass over, whatever order the keys come in, but for a row left to its path that ties
-    with one kept, spelled to weigh it; a glob, regex or exclude still builds each row's path to
-    match it, and a later page (`--cursor`) those of the rows that tie with its cursor. They
-    build the paths of the rows they list in the order of the rows' places in the scan, each
-    from the one before it, so that a directory on them is read once whatever order the rows
-    rank in, then sort the rows of a key by them; with no limit (`--all`, `--format ndjson`)
-    every row is listed and its path held. `tree` and the viewer sort a
-    directory's entries by their names, which order them as their paths do, and build no path to
-    sort them. `clean`'s plan, the viewer's clean and `duscope_delete` keep the directories
-    under an item that the scan did not enter by their ids, and find them by name as their walk
-    reaches them. Over saved scans of chains of 200-byte names (peak resident set on Linux
-    x86_64, release builds, three runs each, four of `clean`, which differed by less than
-    1 MiB), `top --files --sort path --limit 5` at 2,000 levels, each holding an empty file, a
-    scan of 1.2 MB, peaked at 18.2 MiB at most where it had taken 399 MiB, `diff --limit 5` of
-    two such scans below 22 MiB where 399 MiB, `caches --min-size 0 --limit 5` at 1,414 levels,
-    each holding a project and its cache, below 22 MiB where 595 MiB, and a dry run of `clean`
-    over a chain with an unreadable directory at each of 1,000 levels below 12 MiB in 0.04 s
-    where 204 MiB in 6.9 to 7.7 s; at 4,000 levels, in one run, 15 MiB in 0.26 s. A `summary` of
-    the 2,000-level scan, which builds no path, peaks at 11 MiB; above it the figures grow with
-    the paths listed, five of up to 400 KB. A ranking whose keys improve with each row found, as
-    files made one after another do under `--sort mtime`, builds no path for the rows it passes
-    over: `top --files --sort mtime --limit 5` over 32,000 empty files at the bottom of a
-    1,000-level chain, each newer than the one before, took 0.09 s, and 0.10 s oldest first
-    (`-r`). Rows whose keys tie take no path each to order:
-    `caches --by-project --min-size 0 --limit 5` over 10,000 projects whose caches are of one
-    size, side by side at the bottom of a 9,000-level chain of one-byte names, took 0.39 s at
-    most and peaked at 16.5 MiB, where it had taken 0.58 s and 362 MiB, and
-    `top --files --sort path --limit 5` over 1,000 empty files there 0.03 s and 11.6 MiB, where
-    8.0 s and 44 MiB (Linux x86_64, release builds, both measured on 2026-12-24, three runs
-    each). Ordering them costs each row a few microseconds more than building its path did,
-    where many tie a few levels down: over 50,000 projects of one size five levels down, the
-    same `caches --by-project` took 0.69 s at most where 0.54 s, 1.3 times as long, and 0.76 s
-    where 0.56 s with no limit, `caches` with no limit 0.96 s where 0.79 s, and `diff --limit 5`
-    over 100,000 files of one size added there 0.30 to 0.31 s where 0.26 to 0.30 s; each peaked
-    below its peak before. Built from the scan, a path listed reads each directory on it once,
-    where the pass of `caches` held them: `caches --by-project` with no limit over 1,000
-    projects, each at the bottom of a 100-level branch of its own, took 0.16 s where 0.06 to
-    0.07 s and peaked at 14.5 MiB where 13.1 MiB, and over 100 projects 1,000 levels down 0.14 s
-    where 0.04 s. Over 1,000 empty files at the bottom of a 1,000-level chain,
-    `tree --depth 1002 --limit 5` peaked at 11.2 MiB where it had taken 205 MiB.
-    `explain --clones` is the exception: it holds the paths of all the files under the
-    directory it explains at once, and their names, of up to 4 KiB, can share their bytes in
-    the file. An incremental
+    choose them does not, but for a few bytes, and no path, for each row that ties with the last
+    row kept: `top`, `stale`, `diff` and `caches` (`--by-project` too, with the ten largest
+    caches of each project it lists) rank the rows they find by their sort keys alone, keeping
+    the `--limit` rows ranked first so far, and those whose key ties with the last of them,
+    without their paths. Once every row is counted, they order the rows kept that share a key by
+    their places in the scan: two rows' paths are one down to the deepest directory both lie
+    below, and a name of each below it decides between them. The rows are taken in the order of
+    their places, each holding the ids of the directories above it (four bytes a level, shared
+    with the row taken before it), so that ordering them reads each directory above them once:
+    for a row, those it does not share with the row taken before it. `caches --by-project`
+    places a project's caches from the project's directory down. Two scans of different roots,
+    and a damaged scan's names (empty, holding a `/`, or one name twice in a directory), leave
+    two rows to their paths, spelled whole, as do two projects above the scanned root, whose
+    paths are parts of its own. They build no path for a row they rank and pass over, whatever
+    order the keys come in, but for a row left to its path that ties with one kept, spelled to
+    weigh it; a glob, regex or exclude still builds each row's path to match it, and a later
+    page (`--cursor`) those of the rows that tie with its cursor. `diff` and `caches` build the
+    paths of the rows they list in the order of the rows' places in the scan, each from the one
+    before it, so that a directory on them is read once whatever order the rows rank in. `top`
+    and `stale` spell so the paths of a key's rows listed whole, to sort them by those, then
+    build each row's path again as they write the row, in the order the rows rank, each from the
+    path before it: a row reads the directories its path does not share with that one. With no
+    limit (`--all`, `--format ndjson`) every row is listed and its path held. `tree` and the
+    viewer sort a directory's entries by their names, which order them as their paths do, and
+    build no path to sort them. `clean`'s plan, the viewer's clean and `duscope_delete` keep the
+    directories under an item that the scan did not enter by their ids, and find them by name as
+    their walk reaches them. Their bound: beyond the pass over the scan's entries that a verb
+    makes anyway (reading each entry, ranking it by its key, ordering the rows tied with the
+    last kept, and building the paths that a glob, regex, exclude or later page matches), the
+    time of `top`, `stale`, `diff`, `caches` and `tree` is linear in the rows they list times
+    their depth, with a logarithm's factor where they sort them by path, and their memory linear
+    in `--limit` times the depth, or in their answer with no limit. Beside that they hold no
+    path: a few bytes for each row tied with the last kept (16 in `top` and `stale`, 48 in
+    `diff`) and for each cache `caches` finds, and in `tree` 16 bytes for each entry it has yet
+    to visit and the names of the directory it sorts. `clean`'s plan takes the time of its walk
+    of the item and of reading from the scan the subdirectories of each directory on the way to
+    one the scan did not enter, and holds those directories' ids and, for each directory its
+    walk has open, the names of its subdirectories that lead to them; as before, it also builds,
+    one at a time, the absolute path of each directory under the item that the scan flags as a
+    mount root or a firmlink, to compare it with the mount points of the volumes the scan did
+    not enter. Measured on Linux x86_64 (8 vCPUs, kernel 6.8) on 2026-12-24, with release builds
+    of duscope from before these verbs held only the paths they list and from after, three runs
+    each, the two alternating, peak resident set and wall time: over saved scans of chains of
+    200-byte names, `top --files --sort path --limit 5` at 2,000 levels, each holding an empty
+    file, a scan of 1.2 MB, peaked at 17.5 to 17.7 MiB where it had taken 399.0 MiB,
+    `diff --limit 5` of two such scans at 21.2 to 21.4 MiB where 398.8 to 399.1 MiB, and
+    `caches --min-size 0 --limit 5` at 1,414 levels, each holding a project and its cache, at
+    20.8 to 21.0 MiB where 595.2 to 595.6 MiB; a `summary` of the 2,000-level scan, which builds
+    no path, peaks at 11.2 MiB. A dry run of `clean` over a chain with an unreadable directory
+    at each of 1,000 levels took 0.06 s and 11.8 to 11.9 MiB where 9.10 to 9.67 s and 203.7 to
+    204.0 MiB, and at 2,000 levels 0.10 to 0.12 s and 12.9 to 13.1 MiB where 57.0 to 65.4 s and
+    781.0 to 781.4 MiB. Over 1,000 empty files at the bottom of a 1,000-level chain,
+    `tree --depth 1002 --limit 5` peaked at 11.1 to 11.2 MiB where 204.8 to 205.2 MiB. Over
+    chains of one-byte names, `caches --by-project --min-size 0 --limit 5` over 10,000 projects
+    whose caches are of one size, side by side at the bottom of a 9,000-level chain, took 0.42
+    to 0.43 s and peaked at 16.2 to 16.6 MiB where 0.61 to 0.62 s and 362.0 to 362.1 MiB, and
+    `top --files --sort path --limit 5` over 1,000 empty files there 0.03 s and 11.4 to 11.8 MiB
+    where 8.05 to 8.38 s and 44.1 to 44.4 MiB. A ranking whose keys improve with each row found
+    builds no path for the rows it passes over: `top --files --sort mtime --limit 5` over 32,000
+    empty files at the bottom of a 1,000-level chain, each newer than the one before, took
+    0.06 s where 0.06 to 0.09 s, and oldest first (`-r`) 0.06 to 0.08 s where 0.06 s. Some rows
+    take longer than they did, within the bound (ratios of the medians, after over before):
+    ordering many rows of one key a few levels down, up to a few microseconds a row, 1.25 to
+    1.35 for `caches --by-project` over 20,000 or 50,000 projects of one size 100 or five levels
+    down, 1.22 for `caches` with no limit over the 50,000, and up to 1.15 for `diff --limit 5`
+    over 100,000 files of one size five levels down; about 1 µs for each directory a tied row
+    does not share with the row before it, 1.25 to 1.32 for `diff --limit 5` and
+    `top --files --sort path -r --limit 100` over 1,000 tied files, each 100 levels down a
+    branch of its own; the paths `caches --by-project` lists, which it reads from the scan where
+    its pass held them, 1.07 with no limit over a project at every level of a 9,000-level chain,
+    and 1.67 to 3.50 over 1,000 projects each at the bottom of a 100-level branch of its own or
+    100 of 1,000 levels (0.10 to 0.17 s where 0.04 to 0.07 s); a project's caches of one size
+    ordered from the project down, 1.04 with no limit over 1,000 projects of twelve such caches
+    below 9,000 levels, ten of each listed; a project's caches of one size, all listed, which it
+    sorts by their paths, 1.40 over 100 projects of ten such caches below 9,000 levels; and
+    `caches --loose --by-project --limit 5` over 1,000 caches of one size below 9,000 levels,
+    1.05 to 1.06 (medians of 21 runs). Over the branches of their own, `caches --by-project`
+    peaked up to 1.7 MiB above its peak before, every other command within 0.6 MiB of its peak
+    before or below it. `explain --clones` is the exception: it holds the paths of all the files
+    under the directory it explains at once, and their names, of up to 4 KiB, can share their
+    bytes in the file. An incremental
     `rescan` (macOS) holds the directories of the scan it starts from that it reads again for an
     entry changed lately, or where the scan entered another volume, and those on the way down to
     them, by their ids: four bytes each, whatever their depth. It replays a volume's history at
