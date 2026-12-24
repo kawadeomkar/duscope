@@ -1,8 +1,8 @@
 # duscope CI: the merge gate for every pull request (plan/SPEC.md "CI/CD", P0-CI-01).
 #
 # Budget: 20 minutes per job, enforced by `timeout-minutes: 20` on every job but
-# `checks (macos-26)`, which has 60 (DEV-141), and
-# `platform (macos-26)`, which has 30 (DEV-169); the target is under 10 minutes
+# `checks (macos-*)`, which has 60 (DEV-141), and
+# `platform (macos-*)`, which has 30 (DEV-169); the target is under 10 minutes
 # of wall time per job.
 #
 # The jobs run the justfile recipes developers run (`just fmt`, `just clippy`,
@@ -13,13 +13,24 @@
 #
 # Required checks (branch protection on main, applied from docs/github-settings.md):
 # fmt; clippy, test (default and locale legs), platform and bench-regression on
-# ubuntu-24.04 and ubuntu-24.04-arm; checks (macos-26), which is macOS's clippy
-# and both test legs, and platform and bench-regression on macos-26; msrv (pinned)
+# ubuntu-24.04 and ubuntu-24.04-arm; checks (macos-15), which is macOS's clippy
+# and both test legs, and platform and bench-regression on macos-15; msrv (pinned)
 # and msrv (stable); sqlite-crates-io; deny; fuzz-smoke for each fuzz target;
-# mcp-conformance on ubuntu-24.04 and macos-26; docs; schemas; size on macos-26
-# and ubuntu-24.04, and size-comment; build-time; repro; pixels on macos-26 and
-# ubuntu-24.04; changelog. Not required: intel-mac (best effort), quick, and mcp-smoke, which
-# runs on a dispatch alone until its vendor keys are set (phase 5).
+# mcp-conformance on ubuntu-24.04 and macos-15; docs; schemas; size on macos-15
+# and ubuntu-24.04, and size-comment; build-time; repro; pixels on macos-15 and
+# ubuntu-24.04; changelog. Not required: intel-mac (best effort), the schedule's
+# macos-26 legs (below), quick, and mcp-smoke, which runs on a dispatch alone
+# until its vendor keys are set (phase 5).
+#
+# macOS (P5-CI-01): the required macOS jobs run on macos-15, and macos-26, the
+# newest macOS, only in the scheduled run. GitHub's macos-26 arm64 runners are
+# short: jobs wait for one, or are cancelled with none acquired, and a required
+# check that never starts holds up every merge. The schedule adds a macos-26 leg
+# to checks, platform, pixels, mcp-conformance and size, reported as
+# `checks (macos-26)` and so on, none of them required; `size (macos-26)` builds
+# on the runner the release builds the macOS archives on (dist-workspace.toml).
+# bench-regression has no such leg: its baselines are the results of pushes to
+# main on its own runner, and no push runs on macos-26.
 #
 # Scope (DEV-73): a stack of pull requests runs every job of each of them again
 # at each push, and a macOS runner is the scarce one (five at a time on this
@@ -277,14 +288,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26, ubuntu-24.04, ubuntu-24.04-arm]
+        os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
+        include:
+          # The schedule's macos-26 leg (the header); on any other event this
+          # entry is the macos-15 leg again, which adds no job.
+          - os: ${{ github.event_name == 'schedule' && 'macos-26' || 'macos-15' }}
     runs-on: ${{ matrix.os }}
     # 30 minutes on macOS, 20 on Linux (DEV-169). On `main` at e479ae6 the macOS
     # leg's tests took 19.6 minutes: the build 7, P5-CORE-01's incremental rescan
     # of the fixture tree on an image 6, the scan of / 4.5; its tests passed and
     # the job was cancelled at 20 minutes saving its cache. The Linux legs take 4
     # to 6 minutes.
-    timeout-minutes: ${{ matrix.os == 'macos-26' && 30 || 20 }}
+    timeout-minutes: ${{ startsWith(matrix.os, 'macos-') && 30 || 20 }}
     # Optimised as release is, for the scan of /, without release's thin LTO
     # and single codegen unit: over the ~90 test binaries the recipe builds,
     # those took the macOS job to its 20-minute budget (a cold `cargo test
@@ -363,9 +378,17 @@ jobs:
     # rebuild, which reads no locale (`just test-locale`), and the job had 30
     # minutes (DEV-141). By December 2026 the first leg alone took 18 to 22
     # minutes on the hosted runner and the job ran into 30 twice, so it has 60.
-    name: checks (macos-26)
+    name: checks (${{ matrix.os }})
     if: github.event_name != 'pull_request' || github.base_ref == 'main' || contains(github.event.pull_request.labels.*.name, 'full-ci')
-    runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15]
+        include:
+          # The schedule's macos-26 leg (the header); on any other event this
+          # entry is the macos-15 leg again, which adds no job.
+          - os: ${{ github.event_name == 'schedule' && 'macos-26' || 'macos-15' }}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -415,7 +438,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure() && steps.test.outcome == 'failure'
         with:
-          name: goldens-macos-26
+          name: goldens-${{ matrix.os }}
           path: duscope/tests/golden/
           retention-days: 14
 
@@ -434,7 +457,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26, ubuntu-24.04, ubuntu-24.04-arm]
+        os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     permissions:
@@ -582,7 +605,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26, ubuntu-24.04]
+        os: [macos-15, ubuntu-24.04]
+        include:
+          # The schedule's macos-26 leg (the header); on any other event this
+          # entry is the macos-15 leg again, which adds no job.
+          - os: ${{ github.event_name == 'schedule' && 'macos-26' || 'macos-15' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -748,7 +775,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-26]
+        os: [ubuntu-24.04, macos-15]
+        include:
+          # The schedule's macos-26 leg (the header); on any other event this
+          # entry is the macos-15 leg again, which adds no job.
+          - os: ${{ github.event_name == 'schedule' && 'macos-26' || 'macos-15' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -860,13 +891,19 @@ jobs:
       matrix:
         # The two binaries the budget holds (the spec's arm64 macOS and x86_64
         # musl); the musl build also keeps the release targets linking.
+        os: [macos-15, ubuntu-24.04]
         include:
-          - os: macos-26
+          - os: macos-15
             key: macos
             target: ""
           - os: ubuntu-24.04
             key: ubuntu
             target: x86_64-unknown-linux-musl
+          # The schedule's macos-26 leg (the header); on any other event this
+          # entry is the macos-15 leg again, which adds no job.
+          - os: ${{ github.event_name == 'schedule' && 'macos-26' || 'macos-15' }}
+            key: macos
+            target: ""
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     outputs:
@@ -934,7 +971,7 @@ jobs:
 
           | Runner | Size |
           | --- | --- |
-          | macos-26 | ${MACOS:-not reported} |
+          | macos-15 | ${MACOS:-not reported} |
           | ubuntu-24.04 | ${UBUNTU:-not reported} |
 
           The budget is \`size_budget\` in the justfile.

@@ -443,5 +443,6 @@ client refused, `server/discover`, `tools/list`, `tools/call` of every tool the
 binary lists in both revisions, the errors a client meets, a deadline, a
 running and a queued call cancelled, and a scan's progress. A tap between the
 two holds every line the binary writes to rmcp's model of what it answers. CI's
-`mcp-conformance` job runs the crate's tests on ubuntu-24.04 and macos-26, and
-prints the oracle's version in its log.
+`mcp-conformance` job runs the crate's tests on ubuntu-24.04 and macos-15 (and
+on macos-26 in the daily scheduled run), and prints the oracle's version in its
+log.
