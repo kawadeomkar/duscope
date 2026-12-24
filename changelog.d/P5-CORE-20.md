@@ -9,4 +9,5 @@
 
 ### Changed
 
+- A saved scan's options record what the next incremental rescan checks it against, each where it is known: `full_read_started_at` (when the tree was last read whole), `option_files` (the device, inode and status-change time of each file the options name) and, on macOS, `path_ctimes` (the status-change times of the root's path), keys `index_version` 2.2 adds (docs/index-format.md).
 - `docs/limits.md`, `docs/troubleshooting.md` and the man page's CAVEATS name what an incremental rescan cannot see: a file another user's process holds open for writing since before the scan, a file written through a mapping kept after its descriptor is closed, and a hole punched in a file with nothing else written.
