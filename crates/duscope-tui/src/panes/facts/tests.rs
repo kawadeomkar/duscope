@@ -789,3 +789,231 @@ fn p4_tui_04_the_facts_fit_the_wide_column() {
     });
     assert!(threads);
 }
+
+// ------------------------------------------------------------ P5-TUI-04
+
+/// A view of `view` in which entry `id` reads as `alter` leaves it: a fact
+/// no import gives, such as a mode's file-type bits or the automount flag.
+struct Altered<'v> {
+    view: &'v dyn TreeView,
+    id: u32,
+    alter: fn(&mut Node),
+}
+
+impl TreeView for Altered<'_> {
+    fn len(&self) -> u32 {
+        self.view.len()
+    }
+
+    fn node(&self, id: u32) -> Node {
+        let mut node = self.view.node(id);
+        if id == self.id {
+            (self.alter)(&mut node);
+        }
+        node
+    }
+
+    fn root_path(&self) -> &Path {
+        self.view.root_path()
+    }
+
+    fn full_attrs(&self) -> bool {
+        self.view.full_attrs()
+    }
+
+    fn name(&self, id: u32) -> Cow<'_, [u8]> {
+        self.view.name(id)
+    }
+
+    fn as_index(&self) -> Option<(&Index, u32)> {
+        self.view.as_index()
+    }
+
+    fn owner(&self, id: u32) -> Option<(u32, u32)> {
+        self.view.owner(id)
+    }
+}
+
+/// The example tree saved as a scan of `/Users/a/Library`: these checks
+/// read rows that do not hold the root's path.
+fn saved_example(env: &TestEnv) -> Index {
+    saved(env, &mockup(), "/Users/a/Library")
+}
+
+/// The value of the `label` row on `rows`, the screen's: the text after
+/// the label's field, to the pane's border or the next column.
+fn value_of(rows: &[String], label: &str) -> Vec<String> {
+    let field = format!("{label:<10}");
+    rows.iter()
+        .filter_map(|row| {
+            let at = row.find(&field)?;
+            let value = row[at + field.len()..]
+                .split(['│', '╮', '╯'])
+                .next()
+                .unwrap_or("");
+            Some(value.split("  ").next().unwrap_or("").trim_end().to_owned())
+        })
+        .collect()
+}
+
+#[test]
+fn p5_tui_04_the_basic_scans_hint_keeps_its_flag_whole() {
+    let env = TestEnv::new();
+    let index = saved_example(&env);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    // The hint whole where it fits beside the label; else its flag, whole:
+    // in the right column at 120 columns, and in the facts' first column
+    // over the map at 80.
+    for (w, h, hint) in [
+        (160, 45, "basic · rerun with --attrs full"),
+        (120, 40, "basic · --attrs full"),
+        (100, 30, "basic · rerun with --attrs full"),
+        (80, 24, "basic · --attrs full"),
+    ] {
+        let mut app = viewer(&index, &mocha, &classes, String::new());
+        let mut terminal = first_frame(&app, w, h);
+        assert_eq!(press(&mut app, &mut terminal, &char('i')), Flow::Redraw);
+        let rows = screen(&terminal);
+        assert_eq!(value_of(&rows, "attrs"), [hint], "{w}x{h}\n{rows:#?}");
+    }
+}
+
+#[test]
+fn p5_tui_04_a_folder_not_entered_for_no_reason_recorded_says_automount_or_not_entered() {
+    let env = TestEnv::new();
+    // `skipped`, kept out by a pattern, in a scan saved as one that left
+    // nothing out: its exclude is no reason the index gives (`excluded`
+    // reads none), and no volume is mounted there, the state of a folder
+    // the scan did not enter for a reason no row records.
+    let tree = ncdu(
+        "/r",
+        r#",{"name":"skipped","excluded":"pattern","mode":16877},[{"name":"in"},{"name":"a.bin","asize":10,"dsize":10}]"#,
+    );
+    let counted = saved(&env, &tree, "/r");
+    let mut meta = counted.meta().clone();
+    meta.excluded_count = 0;
+    let dir = env.tmp_dir().join("uncounted");
+    fs::create_dir_all(&dir).unwrap();
+    IndexWriter::write(&tree.0, &tree.1, &meta, &dir).unwrap();
+    let index = Index::open(&index_path(&dir, &meta.scan_id)).unwrap();
+    let skipped = id_of(&index, "skipped");
+    assert!(!index.entered(skipped));
+    assert!(index.excluded().is_empty());
+    assert!(index.volumes().is_empty());
+    // An automount point the walk listed and did not mount is flagged so
+    // (`Skipped { automount: true }`), which no import gives.
+    let flagged = Altered {
+        view: &index,
+        id: skipped,
+        alter: |node| node.automount = true,
+    };
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), Classes::vendored());
+    let opts = opts(&mocha, &classes, ColorBy::Type);
+    let class_of = classes_of(&index, &classes);
+    let ranks = ranks(&index, &opts);
+    let sources = Sources::of(&index);
+    let freeable = |view: &dyn TreeView| {
+        let dominant = std::cell::RefCell::default();
+        let ctx = Context {
+            view,
+            opts: &opts,
+            class_of: &class_of,
+            dominant: &dominant,
+            ranks: &ranks,
+            root: "/r",
+            root_parent: "/",
+        };
+        let lines = fact_lines(&ctx, &Facts::read(&ctx, &sources, skipped), skipped);
+        lines
+            .into_iter()
+            .find(|l| l.starts_with("freeable"))
+            .unwrap()
+    };
+    assert_eq!(freeable(&index), "freeable  — · not entered");
+    assert_eq!(freeable(&flagged), "freeable  — · not entered (automount)");
+    // A reason the index records still comes first.
+    let dominant = std::cell::RefCell::default();
+    let ctx = Context {
+        view: &counted,
+        opts: &opts,
+        class_of: &class_of,
+        dominant: &dominant,
+        ranks: &ranks,
+        root: "/r",
+        root_parent: "/",
+    };
+    let sources = Sources::of(&counted);
+    let lines = fact_lines(&ctx, &Facts::read(&ctx, &sources, skipped), skipped);
+    assert!(
+        lines.contains(&"freeable  — · not entered (excluded)".to_owned()),
+        "{lines:#?}"
+    );
+}
+
+#[test]
+fn p5_tui_04_the_facts_times_carry_their_zone() {
+    let env = TestEnv::new();
+    let index = saved_example(&env);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    // Whole at every size: the time with its zone, then how long the scan
+    // took, a row each.
+    for (w, h) in [(160, 45), (120, 40), (100, 30), (80, 24)] {
+        let mut app = viewer(&index, &mocha, &classes, String::new());
+        let mut terminal = first_frame(&app, w, h);
+        press(&mut app, &mut terminal, &char('i'));
+        if w >= 110 {
+            press(&mut app, &mut terminal, &key(KeyCode::Backspace));
+        }
+        let rows = screen(&terminal);
+        assert_eq!(
+            value_of(&rows, "scanned"),
+            ["2026-10-21 23:20Z"],
+            "{w}x{h}\n{rows:#?}"
+        );
+        assert_eq!(value_of(&rows, "took"), ["6.8s"], "{w}x{h}\n{rows:#?}");
+        // A folder's newest change, where the facts list it.
+        if w >= 110 {
+            assert_eq!(
+                value_of(&rows, "newest"),
+                ["2026-10-21 23:14Z"],
+                "{w}x{h}\n{rows:#?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn p5_tui_04_the_mode_row_writes_the_kind_as_ls_does() {
+    let env = TestEnv::new();
+    let index = saved_example(&env);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    // The viewer opens on Cache.db-wal: read as a symbolic link with its
+    // mode, as a walk's `lstat` gives it.
+    let link = id_of(&index, "Caches/com.apple.Safari/Cache.db-wal");
+    let altered = Altered {
+        view: &index,
+        id: link,
+        alter: |node| node.mode = Some(0o120_755),
+    };
+    let app = viewer(&altered, &mocha, &classes, String::new());
+    let terminal = first_frame(&app, 160, 45);
+    let rows = screen(&terminal);
+    assert_eq!(value_of(&rows, "mode"), ["lrwxr-xr-x"], "{rows:#?}");
+    // Each kind by the letter `ls -l` writes for it, the owner after it.
+    for (mode, dir, text) in [
+        (0o100_644, false, "-rw-r--r-- · 501:20"),
+        (0o040_755, true, "drwxr-xr-x · 501:20"),
+        (0o120_777, false, "lrwxrwxrwx · 501:20"),
+        (0o010_644, false, "prw-r--r-- · 501:20"),
+        (0o140_755, false, "srwxr-xr-x · 501:20"),
+        (0o020_620, false, "crw--w---- · 501:20"),
+        (0o060_660, false, "brw-rw---- · 501:20"),
+        (0o170_644, false, "?rw-r--r-- · 501:20"),
+    ] {
+        assert_eq!(
+            mode_owner(Some(mode), Some((501, 20)), dir),
+            text,
+            "{mode:o}"
+        );
+    }
+}
