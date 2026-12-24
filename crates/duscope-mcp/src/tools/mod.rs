@@ -9,7 +9,10 @@
 //! one-line text block. A verb that fails, and a call refused before its
 //! verb runs, answer with `isError: true`, the error envelope, and the
 //! error's message and hint as the text, which tells the model what to do
-//! next.
+//! next. The text block is for display: the characters that would drive a
+//! terminal or reorder, hide or break text are shown in it as escapes
+//! ([`printable`]), as the command line shows them to people; the envelope
+//! carries names as they are, which a client reads as data.
 //!
 //! `tools/list` is the same in every answer: the tools sorted by name, each
 //! with its annotations (`openWorldHint` always false) and
@@ -36,9 +39,10 @@
 //! lengths, item counts and `pattern`. Registering a schema that uses any
 //! other keyword fails, so no part of a schema goes unchecked.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -660,12 +664,56 @@ fn spilled_text(spill: &Value) -> String {
     )
 }
 
-/// `text` on one line: line breaks become spaces.
+/// `text` on one line, for people: line breaks become spaces, and the
+/// characters [`printable`] escapes are shown as escapes.
 fn one_line(text: &str) -> String {
-    text.split(['\n', '\r'])
+    let line = text
+        .split(['\n', '\r'])
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    printable(&line).into_owned()
+}
+
+/// `text` as people are shown it, as the command line shows it in its
+/// tables and on stderr: each control character (C0, DEL, C1), bidirectional
+/// formatting character, zero-width space or joiner, and line or paragraph
+/// separator as its escape, `\x` and its code point in hex (`\x1b`, `\x9b`,
+/// `\x202e`), so that a file name in a text block a client prints can
+/// neither drive its terminal nor reorder, hide or break the text around it.
+/// A backslash stays as it is.
+#[must_use]
+pub fn printable(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(escaped) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if escaped(c) {
+            let _ = write!(out, "\\x{:02x}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Whether people are shown `c` as its escape ([`printable`]): a control
+/// character (C0, DEL, C1); a bidirectional formatting character (U+061C,
+/// U+200E-U+200F, U+202A-U+202E, U+2066-U+2069); a zero-width space or
+/// joiner (U+200B-U+200D, U+2060, U+FEFF); or a line or paragraph separator
+/// (U+2028, U+2029). The same characters as the command line's.
+fn escaped(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}'
+        )
 }
 
 /// The lists that name a failed delete's items, in the order given: its
