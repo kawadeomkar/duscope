@@ -192,14 +192,17 @@ directory and the home directory it is in, often do.
 Mounting a volume on a directory, or unmounting one, changes no directory the
 history records: the directory it covers keeps its times, and so does the one
 that holds it. So an incremental rescan reads the system's mount table once,
-before it plans, and reads whole each mount point below the root where the
-saved scan did not hold the volume mounted there now (one mounted since, on a
-directory the scan read), and each place below the root where the scan crossed
-onto a volume no longer mounted. The cost: a mount the scan held where it is
-costs nothing; one it cannot tell from a change costs its parent's listing and
-the volume's read at each rescan: a bind mount of the root's own filesystem
-below the root, and two mounts stacked on one directory, of which the table
-does not say which is seen.
+while it plans, unless it reads the tree whole, and reads whole each mount
+point below the root where the saved scan did not hold the volume mounted
+there now (one mounted since, on a directory the scan read), and each place
+below the root where the scan crossed onto a volume the table no longer lists
+mounted there, whether or not it is mounted elsewhere. The cost: a volume the
+scan entered, where it is still mounted, costs nothing; one it did not enter
+(`-x`, a network volume, a system one it only lists) costs its parent's
+listing at each rescan, as the table cannot tell it from another volume given
+its device number since; two mounts stacked on one directory, of which the
+table does not say which is seen, cost their parent's listing and the
+volume's read at each rescan.
 
 FSEvents records a change to a file's contents when the file is closed, not as
 it is written, so a file that grows while its writer holds it open (a virtual

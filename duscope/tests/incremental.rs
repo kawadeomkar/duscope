@@ -268,6 +268,25 @@ mod macos {
 
     use super::{ok, rescan, run, save};
 
+    /// An APFS disk image of `size`, made at `path` and attached nowhere,
+    /// named `name`.
+    fn small_image(env: &TestEnv, path: &Path, size: &str, name: &str) -> PathBuf {
+        env.hdiutil(&[
+            &"create",
+            &"-ov",
+            &"-size",
+            &size,
+            &"-type",
+            &"SPARSE",
+            &"-fs",
+            &"APFS",
+            &"-volname",
+            &name,
+            &path,
+        ]);
+        path.with_extension("sparseimage")
+    }
+
     fn platform_tests() -> bool {
         if std::env::var_os("DUSCOPE_TEST_PLATFORM").is_none_or(|v| v != "1") {
             eprintln!("skipped: set DUSCOPE_TEST_PLATFORM=1");
@@ -637,13 +656,41 @@ mod macos {
     /// writes out what fseventsd holds of it in memory, so the replay that
     /// checks the scan's mark sees the history as every later one will.
     fn settled_scan(env: &TestEnv, image: &Path, mount: &Path, tree: &Path) -> (String, u64) {
+        settled_scan_with(env, image, mount, tree, None)
+    }
+
+    /// [`settled_scan`], the scan taken with `-x`, with `inner`, an image
+    /// and where in the tree to attach it (`-nobrowse`), attached there
+    /// for each scan, when given.
+    fn settled_scan_with(
+        env: &TestEnv,
+        image: &Path,
+        mount: &Path,
+        tree: &Path,
+        inner: Option<(&Path, &Path)>,
+    ) -> (String, u64) {
         let noise = mount.join("noise");
         fs::create_dir_all(&noise).unwrap();
         for round in 0..10 {
+            if let Some((_, at)) = inner {
+                // Attached on the image's volume: detached first.
+                let _ = env
+                    .command("hdiutil")
+                    .args(["detach", "-force"])
+                    .arg(at)
+                    .output();
+            }
             env.hdiutil(&[&"detach", &"-force", &mount]);
             attach(env, image, mount);
             let dev = dev_of(mount);
-            let id = save(env, tree);
+            let id = match inner {
+                None => save(env, tree),
+                Some((inner, at)) => {
+                    env.hdiutil(&[&"attach", &"-nobrowse", &"-mountpoint", &at, &inner]);
+                    assert_ne!(dev_of(at), dev);
+                    save_x(env, tree)
+                }
+            };
             let mark = mark_of(&index(env, &id), dev);
             // fseventsd numbers a change a moment after it is made.
             std::thread::sleep(Duration::from_secs(2));
@@ -664,6 +711,15 @@ mod macos {
             }
         }
         panic!("the history still reports the tree's making");
+    }
+
+    /// Saves a scan of `root` with `-x` and returns its id.
+    fn save_x(env: &TestEnv, root: &Path) -> String {
+        let saved = ok(&run(
+            env,
+            &["scan", root.to_str().unwrap(), "-x", "--save", "--json"],
+        ));
+        saved["scan"]["id"].as_str().unwrap().to_owned()
     }
 
     /// Appends `mib` MiB to `file`, written to the disk.
@@ -964,6 +1020,82 @@ mod macos {
         wait_for("the image detached", || dev_of(&covered) == dev);
         let (_, unmounted) = agrees(&merged, 2);
         assert_eq!(payload(&unmounted), 0);
+        drop(detach);
+    }
+
+    /// `-x`: a volume mounted, before the scan, on a directory two levels
+    /// below the root, which the scan crosses onto and does not enter, is
+    /// detached. Nothing replays the history of a volume the scan did not
+    /// enter, and detaching it writes nothing the covering volume's history
+    /// records: the rescan finds the directory it covered from the mount
+    /// table alone, which no longer lists a mount there. Without that, the
+    /// directory's parent, its times unchanged, would be taken from the
+    /// saved scan, with the boundary in it, and the file the volume hid
+    /// left out; the post-check, which reads 1,000 of the 10,101
+    /// directories taken from the saved scan, seldom finds it.
+    #[test]
+    #[ignore = "attaches two disk images and replays the FSEvents history of one; DUSCOPE_TEST_PLATFORM=1"]
+    fn p5_core_20_macos_a_volume_the_scan_did_not_enter_is_read_where_it_was_detached() {
+        let env = TestEnv::new();
+        if !platform_tests() {
+            return;
+        }
+        assert!(
+            cfg!(debug_assertions),
+            "a release build dates the scans by the real clock, which puts the whole tree in the \
+             volatile window: run this test from a debug build (just platform-tests does)"
+        );
+        let work = fs::canonicalize(env.tmp_dir()).unwrap().join("image");
+        let mount = work.join("mnt");
+        fs::create_dir_all(&mount).unwrap();
+        let image = image(&env, &work, "256m");
+        attach(&env, &image, &mount);
+        let detach = Detach(&env, mount.clone());
+        let tree = mount.join("tree");
+        for d in 0..100 {
+            for s in 0..100 {
+                fs::create_dir_all(tree.join(format!("d{d:02}/s{s:02}"))).unwrap();
+            }
+        }
+        for d in [0, 10, 20, 30] {
+            fs::write(tree.join(format!("d{d:02}/file.txt")), b"a file").unwrap();
+        }
+        let covered = tree.join("d10/s10");
+        fs::write(covered.join("covered.txt"), b"hidden by the mount").unwrap();
+        let inner = small_image(&env, &work.join("inner"), "16m", "DUSCOPE-INNER");
+        let named = |id: &str, name: &str| -> i64 {
+            index(&env, id)
+                .query_row(
+                    "SELECT count(*) FROM files WHERE name = CAST(?1 AS BLOB)",
+                    [name],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+
+        // Detached before the image it is attached on, however the test ends.
+        let detach_inner = Detach(&env, covered.clone());
+        let (parent, dev) =
+            settled_scan_with(&env, &image, &mount, &tree, Some((&inner, &covered)));
+        assert_eq!(named(&parent, "covered.txt"), 0, "the mount hides it");
+        drop(detach_inner);
+        wait_for("the image detached", || dev_of(&covered) == dev);
+        let args = ["--scan", &parent, "--incremental", "--json"];
+        let answer = ok(&rescan(&env, &tree, 1, &args));
+        let scan = answer["scan"].clone();
+        assert_eq!(scan["incremental"], true, "{scan}");
+        let read = scan["rescanned_dirs"].as_u64().unwrap();
+        let dirs = scan["dir_count"].as_u64().unwrap();
+        assert!(read < dirs / 4, "{read} of {dirs} directories read");
+        let merged = scan["id"].as_str().unwrap().to_owned();
+        let fresh = save_x(&env, &tree);
+        let differences = index_differences(&index(&env, &merged), &index(&env, &fresh));
+        assert!(
+            differences.is_empty(),
+            "the incremental rescan's index differs from a full scan's:\n{}",
+            differences.join("\n")
+        );
+        assert_eq!(named(&merged, "covered.txt"), 1);
         drop(detach);
     }
 
