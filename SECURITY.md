@@ -730,13 +730,17 @@ virtual tables and crafted pages.
     two rows' paths are one down to the deepest directory both lie below, and a name of each
     below it decides between them, so a row kept holds the ids of the directories above it (four
     bytes a level, shared with the rows kept beside it) and a directory above many rows is read
-    once to order them all. Only a damaged scan's names (empty, holding a `/`, or one name twice
-    in a directory) leave two rows to their paths, spelled whole. They hold the paths of
-    `--limit` rows, however many keys tie, and build none for a row they rank and pass over,
-    whatever order the keys come in; a glob, regex or exclude still builds each row's path to
-    match it, and a later page (`--cursor`) those of the rows that tie with its cursor. With no
-    limit (`--all`, `--format ndjson`) every row is listed and its path held, each built from
-    the one before it, and the rows of a key are sorted by them. `tree` and the viewer sort a
+    once to order them all. Two scans of different roots, and a damaged scan's names (empty,
+    holding a `/`, or one name twice in a directory), leave two rows to their paths, spelled
+    whole, as do two projects above the scanned root, whose paths are parts of its own. They
+    hold the paths of `--limit` rows, however many keys tie, and build none for a row they rank
+    and pass over, whatever order the keys come in, but for a row left to its path that ties
+    with one kept, spelled to weigh it; a glob, regex or exclude still builds each row's path to
+    match it, and a later page (`--cursor`) those of the rows that tie with its cursor. They
+    build the paths of the rows they list in the order of the rows' places in the scan, each
+    from the one before it, so that a directory on them is read once whatever order the rows
+    rank in, then sort the rows of a key by them; with no limit (`--all`, `--format ndjson`)
+    every row is listed and its path held. `tree` and the viewer sort a
     directory's entries by their names, which order them as their paths do, and build no path to
     sort them. `clean`'s plan, the viewer's clean and `duscope_delete` keep the directories
     under an item that the scan did not enter by their ids, and find them by name as their walk
@@ -755,10 +759,20 @@ virtual tables and crafted pages.
     1,000-level chain, each newer than the one before, took 0.09 s, and 0.10 s oldest first
     (`-r`). Rows whose keys tie take no path each to order:
     `caches --by-project --min-size 0 --limit 5` over 10,000 projects whose caches are of one
-    size, side by side at the bottom of a 9,000-level chain of one-byte names, took 0.40 s at
-    most and peaked at 17.1 MiB, where it had taken 0.6 s and 362 MiB, and
+    size, side by side at the bottom of a 9,000-level chain of one-byte names, took 0.39 s at
+    most and peaked at 16.5 MiB, where it had taken 0.58 s and 362 MiB, and
     `top --files --sort path --limit 5` over 1,000 empty files there 0.03 s and 11.6 MiB, where
-    8.1 s and 44 MiB. Over 1,000 empty files at the bottom of a 1,000-level chain,
+    8.0 s and 44 MiB (Linux x86_64, release builds, both measured on 2026-12-24, three runs
+    each). Ordering them costs each row a few microseconds more than building its path did,
+    where many tie a few levels down: over 50,000 projects of one size five levels down, the
+    same `caches --by-project` took 0.69 s at most where 0.54 s, 1.3 times as long, and 0.76 s
+    where 0.56 s with no limit, `caches` with no limit 0.96 s where 0.79 s, and `diff --limit 5`
+    over 100,000 files of one size added there 0.30 to 0.31 s where 0.26 to 0.30 s; each peaked
+    below its peak before. Built from the scan, a path listed reads each directory on it once,
+    where the pass of `caches` held them: `caches --by-project` with no limit over 1,000
+    projects, each at the bottom of a 100-level branch of its own, took 0.16 s where 0.06 to
+    0.07 s and peaked at 14.5 MiB where 13.1 MiB, and over 100 projects 1,000 levels down 0.14 s
+    where 0.04 s. Over 1,000 empty files at the bottom of a 1,000-level chain,
     `tree --depth 1002 --limit 5` peaked at 11.2 MiB where it had taken 205 MiB.
     `explain --clones` is the exception: it holds the paths of all the files under the
     directory it explains at once, and their names, of up to 4 KiB, can share their bytes in
