@@ -6,14 +6,18 @@
 //!   HTTP/2, socket2 and tokio. `just deny` fails when one enters the
 //!   dependency graph of what duscope builds, and a test here keeps each
 //!   name on that list.
-//! - The duscope binary of this build imports no socket or resolver call.
-//!   Duscope's own code, std (`std::net` needs no dependency) and the crates
-//!   it is built from open a socket or resolve a name through the C
-//!   library, whose calls a binary linked against it imports by name: `nm`
-//!   lists them. The binary makes two socket calls, and both are allowed:
-//!   crossterm's event reader opens a pair of Unix-domain sockets connected
-//!   only to each other (`socketpair`), and its SIGWINCH handler wakes the
-//!   reader through it (`send`).
+//! - The duscope binary of this build imports no call that opens a socket,
+//!   gives one an address or takes connections on one, and none that
+//!   resolves a name. Duscope's own code, std (`std::net` needs no
+//!   dependency) and the crates it is built from make those calls through
+//!   the C library, whose calls a binary linked against it imports by name:
+//!   `nm` lists them. The sockets the binary does open are pairs of
+//!   Unix-domain sockets connected only to each other (`socketpair`), and
+//!   the calls that move data on a socket stay allowed, as they act only on
+//!   one a refused call or `socketpair` made. crossterm's SIGWINCH handler
+//!   wakes its event reader through a pair (`send`), and on Linux std's
+//!   `Command::spawn` holds the code that passes a pidfd through one
+//!   (`sendmsg`, `recvmsg`, `recv`).
 //!
 //! `just test` checks the debug binary, on macOS and on Linux. It holds
 //! every socket call the release binary can make: no code is built only
@@ -58,10 +62,12 @@ const NETWORK_CRATES: [&str; 14] = [
     "tokio",
 ];
 
-/// The C library's calls that open, use or inspect a network socket, or
-/// resolve a name, as [`c_name`] spells an import. `socketpair` and `send`,
-/// the binary's local pair, are not among them.
-const SOCKET_CALLS: [&str; 31] = [
+/// The C library's calls that open a socket other than a local pair, give
+/// one an address or a peer, or take connections on one, and those that
+/// resolve a name, as [`c_name`] spells an import. The data calls (`send`,
+/// `recv`, `sendmsg`, `sendto` and the rest) and `socketpair` are not among
+/// them.
+const SOCKET_CALLS: [&str; 19] = [
     "socket",
     "connect",
     "connectx",
@@ -69,18 +75,6 @@ const SOCKET_CALLS: [&str; 31] = [
     "listen",
     "accept",
     "accept4",
-    "sendto",
-    "sendmsg",
-    "sendmmsg",
-    "recv",
-    "recvfrom",
-    "recvmsg",
-    "recvmmsg",
-    "shutdown",
-    "getsockopt",
-    "setsockopt",
-    "getsockname",
-    "getpeername",
     "getaddrinfo",
     "freeaddrinfo",
     "gai_strerror",
@@ -139,8 +133,8 @@ fn c_name(symbol: &str, macos: bool) -> &str {
     name.split(['$', '@']).next().unwrap_or(name)
 }
 
-/// Whether `name`, spelled as [`c_name`] spells it, is a socket or resolver
-/// call.
+/// Whether `name`, spelled as [`c_name`] spells it, is a call the binary
+/// must not import.
 fn is_socket_call(name: &str) -> bool {
     SOCKET_CALLS.contains(&name) || SOCKET_PREFIXES.iter().any(|p| name.starts_with(p))
 }
@@ -205,21 +199,37 @@ fn p5_sec_22_each_platforms_spelling_of_an_import_names_its_call() {
     for call in [
         "socket",
         "connect",
+        "bind",
+        "listen",
+        "accept4",
         "getaddrinfo",
         "res_9_query",
         "__res_init",
         "nw_connection_create",
         "CFSocketCreate",
     ] {
-        assert!(is_socket_call(call), "{call} is a socket or resolver call");
+        assert!(is_socket_call(call), "{call} is refused");
     }
-    for call in ["socketpair", "send", "write", "select", "poll", "sendfile"] {
+    // A local pair, the calls that move data on a socket, and the calls that
+    // are not about sockets at all.
+    for call in [
+        "socketpair",
+        "send",
+        "recv",
+        "sendmsg",
+        "recvmsg",
+        "sendto",
+        "write",
+        "select",
+        "poll",
+        "sendfile",
+    ] {
         assert!(!is_socket_call(call), "{call} is not refused");
     }
 }
 
 #[test]
-fn p5_sec_22_the_binary_imports_no_socket_or_resolver_call() {
+fn p5_sec_22_the_binary_imports_no_network_socket_or_resolver_call() {
     let env = TestEnv::new();
     let bin = Path::new(env!("CARGO_BIN_EXE_duscope"));
     let imports = imports(&env, bin);
@@ -233,8 +243,8 @@ fn p5_sec_22_the_binary_imports_no_socket_or_resolver_call() {
     let calls: Vec<&String> = imports.iter().filter(|name| is_socket_call(name)).collect();
     assert!(
         calls.is_empty(),
-        "{} imports socket or resolver calls {calls:?}: the binary opens no network socket \
-         (SECURITY.md, \"No network\")",
+        "{} imports calls that open, address or accept a socket, or resolve a name: \
+         {calls:?}; the binary opens no network socket (SECURITY.md, \"No network\")",
         bin.display()
     );
 }
