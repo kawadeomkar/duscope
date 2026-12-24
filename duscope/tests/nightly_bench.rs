@@ -1137,50 +1137,51 @@ impl Origin {
 fn p0_bench_02_publish_commits_the_result_files_to_bench_results() {
     let origin = Origin::new();
     let main_before = origin.query(&["rev-parse", "main"]);
+    let shown = |name: &str| -> Value {
+        serde_json::from_str(&origin.query(&["show", &format!("bench-results:{name}")])).unwrap()
+    };
 
-    // The first run creates the branch with its README and both files.
+    // The first run creates the branch with its README and both files, each
+    // named by its date and its run (P5-BENCH-09a).
     origin.publish(&[
         ("2026-10-25-macos.json", "{\"m\": 1}\n"),
         ("2026-10-25-linux.json", "{\"l\": 1}\n"),
     ]);
     assert_eq!(
         origin.query(&["ls-tree", "--name-only", "bench-results"]),
-        "2026-10-25-linux.json\n2026-10-25-macos.json\nREADME.md\n"
+        "2026-10-25-linux-100.json\n2026-10-25-macos-100.json\nREADME.md\n"
     );
     assert_eq!(
         origin.query(&["rev-list", "--count", "bench-results"]),
         "1\n",
         "a branch of its own history"
     );
-    assert_eq!(
-        origin.query(&["show", "bench-results:2026-10-25-macos.json"]),
-        "{\"m\": 1}\n"
-    );
+    assert_eq!(shown("2026-10-25-macos-100.json")["m"], 1);
     let message = origin.query(&["log", "-1", "--format=%B", "bench-results"]);
-    assert!(message.contains("2026-10-25-macos.json"), "{message}");
+    assert!(message.contains("2026-10-25-macos-100.json"), "{message}");
     assert!(
         message.contains("https://github.com/kawadeomkar/duscope/actions/runs/100"),
         "{message}"
     );
 
-    // The next night adds its file on top; a same-day rerun replaces one.
-    origin.publish(&[("2026-10-26-macos.json", "{\"m\": 2}\n")]);
-    origin.publish(&[("2026-10-26-macos.json", "{\"m\": 3}\n")]);
+    // The next night adds its file on top; a second run on that date adds
+    // its own beside it.
+    origin.publish_run("101", &[("2026-10-26-macos.json", "{\"m\": 2}\n")]);
+    origin.publish_run("102", &[("2026-10-26-macos.json", "{\"m\": 3}\n")]);
     assert_eq!(
         origin.query(&["ls-tree", "--name-only", "bench-results"]),
-        "2026-10-25-linux.json\n2026-10-25-macos.json\n2026-10-26-macos.json\nREADME.md\n"
+        "2026-10-25-linux-100.json\n2026-10-25-macos-100.json\n\
+         2026-10-26-macos-101.json\n2026-10-26-macos-102.json\nREADME.md\n"
     );
     assert_eq!(
         origin.query(&["rev-list", "--count", "bench-results"]),
         "3\n"
     );
-    assert_eq!(
-        origin.query(&["show", "bench-results:2026-10-26-macos.json"]),
-        "{\"m\": 3}\n"
-    );
+    assert_eq!(shown("2026-10-26-macos-101.json")["m"], 2);
+    assert_eq!(shown("2026-10-26-macos-102.json")["m"], 3);
 
     // Publishing what is there already, or nothing, commits nothing.
-    let stdout = origin.publish(&[("2026-10-26-macos.json", "{\"m\": 3}\n")]);
+    let stdout = origin.publish_run("102", &[("2026-10-26-macos.json", "{\"m\": 3}\n")]);
     assert!(stdout.contains("already on bench-results"), "{stdout}");
     let stdout = origin.publish(&[]);
     assert!(stdout.contains("no result file to publish"), "{stdout}");
@@ -1224,7 +1225,7 @@ fn harness_result(day: &str, p50: f64) -> String {
     .to_string()
 }
 
-/// P5-BENCH-09: each published file is named by its date and its workflow
+/// P5-BENCH-09a: each published file is named by its date and its workflow
 /// run, so that a second run on the same date adds its own beside the
 /// first's, and records the run it came from; the step names the commit of
 /// bench-results that holds them, which a gate line cites.
@@ -1270,7 +1271,7 @@ fn p5_bench_09_publish_names_each_file_by_its_run_and_records_the_run() {
     assert!(stdout.contains("already on bench-results"), "{stdout}");
 }
 
-/// P5-BENCH-09: the publish step compares each harness result with the
+/// P5-BENCH-09a: the publish step compares each harness result with the
 /// results on bench-results (bench/compare.py) and turns a regression, and
 /// each gate line of the index and redraw files that fails, into a warning
 /// on the run; neither fails the job.

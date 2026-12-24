@@ -56,8 +56,22 @@ def run_doc(ratios: Dict[Pair, float], subject: str = "duscope", fs: str = "ext4
     }
 
 
+def pick_from(ratios: Dict[Pair, float], threads: Tuple[int, ...] = (10, 20)) -> Dict[Pair, float]:
+    """The pick part's p50s a run with these ratios has: each competitor's
+    the inverse of its ratio (the faster, the larger the ratio), diskus at its
+    other counts slower than at its default."""
+    p50s: Dict[Pair, float] = {}
+    for (t, m, c), v in ratios.items():
+        p50s[(t, m, c)] = 1.0 / v if v else 1.0
+        if c == "diskus":
+            for n in threads:
+                p50s[(t, m, acceptance.diskus_name(n))] = 2.0 * p50s[(t, m, c)]
+    return p50s
+
+
 def doc(platform: str, ratios: Dict[Pair, float], write: Optional[float] = None, **run_kwargs) -> dict:
-    """An acceptance file of `platform`."""
+    """An acceptance file of `platform`, with the pick part its ratios give
+    (`pick_from`)."""
     run = run_doc(ratios, fs="ext4" if platform == "linux" else "apfs", **run_kwargs)
     run["platform"] = platform
     index = None
@@ -78,6 +92,8 @@ def doc(platform: str, ratios: Dict[Pair, float], write: Optional[float] = None,
         "run": run,
         "index": index,
         "rescan": None,
+        "pick": {"threads": [10, 20], "modes": sorted({m for _, m, _ in ratios}), "runs": 10, "reason": None,
+                 "results": [{"tree": t, "mode": m, "tool": c, "p50_s": v} for (t, m, c), v in pick_from(ratios).items()]},
         "failures": [],
     }
 
@@ -132,11 +148,12 @@ class Judge(unittest.TestCase):
         self.assertEqual((v.value, v.status, v.note), (1.096, "met", "against fdu, the faster"))
         v = self.verdict(doc("linux", {("T3", "warm", "pdu"): 0.297, ("T3", "warm", "fdu"): 0.194}), 1, "T3")
         self.assertEqual((v.value, v.note), (0.297, "against pdu, the faster"))
-        # One of the two not measured: the other is judged, and the note says why.
+        # One of the two not measured: the target is not measured, and the
+        # note says why (P5-BENCH-09a: the faster of two is not one of them).
         tools = [{"name": "pdu", "status": "measured", "reason": None},
                  {"name": "fdu", "status": "failed", "reason": "cargo install failed"}]
         v = self.verdict(doc("linux", {("T1", "warm", "pdu"): 1.2}, tools=tools), 1)
-        self.assertEqual((v.value, v.status), (1.2, "MISSED"))
+        self.assertEqual((v.value, v.status), (None, "not measured"))
         self.assertIn("fdu failed: cargo install failed", v.note)
 
     def test_p5_bench_01_what_was_not_measured_says_why(self):
@@ -279,8 +296,11 @@ class Summary(unittest.TestCase):
             self.skipTest("no 1.0 result file is committed yet")
         docs = {p: (acceptance.load(found[p]) if p in found else None) for p in acceptance.PLATFORMS}
         names = {p: os.path.basename(path) for p, path in found.items()}
+        # The judge reads the nightlies beside the files when they are there (P5-BENCH-09a).
+        beside = os.path.join(acceptance.OUT_DIR, acceptance.NIGHTLIES)
+        nights = acceptance.read_nightlies(docs["linux"], beside) if docs["linux"] and os.path.isdir(beside) else None
         with open(os.path.join(acceptance.OUT_DIR, "README.md"), encoding="utf-8") as f:
-            self.assertEqual(f.read(), acceptance.summary(docs, names),
+            self.assertEqual(f.read(), acceptance.summary(docs, names, nights),
                              "bench/results/1.0/README.md: run `bench/run.sh judge --summary bench/results/1.0/README.md`")
 
 
@@ -429,11 +449,22 @@ class Rescans(unittest.TestCase):
 
 def with_diskus(d: dict, ratios: Dict[Tuple[str, str, int], float], threads: Tuple[int, ...] = (10, 20)) -> dict:
     """`d` with an acceptance file's `diskus` part: each ratio duscope's to
-    diskus at `-j n` on a tree in a mode."""
+    diskus at `-j n` on a tree in a mode; and the pick part's p50s at those
+    counts the inverse of the ratios, diskus at a count without one slower
+    than at its default."""
     d["diskus"] = {
         "threads": list(threads), "default_threads": 30, "modes": ["warm", "cold"], "version": "diskus 0.9.0",
         "run": run_doc({(t, m, acceptance.diskus_name(n)): v for (t, m, n), v in ratios.items()}), "reason": None,
     }
+    pick = d["pick"]
+    rows = [r for r in pick["results"] if not r["tool"].startswith("diskus-j")]
+    p50s = {(t, m, n): 1.0 / v for (t, m, n), v in ratios.items()}
+    for r in rows:
+        if r["tool"] == "diskus":
+            for n in threads:
+                p50s.setdefault((r["tree"], r["mode"], n), 2.0 * r["p50_s"])
+    rows += [{"tree": t, "mode": m, "tool": acceptance.diskus_name(n), "p50_s": v} for (t, m, n), v in p50s.items()]
+    pick["results"], pick["threads"] = rows, list(threads)
     return d
 
 
@@ -458,21 +489,37 @@ class DiskusAtItsBest(unittest.TestCase):
         # The other targets read their own competitors alone.
         self.assertEqual(self.verdict(with_diskus(doc("macos", {("T1", "warm", "dua"): 0.5}), {("T1", "warm", 10): 2.0}), 4).value, 0.5)
 
-    def test_p5_bench_04_without_the_other_counts_diskus_is_judged_at_its_default_and_says_so(self):
+    def test_p5_bench_04_without_the_other_counts_diskus_is_not_measured_and_says_why(self):
+        # P5-BENCH-09a: diskus at its best needs its other counts timed; its
+        # default alone is no "best".
+        d = doc("linux", {("T1", "warm", "diskus"): 0.4})
+        d["pick"]["results"] = [r for r in d["pick"]["results"] if not r["tool"].startswith("diskus-j")]
+        v = self.verdict(d, 0)
+        self.assertEqual((v.value, v.status, v.note),
+                         (None, "not measured", "the pick part did not time diskus at -j 10 and -j 20 on T1 warm"))
+        # Timed, and its default the fastest: judged there, without the diskus part.
         v = self.verdict(doc("linux", {("T1", "warm", "diskus"): 0.4}), 0)
-        self.assertEqual((v.value, v.note), (0.4, "diskus at its default alone: the file measured diskus at no other -j"))
+        self.assertEqual((v.value, v.note), (0.4, "diskus at its default, the fastest of its default, -j 10 and -j 20"))
+        # Faster at -j 10 by the pick part, but the diskus part did not pair it.
         d = doc("linux", {("T1", "warm", "diskus"): 0.4})
         d["diskus"] = {"threads": [10, 20], "run": None, "reason": "diskus failed: not installed"}
-        self.assertEqual(self.verdict(d, 0).note, "diskus at its default alone: diskus failed: not installed")
+        for r in d["pick"]["results"]:
+            if r["tool"] == acceptance.diskus_name(10):
+                r["p50_s"] = 0.1
+        v = self.verdict(d, 0)
+        self.assertEqual((v.value, v.status), (None, "not measured"))
+        self.assertEqual(v.note, "diskus at -j 10, the fastest of its default, -j 10 and -j 20; diskus failed: not installed")
         d = with_diskus(doc("linux", {("T1", "cold", "diskus"): 0.4}), {("T1", "warm", 10): 0.5})
-        self.assertEqual(self.verdict(d, 2).note,
-                         "diskus at its default alone: diskus at -j 10 and -j 20 was not paired with duscope on T1 cold")
-        # Its default not measured, the other counts are judged and the note says why.
+        for r in d["pick"]["results"]:
+            if (r["mode"], r["tool"]) == ("cold", acceptance.diskus_name(20)):
+                r["p50_s"] = 0.1
+        self.assertEqual(self.verdict(d, 2).note, "diskus at -j 20, the fastest of its default, -j 10 and -j 20; "
+                         "diskus at -j 10 and -j 20 was not paired with duscope on T1 cold")
+        # Its default not measured: not measured, whatever the other counts gave.
         tools_ = [{"name": "diskus", "status": "failed", "reason": "the download failed"}]
         d = with_diskus(doc("linux", {}, tools=tools_), {("T1", "warm", 10): 0.5, ("T1", "warm", 20): 0.45})
         v = self.verdict(d, 0)
-        self.assertEqual((v.value, v.status), (0.5, "met"))
-        self.assertEqual(v.note, "diskus at -j 10, the fastest of -j 10 and -j 20; diskus failed: the download failed")
+        self.assertEqual((v.value, v.status, v.note), (None, "not measured", "diskus at its default: diskus failed: the download failed"))
         v = self.verdict(doc("linux", {}, tools=tools_), 0)
         self.assertEqual((v.value, v.status), (None, "not measured"))
         self.assertIn("diskus failed: the download failed", v.note)
@@ -769,7 +816,7 @@ def picked(d: dict, p50s: Dict[Tuple[str, str, str], float], threads: Tuple[int,
 
 
 class TheJudgeReadsWhatItGates(unittest.TestCase):
-    """P5-BENCH-09: a target is met only on everything it names, the
+    """P5-BENCH-09a: a target is met only on everything it names, the
     competitor it is judged against is chosen on rounds of their own, and a
     file that is no acceptance run meets nothing."""
 
@@ -891,7 +938,7 @@ def night(day: str, ratios: Dict[Pair, float], others: float = 1.0, cpu: str = "
 
 
 class TheNightlies(unittest.TestCase):
-    """P5-BENCH-09: Gate 5 judges goal 1 on Linux on the median of the quiet
+    """P5-BENCH-09a: Gate 5 judges goal 1 on Linux on the median of the quiet
     nightlies of the 14 days before the acceptance run, with the range and
     the run's own figure beside it; one night over is reported, not a miss."""
 

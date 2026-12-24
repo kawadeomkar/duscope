@@ -496,7 +496,7 @@ class Sweep(unittest.TestCase):
 
 
 class Gate5Sweep(unittest.TestCase):
-    """P5-BENCH-09: macOS's fixed count by Gate 5's rule (16 stays unless it
+    """P5-BENCH-09a: macOS's fixed count by Gate 5's rule (16 stays unless it
     is more than 5% slower than the best count on warm T1 or warm T2; then
     the smallest count within 5% of the best on both), and the counts timed
     in rounds, every count once a round, so that a drift over the sweep
