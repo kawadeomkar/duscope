@@ -86,9 +86,22 @@ deny = [
     { crate = "rmcp", reason = "the MCP protocol layer is in-tree; rmcp is the dev-only conformance oracle (D36)" },
     { crate = "resvg", reason = "the SVG writer is in-tree and PNG goes through tiny-skia (D36)" },
     { crate = "jaq-core", reason = "--jq was dropped from 1.0: SQL and --fields are the query languages (D36)" },
+    # The binary opens no network socket (SECURITY.md, "No network"): no HTTP
+    # client or server, TLS stack or socket crate. std::net needs no crate, so
+    # duscope/tests/symbols.rs also checks the binary's imports for socket calls.
     { crate = "reqwest", reason = "the binary opens no network socket: no HTTP crates" },
     { crate = "hyper", reason = "the binary opens no network socket: no HTTP crates" },
+    { crate = "h2", reason = "the binary opens no network socket: no HTTP crates" },
+    { crate = "ureq", reason = "the binary opens no network socket: no HTTP crates" },
+    { crate = "minreq", reason = "the binary opens no network socket: no HTTP crates" },
+    { crate = "isahc", reason = "the binary opens no network socket: no HTTP crates" },
+    { crate = "attohttpc", reason = "the binary opens no network socket: no HTTP crates" },
+    { crate = "curl", reason = "the binary opens no network socket: no libcurl" },
+    { crate = "curl-sys", reason = "the binary opens no network socket: no libcurl" },
     { crate = "openssl", reason = "no network and no C beyond SQLite and libc" },
+    { crate = "native-tls", reason = "the binary opens no network socket: no TLS" },
+    { crate = "rustls", reason = "the binary opens no network socket: no TLS" },
+    { crate = "socket2", reason = "the binary opens no network socket; socket2 comes only with tokio, under rmcp, a dev-dependency" },
     { crate = "objc2-core-services", reason = "FSEvents goes through fourteen hand-written externs (D36)" },
     { crate = "catppuccin", reason = "the palettes are vendored hex tables (D36)" },
     { crate = "supports-color", reason = "duscope decides colour in its own order (D36)" },
