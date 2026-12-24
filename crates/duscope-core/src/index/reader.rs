@@ -115,8 +115,10 @@ const VALUE_LENGTH: i32 = 1_000_000;
 /// path (`PATH_MAX` is 4,096 bytes on Linux, its NUL included), and every
 /// other name, which is held to [`NAME_BYTES`] where it is decoded.
 /// `scan_meta` and `scan_volumes`, whose options and mount points can be
-/// longer, are read under [`VALUE_LENGTH`] ([`long_values`]).
-const NAME_LENGTH: i32 = 4 * 1024;
+/// longer, are read under [`VALUE_LENGTH`] ([`long_values`]). An import
+/// refuses a root whose path, as the root's row would hold it, is longer
+/// ([`crate::interchange::import`]).
+pub(crate) const NAME_LENGTH: i32 = 4 * 1024;
 
 /// The longest name a row below the root holds, in `dirs`, `files` or
 /// `scan_errors`: Linux's `NAME_MAX` is 255 bytes and FUSE's 1,024, and a
@@ -134,7 +136,8 @@ const NAME_LENGTH: i32 = 4 * 1024;
 /// and `ext` are long. Rows sharing one overflow chain then cost the file
 /// about half the bytes of each name they read back at least, and the
 /// reads that keep them count what they read ([`Kept`], the caches' byte
-/// caps), not what the file holds.
+/// caps), not what the file holds. An import refuses a longer name
+/// ([`crate::interchange::import`]).
 pub(crate) const NAME_BYTES: usize = 1024;
 
 /// The smallest page an index is read with: `SQLite`'s default, which
