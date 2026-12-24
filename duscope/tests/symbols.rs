@@ -1,4 +1,4 @@
-//! P5-SEC-22: the binary opens no network socket (SECURITY.md, "No
+//! P5-SEC-22a: the binary opens no network socket (SECURITY.md, "No
 //! network"), and two checks fail when a change would make it open one.
 //!
 //! - `deny.toml` bans by name the crates that open network sockets or speak
@@ -13,11 +13,14 @@
 //!   the C library, whose calls a binary linked against it imports by name:
 //!   `nm` lists them. The sockets the binary does open are pairs of
 //!   Unix-domain sockets connected only to each other (`socketpair`), and
-//!   the calls that move data on a socket stay allowed, as they act only on
-//!   one a refused call or `socketpair` made. crossterm's SIGWINCH handler
-//!   wakes its event reader through a pair (`send`), and on Linux std's
-//!   `Command::spawn` holds the code that passes a pidfd through one
-//!   (`sendmsg`, `recvmsg`, `recv`).
+//!   the calls that move data on a socket stay allowed. They act on a socket
+//!   a refused call or `socketpair` made, or on one the process was given:
+//!   inherited from its parent, or received from another process over a
+//!   Unix-domain socket. A socket given to the process is outside what this
+//!   check can see, since `write` alone moves data on it. crossterm's
+//!   SIGWINCH handler wakes its event reader through a pair (`send`), and on
+//!   Linux std's `Command::spawn` holds the code that passes a pidfd through
+//!   one (`sendmsg`, `recvmsg`, `recv`).
 //!
 //! `just test` checks the debug binary, on macOS and on Linux. It holds
 //! every socket call the release binary can make: no code is built only
@@ -64,7 +67,8 @@ const NETWORK_CRATES: [&str; 14] = [
 
 /// The C library's calls that open a socket other than a local pair, give
 /// one an address or a peer, or take connections on one, and those that
-/// resolve a name, as [`c_name`] spells an import. The data calls (`send`,
+/// resolve a name, as [`c_name`] spells an import, less any leading `_`
+/// (glibc also exports `connect` as `__connect`). The data calls (`send`,
 /// `recv`, `sendmsg`, `sendto` and the rest) and `socketpair` are not among
 /// them.
 const SOCKET_CALLS: [&str; 19] = [
@@ -136,7 +140,8 @@ fn c_name(symbol: &str, macos: bool) -> &str {
 /// Whether `name`, spelled as [`c_name`] spells it, is a call the binary
 /// must not import.
 fn is_socket_call(name: &str) -> bool {
-    SOCKET_CALLS.contains(&name) || SOCKET_PREFIXES.iter().any(|p| name.starts_with(p))
+    SOCKET_CALLS.contains(&name.trim_start_matches('_'))
+        || SOCKET_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
 /// The calls `bin` imports, spelled as [`c_name`] spells them: its undefined
@@ -169,7 +174,7 @@ fn imports(env: &TestEnv, bin: &Path) -> BTreeSet<String> {
 }
 
 #[test]
-fn p5_sec_22_cargo_deny_bans_the_network_crates() {
+fn p5_sec_22a_cargo_deny_bans_the_network_crates() {
     let banned = banned();
     let missing: Vec<&str> = NETWORK_CRATES
         .into_iter()
@@ -182,7 +187,7 @@ fn p5_sec_22_cargo_deny_bans_the_network_crates() {
 }
 
 #[test]
-fn p5_sec_22_each_platforms_spelling_of_an_import_names_its_call() {
+fn p5_sec_22a_each_platforms_spelling_of_an_import_names_its_call() {
     for (symbol, macos, call) in [
         ("_connect$NOCANCEL", true, "connect"),
         ("_getaddrinfo", true, "getaddrinfo"),
@@ -199,6 +204,7 @@ fn p5_sec_22_each_platforms_spelling_of_an_import_names_its_call() {
     for call in [
         "socket",
         "connect",
+        "__connect",
         "bind",
         "listen",
         "accept4",
@@ -229,7 +235,7 @@ fn p5_sec_22_each_platforms_spelling_of_an_import_names_its_call() {
 }
 
 #[test]
-fn p5_sec_22_the_binary_imports_no_network_socket_or_resolver_call() {
+fn p5_sec_22a_the_binary_imports_no_network_socket_or_resolver_call() {
     let env = TestEnv::new();
     let bin = Path::new(env!("CARGO_BIN_EXE_duscope"));
     let imports = imports(&env, bin);
