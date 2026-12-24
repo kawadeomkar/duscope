@@ -1,7 +1,7 @@
 ### Changed
 
 - An `--exclude`, `--exclude-from` or `[excludes]` pattern ending in `/` is a glob like every other pattern, its `/` a check that what it leaves out is a directory; it was matched as a gitignore line. `{a,b}` gives alternatives, a class is a glob's (`[[:digit:]]` names no class), a symbolic link is not a directory unless `--follow-symlinks` follows it to one, and a pattern no glob can be read from (`a\/`, `[abc/`, `[c-a]/`) fails with `usage` (exit 2), where it had left out nothing and said nothing. `--ignore-from` files keep gitignore's rules and its limits (at most 8 `**`, a line of at most 4,096 bytes, no `[:` that opens no named class), which no longer apply to exclude patterns.
-- A scan an earlier duscope saved with a pattern ending in `/`, or with `--exclude-from`, read its patterns otherwise, so it is no longer taken for a scan of the same options: `scan --reuse` scans again, a list verb that may not scan finds no scan (`scan_not_found`), and `rescan` reads the whole tree (on macOS `rescan --incremental` fails with `not_available`). A scan saved now records the reading in its options (`exclude_dialect`).
+- A scan an earlier duscope saved with a pattern ending in `/`, or with `--exclude-from`, read its patterns otherwise, so it is no longer taken for a scan of the same options: `scan --reuse` scans again, a list verb that may not scan finds no scan (`scan_not_found`), and `rescan` reads the whole tree (on macOS `rescan --incremental` fails with `not_available`). A scan saved now records the reading in its options as `exclude_dialect`, one of the keys `index_version` 2.2 adds (docs/index-format.md).
 
 ### Fixed
 
