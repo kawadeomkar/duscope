@@ -63,7 +63,8 @@ impl What {
 }
 
 /// A change found, before it is spelled as a row: 48 bytes, held for
-/// each change ranked among the first `--limit` so far.
+/// each change ranked among the first `--limit` so far, or for every one
+/// with no limit.
 #[derive(Debug, Clone)]
 struct Change {
     what: What,
@@ -208,6 +209,7 @@ pub fn diff_rows(
     let whole = old.root_path().as_os_str() != new.root_path().as_os_str();
     let mut found = Found {
         best: Best::new(q.limit.unwrap_or(usize::MAX), false),
+        every: q.limit.is_none().then(Vec::new),
         totals: DiffTotals::default(),
         odd: false,
     };
@@ -216,7 +218,6 @@ pub fn diff_rows(
     }
     let mut totals = found.totals;
     totals.net_bytes = signed(size_of(new, 0, q.size)) - signed(size_of(old, 0, q.size));
-    let total_count = found.best.offered();
     let places = Changes {
         old,
         new,
@@ -225,10 +226,28 @@ pub fn diff_rows(
         old_paths: RefCell::new(Speller::new(Spell::Rel)),
         new_paths: RefCell::new(Speller::new(Spell::Rel)),
     };
-    let mut changes: Vec<(Box<[u8]>, Change)> = Vec::new();
-    found.best.each_sorted(&places, |path, change| {
-        changes.push((path.into_boxed_slice(), change));
-    });
+    // With no limit every change is listed: each one's path, spelled in
+    // the order the walk found them, each from the one before it, takes
+    // the place of the empty one it was found with, and the changes are
+    // sorted by size, then path, the walk's order among equals, as the
+    // selection orders them.
+    let (total_count, changes) = if let Some(mut every) = found.every {
+        for (path, change) in &mut every {
+            *path = places.spell(change).into_boxed_slice();
+        }
+        every.sort_by(|a, b| {
+            let (x, y) = (a.1.delta().abs(), b.1.delta().abs());
+            y.cmp(&x).then_with(|| a.0.cmp(&b.0))
+        });
+        (every.len() as u64, every)
+    } else {
+        let mut changes: Vec<(Box<[u8]>, Change)> = Vec::new();
+        let total_count = found.best.offered();
+        found.best.each_sorted(&places, |path, change| {
+            changes.push((path.into_boxed_slice(), change));
+        });
+        (total_count, changes)
+    };
     let rows = DiffRows {
         truncated: remain(0, changes.len(), total_count),
         total_count,
@@ -240,8 +259,11 @@ pub fn diff_rows(
 
 /// What the walk has found so far.
 struct Found {
-    /// The changes ranked first so far, largest first.
+    /// With a limit, the changes ranked first so far, largest first.
     best: Best<i128, Change>,
+    /// With no limit, every change, in the order found, each with a path
+    /// still empty: all of them are listed, and hold nothing to rank them.
+    every: Option<Vec<(Box<[u8]>, Change)>>,
     totals: DiffTotals,
     /// Whether a name the walk read is empty or holds a `/`, which only a
     /// damaged scan's are: then a removed entry's path may not be its
@@ -408,6 +430,10 @@ impl Found {
     /// by the size of the change: its path is spelled once the walk is
     /// done, if it is listed.
     fn push(&mut self, change: Change) {
+        if let Some(every) = &mut self.every {
+            every.push((Box::default(), change));
+            return;
+        }
         let seq = self.best.offered();
         self.best.offer(-change.delta().abs(), seq, change);
     }
