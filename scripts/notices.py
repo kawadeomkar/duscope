@@ -22,12 +22,17 @@ its manifest declares, with every licence file its package carries, at its top
 or below it (the licences of bundled C code or data tables): LICENSE*,
 LICENCE*, COPYING*, COPYRIGHT*, NOTICE*, UNLICENSE*, and the manifest's
 `license-file`; never a source file so named, nor one in a hidden directory.
-A package with no licence file at all is listed with the authors and source
-its manifest names and the MIT licence's text, where its licence lets it be
-used under MIT; any other such package stops the script, for a text to be
-chosen by hand. Each distinct text appears once, under a tag made of the
-first eight hex digits of its SHA-256, after line endings are made LF and
-trailing blanks removed.
+A package with no licence file at all is listed with the source its manifest
+names and the MIT licence's text, where its licence lets it be used under MIT;
+any other such package stops the script, for a text to be chosen by hand. Each
+distinct text appears once, under a tag made of the first eight hex digits of
+its SHA-256, after line endings are made LF and trailing blanks removed.
+
+Where no licence text of a crate holds a copyright notice (a line that begins
+"Copyright" and then ©, (c) or a year), its entry gives one and says where it
+comes from: the notices its package's other files hold; else one made from its
+manifest's authors; else one made from the authors of a crate of the same
+repository that it depends on (on every target); else it says there is none.
 
 Standard library only; runs on Python 3.9 and later.
 """
@@ -52,6 +57,12 @@ BINARY = "duscope"
 # but not a source file that happens to be named so (license.rs, copyright.h).
 LICENCE_FILE = re.compile(r"(licen[cs]e|copying|copyright|notice|unlicense)([-_.].*)?", re.IGNORECASE)
 CODE = {"c", "cc", "cpp", "css", "go", "h", "hpp", "html", "in", "js", "json", "py", "rb", "rs", "sh", "toml", "xml", "yml"}
+# A copyright notice: "Copyright" then ©, (c) or a year, after a comment's
+# leader if any ("The above copyright notice" and NSCopyrightKey are not one).
+NOTICE_LINE = re.compile(
+    r"\s*(?://+!?|/\*+!?|\*+|#+|--|;+)?\s*(copyright\s+(?:©|\(c\)|[0-9]{4}).*?)\s*(?:\*/)?\s*",
+    re.IGNORECASE,
+)
 TREE_LINE = re.compile(r"(\S+) v(\S+)")
 CRATE_HEAD = re.compile(r"(\S+) (\S+) \(.*\)")
 TEXT_HEAD = re.compile(r"==== text ([0-9a-f]{8}) ====")
@@ -94,7 +105,10 @@ code of musl libc (listed after the crates) and of the mimalloc allocator (its
 text comes with the libmimalloc-sys crate).
 
 Under each crate are the licence files its package carries. Each text appears
-once, in LICENCE TEXTS at the end, under the tag the list gives it.
+once, in LICENCE TEXTS at the end, under the tag the list gives it. Where none
+of a crate's texts holds a copyright notice, its entry gives the notices its
+package's other files hold, or else one made from the authors its manifest
+names (or those of a dependency from the same repository), and says which.
 
 The crates are those of `cargo tree -p duscope -e normal --target all`, with
 the default features: every target's, so the list also names crates of targets
@@ -241,6 +255,77 @@ def licence_files(package: dict) -> list[str]:
     return sorted(found)
 
 
+def notices_in(text: str) -> list[tuple[int, str]]:
+    """The copyright notices of a text, each with its line number."""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return [(number, found.group(1)) for number, found in enumerate(map(NOTICE_LINE.fullmatch, lines), 1) if found]
+
+
+def source_notices(top: Path) -> list[str]:
+    """Each distinct copyright notice the package's files hold, with where it first appears."""
+    where: dict[str, str] = {}
+    for path in package_files(top):
+        try:
+            text = path.read_bytes().decode("utf-8") if path.is_file() else ""
+        except (OSError, UnicodeDecodeError):
+            continue  # not text: a library, an image
+        for number, notice in notices_in(text):
+            where.setdefault(notice, f"{path.relative_to(top).as_posix()}:{number}")
+    return [f"{notice} ({place})" for notice, place in where.items()]
+
+
+def author_names(package: dict) -> list[str]:
+    names = [re.sub(r"\s*<[^>]*>", "", a).strip() for a in package.get("authors") or []]
+    return [name for name in names if name]
+
+
+def repository(package: dict) -> str:
+    url = (package.get("repository") or "").strip().rstrip("/")
+    return url[: -len(".git")] if url.endswith(".git") else url
+
+
+def kin(package: dict, by_name: dict[str, list[dict]]) -> dict | None:
+    """A crate of the same repository that names authors and that the package
+    depends on whatever the target: shipped wherever the package is."""
+    if not repository(package):
+        return None
+    for dependency in package.get("dependencies") or []:
+        if dependency.get("kind") is not None or dependency.get("target") is not None:
+            continue
+        for other in sorted(by_name.get(dependency["name"], []), key=lambda p: crate_order((p["name"], p["version"]))):
+            if repository(other) == repository(package) and author_names(other):
+                return other
+    return None
+
+
+def holder_notes(package: dict, texts: list[str], by_name: dict[str, list[dict]]) -> list[str]:
+    """The note lines that give a crate a copyright notice its licence texts lack, and say whence."""
+    if any(notices_in(text) for text in texts):
+        return []
+    found = source_notices(Path(package["manifest_path"]).parent)
+    if found:
+        return ["Copyright notices from its sources (its licence files hold none):"] + [
+            f"  {notice}" for notice in found
+        ]
+    names = author_names(package)
+    if names:
+        return [
+            "Copyright notice made from its manifest's authors (its licence files and sources hold none):",
+            f"  Copyright (c) {', '.join(names)}",
+        ]
+    other = kin(package, by_name)
+    if other:
+        return [
+            f"Copyright notice made from the authors of {other['name']} {other['version']}, a dependency from the same",
+            "repository (its licence files and sources hold none, and its manifest names no authors):",
+            f"  Copyright (c) {', '.join(author_names(other))}",
+        ]
+    return [
+        "No copyright notice: its licence files and sources hold none, and neither its manifest nor a",
+        "dependency from the same repository names authors.",
+    ]
+
+
 def allows_mit(expression: str) -> bool:
     """Whether the SPDX expression lets the crate be used under MIT alone."""
     tokens = re.split(r"[\s()/]+", expression)
@@ -262,7 +347,7 @@ class Entry:
         return "\n".join(lines) + "\n"
 
 
-def crate_entry(name: str, version: str, package: dict) -> Entry:
+def crate_entry(name: str, version: str, package: dict, by_name: dict[str, list[dict]]) -> Entry:
     expression = package.get("license") or "no licence expression in its manifest"
     entry = Entry(f"{name} {version} ({expression})")
     top = Path(package["manifest_path"]).parent
@@ -275,34 +360,38 @@ def crate_entry(name: str, version: str, package: dict) -> Entry:
                 f"{name} {version} carries no licence file and its licence ({expression}) is not "
                 "MIT alone or MIT among alternatives: choose its text by hand"
             )
-        authors = [re.sub(r"\s*<[^>]*>", "", a).strip() for a in package.get("authors") or []]
-        authors = [a for a in authors if a]
-        entry.notes.append(
-            "The package carries no licence file. Authors, from its manifest: "
-            + (", ".join(authors) if authors else "none named")
-            + "."
-        )
+        entry.notes += [
+            "The package carries no licence file: the text given is the MIT licence's, which its",
+            "licence allows.",
+        ]
+        entry.notes += holder_notes(package, [], by_name)
         if package.get("repository"):
             entry.notes.append(f"Source: {package['repository']}")
         entry.files.append(("MIT, the licence's text", MIT))
+    else:
+        entry.notes += holder_notes(package, [text for _, text in entry.files], by_name)
     return entry
 
 
 def entries(root: Path, all_targets: bool) -> list[Entry]:
     crates = shipped(root, all_targets)
     by_key, members = packages(root, all_targets)
-    out = []
+    chosen = []
     for name, version in crates:
         candidates = by_key.get((name, version), [])
         if len(candidates) != 1:
             raise NoticesError(
                 f"cargo metadata has {len(candidates)} packages named {name} {version}, not one"
             )
-        package = candidates[0]
-        if package["id"] in members:
-            continue
-        out.append(crate_entry(name, version, package))
-    return out
+        chosen.append(candidates[0])
+    by_name: dict[str, list[dict]] = {}
+    for package in chosen:
+        by_name.setdefault(package["name"], []).append(package)
+    return [
+        crate_entry(package["name"], package["version"], package, by_name)
+        for package in chosen
+        if package["id"] not in members
+    ]
 
 
 def not_crates() -> list[Entry]:
