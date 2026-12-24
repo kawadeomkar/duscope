@@ -750,6 +750,45 @@ enum Release {
     },
     /// An issue labelled `fuzz` is open.
     FuzzOpen,
+    /// `v0.0.1` as `Good`, but GitHub answers `Call` with `Answer`.
+    GitHub(Call, Answer),
+}
+
+/// A call verify-tag makes to GitHub through `gh`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Call {
+    /// The label `fuzz`, which must exist.
+    Label,
+    /// The open issues labelled `fuzz`.
+    Issues,
+    /// The repository's releases, every page.
+    Releases,
+}
+
+impl Call {
+    /// The stub's file for the call: `<name>.json`, and `<name>.fails`.
+    fn name(self) -> &'static str {
+        match self {
+            Call::Label => "label",
+            Call::Issues => "issues",
+            Call::Releases => "releases",
+        }
+    }
+}
+
+/// An answer other than the one verify-tag expects.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Answer {
+    /// `gh` exits 1, after printing GitHub's error, as for a missing label.
+    Fails,
+    /// Nothing, and exit 0.
+    Empty,
+    /// `null`.
+    Null,
+    /// A JSON object: GitHub's error, with exit 0.
+    Object,
+    /// Text that is not JSON.
+    Text,
 }
 
 /// What became of the release of the newer tag `v0.1.0`.
@@ -865,9 +904,10 @@ impl Sandbox {
         let home = dir.join("home");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(dir.join("runner-temp")).unwrap();
-        // verify-tag's `gh`: the repository's releases and its open fuzz
-        // issues, from the files `verify` writes, for the two calls it makes
-        // and no other.
+        // verify-tag's `gh`: the label fuzz, the repository's releases and
+        // its open fuzz issues, from the files `verify` writes, for the three
+        // calls it makes and no other. A call whose `.fails` file exists
+        // prints its answer and exits 1, as `gh api` does on an HTTP error.
         let bin = dir.join("bin");
         fs::create_dir_all(&bin).unwrap();
         let gh = bin.join("gh");
@@ -876,10 +916,13 @@ impl Sandbox {
             format!(
                 "#!/bin/sh\n\
                  case \"$*\" in\n\
-                 \"api --paginate repos/owner/repo/releases?per_page=100\") cat '{0}/releases.json' ;;\n\
-                 \"issue list --repo owner/repo --state open --label fuzz --limit 100 --json number\") cat '{0}/issues.json' ;;\n\
+                 \"api repos/owner/repo/labels/fuzz\") answer=label ;;\n\
+                 \"api --paginate repos/owner/repo/releases?per_page=100\") answer=releases ;;\n\
+                 \"issue list --repo owner/repo --state open --label fuzz --limit 100 --json number\") answer=issues ;;\n\
                  *) echo \"gh (sandbox): unexpected arguments: $*\" >&2; exit 2 ;;\n\
-                 esac\n",
+                 esac\n\
+                 cat '{0}'/\"$answer\".json\n\
+                 if [ -e '{0}'/\"$answer\".fails ]; then echo 'gh (sandbox): HTTP 404' >&2; exit 1; fi\n",
                 dir.display()
             ),
         )
@@ -1048,8 +1091,8 @@ impl Sandbox {
 
     /// Writes what the `gh` stub answers for `release`: the releases in two
     /// pages, as `gh api --paginate` prints them (an older release and one
-    /// under a tag that names no version first), and the open issues
-    /// labelled fuzz.
+    /// under a tag that names no version first), the open issues labelled
+    /// fuzz, and the label.
     fn answer_for(&self, release: Release) {
         let newer = |draft: bool, prerelease: bool| {
             format!(r#"[{{"tag_name": "v0.1.0", "draft": {draft}, "prerelease": {prerelease}}}]"#)
@@ -1074,6 +1117,24 @@ impl Sandbox {
             "[]"
         };
         fs::write(self.dir.join("issues.json"), issues).unwrap();
+        fs::write(
+            self.dir.join("label.json"),
+            r#"{"name": "fuzz", "color": "B60205"}"#,
+        )
+        .unwrap();
+        if let Release::GitHub(call, answer) = release {
+            let error = r#"{"message": "Not Found", "status": "404"}"#;
+            let text = match answer {
+                Answer::Fails | Answer::Object => error,
+                Answer::Empty => "",
+                Answer::Null => "null",
+                Answer::Text => "<!DOCTYPE html>",
+            };
+            fs::write(self.dir.join(format!("{}.json", call.name())), text).unwrap();
+            if answer == Answer::Fails {
+                fs::write(self.dir.join(format!("{}.fails", call.name())), "").unwrap();
+            }
+        }
     }
 
     /// Builds `release` and runs release.yml's verify-tag script on it;
@@ -1444,18 +1505,74 @@ fn p5_rel_01_verify_tag_refuses_a_tag_while_a_fuzz_issue_is_open() {
         "verify-tag's gh has no token"
     );
     // The label verify-tag asks for is the one the nightly files under.
-    let nightly = read(".github/workflows/nightly-fuzz.yml");
-    let label = nightly
-        .split("gh issue create ")
-        .nth(1)
-        .and_then(|rest| rest.split("--label ").nth(1))
-        .and_then(|rest| rest.split_whitespace().next())
-        .expect("nightly-fuzz.yml files its issues with a label");
+    let label = nightly_label();
     let script = verify.step_script("Verify the tag");
     assert!(
         script.contains(&format!("--state open --label {label} ")),
         "verify-tag does not ask for the open issues labelled {label}"
     );
+}
+
+/// The label nightly-fuzz.yml files its issues under.
+fn nightly_label() -> String {
+    read(".github/workflows/nightly-fuzz.yml")
+        .split("gh issue create ")
+        .nth(1)
+        .and_then(|rest| rest.split("--label ").nth(1))
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("nightly-fuzz.yml files its issues with a label")
+        .to_owned()
+}
+
+/// A renamed or deleted label `fuzz` would hide the issues it held from the
+/// query by label, so verify-tag refuses every tag while the label is
+/// missing: GitHub answers 404, and `gh` exits 1.
+#[test]
+fn p5_rel_01_verify_tag_refuses_a_tag_while_the_fuzz_label_is_missing() {
+    check(
+        Release::GitHub(Call::Label, Answer::Fails),
+        Some("the label fuzz is missing, or GitHub did not answer"),
+    );
+    let label = nightly_label();
+    let script = job(&jobs(&read(WORKFLOW)), "verify-tag").step_script("Verify the tag");
+    assert!(
+        script.contains(&format!(
+            "gh api \"repos/$GITHUB_REPOSITORY/labels/{label}\")"
+        )) && script.contains(&format!(".name == \"{label}\"")),
+        "verify-tag does not ask for the label {label}"
+    );
+}
+
+/// verify-tag takes each of GitHub's answers on its own, never through a
+/// pipe whose status is jq's, and refuses the tag on anything but the
+/// answer it expects: `gh` failing, or nothing, `null`, an object or text
+/// with exit 0, for each of its three calls.
+#[test]
+fn p5_rel_01_verify_tag_refuses_a_tag_when_github_does_not_answer() {
+    for (call, failed, unread) in [
+        (
+            Call::Label,
+            "the label fuzz is missing, or GitHub did not answer",
+            "cannot read the label fuzz: GitHub's answer is not that label",
+        ),
+        (
+            Call::Issues,
+            "cannot list the open issues labelled fuzz: gh failed",
+            "cannot read the open issues labelled fuzz: GitHub's answer is not a JSON list",
+        ),
+        (
+            Call::Releases,
+            "cannot list the GitHub Releases: gh failed",
+            "cannot read the GitHub Releases: GitHub's answer is not a JSON list",
+        ),
+    ] {
+        eprintln!("{call:?}, {:?}", Answer::Fails);
+        check(Release::GitHub(call, Answer::Fails), Some(failed));
+        for answer in [Answer::Empty, Answer::Null, Answer::Object, Answer::Text] {
+            eprintln!("{call:?}, {answer:?}");
+            check(Release::GitHub(call, answer), Some(unread));
+        }
+    }
 }
 
 #[test]

@@ -870,4 +870,13 @@ fn p5_rel_01_assembly_warns_of_a_patch_section_verify_tag_refuses() {
             ),
         }
     }
+    // The entries a patch takes in from its pre-releases count too.
+    let scratch = Scratch::new("patch-after-pre-release");
+    scratch.write(RELEASED, &[("first.md", all)]);
+    assert!(!scratch.assemble("0.9.1-rc.1").contains("warning"));
+    let warning = scratch.assemble("0.9.1");
+    assert!(
+        warning.contains("warning") && warning.contains("Added, Removed"),
+        "assemble 0.9.1 after 0.9.1-rc.1: no warning naming Added, Removed: {warning:?}"
+    );
 }
