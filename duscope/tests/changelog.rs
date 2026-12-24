@@ -615,3 +615,247 @@ fn p0_doc_01_ci_changelog_job_requires_a_fragment_or_the_label() {
         );
     }
 }
+
+// --- P5-REL-01: every tag form verify-tag accepts, pre-releases, patches ---
+
+/// A changelog with one release, which the P5-REL-01 tests assemble above.
+const RELEASED: &str = "# Changelog\n\n## [0.0.1] - 2026-10-30\n\n### Added\n\n- The placeholder binary.\n";
+
+impl Scratch {
+    /// Lays out a repository root from text: `changelog` as `CHANGELOG.md`,
+    /// and each (name, text) of `fragments` in `changelog.d/`, beside its
+    /// README.
+    fn write(&self, changelog: &str, fragments: &[(&str, &str)]) {
+        fs::write(self.0.join("CHANGELOG.md"), changelog).unwrap();
+        let dir = self.0.join("changelog.d");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("README.md"), "The fragment format.\n").unwrap();
+        for (name, text) in fragments {
+            fs::write(dir.join(name), text).unwrap();
+        }
+    }
+
+    /// `assemble VERSION` at [`DATE`], which must succeed; returns its stderr.
+    fn assemble(&self, version: &str) -> String {
+        let out = changelog_py(&self.0, &["assemble", version, "--date", DATE]);
+        assert!(out.status.success(), "assemble {version}\n{}", describe(&out));
+        stderr(&out)
+    }
+}
+
+/// The pattern release.yml's verify-tag matches a tag against.
+fn verify_tag_pattern() -> String {
+    let workflow = read(&repo_root().join(".github/workflows/release.yml"));
+    workflow
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix("[[ $TAG =~ "))
+        .and_then(|rest| rest.split_once(" ]]"))
+        .map(|(pattern, _)| pattern.to_owned())
+        .expect("verify-tag matches $TAG against a pattern")
+}
+
+/// Whether verify-tag's `[[ $TAG =~ PATTERN ]]` takes `tag`, run by bash.
+fn verify_tag_accepts(pattern: &str, tag: &str) -> bool {
+    Command::new("bash")
+        .args(["--noprofile", "--norc", "-c", "[[ $2 =~ $1 ]]", "bash"])
+        .args([pattern, tag])
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// `assemble` takes a version in every form of a tag verify-tag accepts, with
+/// or without the tag's `v`, and refuses every form verify-tag refuses.
+#[test]
+fn p5_rel_01_assembly_takes_every_tag_form_verify_tag_accepts() {
+    let pattern = verify_tag_pattern();
+    let tags = [
+        "v0.1.0",
+        "v0.4.1",
+        "v1.0.0-rc.1",
+        "v1.0.0-beta.2",
+        "v1.0.0-0",
+        "v2.10.30-alpha-1.x",
+        "v1",
+        "v1.0",
+        "v1.0.0.1",
+        "v1.0.x",
+        "v1.0.0-",
+        "v1.0.0-rc_1",
+        "v1.0.0+build.5",
+        "v1.0.0-rc.1+build.5",
+    ];
+    let mut accepted = 0;
+    for tag in tags {
+        let takes = verify_tag_accepts(&pattern, tag);
+        accepted += usize::from(takes);
+        for version in [tag, &tag[1..]] {
+            let scratch = Scratch::new("tag-form");
+            scratch.write(RELEASED, &[("P5-AAA-01.md", "### Fixed\n\n- A fix.\n")]);
+            let out = changelog_py(scratch.path(), &["assemble", version, "--date", DATE]);
+            let verdict = if takes { "accepts" } else { "refuses" };
+            assert_eq!(
+                out.status.success(),
+                takes,
+                "assemble {version:?}, when verify-tag {verdict} {tag:?}\n{}",
+                describe(&out)
+            );
+            if takes {
+                let heading = format!("## [{}] - {DATE}", &tag[1..]);
+                assert!(
+                    scratch.changelog().lines().any(|line| line == heading),
+                    "no `{heading}`:\n{}",
+                    scratch.changelog()
+                );
+                assert_eq!(scratch.fragments(), set(&["README.md"]));
+            } else {
+                assert!(
+                    stderr(&out).contains("the version must be"),
+                    "{}",
+                    describe(&out)
+                );
+                assert_eq!(scratch.changelog(), RELEASED, "CHANGELOG.md is unchanged");
+            }
+        }
+    }
+    assert!(
+        (4..tags.len()).contains(&accepted),
+        "the list holds tags of both kinds: verify-tag accepts {accepted} of {}",
+        tags.len()
+    );
+}
+
+/// A pre-release consumes the fragments waiting then, as any release does; the
+/// release of its version takes in the entries of its pre-releases, oldest
+/// first, and the fragments merged since, and its section replaces theirs.
+#[test]
+fn p5_rel_01_a_release_takes_in_its_pre_releases_and_replaces_them() {
+    let scratch = Scratch::new("pre-releases");
+    scratch.write(
+        RELEASED,
+        &[(
+            "P5-AAA-01.md",
+            "### Added\n\n- A feature, from rc.1.\n\n### Fixed\n\n- A fix, from rc.1.\n",
+        )],
+    );
+    scratch.assemble("0.1.0-rc.1");
+    assert_eq!(scratch.fragments(), set(&["README.md"]));
+    scratch.write(
+        &scratch.changelog(),
+        &[(
+            "P5-BBB-02.md",
+            "### Fixed\n\n- A fix, from rc.2,\n  on two lines.\n",
+        )],
+    );
+    scratch.assemble("v0.1.0-rc.2");
+    let pre_releases = format!(
+        "# Changelog\n\n\
+         ## [0.1.0-rc.2] - {DATE}\n\n\
+         ### Fixed\n\n\
+         - A fix, from rc.2,\n  on two lines.\n\n\
+         ## [0.1.0-rc.1] - {DATE}\n\n\
+         ### Added\n\n\
+         - A feature, from rc.1.\n\n\
+         ### Fixed\n\n\
+         - A fix, from rc.1.\n\n\
+         ## [0.0.1] - 2026-10-30\n\n\
+         ### Added\n\n\
+         - The placeholder binary.\n"
+    );
+    assert_eq!(scratch.changelog(), pre_releases);
+
+    // Another version takes none of them in, so with no fragment it has
+    // nothing to list.
+    let out = changelog_py(scratch.path(), &["assemble", "0.1.1", "--date", DATE]);
+    assert!(!out.status.success(), "{}", describe(&out));
+    assert!(stderr(&out).contains("no fragments"), "{}", describe(&out));
+    assert_eq!(scratch.changelog(), pre_releases, "CHANGELOG.md is unchanged");
+
+    scratch.write(
+        &pre_releases,
+        &[("P5-CCC-03.md", "### Security\n\n- A security fix, after rc.2.\n")],
+    );
+    scratch.assemble("0.1.0");
+    assert_eq!(
+        scratch.changelog(),
+        format!(
+            "# Changelog\n\n\
+             ## [0.1.0] - {DATE}\n\n\
+             ### Added\n\n\
+             - A feature, from rc.1.\n\n\
+             ### Fixed\n\n\
+             - A fix, from rc.1.\n\
+             - A fix, from rc.2,\n  on two lines.\n\n\
+             ### Security\n\n\
+             - A security fix, after rc.2.\n\n\
+             ## [0.0.1] - 2026-10-30\n\n\
+             ### Added\n\n\
+             - The placeholder binary.\n"
+        )
+    );
+    assert_eq!(scratch.fragments(), set(&["README.md"]));
+}
+
+/// The release that follows a pre-release needs no fragment of its own; it
+/// keeps the notes of its own undated section, and a pre-release's notes stay
+/// with the pre-release.
+#[test]
+fn p5_rel_01_a_release_after_its_pre_release_needs_no_new_fragment() {
+    let scratch = Scratch::new("after-pre-release");
+    scratch.write(
+        "# Changelog\n\n## [0.2.0-rc.1] - Unreleased\n\nA note on the candidate.\n",
+        &[("P5-AAA-01.md", "### Changed\n\n- A change.\n")],
+    );
+    scratch.assemble("0.2.0-rc.1");
+    let candidate = format!(
+        "# Changelog\n\n## [0.2.0-rc.1] - {DATE}\n\nA note on the candidate.\n\n\
+         ### Changed\n\n- A change.\n"
+    );
+    assert_eq!(scratch.changelog(), candidate);
+
+    let note = candidate.replace(
+        "# Changelog\n\n",
+        "# Changelog\n\n## [0.2.0] - Unreleased\n\nA note on the release.\n\n",
+    );
+    scratch.write(&note, &[]);
+    scratch.assemble("0.2.0");
+    assert_eq!(
+        scratch.changelog(),
+        format!(
+            "# Changelog\n\n## [0.2.0] - {DATE}\n\nA note on the release.\n\n\
+             ### Changed\n\n- A change.\n"
+        )
+    );
+}
+
+/// A patch release's section holds only the headings verify-tag allows a
+/// patch; `assemble` warns when it would hold another, and still assembles,
+/// since the version is the release's to choose.
+#[test]
+fn p5_rel_01_assembly_warns_of_a_patch_section_verify_tag_refuses() {
+    let all = "### Added\n\n- A feature.\n\n### Fixed\n\n- A fix.\n\n### Removed\n\n- An option.\n";
+    let fixes = "### Changed\n\n- What a fix changes.\n\n### Fixed\n\n- A fix.\n\n\
+                 ### Security\n\n- A security fix.\n";
+    for (version, fragment, warns) in [
+        ("0.1.1", all, Some("Added, Removed")),
+        ("v0.1.1", fixes, None),
+        ("0.1.1-rc.1", all, None),
+        ("0.2.0", all, None),
+    ] {
+        let scratch = Scratch::new("patch-sections");
+        scratch.write(RELEASED, &[("P5-AAA-01.md", fragment)]);
+        let warning = scratch.assemble(version);
+        match warns {
+            Some(names) => assert!(
+                warning.contains("warning")
+                    && warning.contains(names)
+                    && warning.contains("docs/RELEASING.md"),
+                "assemble {version}: no warning naming {names}: {warning:?}"
+            ),
+            None => assert!(
+                !warning.contains("warning"),
+                "assemble {version}: {warning:?}"
+            ),
+        }
+    }
+}
