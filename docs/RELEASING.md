@@ -21,11 +21,19 @@ which entries it may hold), and a pre-release (`v1.0.0-rc.1`) may come before a 
    one for each target that fails, and `verify-tag` refuses every tag while one is, a patch's
    and a pre-release's too. Close it once its failure is fixed, or once the failure is handled
    in private as a vulnerability ([SECURITY.md](../SECURITY.md#reporting-a-vulnerability)).
+   The label is how `verify-tag` finds those issues, so it also refuses every tag while the
+   label `fuzz` is missing (a renamed or deleted label would hide the issues it held), and
+   whenever it cannot read GitHub's answer. Never rename or delete the label; rename it back
+   if it was renamed. nightly-fuzz.yml makes it when it first files an issue. Before then, or
+   after a deletion, make it with the last command below, and label `fuzz` again each open
+   issue titled `nightly-fuzz: the <target> target fails`.
 
    ```sh
    gh run list --workflow ci.yml --branch main --limit 1
    gh run list --workflow nightly-bench.yml --branch main --limit 3
    gh issue list --label fuzz --state open
+   gh label list --search fuzz            # the label `fuzz` is there
+   gh label create fuzz --color B60205    # only when it is not
    ```
 
 2. **The release commit.** On a branch `rel-vX.Y.Z` from `main`, assemble the changelog and bump
@@ -312,8 +320,10 @@ release. The release `X.Y.Z` assembles as usual: `assemble X.Y.Z` takes in the e
 `X.Y.Z-*` section, oldest first and ahead of the fragments merged after the last pre-release,
 and its section replaces theirs, so its notes list every change since the release before it.
 It needs no fragment of its own when nothing merged after the last pre-release. A
-pre-release's notes, the sentences above its first `###` heading, go with its section; the
-release's own notes go in its undated section, as [Patch releases](#patch-releases) shows.
+pre-release's notes, the sentences above its first `###` heading, go with its section. The
+release's own notes go in its undated section, as [Patch releases](#patch-releases) shows,
+added after the last pre-release is assembled and just before `assemble X.Y.Z`: while an
+undated section waits, `assemble` refuses every other version.
 
 A pre-release is never GitHub's latest and never bumps the tap's formula (step 5). Its crates
 publish as pre-release versions, which `cargo install duscope` passes over unless asked for
@@ -446,6 +456,6 @@ When a release must be withdrawn, in this order:
    released.
 
 The version number is burned: the fix ships as the next patch release. A released tag is never
-deleted; only a tag `verify-tag` refused, which published nothing, is moved (step 4). The pulled
-release, now a pre-release, no longer counts as the newest: the next patch of an older minor
-can be latest again.
+deleted; only a tag `verify-tag` refused, which published nothing, is moved (the release
+checklist's [step 4](#release-checklist)). The pulled release, now a pre-release, no longer
+counts as the newest: the next patch of an older minor can be latest again.

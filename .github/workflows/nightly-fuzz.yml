@@ -20,9 +20,9 @@
 # that bundle is uploaded, as the artifact `fuzz-<target>`; without the variable
 # nothing is. CONTRIBUTING.md's "Fuzzing" section says how to open it. The report
 # job files an issue labelled `fuzz` for each target that failed, or comments on
-# its open one; release.yml's verify-tag refuses every tag while one is open
-# (docs/RELEASING.md, step 1). The fuzzing jobs keep a read-only token; only the
-# report job may write issues.
+# its open one; release.yml's verify-tag refuses every tag while one is open, and
+# while the label itself is missing (docs/RELEASING.md, step 1). The fuzzing jobs
+# keep a read-only token; only the report job may write issues.
 
 name: Nightly fuzz
 

@@ -7,9 +7,10 @@
 #                now), points at a commit on main or, for a patch release (vX.Y.Z,
 #                Z > 0), on hotfix/<the tag>, names the workspace version, and its
 #                commit carries the version's dated CHANGELOG.md section, a patch's
-#                holding only the sections a patch may; no issue labelled fuzz is
-#                open; it says whether the tag is the newest release, among the
-#                published releases that are not pre-releases
+#                holding only the sections a patch may; the label fuzz exists and
+#                no issue labelled fuzz is open; it says whether the tag is the
+#                newest release, among the published releases that are not
+#                pre-releases; an answer from GitHub it cannot read refuses the tag
 #   plan         `dist host --steps=create`: what to build (pull requests: `dist plan`)
 #   build-local-artifacts
 #                one archive per target under the `just repro` environment, built
@@ -179,8 +180,18 @@ jobs:
 
           # A failure the nightly fuzzing found (nightly-fuzz.yml files each target's as
           # an issue labelled fuzz) holds every release back until its issue is closed.
-          open=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --label fuzz --limit 100 --json number |
-            jq -r 'map("#\(.number)") | join(" ")') || fail "cannot list the open issues labelled fuzz"
+          # Each answer from GitHub is checked on its own, and anything but the answer
+          # expected refuses the tag: no pipe whose exit status hides gh's, and no empty
+          # or other answer read as "none". A renamed or deleted label would hide the
+          # issues it held, so the label must exist too.
+          label=$(gh api "repos/$GITHUB_REPOSITORY/labels/fuzz") ||
+            fail "the label fuzz is missing, or GitHub did not answer: a renamed or deleted label hides the failures it held (docs/RELEASING.md, step 1)"
+          jq -e 'type == "object" and .name == "fuzz"' <<< "$label" > /dev/null ||
+            fail "cannot read the label fuzz: GitHub's answer is not that label"
+          issues=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --label fuzz --limit 100 --json number) ||
+            fail "cannot list the open issues labelled fuzz: gh failed"
+          open=$(jq -er 'if type == "array" then map("#\(.number)") | join(" ") else error("not a list") end' <<< "$issues") ||
+            fail "cannot read the open issues labelled fuzz: GitHub's answer is not a JSON list"
           [[ -z $open ]] || fail "an open issue labelled fuzz holds every release back, until it is closed: $open (docs/RELEASING.md, step 1)"
 
           # Only the newest release becomes GitHub's latest and the tap's formula: not
@@ -188,11 +199,17 @@ jobs:
           # The releases counted are the published ones that are not pre-releases, not
           # the tags: a tag that released nothing, and a pulled release (a pre-release
           # once pulled, docs/RELEASING.md), do not hold a later release back.
+          # Each page of the answer is a JSON list, and there is at least one.
           latest=false
           if [[ -z $pre ]]; then
-            released=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
-              jq -rs 'add // [] | .[] | select((.draft or .prerelease) | not) | .tag_name | capture("^v(?<v>[0-9]+\\.[0-9]+\\.[0-9]+)$").v') ||
-              fail "cannot list the GitHub Releases"
+            pages=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100") ||
+              fail "cannot list the GitHub Releases: gh failed"
+            released=$(jq -ers '
+              if length > 0 and all(.[]; type == "array") then
+                [add | .[] | select((.draft or .prerelease) | not) | .tag_name
+                 | capture("^v(?<v>[0-9]+\\.[0-9]+\\.[0-9]+)$").v] | join("\n")
+              else error("not a list") end' <<< "$pages") ||
+              fail "cannot read the GitHub Releases: GitHub's answer is not a JSON list"
             newest=$(printf '%s\n%s\n' "$released" "$version" | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
             if [[ $version == "$newest" ]]; then latest=true; fi
           fi
