@@ -1,0 +1,3 @@
+### Fixed
+
+- `render` and the map in pixels (`--treemap pixels`) draw a tree however deep it is. The picture's walk called itself once a folder level, and a folder that is its parent's only child takes its parent's whole tile, so a chain of 20,000 folders, which a scan saves and an import reads, overflowed the stack: duscope aborted with no error (exit 134), and `render -o FILE` left its temporary `.FILE.PID.part` file beside FILE. The walk now keeps the tiles still to paint on a stack of its own: a chain of a million folders renders, in time and memory that grow with its depth, and the pictures are the same bytes as before.
