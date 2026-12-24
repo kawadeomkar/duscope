@@ -251,6 +251,15 @@ fn p5_sec_19_diff_in_a_child_process() {
     assert!(grew < DEEP_GROWTH, "diff raised the peak by {grew} bytes");
 }
 
+/// P5-SEC-19: a change `diff` holds, with a limit for each one ranked
+/// first so far and with none for every one, takes 40 bytes, as before
+/// changes were ranked: the directory a removed entry is placed under
+/// fits beside its other fields.
+#[test]
+fn p5_sec_19_a_change_takes_40_bytes() {
+    assert_eq!(std::mem::size_of::<super::Change>(), 40);
+}
+
 /// A saved scan, written under `scans` as `which`, of 100 directories
 /// `d000`, … below [`CHAIN_ROOT`], each of `files` files of 4 KiB,
 /// `f00000`, ….
@@ -278,11 +287,11 @@ const WIDE: u32 = 1_000;
 /// P5-SEC-19: `diff` with no limit, of a scan of 100 empty directories
 /// and one of 100,000 files of one size in them, holds each change and
 /// its path, as many as it lists, and nothing to rank them by: each
-/// change listed takes its 48 bytes, the 16 of its path's place, its
+/// change listed takes its 40 bytes, the 16 of its path's place, its
 /// path's bytes, and its row. Measured from outside, in a child process,
-/// it raised the peak by 43.4 to 44.8 MiB in three debug runs on macOS;
+/// it raised the peak by 42.2 to 43.0 MiB in three debug runs on macOS;
 /// ranking the changes as a limit does, which holds each one's key and
-/// place in the ranking beside it, raised it by 57.9 to 59.7 MiB.
+/// place in the ranking beside it, raised it by 56.8 to 58.7 MiB.
 #[test]
 fn p5_sec_19_diff_with_no_limit_holds_each_change_and_its_path() {
     if !measurable() {
