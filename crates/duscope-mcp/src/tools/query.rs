@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use duscope_core::index::Index;
-use duscope_core::query::{TreeView, index_files};
+use duscope_core::query::{TreeView, clock, index_files};
 use serde_json::{Map, Value};
 
 use super::{
@@ -119,16 +119,19 @@ pub(super) fn whole_scan(
 }
 
 /// The id of the newest saved scan, an import aside, whose root is a root
-/// or lies under one and holds `path`; refused where the saved scans cannot
-/// be listed ([`Refusal::unlisted`]).
+/// or lies under one and holds `path`, of those not dated in the future
+/// (`ScanMeta::in_the_future`); refused where the saved scans cannot be
+/// listed ([`Refusal::unlisted`]).
 fn newest_inside(context: &Context<'_>, path: &Path) -> Result<Option<String>, Refusal> {
     let files = index_files(context.index_dir).map_err(|e| Refusal::unlisted(&e))?;
+    let now = clock::now();
     Ok(files
         .into_iter()
         .filter_map(|(id, file)| {
             let index = Index::open(&file).ok()?;
             let root = index.root_path();
             let wanted = index.meta().source == "scan"
+                && !index.meta().in_the_future(now)
                 && path.starts_with(root)
                 && context.roots.visibility(root) == Visibility::Inside;
             wanted.then(|| (index.meta().started_at, id.to_string()))

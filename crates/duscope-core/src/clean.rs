@@ -595,10 +595,7 @@ const NANOS: i64 = 1_000_000_000;
 /// failed part way holds what was read before, which a walk leaves out
 /// with the rest.
 fn rows(index: &Index, id: u32, last: u32, skipped: &[Unentered]) -> Result<Tally, CoreError> {
-    let corrupt = |e: rusqlite::Error| CoreError::IndexCorrupt {
-        file: index.file().display().to_string(),
-        message: e.to_string(),
-    };
+    let corrupt = |e: rusqlite::Error| index.corrupt(&e);
     // The ranges of ids to count: `id..=last` without each skipped
     // directory's `dir + 1..=last`, a range inside another counted once.
     let mut ranges = Vec::new();
@@ -681,10 +678,7 @@ struct Unentered {
 /// mount it did not cross, an automount point it did not mount), in id
 /// order: the scan holds nothing under them to compare a walk with.
 fn unentered(index: &Index, id: u32, last: u32) -> Result<Vec<Unentered>, CoreError> {
-    let corrupt = |e: rusqlite::Error| CoreError::IndexCorrupt {
-        file: index.file().display().to_string(),
-        message: e.to_string(),
-    };
+    let corrupt = |e: rusqlite::Error| index.corrupt(&e);
     let mut stmt = index
         .db()
         .prepare(
@@ -984,10 +978,7 @@ fn plan_frees(
     ids: &[Option<u32>],
     planned: &mut [PlanItem],
 ) -> Result<(), CoreError> {
-    let corrupt = |e: rusqlite::Error| CoreError::IndexCorrupt {
-        file: index.file().display().to_string(),
-        message: e.to_string(),
-    };
+    let corrupt = |e: rusqlite::Error| index.corrupt(&e);
     let moving: Vec<(usize, u32, u32)> = ids
         .iter()
         .zip(planned.iter())

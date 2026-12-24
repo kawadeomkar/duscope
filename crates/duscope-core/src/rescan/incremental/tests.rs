@@ -25,8 +25,8 @@ use duscope_walk::{
 use rusqlite::types::Value;
 
 use super::{
-    Changes, Checks, Costs, Fallback, History, MAX_AGE_NS, Merged, Pruning, REPLAY_TIMEOUT, Stop,
-    VOLATILE_WINDOW_NS, merge, plan, sample,
+    Changes, Checks, Costs, Fallback, History, MAX_AGE_NS, Merged, Pruning, REPLAY_TIMEOUT, Saved,
+    SavedDir, SavedVolume, Stop, VOLATILE_WINDOW_NS, by_dev, merge, plan, replay, sample,
 };
 use crate::CoreError;
 use crate::arena::Arena;
@@ -740,24 +740,312 @@ fn p5_core_01_reasons_are_the_conventions_values() {
     }
 }
 
+/// A saved scan of the directories at `rels` and of every one above them,
+/// made by hand: their ids in depth-first order, as a scan numbers them.
+fn saved_of(rels: &[&[u8]]) -> Saved {
+    use std::collections::{BTreeSet, HashMap};
+    let mut all: BTreeSet<Vec<&[u8]>> = BTreeSet::from([Vec::new()]);
+    for rel in rels {
+        let names: Vec<&[u8]> = rel.split(|&c| c == b'/').collect();
+        for depth in 1..=names.len() {
+            all.insert(names[..depth].to_vec());
+        }
+    }
+    // A path sorts before the paths below it, and those come together.
+    let order: Vec<Vec<&[u8]>> = all.into_iter().collect();
+    let id = |at: usize| u32::try_from(at).unwrap();
+    let mut dirs = Vec::new();
+    let mut children: HashMap<u32, HashMap<Box<[u8]>, usize>> = HashMap::new();
+    for (at, names) in order.iter().enumerate() {
+        let last = order[at..]
+            .iter()
+            .take_while(|below| below.starts_with(names))
+            .count();
+        let parent = match names.split_last() {
+            Some((name, up)) => {
+                let parent = id(order.iter().position(|dir| dir == up).unwrap());
+                children
+                    .entry(parent)
+                    .or_default()
+                    .insert(name.to_vec().into_boxed_slice(), at);
+                parent
+            }
+            None => 0,
+        };
+        dirs.push(SavedDir {
+            id: id(at),
+            last_id: id(at + last - 1),
+            parent,
+            name: names.last().copied().unwrap_or_default().into(),
+            mtime: 0,
+            ctime: 0,
+            dev: 1,
+            flags: 0,
+            errors: None,
+        });
+    }
+    Saved {
+        dirs,
+        children,
+        volumes: Vec::new(),
+        by_dev: HashMap::new(),
+        attrs: Attrs::Basic,
+        excluded_files: 0,
+        clones_unavailable: false,
+    }
+}
+
 #[test]
 fn p5_core_01_the_way_down_and_subtrees_to_read_whole() {
+    let saved = saved_of(&[b"a/b/c/d/e", b"x/y/z/w", b"x/yy", b"q"]);
+    let id = |rel: &[u8]| saved.at(rel).unwrap().id;
     let mut changes = Changes::default();
     changes.changed.insert(b"a/b/c".to_vec());
     changes.deep.insert(b"x/y".to_vec());
-    changes.close();
+    changes.close(&saved);
     let above: Vec<&[u8]> = vec![b"", b"a", b"a/b", b"x"];
     for rel in above {
         assert!(changes.above.contains(rel), "{}", rel.escape_ascii());
     }
     assert_eq!(changes.above.len(), 4);
     // The children of a reported directory are read, not its grandchildren.
-    assert!(changes.reads(b"a/b/c", b"a/b/c/d"));
-    assert!(!changes.reads(b"a/b/c/d", b"a/b/c/d/e"));
-    assert!(changes.reads(b"x", b"x/y"));
-    assert!(changes.reads(b"x/y/z", b"x/y/z/w"));
-    assert!(!changes.reads(b"x", b"x/yy"));
-    assert!(!changes.reads(b"", b"q"));
+    let reads = |parent: &[u8], rel: &[u8]| changes.reads(parent, rel, id(rel));
+    assert!(reads(b"a/b/c", b"a/b/c/d"));
+    assert!(!reads(b"a/b/c/d", b"a/b/c/d/e"));
+    assert!(reads(b"x", b"x/y"));
+    assert!(reads(b"x/y/z", b"x/y/z/w"));
+    assert!(!reads(b"x", b"x/yy"));
+    assert!(!reads(b"", b"q"));
+}
+
+/// P5-SEC-11: a subtree read whole where the scan entered a
+/// volume is held as the entry point's id, and every saved directory in
+/// its id range is read, the ranges merged where they meet.
+#[test]
+fn p5_sec_11_a_subtree_read_whole_is_held_by_its_id() {
+    let saved = saved_of(&[b"m/n/o", b"m/p", b"r/s", b"t"]);
+    let id = |rel: &[u8]| saved.at(rel).unwrap().id;
+    let mut changes = Changes::default();
+    changes
+        .deep_saved
+        .extend([id(b"m"), id(b"m/n"), id(b"r/s")]);
+    changes.close(&saved);
+    let ranges: Vec<(u32, u32)> = [&b"m"[..], b"r/s"]
+        .iter()
+        .map(|rel| saved.at(rel).unwrap())
+        .map(|dir| (dir.id, dir.last_id))
+        .collect();
+    assert_eq!(changes.deep_ranges, ranges);
+    let above: std::collections::HashSet<u32> = [&b""[..], b"m", b"r"].map(id).into();
+    assert_eq!(changes.above_saved, above);
+    for (parent, rel, read) in [
+        (&b""[..], &b"m"[..], true),
+        (b"m", b"m/n", true),
+        (b"m/n", b"m/n/o", true),
+        (b"m", b"m/p", true),
+        (b"", b"r", true),
+        (b"r", b"r/s", true),
+        (b"", b"t", false),
+    ] {
+        assert_eq!(
+            changes.reads(parent, rel, id(rel)),
+            read,
+            "{}",
+            rel.escape_ascii()
+        );
+    }
+    // `m`'s subtree and `r/s`'s, each directory once: `m/n`'s is in `m`'s.
+    assert_eq!(changes.count(&saved), 4 + 1);
+}
+
+/// A saved scan made by hand for the entry points' tests: its root on
+/// device 1 and, below it, a directory for each of `devs`, a chain (each
+/// below the one before) or siblings (each below the root), each on the
+/// device given; every device a volume the scan entered, with a history.
+fn saved_on(devs: &[u64], chain: bool) -> Saved {
+    use std::collections::HashMap;
+    let count = u32::try_from(devs.len()).unwrap();
+    let mut dirs = vec![SavedDir {
+        id: 0,
+        last_id: count,
+        parent: 0,
+        name: Box::default(),
+        mtime: 0,
+        ctime: 0,
+        dev: 1,
+        flags: 0,
+        errors: None,
+    }];
+    let mut children: HashMap<u32, HashMap<Box<[u8]>, usize>> = HashMap::new();
+    for (at, &dev) in devs.iter().enumerate() {
+        let id = u32::try_from(at).unwrap() + 1;
+        let (parent, name) = if chain {
+            (id - 1, b"d".to_vec())
+        } else {
+            (0, format!("c{id}").into_bytes())
+        };
+        children
+            .entry(parent)
+            .or_default()
+            .insert(name.clone().into_boxed_slice(), dirs.len());
+        dirs.push(SavedDir {
+            id,
+            last_id: if chain { count } else { id },
+            parent,
+            name: name.into_boxed_slice(),
+            mtime: 0,
+            ctime: 0,
+            dev,
+            flags: 0,
+            errors: None,
+        });
+    }
+    let mut seen: Vec<u64> = vec![1];
+    for &dev in devs {
+        if !seen.contains(&dev) {
+            seen.push(dev);
+        }
+    }
+    let volumes: Vec<SavedVolume> = seen
+        .into_iter()
+        .map(|dev| SavedVolume {
+            dev,
+            mnt_id: dev,
+            mount_point: format!("/v{dev}").into_bytes(),
+            fs_type: "apfs".to_owned(),
+            read_only: false,
+            entered: true,
+            reason: None,
+            case_sensitive: None,
+            normalization: String::new(),
+            mark: Some(scan_mark()),
+            total_bytes: None,
+            free_bytes: None,
+            options: Vec::new(),
+        })
+        .collect();
+    Saved {
+        dirs,
+        children,
+        by_dev: by_dev(&volumes),
+        volumes,
+        attrs: Attrs::Basic,
+        excluded_files: 0,
+        clones_unavailable: false,
+    }
+}
+
+/// What `replay` makes of `saved`, rooted at `/r`, with a history that
+/// reports nothing: whether it fell back, why, the replays it made, and
+/// the changes.
+fn replayed(saved: &Saved) -> (Option<(Fallback, String)>, usize, Changes) {
+    let quiet = |_: &Path| {
+        Ok(Replay {
+            history_done: true,
+            ..Replay::default()
+        })
+    };
+    let history = script(&quiet);
+    let mut changes = Changes::default();
+    let stopped = match replay(
+        saved,
+        Path::new("/r"),
+        &history,
+        REPLAY_TIMEOUT,
+        false,
+        &mut changes,
+    ) {
+        Ok(()) => None,
+        Err(Stop::Fallback(reason, detail)) => Some((reason, detail)),
+        Err(other) => panic!("{other:?}"),
+    };
+    (stopped, history.replays.get(), changes)
+}
+
+/// P5-SEC-11: a saved scan whose directories cross between
+/// two entered volumes at every level, 2 × 64 + 1 of them, each one an
+/// entry point: the root's volume holds 65 of them, past the cap, and the
+/// rescan falls back before any replay, so before any entry point's path
+/// is built. The history is asked of none (`replays` counts each, and a
+/// path is built for each replay alone). Before, each of the 129 was
+/// replayed, its path built from the root: the square of the depth.
+#[test]
+fn p5_sec_11_entry_points_past_the_cap_are_never_replayed() {
+    let devs: Vec<u64> = (1..=2 * 64 + 1).map(|level| 1 + level % 2).collect();
+    let saved = saved_on(&devs, true);
+    assert_eq!(saved.entry_points()[&1].len(), 65);
+    assert_eq!(saved.entry_points()[&2].len(), 65);
+    let (stopped, replays, _) = replayed(&saved);
+    let (reason, detail) = stopped.unwrap();
+    assert_eq!(reason, Fallback::HistoryGone);
+    assert_eq!(
+        detail,
+        "the scan entered the volume at /v1, its root's, at 65 directories, more than the 64 \
+         its history is replayed at: the history cannot narrow the rescan"
+    );
+    assert_eq!(replays, 0);
+
+    // A volume below the root entered at 65 directories, the root's at its
+    // root alone: that volume is read whole at each of them, by id, and
+    // only the root's history is replayed.
+    let saved = saved_on(&[2; 65], false);
+    let (stopped, replays, changes) = replayed(&saved);
+    assert_eq!(stopped, None);
+    assert_eq!(replays, 1);
+    assert_eq!(changes.deep_saved.len(), 65);
+    assert!((1..=65).all(|id| changes.deep_saved.contains(&id)));
+
+    // A volume of its own for each directory of a chain: no volume meets
+    // its cap, all of them together the cap of 256.
+    let devs: Vec<u64> = (2..2 + 256).collect();
+    let (stopped, replays, _) = replayed(&saved_on(&devs, true));
+    let (reason, detail) = stopped.unwrap();
+    assert_eq!(reason, Fallback::HistoryGone);
+    assert_eq!(
+        detail,
+        "the scan entered its volumes at 257 directories, more than the 256 their histories \
+         are replayed at: the history cannot narrow the rescan"
+    );
+    assert_eq!(replays, 0);
+}
+
+/// P5-SEC-11: an honest scan of `/`'s shape, its root on the
+/// system volume and the Data volume entered at 20 directories (its
+/// firmlinks), replays every entry point, as it did before, and reads none
+/// whole; so does one at the cap, 64.
+#[test]
+fn p5_sec_11_an_honest_scan_of_roots_shape_replays_every_entry_point() {
+    for points in [20, 64] {
+        let (stopped, replays, changes) = replayed(&saved_on(&vec![2; points], false));
+        assert_eq!(stopped, None);
+        assert_eq!(replays, points + 1);
+        assert!(changes.deep_saved.is_empty());
+    }
+}
+
+/// P5-SEC-11: `too_many_changes` counts each directory once.
+/// Two volumes below the root, entered at every level of a chain of
+/// 10,000, past their caps, are read whole at each entry point, every
+/// subtree inside the one above it: the count is the saved scan's
+/// directories below the root, not the sum of the subtrees (50,005,000
+/// before, "of the saved scan's 10001 directories").
+#[test]
+fn p5_sec_11_the_change_count_names_at_most_the_scans_directories() {
+    let devs: Vec<u64> = (0..10_000).map(|level| 2 + level % 2).collect();
+    let saved = saved_on(&devs, true);
+    let (stopped, replays, mut changes) = replayed(&saved);
+    assert_eq!(stopped, None);
+    assert_eq!(replays, 1);
+    assert_eq!(changes.deep_saved.len(), 10_000);
+    assert_eq!(changes.count(&saved), 10_000);
+    assert!(changes.count(&saved) <= saved.dirs.len());
+    // A path reported changed inside a subtree read whole counts once; one
+    // the scan does not hold counts once, however often it is reported.
+    changes.changed.insert(b"d/d".to_vec());
+    changes.changed.insert(b"new".to_vec());
+    changes.deep.insert(b"new".to_vec());
+    changes.changed.insert(Vec::new());
+    assert_eq!(changes.count(&saved), 10_000 + 1 + 1);
 }
 
 #[test]
@@ -1301,15 +1589,145 @@ fn p5_core_11_a_sparse_file_is_read_again() {
 
 #[test]
 fn p5_core_11_a_volatile_directory_is_read_and_its_children_decided() {
+    let saved = saved_of(&[b"v/w/x", b"v/q"]);
+    let id = |rel: &[u8]| saved.at(rel).unwrap().id;
     let mut changes = Changes::default();
-    changes.volatile.insert(b"v/w".to_vec());
-    changes.close();
-    assert!(changes.reads(b"v", b"v/w"));
+    changes.volatile.insert(id(b"v/w"));
+    changes.close(&saved);
+    let reads = |parent: &[u8], rel: &[u8]| changes.reads(parent, rel, id(rel));
+    assert!(reads(b"v", b"v/w"));
     // The way down to it is read; its subdirectories are decided by their
     // times, as any directory's are, where a reported one's are read.
-    assert!(changes.reads(b"", b"v"));
-    assert!(!changes.reads(b"v/w", b"v/w/x"));
-    assert!(!changes.reads(b"v", b"v/q"));
+    assert!(reads(b"", b"v"));
+    assert!(!reads(b"v/w", b"v/w/x"));
+    assert!(!reads(b"v", b"v/q"));
+}
+
+/// The bytes a set's elements hold: an id its own, a path its names too.
+trait Held {
+    fn held(&self) -> usize;
+}
+
+impl Held for u32 {
+    fn held(&self) -> usize {
+        std::mem::size_of::<u32>()
+    }
+}
+
+impl Held for Vec<u8> {
+    fn held(&self) -> usize {
+        std::mem::size_of::<Vec<u8>>() + self.capacity()
+    }
+}
+
+fn held<T: Held>(set: &std::collections::HashSet<T>) -> usize {
+    set.iter().map(Held::held).sum()
+}
+
+/// The depth of the chains below.
+const DEPTH: usize = 2000;
+
+/// A tree in memory whose chain `d/d/...` is `DEPTH` deep, each of its
+/// directories, the root's included, holding a file and, with `beside`, an
+/// empty directory beside the chain; and its scan, saved under `dir` by
+/// `id` an hour after the tree was written, so that all of it is in the
+/// volatile window.
+fn recent_chain(dir: &Path, id: &str, beside: bool) -> (duscope_walk::MemProvider, Index) {
+    let mut tree = duscope_walk::MemProvider::new("/t");
+    let mut at = PathBuf::from("/t");
+    for level in 0..=DEPTH {
+        tree.file(at.join("f"), 10);
+        if beside {
+            tree.dir(at.join("o"));
+        }
+        if level < DEPTH {
+            at.push("d");
+            tree.dir(&at);
+        }
+    }
+    let root = tree.root_path().to_owned();
+    let written = Provider::root(&tree, &root, &opts()).unwrap().mtime_ns;
+    let mut arena = Arena::new(Attrs::Basic);
+    walk_with(&tree, &root, &opts(), |mut event| {
+        if let ScanEvent::Volume(volume) = &mut event {
+            volume.fsevents = volume.entered().then(scan_mark);
+        }
+        arena.push(event).unwrap();
+    })
+    .unwrap();
+    let started = written + 3_600_000_000_000;
+    let index = write(arena, &meta(&root, id, started, "{}", 0), dir);
+    (tree, index)
+}
+
+/// P5-SEC-11: a saved scan whose 2,000-deep chain was all written
+/// within the volatile window, each of its directories holding a file and
+/// an empty one beside the chain. The rescan reads every directory of the
+/// chain, the root's included, as before, and decides those beside it
+/// by their times; the sets it holds to do so are the chain's ids, linear
+/// in its depth, where it held each one's path before (the square of the
+/// depth in names, 8 MB here, a GB at 4,000 levels of 64-byte names).
+#[test]
+fn p5_sec_11_a_recent_chain_holds_its_volatile_set_by_id() {
+    let env = TestEnv::new();
+    let (tree, parent) = recent_chain(&env.tmp_dir().join("index"), "parent", true);
+    let quiet = |under: &Path| Ok(reporting(under, &[]));
+    let history = script(&quiet);
+    let planned = plan(&parent, &checks_at(&parent, None), &history, &tree).unwrap();
+    // Each level's file, empty directory, and the chain's next.
+    assert_eq!(planned.volatile(), 3 * (DEPTH + 1) - 1);
+    let changes = &planned.changes;
+    assert_eq!(changes.volatile.len(), DEPTH + 1);
+    assert_eq!(changes.above_saved.len(), DEPTH);
+    let bytes = held(&changes.changed)
+        + held(&changes.deep)
+        + held(&changes.above)
+        + held(&changes.volatile)
+        + held(&changes.above_saved)
+        + held(&changes.deep_saved);
+    assert!(
+        bytes <= 2 * (DEPTH + 1) * std::mem::size_of::<u32>(),
+        "{bytes} bytes held for a chain {DEPTH} deep"
+    );
+    let saved = &planned.saved;
+    let (mut read, mut decided) = (0, 0);
+    for dir in &saved.dirs[1..] {
+        // A path per directory, for the test alone.
+        let rel = saved.rel(dir);
+        let parent_rel = &rel[..rel.len().saturating_sub(dir.name.len() + 1)];
+        let reads = changes.reads(parent_rel, &rel, dir.id);
+        assert_eq!(reads, &*dir.name == b"d", "{}", rel.escape_ascii());
+        if reads {
+            read += 1;
+        } else {
+            decided += 1;
+        }
+    }
+    assert_eq!((read, decided), (DEPTH, DEPTH + 1));
+}
+
+/// P5-SEC-11: the rescan of such a chain, without the directories
+/// beside it, reads it all again, and the merged index equals a full scan.
+#[test]
+fn p5_sec_11_a_recent_chain_is_read_again() {
+    let env = TestEnv::new();
+    let (tree, parent) = recent_chain(&env.tmp_dir().join("index"), "parent", false);
+    let root = tree.root_path().to_owned();
+    let quiet = |under: &Path| Ok(reporting(under, &[]));
+    let history = script(&quiet);
+    let (merged, outcome, volatile) = incremental_by(
+        &tree,
+        &opts(),
+        &parent,
+        &root,
+        &env.tmp_dir().join("merged"),
+        &history,
+    )
+    .unwrap();
+    assert_eq!(volatile, 2 * DEPTH + 1);
+    assert_eq!(outcome.rescanned_dirs, u64::try_from(DEPTH + 1).unwrap());
+    let (_, fresh) = recent_chain(&env.tmp_dir().join("fresh"), "fresh", false);
+    assert_same(&merged, &fresh);
 }
 
 /// The checks of an incremental rescan of `parent` an hour after it, under
@@ -1454,6 +1872,60 @@ fn p5_core_12_a_replay_past_twice_the_saved_scans_duration_is_given_up() {
     assert!(plan(&parent, &checks_at(&parent, None), &slow, &*native).is_ok());
 }
 
+/// P5-SEC-11: under the cost rule the replays
+/// share one deadline at the cap too. A saved scan that took 20 s has 30 s
+/// of replays in all, twice its duration past the cap: the replay is given
+/// what is left of them, less than 30 s, and one that has not reached the
+/// history's end by then is given up for the walk (`replay_slower`).
+/// Before, a limit at the cap counted as no limit, and each entry point
+/// had 30 s of its own: 36.9 s at 17 points, 32 minutes at 64.
+#[test]
+fn p5_sec_11_the_cost_rules_limit_is_shared_at_its_cap() {
+    let env = TestEnv::new();
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+    tree(&root);
+    let started = settled_ns();
+    let (parent, _) = full_lasting(
+        &opts(),
+        &root,
+        &env.tmp_dir().join("index"),
+        "parent",
+        (started, started + 20_000_000_000),
+        "{}",
+    );
+    let costs = Some(Costs {
+        replay_floor: Duration::ZERO,
+        ..Costs::default()
+    });
+    let quiet = |under: &Path| Ok(reporting(under, &[]));
+    let native = provider(&opts()).unwrap();
+    let history = script(&quiet);
+    assert!(plan(&parent, &checks_at(&parent, costs), &history, &*native).is_ok());
+    let given = history.limit.get().unwrap();
+    assert!(
+        given < REPLAY_TIMEOUT && given > REPLAY_TIMEOUT - Duration::from_secs(1),
+        "what is left of the 30 s the replays share, not 30 s of its own: {given:?}"
+    );
+    // A history that takes 31 s on its own clock: past the time the replays
+    // share, so the walk is taken.
+    let slow = Script {
+        took: Duration::from_secs(31),
+        ..script(&quiet)
+    };
+    match plan(&parent, &checks_at(&parent, costs), &slow, &*native) {
+        Err(Stop::Fallback(Fallback::ReplaySlower, detail)) => assert_eq!(
+            detail,
+            "the FSEvents history did not reach its end within the 30.0 s a rescan's replays \
+             have in all, twice the saved scan's own duration and 30 s at most, past which the \
+             walk is taken"
+        ),
+        other => panic!("{other:?}"),
+    }
+    // `--incremental` gives each replay 30 s of its own.
+    assert!(plan(&parent, &checks_at(&parent, None), &history, &*native).is_ok());
+    assert_eq!(history.limit.get(), Some(REPLAY_TIMEOUT));
+}
+
 #[test]
 fn p5_core_12_the_envelope_lists_every_reason() {
     use crate::envelope::values;
@@ -1464,4 +1936,348 @@ fn p5_core_12_the_envelope_lists_every_reason() {
     // The release that first prints each later reason, as the schemas'
     // `x-since` says.
     assert_eq!(values::FALLBACK_REASONS_SINCE, [("replay_slower", "0.4")]);
+}
+
+/// A copy of the saved scan `saved` in a directory of its own under
+/// `case`, changed there by `change` and then by `remake` (a builder that
+/// rewrites the file's pages): an index is never edited in place.
+fn changed(
+    env: &TestEnv,
+    saved: &Index,
+    case: &str,
+    change: impl FnOnce(&rusqlite::Connection),
+    remake: impl FnOnce(&Path),
+) -> Index {
+    let dir = env.tmp_dir().join(case).join("scans");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(saved.file().file_name().unwrap());
+    fs::copy(saved.file(), &file).unwrap();
+    let db = rusqlite::Connection::open(&file).unwrap();
+    change(&db);
+    drop(db);
+    remake(&file);
+    Index::open(&file).unwrap()
+}
+
+/// The message of a rescan refused `index_corrupt`.
+fn refused(case: &str, rescan: Result<(Index, Merged), Stop>) -> String {
+    match rescan {
+        Err(Stop::Index(CoreError::IndexCorrupt { message, .. })) => message,
+        Err(other) => panic!("{case}: {other:?}"),
+        Ok(_) => panic!("{case}: answered"),
+    }
+}
+
+/// P5-SEC-11: an incremental rescan holds each name
+/// it reads of its parent to 1 KiB (`NAME_BYTES`), as the reader does, in
+/// each of its reads: a parent with a longer name in `dirs`, in
+/// `scan_errors`, or in `files`, recent (the volatile set reads it) or a
+/// day old (a graft carries it into the new scan), is refused
+/// `index_corrupt` at that row, the rescan falling back to nothing. A name
+/// of 1 KiB is read, and the rescan answers. Parents whose
+/// names share one overflow chain, in `scan_errors` or in `files`,
+/// have names far past 1 KiB: no shorter name
+/// overflows a page of a `dirs` or `files` row, so they are refused here.
+#[test]
+fn p5_sec_11_a_parent_name_past_1_kib_is_refused_in_each_read() {
+    let env = TestEnv::new();
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+    file(&root.join("root.txt"), 10);
+    file(&root.join("d/f"), 10);
+    let quiet = |under: &Path| Ok(reporting(under, &[]));
+    let history = script(&quiet);
+    // Dated now, every entry is in the volatile window; dated past it, none
+    // is, and `d` is grafted.
+    for (when, started) in [("recent", now_ns()), ("old", settled_ns())] {
+        let (saved, _) = full(
+            &root,
+            &env.tmp_dir().join(when).join("index"),
+            "parent",
+            started,
+            "{}",
+        );
+        let ids: Vec<(u32, Vec<u8>)> = saved
+            .db()
+            .prepare("SELECT id, name FROM dirs WHERE id > 0 UNION ALL SELECT id, name FROM files")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            ids,
+            [
+                (2, b"d".to_vec()),
+                (1, b"root.txt".to_vec()),
+                (3, b"f".to_vec())
+            ],
+            "the ids the cases name"
+        );
+        for (table, sql, reported) in [
+            (
+                "dirs",
+                "UPDATE dirs SET name = ?1 WHERE id = 2",
+                "dirs row 2: its name takes 1025 bytes, more than 1024",
+            ),
+            (
+                "scan_errors",
+                "INSERT INTO scan_errors VALUES (2, ?1, 13)",
+                "scan_errors: a name directory 2 listed takes 1025 bytes, more than 1024",
+            ),
+            (
+                "files",
+                "UPDATE files SET name = ?1 WHERE id = 3",
+                "files row 3: its name takes 1025 bytes, more than 1024",
+            ),
+        ] {
+            for length in [1024, 1025] {
+                let case = format!("{when}-{table}-{length}");
+                let parent = changed(
+                    &env,
+                    &saved,
+                    &case,
+                    |db| {
+                        db.execute(sql, [vec![b'n'; length]]).unwrap();
+                    },
+                    |_| {},
+                );
+                let rescan = incremental(
+                    &parent,
+                    &root,
+                    &env.tmp_dir().join(&case).join("merged"),
+                    &history,
+                );
+                if length == 1024 {
+                    let (merged, _) = rescan.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                    assert_eq!(merged.node(0).file_count, 2, "{case}");
+                } else {
+                    assert_eq!(refused(&case, rescan), reported, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// P5-SEC-11: every read of an incremental rescan
+/// that keeps its parent's rows counts them against the bytes the file
+/// holds (`Kept`), as `load_dirs` does, so a parent whose rows are met
+/// more often than the file holds them is refused `index_corrupt` by the
+/// read that meets them, the rescan falling back to nothing: its
+/// `scan_errors` (`Grafting::new`), its `files` rows dated now (the
+/// volatile set) or a day back (a graft). Each case's table is a b-tree
+/// whose pages lead back to one leaf (`page_loop`), read 501 times; its
+/// names, 900 bytes each, pass no other bound. An honest file holds each
+/// row once, and the rescan of the same parent unchanged answers.
+#[test]
+fn p5_sec_11_a_parent_whose_rows_repeat_is_refused_in_each_read() {
+    use crate::index::reader::tests::page_loop;
+    type Change<'a> = &'a dyn Fn(&rusqlite::Connection);
+    let env = TestEnv::new();
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+    file(&root.join("root.txt"), 10);
+    file(&root.join("d/f"), 10);
+    file(&root.join("d/g"), 10);
+    let quiet = |under: &Path| Ok(reporting(under, &[]));
+    let history = script(&quiet);
+    let long = |db: &rusqlite::Connection, table: &str| {
+        db.execute(
+            &format!(
+                "UPDATE {table} SET name = CAST(name || zeroblob(900 - length(name)) AS BLOB)"
+            ),
+            [],
+        )
+        .unwrap();
+    };
+    let errors = |db: &rusqlite::Connection| {
+        // A table with a rowid, which
+        // a loop of pages needs, its columns and key the writer's.
+        db.execute_batch(
+            "DROP TABLE scan_errors; \
+             CREATE TABLE scan_errors (dir_id INTEGER NOT NULL, name BLOB NOT NULL, \
+             errno INTEGER NOT NULL, PRIMARY KEY (dir_id, name));",
+        )
+        .unwrap();
+        for k in 0..3u8 {
+            db.execute(
+                "INSERT INTO scan_errors VALUES (2, ?1, 13)",
+                [vec![b'a' + k; 900]],
+            )
+            .unwrap();
+        }
+    };
+    for (when, started) in [("recent", now_ns()), ("old", settled_ns())] {
+        let (saved, _) = full(
+            &root,
+            &env.tmp_dir().join(when).join("index"),
+            "parent",
+            started,
+            "{}",
+        );
+        // Each case: its name, its change, the table looped, the read refusing.
+        let cases: [(&str, Change<'_>, &str, &str); 3] = [
+            (
+                "files",
+                &|db| long(db, "files"),
+                "files",
+                match when {
+                    "recent" => "the recent files and dirs",
+                    _ => "the grafted dirs and files",
+                },
+            ),
+            (
+                "errors",
+                &errors,
+                "scan_errors",
+                "shared_members and scan_errors",
+            ),
+            ("honest", &|db| long(db, "files"), "", ""),
+        ];
+        for (name, change, table, read) in cases {
+            let case = format!("{when}-{name}");
+            let parent = changed(&env, &saved, &case, change, |file| {
+                if !table.is_empty() {
+                    page_loop(file, table, 0);
+                }
+            });
+            let rescan = incremental(
+                &parent,
+                &root,
+                &env.tmp_dir().join(&case).join("merged"),
+                &history,
+            );
+            if table.is_empty() {
+                let (merged, _) = rescan.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                assert_eq!(merged.node(0).file_count, 3, "{case}");
+                continue;
+            }
+            assert_kept(&case, &refused(&case, rescan), read);
+        }
+    }
+}
+
+/// P5-SEC-11: the graft's reads of its parent's
+/// `dirs` count every row they keep (`SubtreeRows::dirs`), over every
+/// graft: a parent whose 80 sibling directories each claim the rest of
+/// the scan as their subtree (`last_id`) has each graft read the rows of
+/// the siblings after it, the square of their count, though `load_dirs`
+/// reads each row once, and is refused `index_corrupt`.
+#[test]
+fn p5_sec_11_grafts_whose_subtrees_overlap_are_refused() {
+    let env = TestEnv::new();
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+    file(&root.join("root.txt"), 10);
+    for k in 0..80 {
+        fs::create_dir_all(root.join(format!("s{k:02}{}", "x".repeat(240)))).unwrap();
+    }
+    let quiet = |under: &Path| Ok(reporting(under, &[]));
+    let history = script(&quiet);
+    let (saved, _) = full(
+        &root,
+        &env.tmp_dir().join("index"),
+        "parent",
+        settled_ns(),
+        "{}",
+    );
+    let (merged, _) = incremental(&saved, &root, &env.tmp_dir().join("sound"), &history).unwrap();
+    assert_eq!(merged.node(0).dir_count, 81);
+    let parent = changed(
+        &env,
+        &saved,
+        "overlap",
+        |db| {
+            db.execute_batch(
+                "UPDATE dirs SET last_id = (SELECT max(last_id) FROM dirs) WHERE id > 0",
+            )
+            .unwrap();
+        },
+        |_| {},
+    );
+    let rescan = incremental(
+        &parent,
+        &root,
+        &env.tmp_dir().join("overlap").join("merged"),
+        &history,
+    );
+    assert_kept(
+        "overlap",
+        &refused("overlap", rescan),
+        "the grafted dirs and files",
+    );
+}
+
+/// Asserts `message` is the refusal of a read that kept the rows of
+/// `read` past the bytes the file holds (`Kept`).
+fn assert_kept(case: &str, message: &str, read: &str) {
+    let held = message
+        .strip_prefix(&format!("the rows read of {read} take more than the "))
+        .and_then(|rest| rest.strip_suffix(" bytes the file holds"));
+    assert!(
+        held.is_some_and(|held| held.parse::<u64>().is_ok()),
+        "{case}: {message}"
+    );
+}
+
+/// P5-SEC-11: `above` holds every directory on the way down to
+/// each change, the root's included, however the paths share their
+/// directories and in whatever order the set yields them, though the climb from
+/// each stops at the first directory already there: a chain whose every
+/// level holds a change, a comb whose every level has one beside it, and
+/// paths that share nothing. And `above_saved` holds the same
+/// directories' ids for the volatile set's.
+#[test]
+fn p5_sec_11_above_holds_every_directory_on_the_way_down() {
+    use std::collections::HashSet;
+    let chain: Vec<Vec<u8>> = (1..=40)
+        .map(|depth| vec!["c"; depth].join("/").into_bytes())
+        .collect();
+    let comb: Vec<Vec<u8>> = chain
+        .iter()
+        .map(|rel| [rel.as_slice(), b"/x"].concat())
+        .collect();
+    let apart = vec![b"p/q".to_vec(), b"r".to_vec(), b"s/t/u".to_vec()];
+    for (shape, rels) in [("chain", chain), ("comb", comb), ("apart", apart)] {
+        let mut want: HashSet<Vec<u8>> = HashSet::from([Vec::new()]);
+        for rel in &rels {
+            for (at, _) in rel.iter().enumerate().filter(|&(_, &c)| c == b'/') {
+                want.insert(rel[..at].to_vec());
+            }
+        }
+        let rels: Vec<&[u8]> = rels.iter().map(Vec::as_slice).collect();
+        let saved = saved_of(&rels);
+        let id = |rel: &[u8]| saved.at(rel).unwrap().id;
+        let mut changes = Changes::default();
+        changes.changed.extend(rels.iter().map(|rel| rel.to_vec()));
+        changes.close(&saved);
+        assert_eq!(changes.above, want, "{shape}, changed");
+        // The volatile set climbs the same way by its ids.
+        let mut changes = Changes::default();
+        changes.volatile.extend(rels.iter().map(|rel| id(rel)));
+        changes.close(&saved);
+        let want: HashSet<u32> = want.iter().map(|rel| id(rel)).collect();
+        assert_eq!(changes.above_saved, want, "{shape}, volatile");
+        assert!(changes.above.is_empty(), "{shape}, volatile");
+    }
+}
+
+proptest::proptest! {
+    /// P5-SEC-11: a saved directory's path is its names joined
+    /// once, byte for byte as joining them one at a time gives it, for any
+    /// names a file holds: empty ones, `.`, `..`, slashes, and long ones.
+    #[test]
+    fn p5_sec_11_a_path_is_its_names_joined_once(
+        names in proptest::collection::vec(
+            proptest::prop_oneof![
+                proptest::strategy::Just(Vec::new()),
+                proptest::strategy::Just(b".".to_vec()),
+                proptest::strategy::Just(b"..".to_vec()),
+                proptest::strategy::Just(b"/".to_vec()),
+                proptest::collection::vec(proptest::num::u8::ANY, 1..300),
+            ],
+            0..40,
+        ),
+    ) {
+        let names: Vec<&[u8]> = names.iter().map(Vec::as_slice).collect();
+        let one_at_a_time = names.iter().fold(Vec::new(), |rel, name| super::join(&rel, name));
+        proptest::prop_assert_eq!(super::joined(&names), one_at_a_time);
+    }
 }

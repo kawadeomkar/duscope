@@ -437,6 +437,47 @@ fn p2_idx_03_prune_keeps_five_and_removes_a_stale_temp_file() {
     assert_eq!(again["entries"].as_array().unwrap().len(), 0);
 }
 
+/// A saved scan dated in the future is neither the latest nor
+/// kept by `--prune` as the newest or a young one: `top` reads the honest
+/// scan of the same path, and `--prune` removes the other, which it would
+/// otherwise keep for as long as its date lies ahead.
+#[test]
+fn p5_sec_11_a_scan_dated_in_the_future_is_neither_latest_nor_kept() {
+    let env = TestEnv::new();
+    let home = home(&env);
+    let home = home.to_str().unwrap();
+    let scanned = |at: &str| {
+        let out = ok(&run(
+            &env,
+            &["scan", home, "--save", "--json", "--test-now", at],
+        ));
+        out["scan"]["id"].as_str().unwrap().to_owned()
+    };
+    let honest = scanned("2030-01-01T00:00:00Z");
+    let ahead = scanned("2030-01-02T02:00:00Z");
+    let now = "2030-01-02T00:00:00Z";
+    let read = ok(&run(&env, &["top", home, "--json", "--test-now", now]));
+    assert_eq!(read["scan"]["id"], honest.as_str());
+    // Within the hour a clock may be ahead, it is the latest.
+    let read = ok(&run(
+        &env,
+        &["top", home, "--json", "--test-now", "2030-01-02T01:30:00Z"],
+    ));
+    assert_eq!(read["scan"]["id"], ahead.as_str());
+    let pruned = ok(&run(
+        &env,
+        &["scans", "--prune", "--json", "--test-now", now],
+    ));
+    let removed: Vec<&str> = pruned["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(removed, [ahead.as_str()]);
+    assert_eq!(saved(&env), [format!("{honest}.db")]);
+}
+
 #[test]
 fn p5_sec_01_prune_removes_only_spills_and_refuses_an_out_that_is_a_link() {
     let env = TestEnv::new();

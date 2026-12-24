@@ -14,7 +14,7 @@ use duscope_testkit::TestEnv;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsFd;
 
-use super::{CheckedDir, create_checked, hook, remove_dir_checked, unlink_checked};
+use super::{CheckedDir, create_checked, hook, remove_dir_checked, sync_checked, unlink_checked};
 use crate::RemoveError;
 
 /// `path`'s device and inode, as a plan records them.
@@ -418,6 +418,32 @@ fn p5_sec_01_a_file_is_created_through_the_directory_opened_never_a_link_swapped
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{name:?}");
     }
     assert!(fs::symlink_metadata(outside.join("x.json")).is_err());
+}
+
+/// A saved scan's file is read and written through the descriptor it was
+/// created with, which on macOS `SQLite` opens by its name.
+#[test]
+fn p5_sec_11_a_file_created_is_read_through_the_descriptor_it_was_created_with() {
+    use std::os::unix::fs::FileExt;
+    let env = TestEnv::new();
+    let dir = CheckedDir::open(&tree(&env).join("item")).unwrap();
+    let made = create_checked(&dir, OsStr::new("made.db")).unwrap();
+    made.write_all_at(b"scan", 0).unwrap();
+    let mut read = [0; 4];
+    made.read_exact_at(&mut read, 0).unwrap();
+    assert_eq!(&read, b"scan");
+}
+
+#[test]
+fn p5_sec_11_a_directory_is_synced_through_its_descriptor_not_what_its_path_holds() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    let item = root.join("item");
+    let dir = CheckedDir::open(&item).unwrap();
+    sync_checked(&dir).unwrap();
+    // Nothing is at its path: an open of that would fail.
+    fs::rename(&item, root.join("item.away")).unwrap();
+    sync_checked(&dir).unwrap();
 }
 
 #[cfg(target_os = "linux")]

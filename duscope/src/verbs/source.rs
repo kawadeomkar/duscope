@@ -437,6 +437,7 @@ impl Source {
                 Some(message) => Err(core_failure(CoreError::IndexCorrupt {
                     file: index.file().display().to_string(),
                     message,
+                    budget_cut: index.budget_cut(),
                 })),
                 None => Ok(()),
             },
@@ -954,9 +955,18 @@ pub fn core_failure(error: CoreError) -> Failure {
             Failure::new(Exit::Runtime, "attrs_not_collected", error.to_string())
                 .hint("Rerun the command with --attrs full")
         }
-        CoreError::IndexCorrupt { .. } => {
-            Failure::new(Exit::Index, "index_corrupt", error.to_string())
-                .hint("Run duscope scan --save to measure the tree again")
+        CoreError::IndexCorrupt { budget_cut, .. } => {
+            // A file that claims pages it does not hold is sparse or
+            // planted: no rerun reads it. A filesystem that has not yet
+            // counted a file saved a moment ago is the second, rarer case.
+            let hint = if budget_cut {
+                "Remove the file, which claims pages it does not hold as a sparse or planted \
+                 file does, and run duscope scan --save to measure the tree again; if it was \
+                 saved seconds ago, rerun the command once the filesystem has counted its blocks"
+            } else {
+                "Run duscope scan --save to measure the tree again"
+            };
+            Failure::new(Exit::Index, "index_corrupt", error.to_string()).hint(hint)
         }
         CoreError::IndexVersion { .. } => {
             Failure::new(Exit::Index, "index_version_mismatch", error.to_string())
@@ -1135,5 +1145,40 @@ mod tests {
         let cycle = [("/", 1, true), ("/home/u/loop", 1, false)];
         assert_eq!(within(&cycle, "/var", 1), ["/"]);
         assert_eq!(within(&cycle, "/home/u", 1), ["/", "/home/u/loop"]);
+    }
+
+    /// Where the file claims pages it does not hold (the error's typed
+    /// fact, never its words), the hint names a sparse or planted file
+    /// first and a rerun second; for any other damage, and for the ceiling
+    /// no scan comes near, it says to scan again, whatever the message
+    /// says: a message holds the file's path and text of the file's.
+    #[test]
+    fn p5_sec_11_a_budget_cut_by_the_blocks_on_disk_hints_a_planted_file() {
+        let hint = |message: &str, budget_cut: bool| {
+            super::core_failure(duscope_core::CoreError::IndexCorrupt {
+                file: "s.db".to_owned(),
+                message: message.to_owned(),
+                budget_cut,
+            })
+            .hint
+            .unwrap()
+        };
+        let cut = "a read ran past 1048576 steps, more than a file holding 8 pages needs: it \
+                   claims 909 pages, but its blocks on disk and the data it holds give 8";
+        let planted = hint(cut, true);
+        assert!(
+            planted.starts_with("Remove the file, which claims pages"),
+            "{planted}"
+        );
+        assert!(
+            planted.contains("rerun the command once the filesystem"),
+            "{planted}"
+        );
+        let scan = "Run duscope scan --save to measure the tree again";
+        assert_eq!(hint(cut, false), scan);
+        assert_eq!(hint("database disk image is malformed", false), scan);
+        let ceiling =
+            "a read ran past 34359738368 steps, the most a read may take, whatever the file";
+        assert_eq!(hint(ceiling, false), scan);
     }
 }

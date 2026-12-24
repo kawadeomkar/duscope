@@ -21,6 +21,7 @@ use std::path::Path;
 
 use crate::CoreError;
 use crate::envelope::{ByTypeEntry, Example, name_fields, path_fields};
+use crate::index::reader::name_fits;
 use crate::index::writer::LATER_LINK;
 use crate::rules::{Class, Classes, ext};
 
@@ -458,6 +459,7 @@ fn from_index(view: &(impl TreeView + ?Sized), q: &ByTypeQuery<'_>) -> Option<Ve
         saved.record(&CoreError::IndexCorrupt {
             file: saved.file().display().to_string(),
             message: e.to_string(),
+            budget_cut: false,
         });
         None
     })
@@ -646,7 +648,8 @@ fn rule_ranges(
     let mut rows = stmt.query([base, base.saturating_add(view_last)])?;
     let mut inside: Option<u32> = None;
     while let Some(row) = rows.next()? {
-        let id = row.get::<_, u32>(0)?.saturating_sub(base);
+        let row_id = row.get::<_, u32>(0)?;
+        let id = row_id.saturating_sub(base);
         let last = row.get::<_, u32>(1)?.saturating_sub(base);
         while open.last().is_some_and(|&l| id > l) {
             open.pop();
@@ -665,7 +668,9 @@ fn rule_ranges(
         if id == 0 {
             name.extend_from_slice(&view.name(0));
         } else {
-            name.extend_from_slice(row.get_ref(2)?.as_bytes()?);
+            let bytes = row.get_ref(2)?.as_bytes()?;
+            name_fits("dirs", row_id, bytes)?;
+            name.extend_from_slice(bytes);
         }
         open.push(last);
         if inside.is_none()

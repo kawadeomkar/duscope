@@ -353,8 +353,9 @@ stays 0; bits 7 to 11, 13 and 14 are set on directories only, and bit 12 on file
 
 A reader opens every minor version of its major and ignores the columns,
 tables, `scan_meta` keys and flag bits it does not know: it reads `flags`
-through masks of the bits it knows. A minor version only adds nullable columns,
-tables, keys or flag bits, and each addition takes one; adding or dropping a
+through masks of the bits it knows. A minor version only adds plain nullable
+columns (without a default, not generated, in no key), tables, keys or flag
+bits, and each addition takes one; adding or dropping a
 secondary index changes no version. A change to what an existing column means
 is a new major version. A reader refuses a file of any other major, older or
 newer, and an `index_version` that is not `major.minor`, before it reads the
@@ -363,9 +364,16 @@ other tables: `index_version_mismatch`, exit 5, with a hint to scan again.
 A reader relies on no secondary index. duscope names `files_allocated`
 (`INDEXED BY`, for `top --files`, `stale` and `by-type`'s examples) only when
 the file has a usable one: an index of that name on `files`, neither partial nor
-unique, whose first key is `allocated`, in either direction. Otherwise it reads
-the tables, and it names no other index, so a file without one answers every
-query alike, only more slowly.
+unique, whose first key is `allocated`, in either direction. It names
+`dirs_parent_name` (`INDEXED BY`, for a directory's subdirectories and a name
+in a directory) only when SQLite plans a search of `dirs` through it on
+`parent_id`. Otherwise it reads the tables: a directory's subdirectories from
+sibling to sibling (the first after its own files, each next after the last id
+of the one before), never by reading the rest of `dirs` again for each
+directory. A file without either answers every query alike, only more slowly.
+A file never carries SQLite's statistics (`sqlite_stat1` and the others, which
+only `ANALYZE` writes): they would move the planner off an index, and a file
+with them is refused.
 
 ## What duscope opens
 
@@ -375,16 +383,80 @@ else is refused before the file is opened (`untrusted_index`, exit 1).
 
 duscope opens every index file the same way, trusted or not ([SECURITY.md](../SECURITY.md)):
 
+- **Once, and only a regular file.** A FIFO, a device or a symbolic link at
+  the path is refused unopened; the file is opened without waiting and
+  checked again once open, and its budget below is drawn from that open
+  file. duscope waits 10 s at most for SQLite's open of it. On macOS SQLite
+  reads that same open file (`/dev/fd/N`) whatever the path names by then,
+  or the file is refused; on Linux it opens the path, its directory made
+  canonical, and refuses a symbolic link at any component of it. A link
+  refused is one there when duscope or SQLite looks: someone who can write in
+  the index directory, or in a directory above it, can swap `scans` or that
+  directory for a link after the look, and the scan the link leads to is
+  then read, under the same checks. Keep the index directory private (0700,
+  as duscope makes it).
+- **Checked on every connection.** Each connection to the file, `query
+  --sql`'s sandbox included, has its schema, its tables' layout and its page
+  size checked before its first statement, and reads that schema for as
+  long as it is open.
 - **Read-only and immutable.** Defensive mode is on and the schema is
-  untrusted.
+  untrusted. SQLite's heap is held to 256 MiB in the process: a read that
+  needs more, as one that meets an index key overflowing into hundreds of
+  megabytes would, fails `index_corrupt`.
 - **Switched off.** Views, triggers and attached databases. A view is never
   read, even one named as a table, and no trigger fires.
 - **Limits.** No statement, the schema's own included, may be longer than
-  64 KiB, and no string or BLOB longer than 1 MB. (`query --sql` runs its
-  statement in a sandbox, a connection of its own with limits of its own.)
+  4 KiB, and no string or BLOB longer than 4 KiB, the root's path, but a
+  value of `scan_meta` or `scan_volumes`, which may be 1 MB. A name below
+  the root (`dirs`, `files`, `scan_errors`) may be at most 1 KiB, and a
+  verb that reads a longer one fails `index_corrupt` (`explain` aside). The
+  pages may be no smaller than 4,096 bytes, the size duscope writes.
+  `scan_meta` may have at most 64 rows, and 2 MiB of keys and values. The
+  names of the 256 entries of each block of ids (0 to 255, 256 to 511, and
+  so on) may take at most 4 MiB. A read of every row of a table
+  (`scan_volumes`, `scan_errors`, and `rescan`'s reads of the scan it starts
+  from: `dirs`, `scan_volumes`, `scan_errors`, `shared_members`, the entries
+  it takes as changed lately, and the directories and files it carries
+  over) may give no more bytes of names and text values, with 8 for each
+  row, than the file holds. An incremental `rescan` (macOS) holds the
+  directories it reads again for an entry changed lately, or where the scan
+  entered another volume, by their ids, not their paths, and replays the
+  history of a volume at 64 places where the scan entered it at most, 256 in
+  all. (`query --sql` runs its statement in a sandbox, a connection of its
+  own, checked as every connection is, with limits of its own.)
+  Every read stops after 65,536 steps for each page the file holds, at
+  least 1,048,576 and at most 2^35, failing `index_corrupt`: an honest file
+  never comes near it, while one whose pages lead back to one another
+  fails. The pages a file holds are its page count, but where its blocks
+  on disk (`st_blocks`) hold fewer than an eighth of them, the data it
+  holds are asked (`lseek`'s `SEEK_DATA` and `SEEK_HOLE`): a file whose data
+  fill fewer than half the pages it claims is refused as it opens, and one
+  whose data fill more is read with the larger of 8 for each page the
+  blocks hold and the pages its data fill. A file whose blocks hold an
+  eighth of its claim or more is read with its claim, up to 8 times the
+  pages its blocks hold. So a file claiming a length it does not hold (a
+  sparse file, whose holes hold no data) earns nothing by it, while an honest
+  file, data from end to end, keeps its budget on a filesystem that compresses
+  it or has not yet counted its blocks (OpenZFS, seconds after a save). Where
+  the filesystem does not say where the data lie (an NFSv3 client; OpenZFS for
+  a file whose writes have not synced), a file keeps its claim, and the
+  ceiling and the heap limit alone hold a crafted one. A refusal at open, and
+  one where the budget was cut, say what the file claims and what it holds.
+- **The shape.** Each table of this document that a file has must have the
+  columns listed for it, of the type and nullability listed, none with a
+  default and none generated, and the primary key the writer declares
+  (`schema.sql`): `id` is the `INTEGER PRIMARY KEY`, the rowid, of `dirs`,
+  `files` and `shared_members`. A column a file adds must be plain and
+  nullable: without a default, not generated, in no key. duscope takes each
+  table's shape from SQLite's own reading of its statement (`PRAGMA
+  table_xinfo`), before it reads a row.
 - **Refused files.** A file is refused, with exit 5, when:
   - its schema has a virtual table, or more than 256 objects (tables, indexes,
-    views and triggers together): `index_corrupt`;
+    views and triggers together), or a row SQLite does not write: a type other
+    than `table`, `index`, `view` or `trigger`, byte for byte, or a name with
+    a NUL, or a table of SQLite's statistics (`sqlite_stat1`, `sqlite_stat4`,
+    any name that starts `sqlite_stat`): `index_corrupt`;
+  - a table departs from its shape: `index_corrupt`;
   - `scan_id` is not 12 lowercase hex digits, or `tool_version` is not a
     version: `index_corrupt`;
   - its major `index_version` is another: `index_version_mismatch`.
@@ -400,6 +472,9 @@ duscope opens every index file the same way, trusted or not ([SECURITY.md](../SE
   that no row holds, fails `index_corrupt`, exit 5; a verb that does not may
   answer from the rows it read, with no warning. `scans --check` reads every
   row.
+
+A scan whose `started_at` or `finished_at` lies more than an hour after now
+is never taken as the latest scan of a path, and `scans --prune` removes it.
 
 A program that writes index files for duscope to read keeps within these.
 

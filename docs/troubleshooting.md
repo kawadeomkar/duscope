@@ -422,6 +422,20 @@ before it compares the tree ([`index_stale`](#index_stale)). When duscope looks
 for the newest saved scan it passes over a file it cannot open, and
 `duscope scans` names such a file on stderr.
 
+A saved scan is opened once and only as a regular file: a FIFO, a device or a
+symbolic link in its place is refused unopened (`it is not a saved scan's
+file`), and a file SQLite takes more than 10 s to open is refused too (`it
+could not be opened in time`). On macOS a file the system does not name by
+its descriptor is refused (`the system did not name the file it checked`).
+On Linux, while 1,024 earlier opens still wait on FIFOs put in place of saved
+scans, every open is refused at once (`an earlier open of a saved scan is
+still waiting`) until they end or the process restarts; such a scan is passed
+over as above, so a verb not given `--scan` may scan the tree or answer
+[`scan_not_found`](#scan_not_found), and the MCP server's tools answer
+`scan_not_found`, for a scan named by its id too. A read that needs more
+than the 256 MiB of memory SQLite is held to fails, saying so; no read of an
+honest scan comes near it.
+
 The list verbs, `scan --reuse` and `diff` under `--format ndjson` or `--plain`
 write each row as they read it. A read that fails after the first rows ends
 them there: the rows written before it are whole, and none is written from the
@@ -429,6 +443,20 @@ failed read or after it. `ndjson` then has no `end` line, and the error
 envelope follows on stdout in its place; `--plain` has no trailer, so the
 output ends with the last row read, the error is on stderr, and exit 5 is the
 only sign ([limits.md](limits.md#a-stream-cut-short-has-no-end-line)).
+
+Each read of the file stops after a number of steps drawn from the pages it
+holds on disk ([index-format.md](index-format.md#what-duscope-opens)). A file
+whose blocks on disk hold fewer than an eighth of the pages it claims, and
+whose data fill fewer than half of them, is refused as it opens (the message
+says `it claims N pages ..., but the data it holds fill M`), and
+a read of one that holds fewer than it claims stops at the pages it holds
+(`it claims N pages, but its blocks on disk and the data it holds give M`).
+Every page of a saved scan is written, so such a file
+is sparse or planted, and the hint says to remove it and scan again. Its
+second clause is for the rare filesystem that has not yet counted the blocks
+of a file saved seconds ago and does not tell where its data lie: run the
+command again once it has; a file that fails the same way after that is not
+a scan duscope wrote.
 
 What to do: remove the file (`scans/<id>.db` in the index directory) and scan
 the tree again, `duscope scan --save PATH`.

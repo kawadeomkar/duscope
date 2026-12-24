@@ -54,11 +54,14 @@ create: DirBuilder::new, File::open, OpenOptions::new, fs::hard_link, fs::remove
   made 0700, 40 bytes read from /dev/urandom, the key written to a staged name
   with O_CREAT|O_EXCL and mode 0600 whatever the umask, linked into place (a key
   already there wins) and the staged name removed. No client path reaches it.
-open: .metadata(), File::open, fs::symlink_metadata x2
-  handle.key in the index directory: an lstat first (refused unless a regular
-  file of this user's with no group or other bits), then opened and the opened
-  file's (dev, ino) compared with the lstat's, so neither a link nor a file
-  swapped in is read; 32 bytes and no more.
+open: fs::symlink_metadata x2
+  handle.key in the index directory: an lstat, whose answer read checks.
+read: .metadata()
+  The same file, refused unless the lstat found a regular file of this user's
+  with no group or other bits; then opened with duscope_walk::open_regular (a
+  regular file alone, without waiting on a FIFO) and the opened file's (dev,
+  ino) compared with the lstat's, so neither a link nor a file swapped in is
+  read; 32 bytes and one more, to tell the file ends there, never the rest.
 
 ## crates/duscope-core/src/index.rs
 
@@ -72,13 +75,29 @@ scans_dir: fs::symlink_metadata
 
 ## crates/duscope-core/src/index/reader.rs
 
-open: Connection::open_with_flags
-  Every index file read: from the index directory (query/resolve.rs
-  index_files: regular files named <id>.db), or a file --scan names that
-  resolves inside it or that --trust names (query/resolve.rs trusted); never a
-  client's path. Read-only and immutable, defensive, views and triggers off,
-  the schema untrusted, limits lowered, and the schema and version checked
-  before any row is read (SECURITY.md, Index files).
+blocks: .metadata()
+  fstat of the index file install has opened: the blocks it holds on disk,
+  which bound its read budget. Reads no contents.
+connect: Connection::open_with_flags
+  Every index file read (Index::open): from the index directory
+  (query/resolve.rs index_files: regular files named <id>.db), or a file --scan
+  names that resolves inside it or that --trust names (query/resolve.rs
+  trusted); never a client's path. Opened first by duscope_walk::open_regular
+  (a regular file, without waiting), then by SQLite on a thread under the
+  open's 10-second deadline: on macOS by the checked descriptor's /dev/fd/N,
+  the file refused where that name fails; elsewhere by the same path, its
+  directory made canonical (sqlite_name), with SQLITE_OPEN_NOFOLLOW refusing a
+  link at any component. Read-only and immutable, defensive, views and
+  triggers off, the schema untrusted, limits lowered, SQLite's heap held to 256
+  MiB, and the schema, layout and page size checked on every connection before
+  its first statement (SECURITY.md, Index files).
+
+sqlite_name: fs::canonicalize
+  The directory of a saved scan's path connect is handed where the platform
+  names no descriptor (Linux): the path Index::open was given (see connect),
+  resolved so that SQLite, which refuses a link at any component, opens an
+  index directory reached through one. Reads no contents; the file's own name
+  is joined after it unresolved, so a link there is refused.
 
 ## crates/duscope-core/src/index/scanid.rs
 
@@ -87,22 +106,41 @@ random_bytes: File::open
 
 ## crates/duscope-core/src/index/writer.rs
 
-build: Connection::open, File::open, OpenOptions::new
-  The temporary index file scans/<id>.db.tmp-<pid> in the index directory:
-  created empty with O_CREAT|O_EXCL and mode 0600 (no link followed, whatever
-  the umask), filled by SQLite, then synced. The scan id names it; no client
-  path reaches it.
 kill_before_rename: Command::new
   Debug builds only (DUSCOPE_TEST_KILL_BEFORE_RENAME, a test's knob): kill(1),
   found through PATH, given -KILL and this process's own id. No path from a
   person, an agent or the tree reaches it.
-write_file_until: fs::remove_file
-  That temporary file, removed before a second build with the sort in memory.
-write_in: DirBuilder::new, File::open, fs::remove_file, fs::rename
+names: .metadata(), fs::symlink_metadata
+  The temporary file's path and the file create_empty made: an lstat of the
+  path and an fstat of the file, compared by device and inode, so a link at the
+  name is never followed. Reads no contents.
+open: Connection::open_with_flags_and_vfs
+  The temporary file create_empty made (through duscope_walk's CheckedDir of
+  `scans` and create_checked: O_CREAT|O_EXCL, mode 0600, no link followed at
+  `scans`, above it or at the name): on macOS by its descriptor's /dev/fd/N
+  (duscope_walk::descriptor_path), so nothing at its path is opened; on Linux by
+  its path under the index directory made canonical (write_between), under the
+  readers' 10-second deadline, the path looked at again before a statement runs
+  (connect_path). Read and write without SQLITE_OPEN_CREATE, so a file gone
+  from the path is not made again, and with SQLITE_OPEN_NOFOLLOW, so a symbolic
+  link at the file's name or at `scans` is refused, not written through. What
+  passes on Linux: SECURITY.md, Index files. The scan id names the file; no
+  client path reaches it.
+remove_own: .metadata()
+  fstat of the file create_empty made, a failed or stopped save's temporary
+  file, whose device and inode duscope_walk::unlink_checked must find at the
+  name, read through the descriptor of the `scans` it was created in, before
+  it removes it there: never a link or another's file put in its place, and
+  never through a link put at `scans`. Reads no contents.
+write_between: .metadata(), DirBuilder::new, fs::canonicalize, fs::rename
   The index directory's `scans`, once index.rs scans_dir has refused one that
-  is a symbolic link, made 0700 with each directory above it that is missing; the temporary file renamed to <id>.db, so a snapshot appears whole
-  or not at all, and the directory synced; on a failure the temporary file is
-  removed.
+  is a symbolic link, made 0700 with each directory above it that is missing;
+  the index directory then made canonical, `scans` and the file's name joined
+  after it unresolved, for every path of the save; the file create_empty made
+  fstat'd, and the save refused unless that file holds the scan and is still
+  at the name (names); the temporary file renamed to <id>.db, so a snapshot
+  appears whole or not at all, and the directory synced through the descriptor
+  it was opened on, never by its path (duscope_walk::sync_checked).
 
 ## crates/duscope-core/src/interchange/import/ncdu.rs
 
@@ -133,13 +171,6 @@ warn_if_open: .metadata(), fs::metadata, fs::read_dir
   The index directory, its `scans` unless index.rs scans_dir refuses it, and
   the index files in it: stat'ed for owner and mode, to warn when they are not
   this user's alone. Nothing read or changed.
-
-## crates/duscope-core/src/query/sql.rs
-
-sandbox: Connection::open_with_flags
-  The file of an index Index::open has already opened and checked, opened again
-  for query --sql: read-only and immutable, defensive, under the sandbox's
-  authorizer, limits and deadline (SECURITY.md, SQL).
 
 ## crates/duscope-core/src/rescan/incremental.rs
 
@@ -313,8 +344,26 @@ full_disk_access_missing: fs::read_dir
 
 ## crates/duscope-walk/src/platform/mod.rs
 
+open_regular: .metadata(), File::open
+  The other platforms' open of a saved scan's file (posix/data.rs open_regular
+  on Linux and macOS): opened to read, its type checked through the descriptor.
+  Reads no contents.
 other_device: fs::metadata
   The directory above an item clean plans (macOS): a stat for its device.
+
+## crates/duscope-walk/src/platform/posix/data.rs
+
+descriptor_path: .metadata(), fs::symlink_metadata
+  /dev/fd/N on macOS, N the descriptor open_regular returned for a saved scan:
+  an lstat of fdesc's node and an fstat of the descriptor, to check that the
+  name reports the same file (its type and inode) before SQLite is handed it;
+  a name that fails refuses the file. Reads no contents.
+open_checked: .metadata(), OpenOptions::new, fs::symlink_metadata
+  Each saved scan's file Index::open reads (index/reader.rs connect says
+  which): an lstat, then an open O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_NOCTTY and an
+  fstat of the descriptor, so a FIFO, a device or a symbolic link is refused,
+  the first unopened, and nothing waits. Reads no contents here; the
+  descriptor is SQLite's file on macOS and the read budget's source.
 
 ## crates/duscope-walk/src/platform/posix/mod.rs
 
@@ -341,8 +390,10 @@ open_with: libc::openat
   followed links opens the pieces of a long path without O_NOFOLLOW, as that
   scan read them. unlink.rs CheckedDir::open's way from `/`, O_NOFOLLOW each
   component, to the directory clean removes from, to the index directory's
-  `scans` and `out` scans --prune removes from, and to the `out` a spill is
-  written into.
+  `scans` and `out` scans --prune removes from, to the `out` a spill is
+  written into, and to the `scans` a save writes into, opened again as `.` from
+  its own descriptor to be synced (sync_checked); and the `out` a spill gives
+  its mode, by its path (duscope_walk::open_directory).
 read_regular: .metadata(), OpenOptions::new, fs::metadata, fs::symlink_metadata
   explain's reads of git's files (DEV-154), and the files a scan's options name
   (--exclude-from, --ignore-from, [caches] extra: a person's, or on rescan the
@@ -383,9 +434,11 @@ create_in: libc::openat
   A new file in a directory open on a descriptor, O_CREAT|O_EXCL, so nothing at
   the name, a link included, is opened: the .trashinfo file of a move to a
   Linux Trash, in its `info` directory (create_at); and through
-  duscope_walk::create_checked, mode 0600, each spill (duscope/src/out/spill.rs
-  write_in) in the index directory's `out`, opened from `/` without following a
-  link (CheckedDir::open), its name checked to be one name in it.
+  duscope_walk::create_checked, mode 0600, to read and write, each scan being
+  saved (crates/duscope-core/src/index/writer.rs create_empty) in the index
+  directory's `scans`, and each spill (duscope/src/out/spill.rs write_in) in its
+  `out`, both opened from `/` without following a link (CheckedDir::open), the
+  name checked to be one name there.
 make_dir_at: libc::mkdirat
   A Trash's `files` and `info`, made 0700 through the Trash's descriptor and
   opened O_NOFOLLOW.
@@ -443,11 +496,12 @@ sink: File::create
 
 ## duscope/src/out/spill.rs
 
-owners_alone: .metadata(), File::open
+owners_alone: .metadata()
   The index directory's `out`, once an lstat shows a directory of this user's:
-  opened, its (dev, ino) compared with the lstat's, and given 0700 through the
-  descriptor (fchmod), so a link swapped in is never followed to change what
-  it leads to. Nothing read.
+  opened with duscope_walk::open_directory (a directory alone, without following
+  a link or waiting on a FIFO), its (dev, ino) compared with the lstat's, and
+  given 0700 through the descriptor (fchmod), so a link swapped in is never
+  followed to change what it leads to. Nothing read.
 open_out: DirBuilder::new, fs::canonicalize, fs::symlink_metadata
   The index directory's `out`, and the index directory when a spill makes it:
   made 0700; an lstat refuses an `out` that is a symbolic link, before

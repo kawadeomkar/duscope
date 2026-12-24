@@ -1,13 +1,21 @@
 //! The bulk writer: a scan's index, written once, after the scan.
 //!
 //! The file is built as `scans/<id>.db.tmp-<pid>` beside its final name, with
-//! no journal and no syncing while it is written: the tables, then every row
-//! in one transaction of prepared inserts, then the indexes, which cost less
-//! built once than kept up to date row by row. The file is then synced and
-//! renamed into place, so a crash or a kill leaves no `<id>.db`, only a
-//! temporary file `scans --prune` removes. The rows come from the arena and
-//! its roll-up, which numbered the entries and charged the hard links and
-//! clones (DEV-36).
+//! no journal and no syncing while it is written. duscope creates it empty,
+//! mode 0600, where no file was (`O_EXCL`), through `scans` opened without
+//! following a link, and removes it the same way. `SQLite` opens that file:
+//! by its descriptor on macOS, whatever is at its name by then; on Linux,
+//! which has no such name for it, by its path, with every link refused and
+//! the name looked at again before anything is written (`connect`). Just
+//! before the rename the name must still hold that file. What someone who can
+//! write in the index directory can still do to a save, SECURITY.md says
+//! (Index files). The file holds the tables, then every row in one
+//! transaction of prepared inserts, then the indexes, which cost less built
+//! once than kept up to date row by row. The file is then synced and renamed
+//! into place, so a crash or a kill leaves no `<id>.db`, only a temporary
+//! file `scans --prune` removes. The rows come from the arena and its
+//! roll-up, which numbered the entries and charged the hard links and clones
+//! (DEV-36).
 //!
 //! A write can be stopped ([`IndexWriter::write_until`]): Ctrl-C, or an MCP
 //! tool call cancelled or past its deadline, sets the flag the scan's walk
@@ -29,17 +37,19 @@
 //! unusable, so the second build starts over.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
 use std::fmt::Display;
-use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::fs::{self, DirBuilder, File};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use duscope_walk::{Attrs, Boundary, DirId, FullAttrs, Skip};
-use rusqlite::{Connection, ErrorCode, Statement, Transaction, params};
+use duscope_walk::{Attrs, Boundary, CheckedDir, DirId, FullAttrs, Skip};
+use rusqlite::{Connection, ErrorCode, OpenFlags, Statement, Transaction, params};
 
+use super::reader::{self, OPEN_DEADLINE};
 use super::scanid::ScanId;
 use super::schema_parts;
 use crate::CoreError;
@@ -131,6 +141,22 @@ pub struct ScanMeta {
     pub tool_version: String,
 }
 
+/// How far past now a saved scan's times may lie, Unix nanoseconds: an
+/// hour, for a clock a little ahead on the machine that wrote it.
+pub const CLOCK_SKEW_NS: i64 = 3_600 * 1_000_000_000;
+
+impl ScanMeta {
+    /// Whether the scan is dated in the future: its start or its end past
+    /// `now` by more than [`CLOCK_SKEW_NS`]. No clock that runs forward
+    /// wrote such a file, and its date would make it the newest scan of
+    /// its root, and too young to prune, for as long as the date lies
+    /// ahead: such a scan is never the latest, and is pruned.
+    pub fn in_the_future(&self, now: i64) -> bool {
+        let ahead = now.saturating_add(CLOCK_SKEW_NS);
+        self.started_at > ahead || self.finished_at > ahead
+    }
+}
+
 /// The index file of scan `id` under the index directory `dir`.
 pub fn index_path(dir: &Path, id: &ScanId) -> PathBuf {
     dir.join("scans").join(format!("{id}.db"))
@@ -187,6 +213,29 @@ fn write_in(
     stop: &Arc<AtomicBool>,
     create_indexes: &dyn Fn(&Connection, &str) -> rusqlite::Result<()>,
 ) -> Result<ScanId, CoreError> {
+    write_between(arena, rollup, meta, dir, stop, create_indexes, &|_, _| ())
+}
+
+/// Where in a save [`write_between`] runs its seam.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// The temporary file is created, and `SQLite` has not opened it.
+    Created,
+    /// The file is renamed into place, and `scans` is not synced.
+    Renamed,
+}
+
+/// [`write_in`], `between` run at each [`Step`] with the temporary file's
+/// path: a test's swap of what the save's paths name.
+fn write_between(
+    arena: &Arena,
+    rollup: &RollUp,
+    meta: &ScanMeta,
+    dir: &Path,
+    stop: &Arc<AtomicBool>,
+    create_indexes: &dyn Fn(&Connection, &str) -> rusqlite::Result<()>,
+    between: &dyn Fn(Step, &Path),
+) -> Result<ScanId, CoreError> {
     let stopped = || stop.load(Ordering::Relaxed);
     if stopped() {
         return Err(CoreError::IndexWriteStopped);
@@ -210,27 +259,100 @@ fn write_in(
         .mode(0o700)
         .create(&scans)
         .map_err(|e| fail(&e))?;
-    let tmp = scans.join(format!("{}.db.tmp-{}", meta.scan_id, std::process::id()));
-    let written = write_file_until(arena, rollup, meta, &tmp, stop, create_indexes)
+    // Every path of the save from here on is under the index directory made
+    // canonical, `scans` and the file's name joined after it unresolved: an
+    // index directory reached through a link (`--index-dir`, a cache
+    // directory behind one, `/tmp` on macOS) still saves, while a link at any
+    // component is refused, `scans` swapped for one since `scans_dir` looked
+    // included: by `CheckedDir::open`, and by `SQLite` where it is handed the
+    // path ([`connect_path`]).
+    let scans = fs::canonicalize(dir).map_err(|e| fail(&e))?.join("scans");
+    let name = format!("{}.db.tmp-{}", meta.scan_id, std::process::id());
+    let tmp = scans.join(&name);
+    // `scans` opened once, from `/` one component at a time without
+    // following a link: the file is created, and removed after a failure,
+    // through it, and the rename synced, never through what was put at
+    // `scans` or above it since.
+    let folder = CheckedDir::open(&scans).map_err(|e| fail(&e))?;
+    let made = create_empty(&folder, &name).map_err(|e| fail(&e))?;
+    between(Step::Created, &tmp);
+    let written = write_file_until(arena, rollup, meta, &tmp, &made, stop, create_indexes)
         .map_err(|e| fail(&e))
         .and_then(|()| {
             kill_before_rename();
             if stopped() {
                 return Err(CoreError::IndexWriteStopped);
             }
-            fs::rename(&tmp, &path).map_err(|e| fail(&e))?;
-            // The rename itself is durable once the directory is synced.
-            File::open(&scans)
-                .and_then(|d| d.sync_all())
-                .map_err(|e| CoreError::IndexWrite {
-                    file: path.display().to_string(),
-                    message: e.to_string(),
-                })
+            // The scan is in the file duscope created, and that file is
+            // still at the name the rename moves: else another put a file
+            // or a link there, or at `scans`, and that is not saved. One
+            // put there between this look and the rename is, as one put at
+            // the scan's name after it would be.
+            if !names(&tmp, &made) || made.metadata().map_or(true, |m| m.len() == 0) {
+                return Err(fail(&replaced(&tmp)));
+            }
+            fs::rename(&tmp, scans.join(format!("{}.db", meta.scan_id))).map_err(|e| fail(&e))?;
+            between(Step::Renamed, &tmp);
+            // The rename itself is durable once the directory is synced:
+            // through the `scans` opened above, as a FIFO put at its path
+            // would hold an open of that.
+            duscope_walk::sync_checked(&folder).map_err(|e| CoreError::IndexWrite {
+                file: path.display().to_string(),
+                message: e.to_string(),
+            })
         });
     if written.is_err() {
-        let _ = fs::remove_file(&tmp);
+        remove_own(&folder, &name, &made);
     }
     written.map(|()| meta.scan_id.clone())
+}
+
+/// Creates the temporary file `name`, empty, mode 0600 whatever the umask,
+/// where nothing was (`O_CREAT|O_EXCL`), in the directory `folder`, `scans`
+/// opened without following a link (`duscope_walk::CheckedDir`), through its
+/// descriptor (`duscope_walk::create_checked`): wherever `scans` is, or
+/// whatever is at its path, by now. The file a build has `SQLite` open
+/// ([`connect`]), which takes an empty file as an empty database.
+fn create_empty(folder: &CheckedDir, name: &str) -> std::io::Result<File> {
+    duscope_walk::create_checked(folder, OsStr::new(name))
+}
+
+/// Whether `path` names `made` now, the file itself and not where a link
+/// leads: the same device and inode.
+fn names(path: &Path, made: &File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    matches!(
+        (fs::symlink_metadata(path), made.metadata()),
+        (Ok(named), Ok(held)) if (named.dev(), named.ino()) == (held.dev(), held.ino())
+    )
+}
+
+/// Why a save whose temporary file at `tmp` is no longer its own fails.
+fn replaced(tmp: &Path) -> String {
+    format!(
+        "its temporary file {} was replaced while the scan was written: another file, or a \
+         symbolic link, was put at it or at a directory on the way to it",
+        tmp.display()
+    )
+}
+
+/// Removes the temporary file `name` from `folder`, the `scans` it was
+/// created in ([`create_empty`]), through its descriptor, while the name is
+/// still the file duscope created, `made` (the same device and inode,
+/// `duscope_walk::unlink_checked`): never a link or another's file put in
+/// its place, and never through a link put at `scans`. Where another put
+/// one at the name, duscope's own file has lost it and goes with the
+/// descriptor.
+fn remove_own(folder: &CheckedDir, name: &str, made: &File) {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(held) = made.metadata() {
+        let _ = duscope_walk::unlink_checked(
+            folder,
+            OsStr::new(name),
+            (held.dev(), held.ino()),
+            &mut 0,
+        );
+    }
 }
 
 /// `DUSCOPE_TEST_KILL_BEFORE_RENAME`, in a debug build: the process dies
@@ -262,31 +384,53 @@ fn write_file_with(
     tmp: &Path,
     create_indexes: &dyn Fn(&Connection, &str) -> rusqlite::Result<()>,
 ) -> Result<(), String> {
-    write_file_until(arena, rollup, meta, tmp, &Arc::default(), create_indexes)
+    let (scans, name) = (
+        tmp.parent().unwrap_or(tmp),
+        tmp.file_name().unwrap_or_default(),
+    );
+    let folder = CheckedDir::open(scans).map_err(|e| e.to_string())?;
+    let made = create_empty(&folder, &name.to_string_lossy()).map_err(|e| e.to_string())?;
+    write_file_until(
+        arena,
+        rollup,
+        meta,
+        tmp,
+        &made,
+        &Arc::default(),
+        create_indexes,
+    )
 }
 
-/// Builds the whole file at `tmp`, synced, ready to rename, unless `stop`
-/// is set first; building the indexes with `create_indexes`.
+/// Builds the whole file at `tmp`, `made` the file duscope created there,
+/// synced, ready to rename, unless `stop` is set first; building the
+/// indexes with `create_indexes`.
 fn write_file_until(
     arena: &Arena,
     rollup: &RollUp,
     meta: &ScanMeta,
     tmp: &Path,
+    made: &File,
     stop: &Arc<AtomicBool>,
     create_indexes: &dyn Fn(&Connection, &str) -> rusqlite::Result<()>,
 ) -> Result<(), String> {
-    match build(arena, rollup, meta, tmp, "FILE", stop, create_indexes) {
+    let db = connect(tmp, made, "FILE")?;
+    match build(arena, rollup, meta, db, stop, create_indexes) {
         // A stopped build fails as it can; it is not built again.
         Err(Failure::SortFile(cause)) if !stop.load(Ordering::Relaxed) => {
             log::warn!(
                 "building the indexes failed ({cause}): building the file again with the sort in memory"
             );
-            fs::remove_file(tmp).map_err(|e| e.to_string())?;
-            build(arena, rollup, meta, tmp, "MEMORY", stop, create_indexes)
-                .map_err(Failure::into_message)
+            // Emptied through its descriptor, not made again by its path:
+            // an empty file is a new database to `SQLite`.
+            made.set_len(0).map_err(|e| e.to_string())?;
+            let db = connect(tmp, made, "MEMORY")?;
+            build(arena, rollup, meta, db, stop, create_indexes).map_err(Failure::into_message)?;
         }
-        built => built.map_err(Failure::into_message),
+        built => built.map_err(Failure::into_message)?,
     }
+    // The file duscope created, through its descriptor, never what the
+    // path names now.
+    made.sync_all().map_err(|e| e.to_string())
 }
 
 /// What a build's progress handler does: whether `stop` is set, which
@@ -355,35 +499,19 @@ fn from_sort_file(error: &rusqlite::Error) -> bool {
         )
 }
 
-/// One build of the whole file at `tmp`, `SQLite`'s sort spilling as
-/// `temp_store` says: `FILE`, or `MEMORY` to keep it in memory. Its
-/// statements stop once `stop` is set.
+/// One build of the whole file `db` has open, the empty file duscope created
+/// ([`create_empty`], [`connect`]). Its statements stop once `stop` is set.
 fn build(
     arena: &Arena,
     rollup: &RollUp,
     meta: &ScanMeta,
-    tmp: &Path,
-    temp_store: &str,
+    mut db: Connection,
     stop: &Arc<AtomicBool>,
     create_indexes: &dyn Fn(&Connection, &str) -> rusqlite::Result<()>,
 ) -> Result<(), Failure> {
     let other = |e: &dyn Display| Failure::Other(e.to_string());
-    // Created empty first, so the file is 0600 from the start whatever the
-    // umask; SQLite takes an empty file as an empty database.
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(tmp)
-        .map_err(|e| other(&e))?;
-    let mut db = Connection::open(tmp).map_err(|e| other(&e))?;
     db.progress_handler(PROGRESS_OPS, Some(until_stopped(stop)))
         .map_err(|e| other(&e))?;
-    db.execute_batch(&format!(
-        "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; \
-         PRAGMA locking_mode = EXCLUSIVE; PRAGMA temp_store = {temp_store};"
-    ))
-    .map_err(|e| other(&e))?;
     let (tables, indexes) = schema_parts();
     let tx = db.transaction().map_err(|e| other(&e))?;
     tx.execute_batch(tables).map_err(|e| other(&e))?;
@@ -396,10 +524,95 @@ fn build(
             other(&e)
         }
     })?;
-    db.close().map_err(|(_, e)| other(&e))?;
-    File::open(tmp)
-        .and_then(|f| f.sync_all())
-        .map_err(|e| other(&e))
+    db.close().map_err(|(_, e)| other(&e))
+}
+
+/// `SQLite`'s connection to `made`, the temporary file duscope created at
+/// `tmp` ([`create_empty`]), ready to build in ([`ready`]).
+///
+/// Where the platform names an open file in a way `SQLite` opens as it is
+/// (macOS's `/dev/fd/N`, [`duscope_walk::descriptor_path`]), `SQLite` opens
+/// that name, so it opens `made` whatever `tmp` names by now, and looks for a
+/// journal beside that name, where there is none. It takes no locks
+/// (`unix-none`): no one else has the file, and where a volume has no
+/// `fcntl` locks `SQLite` would make a lock file beside the name, which
+/// fails there. Where the platform names none (Linux), `SQLite` opens `tmp`
+/// ([`connect_path`]).
+fn connect(tmp: &Path, made: &File, temp_store: &str) -> Result<Connection, String> {
+    let named = duscope_walk::descriptor_path(made)
+        .map_err(|e| format!("the system did not name the temporary file it made ({e})"))?;
+    match named {
+        Some(name) => reader::tried(reader::NAME_TRIES, || open(&name, "unix-none"))
+            .and_then(|db| ready(db, temp_store))
+            .map_err(|e| match e.sqlite_error() {
+                // Never the name it was handed, `/dev/fd/N`.
+                Some(error) => rusqlite::ffi::code_to_str(error.extended_code).to_owned(),
+                None => e.to_string(),
+            }),
+        None => connect_path(tmp, made, temp_store, OPEN_DEADLINE, &reader::PARKED),
+    }
+}
+
+/// [`connect`] where `SQLite` is handed the path: `tmp`, under the index
+/// directory made canonical ([`write_between`]), so an honest link above it
+/// is no component and any link is refused. What else may be there by now is
+/// not written: the open, which a FIFO would hold until a writer comes, is
+/// given up at `deadline`, as a reader's is ([`reader::in_time`]), and before
+/// `SQLite` runs a statement, which reads the file and a journal beside it,
+/// `tmp` must still name `made`. Another's file put there for the open alone,
+/// and `made` put back before that look, passes it. The setup ([`ready`]),
+/// whose first statement looks for that journal, which a FIFO there would
+/// hold, is given up at `deadline` too: a save waits twice `deadline` here
+/// at most, and a setup given up stays parked with its connection.
+fn connect_path(
+    tmp: &Path,
+    made: &File,
+    temp_store: &str,
+    deadline: Duration,
+    parked: &'static reader::Parked,
+) -> Result<Connection, String> {
+    let path = tmp.to_path_buf();
+    let opened = reader::in_time(deadline, parked, move || open(&path, "unix"))?;
+    let db = opened.map_err(|e| match e.sqlite_error() {
+        Some(error) if error.extended_code == rusqlite::ffi::SQLITE_CANTOPEN_SYMLINK => format!(
+            "its temporary file {} was not opened: a symbolic link, not followed, was put at \
+             it or at a directory on the way to it",
+            tmp.display()
+        ),
+        _ => e.to_string(),
+    })?;
+    if !names(tmp, made) {
+        return Err(replaced(tmp));
+    }
+    let temp_store = temp_store.to_owned();
+    reader::in_time(deadline, parked, move || ready(db, &temp_store))?.map_err(|e| e.to_string())
+}
+
+/// `SQLite`'s open of the temporary file by `name`, on its `vfs`: read and
+/// write, never created (`SQLITE_OPEN_CREATE` left out), so a file removed
+/// from the path is not made again, as `SQLite` would make it, 0644 less the
+/// umask; and with no symbolic link followed at any component of `name`
+/// (`SQLITE_OPEN_NOFOLLOW`).
+fn open(name: &Path, vfs: &str) -> rusqlite::Result<Connection> {
+    Connection::open_with_flags_and_vfs(
+        name,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        vfs,
+    )
+}
+
+/// `db` set up to build in, `SQLite`'s sort spilling as `temp_store` says:
+/// `FILE`, or `MEMORY` to keep it in memory. The locking mode comes before
+/// the first statement that reads the file, which then keeps it locked, so
+/// `SQLite` looks for a journal once, here, and never again.
+fn ready(db: Connection, temp_store: &str) -> rusqlite::Result<Connection> {
+    db.execute_batch(&format!(
+        "PRAGMA page_size = 4096; PRAGMA locking_mode = EXCLUSIVE; PRAGMA journal_mode = OFF; \
+         PRAGMA synchronous = OFF; PRAGMA temp_store = {temp_store};"
+    ))?;
+    Ok(db)
 }
 
 /// Every row of the index.

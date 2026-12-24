@@ -37,18 +37,27 @@
 //!
 //! The answer is only ever reported: nothing reads it to skip work.
 
+use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::CoreError;
+use crate::ancestry::Ancestry;
 use crate::index::Index;
-use crate::index::reader::{dir_ids, file_ids, layout_error, misplaced, missing};
+use crate::index::reader::{dir_ids, file_ids, layout_error, misplaced, missing, name_of};
 use crate::query::TreeView;
 
 /// Directories read per call to [`duscope_walk::stamp_dirs`]: the paths of
 /// a chunk are held at once, never a whole scan's.
 const CHUNK: usize = 4096;
+
+/// The bytes of paths a chunk holds before it is read, beside [`CHUNK`]:
+/// 4,096 paths of 256 bytes. A deep tree's paths are long (a name of up to
+/// 1 KiB a level), and a chunk of them is read sooner, so that it holds
+/// this much and one path more at most. An honest tree's chunks seldom
+/// reach it.
+const CHUNK_BYTES: usize = 1 << 20;
 
 /// How far before the scan's start and after its finish a directory's
 /// recorded time still counts as touched while the scan ran: the coarsest
@@ -79,11 +88,55 @@ impl Sweep {
     }
 }
 
-/// A directory waiting in a chunk: its path and the later of the times the
-/// scan recorded; none for one not to be read, which counts as changed.
+/// The directories waiting to be read: their paths end to end in one
+/// buffer, which every chunk reuses, so that a sweep allocates for paths as
+/// often as the longest grows, not once a directory. A deep tree's paths
+/// take megabytes each, and an allocation each, every one larger than the
+/// last, left the allocator holding the square of the depth in pages.
+#[derive(Default)]
+struct Chunk {
+    /// The paths, end to end.
+    paths: Vec<u8>,
+    /// The directories, in order.
+    pending: Vec<Pending>,
+}
+
+/// A directory waiting in a chunk: where its path ends in the chunk's
+/// buffer, and the later of the times the scan recorded; none for one not
+/// to be read, which counts as changed.
 struct Pending {
-    path: PathBuf,
+    end: usize,
     latest_ns: Option<i64>,
+}
+
+impl Chunk {
+    /// Adds the directory at `path`.
+    fn push(&mut self, path: &Path, latest_ns: Option<i64>) {
+        self.paths.extend_from_slice(path.as_os_str().as_bytes());
+        self.pending.push(Pending {
+            end: self.paths.len(),
+            latest_ns,
+        });
+    }
+
+    /// Whether it is to be read before another directory is added.
+    fn full(&self) -> bool {
+        self.pending.len() == CHUNK || self.paths.len() >= CHUNK_BYTES
+    }
+
+    /// Each directory with its path, in order.
+    fn each(&self) -> impl Iterator<Item = (&Path, &Pending)> {
+        let starts = std::iter::once(0).chain(self.pending.iter().map(|p| p.end));
+        starts.zip(&self.pending).map(|(start, pending)| {
+            let path = Path::new(OsStr::from_bytes(&self.paths[start..pending.end]));
+            (path, pending)
+        })
+    }
+
+    /// The bytes it holds: the buffer and the entries, as allocated.
+    fn bytes(&self) -> usize {
+        self.paths.capacity() + self.pending.capacity() * std::mem::size_of::<Pending>()
+    }
 }
 
 /// Whether a directory listing can return `name`: not empty, `.` or `..`,
@@ -105,11 +158,20 @@ fn listable(name: &[u8]) -> bool {
 /// index's layout or an id below `n_entries` has no row, or the index's
 /// directories or its scan options cannot be read.
 pub fn sweep(index: &Index, leave_out: &[PathBuf]) -> Result<Sweep, CoreError> {
+    swept(index, leave_out).map(|(found, _)| found)
+}
+
+/// [`sweep`], and the most bytes of paths it held at once: the path it is
+/// at, what puts that path back on the way up, and the chunk waiting to be
+/// read, as allocated. They are the depth times a name, and a chunk of
+/// [`CHUNK`] paths or [`CHUNK_BYTES`] bytes and one path more, which its
+/// buffer's growth may double. Each directory's whole path is copied into
+/// the chunk, so the bytes copied are the sum of the paths' lengths, the
+/// square of a chain's depth: `stamp_dirs` reads a path, and each must be
+/// whole when it does. What is held at once stays the chunk's.
+fn swept(index: &Index, leave_out: &[PathBuf]) -> Result<(Sweep, usize), CoreError> {
     let started = Instant::now();
-    let corrupt = |e: rusqlite::Error| CoreError::IndexCorrupt {
-        file: index.file().display().to_string(),
-        message: e.to_string(),
-    };
+    let corrupt = |e: rusqlite::Error| index.corrupt(&e);
     rows_keep_the_layout(index).map_err(corrupt)?;
     let (options, _) = crate::rescan::options(index)?;
     let meta = index.meta();
@@ -129,15 +191,17 @@ pub fn sweep(index: &Index, leave_out: &[PathBuf]) -> Result<Sweep, CoreError> {
         .prepare("SELECT id, last_id, name, mtime, ctime FROM dirs ORDER BY id")
         .map_err(corrupt)?;
     let mut rows = stmt.query([]).map_err(corrupt)?;
-    // The directories above the current one, each with the last id of its
-    // subtree: pre-order puts every directory after its parent.
-    let mut ancestors: Vec<(i64, PathBuf)> = Vec::new();
+    // The path of the directory reached, and the directories above it:
+    // one path, never one a directory.
+    let mut ancestry: Ancestry<()> = Ancestry::default();
     // The last id of a subtree left out, while the rows are inside it.
     let mut skip_to: Option<i64> = None;
     // The last id of a subtree under a name no listing returns, while the
     // rows are inside it: none of it is read.
     let mut unread_to: Option<i64> = None;
-    let mut chunk: Vec<Pending> = Vec::with_capacity(CHUNK);
+    let mut chunk = Chunk::default();
+    // The most bytes of paths held at once.
+    let mut most = 0usize;
     while let Some(row) = rows.next().map_err(corrupt)? {
         let id: i64 = row.get(0).map_err(corrupt)?;
         let last_id: i64 = row.get(1).map_err(corrupt)?;
@@ -145,43 +209,42 @@ pub fn sweep(index: &Index, leave_out: &[PathBuf]) -> Result<Sweep, CoreError> {
             continue;
         }
         skip_to = None;
-        while ancestors.last().is_some_and(|(last, _)| *last < id) {
-            ancestors.pop();
-        }
+        ancestry.close_before(id);
         if unread_to.is_some_and(|last| id > last) {
             unread_to = None;
         }
-        let path = match ancestors.last() {
-            Some((_, parent)) => {
-                let name: Vec<u8> = row.get(2).map_err(corrupt)?;
-                if unread_to.is_none() && !listable(&name) {
-                    unread_to = Some(last_id);
-                }
-                parent.join(std::ffi::OsStr::from_bytes(&name))
+        // The root, and only it, has no directory open above it; it is
+        // never left out.
+        let below = ancestry.top().is_some();
+        if below {
+            // An id that does not fit is refused by the layout's check.
+            let entry = u32::try_from(id).unwrap_or(u32::MAX);
+            let name = name_of("dirs", entry, row.get(2).map_err(corrupt)?).map_err(corrupt)?;
+            if unread_to.is_none() && !listable(&name) {
+                unread_to = Some(last_id);
             }
-            // The root, and only it, has no ancestor in the scan; it is
-            // never left out.
-            None => root.clone(),
-        };
-        if !ancestors.is_empty() && (root_left_out || leave_out.iter().any(|out| out == &path)) {
+            ancestry.enter(OsStr::from_bytes(&name), last_id, ());
+        } else {
+            ancestry.enter_at(&root, last_id, ());
+        }
+        if below && (root_left_out || leave_out.iter().any(|out| out == ancestry.path())) {
+            ancestry.leave();
             skip_to = Some(last_id);
             continue;
         }
         let mtime: i64 = row.get(3).map_err(corrupt)?;
         let ctime: i64 = row.get(4).map_err(corrupt)?;
-        if last_id > id {
-            ancestors.push((last_id, path.clone()));
-        }
         let latest = mtime.max(ctime);
         let during = touched.contains(&latest);
         if during {
-            log::debug!("{}: touched while the scan ran", path.display());
+            log::debug!("{}: touched while the scan ran", ancestry.path().display());
         }
-        chunk.push(Pending {
-            path,
-            latest_ns: (unread_to.is_none() && !during).then_some(latest),
-        });
-        if chunk.len() == CHUNK {
+        chunk.push(
+            ancestry.path(),
+            (unread_to.is_none() && !during).then_some(latest),
+        );
+        most = most.max(ancestry.bytes() + chunk.bytes());
+        if chunk.full() {
             compare(&mut chunk, options.follow_symlinks, &mut found);
         }
     }
@@ -193,7 +256,7 @@ pub fn sweep(index: &Index, leave_out: &[PathBuf]) -> Result<Sweep, CoreError> {
         started.elapsed().as_secs_f64(),
         found.changed_count
     );
-    Ok(found)
+    Ok((found, most))
 }
 
 /// Holds every row of `dirs` and `files` to the layout, through the
@@ -333,28 +396,30 @@ fn nests(row: &Row, open: &mut Vec<(u32, u32, u32)>) -> rusqlite::Result<()> {
 
 /// Reads the stamps of the directories in `chunk`, following links when
 /// the scan did, compares each with the scan's, and empties it.
-fn compare(chunk: &mut Vec<Pending>, follow_symlinks: bool, found: &mut Sweep) {
-    let read = chunk.iter().filter(|p| p.latest_ns.is_some());
+fn compare(chunk: &mut Chunk, follow_symlinks: bool, found: &mut Sweep) {
+    let read = chunk.each().filter(|(_, p)| p.latest_ns.is_some());
     let mut stamps =
-        duscope_walk::stamp_dirs(read.map(|p| p.path.as_path()), follow_symlinks).into_iter();
-    for pending in chunk.drain(..) {
+        duscope_walk::stamp_dirs(read.map(|(path, _)| path), follow_symlinks).into_iter();
+    for (path, pending) in chunk.each() {
         found.dir_count += 1;
         // The stamps are of the directories read, in order.
         let same = pending.latest_ns.is_some_and(|latest| match stamps.next() {
             Some(Ok(stamp)) => stamp.latest_ns() == latest,
             Some(Err(e)) => {
-                log::debug!("{}: {e}", pending.path.display());
+                log::debug!("{}: {e}", path.display());
                 false
             }
             None => false,
         });
         if !same {
             if found.changed_count == 0 {
-                found.first_changed = Some(pending.path);
+                found.first_changed = Some(path.to_owned());
             }
             found.changed_count += 1;
         }
     }
+    chunk.paths.clear();
+    chunk.pending.clear();
 }
 
 #[cfg(test)]
@@ -367,7 +432,8 @@ mod tests {
     use duscope_testkit::TestEnv;
     use duscope_walk::{Attrs, WalkOptions, walk};
 
-    use super::{TOUCHED_MARGIN_NS, sweep};
+    use super::{CHUNK, CHUNK_BYTES, Pending, TOUCHED_MARGIN_NS, sweep, swept};
+    use crate::ancestry::Ancestry;
     use crate::arena::Arena;
     use crate::index::{Index, IndexWriter, ScanId, ScanMeta, index_path};
     use crate::rollup::roll_up;
@@ -603,5 +669,160 @@ mod tests {
         let found = sweep(&index, &[]).unwrap();
         assert_eq!((found.dir_count, found.changed_count), (0, 0));
         assert!(found.stale());
+    }
+
+    /// Makes the saved scan at `file` a chain of `d` directories (ids 0 to
+    /// `d - 1`, each the only child of the one before, named `d1`, `d2`
+    /// ...), no files, rows in the writer's layout: the tree a scan that
+    /// deep writes.
+    fn chain(file: &Path, d: u32) {
+        let db = rusqlite::Connection::open(file).unwrap();
+        db.execute_batch(&format!(
+            "DELETE FROM files; DELETE FROM type_stats; \
+             CREATE TEMP TABLE r AS SELECT * FROM dirs WHERE id = 0; \
+             DELETE FROM dirs; \
+             WITH RECURSIVE k(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM k WHERE i < {d} - 1) \
+             INSERT INTO dirs (id, last_id, files_end, parent_id, depth, name, apparent, \
+               allocated, cum_apparent, cum_allocated, cum_du_compatible, n_files, n_dirs, \
+               mtime, ctime, max_mtime, dev, flags, errors) \
+             SELECT i, {d} - 1, i, CASE WHEN i = 0 THEN NULL ELSE i - 1 END, i, \
+               CASE WHEN i = 0 THEN (SELECT name FROM r) ELSE CAST('d' || i AS BLOB) END, \
+               0, 0, 0, ({d} - i) * 4096, ({d} - i) * 4096, 0, {d} - 1 - i, \
+               (SELECT mtime FROM r), (SELECT ctime FROM r), 0, (SELECT dev FROM r), 0, NULL \
+             FROM k; \
+             UPDATE scan_meta SET value = {d} WHERE key = 'n_entries';"
+        ))
+        .unwrap();
+    }
+
+    /// `scans --check` of a chain of 10,000 directories holds one path and
+    /// a chunk, not every ancestor's path: the paths
+    /// it holds at once take no more than the path it is at, the chunk's
+    /// buffer (its bytes and the deepest path, doubled at most as it
+    /// grows), and an entry a level and a directory of the chunk, where
+    /// every ancestor's path, 300 MB here, once took 450 MB.
+    /// The root reads as the scan found it; the chain, which is not on
+    /// disk, as changed.
+    #[test]
+    fn p5_sec_11_a_deep_chain_is_checked_within_a_fixed_allocation() {
+        let env = TestEnv::new();
+        let root = tree(&env);
+        let index = save(&root, &env.tmp_dir());
+        let file = index.file().to_owned();
+        drop(index);
+        let d = 10_000u32;
+        chain(&file, d);
+        let index = Index::open(&file).unwrap();
+        let (found, held) = swept(&index, &[]).unwrap();
+        assert_eq!(found.dir_count, u64::from(d));
+        assert_eq!(found.changed_count, u64::from(d) - 1);
+        assert_eq!(found.first_changed.as_deref(), Some(&*root.join("d1")));
+        let deepest =
+            root.as_os_str().len() + (1..d).map(|i| 1 + format!("d{i}").len()).sum::<usize>();
+        let fixed = 2 * (CHUNK_BYTES + deepest)
+            + deepest
+            + usize::try_from(d).unwrap() * Ancestry::<()>::ENTRY_BYTES
+            + CHUNK * std::mem::size_of::<Pending>();
+        assert!(held <= fixed, "{held} bytes held, more than {fixed}");
+        assert!(held > deepest, "{held}");
+    }
+
+    /// The index the sweep's child process reads.
+    const SWEEP_INDEX: &str = "DUSCOPE_TEST_SWEEP_INDEX";
+
+    /// P5-SEC-11: the same chain's sweep, its memory measured from
+    /// outside the code it measures, where the test above
+    /// takes the sweep's own count: in a child process that does nothing
+    /// else, the most it holds resident grows by less than 32 MiB across
+    /// the sweep, where every ancestor's path held at once, about 300 MB
+    /// here, would raise it by that.
+    #[test]
+    fn p5_sec_11_a_deep_chains_sweep_is_measured_from_outside() {
+        if duscope_walk::peak_resident().is_none() {
+            duscope_testkit::skip("this platform does not say how much memory a process held");
+            return;
+        }
+        let env = TestEnv::new();
+        let root = tree(&env);
+        let index = save(&root, &env.tmp_dir());
+        let file = index.file().to_owned();
+        drop(index);
+        chain(&file, 10_000);
+        let child = "check::tests::p5_sec_11_the_sweep_in_a_child_process";
+        let out = env
+            .command(std::env::current_exe().unwrap())
+            .args(["--exact", child, "--ignored", "--test-threads", "1"])
+            .env(SWEEP_INDEX, &file)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "the child did not run: {stdout}"
+        );
+    }
+
+    #[test]
+    #[ignore = "run in a child process by p5_sec_11_a_deep_chains_sweep_is_measured_from_outside"]
+    fn p5_sec_11_the_sweep_in_a_child_process() {
+        // `--ignored` runs (the platform job) reach it without its parent.
+        let Some(file) = std::env::var_os(SWEEP_INDEX).map(PathBuf::from) else {
+            return;
+        };
+        let index = Index::open(&file).unwrap();
+        let before = duscope_walk::peak_resident().unwrap();
+        let found = sweep(&index, &[]).unwrap();
+        let grew = duscope_walk::peak_resident()
+            .unwrap()
+            .saturating_sub(before);
+        assert_eq!(found.dir_count, 10_000);
+        assert!(grew < 32 << 20, "the sweep raised the peak by {grew} bytes");
+    }
+
+    /// A directory's name in the sweep is read to 1 KiB and refused one byte
+    /// past it, as the reader refuses it: the sweep fails
+    /// `index_corrupt` with nothing read from the tree.
+    #[test]
+    fn p5_sec_11_the_sweep_reads_a_name_to_1_kib_and_refuses_one_past_it() {
+        let env = TestEnv::new();
+        let root = tree(&env);
+        for len in [1024usize, 1025] {
+            let dir = env.tmp_dir().join(len.to_string());
+            let index = save(&root, &dir);
+            let file = index.file().to_owned();
+            drop(index);
+            let db = rusqlite::Connection::open(&file).unwrap();
+            let id: u32 = db
+                .query_row("SELECT id FROM dirs WHERE name = X'67'", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            db.execute(
+                "UPDATE dirs SET name = ?1 WHERE id = ?2",
+                rusqlite::params![vec![b'g'; len], id],
+            )
+            .unwrap();
+            drop(db);
+            let index = Index::open(&file).unwrap();
+            match sweep(&index, &[]) {
+                Ok(found) => {
+                    assert_eq!(len, 1024);
+                    assert_eq!((found.dir_count, found.changed_count), (8, 1));
+                }
+                Err(crate::CoreError::IndexCorrupt { message, .. }) => {
+                    assert_eq!(len, 1025);
+                    assert_eq!(
+                        message,
+                        format!("dirs row {id}: its name takes 1025 bytes, more than 1024")
+                    );
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+        }
     }
 }

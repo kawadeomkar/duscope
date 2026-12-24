@@ -51,6 +51,11 @@ pub enum CoreError {
         file: String,
         /// What failed.
         message: String,
+        /// Whether the file claims pages it does not hold: refused as it
+        /// opened for holding fewer than half of them, or a read stopped at
+        /// a budget cut to those it holds. A sparse or planted file is
+        /// such a file.
+        budget_cut: bool,
     },
     /// A saved scan was written in an index version this build cannot
     /// read.

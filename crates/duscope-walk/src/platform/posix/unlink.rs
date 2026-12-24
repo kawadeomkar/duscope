@@ -507,13 +507,13 @@ pub(crate) fn make_dir_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<OwnedF
 /// (`O_CREAT | O_EXCL`), so the name is this caller's alone.
 #[cfg(target_os = "linux")]
 pub(crate) fn create_at(dir: BorrowedFd<'_>, name: &OsStr) -> io::Result<std::fs::File> {
-    create_in(dir, name, CREATE_MODE)
+    create_in(dir, name, libc::O_WRONLY, CREATE_MODE)
 }
 
 /// Creates the file `name`, mode 0600 before the umask, in `parent`, to
-/// write it: through `parent`'s descriptor, and only where nothing is at
-/// the name, not even a symbolic link (`O_CREAT | O_EXCL`), so the file is
-/// new and this caller's alone.
+/// read and write it: through `parent`'s descriptor, and only where nothing
+/// is at the name, not even a symbolic link (`O_CREAT | O_EXCL`), so the
+/// file is new and this caller's alone.
 ///
 /// # Errors
 ///
@@ -527,12 +527,31 @@ pub fn create_checked(parent: &CheckedDir, name: &OsStr) -> io::Result<std::fs::
             "not one name in the directory",
         ));
     }
-    create_in(parent.fd.as_fd(), name, PRIVATE_MODE)
+    create_in(parent.fd.as_fd(), name, libc::O_RDWR, PRIVATE_MODE)
+}
+
+/// Syncs `dir`'s own entries to the disk, through its descriptor. That
+/// descriptor can only search on Linux (`O_PATH`), where it cannot be
+/// synced, so the directory is opened again from it, as `.` with
+/// `O_DIRECTORY`: never by its path.
+///
+/// # Errors
+///
+/// The open's error, or the sync's.
+pub fn sync_checked(dir: &CheckedDir) -> io::Result<()> {
+    let opened = super::open_at(Some(dir.fd.as_fd()), c".")?;
+    std::fs::File::from(opened).sync_all()
 }
 
 /// Creates the file `name`, `mode` before the umask, in the directory open
-/// on `dir`, to write it, only where nothing is at the name.
-fn create_in(dir: BorrowedFd<'_>, name: &OsStr, mode: libc::c_uint) -> io::Result<std::fs::File> {
+/// on `dir`, for `access` (`O_WRONLY` or `O_RDWR`), only where nothing is at
+/// the name.
+fn create_in(
+    dir: BorrowedFd<'_>,
+    name: &OsStr,
+    access: libc::c_int,
+    mode: libc::c_uint,
+) -> io::Result<std::fs::File> {
     super::with_c_name(name.as_bytes(), |c_name| {
         // SAFETY: `dir` is open for the borrow and `c_name` is
         // NUL-terminated; with O_CREAT the mode is the third argument, an
@@ -541,7 +560,7 @@ fn create_in(dir: BorrowedFd<'_>, name: &OsStr, mode: libc::c_uint) -> io::Resul
             libc::openat(
                 dir.as_raw_fd(),
                 c_name.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
+                access | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC,
                 mode,
             )
         })

@@ -216,9 +216,15 @@ fn prune(dir: &Path, now: i64, output: &Output) -> Result<(), Failure> {
     let mut kept = 0u64;
     if let Some(scans) = &scans {
         // The scans of each root, newest first: the first five stay, and
-        // any younger than a week.
+        // any younger than a week. A scan dated in the future is neither:
+        // it goes.
         let mut by_root: BTreeMap<Vec<u8>, Vec<Index>> = BTreeMap::new();
+        let mut future = Vec::new();
         for index in saved(&index_files(dir).map_err(core_failure)?) {
+            if index.meta().in_the_future(now) {
+                future.push(index);
+                continue;
+            }
             by_root
                 .entry(index.meta().root.clone())
                 .or_default()
@@ -232,12 +238,11 @@ fn prune(dir: &Path, now: i64, output: &Output) -> Result<(), Failure> {
                     kept += 1;
                     continue;
                 }
-                let id = index.meta().scan_id.to_string();
-                let file = index.file().to_owned();
-                drop(index);
-                let found = Found::at(&file).map_err(|e| not_removed(&file, &e))?;
-                removed.push(remove(scans, &found, "index", Some(id))?);
+                removed.push(remove_scan(scans, index)?);
             }
+        }
+        for index in future {
+            removed.push(remove_scan(scans, index)?);
         }
         for file in stray_temporaries(dir) {
             removed.push(remove(scans, &file, "temporary", None)?);
@@ -365,6 +370,15 @@ fn remove(
         id,
         size_bytes: file.bytes,
     })
+}
+
+/// Removes the saved scan `index` from `scans`, its file closed first.
+fn remove_scan(scans: &CheckedDir, index: Index) -> Result<PrunedEntry, Failure> {
+    let id = index.meta().scan_id.to_string();
+    let file = index.file().to_owned();
+    drop(index);
+    let found = Found::at(&file).map_err(|e| not_removed(&file, &e))?;
+    remove(scans, &found, "index", Some(id))
 }
 
 /// `--prune`'s failure to remove the file at `path`, for `why`.

@@ -1353,6 +1353,26 @@ fn p2_qry_10_every_plan_answers_alike_without_the_size_index() {
     assert!(index.failure().is_none(), "{:?}", index.failure());
 }
 
+/// On a file without `dirs_parent_name`, which the format allows, the ties
+/// are walked in path order from sibling to sibling, and each plan, `top
+/// --files` and `stale` answer as on the file duscope wrote, at the root
+/// and in a subtree, for each kind of cut (P5-SEC-11).
+#[test]
+fn p5_sec_11_every_plan_answers_alike_without_the_parent_index() {
+    let env = TestEnv::new();
+    let (arena, rollup) = generated(&a_twentieth_large(), false);
+    let index = write(&arena, &rollup, Path::new("/r"), &env.tmp_dir());
+    let a = index.lookup([&b"a"[..]]).unwrap();
+    let bare = changed(&index, "no-parent-index", "DROP INDEX dirs_parent_name;");
+    for d in [0, a] {
+        for cut in &a_cut_of_each_kind() {
+            reads_alike(&bare, &index, d, cut, "no-parent-index");
+        }
+    }
+    assert!(bare.failure().is_none(), "{:?}", bare.failure());
+    assert!(index.failure().is_none(), "{:?}", index.failure());
+}
+
 /// The filtered shapes `p2_qry_10_timings` times.
 fn timed_shapes() -> [(&'static str, Cut); 9] {
     [

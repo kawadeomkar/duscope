@@ -49,10 +49,7 @@ impl std::fmt::Debug for ExplainQuery<'_> {
 
 /// The facts of entry `id` of `index`.
 pub fn explain(index: &Index, id: u32, q: &ExplainQuery<'_>) -> Result<Explain, CoreError> {
-    let corrupt = |e: rusqlite::Error| CoreError::IndexCorrupt {
-        file: index.file().display().to_string(),
-        message: e.to_string(),
-    };
+    let corrupt = |e: rusqlite::Error| index.corrupt(&e);
     let node = index.node(id);
     // Clone facts where the scan recorded clone ids: it counted clones (the
     // default), on a filesystem that has them (APFS). Elsewhere it does not
@@ -328,10 +325,7 @@ pub fn shared_extents(
     }
     let files: Vec<(PathBuf, u64)> = match index {
         Some(index) if facts.kind == "dir" => {
-            files_under(index, id).map_err(|e| CoreError::IndexCorrupt {
-                file: index.file().display().to_string(),
-                message: e.to_string(),
-            })?
+            files_under(index, id).map_err(|e| index.corrupt(&e))?
         }
         _ if facts.kind == "file" => vec![(path.to_owned(), facts.allocated_bytes)],
         _ => {

@@ -27,10 +27,12 @@
 //!
 //! The format promises no secondary index, and `INDEXED BY` fails on a file
 //! without the one it names, so the size index is read only where the file
-//! has one (`Index::size_index`). Without it, no statement names an
+//! has one (`Index::size_index`). Without it, no statement names the size
 //! index: the walk is the range (`Index::takes`), the band is not counted
 //! along it, the matches are counted where they lie, and the ties are found
-//! without it. The answers are the same, only slower.
+//! without it. The answers are the same, only slower. The ties are walked
+//! down the tree through each directory's subdirectories as the index reads
+//! them (`TreeView::child_dirs`), with `dirs_parent_name` or without it.
 //!
 //! Every plan returns the rows the arena's queries return: ranked by size,
 //! ties by path (the tied rows found in path order by
@@ -45,6 +47,7 @@ use rusqlite::types::Value;
 use super::{Filters, Node, SizeKind, SortKey, TimeField, TreeView, sort_ids_by};
 use crate::CoreError;
 use crate::index::Index;
+use crate::index::reader::name_of;
 
 /// How a ranked read of a subtree's files is made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -443,10 +446,7 @@ impl Index {
     ) -> Result<Ranked, CoreError> {
         let cut = cut.unwrap_or_default();
         let root = self.node(dir);
-        let corrupt = |e: rusqlite::Error| CoreError::IndexCorrupt {
-            file: self.file().display().to_string(),
-            message: e.to_string(),
-        };
+        let corrupt = |e: rusqlite::Error| self.corrupt(&e);
         let Some(terms) = Terms::new(&cut, &root) else {
             return Ok(Ranked {
                 ids: Vec::new(),
@@ -742,11 +742,8 @@ impl Index {
         let params = |binds: &Binds, first: u32, last: u32| {
             binds.params([size.into(), first.into(), last.into()])
         };
-        // Only rows after the directory, as `child_dirs` reads them: a row
-        // that names itself its parent would be entered for ever.
-        let mut subdirs = self
-            .db()
-            .prepare("SELECT name, id FROM dirs WHERE parent_id = ?1 AND id > ?1")?;
+        // The statement that reads the subdirectories, prepared once.
+        let mut subdirs = None;
         let mut frame = |id: u32| -> rusqlite::Result<Option<Frame>> {
             let node = self.node(id);
             // An entry that does not read as a directory is not walked: a
@@ -764,13 +761,18 @@ impl Index {
             if held.is_none() {
                 return Ok(None);
             }
-            let mut dirs: Vec<(Vec<u8>, u32)> = subdirs
-                .query_map([id], |row| {
-                    let mut key: Vec<u8> = row.get(0)?;
+            // As `child_dirs` reads them, through `dirs_parent_name` or
+            // from sibling to sibling, held to the layout: never a pass
+            // over the rest of `dirs`, nor a subtree entered twice.
+            let mut dirs: Vec<(Vec<u8>, u32)> = self
+                .subdirs_in(id, &mut subdirs)
+                .into_iter()
+                .map(|(sub, _)| {
+                    let mut key = self.name(sub).into_owned();
                     key.push(b'/');
-                    Ok((key, row.get(1)?))
-                })?
-                .collect::<rusqlite::Result<_>>()?;
+                    (key, sub)
+                })
+                .collect();
             dirs.sort();
             // Own files at a depth left out are not read.
             let next = if terms.keeps_depth(node.depth) {
@@ -791,7 +793,10 @@ impl Index {
                 let rows: Vec<(u32, Vec<u8>)> = page
                     .query_map(
                         rusqlite::params_from_iter(params(&page_binds, top.next, top.files_end)),
-                        |row| Ok((row.get(0)?, row.get(1)?)),
+                        |row| {
+                            let id: u32 = row.get(0)?;
+                            Ok((id, name_of("files", id, row.get(1)?)?))
+                        },
                     )?
                     .collect::<rusqlite::Result<_>>()?;
                 top.next = match rows.last() {

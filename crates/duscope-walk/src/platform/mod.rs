@@ -22,6 +22,8 @@ pub(crate) use posix::DirFd;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use posix::unlink::CheckedDir;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use posix::unlink::sync_checked;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use posix::unlink::{create_checked, remove_dir_checked, unlink_checked};
 
 /// A directory's open descriptor: none is opened on this platform.
@@ -278,6 +280,75 @@ pub(crate) fn stamp_dirs<'a>(
 ) -> Vec<std::io::Result<crate::DirStamp>> {
     dirs.map(|_| Err(std::io::ErrorKind::Unsupported.into()))
         .collect()
+}
+
+/// The bytes of data `file` holds, counted to `enough`
+/// ([`posix::data::data_bytes`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use posix::data::data_bytes;
+
+/// The bytes of data `file` holds: not known on this platform, an error
+/// that a saved scan's reader takes as the pages the file claims.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn data_bytes(_file: &std::fs::File, _enough: u64) -> std::io::Result<u64> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// The regular file at `path`, opened to read without waiting
+/// ([`posix::data::open_regular`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use posix::data::open_regular;
+
+/// The regular file at `path`, opened to read: a plain open on this
+/// platform, its type checked through the descriptor.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn open_regular(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ))
+    }
+}
+
+/// The directory at `path`, opened to read ([`posix::open_dir`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn open_directory(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    posix::open_dir(path).map(std::fs::File::from)
+}
+
+/// The directory at `path`, opened to read: none is opened on this platform.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn open_directory(_path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// A name that opens `file` itself ([`posix::data::descriptor_path`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use posix::data::descriptor_path;
+
+/// A name that opens `file` itself: none on this platform.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) fn descriptor_path(
+    _file: &std::fs::File,
+) -> std::io::Result<Option<std::path::PathBuf>> {
+    Ok(None)
+}
+
+/// The most memory the process has held resident at once
+/// ([`posix::data::peak_resident`]).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use posix::data::peak_resident;
+
+/// The most memory the process has held resident at once: unknown on this
+/// platform.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn peak_resident() -> Option<u64> {
+    None
 }
 
 /// Whether the volume holding `path` is mounted read-only.
@@ -564,6 +635,12 @@ pub(crate) fn create_checked(
     _name: &std::ffi::OsStr,
 ) -> std::io::Result<std::fs::File> {
     match parent.never {}
+}
+
+/// Syncs a directory: there is none to sync here.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn sync_checked(dir: &CheckedDir) -> std::io::Result<()> {
+    match dir.never {}
 }
 
 /// Removes a directory: there is no directory to remove it from here.

@@ -25,8 +25,11 @@
 //! changed below the root: at least about a second (DEV-122), where a warm
 //! walk costs about 3.5 µs an entry. So `rescan` with neither `--full` nor
 //! `--incremental` ([`Checks::costs`]) takes the walk when it is predicted
-//! cheaper, and gives up a replay that runs past twice the saved scan's own
-//! duration, both as [`Fallback::ReplaySlower`] (DEV-215).
+//! cheaper, and gives up the replays once they have run, together, twice the
+//! saved scan's own duration or [`REPLAY_TIMEOUT`], whichever is less: one
+//! deadline for all of them, every entered volume at its root and below
+//! (DEV-215). Both are [`Fallback::ReplaySlower`]. `--incremental` gives
+//! each replay [`REPLAY_TIMEOUT`] of its own.
 //!
 //! [`merge`] then walks the saved scan's root with the walk's own options,
 //! but reads from disk only the directories it must: the root, every
@@ -66,8 +69,9 @@ use rusqlite::{Connection, Row, Statement};
 
 use super::ScanOptions;
 use crate::CoreError;
+use crate::ancestry::Ancestry;
 use crate::index::Index;
-use crate::index::reader::dir_ids;
+use crate::index::reader::{Kept, dir_ids, error_name, long_values, misplaced, name_of};
 use crate::index::writer::{EXCLUDED, EXCLUDED_CACHE, FIRMLINK, SKIPPED_CONTAINERS};
 use crate::query::{TreeView, kind_name};
 
@@ -77,6 +81,25 @@ pub const MAX_AGE_NS: i64 = 7 * 24 * 3600 * 1_000_000_000;
 /// The share of the saved scan's directories the history may report before
 /// a full scan is cheaper: 15%.
 const MOST_CHANGED_PERCENT: usize = 15;
+
+/// The most directories where a scan entered one volume for its history to
+/// be replayed at each: 64. An honest scan enters a volume once, at the
+/// root or at its mount point, or about 20 times for the Data volume where
+/// a scan of `/` crosses its firmlinks (19 in `/usr/share/firmlinks`), a
+/// disk image mounted inside adding one. Each replay builds its entry
+/// point's path, the depth times a name, so a crafted scan whose
+/// directories cross between two volumes at every level, each one an entry
+/// point, cost the square of its depth before any read (31 s for 40,000
+/// levels, a 4 MB file). Counted before any path is built: a volume past
+/// it is read whole, and the root's falls back to a full rescan.
+const VOLUME_ENTRY_POINTS: usize = 64;
+
+/// The most entry points of all the volumes a scan entered whose histories
+/// are replayed: 256, four volumes at the cap, or the root's, the Data
+/// volume's 20 and over 200 volumes of one each. A crafted scan that puts
+/// every directory of a chain on a volume of its own meets no volume's
+/// cap; past this one the rescan falls back before any path is built.
+const ENTRY_POINTS: usize = 256;
 
 /// The post-check reads 1% of the directories taken from the saved scan,
 /// and at least this many (all of them when there are fewer).
@@ -92,8 +115,9 @@ pub const REPLAY_FLOOR: Duration = Duration::from_millis(1_100);
 /// The rule `rescan` with neither `--full` nor `--incremental` weighs a
 /// replay by (DEV-215): the walk is predicted at the saved scan's entries
 /// times [`walk_ns_per_entry`](Costs::walk_ns_per_entry), the replay at
-/// [`replay_floor`](Costs::replay_floor), and the cheaper one is taken; a
-/// replay still running at twice the saved scan's own duration is given up.
+/// [`replay_floor`](Costs::replay_floor), and the cheaper one is taken; the
+/// replays still running, all of them together, at twice the saved scan's
+/// own duration, or at [`REPLAY_TIMEOUT`] where that is less, are given up.
 /// A crude rule: both paths are exact, and it changes the cost alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Costs {
@@ -149,8 +173,9 @@ pub enum Fallback {
     EventsDropped,
     /// A directory or file read again differs from what the history says.
     PostCheckFailed,
-    /// The walk is predicted cheaper than the replay, or the replay ran
-    /// past twice the saved scan's own duration ([`Costs`]).
+    /// The walk is predicted cheaper than the replay, or the replays ran
+    /// past the time they share: twice the saved scan's own duration, at
+    /// most [`REPLAY_TIMEOUT`] ([`Costs`]).
     ReplaySlower,
 }
 
@@ -408,7 +433,14 @@ pub fn plan(
     // Listed before the replay: a file closed after this is in it.
     let open = provider.open_for_write(&root);
     let mut changes = Changes::default();
-    replay(&saved, &root, history, limit, &mut changes)?;
+    replay(
+        &saved,
+        &root,
+        history,
+        limit,
+        checks.costs.is_some(),
+        &mut changes,
+    )?;
     let reported = changes.count(&saved);
     let total = saved.dirs.len().max(1);
     if reported.saturating_mul(100) > total.saturating_mul(MOST_CHANGED_PERCENT) {
@@ -422,7 +454,7 @@ pub fn plan(
     }
     let (dirs, volatile) = volatile(index, &saved, &root, &open).map_err(Stop::Index)?;
     changes.volatile = dirs;
-    changes.close();
+    changes.close(&saved);
     Ok(Plan {
         root,
         event_id,
@@ -434,16 +466,20 @@ pub fn plan(
 }
 
 /// The volatile set of `index`'s scan, `saved`, rooted at `root`, with the
-/// files `open` for writing: the directories that hold its entries, as
-/// paths below the root, and the entries, counted once each. An open file
-/// counts only in a directory the saved scan read; any other directory,
-/// new or not entered, is read again or left out whatever this says.
+/// files `open` for writing: the saved directories that hold its entries,
+/// by id, and the entries, counted once each. An open file counts only in a
+/// directory the saved scan read; any other directory, new or not entered,
+/// is read again or left out whatever this says. The rows read hold no
+/// more than the file does (`Kept`), each name no more than `NAME_BYTES`.
+/// No directory's path is built, here or in `Changes::above_saved`, so a
+/// branch with volatile entries at every level holds its depth in ids, not
+/// the square of it in names.
 fn volatile(
     index: &Index,
     saved: &Saved,
     root: &Path,
     open: &[PathBuf],
-) -> Result<(HashSet<Vec<u8>>, usize), CoreError> {
+) -> Result<(HashSet<u32>, usize), CoreError> {
     let mut entries: HashSet<(u32, Vec<u8>)> = HashSet::new();
     for path in open {
         let Some(rel) = relative(root, path) else {
@@ -461,40 +497,40 @@ fn volatile(
         .meta()
         .started_at
         .saturating_sub(VOLATILE_WINDOW_NS.max(UNSETTLED_WINDOW_NS));
-    let corrupt = |e: rusqlite::Error| CoreError::IndexCorrupt {
-        file: index.file().display().to_string(),
-        message: e.to_string(),
-    };
+    let corrupt = |e: rusqlite::Error| index.corrupt(&e);
+    let mut kept = index.kept("the recent files and dirs");
     let mut stmt = index
         .db()
         .prepare(
-            "SELECT parent_id, name FROM files WHERE mtime >= ?1 OR ctime >= ?1 \
+            "SELECT 0, id, parent_id, name FROM files WHERE mtime >= ?1 OR ctime >= ?1 \
              OR (flags & ?2) != 0 \
-             UNION ALL SELECT parent_id, name FROM dirs \
+             UNION ALL SELECT 1, id, parent_id, name FROM dirs \
              WHERE parent_id IS NOT NULL AND (mtime >= ?1 OR ctime >= ?1)",
         )
         .map_err(corrupt)?;
     let rows = stmt
         .query_map(rusqlite::params![since, Flags::SPARSE.bits()], |row| {
-            Ok((row.get::<_, u32>(0)?, row.get::<_, Vec<u8>>(1)?))
+            let table = if row.get::<_, i64>(0)? == 1 {
+                "dirs"
+            } else {
+                "files"
+            };
+            let name = name_of(table, row.get(1)?, row.get(3)?)?;
+            kept.row(name.len())?;
+            Ok((row.get::<_, u32>(2)?, name))
         })
         .map_err(corrupt)?;
     for row in rows {
         entries.insert(row.map_err(corrupt)?);
     }
-    let held: HashSet<u32> = entries.iter().map(|(dir, _)| *dir).collect();
-    let dirs = held
-        .into_iter()
-        .filter_map(|id| saved.dir(id))
-        .map(|dir| saved.rel(dir))
+    let dirs = entries
+        .iter()
+        .map(|(dir, _)| *dir)
+        .filter(|&id| saved.dir(id).is_some())
         .collect();
     Ok((dirs, entries.len()))
 }
 
-/// How long the replays of `index`'s scan may run under `costs`: none,
-/// [`Fallback::ReplaySlower`], when a walk of its entries is predicted
-/// cheaper than the replay's floor; else twice the scan's own duration, at
-/// most [`REPLAY_TIMEOUT`].
 /// The mark `volume`'s history is replayed from, or why the saved scan
 /// alone says it cannot be: a volume whose history a rescan never reuses,
 /// or one the scan recorded no history for.
@@ -523,6 +559,10 @@ fn replayable<'a>(
     })
 }
 
+/// How long the replays of `index`'s scan may run under `costs`, all of
+/// them together: none, [`Fallback::ReplaySlower`], when a walk of its
+/// entries is predicted cheaper than the replay's floor; else twice the
+/// scan's own duration, at most [`REPLAY_TIMEOUT`].
 fn replay_limit(index: &Index, costs: Costs) -> Result<Duration, Stop> {
     let entries = u64::from(index.len());
     let walk = Duration::from_nanos(entries.saturating_mul(costs.walk_ns_per_entry));
@@ -605,31 +645,49 @@ fn mtime_ns(meta: &std::fs::Metadata) -> i64 {
 
 /// Replays each entered volume's history, at the root and at each
 /// directory where the scan entered the volume below it, into `changes`:
-/// under the cost rule all of them within `limit`, else each within
-/// [`REPLAY_TIMEOUT`]. A volume entered below the root whose history cannot
-/// be read is read again whole; the root's volume without one fails the
-/// check.
+/// where `shared`, under the cost rule, all of them within `limit` in all,
+/// one deadline whatever `limit` is (DEV-215), else (`--incremental`) each
+/// within [`REPLAY_TIMEOUT`]. A volume entered below the root whose history
+/// cannot be read is read again whole; the root's volume without one fails
+/// the check.
 fn replay(
     saved: &Saved,
     root: &Path,
     history: &dyn History,
     limit: Duration,
+    shared: bool,
     changes: &mut Changes,
 ) -> Result<(), Stop> {
-    // Under the cost rule a replay that runs out of time means the walk was
-    // cheaper; under REPLAY_TIMEOUT, a history that cannot be read in time.
-    let bounded = limit < REPLAY_TIMEOUT;
+    // Under the cost rule a replay that runs out of the time the replays
+    // share means the walk was cheaper; under `--incremental`, out of its
+    // REPLAY_TIMEOUT, a history that cannot be read in time.
     let deadline = Instant::now() + limit;
-    for volume in saved.volumes.iter().filter(|v| v.entered) {
-        for point in saved.entry_points(volume.dev) {
-            let at_root = point.is_empty();
-            let under = absolute(root, &point);
+    let points = saved.entry_points();
+    let volumes = entered_points(saved, &points)?;
+    for (volume, ids) in volumes {
+        if ids.len() > VOLUME_ENTRY_POINTS {
+            // Below the root (`entered_points`): every place the scan
+            // entered the volume is read whole, by its id; no path is built.
+            log::info!(
+                "the volume at {}: read whole: the scan entered it at {} directories, more \
+                 than the {VOLUME_ENTRY_POINTS} its history is replayed at",
+                String::from_utf8_lossy(&volume.mount_point),
+                ids.len()
+            );
+            changes.deep_saved.extend(ids.iter().copied());
+            continue;
+        }
+        for point in ids.iter().filter_map(|&id| saved.dir(id)) {
+            let at_root = point.id == 0;
+            // One path at a time: an entry point's path is built for its
+            // replay alone, never kept.
+            let under = absolute(root, &saved.rel(point));
             let read_whole = |changes: &mut Changes, reason: Fallback, detail: String| {
                 if at_root {
                     Err(Stop::fallback(reason, detail))
                 } else {
                     log::info!("{}: read whole: {detail}", under.display());
-                    changes.deep.insert(point.clone());
+                    changes.deep_saved.insert(point.id);
                     Ok(())
                 }
             };
@@ -640,7 +698,7 @@ fn replay(
                     continue;
                 }
             };
-            let left = if bounded {
+            let left = if shared {
                 deadline.saturating_duration_since(Instant::now())
             } else {
                 REPLAY_TIMEOUT
@@ -653,7 +711,7 @@ fn replay(
                     continue;
                 }
             };
-            if let Some((reason, detail)) = lost(&replayed, &under, bounded.then_some(limit)) {
+            if let Some((reason, detail)) = lost(&replayed, &under, shared.then_some(limit)) {
                 read_whole(changes, reason, detail)?;
                 continue;
             }
@@ -676,9 +734,7 @@ fn replay(
             // contents to be taken from it, which another directory put in
             // its place would not pass.
             if replayed.ancestors_changed && !replayed.dirs.contains(&under) {
-                let same = saved
-                    .at(&point)
-                    .is_some_and(|dir| stamp(&under).is_some_and(|(_, ctime)| ctime == dir.ctime));
+                let same = stamp(&under).is_some_and(|(_, ctime)| ctime == point.ctime);
                 if !same {
                     read_whole(
                         changes,
@@ -696,10 +752,62 @@ fn replay(
     Ok(())
 }
 
+/// Each volume the scan entered, once, in the scan's order, with its entry
+/// points (`points`, [`Saved::entry_points`]), counted before any path is
+/// built: [`Stop::Fallback`] where the root's volume has more than
+/// [`VOLUME_ENTRY_POINTS`], or the volumes within it have more than
+/// [`ENTRY_POINTS`] in all; the history cannot narrow such a rescan. A
+/// volume below the root past its cap stays, to be read whole. A device
+/// the saved scan records twice (never on macOS, whose mount ids are
+/// devices) is replayed once.
+fn entered_points<'a>(
+    saved: &'a Saved,
+    points: &'a HashMap<u64, Vec<u32>>,
+) -> Result<Vec<(&'a SavedVolume, &'a [u32])>, Stop> {
+    let root_dev = saved.dirs.first().map(|root| root.dev);
+    let mut seen = HashSet::new();
+    let mut volumes = Vec::new();
+    let mut replayed = 0usize;
+    for volume in saved.volumes.iter().filter(|v| v.entered) {
+        if !seen.insert(volume.dev) {
+            continue;
+        }
+        let ids = points.get(&volume.dev).map_or(&[][..], Vec::as_slice);
+        if ids.len() > VOLUME_ENTRY_POINTS {
+            if root_dev == Some(volume.dev) {
+                return Err(Stop::fallback(
+                    Fallback::HistoryGone,
+                    format!(
+                        "the scan entered the volume at {}, its root's, at {} directories, more \
+                         than the {VOLUME_ENTRY_POINTS} its history is replayed at: the history \
+                         cannot narrow the rescan",
+                        String::from_utf8_lossy(&volume.mount_point),
+                        ids.len()
+                    ),
+                ));
+            }
+        } else {
+            replayed += ids.len();
+        }
+        volumes.push((volume, ids));
+    }
+    if replayed > ENTRY_POINTS {
+        return Err(Stop::fallback(
+            Fallback::HistoryGone,
+            format!(
+                "the scan entered its volumes at {replayed} directories, more than the \
+                 {ENTRY_POINTS} their histories are replayed at: the history cannot narrow the \
+                 rescan"
+            ),
+        ));
+    }
+    Ok(volumes)
+}
+
 /// Why `replayed`, the replay below `under`, cannot stand in for reading
 /// it, and what failed, in a sentence; `None` when it can. `bound` is the
-/// cost rule's limit, when it set one: a replay that ran out of it is
-/// slower than the walk rather than lost.
+/// time the cost rule gives the replays in all, when it set one: a replay
+/// that ran out of it is slower than the walk rather than lost.
 fn lost(replayed: &Replay, under: &Path, bound: Option<Duration>) -> Option<(Fallback, String)> {
     if replayed.dropped {
         return Some((
@@ -711,9 +819,11 @@ fn lost(replayed: &Replay, under: &Path, bound: Option<Duration>) -> Option<(Fal
         return Some((
             Fallback::ReplaySlower,
             format!(
-                "the FSEvents history did not reach its end within {:.1} s, twice the saved \
-                 scan's own duration, past which the walk is cheaper",
-                limit.as_secs_f64()
+                "the FSEvents history did not reach its end within the {:.1} s a rescan's \
+                 replays have in all, twice the saved scan's own duration and {} s at most, \
+                 past which the walk is taken",
+                limit.as_secs_f64(),
+                REPLAY_TIMEOUT.as_secs()
             ),
         ));
     }
@@ -772,7 +882,26 @@ fn join(parent: &[u8], name: &[u8]) -> Vec<u8> {
     rel
 }
 
-/// What the history reports changed, as paths relative to the root.
+/// `names`, the outermost first, joined as [`join`] joins each to the
+/// path before it, in one buffer: a path of depth d costs its own bytes,
+/// where joining one name at a time copied each of its d prefixes, the
+/// cube of a branch's depth for the paths of all its directories.
+fn joined(names: &[&[u8]]) -> Vec<u8> {
+    let mut rel = Vec::with_capacity(names.iter().map(|name| name.len() + 1).sum());
+    for name in names {
+        if !rel.is_empty() {
+            rel.push(b'/');
+        }
+        rel.extend_from_slice(name);
+    }
+    rel
+}
+
+/// What is read again: what the history reports changed, as paths
+/// relative to the root, and what the saved scan says to read, as its
+/// directories' ids. A path is built only for what the host's history
+/// reports, never for what the file holds, so that the sets hold the
+/// file's directories linearly in their number, whatever their depth.
 #[derive(Debug, Default)]
 struct Changes {
     /// Directories whose own entries changed, or one of their entries'
@@ -781,32 +910,98 @@ struct Changes {
     changed: HashSet<Vec<u8>>,
     /// Directories whose whole subtree is read again.
     deep: HashSet<Vec<u8>>,
-    /// Directories that hold an entry of the volatile set: their listings
-    /// are read again, and their subdirectories decided as any directory's
-    /// are.
-    volatile: HashSet<Vec<u8>>,
-    /// Every directory on the way down to one of those, which the walk
-    /// reads to reach them.
+    /// Saved directories whose whole subtree is read again: where the scan
+    /// entered a volume whose history cannot stand in for a read.
+    deep_saved: HashSet<u32>,
+    /// Saved directories that hold an entry of the volatile set: their
+    /// listings are read again, and their subdirectories decided as any
+    /// directory's are.
+    volatile: HashSet<u32>,
+    /// Every directory on the way down to one of `changed` and `deep`,
+    /// which the walk reads to reach them.
     above: HashSet<Vec<u8>>,
+    /// Every saved directory on the way down to one of `volatile` and
+    /// `deep_saved`.
+    above_saved: HashSet<u32>,
+    /// The id ranges of `deep_saved`'s subtrees (`id..=last_id`), merged
+    /// where they meet, in order.
+    deep_ranges: Vec<(u32, u32)>,
 }
 
 impl Changes {
-    /// The directories reported, a subtree to read whole counted as the
-    /// saved scan's directories in it.
+    /// The directories reported, each counted once: the saved scan's
+    /// directories in the subtrees read whole (their union, merged as
+    /// [`Changes::close`] merges them), each one reported changed outside
+    /// them, and each path reported that the saved scan does not hold. A
+    /// subtree inside another counts no directory twice, so the count is
+    /// at most the saved scan's directories and the paths it does not
+    /// hold.
     fn count(&self, saved: &Saved) -> usize {
-        let deep: usize = self
-            .deep
+        let mut unheld: HashSet<&[u8]> = HashSet::new();
+        let mut ranges: Vec<(u32, u32)> = self
+            .deep_saved
             .iter()
-            .map(|rel| saved.at(rel).map_or(1, |dir| saved.subtree_dirs(dir)))
+            .filter_map(|&id| saved.dir(id))
+            .map(|dir| (dir.id, dir.last_id))
+            .collect();
+        for rel in &self.deep {
+            match saved.at(rel) {
+                Some(dir) => ranges.push((dir.id, dir.last_id)),
+                None => {
+                    unheld.insert(rel);
+                }
+            }
+        }
+        let ranges = merged(ranges);
+        let mut changed: HashSet<u32> = HashSet::new();
+        for rel in &self.changed {
+            match saved.at(rel) {
+                Some(dir) if !in_ranges(&ranges, dir.id) => {
+                    changed.insert(dir.id);
+                }
+                Some(_) => {}
+                None => {
+                    unheld.insert(rel);
+                }
+            }
+        }
+        let deep: usize = ranges
+            .iter()
+            .map(|&(first, last)| saved.dirs_within(first, last))
             .sum();
-        self.changed.len() + deep
+        deep + changed.len() + unheld.len()
     }
 
-    /// Fills `above` from the rest.
-    fn close(&mut self) {
-        for rel in self.changed.iter().chain(&self.deep).chain(&self.volatile) {
+    /// Fills `above` and `above_saved` from the rest, and `deep_ranges`. A
+    /// directory already in either has every directory above it there too,
+    /// so the climb from each stops at the first it meets: the paths' bytes
+    /// are hashed about once each, not once for each directory below them
+    /// (the cube of a branch's depth where its every level holds a change),
+    /// and each saved directory is climbed through once, by its parent's id
+    /// (`saved`), which the layout holds below its own.
+    fn close(&mut self, saved: &Saved) {
+        for &id in self.volatile.iter().chain(&self.deep_saved) {
+            let mut at = saved.dir(id);
+            while let Some(dir) = at.filter(|dir| dir.id != 0 && dir.parent < dir.id) {
+                if !self.above_saved.insert(dir.parent) {
+                    break;
+                }
+                at = saved.dir(dir.parent);
+            }
+        }
+        self.deep_ranges = merged(
+            self.deep_saved
+                .iter()
+                .filter_map(|&id| saved.dir(id))
+                .map(|dir| (dir.id, dir.last_id))
+                .collect(),
+        );
+        for rel in self.changed.iter().chain(&self.deep) {
             let mut at = rel.len();
             while let Some(slash) = rel[..at].iter().rposition(|&c| c == b'/') {
+                if self.above.contains(&rel[..slash]) {
+                    break;
+                }
                 self.above.insert(rel[..slash].to_vec());
                 at = slash;
             }
@@ -816,14 +1011,21 @@ impl Changes {
         }
     }
 
-    /// Whether the directory at `rel`, below `parent`, is read from disk
-    /// whatever the saved scan says of it.
-    fn reads(&self, parent: &[u8], rel: &[u8]) -> bool {
+    /// Whether the directory at `rel`, below `parent`, the saved directory
+    /// `id`, is read from disk whatever the saved scan says of it.
+    fn reads(&self, parent: &[u8], rel: &[u8], id: u32) -> bool {
         self.changed.contains(parent)
             || self.changed.contains(rel)
-            || self.volatile.contains(rel)
+            || self.volatile.contains(&id)
             || self.above.contains(rel)
+            || self.above_saved.contains(&id)
             || self.under_deep(rel)
+            || self.in_deep_saved(id)
+    }
+
+    /// Whether the saved directory `id` is at or below one of `deep_saved`.
+    fn in_deep_saved(&self, id: u32) -> bool {
+        in_ranges(&self.deep_ranges, id)
     }
 
     /// Whether `rel` is at or below a subtree read whole.
@@ -839,6 +1041,25 @@ impl Changes {
             .filter(|&(_, &c)| c == b'/')
             .any(|(i, _)| self.deep.contains(&rel[..i]))
     }
+}
+
+/// Id ranges (`id..=last_id`), sorted and merged where they meet.
+fn merged(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (first, last) in ranges {
+        match merged.last_mut() {
+            Some((_, end)) if first <= *end => *end = (*end).max(last),
+            _ => merged.push((first, last)),
+        }
+    }
+    merged
+}
+
+/// Whether `id` is in one of `ranges`, sorted and merged ([`merged`]).
+fn in_ranges(ranges: &[(u32, u32)], id: u32) -> bool {
+    let at = ranges.partition_point(|&(first, _)| first <= id);
+    at > 0 && ranges[at - 1].1 >= id
 }
 
 /// A directory of the saved scan, as the checks and the walk read it.
@@ -882,6 +1103,8 @@ struct Saved {
     /// Each directory's subdirectories, by name: their places in `dirs`.
     children: HashMap<u32, HashMap<Box<[u8]>, usize>>,
     volumes: Vec<SavedVolume>,
+    /// Each device's first row in `volumes`.
+    by_dev: HashMap<u64, usize>,
     attrs: Attrs,
     /// Files the excludes left out, which the index does not hold.
     excluded_files: u64,
@@ -890,13 +1113,11 @@ struct Saved {
 
 impl Saved {
     fn load(index: &Index) -> Result<Saved, CoreError> {
-        let corrupt = |e: rusqlite::Error| CoreError::IndexCorrupt {
-            file: index.file().display().to_string(),
-            message: e.to_string(),
-        };
+        let corrupt = |e: rusqlite::Error| index.corrupt(&e);
         let db = index.db();
-        let dirs = load_dirs(db, index.len()).map_err(corrupt)?;
-        let volumes = load_volumes(db).map_err(corrupt)?;
+        let dirs = load_dirs(db, index.len(), index.kept("dirs")).map_err(corrupt)?;
+        let volumes =
+            long_values(db, || load_volumes(db, index.kept("scan_volumes"))).map_err(corrupt)?;
         let mut children: HashMap<u32, HashMap<Box<[u8]>, usize>> = HashMap::new();
         for (at, dir) in dirs.iter().enumerate().skip(1) {
             children
@@ -912,6 +1133,7 @@ impl Saved {
         Ok(Saved {
             dirs,
             children,
+            by_dev: by_dev(&volumes),
             volumes,
             attrs: index.attrs(),
             excluded_files: meta.excluded_count.saturating_sub(excluded_dirs),
@@ -955,21 +1177,20 @@ impl Saved {
                 None => break,
             }
         }
-        names
-            .iter()
-            .rev()
-            .fold(Vec::new(), |rel, name| join(&rel, name))
+        names.reverse();
+        joined(&names)
     }
 
-    /// The directories of `dir`'s subtree, itself included.
-    fn subtree_dirs(&self, dir: &SavedDir) -> usize {
-        let from = self.dirs.partition_point(|d| d.id < dir.id);
-        let to = self.dirs.partition_point(|d| d.id <= dir.last_id);
-        to - from
+    /// The directories whose ids are from `first` to `last`.
+    fn dirs_within(&self, first: u32, last: u32) -> usize {
+        let from = self.dirs.partition_point(|d| d.id < first);
+        let to = self.dirs.partition_point(|d| d.id <= last);
+        to.saturating_sub(from)
     }
 
+    /// The volume on `dev`: its first row.
     fn volume(&self, dev: u64) -> Option<&SavedVolume> {
-        self.volumes.iter().find(|v| v.dev == dev)
+        self.by_dev.get(&dev).map(|&at| &self.volumes[at])
     }
 
     /// Whether `dir` is where the scan crossed onto another volume.
@@ -988,34 +1209,46 @@ impl Saved {
             && (!self.crossing(dir) || self.volume(dir.dev).is_some_and(|v| v.entered))
     }
 
-    /// Where the scan read the volume on `dev`: the root (an empty path)
-    /// when it is the root's, and each directory where it entered the
-    /// volume below the root.
     /// The volume the root is on, when the scan entered it.
     fn root_volume(&self) -> Option<&SavedVolume> {
         let dev = self.dirs.first()?.dev;
         self.volumes.iter().find(|v| v.entered && v.dev == dev)
     }
 
-    fn entry_points(&self, dev: u64) -> Vec<Vec<u8>> {
-        let mut points = Vec::new();
-        if self.dirs.first().is_some_and(|root| root.dev == dev) {
-            points.push(Vec::new());
+    /// Where the scan read each volume, by device: the root, on its own
+    /// volume, and each directory where it entered a volume below the root,
+    /// their ids in id order. One pass over the directories, which builds
+    /// no path: [`entered_points`] counts them before any is built.
+    fn entry_points(&self) -> HashMap<u64, Vec<u32>> {
+        let mut points: HashMap<u64, Vec<u32>> = HashMap::new();
+        if let Some(root) = self.dirs.first() {
+            points.entry(root.dev).or_default().push(root.id);
         }
         for dir in &self.dirs {
-            if dir.dev == dev && self.crossing(dir) && self.entered(dir) {
-                points.push(self.rel(dir));
+            if self.crossing(dir) && self.entered(dir) {
+                points.entry(dir.dev).or_default().push(dir.id);
             }
         }
         points
     }
 }
 
+/// Each device's first row in `volumes`, as [`Saved::volume`] finds it.
+fn by_dev(volumes: &[SavedVolume]) -> HashMap<u64, usize> {
+    let mut by_dev = HashMap::new();
+    for (at, volume) in volumes.iter().enumerate() {
+        by_dev.entry(volume.dev).or_insert(at);
+    }
+    by_dev
+}
+
 /// The saved scan's directories, in id order, from a scan of `len`
 /// entries. Each row is checked as the reader checks it ([`dir_ids`]):
 /// [`Saved::rel`] climbs the parents to the root, and
-/// [`Saved::subtree_dirs`] counts from a directory to its `last_id`.
-fn load_dirs(db: &Connection, len: u32) -> rusqlite::Result<Vec<SavedDir>> {
+/// [`Saved::dirs_within`] counts from a directory to its `last_id`. They
+/// hold no more than the file does (`kept`), each name no more than
+/// `NAME_BYTES`.
+fn load_dirs(db: &Connection, len: u32, mut kept: Kept) -> rusqlite::Result<Vec<SavedDir>> {
     let mut stmt = db.prepare(
         "SELECT id, last_id, parent_id, name, mtime, ctime, dev, flags, errors, files_end \
          FROM dirs ORDER BY id",
@@ -1025,11 +1258,13 @@ fn load_dirs(db: &Connection, len: u32) -> rusqlite::Result<Vec<SavedDir>> {
         let last_id: u32 = row.get(1)?;
         let parent: Option<u32> = row.get(2)?;
         dir_ids(id, parent, row.get(9)?, last_id, len)?;
+        let name = name_of("dirs", id, row.get(3)?)?;
+        kept.row(name.len())?;
         Ok(SavedDir {
             id,
             last_id,
             parent: parent.unwrap_or(id),
-            name: row.get::<_, Vec<u8>>(3)?.into_boxed_slice(),
+            name: name.into_boxed_slice(),
             mtime: row.get(4)?,
             ctime: row.get(5)?,
             dev: unsigned(row.get(6)?),
@@ -1040,7 +1275,9 @@ fn load_dirs(db: &Connection, len: u32) -> rusqlite::Result<Vec<SavedDir>> {
     rows.collect()
 }
 
-fn load_volumes(db: &Connection) -> rusqlite::Result<Vec<SavedVolume>> {
+/// The volumes the saved scan met, holding no more than the file does
+/// (`kept`): read under the longer limit (`long_values`).
+fn load_volumes(db: &Connection, mut kept: Kept) -> rusqlite::Result<Vec<SavedVolume>> {
     let mut stmt = db.prepare(
         "SELECT dev, mnt_id, mount_point, fs_type, read_only, entered, reason, case_sensitive, \
          normalization, fsevents_uuid, fsevents_event_id, os_build, total_bytes, free_bytes, \
@@ -1059,16 +1296,31 @@ fn load_volumes(db: &Connection) -> rusqlite::Result<Vec<SavedVolume>> {
             _ => None,
         };
         let options: Option<String> = row.get(14)?;
+        let mount_point: Vec<u8> = row.get(2)?;
+        let fs_type: String = row.get(3)?;
+        let reason: Option<String> = row.get(6)?;
+        let normalization: String = row.get(8)?;
+        let texts = mark
+            .as_ref()
+            .map_or(0, |mark| mark.uuid.len() + mark.os_build.len());
+        kept.row(
+            texts
+                + mount_point.len()
+                + fs_type.len()
+                + reason.as_ref().map_or(0, String::len)
+                + normalization.len()
+                + options.as_ref().map_or(0, String::len),
+        )?;
         Ok(SavedVolume {
             dev: unsigned(row.get(0)?),
             mnt_id: unsigned(row.get(1)?),
-            mount_point: row.get(2)?,
-            fs_type: row.get(3)?,
+            mount_point,
+            fs_type,
             read_only: row.get(4)?,
             entered: row.get(5)?,
-            reason: row.get(6)?,
+            reason,
             case_sensitive: row.get(7)?,
-            normalization: row.get(8)?,
+            normalization,
             mark,
             total_bytes: row.get::<_, Option<i64>>(12)?.map(unsigned),
             free_bytes: row.get::<_, Option<i64>>(13)?.map(unsigned),
@@ -1161,8 +1413,8 @@ pub fn merge(
     let grafted = Instant::now();
     let mut graft = Grafting::new(plan, index, provider, opts, &mut tap)?;
     let mut rows = SubtreeRows::prepare(index).map_err(|e| graft.corrupt(&e))?;
-    for one in &grafts {
-        graft.run(one, &mut rows)?;
+    for (at, one) in grafts.iter().enumerate() {
+        graft.run(one, at, &mut rows)?;
     }
     let Grafting {
         counts, sampled, ..
@@ -1172,7 +1424,7 @@ pub fn merge(
         counts.entries,
         grafted.elapsed().as_secs_f64()
     );
-    post_check(&sampled)?;
+    post_check(&sampled, &plan.saved, &grafts, index)?;
     let mut summary = walked;
     summary.entries += counts.entries;
     summary.dirs += counts.dirs;
@@ -1290,7 +1542,7 @@ impl Plan {
             return read;
         };
         let rel = join(&parent_rel, entry.name.as_bytes());
-        if self.changes.reads(&parent_rel, &rel) || !self.saved.entered(saved) {
+        if self.changes.reads(&parent_rel, &rel, saved.id) || !self.saved.entered(saved) {
             return read;
         }
         // Its times are its identity: another directory put in its place,
@@ -1485,8 +1737,27 @@ struct Counts {
     mounts_excluded: u64,
 }
 
-/// A grafted directory: its new id, path, device and mount id.
-type Placed = (DirId, PathBuf, u64, u64);
+/// A grafted directory open while its subtree's rows are delivered: its
+/// saved id, its new id, its device and its mount id. Its path is the
+/// [`Ancestry`]'s.
+#[derive(Debug, Clone, Copy)]
+struct Placed {
+    saved: u32,
+    dir: DirId,
+    dev: u64,
+    mnt_id: u64,
+}
+
+/// A grafted directory the scan read, for the post-check: the graft it is
+/// under (its place in the merge's grafts), its saved id, and its saved
+/// times. Its path is built again only if it is picked ([`grafted_path`]).
+#[derive(Debug, Clone, Copy)]
+struct Sampled {
+    graft: usize,
+    saved: u32,
+    mtime: i64,
+    ctime: i64,
+}
 
 /// The two reads of a grafted subtree's rows, its directories' and its
 /// files', each by its id range: prepared once for the merge, which runs
@@ -1504,8 +1775,8 @@ impl<'a> SubtreeRows<'a> {
         Ok(SubtreeRows {
             dirs: db.prepare(
                 "SELECT id, parent_id, name, apparent, allocated, mtime, ctime, dev, flags, \
-                 errors, atime, btime, mode, uid, gid FROM dirs WHERE id BETWEEN ?1 AND ?2 \
-                 ORDER BY id",
+                 errors, atime, btime, mode, uid, gid, last_id FROM dirs \
+                 WHERE id BETWEEN ?1 AND ?2 ORDER BY id",
             )?,
             files: db.prepare(
                 "SELECT id, parent_id, name, apparent, allocated, mtime, ctime, atime, btime, \
@@ -1515,13 +1786,18 @@ impl<'a> SubtreeRows<'a> {
         })
     }
 
-    /// The `dirs` rows with ids `first..=last`.
-    fn dirs(&mut self, first: u32, last: u32) -> rusqlite::Result<Vec<DirRow>> {
+    /// The `dirs` rows with ids `first..=last`, counted in `kept`, each
+    /// name no more than `NAME_BYTES`.
+    fn dirs(&mut self, first: u32, last: u32, kept: &mut Kept) -> rusqlite::Result<Vec<DirRow>> {
         let rows = self.dirs.query_map([first, last], |row| {
+            let id: u32 = row.get(0)?;
+            let name = name_of("dirs", id, row.get(2)?)?;
+            kept.row(name.len())?;
             Ok(DirRow {
-                id: row.get(0)?,
+                id,
                 parent: row.get(1)?,
-                name: row.get(2)?,
+                last_id: row.get(15)?,
+                name,
                 apparent: unsigned(row.get(3)?),
                 allocated: unsigned(row.get(4)?),
                 mtime: row.get(5)?,
@@ -1549,16 +1825,19 @@ struct Grafting<'a, 's> {
     shared: HashSet<u32>,
     /// What each directory listed but could not read, by its id.
     errors: HashMap<u32, Vec<(Vec<u8>, i32)>>,
+    /// The rows of the grafted subtrees, which the new scan holds: no more
+    /// than the saved scan's file does.
+    kept: Kept,
     counts: Counts,
-    /// The grafted directories the scan read, with their saved times, for
-    /// the post-check.
-    sampled: Vec<(PathBuf, i64, i64)>,
+    /// The grafted directories the scan read, for the post-check.
+    sampled: Vec<Sampled>,
 }
 
 /// A `dirs` row below a grafted directory.
 struct DirRow {
     id: u32,
     parent: u32,
+    last_id: u32,
     name: Vec<u8>,
     apparent: u64,
     allocated: u64,
@@ -1609,25 +1888,29 @@ impl<'a, 's> Grafting<'a, 's> {
         opts: &'a WalkOptions,
         tap: &'a mut Tap<'s>,
     ) -> Result<Grafting<'a, 's>, Stop> {
-        let corrupt = |e: rusqlite::Error| {
-            Stop::Index(CoreError::IndexCorrupt {
-                file: index.file().display().to_string(),
-                message: e.to_string(),
-            })
-        };
+        let corrupt = |e: rusqlite::Error| Stop::Index(index.corrupt(&e));
         let db = index.db();
+        // Both reads keep every row: no more than the file holds, each
+        // name no more than `NAME_BYTES`.
+        let mut kept = index.kept("shared_members and scan_errors");
         let shared = db
             .prepare("SELECT id FROM shared_members")
             .and_then(|mut stmt| {
-                stmt.query_map([], |row| row.get::<_, u32>(0))?
-                    .collect::<rusqlite::Result<HashSet<u32>>>()
+                stmt.query_map([], |row| {
+                    kept.row(0)?;
+                    row.get::<_, u32>(0)
+                })?
+                .collect::<rusqlite::Result<HashSet<u32>>>()
             })
             .map_err(corrupt)?;
         let mut errors: HashMap<u32, Vec<(Vec<u8>, i32)>> = HashMap::new();
         db.prepare("SELECT dir_id, name, errno FROM scan_errors")
             .and_then(|mut stmt| {
                 let rows = stmt.query_map([], |row| {
-                    Ok((row.get::<_, u32>(0)?, row.get(1)?, row.get(2)?))
+                    let dir: u32 = row.get(0)?;
+                    let name = error_name(dir, row.get(1)?)?;
+                    kept.row(name.len())?;
+                    Ok((dir, name, row.get(2)?))
                 })?;
                 for row in rows {
                     let (dir, name, errno) = row?;
@@ -1644,44 +1927,64 @@ impl<'a, 's> Grafting<'a, 's> {
             tap,
             shared,
             errors,
+            kept: index.kept("the grafted dirs and files"),
             counts: Counts::default(),
             sampled: Vec::new(),
         })
     }
 
     fn corrupt(&self, e: &rusqlite::Error) -> Stop {
-        Stop::Index(CoreError::IndexCorrupt {
-            file: self.index.file().display().to_string(),
-            message: e.to_string(),
-        })
+        Stop::Index(self.index.corrupt(e))
     }
 
-    /// Delivers the saved subtree of one grafted directory, read through
-    /// `rows`.
-    fn run(&mut self, grafted: &Grafted, rows: &mut SubtreeRows<'_>) -> Result<(), Stop> {
+    /// Delivers the saved subtree of one grafted directory, the `graft`th
+    /// of the merge, read through `rows`. The grafted directories open
+    /// above the row delivered are held as one path ([`Ancestry`]): the
+    /// rows come in id order, pre-order, so a row's parent is the innermost
+    /// directory whose subtree holds it. A row whose parent was not
+    /// delivered is left out, as is everything under it.
+    fn run(
+        &mut self,
+        grafted: &Grafted,
+        graft: usize,
+        rows: &mut SubtreeRows<'_>,
+    ) -> Result<(), Stop> {
         let plan: &'a Plan = self.plan;
         let Some(top) = plan.saved.dir(grafted.saved) else {
             return Ok(());
         };
         let (first, last) = (top.id, top.last_id);
-        let mut placed: HashMap<u32, Placed> = HashMap::new();
         let mnt_id = self.mnt_id(top.dev, None);
-        placed.insert(first, (grafted.dir, grafted.path.clone(), top.dev, mnt_id));
+        let mut placed: Ancestry<Placed> = Ancestry::default();
+        let topped = Placed {
+            saved: first,
+            dir: grafted.dir,
+            dev: top.dev,
+            mnt_id,
+        };
+        placed.enter_at(&grafted.path, i64::from(last), topped);
         self.errors_of(first, grafted.dir);
         if last == first {
             return Ok(());
         }
-        let dirs = rows.dirs(first + 1, last).map_err(|e| self.corrupt(&e))?;
+        let dirs = rows
+            .dirs(first + 1, last, &mut self.kept)
+            .map_err(|e| self.corrupt(&e))?;
         let mut files = rows
             .files
             .query([first + 1, last])
             .map_err(|e| self.corrupt(&e))?;
         let mut dirs = dirs.into_iter().peekable();
         while let Some(row) = files.next().map_err(|e| self.corrupt(&e))? {
+            let id: u32 = row.get(0).map_err(|e| self.corrupt(&e))?;
+            let name = row
+                .get(2)
+                .and_then(|name| name_of("files", id, name))
+                .map_err(|e| self.corrupt(&e))?;
             let file = FileRow {
-                id: row.get(0).map_err(|e| self.corrupt(&e))?,
+                id,
                 parent: row.get(1).map_err(|e| self.corrupt(&e))?,
-                name: row.get(2).map_err(|e| self.corrupt(&e))?,
+                name,
                 apparent: row
                     .get::<_, i64>(3)
                     .map(unsigned)
@@ -1697,13 +2000,16 @@ impl<'a, 's> Grafting<'a, 's> {
                 kind: row.get(13).map_err(|e| self.corrupt(&e))?,
                 flags: row.get(14).map_err(|e| self.corrupt(&e))?,
             };
+            self.kept
+                .row(file.name.len() + file.kind.len())
+                .map_err(|e| self.corrupt(&e))?;
             while let Some(dir) = dirs.next_if(|d| d.id < file.id) {
-                self.dir(&dir, &mut placed);
+                self.dir(&dir, &mut placed, graft);
             }
-            self.file(&file, &placed)?;
+            self.file(&file, &mut placed)?;
         }
         for dir in dirs {
-            self.dir(&dir, &mut placed);
+            self.dir(&dir, &mut placed, graft);
         }
         Ok(())
     }
@@ -1735,14 +2041,22 @@ impl<'a, 's> Grafting<'a, 's> {
             .flatten()
     }
 
-    /// Delivers a saved directory, and whatever its row says the scan did
-    /// with it.
-    fn dir(&mut self, row: &DirRow, placed: &mut HashMap<u32, Placed>) {
-        let Some((parent, parent_path, parent_dev, parent_mnt)) = placed.get(&row.parent).cloned()
+    /// Delivers a saved directory, the `graft`th graft's, and whatever its
+    /// row says the scan did with it.
+    fn dir(&mut self, row: &DirRow, placed: &mut Ancestry<Placed>, graft: usize) {
+        placed.close_before(i64::from(row.id));
+        let Some(&Placed {
+            saved: parent_id,
+            dir: parent,
+            dev: parent_dev,
+            mnt_id: parent_mnt,
+        }) = placed.top()
         else {
             return;
         };
-        let path = parent_path.join(OsStr::from_bytes(&row.name));
+        if parent_id != row.parent {
+            return;
+        }
         let crossing = row.dev != parent_dev;
         let boundary = match (crossing, row.flags & FIRMLINK != 0) {
             (false, _) => Boundary::None,
@@ -1756,6 +2070,16 @@ impl<'a, 's> Grafting<'a, 's> {
         };
         let dir = DirId::new(self.tap.next_dir);
         self.tap.next_dir = self.tap.next_dir.saturating_add(1);
+        placed.enter(
+            OsStr::from_bytes(&row.name),
+            i64::from(row.last_id),
+            Placed {
+                saved: row.id,
+                dir,
+                dev: row.dev,
+                mnt_id,
+            },
+        );
         self.counts.entries += 1;
         self.counts.dirs += 1;
         self.tap.push(ScanEvent::Entry(Entry {
@@ -1777,7 +2101,7 @@ impl<'a, 's> Grafting<'a, 's> {
             full: self.full(row.full),
         }));
         let volume = crossing
-            .then(|| self.volume(row.dev, mnt_id, &path))
+            .then(|| self.volume(row.dev, mnt_id, placed.path()))
             .flatten();
         let skip = if row.flags & SKIPPED_CONTAINERS != 0 {
             Some(Skip::Containers)
@@ -1808,10 +2132,14 @@ impl<'a, 's> Grafting<'a, 's> {
                 errno: Some(errno),
             });
         } else {
-            self.sampled.push((path.clone(), row.mtime, row.ctime));
+            self.sampled.push(Sampled {
+                graft,
+                saved: row.id,
+                mtime: row.mtime,
+                ctime: row.ctime,
+            });
         }
         self.errors_of(row.id, dir);
-        placed.insert(row.id, (dir, path, row.dev, mnt_id));
     }
 
     /// Delivers the volume on `dev` the first time a grafted directory
@@ -1868,21 +2196,31 @@ impl<'a, 's> Grafting<'a, 's> {
 
     /// Delivers a saved file: as the saved scan recorded it, or, for one
     /// that shares its inode or its blocks, read again.
-    fn file(&mut self, row: &FileRow, placed: &HashMap<u32, Placed>) -> Result<(), Stop> {
-        let Some((parent, parent_path, dev, mnt_id)) = placed.get(&row.parent) else {
+    fn file(&mut self, row: &FileRow, placed: &mut Ancestry<Placed>) -> Result<(), Stop> {
+        placed.close_before(i64::from(row.id));
+        let Some(&Placed {
+            saved,
+            dir: parent,
+            dev,
+            mnt_id,
+        }) = placed.top()
+        else {
             return Ok(());
         };
+        if saved != row.parent {
+            return Ok(());
+        }
         let sharing = row.nlink > 1
             || self.shared.contains(&row.id)
             || row.flags & (Flags::MAY_SHARE | Flags::SHARES_ALL).bits() != 0;
         let entry = if sharing {
-            let path = parent_path.join(OsStr::from_bytes(&row.name));
+            let path = placed.path().join(OsStr::from_bytes(&row.name));
             let read = self.provider.root(&path, self.opts);
             match read {
                 Ok(entry) if entry.kind != Kind::Dir && kind_name(entry.kind) == row.kind => {
                     Entry {
                         name: NameRef::new(&row.name),
-                        parent: *parent,
+                        parent,
                         dir: None,
                         ..entry
                     }
@@ -1900,7 +2238,7 @@ impl<'a, 's> Grafting<'a, 's> {
         } else {
             Entry {
                 name: NameRef::new(&row.name),
-                parent: *parent,
+                parent,
                 dir: None,
                 kind: match row.kind.as_str() {
                     "file" => Kind::File,
@@ -1912,9 +2250,9 @@ impl<'a, 's> Grafting<'a, 's> {
                 mtime_ns: row.mtime,
                 ctime_ns: row.ctime,
                 nlink: row.nlink,
-                dev: *dev,
+                dev,
                 ino: 0,
-                mnt_id: *mnt_id,
+                mnt_id,
                 share: Share::None,
                 boundary: Boundary::None,
                 flags: Flags::from_bits_truncate(row.flags & 0xff),
@@ -1945,18 +2283,42 @@ fn skip_named(reason: &str) -> Option<Skip> {
 
 /// The post-check: a random 1% of the directories taken from the saved
 /// scan, at least [`POST_CHECK_MIN`], read again and compared on `mtime`
-/// and `ctime`. One that differs, or cannot be read, fails it.
-fn post_check(sampled: &[(PathBuf, i64, i64)]) -> Result<(), Stop> {
+/// and `ctime`. One that differs, or cannot be read, fails it. Each picked
+/// directory's path is built from `saved` under its graft in `grafts`, and
+/// read, one at a time: the sample holds no path.
+fn post_check(
+    sampled: &[Sampled],
+    saved: &Saved,
+    grafts: &[Grafted],
+    index: &Index,
+) -> Result<(), Stop> {
     let started = Instant::now();
     let want = sampled
         .len()
         .div_ceil(100)
         .max(POST_CHECK_MIN.min(sampled.len()));
     let picked = sample(sampled.len(), want);
-    let stamps = stamp_dirs(picked.iter().map(|&i| sampled[i].0.as_path()), false);
-    for (&i, stamped) in picked.iter().zip(stamps) {
-        let (path, mtime, ctime) = &sampled[i];
-        let same = stamped.is_ok_and(|s| s.mtime_ns == *mtime && s.ctime_ns == *ctime);
+    for &i in &picked {
+        let Sampled {
+            graft,
+            saved: id,
+            mtime,
+            ctime,
+        } = sampled[i];
+        let path = grafts
+            .get(graft)
+            .and_then(|grafted| grafted_path(saved, grafted, id))
+            .ok_or_else(|| {
+                Stop::Index(index.corrupt(&misplaced(
+                    "dirs",
+                    id,
+                    "its parents do not lead up to the directory it was taken under",
+                )))
+            })?;
+        let stamped = stamp_dirs(std::iter::once(path.as_path()), false).pop();
+        let same = stamped.is_some_and(|stamped| {
+            stamped.is_ok_and(|s| s.mtime_ns == mtime && s.ctime_ns == ctime)
+        });
         if !same {
             return Err(Stop::fallback(
                 Fallback::PostCheckFailed,
@@ -1974,6 +2336,28 @@ fn post_check(sampled: &[(PathBuf, i64, i64)]) -> Result<(), Stop> {
         started.elapsed().as_secs_f64()
     );
     Ok(())
+}
+
+/// The path of the saved directory `id`, taken from the saved scan under
+/// `grafted`: the graft's path joined with the names on the way down from
+/// it, as the merge joined them. `None` where the saved scan's parents do
+/// not lead up to the graft, which they do in a file a scan wrote.
+fn grafted_path(saved: &Saved, grafted: &Grafted, id: u32) -> Option<PathBuf> {
+    let mut names: Vec<&[u8]> = Vec::new();
+    let mut at = saved.dir(id)?;
+    while at.id != grafted.saved {
+        // Each parent is below its child (`dir_ids`): the climb ends.
+        if at.parent >= at.id {
+            return None;
+        }
+        names.push(&at.name);
+        at = saved.dir(at.parent)?;
+    }
+    let mut path = grafted.path.clone();
+    for name in names.iter().rev() {
+        path.push(OsStr::from_bytes(name));
+    }
+    Some(path)
 }
 
 /// `want` distinct indexes below `len`, at random, in order.

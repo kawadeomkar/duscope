@@ -39,7 +39,7 @@ use rusqlite::functions::{Context, FunctionFlags};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::limits::Limit;
 use rusqlite::types::{Value, ValueRef};
-use rusqlite::{Batch, Connection, ErrorCode, OpenFlags, Statement};
+use rusqlite::{Batch, Connection, ErrorCode, Statement};
 
 use std::os::unix::ffi::OsStrExt;
 
@@ -48,7 +48,6 @@ use self::deadline::{Clock, Late, Statements, Unanswered};
 use super::{TreeView, scaled};
 use crate::envelope::{SqlResult, SqlValue};
 use crate::index::Index;
-use crate::index::reader::uri;
 use crate::{CoreError, TimedOut};
 
 mod deadline;
@@ -66,10 +65,11 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 /// `--timeout`'s ceiling.
 pub const MAX_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The memory `SQLite` may hold, sorts and temporary tables included, from
-/// the first statement on: the limit is the process's and outlives the
-/// statement (see [`sandbox`]).
-const HEAP_LIMIT: i64 = 256 << 20;
+// The memory `SQLite` may hold, sorts and temporary tables included, from
+// the first statement on, `HEAP_LIMIT`: the limit is the process's and
+// outlives the statement (see `sandbox`), and every index connection sets
+// it as it opens.
+use crate::index::reader::HEAP_LIMIT;
 
 /// The bytes of values an answer may hold: rows times columns times
 /// [`Limit::SQLITE_LIMIT_LENGTH`] could pass any memory there is.
@@ -244,6 +244,10 @@ pub fn sql(index: &Index, q: &SqlQuery<'_>) -> Result<SqlResult, CoreError> {
     let deadline = Instant::now() + q.timeout;
     let root_last = index.node(q.root_id).last_id;
     let (file, text) = (index.file().to_owned(), q.sql.to_owned());
+    // The sandbox's second reader of the file `index` checked and holds
+    // open (`Index::again`), made here: the statement's thread outlives
+    // this borrow of `index`.
+    let scan = index.again()?;
     let &SqlQuery {
         max_rows,
         timeout,
@@ -258,7 +262,7 @@ pub fn sql(index: &Index, q: &SqlQuery<'_>) -> Result<SqlResult, CoreError> {
                 timeout,
                 root_id,
             };
-            rows(&file, &q, root_last, deadline)
+            rows(&file, scan, &q, root_last, deadline)
         })
         .map_err(|e| {
             CoreError::SqlDenied(format!("query could not start the statement's thread: {e}"))
@@ -276,16 +280,18 @@ fn timed_out(why: Unanswered, timeout: Duration) -> CoreError {
     })
 }
 
-/// [`sql`] on the index in `file`, stopped at `deadline` where it can be.
+/// [`sql`] on the index in `file`, `scan` a second reader of it, stopped
+/// at `deadline` where it can be.
 fn rows(
     file: &Path,
+    scan: Index,
     q: &SqlQuery<'_>,
     root_last: u32,
     deadline: Instant,
 ) -> Result<SqlResult, CoreError> {
     let (body, limited) = statement(q.sql);
     let limit = limit(limited, q.max_rows);
-    let (mut db, reader) = sandbox(file, deadline)?;
+    let (mut db, reader) = sandbox(file, scan, deadline)?;
     // Why the authorizer denied what it denied first: SQLite says only
     // "not authorized".
     let refused: Arc<Mutex<Option<String>>> = Arc::default();
@@ -348,11 +354,13 @@ fn rows(
         rows.push(values);
     }
     drop(cursor);
-    // What `path` and `under` could not read, they answered wrongly.
-    let failed = reader
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .failure();
+    // What `path` and `under` could not read, they answered wrongly: the
+    // reader they read through says what failed, and whether a budget cut
+    // to the pages the file holds stopped it.
+    let (failed, budget_cut) = {
+        let index = reader.lock().unwrap_or_else(PoisonError::into_inner);
+        (index.failure(), index.budget_cut())
+    };
     if let Some(message) = failed {
         return Err(if message.contains("out of memory") {
             memory()
@@ -360,6 +368,7 @@ fn rows(
             CoreError::IndexCorrupt {
                 file: file.display().to_string(),
                 message,
+                budget_cut,
             }
         });
     }
@@ -407,17 +416,14 @@ fn memory() -> CoreError {
 /// The index the functions read through, shared by them.
 type Reader = Arc<Mutex<Index>>;
 
-/// The sandbox's connection to the index in `file`, duscope's functions
-/// registered and stopping at `deadline`, with neither the authorizer nor
-/// the progress handler yet; and the index the functions read through.
-fn sandbox(file: &Path, deadline: Instant) -> Result<(Connection, Reader), CoreError> {
-    let db = Connection::open_with_flags(
-        uri(file),
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_URI
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| setup(file, &e))?;
+/// The sandbox's connection to the index in `file`, `scan` a second reader
+/// of it, duscope's functions registered and stopping at `deadline`, with
+/// neither the authorizer nor the progress handler yet; and the index the
+/// functions read through, `scan` itself.
+fn sandbox(file: &Path, scan: Index, deadline: Instant) -> Result<(Connection, Reader), CoreError> {
+    // The file `scan` checked and holds open, under the open's deadline,
+    // its schema, layout and page size checked before any statement here.
+    let db = scan.connect_again()?;
     for (setting, on) in [
         (DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true),
         (DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false),
@@ -434,21 +440,22 @@ fn sandbox(file: &Path, deadline: Instant) -> Result<(Connection, Reader), CoreE
     // Before the authorizer, which denies every PRAGMA. The heap limit is
     // the process's: a pragma lowers it and never raises it, and nothing
     // raises it again, so it outlives this statement and holds every later
-    // use of SQLite in the process to 256 MiB. In `duscope mcp`, a long-lived
-    // process, that is every `duscope_scan` save after the first
-    // `duscope_query`. A save's own SQLite memory is about 2 MB, its index
-    // sort spilling to a file; only if that file fails and the sort moves
-    // into memory may a save of several million files run out under the
-    // limit. Raising the limit again would need `unsafe`, which this crate
-    // forbids. A statement that runs on after its answer holds what it took
-    // until it ends ([`settled`]).
-    db.execute_batch(&format!(
-        "PRAGMA temp_store = MEMORY; PRAGMA hard_heap_limit = {HEAP_LIMIT};"
-    ))
-    .map_err(|e| setup(file, &e))?;
+    // use of SQLite in the process to 256 MiB. Every index connection has
+    // set it already as it opened (`harden`), so here it only repeats it:
+    // in `duscope mcp`, a long-lived process, it holds every `duscope_scan`
+    // save after the first read of a saved scan. A save's own SQLite memory
+    // is about 2 MB, its index sort spilling to a file; only if that file
+    // fails and the sort moves into memory may a save of several million
+    // files run out under the limit. Raising the limit again would need
+    // `unsafe`, which this crate forbids. A statement that runs on after its
+    // answer holds what it took until it ends ([`settled`]). The temporary
+    // store, in memory, was set before the connection's schema was checked
+    // (`Index::connect_again`): set after, it could reset the schema.
+    db.execute_batch(&format!("PRAGMA hard_heap_limit = {HEAP_LIMIT};"))
+        .map_err(|e| setup(file, &e))?;
     // The functions read the index through a connection of their own,
     // without the sandbox's limits: what they read is duscope's to decide.
-    let reader: Reader = Arc::new(Mutex::new(Index::open(file)?));
+    let reader: Reader = Arc::new(Mutex::new(scan));
     let flags = FunctionFlags::SQLITE_UTF8
         | FunctionFlags::SQLITE_DETERMINISTIC
         | FunctionFlags::SQLITE_DIRECTONLY;
@@ -747,6 +754,7 @@ fn setup(file: &Path, e: &rusqlite::Error) -> CoreError {
     CoreError::IndexCorrupt {
         file: file.display().to_string(),
         message: e.to_string(),
+        budget_cut: false,
     }
 }
 

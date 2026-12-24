@@ -8,7 +8,7 @@
 //! one. `scans --prune` removes such files after a week.
 
 use std::ffi::OsStr;
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, DirBuilder};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -135,14 +135,14 @@ fn write_in(
 /// Gives `dir`, read as `found` without following a link, mode 0700
 /// whatever the umask when it is a directory of this user's; one of
 /// another user's is left as it is. The mode is set through a descriptor of
-/// the directory opened, whose device and inode must be `found`'s, so a
-/// link put in its place since is never followed to change what it leads
-/// to.
+/// the directory opened, as a directory alone, whose device and inode must be
+/// `found`'s, so a link put in its place since is never followed to change
+/// what it leads to, nor a FIFO waited on.
 fn owners_alone(dir: &Path, found: &fs::Metadata) -> std::io::Result<()> {
     if !found.is_dir() || found.uid() != duscope_walk::effective_uid() {
         return Ok(());
     }
-    let opened = File::open(dir)?;
+    let opened = duscope_walk::open_directory(dir)?;
     let now = opened.metadata()?;
     if (now.dev(), now.ino()) != (found.dev(), found.ino()) {
         return Err(std::io::Error::other(
@@ -241,7 +241,7 @@ mod tests {
 
     use duscope_testkit::TestEnv;
 
-    use super::{is_spill_name, open_out, write, write_in};
+    use super::{is_spill_name, open_out, owners_alone, write, write_in};
 
     #[test]
     fn p5_sec_01_a_spill_is_made_in_the_out_it_opened_never_a_link_swapped_in() {
@@ -270,6 +270,25 @@ mod tests {
         let failure = write(&dir, None, "top", b"{}").err().unwrap();
         assert_eq!(failure.code, "io_error");
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    /// P5-SEC-11: a FIFO put at `out` once it was looked at never
+    /// holds a spill, which fails. The open runs on a thread of its own, so
+    /// a wait fails the test.
+    #[test]
+    fn p5_sec_11_a_fifo_put_at_out_is_refused_not_waited_on() {
+        let env = TestEnv::new();
+        let dir = env.tmp_dir().join("out");
+        fs::create_dir(&dir).unwrap();
+        let found = fs::symlink_metadata(&dir).unwrap();
+        owners_alone(&dir, &found).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        let made = env.command("mkfifo").arg(&dir).status().unwrap();
+        assert!(made.success(), "mkfifo {}", dir.display());
+        let (done, set) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(owners_alone(&dir, &found)).unwrap());
+        let set = set.recv_timeout(std::time::Duration::from_secs(30));
+        set.expect("the open never ended").unwrap_err();
     }
 
     #[test]

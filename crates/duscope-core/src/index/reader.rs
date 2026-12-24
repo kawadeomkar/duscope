@@ -6,26 +6,48 @@
 //! change it or run outside plain reads. Any index file may have been made
 //! by someone else (SECURITY.md), so its views and triggers are switched
 //! off rather than trusted, and a schema no duscope writes is refused: a
-//! virtual table, a statement longer than 64 KiB, or more than 256
-//! objects, where loading stops early. The version is
-//! checked first: a reader opens every minor of its major and refuses the
-//! others; `tool_version` must name a duscope version.
+//! virtual table, a statement longer than 4 KiB, or more than 256
+//! objects, where loading stops early. What each object is comes from
+//! `SQLite`'s own reading of the schema, never from its text, and no
+//! virtual table is connected to find out. The version is checked first:
+//! a reader opens every minor of its major and refuses the others;
+//! `tool_version` must name a duscope version. Then each table of the
+//! layout must have the shape the writer gives it, before a row of it is
+//! read: each column of the writer's as declared and never generated, `id`
+//! the rowid where it is the key, and any column added plain and nullable,
+//! as a later minor adds one. Every statement then runs under a budget of
+//! steps drawn from the pages the file holds on disk (`Budget`), so that a
+//! file whose pages lead back to one another fails a read instead of
+//! holding it.
 //!
 //! The format promises no secondary index, so the queries name one only
 //! where the file has it: the size index, `files_allocated`, which the
 //! plans walk for the largest files ([`crate::query::plan`]), is looked up
 //! once at open (`Index::size_index`), and a file without one usable is
-//! read from its tables, answering alike, only more slowly.
+//! read from its tables, answering alike, only more slowly. So is
+//! `dirs_parent_name`, which finds a directory's subdirectories and a name
+//! in a directory (`has_parent_index`): without it, they are read from
+//! sibling to sibling, still in time linear in what is read, never by a
+//! pass over the rest of `dirs` for each directory. A file never carries
+//! `SQLite`'s statistics (`sqlite_stat1` and the others), which would move
+//! the planner off an index, so one that does is refused.
 //!
 //! Entries are read in blocks of 256 ids, a query for each table, and the
 //! 32 blocks used last are kept: a query that walks the ids in
 //! order reads each block once, and one that climbs from an entry to the
-//! root finds the ancestors' blocks again. Paths and subdirectories come
+//! root finds the ancestors' blocks again. What they hold is bounded by
+//! bytes too, since a file can share one overflow chain among many names
+//! at little cost on disk: a value read is at most 64 KiB once the file
+//! has opened, a block of names at most 4 MiB, and the blocks kept and the
+//! entries read alone 16 MiB of names each. Paths and subdirectories come
 //! from the nodes, as the trait's defaults read them. A pass over a subtree
 //! that needs only some of its rows (`caches`: every directory, and the
 //! files of a few names) reads them from each table apart instead, in id
 //! order, a page at a time (`Index::dirs_in`, `Index::files_named`), each
-//! row held to the layout as a block's is.
+//! row held to the layout as a block's is. A read that keeps every row it
+//! reads (the volumes, the errors) holds no more bytes than the file does
+//! (`Kept`), so a file whose pages give the same rows again and again is
+//! refused at its size, not at its step budget.
 //!
 //! The queries' views cannot return errors, so a read that fails after the
 //! file opened is kept and the entry reads as empty; the verb asks
@@ -52,17 +74,21 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
+use std::time::Duration;
 
 use duscope_walk::{Attrs, Flags, Kind};
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
-use rusqlite::types::Value;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Statement};
+use rusqlite::trace::{StmtRef, TraceEvent, TraceEventCodes};
+use rusqlite::types::{Value, ValueRef};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, PrepFlags, Row, Statement};
 use unicode_normalization::UnicodeNormalization;
 
+use super::SCHEMA;
 use super::scanid::ScanId;
 use super::writer::{
     AUTOMOUNT, EXCLUDED, EXCLUDED_CACHE, LATER_LINK, SKIPPED_CONTAINERS, ScanMeta, UPPER_BOUND,
@@ -74,26 +100,162 @@ use crate::query::{Dataless, Node, TreeView, abs_path};
 const MAJOR: u32 = 2;
 
 /// The longest statement the connection parses, the schema's included: an
-/// index's longest is under 2 KiB.
-const SQL_LENGTH: i32 = 64 * 1024;
+/// index's longest, `dirs`' `CREATE TABLE`, is under 1 KiB, and the
+/// reader's own are under 2 KiB. The parser stops at this many bytes, so
+/// no object of a schema costs more to load than a statement this long.
+const SQL_LENGTH: i32 = 4 * 1024;
 
-/// The longest string or BLOB the connection reads: a name or a path is
-/// at most a few KiB.
+/// The longest string or BLOB the open reads of `scan_meta`, whose
+/// `options` record a scan's patterns: tens of KiB, where a person gives
+/// many.
 const VALUE_LENGTH: i32 = 1_000_000;
 
-/// The most objects (tables and indexes) a schema may have: an index has
-/// about 25.
-const SCHEMA_OBJECTS: i64 = 256;
+/// The longest string or BLOB the connection reads otherwise, the schema
+/// as it loads included: the root's row, which holds the root's whole
+/// path (`PATH_MAX` is 4,096 bytes on Linux, its NUL included), and every
+/// other name, which is held to [`NAME_BYTES`] where it is decoded.
+/// `scan_meta` and `scan_volumes`, whose options and mount points can be
+/// longer, are read under [`VALUE_LENGTH`] ([`long_values`]).
+const NAME_LENGTH: i32 = 4 * 1024;
+
+/// The longest name a row below the root holds, in `dirs`, `files` or
+/// `scan_errors`: Linux's `NAME_MAX` is 255 bytes and FUSE's 1,024, and a
+/// macOS name reaches 765 bytes of UTF-8 where a volume counts 255 UTF-16
+/// units, under the 1,024 of its `struct dirent`. A longer one is refused
+/// where it is decoded ([`name_of`], [`error_name`]). With pages of
+/// [`LEAST_PAGE_SIZE`] or more, a `dirs` row the writer makes then never
+/// overflows its page (it is under 1.3 KB; a table's page keeps 4,061
+/// bytes of a row), so the names a path is built from cost the file their
+/// own bytes. A crafted row can: the root's, with a path of 4 KiB, or one
+/// with a column the file adds. A row that can overflow still keeps its
+/// first 489 bytes in its page (`SQLite`'s
+/// least local payload at 4 KiB pages): a `scan_errors` row, or an index's,
+/// whose pages keep 1,002 bytes of a row, and a `files` row whose `kind`
+/// and `ext` are long. Rows sharing one overflow chain then cost the file
+/// about half the bytes of each name they read back at least, and the
+/// reads that keep them count what they read ([`Kept`], the caches' byte
+/// caps), not what the file holds.
+pub(crate) const NAME_BYTES: usize = 1024;
+
+/// The smallest page an index is read with: `SQLite`'s default, which
+/// the writer sets, whatever default the `SQLite` it is built with has. At
+/// 512-byte pages a
+/// name of [`NAME_BYTES`] overflows its page, and rows can share a chain.
+const LEAST_PAGE_SIZE: u64 = 4096;
+
+/// The most rows of `scan_meta` an open reads: the format has 25 keys,
+/// and a later minor may add more.
+const META_ROWS: usize = 64;
+
+/// The most bytes of `scan_meta`'s keys and values an open reads: twice
+/// the longest value.
+const META_BYTES: usize = 2 << 20;
+
+/// The most objects (tables, indexes, views and triggers) a schema may
+/// have: an index has about 20.
+const SCHEMA_OBJECTS: usize = 256;
 
 /// How often, in virtual machine steps, the progress handler counts while
 /// the schema loads.
 const STEPS_PER_CALL: i32 = 100;
 
-/// The progress handler's calls the schema may take to load and count, at
-/// [`STEPS_PER_CALL`] steps each: loading takes about 8 steps a row, so a
-/// schema of a few hundred objects stays well inside the budget and one of
-/// millions stops early.
-const SCHEMA_CALLS: u32 = 200;
+/// The progress handler's calls the schema may take to load, and then to
+/// count, at [`STEPS_PER_CALL`] steps each: loading takes 7 steps a row,
+/// so [`SCHEMA_OBJECTS`] objects load in 18 calls, and a schema of more
+/// than about 300 rows is stopped while it loads, whether its statements
+/// parse or not (`SQLite` goes on loading past one that fails).
+const SCHEMA_CALLS: u32 = 20;
+
+/// The steps a statement may take for each page the file holds
+/// ([`Budget`]): a statement that reads every row of every table, and
+/// looks another up for each, takes a few thousand a page (`PRAGMA
+/// quick_check`, the heaviest, 1,900 on the flat bench tree, T3).
+const PAGE_STEPS: u64 = 1 << 16;
+
+/// The fewest steps a statement may take, however few pages the file holds.
+const LEAST_STEPS: u64 = 1 << 20;
+
+/// The most steps a statement may take, whatever the file: 2^35, about
+/// 34 billion, against the 6 billion `PRAGMA quick_check`, the heaviest
+/// statement, would take on the largest scan the arena holds (30 steps an
+/// entry on the bench trees T2 and T3, about 200 million entries), and
+/// 1.5 billion on one of 50 million, an index of a few GB.
+const CEILING_STEPS: u64 = 1 << 35;
+
+/// How many times more pages than its blocks on disk hold a file may claim
+/// before the data it holds is asked ([`budget_pages`]). A filesystem that
+/// compresses an honest index takes 2 to 3.6 times fewer blocks than its
+/// pages (as measured on the bench tree T2's index, records of 64 and 128 KiB
+/// and the file whole, with zlib and lzma standing for lz4 and zstd), so 8
+/// leaves more than twice that before an honest file is asked, and the
+/// one that is reads in full once its data say so. It bounds what a
+/// sparse file's few blocks earn: 8 pages for each they hold.
+const COMPRESSION: u64 = 8;
+
+/// The share of the pages it claims that a file's data must fill, at
+/// least, where its blocks on disk hold fewer than an eighth of them
+/// ([`COMPRESSION`]), or it is refused at open ([`budget_pages`]): a half.
+/// A file whose blocks hold an eighth or more is not asked, and is read
+/// with its claim, up to [`COMPRESSION`] times the pages its blocks hold.
+/// `SQLite` writes every page of a file whole, so an honest index is data
+/// from end to end but for one page, the lock page at 1 GiB, which no page
+/// is written to; and a filesystem that cannot tell, or reports the data
+/// late, gives the whole file or no data at all, never a part. A file whose
+/// length claims twice what it holds is one no scan wrote.
+const HELD_SHARE: u64 = 2;
+
+/// The most memory `SQLite` may hold in the process, from an index's first
+/// connection on (`PRAGMA hard_heap_limit`, [`harden`]): 256 MiB, the
+/// sandbox's figure, for every read of a saved scan. A read that needs
+/// more fails `index_corrupt`, saying so ([`read_error`]); the limit is the
+/// process's, lowers and never raises, so it holds every later use of
+/// `SQLite` in the process too: the save that follows a rescan's read, and
+/// every save and query in `duscope mcp`.
+pub(crate) const HEAP_LIMIT: i64 = 256 << 20;
+
+/// How often, in steps of the statement under way, [`Budget`] counts.
+const BUDGET_STEPS: i32 = 1024;
+
+/// How long duscope waits for `SQLite`'s open of a saved scan
+/// ([`connect_held`]), or of the file a save writes where it opens the path
+/// (`writer.rs` `connect_path`), and again for that file's setup: 10
+/// seconds. An honest open takes well under a
+/// millisecond, and one of a disk spinning up or a network mount slow to
+/// answer a few seconds; an open that takes longer waits for a FIFO's
+/// writer, which may never come (on Linux, a FIFO renamed over the path
+/// between the check and `SQLite`'s open). duscope then refuses the scan,
+/// and the open stays parked on its thread, one of [`PARKED_OPENS`] at
+/// most. The deadline is a third of an MCP tool call's 30 seconds, so a
+/// call that opens one saved scan is answered with the refusal in time. A
+/// call that opens every saved scan (the latest of a path, or every scan
+/// `duscope_scans` lists) waits 10 s for each one a FIFO took the place
+/// of as it opened, and the calls behind it wait for it to end. At most
+/// [`PARKED_OPENS`] such opens wait at once, and past them each open is
+/// refused at once until a parked one ends; nothing bounds the total wait,
+/// since whoever made a FIFO can end its open by opening it to write, and
+/// each race won after that costs a call 10 s again. Past the cap, a
+/// lookup of the latest scan of a path (`query/resolve.rs`), `scans`, and
+/// the MCP server's tools pass over the scan as unreadable, so they may
+/// answer that no saved scan holds the path; only a scan named on the
+/// command line answers `index_corrupt`.
+pub(crate) const OPEN_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How many times [`connect_held`] has `SQLite` open the descriptor's name
+/// while the open fails with `SQLITE_CANTOPEN`: 64, as many as
+/// [`duscope_walk::descriptor_path`] asks the name of the system. `SQLite`
+/// looks up each element of a name it opens (`appendOnePathElement`) and
+/// fails the open on any error but `ENOENT`; macOS fails a lookup of
+/// `/dev/fd/N` with `EBADF` for a moment while another process looks up
+/// its own descriptor `N`, so that an honest scan failed about one open
+/// in 130, `index_corrupt`, while four index benchmarks ran at once (29
+/// of about 3,900). The descriptor is open throughout, so the open is
+/// tried again; the path, where the platform names no descriptor, is
+/// opened once.
+pub(super) const NAME_TRIES: u32 = 64;
+
+/// The runs under way that [`Budget`] keeps the steps of, at most: a
+/// reader has a few statements open at once.
+const RUNS: usize = 64;
 
 /// Entries read at once.
 const BLOCK: u32 = 256;
@@ -104,6 +266,68 @@ const BLOCKS: usize = 32;
 /// Entries read one at a time and kept, beside the blocks; the whole set is
 /// dropped when it fills.
 const SINGLES: usize = 16_384;
+
+/// The most bytes of names a block may hold: one holds 260 KiB at most,
+/// every name but the root's refused past [`NAME_BYTES`] as it is read. A
+/// second line behind that bound: a block past it is refused.
+const BLOCK_BYTES: usize = 4 << 20;
+
+/// The most bytes of names the blocks kept hold together: those used least
+/// lately are dropped past it. 32 blocks hold 8 MiB at most while names are
+/// held to [`NAME_BYTES`]; a second line behind that bound.
+const BLOCKS_BYTES: usize = 16 << 20;
+
+/// The most bytes of names the entries read one at a time hold together:
+/// the set is dropped past it, as when it fills ([`SINGLES`]), which at
+/// [`NAME_BYTES`] a name it reaches no sooner.
+const SINGLES_BYTES: usize = 16 << 20;
+
+/// The byte caps of the caches of entries: [`BLOCKS_BYTES`] and
+/// [`SINGLES_BYTES`], which a test lowers ([`Opening::caps`]) so that
+/// names of 1 KiB meet them before the counts do.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Caps {
+    /// The most bytes of names the blocks kept hold together.
+    pub(crate) blocks_bytes: usize,
+    /// The most bytes of names the entries read one at a time hold.
+    pub(crate) singles_bytes: usize,
+}
+
+impl Default for Caps {
+    fn default() -> Caps {
+        Caps {
+            blocks_bytes: BLOCKS_BYTES,
+            singles_bytes: SINGLES_BYTES,
+        }
+    }
+}
+
+/// Whether the entries read one at a time, `held` of them whose names
+/// take `bytes`, keep one more whose name takes `adding`: within
+/// [`SINGLES`] entries and `cap` bytes ([`SINGLES_BYTES`]); else the set
+/// is dropped before it is kept.
+fn singles_keep(held: usize, bytes: usize, adding: usize, cap: usize) -> bool {
+    held < SINGLES && bytes.saturating_add(adding) <= cap
+}
+
+/// How many of the blocks kept, whose names take `kept` bytes each, the one
+/// used last first, stay beside a block just read whose names take `read`:
+/// within [`BLOCKS`] blocks in all and `cap` bytes ([`BLOCKS_BYTES`]),
+/// those used least lately dropped first.
+fn blocks_kept(read: u32, kept: impl IntoIterator<Item = u32>, cap: usize) -> usize {
+    let mut total = u64::from(read);
+    kept.into_iter()
+        .take(BLOCKS - 1)
+        .take_while(|&bytes| {
+            total = total.saturating_add(u64::from(bytes));
+            usize::try_from(total).is_ok_and(|total| total <= cap)
+        })
+        .count()
+}
+
+/// What [`Kept`] counts for a row besides its names and values: no more
+/// than the least a row of an index's tables takes in the file.
+const ROW_BYTES: u64 = 8;
 
 /// Entries of one block read one at a time before the block is read whole,
 /// however far apart: a walk that strides reaches it, scattered reads (a
@@ -126,6 +350,11 @@ const FILE_COLUMNS: &str = "f.id, f.parent_id, f.apparent, f.allocated, f.charge
 #[derive(Debug)]
 struct Block {
     start: u32,
+    /// The bytes of its names, at most [`BLOCK_BYTES`]: 4 bytes beside
+    /// `start`, so that a block takes 32, as it did before it counted them.
+    /// Each read moves the blocks kept, and 40 cost a walk of every entry
+    /// of a scan 3% more instructions.
+    bytes: u32,
     entries: Vec<(Node, Vec<u8>)>,
 }
 
@@ -160,6 +389,13 @@ pub struct IndexVolume {
 #[derive(Debug)]
 pub struct Index {
     db: Connection,
+    /// The file, as it was checked and opened ([`duscope_walk::open_regular`]):
+    /// kept open for as long as the connection, which closes first (fields
+    /// drop in order), so that where `SQLite` opened its descriptor's name
+    /// (macOS's `/dev/fd/N`) the name is this file's while `SQLite` holds
+    /// it, and a second connection to the scan ([`Index::again`]) opens the
+    /// same file.
+    held: std::fs::File,
     path: PathBuf,
     meta: ScanMeta,
     version: String,
@@ -168,17 +404,30 @@ pub struct Index {
     root: PathBuf,
     /// Whether the file has a size index the plans can name.
     sizes_indexed: bool,
+    /// Whether the file has a `dirs_parent_name` a search reads
+    /// ([`has_parent_index`]); without one, a directory's subdirectories
+    /// are read from sibling to sibling.
+    parents_indexed: bool,
     /// The blocks read last, the latest first.
     blocks: RefCell<Vec<Block>>,
     /// Entries read one at a time, until their block has been missed
     /// [`MISSES`] times.
     singles: RefCell<HashMap<u32, (Node, Vec<u8>)>>,
+    /// The bytes of the names of the entries read one at a time.
+    singles_bytes: std::cell::Cell<usize>,
+    /// The caches' byte caps.
+    caps: Caps,
     /// Each block's entries read one at a time, by the block's first id.
     misses: RefCell<HashMap<u32, u8>>,
     /// The entry read alone last: the next one beside it is a walk.
     last_miss: std::cell::Cell<Option<u32>>,
     /// The first read that failed after the file opened.
     failed: RefCell<Option<String>>,
+    /// The steps each statement may take.
+    budget: Arc<Budget>,
+    /// How a second connection to the scan is opened ([`Index::again`],
+    /// [`Index::connect_again`]): as this one was.
+    reopen: Reopen,
 }
 
 impl Index {
@@ -187,50 +436,119 @@ impl Index {
     /// [`CoreError::IndexCorrupt`]; one of another major version
     /// [`CoreError::IndexVersion`].
     pub fn open(path: &Path) -> Result<Index, CoreError> {
+        Index::open_on(path, None)
+    }
+
+    /// [`Index::open`], the file's blocks on disk and the data it holds
+    /// read from `disk` where given, a test's figures, and from the file
+    /// itself otherwise.
+    pub(crate) fn open_on(path: &Path, disk: Option<&dyn OnDisk>) -> Result<Index, CoreError> {
+        Index::opened(path, disk, &Opening::default())
+    }
+
+    /// A second reader of the same scan, from the same open file: `SQLite`
+    /// opens its descriptor's name where the platform has one, and its path
+    /// otherwise, under the deadline ([`connect_held`]), and the connection
+    /// is checked as the first one was ([`Index::from_held`]).
+    pub(crate) fn again(&self) -> Result<Index, CoreError> {
+        let held = self.held.try_clone().map_err(|e| CoreError::IndexCorrupt {
+            file: self.path.display().to_string(),
+            message: format!("it could not be opened again: {e}"),
+            budget_cut: false,
+        })?;
+        Index::from_held(&self.path, held, None, &self.reopen.opening())
+    }
+
+    /// A connection of its own to the same file, the sandbox of `query
+    /// --sql`, which sets its own limits on it: opened as the open opens
+    /// its own ([`connect_held`]), and checked as the open checks its own
+    /// before any other statement runs on it: the schema
+    /// ([`check_schema`]), the layout ([`held_to_layout`]) and the page
+    /// size ([`page_size`]). Every connection to a saved scan is checked
+    /// so before its first statement, this one included: an immutable
+    /// connection loads its schema once and never again, so the schema
+    /// checked is the one every later statement on it reads, whatever is
+    /// written to the file or put at its path after. Where the platform
+    /// names no descriptor, the path is opened again, and what is there
+    /// now is what is checked.
+    ///
+    /// `temp_store` is set first: once a connection's temporary database is
+    /// open, setting it resets every schema of the connection, which the
+    /// next statement would load again unchecked. Set before the check,
+    /// nothing after it changes the schema the connection reads.
+    pub(crate) fn connect_again(&self) -> Result<Connection, CoreError> {
+        let corrupt = |message: String| CoreError::IndexCorrupt {
+            file: self.path.display().to_string(),
+            message,
+            budget_cut: false,
+        };
+        let held = self
+            .held
+            .try_clone()
+            .map_err(|e| corrupt(format!("it could not be opened again: {e}")))?;
+        let (mut db, _) =
+            connect_held(&self.path, held, &self.reopen.opening()).map_err(corrupt)?;
+        db.execute_batch("PRAGMA temp_store = MEMORY;")
+            .map_err(|e| corrupt(read_error(&e)))?;
+        let tables = check_schema(&mut db, &Arc::default()).map_err(corrupt)?;
+        held_to_layout(&tables).map_err(corrupt)?;
+        page_size(&db).map_err(|e| corrupt(read_error(&e)))?;
+        Ok(db)
+    }
+
+    /// [`Index::open_on`], opened as `opening` says.
+    pub(crate) fn opened(
+        path: &Path,
+        disk: Option<&dyn OnDisk>,
+        opening: &Opening,
+    ) -> Result<Index, CoreError> {
+        // The one open of the scan's path duscope makes: a FIFO, a device or
+        // a symbolic link there is refused at once, unopened, and nothing
+        // waits.
+        let held = duscope_walk::open_regular(path).map_err(|e| CoreError::IndexCorrupt {
+            file: path.display().to_string(),
+            message: format!("it is not a saved scan's file: {e}"),
+            budget_cut: false,
+        })?;
+        Index::from_held(path, held, disk, opening)
+    }
+
+    /// The scan at `path`, `held` its file as it was checked and opened.
+    fn from_held(
+        path: &Path,
+        held: std::fs::File,
+        disk: Option<&dyn OnDisk>,
+        opening: &Opening,
+    ) -> Result<Index, CoreError> {
         let file = path.display().to_string();
+        let budget = Arc::new(Budget::default());
         let corrupt = |message: String| CoreError::IndexCorrupt {
             file: file.clone(),
-            message,
+            message: budget.explain(message),
+            budget_cut: budget.cut(),
         };
-        let mut db = Connection::open_with_flags(
-            uri(path),
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_URI
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|e| corrupt(e.to_string()))?;
-        harden(&db).map_err(|e| corrupt(e.to_string()))?;
-        check_schema(&mut db).map_err(corrupt)?;
-        // The version first: a file of another major may lay out its other
-        // tables differently.
-        let version: String = db
-            .query_row(
-                "SELECT value FROM scan_meta WHERE key = 'index_version'",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|e| corrupt(e.to_string()))?;
+        if let Some(before) = &opening.before {
+            before();
+        }
+        let (mut db, held) = connect_held(path, held, opening).map_err(corrupt)?;
+        if let Some(after) = &opening.after {
+            after();
+        }
+        let tables = check_schema(&mut db, &Arc::default()).map_err(corrupt)?;
+        Budget::install(&budget, &mut db, disk.unwrap_or(&held))
+            .map_err(|e| corrupt(read_error(&e)))?;
+        // The version first: a file of another major may lay out its tables
+        // differently. Every table is held to the layout after it, before a
+        // row of it is read.
+        let version = index_version(&db, &tables).map_err(corrupt)?;
         if major(&version) != Some(MAJOR) {
             return Err(CoreError::IndexVersion {
                 file,
                 found: version,
             });
         }
-        let mut keys: HashMap<String, Value> = HashMap::new();
-        {
-            let mut stmt = db
-                .prepare("SELECT key, value FROM scan_meta")
-                .map_err(|e| corrupt(e.to_string()))?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, Value>(1)?))
-                })
-                .map_err(|e| corrupt(e.to_string()))?;
-            for row in rows {
-                let (key, value) = row.map_err(|e| corrupt(e.to_string()))?;
-                keys.insert(key, value);
-            }
-        }
+        held_to_layout(&tables).map_err(corrupt)?;
+        let keys = meta_keys(&db).map_err(corrupt)?;
         let meta = Meta(&keys);
         let tool = meta.text("tool_version");
         if !is_version(&tool) {
@@ -275,8 +593,10 @@ impl Index {
             tool_version: meta.text("tool_version"),
         };
         Ok(Index {
-            sizes_indexed: has_size_index(&db).map_err(|e| corrupt(e.to_string()))?,
+            sizes_indexed: has_size_index(&db).map_err(|e| corrupt(read_error(&e)))?,
+            parents_indexed: has_parent_index(&db).map_err(|e| corrupt(read_error(&e)))?,
             db,
+            held,
             path: path.to_owned(),
             root: PathBuf::from(OsStr::from_bytes(&root_bytes)),
             meta: read,
@@ -285,9 +605,18 @@ impl Index {
             len,
             blocks: RefCell::new(Vec::new()),
             singles: RefCell::new(HashMap::new()),
+            singles_bytes: std::cell::Cell::new(0),
+            caps: opening.caps,
             misses: RefCell::new(HashMap::new()),
             last_miss: std::cell::Cell::new(None),
             failed: RefCell::new(None),
+            budget,
+            reopen: Reopen {
+                deadline: opening.deadline,
+                by_name: opening.by_name,
+                name: opening.name,
+                parked: opening.parked,
+            },
         })
     }
 
@@ -305,10 +634,7 @@ impl Index {
     /// no such table (an index of another minor). `dirs` and `files` are
     /// the root's counts, which walking either table would only repeat.
     pub fn rows(&self, table: &str) -> Result<Option<u64>, CoreError> {
-        let corrupt = |e: rusqlite::Error| CoreError::IndexCorrupt {
-            file: self.path.display().to_string(),
-            message: e.to_string(),
-        };
+        let corrupt = |e: rusqlite::Error| self.corrupt(&e);
         let present: bool = self
             .db
             .query_row(
@@ -326,9 +652,12 @@ impl Index {
             _ => {}
         }
         // The name comes from the built-in layout, never from a user.
+        // `count(1)`, not `count(*)`: SQLite counts a whole table for
+        // `count(*)` in one step, which no step budget stops, and a file
+        // whose pages lead back to one another never ends it.
         let count: i64 = self
             .db
-            .query_row(&format!("SELECT count(*) FROM \"{table}\""), [], |row| {
+            .query_row(&format!("SELECT count(1) FROM \"{table}\""), [], |row| {
                 row.get(0)
             })
             .map_err(corrupt)?;
@@ -338,6 +667,16 @@ impl Index {
     /// The connection, for the query plans.
     pub(crate) fn db(&self) -> &Connection {
         &self.db
+    }
+
+    /// A count of what a read that keeps every row it reads of `table`
+    /// holds, which fails the read once it passes the bytes the file holds.
+    pub(crate) fn kept(&self, table: &'static str) -> Kept {
+        Kept {
+            table,
+            held: self.budget.bytes.load(Ordering::Relaxed),
+            taken: 0,
+        }
     }
 
     /// Whether the file has a size index the queries can name with
@@ -373,22 +712,34 @@ impl Index {
         self.failed.borrow().is_some()
     }
 
-    /// Every volume the scan met, in the order it met them.
+    /// Every volume the scan met, in the order it met them, holding no more
+    /// than the file does (`Kept`), read under the longer limit
+    /// (`long_values`).
     pub fn volumes(&self) -> Vec<IndexVolume> {
         let read = || -> rusqlite::Result<Vec<IndexVolume>> {
+            let mut kept = self.kept("scan_volumes");
             let mut stmt = self.db.prepare(
                 "SELECT mount_point, fs_type, read_only, entered, reason, total_bytes, \
                  free_bytes, options, dev FROM scan_volumes ORDER BY rowid",
             )?;
             let rows = stmt.query_map([], |row| {
+                let mount_point: Vec<u8> = row.get(0)?;
+                let fs_type: String = row.get(1)?;
+                let reason: Option<String> = row.get(4)?;
                 let options: Option<String> = row.get(7)?;
+                kept.row(
+                    mount_point.len()
+                        + fs_type.len()
+                        + reason.as_ref().map_or(0, String::len)
+                        + options.as_ref().map_or(0, String::len),
+                )?;
                 Ok(IndexVolume {
                     dev: unsigned(row.get(8)?),
-                    mount_point: row.get(0)?,
-                    fs_type: row.get(1)?,
+                    mount_point,
+                    fs_type,
                     read_only: row.get(2)?,
                     entered: row.get(3)?,
-                    reason: row.get(4)?,
+                    reason,
                     total_bytes: row.get::<_, Option<i64>>(5)?.map(unsigned),
                     free_bytes: row.get::<_, Option<i64>>(6)?.map(unsigned),
                     options: options
@@ -399,7 +750,7 @@ impl Index {
             })?;
             rows.collect()
         };
-        read().unwrap_or_else(|e| {
+        long_values(&self.db, read).unwrap_or_else(|e| {
             self.fail(&e);
             Vec::new()
         })
@@ -416,10 +767,12 @@ impl Index {
             // The mask as the partial index `dirs_excluded` spells it, so
             // the database reads that index rather than every row.
             const _: () = assert!(EXCLUDED | EXCLUDED_CACHE == 3072);
+            let mut kept = self.kept("dirs");
             let mut stmt = self
                 .db
                 .prepare("SELECT id, flags FROM dirs WHERE flags & 3072 != 0 ORDER BY id")?;
             let rows = stmt.query_map([], |row| {
+                kept.row(0)?;
                 let flags: u32 = row.get(1)?;
                 let reason = if flags & SKIPPED_CONTAINERS != 0 {
                     "skipped_containers"
@@ -485,20 +838,31 @@ impl Index {
     /// What the scan could not read: each unreadable directory (its id, no
     /// name, and the error number), and each entry a directory listed but
     /// could not examine (the directory's id, the entry's name, the error
-    /// number).
+    /// number). Together they hold no more than the file does (`Kept`), each
+    /// name no more than `NAME_BYTES`.
     pub fn scan_errors(&self) -> Result<Vec<ScanErrorRow>, CoreError> {
         let read = || -> rusqlite::Result<Vec<ScanErrorRow>> {
+            let mut kept = self.kept("dirs and scan_errors");
             let mut out: Vec<ScanErrorRow> = self
                 .db
                 .prepare("SELECT id, errors FROM dirs WHERE errors IS NOT NULL")?
-                .query_map([], |row| Ok((row.get(0)?, None, row.get(1)?)))?
+                .query_map([], |row| {
+                    kept.row(0)?;
+                    Ok((row.get(0)?, None, row.get(1)?))
+                })?
                 .collect::<rusqlite::Result<_>>()?;
-            let entries = self
+            let mut stmt = self
                 .db
-                .prepare("SELECT dir_id, name, errno FROM scan_errors")?
-                .query_map([], |row| Ok((row.get(0)?, Some(row.get(1)?), row.get(2)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            out.extend(entries);
+                .prepare("SELECT dir_id, name, errno FROM scan_errors")?;
+            let entries = stmt.query_map([], |row| {
+                let dir: u32 = row.get(0)?;
+                let name = error_name(dir, row.get(1)?)?;
+                kept.row(name.len())?;
+                Ok((dir, Some(name), row.get(2)?))
+            })?;
+            for entry in entries {
+                out.push(entry?);
+            }
             Ok(out)
         };
         read().map_err(|e| self.corrupt(&e))
@@ -524,13 +888,23 @@ impl Index {
     /// for byte, or, failing that, as its volume compares names: without
     /// case where the volume is case-insensitive, in NFC where it treats a
     /// name's composed and decomposed forms as one. Subdirectories are found
-    /// through `dirs (parent_id, name)`, files in their directory's id
-    /// range.
+    /// through `dirs_parent_name` where the file has it, and otherwise among
+    /// the directory's subdirectories, read from sibling to sibling; files in
+    /// their directory's id range. A directory `dirs_parent_name` finds is
+    /// taken only from its own row (`Index::indexed_subdir`): the index's
+    /// entry gives the name and parent it was found by, and a file's entry
+    /// can point at another row. A component longer than any name
+    /// (`NAME_BYTES`) names no entry.
     pub fn lookup<'a>(&self, rel: impl IntoIterator<Item = &'a [u8]>) -> Option<u32> {
         let found = (|| -> rusqlite::Result<Option<u32>> {
-            let mut dirs = self
-                .db
-                .prepare("SELECT id, files_end FROM dirs WHERE parent_id = ?1 AND name = ?2")?;
+            let mut dirs = if self.parents_indexed {
+                Some(self.db.prepare(
+                    "SELECT id FROM dirs INDEXED BY dirs_parent_name \
+                     WHERE parent_id = ?1 AND name = ?2",
+                )?)
+            } else {
+                None
+            };
             let mut files = self
                 .db
                 .prepare("SELECT id FROM files WHERE id BETWEEN ?1 AND ?2 AND name = ?3")?;
@@ -542,12 +916,26 @@ impl Index {
                 let Some(end) = files_end else {
                     return Ok(None);
                 };
-                let exact = match dirs
-                    .query_row(rusqlite::params![at, name], |row| {
-                        Ok((row.get(0)?, Some(row.get(1)?)))
-                    })
-                    .optional()?
-                {
+                if name.len() > NAME_BYTES {
+                    return Ok(None);
+                }
+                let dir = if let Some(dirs) = dirs.as_mut() {
+                    let dir = dirs
+                        .query_row(rusqlite::params![at, name], |row| row.get(0))
+                        .optional()?
+                        .and_then(|id| self.indexed_subdir(at, id, |candidate| candidate == name));
+                    if self.failed() {
+                        return Ok(None);
+                    }
+                    dir
+                } else {
+                    let dir = self.subdir_where(at, |candidate| candidate == name);
+                    if self.failed() {
+                        return Ok(None);
+                    }
+                    dir
+                };
+                let exact = match dir {
                     Some(dir) => Some(dir),
                     None => files
                         .query_row(rusqlite::params![at + 1, end, name], |row| {
@@ -585,27 +973,64 @@ impl Index {
             return Ok(None);
         };
         let want = fold.apply(name);
-        let mut dirs = self
-            .db
-            .prepare("SELECT id, files_end, name FROM dirs WHERE parent_id = ?1 ORDER BY id")?;
-        let mut rows = dirs.query([at])?;
-        while let Some(row) = rows.next()? {
-            let candidate: Vec<u8> = row.get(2)?;
-            if fold.apply(&candidate) == want {
-                return Ok(Some((row.get(0)?, Some(row.get(1)?))));
+        if self.parents_indexed {
+            let mut dirs = self.db.prepare(
+                "SELECT id FROM dirs INDEXED BY dirs_parent_name WHERE parent_id = ?1 ORDER BY id",
+            )?;
+            let mut rows = dirs.query([at])?;
+            while let Some(row) = rows.next()? {
+                let found =
+                    self.indexed_subdir(at, row.get(0)?, |candidate| fold.apply(candidate) == want);
+                if self.failed() {
+                    return Ok(None);
+                }
+                if found.is_some() {
+                    return Ok(found);
+                }
             }
+        } else if let Some(dir) = self.subdir_where(at, |candidate| fold.apply(candidate) == want) {
+            return Ok(Some(dir));
         }
         let mut files = self
             .db
             .prepare("SELECT id, name FROM files WHERE id BETWEEN ?1 AND ?2 ORDER BY id")?;
         let mut rows = files.query([at + 1, files_end])?;
         while let Some(row) = rows.next()? {
-            let candidate: Vec<u8> = row.get(1)?;
+            let id: u32 = row.get(0)?;
+            let candidate = name_of("files", id, row.get(1)?)?;
             if fold.apply(&candidate) == want {
-                return Ok(Some((row.get(0)?, None)));
+                return Ok(Some((id, None)));
             }
         }
         Ok(None)
+    }
+
+    /// The directory `id`, which `dirs_parent_name` gave as a subdirectory of
+    /// directory `at`, when its own row says so and its name `matches`: its
+    /// id and the end of its own files, both from that row. The index's
+    /// entry holds a name and a parent of its own, which need not be the
+    /// row's: the row must be a directory whose parent is `at` and whose id
+    /// lies in `at`'s subtree, or the entry finds nothing.
+    fn indexed_subdir(
+        &self,
+        at: u32,
+        id: u32,
+        matches: impl Fn(&[u8]) -> bool,
+    ) -> Option<(u32, Option<u32>)> {
+        let node = self.node(id);
+        let inside = at < id && id <= self.node(at).last_id;
+        (node.is_dir() && node.parent == at && inside && matches(&self.name(id)))
+            .then_some((id, Some(node.files_end)))
+    }
+
+    /// The first subdirectory of directory `at`, read from sibling to
+    /// sibling ([`TreeView::child_dirs`]), whose name `matches`: its id and
+    /// the end of its own files. For a file without `dirs_parent_name`.
+    fn subdir_where(&self, at: u32, matches: impl Fn(&[u8]) -> bool) -> Option<(u32, Option<u32>)> {
+        self.child_dirs(at)
+            .into_iter()
+            .find(|&(id, _)| matches(&self.name(id)))
+            .map(|(id, _)| (id, Some(self.node(id).files_end)))
     }
 
     /// How the volume directory `dir` is on compares names; `None` where it
@@ -746,7 +1171,7 @@ impl Index {
         let mut failed = self.failed.borrow_mut();
         if failed.is_none() {
             *failed = Some(match e {
-                CoreError::IndexCorrupt { message, .. } => message.clone(),
+                CoreError::IndexCorrupt { message, .. } => self.budget.explain(message.clone()),
                 e => e.to_string(),
             });
         }
@@ -763,15 +1188,27 @@ impl Index {
     fn fail(&self, e: &rusqlite::Error) {
         let mut failed = self.failed.borrow_mut();
         if failed.is_none() {
-            *failed = Some(e.to_string());
+            *failed = Some(self.budget.explain(read_error(e)));
         }
     }
 
-    fn corrupt(&self, e: &rusqlite::Error) -> CoreError {
+    /// A read's error `e` as the file's [`CoreError::IndexCorrupt`]: every
+    /// error a statement on the file's connection meets is the file's.
+    pub(crate) fn corrupt(&self, e: &rusqlite::Error) -> CoreError {
         CoreError::IndexCorrupt {
             file: self.path.display().to_string(),
-            message: e.to_string(),
+            message: self.budget.explain(read_error(e)),
+            budget_cut: self.budget.cut(),
         }
+    }
+
+    /// Whether the file claims pages it does not hold, and a read stopped
+    /// at the budget cut to those it holds: the fact behind a failure's
+    /// [`CoreError::IndexCorrupt::budget_cut`] where a verb reports
+    /// [`Index::failure`].
+    #[must_use]
+    pub fn budget_cut(&self) -> bool {
+        self.budget.cut()
     }
 
     /// Entry `id`'s node and name: from a block kept, or an entry read
@@ -819,8 +1256,12 @@ impl Index {
                 Ok(entry) => {
                     let found = f(&entry);
                     let mut singles = self.singles.borrow_mut();
-                    if singles.len() >= SINGLES {
+                    let held = self.singles_bytes.get();
+                    if singles_keep(singles.len(), held, entry.1.len(), self.caps.singles_bytes) {
+                        self.singles_bytes.set(held.saturating_add(entry.1.len()));
+                    } else {
                         singles.clear();
+                        self.singles_bytes.set(entry.1.len());
                     }
                     singles.insert(id, entry);
                     return Some(found);
@@ -839,19 +1280,28 @@ impl Index {
                 return None;
             }
         };
-        blocks.truncate(BLOCKS - 1);
+        let within = blocks_kept(
+            block.bytes,
+            blocks.iter().map(|b| b.bytes),
+            self.caps.blocks_bytes,
+        );
+        blocks.truncate(within);
         let found = block.entries.get((id - start) as usize).map(f);
         blocks.insert(0, block);
         found
     }
 
-    /// Entry `id` alone, from whichever table holds it.
+    /// Entry `id` alone, from whichever table holds it, its name within
+    /// [`NAME_BYTES`].
     fn read_one(&self, id: u32) -> rusqlite::Result<(Node, Vec<u8>)> {
         let dir = self
             .db
             .prepare(&format!("SELECT {DIR_COLUMNS} FROM dirs WHERE id = ?1"))?
             .query_row([id], |row| {
-                Ok((dir_from_row(id, row, self.len)?, row.get(14)?))
+                Ok((
+                    dir_from_row(id, row, self.len)?,
+                    name_of("dirs", id, row.get(14)?)?,
+                ))
             })
             .optional()?;
         if let Some(entry) = dir {
@@ -862,7 +1312,9 @@ impl Index {
                 "SELECT {FILE_COLUMNS} FROM files AS f LEFT JOIN dirs AS d ON d.id = f.parent_id \
                  WHERE f.id = ?1"
             ))?
-            .query_row([id], |row| Ok((file_from_row(id, row)?, row.get(14)?)))
+            .query_row([id], |row| {
+                Ok((file_from_row(id, row)?, name_of("files", id, row.get(14)?)?))
+            })
             .map_err(|e| match e {
                 rusqlite::Error::QueryReturnedNoRows => missing(id, self.len),
                 e => e,
@@ -870,17 +1322,27 @@ impl Index {
     }
 
     /// The block of ids from `start`, every id in it found in one table or
-    /// the other.
+    /// the other, each name within [`NAME_BYTES`] and together within
+    /// [`BLOCK_BYTES`].
     fn read_block(&self, start: u32) -> rusqlite::Result<Block> {
         let end = start.saturating_add(BLOCK).min(self.len);
         let mut slots: Vec<Option<(Node, Vec<u8>)>> = (start..end).map(|_| None).collect();
+        let mut bytes = 0usize;
         let mut put = |id: u32, entry: (Node, Vec<u8>)| {
+            bytes = bytes.saturating_add(entry.1.len());
+            if bytes > BLOCK_BYTES {
+                return Err(layout_error(format!(
+                    "the names of ids {start} to {} take more than {BLOCK_BYTES} bytes",
+                    end.saturating_sub(1)
+                )));
+            }
             if let Some(slot) = id
                 .checked_sub(start)
                 .and_then(|i| slots.get_mut(i as usize))
             {
                 *slot = Some(entry);
             }
+            Ok(())
         };
         let mut dirs = self.db.prepare(&format!(
             "SELECT {DIR_COLUMNS} FROM dirs WHERE id >= ?1 AND id < ?2"
@@ -888,7 +1350,8 @@ impl Index {
         let mut rows = dirs.query([start, end])?;
         while let Some(row) = rows.next()? {
             let id: u32 = row.get(0)?;
-            put(id, (dir_from_row(id, row, self.len)?, row.get(14)?));
+            let node = dir_from_row(id, row, self.len)?;
+            put(id, (node, name_of("dirs", id, row.get(14)?)?))?;
         }
         let mut files = self.db.prepare(&format!(
             "SELECT {FILE_COLUMNS} FROM files AS f LEFT JOIN dirs AS d ON d.id = f.parent_id \
@@ -897,15 +1360,100 @@ impl Index {
         let mut rows = files.query([start, end])?;
         while let Some(row) = rows.next()? {
             let id: u32 = row.get(0)?;
-            put(id, (file_from_row(id, row)?, row.get(14)?));
+            let node = file_from_row(id, row)?;
+            put(id, (node, name_of("files", id, row.get(14)?)?))?;
         }
         if let Some(gap) = slots.iter().position(Option::is_none) {
             // At most BLOCK slots.
             let gap = u32::try_from(gap).unwrap_or(BLOCK);
             return Err(missing(start + gap, self.len));
         }
-        let entries = slots.into_iter().flatten().collect();
-        Ok(Block { start, entries })
+        let entries: Vec<(Node, Vec<u8>)> = slots.into_iter().flatten().collect();
+        let bytes = entries.iter().map(|(_, name)| name.len()).sum::<usize>();
+        Ok(Block {
+            start,
+            bytes: u32::try_from(bytes).unwrap_or(u32::MAX),
+            entries,
+        })
+    }
+
+    /// A directory's subdirectories ([`TreeView::child_dirs`]), `held`
+    /// keeping the statement that reads them through `dirs_parent_name`,
+    /// prepared at the first read: a walk that reads many directories'
+    /// subdirectories prepares it once (`Index::first_in_path_order`).
+    ///
+    /// From `dirs_parent_name` where the file has it (`CHILD_DIRS`): a
+    /// directory's subdirectories are rows that name it their parent, where
+    /// the default hops from sibling to sibling through blocks far apart.
+    /// Each must lie in the directory's ids after its own files, its
+    /// subtree after the last id of the one before, so that a walk down the
+    /// tree enters each subtree once whatever the index lists; the read
+    /// stops at the first row that does not, so it keeps no row twice,
+    /// however often a file's pages give it. A subdirectory the index leaves
+    /// out is left out, as before: a verb that never reads a damaged row
+    /// answers from the rows it read (P5-SEC-04), and `tree`, which lists a
+    /// directory whole, finds the gap. Where a row does not follow, or the
+    /// file has no such index, they are read as the default reads them, from
+    /// the first after the directory's own files to each next after the last
+    /// id of the one before, each a directory that names it its parent
+    /// (`query::own_child`): the rows read are the subdirectories, never the
+    /// rest of `dirs`, and a damaged row met on the way is the one reported.
+    /// None, with no query, once a read has failed, as every entry then
+    /// reads as empty.
+    pub(crate) fn subdirs_in<'a>(
+        &'a self,
+        dir: u32,
+        held: &mut Option<Statement<'a>>,
+    ) -> Vec<(u32, u32)> {
+        if self.failed() {
+            return Vec::new();
+        }
+        let node = self.node(dir);
+        if self.failed() || !node.is_dir() {
+            return Vec::new();
+        }
+        if self.parents_indexed {
+            let read = || -> rusqlite::Result<Option<Vec<(u32, u32)>>> {
+                let stmt = match held {
+                    Some(stmt) => stmt,
+                    empty => empty.insert(self.db.prepare(CHILD_DIRS)?),
+                };
+                let mut rows = stmt.query([dir])?;
+                let mut dirs: Vec<(u32, u32)> = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let (first, last): (u32, u32) = (row.get(0)?, row.get(1)?);
+                    let after = dirs.last().map_or(node.files_end, |&(_, end)| end);
+                    if first <= after || last < first || last > node.last_id {
+                        return Ok(None);
+                    }
+                    dirs.push((first, last));
+                }
+                Ok(Some(dirs))
+            };
+            match read() {
+                Ok(Some(dirs)) => return dirs,
+                Ok(None) => {}
+                Err(e) => {
+                    self.fail(&e);
+                    return Vec::new();
+                }
+            }
+        }
+        let mut dirs = Vec::new();
+        let mut next = node.files_end.checked_add(1);
+        while let Some(id) = next.filter(|&id| id <= node.last_id) {
+            if !crate::query::own_child(self, dir, id, true) {
+                return Vec::new();
+            }
+            let last = self.node(id).last_id;
+            dirs.push((id, last));
+            next = last.checked_add(1);
+        }
+        if !fills(&dirs, node.files_end, node.last_id) {
+            crate::query::unfilled(self, dir, node.files_end, node.last_id);
+            return Vec::new();
+        }
+        dirs
     }
 }
 
@@ -982,12 +1530,14 @@ impl TreeView for Index {
         }
         let last = node.last_id;
         let read = || -> rusqlite::Result<Vec<crate::query::VolumeRoot>> {
+            let mut kept = self.kept("dirs");
             let mut stmt = self.db.prepare(
                 "SELECT d.id, d.last_id, d.dev, d.cum_allocated, d.cum_apparent, \
                  d.cum_du_compatible FROM dirs AS d LEFT JOIN dirs AS p ON p.id = d.parent_id \
                  WHERE d.id BETWEEN ?1 AND ?2 AND (d.id = ?1 OR p.dev IS NOT d.dev) ORDER BY d.id",
             )?;
             stmt.query_map([dir, last], |row| {
+                kept.row(0)?;
                 Ok(crate::query::VolumeRoot {
                     id: row.get(0)?,
                     last: row.get(1)?,
@@ -1010,11 +1560,13 @@ impl TreeView for Index {
         const _: () = assert!(Flags::SUBVOLUME.bits() == 128);
         let last = self.node(dir).last_id;
         let read = || -> rusqlite::Result<Vec<crate::query::VolumeRoot>> {
+            let mut kept = self.kept("dirs");
             let mut stmt = self.db.prepare(
                 "SELECT id, last_id, dev, cum_allocated, cum_apparent, cum_du_compatible \
                  FROM dirs WHERE id BETWEEN ?1 AND ?2 AND flags & 128 != 0 ORDER BY id",
             )?;
             stmt.query_map([dir, last], |row| {
+                kept.row(0)?;
                 Ok(crate::query::VolumeRoot {
                     id: row.get(0)?,
                     last: row.get(1)?,
@@ -1079,32 +1631,19 @@ impl TreeView for Index {
             })
     }
 
-    /// From `dirs_parent_name`: a directory's subdirectories are rows that
-    /// name it their parent, where the default hops from sibling to sibling
-    /// through blocks far apart. Only rows after it: a row that names itself
-    /// its parent would be its own subdirectory, and a walk down the tree
-    /// would enter it for ever. None, with no query, once a read has failed,
-    /// as every entry then reads as empty.
+    /// The directory's subdirectories (`Index::subdirs_in`).
     fn child_dirs(&self, dir: u32) -> Vec<(u32, u32)> {
-        if self.failed() {
-            return Vec::new();
-        }
-        let read = || -> rusqlite::Result<Vec<(u32, u32)>> {
-            let mut stmt = self.db.prepare(
-                "SELECT id, last_id FROM dirs WHERE parent_id = ?1 AND id > ?1 ORDER BY id",
-            )?;
-            stmt.query_map([dir], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect()
-        };
-        read().unwrap_or_else(|e| {
-            self.fail(&e);
-            Vec::new()
-        })
+        self.subdirs_in(dir, &mut None)
     }
 }
 
 /// Rows a page of [`Paged`] holds.
 const PAGE: usize = 1024;
+
+/// The bytes of names past which a page of [`Paged`] ends early, at the
+/// row that passes them: an honest page of [`PAGE`] rows holds 1 MiB at
+/// most.
+const PAGE_BYTES: usize = 4 << 20;
 
 /// The most names [`Index::files_named`] matches. Each is a parameter of
 /// its statement: 256 stays well inside the lowest limit on parameters
@@ -1139,6 +1678,8 @@ pub(crate) struct FileRow {
 pub(crate) trait PagedRow: Sized {
     /// Its id.
     fn id(&self) -> u32;
+    /// The bytes of its name.
+    fn bytes(&self) -> usize;
     /// The row from its statement's columns, held to the layout of the
     /// subtree whose ids are `first ..= last` in a scan of `len` entries:
     /// a row whose ids break it fails, as [`dir_ids`] and [`file_ids`]
@@ -1149,6 +1690,10 @@ pub(crate) trait PagedRow: Sized {
 impl PagedRow for DirRow {
     fn id(&self) -> u32 {
         self.id
+    }
+
+    fn bytes(&self) -> usize {
+        self.name.len()
     }
 
     /// From `id, files_end, last_id, parent_id, name`.
@@ -1166,7 +1711,7 @@ impl PagedRow for DirRow {
             id,
             files_end,
             last_id,
-            name: row.get(4)?,
+            name: name_of("dirs", id, row.get(4)?)?,
         })
     }
 }
@@ -1174,6 +1719,10 @@ impl PagedRow for DirRow {
 impl PagedRow for FileRow {
     fn id(&self) -> u32 {
         self.id
+    }
+
+    fn bytes(&self) -> usize {
+        self.name.len()
     }
 
     /// From `id, parent_id, name`.
@@ -1186,7 +1735,7 @@ impl PagedRow for FileRow {
         }
         Ok(FileRow {
             id,
-            name: row.get(2)?,
+            name: name_of("files", id, row.get(2)?)?,
         })
     }
 }
@@ -1294,8 +1843,9 @@ impl<'a, T: PagedRow> Paged<'a, T> {
         }
     }
 
-    /// Reads the next page, up to id `upto`: a page short of [`PAGE`] has
-    /// read every row to there, and the last one every row.
+    /// Reads the next page, up to id `upto`: a page short of [`PAGE`] rows
+    /// and of [`PAGE_BYTES`] has read every row to there, and the last one
+    /// every row.
     fn fill(&mut self, upto: u32) {
         let Some(stmt) = self.stmt.as_mut() else {
             return;
@@ -1310,9 +1860,9 @@ impl<'a, T: PagedRow> Paged<'a, T> {
         }
         let range = (self.first, self.last, self.index.len);
         match read_page(stmt, self.from, to, range, &mut self.page) {
-            Ok(n) => {
+            Ok(full) => {
                 let next = match self.page.back() {
-                    Some(row) if n == PAGE => row.id().checked_add(1),
+                    Some(row) if full => row.id().checked_add(1),
                     _ => to.checked_add(1),
                 };
                 match next.filter(|&next| next <= self.last) {
@@ -1330,24 +1880,31 @@ impl<'a, T: PagedRow> Paged<'a, T> {
 }
 
 /// Reads into `page` the rows of `stmt` from id `from` to `to`, at most
-/// [`PAGE`] (its `LIMIT`), each held to the layout of the subtree `range`
-/// gives (its first and last ids, and the scan's entry count): how many.
+/// [`PAGE`] (its `LIMIT`) and up to the one whose name passes
+/// [`PAGE_BYTES`], each held to the layout of the subtree `range` gives
+/// (its first and last ids, and the scan's entry count): whether the page
+/// is full, so that rows may follow its last.
 fn read_page<T: PagedRow>(
     stmt: &mut Statement<'_>,
     from: u32,
     to: u32,
     (first, last, len): (u32, u32, u32),
     page: &mut VecDeque<T>,
-) -> rusqlite::Result<usize> {
+) -> rusqlite::Result<bool> {
     stmt.raw_bind_parameter(1, from)?;
     stmt.raw_bind_parameter(2, to)?;
     let mut rows = stmt.raw_query();
-    let mut n = 0;
+    let (mut n, mut bytes) = (0, 0usize);
     while let Some(row) = rows.next()? {
-        page.push_back(T::read(row, first, last, len)?);
+        let row = T::read(row, first, last, len)?;
+        bytes = bytes.saturating_add(row.bytes());
+        page.push_back(row);
         n += 1;
+        if bytes > PAGE_BYTES {
+            return Ok(true);
+        }
     }
-    Ok(n)
+    Ok(n == PAGE)
 }
 
 impl<T: PagedRow> Iterator for Paged<'_, T> {
@@ -1423,7 +1980,9 @@ fn dir_from_row(id: u32, row: &Row<'_>, len: u32) -> rusqlite::Result<Node> {
         allocated: unsigned(row.get(6)?),
         apparent: unsigned(row.get(5)?),
         file_count: unsigned(row.get(7)?),
-        dir_count: unsigned(row.get(8)?) + 1,
+        // The directory itself beside its subdirectories; a count no writer
+        // gives (negative) saturates rather than overflow.
+        dir_count: unsigned(row.get(8)?).saturating_add(1),
         mtime_ns: row.get(9)?,
         max_mtime_ns: row.get(11)?,
         ctime_ns: row.get(10)?,
@@ -1546,12 +2105,100 @@ pub(crate) fn misplaced(table: &str, id: u32, what: &str) -> rusqlite::Error {
     layout_error(format!("{table} row {id}: {what}"))
 }
 
+/// `name`, entry `id`'s in `table` (`dirs` or `files`), refused past
+/// [`NAME_BYTES`]; the root's row (id 0) holds the root's whole path, held
+/// by [`NAME_LENGTH`] alone.
+pub(crate) fn name_of(table: &str, id: u32, name: Vec<u8>) -> rusqlite::Result<Vec<u8>> {
+    name_fits(table, id, &name)?;
+    Ok(name)
+}
+
+/// Whether `name`, entry `id`'s in `table`, fits [`NAME_BYTES`], as
+/// [`name_of`] holds it, for a read that borrows it.
+pub(crate) fn name_fits(table: &str, id: u32, name: &[u8]) -> rusqlite::Result<()> {
+    if id != 0 && name.len() > NAME_BYTES {
+        return Err(misplaced(
+            table,
+            id,
+            &format!(
+                "its name takes {} bytes, more than {NAME_BYTES}",
+                name.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// `name`, in `scan_errors`, of an entry directory `dir` listed but could
+/// not examine: refused past [`NAME_BYTES`], as every name below the root.
+pub(crate) fn error_name(dir: u32, name: Vec<u8>) -> rusqlite::Result<Vec<u8>> {
+    if name.len() > NAME_BYTES {
+        return Err(layout_error(format!(
+            "scan_errors: a name directory {dir} listed takes {} bytes, more than {NAME_BYTES}",
+            name.len()
+        )));
+    }
+    Ok(name)
+}
+
+/// What `read` returns, read with the connection's longest string or BLOB
+/// raised to [`VALUE_LENGTH`] and put back to [`NAME_LENGTH`] after: for
+/// `scan_volumes`, whose mount points and options can pass `NAME_LENGTH`
+/// (overlay mounts list their layers in their options), as `scan_meta`'s
+/// values can. The read keeps no more than the file holds ([`Kept`]).
+pub(crate) fn long_values<T>(
+    db: &Connection,
+    read: impl FnOnce() -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, VALUE_LENGTH)?;
+    let out = read();
+    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, NAME_LENGTH)?;
+    out
+}
+
 /// The error of id `id`, below the scan's `len` entries, which neither
 /// table holds: the ids run from 0 with none left out.
 pub(crate) fn missing(id: u32, len: u32) -> rusqlite::Error {
     layout_error(format!(
         "no row of dirs or files has id {id}, below n_entries {len}"
     ))
+}
+
+/// What a read that keeps every row it reads holds ([`Index::kept`]),
+/// counted against the bytes the file holds: each row's names and text
+/// values (a file's `kind`, a volume's mount point, type and options), and
+/// [`ROW_BYTES`] for the rest of it. The rows an honest file gives such a
+/// read are rows it holds, each once, so they never take more; a file whose
+/// rows share one overflow chain, or whose pages lead back to one another,
+/// can give a read many times its size, and the read is refused once they
+/// pass it. What the read keeps of a row in memory is more than it counts
+/// (a directory of the scan a rescan starts from takes 64 bytes beside its
+/// name), so a file of short names can make such a read hold about ten to
+/// twenty times its size before it is refused: linear in the file, and
+/// within the step budget.
+pub(crate) struct Kept {
+    /// The table the read keeps rows of.
+    table: &'static str,
+    /// The bytes the file holds.
+    held: u64,
+    /// The bytes counted so far.
+    taken: u64,
+}
+
+impl Kept {
+    /// Counts a row whose names and values take `bytes`: an error once the
+    /// rows counted take more than the file holds.
+    pub(crate) fn row(&mut self, bytes: usize) -> rusqlite::Result<()> {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        self.taken = self.taken.saturating_add(bytes).saturating_add(ROW_BYTES);
+        if self.taken > self.held {
+            return Err(layout_error(format!(
+                "the rows read of {} take more than the {} bytes the file holds",
+                self.table, self.held
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// The error of rows that break the layout, as `message` says:
@@ -1668,71 +2315,1135 @@ pub(crate) fn uri(path: &Path) -> String {
     uri
 }
 
+/// A connection to the index at `name`, read-only and immutable, under
+/// what it runs before its first statement ([`harden`]); its schema not yet
+/// loaded. `SQLite` resolves a symbolic link at any component of a name it
+/// opens (`unixFullPathname`); `SQLITE_OPEN_NOFOLLOW` refuses the name
+/// instead (`SQLITE_CANTOPEN_SYMLINK`), and `SQLite` opens the last
+/// component `O_NOFOLLOW` in any case. macOS's `/dev/fd/N` holds no link:
+/// `lstat` reports `fdesc`'s node as the open file itself.
+fn connect(name: &Path) -> rusqlite::Result<Connection> {
+    let db = Connection::open_with_flags(
+        uri(name),
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    harden(&db)?;
+    Ok(db)
+}
+
+/// How [`Index::opened`] opens a scan: `SQLite`'s open under
+/// [`OPEN_DEADLINE`], given the descriptor's name where the platform has
+/// one. A test shortens the deadline, hands `SQLite` the path as Linux
+/// does, makes the descriptor's name fail, counts its parked opens apart
+/// under a cap of its own, swaps the file at the path before or after
+/// `SQLite`'s open, or lowers the caches' byte caps.
+pub(crate) struct Opening {
+    /// How long `SQLite`'s open may take.
+    pub(crate) deadline: Duration,
+    /// Whether `SQLite` is handed the path even where the descriptor has a
+    /// name.
+    pub(crate) by_name: bool,
+    /// The descriptor's name ([`duscope_walk::descriptor_path`]).
+    pub(crate) name: Namer,
+    /// The opens abandoned at their deadline that have not returned.
+    pub(crate) parked: &'static Parked,
+    /// What runs between the check and `SQLite`'s open.
+    pub(crate) before: Option<Box<dyn Fn() + Send>>,
+    /// What runs between `SQLite`'s open and the budget's.
+    pub(crate) after: Option<Box<dyn Fn() + Send>>,
+    /// The caches' byte caps.
+    pub(crate) caps: Caps,
+}
+
+/// What names an open descriptor for `SQLite`
+/// ([`duscope_walk::descriptor_path`]).
+pub(crate) type Namer = fn(&std::fs::File) -> std::io::Result<Option<PathBuf>>;
+
+impl Default for Opening {
+    fn default() -> Opening {
+        Opening {
+            deadline: OPEN_DEADLINE,
+            by_name: false,
+            name: duscope_walk::descriptor_path,
+            parked: &PARKED,
+            before: None,
+            after: None,
+            caps: Caps::default(),
+        }
+    }
+}
+
+/// How an [`Index`] was opened, for a second connection to it.
+#[derive(Clone, Copy)]
+struct Reopen {
+    deadline: Duration,
+    by_name: bool,
+    name: Namer,
+    parked: &'static Parked,
+}
+
+impl Reopen {
+    /// The [`Opening`] of a second connection: as the first, without its
+    /// hooks.
+    fn opening(self) -> Opening {
+        Opening {
+            deadline: self.deadline,
+            by_name: self.by_name,
+            name: self.name,
+            parked: self.parked,
+            ..Opening::default()
+        }
+    }
+}
+
+impl std::fmt::Debug for Reopen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reopen")
+            .field("deadline", &self.deadline)
+            .field("by_name", &self.by_name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The opens of saved scans abandoned at their deadline whose thread has
+/// not yet returned, and how many a process holds before it refuses the
+/// next open at once ([`in_time`]).
+#[derive(Debug)]
+pub(crate) struct Parked {
+    opens: AtomicUsize,
+    most: usize,
+}
+
+impl Parked {
+    /// None parked, and at most `most`.
+    pub(crate) const fn new(most: usize) -> Parked {
+        Parked {
+            opens: AtomicUsize::new(0),
+            most,
+        }
+    }
+
+    /// The opens parked now.
+    pub(crate) fn opens(&self) -> usize {
+        self.opens.load(Ordering::SeqCst)
+    }
+}
+
+/// The opens a process may leave parked at the same time before it refuses
+/// the next one at once: 1,024, with no bound on how many park in all. An
+/// open parks only where `SQLite` is handed the path
+/// (Linux) and a FIFO was renamed there between the check and `SQLite`'s
+/// open, a race won once for each; macOS hands it the checked descriptor's
+/// name, which never waits. Before the cap, each parked open held the
+/// checked file's descriptor, so the process stopped opening anything at
+/// `RLIMIT_NOFILE`, 1,024 by default on Linux: the cap asks as many won
+/// races before it refuses, and refuses only the opens of saved scans, the
+/// file a save writes on Linux among them. A
+/// parked open holds its thread, whose stack is reserved at
+/// [`OPEN_STACK`] and of which it has touched what `SQLite`'s open used
+/// before `open(2)` blocked, and `SQLite`'s half-made connection, 3 KB of
+/// its heap: about 21 KiB resident each on macOS, 3 MB of the 256 MiB
+/// heap ([`HEAP_LIMIT`]) and about 25 MB in all at the cap. A save's setup
+/// parked on a FIFO at its journal's name (`writer.rs` `connect_path`)
+/// holds more: `SQLite`'s whole connection to the file, one descriptor and
+/// about 59 KiB of its heap, about 73 KiB resident on macOS.
+const PARKED_OPENS: usize = 1024;
+
+/// The process's parked opens ([`Parked`]).
+pub(super) static PARKED: Parked = Parked::new(PARKED_OPENS);
+
+/// The stack of the thread `SQLite`'s open runs on: 2 MiB, Rust's
+/// default, whatever `RUST_MIN_STACK` says. `SQLite` resolves the links of
+/// a name it opens by recursion, a frame of a path's length (`PATH_MAX`
+/// bytes on Linux, 1 KiB on macOS) for each link, up to 200 of them, even
+/// where `SQLITE_OPEN_NOFOLLOW` then refuses it: about 900 KB on Linux for
+/// a chain a link at the name may lead into. A smaller stack would let such
+/// a chain overflow it and abort the process (a 199-link chain overflowed
+/// 128 KiB on macOS). The stack is reserved, not resident: a parked open
+/// resolved no link, or it would have been refused, and touched a few
+/// pages of it.
+const OPEN_STACK: usize = 2 << 20;
+
+/// A connection to the scan `held`, whose path is `path`, as [`connect`]
+/// makes one, and `held` back.
+///
+/// Where the platform names descriptors (macOS's `/dev/fd/N`,
+/// [`duscope_walk::descriptor_path`]), `SQLite` opens that name, so that it
+/// reads the file just checked whatever the path names now; the name's
+/// open is tried again while it cannot open, [`NAME_TRIES`] times at most.
+/// A name that fails, or reports another file, refuses the open: `SQLite`
+/// is never handed the path there. Where the platform names none (Linux),
+/// `SQLite` is handed the path, its directory made canonical
+/// ([`sqlite_name`]), with links refused at every component.
+///
+/// The open runs on a thread of its own, waited for `opening.deadline` at
+/// most ([`in_time`]). The thread holds `held` only where `SQLite` opens the
+/// descriptor's name, which must stay the file's until the open has
+/// returned; where it opens the path, the caller keeps `held`. On Linux a
+/// FIFO renamed over the path between the check and `SQLite`'s open, which
+/// `SQLite` opens to wait for a writer, fails the open at the deadline; its
+/// thread stays parked in `open(2)` until a writer comes or the process
+/// ends, holding no descriptor of the process. The process holds at most
+/// [`PARKED_OPENS`] such opens (`opening.parked`); past that every open is
+/// refused at once, no thread started, until one returns. A regular file
+/// renamed over the path there is read under the checks every connection
+/// gets, with the checked file's budget, under the ceiling and the heap
+/// limit.
+fn connect_held(
+    path: &Path,
+    held: std::fs::File,
+    opening: &Opening,
+) -> Result<(Connection, std::fs::File), String> {
+    let named = if opening.by_name {
+        None
+    } else {
+        (opening.name)(&held).map_err(|e| {
+            format!("it could not be opened: the system did not name the file it checked ({e})")
+        })?
+    };
+    // The thread holds the file only while `SQLite` opens its name.
+    let (name, most, lent, kept) = match named {
+        Some(name) => (name, NAME_TRIES, Some(held), None),
+        None => (sqlite_name(path)?, 1, None, Some(held)),
+    };
+    let (db, lent) = in_time(opening.deadline, opening.parked, move || {
+        (tried(most, || connect(&name)), lent)
+    })?;
+    let db = db.map_err(|e| open_error(&e))?;
+    match lent.or(kept) {
+        Some(held) => Ok((db, held)),
+        None => Err("it could not be opened: the open stopped".to_owned()),
+    }
+}
+
+/// `open`'s connection, the open tried again while `SQLite` cannot open the
+/// name, `most` times at most ([`NAME_TRIES`]).
+pub(super) fn tried(
+    most: u32,
+    open: impl Fn() -> rusqlite::Result<Connection>,
+) -> rusqlite::Result<Connection> {
+    let mut opens = 1;
+    loop {
+        match open() {
+            Err(e)
+                if opens < most
+                    && e.sqlite_error_code() == Some(rusqlite::ErrorCode::CannotOpen) =>
+            {
+                opens += 1;
+                std::thread::yield_now();
+            }
+            db => return db,
+        }
+    }
+}
+
+/// What `open` answers, an open of a saved scan's file by `SQLite` run on a
+/// thread of its own, waited for `deadline` at most. Past it the open is
+/// given up and stays parked on its thread ([`at_deadline`]); while as many
+/// as `parked` holds at most are parked, every open is refused at once, no
+/// thread started.
+pub(super) fn in_time<T: Send + 'static>(
+    deadline: Duration,
+    parked: &'static Parked,
+    open: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    if parked.opens() >= parked.most {
+        return Err(format!(
+            "it could not be opened: an earlier open of a saved scan is still waiting, as {} \
+             are, the most a process leaves waiting; they end when a writer opens the FIFO \
+             each waits on, or the process ends",
+            parked.opens()
+        ));
+    }
+    let (sent, received) = mpsc::sync_channel(1);
+    // Whether the caller gave the open up at its deadline: the thread then
+    // takes itself off `parked` as it returns.
+    let abandoned = Arc::new(Mutex::new(false));
+    let given_up = Arc::clone(&abandoned);
+    std::thread::Builder::new()
+        .name("duscope-index-open".to_owned())
+        .stack_size(OPEN_STACK)
+        .spawn(move || {
+            let opened = open();
+            let given_up = given_up.lock().unwrap_or_else(PoisonError::into_inner);
+            if *given_up {
+                // No one receives: the connection, and the file where this
+                // thread held it, close here.
+                parked.opens.fetch_sub(1, Ordering::SeqCst);
+            } else {
+                let _ = sent.send(opened);
+            }
+        })
+        .map_err(|e| format!("it could not be opened: {e}"))?;
+    match received.recv_timeout(deadline) {
+        Ok(opened) => Ok(opened),
+        Err(mpsc::RecvTimeoutError::Timeout) => at_deadline(&received, &abandoned, parked)
+            .ok_or_else(|| {
+                format!(
+                    "it could not be opened in time: SQLite's open of it took more than {} s, \
+                     as an open of a FIFO put at its path does",
+                    deadline.as_secs_f64()
+                )
+            }),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err("it could not be opened: the open stopped".to_owned())
+        }
+    }
+}
+
+/// What [`in_time`] does once its wait for the open's answer,
+/// `received`, has passed the deadline, `abandoned` the flag the open's
+/// thread reads as it returns: the answer, where the open has given one
+/// since the wait ended, which is kept, the open not counted; else the open
+/// is given up, marked so, and counted parked, its thread to take itself
+/// off the count as it returns. Under `abandoned`'s lock, which the thread
+/// takes before it answers, so an open either answers or counts itself
+/// off: the count cannot leak.
+fn at_deadline<T>(
+    received: &mpsc::Receiver<T>,
+    abandoned: &Mutex<bool>,
+    parked: &Parked,
+) -> Option<T> {
+    let mut given_up = abandoned.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Ok(answer) = received.try_recv() {
+        return Some(answer);
+    }
+    *given_up = true;
+    parked.opens.fetch_add(1, Ordering::SeqCst);
+    None
+}
+
+/// The name `SQLite` is handed for the scan at `path` where the platform
+/// names no descriptor: `path`'s directory made canonical, the real path
+/// of every component, with the file's name joined after it. An index
+/// directory reached through a link (the index directory itself a link,
+/// which `--scan`'s resolution allows, or `$XDG_CACHE_HOME` behind one)
+/// then opens, while a link put at the scan's name, or at a component once
+/// this has resolved them, is refused (`SQLITE_OPEN_NOFOLLOW`,
+/// [`connect`]).
+fn sqlite_name(path: &Path) -> Result<PathBuf, String> {
+    let file = path
+        .file_name()
+        .ok_or_else(|| "it is not a saved scan's file: its path names no file".to_owned())?;
+    let dir = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let dir = std::fs::canonicalize(dir).map_err(|e| {
+        format!("it could not be opened: its directory could not be resolved ({e})")
+    })?;
+    Ok(dir.join(file))
+}
+
+/// What `SQLite`'s failed open of a scan says, in duscope's words: never
+/// the name it was handed, which may be `/dev/fd/N`, nor its URI. A link
+/// refused is said as [`duscope_walk::open_regular`] says it.
+fn open_error(e: &rusqlite::Error) -> String {
+    match e.sqlite_error() {
+        Some(error) if error.extended_code == rusqlite::ffi::SQLITE_CANTOPEN_SYMLINK => {
+            "it is not a saved scan's file: a symbolic link, not followed".to_owned()
+        }
+        Some(error) => format!(
+            "it could not be opened: {}",
+            rusqlite::ffi::code_to_str(error.extended_code)
+        ),
+        None => "it could not be opened".to_owned(),
+    }
+}
+
 /// Sets what every index connection runs under before its first statement:
-/// defensive, the schema untrusted, views and triggers off, and the limits.
+/// defensive, the schema untrusted, views and triggers off, the limits, and
+/// the process's heap ([`HEAP_LIMIT`]), which bounds what one seek of a
+/// crafted index copies: `SQLite` reads an index cell that overflows its
+/// page whole before comparing it, up to the pages the file claims
+/// (`sqlite3BtreeIndexMoveto`), one step the budget never sees.
 fn harden(db: &Connection) -> rusqlite::Result<()> {
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW, false)?;
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
     db.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, SQL_LENGTH)?;
-    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, VALUE_LENGTH)?;
+    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, NAME_LENGTH)?;
     db.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
+    // A pragma that loads no schema: the schema's first load stays
+    // `check_schema`'s, under its own bounds.
+    db.pragma_update(None, "hard_heap_limit", HEAP_LIMIT)?;
     Ok(())
 }
 
+/// What a read's error `e` says: `SQLite`'s own words, and where it ran out
+/// of memory, the limit it ran into ([`HEAP_LIMIT`]).
+fn read_error(e: &rusqlite::Error) -> String {
+    if e.sqlite_error_code() == Some(rusqlite::ErrorCode::OutOfMemory) {
+        format!(
+            "a read needed more than the {} MiB of memory a saved scan is read with ({e})",
+            HEAP_LIMIT >> 20
+        )
+    } else {
+        e.to_string()
+    }
+}
+
+/// The steps each statement on an index connection may take: what reading
+/// every page the file holds many times over takes ([`PAGE_STEPS`]), so
+/// that an honest file never spends it, and one whose b-tree pages point
+/// back at one another, which a range read follows for ever, is stopped.
+/// The pages are those the file holds on disk, never only those it claims:
+/// its page count follows its length and its header, which a file made
+/// sparse sets as it likes (one of 84 KB on disk claimed 2^32 pages), so it
+/// counts at most [`COMPRESSION`] times the pages its blocks hold. And
+/// however many it holds, a statement stops at [`CEILING_STEPS`].
+///
+/// The progress handler counts the steps of the step call under way, and
+/// the trace marks where each call ends (a row, or the run's end), so a
+/// call that never returns is stopped once it has taken the budget. A run
+/// that returns rows for ever is stopped too: at each row, the steps its
+/// call took are added to its run's, kept by statement until the run ends.
+/// `SQLite` reports every run's end, done, stopped, reset or finalized
+/// (`checkProfileCallback` in `sqlite3Step`, `sqlite3_reset` and
+/// `sqlite3_finalize`), so its start needs no trace, which would cost each
+/// run a copy of its text. Once a run has spent the budget, every later
+/// statement on the connection is stopped at its first count: the file is
+/// not one duscope wrote.
+#[derive(Debug, Default)]
+struct Budget {
+    /// The file's pages, as many as it holds ([`Budget::install`]).
+    pages: AtomicU64,
+    /// The pages it claims: its page count.
+    claimed: AtomicU64,
+    /// The bytes those pages hold, which a read that keeps every row it
+    /// reads takes no more of ([`Kept`]).
+    bytes: AtomicU64,
+    /// The steps a run may take.
+    limit: AtomicU64,
+    /// The steps of the step call under way, counted.
+    call: AtomicU64,
+    /// Whether a run has taken more than the limit.
+    spent: AtomicBool,
+    /// Whether the file was refused as it opened for holding fewer than
+    /// half the pages it claims.
+    refused: AtomicBool,
+    /// The steps every statement took, counted.
+    steps: AtomicU64,
+    /// The steps of each run under way that has counted any, by statement.
+    runs: Mutex<Vec<(usize, u64)>>,
+}
+
+impl Budget {
+    /// Sets the limit from the pages the file holds and starts counting
+    /// every statement `db` runs from here on. The pages are its page count
+    /// (`PRAGMA page_count`), cut to what it holds on disk where that is
+    /// less ([`budget_pages`]): the blocks the filesystem counts for it
+    /// and, when they fall short, the data it holds, read from `disk`, the
+    /// file the open checked (or a test's figures). On Linux, where
+    /// `SQLite` opens the path, a file swapped in between is held by what
+    /// the checked one holds, and by the ceiling.
+    fn install(
+        budget: &Arc<Budget>,
+        db: &mut Connection,
+        disk: &dyn OnDisk,
+    ) -> rusqlite::Result<()> {
+        let claimed = unsigned(db.query_row("PRAGMA page_count", [], |row| row.get(0))?);
+        let size = page_size(db)?;
+        let pages = budget_pages(claimed, size, disk).map_err(|refusal| {
+            budget.refused.store(true, Ordering::Relaxed);
+            layout_error(refusal)
+        })?;
+        budget.claimed.store(claimed, Ordering::Relaxed);
+        budget.pages.store(pages, Ordering::Relaxed);
+        budget
+            .bytes
+            .store(pages.saturating_mul(size), Ordering::Relaxed);
+        budget.limit.store(
+            pages
+                .saturating_mul(PAGE_STEPS)
+                .clamp(LEAST_STEPS, CEILING_STEPS),
+            Ordering::Relaxed,
+        );
+        let counting = Arc::clone(budget);
+        db.progress_handler(BUDGET_STEPS, Some(move || counting.count()))?;
+        let marking = Arc::clone(budget);
+        db.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_ROW | TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(move |event: TraceEvent<'_>| marking.mark(&event)),
+        )
+    }
+
+    /// The progress handler, every [`BUDGET_STEPS`] steps of the statement
+    /// under way: whether to stop it.
+    fn count(&self) -> bool {
+        let steps = u64::from(BUDGET_STEPS.unsigned_abs());
+        self.steps.fetch_add(steps, Ordering::Relaxed);
+        let call = self.call.fetch_add(steps, Ordering::Relaxed) + steps;
+        if call > self.limit.load(Ordering::Relaxed) {
+            self.spent.store(true, Ordering::Relaxed);
+        }
+        self.spent.load(Ordering::Relaxed)
+    }
+
+    /// The trace: a row, or a run's end, each of which ends the step call
+    /// under way.
+    fn mark(&self, event: &TraceEvent<'_>) {
+        let call = self.call.swap(0, Ordering::Relaxed);
+        match event {
+            TraceEvent::Row(stmt) if call > 0 => {
+                let id = statement(stmt);
+                let mut runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+                let total = if let Some((_, steps)) = runs.iter_mut().find(|(s, _)| *s == id) {
+                    *steps = steps.saturating_add(call);
+                    *steps
+                } else {
+                    if runs.len() >= RUNS {
+                        runs.remove(0);
+                    }
+                    runs.push((id, call));
+                    call
+                };
+                if total > self.limit.load(Ordering::Relaxed) {
+                    self.spent.store(true, Ordering::Relaxed);
+                }
+            }
+            TraceEvent::Profile(stmt, _) => {
+                let mut runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+                if !runs.is_empty() {
+                    let id = statement(stmt);
+                    runs.retain(|(s, _)| *s != id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the file claims pages it does not hold and that told: it was
+    /// refused as it opened, or a read stopped at the budget cut to the
+    /// pages it holds, below the ceiling. A typed fact, where the message
+    /// holds text of the file's.
+    fn cut(&self) -> bool {
+        self.refused.load(Ordering::Relaxed)
+            || (self.spent.load(Ordering::Relaxed)
+                && self.limit.load(Ordering::Relaxed) < CEILING_STEPS
+                && self.pages.load(Ordering::Relaxed) < self.claimed.load(Ordering::Relaxed))
+    }
+
+    /// `message`, a failed read's, or what was spent when the budget
+    /// stopped it, and, where the budget and not the file's own page count
+    /// was the limit, why: the pages it holds on disk, fewer than it
+    /// claims ([`BUDGET_CUT`]), or the ceiling ([`BUDGET_CEILING`]).
+    fn explain(&self, message: String) -> String {
+        if !self.spent.load(Ordering::Relaxed) {
+            return message;
+        }
+        let limit = self.limit.load(Ordering::Relaxed);
+        let pages = self.pages.load(Ordering::Relaxed);
+        let claimed = self.claimed.load(Ordering::Relaxed);
+        let spent = format!("a read ran past {limit} steps");
+        if limit >= CEILING_STEPS {
+            format!("{spent}, {BUDGET_CEILING}")
+        } else if pages < claimed {
+            format!(
+                "{spent}, more than a file holding {pages} pages needs: it claims {claimed} pages, \
+                 {BUDGET_CUT} {pages}"
+            )
+        } else {
+            format!("{spent}, more than a file holding {pages} pages needs")
+        }
+    }
+}
+
+/// What a refusal says where the budget was cut to the pages a file holds
+/// on disk, fewer than it claims: a sparse or planted file
+/// ([`Budget::cut`]).
+const BUDGET_CUT: &str = "but its blocks on disk and the data it holds give";
+
+/// What a refusal says where the ceiling, the most any read may take, was
+/// the limit.
+const BUDGET_CEILING: &str = "the most a read may take, whatever the file";
+
+/// What a file holds on disk, which its read budget is drawn from.
+pub(crate) trait OnDisk {
+    /// The blocks the filesystem counts for it, in 512-byte units
+    /// (`st_blocks`): 0 where it counts none, or cannot tell.
+    fn blocks(&self) -> u64;
+
+    /// The bytes of data it holds, counted to `enough` at most (a sparse
+    /// file's holes count none): `None` where the filesystem cannot tell.
+    fn data(&self, enough: u64) -> Option<u64>;
+}
+
+impl OnDisk for std::fs::File {
+    fn blocks(&self) -> u64 {
+        self.metadata().map_or(0, |meta| meta.blocks())
+    }
+
+    fn data(&self, enough: u64) -> Option<u64> {
+        duscope_walk::data_bytes(self, enough).ok()
+    }
+}
+
+/// The size of `db`'s pages, its file refused where they are smaller than
+/// [`LEAST_PAGE_SIZE`], the size every index is written with: a check
+/// every connection to a saved scan makes ([`Budget::install`],
+/// [`Index::connect_again`]).
+fn page_size(db: &Connection) -> rusqlite::Result<u64> {
+    let size = unsigned(db.query_row("PRAGMA page_size", [], |row| row.get(0))?);
+    if size < LEAST_PAGE_SIZE {
+        return Err(layout_error(format!(
+            "its pages are {size} bytes, fewer than the {LEAST_PAGE_SIZE} an index is written \
+             with"
+        )));
+    }
+    Ok(size)
+}
+
+/// The pages a file that claims `claimed` pages of `size` bytes is read
+/// as, from what it holds on `disk`: `claimed`, but no more than
+/// [`COMPRESSION`] times the pages its blocks hold, unless the data it
+/// holds, asked only then, give more. A sparse file's holes take no blocks
+/// and hold no data, so a length it claims without holding earns nothing;
+/// an honest file is data from end to end, so a filesystem that has not
+/// yet counted its blocks (`OpenZFS`, until the write's transaction group
+/// syncs) or that compresses it more than [`COMPRESSION`] times over cuts
+/// nothing.
+///
+/// Where the data, asked, fill less than a [`HELD_SHARE`] of the claim, the
+/// file is refused (why, as the error): its blocks fall short too, or they
+/// were not asked, so it claims a length it does not hold, and an index
+/// cell it overflows into that length would cost each seek its claim in
+/// memory. Where the filesystem cannot tell, the answer stays what it was:
+/// no blocks counted, or the data unknown (an `lseek` error), `claimed`,
+/// under the ceiling and the heap limit; blocks but no data (an APFS file
+/// compressed by decmpfs, whose `SEEK_DATA` finds none), the blocks' pages.
+/// A filesystem that maps no holes (`NFSv3`) and `OpenZFS` asked of a file
+/// it has not synced (`EBUSY`) report the whole file, `claimed`.
+fn budget_pages(claimed: u64, size: u64, disk: &dyn OnDisk) -> Result<u64, String> {
+    let blocks = disk.blocks();
+    if blocks == 0 || size == 0 {
+        return Ok(claimed);
+    }
+    let by_blocks = blocks
+        .saturating_mul(512)
+        .div_ceil(size)
+        .saturating_mul(COMPRESSION);
+    if by_blocks >= claimed {
+        return Ok(claimed);
+    }
+    match disk.data(claimed.saturating_mul(size)) {
+        None => Ok(claimed),
+        Some(0) => Ok(by_blocks),
+        Some(bytes) => {
+            let by_data = bytes.div_ceil(size);
+            if by_data.saturating_mul(HELD_SHARE) < claimed {
+                Err(format!(
+                    "it claims {claimed} pages of {size} bytes, but the data it holds fill \
+                     {by_data}, fewer than half: a scan's file holds every page it claims"
+                ))
+            } else {
+                Ok(claimed.min(by_blocks.max(by_data)))
+            }
+        }
+    }
+}
+
+/// Which statement `stmt` is while it lives: where `SQLite` keeps its text,
+/// which no two live statements share. A statement freed with a run under
+/// way ends that run as it goes, which drops what the run counted, so one
+/// made where it was starts from nothing.
+fn statement(stmt: &StmtRef<'_>) -> usize {
+    match stmt.sql() {
+        Cow::Borrowed(sql) => sql.as_ptr().addr(),
+        Cow::Owned(_) => 0,
+    }
+}
+
 /// Loads the schema, the connection's first statement, and refuses one no
-/// duscope writes: why, if it does. A progress handler stops a schema too
-/// large to be an index while it loads.
-fn check_schema(db: &mut Connection) -> Result<(), String> {
-    let calls = Arc::new(AtomicU32::new(0));
-    let counted = Arc::clone(&calls);
+/// duscope writes: why, if it does. The schema's cost is bounded while it
+/// loads, before its objects are counted: each statement's by
+/// [`SQL_LENGTH`], at which the parser stops, and their number by a
+/// progress handler that stops the load a little past [`SCHEMA_OBJECTS`]
+/// rows ([`SCHEMA_CALLS`]), its calls counted in `calls`.
+///
+/// Then the tables, in three readings that must agree. What `SQLite` read
+/// as a table, each row whose type it compares equal to `table`
+/// ([`Object::table`]), is held to its shape, every virtual table refused
+/// before anything connects it ([`shape`]). Every row must then be as
+/// `SQLite` writes it ([`Object::as_written`]): while the schema loads,
+/// `sqlite3CheckObjectName` (sqlite3.c:127872, called from
+/// `sqlite3StartTable` 128086, `sqlite3CreateIndex` 130937 and
+/// `sqlite3BeginTrigger` 159079) holds each row's type, name and table to
+/// the statement it parses, but with `sqlite3_stricmp`, in any case and
+/// only up to a NUL, so a row typed `table` and a NUL more is a table to
+/// `SQLite` and not to a reading of its text. Held to the bytes, the rows
+/// typed `table` are `SQLite`'s tables. And where the schema has no view,
+/// `SQLite`'s own list of its tables must be those ([`sqlite_tables`]).
+/// Returns each table's shape.
+fn check_schema(db: &mut Connection, calls: &Arc<AtomicU32>) -> Result<Vec<Shape>, String> {
+    let counted = Arc::clone(calls);
     db.progress_handler(
         STEPS_PER_CALL,
         Some(move || counted.fetch_add(1, Ordering::Relaxed) >= SCHEMA_CALLS),
     )
     .map_err(|e| e.to_string())?;
     let too_large = || format!("its schema has more than {SCHEMA_OBJECTS} objects");
-    let schema = schema_objects(db);
+    let schema = (|| {
+        // The schema loads as the first statement is prepared.
+        let mut stmt = db.prepare(OBJECTS).map_err(|e| {
+            if calls.load(Ordering::Relaxed) >= SCHEMA_CALLS {
+                too_large()
+            } else {
+                e.to_string()
+            }
+        })?;
+        calls.store(0, Ordering::Relaxed);
+        schema_objects(&mut stmt).map_err(|e| {
+            if calls.load(Ordering::Relaxed) >= SCHEMA_CALLS {
+                too_large()
+            } else {
+                e.to_string()
+            }
+        })
+    })();
     db.progress_handler(0, None::<fn() -> bool>)
         .map_err(|e| e.to_string())?;
-    let (objects, virtual_table) = schema.map_err(|e| {
-        if calls.load(Ordering::Relaxed) >= SCHEMA_CALLS {
-            too_large()
-        } else {
-            e.to_string()
-        }
-    })?;
-    if objects > SCHEMA_OBJECTS {
+    let objects = schema?;
+    if objects.len() > SCHEMA_OBJECTS {
         return Err(too_large());
     }
-    match virtual_table {
-        Some(name) => Err(format!("its schema has a virtual table, {name}")),
-        None => Ok(()),
+    let tables = objects
+        .iter()
+        .filter(|o| o.table)
+        .map(|o| shape(db, o.plain_name()?))
+        .collect::<Result<Vec<Shape>, String>>()?;
+    for object in &objects {
+        object.as_written()?;
+    }
+    if !objects.iter().any(|o| o.kind.as_deref() == Some(b"view")) {
+        sqlite_tables(db, &tables)?;
+    }
+    unlisted(db, &objects, &tables)?;
+    Ok(tables)
+}
+
+/// The statement [`schema_objects`] reads.
+const OBJECTS: &str = "SELECT type, name, tbl_name FROM sqlite_schema";
+
+/// A row of `sqlite_schema`, as the file holds it.
+#[derive(Debug)]
+struct Object {
+    /// Whether `SQLite` read it as a table: its type, as
+    /// `sqlite3_column_text` gives it to `sqlite3InitCallback`
+    /// (sqlite3.c:148526) and `sqlite3_stricmp` compares it, is `table` up
+    /// to a NUL, in any case.
+    table: bool,
+    /// Its type, name and table's name: each the bytes of a text, or
+    /// `None` for a value of another type.
+    kind: Option<Vec<u8>>,
+    name: Option<Vec<u8>>,
+    on: Option<Vec<u8>>,
+}
+
+impl Object {
+    /// Its name, as a table's must be to be read: a text without a NUL.
+    fn plain_name(&self) -> Result<&str, String> {
+        plain(self.name.as_deref())
+            .ok_or_else(|| format!("its schema names an object {}", shown(self.name.as_deref())))
+    }
+
+    /// Why the row is not as `SQLite` writes it, if it is not: its type
+    /// byte for byte `table`, `index`, `view` or `trigger`, its name and
+    /// table's name texts without a NUL, and no statistics table, which
+    /// only `ANALYZE` writes and duscope never runs (`sqlite3AnalysisLoad`
+    /// reads them at load, sqlite3.c:125780, and the planner follows them).
+    fn as_written(&self) -> Result<(), String> {
+        if !matches!(
+            self.kind.as_deref(),
+            Some(b"table" | b"index" | b"view" | b"trigger")
+        ) {
+            return Err(format!(
+                "its schema has an object of type {}",
+                shown(self.kind.as_deref())
+            ));
+        }
+        let name = self.plain_name()?;
+        let Some(on) = plain(self.on.as_deref()) else {
+            return Err(format!(
+                "its schema has an object {name} on {}",
+                shown(self.on.as_deref())
+            ));
+        };
+        for object in [name, on] {
+            if object
+                .get(..STATISTICS.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(STATISTICS))
+            {
+                return Err(format!(
+                    "its schema has {object}, which duscope never writes"
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
-/// The schema's objects, counted up to one past [`SCHEMA_OBJECTS`], and
-/// the first virtual table among them. A virtual table is told from its
-/// statement, whatever its row's type says (`SQLite` reads `TABLE` as
-/// `table`), since asking `SQLite` about one (`pragma_table_list`,
-/// `table_info`) connects it, which runs its module on the file's data.
-fn schema_objects(db: &Connection) -> rusqlite::Result<(i64, Option<String>)> {
-    let mut stmt = db.prepare("SELECT name, sql FROM sqlite_schema")?;
+/// The start of the name of every table of statistics `SQLite` reads.
+const STATISTICS: &str = "sqlite_stat";
+
+/// `bytes` as a name: UTF-8 without a NUL.
+fn plain(bytes: Option<&[u8]>) -> Option<&str> {
+    std::str::from_utf8(bytes?)
+        .ok()
+        .filter(|name| !name.contains('\0'))
+}
+
+/// `bytes` as a message shows them, escaped.
+fn shown(bytes: Option<&[u8]>) -> String {
+    match bytes {
+        Some(bytes) => format!("\"{}\"", bytes.escape_ascii()),
+        None => "that is not text".to_owned(),
+    }
+}
+
+/// The schema's objects, as `stmt` ([`OBJECTS`]) reads them, up to one past
+/// [`SCHEMA_OBJECTS`].
+fn schema_objects(stmt: &mut Statement<'_>) -> rusqlite::Result<Vec<Object>> {
+    let text = |value: ValueRef<'_>| match value {
+        ValueRef::Text(bytes) => Some(bytes.to_vec()),
+        _ => None,
+    };
     let mut rows = stmt.query([])?;
-    let mut objects = 0;
-    let mut virtual_table = None;
+    let mut objects = Vec::new();
     while let Some(row) = rows.next()? {
-        objects += 1;
-        if objects > SCHEMA_OBJECTS {
+        let kind = row.get_ref(0)?;
+        let table = match kind {
+            ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes
+                .split(|&b| b == 0)
+                .next()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case(b"table")),
+            _ => false,
+        };
+        objects.push(Object {
+            table,
+            kind: text(kind),
+            name: text(row.get_ref(1)?),
+            on: text(row.get_ref(2)?),
+        });
+        if objects.len() > SCHEMA_OBJECTS {
             break;
         }
-        let sql: Option<String> = row.get(1)?;
-        if virtual_table.is_none() && sql.as_deref().is_some_and(creates_virtual_table) {
-            virtual_table = Some(row.get::<_, String>(0)?);
+    }
+    Ok(objects)
+}
+
+/// Why `SQLite`'s own list of the schema's tables, `PRAGMA table_list`,
+/// differs from `tables`, if it does: its every table (`table`, not
+/// `virtual`, `shadow` or `view`) among them, and as many. The list
+/// prepares a read of each table it knows no columns of (sqlite3.c:146612),
+/// which connects a virtual table and works out a view, so it is read only
+/// once every virtual table is refused, and only from a schema without
+/// views, whose working out can take a second for a few hundred.
+fn sqlite_tables(db: &Connection, tables: &[Shape]) -> Result<(), String> {
+    let mut stmt = db
+        .prepare("PRAGMA main.table_list")
+        .map_err(|e| e.to_string())?;
+    let listed = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+        })
+        .and_then(Iterator::collect::<rusqlite::Result<Vec<(String, String)>>>)
+        .map_err(|e| e.to_string())?;
+    let mut found = 0;
+    for (name, kind) in &listed {
+        if name == "sqlite_schema" {
+            continue;
+        }
+        if kind != "table" || !tables.iter().any(|t| t.name.eq_ignore_ascii_case(name)) {
+            return Err(format!(
+                "SQLite reads a {kind} {name} its schema does not list as a table"
+            ));
+        }
+        found += 1;
+    }
+    if found != tables.len() {
+        return Err(format!(
+            "its schema lists {} tables, SQLite reads {found}",
+            tables.len()
+        ));
+    }
+    Ok(())
+}
+
+/// A table as `SQLite` reads its statement: its columns, as `PRAGMA
+/// table_xinfo` lists them, and whether its primary key is an index of its
+/// own (`PRAGMA index_list`'s origin `pk`), as every key but the rowid is.
+#[derive(Debug)]
+struct Shape {
+    name: String,
+    columns: Vec<Column>,
+    keyed: bool,
+}
+
+/// A column as `PRAGMA table_xinfo` reads it.
+#[derive(Debug)]
+struct Column {
+    name: String,
+    declared: String,
+    not_null: bool,
+    default: Option<String>,
+    /// Its place in the primary key, from 1; 0 when it is not in it.
+    key: i64,
+    /// 2 or 3 for a generated column, 1 for a virtual table's hidden one.
+    hidden: i64,
+}
+
+/// The shape of table `name` of the connection's schema, read without
+/// connecting a virtual table: both pragmas are prepared with
+/// `SQLITE_PREPARE_NO_VTAB`, under which `sqlite3LocateTable` takes a
+/// virtual table for none and fails "no such table", where without it
+/// `PRAGMA table_xinfo` would connect the table to list its columns
+/// (`sqlite3ViewGetColumnNames`). A table name without the flag finds
+/// nothing and fails no statement, so the failure is a virtual table's.
+fn shape(db: &Connection, name: &str) -> Result<Shape, String> {
+    let columns = columns(db, name)?;
+    if columns.is_empty() {
+        return Err(format!(
+            "its schema lists a table {name} that SQLite does not read as one"
+        ));
+    }
+    let mut stmt = pragma(db, name, "index_list")?;
+    let origins = stmt
+        .query_map([], |row| row.get::<_, String>(3))
+        .and_then(Iterator::collect::<rusqlite::Result<Vec<String>>>)
+        .map_err(|e| e.to_string())?;
+    Ok(Shape {
+        name: name.to_owned(),
+        columns,
+        keyed: origins.iter().any(|origin| origin == "pk"),
+    })
+}
+
+/// The columns of table `name` as `PRAGMA table_xinfo` lists them, read
+/// without connecting a virtual table ([`shape`]): none where `SQLite` has
+/// no table of that name.
+fn columns(db: &Connection, name: &str) -> Result<Vec<Column>, String> {
+    let mut stmt = pragma(db, name, "table_xinfo")?;
+    stmt.query_map([], |row| {
+        Ok(Column {
+            name: row.get(1)?,
+            declared: row.get(2)?,
+            not_null: row.get::<_, i64>(3)? != 0,
+            default: row.get(4)?,
+            key: row.get(5)?,
+            hidden: row.get(6)?,
+        })
+    })
+    .and_then(Iterator::collect::<rusqlite::Result<Vec<Column>>>)
+    .map_err(|e| e.to_string())
+}
+
+/// `PRAGMA main.<pragma>('<name>')`, prepared with
+/// `SQLITE_PREPARE_NO_VTAB` ([`shape`]).
+fn pragma<'db>(db: &'db Connection, name: &str, pragma: &str) -> Result<Statement<'db>, String> {
+    let quoted = name.replace('\'', "''");
+    db.prepare_with_flags(
+        &format!("PRAGMA main.{pragma}('{quoted}')"),
+        PrepFlags::SQLITE_PREPARE_NO_VTAB,
+    )
+    .map_err(|e| {
+        if e.to_string().starts_with("no such table") {
+            format!("its schema has a virtual table, {name}")
+        } else {
+            e.to_string()
+        }
+    })
+}
+
+/// Why a table of [`SCHEMA`]'s that the rows do not list as a table is one
+/// to `SQLite`, if it is: never, where the readings agree
+/// ([`check_schema`]), so that every table of the layout `SQLite` has is
+/// held to it ([`held_to_layout`]). A view of its name is not a table: a
+/// read of it fails ("access to view prohibited").
+fn unlisted(db: &Connection, objects: &[Object], tables: &[Shape]) -> Result<(), String> {
+    for written in written_shapes()? {
+        let name = &written.name;
+        let view = objects.iter().any(|o| {
+            o.kind.as_deref() == Some(b"view")
+                && plain(o.name.as_deref()).is_some_and(|n| n.eq_ignore_ascii_case(name))
+        });
+        if view || tables.iter().any(|t| t.name.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        if !columns(db, name)?.is_empty() {
+            return Err(format!(
+                "SQLite reads a table {name} its schema does not list as one"
+            ));
         }
     }
-    Ok((objects, virtual_table))
+    Ok(())
+}
+
+/// The tables of [`SCHEMA`] as `SQLite` reads them, read once.
+fn written_shapes() -> Result<&'static [Shape], String> {
+    static WRITTEN: OnceLock<Result<Vec<Shape>, String>> = OnceLock::new();
+    WRITTEN
+        .get_or_init(|| {
+            let db = Connection::open_in_memory().map_err(|e| e.to_string())?;
+            db.execute_batch(SCHEMA).map_err(|e| e.to_string())?;
+            let mut stmt = db.prepare(OBJECTS).map_err(|e| e.to_string())?;
+            let objects = schema_objects(&mut stmt).map_err(|e| e.to_string())?;
+            objects
+                .iter()
+                .filter(|o| o.table)
+                .map(|o| shape(&db, o.plain_name()?))
+                .collect()
+        })
+        .as_deref()
+        .map_err(Clone::clone)
+}
+
+/// The file's `index_version`, read once `scan_meta`'s `key` and `value`,
+/// which hold it in every major, are found to be plain columns: the rest
+/// of the layout may be another major's.
+fn index_version(db: &Connection, found: &[Shape]) -> Result<String, String> {
+    let meta = found
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case("scan_meta"));
+    for c in meta.iter().flat_map(|t| &t.columns) {
+        if c.hidden != 0
+            && (c.name.eq_ignore_ascii_case("key") || c.name.eq_ignore_ascii_case("value"))
+        {
+            return Err(format!("scan_meta.{} is a generated column", c.name));
+        }
+    }
+    db.query_row(
+        "SELECT value FROM scan_meta WHERE key = 'index_version'",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Holds each table of `found` that [`SCHEMA`] has to the shape the writer
+/// gives it: why not, if one departs from it. Each column of the writer's
+/// is there as it declares it, never generated; `id`,
+/// where it is the key, is the rowid (`INTEGER PRIMARY KEY`, so no key
+/// index of its own); an added column is plain and nullable, as the
+/// format's minor rule allows. A table `SQLite` does not have
+/// ([`unlisted`]) is no departure: reading it fails.
+fn held_to_layout(found: &[Shape]) -> Result<(), String> {
+    for written in written_shapes()? {
+        let Some(table) = found
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(&written.name))
+        else {
+            continue;
+        };
+        departure(table, written)?;
+    }
+    Ok(())
+}
+
+/// Why `table` departs from `written`, its shape as the writer declares it.
+fn departure(table: &Shape, written: &Shape) -> Result<(), String> {
+    let t = &written.name;
+    let column = |name: &str| {
+        table
+            .columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
+    };
+    if !written.keyed
+        && let Some(id) = written.columns.iter().find(|c| c.key == 1)
+    {
+        let rowid = column(&id.name).is_some_and(|c| {
+            c.key == 1 && c.hidden == 0 && c.declared.eq_ignore_ascii_case(&id.declared)
+        });
+        if table.keyed || !rowid {
+            return Err(format!("{t}.{} is not its INTEGER PRIMARY KEY", id.name));
+        }
+    }
+    for w in &written.columns {
+        let Some(c) = column(&w.name) else {
+            return Err(format!("{t} has no column {}", w.name));
+        };
+        if c.hidden != 0 {
+            return Err(format!("{t}.{} is a generated column", w.name));
+        }
+        if !c.declared.eq_ignore_ascii_case(&w.declared) {
+            return Err(format!(
+                "{t}.{} is declared {}, not {}",
+                w.name, c.declared, w.declared
+            ));
+        }
+        if c.not_null != w.not_null || c.default != w.default || c.key != w.key {
+            return Err(format!(
+                "{t}.{} is not declared as the index format declares it",
+                w.name
+            ));
+        }
+    }
+    for c in &table.columns {
+        let added = !written
+            .columns
+            .iter()
+            .any(|w| w.name.eq_ignore_ascii_case(&c.name));
+        if added && (c.hidden != 0 || c.not_null || c.default.is_some() || c.key != 0) {
+            return Err(format!("{t}.{} is not a plain nullable column", c.name));
+        }
+    }
+    Ok(())
+}
+
+/// The subdirectories of a directory (`?1`) through `dirs_parent_name`:
+/// each one's id and last id. Only rows after it: a row that names itself
+/// its parent would be its own subdirectory.
+const CHILD_DIRS: &str = "SELECT id, last_id FROM dirs INDEXED BY dirs_parent_name \
+                          WHERE parent_id = ?1 AND id > ?1 ORDER BY id";
+
+/// Whether the subtrees `dirs` (each one's first and last id) fill the ids
+/// from `files_end + 1` to `last` in order, with no gap and no overlap, as
+/// `query::fills` holds a walk of a saved scan to them.
+fn fills(dirs: &[(u32, u32)], files_end: u32, last: u32) -> bool {
+    let mut next = u64::from(files_end) + 1;
+    for &(first, end) in dirs {
+        if u64::from(first) != next || end < first {
+            return false;
+        }
+        next = u64::from(end) + 1;
+    }
+    next == u64::from(last) + 1
+}
+
+/// How `SQLite` plans [`CHILD_DIRS`] on a `dirs_parent_name` a search reads,
+/// in lower case: a search of `dirs` through it (covering or not) whose
+/// first condition is `parent_id`'s, any other (`rowid>?`) narrowing it.
+const PARENT_SEARCH: [&str; 2] = ["search dirs using ", "index dirs_parent_name (parent_id=?"];
+
+/// Whether the file's schema, already checked, has a `dirs_parent_name`
+/// that finds a directory's subdirectories by a search ([`Index::child_dirs`],
+/// [`Index::lookup`]), as `SQLite` plans [`CHILD_DIRS`] ([`PARENT_SEARCH`]):
+/// not one it would read whole for each directory, as it would one whose
+/// first key is not `parent_id`, an expression, or `parent_id` in a
+/// collation of its own (which no pragma shows of the table's column), and
+/// not a partial one, which `INDEXED BY` refuses. A walk down the tree
+/// through such an index would read `dirs` once for each directory.
+fn has_parent_index(db: &Connection) -> rusqlite::Result<bool> {
+    let mut plan = match db.prepare(&format!("EXPLAIN QUERY PLAN {CHILD_DIRS}")) {
+        Ok(plan) => plan,
+        Err(e) if e.to_string().starts_with("no such index") => return Ok(false),
+        Err(e) if e.to_string().starts_with("no query solution") => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let first = plan
+        .query_map([0], |row| row.get::<_, String>(3))?
+        .next()
+        .transpose()?;
+    Ok(first.is_some_and(|plan| {
+        let plan = plan.to_ascii_lowercase();
+        let [search, through] = PARENT_SEARCH;
+        plan.starts_with(search) && plan.contains(through)
+    }))
 }
 
 /// Whether the file's schema, already checked, has a size index the queries
@@ -1754,36 +3465,40 @@ fn has_size_index(db: &Connection) -> rusqlite::Result<bool> {
     .map(|n| n > 0)
 }
 
-/// Whether `sql`, a statement of the schema, creates a virtual table:
-/// `CREATE` then `VIRTUAL`, in any case, with any blanks and comments
-/// between them, as `SQLite`'s tokenizer reads it.
-fn creates_virtual_table(sql: &str) -> bool {
-    keyword(sql, "CREATE").is_some_and(|rest| keyword(blanks(rest), "VIRTUAL").is_some())
-}
-
-/// `sql` past its leading blanks and comments: the characters `SQLite`'s
-/// tokenizer takes for space, `--` to the end of the line, and `/* */`
-/// (to the end, unclosed).
-fn blanks(mut sql: &str) -> &str {
-    loop {
-        let rest = sql.trim_start_matches([' ', '\t', '\n', '\x0c', '\r']);
-        if let Some(comment) = rest.strip_prefix("--") {
-            sql = comment.find('\n').map_or("", |at| &comment[at..]);
-        } else if let Some(comment) = rest.strip_prefix("/*") {
-            sql = comment.find("*/").map_or("", |at| &comment[at + 2..]);
-        } else {
-            return rest;
+/// `scan_meta`'s rows, by key: at most [`META_ROWS`], their keys and values
+/// at most [`META_BYTES`], each value [`VALUE_LENGTH`], the longest the
+/// connection reads, only while they are read. Past either, why not.
+fn meta_keys(db: &Connection) -> Result<HashMap<String, Value>, String> {
+    let read = || -> rusqlite::Result<Result<HashMap<String, Value>, String>> {
+        let mut stmt = db.prepare("SELECT key, value FROM scan_meta")?;
+        let mut rows = stmt.query([])?;
+        let mut keys = HashMap::new();
+        let (mut n, mut bytes) = (0, 0usize);
+        while let Some(row) = rows.next()? {
+            n += 1;
+            if n > META_ROWS {
+                return Ok(Err(format!("scan_meta has more than {META_ROWS} rows")));
+            }
+            let size = |value: ValueRef<'_>| match value {
+                ValueRef::Text(b) | ValueRef::Blob(b) => b.len(),
+                _ => 8,
+            };
+            bytes = bytes
+                .saturating_add(size(row.get_ref(0)?))
+                .saturating_add(size(row.get_ref(1)?));
+            if bytes > META_BYTES {
+                return Ok(Err(format!("scan_meta holds more than {META_BYTES} bytes")));
+            }
+            keys.insert(row.get::<_, String>(0)?, row.get::<_, Value>(1)?);
         }
-    }
-}
-
-/// `sql` past the keyword `word` at its start, in any case, when no
-/// character of an identifier follows it.
-fn keyword<'a>(sql: &'a str, word: &str) -> Option<&'a str> {
-    let head = sql.get(..word.len())?;
-    let rest = &sql[word.len()..];
-    let identifier = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$' || !c.is_ascii();
-    (head.eq_ignore_ascii_case(word) && !rest.starts_with(identifier)).then_some(rest)
+        Ok(Ok(keys))
+    };
+    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, VALUE_LENGTH)
+        .map_err(|e| e.to_string())?;
+    let keys = read();
+    db.set_limit(Limit::SQLITE_LIMIT_LENGTH, NAME_LENGTH)
+        .map_err(|e| e.to_string())?;
+    keys.map_err(|e| e.to_string())?
 }
 
 /// Whether `text` is a version as duscope writes `tool_version`:
@@ -1850,4 +3565,4 @@ impl Meta<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

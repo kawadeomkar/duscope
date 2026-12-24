@@ -1,16 +1,22 @@
 //! P2-QRY-07: the parts of the sandbox that run no SQL. P5-CORE-14: how it
 //! tells one statement from more, and a statement that ran past its deadline
-//! from one that never started.
+//! from one that never started. P5-SEC-11: what a failed read of the
+//! functions' reader reports.
 
+use std::fs;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use duscope_testkit::TestEnv;
+use duscope_walk::MemProvider;
 use rusqlite::{Connection, Error};
 
 use super::deadline::Unanswered;
-use super::{DEFAULT_LIMIT, TABLES, human_size, limit, one, statement, timed_out};
-use crate::index::SCHEMA;
-use crate::query::scaled;
+use super::{DEFAULT_LIMIT, SqlQuery, TABLES, human_size, limit, one, rows, statement, timed_out};
+use crate::CoreError;
+use crate::index::reader::tests::{Figures, small_index};
+use crate::index::{Index, SCHEMA};
+use crate::query::{TreeView, scaled};
 
 #[test]
 fn p2_qry_07_the_tables_are_the_index_layouts() {
@@ -117,4 +123,67 @@ fn p5_core_14_a_statement_that_never_started_is_not_told_it_ran() {
         "the statement did not run: an earlier statement, answered at its own deadline, was still \
          ending at this one's 5 s --timeout"
     );
+}
+
+/// The functions read the index through a reader of their own (`sandbox`),
+/// which keeps the first read it could not make: one stopped at a budget
+/// cut to the pages the file holds, fewer than it claims, fails the
+/// statement `index_corrupt` with that reader's message and its
+/// `budget_cut`, which chooses the hint for a sparse or planted file; the
+/// verb's own index, whose budget no read spent, cannot tell. Test figures
+/// cut the reader's budget to 8 pages, and a check of the whole file spends
+/// it; `path` then walks from a file to its directory beside it, a block of
+/// entries that the spent budget stops.
+#[test]
+fn p5_sec_11_a_function_read_stopped_at_a_cut_budget_reports_the_cut() {
+    let env = TestEnv::new();
+    let mut tree = MemProvider::new("/t");
+    for d in 0..200u64 {
+        for f in 0..250u64 {
+            tree.file(format!("d{d}/f{f}.txt"), d * 250 + f);
+        }
+    }
+    let file = small_index(&env.tmp_dir(), &tree, "000000000001", 0);
+    let pages = fs::metadata(&file).unwrap().len() / 4096;
+    let index = Index::open(&file).unwrap();
+    let unmapped = Figures::new(1, Some(0));
+    let scan = Index::open_on(&file, Some(&unmapped)).unwrap();
+    let spent = scan.quick_check();
+    assert!(
+        matches!(
+            spent,
+            Err(CoreError::IndexCorrupt {
+                budget_cut: true,
+                ..
+            })
+        ),
+        "{spent:?}"
+    );
+    assert_eq!(scan.failure(), None);
+    let q = SqlQuery {
+        sql: "SELECT count(path(id)) FROM files",
+        max_rows: DEFAULT_LIMIT,
+        timeout: Duration::from_secs(60),
+        root_id: 0,
+    };
+    let root_last = index.node(0).last_id;
+    let deadline = Instant::now() + q.timeout;
+    match rows(&file, scan, &q, root_last, deadline) {
+        Err(CoreError::IndexCorrupt {
+            message,
+            budget_cut,
+            ..
+        }) => {
+            assert_eq!(
+                message,
+                format!(
+                    "a read ran past 1048576 steps, more than a file holding 8 pages needs: it \
+                     claims {pages} pages, but its blocks on disk and the data it holds give 8"
+                )
+            );
+            assert!(budget_cut, "the reader's cut, as its message says");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!index.budget_cut(), "the verb's own index read no cut");
 }

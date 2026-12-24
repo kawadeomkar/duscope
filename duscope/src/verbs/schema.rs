@@ -79,6 +79,7 @@ pub fn run(args: &SchemaArgs, index_dir: Option<&Path>, output: &Output) -> Resu
         return Err(core_failure(duscope_core::CoreError::IndexCorrupt {
             file: index.file().display().to_string(),
             message,
+            budget_cut: index.budget_cut(),
         }));
     }
     let result = SchemaInfo {

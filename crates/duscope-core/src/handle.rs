@@ -78,6 +78,16 @@ impl Key {
             }
             Err(e) => return Err(fail(e.to_string())),
         };
+        Key::read(&file, &found)
+    }
+
+    /// The key in `file`, which an `lstat` found as `found`: opened as a
+    /// regular file alone, so that a FIFO put there since never holds the open.
+    fn read(file: &Path, found: &fs::Metadata) -> Result<Key, CoreError> {
+        let fail = |message: String| CoreError::HandleKey {
+            file: file.display().to_string(),
+            message,
+        };
         // The key itself, not what a link leads to, and this user's alone.
         if !found.file_type().is_file() {
             return Err(fail("not a regular file".to_owned()));
@@ -95,22 +105,30 @@ impl Key {
                 mode & 0o7777
             )));
         }
-        let mut opened = File::open(&file).map_err(|e| fail(e.to_string()))?;
+        let opened = duscope_walk::open_regular(file).map_err(|e| fail(e.to_string()))?;
         // The file opened is the one checked, not one swapped in since.
         let opened_meta = opened.metadata().map_err(|e| fail(e.to_string()))?;
         if (opened_meta.dev(), opened_meta.ino()) != (found.dev(), found.ino()) {
             return Err(fail("it changed while it was read".to_owned()));
         }
+        Key::bytes(&opened).map(Key).map_err(fail)
+    }
+
+    /// The 32 bytes `source` starts with, where it holds no more: one byte
+    /// past them is read to tell, never the rest, so a long file put at the
+    /// key's name costs no more to refuse than a short one.
+    fn bytes(mut source: impl Read) -> Result<[u8; 32], String> {
         let mut key = [0; 32];
         let mut rest = Vec::new();
-        opened
+        source
             .read_exact(&mut key)
-            .and_then(|()| opened.read_to_end(&mut rest))
-            .map_err(|e| fail(format!("not a key of 32 bytes: {e}")))?;
-        if !rest.is_empty() {
-            return Err(fail("not a key of 32 bytes".to_owned()));
+            .and_then(|()| source.take(1).read_to_end(&mut rest))
+            .map_err(|e| format!("not a key of 32 bytes: {e}"))?;
+        if rest.is_empty() {
+            Ok(key)
+        } else {
+            Err("not a key of 32 bytes".to_owned())
         }
-        Ok(Key(key))
     }
 
     /// Writes a new key beside `file` and links it into place, unless a
@@ -323,6 +341,53 @@ mod tests {
                 Err(CoreError::HandleInvalid(_))
             ));
         }
+    }
+
+    /// P5-SEC-11: a FIFO put at the key's name once the key was
+    /// looked at never holds the read, which refuses it. The read runs on a
+    /// thread of its own, so a wait fails the test.
+    #[test]
+    fn p5_sec_11_a_fifo_put_at_the_handle_key_is_refused_not_waited_on() {
+        let env = duscope_testkit::TestEnv::new();
+        let home = env.tmp_dir().join("duscope");
+        Key::open(&home).unwrap();
+        let file = home.join(KEY_FILE);
+        let found = std::fs::symlink_metadata(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let made = env.command("mkfifo").arg(&file).status().unwrap();
+        assert!(made.success(), "mkfifo {}", file.display());
+        let (done, read) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(Key::read(&file, &found)).unwrap());
+        let read = read.recv_timeout(std::time::Duration::from_secs(30));
+        let err = read.expect("the read never ended").unwrap_err().to_string();
+        assert!(err.contains("not a regular file"), "{err}");
+    }
+
+    /// P5-SEC-11: what is at the key's name is
+    /// read one byte past the key and no further, so a large file of the
+    /// user's own put there is refused without being held. The source would
+    /// give bytes without end; it fails past 1 MiB, so a read to the end
+    /// fails the test rather than filling memory.
+    #[test]
+    fn p5_sec_11_a_long_file_at_the_handle_key_is_read_one_byte_past_the_key() {
+        struct Endless(usize);
+        impl std::io::Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 >= 1 << 20 {
+                    return Err(std::io::Error::other("read past 1 MiB"));
+                }
+                buf.fill(7);
+                self.0 += buf.len();
+                Ok(buf.len())
+            }
+        }
+        let mut endless = Endless(0);
+        let refused = Key::bytes(&mut endless).unwrap_err();
+        assert_eq!(refused, "not a key of 32 bytes");
+        assert_eq!(endless.0, 33, "read {} bytes", endless.0);
+        // Exactly a key is read; one byte short is refused.
+        assert_eq!(Key::bytes(&[5u8; 32][..]).unwrap(), [5; 32]);
+        assert!(Key::bytes(&[5u8; 31][..]).is_err());
     }
 
     #[test]

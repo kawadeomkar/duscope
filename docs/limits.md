@@ -115,8 +115,11 @@ checks:
 - `history_gone`: the history cannot stand in for the scan: the system is
   another build (an update of macOS makes the next rescan a full one), the
   event ids went back or wrapped, the volume was mounted again since, the
-  history was not read to its end within 30 seconds, or the scan followed
-  symbolic links.
+  history was not read to its end within 30 seconds under `--incremental`
+  (each place the scan entered a volume has its own 30 seconds), the scan
+  followed symbolic links, or the scan entered its root's volume at more than
+  64 directories, or its volumes at more than 256 in all, the most whose
+  histories are replayed (a volume below the root past 64 is read whole).
 - `events_dropped`: FSEvents dropped events since the scan.
 - `too_many_changes`: the history reports more than 15% of the scan's
   directories.
@@ -124,9 +127,9 @@ checks:
   cheaper read. A replay costs what the volume's history since the scan costs,
   about a second at the least whatever changed below the root, where a warm
   walk costs about 3.5 µs an entry: a saved scan of fewer than about 300,000
-  entries is read whole, and a replay that runs past twice the saved scan's own
-  duration is given up for the walk. `--incremental` replays whatever it
-  costs.
+  entries is read whole, and the replays are given up for the walk once they
+  have run, together, twice the saved scan's own duration or 30 seconds,
+  whichever is less. `--incremental` replays whatever it costs.
 - `options_changed`: another version of duscope took the saved scan, or a file
   its options name (`--exclude-from`, `--ignore-from`, the configuration's
   cache rules) changed since.

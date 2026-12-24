@@ -787,6 +787,70 @@ pub fn read_regular(path: &Path, cap: u64, follow: bool) -> io::Result<Vec<u8>> 
     platform::read_regular(path, cap, follow)
 }
 
+/// The bytes of `file` that hold data, from its start, counted until they
+/// reach `enough` or the file ends (`lseek`'s `SEEK_DATA` and `SEEK_HOLE`,
+/// which read no contents): a sparse file's holes count none. Where the
+/// filesystem maps no holes, Linux reports the whole file, as an `NFSv3`
+/// client does, and macOS fails; APFS reports no data at all for a file it
+/// has compressed. `OpenZFS`, asked of a file whose writes have not synced,
+/// waits for them or reports the whole file. A saved scan's reader asks it
+/// of an index file whose blocks on disk hold fewer pages than its header
+/// claims, which a filesystem that counts blocks late (`OpenZFS`, for
+/// seconds after a write) or compresses reports as a sparse file does; an
+/// error, or no data at all, tells it nothing.
+pub fn data_bytes(file: &std::fs::File, enough: u64) -> io::Result<u64> {
+    platform::data_bytes(file, enough)
+}
+
+/// Opens the regular file at `path` to read, without ever waiting: a FIFO,
+/// a device, a symbolic link or a directory at the path is refused, the
+/// first three unopened, and the file is checked again through the
+/// descriptor, so nothing swapped in after the first check is returned. A
+/// saved scan's reader opens its file with it, once, before `SQLite` does.
+pub fn open_regular(path: &Path) -> io::Result<std::fs::File> {
+    platform::open_regular(path)
+}
+
+/// Opens the directory at `path` to read, and nothing else
+/// (`O_DIRECTORY | O_NOFOLLOW`), without ever waiting: a FIFO, a device, a
+/// symbolic link or a file at the path fails the open, which never opens it.
+/// A spill opens the index directory's `out` with it to set its mode.
+///
+/// # Errors
+///
+/// The open's error.
+pub fn open_directory(path: &Path) -> io::Result<std::fs::File> {
+    platform::open_directory(path)
+}
+
+/// A name that opens `file` itself, whatever its path names now, where the
+/// platform names descriptors in a way `SQLite` opens as it is:
+/// `/dev/fd/N` on macOS. `Ok(None)` where it names none `SQLite` can open
+/// (Linux, where `SQLite` resolves `/dev/fd/N` back to the file's path):
+/// the caller hands `SQLite` the path. An error where the platform names
+/// descriptors and this one's name fails, or reports another file: the
+/// caller refuses the file rather than open its path. On macOS a lookup of
+/// the name can fail for a moment while another process looks up its own
+/// descriptor of the same number, as `SQLite`'s own lookup of it can: the
+/// name is asked of the system until it answers, 64 times at most.
+///
+/// # Errors
+///
+/// The name's lookup failed 64 times, or it reports another file than
+/// `file` (its type or its inode).
+pub fn descriptor_path(file: &std::fs::File) -> io::Result<Option<std::path::PathBuf>> {
+    platform::descriptor_path(file)
+}
+
+/// The most memory this process has held resident at once, in bytes, as
+/// the system counts it (`getrusage`); `None` where it cannot tell. A test
+/// measures what code takes with it, from outside the code: in a process
+/// of its own, since the peak is the whole process's and never falls.
+#[must_use]
+pub fn peak_resident() -> Option<u64> {
+    platform::peak_resident()
+}
+
 /// Whether the process with id `pid` is running (`scans --prune` keeps the
 /// temporary file of a write still in progress).
 pub fn process_alive(pid: u32) -> bool {
@@ -862,12 +926,12 @@ pub fn unlink_checked(
     platform::unlink_checked(parent, name, expect, freed)
 }
 
-/// Creates the file `name` in `parent` to write it, mode 0600 before the
-/// umask: through `parent`'s descriptor, so a directory swapped for a
+/// Creates the file `name` in `parent` to read and write it, mode 0600 before
+/// the umask: through `parent`'s descriptor, so a directory swapped for a
 /// symbolic link since `parent` was opened is never reached, and only where
 /// nothing is at the name, not even a symbolic link (`O_CREAT | O_EXCL`), so
 /// the file is new and this caller's alone. A spilled envelope is written so,
-/// into the index directory's `out`.
+/// into the index directory's `out`, and a scan being saved, into its `scans`.
 ///
 /// # Errors
 ///
@@ -876,6 +940,20 @@ pub fn unlink_checked(
 /// directory; otherwise the open's error.
 pub fn create_checked(parent: &CheckedDir, name: &OsStr) -> io::Result<std::fs::File> {
     platform::create_checked(parent, name)
+}
+
+/// Syncs the directory `dir` to the disk, so that a name made, renamed or
+/// removed in it lasts: through `dir`'s descriptor, so whatever was put at its
+/// path since it was opened is never opened, a FIFO that would hold the open
+/// included. A saved scan's rename into the index directory's `scans` is made
+/// durable so.
+///
+/// # Errors
+///
+/// The directory's read permission is needed, as it is opened again to be
+/// synced; otherwise the sync's error.
+pub fn sync_checked(dir: &CheckedDir) -> io::Result<()> {
+    platform::sync_checked(dir)
 }
 
 /// Deletes the directory `name` and everything under it from `parent`, as

@@ -1487,6 +1487,86 @@ fn p3_mcp_07_query_and_schema_read_only_a_scan_inside_the_roots() {
     assert_eq!(error["code"], "scan_not_found", "{error}");
 }
 
+/// P5-SEC-11: a saved scan of a chain of 300
+/// directories whose names are 16,300 bytes each (a crafted file may
+/// have the names share one overflow chain, which changes
+/// nothing here: each is refused when it is first read), is refused
+/// `index_corrupt` by `top --files` and by `duscope_top` alike, at the
+/// first name read: no name past 4 KiB is read, and none below the root
+/// past 1 KiB is kept. Before, the paths of the chain's files took the
+/// square of its depth in names: 1.2 GB for `top --files`, 24.5 MB of
+/// reply over MCP.
+#[test]
+fn p5_sec_11_a_chain_of_long_names_is_refused_by_top_and_its_tool() {
+    let env = TestEnv::new();
+    let root = env.work_dir().canonicalize().unwrap().join("chain");
+    let deepest = (0..300).fold(root.clone(), |path, _| path.join("d"));
+    std::fs::create_dir_all(&deepest).unwrap();
+    std::fs::write(deepest.join("f"), vec![0u8; 10_000]).unwrap();
+    let id = save(&env, &root);
+    let db = rusqlite::Connection::open(env.index_dir().join(format!("scans/{id}.db"))).unwrap();
+    let renamed = db
+        .execute(
+            "UPDATE dirs SET name = CAST(substr(printf('D%06d', id) \
+             || replace(hex(zeroblob(8150)), '0', 'a'), 1, 16300) AS BLOB) WHERE id > 0",
+            [],
+        )
+        .unwrap();
+    assert_eq!(renamed, 300);
+    drop(db);
+    let served = serve(
+        &env,
+        &roots(&[&root]),
+        &[call(
+            1,
+            "duscope_top",
+            &json!({"path": root, "files": true}),
+        )],
+    );
+    let result = served.result(1);
+    assert_eq!(result["isError"], true, "{result}");
+    let error = &result["structuredContent"]["error"];
+    assert_eq!(error["code"], "index_corrupt", "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("string or blob too big"),
+        "{error}"
+    );
+    let out = env
+        .cmd()
+        .args(["top", "--files", "--no-scan", "--json"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(out.stdout.len() < 4096, "{} bytes", out.stdout.len());
+    assert_eq!(
+        structured_content(served.line(1)),
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .trim_end_matches('\n')
+    );
+}
+
+/// A saved scan dated in the future is never the one a tool reads
+/// when the call names none: the honest scan of the same root is.
+#[test]
+fn p5_sec_11_a_tool_never_reads_a_scan_dated_in_the_future() {
+    let env = TestEnv::new();
+    let (home, honest) = saved_home(&env);
+    let ahead = save_with(&env, &home, &["--test-now", "2099-01-01T00:00:00Z"]);
+    assert_ne!(ahead, honest);
+    let served = serve(
+        &env,
+        &roots(&[&home]),
+        &[call(1, "duscope_query", &json!({"sql": "SELECT 1 AS one"}))],
+    );
+    let result = served.result(1);
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(result["structuredContent"]["scan"]["id"], honest.as_str());
+}
+
 #[test]
 fn p3_mcp_07_a_hostile_statement_is_refused_through_the_tool_as_through_the_verb() {
     let env = TestEnv::new();

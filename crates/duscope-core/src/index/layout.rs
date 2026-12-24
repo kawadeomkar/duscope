@@ -39,6 +39,7 @@ pub fn tables(index: Option<&Index>) -> Result<Vec<TableEntry>, CoreError> {
     let layout = |e: rusqlite::Error| CoreError::IndexCorrupt {
         file: "the built-in layout".to_owned(),
         message: e.to_string(),
+        budget_cut: false,
     };
     let db = Connection::open_in_memory().map_err(layout)?;
     db.execute_batch(SCHEMA).map_err(layout)?;

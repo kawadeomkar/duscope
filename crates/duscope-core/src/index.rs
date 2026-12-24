@@ -17,8 +17,8 @@ use crate::CoreError;
 pub use reader::{Index, IndexVolume};
 pub use scanid::{ScanId, random_bytes};
 pub use writer::{
-    AUTOMOUNT, EXCLUDED, EXCLUDED_CACHE, FIRMLINK, IndexWriter, LATER_LINK, SKIPPED_CONTAINERS,
-    ScanMeta, UPPER_BOUND, index_path,
+    AUTOMOUNT, CLOCK_SKEW_NS, EXCLUDED, EXCLUDED_CACHE, FIRMLINK, IndexWriter, LATER_LINK,
+    SKIPPED_CONTAINERS, ScanMeta, UPPER_BOUND, index_path,
 };
 
 /// The index version this build writes and reads: major.minor, apart from the

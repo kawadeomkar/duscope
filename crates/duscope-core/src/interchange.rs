@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::os::unix::ffi::OsStringExt;
 
 use crate::CoreError;
+use crate::index::reader::name_of;
 use crate::index::{AUTOMOUNT, EXCLUDED, EXCLUDED_CACHE, Index, LATER_LINK};
 use crate::query::TreeView;
 
@@ -107,10 +108,7 @@ pub fn walk(
     base: u32,
     mut each: impl FnMut(&Row) -> Result<(), CoreError>,
 ) -> Result<(), CoreError> {
-    let corrupt = |e: rusqlite::Error| CoreError::IndexCorrupt {
-        file: index.file().display().to_string(),
-        message: e.to_string(),
-    };
+    let corrupt = |e: rusqlite::Error| index.corrupt(&e);
     let last = index.node(base).last_id;
     let facts = Facts {
         index,
@@ -164,6 +162,7 @@ pub fn walk(
         return Err(CoreError::IndexCorrupt {
             file: index.file().display().to_string(),
             message,
+            budget_cut: index.budget_cut(),
         });
     }
     Ok(())
@@ -199,7 +198,7 @@ impl Facts<'_> {
         Ok(Row {
             id,
             depth: depth.saturating_sub(self.base_depth),
-            name: self.name(id, row.get(2)?),
+            name: self.name("dirs", id, row.get(2)?)?,
             kind: RowKind::Dir,
             apparent: unsigned(row.get(3)?),
             allocated: unsigned(row.get(4)?),
@@ -233,7 +232,7 @@ impl Facts<'_> {
         Ok(Row {
             id,
             depth: depth.saturating_sub(self.base_depth),
-            name: self.name(id, row.get(1)?),
+            name: self.name("files", id, row.get(1)?)?,
             kind: match kind.as_str() {
                 "file" => RowKind::File,
                 "symlink" => RowKind::Symlink,
@@ -256,13 +255,16 @@ impl Facts<'_> {
         })
     }
 
-    /// An entry's name; the exported entry's absolute path for it.
-    fn name(&self, id: u32, name: Vec<u8>) -> Vec<u8> {
-        if id == self.base {
+    /// An entry's name, of `table`'s row `id`, refused past
+    /// [`crate::index::reader::NAME_BYTES`]; the exported entry's absolute
+    /// path for it.
+    fn name(&self, table: &str, id: u32, name: Vec<u8>) -> rusqlite::Result<Vec<u8>> {
+        let name = name_of(table, id, name)?;
+        Ok(if id == self.base {
             crate::query::abs_path(self.index, id)
         } else {
             name
-        }
+        })
     }
 }
 

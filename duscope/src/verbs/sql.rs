@@ -70,6 +70,7 @@ fn check(index: &Index) -> Result<(), Failure> {
         Some(message) => Err(core_failure(duscope_core::CoreError::IndexCorrupt {
             file: index.file().display().to_string(),
             message,
+            budget_cut: index.budget_cut(),
         })),
         None => Ok(()),
     }

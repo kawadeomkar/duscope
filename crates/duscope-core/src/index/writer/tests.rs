@@ -4,15 +4,20 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
 
-use duscope_walk::{Attrs, MemProvider, WalkOptions, walk_with};
+use duscope_walk::{Attrs, CheckedDir, MemProvider, WalkOptions, walk_with};
 use rusqlite::types::Value;
 use rusqlite::{Connection, ErrorCode};
 
-use super::{IndexWriter, ScanMeta, index_path, write_file_with, write_in};
+use super::{
+    IndexWriter, ScanMeta, Step, connect_path, create_empty, index_path, write_between,
+    write_file_with, write_in,
+};
 use crate::CoreError;
 use crate::arena::Arena;
-use crate::index::{SCAN_META_KEYS, ScanId};
+use crate::index::{SCAN_META_KEYS, ScanId, reader};
 use crate::query::{ArenaView, TreeView};
 use crate::rollup::{RollUp, roll_up};
 
@@ -552,4 +557,526 @@ fn p5_core_07_a_write_never_stopped_is_whole() {
         .query_row("PRAGMA integrity_check", [], |r| r.get(0))
         .unwrap();
     assert_eq!(ok, "ok");
+}
+
+/// The writer sets the page size the reader holds a file to, 4 KiB, rather
+/// than take `SQLite`'s default, which a build may set lower
+/// (`SQLITE_DEFAULT_PAGE_SIZE`), and the reader would then refuse every
+/// scan it saved (P5-SEC-11). The bundled
+/// `SQLite`'s default is 4 KiB too, so on this build the test pins what the
+/// reader needs rather than tell the pragma from the default.
+#[test]
+fn p5_sec_11_the_writer_sets_the_page_size_the_reader_needs() {
+    let env = duscope_testkit::TestEnv::new();
+    let tmp = env.tmp_dir().join("pages.db");
+    let (arena, rollup) = scanned();
+    let seen = Cell::new(0);
+    let create = |db: &Connection, ddl: &str| {
+        seen.set(
+            db.pragma_query_value(None, "page_size", |row| row.get(0))
+                .unwrap(),
+        );
+        db.execute_batch(ddl)
+    };
+    write_file_with(&arena, &rollup, &meta("pages"), &tmp, &create).unwrap();
+    assert_eq!(seen.get(), 4096, "as the indexes are built");
+    let db = Connection::open(&tmp).unwrap();
+    let size: i64 = db
+        .pragma_query_value(None, "page_size", |row| row.get(0))
+        .unwrap();
+    assert_eq!(size, 4096, "in the file saved");
+}
+
+/// Another program's `SQLite` database at `path`: a table of notes, and its
+/// bytes.
+fn another_database(path: &Path) -> Vec<u8> {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let db = Connection::open(path).unwrap();
+    db.execute_batch("CREATE TABLE notes(x); INSERT INTO notes VALUES ('theirs');")
+        .unwrap();
+    drop(db);
+    fs::read(path).unwrap()
+}
+
+/// A save of the small tree under the index directory `dir`, `between` run
+/// once its temporary file is created and before `SQLite` opens it, and the
+/// message it fails with, which must be a failed save's.
+fn refused_save(dir: &Path, id: &str, between: &dyn Fn(&Path)) -> String {
+    let (arena, rollup) = scanned();
+    let create = |db: &Connection, ddl: &str| db.execute_batch(ddl);
+    let saved = write_between(
+        &arena,
+        &rollup,
+        &meta(id),
+        dir,
+        &Arc::default(),
+        &create,
+        &|step, tmp| {
+            if step == Step::Created {
+                between(tmp);
+            }
+        },
+    );
+    match saved {
+        Err(CoreError::IndexWrite { message, .. }) => message,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// P5-SEC-11: `SQLite` opens the temporary file duscope
+/// created and nothing else. Someone who can write in `scans` puts, between
+/// duscope's create and `SQLite`'s open, a link at the file's name (to a
+/// file that does not exist, or to another program's database), or removes
+/// the file, or swaps `scans` itself for a link to a directory holding a
+/// database of the file's name. Each save fails as a failed save does
+/// (`index_write_failed`), nothing is made or changed where a link leads,
+/// no file is made at the path, and duscope removes its own file, and no
+/// other, from the `scans` it created it in.
+/// Before, `SQLite` opened the path with its defaults, `CREATE` and
+/// links followed: it made the scan where the link led, mode 0644, or added
+/// its tables to the other database.
+#[test]
+fn p5_sec_11_a_save_never_writes_through_a_link_put_at_its_temporary_file() {
+    let env = duscope_testkit::TestEnv::new();
+    let pid = std::process::id();
+    let tmp_of = |id: &str| format!("{}.db.tmp-{pid}", meta(id).scan_id);
+
+    // A link to a file that does not exist, outside the index directory.
+    let dir = env.index_dir().join("to-none");
+    let none = env.tmp_dir().join("elsewhere/none.db");
+    fs::create_dir_all(none.parent().unwrap()).unwrap();
+    let message = refused_save(&dir, "to-none", &|tmp| {
+        fs::remove_file(tmp).unwrap();
+        std::os::unix::fs::symlink(&none, tmp).unwrap();
+    });
+    assert!(message.contains("a symbolic link"), "{message}");
+    assert!(!none.exists(), "made through the link");
+    // The link is another's, left; duscope's own file lost its name to it.
+    assert_eq!(left(&dir), [tmp_of("to-none")]);
+    assert!(
+        fs::symlink_metadata(dir.join("scans").join(tmp_of("to-none")))
+            .unwrap()
+            .is_symlink()
+    );
+
+    // A link to another program's database.
+    let dir = env.index_dir().join("to-theirs");
+    let theirs = env.tmp_dir().join("elsewhere/theirs.db");
+    let before = another_database(&theirs);
+    let message = refused_save(&dir, "to-theirs", &|tmp| {
+        fs::remove_file(tmp).unwrap();
+        std::os::unix::fs::symlink(&theirs, tmp).unwrap();
+    });
+    assert!(message.contains("a symbolic link"), "{message}");
+    assert_eq!(
+        fs::read(&theirs).unwrap(),
+        before,
+        "written through the link"
+    );
+
+    // The file removed: SQLite makes none in its place.
+    let dir = env.index_dir().join("removed");
+    refused_save(&dir, "removed", &|tmp| fs::remove_file(tmp).unwrap());
+    assert_eq!(
+        left(&dir),
+        Vec::<String>::new(),
+        "a file was made at the path"
+    );
+
+    // `scans` swapped for a link to a directory holding a database of the
+    // temporary file's name.
+    let dir = env.index_dir().join("scans-swapped");
+    let other = env.tmp_dir().join("other-scans");
+    let planted = other.join(tmp_of("scans-swapped"));
+    let before = another_database(&planted);
+    let message = refused_save(&dir, "scans-swapped", &|_| {
+        fs::rename(dir.join("scans"), dir.join("scans.real")).unwrap();
+        std::os::unix::fs::symlink(&other, dir.join("scans")).unwrap();
+    });
+    assert!(message.contains("a symbolic link"), "{message}");
+    assert_eq!(
+        fs::read(&planted).unwrap(),
+        before,
+        "written through the link"
+    );
+    // duscope's own file was created in the real `scans`, opened once, and
+    // is removed from it through that descriptor, wherever it was moved.
+    assert_eq!(
+        fs::read_dir(dir.join("scans.real")).unwrap().count(),
+        0,
+        "the temporary file was left"
+    );
+}
+
+/// P5-SEC-11: an index directory that is itself a symbolic link
+/// to a real one (`--index-dir` given one, a cache directory behind one,
+/// `/tmp` on macOS) still saves: `SQLite` is handed the temporary file under
+/// the directory made canonical, so the link is no component of it. The
+/// scan lands in the real directory, 0600.
+#[test]
+fn p5_sec_11_a_save_into_an_index_directory_reached_through_a_link_is_whole() {
+    let env = duscope_testkit::TestEnv::new();
+    let real = env.tmp_dir().join("real-index");
+    fs::create_dir_all(&real).unwrap();
+    let linked = env.tmp_dir().join("linked-index");
+    std::os::unix::fs::symlink(&real, &linked).unwrap();
+    let (arena, rollup) = scanned();
+    let id = IndexWriter::write(&arena, &rollup, &meta("linked"), &linked).unwrap();
+    assert_eq!(left(&real), [format!("{id}.db")]);
+    let file = index_path(&real, &id);
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let db = Connection::open(&file).unwrap();
+    assert_eq!(
+        usize::try_from(
+            count(&db, "SELECT count(*) FROM dirs") + count(&db, "SELECT count(*) FROM files")
+        )
+        .unwrap(),
+        rollup.len()
+    );
+}
+
+/// P5-SEC-11: a regular file of another's renamed over the
+/// temporary file between duscope's create and `SQLite`'s open, empty as
+/// duscope's own is, is never saved, nor written: before the rename
+/// the save finds that the name no longer holds the file it created, and
+/// fails `index_write_failed`, with no `<id>.db` made and the other's file
+/// left where it was put.
+#[test]
+fn p5_sec_11_a_file_put_at_the_temporary_files_name_is_never_saved() {
+    let env = duscope_testkit::TestEnv::new();
+    let dir = env.index_dir().join("theirs");
+    let theirs = env.tmp_dir().join("theirs");
+    fs::write(&theirs, b"").unwrap();
+    let message = refused_save(&dir, "file", &|tmp| fs::rename(&theirs, tmp).unwrap());
+    assert!(
+        message.contains("was replaced while the scan was written"),
+        "{message}"
+    );
+    let pid = std::process::id();
+    assert_eq!(
+        left(&dir),
+        [format!("{}.db.tmp-{pid}", meta("file").scan_id)]
+    );
+    let put = dir
+        .join("scans")
+        .join(format!("{}.db.tmp-{pid}", meta("file").scan_id));
+    assert_eq!(fs::metadata(&put).unwrap().len(), 0, "written into it");
+}
+
+/// P5-SEC-11: the save writes the file it made and no other. What
+/// is put at the temporary file's name between duscope's create and
+/// `SQLite`'s open, another program's database or a hard link to one outside
+/// the index directory, keeps every byte, and the save fails.
+#[test]
+fn p5_sec_11_a_save_writes_only_the_file_it_made() {
+    let env = duscope_testkit::TestEnv::new();
+    for id in ["other-file", "hard-link"] {
+        let dir = env.index_dir().join(id);
+        let theirs = env.tmp_dir().join(id).join("theirs.db");
+        let before = another_database(&theirs);
+        let message = refused_save(&dir, id, &|tmp| {
+            if id == "hard-link" {
+                fs::remove_file(tmp).unwrap();
+                fs::hard_link(&theirs, tmp).unwrap();
+            } else {
+                fs::rename(&theirs, tmp).unwrap();
+            }
+        });
+        assert!(
+            message.contains("was replaced while the scan was written"),
+            "{id}: {message}"
+        );
+        let name = format!("{}.db.tmp-{}", meta(id).scan_id, std::process::id());
+        let now = fs::read(dir.join("scans").join(&name)).unwrap();
+        assert_eq!(left(&dir), [name], "{id}");
+        assert!(now == before, "{id}: written");
+    }
+}
+
+/// P5-SEC-11: a FIFO put at the temporary file's name between
+/// duscope's create and `SQLite`'s open never holds the save, which fails:
+/// on macOS `SQLite` opens the file duscope made, and elsewhere its open of
+/// the path is given up at the reader's deadline. The save runs on a thread
+/// of its own, so a wait fails the test.
+#[test]
+fn p5_sec_11_a_fifo_at_the_temporary_files_name_never_holds_the_save() {
+    let env = duscope_testkit::TestEnv::new();
+    let dir = env.index_dir().join("fifo-at-tmp");
+    let fifo = env.tmp_dir().join("fifo");
+    let made = env.command("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success(), "mkfifo {}", fifo.display());
+    fs::set_permissions(&fifo, fs::Permissions::from_mode(0o400)).unwrap();
+    let (done, saved) = mpsc::channel();
+    std::thread::spawn(move || {
+        let refused = refused_save(&dir, "fifo-tmp", &|tmp| fs::rename(&fifo, tmp).unwrap());
+        done.send(refused).unwrap();
+    });
+    saved
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the save never ended, or did not fail");
+}
+
+/// P5-SEC-11: `SQLite` never looks beside the temporary file for a
+/// journal where the platform names the file duscope made (macOS): a file at
+/// the journal's name is left as it is, where an open by path removes it.
+#[test]
+fn p5_sec_11_a_save_leaves_a_file_at_its_journals_name() {
+    let env = duscope_testkit::TestEnv::new();
+    let dir = env.index_dir().join("journal");
+    let (arena, rollup) = scanned();
+    let create = |db: &Connection, ddl: &str| db.execute_batch(ddl);
+    let beside = std::cell::RefCell::new(PathBuf::new());
+    let put = |step: Step, tmp: &Path| {
+        if step == Step::Created {
+            *beside.borrow_mut() = PathBuf::from(format!("{}-journal", tmp.display()));
+            fs::write(&*beside.borrow(), b"notes").unwrap();
+        }
+    };
+    let meta = meta("journal");
+    let saved = write_between(&arena, &rollup, &meta, &dir, &Arc::default(), &create, &put);
+    assert!(index_path(&dir, &saved.unwrap()).is_file());
+    let named = duscope_walk::descriptor_path(&fs::File::open(env.tmp_dir()).unwrap());
+    if !matches!(named, Ok(None)) {
+        assert_eq!(fs::read(&*beside.borrow()).unwrap(), b"notes");
+    }
+}
+
+/// P5-SEC-11: where the platform does not name the file duscope
+/// made (Linux), `SQLite` opens its path. A link there is not followed,
+/// another program's database is not written, and a FIFO holds the open to
+/// the deadline alone. Run on every platform, so macOS tests it too.
+#[test]
+fn p5_sec_11_an_open_by_path_writes_only_the_file_made() {
+    static PARKED: reader::Parked = reader::Parked::new(1);
+    let env = duscope_testkit::TestEnv::new();
+    let scans = fs::canonicalize(env.tmp_dir()).unwrap().join("scans");
+    fs::create_dir_all(&scans).unwrap();
+    let folder = CheckedDir::open(&scans).unwrap();
+    let made_at = |name: &str| (scans.join(name), create_empty(&folder, name).unwrap());
+    // The cases that answer get the deadline a save has; the FIFO alone
+    // waits out a short one.
+    let answers = Duration::from_secs(10);
+
+    let (tmp, made) = made_at("honest");
+    let db = connect_path(&tmp, &made, "FILE", answers, &PARKED).unwrap();
+    // It looked for a journal as it was set up, and does not look again: it
+    // would remove a file there, the database being empty.
+    let journal = scans.join("honest-journal");
+    fs::write(&journal, b"notes").unwrap();
+    db.execute_batch("CREATE TABLE t(x)").unwrap();
+    assert!(made.metadata().unwrap().len() > 0);
+    assert_eq!(fs::read(&journal).unwrap(), b"notes");
+
+    let theirs = env.tmp_dir().join("theirs.db");
+    let before = another_database(&theirs);
+    let (tmp, made) = made_at("link");
+    fs::remove_file(&tmp).unwrap();
+    std::os::unix::fs::symlink(&theirs, &tmp).unwrap();
+    let refused = connect_path(&tmp, &made, "FILE", answers, &PARKED).unwrap_err();
+    assert!(
+        refused.contains("a symbolic link, not followed"),
+        "{refused}"
+    );
+
+    let (tmp, made) = made_at("gone");
+    fs::remove_file(&tmp).unwrap();
+    connect_path(&tmp, &made, "FILE", answers, &PARKED).unwrap_err();
+    assert!(!tmp.exists(), "made again");
+
+    let (tmp, made) = made_at("file");
+    fs::rename(&theirs, &tmp).unwrap();
+    let refused = connect_path(&tmp, &made, "FILE", answers, &PARKED).unwrap_err();
+    assert!(refused.contains("was replaced"), "{refused}");
+    assert!(fs::read(&tmp).unwrap() == before, "written");
+
+    let (tmp, made) = made_at("fifo");
+    fs::remove_file(&tmp).unwrap();
+    let fifo = env.command("mkfifo").arg(&tmp).status().unwrap();
+    assert!(fifo.success(), "mkfifo {}", tmp.display());
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o400)).unwrap();
+    let (done, refused) = mpsc::channel();
+    let at = tmp.clone();
+    std::thread::spawn(move || {
+        let soon = Duration::from_millis(300);
+        done.send(connect_path(&at, &made, "FILE", soon, &PARKED).err())
+            .unwrap();
+    });
+    let refused = refused.recv_timeout(Duration::from_secs(30));
+    refused.expect("the open never ended").expect("it opened");
+}
+
+/// P5-SEC-11: where `SQLite` opens the path
+/// (Linux), its setup ([`super::ready`]) is the first read of the file it
+/// opened, which looks for a journal beside it; in a file with pages, a FIFO
+/// at the journal's name holds that look until a writer comes. It is given
+/// up at the deadline, as the open is. The state is made without a race:
+/// the file made holds pages. Run on every platform, on a thread of its own,
+/// so a wait fails the test.
+#[test]
+fn p5_sec_11_a_fifo_at_the_journal_holds_the_setup_to_the_deadline_alone() {
+    static PARKED: reader::Parked = reader::Parked::new(1);
+    let env = duscope_testkit::TestEnv::new();
+    let scans = fs::canonicalize(env.tmp_dir()).unwrap().join("scans");
+    fs::create_dir_all(&scans).unwrap();
+    let folder = CheckedDir::open(&scans).unwrap();
+    let tmp = scans.join("pages");
+    let made = create_empty(&folder, "pages").unwrap();
+    Connection::open(&tmp)
+        .unwrap()
+        .execute_batch("CREATE TABLE t(x); INSERT INTO t VALUES (1);")
+        .unwrap();
+    let journal = scans.join("pages-journal");
+    let fifo = env.command("mkfifo").arg(&journal).status().unwrap();
+    assert!(fifo.success(), "mkfifo {}", journal.display());
+    let (done, refused) = mpsc::channel();
+    let at = tmp.clone();
+    std::thread::spawn(move || {
+        let soon = Duration::from_millis(300);
+        done.send(connect_path(&at, &made, "FILE", soon, &PARKED).err())
+            .unwrap();
+    });
+    let refused = refused.recv_timeout(Duration::from_secs(30));
+    // A writer and reader at once, which never waits: the look it held ends.
+    drop(fs::OpenOptions::new().read(true).write(true).open(&journal));
+    let refused = refused
+        .expect("the setup never ended")
+        .expect("it was set up");
+    assert!(refused.contains("in time"), "{refused}");
+}
+
+/// A save of the small tree under `dir`, `last` run with the temporary
+/// file's path once its indexes are built, `SQLite` still holding it open,
+/// and the message the save fails with.
+fn refused_at_the_look(dir: &Path, id: &str, last: &dyn Fn(&Path)) -> String {
+    let (arena, rollup) = scanned();
+    let meta = meta(id);
+    let name = format!("{}.db.tmp-{}", meta.scan_id, std::process::id());
+    let create = |db: &Connection, ddl: &str| {
+        db.execute_batch(ddl)?;
+        last(&dir.join("scans").join(&name));
+        Ok(())
+    };
+    let saved = write_in(&arena, &rollup, &meta, dir, &Arc::default(), &create);
+    assert!(!index_path(dir, &meta.scan_id).exists(), "{id}: saved");
+    match saved {
+        Err(CoreError::IndexWrite { message, .. }) => message,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// P5-SEC-11: the save's look at the temporary file's name before
+/// the rename. A file with something in it, put at the name once `SQLite`
+/// has the scan's own file open, is not saved in the scan's place, though
+/// the scan is whole in the file duscope made.
+#[test]
+fn p5_sec_11_another_file_at_the_name_before_the_rename_is_not_saved() {
+    let env = duscope_testkit::TestEnv::new();
+    let theirs = env.tmp_dir().join("theirs");
+    fs::write(&theirs, b"theirs").unwrap();
+    let dir = env.index_dir().join("name");
+    let message = refused_at_the_look(&dir, "name", &|tmp| fs::rename(&theirs, tmp).unwrap());
+    assert!(
+        message.contains("was replaced while the scan was written"),
+        "{message}"
+    );
+}
+
+/// P5-SEC-11: the save's look at the length of the file it made
+/// before the rename: one that is empty, still at its name, is not saved.
+#[test]
+fn p5_sec_11_an_empty_file_is_not_saved() {
+    let env = duscope_testkit::TestEnv::new();
+    let dir = env.index_dir().join("length");
+    let message = refused_at_the_look(&dir, "length", &|tmp| {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(tmp)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+    });
+    assert!(
+        message.contains("was replaced while the scan was written"),
+        "{message}"
+    );
+    assert_eq!(left(&dir), Vec::<String>::new());
+}
+
+/// P5-SEC-11: the save creates its temporary file through
+/// `scans` opened from `/` without following a link, never by a path
+/// through one. A `scans` that is a link when the save looks is refused
+/// (`scans_dir`, `untrusted_index`), and one swapped in before the open
+/// fails the open (`CheckedDir::open`); one swapped for a link after the
+/// open has the file made in the `scans` that was opened, never where the
+/// link leads.
+#[test]
+fn p5_sec_11_the_temporary_file_is_never_created_through_a_link_at_scans() {
+    let env = duscope_testkit::TestEnv::new();
+    let elsewhere = env.tmp_dir().join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let dir = env.index_dir().join("swapped-scans");
+    fs::create_dir_all(dir.join("scans")).unwrap();
+    let folder = CheckedDir::open(&fs::canonicalize(&dir).unwrap().join("scans")).unwrap();
+    fs::rename(dir.join("scans"), dir.join("scans.real")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, dir.join("scans")).unwrap();
+    assert!(CheckedDir::open(&fs::canonicalize(&dir).unwrap().join("scans")).is_err());
+    let name = "000000000001.db.tmp-1";
+    create_empty(&folder, name).unwrap();
+    assert_eq!(
+        fs::read_dir(&elsewhere).unwrap().count(),
+        0,
+        "made through the link"
+    );
+    assert!(dir.join("scans.real").join(name).is_file());
+}
+
+/// P5-SEC-11: a FIFO put at `scans` once the scan is renamed into
+/// place never holds the save: `scans` is synced through the directory the
+/// save opened, not opened again by its path. Before, it was, and the
+/// save waited until a writer opened the FIFO. The save runs on a thread of
+/// its own, so such a wait fails the test and never holds it.
+#[test]
+fn p5_sec_11_a_fifo_put_at_scans_never_holds_the_save() {
+    use std::os::unix::fs::FileTypeExt;
+
+    let env = duscope_testkit::TestEnv::new();
+    let dir = env.index_dir().join("fifo-at-scans");
+    fs::create_dir_all(&dir).unwrap();
+    let (scans, real) = (dir.join("scans"), dir.join("scans.real"));
+    let fifo = dir.join("fifo");
+    let made = env.command("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success(), "mkfifo {}", fifo.display());
+    let (done, saved) = mpsc::channel();
+    {
+        let (dir, scans, real) = (dir.clone(), scans.clone(), real.clone());
+        std::thread::spawn(move || {
+            let (arena, rollup) = scanned();
+            let create = |db: &Connection, ddl: &str| db.execute_batch(ddl);
+            let swap = |step: Step, _: &Path| {
+                if step == Step::Renamed {
+                    fs::rename(&scans, &real).unwrap();
+                    fs::rename(&fifo, &scans).unwrap();
+                }
+            };
+            let meta = meta("fifo");
+            let answer = write_between(
+                &arena,
+                &rollup,
+                &meta,
+                &dir,
+                &Arc::default(),
+                &create,
+                &swap,
+            );
+            done.send(answer).unwrap();
+        });
+    }
+    let answer = saved.recv_timeout(Duration::from_secs(30));
+    let id = answer.expect("the save never ended").unwrap();
+    assert!(real.join(format!("{id}.db")).is_file());
+    let there = fs::symlink_metadata(&scans).unwrap();
+    assert!(there.file_type().is_fifo(), "{there:?}");
 }

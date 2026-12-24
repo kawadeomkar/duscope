@@ -95,6 +95,7 @@ pub fn options(index: &Index) -> Result<(ScanOptions, Attrs), CoreError> {
         serde_json::from_str(&index.meta().options).map_err(|e| CoreError::IndexCorrupt {
             file: index.file().display().to_string(),
             message: format!("scan_meta.options: {e}"),
+            budget_cut: false,
         })?;
     Ok((options, index.attrs()))
 }

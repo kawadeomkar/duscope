@@ -96,11 +96,11 @@ A fixed limit bounds what a client or a file can make duscope hold or do:
 | An MCP message | 1 MiB; a longer line is refused and skipped. Parsing one holds more than its length while it lasts: about 100 MB for 1 MiB of very small JSON objects (`{"":0}`), the most a single message can cost. With a running call holding such a message, a full queue and another such message being parsed, the server peaked at 232 MB (both measured on arm64 macOS) |
 | Requests waiting behind a running call | 64, holding 32 MiB between them once parsed, ids included; past either a request is answered "busy" and never runs |
 | A path a client names | 4096 bytes, refused before anything resolves it |
-| A running tool call | 10 minutes for `duscope_scan`, 30 seconds for the other tools, counted from before its arguments are checked. The answer comes at the deadline; a verb that reads a saved scan has no point at which to stop and runs to its end, for a time that grows with the scan, and the next call waits for it |
+| A running tool call | 10 minutes for `duscope_scan`, 30 seconds for the other tools, counted from before its arguments are checked. The answer comes at the deadline; a verb that reads a saved scan has no point at which to stop and runs to its end, and the next call waits for it. A FIFO, a device or a symbolic link at the saved scan's path is refused unopened, and duscope waits 10 s at most for SQLite's open of it: on Linux a FIFO renamed in during that open costs the call the 10 s and leaves the open waiting on a thread, 1,024 of them at most in the process at once, past which every open of a saved scan is refused at once and the tools answer as if there were none (`scan_not_found`). Each read the verb makes of the scan stops at the step budget under [Index files](#3-index-files), so the file cannot hold it for ever, but the verb's time is bounded only by the file's size: a verb makes more reads of a larger file |
 | SQL | 5 s by default, 60 s at most, and SQLite's heap capped at 256 MiB for the whole process. The answer comes by the deadline, or a quarter of a second after it, whatever the statement is doing; the statement itself can run on after its answer for several minutes, about seven on a recent Mac and more on slower hardware, holding the memory it took. Over MCP every later call waits for it to end before its verb runs, since they would share that heap, each within its own deadline: one still waiting at its deadline, even a scan, is answered `deadline_exceeded`, saying it did not run |
 | git's files, for `explain` | The caps under [The scanned tree](#4-the-scanned-tree) |
 | A file a scan's options name (`--exclude-from`, `--ignore-from`, `[caches] extra`), which `rescan` reads again from a saved scan | 1 MiB each, and only a regular file: a FIFO, a device or a directory is refused unopened |
-| An index file | The limits under [Index files](#3-index-files) |
+| An index file | The bounds under [Index files](#3-index-files): only a regular file, opened once, and duscope's wait for SQLite's open of it 10 s at most; each connection's schema checked before its first statement; refused where its blocks on disk hold fewer than an eighth of the pages it claims and its data fewer than half; statements of 4 KiB, a schema of 256 objects, pages of 4 KiB at least, strings of 4 KiB (1 MB in `scan_meta`, of 64 rows and 2 MiB at most, and in `scan_volumes`), and a name below the root of 1 KiB where a verb reads it. SQLite's heap is held to 256 MiB in the process: one read of a crafted file may take that much, and fails past it. The names a verb keeps take 32 MiB at most and those a read takes at once 4 MiB; a path it builds takes the depth times 1 KiB at most, names the file holds once each; `scans --check` holds one path, and 1 MiB of paths and one path more waiting to be read; and a read that keeps every row, `rescan`'s of the scan it starts from included, counts no more bytes than the file holds, which lets what it keeps grow to several times the file. `explain --clones` is an exception: it holds the paths of all the files under the directory it explains at once, and their names, of up to 4 KiB, can share their bytes in the file. Until a later release, so are `top` and `stale` where rows tie, `diff`, `caches`, `tree`'s sort and `clean`'s plan: each holds a path for each row it considers, not only for each row it lists. Each read stops after 65,536 steps for each page the file is read as, 2^35 at most: its claim, up to 8 times the pages its blocks hold. Its time grows with that, times the seeks it makes, under the ceiling, not with the data the file holds |
 | A compressed import | 1 GiB once decompressed |
 
 Other costs are bounded only by what the user asks duscope to read, and by decision no fixed limit
@@ -114,7 +114,38 @@ applies:
   the time of a deep chain, and by decision there is none. A chain of 20,000 directories took
   36 s on macOS; at 3,000 levels a walker that builds no paths took as long as duscope, so that
   time is the kernel's for each open of a deep directory.
-- **A query or a verb on a saved scan** takes time and memory that grow with the scan.
+- **A query or a verb on a saved scan** takes time and memory that grow with the scan. No single
+  read of the file runs past its step budget ([Index files](#3-index-files)), and once one read
+  has met it every later read of the file fails at once, but a crafted file can stop each read
+  just short of it, so the most a file can cost a verb, or an MCP call, is the reads the verb
+  makes times the budget. An incremental `rescan` (macOS) also waits, outside that budget, for
+  the system's history of the volumes the scan entered: 30 s at most in all by default, or
+  twice the saved scan's own duration where that is less; under `--incremental`, 30 s for each
+  place the scan entered a volume, of which it replays 64 a volume and 256 in all, about two
+  hours at most. Ctrl-C ends it. The budget is 65,536 steps for each page the file is read as,
+  and 2^35 at most. A file whose blocks on disk hold fewer than an eighth of the pages it claims,
+  and whose data fill fewer than half of them (a sparse file, whose length claims pages it does
+  not hold), is refused as it opens. One whose blocks hold more is read with its claim, up to 8
+  times the pages its blocks hold, and one whose data fill half or more, with the larger of 8
+  pages for each page its blocks hold and the pages its data fill, never more than it claims
+  ([Index files](#3-index-files)): its time grows with the pages it is read as, which can be 8
+  times the data it holds, not with the data held. At the 80 million
+  steps a second measured on one core of an Apple M5 Pro (a file holding the 16,384 pages it
+  claims, whose pages lead back to one another, read by `by-type` to its budget of 2^30 steps
+  in 13.7 s, the median of five runs), that is 3.4 s a read for a file read as 16 MiB, 13.7 s
+  for one read as 64 MiB, and 7 minutes, the ceiling, from 2 GiB on; under load from other work
+  the review measured 57 to 67 million steps a second, 9 to 10 minutes at the ceiling. A verb's
+  reads grow with what it walks: on a small scan `stale` made 14 and `summary` 16, and on the
+  bench scan T2 (1 million entries) `summary` 18, `by-type` 32, `top` 96 and `caches` 262, so a
+  file of T2's size (92 MB) could keep `top` half an hour and `caches` more than an hour.
+  A seek also copies whole an index key too long for its page, in one step the budget does not
+  count, up to SQLite's heap limit: a file holding 64 MiB of data behind one such key in
+  `dirs_parent_name` makes every seek that meets it copy 64 MiB, and `top --depth 3` over its
+  2,040 directories took 13.5 s; a key past 256 MiB fails the read.
+  An MCP call answers at its deadline and the verb runs on to its end, the calls behind it
+  waiting. A planted file from the review (86 KB on disk, claiming 16 TiB, named to be opened
+  first) is refused as it opens: `top` and the MCP server's `duscope_top` answer from the honest
+  scan as they do without it, in 0.02 s.
 - **The files a person names for duscope's settings** (the configuration file, `--classes`
   and `[classes] extra`, `--theme`) are read whole: the user's own, which no MCP tool and no
   saved scan names.
@@ -181,6 +212,13 @@ with one exception a person opts into: a server started with `--allow-delete` of
   - A saved scan whose root lies above a root is read at that root, as `--under` reads a
     subtree. Its rows stop at the root; the result's `scan` block still names the scan's own
     root and its totals.
+  - These hold for a client that cannot write the user's index directory. One that can could put
+    another file at a saved scan's name between the server's check of it and the verb's open,
+    and the verb would read that file in its place: another saved scan, of a tree outside every
+    root, which `duscope_query` would answer over whole and the other tools at the path asked;
+    or a file that is no saved scan, whose refusal quotes the names of its tables and columns
+    and the strings of its `scan_meta`. Such a client can read the user's saved scans, and those
+    files, directly.
 - **Deletes.** `clean` acts on the paths a person names and on handles that verify (`--from`).
   - It is a dry run unless `--yes` is given or a person at a terminal types `yes` when it asks.
   - It moves entries to the trash by default. It refuses an entry that is a mount point, and a
@@ -217,18 +255,241 @@ virtual tables and crafted pages.
   - The rule holds for the `scans` folder too: an index directory whose `scans` is a symbolic
     link, even one to nothing, is refused with `untrusted_index` before any saved scan is
     listed, read or written there, while the index directory itself may be a link.
+  - The refusal holds for a link that is there when duscope looks. Someone else who can write in
+    the index directory, or in a directory above it, can swap `scans`, or that directory, for a
+    link after the look and before a saved scan is opened, and duscope then reads the scan the
+    link leads to, under every check a connection to a saved scan gets: no more than a scan they
+    planted in `scans` would do.
+  - A save writes the file it made (`crates/duscope-core/src/index/writer.rs`). duscope opens
+    `scans` once, without following a link or waiting on a FIFO, and through that creates the
+    temporary file, removes it after a failed save, only while it is still the file it made, and
+    syncs the folder after a good one. On macOS SQLite opens that file by its descriptor,
+    whatever its name holds by then. On Linux, where SQLite would turn the descriptor back into
+    the path, it opens the path, under the index directory made canonical, refuses a link at any
+    component and never makes the file itself; duscope waits 10 s at most for it, looks that the
+    name still holds the file it made before SQLite runs a statement, and waits 10 s at most
+    again for SQLite's setup of the file, whose first statement looks for a journal beside it.
+    On both, just before the rename, the name must hold that file, with the scan in it. A save
+    that finds anything else fails, `index_write_failed`.
+  - What someone else who can write in the index directory can still do to a save:
+    - On either system, make it fail; and, in the instant between its last look and the rename,
+      put a file of their own at the temporary name, which is then saved under the scan's name
+      in its place, as one they put there after the rename would be.
+    - On macOS, put a `scans` folder of their own in the place of duscope's, with an access list
+      that the files made in it inherit, and so read the scans saved there, 0600 as they are.
+    - On Linux, put a FIFO at the temporary name in the instant before SQLite opens it, which
+      could hold the save 10 s at that open, after which it fails; and have another file there
+      for the instant of that open alone, with duscope's own back before the look. SQLite could
+      then write into that file: the scan, for them to read, or what a journal they put beside
+      it holds; or a FIFO put at that journal's name could hold the save 10 s more, at its
+      setup, after which it fails. Where that file is a hard link to one of the user's own, the
+      user's file is what it could write; most distributions have Linux refuse such a link to
+      another's file that the one making it cannot both read and write
+      (`fs.protected_hardlinks`).
+  - Someone who can write in a directory above the index directory can make the index directory
+    itself a link, and a save then goes where it leads, as it does for a person who made it one.
+    Keep the index directory private (0700, as duscope makes it), in directories no one else can
+    write to.
+- **The bounds a saved scan is read within.** Each is held by the code named, in
+  `crates/duscope-core/src/index/reader.rs` unless another file is named; the items below give
+  the detail.
+  - **Open.** Only a regular file, opened once, without waiting: `open_regular`
+    (`crates/duscope-walk/src/platform/posix/data.rs`) refuses a FIFO, a device or a symbolic
+    link at the path unopened, opens the file `O_NONBLOCK`, and checks the open file again, so
+    a FIFO swapped in between is refused, not waited on. The step budget is drawn from that open
+    file (`Budget::install`). SQLite then opens the scan on a thread of its own, and duscope
+    waits 10 s at most for it (`connect_held`, `OPEN_DEADLINE`).
+    - On macOS SQLite reads that same open file, named `/dev/fd/N` (`descriptor_path`),
+      whatever the path names by then, or the scan is refused. macOS fails a lookup of that name
+      for a moment while another process looks up its own descriptor of the same number, so the
+      name is asked again, and SQLite's open of it tried again, 64 times at most (`NAME_TRIES`).
+      A name that still fails, or that reports another file than the one checked (its type or
+      its inode), refuses the scan `index_corrupt`: SQLite is never handed the path.
+    - On Linux SQLite would turn `/dev/fd/N` back into the path, so it is handed the path, its
+      directory made canonical first (`sqlite_name`), with links refused at every component
+      (`SQLITE_OPEN_NOFOLLOW`): a symbolic link put at the name, or at a component, is refused
+      `index_corrupt`, "a symbolic link, not followed", and an index directory reached through a
+      link still opens. SQLite looks at each component before it opens the name, which it opens
+      without following a link: a link swapped in at a directory on the way after that look is
+      followed, as under Location above. The checked file's descriptor stays with the caller.
+    - What still passes on Linux, between the check and SQLite's open: a regular file renamed in
+      at the path is read under the checks every connection gets (Shape, below), with the
+      checked file's budget, under the ceiling and the heap limit; a FIFO renamed in costs the
+      verb the 10 s and fails it `index_corrupt`, its open left waiting on its thread, with no
+      descriptor of the process, until a writer opens the FIFO. A process holds at most 1,024
+      such opens at once (`PARKED_OPENS`), each a thread with a few pages of its stack and 3 KB
+      of SQLite's heap; past them every open of a saved scan is refused at once,
+      `index_corrupt`, and a save's, which shares the count, `index_write_failed`, until those
+      end or the process restarts. A save's setup left waiting, on a FIFO at its journal's name
+      (Location, above), counts among them and holds more: SQLite's whole connection to the
+      file, one descriptor of the process and about 59 KiB of SQLite's heap, about 73 KiB
+      resident on macOS; at the cap, 1,024 descriptors and 59 MiB of the heap. A call that opens
+      every saved scan (the latest of a path, or every scan `duscope_scans` lists) waits 10 s
+      for each one swapped so, and the calls behind it wait for it. Nothing bounds the total:
+      whoever made a FIFO can end its open by opening the FIFO to write, and each race won after
+      that costs a call 10 s again.
+    - Past that cap a scan that cannot be opened is passed over wherever duscope looks for one:
+      a verb not given `--scan` takes the newest scan of the path that opens, and where none
+      does, answers as where no saved scan holds the path (a verb that scans then scans the tree
+      itself; under `--no-scan` it answers `scan_not_found`); `duscope scans` and
+      `duscope_scans` leave it out, with a line on stderr; and the MCP server's tools answer
+      `scan_not_found`, for a scan named by its id too. Only a scan named on the command line,
+      by id or by file, answers `index_corrupt`.
+  - **Shape.** The writer's tables, each column the writer declares there as it declares it,
+    never generated, `id` the `INTEGER PRIMARY KEY` where it keys a table, and an added column
+    plain and nullable; no virtual table, generated column, SQLite statistics or attached
+    database; pages of 4 KiB or more; statements of 4 KiB and a schema of 256 objects at most.
+    What else the check lets through is inert, as measured: views and triggers, which every
+    connection disables, so none is read or fires; tables the writer does not make, which no
+    verb reads; indexes beyond the writer's, expression and partial ones included; and a
+    column's `COLLATE`, which is not compared. Every connection to a saved scan is checked so
+    before its first statement, `query --sql`'s sandbox included, and the schema checked is the
+    one every later statement of that connection reads: SQLite loads an immutable connection's
+    schema once (`harden`; `check_schema`, `shape` and `held_to_layout`; the page size in
+    `page_size`; `Index::connect_again`).
+  - **Memory.** SQLite's heap is held to 256 MiB in the process (`harden`, `HEAP_LIMIT`). Each
+    name is bounded where it is decoded: 1 KiB, the root's path 4 KiB (`name_of`, `error_name`,
+    `NAME_BYTES`, `NAME_LENGTH`). What the reader keeps is bounded by the file's bytes or a
+    fixed cap: a read that keeps every row by the bytes the file holds (`Kept`), the entries it
+    caches by 16 MiB of names for the blocks and 16 MiB for single entries (`Caps`), and a path
+    by one name a level, each held in the file (`Ancestry`,
+    `crates/duscope-core/src/ancestry.rs`).
+  - **Time.** Each statement stops at the step budget drawn from what the file holds, 2^35
+    steps at most (`Budget`, `budget_pages`), and the open at its deadline. Within these a
+    crafted file can still cost each read a verb makes about 7 minutes at the ceiling, and each
+    seek that meets an index key overflowing into data the file holds a copy of that key, up to
+    256 MiB, in a step the budget does not count: the seeks times the copy.
+
+  A crafted scan is read within these bounds, and its cost inside them is a documented limit.
 - **Every open, trusted or not.** The rules are in `crates/duscope-core/src/index/reader.rs`.
   - **Mode:** read-only and immutable (`mode=ro&immutable=1`), with `SQLITE_DBCONFIG_DEFENSIVE`
     set and the schema untrusted.
   - **Disabled:** views, triggers and attached databases. A view cannot be read, even one that
     takes the name of a table duscope reads, and a trigger never fires.
-  - **Limits:** statements of at most 64 KiB, the schema's included, and strings and BLOBs of at
-    most 1 MB.
-  - **Refused schemas:** a schema with a virtual table, or with more than 256 objects, is
-    refused. A schema of millions of objects is stopped while it loads.
+  - **Limits:** statements of at most 4 KiB, the schema's included (an index's longest is under
+    1 KiB); strings and BLOBs of at most 4 KiB, which the root's row needs for the root's path,
+    but the values of `scan_meta` and `scan_volumes` (1 MB); and a name below the root of at
+    most 1 KiB, the most a filesystem gives (Linux 255 bytes, macOS 765, FUSE 1,024), refused
+    `index_corrupt` where a verb reads it (`explain` aside). A file whose pages are smaller than
+    4 KiB, the size every index is written with, is refused. `scan_meta` is read whole as the
+    file opens: past 64 rows, or 2 MiB of keys and values, the file is refused.
+  - **Memory:** SQLite's heap is held to 256 MiB in the process from the first saved scan
+    opened on (`PRAGMA hard_heap_limit`, the figure `query --sql` already set): SQLite reads an
+    index key too long for its page whole to compare it, so one key can claim as many bytes as
+    the file holds, and a read that needs more than 256 MiB fails `index_corrupt`, saying so.
+    The limit is the process's and stays: the save a `rescan` makes after reading the scan it
+    starts from, and every save and query of `duscope mcp`, run under it too. A save sorts
+    through a temporary file in about 2 MB, far below it; where that file cannot be written and
+    the sort is made in memory instead, the indexes of 2.5 million entries took 80 MB, so a save
+    of about 8 million entries or more then fails. With pages of 4 KiB a `dirs` row the writer makes
+    never overflows its page, so the names a path is built from cost the file their own bytes; a
+    crafted one can (the root's, with a path of 4 KiB, or one with a column the file adds). A
+    row of `scan_errors` or of an index, whose pages keep about 1,000 bytes of a row, or a
+    `files` row with a long `kind` or `ext` can overflow too, and a file can share one overflow
+    chain among any number of such rows, at about 500 bytes of file each, so what a read holds
+    is bounded by bytes, not by the file's size. A
+    verb keeps the entries it reads in blocks of 256 ids, the 32 used last: a block whose names
+    take more than 4 MiB is refused (an honest one takes 256 KiB at most), the blocks kept hold
+    16 MiB of names at most, and the entries read one at a time 16 MiB more. A pass over a
+    subtree's rows reads them 1,024 rows or 4 MiB of names at a time. `scans --check` holds the
+    path of the directory it has reached, not one for each directory above it, and checks
+    4,096 directories or 1 MiB of paths at a time. A read that keeps every row it reads (the
+    volumes, the errors, the directories excluded or on another volume, and `rescan`'s reads of
+    the scan it starts from: its directories, volumes, errors and shared members, the entries
+    it takes as changed lately, and the directories and files it carries over) holds no more
+    bytes than the file holds, counting each row's names and text values (a file's `kind`, a
+    volume's mount point, type and options) and 8 bytes for the rest of it: an honest file gives
+    such a read each of its rows once, while one whose pages lead back to one another, or whose
+    directories overlap, would give it the same rows for as long as the step budget below
+    allows. What such a read keeps of a row is more than it counts (a directory of the scan a
+    rescan starts from takes 64 bytes beside its name), so a file of short names can make it
+    hold several times the file, up to about twenty, before it is refused: linear in the file. A
+    directory's subdirectories are read up to the first row that does not follow the one before.
+    What a verb returns, its rows and their paths, still grows with what it lists, and a path
+    with its depth: each name in it is at most 1 KiB, held in the file once. `explain --clones`
+    is an exception: it holds the paths of all the files under the directory it explains at
+    once, and their names, of up to 4 KiB, can share their bytes in the file. Until a later
+    release, so are `top` and `stale` where rows tie, `diff`, `caches`, `tree`'s sort and
+    `clean`'s plan: each holds a path for each row it considers, not only for each row it
+    lists, so what it holds grows with those rows times their depth. An incremental
+    `rescan` (macOS) holds the directories of the scan it starts from that it reads again for an
+    entry changed lately, or where the scan entered another volume, and those on the way down to
+    them, by their ids: four bytes each, whatever their depth. It replays a volume's history at
+    64 of the directories where the scan entered it at most, and at 256 of all volumes
+    (`crates/duscope-core/src/rescan/incremental.rs`, `VOLUME_ENTRY_POINTS`, `ENTRY_POINTS`),
+    building each one's path, the depth times a name, for its replay alone; they are counted
+    before any path is built, and past them a volume below the root is read whole and the
+    root's falls back to a full rescan (`history_gone`).
+  - **Steps:** every read of the file stops after 65,536 virtual-machine steps for each page the
+    file holds, 1,048,576 at least and 2^35 (about 34 billion) at most, failing `index_corrupt`:
+    many times what reading every row of an honest file takes, so no honest file meets it, while a
+    file whose pages lead back to one another, which a read would follow for ever, fails at its
+    first such read. The pages a file holds are its page count, but where its blocks on disk
+    (`st_blocks`) hold fewer than an eighth of them, the data it holds are asked (`lseek`'s
+    `SEEK_DATA` and `SEEK_HOLE`): a file whose data fill fewer than half the pages it claims is
+    refused as it opens, `index_corrupt`, and one whose data fill more is read with the larger of 8
+    for each page its blocks hold and the pages its data fill. A file whose blocks hold an eighth of
+    its claim or more is not asked, and is read with its claim, up to 8 times the pages its blocks
+    hold: its time grows with that, not with the data it holds. A page count follows the file's
+    length and header, which a sparse file claims without holding, and its holes hold no data. An
+    honest file is data from end to end, so a filesystem that compresses it (2 to 3.6 times,
+    measured; APFS's own compression 2.3 times on T2's index and 3.5 times on T3's) or has not yet
+    counted its blocks (OpenZFS, until a write's transaction group syncs, seconds after a save)
+    still leaves it its budget. Where the filesystem does not say where the data lie, a file keeps
+    its claim, and a crafted one is held by the ceiling and the heap limit alone: an NFSv3 client
+    reports a whole file as data; OpenZFS reports a file whose writes have not synced as data from
+    end to end, which a planted sparse file rewritten every fraction of a second always is; and on
+    an OpenZFS dataset that compresses, a file of repeated pages holds all it claims as data in a
+    few blocks. APFS reports no data for a file it compresses itself, which is read with 8 pages for
+    each page its blocks hold. Once one read of a file has met the budget, every later read of it
+    fails at once.
+  - **Refused schemas:** a schema with a virtual table, or with more than 256 objects, is refused.
+    What each object is comes from SQLite's own reading of the schema, never from its text, and no
+    virtual table is connected to find out (`PRAGMA table_xinfo` prepared with
+    `SQLITE_PREPARE_NO_VTAB`), so no module is connected to the file or reads its rows in any
+    build: this repository's builds compile in no module, and a build with SQLite's default
+    modules, as `cargo install duscope` makes, refuses the file the same way, its modules asked
+    only, as the schema loads, whether a table's name is one of their own. The schema's cost is
+    bounded while it loads, before its objects are counted: each statement stops at 4 KiB, and the
+    load stops a little past 256 objects' rows, whether or not they parse. Each row of the schema
+    must then be as SQLite writes it: its type byte for byte `table`, `index`, `view` or `trigger`,
+    and its names without a NUL. SQLite holds a row to its statement only as far as a NUL, so a
+    table typed `table` and a NUL more would otherwise be a table to SQLite and escape the shape
+    below. Where the schema has no view, SQLite's own list of its tables (`PRAGMA table_list`) must
+    name the same tables. A file carrying SQLite's statistics (a table whose name starts
+    `sqlite_stat`, as `sqlite_stat1` and `sqlite_stat4` do), which only `ANALYZE` writes and
+    duscope never runs, is refused: they would move SQLite's planner off an index, so that a read
+    meant to search one directory's rows read the rest of the table.
+  - **Shape:** each table duscope reads (`scan_meta`, `scan_volumes`, `dirs`, `files`,
+    `hardlinks`, `clones`, `shared_members`, `scan_errors`, `type_stats`) must have the columns
+    the writer gives it, each declared as the writer declares it and none generated, with `id`
+    the `INTEGER PRIMARY KEY` of each table it keys, before any row of the file is read. A column
+    the file adds must be plain and nullable, as a later minor version adds one. A file that
+    departs from that is refused: a generated column would run an expression of the file's on
+    every row read, and a table without its key would be read whole for each lookup.
+  - **Secondary indexes:** the format promises none, so duscope names one only where SQLite
+    plans a search through it: `files_allocated` for the largest files, and `dirs_parent_name`
+    for a directory's subdirectories and a name in a directory, which must be read by a search
+    on `parent_id` in SQLite's own plan of the statement that names it. Without
+    `dirs_parent_name`, a directory's subdirectories are read from sibling to sibling, so that a
+    walk down the tree reads each directory's row a bounded number of times however deep the
+    tree. Through the index, each must lie in the directory's ids after its own files and after
+    the subtree of the one before, or they are read again from sibling to sibling, so an index
+    that lists a directory in two parents is not followed twice. Three costs are still not linear in the rows a verb reads: without
+    `dirs_parent_name`, a name is found in a directory by reading its subdirectories, so
+    `export` reads one directory's subdirectories once for each volume `scan_volumes` lists in
+    it that the scan did not enter; without `files_allocated`, the walk that finds the files
+    tied at a size reads the files of each subtree it enters, which a deep chain over many files
+    makes its depth times its files; and `clean`, with the viewer's clean and the MCP server's
+    delete, reads `hardlinks` and `shared_members` once for each group of links or clones among
+    the entries it would remove, with every index present.
   - **Versions:** the major `index_version` must be this build's, and `tool_version` must name
     a duscope version.
   - **Errors:** a refused file is `index_corrupt` or `index_version_mismatch`, exit 5.
+  - **Dates:** a saved scan whose `started_at` or `finished_at` lies more than an hour after now
+    is never the latest scan of a path, for a verb or an MCP tool, and `scans --prune` removes
+    it: its date would otherwise keep it the newest scan of its root, and too young to prune, for
+    as long as the date lay ahead. Named by `--scan`, it still opens.
   - **Rows:** a row whose ids break the index's layout never makes a verb read for ever, and a
     walk down the tree reads each entry once however the rows lie. A verb that reads such a row
     fails `index_corrupt`, exit 5, and so does one that meets an id no row holds, at the first;
@@ -267,7 +528,8 @@ virtual tables and crafted pages.
     as the largest index being built, about 12 MB for a tree of a million files, and the second
     about 1 MB for every 16 runs.
   - **If it fails.** Where the temporary directory is full, or no directory will take the file,
-    duscope builds the index file again with the sort in memory, and warns on stderr.
+    duscope builds the index file again with the sort in memory, and warns on stderr; in a
+    process that has read a saved scan first, under the 256 MiB heap limit above.
 
 #### 4. The scanned tree
 

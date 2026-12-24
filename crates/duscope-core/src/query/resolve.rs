@@ -121,6 +121,7 @@ fn entry_at(index: &Index, path: &Path, what: &str) -> Result<u32, CoreError> {
         None if index.failure().is_some() => Err(CoreError::IndexCorrupt {
             file: index.file().display().to_string(),
             message: index.failure().unwrap_or_default(),
+            budget_cut: index.budget_cut(),
         }),
         None => Err(CoreError::ScanNotFound(format!(
             "{what}{} is not in scan {}, whose root is {}",
@@ -300,7 +301,8 @@ fn warn_if_open(index_dir: &Path) {
 }
 
 /// The newest scan `usable` accepts whose root contains the path (or the
-/// working directory) and holds an entry at it.
+/// working directory) and holds an entry at it, of those not dated in the
+/// future ([`crate::index::ScanMeta::in_the_future`]).
 fn latest(
     q: &ScanQuery<'_>,
     usable: impl Fn(&Index) -> bool,
@@ -312,6 +314,14 @@ fn latest(
         let Ok(index) = Index::open(&file) else {
             continue;
         };
+        if index.meta().in_the_future(q.now) {
+            log::warn!(
+                "the saved scan {} is dated after now, so it is never the latest; \
+                 duscope scans --prune removes it",
+                index.meta().scan_id
+            );
+            continue;
+        }
         let newer = found.as_ref().is_none_or(|(best, _)| {
             (index.meta().started_at, &index.meta().scan_id)
                 > (best.meta().started_at, &best.meta().scan_id)

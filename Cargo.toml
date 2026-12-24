@@ -85,7 +85,7 @@ image = { version = "=0.25.10", default-features = false }
 # the features duscope does not use left out (.cargo/config.toml); `functions`,
 # `hooks` and `limits` for the `query --sql` sandbox (P2-QRY-07). 0.41 is the
 # first release that bundles SQLite 3.54, which fixes RUSTSEC-2026-0459.
-rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled", "functions", "hooks", "limits"] }
+rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled", "functions", "hooks", "limits", "trace"] }
 # The `pixels` feature's guard on the terminal's modes around the picker's
 # probe (P4-TUI-07): the version crossterm already brings, with the features it
 # already turns on.
