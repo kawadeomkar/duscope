@@ -49,15 +49,17 @@ pub fn grid(columns: &[&str], cells: &[Vec<String>], color: bool) -> String {
     out
 }
 
-/// `text` with control characters shown as escapes (`\x1b`), so a file
-/// name cannot move the cursor or change colours.
+/// `text` as people are shown it: each character [`escaped`] names as its
+/// escape, `\x` and its code point in hex (`\x1b`, `\x9b`, `\x202e`), so a
+/// file name can neither move the cursor nor change colours, nor reorder,
+/// hide or break the text around it. A backslash stays as it is.
 pub fn printable(text: &str) -> Cow<'_, str> {
-    if !text.chars().any(char::is_control) {
+    if !text.chars().any(escaped) {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len() + 8);
     for c in text.chars() {
-        if c.is_control() {
+        if escaped(c) {
             let _ = write!(out, "\\x{:02x}", u32::from(c));
         } else {
             out.push(c);
@@ -66,9 +68,32 @@ pub fn printable(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Whether people are shown `c` as its escape ([`printable`]): a control
+/// character (C0, DEL, C1), which a terminal acts on; a bidirectional
+/// formatting character, which reorders the text after it (U+061C,
+/// U+200E-U+200F, U+202A-U+202E, U+2066-U+2069); a zero-width space or
+/// joiner, which hides between two characters (U+200B-U+200D, U+2060,
+/// U+FEFF); or a line or paragraph separator (U+2028, U+2029). The MCP
+/// server's text block escapes the same characters
+/// (`duscope_mcp::tools::printable`).
+fn escaped(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}'
+        )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::printable;
+    use std::borrow::Cow;
+
+    use super::{escaped, printable};
 
     #[test]
     fn p1_cli_02_control_characters_are_escaped_for_people() {
@@ -78,5 +103,59 @@ mod tests {
             "escape-\\x1b[31mred\\x1b[0m.txt"
         );
         assert_eq!(printable("tab\there\u{9b}"), "tab\\x09here\\x9b");
+    }
+
+    #[test]
+    fn p5_cli_13_bidi_zero_width_and_separators_are_escaped_for_people() {
+        // A right-to-left override makes `invoice<RLO>fdp.exe` read as
+        // `invoiceexe.pdf`.
+        assert_eq!(printable("invoice\u{202e}fdp.exe"), "invoice\\x202efdp.exe");
+        for (c, shown) in [
+            ('\u{7f}', "\\x7f"),
+            ('\u{80}', "\\x80"),
+            ('\u{9f}', "\\x9f"),
+            ('\u{61c}', "\\x61c"),
+            ('\u{200b}', "\\x200b"),
+            ('\u{200c}', "\\x200c"),
+            ('\u{200d}', "\\x200d"),
+            ('\u{200e}', "\\x200e"),
+            ('\u{200f}', "\\x200f"),
+            ('\u{2028}', "\\x2028"),
+            ('\u{2029}', "\\x2029"),
+            ('\u{202a}', "\\x202a"),
+            ('\u{202e}', "\\x202e"),
+            ('\u{2060}', "\\x2060"),
+            ('\u{2066}', "\\x2066"),
+            ('\u{2069}', "\\x2069"),
+            ('\u{feff}', "\\xfeff"),
+        ] {
+            assert!(escaped(c), "{c:?}");
+            assert_eq!(printable(&format!("a{c}b")), format!("a{shown}b"), "{c:?}");
+        }
+        // What only draws stays: accents (decomposed too), wide characters,
+        // emoji with their presentation selector, the neighbours of each
+        // escaped range, a backslash, and a no-break space.
+        for text in [
+            "Beyonce\u{301} résumé.mp3",
+            "写真フォルダ",
+            "\u{2764}\u{fe0f} love letters.txt",
+            "\u{a0}\u{a1}\u{200a}\u{2010}\u{2027}\u{202f}\u{205f}\u{2061}\u{2065}\u{206a}\u{fefe}",
+            "it's \"a\" \\name",
+        ] {
+            assert!(matches!(printable(text), Cow::Borrowed(_)), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn p5_cli_13_the_command_line_and_the_mcp_server_escape_the_same_characters() {
+        let mut escapes = 0;
+        for c in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+            let text = c.to_string();
+            let shown = printable(&text);
+            assert_eq!(shown, duscope_mcp::tools::printable(&text), "{c:?}");
+            escapes += usize::from(matches!(shown, Cow::Owned(_)));
+        }
+        // C0 and DEL (33), C1 (32), and the 19 others.
+        assert_eq!(escapes, 33 + 32 + 19);
     }
 }

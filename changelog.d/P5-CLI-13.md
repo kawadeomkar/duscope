@@ -1,0 +1,5 @@
+### Fixed
+
+- A file name holding a bidirectional formatting character (a right-to-left override, U+202E, makes `cod.exe` after it read as `exe.doc`), a zero-width space or joiner, a byte order mark, or a line or paragraph separator now shows it as an escape (`\x202e`, `\x200b`, `\x2028`) wherever names are shown to people: the table format, the line under a table, `clean`'s plan and its line for each item that failed, messages and logs on stderr, and the paths `agent --skill` lists, as control characters already were. The labels of the picture `render` draws show zero-width characters as escapes too.
+- The title of the SVG `render` draws, the tree's path, shows control, bidirectional, zero-width and separator characters as escapes, as the picture's labels do, where it wrote C0 as `\u{…}` and the others as they were.
+- The text block of a `duscope mcp` result, which a client shows, shows control characters and the same bidirectional, zero-width and separator characters as escapes, where it wrote them as they were, and its line breaks as spaces as before; the envelope in `structuredContent` carries names as they are.

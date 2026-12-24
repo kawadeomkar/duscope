@@ -581,3 +581,42 @@ fn p5_sec_08_a_cursor_does_not_hide_an_index_directory_that_is_not_trusted() {
     // One refused unread says nothing of that directory.
     assert_eq!(paged(&env, "0123"), (Some("invalid_cursor"), 0));
 }
+
+#[test]
+fn p5_cli_13_the_text_block_shows_a_names_escapes_and_the_envelope_keeps_it() {
+    let setup = Setup::new();
+    let registry = registry_with(vec![fake("t")]);
+    // A message naming a file whose name holds a CSI, an OSC title, BEL, C1,
+    // DEL, a right-to-left override, a zero-width space, a line separator
+    // and a line break.
+    let envelope = r#"{"ok":false,"error":{"code":"io_error","message":"cannot read /t/a\u001b[31m\u001b]0;T\u0007\u009b\u007f\u202ecod.exe\u200b\u2028\nz","hint":"Check \\ \"it\""}}"#;
+    let runner = Recorder::new(envelope, false);
+    let result = setup
+        .call(
+            &registry,
+            &runner,
+            &json!({"name": "t", "arguments": {"path": setup.root()}}),
+        )
+        .unwrap();
+    assert!(result.is_error());
+    // The envelope, as the verb wrote it: data for the client.
+    assert_eq!(result.structured_content(), envelope);
+    let value = serde_json::to_value(&result).unwrap();
+    assert_eq!(
+        value["content"][0]["text"],
+        "cannot read /t/a\\x1b[31m\\x1b]0;T\\x07\\x9b\\x7f\\x202ecod.exe\\x200b\\x2028 z. Check \\ \"it\""
+    );
+}
+
+#[test]
+fn p5_cli_13_the_text_block_escapes_what_the_command_line_escapes() {
+    assert_eq!(printable("plain \\ name"), "plain \\ name");
+    assert_eq!(
+        printable(
+            "\u{1b}\u{7f}\u{80}\u{9f}\u{61c}\u{200b}\u{200d}\u{200e}\u{2029}\u{202a}\u{2060}\u{2066}\u{feff}"
+        ),
+        "\\x1b\\x7f\\x80\\x9f\\x61c\\x200b\\x200d\\x200e\\x2029\\x202a\\x2060\\x2066\\xfeff"
+    );
+    // A line break is a space in the one line, not an escape.
+    assert_eq!(one_line("a\r\n\u{202e}b\n"), "a \\x202eb");
+}
