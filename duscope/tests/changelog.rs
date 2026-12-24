@@ -696,7 +696,7 @@ fn p5_rel_01_assembly_takes_every_tag_form_verify_tag_accepts() {
         accepted += usize::from(takes);
         for version in [tag, &tag[1..]] {
             let scratch = Scratch::new("tag-form");
-            scratch.write(RELEASED, &[("P5-AAA-01.md", "### Fixed\n\n- A fix.\n")]);
+            scratch.write(RELEASED, &[("first.md", "### Fixed\n\n- A fix.\n")]);
             let out = changelog_py(scratch.path(), &["assemble", version, "--date", DATE]);
             let verdict = if takes { "accepts" } else { "refuses" };
             assert_eq!(
@@ -739,7 +739,7 @@ fn p5_rel_01_a_release_takes_in_its_pre_releases_and_replaces_them() {
     scratch.write(
         RELEASED,
         &[(
-            "P5-AAA-01.md",
+            "first.md",
             "### Added\n\n- A feature, from rc.1.\n\n### Fixed\n\n- A fix, from rc.1.\n",
         )],
     );
@@ -748,7 +748,7 @@ fn p5_rel_01_a_release_takes_in_its_pre_releases_and_replaces_them() {
     scratch.write(
         &scratch.changelog(),
         &[(
-            "P5-BBB-02.md",
+            "second.md",
             "### Fixed\n\n- A fix, from rc.2,\n  on two lines.\n",
         )],
     );
@@ -783,7 +783,7 @@ fn p5_rel_01_a_release_takes_in_its_pre_releases_and_replaces_them() {
     scratch.write(
         &pre_releases,
         &[(
-            "P5-CCC-03.md",
+            "third.md",
             "### Security\n\n- A security fix, after rc.2.\n",
         )],
     );
@@ -816,7 +816,7 @@ fn p5_rel_01_a_release_after_its_pre_release_needs_no_new_fragment() {
     let scratch = Scratch::new("after-pre-release");
     scratch.write(
         "# Changelog\n\n## [0.2.0-rc.1] - Unreleased\n\nA note on the candidate.\n",
-        &[("P5-AAA-01.md", "### Changed\n\n- A change.\n")],
+        &[("first.md", "### Changed\n\n- A change.\n")],
     );
     scratch.assemble("0.2.0-rc.1");
     let candidate = format!(
@@ -855,7 +855,7 @@ fn p5_rel_01_assembly_warns_of_a_patch_section_verify_tag_refuses() {
         ("0.2.0", all, None),
     ] {
         let scratch = Scratch::new("patch-sections");
-        scratch.write(RELEASED, &[("P5-AAA-01.md", fragment)]);
+        scratch.write(RELEASED, &[("first.md", fragment)]);
         let warning = scratch.assemble(version);
         match warns {
             Some(names) => assert!(
