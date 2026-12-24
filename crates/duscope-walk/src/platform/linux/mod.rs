@@ -10,7 +10,7 @@ mod mounts;
 mod statx;
 pub(in crate::platform) mod trash;
 
-pub(super) use mounts::{Mounts, checked_mount_point, mount_point, mount_point_under};
+pub(super) use mounts::{Mounts, checked_mount_point, fd_path, mount_point, mount_point_under};
 pub(super) use statx::from_stat;
 #[cfg(test)]
 mod tests;

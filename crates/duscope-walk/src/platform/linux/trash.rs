@@ -24,9 +24,9 @@ use std::os::unix::fs::{
 };
 use std::path::{Path, PathBuf};
 
+use crate::TrashError;
 use crate::platform::posix;
-use crate::platform::posix::unlink::{self, CheckedDir, RenameError};
-use crate::{RemoveError, TrashError};
+use crate::platform::posix::unlink::{self, CheckedDir, RenameError, not_moved};
 
 /// The sticky bit of a directory's mode.
 const STICKY: u32 = 0o1000;
@@ -86,27 +86,13 @@ fn trash_to(
         let top = topdir(path, dev);
         let trash = volume_trash(&top).ok_or_else(|| {
             TrashError::Unavailable(format!(
-                "the volume mounted at {} has no Trash this user can use, and cannot be given \
-                 one",
-                top.display()
+                "the volume of {} has no Trash this user can use, and cannot be given one",
+                path.display()
             ))
         })?;
         (trash, Some(top))
     };
     move_into(path, &parent, name, expect, &trash, top.as_deref())
-}
-
-/// The Trash's error for a failure on the way to `path`, or at it.
-fn not_moved(path: &Path, error: RemoveError) -> TrashError {
-    match error {
-        RemoveError::Changed { path } => TrashError::Changed { path },
-        RemoveError::Io { path: at, source } => TrashError::Failed(format!(
-            "cannot move {}: cannot read {}: {source}",
-            path.display(),
-            at.display()
-        )),
-        other => TrashError::Failed(format!("cannot move {}: {other}", path.display())),
-    }
 }
 
 /// The home Trash; in a test run (`guarded`) only the one under the test's
@@ -212,7 +198,7 @@ impl Dirs {
         if own && dir.metadata()?.uid() != posix::system::effective_uid() {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
-                format!("{} is another user's", trash.display()),
+                "its volume's Trash is another user's",
             ));
         }
         Ok(Dirs {
@@ -280,14 +266,15 @@ fn move_into(
                 return Err(not_moved(path, e));
             }
             // What took the item's place went to the Trash and could not be
-            // moved back: its info file, which says where it was, stays.
+            // moved back: its info file, which says where it was, stays, so
+            // the Trash lists it under the item's path. The message names no
+            // path in the Trash, which an MCP client's roots need not hold.
             Err(RenameError::Stranded(e)) => {
                 return Err(TrashError::Failed(format!(
-                    "{} changed while it was being moved to the Trash: what was there in its \
-                     place was moved to {} and could not be moved back ({e}), and the item was \
-                     not moved",
-                    path.display(),
-                    trash.join("files").join(&taken).display()
+                    "{} changed while it was being moved to the Trash: the item was not moved, \
+                     and what was there in its place went to the Trash and could not be moved \
+                     back ({e}), so look in the Trash for what came from that path",
+                    path.display()
                 )));
             }
             // What moved could not be read again, so it may be the item or
@@ -307,19 +294,17 @@ fn move_into(
             }) => {
                 return Err(TrashError::Failed(format!(
                     "{} could not be checked after the move to the Trash ({read}): what was \
-                     moved, the item or an entry that took its place, was moved to {} and \
-                     could not be moved back ({e})",
-                    path.display(),
-                    trash.join("files").join(&taken).display()
+                     moved, the item or an entry that took its place, could not be moved back \
+                     ({e}), so look in the Trash for what came from that path",
+                    path.display()
                 )));
             }
             Err(RenameError::Io(e)) => {
                 forget();
                 return Err(if e.kind() == ErrorKind::CrossesDevices {
                     TrashError::Unavailable(format!(
-                        "{} is on another filesystem than its Trash, {}",
-                        path.display(),
-                        trash.display()
+                        "{} is on another filesystem than its Trash",
+                        path.display()
                     ))
                 } else {
                     failed(e)
@@ -328,9 +313,8 @@ fn move_into(
         }
     }
     Err(TrashError::Failed(format!(
-        "no free name for {} in {}",
-        path.display(),
-        trash.display()
+        "no free name for {} in its Trash",
+        path.display()
     )))
 }
 
@@ -359,6 +343,7 @@ mod tests {
 
     use super::{escape, move_into, trash_to};
     use crate::TrashError;
+    use crate::platform::posix;
     use crate::platform::posix::unlink::{CheckedDir, hook};
 
     #[test]
@@ -567,6 +552,80 @@ mod tests {
         assert_eq!(ident(&trash.join("files/a.bin")), expect);
         assert_eq!(names(&trash.join("info")), ["a.bin.trashinfo"]);
         assert_eq!(fs::read(&file).unwrap(), b"after");
+    }
+
+    #[test]
+    fn p5_sec_10_linux_what_cannot_be_moved_back_is_named_by_the_items_path_alone() {
+        // `file`'s move, its name taken again once it has moved, so nothing
+        // can go back: the message names the item's path, which the Trash
+        // lists what it holds under, and no path in the Trash.
+        fn stranded(file: &Path, trash: &Path, trashed_as: &str) -> String {
+            let taken = file.to_owned();
+            let _again = hook::on_moved(move || fs::write(&taken, b"after").unwrap());
+            let err = move_to(file, ident(file), trash).unwrap_err();
+            let TrashError::Failed(message) = err else {
+                panic!("{err:?}");
+            };
+            assert!(message.starts_with(file.to_str().unwrap()), "{message}");
+            assert!(
+                message.contains("could not be moved back")
+                    && message.ends_with("so look in the Trash for what came from that path"),
+                "{message}"
+            );
+            assert!(!message.contains(trash.to_str().unwrap()), "{message}");
+            assert_eq!(fs::read(file).unwrap(), b"after");
+            let info = trash.join(format!("info/{trashed_as}.trashinfo"));
+            let info = fs::read_to_string(info).unwrap();
+            let from = escape(file.as_os_str().as_encoded_bytes());
+            assert!(info.contains(&format!("\nPath={from}\n")), "{info}");
+            message
+        }
+        let env = TestEnv::new();
+        let (file, trash) = setup(&env);
+        // Another entry at the name before the rename: it is what moved.
+        let (at, away) = (file.clone(), file.with_file_name("a.away"));
+        let swap = hook::on_step(move |path| {
+            if path == at {
+                fs::rename(&at, &away).unwrap();
+                fs::write(&at, b"swapped in").unwrap();
+            }
+        });
+        let message = stranded(&file, &trash, "a.bin");
+        drop(swap);
+        assert!(message.contains("the item was not moved"), "{message}");
+        assert_eq!(fs::read(trash.join("files/a.bin")).unwrap(), b"swapped in");
+        // What moved cannot be read again: it may be the item.
+        let _unread = hook::unreadable_after_move(libc::ESTALE);
+        let message = stranded(&file, &trash, "a.bin.2");
+        assert!(!message.contains("was not moved"), "{message}");
+        assert_eq!(fs::read(trash.join("files/a.bin.2")).unwrap(), b"after");
+    }
+
+    #[test]
+    fn p5_sec_10_linux_another_users_trash_is_refused_by_the_items_path_alone() {
+        // `/`, root's, in the place of a volume's Trash: refused as another
+        // user's before anything is made in it. Root's own test run has none.
+        if posix::system::effective_uid() == 0 {
+            return;
+        }
+        let env = TestEnv::new();
+        let (file, _) = setup(&env);
+        let (parent, root) = (
+            CheckedDir::open(file.parent().unwrap()).unwrap(),
+            Path::new("/"),
+        );
+        let name = file.file_name().unwrap();
+        let err = move_into(&file, &parent, name, ident(&file), root, Some(root)).unwrap_err();
+        let TrashError::Failed(message) = err else {
+            panic!("{err:?}");
+        };
+        assert_eq!(
+            message,
+            format!(
+                "cannot move {}: its volume's Trash is another user's",
+                file.display()
+            )
+        );
     }
 
     #[test]

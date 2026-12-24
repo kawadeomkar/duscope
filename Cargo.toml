@@ -62,9 +62,11 @@ log = "=0.4.35"
 mimalloc = { version = "=0.1.52", default-features = false }
 # `clean`'s Trash on macOS (P4-CORE-01, P5-CORE-06): NSFileManager's
 # trashItemAtURL, its NSError's domain and code, and the autorelease pool
-# around the call. `FoundationErrors` holds the error codes alone.
+# around the call; URLForDirectory (`NSPathUtilities` holds its constants),
+# which names a file provider's Trash (P5-SEC-10). `FoundationErrors` holds
+# the error codes alone.
 objc2 = { version = "=0.6.5", default-features = false, features = ["std"] }
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "FoundationErrors", "NSError", "NSFileManager", "NSString", "NSURL"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "FoundationErrors", "NSError", "NSFileManager", "NSPathUtilities", "NSString", "NSURL"] }
 # The XML of `import`'s .gpscan files (P2-CLI-03): a streaming reader, no
 # default features.
 quick-xml = { version = "=0.42.0", default-features = false }

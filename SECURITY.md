@@ -67,7 +67,10 @@ upgrade.
   the index directory, `scans --prune` removes saved scans past keeping, the temporary files
   of index writes that will not finish, and spilled envelopes over a week old, and nothing
   else: a file in `out` without a spill's name stays, and an `out` that is a symbolic link is
-  refused.
+  refused. A directory on the way to an entry given to `clean`, swapped for a symbolic link
+  while it runs, leads it to no other entry, for the Trash as for `--permanent`; the moments
+  that are left on macOS are in
+  [limits.md](docs/limits.md#the-trash-takes-an-item-by-its-folders-id-macos).
 
   `-o FILE` follows these rules for every verb and every user, root included, whatever Linux's
   `fs.protected_*` settings ([troubleshooting](docs/troubleshooting.md#writing--o-file) compares
@@ -387,18 +390,34 @@ with one exception a person opts into: a server started with `--allow-delete` of
   - It moves entries to the trash by default. It refuses an entry that is a mount point, and a
     folder that holds one or whose mounts the system cannot tell, since a move would take the
     mounted volume into the trash with it; the mount table is read again just before each move.
-  - On Linux the move goes through descriptors, as `--permanent` does: the entry is renamed out
-    of a directory reached from `/` without following a link, only when its device and inode
-    are still what the plan saw, and never over an entry already in the trash. On macOS,
-    where `NSFileManager` moves by path, the same identity is checked by path just before.
-  - The exception: where `renameat2` refuses `RENAME_NOREPLACE` (`EINVAL`, `EOPNOTSUPP`), as
-    on NFS, 9p and Ceph and on a FUSE filesystem whose server does not offer it (NTFS through
-    ntfs-3g among them), or is missing (`ENOSYS`, before Linux 3.15), the name is first looked
-    for (`lstat`) and the entry renamed with a plain `renameat` when nothing is there, as
-    `mv -n` does. An entry another program makes under that name in between is replaced: in
-    the trash on the way in, and at the item's own name when what was moved proves to be
-    another entry and is moved back. Only a program writing in that same directory at that
-    moment can bring this about.
+  - The plan and the move, like `--permanent`, reach an entry's directory from `/` one name at
+    a time without following a link, and read the entry through that directory's descriptor. A
+    link found on the way is `path_changed`, and an entry is moved only when its device and
+    inode are still what the plan saw.
+  - On Linux the entry is renamed out of that directory through its descriptor, never over an
+    entry already in the trash. What was moved and proves to be another entry is moved back the
+    same way. When it "could not be moved back", the message says to look in the trash, which lists
+    it under the item's path. No message about the trash names a path in it, or where its volume
+    is mounted: an MCP client's roots need not hold either.
+  - On macOS `NSFileManager` moves the entry, and it takes a path. The path it is given names the
+    directory held open by its device and inode (`/.vol/<device>/<inode>`), not the directories
+    on the way to it; what can still lead the move elsewhere is in
+    [limits.md](docs/limits.md#the-trash-takes-an-item-by-its-folders-id-macos). After the move
+    the planned entry is looked up by its own id where `NSFileManager` says it put what it moved.
+    When it is not found there, nothing is moved back out of the trash, whose folders duscope does
+    not hold, and the answer is a failure (`io_error`) that says to look in the trash. A volume
+    that cannot name a directory so (FAT32, exFAT, UDF) keeps its entries (`trash_unavailable`);
+    none is moved by its own path instead. So does a folder iCloud keeps in sync (iCloud Drive, and
+    Desktop and Documents in iCloud), which that name would take its entries out of, and another
+    file provider's where macOS names that provider's own Trash for its entries
+    ([limits.md](docs/limits.md#items-icloud-keeps-in-sync-stay-where-they-are-macos)).
+  - The exception, on Linux: where `renameat2` refuses `RENAME_NOREPLACE` (`EINVAL`, `EOPNOTSUPP`),
+    as on NFS, 9p and Ceph and on a FUSE filesystem whose server does not offer it (NTFS through
+    ntfs-3g among them), or is missing (`ENOSYS`, before Linux 3.15), the name is first looked for
+    (`lstat`) and the entry renamed with a plain `renameat` when nothing is there, as `mv -n` does.
+    An entry another program makes under that name in between is replaced: in the trash on the way
+    in, and at the item's own name when what was moved proves to be another entry and is moved
+    back. Only a program writing in that same directory at that moment can bring this about.
   - `--permanent` deletes through `openat`, `O_NOFOLLOW` and `unlinkat`, after checking that the
     entry's device and inode are still what the plan saw (a handle's, for an item named by one).
 
@@ -851,10 +870,11 @@ characters shown as escapes.
 - **Writes.** `duscope_scan` saves an index, a new file each call unless `max_age` finds a recent
   one; `scans --prune`, which no tool runs, removes old ones. A result past `--max-chars` goes
   to the index directory's `out`, and `duscope_explain` makes `handle.key` where there is none.
-  With `--allow-delete`, `duscope_delete` moves entries under the roots to the Trash and never
-  deletes one permanently. A root itself is refused, each item needs a handle that verifies and
-  the bytes it should free, and a call is a dry run unless it says otherwise. No tool writes
-  anywhere else.
+  With `--allow-delete`, `duscope_delete` moves entries under the roots to the Trash, on macOS and
+  Linux alike without following a link on the way to one ([Agent paths and
+  handles](#2-agent-paths-and-handles)), and never deletes one permanently. A root itself is
+  refused, each item needs a handle that verifies and the bytes it should free, and a call is a
+  dry run unless it says otherwise. No tool writes anywhere else.
 - **Limits.** A message is at most 1 MiB; a longer line is refused and skipped. Calls run one
   at a time, in the order they came. At most 64 requests, holding 32 MiB between them once parsed,
   ids included, wait behind the running call: a request past either is answered at once with the

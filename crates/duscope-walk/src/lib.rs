@@ -925,8 +925,21 @@ pub fn cache_dir(home: &Path) -> PathBuf {
 /// plan's.
 ///
 /// - **macOS.** Through `NSFileManager`'s `trashItemAtURL`, into the
-///   volume's Trash. The call takes a URL, so the entry is read by path
-///   just before it.
+///   volume's Trash. The call takes a path, so the item's directory is
+///   opened as below and held, and named to the call by its id
+///   (`/.vol/<device>/<inode>`), so that a directory on its path swapped for
+///   a symbolic link since leads it nowhere else (`docs/limits.md` names the
+///   moments left). What was moved is checked: when it cannot be shown to be
+///   `expect`, it stays in the Trash and the move fails. An item whose path
+///   is too long for the system to look it up by that name stays. A
+///   volume that cannot name a directory by its id (FAT32, exFAT, UDF) keeps
+///   its items, and so does an item a file provider keeps, which that name
+///   would take out of the provider's folder: one the system gives the
+///   provider's own Trash (iCloud's), or none on the home's volume, as it
+///   gives none for a provider's own folder (`~/Desktop` in iCloud). So does
+///   one it could not be told apart from such an item where the account's
+///   home cannot be found, is a symbolic link, or holds no `.Trash`
+///   ([`TrashError::ByPathOnly`]).
 /// - **Linux.** By the XDG Trash specification, renamed into the home Trash
 ///   for an item on its filesystem and the volume's own (`.Trash/$uid` or
 ///   `.Trash-$uid`) otherwise, never copied, and through descriptors, as
@@ -944,8 +957,10 @@ pub fn cache_dir(home: &Path) -> PathBuf {
 ///
 /// [`TrashError::Changed`] when the item, or a directory on the way to it,
 /// is not what the plan saw; [`TrashError::Unavailable`] where the item's
-/// volume has no Trash the move can use; [`TrashError::Failed`] when the
-/// item cannot be read or moved.
+/// volume has no Trash the move can use; [`TrashError::ByPathOnly`] where
+/// macOS could move it only by its path, or only out of its provider's folder;
+/// [`TrashError::Failed`] when the item cannot be read or moved, or what was
+/// moved cannot be shown to be it.
 pub fn move_to_trash(path: &Path, expect: (u64, u64)) -> Result<(), TrashError> {
     platform::trash(path, expect)
 }
@@ -1069,25 +1084,6 @@ pub fn is_mount_point(path: &Path, meta: &std::fs::Metadata) -> bool {
 /// `ST_RDONLY`): `clean` refuses an item on one.
 pub fn read_only_volume(path: &Path) -> io::Result<bool> {
     platform::read_only(path)
-}
-
-/// The mount point nearest `dir`, at it or under it, in the system's mount
-/// table read now (`/proc/self/mountinfo` on Linux, `getfsstat(2)` on
-/// macOS), comparing whole components; `None` when the table lists none
-/// there. A move to the Trash renames a folder with any volume mounted
-/// inside it, which stays mounted in the Trash: `clean` refuses such a
-/// folder by this, which sees what a walk cannot (a mount under a directory
-/// it cannot read, a bind mount of the same device). `dir` is absolute and
-/// resolved; on macOS a directory of the Data volume is looked for by both
-/// its paths (`/Users/a` and `/System/Volumes/Data/Users/a`), since a mount
-/// point is recorded by the one it was mounted at.
-///
-/// # Errors
-///
-/// When the table cannot be read or lists no mount holding `dir`, which
-/// leaves the mounts under it unknown; on other platforms, always.
-pub fn mount_point_under(dir: &Path) -> io::Result<Option<PathBuf>> {
-    platform::mount_point_under(dir)
 }
 
 /// A directory's modification and status-change times, in Unix

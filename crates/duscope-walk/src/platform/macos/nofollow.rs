@@ -3,10 +3,12 @@
 //! (`ELOOP`) whatever the link's target is. macOS 11 and later, and not in
 //! `libc` 0.2.191. A checked walk
 //! ([`WalkOptions::held_root`](crate::WalkOptions::held_root)) opens a
-//! directory by path with it, past the descriptors it keeps.
+//! directory by path with it, past the descriptors it keeps. And
+//! `/.nofollow`, the same for a call that takes only a path.
 
 use std::io;
 use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt as _;
 use std::sync::OnceLock;
 
 /// `O_NOFOLLOW_ANY` of `sys/fcntl.h` (macOS 11).
@@ -30,6 +32,23 @@ pub(in crate::platform) fn nofollow_any() -> Option<libc::c_int> {
         honoured
     });
     honoured.then_some(O_NOFOLLOW_ANY)
+}
+
+/// `/.nofollow`, before an absolute path, has the lookup of the rest follow
+/// no symbolic link in any component, as `O_NOFOLLOW_ANY` has an open, for a
+/// call that takes a path and no flag (macOS 15.2: the SDK's `sys/paths.h`
+/// spells no prefix, only `RESOLVE_NOFOLLOW_ANY`, a path resolution modifier
+/// "added either as prefixes to a path or as arguments to system calls";
+/// the prefix is the system's, and this checks it); empty on an older
+/// system, where no such path exists. Asked once per process, of `/`.
+pub(in crate::platform) fn nofollow_prefix() -> &'static str {
+    const PREFIX: &str = "/.nofollow";
+    static KNOWN: OnceLock<bool> = OnceLock::new();
+    let known = *KNOWN.get_or_init(|| {
+        let ident = |path| std::fs::symlink_metadata(path).map(|meta| (meta.dev(), meta.ino()));
+        matches!((ident("/.nofollow/"), ident("/")), (Ok(there), Ok(root)) if there == root)
+    });
+    if known { PREFIX } else { "" }
 }
 
 /// Whether opening `link`, a symbolic link to a directory, with

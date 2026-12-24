@@ -48,7 +48,7 @@ use std::os::raw::c_int;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
-use crate::{NameRef, RemoveError};
+use crate::{NameRef, RemoveError, TrashError};
 
 /// A directory opened to remove entries from: reached from `/` one
 /// component at a time, each opened relative to the one above it without
@@ -289,6 +289,12 @@ impl CheckedDir {
         Ok((file, meta.len()))
     }
 
+    /// The directory's descriptor, for search alone.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+
     /// The directory's device, read through its descriptor when it was
     /// opened.
     pub(crate) fn dev(&self) -> u64 {
@@ -302,6 +308,33 @@ impl CheckedDir {
     /// word read through the descriptor (`CheckedDir::mount_root`).
     pub fn mount_point(&self, name: &OsStr, stat: &crate::EntryStat) -> bool {
         crate::platform::checked_mount_point(self, name, stat)
+    }
+
+    /// The mount point nearest `name`, a directory in this one, at it or
+    /// under it, in the system's mount table read now (`/proc/self/mountinfo`
+    /// on Linux, `getfsstat(2)` on macOS), comparing whole components;
+    /// `None` when the table lists none there. A move to the Trash renames a
+    /// folder with any volume mounted inside it, which stays mounted in the
+    /// Trash: `clean` refuses such a folder by this, which sees what a walk
+    /// cannot (a mount under a directory it cannot read, a bind mount of the
+    /// same device).
+    ///
+    /// The table lists mount points by their paths, so the directory is
+    /// looked for by the path the system gives for this one's descriptor
+    /// (`/proc/self/fd` on Linux, `F_GETPATH_NOFIRMLINK` on macOS), where it
+    /// is now, whatever the path it was opened by leads to. On macOS a
+    /// directory of the Data volume is looked for by both its paths
+    /// (`/Users/a` and `/System/Volumes/Data/Users/a`), since a mount point
+    /// is recorded by the one it was mounted at.
+    ///
+    /// # Errors
+    ///
+    /// When the directory's path or the table cannot be read, or the table
+    /// lists no mount holding the directory, which leaves the mounts under it
+    /// unknown.
+    pub fn mount_point_under(&self, name: &OsStr) -> io::Result<Option<PathBuf>> {
+        let dir = crate::platform::fd_path(self.fd.as_fd())?;
+        crate::platform::mount_point_under(&dir.join(name))
     }
 
     /// Whether this directory's volume is mounted read-only (`fstatvfs`'s
@@ -565,6 +598,19 @@ pub(crate) fn check_entry(
 ) -> Result<(), RemoveError> {
     let path = child_path(parent, name)?;
     checked(parent.fd.as_fd(), name.as_bytes(), &path, expect).map(|_| ())
+}
+
+/// The Trash's error for a failure on the way to `path`, or at it.
+pub(crate) fn not_moved(path: &Path, error: RemoveError) -> TrashError {
+    match error {
+        RemoveError::Changed { path } => TrashError::Changed { path },
+        RemoveError::Io { path: at, source } => TrashError::Failed(format!(
+            "cannot move {}: cannot read {}: {source}",
+            path.display(),
+            at.display()
+        )),
+        other => TrashError::Failed(format!("cannot move {}: {other}", path.display())),
+    }
 }
 
 /// Why [`rename_checked`] did not move an entry.
@@ -1143,7 +1189,7 @@ fn dev_of(dev: libc::dev_t) -> u64 {
 
 /// The device and inode of what is open on `fd`, the device as
 /// [`CheckedDir::stat`] reports it.
-pub(super) fn fd_ident(fd: BorrowedFd<'_>) -> io::Result<(u64, u64)> {
+pub(crate) fn fd_ident(fd: BorrowedFd<'_>) -> io::Result<(u64, u64)> {
     fstat(fd).map(|stat| stat.ident())
 }
 
@@ -1540,9 +1586,9 @@ fn mount_point_under(dir: &Path) -> io::Result<Option<PathBuf>> {
 }
 
 /// A test's hook into a removal or a move to the Trash, called with each
-/// path just before it is opened, unlinked or renamed (and, on Linux, just
-/// after a rename), so a test can change the tree at that moment: the race
-/// they guard against, made to happen every time.
+/// path just before it is opened, unlinked or renamed, and just after a move
+/// to the Trash, so a test can change the tree at that moment: the race they
+/// guard against, made to happen every time.
 #[cfg(test)]
 pub(crate) mod hook {
     use std::cell::RefCell;
@@ -1570,7 +1616,7 @@ pub(crate) mod hook {
         }
     }
 
-    pub(super) fn step(path: &Path) {
+    pub(crate) fn step(path: &Path) {
         STEP.with(|s| {
             if let Some(step) = s.borrow_mut().as_mut() {
                 step(path);
@@ -1578,38 +1624,36 @@ pub(crate) mod hook {
         });
     }
 
-    #[cfg(target_os = "linux")]
     type Moved = Box<dyn FnMut()>;
+
+    thread_local! {
+        static MOVED: RefCell<Option<Moved>> = const { RefCell::new(None) };
+    }
 
     #[cfg(target_os = "linux")]
     thread_local! {
-        static MOVED: RefCell<Option<Moved>> = const { RefCell::new(None) };
         static NO_NOREPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static UNREAD: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
     }
 
-    /// Calls `moved` on this thread just after a rename into the Trash has
-    /// moved an entry, before what moved is read again, until the returned
+    /// Calls `moved` on this thread just after a move into the Trash has
+    /// moved an entry, before what moved is checked, until the returned
     /// guard drops.
-    #[cfg(target_os = "linux")]
     pub(crate) fn on_moved(moved: impl FnMut() + 'static) -> MovedGuard {
         MOVED.with(|m| *m.borrow_mut() = Some(Box::new(moved)));
         MovedGuard
     }
 
     /// Takes the hook away when dropped.
-    #[cfg(target_os = "linux")]
     pub(crate) struct MovedGuard;
 
-    #[cfg(target_os = "linux")]
     impl Drop for MovedGuard {
         fn drop(&mut self) {
             MOVED.with(|m| *m.borrow_mut() = None);
         }
     }
 
-    #[cfg(target_os = "linux")]
-    pub(super) fn moved() {
+    pub(crate) fn moved() {
         MOVED.with(|m| {
             if let Some(moved) = m.borrow_mut().as_mut() {
                 moved();

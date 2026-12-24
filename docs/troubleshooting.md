@@ -348,9 +348,14 @@ Exit 1, and running the command again may succeed. Reading or writing failed in
 a way the other codes do not name: the root cannot be read for a reason other
 than permission (an I/O error, a loop of links), the working directory cannot be
 read, a move to the Trash failed for a reason other than a volume without one
-(on macOS, no permission or a locked file), the envelope could not be written to
-its spill file, or the scan was too large to hold
-([limits.md](limits.md#at-most-4-gib-of-names)). The message names what failed.
+(on macOS, no permission, a locked file, or a path too long for the Trash), what
+was moved to the Trash could not be shown to be the item, and on Linux could not
+be moved back ("… so look in the Trash": another entry may have taken the item's
+name just before the move, and is there; for macOS see
+[limits.md](limits.md#the-trash-takes-an-item-by-its-folders-id-macos)),
+the envelope could not be written to its spill file, or the scan was too large
+to hold ([limits.md](limits.md#at-most-4-gib-of-names)). The message names what
+failed.
 An `-o FILE` that cannot be written fails this way too, and is left as it was;
 [Writing `-o FILE`](#writing--o-file) lists the cases, and a message that names
 `.FILE.<…>.part` says that file could not be made.
@@ -359,7 +364,9 @@ nothing, before it writes or changes anything: it writes to the index
 directory's own folder alone.
 
 What to do: fix what the message names, then run the command again. For a
-linked `out`, remove the link; duscope makes `out` again.
+linked `out`, remove the link; duscope makes `out` again. Where it says to look
+in the Trash, put back in Finder, or in your file manager on Linux, what you did
+not mean to move, then run `duscope clean` again for the item.
 
 ### `interrupted`
 
@@ -652,19 +659,41 @@ handle and its bytes.
 ### `trash_unavailable`
 
 Exit 1. An item's volume has no Trash duscope can use, and the item was left
-where it is: on macOS a volume that has no Trash; on Linux a volume whose
-`.Trash/<uid>` or `.Trash-<uid>` at its top cannot be used or made, or no home
-Trash when neither `XDG_DATA_HOME` nor `HOME` is set. On Linux duscope only ever
-renames an item into a Trash on its own filesystem, never copies it.
+where it is: on macOS a volume that has no Trash, or that cannot name a folder
+by its id, as FAT32, exFAT and UDF cannot
+([limits.md](limits.md#the-trash-takes-an-item-by-its-folders-id-macos)), or
+an item that iCloud keeps in sync, or another provider for which macOS names
+that provider's own Trash, which duscope's move would take out of the
+provider's folder, or an item duscope cannot tell apart from one, where the
+account's home folder cannot be found, is a symbolic link, or holds no Trash
+folder (`.Trash`)
+([limits.md](limits.md#items-icloud-keeps-in-sync-stay-where-they-are-macos)); on
+Linux a volume whose `.Trash/<uid>` or `.Trash-<uid>` at its top cannot be used
+or made, or no home Trash when neither `XDG_DATA_HOME` nor `HOME` is set. On
+Linux duscope only ever renames an item into a Trash on its own filesystem,
+never copies it.
 On an overlayfs mount, a directory from a lower layer cannot be renamed into
 the overlay's Trash unless the overlay uses `redirect_dir`
 ([limits.md](limits.md#overlayfs-what-the-trash-cannot-take-linux)).
 
-What to do: where neither `XDG_DATA_HOME` nor `HOME` is set, set `HOME` (or
-`XDG_DATA_HOME`) and run `duscope clean` again. Otherwise `--permanent` deletes
-the item instead, as the hint says; only when you mean it. On an overlayfs
-mount it deletes a lower layer's item from the overlay only: the lower layer
-keeps its bytes.
+What to do: where the message says that the volume cannot name a folder by its
+id, move the item to the Trash in Finder, if its volume has one. Where it says
+that a provider keeps the item in sync, move it to the Trash in Finder, which
+puts it in the provider's own; `--permanent` deletes it on every device the
+provider syncs. Where it says that the account's home folder cannot be found,
+duscope could not find the home the user database records for the account
+(the database out of reach, or the folder gone), without which it cannot tell
+a provider's item apart: move the item to the Trash in Finder. Where it says
+that the home folder is a symbolic link, the user database records a link to
+the home rather than its folder, through which macOS sees no provider's folder:
+move the item to the Trash in Finder, or have the account's record name the
+folder itself. Where it says that the home folder holds no Trash folder, macOS
+names no Trash for any item on the home's volume, without which duscope cannot
+tell a provider's item apart: move the item to the Trash in Finder. Where neither
+`XDG_DATA_HOME` nor `HOME` is set, set `HOME` (or `XDG_DATA_HOME`) and run
+`duscope clean` again. Otherwise `--permanent` deletes the item instead, as the
+hint says; only when you mean it. On an overlayfs mount it deletes a lower
+layer's item from the overlay only: the lower layer keeps its bytes.
 
 ### `handle_invalid`
 
@@ -684,9 +713,13 @@ What to do: run `duscope explain --json` on the path again for a fresh handle.
 
 Exit 1. The path of a `--from` handle no longer holds what `explain` examined:
 another file or directory is there (another device and inode), or the same one
-changed since the saved scan.
+changed since the saved scan. Or, for an item named by its path, the plan met a
+symbolic link or a file where a directory on the way to it should be, or the
+item changed while the plan read it. With `--scan` too, a file where a directory
+on the item's path should be is answered so, not as `scan_not_found`.
 
-A handle found so while planning stops the run: nothing is moved or deleted.
+An item found so while planning, named by a handle or by its path, stops the
+run: nothing is moved or deleted.
 While acting, an item named by path or by handle fails this way too, alone,
 when it has gone from its path or been replaced since the plan ("… is not what
 the plan saw"): it is left where it is, and the other items are still moved or
@@ -704,10 +737,11 @@ copy-up is done by then, so the same `clean` run again on the item's path
 moves it; a handle still names the inode it had, and needs a new one, as
 below.
 
-What to do: for an item named by path, run `duscope clean` again to plan what
-is there now, as the hint says. For a handle, rescan the tree that holds it
-(`duscope rescan`), then run `duscope explain --json` again for a handle of
-what is there now.
+What to do: for an item named by path, check the path, then run `duscope clean`
+on what is there now: again on the same path where the change has passed, or on
+the file that stands in a directory's place. For a handle, rescan the tree that
+holds it (`duscope rescan`), then run `duscope explain --json` again for a
+handle of what is there now.
 
 ### `deadline_exceeded`
 

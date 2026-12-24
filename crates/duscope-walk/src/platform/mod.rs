@@ -574,13 +574,16 @@ pub(crate) fn mount_point_under(
     macos::mount_point_under(dir)
 }
 
-/// The mount point nearest `dir` at it or under it: no mount table is read
-/// on this platform, so it cannot be told.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn mount_point_under(
-    _dir: &std::path::Path,
-) -> std::io::Result<Option<std::path::PathBuf>> {
-    Err(std::io::ErrorKind::Unsupported.into())
+/// The path the system gives now for the directory open on `fd`.
+#[cfg(target_os = "linux")]
+pub(crate) fn fd_path(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<std::path::PathBuf> {
+    linux::fd_path(fd)
+}
+
+/// The path the system gives now for the directory open on `fd`.
+#[cfg(target_os = "macos")]
+pub(crate) fn fd_path(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<std::path::PathBuf> {
+    macos::fd_path(fd)
 }
 
 /// Whether a test run asked that the Full Disk Access probe meet the

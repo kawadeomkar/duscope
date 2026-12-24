@@ -419,7 +419,7 @@ pub(in crate::platform) fn mount_info_at(
 
 /// The path the kernel holds for the file open on `fd`, as `/proc` gives
 /// it.
-fn fd_path(fd: BorrowedFd<'_>) -> io::Result<PathBuf> {
+pub(in crate::platform) fn fd_path(fd: BorrowedFd<'_>) -> io::Result<PathBuf> {
     fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
 }
 

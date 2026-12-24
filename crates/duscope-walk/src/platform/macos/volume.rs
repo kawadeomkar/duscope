@@ -4,15 +4,15 @@
 //! protections let this process read of the home on it: the Full Disk
 //! Access probe, and the app a grant belongs to.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::os::fd::BorrowedFd;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt as _};
 use std::path::{Component, Path, PathBuf};
 
 use super::{DATA_MOUNT, Firmlink, bulk, ffi, firmlinks};
-use crate::platform::posix;
+use crate::platform::posix::{self, unlink};
 use crate::{Normalization, VolumeClass, VolumeInfo, WalkOptions};
 
 /// The volume holding `path`. Free bytes are `f_bavail × f_bsize`, what an
@@ -65,6 +65,15 @@ pub(in crate::platform) fn mount_info(path: &Path, dev: u64) -> io::Result<Volum
         Some(fs) => Ok(describe(fs, 0)),
         None => of(path),
     }
+}
+
+/// The path the system gives now for the directory open on `fd`, with no
+/// firmlink in it; past `MAXPATHLEN`, where `fcntl` gives none, by the
+/// directory's id.
+pub(in crate::platform) fn fd_path(fd: BorrowedFd<'_>) -> io::Result<PathBuf> {
+    ffi::nofirmlink_path(fd)
+        .or_else(|_| ffi::path_by_id(ffi::fstatfs(fd)?.f_fsid, unlink::fd_ident(fd)?.1))
+        .map(|path| PathBuf::from(OsString::from_vec(path)))
 }
 
 /// The mount point nearest `dir` at it or under it in the kernel's record

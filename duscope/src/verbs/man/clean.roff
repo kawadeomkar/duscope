@@ -110,7 +110,12 @@ with a
 .I .trashinfo
 file that says where the item was.
 An item whose volume has no Trash duscope can use is left where it is
-.RB ( trash_unavailable ):
+.RB ( trash_unavailable ),
+and on macOS so is an item that iCloud keeps in sync
+(iCloud Drive, and Desktop and Documents in iCloud),
+and one of another provider for which macOS names that provider's own Trash,
+which the move would take out of the provider's folder: Finder moves it to
+the provider's own Trash;
 .B clean
 never falls back to deleting.
 Moving to the Trash frees nothing until the Trash is emptied: the result

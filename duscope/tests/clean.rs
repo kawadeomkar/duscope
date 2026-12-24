@@ -480,6 +480,165 @@ fn p4_core_01_macos_a_trashed_file_round_trips_on_an_image() {
     drop(detach);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "attaches disk images; DUSCOPE_TEST_PLATFORM=1"]
+fn p5_sec_10_macos_an_item_on_a_volume_without_ids_is_left_to_finder() {
+    let env = TestEnv::new();
+    if std::env::var_os("DUSCOPE_TEST_PLATFORM").is_none_or(|v| v != "1") {
+        eprintln!("skipped: set DUSCOPE_TEST_PLATFORM=1");
+        return;
+    }
+    for format in ["MS-DOS FAT32", "ExFAT", "UDF"] {
+        let work = fs::canonicalize(env.tmp_dir()).unwrap().join(format);
+        let mount = work.join("mnt");
+        fs::create_dir_all(&mount).unwrap();
+        let image = work.join("image.dmg");
+        env.hdiutil(&[
+            &"create",
+            &"-ov",
+            &"-size",
+            &"64m",
+            &"-fs",
+            &format,
+            &"-volname",
+            &"DUSCOPE",
+            &image,
+        ]);
+        env.hdiutil(&[&"attach", &"-nobrowse", &"-mountpoint", &mount, &image]);
+        let _detach = Detach(&env, mount.clone());
+        let (file, dir) = (mount.join("a.bin"), mount.join("dir"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(&file, vec![7u8; 3000]).unwrap();
+        fs::write(dir.join("b.bin"), vec![9u8; 5000]).unwrap();
+        save(&env, &mount);
+        let out = run(&env, &["clean", s(&file), s(&dir), "--yes", "--json"]);
+        let value = failed(&out, 1, "trash_unavailable");
+        for (item, path) in value["result"]["plan"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip([&file, &dir])
+        {
+            assert_eq!(item["outcome"], "failed", "{value}");
+            let error = &item["error"];
+            assert_eq!(error["code"], "trash_unavailable", "{value}");
+            assert_eq!(
+                error["message"],
+                format!(
+                    "{} was not moved to the Trash: its volume cannot name a folder by its id, \
+                     and by its path another item could be moved in its place",
+                    s(path)
+                )
+            );
+            assert_eq!(
+                error["hint"],
+                "Move it to the Trash in Finder, if its volume has one; duscope clean \
+                 --permanent deletes it for good"
+            );
+        }
+        assert_eq!(fs::read(&file).unwrap(), vec![7u8; 3000]);
+        assert_eq!(fs::read(dir.join("b.bin")).unwrap(), vec![9u8; 5000]);
+    }
+}
+
+#[test]
+fn p5_sec_10_an_item_named_by_path_that_is_not_what_it_was_is_planned_again() {
+    // A file where a directory on an item's path should be: nothing is
+    // planned, and the hint has the path checked and what is there planned; a
+    // handle's item is scanned and explained again.
+    const HINT: &str = "Check the path, then run duscope clean on what is there now";
+    let env = TestEnv::new();
+    let root = tree(&env);
+    let id = save(&env, &root);
+    let (handle, _) = handle(&env, &root.join("dir"));
+    let item = root.join("a.bin/inside");
+    let out = run(&env, &["clean", s(&item), "--scan", &id, "--json"]);
+    let value = failed(&out, 1, "path_changed");
+    assert_eq!(value["error"]["hint"], HINT, "{value}");
+    // Beside a handle: the path's own hint all the same.
+    let out = run(
+        &env,
+        &[
+            "clean",
+            s(&item),
+            "--from",
+            &handle,
+            "--scan",
+            &id,
+            "--json",
+        ],
+    );
+    let value = failed(&out, 1, "path_changed");
+    assert_eq!(value["error"]["hint"], HINT, "{value}");
+    fs::remove_dir_all(root.join("dir")).unwrap();
+    fs::write(root.join("dir"), b"a file now").unwrap();
+    let out = run(&env, &["clean", "--from", &handle, "--json"]);
+    let value = failed(&out, 1, "path_changed");
+    assert_eq!(
+        value["error"]["hint"],
+        "Rescan the tree that holds it (duscope rescan), then run duscope explain --json again \
+         for a handle of what is there now",
+        "{value}"
+    );
+    // The advice works. Lasting: nothing is under the file, with `--scan` or
+    // without, and the file itself is planned.
+    let inside = root.join("dir/b.bin");
+    for scan in [&["--scan", &id][..], &[]] {
+        let args = [&["clean", s(&inside), "--json"][..], scan].concat();
+        let value = failed(&run(&env, &args), 1, "path_changed");
+        assert_eq!(value["error"]["hint"], HINT, "{value}");
+    }
+    let out = run(&env, &["clean", s(&root.join("dir")), "--json"]);
+    let value = failed(&out, 1, "confirmation_required");
+    assert_eq!(actions(&value), ["trash:"], "{value}");
+    // A race: the directory is back by then, and the same path is planned.
+    fs::remove_file(root.join("dir")).unwrap();
+    fs::create_dir(root.join("dir")).unwrap();
+    fs::write(&inside, b"back").unwrap();
+    let out = run(&env, &["clean", s(&inside), "--json"]);
+    let value = failed(&out, 1, "confirmation_required");
+    assert_eq!(actions(&value), ["trash:"], "{value}");
+}
+
+#[test]
+fn p5_sec_10_a_plan_names_more_directories_than_it_may_open() {
+    // 300 directories, each in a directory of its own, and half as many
+    // files, planned under a limit of 64 descriptors, soft and hard.
+    let env = TestEnv::new();
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("many");
+    let mut items = Vec::new();
+    for n in 0..300 {
+        let dir = root.join(format!("{n}/sub"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f"), vec![1u8; 3000]).unwrap();
+        items.push(dir);
+        if n % 2 == 0 {
+            let file = root.join(format!("{n}/f"));
+            fs::write(&file, b"f").unwrap();
+            items.push(file);
+        }
+    }
+    save(&env, &root);
+    let mut plan = env.cmd();
+    plan.args(["clean", "--dry-run", "--json"]).args(&items);
+    let out = env
+        .command("/bin/sh")
+        .args(["-c", "ulimit -n 64 && exec \"$@\"", "sh"])
+        .arg(plan.get_program())
+        .args(plan.get_args())
+        .output()
+        .unwrap();
+    let value = ok(&out);
+    let planned = value["result"]["plan"]["items"].as_array().unwrap();
+    assert_eq!(planned.len(), 450);
+    for item in planned {
+        assert_eq!(item["action"], "trash", "{item}");
+        assert!(item["frees_bytes"].is_u64(), "{item}");
+    }
+    assert_eq!(value["warnings"], Value::Array(Vec::new()), "{value}");
+}
+
 /// The effective user id, as `id -u` prints it.
 #[cfg(target_os = "macos")]
 fn effective_uid() -> String {

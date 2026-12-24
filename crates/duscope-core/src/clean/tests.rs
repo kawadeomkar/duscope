@@ -25,6 +25,8 @@ use duscope_walk::{
     WalkOptions, walk, walk_with,
 };
 
+#[cfg(target_os = "macos")]
+use super::no_mount_in;
 use super::{
     CleanItem, Method, clean_execute, clean_plan, removal_error, trash_error, within_one_percent,
 };
@@ -528,6 +530,30 @@ fn p5_core_05_a_move_to_the_trash_that_finds_the_item_changed_is_path_changed() 
     assert_eq!(
         (error.code, error.message.as_str(), error.hint),
         ("io_error", "cannot move it", None)
+    );
+}
+
+#[test]
+fn p5_sec_10_an_item_macos_moves_only_by_path_is_left_to_finder() {
+    // Where the volume has a Trash, Finder moves the item there; where it
+    // has none, the hint is still true.
+    let item = "/Volumes/CARD/DCIM";
+    let error = trash_error(item, TrashError::ByPathOnly("not moved".to_owned()));
+    assert_eq!(
+        (
+            error.code,
+            error.message.as_str(),
+            error.retryable,
+            error.fixable_by
+        ),
+        ("trash_unavailable", "not moved", false, "user")
+    );
+    assert_eq!(
+        error.hint.as_deref(),
+        Some(
+            "Move it to the Trash in Finder, if its volume has one; duscope clean --permanent \
+             deletes it for good"
+        )
     );
 }
 
@@ -1434,17 +1460,14 @@ fn p5_sec_07_a_bound_plan_measures_the_item_it_read_whatever_its_path_leads_to_a
         plan.plan
     );
     assert_eq!(plan.plan.items[0].frees_bytes, Some(walked));
-    // From a shell, the plan reads what the path leads to, as before.
+    // From a shell, a plan follows the link no more than a bound one
+    // (P5-SEC-10).
     let item = CleanItem {
         path: fresh.clone(),
         handle: None,
     };
-    let plan = clean_plan(&[item], &index, &q, Method::Trash).unwrap();
-    assert!(
-        plan.plan.items[0].allocated_bytes >= 777_777,
-        "{:?}",
-        plan.plan
-    );
+    let plan = clean_plan(&[item], &index, &q, Method::Trash);
+    assert!(matches!(plan, Err(CoreError::PathChanged(_))), "{plan:?}");
 }
 
 #[test]
@@ -1772,8 +1795,7 @@ fn p5_sec_07_a_bound_plan_says_why_it_cannot_hold_a_directory() {
         }
         other => panic!("{other:?}"),
     }
-    // From a shell the plan reads it by path, as before: its walk cannot
-    // list it, so it has no figure.
+    // From a shell the plan cannot list it either, so it has no figure.
     let plan = clean_plan(&[item(dir)], &index, &q, Method::Trash).unwrap();
     assert_eq!(plan.unread_count(), 1);
 }
@@ -1888,11 +1910,228 @@ fn p5_sec_07_a_bound_plan_reads_the_directories_above_an_item_through_its_descen
     let plan = crate::live::checked(|| clean_plan(&items, &index, &q, Method::Trash)).unwrap();
     assert_eq!(plan.plan.items.len(), 2);
     assert_eq!(plan.plan.items[0].path, x.join("a").to_str().unwrap());
-    // From a shell, `x` is followed by path, and A lies inside B now.
-    match clean_plan(&items, &index, &q, Method::Trash) {
-        Err(CoreError::CleanOverlap(message)) => {
-            assert!(message.contains("lies inside"), "{message}");
+    // From a shell, `x` is followed no more (P5-SEC-10).
+    let plan = clean_plan(&items, &index, &q, Method::Trash);
+    assert!(matches!(plan, Err(CoreError::PathChanged(_))), "{plan:?}");
+}
+
+#[test]
+fn p5_sec_10_a_plan_from_a_shell_follows_no_link_on_the_way_to_an_item() {
+    // `dir` swapped for a link once the item's path was resolved, before the
+    // plan reads it: the plan never takes the identity of what is there.
+    let env = TestEnv::new();
+    let (root, index) = saved(&env);
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    let dir = root.join("dir");
+    fs::create_dir_all(dir.join("fresh")).unwrap();
+    fs::write(dir.join("fresh/f"), b"f").unwrap();
+    fs::write(dir.join("f"), b"f").unwrap();
+    let elsewhere = env.tmp_dir().canonicalize().unwrap().join("elsewhere");
+    fs::create_dir_all(elsewhere.join("fresh")).unwrap();
+    fs::write(elsewhere.join("fresh/f"), b"other").unwrap();
+    // Another hard link of the planned file at the same name.
+    fs::hard_link(dir.join("f"), elsewhere.join("f")).unwrap();
+    fs::rename(&dir, dir.with_extension("away")).unwrap();
+    symlink(&elsewhere, &dir).unwrap();
+    for name in ["fresh", "f", "fresh/f"] {
+        for method in [Method::Trash, Method::Permanent] {
+            match clean_plan(&[item(dir.join(name))], &index, &q, method) {
+                Err(CoreError::PathChanged(message)) => {
+                    assert!(message.contains("a symbolic link"), "{message}");
+                }
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+    }
+    // The link itself is an item as before: refused, as a link.
+    let plan = clean_plan(&[item(dir)], &index, &q, Method::Trash).unwrap();
+    assert_eq!(plan.plan.items[0].reason, Some("symlink"));
+}
+
+#[test]
+fn p5_sec_10_a_plan_from_a_shell_measures_the_items_it_read() {
+    // Once the plan has read its items, the directory of both is swapped for
+    // a link to somewhere else, with far larger ones of the same names.
+    let env = TestEnv::new();
+    let (root, index) = saved(&env);
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    let dir = root.join("dir");
+    let elsewhere = env.tmp_dir().canonicalize().unwrap().join("elsewhere");
+    for (at, bytes) in [(&dir, 3000), (&elsewhere, 777_777)] {
+        fs::create_dir_all(at.join("fresh")).unwrap();
+        fs::write(at.join("fresh/f"), vec![1u8; bytes]).unwrap();
+        fs::write(at.join("f"), vec![1u8; bytes]).unwrap();
+    }
+    let items = [item(dir.join("fresh")), item(dir.join("f"))];
+    let expected = [
+        blocks(&dir.join("fresh")) + blocks(&dir.join("fresh/f")),
+        blocks(&dir.join("f")),
+    ];
+    let swap = {
+        let (dir, elsewhere) = (dir.clone(), elsewhere.clone());
+        move || {
+            fs::rename(&dir, dir.with_extension("away")).unwrap();
+            symlink(&elsewhere, &dir).unwrap();
+        }
+    };
+    AFTER_READ.with(|hook| *hook.borrow_mut() = Some(Box::new(swap)));
+    let plan = clean_plan(&items, &index, &q, Method::Trash).unwrap();
+    let measured: Vec<u64> = plan.plan.items.iter().map(|i| i.allocated_bytes).collect();
+    assert_eq!(measured, expected, "{:?}", plan.plan);
+}
+
+#[test]
+fn p5_sec_10_a_directory_replaced_after_a_plan_from_a_shell_read_it_fails_the_plan() {
+    let env = TestEnv::new();
+    let (root, index) = saved(&env);
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    let fresh = root.join("fresh");
+    fs::create_dir(&fresh).unwrap();
+    let replace = {
+        let fresh = fresh.clone();
+        move || {
+            fs::rename(&fresh, fresh.with_extension("away")).unwrap();
+            fs::create_dir(&fresh).unwrap();
+        }
+    };
+    AFTER_READ.with(|hook| *hook.borrow_mut() = Some(Box::new(replace)));
+    match clean_plan(&[item(fresh)], &index, &q, Method::Trash) {
+        Err(CoreError::PathChanged(message)) => {
+            assert!(message.contains("while it was being planned"), "{message}");
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "attaches a disk image; DUSCOPE_TEST_PLATFORM=1"]
+fn p5_sec_10_macos_a_plan_finds_a_mount_in_the_item_it_read_not_where_its_path_leads() {
+    let env = TestEnv::new();
+    if std::env::var_os("DUSCOPE_TEST_PLATFORM").is_none_or(|v| v != "1") {
+        eprintln!("skipped: set DUSCOPE_TEST_PLATFORM=1");
+        return;
+    }
+    let (root, index) = saved(&env);
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    // `dir/held`, with a volume mounted under a directory that cannot be
+    // read, so that only the mount table tells of it.
+    let dir = root.join("dir");
+    let mount = dir.join("held/closed/mnt");
+    fs::create_dir_all(&mount).unwrap();
+    fs::write(dir.join("f"), b"f").unwrap();
+    let image = env.tmp_dir().canonicalize().unwrap().join("held.dmg");
+    env.hdiutil(&[
+        &"create",
+        &"-ov",
+        &"-size",
+        &"8m",
+        &"-fs",
+        &"HFS+",
+        &"-volname",
+        &"DUSCOPE",
+        &image,
+    ]);
+    env.hdiutil(&[&"attach", &"-nobrowse", &"-mountpoint", &mount, &image]);
+    let attached = Attached(&env, mount.clone());
+    let closed = dir.join("held/closed");
+    let mode = |at: &Path, bits| fs::set_permissions(at, fs::Permissions::from_mode(bits)).unwrap();
+    mode(&closed, 0o000);
+    // Once the plan has read `f`, `dir` leads to an empty namesake.
+    let elsewhere = env.tmp_dir().canonicalize().unwrap().join("elsewhere");
+    fs::create_dir_all(elsewhere.join("held")).unwrap();
+    let away = dir.with_extension("away");
+    let swap = {
+        let (dir, away) = (dir.clone(), away.clone());
+        move || {
+            fs::rename(&dir, &away).unwrap();
+            symlink(&elsewhere, &dir).unwrap();
+        }
+    };
+    AFTER_READ.with(|hook| *hook.borrow_mut() = Some(Box::new(swap)));
+    let items = [item(dir.join("f")), item(dir.join("held"))];
+    let plan = clean_plan(&items, &index, &q, Method::Trash);
+    // The names as they were: a volume under a renamed one stays busy.
+    fs::remove_file(&dir).unwrap();
+    fs::rename(&away, &dir).unwrap();
+    mode(&closed, 0o755);
+    env.hdiutil(&[&"detach", &mount]);
+    drop(attached);
+    let plan = plan.unwrap();
+    let items = &plan.plan.items;
+    assert_eq!(items[0].action, "trash", "{items:?}");
+    assert_eq!(items[1].reason, Some("mount_point"), "{items:?}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "attaches a disk image; DUSCOPE_TEST_PLATFORM=1"]
+fn p5_sec_10_macos_the_mount_guard_names_the_item_alone_under_a_tool_call() {
+    // The mount point is named where the system says it is now, which may be
+    // outside an MCP client's roots: under a tool call, the item alone is.
+    let env = TestEnv::new();
+    if std::env::var_os("DUSCOPE_TEST_PLATFORM").is_none_or(|v| v != "1") {
+        eprintln!("skipped: set DUSCOPE_TEST_PLATFORM=1");
+        return;
+    }
+    let work = env.tmp_dir().canonicalize().unwrap();
+    let dir = work.join("roots/item");
+    let mount = dir.join("inner/mnt");
+    fs::create_dir_all(&mount).unwrap();
+    let image = work.join("inner.dmg");
+    env.hdiutil(&[
+        &"create",
+        &"-ov",
+        &"-size",
+        &"8m",
+        &"-fs",
+        &"HFS+",
+        &"-volname",
+        &"DUSCOPE",
+        &image,
+    ]);
+    env.hdiutil(&[&"attach", &"-nobrowse", &"-mountpoint", &mount, &image]);
+    let attached = Attached(&env, mount.clone());
+    let meta = fs::symlink_metadata(&dir).unwrap();
+    let ident = (meta.dev(), meta.ino());
+    let at_a_shell = no_mount_in(&dir, ident).unwrap_err();
+    let in_a_call = crate::live::checked(|| no_mount_in(&dir, ident)).unwrap_err();
+    env.hdiutil(&[&"detach", &mount]);
+    drop(attached);
+    assert_eq!(
+        at_a_shell.hint.as_deref(),
+        Some(
+            format!(
+                "Run umount {} first, then duscope clean again",
+                mount.display()
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(
+        (in_a_call.code, in_a_call.message.as_str()),
+        (
+            "refused_path",
+            format!(
+                "a volume is mounted at {} or in it, and a move to the Trash would take it \
+                 along, so it was not moved",
+                dir.display()
+            )
+            .as_str()
+        )
+    );
+    assert_eq!(
+        in_a_call.hint.as_deref(),
+        Some(
+            format!(
+                "Run umount on the volume mounted in {} first, then duscope clean again",
+                dir.display()
+            )
+            .as_str()
+        )
+    );
 }

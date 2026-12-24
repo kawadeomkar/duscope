@@ -190,6 +190,18 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
     }
 }
 
+/// Whether the item the plan's `error` is about was named by its path: the
+/// message begins with the item's path, and no item with a handle has a path
+/// it could begin with.
+fn named_by_path(items: &[CleanItem], error: &CoreError) -> bool {
+    let message = error.to_string();
+    let mut named = items
+        .iter()
+        .filter(|item| message.starts_with(&format!("{} ", item.path.display())))
+        .peekable();
+    named.peek().is_some() && named.all(|item| item.handle.is_none())
+}
+
 /// The plan of `items` against `index`. Under an MCP tool call it stops
 /// with the call (cancelled, past its deadline, its client gone), whose
 /// answer no longer waits for it, and nothing moves.
@@ -207,6 +219,14 @@ fn planned(
                  moved or deleted"
             );
             Err(stopped_failure(method))
+        }
+        // Named by its path, an item has no handle to renew. In a race, its
+        // path is right by now and the same command plans it; where a file
+        // stands in a directory's place nothing is under it, and only what is
+        // there can be planned.
+        Err(error @ CoreError::PathChanged(_)) if named_by_path(items, &error) => {
+            let hint = "Check the path, then run duscope clean on what is there now";
+            Err(core_failure(error).hint(hint))
         }
         plan => plan.map_err(core_failure),
     }

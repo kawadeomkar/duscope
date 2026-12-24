@@ -18,21 +18,6 @@
 # by id only; "the tree" is the scanned tree, anyone's; "a saved scan" is an
 # index file, which may come from anyone when --trust names it.
 
-## crates/duscope-core/src/clean.rs
-
-read_item: fs::symlink_metadata, fs::metadata
-  From a shell, each item clean names (a person's path, or the path a handle
-  that verified names): an lstat, so the entry itself and never what a link
-  leads to, whose (dev, ino) must match the handle's; and the directories above
-  it, to find an item inside another the plan moves: a stat of each, as the
-  path resolves. For an MCP tool call (duscope_delete, an agent's item only
-  within --roots) neither runs: the item and each directory above it are read
-  through descriptors (crate::live::stat_in_dir, crate::live::stat, no link
-  followed in any component), a directory is held open from the directory it
-  was read in (CheckedDir::hold), and the plan judges the item by that read
-  alone: its device against that directory's, the volume by fstatvfs of the
-  descriptors (P5-SEC-07). Reads no contents and changes nothing.
-
 ## crates/duscope-core/src/config.rs
 
 load: fs::read_to_string
@@ -164,11 +149,12 @@ holds_file: .symlink_metadata()
   followed in any component (P5-SEC-07).
 stat_in_dir: fs::symlink_metadata
   `/` alone, which has no directory to read it from and no link can stand in
-  for, when an MCP tool call reads it (an agent's path, within --roots; and
-  clean.rs read_item's): an lstat. Every other path is read through
-  descriptors, each directory on the way opened O_NOFOLLOW from the one above
-  it and kept for the call's later reads within its bound; no read opens a
-  directory whose path is longer than 4,096 bytes (P5-SEC-07). Metadata only.
+  for, when an MCP tool call reads it (an agent's path, within --roots) or
+  clean.rs read_item does (a person's item, or a directory above it): an lstat.
+  Every other path is read through descriptors, each directory on the way
+  opened O_NOFOLLOW from the one above it and kept for the call's or the plan's
+  later reads within its bound; no read opens a directory whose path is longer
+  than 4,096 bytes (P5-SEC-07, P5-SEC-10). Metadata only.
 
 ## crates/duscope-core/src/query/explain.rs
 
@@ -328,7 +314,16 @@ getattrlist: libc::getattrlist
 getattrlistat: libc::getattrlistat
   The macOS walk's read of one entry by name in its directory's descriptor
   (stat.rs entry_at: an entry the bulk read leaves to it, a mount point among
-  them), not following a final link. Metadata only.
+  them), not following a final link; and clean's, of the id of the link it moves
+  to the Trash, by name in its directory's descriptor (trash.rs entry_id).
+  Metadata only.
+path_by_id: fsgetpath
+  The path the system gives now for an id on a volume, each read through a
+  descriptor duscope holds, never a client's: clean's move to the Trash asks it
+  where the planned entry is, before the move and after it, and whether the
+  entry's directory is still there when /.vol does not name it (trash.rs
+  move_held, dir_by_id); and for the path of a directory open on a descriptor
+  that is past MAXPATHLEN (volume.rs fd_path). Nothing opened or changed.
 pathconf: libc::pathconf
   The mount point statfs names for a volume: whether the volume compares
   names with case (_PC_CASE_SENSITIVE). Nothing read or changed.
@@ -336,6 +331,11 @@ statfs: libc::statfs
   The volume holding a path (volume.rs of): the walk's root and each volume
   it enters, and in a test run an item for the Trash; its size, free bytes,
   mount point and flags. Nothing read or changed.
+writable: libc::faccessat
+  faccessat(2) with W_OK of `.` in the directory of an item clean moves to the
+  Trash, held open and reached from `/` without following a link: whether the
+  move can be made, so that a directory that refuses it is named as the reason.
+  Nothing read or changed.
 
 ## crates/duscope-walk/src/platform/macos/fsevents.rs
 
@@ -366,17 +366,54 @@ refuses_link: libc::open
   path with that flag (ELOOP); a descriptor it returns instead is closed
   unread. Nothing is read.
 
+nofollow_prefix: fs::symlink_metadata
+  `/.nofollow/` and `/`, fixed paths, lstat'ed once per process to learn whether
+  the system has the first (macOS 15.2), which makes the lookup of what follows
+  it follow no link. Nothing is read.
+
 ## crates/duscope-walk/src/platform/macos/trash.rs
 
-move_item: .trashItemAtURL_resultingItemURL_error(..)
+followed: fs::metadata
+  clean's move to the Trash, before it: a stat, following links, of the folder
+  that holds the Trash NSFileManager names for the item, to tell the account's
+  own Trash (.Trash in the home the user database records) from a provider's,
+  and of a home whose own entry is a symbolic link, for the folder it leads to.
+  Metadata only.
+foundation_trash_for: .URLForDirectory_inDomain_appropriateForURL_create_error(..)
+  clean's move to the Trash, before it: NSFileManager is asked which Trash it
+  would put the item in, by the item's name in the directory named by its id
+  (/.vol/<device>/<inode>, held open; the item already compared with the plan's
+  (dev, ino) through it). create:NO: nothing is made or moved. An item a file
+  provider keeps (iCloud) is then left in place, and the item is looked at
+  again through the held directory first.
+holds_trash: fs::metadata
+  clean's move to the Trash, before it, for an item on the home's volume that
+  NSFileManager names no Trash for: a stat, following links, of .Trash in the
+  home the user database records for the account, to learn whether it is a
+  folder; where it is not, the system names no Trash for any item there, a
+  provider's too. Metadata only: nothing in it is listed.
+ident: fs::symlink_metadata
+  clean's move to the Trash: an lstat of the path that names the item's
+  directory by its device and inode (/.vol/<device>/<inode>, whose directory is
+  held open), and of the item's name in it, each compared with what was read
+  through descriptors, the plan's (dev, ino) for the item; and of what
+  NSFileManager says it put in the Trash, when the system does not name the
+  planned entry by that path. Metadata only.
+read_home: fs::symlink_metadata
+  clean's move to the Trash, before it: an lstat of the home the user database
+  records for the account, its last component, to learn whether that entry is
+  a symbolic link, through which the system tells no provider's folder apart,
+  and the device it is on. Metadata only: nothing in the home is looked at.
+trash_item: .trashItemAtURL_resultingItemURL_error(..)
   clean's move to the Trash (a person's paths or handles, an agent's through
-  duscope_delete within --roots): NSFileManager moves the entry by its path,
-  as a file URL, into the account's Trash. trash checks first that the path is
-  UTF-8 (an NSString changes one that is not), that its directory is writable,
-  and by an lstat that the entry is still the one the plan saw.
-trash: fs::symlink_metadata
-  An item clean moves to the Trash: an lstat just before NSFileManager's move,
-  which goes by path, its (dev, ino) compared with the plan's.
+  duscope_delete within --roots): NSFileManager moves the entry of its name in
+  the directory named by its id, never by its path, into its volume's Trash.
+  trash opens that directory from `/` without following a link and checks first
+  that the path is UTF-8 (an NSString changes one that is not), that the
+  directory is writable (faccessat) and, through its descriptor, that the entry
+  is still the one the plan saw; move_held checks after that it is what moved,
+  by its id (fsgetpath), and answers a failure, moving nothing back, when it
+  cannot show that.
 
 ## crates/duscope-walk/src/platform/macos/volume.rs
 
@@ -396,9 +433,9 @@ open_to_write_no_wait: OpenOptions::new
   neither O_CREAT nor O_TRUNC, whose descriptor decides what is written, as on
   Linux and macOS.
 other_device: fs::metadata
-  The directory above an item clean plans from a shell (a person's item): a
-  stat for its device. For an MCP tool call the plan reads that device through
-  the directory's descriptor (CheckedDir::mount_point), nothing by path.
+  duscope_walk::is_mount_point's look at the directory above a path, for its
+  device: no verb calls it. clean's plan reads that device through the
+  directory's descriptor (CheckedDir::mount_point), nothing by path.
 raw_disk: fs::read_dir, fs::symlink_metadata
   The -o file, when its open reached a character device (macOS): the names in
   /dev, where only the kernel or root makes them, and an lstat of each raw
@@ -436,9 +473,9 @@ lstat_at: libc::fstatat
   plan saw (unlink.rs stat_at on macOS, and on Linux without statx), and the
   same check of each file scans --prune removes; CheckedDir::stat and
   CheckedDir::hold's read of a root that is not a directory, for an MCP tool
-  call (on macOS, and on Linux without statx); the Linux Trash's look for a
-  name before a plain rename (DEV-181); scans --check's sweep. Metadata only:
-  nothing opened.
+  call and for clean's plan (on macOS, and on Linux without statx); the Linux
+  Trash's look for a name before a plain rename (DEV-181); scans --check's
+  sweep. Metadata only: nothing opened.
 open_with: libc::openat
   Every directory the walk reads (the tree), opened O_DIRECTORY|O_NOFOLLOW
   relative to its parent's descriptor; the staleness sweep of a scan that
@@ -464,16 +501,14 @@ read_regular: .metadata(), OpenOptions::new, fs::metadata, fs::symlink_metadata
   through the descriptor; read to the cap and no further. A FIFO or a device
   is refused unopened.
 statvfs: libc::statvfs
-  statvfs(3) of a path: the volume holding an item clean plans, refused when
-  it is mounted read-only, and on Linux each volume the walk meets, for its
-  size and free bytes. Nothing read or changed.
-writable: libc::access
-  access(2) with W_OK of a directory: on macOS the directory holding an item
-  the Trash would move out of, on Linux the `files` and `info` of a volume's
-  Trash that an lstat showed is this user's directory, to tell whether the
-  move can be made. Follows links, as a move by path does; it decides only whether to
-  try, and the move still checks the entry itself (trash.rs, unlink.rs).
+  statvfs(3) of a path: on Linux each volume the walk meets, for its size and
+  free bytes, and duscope_walk::read_only_volume's, which no verb calls.
   Nothing read or changed.
+writable: libc::access
+  Linux: access(2) with W_OK of the `files` and `info` of a volume's Trash that
+  an lstat showed is this user's directory, to tell whether the move can be
+  made. Follows links; it decides only whether to try, and the move still checks
+  the entry itself (unlink.rs). Nothing read or changed.
 
 ## crates/duscope-walk/src/platform/posix/output.rs
 

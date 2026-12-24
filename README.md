@@ -384,7 +384,12 @@ On macOS:
   **Time Machine's local snapshots** hold what a deletion frees until they go
   ([limits](docs/limits.md#snapshots)).
 - **The Trash** is the Finder's, on the item's volume (CLEANING UP in `duscope
-  man`).
+  man`). Items on FAT32, exFAT and UDF volumes stay where they are
+  ([limits](docs/limits.md#the-trash-takes-an-item-by-its-folders-id-macos)), and
+  so do items iCloud keeps in sync (iCloud Drive, and Desktop and Documents in
+  iCloud), which Finder moves to iCloud's own Trash; another provider's stay
+  where macOS names that provider's own Trash for them
+  ([limits](docs/limits.md#items-icloud-keeps-in-sync-stay-where-they-are-macos)).
 
 On Linux:
 

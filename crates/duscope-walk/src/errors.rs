@@ -38,14 +38,14 @@ pub enum WalkError {
     TooManyDirectories,
 }
 
-/// Why an item was not moved to the Trash. Nothing was removed, and the
-/// item was not moved.
+/// Why an item was not moved to the Trash. Nothing was removed; each variant
+/// says whether anything was moved.
 #[derive(Debug, thiserror::Error)]
 pub enum TrashError {
     /// The item is not what the plan saw: gone, another device and inode,
-    /// or, on Linux, a directory on the way to it replaced by a symbolic
-    /// link or a file. Nothing was moved, or what was moved in its place has
-    /// been moved back.
+    /// or a directory on the way to it replaced by a symbolic link or a file.
+    /// Nothing was moved, or, on Linux, what was moved in its place has been
+    /// moved back.
     #[error("{} is not what the plan saw: it has gone or been replaced", path.display())]
     Changed {
         /// The item's path, or one on the way to it.
@@ -53,13 +53,30 @@ pub enum TrashError {
     },
     /// The item's volume has no Trash this platform can move it into (a
     /// network mount, a read-only volume, some removable media), or the
-    /// system refused the move.
+    /// system refused the move. Nothing was moved.
     #[error("{0}")]
     Unavailable(String),
-    /// The item could not be read or moved. On Linux, rarely, an entry that
-    /// took the item's place while it was being moved went to the Trash in
-    /// its stead and could not be moved back, or what was moved could not
-    /// be checked after the move, as the message says.
+    /// On macOS, the item's volume cannot name its folder by its id (FAT32,
+    /// exFAT, UDF), so duscope does not move it to the Trash: by its path
+    /// another item could be moved in its place. Or a file provider keeps the
+    /// item (the system gives it the provider's own Trash, iCloud's, or none
+    /// on the home's volume, as for a provider's own folder such as
+    /// `~/Desktop` in iCloud), and duscope's move would take it out of the
+    /// provider's folder; or the account's home, which tells such an item
+    /// apart, cannot be found, is a symbolic link, or holds no `.Trash`. The
+    /// system's file manager, which moves by path, still can where the volume
+    /// has a Trash, and moves a provider's item to the provider's own.
+    /// Nothing was moved. For a
+    /// volume, answered before the item is compared with what the plan saw,
+    /// so for one that has changed too; for a provider, once the item is shown
+    /// to be the planned one.
+    #[error("{0}")]
+    ByPathOnly(String),
+    /// The item could not be read or moved. Rarely, an entry that took the
+    /// item's place while it was being moved went to the Trash in its stead,
+    /// as the message says: on Linux it is moved back, and on macOS it stays
+    /// in the Trash. Where it stays, or cannot be moved back, the message says
+    /// to look in the Trash and names no path there.
     #[error("{0}")]
     Failed(String),
 }

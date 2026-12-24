@@ -48,7 +48,7 @@
 //! (`--yes`, the prompt) is the binary's to decide, which calls
 //! [`clean_execute`] only then.
 //!
-//! A mount point is what [`duscope_walk::is_mount_point`] says is one. On
+//! A mount point is what [`CheckedDir::mount_point`] says is one. On
 //! Linux that is a directory on another device than its parent, or the
 //! root of a mount (a file bind mount too), and a file on another device
 //! than its directory only where the system cannot tell whether it is a
@@ -77,9 +77,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
-use std::fs::Metadata;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -93,7 +91,7 @@ use crate::CoreError;
 use crate::envelope::{CleanPlan, ErrorObject, Explain, PlanItem, name_fields, path_fields};
 use crate::index::Index;
 use crate::index::writer::{AUTOMOUNT, EXCLUDED, EXCLUDED_CACHE, FIRMLINK};
-use crate::live::Unread;
+use crate::live::{InDir, Unread};
 use crate::query::{ExplainQuery, TreeView, explain, explain_stat, kind_name};
 
 /// An item to plan: its path, absolute, with every symbolic link above its
@@ -318,6 +316,17 @@ pub fn clean_plan_until(
     method: Method,
     stop: &Arc<AtomicBool>,
 ) -> Result<Plan, CoreError> {
+    crate::live::descent(|| planned(items, index, q, method, stop))
+}
+
+/// [`clean_plan_until`], in one descent.
+fn planned(
+    items: &[CleanItem],
+    index: &Index,
+    q: &ExplainQuery<'_>,
+    method: Method,
+    stop: &Arc<AtomicBool>,
+) -> Result<Plan, CoreError> {
     // A read cut short by the stop (an MCP tool call's, crate::live::checked_until)
     // fails as the plan stopped, not as an entry that cannot be read.
     let stopped = |e| {
@@ -329,7 +338,7 @@ pub fn clean_plan_until(
     };
     let founds = items
         .iter()
-        .map(read_item)
+        .map(|item| read_item(item, method))
         .collect::<Result<Vec<_>, _>>()
         .map_err(stopped)?;
     overlap(items, &founds)?;
@@ -413,128 +422,61 @@ struct Found {
     /// item's facts where the scan has none, and what its rows are
     /// compared with.
     stat: EntryStat,
-    /// Whether it is a mount point, and on a read-only volume.
-    volume: Volume,
+    /// Whether it is a mount point ([`CheckedDir::mount_point`]).
+    mount_point: bool,
+    /// For the Trash, whether it is a directory with a mount point in it, or
+    /// one whose mounts the system cannot tell
+    /// ([`CheckedDir::mount_point_under`]).
+    holds_mount: bool,
+    /// Whether its volume is mounted read-only ([`HeldRoot::read_only`],
+    /// [`CheckedDir::read_only`]).
+    read_only: bool,
     /// The device and inode of each directory above it, nearest first,
     /// where they can be read: what tells an item inside another.
     above: Vec<(u64, u64)>,
-    /// For an MCP tool call, a directory held open through descriptors: the
-    /// root of the walk that measures it.
+    /// For an MCP tool call, a directory held open since it was read: the
+    /// root of the walk that measures it. From a shell, [`hold`] opens it
+    /// just before.
     held: Option<Arc<HeldRoot>>,
-}
-
-/// How [`refusal`] tells whether an item is a mount point and on a
-/// read-only volume.
-enum Volume {
-    /// From a shell: by its path, as read (`meta`), when it is asked.
-    ByPath(Metadata),
-    /// For an MCP tool call: read through descriptors when the item was.
-    Read {
-        /// Whether it is a mount point ([`CheckedDir::mount_point`]).
-        mount_point: bool,
-        /// Whether its volume is mounted read-only
-        /// ([`HeldRoot::read_only`], [`CheckedDir::read_only`]).
-        read_only: bool,
-    },
 }
 
 /// Reads `item` for its plan, and checks it against its handle's device and
 /// inode: the one read of an item the plan makes before it measures it.
-/// From a shell, by path. For an MCP tool call
-/// ([`crate::live::checked`]), through descriptors, every directory on the
-/// way opened without following a link ([`crate::live::stat_in_dir`]), and
-/// nothing of the item read by path after: a directory is held open
-/// ([`crate::live::hold_in`], within the call's share of the descriptor
-/// limit) from the directory the entry was read in, so that the walk that
-/// measures it reads the directory checked, whatever its path leads to by
-/// then (P5-SEC-07), and a hold that fails other than by the item's being
-/// replaced fails the plan with its cause ([`CoreError::PlanHold`]); whether it is a mount point is read
-/// through that directory's descriptor, whether its volume is read-only
-/// through the held directory's or that one's (`fstatvfs`), and each
-/// directory above it through the call's descent. The item is judged by
-/// that read alone.
-fn read_item(item: &CleanItem) -> Result<Found, CoreError> {
-    let gone = || CoreError::ScanNotFound(format!("{} does not exist", item.path.display()));
-    let replaced = || {
-        CoreError::PathChanged(format!(
-            "{} is not the entry its handle names: it has been replaced since explain read it",
-            item.path.display()
-        ))
-    };
-    let above = item.path.ancestors().skip(1);
-    if !crate::live::is_checked() {
-        let meta = std::fs::symlink_metadata(&item.path).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                gone()
-            } else {
-                CoreError::ScanNotFound(format!("cannot stat {}: {e}", item.path.display()))
-            }
-        })?;
-        if item
-            .handle
-            .is_some_and(|signed| signed != (meta.dev(), meta.ino()))
-        {
-            return Err(replaced());
-        }
-        after_read();
-        return Ok(Found {
-            stat: EntryStat::from_metadata(&meta),
-            volume: Volume::ByPath(meta),
-            above: above
-                .filter_map(|dir| std::fs::metadata(dir).ok())
-                .map(|meta| (meta.dev(), meta.ino()))
-                .collect(),
-            held: None,
-        });
-    }
-    let (stat, dir) = match crate::live::stat_in_dir(&item.path) {
-        Ok(Some(found)) => found,
-        Ok(None) => return Err(gone()),
-        Err(Unread::Changed { at }) => {
-            return Err(CoreError::PathChanged(format!(
-                "{} is no longer the path it was: a symbolic link or a file stands in the \
-                 place of {}, a directory",
-                item.path.display(),
-                at.display()
-            )));
-        }
-        Err(Unread::Io { source, .. }) => {
-            return Err(CoreError::ScanNotFound(format!(
-                "cannot stat {}: {source}",
-                item.path.display()
-            )));
-        }
-    };
+/// Through descriptors, for every caller: every directory on the way opened
+/// without following a link ([`crate::live::stat_in_dir`]), so a directory
+/// swapped for a link since the path was resolved fails the plan
+/// ([`CoreError::PathChanged`]) and never puts what the link leads to in it
+/// (P5-SEC-10). Nothing of the item is read by path after: whether it is a
+/// mount point is read through its directory's descriptor, whether one lies
+/// in it from that directory's path as the system gives it now, whether its
+/// volume is read-only by `fstatvfs`, and each directory above it through
+/// the plan's descent. The item is judged by that read alone.
+///
+/// For an MCP tool call ([`crate::live::checked`]) a directory is held open
+/// as well ([`crate::live::hold_in`], within the call's share of the
+/// descriptor limit) from the directory the entry was read in, so that the
+/// walk that measures it reads the directory checked, whatever its path
+/// leads to by then (P5-SEC-07). A plan from a shell, which may name any
+/// number of them, holds each only while it measures it ([`hold`]).
+fn read_item(item: &CleanItem, method: Method) -> Result<Found, CoreError> {
+    let (stat, dir) = read_entry(item)?;
     if item.handle.is_some_and(|signed| signed != stat.ident()) {
-        return Err(replaced());
+        return Err(replaced(item));
     }
     // `/` has no directory: it is refused as the root, and never held.
     let in_dir = dir.as_deref().zip(item.path.file_name());
     let held = match in_dir {
-        Some((dir, name)) if stat.kind == Kind::Dir => {
-            // Gone, no longer a directory or another one: replaced. Any
-            // other failure says why.
-            let unheld = |source: std::io::Error| {
-                if source.kind() == std::io::ErrorKind::NotFound {
-                    replaced()
-                } else {
-                    CoreError::PlanHold {
-                        path: item.path.display().to_string(),
-                        source,
-                    }
-                }
-            };
-            let held = crate::live::hold_in(dir, name).map_err(unheld)?;
-            match held.stat() {
-                Ok(now) if held.is_dir() && now.ident() == stat.ident() => Some(held),
-                Ok(_) => return Err(replaced()),
-                Err(source) => return Err(unheld(source)),
-            }
+        Some((dir, name)) if stat.kind == Kind::Dir && crate::live::is_checked() => {
+            Some(hold_as(item, &stat, dir, name)?)
         }
-        None if stat.kind == Kind::Dir => return Err(replaced()),
+        // A path that ends in no name, which is not a plan's.
+        None if item.path.parent().is_some() => return Err(replaced(item)),
         _ => None,
     };
     let mount_point = in_dir.is_some_and(|(dir, name)| dir.mount_point(name, &stat));
+    let holds_mount = method == Method::Trash
+        && stat.kind == Kind::Dir
+        && in_dir.is_some_and(|(dir, name)| !matches!(dir.mount_point_under(name), Ok(None)));
     let read_only = match (&held, in_dir) {
         (Some(held), _) => held.read_only(),
         (None, Some((dir, _))) => dir.read_only(),
@@ -543,16 +485,101 @@ fn read_item(item: &CleanItem) -> Result<Found, CoreError> {
     after_read();
     Ok(Found {
         stat,
-        volume: Volume::Read {
-            mount_point,
-            read_only: read_only.unwrap_or(false),
-        },
-        above: above
+        mount_point,
+        holds_mount,
+        read_only: read_only.unwrap_or(false),
+        above: item
+            .path
+            .ancestors()
+            .skip(1)
             .filter_map(|dir| crate::live::stat(dir).ok().flatten())
             .map(|stat| stat.ident())
             .collect(),
         held,
     })
+}
+
+/// The entry at `item`'s path, and the directory holding it, with no link
+/// followed on the way.
+fn read_entry(item: &CleanItem) -> Result<InDir, CoreError> {
+    match crate::live::stat_in_dir(&item.path) {
+        Ok(Some(found)) => Ok(found),
+        Ok(None) => Err(CoreError::ScanNotFound(format!(
+            "{} does not exist",
+            item.path.display()
+        ))),
+        Err(Unread::Changed { at }) => Err(CoreError::PathChanged(format!(
+            "{} is no longer the path it was: a symbolic link or a file stands in the place of \
+             {}, a directory",
+            item.path.display(),
+            at.display()
+        ))),
+        Err(Unread::Io { source, .. }) => Err(CoreError::ScanNotFound(format!(
+            "cannot stat {}: {source}",
+            item.path.display()
+        ))),
+    }
+}
+
+/// The plan's error for `item`, replaced since its handle was made, or since
+/// the plan read it.
+fn replaced(item: &CleanItem) -> CoreError {
+    CoreError::PathChanged(if item.handle.is_some() {
+        format!(
+            "{} is not the entry its handle names: it has been replaced since explain read it",
+            item.path.display()
+        )
+    } else {
+        format!(
+            "{} was replaced while it was being planned",
+            item.path.display()
+        )
+    })
+}
+
+/// `name` in `dir`, the directory `item` names, held open while it is still
+/// the entry read as `stat`. One gone, no longer a directory or another one
+/// was replaced; any other failure says why ([`CoreError::PlanHold`]).
+fn hold_as(
+    item: &CleanItem,
+    stat: &EntryStat,
+    dir: &CheckedDir,
+    name: &OsStr,
+) -> Result<Arc<HeldRoot>, CoreError> {
+    let unheld = |source: std::io::Error| {
+        if source.kind() == std::io::ErrorKind::NotFound {
+            replaced(item)
+        } else {
+            CoreError::PlanHold {
+                path: item.path.display().to_string(),
+                source,
+            }
+        }
+    };
+    let held = crate::live::hold_in(dir, name).map_err(unheld)?;
+    match held.stat() {
+        Ok(now) if held.is_dir() && now.ident() == stat.ident() => Ok(held),
+        Ok(_) => Err(replaced(item)),
+        Err(source) => Err(unheld(source)),
+    }
+}
+
+/// The directory `item` names, found as `found`, to walk it: held since it
+/// was read, or from a shell held now, through descriptors as it was read.
+/// `None` for one this process may not read, which has no figure.
+fn hold(item: &CleanItem, found: &Found) -> Result<Option<Arc<HeldRoot>>, CoreError> {
+    if let Some(held) = &found.held {
+        return Ok(Some(Arc::clone(held)));
+    }
+    let (_, dir) = read_entry(item)?;
+    let Some((dir, name)) = dir.as_deref().zip(item.path.file_name()) else {
+        return Err(replaced(item));
+    };
+    match hold_as(item, &found.stat, dir, name) {
+        Ok(held) => Ok(Some(held)),
+        Err(CoreError::PlanHold { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// What a test does to the tree once the plan has read an item, before it
@@ -578,19 +605,19 @@ fn judged(
     method: Method,
     stop: &Arc<AtomicBool>,
 ) -> Result<(Option<&'static str>, Priced, Option<Walked>), CoreError> {
-    let held = found.held.as_ref();
-    let reason = refusal(&item.path, found, index, id, under_root, method);
+    let reason = refusal(&item.path, found, index, id, under_root);
+    let is_dir = found.stat.kind == Kind::Dir;
     let (from, walk) = match id {
         // Made since the scan: a directory with what is under it, not its
         // inode alone.
-        None => (
+        None if under_root && is_dir => (
             Priced::Unscanned,
-            (under_root && found.stat.kind == Kind::Dir)
-                .then(|| walked(&item.path, &HashSet::new(), stop, held)),
+            Some(measured(item, found, &HashSet::new(), stop)?),
         ),
+        None => (Priced::Unscanned, None),
         // A refused item moves nothing: the scan's figures stand.
         Some(_) if reason.is_some() => (Priced::Scan, None),
-        Some(id) => compared(index, id, &item.path, found, stop)?,
+        Some(id) => compared(index, id, item, found, stop)?,
     };
     // A mount the walk met under it, which the mount table missed: by
     // another spelling of its path, say. Refused as one the table lists,
@@ -619,7 +646,7 @@ fn add_unentered(planned: &mut [PlanItem], unentered: &[u64]) {
     }
 }
 
-/// Whether the indexed entry `id`, found at `path` as `found`, is still
+/// Whether the indexed entry `id`, found at `item`'s path as `found`, is still
 /// what the scan saw, and the walk that prices it where the scan's figures
 /// do not cover it. A file (any entry not a directory) is compared with its
 /// row: its kind, modification and change times, apparent and allocated
@@ -634,15 +661,17 @@ fn add_unentered(planned: &mut [PlanItem], unentered: &[u64]) {
 fn compared(
     index: &Index,
     id: u32,
-    path: &Path,
+    item: &CleanItem,
     found: &Found,
     stop: &Arc<AtomicBool>,
 ) -> Result<(Priced, Option<Walked>), CoreError> {
-    let (stat, held) = (&found.stat, found.held.as_ref());
+    let stat = &found.stat;
     let is_dir = stat.kind == Kind::Dir;
     let node = index.node(id);
     if node.is_dir() != is_dir {
-        let walk = is_dir.then(|| walked(path, &HashSet::new(), stop, held));
+        let walk = is_dir
+            .then(|| measured(item, found, &HashSet::new(), stop))
+            .transpose()?;
         return Ok((Priced::Changed, walk));
     }
     if !node.is_dir() {
@@ -664,12 +693,12 @@ fn compared(
     if !index.entered(id) {
         return Ok((
             Priced::Unscanned,
-            Some(walked(path, &HashSet::new(), stop, held)),
+            Some(measured(item, found, &HashSet::new(), stop)?),
         ));
     }
     let skipped = unentered(index, id, node.last_id)?;
     let below: HashSet<Vec<u8>> = skipped.iter().map(|dir| dir.below.clone()).collect();
-    let walk = walked(path, &below, stop, held);
+    let walk = measured(item, found, &below, stop)?;
     if walk.tally != rows(index, id, node.last_id, &skipped)? {
         Ok((Priced::Changed, Some(walk)))
     } else if walk.failed || walk.unentered > 0 {
@@ -947,7 +976,7 @@ fn leading(unentered: &HashSet<Vec<u8>>) -> HashSet<&[u8]> {
 }
 
 /// The options of [`walked`]'s walk: one volume, clones not read, stopped by
-/// `stop`, reading `held` where an MCP tool call held the item open.
+/// `stop`, reading `held`, the item held open.
 fn walk_options(stop: &Arc<AtomicBool>, held: Option<&Arc<HeldRoot>>) -> WalkOptions {
     WalkOptions {
         one_file_system: true,
@@ -958,13 +987,47 @@ fn walk_options(stop: &Arc<AtomicBool>, held: Option<&Arc<HeldRoot>>) -> WalkOpt
     }
 }
 
+/// Walks the directory `item` names, found as `found`, held open for it
+/// ([`hold`]), as [`walked`] does. One this process may not read fails as a
+/// walk that reads the directory and nothing in it.
+fn measured(
+    item: &CleanItem,
+    found: &Found,
+    unentered: &HashSet<Vec<u8>>,
+    stop: &Arc<AtomicBool>,
+) -> Result<Walked, CoreError> {
+    if let Some(held) = hold(item, found)? {
+        return Ok(walked(&item.path, unentered, stop, Some(&held)));
+    }
+    let stat = &found.stat;
+    let allocated = stat.blocks.saturating_mul(512);
+    let mut tally = Tally {
+        dirs: 1,
+        apparent: stat.size,
+        allocated,
+        max_mtime_ns: stat.mtime_ns,
+        max_ctime_ns: stat.ctime_ns,
+        ..Tally::new()
+    };
+    tally.add_ctime(stat.ctime_ns);
+    Ok(Walked {
+        allocated,
+        unentered: 0,
+        tally,
+        failed: true,
+        mount: false,
+        #[cfg(test)]
+        kept_peak: 0,
+    })
+}
+
 /// Walks the directory `path` and what is under it on its volume. The
 /// tally leaves out what lies under each directory named in `unentered`
 /// (paths below `path`, as [`unentered`] gives them); the bytes on disk
 /// count everything. A walk stopped by `stop` has failed, as one that
 /// could not read part of the tree has. A walk of `held`, the directory held
-/// open for an MCP tool call, reads that directory, whatever `path` leads to
-/// by then ([`WalkOptions::held_root`]).
+/// open for it, reads that directory, whatever `path` leads to by then
+/// ([`WalkOptions::held_root`]).
 fn walked(
     path: &Path,
     unentered: &HashSet<Vec<u8>>,
@@ -1088,7 +1151,6 @@ fn refusal(
     index: &Index,
     id: Option<u32>,
     under_root: bool,
-    method: Method,
 ) -> Option<&'static str> {
     if found.stat.kind == Kind::Symlink {
         return Some("symlink");
@@ -1110,27 +1172,16 @@ fn refusal(
     // As the system tells a mount point: on Linux a directory on another
     // device than its parent, or the root of a mount, and not a file whose
     // device alone is another, as overlayfs reports a merged directory's.
-    let mount_point = match &found.volume {
-        Volume::ByPath(meta) => duscope_walk::is_mount_point(path, meta),
-        Volume::Read { mount_point, .. } => *mount_point,
-    };
-    if mount_point || flags & Flags::MOUNT_ROOT.bits() != 0 {
+    if found.mount_point || flags & Flags::MOUNT_ROOT.bits() != 0 {
         return Some("mount_point");
     }
     if path.parent().is_none() || id == Some(0) {
         return Some("root");
     }
-    if method == Method::Trash
-        && found.stat.kind == Kind::Dir
-        && !duscope_walk::mount_point_under(path).is_ok_and(|point| point.is_none())
-    {
+    if found.holds_mount {
         return Some("mount_point");
     }
-    let read_only = match &found.volume {
-        Volume::ByPath(_) => duscope_walk::read_only_volume(path).unwrap_or(false),
-        Volume::Read { read_only, .. } => *read_only,
-    };
-    if read_only {
+    if found.read_only {
         return Some("read_only_volume");
     }
     if !under_root {
@@ -1328,14 +1379,21 @@ pub fn clean_execute(plan: &mut Plan) -> CleanOutcome {
 /// Moves `item` to the Trash when, for a directory, the mount table, read
 /// again, lists no mount point in it (one mounted since the plan would go
 /// with it), and its path still holds `ident`: `duscope-walk` checks that
-/// as it moves the item, through descriptors on Linux.
+/// as it moves the item, through the descriptor of its directory, which it
+/// opens from `/` without following a link.
 fn trash(item: &PlanItem, ident: (u64, u64)) -> Result<(), ErrorObject> {
     let path = Path::new(OsStr::from_bytes(&item.path_bytes));
     if item.kind == "dir" {
-        no_mount_in(path)?;
+        no_mount_in(path, ident)?;
     }
     duscope_walk::move_to_trash(path, ident).map_err(|e| trash_error(&item.path, e))
 }
+
+/// The hint for an item on a volume where Finder moves items to the Trash
+/// and duscope does not, which holds where the volume has no Trash either:
+/// the way that keeps it, before the one that does not.
+const BY_HAND: &str = "Move it to the Trash in Finder, if its volume has one; duscope clean --permanent deletes it \
+     for good";
 
 /// The error object of a move of the item at `path` to the Trash that
 /// failed with `error`.
@@ -1349,16 +1407,53 @@ fn trash_error(path: &str, error: TrashError) -> ErrorObject {
             false,
             "user",
         ),
+        TrashError::ByPathOnly(message) => {
+            error_object("trash_unavailable", message, Some(BY_HAND), false, "user")
+        }
         TrashError::Failed(message) => error_object("io_error", message, None, false, "user"),
     }
 }
 
 /// `refused_path` when the mount table lists a mount point at the
-/// directory `dir` or under it, or cannot be read: a move to the Trash
-/// would take the volume along, mounted in the Trash.
-fn no_mount_in(dir: &Path) -> Result<(), ErrorObject> {
-    match duscope_walk::mount_point_under(dir) {
+/// directory `dir`, the plan's `ident`, or under it, or cannot be read: a
+/// move to the Trash would take the volume along, mounted in the Trash. The
+/// directory is looked for where it is, through the descriptor of the one
+/// holding it ([`CheckedDir::mount_point_under`]): one that is no longer
+/// there, or is reached through a link, is `path_changed`.
+///
+/// The mount point is named by the path the system gives for it now, which
+/// lies wherever the directory has been moved to since. Under an MCP tool
+/// call ([`crate::live::is_checked`]) that may be outside the client's
+/// roots, so the answer names the item alone.
+fn no_mount_in(dir: &Path, ident: (u64, u64)) -> Result<(), ErrorObject> {
+    let gone = || changed(&dir.to_string_lossy());
+    // The plan refuses `/`, the one path without both.
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Err(gone());
+    };
+    let point = match CheckedDir::open(parent) {
+        Ok(holding) if holding.stat(name).is_ok_and(|stat| stat.ident() == ident) => {
+            holding.mount_point_under(name)
+        }
+        Ok(_) | Err(RemoveError::Changed { .. }) => return Err(gone()),
+        Err(e) => Err(std::io::Error::other(e)),
+    };
+    match point {
         Ok(None) => Ok(()),
+        Ok(Some(_)) if crate::live::is_checked() => Err(error_object(
+            "refused_path",
+            format!(
+                "a volume is mounted at {} or in it, and a move to the Trash would take it \
+                 along, so it was not moved",
+                dir.display()
+            ),
+            Some(&format!(
+                "Run umount on the volume mounted in {} first, then duscope clean again",
+                dir.display()
+            )),
+            false,
+            "user",
+        )),
         Ok(Some(point)) => Err(error_object(
             "refused_path",
             format!(

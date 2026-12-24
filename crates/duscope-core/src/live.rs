@@ -54,6 +54,11 @@
 //! past it is not read, and git's lookup fails, so what a call keeps stays
 //! within the bound whatever the tree holds.
 //!
+//! **A plan from a shell.** `clean` reads the items of a plan the same way
+//! whoever asks for it (P5-SEC-10): a plan from a shell or the viewer runs in
+//! a descent of its own, which keeps the directories it opens, within the same
+//! bound, and leaves the rest of what its verbs read of the tree by path.
+//!
 //! **Gone is not changed.** A directory on the way that is not there reads
 //! as nothing there ([`stat`] gives `None`); one where a symbolic link or a
 //! file stands is [`Unread::Changed`].
@@ -82,12 +87,15 @@ pub const MAX_PATH_BYTES: usize = 4096;
 /// stays under it.
 const KEEP_MAX: usize = 4096;
 
-/// The directories a checked call keeps open, each under the hash of its
-/// path ([`prefixes`]) seeded with `seed`, drawn for the call; the
-/// directories it holds to measure them ([`hold_in`]); the most it keeps;
-/// its cancel flag; and the roots it is confined to ([`confine`]), with the
-/// device and inode of each one's directory.
+/// The directories a checked call, or a plan from a shell ([`descent`]),
+/// keeps open, each under the hash of its path ([`prefixes`]) seeded with
+/// `seed`, drawn for the call; the directories it holds to measure them
+/// ([`hold_in`]); the most it keeps; its cancel flag; whether it is a
+/// checked call, whose every read of the tree goes through descriptors; and
+/// the roots it is confined to ([`confine`]), with the device and inode of
+/// each one's directory.
 struct Chain {
+    checked: bool,
     dirs: HashMap<u64, Rc<CheckedDir>>,
     seed: u64,
     held: Vec<Weak<HeldRoot>>,
@@ -108,7 +116,8 @@ fn keep_limit() -> usize {
 }
 
 thread_local! {
-    /// The descent of the checked call running on this thread, if one is.
+    /// The descent of the checked call or the plan running on this thread,
+    /// if one is.
     static CHAIN: RefCell<Option<Chain>> = const { RefCell::new(None) };
 }
 
@@ -147,7 +156,7 @@ impl Unread {
 /// Runs `f` with this thread's reads of the tree through descriptors, and
 /// restores the mode it had after, whether `f` returns or unwinds.
 pub fn checked<R>(f: impl FnOnce() -> R) -> R {
-    scoped(None, f)
+    scoped(true, None, f)
 }
 
 /// [`checked`], for a call whose `cancel` flag is set when it is cancelled
@@ -155,10 +164,22 @@ pub fn checked<R>(f: impl FnOnce() -> R) -> R {
 /// descriptors fails before it opens anything, kept directories or not, so
 /// the verb's remaining reads end at once.
 pub fn checked_until<R>(cancel: &Arc<AtomicBool>, f: impl FnOnce() -> R) -> R {
-    scoped(Some(Arc::clone(cancel)), f)
+    scoped(true, Some(Arc::clone(cancel)), f)
 }
 
-fn scoped<R>(cancel: Option<Arc<AtomicBool>>, f: impl FnOnce() -> R) -> R {
+/// Runs `f`, a plan, with what it reads through [`stat_in_dir`], [`stat`] and
+/// [`hold_in`] read in one descent: that of the checked call it runs under,
+/// or one of its own from a shell, which changes no other read of the tree
+/// ([`is_checked`] stays false).
+pub(crate) fn descent<R>(f: impl FnOnce() -> R) -> R {
+    if seed().is_some() {
+        f()
+    } else {
+        scoped(false, None, f)
+    }
+}
+
+fn scoped<R>(checked: bool, cancel: Option<Arc<AtomicBool>>, f: impl FnOnce() -> R) -> R {
     /// Puts the outer scope's descent back when dropped.
     struct Restore(Option<Chain>);
     impl Drop for Restore {
@@ -168,6 +189,7 @@ fn scoped<R>(cancel: Option<Arc<AtomicBool>>, f: impl FnOnce() -> R) -> R {
         }
     }
     let chain = Chain {
+        checked,
         dirs: HashMap::new(),
         seed: RandomState::new().hash_one(0_u8),
         held: Vec::new(),
@@ -183,7 +205,7 @@ fn scoped<R>(cancel: Option<Arc<AtomicBool>>, f: impl FnOnce() -> R) -> R {
 /// Whether this thread's reads of the tree go through descriptors
 /// ([`checked`]).
 pub fn is_checked() -> bool {
-    CHAIN.with(|chain| chain.borrow().is_some())
+    CHAIN.with(|chain| chain.borrow().as_ref().is_some_and(|chain| chain.checked))
 }
 
 /// Confines the checked call on this thread to `roots`, resolved: what a

@@ -90,17 +90,18 @@ bytes are not in the totals.
 
 ### A folder that may be searched but not read, on macOS 11 and 12
 
-Where duscope reads or removes through descriptors (`clean --permanent`,
-`scans --prune`, and what an MCP tool call reads of the tree), it opens each
-directory on the way from `/` without following a link. On Linux (`O_PATH`)
-and on macOS 13 and later (`O_SEARCH`) that open needs only the permission to
-search the directory, as a lookup by path does. macOS 11 and 12 have no such
-open: their kernel takes `O_SEARCH`'s bit as no flag at all and opens the
-directory to read it. So on those systems a directory on the way that may be
-searched but not read (mode `0711`, another user's) stops each of them below
-it: `clean --permanent` and `scans --prune` fail with `io_error` and remove
-nothing, and a tool call reads nothing below it: the call fails, or leaves
-the fact it would have read unread.
+Where duscope reads or removes through descriptors (`clean`, `scans --prune`,
+and what an MCP tool call reads of the tree), it opens each directory on the
+way from `/` without following a link. On Linux (`O_PATH`) and on macOS 13 and
+later (`O_SEARCH`) that open needs only the permission to search the directory,
+as a lookup by path does. macOS 11 and 12 have no such open: their kernel takes
+`O_SEARCH`'s bit as no flag at all and opens the directory to read it. So on
+those systems a directory on the way that may be searched but not read (mode
+`0711`, another user's) stops each of them below it: `clean` cannot plan an
+item there (`scan_not_found`, "cannot stat"), to the Trash or with
+`--permanent`, `scans --prune` fails with `io_error`, and neither removes
+anything; and a tool call reads nothing below it: the call fails, or leaves the
+fact it would have read unread.
 
 ### `~/Library/Containers` can be slow (macOS)
 
@@ -405,6 +406,136 @@ refused as `mount_point`, and `--permanent` stops at one under an item
 a subvolume, since `umount` does not apply to one that is not mounted on its
 own; a subvolume that is also mounted on its own there is a mount point, and
 its hint names `umount`.
+
+### The Trash takes an item by its folder's id (macOS)
+
+On macOS `clean`, the viewer and `duscope_delete` have the system move an item
+to the Trash (`NSFileManager`), so that Finder can put it back. That call takes
+a path, and a folder on it swapped for a symbolic link would lead the move to
+another item. So duscope holds the item's folder open and names it to the
+system by its id (`/.vol/<device>/<inode>`), never by its path.
+
+A volume that cannot name a folder by its id therefore has no Trash for
+duscope: the item stays where it is (`trash_unavailable`). FAT32, exFAT and UDF
+cannot; APFS and HFS+ can (measured on macOS 27.2). Network volumes (SMB, NFS,
+WebDAV) were not measured and probably cannot; one that does not say whether it
+can fails the item with `io_error`, and the item stays. Move such an item to the
+Trash in Finder instead, where its volume has one, or delete it for good with
+`duscope clean --permanent`.
+
+The system can find an item this way only where the item's path is at most 1,013
+bytes long (1,023 before macOS 15.2, which adds a prefix, `/.nofollow`, that has
+the lookup follow no symbolic link). An item with a longer path stays where it
+is, and the message says that its path is too long for the Trash.
+
+After the move duscope looks for the planned item where the system says it put
+what it moved. When it is not there, what was moved stays in the Trash, and
+`clean` fails for that item (`io_error`) with a message that says to look in the
+Trash. duscope moves nothing back out of it: the way back runs through folders
+it does not hold (`.Trashes` at a volume's root), and whoever may write the
+volume's root could make that way lead to another of your files. Three moments
+are left. The first two end in that failure, the third in a success:
+
+- **The item's name, taken just before the move.** A program writing in the
+  item's folder renames the item away and puts another entry under its name,
+  in the instant between duscope's last look and the move. That entry goes to
+  the Trash, and the item stays where the program put it; the entry can be
+  moved back out of the Trash in Finder. This is the wider moment, and only a
+  program that may already move or delete that entry can bring it about.
+- **A folder on the way, replaced inside the move.** The system looks the
+  folder's path up again within the one system call that moves the item, and a
+  folder on that path that another program replaces in that instant leads the
+  move into the other folder: with another folder on any release, with a
+  symbolic link before macOS 15.2. The entry of the item's name there goes to
+  the Trash. Tests made to cause it never did.
+- **The item's name, taken just before the move, and the Trash replaced just
+  after it.** A program that may write both the item's folder and the volume's
+  root takes the item's name as above, and then puts a folder that holds the
+  item in the place of `.Trashes`. duscope finds the item where the system says
+  it put what it moved, so `clean` answers that the item was moved, while the
+  entry that went to the Trash is the other one.
+
+### Items iCloud keeps in sync stay where they are (macOS)
+
+A folder iCloud keeps in sync has a Trash of its own: iCloud Drive's, and
+Desktop's and Documents' when they are in iCloud. Named by its folder's id, an
+item there is not seen as iCloud's: the system moves it out of the folder into
+the account's Trash, and downloads it first where only iCloud holds its data
+(measured on macOS 27.2). So `clean`, the viewer and `duscope_delete` leave such
+an item where it is (`trash_unavailable`), as on a volume that cannot name a
+folder by its id. Finder moves it to iCloud's Trash. `duscope clean --permanent`
+deletes it for good, and iCloud deletes it on the account's other devices too.
+
+duscope asks the system which Trash it would put the item in, a question that
+makes and moves nothing. An item it gives a Trash other than the account's
+(`.Trash` in the home the user database records for the account) or a volume's
+(`.Trashes`) stays, and so does an item on the home's volume for which it names
+no Trash at all, as it names none for a provider's folder itself (`~/Desktop`,
+`~/Documents`, `~/Library/Mobile Documents`). What was measured, on macOS
+27.2: the items of iCloud Drive, of Desktop and Documents in iCloud, and of the
+apps' folders in iCloud Drive (`~/Library/Mobile Documents/<app>`) are given
+iCloud's Trash, but for `.DS_Store` files, which iCloud does not sync, and
+iCloud's own links; `~/Desktop`, `~/Documents` and `~/Library/Mobile Documents`
+themselves are given none, iCloud Drive's folder and the apps' folders iCloud's
+Trash, and every other item and folder read on the home's volume the account's
+Trash. Another provider, such as one under `~/Library/CloudStorage`, was not
+measured: it depends on the Trash the system names for its items. One it gives
+that provider's own Trash stays as iCloud's do; one it gives the account's
+Trash is moved there, out of the provider's folder.
+
+Where the system names no Trash for an item, the item is still moved in two
+cases: when it gives an error other than that there is none, or no path; and
+when the item is on another volume than the home's, as on a disk image before
+its first move to the Trash.
+
+The system tells an iCloud item apart by the home the user database records
+for the account, and in three states of that home it tells none apart. Each
+state covers some volumes: every volume where the home cannot be found, the
+link's and the folder's where the home is a symbolic link, and the home's own
+where it holds no Trash folder. On those, an item the system gives a volume's
+`.Trashes`, or such an error, is moved (on a linked home's two volumes, only
+such an error), and every other item stays, with a message that names the
+state; an item on another volume is moved or stays as with any other home
+(measured on macOS 27.2; the last two with the home the process reads from the
+user database changed, on disk images, and read only on the startup volume):
+
+- **The home cannot be found:** no record of the account in the user
+  database, a process that cannot reach that database, or a home folder that
+  is gone. A process that cannot reach the user database (opendirectoryd) is
+  given the account's Trash for every item, iCloud's too (measured, with a
+  sandbox that denies that lookup).
+- **The home is a symbolic link:** the entry the user database records is
+  itself a link to the home's folder, as where a home moved to another volume
+  is linked from where it was. The system then sees no iCloud folder: it names
+  the account's Trash, through the link, for every item on the link's volume,
+  iCloud's too, and the volume's `.Trashes`, or none, for every item on the
+  volume the link leads to. Every item on either volume stays, whatever the
+  system names for it; an item on another volume is moved as before. A link
+  higher on the home's path changes nothing.
+- **The home holds no Trash folder:** its `.Trash` is missing, or a file, or a
+  link that leads to no folder. The system names no Trash for any item on the
+  home's volume, iCloud's too, so every item there stays. Its own move to the
+  Trash makes that folder (measured on a disk image), after which items are
+  told apart again.
+
+The question, with the home's lookup in the user database and up to three
+`stat` calls, costs a median of 34 to 38 µs an item outside a provider's folder, and
+135 to 213 µs an item inside one, where the system answers with the provider's
+Trash: measured over runs of 1,000 and
+10,000 questions about the existing entries of a folder, asked about in turn,
+again and again (8 to 137 entries, in iCloud Drive, Desktop and Documents in
+iCloud, `~/Library/Mobile Documents`, and two folders outside them), on an Apple
+M5 Pro under load (load average 11 to 17, macOS 27.2). A `clean` of 10,000 items
+takes about 0.45 s longer, under 2 s with a fourfold margin; 10,000 items inside
+a provider's folder, which then stay, take about 2.1 s, under 9 s with that
+margin.
+
+A folder that holds a provider's folder is not one. `clean` of `~/Library`
+moves iCloud Drive inside it (`~/Library/Mobile Documents`) to the account's
+Trash, out of iCloud. The home folder, under a scan of `/` or `/Users`, is given
+the account's Trash too (measured), but it holds that Trash, and the system
+cannot move a folder into a folder inside it: `clean` of it fails, and nothing
+moves (not run). `clean` refuses only the saved scan's root and `/` as items.
 
 ### The Trash on NFS, 9p and FUSE (Linux)
 

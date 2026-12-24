@@ -152,6 +152,26 @@ platform-tests:
       clean::p5_core_04_macos_a_folder_holding_a_mounted_image_stays_out_of_the_trash
       clean::tests::p5_core_04_macos_a_change_under_a_future_change_time_is_seen
       platform::macos::trash::tests::p5_core_06_macos_an_image_answers_by_code
+      platform::macos::trash::tests::p5_sec_10_macos_the_trash_moves_nothing_through_a_parent_swapped_for_a_symlink
+      platform::macos::trash::tests::p5_sec_10_macos_a_parent_swapped_during_the_move_leads_it_nowhere
+      platform::macos::trash::tests::p5_sec_10_macos_an_entry_that_took_the_name_stays_in_the_trash
+      platform::macos::trash::tests::p5_sec_10_macos_a_trash_replaced_after_the_move_takes_nothing_back
+      platform::macos::trash::tests::p5_sec_10_macos_the_check_after_the_move_looks_for_the_planned_entry
+      platform::macos::trash::tests::p5_sec_10_macos_the_name_by_id_is_compared_where_it_leads
+      platform::macos::trash::tests::p5_sec_10_macos_a_move_that_cannot_be_checked_is_no_success
+      platform::macos::trash::tests::p5_sec_10_macos_either_half_of_the_check_after_the_move_shows_the_item
+      platform::macos::trash::tests::p5_sec_10_macos_a_volume_without_ids_keeps_its_items
+      platform::macos::trash::tests::p5_sec_10_macos_a_name_by_id_that_leads_nowhere_is_never_replaced_by_the_path
+      platform::macos::trash::tests::p5_sec_10_macos_a_path_too_long_for_the_trash_is_said_so
+      platform::macos::trash::tests::p5_sec_10_macos_each_kind_of_entry_moves_as_itself
+      platform::macos::trash::tests::p5_sec_10_macos_a_volume_mounted_in_the_item_is_found_wherever_its_path_leads
+      platform::macos::trash::tests::p5_sec_10_macos_an_image_is_no_providers_folder
+      platform::macos::trash::tests::p5_sec_10_macos_no_trash_off_the_homes_volume_moves_as_before
+      platform::macos::trash::tests::p5_sec_10_macos_the_homes_volume_is_the_one_of_the_home_the_user_database_records
+      platform::macos::trash::tests::p5_sec_10_macos_a_home_that_is_a_link_keeps_the_items_of_its_volume
+      clean::tests::p5_sec_10_macos_a_plan_finds_a_mount_in_the_item_it_read_not_where_its_path_leads
+      clean::tests::p5_sec_10_macos_the_mount_guard_names_the_item_alone_under_a_tool_call
+      p5_sec_10_macos_an_item_on_a_volume_without_ids_is_left_to_finder
       p5_cli_02_macos_a_scan_of_slash_names_the_data_volume_below_private
       p5_walk_06_linux_an_untriggered_automount_is_not_entered
       p5_walk_06_linux_a_systemd_automount_is_not_triggered
@@ -178,11 +198,11 @@ platform-tests:
     )
     cargo_test() { DUSCOPE_TEST_PLATFORM=1 cargo test --release --workspace --locked "$@"; }
     debug_test() { DUSCOPE_TEST_PLATFORM=1 cargo test -p duscope --test incremental --locked "$@"; }
-    # Each platform builds its own share of the lists: twenty-eight in release and two in debug
+    # Each platform builds its own share of the lists: forty-eight in release and two in debug
     # on macOS, thirty-one in release on Linux. A renamed test must not drop out unnoticed. A
     # build that fails says so (cargo's errors are above), not that the tests were not found.
     case "$(uname -s)" in
-      Darwin) expected=28 debug_expected=2 ;;
+      Darwin) expected=48 debug_expected=2 ;;
       *) expected=31 debug_expected=0 ;;
     esac
     listed=$(cargo_test --quiet -- --ignored --exact --list "${tests[@]}") \

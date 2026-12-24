@@ -1,7 +1,7 @@
 //! The macOS calls the provider makes, as safe wrappers, and the constants
 //! and types of `<sys/attr.h>`, `<sys/stat.h>`, `<sys/vnode.h>`,
-//! `<sys/resource.h>` and `<sys/proc_info.h>` that the `libc` crate does
-//! not declare. Every `unsafe`
+//! `<sys/resource.h>`, `<sys/fsgetpath.h>` and `<sys/proc_info.h>` that the
+//! `libc` crate does not declare. Every `unsafe`
 //! block of the macOS provider is in this file; the `FSEvents`,
 //! `CoreFoundation` and libdispatch calls, which `libc` does not declare,
 //! are in `fsevents.rs`.
@@ -50,6 +50,17 @@ unsafe extern "C" {
     fn setiopolicy_np(iotype: c_int, scope: c_int, policy: c_int) -> c_int;
     #[cfg(test)]
     fn getiopolicy_np(iotype: c_int, scope: c_int) -> c_int;
+}
+
+// SAFETY: the declaration matches `<sys/fsgetpath.h>`: the function writes at
+// most `size` bytes to `buf` and only reads the file system id.
+unsafe extern "C" {
+    fn fsgetpath(
+        buf: *mut libc::c_char,
+        size: libc::size_t,
+        fsid: *const libc::fsid_t,
+        id: u64,
+    ) -> libc::ssize_t;
 }
 
 /// Stops this process from downloading dataless files when it reads their
@@ -204,6 +215,21 @@ pub(super) fn getattrlistat(
     Ok(())
 }
 
+/// `fgetattrlist(2)`: the attributes of the file open on `fd`, as one record
+/// at the start of `buf`.
+pub(super) fn fgetattrlist(
+    fd: BorrowedFd<'_>,
+    attrs: &libc::attrlist,
+    buf: &mut AttrBuf,
+) -> io::Result<()> {
+    let mut attrs = *attrs;
+    let len = buf.len();
+    let ptr = buf.as_mut_ptr();
+    // SAFETY: as in getattrlistbulk.
+    retry(|| unsafe { libc::fgetattrlist(fd.as_raw_fd(), (&raw mut attrs).cast(), ptr, len, 0) })?;
+    Ok(())
+}
+
 /// `getattrlist(2)`: the attributes of `path`, as one record at the start
 /// of `buf`.
 pub(super) fn getattrlist(
@@ -314,6 +340,69 @@ pub(super) fn nofirmlink_path(fd: BorrowedFd<'_>) -> io::Result<Vec<u8>> {
     let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     buf.truncate(len);
     Ok(buf)
+}
+
+/// The longest path [`path_by_id`] gives, its NUL included: `fsgetpath`
+/// refuses a buffer longer than a page, 4,096 bytes on Intel.
+const BY_ID_MAX: usize = 4096;
+
+/// The path of the object `id` (an inode, or the id of one link to it) of
+/// the volume `fsid`, wherever it is now (`fsgetpath(3)`). Nothing is
+/// opened, and no directory on the way needs to be readable.
+pub(super) fn path_by_id(fsid: libc::fsid_t, id: u64) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; BY_ID_MAX];
+    // SAFETY: `buf` is writable for its length, which fsgetpath never writes
+    // past, and `fsid` outlives the call.
+    let len = unsafe { fsgetpath(buf.as_mut_ptr().cast(), buf.len(), &raw const fsid, id) };
+    // The length counts the NUL.
+    let len = usize::try_from(len).map_err(|_| io::Error::last_os_error())?;
+    buf.truncate(len.saturating_sub(1));
+    Ok(buf)
+}
+
+/// Whether this process may create and remove entries in the directory open
+/// on `dir` (`faccessat(2)` with `W_OK`), for search alone or to read.
+pub(super) fn writable(dir: BorrowedFd<'_>) -> bool {
+    // SAFETY: `dir` is open for the borrow and the name is NUL-terminated.
+    unsafe { libc::faccessat(dir.as_raw_fd(), c".".as_ptr(), libc::W_OK, 0) == 0 }
+}
+
+/// The home folder the user database records for the user `uid`
+/// (`getpwuid_r(3)`), as it spells it; `None` where the database has no
+/// such user, cannot be reached, or records no home.
+pub(super) fn home_of(uid: libc::uid_t) -> Option<Vec<u8>> {
+    // A record longer than a mebibyte is no user's.
+    let mut len = 4096;
+    while len <= 1 << 20 {
+        let mut buf = vec![0 as libc::c_char; len];
+        // SAFETY: `passwd` is plain data, for which all-zero bytes are valid.
+        let mut record: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `record` and `found` are live and writable; getpwuid_r
+        // writes the record's strings into `buf`, which is writable for the
+        // length given, and never past it (ERANGE instead).
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &raw mut record,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &raw mut found,
+            )
+        };
+        if rc == libc::ERANGE {
+            len *= 2;
+            continue;
+        }
+        if rc != 0 || found.is_null() || record.pw_dir.is_null() {
+            return None;
+        }
+        // SAFETY: on success `pw_dir` points to a NUL-terminated string in
+        // `buf`, which is still alive.
+        let home = unsafe { CStr::from_ptr(record.pw_dir) }.to_bytes();
+        return (!home.is_empty()).then(|| home.to_vec());
+    }
+    None
 }
 
 /// The build of the running system (`kern.osversion`, such as `25G332`);

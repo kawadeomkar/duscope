@@ -29,11 +29,12 @@
 //!   the libc calls that open, make, rename or remove an entry (`open`,
 //!   `openat`, `mkdirat`, `unlinkat`, `renameat`, and the `renameat2` and
 //!   `openat2` system calls) and those that read its metadata or ask about it
-//!   (`access`, `lstat`, `fstatat`, `statfs`, `statvfs`, `pathconf`,
-//!   `getattrlist`, `getattrlistat`, `readlinkat`, and the `statx` and
-//!   `name_to_handle_at` system calls), which only `duscope-walk`'s platform
-//!   modules make; and
-//!   macOS's move to the Trash, `NSFileManager`'s
+//!   (`access`, `faccessat`, `lstat`, `fstatat`, `statfs`, `statvfs`,
+//!   `pathconf`, `getattrlist`, `getattrlistat`, `readlinkat`, and the
+//!   `statx` and `name_to_handle_at` system calls), which only
+//!   `duscope-walk`'s platform modules make; macOS's `fsgetpath`, which
+//!   takes an entry's id and which they declare themselves; and macOS's move
+//!   to the Trash, `NSFileManager`'s
 //!   `trashItemAtURL:resultingItemURL:error:`.
 //!
 //! Left out: `Path::is_file`, `is_dir` and `is_symlink`, a `stat` each, are
@@ -88,13 +89,14 @@ const METHOD_TYPES: [&str; 3] = ["Path", "PathBuf", "DirEntry"];
 /// The libc calls that take a path, or a name in a directory open on a
 /// descriptor: those that open, make, rename or remove an entry, and those
 /// that read its metadata or ask about it.
-const LIBC: [&str; 14] = [
+const LIBC: [&str; 15] = [
     "open",
     "openat",
     "mkdirat",
     "unlinkat",
     "renameat",
     "access",
+    "faccessat",
     "lstat",
     "fstatat",
     "statfs",
@@ -111,9 +113,16 @@ const SYSCALLS: [&str; 4] = [
     "SYS_statx",
     "SYS_name_to_handle_at",
 ];
+/// The system's functions of the same kinds that libc does not declare,
+/// called by the names duscope declares them under.
+const DECLARED: [&str; 1] = ["fsgetpath"];
 /// The methods outside `std` that act on an entry by its path, called with
-/// arguments: macOS's move to the Trash (`NSFileManager`).
-const PATH_METHODS: [&str; 1] = ["trashItemAtURL_resultingItemURL_error"];
+/// arguments: macOS's move to the Trash, and its question of the Trash an
+/// entry would go to (`NSFileManager`).
+const PATH_METHODS: [&str; 2] = [
+    "trashItemAtURL_resultingItemURL_error",
+    "URLForDirectory_inDomain_appropriateForURL_create_error",
+];
 
 /// A token of Rust source, as much as the audit needs: literals and
 /// lifetimes stand for themselves, comments are gone.
@@ -426,6 +435,7 @@ fn path_call(segments: &[&str], next: Option<&Tok>) -> Option<String> {
         [.., "Command", "new"] if is(next, '(') => Some("Command::new".to_owned()),
         ["libc", f] if LIBC.contains(f) && is(next, '(') => Some(format!("libc::{f}")),
         ["libc", f] if SYSCALLS.contains(f) => Some(format!("libc::{f}")),
+        [.., f] if DECLARED.contains(f) && is(next, '(') => Some((*f).to_owned()),
         [.., "Connection", f]
             if f.starts_with("open") && !f.starts_with("open_in_memory") && is(next, '(') =>
         {
@@ -634,6 +644,14 @@ fn scan(toks: &[Tok]) -> FileScan {
                 }
                 i = j + 1;
                 continue;
+            }
+            // A call by the name alone: after `fn`, it is the declaration.
+            Tok::Ident(name)
+                if DECLARED.contains(&name.as_str())
+                    && is(next, '(')
+                    && (i == 0 || word(toks.get(i - 1)) != Some("fn")) =>
+            {
+                found.calls.push((w.func(), name.clone()));
             }
             Tok::Punct('.') => {
                 // Each takes no argument: a method of the same name that
@@ -957,6 +975,7 @@ fn p5_sec_01_the_audit_sees_calls_by_value_programs_and_libc_by_name() {
         fn by_name(dir: BorrowedFd<'_>, name: &CStr, path: &CStr) {
             let mut buf = MaybeUninit::<libc::statfs>::uninit();
             let _ = unsafe { libc::access(path.as_ptr(), libc::W_OK) };
+            let _ = unsafe { libc::faccessat(dir, name.as_ptr(), libc::W_OK, 0) };
             let _ = unsafe { libc::lstat(path.as_ptr(), stat) };
             let _ = unsafe { libc::statvfs(path.as_ptr(), buf.as_mut_ptr()) };
             let _ = unsafe { libc::statfs(path.as_ptr(), buf.as_mut_ptr()) };
@@ -970,6 +989,13 @@ fn p5_sec_01_the_audit_sees_calls_by_value_programs_and_libc_by_name() {
             let _ = unsafe { libc::fstat(dir, stat) };
             let _ = unsafe { libc::fstatfs(dir, buf.as_mut_ptr()) };
             let _ = unsafe { libc::getattrlistbulk(dir, a, b, 0, 0) };
+        }
+        unsafe extern "C" {
+            fn fsgetpath(buf: *mut c_char, size: size_t, fsid: *const fsid_t, id: u64) -> ssize_t;
+        }
+        fn by_id(buf: &mut [u8], fsid: fsid_t, id: u64) {
+            let _ = unsafe { fsgetpath(buf.as_mut_ptr(), buf.len(), &raw const fsid, id) };
+            let _ = unsafe { ffi::fsgetpath(buf.as_mut_ptr(), buf.len(), &raw const fsid, id) };
         }
         fn move_item(url: &NSURL) {
             let _ = NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error(url, None);
@@ -991,6 +1017,7 @@ fn p5_sec_01_the_audit_sees_calls_by_value_programs_and_libc_by_name() {
             ("start", "Command::new"),
             ("start", "Command::new"),
             ("by_name", "libc::access"),
+            ("by_name", "libc::faccessat"),
             ("by_name", "libc::lstat"),
             ("by_name", "libc::statvfs"),
             ("by_name", "libc::statfs"),
@@ -1001,6 +1028,8 @@ fn p5_sec_01_the_audit_sees_calls_by_value_programs_and_libc_by_name() {
             ("by_name", "libc::readlinkat"),
             ("by_name", "libc::SYS_statx"),
             ("by_name", "libc::SYS_name_to_handle_at"),
+            ("by_id", "fsgetpath"),
+            ("by_id", "fsgetpath"),
             ("move_item", ".trashItemAtURL_resultingItemURL_error(..)"),
         ]
     );

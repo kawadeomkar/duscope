@@ -507,6 +507,7 @@ pub(crate) fn fstatvfs(fd: BorrowedFd<'_>) -> io::Result<libc::statvfs> {
 /// Whether this process may create entries in the directory `path`
 /// (`access(2)` with `W_OK`): whether the Trash can move an entry out of
 /// it, or make its own directories in it.
+#[cfg(target_os = "linux")]
 pub(crate) fn writable(path: &Path) -> bool {
     let Ok(c_path) = c_path(path) else {
         return false;
