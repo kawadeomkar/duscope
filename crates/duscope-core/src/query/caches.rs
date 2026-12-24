@@ -37,7 +37,7 @@ use std::path::Path;
 use duscope_walk::glob::Set;
 use globset::Glob;
 
-use super::ties::{Decided, Ids, Place, Places, Shared, Spell, Speller};
+use super::ties::{Decided, Ids, Place, Places, Spell, Speller};
 use super::{
     After, Best, Filters, Node, Page, SizeKind, SortKey, TreeView, failed, next_after, pct,
     ranked_after, remain, timegrammar::iso8601,
@@ -189,9 +189,48 @@ pub struct CacheRows {
     root_total: u64,
     /// The size rows are shown by.
     size: SizeKind,
-    /// The rows' paths, each spelled from the last one's as it is built,
-    /// and its project's from its own.
-    paths: Shared,
+    /// The rows' paths, in order ([`listed_paths`]).
+    paths: Vec<(Vec<u8>, Within)>,
+}
+
+/// Where the path of a listed cache's project is.
+#[derive(Debug, Clone)]
+enum Within {
+    /// It has no project, or one above the root, whose path is the
+    /// root's ancestor's.
+    Not,
+    /// The first bytes of the cache's path.
+    Prefix(usize),
+    /// Spelled apart: a project the cache's climb did not pass, which only
+    /// a damaged scan's rows give.
+    Apart(Vec<u8>),
+}
+
+/// The paths of the caches `found` lists, in its order, each with where
+/// its project's is: spelled in the order of the caches in the scan, by
+/// id, each from what it shares with the one spelled before it, so that a
+/// directory on the paths is read once, whatever order the ranking put
+/// them in.
+fn listed_paths(view: &(impl TreeView + ?Sized), found: &[Found]) -> Vec<(Vec<u8>, Within)> {
+    let mut by_id: Vec<(u32, usize)> = (0..).zip(found).map(|(at, f)| (f.id, at)).collect();
+    by_id.sort_unstable();
+    let mut paths: Vec<(Vec<u8>, Within)> = vec![(Vec::new(), Within::Not); found.len()];
+    let mut speller = Speller::new(Spell::Abs);
+    for (id, at) in by_id {
+        let path = speller.spell(view, id);
+        // A project inside the view holds the cache: its path is one the
+        // cache's climbed.
+        let within = match found.get(at).and_then(|f| f.project) {
+            Some(Project::Inside(project)) => speller
+                .above_len(project)
+                .map_or_else(|| Within::Apart(spelled(view, project)), Within::Prefix),
+            _ => Within::Not,
+        };
+        if let Some(slot) = paths.get_mut(at) {
+            *slot = (path, within);
+        }
+    }
+    paths
 }
 
 impl CacheRows {
@@ -210,13 +249,17 @@ impl CacheRows {
         let f = &self.caches[at];
         let node = view.node(f.id);
         let (name, name_raw) = name_fields(&view.name(f.id));
-        let path_bytes = self.paths.spell(view, f.id);
-        // A project inside the view holds the cache: its path is one the
-        // cache's climbed.
-        let project = f.project.map(|p| match p {
-            Project::Inside(id) => self.paths.above(id).unwrap_or_else(|| spelled(view, id)),
-            Project::Above(_) => p.path(view),
-        });
+        let (path_bytes, project) = match self.paths.get(at) {
+            Some((path, within)) => {
+                let project = match within {
+                    Within::Prefix(len) => path.get(..*len).map(<[u8]>::to_vec),
+                    Within::Apart(project) => Some(project.clone()),
+                    Within::Not => f.project.map(|p| p.path(view)),
+                };
+                (path.clone(), project)
+            }
+            None => (spelled(view, f.id), f.project.map(|p| p.path(view))),
+        };
         let (path, path_raw) = path_fields(&path_bytes);
         let (project_root, project_root_raw) = project
             .as_deref()
@@ -288,6 +331,8 @@ pub fn cache_rows(view: &(impl TreeView + ?Sized), q: &CachesQuery<'_>) -> Cache
     // Each directory is found once.
     let mut by_id: BTreeMap<u32, Found> = found.into_iter().map(|f| (f.id, f)).collect();
     let caches: Vec<Found> = ids.iter().filter_map(|id| by_id.remove(id)).collect();
+    drop(by_id);
+    let paths = listed_paths(view, &caches);
     CacheRows {
         truncated: remain(seen, caches.len(), total_count),
         total_count,
@@ -295,7 +340,7 @@ pub fn cache_rows(view: &(impl TreeView + ?Sized), q: &CachesQuery<'_>) -> Cache
         caches,
         root_total,
         size: q.size,
-        paths: Shared::new(Spell::Abs),
+        paths,
     }
 }
 
@@ -455,18 +500,57 @@ pub fn project_rows(view: &(impl TreeView + ?Sized), q: &CachesQuery<'_>) -> Pro
         best.offer(value, seq, (project, group));
     }
     let total_count = best.offered();
-    // Each project's path, then its caches', from what each shares with
-    // the path spelled before it.
     let speller = RefCell::new(Speller::new(Spell::Abs));
     let places = Projects {
         view,
         speller: &speller,
     };
-    let mut projects: Vec<(Option<Vec<u8>>, Listed)> = Vec::new();
-    best.each_sorted(&places, |path, (_, group)| {
-        let listed = listed(view, &speller, &group, path.as_deref());
-        projects.push((path, listed));
+    let ids = Ids {
+        view,
+        speller: &speller,
+    };
+    // The projects listed, in order, each with its largest caches, path
+    // among equals; then the paths of both, spelled in the scan's order.
+    let mut listing = best.listing(&places).map(|(project, group)| {
+        let mut largest = Best::new(PROJECT_CACHES, false);
+        for (seq, &(bytes, id)) in (0u64..).zip(&group.caches) {
+            largest.offer(Reverse(bytes), seq, id);
+        }
+        let caches = largest.listing(&ids).map(|id| (id, None));
+        (project, group, caches)
     });
+    spell_projects(view, &mut listing);
+    listing.sort_runs();
+    let mut projects: Vec<(Option<Vec<u8>>, Listed)> = Vec::with_capacity(listing.rows.len());
+    for (path, _, (project, group, mut caches)) in listing.rows {
+        let path = path.unwrap_or_else(|| project.map(|p| p.path(view)));
+        let above = path.as_deref().unwrap_or_default();
+        caches.sort_runs_by(|a, b| {
+            let paths = match (&a.2.1, &b.2.1) {
+                (Some(x), Some(y)) => joined(above, x).cmp(joined(above, y)),
+                (x, y) => x.is_some().cmp(&y.is_some()),
+            };
+            paths.then(a.1.cmp(&b.1))
+        });
+        let largest = caches
+            .rows
+            .into_iter()
+            .map(|(whole, _, (id, held))| match held {
+                Some(held) => held,
+                None => below(path.as_deref(), whole.unwrap_or_else(|| spelled(view, id))),
+            })
+            .collect();
+        projects.push((
+            path,
+            Listed {
+                allocated: group.allocated,
+                apparent: group.apparent,
+                newest_ns: group.newest_ns,
+                count: group.caches.len() as u64,
+                largest,
+            },
+        ));
+    }
     ProjectRows {
         truncated: remain(0, projects.len(), total_count),
         total_count,
@@ -474,36 +558,78 @@ pub fn project_rows(view: &(impl TreeView + ?Sized), q: &CachesQuery<'_>) -> Pro
     }
 }
 
-/// `group` as its row lists it: its largest caches, path among equals,
-/// each path spelled only for a cache listed, or kept beside another of
-/// its size, and held as the part of it after `project`'s path where it
-/// starts with it.
-fn listed(
-    view: &(impl TreeView + ?Sized),
-    speller: &RefCell<Speller>,
-    group: &Group,
-    project: Option<&[u8]>,
-) -> Listed {
-    let mut largest = Best::new(PROJECT_CACHES, false);
-    for (seq, &(bytes, id)) in (0u64..).zip(&group.caches) {
-        largest.offer(Reverse(bytes), seq, id);
+/// The projects listed, each with its caches listed: an entry of the
+/// listing, its path where one was spelled to place it.
+type ProjectListing = super::Listing<Option<Vec<u8>>, (Option<Project>, Group, CacheListing)>;
+
+/// A project's caches listed: each one's id and, once spelled, its path as
+/// the project's first bytes it holds and the rest ([`below`]); a whole
+/// path where one was spelled to place it.
+type CacheListing = super::Listing<Vec<u8>, (u32, Option<(usize, Vec<u8>)>)>;
+
+/// Spells the paths of the projects `listing` lists and of their caches
+/// listed that have none: all of them in the order of their directories
+/// in the scan, by id, each from what it shares with the one spelled
+/// before it, so that a directory on the paths listed is read once,
+/// whatever order the keys put the projects in. A project's directory
+/// comes before its caches', which lie below it, so each cache's path is
+/// held as the part after its project's.
+fn spell_projects(view: &(impl TreeView + ?Sized), listing: &mut ProjectListing) {
+    // Each path to spell: its directory, its project's place in the
+    // listing, and which of the project's caches it is, if one.
+    let mut todo: Vec<(u32, usize, Option<usize>)> = Vec::new();
+    for (at, (path, _, (project, _, caches))) in listing.rows.iter_mut().enumerate() {
+        if path.is_none() {
+            match project {
+                Some(Project::Inside(id)) => todo.push((*id, at, None)),
+                _ => *path = Some(project.map(|p| p.path(view))),
+            }
+        }
+        for (i, (whole, _, (id, _))) in caches.rows.iter().enumerate() {
+            if whole.is_none() {
+                todo.push((*id, at, Some(i)));
+            }
+        }
     }
-    Listed {
-        allocated: group.allocated,
-        apparent: group.apparent,
-        newest_ns: group.newest_ns,
-        count: group.caches.len() as u64,
-        largest: largest
-            .into_sorted(&Ids { view, speller })
-            .into_iter()
-            .map(|(path, _)| {
-                let shared = project
-                    .filter(|project| path.starts_with(project))
-                    .map_or(0, <[u8]>::len);
-                (shared, path.get(shared..).unwrap_or_default().to_vec())
-            })
-            .collect(),
+    todo.sort_unstable();
+    let mut speller = Speller::new(Spell::Abs);
+    for (id, at, cache) in todo {
+        let bytes = speller.spell(view, id);
+        let Some((path, _, (_, _, caches))) = listing.rows.get_mut(at) else {
+            continue;
+        };
+        match cache {
+            None => *path = Some(Some(bytes)),
+            Some(i) => {
+                let project = path.as_ref().and_then(Option::as_deref);
+                if let Some((_, _, (_, held))) = caches.rows.get_mut(i) {
+                    *held = Some(below(project, bytes));
+                }
+            }
+        }
     }
+}
+
+/// The bytes of a cache's path, held as the first `shared` bytes of its
+/// project's path `above` and the `rest`: two compare as these do.
+fn joined<'a>(
+    above: &'a [u8],
+    (shared, rest): &'a (usize, Vec<u8>),
+) -> impl Iterator<Item = u8> + 'a {
+    let head = above.get(..*shared).unwrap_or_default();
+    head.iter().chain(rest.iter()).copied()
+}
+
+/// A cache's `path` as a row holds it below its project's path `project`:
+/// the bytes of the project's path it starts with, and the rest of it.
+fn below(project: Option<&[u8]>, path: Vec<u8>) -> (usize, Vec<u8>) {
+    let shared = project
+        .filter(|project| path.starts_with(project))
+        .map_or(0, <[u8]>::len);
+    if shared == 0 {
+        return (0, path);
+    }
+    (shared, path.get(shared..).unwrap_or_default().to_vec())
 }
 
 /// The projects `caches --by-project` ranks, as rows of one key are placed

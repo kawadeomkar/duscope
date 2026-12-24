@@ -138,15 +138,15 @@ impl Speller {
         self.buf.clone()
     }
 
-    /// The path of `id`, a directory on the path spelled last, if it is
-    /// one.
-    pub(crate) fn above(&self, id: u32) -> Option<Vec<u8>> {
+    /// The length of the path of `id`, a directory on the path spelled
+    /// last, if it is one: that path's first bytes are its.
+    pub(crate) fn above_len(&self, id: u32) -> Option<usize> {
         let at = self.chain.binary_search_by_key(&id, |link| link.id).ok()?;
         let link = self.chain.get(at)?;
         if link.blank && self.spell == Spell::Rel {
             return None;
         }
-        self.buf.get(..link.len).map(<[u8]>::to_vec)
+        (link.len <= self.buf.len()).then_some(link.len)
     }
 
     /// The path of `id`, spelled whole.
@@ -173,12 +173,6 @@ impl Shared {
     /// The path of `id` of `view`.
     pub(crate) fn spell(&self, view: &(impl TreeView + ?Sized), id: u32) -> Vec<u8> {
         self.0.borrow_mut().spell(view, id)
-    }
-
-    /// The path of `id`, a directory on the path spelled last, if it is
-    /// one.
-    pub(crate) fn above(&self, id: u32) -> Option<Vec<u8>> {
-        self.0.borrow().above(id)
     }
 }
 
@@ -219,7 +213,7 @@ impl Place {
     /// The order rows are taken in: those apart first, then by tree, and
     /// in each by where their climbs start, so that the rows below a
     /// directory come one after another.
-    fn taken(self) -> (u8, u8, u32) {
+    pub(crate) fn taken(self) -> (u8, u8, u32) {
         match self {
             Place::Apart => (0, 0, 0),
             Place::Node { tree, id } => (1, tree, id),
@@ -314,15 +308,15 @@ impl<V: TreeView + ?Sized> Places for Ids<'_, V> {
     }
 }
 
-/// Hands `each` the first `left` of `rows`, rows of one key, in the order
-/// of their paths (from the last when `reversed`), and rows of one path in
-/// the order of their `seq`; each with its path when it was spelled whole.
+/// Hands `each` the first `left` of `rows`, rows of one key of which only
+/// some are listed, in the order of their paths (from the last when
+/// `reversed`), and rows of one path in the order of their `seq`; each
+/// with its path when it was spelled whole.
 ///
-/// When every row is listed, every path is spelled, from what each shares
-/// with the one before it in the tree, and held to be listed. Otherwise
-/// the first `left` so far are kept in a heap whose top is the worst of
+/// The first `left` so far are kept in a heap whose top is the worst of
 /// them, and each row is placed against it from the directory they share
-/// down, by a name of each.
+/// down, by a name of each. (The rows of a key listed whole are sorted by
+/// their paths once those are spelled: [`super::Listing`].)
 pub(crate) fn order<P: Places + ?Sized>(
     places: &P,
     mut rows: Vec<(u64, P::Row)>,
@@ -334,24 +328,6 @@ pub(crate) fn order<P: Places + ?Sized>(
         return;
     }
     rows.sort_by_key(|(seq, row)| (places.place(row).taken(), *seq));
-    if left >= rows.len() {
-        let mut spelled: Vec<(P::Path, u64, P::Row)> = rows
-            .into_iter()
-            .map(|(seq, row)| (places.spell(&row), seq, row))
-            .collect();
-        spelled.sort_by(|a, b| {
-            let paths = if reversed {
-                b.0.cmp(&a.0)
-            } else {
-                a.0.cmp(&b.0)
-            };
-            paths.then(a.1.cmp(&b.1))
-        });
-        for (path, _, row) in spelled {
-            each(Some(path), row);
-        }
-        return;
-    }
     let mut cursor = Cursor::default();
     let mut kept: BinaryHeap<Tie<'_, P>> = BinaryHeap::new();
     for (seq, row) in rows {
