@@ -28,6 +28,10 @@
 //! `under(id, root_id)` whether an entry is `root_id` or below it.
 //! `:root_id` and `:root_last` name the entry the verb was asked about and
 //! the last id below it.
+//!
+//! In an MCP tool call confined to roots none of which is `/`
+//! (`crate::live::anything_outside`), a statement reads no `scan_meta`
+//! ([`HIDDEN_IN_A_CALL`]).
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -98,6 +102,14 @@ pub const TABLES: [&str; 9] = [
     "scan_errors",
     "type_stats",
 ];
+
+/// The table of [`TABLES`] a statement in an MCP tool call confined to
+/// roots may not read: `scan_meta`, whose `options` name the files a scan
+/// read excludes from (`exclude_files`, `ignore_files`, `caches_extra`) and
+/// whose `root_as_given` is the root as a person typed it, through a link
+/// or a relative path, and either may lie outside the roots. What a client
+/// needs of it, the result's `scan` block gives.
+pub const HIDDEN_IN_A_CALL: &str = "scan_meta";
 
 /// The prefixes of `SQLite`'s own tables and of the table-valued functions
 /// it registers when a statement first names them (`json_each`), which no
@@ -244,6 +256,9 @@ pub fn sql(index: &Index, q: &SqlQuery<'_>) -> Result<SqlResult, CoreError> {
     let deadline = Instant::now() + q.timeout;
     let root_last = index.node(q.root_id).last_id;
     let (file, text) = (index.file().to_owned(), q.sql.to_owned());
+    // Read here, on the verb's thread, where a tool call's roots are: the
+    // statement runs on a thread of its own.
+    let hide_meta = crate::live::anything_outside();
     // The sandbox's second reader of the file `index` checked and holds
     // open (`Index::again`), made here: the statement's thread outlives
     // this borrow of `index`.
@@ -262,7 +277,7 @@ pub fn sql(index: &Index, q: &SqlQuery<'_>) -> Result<SqlResult, CoreError> {
                 timeout,
                 root_id,
             };
-            rows(&file, scan, &q, root_last, deadline)
+            rows(&file, scan, &q, root_last, deadline, hide_meta)
         })
         .map_err(|e| {
             CoreError::SqlDenied(format!("query could not start the statement's thread: {e}"))
@@ -281,13 +296,15 @@ fn timed_out(why: Unanswered, timeout: Duration) -> CoreError {
 }
 
 /// [`sql`] on the index in `file`, `scan` a second reader of it, stopped
-/// at `deadline` where it can be.
+/// at `deadline` where it can be; with `hide_meta`, reading no
+/// [`HIDDEN_IN_A_CALL`].
 fn rows(
     file: &Path,
     scan: Index,
     q: &SqlQuery<'_>,
     root_last: u32,
     deadline: Instant,
+    hide_meta: bool,
 ) -> Result<SqlResult, CoreError> {
     let (body, limited) = statement(q.sql);
     let limit = limit(limited, q.max_rows);
@@ -298,7 +315,7 @@ fn rows(
     let seen = Arc::clone(&refused);
     let schema = schema(file, &db)?;
     db.authorizer(Some(move |ctx: AuthContext<'_>| {
-        authorize(&ctx, &schema, &seen)
+        authorize(&ctx, &schema, hide_meta, &seen)
     }))
     .map_err(|e| setup(file, &e))?;
     db.progress_handler(PROGRESS_OPS, Some(move || Instant::now() >= deadline))
@@ -539,16 +556,26 @@ fn schema(file: &Path, db: &Connection) -> Result<Schema, CoreError> {
 }
 
 /// The authorizer: a `SELECT`, reads of the index's tables (not through a
-/// view or trigger, nor of an attached or temporary database), and the
-/// allowed functions. `schema` names what the file holds. What it denies
-/// first, it says why in `refused`.
+/// view or trigger, nor of an attached or temporary database), with
+/// `hide_meta` none of [`HIDDEN_IN_A_CALL`], and the allowed functions.
+/// `schema` names what the file holds. What it denies first, it says why in
+/// `refused`.
 fn authorize(
     ctx: &AuthContext<'_>,
     schema: &Schema,
+    hide_meta: bool,
     refused: &Mutex<Option<String>>,
 ) -> Authorization {
     let why = match ctx.action {
         AuthAction::Select | AuthAction::Recursive => return Authorization::Allow,
+        AuthAction::Read { table_name, .. }
+            if hide_meta && table_name.eq_ignore_ascii_case(HIDDEN_IN_A_CALL) =>
+        {
+            format!(
+                "query reads no {HIDDEN_IN_A_CALL} in an MCP tool call: its options and \
+                 root_as_given may name files and places outside the server's roots"
+            )
+        }
         AuthAction::Read {
             table_name,
             column_name,

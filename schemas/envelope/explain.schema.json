@@ -719,7 +719,7 @@
           "type": "string"
         },
         "root_as_given": {
-          "description": "The root as the command line gave it.",
+          "description": "The root as the command line gave it. In an MCP tool call, the\nscan's `root` instead, unless nothing lies outside the server's roots\n(`/` among them), or the server would serve that spelling as a path a\nclient sent and read the scan's `root` by it.",
           "type": "string"
         },
         "size_kind": {

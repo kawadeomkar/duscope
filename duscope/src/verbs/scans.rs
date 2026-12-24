@@ -34,6 +34,7 @@ use duscope_core::query::{
     ScanQuery, ScanSelector, TreeView, clock, index_files, resolve_scan, shortest_prefix,
     timegrammar,
 };
+use duscope_mcp::roots::Visibility;
 use duscope_walk::{Attrs, CheckedDir, RemoveError};
 
 use super::next::{self, Hints};
@@ -144,6 +145,11 @@ fn list(dir: &Path, paths: &[PathBuf], output: &Output) -> Result<(), Failure> {
             .map(|p| super::source::real_path(&cwd, p))
             .collect();
         scans.retain(|index| under.iter().any(|p| index.root_path().starts_with(p)));
+    }
+    // An MCP tool call lists only what its roots let it read: not a scan
+    // that followed symbolic links, which may hold trees outside them.
+    if let Some(roots) = super::mcp::bound_roots() {
+        scans.retain(|index| roots.scan_visibility(index) != Visibility::Hidden);
     }
     let ids: Vec<&str> = files.iter().map(|(id, _)| id.as_str()).collect();
     let entries: Vec<SavedScanEntry> = scans

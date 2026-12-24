@@ -45,7 +45,15 @@
 //! client cannot point a tool at a file outside the index directory. A saved
 //! scan whose root lies under a root is visible as it is; one whose root lies
 //! above a root is read at that root, as `--under` reads a subtree; any other
-//! is invisible, as if it did not exist.
+//! is invisible, as if it did not exist. So is one whose root holds a `..`,
+//! as an import's may (its root is the one its file gives): by its name
+//! `<root>/../elsewhere` lies under the root while it says `elsewhere`, and
+//! a path a client sends is refused for a `..` alike ([`Roots::visibility`]).
+//! So is a scan that followed symbolic links (`--follow-symlinks`), wherever
+//! its root lies: below a link within its root it holds the tree the link
+//! led to, which the roots may not hold ([`Roots::scan_visibility`]). With
+//! `/` among the roots nothing lies outside them, and such a scan is seen as
+//! any other.
 
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
@@ -169,7 +177,8 @@ pub enum Visibility {
     Inside,
     /// The scan's root lies above these roots: read at one of them.
     Above(Vec<PathBuf>),
-    /// The scan's root shares nothing with the roots: invisible.
+    /// The scan's root shares nothing with the roots, is not absolute or
+    /// holds a `..`, or the scan followed symbolic links: invisible.
     Hidden,
 }
 
@@ -291,29 +300,53 @@ impl Roots {
     /// a `..`, is relative with no base, passes a part outside the roots, or
     /// does not end under a root.
     pub fn bound_path(&self, path: &Path, base: Option<&Path>) -> Result<PathBuf, Refusal> {
-        check_length(path.as_os_str().len())?;
+        self.bind(path, base).map_err(|(refusal, leads)| {
+            if let Some(leads) = leads {
+                log_outside(path, &leads);
+            }
+            refusal
+        })
+    }
+
+    /// Whether [`Roots::bound_path`] binds `path`, with no base, to `to`:
+    /// whether a client that sent it would be served, by the same walk and
+    /// refusals, and read `to`. A path the walk takes in part by name (a
+    /// part not there, such as a link removed since, and those after it)
+    /// binds to that name, so it binds to `to` only where the name is `to`.
+    /// Nothing is logged: the path is not a client's.
+    pub fn binds_to(&self, path: &Path, to: &Path) -> bool {
+        self.bind(path, None)
+            .is_ok_and(|resolved| resolved.as_path() == to)
+    }
+
+    /// [`Roots::bound_path`], each refusal with where the path led when it
+    /// passed outside the roots, for the log.
+    fn bind(
+        &self,
+        path: &Path,
+        base: Option<&Path>,
+    ) -> Result<PathBuf, (Refusal, Option<PathBuf>)> {
+        let unlogged = |refusal: Refusal| -> (Refusal, Option<PathBuf>) { (refusal, None) };
+        check_length(path.as_os_str().len()).map_err(unlogged)?;
         let shown = path.display();
         if path.components().any(|c| c == Component::ParentDir) {
-            return Err(Refusal::path(format!(
+            return Err(unlogged(Refusal::path(format!(
                 "{shown} holds `..`, which a path a client sends may not"
-            )));
+            ))));
         }
         let joined = if path.is_absolute() {
             path.to_owned()
         } else if let Some(base) = base {
             base.join(path)
         } else {
-            return Err(Refusal::path(format!(
+            return Err(unlogged(Refusal::path(format!(
                 "{shown} is relative, and there is no scan root to read it from"
-            )));
+            ))));
         };
-        check_length(joined.as_os_str().len())?;
+        check_length(joined.as_os_str().len()).map_err(unlogged)?;
         let resolved = match self.walk(&joined) {
             Ok(resolved) if self.root_of(&resolved).is_some() => resolved,
-            Ok(leads) | Err(leads) => {
-                log_outside(path, &leads);
-                return Err(Refusal::outside(path));
-            }
+            Ok(leads) | Err(leads) => return Err((Refusal::outside(path), Some(leads))),
         };
         // A link on the way, or the system's own spelling of a root
         // (macOS's `/tmp` is `/private/tmp`), may lengthen it: what the call
@@ -321,10 +354,10 @@ impl Roots {
         // Checked once the path is known to lie inside, so a path outside
         // gets that refusal whatever its length.
         if resolved.as_os_str().len() > MAX_PATH_BYTES {
-            return Err(Refusal::path(format!(
+            return Err(unlogged(Refusal::path(format!(
                 "the path resolves to one of {} bytes, past the {MAX_PATH_BYTES} a call reads",
                 resolved.as_os_str().len()
-            )));
+            ))));
         }
         Ok(resolved)
     }
@@ -512,8 +545,47 @@ impl Roots {
         })
     }
 
-    /// How a client sees a saved scan whose root is `scan_root`.
+    /// How a client sees the saved scan `index`: as [`Roots::visibility`]
+    /// sees its root, unless the scan followed symbolic links
+    /// (`--follow-symlinks`), or its options do not read as a scan's, and
+    /// anything lies outside the roots ([`Roots::anything_outside`]). Such a
+    /// scan is [`Visibility::Hidden`] wherever its root lies: below a link
+    /// within its root it holds the tree the link led to, which the roots
+    /// may not hold, and a path a client sends through that link is refused.
+    /// With `/` among the roots every tree lies within them, and it is
+    /// judged by its root as any other. Every route to a saved scan goes
+    /// through this: an id or a prefix, a cursor, `latest` and no scan
+    /// named, the listing.
+    pub fn scan_visibility(&self, index: &Index) -> Visibility {
+        if self.anything_outside() && followed_links(index) {
+            return Visibility::Hidden;
+        }
+        self.visibility(index.root_path())
+    }
+
+    /// Whether anything lies outside these roots: whether none of them is
+    /// `/`. A tool call's verb, confined to them, judges it alike
+    /// ([`duscope_core::live::anything_outside`]).
+    pub fn anything_outside(&self) -> bool {
+        !self.roots.iter().any(|root| root.parent().is_none())
+    }
+
+    /// How a client sees a saved scan whose root is `scan_root`, by its root
+    /// alone; [`Roots::scan_visibility`] judges a scan. A root that is not
+    /// absolute or holds a `..` is [`Visibility::Hidden`], whatever the
+    /// roots: the roots are compared by name, and by its name
+    /// `<root>/../elsewhere` lies under the root while it says `elsewhere`.
+    /// A path a client sends is refused for a `..` alike
+    /// ([`Roots::bound_path`]). A scan's own root is canonical; an import's
+    /// is the one its file gives, which may hold one.
     pub fn visibility(&self, scan_root: &Path) -> Visibility {
+        if !scan_root.is_absolute()
+            || scan_root
+                .components()
+                .any(|part| part == Component::ParentDir)
+        {
+            return Visibility::Hidden;
+        }
         if self.root_of(scan_root).is_some() {
             return Visibility::Inside;
         }
@@ -545,11 +617,11 @@ impl Roots {
             .filter(|(id, _)| id.to_string().starts_with(prefix))
             .filter_map(|(id, file)| {
                 hook::open();
-                let root = Index::open(&file).ok()?.root_path().to_owned();
-                let visibility = self.visibility(&root);
+                let index = Index::open(&file).ok()?;
+                let visibility = self.scan_visibility(&index);
                 (visibility != Visibility::Hidden).then(|| SavedScan {
                     id: id.to_string(),
-                    root,
+                    root: index.root_path().to_owned(),
                     visibility,
                 })
             })
@@ -564,6 +636,13 @@ impl Roots {
             }),
         }
     }
+}
+
+/// Whether the scan in `index` followed symbolic links, as its options
+/// record (`scan_meta.options`); a scan whose options do not read as a
+/// scan's is taken to have, since nothing then says what it holds.
+fn followed_links(index: &Index) -> bool {
+    duscope_core::rescan::options(index).map_or(true, |(options, _)| options.follow_symlinks)
 }
 
 /// Logs, at debug level alone, where `sent`, refused as outside the roots,

@@ -264,7 +264,10 @@ pub struct ScanBlock {
     pub id: Option<String>,
     /// The root, absolute, symbolic links resolved.
     pub root: String,
-    /// The root as the command line gave it.
+    /// The root as the command line gave it. In an MCP tool call, the
+    /// scan's `root` instead, unless nothing lies outside the server's roots
+    /// (`/` among them), or the server would serve that spelling as a path a
+    /// client sent and read the scan's `root` by it.
     pub root_as_given: String,
     /// When the scan started.
     #[cfg_attr(test, schemars(extend("format" = "date-time")))]

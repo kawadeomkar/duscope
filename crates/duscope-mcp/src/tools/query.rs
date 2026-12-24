@@ -120,8 +120,11 @@ pub(super) fn whole_scan(
 
 /// The id of the newest saved scan, an import aside, whose root is a root
 /// or lies under one and holds `path`, of those not dated in the future
-/// (`ScanMeta::in_the_future`); refused where the saved scans cannot be
-/// listed ([`Refusal::unlisted`]).
+/// (`ScanMeta::in_the_future`) and that the roots show
+/// ([`Roots::scan_visibility`](crate::roots::Roots::scan_visibility): not
+/// one that followed symbolic links, where anything lies outside the
+/// roots); refused where the saved scans cannot be listed
+/// ([`Refusal::unlisted`]).
 fn newest_inside(context: &Context<'_>, path: &Path) -> Result<Option<String>, Refusal> {
     let files = index_files(context.index_dir).map_err(|e| Refusal::unlisted(&e))?;
     let now = clock::now();
@@ -133,7 +136,7 @@ fn newest_inside(context: &Context<'_>, path: &Path) -> Result<Option<String>, R
             let wanted = index.meta().source == "scan"
                 && !index.meta().in_the_future(now)
                 && path.starts_with(root)
-                && context.roots.visibility(root) == Visibility::Inside;
+                && context.roots.scan_visibility(&index) == Visibility::Inside;
             wanted.then(|| (index.meta().started_at, id.to_string()))
         })
         .max()

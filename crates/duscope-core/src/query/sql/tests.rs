@@ -168,7 +168,7 @@ fn p5_sec_11_a_function_read_stopped_at_a_cut_budget_reports_the_cut() {
     };
     let root_last = index.node(0).last_id;
     let deadline = Instant::now() + q.timeout;
-    match rows(&file, scan, &q, root_last, deadline) {
+    match rows(&file, scan, &q, root_last, deadline, false) {
         Err(CoreError::IndexCorrupt {
             message,
             budget_cut,

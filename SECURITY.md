@@ -276,7 +276,14 @@ statement.
   within its own deadline, so a call behind it, even a scan, can be answered
   `deadline_exceeded` without having run.
 - **Whole scans:** a statement reads a whole scan, so over MCP `duscope_query` and
-  `duscope_schema` read only a scan whose root is a root or lies under one.
+  `duscope_schema` read only a scan whose root is a root or lies under one, and that followed
+  no symbolic link unless `/` is among the roots.
+- **`scan_meta` over MCP:** a scan's `options` name the files it read its excludes from
+  (`--exclude-from`, `--ignore-from`, `[caches] extra`), and its `root_as_given` is the root as a
+  person typed it, through a link or relative to a directory, and either may lie outside the
+  roots. So a statement in a tool call reads no `scan_meta`: one that does is refused with
+  `sql_denied`. A server with `/` among its roots, alone or beside others, has nothing outside
+  them, and reads it.
 - **Fuzzing:** `fuzz/fuzz_targets/sql.rs` fuzzes the sandbox.
 
 #### 2. Agent paths and handles
@@ -376,13 +383,34 @@ with one exception a person opts into: a server started with `--allow-delete` of
   whole id, as the server wrote it; any other cursor, a prefix of an id among them, is refused
   with `invalid_cursor`, the same refusal whatever it names.
   - A saved scan whose root lies outside every root is invisible to it, by any route:
-    `scan_not_found`. With no scan named, or `latest`, the server takes the scan a command
-    line's `latest` would take, by the same order and rules, from the saved scans the roots
-    show; when none of them holds the path, a tool that reads a saved scan answers
-    `scan_not_found` (`duscope_explain` then answers from the entry itself).
+    `scan_not_found`. So is a scan taken with `--follow-symlinks`, wherever its root lies:
+    below a link within its root it holds the tree the link led to, which the roots may not
+    hold, and its options, which record the flag for a scan duscope took, are all that tells. A
+    scan whose options cannot be read is taken to have followed links. `duscope_scans` does not
+    list either. A server with `/` among its roots has nothing outside them, and reads both as
+    any other.
+    With no scan named, or `latest`, the server takes the scan a command line's `latest` would
+    take, by the same order and rules, from the saved scans the roots show; when none of them
+    holds the path, a tool that reads a saved scan answers `scan_not_found` (`duscope_explain`
+    then answers from the entry itself).
+  - A scan the user imports (`duscope import`) is read as its root says, whatever the tool that
+    made it measured. An import records no `--follow-symlinks`: an export of a scan that followed
+    links, imported again, or another tool's export of a tree it read through links, is listed
+    and read as any scan of its root, the trees the links led to included. No tool imports; only
+    the user's own `import` makes one. An import whose root holds `..`, as its file may give it,
+    is invisible, whatever the roots: by its name `<root>/../elsewhere` lies under the root while
+    it says `elsewhere`, and a path a client sends is refused for a `..` alike.
   - A saved scan whose root lies above a root is read at that root, as `--under` reads a
     subtree. Its rows stop at the root; the result's `scan` block still names the scan's own
     root and its totals.
+  - A result's `scan` block gives the root as the person typed it (`root_as_given`) only where
+    the server would serve that spelling as a path a client sent and read the scan's root by
+    it: absolute and without `..`, walked from `/` one part at a time as a client's path is,
+    and ending at that root. Any other is given as the scan's `root`: every relative spelling
+    and every one with `..`, one through a directory the walk refuses (a link elsewhere that
+    leads to the root, or a link out of the roots and back in), and one that no longer leads to
+    the root, such as one through a link removed since, whose parts after it would name entries
+    of the directory it led to. With `/` among the roots, every spelling is given.
   - These hold for a client that cannot write the user's index directory. One that can could put
     another file at a saved scan's name between the server's check of it and the verb's open,
     and the verb would read that file in its place: another saved scan, of a tree outside every

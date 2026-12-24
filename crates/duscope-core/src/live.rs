@@ -250,10 +250,16 @@ pub fn within(path: &Path) -> bool {
 }
 
 /// Whether anything lies outside the roots of the checked call on this
-/// thread: whether it was confined to roots other than `/`, the whole file
-/// system that a call not confined reads as within ([`confine`]).
+/// thread: whether it was confined to roots none of which is `/`, the whole
+/// file system that a call not confined reads as within ([`confine`]). With
+/// `/` among them, beside others or alone, nothing does.
 pub fn anything_outside() -> bool {
-    any_root(|root| root.parent().is_some())
+    CHAIN.with(|chain| {
+        chain
+            .borrow()
+            .as_ref()
+            .is_some_and(|chain| !chain.roots.iter().any(|root| root.parent().is_none()))
+    })
 }
 
 fn any_root(matches: impl Fn(&Path) -> bool) -> bool {

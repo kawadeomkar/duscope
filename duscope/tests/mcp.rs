@@ -1487,6 +1487,531 @@ fn p3_mcp_07_query_and_schema_read_only_a_scan_inside_the_roots() {
     assert_eq!(error["code"], "scan_not_found", "{error}");
 }
 
+/// The calls [`p5_sec_13_no_tool_lists_reads_or_pages_a_scan_that_followed_links`]
+/// makes under the root `path`: 1-8 read the scan `plain`, or list it
+/// alone; 9-14 name the scan `followed`; 15 pages it with `cursor`; 16
+/// reads `scan_meta`.
+fn followed_scan_calls(path: &str, plain: &str, followed: &str, cursor: &str) -> Vec<Value> {
+    let probe = "SELECT count(*) AS n FROM files";
+    vec![
+        // Each reads the scan that followed no link, or lists it alone.
+        call(1, "duscope_scans", &json!({})),
+        call(2, "duscope_top", &json!({"path": path, "files": true})),
+        call(3, "duscope_summary", &json!({"path": path})),
+        call(4, "duscope_query", &json!({"sql": probe})),
+        call(
+            5,
+            "duscope_query",
+            &json!({"sql": probe, "scan_id": "latest"}),
+        ),
+        call(6, "duscope_schema", &json!({})),
+        call(7, "duscope_explain", &json!({"path": path})),
+        call(8, "duscope_diff", &json!({"old": plain, "new": "latest"})),
+        // Each names the scan that followed links: not found, as one the
+        // roots hide.
+        call(
+            9,
+            "duscope_top",
+            &json!({"path": path, "files": true, "scan_id": followed}),
+        ),
+        call(
+            10,
+            "duscope_top",
+            &json!({"path": path, "files": true, "scan_id": &followed[..6]}),
+        ),
+        call(
+            11,
+            "duscope_query",
+            &json!({"sql": probe, "scan_id": followed}),
+        ),
+        call(12, "duscope_schema", &json!({"scan_id": followed})),
+        call(
+            13,
+            "duscope_explain",
+            &json!({"path": path, "scan_id": followed}),
+        ),
+        call(14, "duscope_diff", &json!({"old": followed, "new": plain})),
+        // A cursor that pages it, as a shell issued one.
+        call(
+            15,
+            "duscope_top",
+            &json!({"path": path, "files": true, "limit": 1, "cursor": cursor}),
+        ),
+        // Any scan's options and root as given, which may name places
+        // outside the roots.
+        call(
+            16,
+            "duscope_query",
+            &json!({"sql": "SELECT value FROM scan_meta WHERE key = 'options'"}),
+        ),
+    ]
+}
+
+/// A saved scan taken with `--follow-symlinks` holds, below a link within
+/// its root, the tree the link leads to, here `outside/secret`: no tool
+/// lists it, reads it or pages it, whether it is named by id, by prefix or
+/// in a cursor, or would be the newest scan. The tools read the older scan
+/// of the root that followed no link. From a shell it reads as before.
+#[test]
+fn p5_sec_13_no_tool_lists_reads_or_pages_a_scan_that_followed_links() {
+    let env = TestEnv::new();
+    let base = small_tree(&env);
+    let root = base.join("root");
+    let plain = save_with(&env, &root, &["--test-now", "2036-12-31T00:00:00Z"]);
+    let followed = save_with(&env, &root, &["--follow-symlinks"]);
+    let shell = |limit: &str| -> Value {
+        let line = args(&[
+            &"top",
+            &"--files",
+            &"--no-scan",
+            &"--scan",
+            &followed,
+            &"--limit",
+            &limit,
+            &root,
+        ]);
+        serde_json::from_str(&cli_json(&env, &line)).unwrap()
+    };
+    assert!(
+        shell("10").to_string().contains("secret"),
+        "{}",
+        shell("10")
+    );
+    let cursor = shell("1")["next_cursor"].as_str().unwrap().to_owned();
+    let path = root.to_str().unwrap();
+    let calls = followed_scan_calls(path, &plain, &followed, &cursor);
+    let served = serve(&env, &roots(&[&root]), &calls);
+    assert_eq!(
+        listed_ids(&served.result(1)["structuredContent"]),
+        [plain.as_str()]
+    );
+    for id in 2..=7 {
+        let result = served.result(id);
+        assert_eq!(result["isError"], false, "{id}: {result}");
+        assert_eq!(
+            result["structuredContent"]["scan"]["id"],
+            plain.as_str(),
+            "{id}: {result}"
+        );
+    }
+    let diff = served.result(8);
+    assert_eq!(diff["isError"], false, "{diff}");
+    assert_eq!(
+        diff["structuredContent"]["diff"]["new_scan"],
+        plain.as_str(),
+        "{diff}"
+    );
+    for id in 9..=14 {
+        let error = &served.result(id)["structuredContent"]["error"];
+        assert_eq!(error["code"], "scan_not_found", "{id}: {error}");
+    }
+    let error = &served.result(15)["structuredContent"]["error"];
+    assert_eq!(error["code"], "invalid_cursor", "{error}");
+    let error = &served.result(16)["structuredContent"]["error"];
+    assert_eq!(error["code"], "sql_denied", "{error}");
+    for id in 1..=16 {
+        let line = served.line(id);
+        assert!(!line.contains("secret"), "{id}: {line}");
+        if !(9..=14).contains(&id) {
+            assert!(!line.contains(&followed), "{id}: {line}");
+        }
+    }
+    // With / among the roots, beside another or alone, nothing lies outside
+    // them: the scan is listed and read as from a shell.
+    let everything = Path::new("/");
+    for server_roots in [vec![everything, root.as_path()], vec![everything]] {
+        let served = serve(
+            &env,
+            &roots(&server_roots),
+            &[
+                call(1, "duscope_scans", &json!({})),
+                call(
+                    2,
+                    "duscope_top",
+                    &json!({"path": path, "files": true, "scan_id": followed}),
+                ),
+            ],
+        );
+        assert_eq!(
+            listed_ids(&served.result(1)["structuredContent"]),
+            sorted(&[&plain, &followed])
+        );
+        assert!(served.line(2).contains("secret"), "{}", served.line(2));
+    }
+}
+
+/// A saved scan's root as given names, in a tool call, only what a client
+/// could name: a spelling the server's walk of the roots would serve as a
+/// path a client sent. A person who scanned through a link out of the
+/// roots and back in, a link beside the root, a path relative to a
+/// directory outside the roots, or one with `..`, sees that spelling from a
+/// shell; a client sees the scan's root. A spelling through a link in a
+/// directory above the root, through which a client may name a path, is
+/// given as typed.
+#[test]
+fn p5_sec_13_a_tool_shows_no_root_as_given_outside_the_roots() {
+    let env = TestEnv::new();
+    let base = small_tree(&env);
+    let root = base.join("root");
+    let alias = base.join("alias");
+    symlink(&root, &alias).unwrap();
+    let through_alias = save_with(&env, &alias, &["--test-now", "2036-12-30T00:00:00Z"]);
+    // A link in a directory beside the root, which lies neither under nor
+    // above it, and a link out of the roots that comes back in.
+    std::fs::create_dir(base.join("beside")).unwrap();
+    let beside = base.join("beside/alias");
+    symlink(&root, &beside).unwrap();
+    let through_beside = save_with(&env, &beside, &["--test-now", "2036-12-27T00:00:00Z"]);
+    symlink(&root, base.join("outside/back")).unwrap();
+    let out_and_back = root.join("link/back");
+    let through_out_and_back =
+        save_with(&env, &out_and_back, &["--test-now", "2036-12-26T00:00:00Z"]);
+    let out = env
+        .cmd()
+        .current_dir(&base)
+        .args(["scan", "root", "--save", "--json"])
+        .args(["--test-now", "2036-12-31T00:00:00Z"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let by_name: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(by_name["scan"]["root_as_given"], "root", "{by_name}");
+    let by_name = by_name["scan"]["id"].as_str().unwrap().to_owned();
+    // A spelling with `..`: one that climbs through a directory outside the
+    // roots and back, and one that never leaves the root. A path a client
+    // sends may hold neither.
+    let climbs = root.join("../outside/../root");
+    let through_outside = save_with(&env, &climbs, &["--test-now", "2036-12-29T00:00:00Z"]);
+    let stays = root.join("a/..");
+    let up_and_back = save_with(&env, &stays, &["--test-now", "2036-12-28T00:00:00Z"]);
+    let exact = save(&env, &root);
+    let given = |id: &str, server_roots: &[&Path]| -> Value {
+        let arguments = json!({"path": root, "scan_id": id});
+        let served = serve(
+            &env,
+            &roots(server_roots),
+            &[call(1, "duscope_summary", &arguments)],
+        );
+        let result = served.result(1);
+        assert_eq!(result["isError"], false, "{result}");
+        result["structuredContent"]["scan"]["root_as_given"].clone()
+    };
+    let shell = |id: &str| -> Value {
+        let line = args(&[&"summary", &"--no-scan", &"--scan", &id, &root]);
+        let envelope: Value = serde_json::from_str(&cli_json(&env, &line)).unwrap();
+        envelope["scan"]["root_as_given"].clone()
+    };
+    // A spelling a client could not send: through a link out of the roots
+    // and back in (under the root by its name, but an entry of a directory
+    // outside it), through a link beside the root, or with `..`.
+    for (id, spelling) in [
+        (&through_out_and_back, &out_and_back),
+        (&through_beside, &beside),
+        (&through_outside, &climbs),
+        (&up_and_back, &stays),
+    ] {
+        assert_eq!(shell(id), spelling.to_str().unwrap());
+        assert_eq!(given(id, &[&root]), root.to_str().unwrap(), "{spelling:?}");
+    }
+    // A link in a directory above the root is read where it lies, as a
+    // client's path through it would be.
+    assert_eq!(shell(&through_alias), alias.to_str().unwrap());
+    assert_eq!(given(&through_alias, &[&root]), alias.to_str().unwrap());
+    assert_eq!(shell(&by_name), "root");
+    assert_eq!(given(&by_name, &[&root]), root.to_str().unwrap());
+    assert_eq!(given(&exact, &[&root]), root.to_str().unwrap());
+    // With the link's directory a root too, the spelling lies under one.
+    assert_eq!(
+        given(&through_alias, &[&root, &base]),
+        alias.to_str().unwrap()
+    );
+    // A server with / among its roots has nothing outside: it gives each
+    // spelling, relative ones too, and its query reads scan_meta, as a
+    // shell does.
+    let everything = Path::new("/");
+    for server_roots in [vec![everything], vec![everything, root.as_path()]] {
+        assert_eq!(given(&by_name, &server_roots), "root");
+        for (id, spelling) in [
+            (&through_alias, &alias),
+            (&through_beside, &beside),
+            (&through_out_and_back, &out_and_back),
+            (&through_outside, &climbs),
+        ] {
+            assert_eq!(given(id, &server_roots), spelling.to_str().unwrap());
+        }
+    }
+    let statement = "SELECT CAST(value AS TEXT) AS v FROM scan_meta WHERE key = 'root_as_given'";
+    let served = serve(
+        &env,
+        &roots(&[everything]),
+        &[call(
+            1,
+            "duscope_query",
+            &json!({"sql": statement, "scan_id": through_alias}),
+        )],
+    );
+    let result = served.result(1);
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(
+        result["structuredContent"]["result"]["rows"][0][0],
+        alias.to_str().unwrap(),
+        "{result}"
+    );
+}
+
+/// A spelling through a link out of the roots and back in is given, in a
+/// tool call, as the scan's root, and stays so once the link has changed:
+/// removed, a directory in its place, or a link to a directory inside that
+/// holds an entry of the same name. The server's walk then takes the parts
+/// after it by name, or reads them in that directory, and ends under the
+/// root, but not at the scan's root: the names after the link were entries
+/// of the directory outside it led to. A spelling that still leads to the
+/// scan's root, through a link within the root, is given as typed.
+#[test]
+fn p5_sec_13_a_spelling_whose_link_has_changed_since_the_scan_is_given_as_the_root() {
+    let env = TestEnv::new();
+    let base = small_tree(&env);
+    let root = base.join("root");
+    let target = root.join("a");
+    symlink(&target, base.join("outside/back-to-a")).unwrap();
+    let link = root.join("link");
+    let out_and_back = link.join("back-to-a");
+    let through_out = save_with(&env, &out_and_back, &["--test-now", "2036-12-30T00:00:00Z"]);
+    let inside = root.join("to-a");
+    symlink(&target, &inside).unwrap();
+    let through_inside = save_with(&env, &inside, &["--test-now", "2036-12-29T00:00:00Z"]);
+    let given = |id: &str| -> Value {
+        let arguments = json!({"path": target, "scan_id": id});
+        let served = serve(
+            &env,
+            &roots(&[&root]),
+            &[call(1, "duscope_summary", &arguments)],
+        );
+        let result = served.result(1);
+        assert_eq!(result["isError"], false, "{result}");
+        result["structuredContent"]["scan"]["root_as_given"].clone()
+    };
+    let (target, inside) = (target.to_str().unwrap(), inside.to_str().unwrap());
+    let check = |change: &str| {
+        assert_eq!(given(&through_out), target, "{change}");
+        assert_eq!(given(&through_inside), inside, "{change}");
+    };
+    check("the link in place");
+    std::fs::remove_file(&link).unwrap();
+    check("the link removed");
+    std::fs::create_dir(&link).unwrap();
+    check("a directory in its place");
+    std::fs::remove_dir(&link).unwrap();
+    std::fs::create_dir_all(root.join("a/back-to-a")).unwrap();
+    symlink(target, &link).unwrap();
+    check("a link to a directory inside");
+    let from_shell = args(&[&"summary", &"--no-scan", &"--scan", &through_out, &target]);
+    let envelope: Value = serde_json::from_str(&cli_json(&env, &from_shell)).unwrap();
+    assert_eq!(
+        envelope["scan"]["root_as_given"],
+        out_and_back.to_str().unwrap()
+    );
+}
+
+/// `explain --json` of `path` from a shell, reading the saved scan `scan`
+/// or the newest: the scan it read, its handle and `freeable_now_bytes`.
+fn explained(env: &TestEnv, path: &Path, scan: Option<&str>) -> (String, String, u64) {
+    let mut line = line("explain", path);
+    if let Some(scan) = scan {
+        line.extend(["--scan".into(), scan.into()]);
+    }
+    let facts: Value = serde_json::from_str(&cli_json(env, &line)).unwrap();
+    (
+        facts["scan"]["id"].as_str().unwrap().to_owned(),
+        facts["result"]["handle"].as_str().unwrap().to_owned(),
+        facts["result"]["freeable_now_bytes"].as_u64().unwrap(),
+    )
+}
+
+/// A handle names the saved scan `explain` read. One a shell's `explain`
+/// issued while a scan that followed links was the newest, as a server
+/// before this check would have too, plans nothing through
+/// `duscope_delete`: its scan is not found, as one the roots hide. A handle
+/// on the scan that followed none plans as before. Nothing moves.
+#[test]
+fn p5_sec_13_duscope_delete_plans_nothing_from_a_handle_on_a_scan_that_followed_links() {
+    let env = TestEnv::new();
+    let base = small_tree(&env);
+    let root = base.join("root");
+    let plain = save_with(&env, &root, &["--test-now", "2036-12-31T00:00:00Z"]);
+    let followed = save_with(&env, &root, &["--follow-symlinks"]);
+    let file = root.join("a/file");
+    let (read, on_followed, frees_followed) = explained(&env, &file, None);
+    assert_eq!(read, followed);
+    let (read, on_plain, frees_plain) = explained(&env, &file, Some(&plain));
+    assert_eq!(read, plain);
+    let delete = |id: u64, handle: &str, frees: u64| {
+        call(
+            id,
+            "duscope_delete",
+            &json!({"items": [{"handle": handle, "expect_bytes": frees}], "dry_run": true}),
+        )
+    };
+    let mut flags = roots(&[&root]);
+    flags.push("--allow-delete".into());
+    let served = serve(
+        &env,
+        &flags,
+        &[
+            delete(1, &on_followed, frees_followed),
+            delete(2, &on_plain, frees_plain),
+        ],
+    );
+    let error = &served.result(1)["structuredContent"]["error"];
+    assert_eq!(error["code"], "scan_not_found", "{error}");
+    assert!(!served.line(1).contains("secret"), "{}", served.line(1));
+    let planned = served.result(2);
+    assert_eq!(planned["isError"], false, "{planned}");
+    assert_eq!(
+        planned["structuredContent"]["scan"]["id"],
+        plain.as_str(),
+        "{planned}"
+    );
+    assert_eq!(
+        planned["structuredContent"]["result"]["trashed_count"], 0,
+        "{planned}"
+    );
+    assert!(file.exists());
+}
+
+/// An import records no flag of the scan its file came from. A
+/// `--follow-symlinks` scan exported and imported again is saved as a scan
+/// of its root that followed no link, and the tools list it and read it,
+/// the tree its link led to included, while the scan itself stays hidden.
+/// No tool imports: only the person's own `import` makes one. SECURITY.md
+/// and docs/mcp.md state this limit.
+#[test]
+fn p5_sec_13_an_import_is_read_as_its_root_says_whatever_its_scan_followed() {
+    let env = TestEnv::new();
+    let base = small_tree(&env);
+    let root = base.join("root");
+    let followed = save_with(&env, &root, &["--follow-symlinks"]);
+    let file = env.tmp_dir().join("followed.ncdu.json");
+    let out = env
+        .cmd()
+        .args(["export", "--scan", &followed, "--format", "ncdu", "-o"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let line = args(&[&"import", &file]);
+    let imported: Value = serde_json::from_str(&cli_json(&env, &line)).unwrap();
+    let imported = imported["scan"]["id"].as_str().unwrap().to_owned();
+    let path = root.to_str().unwrap();
+    let served = serve(
+        &env,
+        &roots(&[&root]),
+        &[
+            call(1, "duscope_scans", &json!({})),
+            call(
+                2,
+                "duscope_top",
+                &json!({"path": path, "files": true, "scan_id": imported}),
+            ),
+            call(
+                3,
+                "duscope_top",
+                &json!({"path": path, "files": true, "scan_id": followed}),
+            ),
+        ],
+    );
+    assert_eq!(
+        listed_ids(&served.result(1)["structuredContent"]),
+        [imported.as_str()]
+    );
+    let read = served.result(2);
+    assert_eq!(read["isError"], false, "{read}");
+    assert!(served.line(2).contains("secret"), "{}", served.line(2));
+    let error = &served.result(3)["structuredContent"]["error"];
+    assert_eq!(error["code"], "scan_not_found", "{error}");
+}
+
+/// An import's root is the one its file gives. One that holds `..`,
+/// `<root>/../outside` as a file may give it, or `../outside` imported
+/// from the root, lies under the root by its name while it says
+/// `outside`, a directory outside the roots: no tool lists it or reads it,
+/// by id or by default, as a path a client sends is refused for a `..`.
+/// From a shell it is listed as any import.
+#[test]
+fn p5_sec_13_an_import_whose_root_climbs_out_of_the_roots_is_hidden() {
+    let env = TestEnv::new();
+    let base = small_tree(&env);
+    let root = base.join("root");
+    let plain = save(&env, &root);
+    let mut imported = Vec::new();
+    for (name, given, from) in [
+        ("climbs.json", root.join("../outside"), &base),
+        ("relative.json", PathBuf::from("../outside"), &root),
+    ] {
+        let file = env.tmp_dir().join(name);
+        let export = json!([1, 2, {"progname": "ncdu", "progver": "2.4", "timestamp": 2_114_380_800},
+            [{"name": given, "asize": 4096, "dsize": 4096},
+             {"name": "payroll-secret", "asize": 40_960, "dsize": 40_960}]]);
+        std::fs::write(&file, export.to_string()).unwrap();
+        let out = env
+            .cmd()
+            .current_dir(from)
+            .arg("import")
+            .arg(&file)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let envelope: Value = serde_json::from_slice(&out.stdout).unwrap();
+        imported.push(envelope["scan"]["id"].as_str().unwrap().to_owned());
+    }
+    let shell: Value = serde_json::from_str(&cli_json(&env, &args(&[&"scans"]))).unwrap();
+    assert_eq!(
+        listed_ids(&shell),
+        sorted(&[plain.as_str(), imported[0].as_str(), imported[1].as_str()])
+    );
+    let probe = "SELECT count(*) AS n FROM files";
+    let mut calls = vec![call(1, "duscope_scans", &json!({}))];
+    for (n, id) in (2..).step_by(2).zip(&imported) {
+        calls.push(call(
+            n,
+            "duscope_top",
+            &json!({"files": true, "scan_id": id}),
+        ));
+        calls.push(call(
+            n + 1,
+            "duscope_query",
+            &json!({"sql": probe, "scan_id": id}),
+        ));
+    }
+    calls.push(call(6, "duscope_top", &json!({"files": true})));
+    let served = serve(&env, &roots(&[&root]), &calls);
+    assert_eq!(
+        listed_ids(&served.result(1)["structuredContent"]),
+        [plain.as_str()]
+    );
+    for n in 2..=5 {
+        let error = &served.result(n)["structuredContent"]["error"];
+        assert_eq!(error["code"], "scan_not_found", "{n}: {error}");
+    }
+    assert_eq!(served.result(6)["isError"], false, "{}", served.line(6));
+    for n in 1..=6 {
+        assert!(!served.line(n).contains("payroll"), "{}", served.line(n));
+    }
+}
+
 /// P5-SEC-11: a saved scan of a chain of 300
 /// directories whose names are 16,300 bytes each (a crafted file may
 /// have the names share one overflow chain, which changes

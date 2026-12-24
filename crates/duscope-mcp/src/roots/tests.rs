@@ -210,6 +210,207 @@ fn p3_mcp_03_a_saved_scan_is_seen_through_the_roots() {
     assert_eq!(roots.visibility(Path::new("/nowhere")), Visibility::Hidden);
 }
 
+/// Saves under `index_dir` a scan of `root`, one file, whose recorded
+/// options are `options` and whose id is salted with `salt`: its id.
+fn saved_with_options(index_dir: &Path, root: &Path, options: &str, salt: u8) -> String {
+    use duscope_core::arena::Arena;
+    use duscope_core::index::{IndexWriter, ScanId, ScanMeta};
+    use duscope_core::rollup::roll_up;
+    use duscope_walk::{Attrs, MemProvider, WalkOptions, walk_with};
+
+    let mut tree = MemProvider::new(root);
+    tree.file("file", 1);
+    let mut arena = Arena::new(Attrs::Basic);
+    walk_with(&tree, tree.root_path(), &WalkOptions::default(), |e| {
+        arena.push(e).unwrap();
+    })
+    .unwrap();
+    let rollup = roll_up(&mut arena);
+    let bytes = root.as_os_str().as_encoded_bytes().to_vec();
+    let meta = ScanMeta {
+        scan_id: ScanId::new(&bytes, 1, [salt; 8]),
+        root: bytes.clone(),
+        root_as_given: bytes,
+        started_at: 1,
+        finished_at: 2,
+        options: options.to_owned(),
+        platform: "test".to_owned(),
+        scanning_uid: 501,
+        thread_count: 1,
+        size_kind: "allocated",
+        volume_total: 1 << 40,
+        volume_free: 1 << 39,
+        unaccounted_bytes: None,
+        error_count: 0,
+        vanished_count: 0,
+        excluded_count: 0,
+        clones_unavailable: false,
+        incremental: false,
+        parent_scan_id: None,
+        source: "scan".to_owned(),
+        tool_version: "0.0.0".to_owned(),
+    };
+    IndexWriter::write(&arena, &rollup, &meta, index_dir).unwrap();
+    meta.scan_id.to_string()
+}
+
+#[test]
+fn p5_sec_13_a_scan_that_followed_links_is_hidden_wherever_its_root_lies() {
+    let tree = Tree::new();
+    let index_dir = tree.path("index");
+    let roots = tree.roots();
+    let plain = saved_with_options(&index_dir, &tree.path("root"), "{}", 1);
+    let followed = r#"{"follow_symlinks":true}"#;
+    let inside = saved_with_options(&index_dir, &tree.path("root"), followed, 2);
+    let above = saved_with_options(&index_dir, &tree.base, followed, 3);
+    // Options that do not read as a scan's say nothing of what it holds.
+    let unread = saved_with_options(&index_dir, &tree.path("root/inside"), "[", 4);
+    let seen = roots.saved_scan(&index_dir, &plain).unwrap();
+    assert_eq!(seen.visibility, Visibility::Inside);
+    for id in [&inside, &above, &unread] {
+        for given in [id.as_str(), &id[..MIN_PREFIX]] {
+            let refusal = roots.saved_scan(&index_dir, given).unwrap_err();
+            assert_eq!(refusal.code, "scan_not_found", "{given}: {refusal}");
+            assert_eq!(
+                refusal.message,
+                format!("no saved scan {given} under the roots"),
+                "{given}"
+            );
+        }
+        let file = duscope_core::index::index_path(
+            &index_dir,
+            &duscope_core::index::ScanId::parse(id).unwrap(),
+        );
+        let index = Index::open(&file).unwrap();
+        assert_eq!(roots.scan_visibility(&index), Visibility::Hidden, "{id}");
+    }
+    // By its root alone, each would be seen.
+    assert_eq!(
+        roots.visibility(&tree.base),
+        Visibility::Above(vec![tree.path("root")])
+    );
+}
+
+/// `binds_to(path, to)` answers whether `bound_path` with no base binds
+/// `path` to `to`, for each way a path is refused and for each that is
+/// read: through a link, and in part by name, past a part that is not
+/// there, which binds to that name and to nothing the part led to before.
+#[test]
+fn p5_sec_13_binds_to_is_where_bound_path_binds() {
+    let tree = Tree::new();
+    let roots = tree.roots();
+    let long = format!("/{}", "d/".repeat(MAX_PATH_BYTES));
+    let paths = [
+        tree.path("root/inside/file"),
+        tree.path("root/inside_link/file"),
+        tree.path("root"),
+        tree.path("root/gone/file"),
+        tree.path("root/outside_link/secret"),
+        tree.path("root/inside/../inside/file"),
+        tree.path("elsewhere"),
+        tree.base.clone(),
+        PathBuf::from("root/inside"),
+        PathBuf::from(long),
+    ];
+    for path in &paths {
+        for to in &paths {
+            assert_eq!(
+                roots.binds_to(path, to),
+                roots.bound_path(path, None).as_ref() == Ok(to),
+                "{path:?} to {to:?}"
+            );
+        }
+    }
+    let file = tree.path("root/inside/file");
+    assert!(roots.binds_to(&tree.path("root/inside_link/file"), &file));
+    assert!(!roots.binds_to(&tree.path("root/inside_link/file"), &tree.path("root")));
+    let gone = tree.path("root/gone/file");
+    assert!(roots.binds_to(&gone, &gone));
+    assert!(!roots.binds_to(&gone, &file));
+    assert!(!roots.binds_to(
+        &tree.path("root/outside_link/secret"),
+        &tree.path("elsewhere/secret")
+    ));
+}
+
+/// With `/` among the roots, alone or beside another, nothing lies outside
+/// them: a scan that followed links, or whose options do not read, is seen
+/// as any scan of its root, as `scan_meta` is then read.
+#[test]
+fn p5_sec_13_with_slash_among_the_roots_a_scan_that_followed_links_is_seen() {
+    let tree = Tree::new();
+    let index_dir = tree.path("index");
+    let followed = r#"{"follow_symlinks":true}"#;
+    let inside = saved_with_options(&index_dir, &tree.path("root"), followed, 2);
+    let above = saved_with_options(&index_dir, &tree.base, followed, 3);
+    let unread = saved_with_options(&index_dir, &tree.path("root/inside"), "[", 4);
+    assert!(tree.roots().anything_outside());
+    for roots in [
+        Roots::new(["/"]).unwrap(),
+        Roots::new([PathBuf::from("/"), tree.path("root")]).unwrap(),
+    ] {
+        assert!(!roots.anything_outside(), "{roots:?}");
+        for id in [&inside, &above, &unread] {
+            let seen = roots.saved_scan(&index_dir, id).unwrap();
+            assert_eq!(seen.visibility, Visibility::Inside, "{roots:?} {id}");
+        }
+    }
+}
+
+/// A saved scan whose root holds `..` is hidden, whatever the roots, `/`
+/// among them too: by its name `root/../elsewhere` lies under `root` while
+/// it says `elsewhere`, and a client's path is refused for a `..` alike.
+/// So is one whose `..` never leaves the root, and one whose root is not
+/// absolute. The same roots without the `..` are judged as before.
+#[test]
+fn p5_sec_13_a_saved_scan_whose_root_holds_dot_dot_is_hidden() {
+    let tree = Tree::new();
+    let index_dir = tree.path("index");
+    let climbs = tree.path("root/../elsewhere");
+    let stays = tree.path("root/inside/..");
+    let saved = [
+        saved_with_options(&index_dir, &climbs, "{}", 1),
+        saved_with_options(&index_dir, &stays, "{}", 2),
+        saved_with_options(&index_dir, &tree.path("root/../root/inside"), "{}", 3),
+    ];
+    for roots in [
+        tree.roots(),
+        Roots::new([tree.path("root"), tree.path("elsewhere")]).unwrap(),
+        Roots::new(["/"]).unwrap(),
+    ] {
+        for root in [
+            climbs.as_path(),
+            &stays,
+            &tree.path("root/inside/../../.."),
+            Path::new("root/inside"),
+            Path::new(""),
+        ] {
+            assert_eq!(
+                roots.visibility(root),
+                Visibility::Hidden,
+                "{roots:?} {root:?}"
+            );
+        }
+        for id in &saved {
+            let refusal = roots.saved_scan(&index_dir, id).unwrap_err();
+            assert_eq!(refusal.code, "scan_not_found", "{roots:?} {id}: {refusal}");
+        }
+    }
+    let roots = tree.roots();
+    assert_eq!(
+        roots.visibility(&tree.path("root/inside")),
+        Visibility::Inside
+    );
+    assert_eq!(
+        roots.visibility(&tree.path("elsewhere")),
+        Visibility::Hidden
+    );
+    assert_eq!(
+        roots.visibility(&tree.base),
+        Visibility::Above(vec![tree.path("root")])
+    );
+}
+
 #[test]
 fn p3_mcp_03_a_scan_id_no_saved_scan_has_is_not_found() {
     let tree = Tree::new();

@@ -168,11 +168,13 @@ pub(super) fn real_path(cwd: &Path, given: &Path) -> PathBuf {
 
 /// [`resolve_scan`], as a verb resolves `--scan`. For an MCP tool call the
 /// candidates are the saved scans the call's roots show
-/// ([`Roots::visibility`](duscope_mcp::roots::Roots::visibility), a scan of a directory under a root or above one): `latest` chooses among
-/// them in its order and by its `usable` and entered rules, and none there
-/// is `Ok(None)` as with no scan at all; a scan named by id or file that the
-/// roots hide is `scan_not_found`, as one that does not exist. A hidden scan
-/// is reached by no selector (P5-SEC-07).
+/// ([`Roots::scan_visibility`](duscope_mcp::roots::Roots::scan_visibility):
+/// a scan of a directory under a root or above one, that followed no
+/// symbolic link): `latest` chooses among them in its order and by its
+/// `usable` and entered rules, and none there is `Ok(None)` as with no scan
+/// at all; a scan named by id or file that the roots hide is
+/// `scan_not_found`, as one that does not exist. A hidden scan is reached by
+/// no selector (P5-SEC-07).
 pub(super) fn resolve_saved(
     selector: &ScanSelector,
     q: &ScanQuery<'_>,
@@ -181,7 +183,7 @@ pub(super) fn resolve_saved(
     let Some(roots) = super::mcp::bound_roots() else {
         return resolve_scan(selector, q, usable);
     };
-    let shown = |index: &Index| roots.visibility(index.root_path()) != Visibility::Hidden;
+    let shown = |index: &Index| roots.scan_visibility(index) != Visibility::Hidden;
     match resolve_scan(selector, q, |index| shown(index) && usable(index))? {
         Some(resolved) if !shown(&resolved.index) => Err(CoreError::ScanNotFound(format!(
             "no saved scan {} under the roots",
@@ -885,7 +887,7 @@ pub(super) fn read_block(
     ScanBlock {
         id: Some(meta.scan_id.to_string()),
         root: root_path.to_string_lossy().into_owned(),
-        root_as_given: lossy(&meta.root_as_given),
+        root_as_given: as_given(&meta.root_as_given, root_path),
         started_at: iso8601(meta.started_at),
         finished_at: iso8601(meta.finished_at),
         size_kind: size.as_str(),
@@ -1070,6 +1072,34 @@ fn reason_name(reason: &str) -> Option<&'static str> {
 
 fn lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// A saved scan's root as it was given, `given`, as its scan block shows it:
+/// as typed from a shell. In an MCP tool call ([`super::mcp::bound_roots`])
+/// a spelling is shown only where the server would serve it as a path a
+/// client sent and read the scan's `root` by it
+/// ([`Roots::binds_to`](duscope_mcp::roots::Roots::binds_to)): absolute and
+/// free of `..`, walked from `/` one part at a time, each link read where
+/// it lies and its target walked in its place, every part under a root,
+/// above one or on the way to one as given, and ending at `root`. Any other
+/// is shown as the scan's `root`: every relative spelling and every one
+/// with `..`; one through a directory the walk refuses (a link elsewhere
+/// that leads to the root, or a link out of the roots and back in), which
+/// names a place the roots hide; and one that no longer leads to `root`,
+/// such as one through a link removed since, whose parts from there the
+/// walk takes by name, and which would name the entries of the directory
+/// the link led to. With `/` among the roots nothing lies outside them, and
+/// every spelling is shown, as a statement then reads it in `scan_meta`.
+fn as_given(given: &[u8], root: &Path) -> String {
+    let Some(roots) = super::mcp::bound_roots() else {
+        return lossy(given);
+    };
+    let path = Path::new(OsStr::from_bytes(given));
+    if !roots.anything_outside() || roots.binds_to(path, root) {
+        lossy(given)
+    } else {
+        root.to_string_lossy().into_owned()
+    }
 }
 
 /// The failure an engine error is.

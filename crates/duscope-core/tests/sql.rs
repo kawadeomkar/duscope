@@ -428,6 +428,52 @@ fn p2_qry_07_a_hostile_index_cannot_reach_past_its_tables() {
     }
 }
 
+/// In an MCP tool call confined to roots, a statement reads no
+/// `scan_meta`: its options name the files a scan read excludes from, and
+/// its `root_as_given` the root as typed, either of which may lie outside
+/// the roots. From a shell, and in a call whose roots include `/`, alone or
+/// beside another, it reads it as before.
+#[test]
+fn p5_sec_13_a_call_confined_to_roots_reads_no_scan_meta() {
+    let env = TestEnv::new();
+    let index = Index::open(&index(&env)).unwrap();
+    let reads = [
+        "SELECT value FROM scan_meta WHERE key = 'options'",
+        "SELECT * FROM scan_meta",
+        "SELECT count(*) FROM scan_meta",
+        "SELECT count(*) FROM SCAN_META",
+        "WITH m AS (SELECT * FROM scan_meta) SELECT count(*) FROM m",
+        "SELECT (SELECT value FROM scan_meta LIMIT 1) FROM files LIMIT 1",
+        "SELECT name FROM files UNION ALL SELECT value FROM scan_meta",
+    ];
+    let in_a_call = |roots: &[PathBuf], statement: &str| {
+        duscope_core::live::checked(|| {
+            duscope_core::live::confine(roots);
+            sql(&index, &query(statement))
+        })
+    };
+    let confined = [PathBuf::from("/r")];
+    for statement in reads {
+        match in_a_call(&confined, statement) {
+            Err(CoreError::SqlDenied(message)) => assert_eq!(
+                message,
+                "query reads no scan_meta in an MCP tool call: its options and root_as_given \
+                 may name files and places outside the server's roots",
+                "{statement}"
+            ),
+            other => panic!("{statement}: {other:?}"),
+        }
+        assert!(sql(&index, &query(statement)).is_ok(), "{statement}");
+        let everything = [PathBuf::from("/")];
+        assert!(in_a_call(&everything, statement).is_ok(), "{statement}");
+        let beside = [PathBuf::from("/"), PathBuf::from("/r")];
+        assert!(in_a_call(&beside, statement).is_ok(), "{statement}");
+    }
+    // The other tables a call reads as before.
+    let got = in_a_call(&confined, "SELECT count(*) FROM files").unwrap();
+    assert_eq!(ints(&got.rows), [42]);
+}
+
 #[test]
 fn p5_core_14_any_number_of_statements_is_refused_as_two_are() {
     let env = TestEnv::new();

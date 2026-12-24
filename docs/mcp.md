@@ -53,18 +53,43 @@ directories the client may reach, and it can be given several:
   saved scan at the path as it was resolved.
 - A saved scan of a directory under a root is visible as it is; one of a
   directory above a root is read at that root; any other is invisible, whether
-  named by id or not. A `cursor` pages only a saved scan the roots show, by
-  its whole id, as the server wrote it: any other cursor, whatever it names, a
-  prefix of an id among them, is refused with `invalid_cursor`, the same
-  refusal for each. With no `scan_id`, or `latest`, a tool reads the newest
-  saved scan that the roots show and that holds the path, chosen as `latest`
-  chooses on the command line.
+  named by id or not. So is a scan taken with `--follow-symlinks`, wherever
+  its root lies: below a link within its root it holds the tree the link
+  leads to, which the roots may not hold. `duscope_scans` does not list it,
+  and a tool that names it gets `scan_not_found`; scan again without the
+  flag for the tools to read it. With `/` among the roots nothing lies
+  outside them, and such a scan reads as any other. A scan imported with
+  `duscope import` is read as its root says, whatever the tool that made it
+  measured: an import records no `--follow-symlinks`, so an export of a scan
+  that followed links, imported again, is read as any scan of its root, the
+  trees its links led to included. No tool imports. An import whose root
+  holds `..`, as its file may give it, is invisible: by its name
+  `<root>/../elsewhere` lies under the root while it says `elsewhere`. A
+  `cursor` pages only a saved scan the roots show, by its whole id, as the
+  server wrote it: any other cursor, whatever it names, a prefix of an id
+  among them, is refused with `invalid_cursor`, the same refusal for each.
+  With no `scan_id`, or `latest`, a tool reads the newest saved scan that the
+  roots show and that holds the path, chosen as `latest` chooses on the
+  command line.
 - A result read at a path names the excluded directories (`scan.excluded`) and
   the volumes (`scan.volumes`) within that path alone: no excluded directory
   outside a root, and of the volumes those the root lies on, each at its own
   mount point, which may lie outside it (macOS's `/System/Volumes/Data` for a
   root under `/Users`). The scan's root, above the root, and its totals stay
-  whole.
+  whole. Its `root_as_given` is the spelling the scan was started with only
+  where the server would read that spelling as a path sent to a tool, by the
+  rules above, and reach the scan's root by it. Any other is shown as the
+  scan's `root`: every relative spelling and every one with `..`, one
+  through a directory the walk refuses (a link elsewhere that leads to the
+  root, a link out of the roots and back in), and one that no longer leads
+  to the root (a link on the way removed since). With `/` among the roots,
+  every spelling is shown.
+- `duscope_query` reads no `scan_meta`, whose `options` name the files a
+  scan read excludes from and whose `root_as_given` is the root as typed,
+  either of which may lie outside the roots: a statement that reads it is
+  refused with `sql_denied`. The result's `scan` block gives what the tools
+  show of it. With `/` among the roots, alone or beside others, nothing lies
+  outside them, and it reads `scan_meta` as the command line does.
 
 ## Register it
 
