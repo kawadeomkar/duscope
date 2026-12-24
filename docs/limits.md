@@ -198,11 +198,11 @@ there now (one mounted since, on a directory the scan read), and each place
 below the root where the scan crossed onto a volume the table no longer lists
 mounted there, whether or not it is mounted elsewhere. The cost: a volume the
 scan entered, where it is still mounted, costs nothing; one it did not enter
-(`-x`, a network volume, a system one it only lists) costs its parent's
-listing at each rescan, as the table cannot tell it from another volume given
-its device number since; two mounts stacked on one directory, of which the
-table does not say which is seen, cost their parent's listing and the
-volume's read at each rescan.
+(`-x`, a network volume, a system one it only lists) costs the listings of the
+directories above it, from the root down, at each rescan, as the table cannot
+tell it from another volume given its device number since; two mounts stacked
+on one directory, of which the table does not say which is seen, cost those
+listings and the volume's read at each rescan.
 
 FSEvents records a change to a file's contents when the file is closed, not as
 it is written, so a file that grows while its writer holds it open (a virtual
@@ -223,10 +223,13 @@ in `duscope man`); a file idle for four hours before the saved scan that
 another user's process holds open for writing, opened before the scan or since,
 which is in neither the history nor the volatile set, and keeps its saved size
 until it is closed; a file written through a memory mapping its process keeps
-after closing the file, which keeps its saved times until the mapping goes; and
-a hole punched in a file (`fcntl(F_PUNCHHOLE)`) by a process that writes
-nothing else to it, which keeps the file's saved allocated size and flags. Each
-lasts at most until the tree is next read whole, which `--max-age` bounds.
+after closing the file, which keeps its saved times until the mapping goes; a
+hole punched in a file (`fcntl(F_PUNCHHOLE)`) by a process that writes nothing
+else to it, which keeps the file's saved allocated size and flags; and a
+directory whose own entries the history reports, renamed away and back during
+the rescan with something changed two or more levels below it meanwhile, which
+is listed rather than read whole, so what lies below it keeps its saved rows.
+Each lasts at most until the tree is next read whole, which `--max-age` bounds.
 FSEvents records no reads either, so a rescan of a scan
 taken with `--attrs full` keeps the access times that scan read for what it
 takes from it, and `stale --atime` judges those files by the times read then.
