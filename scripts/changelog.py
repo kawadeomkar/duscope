@@ -17,11 +17,24 @@ script is the one parser of that format.
       keep-a-changelog order and by fragment file name within a section. An
       undated "## [VERSION]" or "## [VERSION] - Unreleased" section already in
       CHANGELOG.md is filled in, and its notes stay above the assembled
-      sections; otherwise the new section goes above the newest one. Fails and
-      changes nothing when there is no fragment, when a fragment does not
-      parse, or when VERSION already has a dated section. VERSION may carry the
-      tag's "v"; DATE defaults to today in UTC; DIR defaults to the current
-      directory.
+      sections; otherwise the new section goes above the newest one.
+
+      VERSION is any version a release tag names, as release.yml's verify-tag
+      reads the tag: X.Y.Z or a pre-release X.Y.Z-PRE (1.0.0-rc.1), with or
+      without the tag's "v". A pre-release consumes the fragments waiting then,
+      as any release does. The release X.Y.Z takes in the entries of the dated
+      sections of its pre-releases (X.Y.Z-*), oldest first and ahead of the
+      fragments merged since, and its section replaces theirs; their notes stay
+      with the pre-releases. It needs no fragment of its own when it has a
+      pre-release to take in.
+
+      Fails and changes nothing when there is nothing to assemble, when a
+      fragment or a pre-release's section does not parse, or when VERSION
+      already has a dated section. Warns, and still assembles, when VERSION is
+      a patch release (Z > 0, no pre-release) whose section would hold a
+      section verify-tag refuses a patch (PATCH_SECTIONS lists those it
+      allows; docs/RELEASING.md, "Patch releases"). DATE defaults to today in
+      UTC; DIR defaults to the current directory.
 
 Inside GitHub Actions (GITHUB_ACTIONS=true) errors are workflow annotations on
 stdout, exactly as the `changelog` job prints them; elsewhere they are
@@ -41,12 +54,17 @@ import tempfile
 from pathlib import Path
 
 SECTIONS = ("Added", "Changed", "Deprecated", "Removed", "Fixed", "Security")
+# The sections a patch release may hold (docs/RELEASING.md, "Patch releases"),
+# as release.yml's verify-tag holds a patch tag to them (its patch_sections).
+PATCH_SECTIONS = ("Changed", "Fixed", "Security")
 FRAGMENT_DIR = "changelog.d"
 FRAGMENT_README = "README.md"
 CHANGELOG = "CHANGELOG.md"
+RELEASING = "docs/RELEASING.md"
 
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
-VERSION = re.compile(r"\d+\.\d+\.\d+")
+# A release tag's version, as verify-tag's pattern reads it.
+VERSION = re.compile(r"(?P<major>[0-9]+)\.(?P<minor>[0-9]+)\.(?P<patch>[0-9]+)(?P<pre>-[0-9A-Za-z.-]+)?")
 VERSION_HEADING = re.compile(r"## \[(?P<version>[^\]]+)\](?:\s+-\s+(?P<date>\S.*?))?\s*")
 SUBSECTION_HEADING = re.compile(r"#{3,6}(\s|$)")
 LINK_DEFINITION = re.compile(r"\[[^\]]+\]:\s")
@@ -90,12 +108,21 @@ def parse_fragment(path: str) -> Fragment:
     except (OSError, UnicodeDecodeError) as e:
         fragment.error(1, f"cannot read the fragment as UTF-8: {e}")
         return fragment
+    parse_sections(fragment, text.splitlines())
+    return fragment
 
+
+def parse_sections(fragment: Fragment, lines: list[str], first: int = 1) -> None:
+    """Parse lines, numbered from `first`, as a fragment's sections into `fragment`.
+
+    A fragment's whole text, or the sections of an assembled release in
+    CHANGELOG.md, which have the fragments' form.
+    """
     section = None
     counts: dict[str, int] = {}  # items per section, as the CI rule counts them
     item: list[str] = []  # the lines of the last item
     blank = False  # a blank line since the last non-blank one
-    for n, line in enumerate(text.splitlines(), 1):
+    for n, line in enumerate(lines, first):
         if not line.strip():
             blank = True
             continue
@@ -132,11 +159,10 @@ def parse_fragment(path: str) -> Fragment:
         blank = False
 
     if not counts:
-        fragment.error(1, f"no '### <Section>' heading: use one of {', '.join(SECTIONS)}")
+        fragment.error(first, f"no '### <Section>' heading: use one of {', '.join(SECTIONS)}")
     for name, count in counts.items():
         if count == 0:
-            fragment.error(1, f"section '### {name}' has no '- ' items")
-    return fragment
+            fragment.error(first, f"section '### {name}' has no '- ' items")
 
 
 def report(fragment: Fragment) -> None:
@@ -183,10 +209,9 @@ def render_section(version: str, date: str, notes: list[str], fragments: list[Fr
     return lines
 
 
-def insert_section(text: str, version: str, date: str, fragments: list[Fragment]) -> str:
-    """CHANGELOG.md's text with the version's section assembled into it."""
-    lines = text.splitlines()
-    headings = []  # (index, version, date or None, pending)
+def read_headings(lines: list[str]) -> list[tuple[int, str, str | None, bool]]:
+    """CHANGELOG.md's version headings: (index, version, date or None, pending)."""
+    headings = []
     for i, line in enumerate(lines):
         m = VERSION_HEADING.fullmatch(line)
         if m:
@@ -198,6 +223,54 @@ def insert_section(text: str, version: str, date: str, fragments: list[Fragment]
                     "expected '## [X.Y.Z] - YYYY-MM-DD' or '## [X.Y.Z] - Unreleased'"
                 )
             headings.append((i, m.group("version"), when, pending))
+    return headings
+
+
+def section_end(lines: list[str], start: int) -> int:
+    """Where the section headed at lines[start] ends: the next "## " heading or link definition."""
+    end = start + 1
+    while end < len(lines) and not (lines[end].startswith("## ") or LINK_DEFINITION.match(lines[end])):
+        end += 1
+    return end
+
+
+def take_pre_releases(lines: list[str], version: str) -> tuple[list[str], list[Fragment]]:
+    """CHANGELOG.md's lines without the dated sections of the release's pre-releases, and their entries.
+
+    The entries come oldest first, each pre-release's as one Fragment. A
+    pre-release takes nothing in.
+    """
+    if VERSION.fullmatch(version).group("pre"):
+        return lines, []
+    kept: list[str] = []
+    taken: list[Fragment] = []
+    at = 0
+    for i, other, _, pending in read_headings(lines):
+        if pending or not other.startswith(version + "-") or not VERSION.fullmatch(other):
+            continue
+        end = section_end(lines, i)
+        body = lines[i + 1 : end]
+        # Its notes, above the first section, stay with the pre-release.
+        first = next((k for k, line in enumerate(body) if line.startswith("### ")), len(body))
+        entries = Fragment(f"{CHANGELOG} [{other}]")
+        if first < len(body):
+            parse_sections(entries, body[first:], i + 2 + first)
+        if entries.errors:
+            line, message = entries.errors[0]
+            raise ChangelogError(
+                f"{CHANGELOG}:{line}: cannot take the section of {other} into {version}: {message}"
+            )
+        taken.append(entries)
+        kept += lines[at:i]
+        at = end
+    kept += lines[at:]
+    taken.reverse()  # each pre-release's section went in above the one before
+    return kept, taken
+
+
+def insert_section(lines: list[str], version: str, date: str, fragments: list[Fragment]) -> str:
+    """CHANGELOG.md's text, from its lines, with the version's section assembled into it."""
+    headings = read_headings(lines)
 
     notes: list[str] = []
     same = [h for h in headings if h[1] == version]
@@ -205,12 +278,7 @@ def insert_section(text: str, version: str, date: str, fragments: list[Fragment]
         start, _, when, pending = same[0]
         if not pending:
             raise ChangelogError(f"{CHANGELOG} already has a section for {version}, dated {when}")
-        # The undated section runs to the next "## " heading or link definition.
-        end = start + 1
-        while end < len(lines) and not (
-            lines[end].startswith("## ") or LINK_DEFINITION.match(lines[end])
-        ):
-            end += 1
+        end = section_end(lines, start)
         notes = strip_blank_lines(lines[start + 1 : end])
         for line in notes:
             if SUBSECTION_HEADING.match(line):
@@ -255,11 +323,32 @@ def write_atomically(path: Path, text: str) -> None:
         raise
 
 
+def patch_warning(version: str, sources: list[Fragment]) -> str | None:
+    """Why verify-tag would refuse the tag of a patch release with these entries, if it would."""
+    m = VERSION.fullmatch(version)
+    if m.group("pre") or int(m.group("patch")) == 0:
+        return None
+    others = [
+        name
+        for name in SECTIONS
+        if name not in PATCH_SECTIONS and any(source.items.get(name) for source in sources)
+    ]
+    if not others:
+        return None
+    return (
+        f"{version} is a patch release, whose section verify-tag holds to "
+        f"{', '.join(PATCH_SECTIONS)}: its tag would release nothing with {', '.join(others)} "
+        f"({RELEASING}, Patch releases)"
+    )
+
+
 def assemble(version: str, date: str, root: Path) -> int:
     if version.startswith("v"):
         version = version[1:]
     if not VERSION.fullmatch(version):
-        raise ChangelogError(f"the version must be X.Y.Z or vX.Y.Z, not {version!r}")
+        raise ChangelogError(
+            f"the version must be a release tag's, X.Y.Z or X.Y.Z-PRE with or without the v, not {version!r}"
+        )
 
     fragment_dir = root / FRAGMENT_DIR
     if not fragment_dir.is_dir():
@@ -267,10 +356,6 @@ def assemble(version: str, date: str, root: Path) -> int:
     paths = sorted(
         p for p in fragment_dir.iterdir() if p.suffix == ".md" and p.name != FRAGMENT_README and p.is_file()
     )
-    if not paths:
-        raise ChangelogError(
-            f"no fragments in {fragment_dir}: a release needs at least one {FRAGMENT_DIR}/<ID>.md"
-        )
 
     fragments = [parse_fragment(str(p)) for p in paths]
     broken = [f for f in fragments if f.errors]
@@ -284,13 +369,28 @@ def assemble(version: str, date: str, root: Path) -> int:
         text = changelog.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as e:
         raise ChangelogError(f"cannot read {changelog}: {e}") from e
+    lines, taken = take_pre_releases(text.splitlines(), version)
+    if not paths and not taken:
+        raise ChangelogError(
+            f"no fragments in {fragment_dir}: a release needs at least one {FRAGMENT_DIR}/<ID>.md, "
+            "or a pre-release of its version to take in"
+        )
 
-    write_atomically(changelog, insert_section(text, version, date, fragments))
+    sources = taken + fragments
+    write_atomically(changelog, insert_section(lines, version, date, sources))
     for p in paths:
         p.unlink()
     print(f"changelog: assembled {len(paths)} fragment(s) into {changelog} as [{version}] - {date}")
+    for entries in taken:
+        print(f"changelog: took in the entries of {entries.path}, and removed its section")
     for p in paths:
         print(f"changelog: deleted {p}")
+    warning = patch_warning(version, sources)
+    if warning:
+        if in_github_actions():
+            print(f"::warning title=changelog::{warning}")
+        else:
+            print(f"changelog.py: warning: {warning}", file=sys.stderr)
     return 0
 
 
@@ -317,7 +417,9 @@ def main(argv: list[str]) -> int:
     assemble_parser = commands.add_parser(
         "assemble", help="assemble changelog.d/ into a dated CHANGELOG.md section and delete the fragments"
     )
-    assemble_parser.add_argument("version", metavar="VERSION", help="X.Y.Z, or the tag vX.Y.Z")
+    assemble_parser.add_argument(
+        "version", metavar="VERSION", help="X.Y.Z or X.Y.Z-PRE, or the tag vX.Y.Z or vX.Y.Z-PRE"
+    )
     assemble_parser.add_argument(
         "--date",
         type=release_date,
