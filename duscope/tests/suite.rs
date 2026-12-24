@@ -5,12 +5,19 @@
 //! totals on the fixture tree, and on a system tree in the nightly; and the
 //! scan's peak RSS per entry on the benchmark trees. P2-QRY-13 and
 //! P2-QRY-14: the peak RSS of `--all`, which streams its rows, on T2.
+//! P5-CORE-17: Ctrl-C stops an import whose roll-up walked from each hard
+//! link to the root, within two seconds.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::process::{Command as StdCommand, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
 use duscope_testkit::{TestEnv, golden, replace_values};
@@ -900,4 +907,107 @@ fn p2_qry_14_tree_and_diff_stream_their_rows_within_a_peak_rss_budget_on_t2() {
 /// `text` quoted for the shell hyperfine runs its command in.
 fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// P5-CORE-17: an ncdu export of a chain of `depth` directories named `d`,
+/// with `links` entries at its bottom that name one inode (ncdu 1's `ino`
+/// and `hlnkc`).
+fn links_at_depth(depth: usize, links: usize) -> String {
+    let mut export = String::from(
+        "[1,0,{\"progname\":\"ncdu\",\"progver\":\"1.15\",\"timestamp\":2114380800},\n\
+         [{\"name\":\"/srv/linked\"}",
+    );
+    export.push_str(&",[{\"name\":\"d\"}".repeat(depth));
+    for n in 0..links {
+        write!(export, ",{{\"name\":\"l{n:06}\",\"ino\":1,\"hlnkc\":true}}").unwrap();
+    }
+    export.push_str(&"]".repeat(depth));
+    export.push_str("]]\n");
+    export
+}
+
+/// The names in the index directory's `scans`, sorted: saved scans and
+/// temporary files.
+fn saved_scans(env: &TestEnv) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(env.index_dir().join("scans"))
+        .map(|entries| {
+            entries
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// P5-CORE-17: Ctrl-C stops `import` of a file whose roll-up walked every
+/// directory above each hard link for each one, 4,096 directories above
+/// 65,536 links: 268 million steps, which held the process for as long
+/// after the signal. The signal comes a second in, once the file is read,
+/// and earlier where the whole import is done by then; the process exits
+/// 130 within two seconds of it and saves nothing.
+#[test]
+fn p5_core_17_ctrl_c_stops_an_import_of_links_at_depth_within_2_s() {
+    let env = TestEnv::new();
+    let file = env.work_dir().join("links.json");
+    fs::write(&file, links_at_depth(4096, 65_536)).unwrap();
+    // macOS checks a newly built binary on its first launch.
+    duscope(&env).arg("--version").assert().success();
+    let bound = Duration::from_secs(2);
+    let mut wait = 1000;
+    for _ in 0..9 {
+        let before = saved_scans(&env);
+        let mut child = env
+            .cmd()
+            .arg("import")
+            .arg(&file)
+            .arg("--json")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_millis(wait));
+        StdCommand::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap();
+        let signalled = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if signalled.elapsed() > bound {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the import ran on {bound:?} after Ctrl-C, sent {wait} ms in");
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        match status.code() {
+            // The import was saved before the signal came.
+            Some(0) => {
+                eprintln!("the import was done within {wait} ms; trying sooner");
+                wait /= 2;
+            }
+            // The signal came before the process could take it.
+            None => {
+                eprintln!("the signal came before the import began at {wait} ms; trying later");
+                wait *= 2;
+            }
+            Some(code) => {
+                assert_eq!(code, 130, "{stderr}");
+                assert!(stderr.ends_with("duscope: interrupted\n"), "{stderr}");
+                assert_eq!(saved_scans(&env), before, "no .db, no .db.tmp-*");
+                return;
+            }
+        }
+    }
+    panic!("no import was under way when the signal came");
 }
