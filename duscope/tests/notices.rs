@@ -96,7 +96,9 @@ fn p5_pkg_02_the_notices_file_holds_every_crate_the_binary_ships() {
 }
 
 /// A made-up crate: its name, version, licence expression, files (path in the
-/// package, contents) and whether this machine's target builds it.
+/// package, contents), authors, repository (by default its own), the crates
+/// it depends on (name, and the target a dependency is limited to) and
+/// whether this machine's target builds it.
 #[derive(Debug, Clone)]
 struct Crate {
     name: &'static str,
@@ -104,6 +106,8 @@ struct Crate {
     licence: &'static str,
     files: Vec<(&'static str, String)>,
     authors: Vec<&'static str>,
+    repository: Option<&'static str>,
+    depends: Vec<(&'static str, Option<&'static str>)>,
     host: bool,
 }
 
@@ -115,6 +119,8 @@ impl Crate {
             licence,
             files: Vec::new(),
             authors: Vec::new(),
+            repository: None,
+            depends: Vec::new(),
             host: true,
         }
     }
@@ -227,13 +233,24 @@ impl Workspace {
                 fs::create_dir_all(file.parent().unwrap()).unwrap();
                 fs::write(file, text).unwrap();
             }
+            let repository = krate.repository.map_or_else(
+                || format!("https://example.com/{}", krate.name),
+                str::to_owned,
+            );
+            let dependencies: Vec<serde_json::Value> = krate
+                .depends
+                .iter()
+                .map(|(name, target)| {
+                    json!({ "name": name, "req": "*", "kind": null, "target": target, "optional": false })
+                })
+                .collect();
             let package = json!({
                 "name": krate.name, "version": krate.version,
                 "id": format!("registry+https://github.com/rust-lang/crates.io-index#{}@{}", krate.name, krate.version),
                 "source": "registry+https://github.com/rust-lang/crates.io-index",
                 "license": krate.licence, "license_file": null, "links": null,
-                "authors": krate.authors, "repository": format!("https://example.com/{}", krate.name),
-                "manifest_path": dir.join("Cargo.toml"),
+                "authors": krate.authors, "repository": repository,
+                "dependencies": dependencies, "manifest_path": dir.join("Cargo.toml"),
             });
             // A proc-macro and a crate seen twice, as cargo tree prints them.
             let line = format!(
@@ -298,7 +315,8 @@ fn p5_pkg_02_a_crate_the_file_lacks_fails_the_check() {
     assert!(out.status.success(), "{}", describe(&out));
 
     // The shipped tree gains a crate.
-    let beta = Crate::new("beta", "2.0.0", "Zlib").file("LICENSE.md", "zlib terms\n");
+    let beta = Crate::new("beta", "2.0.0", "Zlib")
+        .file("LICENSE.md", "Copyright (c) Beta\n\nzlib terms\n");
     workspace.crates.push(beta);
     workspace.lay_out();
     let out = workspace.check();
@@ -390,7 +408,7 @@ fn p5_pkg_02_each_licence_file_is_listed_and_each_text_held_once() {
             .file("LICENSE-APACHE", APACHE)
             .file("README.md", "not a licence\n"),
         Crate::new("beta", "2.0.0", "Apache-2.0 OR MIT")
-            .file("COPYRIGHT", "Copyright Beta.\rAll rights reserved.\r")
+            .file("COPYRIGHT", "Copyright (c) Beta.\rAll rights reserved.\r")
             .file("LICENSE-APACHE", APACHE)
             .file("license.rs", "fn main() {}\n"),
         sys,
@@ -436,7 +454,7 @@ fn p5_pkg_02_each_licence_file_is_listed_and_each_text_held_once() {
     assert!(!notices.contains('\r'), "{notices}");
     assert!(notices.contains("\nPermission is hereby granted, free of charge.\n"));
     assert!(
-        notices.contains("\nCopyright Beta.\nAll rights reserved.\n"),
+        notices.contains("\nCopyright (c) Beta.\nAll rights reserved.\n"),
         "lone CRs too"
     );
     assert!(notices.contains("\n\tTERMS AND CONDITIONS\n"), "tabs stay");
@@ -518,7 +536,10 @@ fn p5_pkg_02_a_package_without_a_licence_file_takes_the_mit_text_it_allows() {
     workspace.write();
     let notices = workspace.notices();
     let entry = "gamma 0.4.0 (MIT/Apache-2.0)\n  \
-                 The package carries no licence file. Authors, from its manifest: Gamma Author, Second.\n  \
+                 The package carries no licence file: the text given is the MIT licence's, which its\n  \
+                 licence allows.\n  \
+                 Copyright notice made from its manifest's authors (its licence files and sources hold none):\n    \
+                 Copyright (c) Gamma Author, Second\n  \
                  Source: https://example.com/gamma\n  \
                  MIT, the licence's text: text ";
     assert!(notices.contains(entry), "{notices}");
@@ -544,6 +565,126 @@ fn p5_pkg_02_a_package_without_a_licence_file_takes_the_mit_text_it_allows() {
         );
         assert!(!workspace.dir().join(NOTICES).exists());
     }
+}
+
+/// An MIT text without a copyright line, as some crates ship theirs.
+const MIT_NO_HOLDER: &str = "MIT License\n\nPermission is hereby granted, free of charge.\n";
+
+/// The entry of a crate in a notices file: its paragraph.
+fn entry_of<'a>(notices: &'a str, head: &str) -> &'a str {
+    notices
+        .split("\n\n")
+        .find(|p| p.starts_with(head))
+        .unwrap_or_else(|| panic!("no entry `{head}` in\n{notices}"))
+}
+
+#[test]
+fn p5_pkg_02_a_crate_whose_texts_hold_no_copyright_notice_gets_one_and_says_whence() {
+    let mut delta = Crate::new("delta", "1.0.0", "MIT")
+        .file("LICENSE", MIT_NO_HOLDER)
+        .file(
+            "src/lib.rs",
+            "// Copyright \u{a9} 2019 Delta Developers\n\
+             //! The above copyright notice and this permission notice apply.\n\
+             pub const KEY: &str = \"NSMetadataItemCopyrightKey\";\n\
+             // Copyright notice: see LICENSE\n\
+             /* Copyright (c) 2020 Delta Two */\n",
+        )
+        .file("src/more.rs", "// Copyright \u{a9} 2019 Delta Developers\n");
+    delta.authors = vec!["Delta Author"];
+    let mut epsilon = Crate::new("epsilon", "1.0.0", "MIT OR Apache-2.0")
+        .file("LICENSE-MIT", MIT_NO_HOLDER)
+        .file("LICENSE-APACHE", APACHE)
+        .file("src/lib.rs", "fn f() {}\n");
+    epsilon.authors = vec!["Eps Author <eps@example.com>", "Second Author"];
+    // zeta names no authors, nor do its files; it depends on two crates of its
+    // repository: mu only on Windows, eta on every target.
+    let mut eta = Crate::new("eta", "1.0.0", "MIT").file("LICENSE", MIT_NO_HOLDER);
+    eta.authors = vec!["Eta Author"];
+    eta.repository = Some("https://example.com/shared");
+    let mut mu = Crate::new("mu", "1.0.0", "MIT").file("LICENSE", MIT_NO_HOLDER);
+    mu.authors = vec!["Mu Author"];
+    mu.repository = Some("https://example.com/shared.git");
+    let mut zeta = Crate::new("zeta", "1.0.0", "MIT");
+    zeta.repository = Some("https://example.com/shared/");
+    zeta.depends = vec![("mu", Some("cfg(windows)")), ("eta", None)];
+    // theta names none either, and its one dependency is of another repository.
+    let mut theta = Crate::new("theta", "1.0.0", "MIT").file("LICENSE", MIT_NO_HOLDER);
+    theta.depends = vec![("iota", None)];
+    let mut iota = Crate::new("iota", "1.0.0", "MIT").file("LICENSE", &mit("Iota"));
+    iota.authors = vec!["Iota Author"];
+    let mut workspace = Workspace::new(vec![delta, epsilon, eta, mu, zeta, theta, iota]);
+    workspace.write();
+    let notices = workspace.notices();
+
+    // The notices its files hold, each once, with where it first appears.
+    let entry = entry_of(&notices, "delta 1.0.0 ");
+    assert!(
+        entry.starts_with(
+            "delta 1.0.0 (MIT)\n  \
+             Copyright notices from its sources (its licence files hold none):\n    \
+             Copyright \u{a9} 2019 Delta Developers (src/lib.rs:1)\n    \
+             Copyright (c) 2020 Delta Two (src/lib.rs:5)\n  \
+             LICENSE: text "
+        ),
+        "{entry}"
+    );
+    // Else one made from its manifest's authors, without their emails.
+    let entry = entry_of(&notices, "epsilon 1.0.0 ");
+    assert!(
+        entry.starts_with(
+            "epsilon 1.0.0 (MIT OR Apache-2.0)\n  \
+             Copyright notice made from its manifest's authors (its licence files and sources hold none):\n    \
+             Copyright (c) Eps Author, Second Author\n  \
+             LICENSE-APACHE: text "
+        ),
+        "{entry}"
+    );
+    assert!(!notices.contains("eps@example.com"), "{notices}");
+    // Else one made from the authors of a crate of its repository that it
+    // depends on wherever it is built.
+    let entry = entry_of(&notices, "zeta 1.0.0 ");
+    assert!(
+        entry.contains(
+            "\n  Copyright notice made from the authors of eta 1.0.0, a dependency from the same\n  \
+             repository (its licence files and sources hold none, and its manifest names no authors):\n    \
+             Copyright (c) Eta Author\n  \
+             Source: https://example.com/shared/\n"
+        ),
+        "{entry}"
+    );
+    // Else it says there is none.
+    let entry = entry_of(&notices, "theta 1.0.0 ");
+    assert!(
+        entry.starts_with(
+            "theta 1.0.0 (MIT)\n  \
+             No copyright notice: its licence files and sources hold none, and neither its manifest nor a\n  \
+             dependency from the same repository names authors.\n  \
+             LICENSE: text "
+        ),
+        "{entry}"
+    );
+    // A crate whose text holds one gets nothing more.
+    let entry = entry_of(&notices, "iota 1.0.0 ");
+    assert!(
+        entry.starts_with("iota 1.0.0 (MIT)\n  LICENSE: text "),
+        "{entry}"
+    );
+    assert_eq!(entry.lines().count(), 2, "{entry}");
+    assert!(workspace.check().status.success());
+
+    // The check holds the entry to the sources it was made from.
+    workspace.crates[0].files[1].1 = workspace.crates[0].files[1]
+        .1
+        .replace("2020 Delta Two", "2020 Delta Three");
+    workspace.lay_out();
+    let out = workspace.check();
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+    assert!(
+        stderr(&out).contains("differs: delta 1.0.0 (MIT)"),
+        "{}",
+        describe(&out)
+    );
 }
 
 #[test]
