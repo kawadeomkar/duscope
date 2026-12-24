@@ -1,5 +1,6 @@
-# The ten disk-hygiene tasks of P3-AGT-03 (plan/SPEC.md), in the row's order.
-# bench/eval/agent_eval.py runs each in every cell of config.toml.
+# The ten disk-hygiene tasks of P3-AGT-03 (plan/SPEC.md), in the row's order,
+# then the held-out ones (below). bench/eval/agent_eval.py runs each in every
+# cell of config.toml.
 #
 # Every task runs on the eval tree (bench/eval/evaltree.py), built fresh for
 # each run: a small home directory whose sizes and ages are fixed, so each
@@ -9,7 +10,9 @@
 # the agent's first list verb scans the tree.
 #
 # Each task:
-#   id, title   the task; `row` is the row's own words for it
+#   id, title   the task; `row` is the row's own words for it (none for a
+#               held-out task)
+#   held_out    true for a held-out task (below); false when not given
 #   fixture     tree | two-scans
 #   question    the question, after the preamble; {root} is the tree's path,
 #               and each `params` value can be named ({min_mib} ...)
@@ -182,3 +185,40 @@ answer = '{"path": "<directory>", "files": <integer>}'
 truth = "most_own_files"
 check = "path_count"
 tolerance = 0.0
+
+# Held out: two questions of the same kind that the briefing `duscope agent`
+# prints (and the skill holds) was not written for. No line of it, and no SQL
+# example in it, answers them: they need `--sort mtime` or `--newer-than`,
+# neither of which the briefing names (bench/test_eval.py checks it), or SQL
+# of the agent's own. No decision reads them: the summary reports
+# them apart, so that a result shows whether what the skill saves holds on
+# tasks its text did not anticipate.
+
+[[task]]
+id = "oldest-file"
+title = "The file modified longest ago"
+held_out = true
+fixture = "tree"
+question = """
+Which file under {root} was modified longest ago, and how much disk space \
+does it take?
+"""
+answer = '{"path": "<file>", "bytes": <integer>}'
+truth = "oldest_file"
+check = "path_bytes"
+tolerance = 0.05
+
+[[task]]
+id = "recent-largest"
+title = "The largest file modified this week"
+held_out = true
+fixture = "tree"
+question = """
+Of the files under {root} modified in the last {days} days, which takes the \
+most disk space, and how much?
+"""
+answer = '{"path": "<file>", "bytes": <integer>}'
+truth = "largest_recent_file"
+check = "path_bytes"
+tolerance = 0.05
+params = { days = 7 }
