@@ -104,7 +104,6 @@ struct Crate {
     licence: &'static str,
     files: Vec<(&'static str, String)>,
     authors: Vec<&'static str>,
-    links: Option<&'static str>,
     host: bool,
 }
 
@@ -116,7 +115,6 @@ impl Crate {
             licence,
             files: Vec::new(),
             authors: Vec::new(),
-            links: None,
             host: true,
         }
     }
@@ -233,7 +231,7 @@ impl Workspace {
                 "name": krate.name, "version": krate.version,
                 "id": format!("registry+https://github.com/rust-lang/crates.io-index#{}@{}", krate.name, krate.version),
                 "source": "registry+https://github.com/rust-lang/crates.io-index",
-                "license": krate.licence, "license_file": null, "links": krate.links,
+                "license": krate.licence, "license_file": null, "links": null,
                 "authors": krate.authors, "repository": format!("https://example.com/{}", krate.name),
                 "manifest_path": dir.join("Cargo.toml"),
             });
@@ -380,22 +378,17 @@ fn p5_pkg_02_a_changed_licence_text_fails_the_check() {
 
 #[test]
 fn p5_pkg_02_each_licence_file_is_listed_and_each_text_held_once() {
-    let mut sys = Crate::new("native-sys", "0.1.0", "MIT")
+    let sys = Crate::new("native-sys", "0.1.0", "MIT")
         .file("LICENSE.txt", &mit("Binding Authors"))
         .file("c_src/lib/v2/LICENSE", &mit("C Authors"))
         .file("c_src/lib/v3/LICENSE", &mit("C Authors"))
         .file("c_src/lib/license.c", "int licence;\n")
         .file("c_src/lib/.git/LICENSE", "not shipped\n");
-    sys.links = Some("native");
     let crates = vec![
         Crate::new("alpha", "1.0.0", "MIT OR Apache-2.0")
             .file("LICENSE-MIT", &mit("Alpha"))
             .file("LICENSE-APACHE", APACHE)
-            .file("README.md", "not a licence\n")
-            .file(
-                "docs/LICENSE",
-                "below the top of a package without `links`\n",
-            ),
+            .file("README.md", "not a licence\n"),
         Crate::new("beta", "2.0.0", "Apache-2.0 OR MIT")
             .file("COPYRIGHT", "Copyright Beta.\rAll rights reserved.\r")
             .file("LICENSE-APACHE", APACHE)
@@ -409,8 +402,8 @@ fn p5_pkg_02_each_licence_file_is_listed_and_each_text_held_once() {
     // The workspace's own crate is not a third party.
     assert!(notices.contains("\nCRATES (3)\n"), "{notices}");
     assert!(!notices.contains("\nduscope 0.4.0"), "{notices}");
-    // Every licence file at the top of a package, and below it only where the
-    // package compiles native code; nothing else.
+    // Every licence file of a package, at its top or below it; no source file
+    // so named, nothing in a hidden directory, nothing else.
     for entry in [
         "alpha 1.0.0 (MIT OR Apache-2.0)\n  LICENSE-APACHE: text ",
         "beta 2.0.0 (Apache-2.0 OR MIT)\n  COPYRIGHT: text ",
@@ -422,7 +415,6 @@ fn p5_pkg_02_each_licence_file_is_listed_and_each_text_held_once() {
     }
     for absent in [
         "README.md",
-        "docs/LICENSE",
         "license.rs",
         "license.c",
         ".git",
@@ -461,6 +453,61 @@ fn p5_pkg_02_each_licence_file_is_listed_and_each_text_held_once() {
     assert!(notices.find("\nC CODE THAT IS NOT A CRATE\n").unwrap() < musl);
     assert!(musl < notices.find("\nLICENCE TEXTS\n").unwrap());
     assert!(notices.contains("  Copyright © 2005-2020 Rich Felker, et al.\n"));
+}
+
+/// The start of regex-syntax's `src/unicode_tables/LICENSE-UNICODE`: the
+/// licence of the Unicode data its tables hold.
+const UNICODE_DATA: &str = "UNICODE, INC. LICENSE AGREEMENT - DATA FILES AND SOFTWARE\n\n\
+                            COPYRIGHT AND PERMISSION NOTICE\n\n\
+                            Copyright \u{a9} 1991-2018 Unicode, Inc. All rights reserved.\n";
+
+#[test]
+fn p5_pkg_02_a_licence_file_below_the_top_of_any_package_is_listed() {
+    // A crate that compiles no native code, whose data tables carry their own
+    // licence beside its code, below the top of its package.
+    let tables = Crate::new("tables", "1.0.0", "MIT OR Apache-2.0")
+        .file("LICENSE-MIT", &mit("Tables"))
+        .file("LICENSE-APACHE", APACHE)
+        .file("src/unicode_tables/LICENSE-UNICODE", UNICODE_DATA)
+        .file("src/unicode_tables/age.rs", "pub const AGE: &[u8] = &[];\n");
+    let mut workspace = Workspace::new(vec![tables]);
+    workspace.write();
+    let notices = workspace.notices();
+    let entry = notices
+        .split("\n\n")
+        .find(|p| p.starts_with("tables 1.0.0 "))
+        .unwrap_or_else(|| panic!("no tables entry in\n{notices}"));
+    let files: Vec<&str> = entry.lines().skip(1).collect();
+    assert_eq!(files.len(), 3, "{entry}");
+    assert!(files[0].starts_with("  LICENSE-APACHE: text "), "{entry}");
+    assert!(files[1].starts_with("  LICENSE-MIT: text "), "{entry}");
+    let unicode = files[2]
+        .strip_prefix("  src/unicode_tables/LICENSE-UNICODE: text ")
+        .unwrap_or_else(|| panic!("{entry}"));
+    let block = &notices[notices
+        .find(&format!("==== text {unicode} ====\n"))
+        .unwrap()..];
+    assert!(
+        block.contains("UNICODE, INC. LICENSE AGREEMENT - DATA FILES AND SOFTWARE\n"),
+        "{block}"
+    );
+    assert!(
+        block.contains("Copyright \u{a9} 1991-2018 Unicode, Inc."),
+        "{block}"
+    );
+    assert!(!notices.contains("age.rs"), "{notices}");
+    assert!(workspace.check().status.success());
+
+    // Its text changing fails the check.
+    workspace.crates[0].files[2].1 = UNICODE_DATA.replace("1991-2018", "1991-2024");
+    workspace.lay_out();
+    let out = workspace.check();
+    assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
+    assert!(
+        stderr(&out).contains("differs: tables 1.0.0 (MIT OR Apache-2.0)"),
+        "{}",
+        describe(&out)
+    );
 }
 
 #[test]

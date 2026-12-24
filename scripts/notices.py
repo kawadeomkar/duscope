@@ -18,10 +18,10 @@ has already downloaded and never the network. `$CARGO` names the cargo to run
 (cargo sets it for the tests that run this script), else `cargo` from PATH.
 
 The crates listed are the third-party ones, each under the licence expression
-its manifest declares, with every licence file its package carries at the top
-level (LICENSE*, LICENCE*, COPYING*, COPYRIGHT*, NOTICE*, UNLICENSE*, and the
-manifest's `license-file`). A package that compiles native code (a `links`
-key) also gives the licence files below its top level: the C code it bundles.
+its manifest declares, with every licence file its package carries, at its top
+or below it (the licences of bundled C code or data tables): LICENSE*,
+LICENCE*, COPYING*, COPYRIGHT*, NOTICE*, UNLICENSE*, and the manifest's
+`license-file`; never a source file so named, nor one in a hidden directory.
 A package with no licence file at all is listed with the authors and source
 its manifest names and the MIT licence's text, where its licence lets it be
 used under MIT; any other such package stops the script, for a text to be
@@ -221,25 +221,23 @@ def is_licence_file(path: Path) -> bool:
     )
 
 
+def package_files(top: Path):
+    """Every file of a package, in a fixed order, but those in hidden directories."""
+    for directory, subdirectories, files in os.walk(top):
+        subdirectories[:] = sorted(d for d in subdirectories if not d.startswith("."))
+        for name in sorted(files):
+            yield Path(directory) / name
+
+
 def licence_files(package: dict) -> list[str]:
-    """The licence files of a package, as paths relative to its directory."""
+    """The licence files of a package, at its top and below it, as paths relative to its directory."""
     top = Path(package["manifest_path"]).parent
-    found = set()
-    for entry in top.iterdir():
-        if is_licence_file(entry):
-            found.add(entry.name)
+    found = {path.relative_to(top).as_posix() for path in package_files(top) if is_licence_file(path)}
     if package.get("license_file"):
         named = top / package["license_file"]
         if not named.is_file():
             raise NoticesError(f"{package['name']} {package['version']}: no file {named}")
         found.add(os.path.relpath(named, top))
-    if package.get("links"):
-        for directory, subdirectories, files in os.walk(top):
-            subdirectories[:] = sorted(d for d in subdirectories if not d.startswith("."))
-            for name in files:
-                path = Path(directory) / name
-                if is_licence_file(path):
-                    found.add(path.relative_to(top).as_posix())
     return sorted(found)
 
 
