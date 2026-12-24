@@ -390,7 +390,7 @@ pub(super) fn write_index(
         root_as_given: scanned.root_as_given.as_os_str().as_bytes().to_vec(),
         started_at: scanned.started_ns,
         finished_at: scanned.finished_ns,
-        options: scan_options(walk, excludes).to_json_with(&scanned.baseline),
+        options: written_options(walk, excludes, &scanned.baseline),
         platform: duscope_walk::system(),
         scanning_uid: duscope_walk::effective_uid(),
         thread_count: scanned.summary.threads as u64,
@@ -440,22 +440,42 @@ pub(super) fn write_index(
 /// and `ignore_files` the files `--exclude-from` and `--ignore-from` named
 /// (absolute, so that a rescan from elsewhere reads them), `caches_extra`
 /// the configuration's cache rules under `--exclude-caches`; and, where an
-/// exclude pattern ending in `/` may lie, [`EXCLUDE_DIALECT`].
+/// exclude pattern ending in `/` may lie, [`EXCLUDE_DIALECT`]. A save
+/// writes them with what the next rescan checks the scan against
+/// ([`written_options`]).
 pub(super) fn saved_options(walk: &WalkArgs, excludes: &[String]) -> String {
-    /// The options and the dialect they were read in, after them.
+    let options = scan_options(walk, excludes);
+    if !may_leave_out_dirs_only(&options) {
+        return options.to_json();
+    }
+    marked(&options, &Baseline::default())
+}
+
+/// `scan_meta.options` as a save writes it: [`saved_options`], and beside
+/// them `baseline`, what the next incremental rescan checks the scan
+/// against.
+fn written_options(walk: &WalkArgs, excludes: &[String], baseline: &Baseline) -> String {
+    let options = scan_options(walk, excludes);
+    if !may_leave_out_dirs_only(&options) {
+        return options.to_json_with(baseline);
+    }
+    marked(&options, baseline)
+}
+
+/// `options`, the dialect they were read in and `baseline`, in one object.
+fn marked(options: &ScanOptions, baseline: &Baseline) -> String {
     #[derive(serde::Serialize)]
     struct Marked<'a> {
         #[serde(flatten)]
         options: &'a ScanOptions,
         exclude_dialect: &'static str,
-    }
-    let options = scan_options(walk, excludes);
-    if !may_leave_out_dirs_only(&options) {
-        return options.to_json();
+        #[serde(flatten)]
+        baseline: &'a Baseline,
     }
     let marked = Marked {
-        options: &options,
+        options,
         exclude_dialect: EXCLUDE_DIALECT.1,
+        baseline,
     };
     serde_json::to_string(&marked).unwrap_or_default()
 }
