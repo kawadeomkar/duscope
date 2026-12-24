@@ -4,11 +4,16 @@
 # and cold caches), on two self-hosted runners: an Apple-silicon Mac with the
 # label `bench-macos` and a Linux x86_64 box with `bench-linux`, described in
 # docs/runners.md. The subject is duscope, built from the checkout; `du` is one
-# of the competitors. The result files go to the `bench-results` branch as
-# <date>-<platform>.json, with the index, main path, rescan and redraw
-# measurements beside them as <date>-<platform>-index.json, -save.json,
-# -rescan.json and -redraw.json, never to main, and bench/compare.py reads
-# baselines from there. Each bench job then checks the binary's du parity on a system tree
+# of the competitors. The publish job commits the result files to the
+# `bench-results` branch, never to main, each named by its date and its
+# workflow run, <date>-<platform>-<run id>.json, with the index, main path,
+# rescan and redraw measurements beside them as
+# <date>-<platform>-index-<run id>.json, -save-, -rescan- and -redraw-, and
+# the run recorded in each as `github_run`; it then compares each harness
+# result with the results there (bench/compare.py, every tree, warm and cold)
+# and turns a regression, a drift and each failing gate line of the index and
+# redraw files into a warning on the run, which a failing gate is not
+# otherwise (it is no failure of the run). Each bench job then checks the binary's du parity on a system tree
 # (/Applications, /usr), its peak RSS on the trees (P1-TEST-01) and that of
 # `top` and `stale` with --all on T2 (P2-QRY-13), the viewer's reads to open a
 # saved scan of T2 (P4-TUI-09), and holds the fixture tree to P0-TEST-01's
@@ -254,7 +259,7 @@ jobs:
             hdiutil attach -quiet -nobrowse -noverify -noautoopen -mountpoint "$volume" "$image"
           fi
           # A sweep dispatch measures only the sweep, below: no result file, so
-          # the day's nightly result on bench-results stays as it was.
+          # it publishes nothing to bench-results.
           if [[ ${SWEEP:-false} == true ]]; then
             echo "status=0" >> "$GITHUB_OUTPUT"
             exit 0
@@ -386,7 +391,7 @@ jobs:
       # P4-TEST-01: the viewer's redraw at 120x40 on T2, and in T3's folder of a
       # million files (bench/README.md, "The redraw budget"). The result goes to
       # bench-results beside the harness's; Gate 4 -> 5 reads its two lines, from
-      # T2. A gate failing is no failure of the run.
+      # T2. A gate failing is no failure of the run; the publish job warns of it.
       - name: Redraw measurements
         id: redraw
         if: ${{ !cancelled() && env.SWEEP != 'true' }}
@@ -533,7 +538,7 @@ jobs:
           results="$RUNNER_TEMP/bench-results"
           rm -rf "$results"
           # A sweep dispatch measures only the sweep, below: no result file, so
-          # the day's nightly result on bench-results stays as it was.
+          # it publishes nothing to bench-results.
           if [[ ${SWEEP:-false} == true ]]; then
             echo "status=0" >> "$GITHUB_OUTPUT"
             exit 0
@@ -651,7 +656,7 @@ jobs:
       # P4-TEST-01: the viewer's redraw at 120x40 on T2, and in T3's folder of a
       # million files (bench/README.md, "The redraw budget"). The result goes to
       # bench-results beside the harness's; Gate 4 -> 5 reads its two lines, from
-      # T2. A gate failing is no failure of the run.
+      # T2. A gate failing is no failure of the run; the publish job warns of it.
       - name: Redraw measurements
         id: redraw
         if: ${{ !cancelled() && env.SWEEP != 'true' }}
@@ -793,6 +798,28 @@ jobs:
             echo "::notice title=nightly-bench::no result file to publish"
             exit 0
           fi
+          python=${PYTHON:-python3}
+          # main's compare.py, before the checkout turns into bench-results.
+          cp bench/compare.py "$RUNNER_TEMP/compare.py"
+          # Each file is named by its date and this run, and records the run:
+          # a second run on one date adds its files beside the first's, and a
+          # gate line can say which run it read.
+          staged="$RUNNER_TEMP/staged"
+          rm -rf "$staged"
+          mkdir -p "$staged"
+          "$python" - "$staged" "$GITHUB_RUN_ID" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            "${files[@]}" <<'PY'
+          import json, os, sys
+          staged, run_id, url, *files = sys.argv[1:]
+          for path in files:
+              with open(path, encoding="utf-8") as f:
+                  data = json.load(f)
+              data["github_run"] = {"id": int(run_id), "url": url}
+              name = f"{os.path.basename(path)[:-len('.json')]}-{run_id}.json"
+              with open(os.path.join(staged, name), "w", encoding="utf-8") as f:
+                  json.dump(data, f, indent=2)
+                  f.write("\n")
+          PY
           # The branch holds nothing but result files and its README; the first
           # run creates it.
           if git ls-remote --exit-code --heads origin bench-results >/dev/null; then
@@ -803,15 +830,15 @@ jobs:
             printf '%s\n' \
               "# bench-results" \
               "" \
-              "Result files of duscope's nightly benchmarks, one \`<date>-<platform>.json\` per" \
-              "runner and day, pushed by \`.github/workflows/nightly-bench.yml\` on main." \
+              "Result files of duscope's nightly benchmarks, one \`<date>-<platform>-<run id>.json\`" \
+              "per runner and workflow run, pushed by \`.github/workflows/nightly-bench.yml\` on main." \
               "bench/README.md (\"Result file\") documents the format; bench/compare.py reads" \
               "these files as baselines. Nothing else is committed here." > README.md
             git add README.md
           fi
-          cp "${files[@]}" .
           names=()
-          for f in "${files[@]}"; do names+=("$(basename "$f")"); done
+          for f in "$staged"/*.json; do names+=("$(basename "$f")"); done
+          cp "${names[@]/#/$staged/}" .
           git add -- "${names[@]}"
           if git diff --cached --quiet; then
             echo "::notice title=nightly-bench::the result files are already on bench-results"
@@ -821,7 +848,31 @@ jobs:
             -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
             commit -q -m "Nightly results: ${names[*]}" -m "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           git push -q origin bench-results
-          echo "published ${names[*]} to bench-results"
+          head=$(git rev-parse HEAD)
+          echo "published ${names[*]} to bench-results at $head"
+          echo "::notice title=nightly-bench::bench-results at $head holds ${names[*]}; a gate line cites the commit and the file"
+          printf "### bench-results\n\nCommit \`%s\`: %s\n" "$head" "${names[*]}" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          # What the files say, as warnings on the run, which nothing here
+          # fails on: each harness result against the four weeks before it on
+          # bench-results, and each gate line that fails.
+          for name in "${names[@]}"; do
+            jq -e '.kind == null and has("results")' "$name" > /dev/null || continue
+            status=0
+            "$python" "$RUNNER_TEMP/compare.py" "$name" . --tree all --window-days 28 --annotate warning || status=$?
+            if (( status == 2 )); then
+              echo "::warning title=bench-regression::$name: bench/compare.py could not compare it; the log above says why"
+            fi
+          done
+          "$python" - "${names[@]}" <<'PY'
+          import json, sys
+          for name in sys.argv[1:]:
+              with open(name, encoding="utf-8") as f:
+                  data = json.load(f)
+              for gate in data.get("gates") or []:
+                  if gate.get("holds") is False:
+                      print(f"::warning title=nightly-bench::{name}: gate {gate.get('name')} {gate.get('op')} "
+                            f"{json.dumps(gate.get('limit'))}: {json.dumps(gate.get('value'))} FAILS")
+          PY
 
   coverage:
     # The workspace's tests under cargo llvm-cov, at the version the justfile

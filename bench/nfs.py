@@ -15,8 +15,10 @@ a duscope scan with `--threads 1`, the time and the mount's per-operation counts
     nfs.py counts MOUNTSTATS MOUNTPOINT   one mount's per-operation counts (the tests read it)
 
 The decision gate **stats on network filesystems** (plan/SPEC.md, Gate 5 -> 1.0) has a fixed
-rule: changed when the scan issues more than one GETATTR per ten entries where `du` issues none.
-"None" is read as at most one per thousand entries, which leaves the mount's own few calls out.
+rule: changed when the scan issues more than one GETATTR per ten entries more than `du` does.
+`du` is the measure because it stats every entry as well: on a mount whose listings carry the
+attributes it issues GETATTRs of its own (0.22 per entry in the committed run), so "where du
+issues none" would hold on no mount the gate could be asked about.
 NFSv4 has no READDIRPLUS operation (its READDIR carries the attributes the client asks for), so
 under `--vers 4.x` that count is null; `--vers 3` measures the protocol that has one.
 
@@ -42,9 +44,8 @@ import trees  # noqa: E402
 TREE = ("T1", 0.25)
 # The counts the row names, and the two that show where a stat's round trip went instead.
 OPS = ("READDIR", "READDIRPLUS", "GETATTR", "LOOKUP", "ACCESS")
-RULE = "changed when the scan issues more than one GETATTR per ten entries where du issues none"
-SCAN_LIMIT = 0.1  # GETATTR per entry above which the scan pays for its stats
-NONE_BELOW = 0.001  # GETATTR per entry at or below which du "issues none"
+RULE = "changed when the scan issues more than one GETATTR per ten entries more than du does"
+SCAN_ABOVE_DU = 0.1  # GETATTR per entry beyond du's at which the scan pays for its stats
 
 
 class NfsError(Exception):
@@ -105,13 +106,13 @@ def judge(result: Dict[str, object]) -> Dict[str, object]:
         n = by_name[name]["ops_p50"].get(op)
         return None if n is None else n / entries
 
-    scan, du = rate("duscope", "GETATTR"), rate("du", "GETATTR")
-    answer = "changed" if scan > SCAN_LIMIT and du <= NONE_BELOW else "kept"
+    # On the counts, so that one per ten exactly is no rounding's to decide.
+    scan, du = by_name["duscope"]["ops_p50"]["GETATTR"], by_name["du"]["ops_p50"]["GETATTR"]
+    answer = "changed" if scan - du > SCAN_ABOVE_DU * entries else "kept"
     return {
         "gate": "stats on network filesystems",
         "rule": RULE,
-        "scan_above": SCAN_LIMIT,
-        "none_at_or_below": NONE_BELOW,
+        "scan_above_du_by": SCAN_ABOVE_DU,
         "getattr_per_entry": {name: rate(name, "GETATTR") for name in by_name},
         "lookup_per_entry": {name: rate(name, "LOOKUP") for name in by_name},
         "answer": answer,
@@ -254,6 +255,9 @@ def cmd_judge(args) -> int:
     if recorded != decision["answer"]:
         say(f"the file records {recorded!r}; its counts give {decision['answer']!r}")
         return 1
+    rule = result.get("decision", {}).get("rule")
+    if rule != RULE:
+        say(f"the file records the rule {rule!r}; today's ({RULE!r}) gives the same answer")
     return 0
 
 

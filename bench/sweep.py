@@ -1,5 +1,5 @@
 """The thread sweep (P1-BENCH-01): duscope alone at each thread count, on each
-tree and mode, and the fixed rule that turns the curves into a platform's
+tree and mode, and the fixed rules that turn the curves into a platform's
 default thread count.
 
     bench/run.sh sweep --duscope target/release/duscope [--trees all]
@@ -12,9 +12,18 @@ scaled trees (`--scale` below 1) is a smoke run: its file is named
 `…-x<scale>.json` and its `default` is null. Files from
 the bench runners are committed; the providers' `default_threads` cite them.
 
-The rule, per platform: among the warm T1 rows, the smallest thread count whose
-p50 is within 5% of the best p50, rounded to the nearest of 4, 8, 16 and 32
-(ties to the smaller).
+The counts run in rounds: each round runs every count once, in one hyperfine
+invocation, the order turned around every other round, so that a machine that
+drifts over the sweep slows every count alike rather than the last ones.
+
+The rules: P1-BENCH-01's, among the warm T1 rows the smallest thread count
+whose p50 is within 5% of the best p50, rounded to the nearest of 4, 8, 16 and
+32 (ties to the smaller), which Linux's file records (DEV-54 keeps its count at
+twice the logical CPUs within the rule's bound). macOS's file records Gate 5's
+(plan/SPEC.md, Gate 5 -> 1.0): its fixed count, 16, stays unless 16 is more
+than 5% slower in wall time than the best count on warm T1 or on warm T2; then
+the default is the smallest count within 5% of the best on both trees. The run
+prints each count's margin over the best on both trees.
 
 Standard library only; runs on Python 3.9 and later.
 """
@@ -26,7 +35,7 @@ import shlex
 import shutil
 import tempfile
 import time
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import measure
 import tools
@@ -39,6 +48,71 @@ THREADS = (1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 20, 24, 32, 48, 64)
 WITHIN = 0.05
 # The counts a default is rounded to.
 ROUNDED = (4, 8, 16, 32)
+# The count macOS's provider runs (`default_threads` in
+# crates/duscope-walk/src/platform/macos/mod.rs), which Gate 5's rule keeps
+# unless the sweep has it too slow, and the warm trees the rule reads.
+MACOS_DEFAULT = 16
+GATE5_TREES = ("T1", "T2")
+
+
+def _warm(rows: Sequence[Dict[str, object]], tree: str) -> Dict[int, float]:
+    return {
+        int(r["threads"]): float(r["p50_s"])  # type: ignore[arg-type]
+        for r in rows
+        if r["tree"] == tree and r["mode"] == "warm"
+    }
+
+
+def gate5_default(rows: Sequence[Dict[str, object]], current: int = MACOS_DEFAULT) -> Optional[int]:
+    """Gate 5's default for macOS from these sweep rows: `current` when it is
+    within 5% of the best p50 on warm T1 and on warm T2, else the smallest
+    count within 5% of the best on both; None without both trees' warm rows,
+    or when no count is within 5% on both."""
+    curves = [_warm(rows, tree) for tree in GATE5_TREES]
+    if not all(curves):
+        return None
+    best = [min(curve.values()) for curve in curves]
+
+    def near(n: int) -> bool:
+        return all(n in curve and curve[n] <= b * (1 + WITHIN) for curve, b in zip(curves, best))
+
+    if near(current):
+        return current
+    return next((n for n in sorted(set(curves[0]) & set(curves[1])) if near(n)), None)
+
+
+def margins(rows: Sequence[Dict[str, object]]) -> List[str]:
+    """Each count's p50 over the best count's on the trees Gate 5 reads, a
+    line a count (`16 threads: +5.8% on T1, +4.0% on T2`)."""
+    curves = {tree: _warm(rows, tree) for tree in GATE5_TREES}
+    best = {tree: min(curve.values()) for tree, curve in curves.items() if curve}
+    counts = sorted({n for curve in curves.values() for n in curve})
+    return [
+        f"{n} threads: " + ", ".join(
+            f"{curves[tree][n] / best[tree] - 1:+.1%} on {tree}" for tree in GATE5_TREES if n in curves[tree]
+        )
+        for n in counts
+    ]
+
+
+def interleaved(session: measure.Session, candidates: Sequence[tools.Resolved]) -> Dict[str, List[measure.Run]]:
+    """Each candidate's runs over `session.runs` rounds, each round one
+    hyperfine invocation running every candidate once, the order turned
+    around every other round; the warm-up, on a warm tree, in the first."""
+    got: Dict[str, List[measure.Run]] = {c.tool.name: [] for c in candidates}
+    for r in range(session.runs):
+        order = list(candidates) if r % 2 == 0 else list(candidates)[::-1]
+        warmup = session.warmup if (r == 0 and session.mode == "warm") else 0
+        # Session's own rounds pair two tools; a round of every candidate is
+        # its one-invocation step with all of them.
+        runs = session._invoke(order, f"round-r{r:02d}", warmup)
+        for c in order:
+            got[c.tool.name].append(runs[c.tool.name])
+        session.log(
+            f"{session.tree} {session.mode}, round {r + 1}/{session.runs}: "
+            + ", ".join(f"{c.tool.name} {runs[c.tool.name].wall:.3f} s" for c in order)
+        )
+    return got
 
 
 def default_threads(rows: Sequence[Dict[str, object]]) -> Optional[int]:
@@ -106,18 +180,36 @@ def cmd_sweep(args, harness) -> int:
                 session = measure.Session(
                     hyperfine, t.name, path, mode, args.runs, args.warmup, args.cold_cmd, raw_dir, harness.log
                 )
+                swept: List[Tuple[int, tools.Resolved]] = []
                 for n in counts:
                     command = (
                         f"{shlex.quote(duscope.path)} scan --json --treemap never --threads {n} {{tree}}"
                     )
                     tool = tools.ad_hoc(f"duscope-t{n}", command)
                     measure.smoke(tool, path)
-                    row = measure.row(t.name, mode, tool.tool.name, tool.command(), session.alone(tool))
+                    swept.append((n, tool))
+                runs = interleaved(session, [tool for _, tool in swept])
+                for n, tool in swept:
+                    row = measure.row(t.name, mode, tool.tool.name, tool.command(), runs[tool.tool.name])
                     row["threads"] = n
                     rows.append(row)
     finally:
         shutil.rmtree(raw_dir, ignore_errors=True)
     finished = time.gmtime()
+    if plat == "macos":
+        rule: Dict[str, object] = {
+            "name": "gate 5",
+            "trees": list(GATE5_TREES),
+            "mode": "warm",
+            "within": WITHIN,
+            "stays": MACOS_DEFAULT,
+        }
+        default = gate5_default(rows)
+    else:
+        rule = {"name": "P1-BENCH-01", "tree": "T1", "mode": "warm", "within": WITHIN, "rounded_to": list(ROUNDED)}
+        default = default_threads(rows)
+    for line in margins(rows):
+        harness.log(f"warm {line}")
 
     result = {
         "schema_version": harness.SCHEMA_VERSION,
@@ -133,6 +225,7 @@ def cmd_sweep(args, harness) -> int:
             "runs": args.runs,
             "warmup": args.warmup,
             "cold_command": args.cold_cmd if "cold" in modes else None,
+            "order": "rounds: every count once a round, the order turned around every other round",
         },
         "duscope": {"path": duscope.path, "version": duscope.version},
         "trees": [
@@ -148,20 +241,15 @@ def cmd_sweep(args, harness) -> int:
             for t, stamp in zip(tree_list, stamps)
         ],
         "threads": counts,
-        "rule": {
-            "tree": "T1",
-            "mode": "warm",
-            "within": WITHIN,
-            "rounded_to": list(ROUNDED),
-        },
+        "rule": rule,
         # A scaled tree is a smoke run: it sets no default, and its file is not
         # the one the providers' defaults are held to.
-        "default": None if scaled else default_threads(rows),
+        "default": None if scaled else default,
         "results": rows,
     }
     name = f"thread-sweep-{plat}-{arch}" + (f"-x{float(args.scale):g}" if scaled else "")
     out = args.out or os.path.join(args.results_dir, f"{name}.json")
     harness.write_result(result, out)
-    harness.log(f"default threads by the rule: {result['default']}")
+    harness.log(f"default threads by {rule['name']}'s rule: {result['default']}")
     print(out)
     return 0
