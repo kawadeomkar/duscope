@@ -337,13 +337,13 @@ fn p5_sec_19_diff_of_wide_ties_in_a_child_process() {
     assert!(grew < WIDE_GROWTH, "diff raised the peak by {grew} bytes");
 }
 
-/// P5-SEC-19: `diff --limit 5` of the scans of
-/// [`p5_sec_19_diff_with_no_limit_holds_each_change_and_its_path`], whose
-/// 100,000 changes all tie with the fifth, holds each of them once, beside
+/// P5-SEC-19: `diff --limit 5` of a scan of 100 empty directories and one
+/// of 300,000 files of one size in them, whose changes all tie with the
+/// fifth, holds each of them once, beside
 /// the five ranked first, without a path, to place them. Measured from
-/// outside, in a child process, it raised the peak by 13.9 to 14.6 MiB in
+/// outside, in a child process, it raised the peak by 30.0 to 31.2 MiB in
 /// three debug runs on macOS; with the tied changes copied into the list
-/// before they were placed, by 20.0 to 21.6 MiB.
+/// before they were placed, by 64.5 to 65.8 MiB.
 #[test]
 fn p5_sec_19_diff_of_wide_ties_under_a_limit_holds_each_tie_once() {
     if !measurable() {
@@ -354,7 +354,7 @@ fn p5_sec_19_diff_of_wide_ties_under_a_limit_holds_each_tie_once() {
     wide(&scans, "warm-old", 0);
     wide(&scans, "warm-new", 2);
     wide(&scans, "old", 0);
-    wide(&scans, "new", WIDE);
+    wide(&scans, "new", WIDER);
     in_a_child(
         &env,
         "query::diff::tests::p5_sec_19_diff_of_wide_ties_limited_in_a_child_process",
@@ -378,7 +378,7 @@ fn p5_sec_19_diff_of_wide_ties_limited_in_a_child_process() {
     diff(&opened(&scans, "warm-old"), &opened(&scans, "warm-new"), &q);
     let (old, new) = (opened(&scans, "old"), opened(&scans, "new"));
     let ((page, _), grew) = grown(|| diff(&old, &new, &q));
-    assert_eq!(page.total_count, u64::from(WIDE) * 100);
+    assert_eq!(page.total_count, u64::from(WIDER) * 100);
     let paths: Vec<&str> = page.entries.iter().map(|e| e.path.as_str()).collect();
     let first: Vec<String> = (0..5)
         .map(|f| format!("{CHAIN_ROOT}/d000/f{f:05}"))
@@ -391,10 +391,14 @@ fn p5_sec_19_diff_of_wide_ties_limited_in_a_child_process() {
     );
 }
 
+/// The files in each directory of the [`wide`] scan the child above
+/// reads: 300,000 files in all.
+const WIDER: u32 = 3_000;
+
 /// The most [`p5_sec_19_diff_of_wide_ties_limited_in_a_child_process`]
 /// may raise its peak by: between what it holds and what a copy of the
 /// tied changes would.
-const WIDE_LIMITED_GROWTH: u64 = 17 << 20;
+const WIDE_LIMITED_GROWTH: u64 = 48 << 20;
 
 /// The most [`p5_sec_19_diff_of_wide_ties_in_a_child_process`] may raise
 /// its peak by: between what it holds and what a ranking would.
