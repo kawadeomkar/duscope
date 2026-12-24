@@ -887,6 +887,29 @@ class TheJudgeReadsWhatItGates(unittest.TestCase):
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(harness.main(["judge", "--dir", tmp]), 1, out.getvalue())
 
+    def test_p5_bench_09_a_void_file_says_so_on_every_line_and_the_count_adds_up(self):
+        pairs = all_pairs(0.5)
+        names = {"linux": "linux.json", "macos": "macos.json"}
+        docs = {"linux": doc("linux", pairs["linux"], write=2.5, scale=0.01), "macos": doc("macos", pairs["macos"])}
+        lines, met = acceptance.report(docs, names)
+        self.assertFalse(met)
+        self.assertEqual(lines[-1].split(";")[0], "12 of 22 targets met, 0 missed, 0 not measured, 10 not the acceptance run")
+        first = next(i for i, line in enumerate(lines) if line.startswith("goal 1: Linux"))
+        last = next(i for i, line in enumerate(lines) if line.startswith("goal 1: macOS"))
+        figures = [line for line in lines[first:last] if line.startswith("  T")]
+        self.assertEqual(len(figures), 9, figures)
+        self.assertTrue(all(line.split(" (")[0].endswith(": 0.500 not the acceptance run") for line in figures), figures)
+        self.assertIn("  T2: 2.500 not the acceptance run", lines)
+        text = acceptance.summary(docs, names).splitlines()
+        row = next(line for line in text if line.startswith("| Linux warm p50 ≤ 1.2× diskus |"))
+        self.assertEqual(row.count("0.50× not the acceptance run"), 3, row)
+        self.assertNotIn(" met", row)
+        self.assertIn("12 of 22 targets met.", text)
+        # A miss in a void file is no miss either.
+        docs["linux"] = doc("linux", all_pairs(2.0)["linux"], write=2.5, scale=0.01)
+        lines, _ = acceptance.report(docs, names)
+        self.assertEqual(lines[-1].split(";")[0], "12 of 22 targets met, 0 missed, 0 not measured, 10 not the acceptance run")
+
     def test_p5_bench_09_the_pick_part_times_the_candidates_alone_in_rounds(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = harness.parser().parse_args(["acceptance", "--duscope", "d", "--trees", "T1", "--runs", "4"])
@@ -1032,6 +1055,30 @@ class TheNightlies(unittest.TestCase):
                 harness.main(["judge", "--dir", tmp])
             self.assertIn("median of 3 quiet nightlies", out.getvalue())
             self.assertIn("not a git checkout", out.getvalue())
+            self.assertNotIn("judged on this run alone", out.getvalue())
+
+    def test_p5_bench_09_without_nightlies_the_judge_says_it_judged_the_run_alone(self):
+        names = {"linux": "linux.json", "macos": "macos.json"}
+        pairs = all_pairs(0.5)
+        docs = {"linux": doc("linux", pairs["linux"], write=2.5), "macos": doc("macos", pairs["macos"])}
+        said = ("goal 1 judged on this run alone: no nightlies/ beside the files, and Gate 5 judges it on the "
+                "median of the quiet Linux nightlies")
+        lines, met = acceptance.report(docs, names)
+        self.assertTrue(met)
+        self.assertTrue(any(line.startswith(f"  note: {said}") for line in lines), lines)
+        self.assertIn(f"- linux: {said}", acceptance.summary(docs, names))
+        # Not with the nightlies, nor for macOS alone, nor for a file that is
+        # not the acceptance run (whose notes say so already).
+        self.fill({"2026-12-12": 1.0, "2026-12-14": 1.0, "2026-12-18": 1.0})
+        linux = self.acceptance_file(1.0)
+        nights = acceptance.read_nightlies(linux, self.dir.name)
+        lines, _ = acceptance.report({"linux": linux, "macos": None}, names, ("linux",), nights)
+        self.assertFalse(any("run alone" in line for line in lines), lines)
+        lines, _ = acceptance.report(docs, names, ("macos",))
+        self.assertFalse(any("run alone" in line for line in lines), lines)
+        docs["linux"]["failures"] = ["rescan: exited 1"]
+        lines, _ = acceptance.report(docs, names)
+        self.assertFalse(any("run alone" in line for line in lines), lines)
 
 
 if __name__ == "__main__":
