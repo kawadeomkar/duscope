@@ -133,7 +133,8 @@ and the home directory that holds it often do.
 Mounting or unmounting a volume changes no directory that history records,
 so a rescan reads the mount table and reads whole each mount point below
 the root where the saved scan did not hold the volume mounted there now,
-and each place where a volume the scan crossed onto is no longer mounted.
+and each place where the scan crossed onto a volume no longer mounted
+there, or one it did not enter.
 Only an APFS volume's history is used: HFS+ times are whole seconds.
 The age limit
 .RB ( \-\-max\-age ,

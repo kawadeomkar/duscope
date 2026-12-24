@@ -961,17 +961,21 @@ fn mounts_now(
 ///   full walk's does, entering the volume or not by the walk's rules. A
 ///   mount below a directory the scan did not read is reached as that
 ///   directory is, or not at all;
-/// - each place below the root where the scan crossed onto a volume whose
-///   device the table no longer lists, unmounted since: it is read whole,
-///   by its id, so the directory the volume covered is read as it is now.
-///   A history replayed there finds another device and asks the same; the
-///   table answers without one, and for a volume the scan did not enter,
-///   whose history no one replays. A device number given since to another
-///   mount is left to that check.
+/// - each place below the root where the scan crossed onto a mount
+///   ([`Saved::mount_point`]), unless the table lists the device it crossed
+///   onto mounted at that place now and the scan entered that volume. It is
+///   read whole, by its id, so the directory a volume covered is read as it
+///   is now: the volume unmounted there since, whether or not it is still
+///   mounted elsewhere, or a bind mount of the root's own filesystem gone.
+///   A volume the scan did not enter is read there again whatever the table
+///   says, which costs its parent's listing: no history is replayed at it,
+///   and the table cannot tell it from another volume given its device
+///   number since. One the scan entered is the same where its history
+///   answers from the scan's mark, a check the replay makes.
 ///
 /// The table lists a handful of mounts; the places where the scan crossed
-/// onto a volume that went are found in one pass over the saved
-/// directories, and no path is built for them.
+/// onto one are found in one pass over the saved directories, and no path
+/// is built for them.
 fn mounted(saved: &Saved, root: &Path, mounts: &[MountPoint], changes: &mut Changes) {
     let mut points: HashMap<Vec<u8>, Vec<u64>> = HashMap::new();
     for mount in mounts {
@@ -979,7 +983,12 @@ fn mounted(saved: &Saved, root: &Path, mounts: &[MountPoint], changes: &mut Chan
             points.entry(rel).or_default().push(mount.dev);
         }
     }
+    // The devices mounted now at each saved directory the table names.
+    let mut listed: HashMap<u32, Vec<u64>> = HashMap::new();
     for (rel, devs) in points {
+        if let Some(dir) = saved.at(&rel) {
+            listed.insert(dir.id, devs.clone());
+        }
         let (parent, name) = match rel.iter().rposition(|&c| c == b'/') {
             Some(slash) => (&rel[..slash], &rel[slash + 1..]),
             None => (&b""[..], &rel[..]),
@@ -998,28 +1007,23 @@ fn mounted(saved: &Saved, root: &Path, mounts: &[MountPoint], changes: &mut Chan
             changes.deep.insert(rel);
         }
     }
-    let listed: HashSet<u64> = mounts.iter().map(|mount| mount.dev).collect();
-    let root_dev = saved.dirs.first().map(|dir| dir.dev);
-    let gone: HashSet<u64> = saved
-        .volumes
-        .iter()
-        .map(|volume| volume.dev)
-        .filter(|&dev| Some(dev) != root_dev && !listed.contains(&dev))
-        .collect();
-    if gone.is_empty() {
-        return;
-    }
     let mut points = 0usize;
-    for dir in &saved.dirs {
-        if gone.contains(&dir.dev) && saved.crossing(dir) {
+    for dir in saved.dirs.iter().filter(|dir| saved.mount_point(dir)) {
+        let here = listed
+            .get(&dir.id)
+            .is_some_and(|devs| devs.contains(&dir.dev));
+        let entered = saved.volume(dir.dev).is_some_and(|volume| volume.entered);
+        if !(here && entered) {
             changes.deep_saved.insert(dir.id);
             points += 1;
         }
     }
-    log::info!(
-        "read whole: {points} directories where the saved scan crossed onto a volume that is no \
-         longer mounted"
-    );
+    if points > 0 {
+        log::info!(
+            "read whole: {points} directories where the saved scan crossed onto a volume that is \
+             no longer mounted there, or that it did not enter"
+        );
+    }
 }
 
 /// Where two directories next to each other on the root's path both moved
@@ -1400,6 +1404,17 @@ impl Saved {
             && self
                 .dir(dir.parent)
                 .is_some_and(|parent| parent.dev != dir.dev)
+    }
+
+    /// Whether `dir` is where the scan crossed onto a mount: onto another
+    /// volume, or, where the walk marks a mount's root (Linux), onto a bind
+    /// mount of the same filesystem, whose device does not change. Not a
+    /// firmlink, through which a scan of `/` reaches the Data volume, and
+    /// which no mount table lists.
+    fn mount_point(&self, dir: &SavedDir) -> bool {
+        dir.id != 0
+            && dir.flags & FIRMLINK == 0
+            && (self.crossing(dir) || dir.flags & Flags::MOUNT_ROOT.bits() != 0)
     }
 
     /// Whether the scan read `dir`'s entries: not excluded, not unreadable,
