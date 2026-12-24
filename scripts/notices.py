@@ -96,11 +96,13 @@ text comes with the libmimalloc-sys crate).
 Under each crate are the licence files its package carries. Each text appears
 once, in LICENCE TEXTS at the end, under the tag the list gives it.
 
-The crates are those of `cargo tree -p duscope -e normal --target all`: every
-target's, with the default features (a build with the `pixels` feature holds
-more). scripts/notices.py writes this file from that tree and the crates'
-packages in the local cargo registry, offline, and a test fails when the file
-falls behind the tree (duscope/tests/notices.rs). Do not edit it by hand.
+The crates are those of `cargo tree -p duscope -e normal --target all`, with
+the default features: every target's, so the list also names crates of targets
+duscope is not built for (Windows, UEFI), and it leaves out the crates a build
+with the `pixels` feature adds. scripts/notices.py writes this file from that
+tree and the crates' packages in the local cargo registry, offline, and a test
+fails when the file falls behind the tree (duscope/tests/notices.rs). Do not
+edit it by hand.
 """
 
 # C code the binary holds that no crate's package carries: the musl targets'
@@ -108,7 +110,11 @@ falls behind the tree (duscope/tests/notices.rs). Do not edit it by hand.
 NOT_CRATES = [
     (
         "musl libc (MIT), the C library the Rust toolchain links into the builds for the musl targets",
-        ["Copyright (c) 2005-2020 Rich Felker, et al.", "Source: https://musl.libc.org"],
+        [
+            "Copyright © 2005-2020 Rich Felker, et al.",
+            "Source: https://musl.libc.org (the COPYRIGHT file of its source names the contributors,",
+            "and the few files under other permissive terms)",
+        ],
         MIT,
     ),
 ]
