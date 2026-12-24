@@ -251,6 +251,41 @@ fn p5_core_20_a_scan_records_what_the_next_rescan_checks() {
     assert!(options["option_files"].get(from).is_some(), "{options}");
 }
 
+/// A scan whose options hold an exclude pattern ending in `/` records how
+/// it read the pattern, `exclude_dialect`, beside what the next rescan
+/// checks it against: the same scan asked for again is the saved one, and
+/// its rescan, which records the same, is not told its options changed.
+#[test]
+fn p5_core_20_a_scan_records_its_exclude_dialect_beside_what_the_next_rescan_checks() {
+    let env = TestEnv::new();
+    let base = fs::canonicalize(env.tmp_dir()).unwrap();
+    let root = base.join("tree");
+    fs::create_dir_all(root.join("a/build")).unwrap();
+    fs::write(root.join("a/f.txt"), b"bytes").unwrap();
+    fs::write(root.join("a/build/g.o"), b"left out").unwrap();
+    let scan = |more: &[&str]| {
+        let mut args = vec!["scan", root.to_str().unwrap(), "--exclude", "build/"];
+        args.extend_from_slice(more);
+        ok(&run(&env, &args))
+    };
+    let saved = scan(&["--save", "--json"]);
+    let id = saved["scan"]["id"].as_str().unwrap();
+    let options = recorded_options(&env, id);
+    assert_eq!(options["exclude_dialect"], "glob", "{options}");
+    match duscope_walk::fsevents::path_ctimes(&root) {
+        Some(now) => assert_eq!(options["path_ctimes"], serde_json::json!(now)),
+        None => assert!(options.get("path_ctimes").is_none(), "{options}"),
+    }
+    // The same scan asked for again is the saved one.
+    let reused = scan(&["--reuse", "1h", "--json"]);
+    assert_eq!(reused["scan"]["id"], id);
+    // Its rescan reads the pattern as the scan did.
+    let next = ok(&rescan(&env, &root, 1, &["--json"]));
+    assert_ne!(next["scan"]["fallback_reason"], "options_changed", "{next}");
+    let options = recorded_options(&env, next["scan"]["id"].as_str().unwrap());
+    assert_eq!(options["exclude_dialect"], "glob", "{options}");
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use std::collections::BTreeSet;
