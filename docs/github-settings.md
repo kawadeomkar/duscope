@@ -24,10 +24,10 @@ under [Auditing](#auditing) read it again.
   [ci.yml](../.github/workflows/ci.yml):
   - `fmt`
   - `clippy` and `test`, with its locale leg, on `ubuntu-24.04` and
-    `ubuntu-24.04-arm`, and on `macos-26` in one job, `checks (macos-26)`,
+    `ubuntu-24.04-arm`, and on `macos-15` in one job, `checks (macos-15)`,
     whose locale leg leaves out the fixture tree's timed rebuild
     (`just test-locale`) and which has 60 minutes
-  - `platform` on the three runners, `platform (macos-26)` with 30 minutes
+  - `platform` on the three runners, `platform (macos-15)` with 30 minutes
   - `bench-regression` on the three runners
   - `msrv (pinned)` and `msrv (stable)`
   - `sqlite-crates-io`: the tests of a hostile saved scan, against the SQLite a
@@ -36,14 +36,14 @@ under [Auditing](#auditing) read it again.
   - `deny`
   - `fuzz-smoke` for each fuzz target (`sql`, `ncdu`, `gdu`, `gpscan`, `args`,
     `jsonrpc`, `index_rows`)
-  - `mcp-conformance` on `ubuntu-24.04` and `macos-26`: rmcp's client, the
+  - `mcp-conformance` on `ubuntu-24.04` and `macos-15`: rmcp's client, the
     conformance oracle, against `duscope mcp`
   - `docs`
   - `schemas`
-  - `size` on `macos-26` and `ubuntu-24.04`, and `size-comment`
+  - `size` on `macos-15` and `ubuntu-24.04`, and `size-comment`
   - `build-time`
   - `repro`
-  - `pixels` on `macos-26` and `ubuntu-24.04`
+  - `pixels` on `macos-15` and `ubuntu-24.04`
   - `changelog`
 
   and the jobs of [release.yml](../.github/workflows/release.yml) that run on
@@ -65,6 +65,13 @@ under [Auditing](#auditing) read it again.
   a dispatch alone, and on no pull request: it is not required, since each run
   pays the vendors and waits on their uptime. Its schedule comes back with the
   keys, before 1.0.
+  The macOS checks run on `macos-15` (P5-CI-01; on `macos-26` before it).
+  ci.yml's schedule adds a `macos-26` leg to `checks`, `platform`, `pixels`,
+  `mcp-conformance` and `size`, reported as `checks (macos-26)` and so on,
+  and none of them is required: GitHub's `macos-26` runners are short, and a
+  required check that no runner takes would hold up every merge.
+  `bench-regression` has no such leg, since its baselines are the results of
+  pushes to `main` on its own runner, and no push runs on `macos-26`.
   [musl-loop.yml](../.github/workflows/musl-loop.yml) (P5-BENCH-02, the musl
   build's T2 loop) and
   [linux-crosscheck.yml](../.github/workflows/linux-crosscheck.yml)
@@ -114,17 +121,17 @@ under [Auditing](#auditing) read it again.
       "strict": true,
       "checks": [
         { "context": "fmt", "app_id": 15368 },
-        { "context": "checks (macos-26)", "app_id": 15368 },
+        { "context": "checks (macos-15)", "app_id": 15368 },
         { "context": "clippy (ubuntu-24.04)", "app_id": 15368 },
         { "context": "clippy (ubuntu-24.04-arm)", "app_id": 15368 },
         { "context": "test (ubuntu-24.04, default)", "app_id": 15368 },
         { "context": "test (ubuntu-24.04-arm, default)", "app_id": 15368 },
         { "context": "test (ubuntu-24.04, locale)", "app_id": 15368 },
         { "context": "test (ubuntu-24.04-arm, locale)", "app_id": 15368 },
-        { "context": "platform (macos-26)", "app_id": 15368 },
+        { "context": "platform (macos-15)", "app_id": 15368 },
         { "context": "platform (ubuntu-24.04)", "app_id": 15368 },
         { "context": "platform (ubuntu-24.04-arm)", "app_id": 15368 },
-        { "context": "bench-regression (macos-26)", "app_id": 15368 },
+        { "context": "bench-regression (macos-15)", "app_id": 15368 },
         { "context": "bench-regression (ubuntu-24.04)", "app_id": 15368 },
         { "context": "bench-regression (ubuntu-24.04-arm)", "app_id": 15368 },
         { "context": "msrv (pinned)", "app_id": 15368 },
@@ -139,14 +146,14 @@ under [Auditing](#auditing) read it again.
         { "context": "fuzz-smoke (jsonrpc)", "app_id": 15368 },
         { "context": "fuzz-smoke (index_rows)", "app_id": 15368 },
         { "context": "mcp-conformance (ubuntu-24.04)", "app_id": 15368 },
-        { "context": "mcp-conformance (macos-26)", "app_id": 15368 },
+        { "context": "mcp-conformance (macos-15)", "app_id": 15368 },
         { "context": "docs", "app_id": 15368 },
         { "context": "schemas", "app_id": 15368 },
-        { "context": "size (macos-26)", "app_id": 15368 },
+        { "context": "size (macos-15)", "app_id": 15368 },
         { "context": "size (ubuntu-24.04)", "app_id": 15368 },
         { "context": "build-time", "app_id": 15368 },
         { "context": "repro", "app_id": 15368 },
-        { "context": "pixels (macos-26)", "app_id": 15368 },
+        { "context": "pixels (macos-15)", "app_id": 15368 },
         { "context": "pixels (ubuntu-24.04)", "app_id": 15368 },
         { "context": "changelog", "app_id": 15368 },
         { "context": "size-comment", "app_id": 15368 },

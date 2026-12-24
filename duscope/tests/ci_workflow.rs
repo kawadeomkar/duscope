@@ -20,18 +20,18 @@ const SETTINGS: &str = "docs/github-settings.md";
 /// The per-job budget recorded in ci.yml.
 const JOB_BUDGET_MINUTES: u32 = 20;
 
-/// The budget of `checks (macos-26)`, clippy and both test legs on one
+/// The budget of `checks (macos-*)`, clippy and both test legs on one
 /// runner (DEV-141's 30, raised to 60 when the two legs outgrew it).
 const MACOS_CHECKS_BUDGET_MINUTES: u32 = 60;
 
-/// The budget of `platform (macos-26)`, the macOS leg of the platform tests;
+/// The budget of `platform (macos-*)`, the macOS legs of the platform tests;
 /// its Linux legs keep [`JOB_BUDGET_MINUTES`] (DEV-169).
 const MACOS_PLATFORM_BUDGET_MINUTES: u32 = 30;
 
-/// `platform`'s `timeout-minutes`: its macOS leg's budget, else the job budget.
+/// `platform`'s `timeout-minutes`: its macOS legs' budget, else the job budget.
 fn platform_timeout() -> String {
     format!(
-        "${{{{ matrix.os == 'macos-26' && {MACOS_PLATFORM_BUDGET_MINUTES} || {JOB_BUDGET_MINUTES} }}}}"
+        "${{{{ startsWith(matrix.os, 'macos-') && {MACOS_PLATFORM_BUDGET_MINUTES} || {JOB_BUDGET_MINUTES} }}}}"
     )
 }
 
@@ -41,17 +41,17 @@ fn platform_timeout() -> String {
 /// ci.yml, then the jobs of release.yml that are not [`TAG_ONLY_JOBS`].
 const REQUIRED_CHECKS: &[&str] = &[
     "fmt",
-    "checks (macos-26)",
+    "checks (macos-15)",
     "clippy (ubuntu-24.04)",
     "clippy (ubuntu-24.04-arm)",
     "test (ubuntu-24.04, default)",
     "test (ubuntu-24.04-arm, default)",
     "test (ubuntu-24.04, locale)",
     "test (ubuntu-24.04-arm, locale)",
-    "platform (macos-26)",
+    "platform (macos-15)",
     "platform (ubuntu-24.04)",
     "platform (ubuntu-24.04-arm)",
-    "bench-regression (macos-26)",
+    "bench-regression (macos-15)",
     "bench-regression (ubuntu-24.04)",
     "bench-regression (ubuntu-24.04-arm)",
     "msrv (pinned)",
@@ -66,14 +66,14 @@ const REQUIRED_CHECKS: &[&str] = &[
     "fuzz-smoke (jsonrpc)",
     "fuzz-smoke (index_rows)",
     "mcp-conformance (ubuntu-24.04)",
-    "mcp-conformance (macos-26)",
+    "mcp-conformance (macos-15)",
     "docs",
     "schemas",
-    "size (macos-26)",
+    "size (macos-15)",
     "size (ubuntu-24.04)",
     "build-time",
     "repro",
-    "pixels (macos-26)",
+    "pixels (macos-15)",
     "pixels (ubuntu-24.04)",
     "changelog",
     "size-comment",
@@ -106,8 +106,11 @@ const TAG_ONLY_JOBS: &[&str] = &[
     "announce",
 ];
 
-/// The runners of the spec: the three first-class ones and best-effort Intel macOS.
+/// The runners of the spec: the three first-class ones, macOS's on macos-15
+/// and on macos-26 in the schedule's legs (P5-CI-01), and best-effort Intel
+/// macOS.
 const RUNNERS: &[&str] = &[
+    "macos-15",
     "macos-26",
     "ubuntu-24.04",
     "ubuntu-24.04-arm",
@@ -153,7 +156,8 @@ const SCHEDULE_ADDS_MACOS_26: &str =
 /// The jobs whose macOS leg the schedule runs on macos-26 too (P5-CI-01).
 /// bench-regression has none: its baselines are the results of pushes to
 /// main on its own runner label, and no push runs macos-26.
-const SCHEDULE_MACOS_26_JOBS: &[&str] = &["checks", "platform", "pixels", "mcp-conformance", "size"];
+const SCHEDULE_MACOS_26_JOBS: &[&str] =
+    &["checks", "platform", "pixels", "mcp-conformance", "size"];
 
 /// The parts of the one expression ci.yml puts in a matrix,
 /// `${{ github.event_name == 'E' && 'A' || 'B' }}`: A on the event E, B on
@@ -203,11 +207,11 @@ impl Job {
                     let value = value.split(" #").next().unwrap_or_default().trim();
                     for value in value.trim_matches(['[', ']']).split(',') {
                         let value = value.trim();
-                        let values = match event_choice(value) {
-                            Some((_, then, otherwise)) => vec![then, otherwise],
-                            None => vec![value],
+                        let (then, otherwise) = match event_choice(value) {
+                            Some((_, then, otherwise)) => (then, otherwise),
+                            None => (value, ""),
                         };
-                        for value in values.into_iter().filter(|v| !v.is_empty()) {
+                        for value in [then, otherwise].into_iter().filter(|v| !v.is_empty()) {
                             pairs.push((key.trim().to_owned(), value.to_owned()));
                         }
                     }
@@ -474,17 +478,17 @@ fn p0_ci_05_macos_platform_has_30_minutes_and_linux_20() {
         job_key(platform, "timeout-minutes"),
         Some(platform_timeout().as_str())
     );
-    // The leg the expression names is the matrix's macOS runner.
+    // The legs the expression names are the matrix's macOS runners.
     assert!(
         platform
             .lines
             .iter()
-            .any(|line| line.trim() == "os: [macos-26, ubuntu-24.04, ubuntu-24.04-arm]"),
-        "the platform matrix names macos-26"
+            .any(|line| line.trim() == "os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]"),
+        "the platform matrix names macos-15"
     );
     assert!(
         workflow.contains(&format!(
-            "`platform (macos-26)`, which has {MACOS_PLATFORM_BUDGET_MINUTES} (DEV-169)"
+            "`platform (macos-*)`, which has {MACOS_PLATFORM_BUDGET_MINUTES} (DEV-169)"
         )),
         "ci.yml's header records the leg's own budget"
     );
@@ -507,7 +511,7 @@ fn p0_ci_01_macos_checks_has_its_budget_and_a_locale_leg_without_the_rebuild() {
     );
     assert!(
         workflow.contains(&format!(
-            "`checks (macos-26)`, which has {MACOS_CHECKS_BUDGET_MINUTES} (DEV-141)"
+            "`checks (macos-*)`, which has {MACOS_CHECKS_BUDGET_MINUTES} (DEV-141)"
         )),
         "ci.yml's header records the job's own budget"
     );
@@ -1085,7 +1089,7 @@ fn p4_tui_07_the_pixels_job_runs_on_both_platforms() {
             .collect(),
         other => other.map(str::to_owned).into_iter().collect(),
     };
-    for os in ["macos-26", "ubuntu-24.04"] {
+    for os in ["macos-15", "ubuntu-24.04"] {
         assert!(
             runners.contains(os),
             "the pixels job does not run on {os}: {runners:?}"
@@ -1136,13 +1140,8 @@ fn p3_mcp_06_mcp_conformance_runs_rmcps_client_against_the_binary_on_both_platfo
         .find(|job| job.id == "mcp-conformance")
         .expect("ci.yml has no `mcp-conformance` job");
     assert_eq!(job_key(job, "runs-on"), Some("${{ matrix.os }}"));
-    let runners: BTreeSet<String> = job
-        .matrix()
-        .into_iter()
-        .filter(|(key, _)| key == "os")
-        .map(|(_, os)| os)
-        .collect();
-    let expected: BTreeSet<String> = ["ubuntu-24.04", "macos-26"].map(str::to_owned).into();
+    let runners: BTreeSet<String> = runners_on(job, PULL_REQUEST).into_iter().collect();
+    let expected: BTreeSet<String> = ["ubuntu-24.04", "macos-15"].map(str::to_owned).into();
     assert_eq!(runners, expected);
     for os in &expected {
         let check = format!("mcp-conformance ({os})");
@@ -1300,7 +1299,7 @@ fn p5_test_01_coverage_runs_nightly_on_hosted_runners_and_is_no_check() {
     assert_eq!(job_key(coverage, "runs-on"), Some("${{ matrix.os }}"));
     for combination in coverage.combinations() {
         let os = combination["os"].as_str();
-        assert!(RUNNERS[..3].contains(&os), "coverage runs on {os}");
+        assert!(RUNNERS[..4].contains(&os), "coverage runs on {os}");
     }
     assert!(
         job_key(coverage, "timeout-minutes").is_some_and(|m| m.parse::<u32>().is_ok()),
@@ -1435,7 +1434,10 @@ fn p5_ci_01_the_schedule_adds_macos_26_legs_that_no_merge_waits_for() {
             );
         }
         for name in &on_pull_request {
-            assert!(on_schedule.contains(name), "the schedule does not run {name}");
+            assert!(
+                on_schedule.contains(name),
+                "the schedule does not run {name}"
+            );
         }
         added.extend(
             on_schedule
