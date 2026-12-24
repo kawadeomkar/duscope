@@ -3,7 +3,7 @@
 that ci.yml's `bench-regression` job runs from phase 1 (plan/SPEC.md, "CI/CD").
 
     bench/compare.py CURRENT [BASELINE...] [--tree T1|all] [--tool NAME]
-                     [--last 5] [--tolerance 0.15] [--drift-tolerance 0.3]
+                     [--last 5] [--tolerance 0.15] [--drift-tolerance D]
                      [--window-days N] [--annotate error|warning]
 
 CURRENT is a result file (bench/README.md, "Result file"). Each BASELINE is a
@@ -32,12 +32,15 @@ each regresses beyond `--tolerance`:
 CURRENT's subject.
 
 A rolling median moves with the results: four steps of 14%, each within the
-tolerance of the five before it, add up to 69%. So when more than `--last`
-results are baselines, each check is also held to the median of the oldest
-`--last` of them, and drifts beyond `--drift-tolerance` of it; the p50's drift
-is a warning, not a drift, when a paired competitor drifted as far against its
-own oldest results. `--window-days N` takes the baselines started in the N
-days before CURRENT alone, which sets how old the oldest are. `--tree all`
+tolerance of the five before it, add up to 69%. So with `--drift-tolerance D`
+and more than `--last` baselines, each check is also held to the median of the
+oldest `--last` of them, and drifts when it is more than D above it; the p50's
+drift is a warning, not a drift, when a paired competitor drifted as far
+against its own oldest results. The oldest roll with the baselines, so a
+creep slow enough that they never span more than D of it still adds up
+unseen. Without the option
+there is no drift check. `--window-days N` takes the baselines started in the
+N days before CURRENT alone, which sets how old the oldest are. `--tree all`
 checks every tree CURRENT measured.
 
 One line per check goes to stdout; inside GitHub Actions (GITHUB_ACTIONS=true)
@@ -246,8 +249,8 @@ def main(argv: List[str]) -> int:
         "--tolerance", type=float, default=0.15, help="the slowdown allowed over the baseline median (default 0.15)"
     )
     parser.add_argument(
-        "--drift-tolerance", type=float, default=0.30,
-        help="the slowdown allowed over the median of the oldest --last baselines (default 0.3)",
+        "--drift-tolerance", type=float,
+        help="the slowdown allowed over the median of the oldest --last baselines (default: no drift check)",
     )
     parser.add_argument("--window-days", type=int, help="take only the baselines started in the N days before CURRENT")
     parser.add_argument(
@@ -257,7 +260,7 @@ def main(argv: List[str]) -> int:
     args = parser.parse_args(argv)
     if args.last < 1:
         parser.error("--last must be at least 1")
-    if args.tolerance < 0 or args.drift_tolerance < 0:
+    if args.tolerance < 0 or (args.drift_tolerance is not None and args.drift_tolerance < 0):
         parser.error("--tolerance and --drift-tolerance may not be negative")
     if args.window_days is not None and args.window_days < 1:
         parser.error("--window-days must be at least 1")
@@ -314,7 +317,7 @@ def main(argv: List[str]) -> int:
                 verdict = f"regression beyond {args.tolerance:.0%}"
                 annotation = args.annotate
                 regressed = True
-        elif c.drift is not None and c.drift > args.drift_tolerance:
+        elif args.drift_tolerance is not None and c.drift is not None and c.drift > args.drift_tolerance:
             slower = [(name, their) for name, their in c.machine_drift if their > args.drift_tolerance]
             if slower:
                 verdict = f"drift beyond {args.drift_tolerance:.0%} of the oldest {c.anchor_count}, but " + ", ".join(
@@ -326,7 +329,7 @@ def main(argv: List[str]) -> int:
                 annotation = args.annotate
                 regressed = True
         against = ""
-        if c.anchor is not None:
+        if args.drift_tolerance is not None and c.anchor is not None:
             against = f", against the oldest {c.anchor_count}, a median of {c.anchor:.3f}{unit} ({c.drift or 0.0:+.1%})"
         line = (
             f"{what}: {now} against a median of {c.median:.3f}{unit} over {c.count} results "

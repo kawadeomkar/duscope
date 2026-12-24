@@ -251,9 +251,12 @@ class Compare(unittest.TestCase):
 
 class Drift(unittest.TestCase):
     """P5-BENCH-09a: a slowdown in steps each within the tolerance of the
-    rolling baseline is caught against the oldest results, only results of
+    rolling baseline is caught against the oldest results with the nightly's
+    `--drift-tolerance 0.3` (and not without the option), only results of
     the current file's kind are baselines, and the nightly's publish job
     compares every tree with warnings."""
+
+    DRIFT = ["--drift-tolerance", "0.3"]  # what nightly-bench.yml's publish step passes
 
     setUp = Compare.setUp
     write = Compare.write
@@ -269,19 +272,25 @@ class Drift(unittest.TestCase):
         values = [1.0] * 5 + [1.14 ** step for step in range(1, 4) for _ in range(5)]
         base = [self.write(self.night(1 + i, v)) for i, v in enumerate(values)]
         current = self.write(self.night(21, 1.14 ** 4))
-        code, out = self.run_compare([current, *base])
+        code, out = self.run_compare([current, *base, *self.DRIFT])
         self.assertEqual(code, 1, out)
         self.assertIn("over 5 results (+14.0%)", out)
         self.assertIn("against the oldest 5, a median of 1.000 s (+68.9%): drift beyond 30%", out)
+        # Without --drift-tolerance there is no drift check, as bench-regression
+        # in ci.yml calls it: the rolling check alone, which passes the creep.
+        code, out = self.run_compare([current, *base])
+        self.assertEqual(code, 0, out)
+        self.assertIn("over 5 results (+14.0%): ok", out)
+        self.assertNotIn("oldest", out)
         # Two steps of 14% are +30.0%, within the drift tolerance.
-        code, out = self.run_compare([self.write(self.night(11, 1.14 ** 2)), *base[:10]])
+        code, out = self.run_compare([self.write(self.night(11, 1.14 ** 2)), *base[:10], *self.DRIFT])
         self.assertEqual(code, 0, out)
         self.assertIn("against the oldest 5, a median of 1.000 s (+30.0%): ok", out)
         # --drift-tolerance sets the bound; --window-days takes the days
         # before the current result alone, which moves the oldest results.
         code, out = self.run_compare([current, *base, "--drift-tolerance", "0.7"])
         self.assertEqual(code, 0, out)
-        code, out = self.run_compare([current, *base, "--window-days", "5"])
+        code, out = self.run_compare([current, *base, "--window-days", "5", *self.DRIFT])
         self.assertEqual(code, 0, out)
         self.assertIn("over 5 results (+14.0%): ok", out)
         self.assertNotIn("oldest", out)
@@ -289,12 +298,35 @@ class Drift(unittest.TestCase):
         ratios = [0.5] * 5 + [0.5 * 1.14 ** step for step in range(1, 4) for _ in range(5)]
         base = [self.write(self.night(1 + i, 1.0, ratios={"warm/diskus": r})) for i, r in enumerate(ratios)]
         current = self.write(self.night(21, 1.0, ratios={"warm/diskus": 0.5 * 1.14 ** 4}))
-        code, out = self.run_compare([current, *base])
+        code, out = self.run_compare([current, *base, *self.DRIFT])
         self.assertEqual(code, 1, out)
         self.assertIn("T1 warm du/diskus: ratio 0.844 against a median of 0.741 over 5 results (+14.0%)", out)
         self.assertIn("against the oldest 5, a median of 0.500 (+68.9%): drift beyond 30%", out)
         self.assertIn("T1 warm du: p50 1.000 s against a median of 1.000 s over 5 results (+0.0%), "
                       "against the oldest 5, a median of 1.000 s (+0.0%): ok", out)
+
+    def test_p5_bench_09_a_competitor_that_drifted_as_far_makes_the_drift_a_warning(self):
+        # duscope and diskus both creep in the same four steps of 14%: the
+        # machine slowed, not duscope, and the ratio, which holds, decides.
+        steps = [1.0] * 5 + [1.14 ** step for step in range(1, 4) for _ in range(5)]
+        base = [self.write(self.night(1 + i, v, ratios={"warm/diskus": 1.0}, competitor_p50={"warm/diskus": v}))
+                for i, v in enumerate(steps)]
+        now = 1.14 ** 4
+        current = self.write(self.night(21, now, ratios={"warm/diskus": 1.0}, competitor_p50={"warm/diskus": now}))
+        code, out = self.run_compare([current, *base, *self.DRIFT], github=True)
+        self.assertEqual(code, 0, out)
+        self.assertIn("(+68.9%): drift beyond 30% of the oldest 5, but diskus drifted +68.9% as well: "
+                      "the machine was slower, and the ratio decides", out)
+        self.assertIn("::warning title=bench-regression::T1 warm du: p50 1.689 s", out)
+        self.assertIn("T1 warm du/diskus: ratio 1.000 against a median of 1.000 over 5 results (+0.0%), "
+                      "against the oldest 5, a median of 1.000 (+0.0%): ok", out)
+        self.assertNotIn("::error", out)
+        # diskus steady: the same drift of duscope's is its own.
+        base = [self.write(self.night(1 + i, v, ratios={"warm/diskus": v})) for i, v in enumerate(steps)]
+        current = self.write(self.night(21, now, ratios={"warm/diskus": now}))
+        code, out = self.run_compare([current, *base, *self.DRIFT], github=True)
+        self.assertEqual(code, 1, out)
+        self.assertIn("::error title=bench-regression::T1 warm du: p50 1.689 s", out)
 
     def test_p5_bench_09_only_results_of_the_same_kind_are_baselines(self):
         # A bench-results checkout holds the index, save and rescan files

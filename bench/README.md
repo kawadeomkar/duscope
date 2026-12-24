@@ -231,8 +231,8 @@ first's, and adds `github_run`, `{"id": <GITHUB_RUN_ID>, "url": <the run's page>
 prints the commit of `bench-results` that holds them. A gate line that reads a nightly cites
 that commit and the file's name, `bench-results@<commit>:<file>`, which no later run can
 change. The job then compares each harness result with the four weeks before it on the branch
-(`compare.py CURRENT . --tree all --window-days 28 --annotate warning`, [Reading
-results](#reading-results)) and prints each gate line of the index and redraw files that fails
+(`compare.py CURRENT . --tree all --window-days 28 --drift-tolerance 0.3 --annotate warning`,
+[Reading results](#reading-results)) and prints each gate line of the index and redraw files that fails
 as a warning on the run. Neither fails the job: a gate failing is no failure of the run, and
 the warning is where it shows.
 
@@ -314,11 +314,14 @@ runners' cold and warm p50s, never on shared CI runners.
 `compare.py CURRENT BASELINE...` holds a result to the median of the newest `--last` (5) results
 of its kind before it from the same machine and trees, each p50 and each ratio within
 `--tolerance` (15%). A rolling median follows a slow slowdown: four steps of 14% pass one by one
-and add up to 69%. So when more than `--last` results are baselines, each figure is also held to
-the median of the oldest `--last` of them, within `--drift-tolerance` (30%): in that example the
-third step is caught. `--window-days N` takes the results of the N days before CURRENT alone,
-which sets how old the oldest are; the nightly passes 28, so that an intended slowdown warns for
-four weeks at most. Only results of CURRENT's `kind` count (a harness result has none), since the
+and add up to 69%. So with `--drift-tolerance D` and more than `--last` baselines, each figure is
+also held to the median of the oldest `--last` of them, within D: at the nightly's 0.3 the third
+step of that example is caught. `--window-days N` takes the results of the N days before CURRENT
+alone, which sets how old the oldest are; the nightly passes 28, so that an intended slowdown warns
+for four weeks at most. The oldest results roll with the window, so a creep slow enough that the
+window never spans more than D of it still adds up unseen (14% every 14 results, with 30 results
+in the window, at 0.3). Without `--drift-tolerance` there is no drift check, as `bench-regression` calls it.
+Only results of CURRENT's `kind` count (a harness result has none), since the
 index, main path and rescan files on `bench-results` time duscope on the same trees too. `--tree
 all` compares every tree CURRENT measured; `--annotate warning` makes a regression a warning
 annotation in GitHub Actions rather than an error.

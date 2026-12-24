@@ -858,7 +858,8 @@ jobs:
           for name in "${names[@]}"; do
             jq -e '.kind == null and has("results")' "$name" > /dev/null || continue
             status=0
-            "$python" "$RUNNER_TEMP/compare.py" "$name" . --tree all --window-days 28 --annotate warning || status=$?
+            "$python" "$RUNNER_TEMP/compare.py" "$name" . --tree all --window-days 28 --drift-tolerance 0.3 \
+              --annotate warning || status=$?
             if (( status == 2 )); then
               echo "::warning title=bench-regression::$name: bench/compare.py could not compare it; the log above says why"
             fi
