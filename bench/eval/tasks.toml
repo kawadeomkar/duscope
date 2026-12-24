@@ -187,12 +187,18 @@ check = "path_count"
 tolerance = 0.0
 
 # Held out: two questions of the same kind that the briefing `duscope agent`
-# prints (and the skill holds) was not written for. No line of it, and no SQL
-# example in it, answers them: they need `--sort mtime` or `--newer-than`,
-# neither of which the briefing names (bench/test_eval.py checks it), or SQL
-# of the agent's own. No decision reads them: the summary reports
-# them apart, so that a result shows whether what the skill saves holds on
-# tasks its text did not anticipate.
+# prints (and the skill holds) was not written for. No line of it answers
+# them, and no SQL example in it does with a comparison turned around or a
+# figure from the question put in: the oldest file takes `--sort mtime` or
+# `ORDER BY mtime`, and the directory left untouched longest the newest
+# modification time of the files under each directory (`--sort mtime` in
+# each, or SQL that joins `dirs` to `files`). The briefing names none of
+# these (bench/test_eval.py checks it). A directory's own modification time
+# is when the build wrote into it, so `max_mtime`, which counts it, is the
+# build's for every directory: the question asks about the files. No
+# decision reads them: the summary reports them apart, so that a result
+# shows whether what the skill saves holds on tasks its text did not
+# anticipate.
 
 [[task]]
 id = "oldest-file"
@@ -209,16 +215,16 @@ check = "path_bytes"
 tolerance = 0.05
 
 [[task]]
-id = "recent-largest"
-title = "The largest file modified this week"
+id = "untouched-dir"
+title = "The directory left untouched longest"
 held_out = true
 fixture = "tree"
 question = """
-Of the files under {root} modified in the last {days} days, which takes the \
-most disk space, and how much?
+Which directory under {root} has gone longest without any of its files \
+being modified? Count the files in its subdirectories as its own, and leave \
+out directories that hold no files. How much disk space does it take?
 """
-answer = '{"path": "<file>", "bytes": <integer>}'
-truth = "largest_recent_file"
+answer = '{"path": "<directory>", "bytes": <integer>}'
+truth = "untouched_dir"
 check = "path_bytes"
 tolerance = 0.05
-params = { days = 7 }

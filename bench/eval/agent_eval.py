@@ -1309,10 +1309,20 @@ def cmd_tree(args) -> int:
     return 0
 
 
+def described(every: List[Dict[str, Any]], selected: List[Dict[str, Any]], runs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The tasks a result file describes, in tasks.toml's order: those this
+    eval runs and those whose runs it keeps from the file it resumes. Each
+    is described as tasks.toml has it (--resume requires the same file), so
+    a held-out task's runs stay held out when a resume's --tasks leaves it
+    out."""
+    ids = {t["id"] for t in selected} | {r["task"] for r in runs}
+    return [t for t in every if t["id"] in ids]
+
+
 def cmd_run(args, base_env: Dict[str, str]) -> int:
     config = load_config(args.config)
-    meta, tasks = load_tasks(args.tasks_file)
-    tasks, cells = select(tasks, cells_of(config), args)
+    meta, every = load_tasks(args.tasks_file)
+    tasks, cells = select(every, cells_of(config), args)
     runs = args.runs or config["cells"]["runs"]
     if args.scale != 1.0 and not args.fake:
         raise EvalError("--scale is for the fake agent only")
@@ -1397,11 +1407,9 @@ def cmd_run(args, base_env: Dict[str, str]) -> int:
             },
             "config": config,
             "cells": cells,
-            "tasks": [
-                {k: t[k] for k in ("id", "title", "row", "held_out", "fixture", "truth", "check", "tolerance", "params")}
-                for t in tasks
-            ],
-            "prompts": {t["id"]: render_prompt(meta, t, "{root}", args.scale) for t in tasks},
+            # The tasks and their prompts, once the runs a resume keeps are known.
+            "tasks": [],
+            "prompts": {},
             "runs": [],
         }
         done: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
@@ -1447,6 +1455,14 @@ def cmd_run(args, base_env: Dict[str, str]) -> int:
                     done[(r["task"], r["cell"], r["repeat"])] = r
             header["started_at"] = old["started_at"]
             header["date"] = old["date"]
+        # The file describes every task it holds runs of, the kept ones too,
+        # as tasks.toml does: the summary reads which are held out from it.
+        file_tasks = described(every, tasks, list(done.values()))
+        header["tasks"] = [
+            {k: t[k] for k in ("id", "title", "row", "held_out", "fixture", "truth", "check", "tolerance", "params")}
+            for t in file_tasks
+        ]
+        header["prompts"] = {t["id"]: render_prompt(meta, t, "{root}", args.scale) for t in file_tasks}
 
         transcripts = None if args.no_transcripts else (args.transcripts or os.path.join(HERE, ".runs", header["date"] + suffix))
         if transcripts and not args.resume and os.path.isdir(transcripts) and os.listdir(transcripts):
@@ -1479,7 +1495,7 @@ def cmd_run(args, base_env: Dict[str, str]) -> int:
         records = list(done.values())
         lock = threading.Lock()
 
-        task_index = {t["id"]: i for i, t in enumerate(tasks)}
+        task_index = {t["id"]: i for i, t in enumerate(file_tasks)}
         cell_index = {c["id"]: i for i, c in enumerate(cells)}
         wanted = {(t["id"], c["id"], r) for r in range(runs) for t in tasks for c in cells}
 
@@ -1492,7 +1508,7 @@ def cmd_run(args, base_env: Dict[str, str]) -> int:
             result = dict(header, runs=ordered, complete=final and wanted <= have)
             if final:
                 result["finished_at"] = utc_now()
-            result["summary"] = summarize(ordered, cells, tasks, config)
+            result["summary"] = summarize(ordered, cells, file_tasks, config)
             write_json(out, result)
             return result["complete"]
 
