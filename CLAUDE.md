@@ -17,11 +17,13 @@ The design is fixed by two documents; read the parts a task cites before writing
   /proc/self/mountinfo, and explain's reads of git's files, each a regular file under a cap,
   through duscope_walk::read_regular), never writes.
 - Indexes are immutable snapshots: a rescan writes a new file; nothing edits an index in place.
-- Names are bytes (BLOB in the index); the envelope adds name_raw only for invalid UTF-8.
+- Names are bytes (BLOB in the index); the envelope adds name_raw, path_raw and
+  project_root_raw only for invalid UTF-8.
 - The envelope changes additively only; every list verb's rows are `entries` plus the shared
-  fields; summary, schema and explain return one object.
+  fields; summary, schema, explain, query and clean return one object.
 - In --json, --plain and mcp modes nothing but the payload reaches stdout; humans get stderr.
-- clean is a dry run unless --yes; trash by default; --permanent re-checks (dev, ino) first.
+- clean moves nothing until --yes or a person types `yes` at its prompt; trash by default;
+  --permanent re-checks (dev, ino) first.
 - The binary opens no network socket. No telemetry, no update checks, no HTTP crates.
 - One binary, one package: no component feature flags. The only Cargo feature is `pixels`.
 - A new dependency needs a row in DEPENDENCIES.md, a cargo deny pass, and the size budget
