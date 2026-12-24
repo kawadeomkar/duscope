@@ -6,7 +6,9 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 use std::fs;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::symlink;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
@@ -650,4 +652,279 @@ fn p5_sec_16_a_root_path_past_4_kib_is_refused_and_nothing_is_saved() {
             }
         }
     }
+}
+
+/// `format`'s file of `/srv/deep` holding a chain of `depth` directories,
+/// each in the one before, and a file in the last.
+fn chain_of(format: &str, depth: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    if format == "gpscan" {
+        out.extend_from_slice(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<GrandPerspectiveScanDump appVersion="3.8.1" formatVersion="7">
+<ScanInfo volumePath="/srv" scanTime="2037-01-01T00:00:00Z" fileSizeMeasure="physical">
+<Folder name="deep">"#,
+        );
+        out.extend(br#"<Folder name="d">"#.repeat(depth));
+        out.extend_from_slice(br#"<File name="leaf" size="1"/>"#);
+        out.extend(b"</Folder>".repeat(depth));
+        out.extend_from_slice(b"</Folder>\n</ScanInfo>\n</GrandPerspectiveScanDump>\n");
+    } else {
+        out.extend_from_slice(
+            format!(
+                r#"[1,2,{{"progname":"{format}","timestamp":2114380800}},[{{"name":"/srv/deep"}}"#
+            )
+            .as_bytes(),
+        );
+        out.extend(br#",[{"name":"d"}"#.repeat(depth));
+        out.extend_from_slice(br#",{"name":"leaf","asize":1}"#);
+        out.extend(b"]".repeat(depth));
+        out.extend_from_slice(b"]]\n");
+    }
+    out
+}
+
+/// A gzipped file whose directories nest 4,096 levels below its root, the
+/// deepest one for each 256 KiB of the 1 GiB it may decompress to, is
+/// imported and saved whole, from each format; one level more is refused,
+/// `usage`, with the limit and how it follows from the cap, as it is read,
+/// and nothing is saved: no scan and no temporary file. The same file not
+/// gzipped is read whole.
+#[test]
+fn p5_sec_17_a_gzipped_import_past_4096_levels_is_refused_and_nothing_is_saved() {
+    let env = TestEnv::new();
+    fs::create_dir_all(env.tmp_dir()).unwrap();
+    for format in ["ncdu", "gdu", "gpscan"] {
+        for depth in [4096, 4097] {
+            let file = env.tmp_dir().join(format!("{format}-deep-{depth}.gz"));
+            fs::write(&file, flate(&chain_of(format, depth))).unwrap();
+            let before = saved_files(&env);
+            let out = import_json(&env, &file);
+            if depth == 4096 {
+                let imported = json(&out);
+                let id = imported["scan"]["id"].as_str().unwrap();
+                assert_eq!(saved_files(&env).len(), before.len() + 1, "{format}");
+                let saved = dirs(&index(&env, id));
+                assert_eq!(saved.len(), 4097, "{format}");
+                assert_eq!(saved.iter().map(|dir| dir.2).max(), Some(4096), "{format}");
+                assert_eq!(saved[0].6, 4096, "{format}");
+            } else {
+                refused(
+                    &out,
+                    &file,
+                    "a directory lies more than 4096 levels below the root, the deepest a \
+                     gzipped file may nest: a level for each 262144 bytes of the 1073741824 it \
+                     may decompress to; a file not gzipped has no such limit",
+                );
+                assert_eq!(saved_files(&env), before, "{format}");
+            }
+        }
+        let file = env.tmp_dir().join(format!("{format}-deep-plain"));
+        fs::write(&file, chain_of(format, 4097)).unwrap();
+        let imported = json(&import_json(&env, &file));
+        let id = imported["scan"]["id"].as_str().unwrap();
+        assert_eq!(dirs(&index(&env, id)).len(), 4098, "{format}");
+    }
+}
+
+/// A chain shaped like the 2 MB gzip that held 15 GiB, a directory in a
+/// directory for each 15 bytes it decompresses to, but of 100,000 levels,
+/// is refused at the depth limit, from each format, and nothing is saved.
+#[test]
+fn p5_sec_17_a_chain_like_the_2_mb_gzip_is_refused_and_nothing_is_saved() {
+    let env = TestEnv::new();
+    fs::create_dir_all(env.tmp_dir()).unwrap();
+    for format in ["ncdu", "gpscan"] {
+        let file = env.tmp_dir().join(format!("{format}-chain.gz"));
+        let gz = flate(&chain_of(format, 100_000));
+        assert!(gz.len() < 100_000, "{} bytes of gzip", gz.len());
+        fs::write(&file, gz).unwrap();
+        let out = import_json(&env, &file);
+        refused(&out, &file, "more than 4096 levels below the root");
+        assert_eq!(saved_files(&env), Vec::<String>::new(), "{format}");
+    }
+}
+
+/// `import - --json` with `stdin` its standard input: the output, once it
+/// ends. Whatever it gives the import is written from a thread, which a
+/// refusal may cut short (a broken pipe, not a failure).
+fn import_stdin(env: &TestEnv, stdin: Stdio, write: Option<Vec<u8>>) -> Output {
+    let mut child = env
+        .cmd()
+        .args(["import", "-", "--json", "--max-chars", "0"])
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let writer = write.map(|bytes| {
+        let mut pipe = child.stdin.take().unwrap();
+        std::thread::spawn(move || {
+            let _ = std::io::Write::write_all(&mut pipe, &bytes);
+        })
+    });
+    let out = child.wait_with_output().unwrap();
+    if let Some(writer) = writer {
+        writer.join().unwrap();
+    }
+    out
+}
+
+/// What the refusal of a tree from a pipe deeper than 4,096 levels says.
+const PIPE_TOO_DEEP: &str = "a directory lies more than 4096 levels below the root, the deepest a \
+                             pipe may nest: a level for each 262144 bytes of the 1073741824 read \
+                             from it; a file not gzipped has no such limit";
+
+/// A tree read from a pipe has no file's size to hold it, so it is held to
+/// the cap and limits of a gzipped file, gzipped or not: a chain of 4,096
+/// levels below the root imports from stdin, and one of 4,097 is refused,
+/// `usage`, nothing saved; so is the chain `gzip -dc` writes of a gzipped
+/// file of 100,000 levels, and the same chain read from a FIFO named by its
+/// path. Stdin redirected from the regular file is that file, and imports
+/// whole, as the file named does.
+#[test]
+fn p5_sec_17_a_tree_from_a_pipe_is_held_to_the_limits_of_a_gzipped_file() {
+    let env = TestEnv::new();
+    fs::create_dir_all(env.tmp_dir()).unwrap();
+    let stdin = Path::new("-");
+    for format in ["ncdu", "gdu", "gpscan"] {
+        let at = import_stdin(&env, Stdio::piped(), Some(chain_of(format, 4096)));
+        let id = json(&at)["scan"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(dirs(&index(&env, &id)).len(), 4097, "{format}");
+        let before = saved_files(&env);
+        let past = import_stdin(&env, Stdio::piped(), Some(chain_of(format, 4097)));
+        refused(&past, stdin, PIPE_TOO_DEEP);
+        assert_eq!(saved_files(&env), before, "{format}");
+        // gzip -dc FILE.gz | duscope import -
+        let gz = env.tmp_dir().join(format!("{format}-chain.gz"));
+        fs::write(&gz, flate(&chain_of(format, 100_000))).unwrap();
+        let mut gunzip = std::process::Command::new("gzip")
+            .arg("-dc")
+            .arg(&gz)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let piped = Stdio::from(gunzip.stdout.take().unwrap());
+        let out = import_stdin(&env, piped, None);
+        let _ = gunzip.wait();
+        refused(&out, stdin, PIPE_TOO_DEEP);
+        assert_eq!(saved_files(&env), before, "{format}");
+        // A FIFO, named by its path.
+        let fifo = env.tmp_dir().join(format!("{format}-fifo"));
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let child = env
+            .cmd()
+            .args([
+                "import",
+                fifo.to_str().unwrap(),
+                "--json",
+                "--max-chars",
+                "0",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let path = fifo.clone();
+        let bytes = chain_of(format, 4097);
+        let writer = std::thread::spawn(move || {
+            let mut pipe = fs::OpenOptions::new().write(true).open(path).unwrap();
+            let _ = std::io::Write::write_all(&mut pipe, &bytes);
+        });
+        let out = child.wait_with_output().unwrap();
+        writer.join().unwrap();
+        refused(&out, &fifo, PIPE_TOO_DEEP);
+        assert_eq!(saved_files(&env), before, "{format}");
+        // Stdin from the regular file: a file, read whole.
+        let plain = env.tmp_dir().join(format!("{format}-deep-plain"));
+        fs::write(&plain, chain_of(format, 4097)).unwrap();
+        let from_file = import_stdin(&env, Stdio::from(fs::File::open(&plain).unwrap()), None);
+        let id = json(&from_file)["scan"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(dirs(&index(&env, &id)).len(), 4098, "{format}");
+    }
+}
+
+/// Anything read that is not a regular file has no size to hold the tree
+/// it describes, not only a pipe or a FIFO: a socket on stdin is held to
+/// the limits of a gzipped file too. A chain of 4,096 levels below the
+/// root imports from it, and one of 4,097 is refused, `usage`, nothing
+/// saved, from each format.
+#[test]
+fn p5_sec_17_a_tree_from_a_socket_is_held_to_the_limits_of_a_gzipped_file() {
+    let env = TestEnv::new();
+    fs::create_dir_all(env.tmp_dir()).unwrap();
+    let stdin = Path::new("-");
+    let through_a_socket = |bytes: Vec<u8>| {
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        // Closed as it ends, so that the import reads the end of the stream.
+        let writer = std::thread::spawn(move || {
+            let _ = std::io::Write::write_all(&mut ours, &bytes);
+        });
+        let out = import_stdin(&env, Stdio::from(OwnedFd::from(theirs)), None);
+        writer.join().unwrap();
+        out
+    };
+    for format in ["ncdu", "gdu", "gpscan"] {
+        let at = through_a_socket(chain_of(format, 4096));
+        let id = json(&at)["scan"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(dirs(&index(&env, &id)).len(), 4097, "{format}");
+        let before = saved_files(&env);
+        let past = through_a_socket(chain_of(format, 4097));
+        refused(&past, stdin, PIPE_TOO_DEEP);
+        assert_eq!(saved_files(&env), before, "{format}");
+    }
+}
+
+/// A refusal for a limit of a gzipped file or a pipe says how a tree that
+/// large imports (from a file not gzipped) and leaves the choice to the
+/// person (`fixable_by` `user`): following its hint imports the tree. A
+/// refusal of a file that is not what its format says keeps its own hint,
+/// for an agent.
+#[test]
+fn p5_sec_17_a_refusal_for_a_limit_hints_at_a_file_not_gzipped_for_the_person() {
+    let env = TestEnv::new();
+    fs::create_dir_all(env.tmp_dir()).unwrap();
+    let hint = "Rerun duscope import on the export saved to a file, not gzipped, if you trust it";
+    let error = |out: &Output| -> Value {
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["error"].clone()
+    };
+    let gz = env.tmp_dir().join("deep.json.gz");
+    fs::write(&gz, flate(&chain_of("ncdu", 4097))).unwrap();
+    let piped = import_stdin(&env, Stdio::piped(), Some(chain_of("ncdu", 4097)));
+    for out in [import_json(&env, &gz), piped] {
+        let error = error(&out);
+        assert_eq!(error["code"], "usage", "{error}");
+        assert_eq!(error["hint"], hint, "{error}");
+        assert_eq!(error["fixable_by"], "user", "{error}");
+        assert_eq!(error["retryable"], false, "{error}");
+    }
+    // The hint, followed: gzip -dc deep.json.gz > deep.json.
+    let plain = env.tmp_dir().join("deep.json");
+    let gunzipped = std::process::Command::new("gzip")
+        .arg("-dc")
+        .arg(&gz)
+        .output()
+        .unwrap();
+    assert!(gunzipped.status.success());
+    fs::write(&plain, gunzipped.stdout).unwrap();
+    let id = json(&import_json(&env, &plain))["scan"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(dirs(&index(&env, &id)).len(), 4098);
+    // A file that is not a tree: the agent's to fix.
+    let twice = env.tmp_dir().join("twice.json.gz");
+    let body = br#"[1,2,{"progname":"ncdu"},[{"name":"/t"},{"name":"x"},{"name":"x"}]]"#;
+    fs::write(&twice, flate(body)).unwrap();
+    let error = error(&import_json(&env, &twice));
+    assert_eq!(
+        error["hint"],
+        "Rerun duscope import with --format naming the tool that wrote the file"
+    );
+    assert_eq!(error["fixable_by"], "agent", "{error}");
 }

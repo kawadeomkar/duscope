@@ -237,14 +237,25 @@ most 64 requests, or 32 MiB of them, waiting behind the running call, past
 which a request is answered `-31000` ("the server is busy"); a statement of
 `query --sql` within its `--timeout` (5 seconds by default, 60 at most) and
 256 MiB of SQLite's heap; and a compressed file `import` reads, 1 GiB once
-decompressed. A scan has no such limit: nothing caps its depth, nor its
-entries short of what the arena holds (above), and the time a chain of very
-deep directories takes grows faster than its depth.
+decompressed, whose tree holds at most 8,388,608 entries and no directory
+more than 4,096 levels below its root: an entry for each 128 bytes of the cap
+and a level for each 256 KiB, past which it is refused with `usage` (exit 2)
+as it is read. Read from a pipe, or from anything else that is not a regular
+file, an import is held to the same, compressed or not: 1 GiB read, and that
+tree. A regular file `import` reads that is not compressed is held to its
+size alone, and a tree past those limits imports from one. A scan has no
+such limit: nothing caps its depth, nor its entries short of what the arena
+holds (above), and the time a chain of very deep directories takes grows
+faster than its depth.
 
 A name in a file `import` reads takes at most 1 KiB, and the tree's root at
 most 4 KiB of path, as the file gives it and once a relative one is joined to
 the working directory: the most a saved scan's reader takes. A file with a
-longer one is refused with `usage` (exit 2) before anything is saved.
+longer one is refused with `usage` (exit 2) before anything is saved. No
+string of an ncdu or gdu file is held past 4 KiB and one character as it is
+read, whatever its escapes: past that it is counted, not kept. In a `.gpscan`,
+one tag with its attributes, comment or text takes at most 2 MiB, and an
+element's name at most 256 bytes; a file past either is refused with `usage`.
 
 A pattern in gitignore syntax holds at most 8 `**` as git's matcher reads
 them: a run of `*` that begins the pattern or follows a `/`, and ends it or

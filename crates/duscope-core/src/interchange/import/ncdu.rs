@@ -12,7 +12,9 @@ use std::io::BufRead;
 
 use duscope_walk::{Kind, Skip};
 
-use super::{Builder, ImportFormat, Imported, Item, invalid, kind_of_mode, read_error};
+use super::{
+    Builder, ImportFormat, Imported, Item, SKIP_DEPTH_MAX, invalid, kind_of_mode, read_error,
+};
 use crate::CoreError;
 
 /// The longest string kept: the root's path, the longest a saved scan
@@ -20,14 +22,12 @@ use crate::CoreError;
 /// end, counted and not kept, and refused with its length.
 const STRING_MAX: usize = super::ROOT_BYTES;
 
-/// The deepest a skipped value may nest.
-const SKIP_DEPTH_MAX: usize = 1 << 12;
-
 /// Reads the tree; `format` is gdu's or ncdu's, or else the metadata's
 /// `progname` tells.
 pub(super) fn read(
     input: &mut dyn BufRead,
     format: Option<ImportFormat>,
+    mut tree: Builder,
 ) -> Result<Imported, CoreError> {
     let mut p = Parser { input, pos: 0 };
     p.expect(b'[')?;
@@ -54,7 +54,6 @@ pub(super) fn read(
         })
         .transpose()?;
     p.expect(b',')?;
-    let mut tree = Builder::new();
     if p.white()? == Some(b'{') {
         return Err(p.invalid("the tree's root is not a directory"));
     }
@@ -345,7 +344,9 @@ impl<R: BufRead> Parser<R> {
     /// A string's bytes, decoded, and how many they are; `keep` false reads
     /// past one. A name is the bytes between the quotes: escapes decoded,
     /// other bytes as they are, UTF-8 or not. Past [`STRING_MAX`] bytes the
-    /// rest is read to the string's end and counted, not kept.
+    /// rest is read to the string's end and counted, not kept: the string
+    /// holds `STRING_MAX` bytes and one character at most, whatever its
+    /// escapes.
     fn counted(&mut self, keep: bool) -> Result<(Vec<u8>, usize), CoreError> {
         if self.white()? != Some(b'"') {
             return Err(self.invalid("a string belongs here"));
@@ -360,7 +361,13 @@ impl<R: BufRead> Parser<R> {
                     return Ok((out, len));
                 }
                 b'\\' => match self.next()? {
-                    b'u' => self.unicode(&mut out, keep)?,
+                    b'u' => {
+                        let mut unit = Some(self.hex4()?);
+                        while let Some(first) = unit {
+                            unit = self.unicode(first, &mut out, keep)?;
+                            held(&mut out, &mut past);
+                        }
+                    }
                     other => {
                         let decoded = self.escape(other)?;
                         if keep {
@@ -374,10 +381,7 @@ impl<R: BufRead> Parser<R> {
                     }
                 }
             }
-            if out.len() > STRING_MAX {
-                past = past.saturating_add(out.len() - STRING_MAX);
-                out.truncate(STRING_MAX);
-            }
+            held(&mut out, &mut past);
         }
     }
 
@@ -401,47 +405,52 @@ impl<R: BufRead> Parser<R> {
         })
     }
 
-    /// Appends the character of the `\u` escape just begun to `out`, with
-    /// the low surrogate's escape that follows a high one. A surrogate
-    /// without its other half is U+FFFD, and an escape after a lone high
-    /// surrogate is read on its own.
-    fn unicode(&mut self, out: &mut Vec<u8>, keep: bool) -> Result<(), CoreError> {
+    /// Appends to `out` the character of the `\u` escape whose code unit,
+    /// just read, is `unit`, with the low surrogate's escape that follows a
+    /// high one: four bytes at most. A surrogate without its other half is
+    /// U+FFFD. An escape after a lone high surrogate is read on its own: a
+    /// one-letter one here, and a `\u` one's unit returned, for the caller
+    /// to read once it has held `out` to its bound, so that a run of lone
+    /// surrogates is held as it is read.
+    fn unicode(
+        &mut self,
+        unit: u32,
+        out: &mut Vec<u8>,
+        keep: bool,
+    ) -> Result<Option<u32>, CoreError> {
         let mut push = |c: char| {
             if keep {
                 let mut utf8 = [0u8; 4];
                 out.extend_from_slice(c.encode_utf8(&mut utf8).as_bytes());
             }
         };
-        let mut unit = self.hex4()?;
-        loop {
-            if !(0xd800..0xdc00).contains(&unit) {
-                push(char::from_u32(unit).unwrap_or(char::REPLACEMENT_CHARACTER));
-                return Ok(());
-            }
-            // A high surrogate: its low half follows as another escape.
-            if self.peek()? != Some(b'\\') {
-                push(char::REPLACEMENT_CHARACTER);
-                return Ok(());
-            }
-            self.bump();
-            let letter = self.next()?;
-            if letter != b'u' {
-                push(char::REPLACEMENT_CHARACTER);
-                let decoded = self.escape(letter)?;
-                if keep {
-                    out.extend_from_slice(decoded);
-                }
-                return Ok(());
-            }
-            let low = self.hex4()?;
-            if (0xdc00..0xe000).contains(&low) {
-                let c = 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00);
-                push(char::from_u32(c).unwrap_or(char::REPLACEMENT_CHARACTER));
-                return Ok(());
-            }
-            push(char::REPLACEMENT_CHARACTER);
-            unit = low;
+        if !(0xd800..0xdc00).contains(&unit) {
+            push(char::from_u32(unit).unwrap_or(char::REPLACEMENT_CHARACTER));
+            return Ok(None);
         }
+        // A high surrogate: its low half follows as another escape.
+        if self.peek()? != Some(b'\\') {
+            push(char::REPLACEMENT_CHARACTER);
+            return Ok(None);
+        }
+        self.bump();
+        let letter = self.next()?;
+        if letter != b'u' {
+            push(char::REPLACEMENT_CHARACTER);
+            let decoded = self.escape(letter)?;
+            if keep {
+                out.extend_from_slice(decoded);
+            }
+            return Ok(None);
+        }
+        let low = self.hex4()?;
+        if (0xdc00..0xe000).contains(&low) {
+            let c = 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00);
+            push(char::from_u32(c).unwrap_or(char::REPLACEMENT_CHARACTER));
+            return Ok(None);
+        }
+        push(char::REPLACEMENT_CHARACTER);
+        Ok(Some(low))
     }
 
     fn hex4(&mut self) -> Result<u32, CoreError> {
@@ -567,5 +576,101 @@ impl<R: BufRead> Parser<R> {
                 return Ok(());
             }
         }
+    }
+}
+
+/// Holds a string being read to [`STRING_MAX`] bytes, counting in `past`
+/// the bytes let go.
+fn held(out: &mut Vec<u8>, past: &mut usize) {
+    if out.len() > STRING_MAX {
+        *past = past.saturating_add(out.len() - STRING_MAX);
+        out.truncate(STRING_MAX);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Parser, STRING_MAX};
+
+    /// A JSON string of the UTF-16 `units`: a line feed as its one-letter
+    /// escape, printable ASCII but `"` and `\` as it is, and the rest as
+    /// `\u` escapes; and what it decodes to, each surrogate without its
+    /// other half U+FFFD.
+    fn escaped(units: &[u16]) -> (Vec<u8>, String) {
+        let mut json = b"\"".to_vec();
+        for &unit in units {
+            match unit {
+                0x0a => json.extend_from_slice(b"\\n"),
+                0x20..0x7f if unit != 0x22 && unit != 0x5c => {
+                    json.push(u8::try_from(unit).unwrap());
+                }
+                _ => json.extend_from_slice(format!("\\u{unit:04x}").as_bytes()),
+            }
+        }
+        json.push(b'"');
+        (json, String::from_utf16_lossy(units))
+    }
+
+    /// Reads `json` as a string the import keeps: the most bytes it held
+    /// at once, the bytes it kept, and the length it counted. A vector
+    /// never gives back what it allocated, so its capacity at the end is
+    /// the most its string took.
+    fn read(json: &[u8]) -> (usize, Vec<u8>, usize) {
+        let mut p = Parser {
+            input: json,
+            pos: 0,
+        };
+        let (kept, len) = p.counted(true).unwrap();
+        (kept.capacity(), kept, len)
+    }
+
+    /// A string holds `STRING_MAX` bytes and one character at most as it
+    /// is read: a buffer that grows by doubling allocates at most twice
+    /// that, 8 KiB, whatever the string's length.
+    fn held_to_string_max(json: &[u8], decoded: &str) {
+        let (most, kept, len) = read(json);
+        assert_eq!(len, decoded.len(), "the length, counted");
+        assert_eq!(kept, decoded.as_bytes()[..STRING_MAX], "the bytes kept");
+        assert!(most <= 2 * STRING_MAX, "held {most} bytes for {len}");
+        let mut p = Parser {
+            input: json,
+            pos: 0,
+        };
+        assert_eq!(p.counted(false).unwrap().0.capacity(), 0, "read past");
+    }
+
+    /// 100,000 high surrogates in a row, each without its low half: 600 KB
+    /// of file, which decodes to 300,000 bytes of U+FFFD.
+    #[test]
+    fn p5_sec_17_a_run_of_lone_surrogates_holds_at_most_string_max() {
+        let (json, decoded) = escaped(&vec![0xd800; 100_000]);
+        assert_eq!((json.len(), decoded.len()), (600_002, 300_000));
+        held_to_string_max(&json, &decoded);
+        // Of every high surrogate, and the last before a one-letter escape.
+        let mut units: Vec<u16> = (0xd800..0xdc00).cycle().take(100_000).collect();
+        units.push(0x0a);
+        let (json, decoded) = escaped(&units);
+        held_to_string_max(&json, &decoded);
+    }
+
+    /// Runs of lone high surrogates ended by a character, by a pair whose
+    /// high half follows the run, by a lone low half, by text and by a
+    /// one-letter escape, again and again.
+    #[test]
+    fn p5_sec_17_a_run_mixing_surrogates_and_characters_holds_at_most_string_max() {
+        let mut units = Vec::new();
+        for round in 0..10 {
+            units.extend([0xd800 + round; 5_000]);
+            units.push(0x00e9);
+            units.extend([0xdbff; 5_000]);
+            units.extend([0xd83d, 0xde00]);
+            units.extend([0xdc00, 0xd800, 0x0041, 0xd801, 0x0a, 0x20ac]);
+        }
+        let (json, decoded) = escaped(&units);
+        assert!(json.len() < 700_000, "{}", json.len());
+        held_to_string_max(&json, &decoded);
+        assert!(
+            decoded.contains("\u{e9}\u{fffd}") && decoded.contains("\u{fffd}\u{1f600}\u{fffd}")
+        );
     }
 }

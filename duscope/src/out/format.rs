@@ -216,6 +216,7 @@ pub fn error_envelope(failure: &Failure) -> ErrorEnvelope {
         "not_available" => (false, "none"),
         _ => (false, "agent"),
     };
+    let fixable_by = failure.fixable_by.unwrap_or(fixable_by);
     ErrorEnvelope {
         ok: false,
         schema_version: SCHEMA_VERSION,

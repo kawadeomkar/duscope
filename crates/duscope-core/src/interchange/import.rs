@@ -4,9 +4,23 @@
 //! GrandPerspective's `.gpscan` (format 7).
 //!
 //! - **Streaming:** the file is read once, front to back. Memory holds the
-//!   arena and the names of the open directories' entries, never the file.
+//!   arena, and for each open directory its place and 8 bytes for each of
+//!   its entries so far, never the file. A directory's names are checked
+//!   for one that comes twice at its close, sorted. A string of ncdu's and
+//!   gdu's JSON is held to 4 KiB and one character; a `.gpscan`'s reader
+//!   holds the XML event it reads, at most 2 MiB, and the name of each
+//!   element open, at most 256 bytes, the elements it passes over at most
+//!   4,096 deep.
 //! - **Gzip** is recognised by its magic bytes, whatever the format, and
 //!   read through a cap of [`DECOMPRESSED_CAP`] bytes of decompressed data.
+//!   The cap also bounds the tree a gzipped file may hold, in proportion:
+//!   at most [`ENTRIES_MAX`] entries, one for each [`ENTRY_BYTES`] bytes of
+//!   the cap, and no directory more than [`DEPTH_MAX`] levels below the
+//!   root, one for each [`LEVEL_BYTES`]; past either the file is refused as
+//!   it is read. A regular file not gzipped is read whole, its size the
+//!   only bound; anything else not gzipped, a pipe above all, has no size,
+//!   and is read through the same cap and held to the same limits
+//!   ([`Origin`]).
 //! - **The format** is the one asked for, or else told from the file: XML
 //!   is a `.gpscan`; JSON is gdu's when its `progname` is `gdu`, else
 //!   ncdu's.
@@ -35,9 +49,9 @@
 mod gpscan;
 mod ncdu;
 
-use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufRead, BufReader, Read};
+use std::mem::size_of;
 
 use duscope_walk::{
     Attrs, Boundary, DirId, Entry, Flags, Kind, NameRef, ScanError, ScanEvent, Share, Skip,
@@ -45,11 +59,130 @@ use duscope_walk::{
 use flate2::read::MultiGzDecoder;
 
 use crate::CoreError;
-use crate::arena::Arena;
+use crate::arena::{Arena, EntryIdx};
 use crate::index::reader::{NAME_BYTES, NAME_LENGTH};
 
 /// The most decompressed data a gzipped file may hold: 1 GiB.
 pub const DECOMPRESSED_CAP: u64 = 1 << 30;
+
+/// Bytes of the cap for each entry a gzipped file's tree may hold: 128.
+/// An entry takes 13 bytes of a file at the least (`,{"name":"a"}`), and
+/// the import holds 40 to 300 bytes for each until the scan is saved, by
+/// its shape, with glibc's allocator (up to about 420 with mimalloc, as the
+/// Linux archives allocate, where the index's sort runs in memory), and its
+/// name besides; so the cap alone let a file hold 80 million entries, which
+/// could cost 20 GiB. One for each 128 bytes holds
+/// it to 8,388,608, eight times the largest bench tree (a million
+/// entries). ncdu's exports take 53 to 60 bytes an entry, so a real one
+/// meets this limit at 450 to 500 MB decompressed; a larger tree imports
+/// from the file decompressed, which has no such limit. A pipe is held to
+/// the same cap and limits, gzipped or not.
+pub const ENTRY_BYTES: u64 = 128;
+
+/// Bytes of the cap for each level of directories a gzipped file's tree
+/// may nest: 256 KiB. The deepest path a tool that opens directories by
+/// their paths can name is 2,048 levels on Linux (`PATH_MAX`, 4,096
+/// bytes, of one-byte names) and 512 on macOS; the real trees measured
+/// were at most 12 deep.
+pub const LEVEL_BYTES: u64 = 1 << 18;
+
+/// The most entries a gzipped file's tree may hold, the root, every
+/// directory and file, and every entry the tool could not read included:
+/// 8,388,608.
+pub const ENTRIES_MAX: u64 = DECOMPRESSED_CAP / ENTRY_BYTES;
+
+/// The most levels below the root a gzipped file's directories may nest,
+/// as the index's `depth` counts them (the root 0): 4,096.
+pub const DEPTH_MAX: u64 = DECOMPRESSED_CAP / LEVEL_BYTES;
+
+/// The deepest an element the readers pass over may nest, whatever the
+/// file: 4,096.
+const SKIP_DEPTH_MAX: usize = 1 << 12;
+
+/// The end of every refusal for a limit of a gzipped file or a pipe (the
+/// cap, the entries, the depth): the way past it, for a tree that large.
+const PAST_LIMITS: &str = "a file not gzipped has no such limit";
+
+/// Whether `why`, the message of a [`CoreError::ImportInvalid`], refuses
+/// an input for a limit of a gzipped file or a pipe (the cap, the entries
+/// or the depth), which a regular file not gzipped is not held to: a
+/// refusal a file lifts, unlike one of a file that is not a tree. Each such
+/// refusal ends with the same words, and no other does; the message stays
+/// one string, which the fuzz targets and the tests read.
+pub fn past_limits(why: &str) -> bool {
+    why.ends_with(PAST_LIMITS)
+}
+
+/// What an import's input is, which decides what bounds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// A regular file: one not gzipped is read whole, its size the bound
+    /// of the tree it can describe.
+    File,
+    /// Anything else, a pipe above all (`gzip -dc FILE | duscope import -`):
+    /// it has no size, so it is read through [`DECOMPRESSED_CAP`] and held
+    /// to the limits a gzipped file is, gzipped or not.
+    Stream,
+}
+
+/// What the limits hold, as their refusals name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// A gzipped file or stream, through the cap of its decompressed data.
+    Gzip,
+    /// A stream not gzipped, through the cap of what is read from it.
+    Pipe,
+}
+
+impl Held {
+    /// The input, as a refusal names it.
+    fn what(self) -> &'static str {
+        match self {
+            Held::Gzip => "a gzipped file",
+            Held::Pipe => "a pipe",
+        }
+    }
+
+    /// Where the cap's bytes come from, as a refusal says it.
+    fn whence(self) -> &'static str {
+        match self {
+            Held::Gzip => "it may decompress to",
+            Held::Pipe => "read from it",
+        }
+    }
+}
+
+/// What an import may hold: the cap a gzipped file or a pipe is read
+/// through, and the tree it implies; or no limit, for a regular file not
+/// gzipped.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    cap: u64,
+    entries: u64,
+    depth: u64,
+    of: Held,
+}
+
+impl Limits {
+    /// The limits of `of` read through `cap` bytes.
+    fn of(cap: u64, of: Held) -> Limits {
+        Limits {
+            cap,
+            entries: cap / ENTRY_BYTES,
+            depth: cap / LEVEL_BYTES,
+            of,
+        }
+    }
+
+    /// No limit: a regular file not gzipped, read whole. (`of` is never
+    /// named: nothing passes a limit of `u64::MAX`.)
+    const NONE: Limits = Limits {
+        cap: u64::MAX,
+        entries: u64::MAX,
+        depth: u64::MAX,
+        of: Held::Gzip,
+    };
+}
 
 /// The error number of a directory the tool could not read.
 const EACCES: i32 = 13;
@@ -117,22 +250,53 @@ pub struct Imported {
     pub mounts_excluded: u64,
 }
 
-/// Reads the tree in `input`, as `format` or the format the file shows.
+/// Reads the tree in `input`, the bytes of a regular file, as `format` or
+/// the format the file shows: [`import_from`] with [`Origin::File`].
+///
+/// # Errors
+///
+/// As [`import_from`].
+pub fn import(input: impl Read, format: Option<ImportFormat>) -> Result<Imported, CoreError> {
+    import_from(input, format, Origin::File)
+}
+
+/// Reads the tree in `input`, as `format` or the format the file shows. A
+/// gzipped input, and any input from a [`Origin::Stream`], is read through
+/// [`DECOMPRESSED_CAP`] and its tree held to the limits it implies; a
+/// regular file not gzipped is read whole.
 ///
 /// # Errors
 ///
 /// [`CoreError::ImportInvalid`] for a file that is not what its format
-/// says, or that decompresses past [`DECOMPRESSED_CAP`];
-/// [`CoreError::ImportRead`] when `input` cannot be read.
-pub fn import(input: impl Read, format: Option<ImportFormat>) -> Result<Imported, CoreError> {
-    import_capped(input, format, DECOMPRESSED_CAP)
+/// says, or that is gzipped or a stream and passes [`DECOMPRESSED_CAP`] or
+/// holds more than [`ENTRIES_MAX`] entries or a directory more than
+/// [`DEPTH_MAX`] levels down; [`CoreError::ImportRead`] when `input` cannot
+/// be read.
+pub fn import_from(
+    input: impl Read,
+    format: Option<ImportFormat>,
+    origin: Origin,
+) -> Result<Imported, CoreError> {
+    import_within(input, format, DECOMPRESSED_CAP, origin)
 }
 
-/// [`import`], with the decompressed data capped at `cap` bytes.
+/// [`import`], with the decompressed data capped at `cap` bytes, and a
+/// gzipped file's tree held to the limits `cap` implies.
+#[cfg(test)]
 fn import_capped(
     input: impl Read,
     format: Option<ImportFormat>,
     cap: u64,
+) -> Result<Imported, CoreError> {
+    import_within(input, format, cap, Origin::File)
+}
+
+/// [`import_from`], through a cap of `cap` bytes and the limits it implies.
+fn import_within(
+    input: impl Read,
+    format: Option<ImportFormat>,
+    cap: u64,
+    origin: Origin,
 ) -> Result<Imported, CoreError> {
     let (head, rest) = peel(input, 2)?;
     let gzip = head.starts_with(&[0x1f, 0x8b]);
@@ -140,17 +304,31 @@ fn import_capped(
     if gzip {
         let capped = Capped {
             inner: MultiGzDecoder::new(input),
+            cap,
             left: cap,
+            of: Held::Gzip,
         };
-        read(Box::new(capped), format)
+        read(Box::new(capped), format, Limits::of(cap, Held::Gzip))
+    } else if origin == Origin::Stream {
+        let capped = Capped {
+            inner: input,
+            cap,
+            left: cap,
+            of: Held::Pipe,
+        };
+        read(Box::new(capped), format, Limits::of(cap, Held::Pipe))
     } else {
-        read(Box::new(input), format)
+        read(Box::new(input), format, Limits::NONE)
     }
 }
 
 /// Reads the tree in the (decompressed) `input`, through one reader type,
 /// so that each format's reader is compiled once.
-fn read(input: Box<dyn Read + '_>, format: Option<ImportFormat>) -> Result<Imported, CoreError> {
+fn read(
+    input: Box<dyn Read + '_>,
+    format: Option<ImportFormat>,
+    limits: Limits,
+) -> Result<Imported, CoreError> {
     // A byte-order mark before the first character, whatever the format.
     let (mut head, rest) = peel(input, 3)?;
     if head.starts_with(b"\xef\xbb\xbf") {
@@ -161,9 +339,10 @@ fn read(input: Box<dyn Read + '_>, format: Option<ImportFormat>) -> Result<Impor
         Some(format) => Some(format),
         None => sniff(&mut input)?,
     };
+    let tree = Builder::new(limits);
     match format {
-        Some(ImportFormat::Gpscan) => gpscan::read(&mut input),
-        format => ncdu::read(&mut input, format),
+        Some(ImportFormat::Gpscan) => gpscan::read(&mut input, tree),
+        format => ncdu::read(&mut input, format, tree),
     }
 }
 
@@ -205,11 +384,16 @@ fn sniff(input: &mut dyn BufRead) -> Result<Option<ImportFormat>, CoreError> {
 fn read_error(error: &io::Error) -> CoreError {
     let cap = error
         .get_ref()
-        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<CapPassed>);
-    if cap {
-        return CoreError::ImportInvalid(format!(
-            "the file decompresses to more than {DECOMPRESSED_CAP} bytes, the import's cap"
-        ));
+        .and_then(<dyn std::error::Error + Send + Sync>::downcast_ref::<CapPassed>);
+    if let Some(&CapPassed(cap, of)) = cap {
+        return CoreError::ImportInvalid(match of {
+            Held::Gzip => format!(
+                "the file decompresses to more than {cap} bytes, the import's cap; {PAST_LIMITS}"
+            ),
+            Held::Pipe => format!(
+                "the pipe gives more than {cap} bytes, the most an import reads from one; {PAST_LIMITS}"
+            ),
+        });
     }
     match error.kind() {
         io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput => {
@@ -222,13 +406,13 @@ fn read_error(error: &io::Error) -> CoreError {
     }
 }
 
-/// Past the decompression cap.
+/// Past the cap, of this many bytes, of what it holds.
 #[derive(Debug)]
-struct CapPassed;
+struct CapPassed(u64, Held);
 
 impl std::fmt::Display for CapPassed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("past the decompression cap")
+        f.write_str("past the import's cap")
     }
 }
 
@@ -237,7 +421,9 @@ impl std::error::Error for CapPassed {}
 /// A reader that fails once more than its cap has been read.
 struct Capped<R> {
     inner: R,
+    cap: u64,
     left: u64,
+    of: Held,
 }
 
 impl<R: Read> Read for Capped<R> {
@@ -246,7 +432,7 @@ impl<R: Read> Read for Capped<R> {
         self.left = self
             .left
             .checked_sub(n as u64)
-            .ok_or_else(|| io::Error::other(CapPassed))?;
+            .ok_or_else(|| io::Error::other(CapPassed(self.cap, self.of)))?;
         Ok(n)
     }
 }
@@ -292,19 +478,51 @@ impl Item {
     }
 }
 
-/// A directory whose entries are still coming.
+/// A directory whose entries are still coming: 24 bytes.
 struct Open {
     dir: DirId,
     dev: u64,
     unreadable: bool,
-    /// Hashes of the entries' names so far, which must not repeat.
-    names: HashSet<u64>,
+    /// Where its entries start in [`Builder::siblings`].
+    start: usize,
+}
+
+const _: () = assert!(size_of::<Open>() == 24);
+
+/// An entry of an open directory, kept until the directory closes, when
+/// its name is checked against its siblings': 8 bytes.
+#[derive(Debug, Clone, Copy)]
+struct Sibling {
+    /// 31 bits of the name's hash, then a bit set for an entry the tool
+    /// could not read, which is an error of its directory, not an entry.
+    key: u32,
+    /// The entry's index in the arena, or the error's among its errors.
+    at: u32,
+}
+
+const _: () = assert!(size_of::<Sibling>() == 8);
+
+impl Sibling {
+    /// The bit of `key` that marks an error.
+    const ERROR: u32 = 1;
+
+    /// The name's hash, without the error's bit.
+    fn hash(self) -> u32 {
+        self.key >> 1
+    }
 }
 
 /// Turns a format's entries into the events of a walk, into an arena.
 pub(crate) struct Builder {
     arena: Arena,
     open: Vec<Open>,
+    /// The entries of every open directory, each directory's in one run
+    /// from its [`Open::start`], deeper ones after: a directory's run ends
+    /// where the directory opened in it starts, and goes when it closes.
+    siblings: Vec<Sibling>,
+    limits: Limits,
+    /// Entries and errors held, the root's included.
+    held: u64,
     next_dir: u32,
     root: Option<Vec<u8>>,
     unreadable_dirs: u64,
@@ -319,10 +537,13 @@ pub(crate) struct Builder {
 }
 
 impl Builder {
-    pub fn new() -> Builder {
+    pub fn new(limits: Limits) -> Builder {
         Builder {
             arena: Arena::new(Attrs::Basic),
             open: Vec::new(),
+            siblings: Vec::new(),
+            limits,
+            held: 0,
             next_dir: 0,
             root: None,
             unreadable_dirs: 0,
@@ -349,17 +570,18 @@ impl Builder {
             dir,
             dev,
             unreadable: item.unreadable,
-            names: HashSet::new(),
+            start: self.siblings.len(),
         });
         Ok(())
     }
 
-    /// Closes the directory opened last.
+    /// Closes the directory opened last, once no name comes twice in it.
     pub fn close(&mut self) -> Result<(), CoreError> {
         let open = self
             .open
             .pop()
             .ok_or_else(|| invalid("a directory closes that was not opened"))?;
+        self.check_siblings(open.start)?;
         if open.unreadable {
             self.unreadable_dirs += 1;
         }
@@ -403,7 +625,7 @@ impl Builder {
                 errno: unreadable.then_some(EACCES),
             });
         }
-        let parent = self.check_name(&item.name)?;
+        let parent = self.check_name(&item.name, item.unreadable)?;
         if item.unreadable {
             // As a walk reports an entry it could not stat: an error of its
             // directory, not an entry.
@@ -467,8 +689,17 @@ impl Builder {
         })
     }
 
-    /// Pushes a directory's entry; its id.
+    /// Pushes a directory's entry; its id. It lies as many levels below the
+    /// root as there are directories open.
     fn dir_entry(&mut self, item: &Item) -> Result<DirId, CoreError> {
+        if self.open.len() as u64 > self.limits.depth {
+            let Limits { cap, depth, of, .. } = self.limits;
+            return Err(invalid(&format!(
+                "a directory lies more than {depth} levels below the root, the deepest {} may nest: a level for each {LEVEL_BYTES} bytes of the {cap} {}; {PAST_LIMITS}",
+                of.what(),
+                of.whence(),
+            )));
+        }
         let dir = DirId::new(self.next_dir);
         self.next_dir = self
             .next_dir
@@ -482,7 +713,7 @@ impl Builder {
             self.root = Some(item.name.clone());
             (name, DirId::ROOT)
         } else {
-            let parent = self.check_name(&item.name)?;
+            let parent = self.check_name(&item.name, false)?;
             (item.name.clone(), parent)
         };
         let dev = self.dev(item);
@@ -507,9 +738,10 @@ impl Builder {
         Ok(dir)
     }
 
-    /// `name` checked as an entry's name in the open directory, which it
-    /// is now one of; the directory.
-    fn check_name(&mut self, name: &[u8]) -> Result<DirId, CoreError> {
+    /// `name` checked as the name of the open directory's next entry, or
+    /// of its next error, and kept among its siblings for the check at the
+    /// directory's close; the directory.
+    fn check_name(&mut self, name: &[u8], error: bool) -> Result<DirId, CoreError> {
         if name.is_empty() || name == b"." || name == b".." {
             return Err(invalid(&format!("{:?} is not a name", shown(name))));
         }
@@ -522,19 +754,54 @@ impl Builder {
         if name.len() > NAME_BYTES {
             return Err(long_name(name, name.len()));
         }
-        let open = self
+        let dir = self
             .open
-            .last_mut()
-            .ok_or_else(|| invalid("an entry outside the tree"))?;
-        let mut hasher = DefaultHasher::new();
-        name.hash(&mut hasher);
-        if !open.names.insert(hasher.finish()) {
+            .last()
+            .ok_or_else(|| invalid("an entry outside the tree"))?
+            .dir;
+        let at = if error {
+            self.arena.errors().len()
+        } else {
+            self.arena.len()
+        };
+        let at = u32::try_from(at).map_err(|_| invalid("more than 4G entries"))?;
+        self.siblings.push(Sibling {
+            key: (name_hash(name) << 1) | if error { Sibling::ERROR } else { 0 },
+            at,
+        });
+        Ok(dir)
+    }
+
+    /// Refuses a name that comes twice among the entries of the directory
+    /// closing, those of [`Builder::siblings`] from `start`, which then go.
+    /// They are sorted by hash and then by name, so that equal names lie
+    /// side by side: `n log n` for `n` entries, where hashing them into a
+    /// set as they came would keep a set for each open directory.
+    fn check_siblings(&mut self, start: usize) -> Result<(), CoreError> {
+        let Builder {
+            arena, siblings, ..
+        } = self;
+        let name = |sibling: &Sibling| -> &[u8] {
+            if sibling.key & Sibling::ERROR == 0 {
+                arena.name(EntryIdx::from_raw(sibling.at))
+            } else {
+                arena.errors()[sibling.at as usize].name.as_bytes()
+            }
+        };
+        let run = siblings.get_mut(start..).unwrap_or_default();
+        run.sort_unstable_by(|a, b| a.hash().cmp(&b.hash()).then_with(|| name(a).cmp(name(b))));
+        let twice = run.windows(2).find_map(|pair| match pair {
+            [a, b] if a.hash() == b.hash() && name(a) == name(b) => Some(name(a)),
+            _ => None,
+        });
+        if let Some(twice) = twice {
             return Err(invalid(&format!(
                 "the name {:?} comes twice in one directory",
-                shown(name)
+                shown(twice)
             )));
         }
-        Ok(open.dir)
+        siblings.truncate(start);
+        Ok(())
     }
 
     /// `item`'s device: its own, or its directory's.
@@ -544,6 +811,19 @@ impl Builder {
     }
 
     fn push(&mut self, event: ScanEvent) -> Result<(), CoreError> {
+        if matches!(event, ScanEvent::Entry(_) | ScanEvent::Error(_)) {
+            self.held += 1;
+            if self.held > self.limits.entries {
+                let Limits {
+                    cap, entries, of, ..
+                } = self.limits;
+                return Err(invalid(&format!(
+                    "the tree holds more than {entries} entries, the most {} may hold: one for each {ENTRY_BYTES} bytes of the {cap} {}; {PAST_LIMITS}",
+                    of.what(),
+                    of.whence(),
+                )));
+            }
+        }
         if let ScanEvent::Entry(entry) = &event {
             let limit = |sum: u64, size: u64| {
                 sum.checked_add(size)
@@ -604,6 +884,17 @@ fn long_root(head: &[u8], len: usize) -> CoreError {
         "the root's path {:?}… takes {len} bytes, more than {ROOT_BYTES}, the longest a saved scan reads",
         shown(head)
     ))
+}
+
+/// 31 bits of a hash of `name`, which sort a directory's names so that
+/// equal ones lie side by side; names whose hashes are equal are told
+/// apart by their bytes.
+fn name_hash(name: &[u8]) -> u32 {
+    let mut hasher = DefaultHasher::new();
+    name.hash(&mut hasher);
+    #[allow(clippy::cast_possible_truncation)]
+    let low = hasher.finish() as u32;
+    low >> 1
 }
 
 /// The first 64 bytes of `name`, for a message.

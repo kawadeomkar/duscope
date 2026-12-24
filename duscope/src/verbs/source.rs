@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use duscope_core::envelope::{Envelope, ExcludedEntry, ScanBlock, VolumeEntry, Warning};
 use duscope_core::index::{Index, IndexVolume, ScanId, index_path};
+use duscope_core::interchange::import;
 use duscope_core::live::{self, Unread};
 use duscope_core::query::{
     self, Resolved, ScanQuery, ScanSelector, SizeKind, Subtree, TreeView, clock, resolve_scan,
@@ -1176,6 +1177,18 @@ pub fn core_failure(error: CoreError) -> Failure {
         }
         CoreError::CleanOverlap(_) => Failure::new(Exit::Usage, "usage", error.to_string())
             .hint("Rerun duscope clean naming each item once, and none inside another"),
+        // Past a limit of a gzipped file or a pipe, which a regular file not
+        // gzipped is not held to: whether to import the tree that way is
+        // the person's to choose, a small file then taking memory by the
+        // tree it describes, not by its own size.
+        CoreError::ImportInvalid(ref why) if import::past_limits(why) => {
+            Failure::new(Exit::Usage, "usage", error.to_string())
+                .hint(
+                    "Rerun duscope import on the export saved to a file, not gzipped, if you \
+                     trust it",
+                )
+                .for_the_user()
+        }
         CoreError::ImportInvalid(_) => Failure::new(Exit::Usage, "usage", error.to_string())
             .hint("Rerun duscope import with --format naming the tool that wrote the file"),
         CoreError::UntrustedIndex(ref file) => {

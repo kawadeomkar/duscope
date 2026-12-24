@@ -70,6 +70,10 @@ pub struct Failure {
     /// error, `scans --check`'s rows, or the output of a scan whose save
     /// failed after it. The failure then goes to stderr alone.
     pub reported: bool,
+    /// Who can fix it, where its code alone does not say: `user` for a
+    /// refusal a command could lift at a cost only the person may choose
+    /// ([`Failure::for_the_user`]); `None`, and the code says.
+    pub fixable_by: Option<&'static str>,
 }
 
 impl Failure {
@@ -81,6 +85,7 @@ impl Failure {
             message: message.into(),
             hint: None,
             reported: false,
+            fixable_by: None,
         }
     }
 
@@ -88,6 +93,15 @@ impl Failure {
     #[must_use]
     pub fn hint(mut self, hint: impl Into<String>) -> Failure {
         self.hint = Some(hint.into());
+        self
+    }
+
+    /// The failure, for the person to settle (`fixable_by` `user`),
+    /// whatever its code: a refusal its hint's command lifts, at a cost
+    /// only they may choose.
+    #[must_use]
+    pub fn for_the_user(mut self) -> Failure {
+        self.fixable_by = Some("user");
         self
     }
 

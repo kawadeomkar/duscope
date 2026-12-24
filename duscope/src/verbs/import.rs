@@ -17,6 +17,7 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read};
+use std::os::fd::AsFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,7 +27,7 @@ use std::time::Instant;
 use duscope_core::CoreError;
 use duscope_core::envelope::TopEntry;
 use duscope_core::index::index_path;
-use duscope_core::interchange::import::{self, ImportFormat};
+use duscope_core::interchange::import::{self, ImportFormat, Origin};
 use duscope_core::query::clock;
 use duscope_core::rollup::roll_up;
 use duscope_walk::WalkSummary;
@@ -175,10 +176,14 @@ fn read(
             format!("cannot read {shown}: {e}"),
         )
     };
-    let input: Box<dyn Read> = if file.as_os_str() == "-" {
-        Box::new(io::stdin().lock())
+    let (input, origin): (Box<dyn Read>, Origin) = if file.as_os_str() == "-" {
+        let stdin = io::stdin();
+        let origin = origin(&stdin);
+        (Box::new(stdin.lock()), origin)
     } else {
-        Box::new(File::open(file).map_err(cannot)?)
+        let opened = File::open(file).map_err(cannot)?;
+        let origin = origin(&opened);
+        (Box::new(opened), origin)
     };
     let failure = |e: CoreError| match e {
         CoreError::ImportInvalid(why) => {
@@ -187,7 +192,7 @@ fn read(
         CoreError::ImportRead(e) => cannot(e),
         e => core_failure(e),
     };
-    let mut imported = import::import(input, format).map_err(failure)?;
+    let mut imported = import::import_from(input, format, origin).map_err(failure)?;
     let root = PathBuf::from(OsString::from_vec(std::mem::take(&mut imported.root)));
     let root = if root.is_absolute() {
         root
@@ -196,6 +201,25 @@ fn read(
     };
     import::check_root(root.as_os_str().as_bytes()).map_err(failure)?;
     Ok((imported, root))
+}
+
+/// What `input` is, by its descriptor: a regular file, whose size bounds
+/// the tree it can describe, or anything else (a pipe above all, as
+/// `gzip -dc FILE | duscope import -` gives), which has no size and is held
+/// to the cap and limits of a gzipped file. A descriptor that cannot be
+/// asked is taken for a stream, the bounded kind.
+fn origin(input: &impl AsFd) -> Origin {
+    let regular = input
+        .as_fd()
+        .try_clone_to_owned()
+        .map(File::from)
+        .and_then(|file| file.metadata())
+        .is_ok_and(|meta| meta.is_file());
+    if regular {
+        Origin::File
+    } else {
+        Origin::Stream
+    }
 }
 
 /// The options an import is saved with: a plain scan's of `root`, which

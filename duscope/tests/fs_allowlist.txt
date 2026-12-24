@@ -736,10 +736,16 @@ found: fs::symlink_metadata
 
 ## duscope/src/verbs/import.rs
 
+origin: .metadata()
+  Not a call by path: an fstat of a duplicate of the descriptor `read` holds
+  (the file it opened, or stdin), to tell a regular file, whose size bounds
+  the tree it can describe, from a pipe or anything else, which is held to the
+  cap and limits of a gzipped file (SECURITY.md, Imports). Reads no contents.
 read: File::open
   The file a person names to import (no MCP tool imports): another tool's
   export, read through the streaming parsers, gzip capped at 1 GiB once
-  decompressed (SECURITY.md, Imports).
+  decompressed, and anything not a regular file at 1 GiB read (SECURITY.md,
+  Imports).
 
 ## duscope/src/verbs/mcp.rs
 

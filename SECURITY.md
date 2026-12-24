@@ -152,7 +152,7 @@ A fixed limit bounds what a client or a file can make duscope hold or do:
 | A pattern in gitignore syntax: each line of an `--ignore-from` file, an `--exclude`, `--exclude-from` or `[excludes]` pattern ending in `/`, and each line of the ignore files `explain` reads | At most 8 `**` as git's matcher reads them ([docs/limits.md](docs/limits.md#fixed-limits-on-input) gives the count), a line of at most 4,096 bytes as written, an unanchored pattern ending in `/` counted with the `**/` it is matched below, and no class member `[` followed by `:` that opens no named class (`[[:]`, `[a[:digit]]`), the class read as the matcher reads it: each `**` may double the time one match takes, the rest of the pattern adds to it in proportion to its length, and such a `[:` makes the matcher read the rest of the pattern again from offsets that double each time. Past any of them a scan fails with `usage` before it reads the tree, from a shell as in a call, and so does a `rescan` whose file now holds such a line, saving nothing; `explain`'s git lookup fails, which its answer reports as low confidence, and in a call says only that the file holds a pattern past these caps, the same for every line, cap and file. Within them, one match takes time in proportion to the path's length: over a path of 4,096 bytes, up to about 7 ms on arm64 macOS (an 18-core Mac) and 25 ms on Linux x86_64 (a 6-vCPU VM, whose times varied by up to 1.8 times with its host's load) for short lines of 8 `**`, and up to about 2 s and 8 s for the costliest lines of 4,096 bytes found, in a search of about a million shapes and a timing of each kind of class member with case folding and without, where a line of 800 KB, now refused, had taken 21 s and 58 s. A scan and `explain`'s lookup try their patterns one at a time, and a stopped call tries no more, so the next call waits for one match at most, of the longest path the call had reached: in `explain`, the path it was given, of at most 4,096 bytes, so up to one match of the costliest accepted line, about 2 s on arm64 macOS and 8 s on Linux x86_64, where it had waited more than two minutes; in a scan, the deepest path its walk had reached (the row above); a line of 26 `**`, which had made the next call wait 35 s past that deadline on arm64 macOS and 110 s on Linux x86_64, is refused at once |
 | duscope's configuration in an MCP tool call, and the files its `[classes] extra` and `[caches] extra` name | 1 MiB each, and only a regular file, opened without waiting and checked through its descriptor: a FIFO, a device or a directory is refused. A default configuration that is not a regular file is no configuration, as a missing one is; a `--config` that is not one fails the call. In a tool call a classes table's directory rules hold at most 1,024 path components and a caches table at most 1,024 names, each table at most 64 KiB of glob text; the configuration's `[excludes]` hold at most 1,024 globs and 64 KiB; and a call's scan runs at most 32 workers, whatever the configuration asks. Past a cap the call fails with `usage` before anything compiles. Compiled (below the table), a classes table is a glob for each component and a set of the rules' last components: at most 1,024 × 184 KiB + 15 MiB, about 270 MiB with the globs' text and their compiling; a caches table, a glob for each name and the set of them, the same; `[excludes]`, one set that each worker matches with caches of its own: at most 8 MiB + 32 × 7 MiB, about 300 MiB in all. One call can compile a classes table and its own arguments' globs: `duscope_by_type`, about 300 MiB. Measured with globs of the costliest shapes and names to match, the whole server peaked below 80 MiB with a classes table at its caps, below 85 MiB with a caches table at its caps, below 125 MiB with `[excludes]` at its cap and 32 workers, and below 110 MiB for `duscope_by_type` with a classes table and its arguments at their caps. A 1 MiB table, or 1 MiB of `[excludes]`, fails before anything compiles. From a shell none of these caps applies |
 | An index file | The bounds under [Index files](#3-index-files): only a regular file, opened once, and duscope's wait for SQLite's open of it 10 s at most; each connection's schema checked before its first statement; refused where its blocks on disk hold fewer than an eighth of the pages it claims and its data fewer than half; statements of 4 KiB, a schema of 256 objects, pages of 4 KiB at least, strings of 4 KiB (1 MB in `scan_meta`, of 64 rows and 2 MiB at most, and in `scan_volumes`), and a name below the root of 1 KiB where a verb reads it. SQLite's heap is held to 256 MiB in the process: one read of a crafted file may take that much, and fails past it. The names a verb keeps take 32 MiB at most and those a read takes at once 4 MiB; a path it builds takes the depth times 1 KiB at most, names the file holds once each; `scans --check` holds one path, and 1 MiB of paths and one path more waiting to be read; and a read that keeps every row, `rescan`'s of the scan it starts from included, counts no more bytes than the file holds, which lets what it keeps grow to several times the file. `explain --clones` is an exception: it holds the paths of all the files under the directory it explains at once, and their names, of up to 4 KiB, can share their bytes in the file. Until a later release, so are `top` and `stale` where rows tie, `diff`, `caches`, `tree`'s sort and `clean`'s plan: each holds a path for each row it considers, not only for each row it lists. Each read stops after 65,536 steps for each page the file is read as, 2^35 at most: its claim, up to 8 times the pages its blocks hold. Its time grows with that, times the seeks it makes, under the ceiling, not with the data the file holds |
-| A compressed import | 1 GiB once decompressed |
+| A compressed import, or one read from a pipe | 1 GiB once decompressed, and the tree the file holds in proportion to that: at most 8,388,608 entries, one for each 128 bytes of the cap (the root, every directory and file, and every entry the tool could not read count), and no directory more than 4,096 levels below the root, one for each 256 KiB of it. An import read from a pipe, or from anything else that is not a regular file (`import -` at the end of a pipe, a FIFO), is held to the same, gzipped or not: 1 GiB read, and that tree. Past any of them the input is refused with `usage` as it is read, and nothing is saved; the refusal hints at the export saved to a regular file not gzipped, which has no such limit (below the table), and leaves that choice to the person (`fixable_by` `user`), as such a file is held by its size alone. In every import, gzipped or not, a string of ncdu's or gdu's file is held to 4 KiB and one character as it is read, whatever its escapes, and one event of a `.gpscan` (a tag with its attributes, a comment, a text between tags) takes at most 2 MiB, an element's name at most 256 bytes, and an element passed over nests at most 4,096 deep. Within the limits the import holds less than 4.5 GiB: 40 to 300 bytes an entry by its shape with glibc's allocator, and with mimalloc, as the Linux archives allocate, up to about 350, or 420 where SQLite's sort runs in memory ([Index files](#3-index-files)), its name besides. The costliest trees measured, of 8,388,608 entries of about 120 bytes each in the file (directories each on a device of its own, and files each a hard link with its own extension and device), peaked at 2.9 GiB with glibc's allocator, at 3.33 GiB with mimalloc's giving back of freed memory turned off, as on a machine fast enough that none comes before the peak, and at 4.02 GiB with that and the sort in memory, 10% under the bound; 8,388,608 files 4,096 levels down, each with its own extension, at 1.9 GiB with glibc's. A gzipped file of 2 MB that decompresses to a chain of 71.6 million directories, which had made the import hold 3 GiB within 10 s and was stopped there (some 15 GiB at its end), is refused at once, holding 11 MiB; so is that chain decompressed into `import -` through a pipe, holding 12 MiB, which had held 3 GiB within 12 s and was stopped there; and so is a `.gpscan` holding a 1 GiB attribute, which had held 2 GiB. A gzipped `.gpscan` of 1 MB nesting 512 elements, each named by 2 MB, which had held 1 GiB in their names, is refused at the first, holding 12 MiB. A name of 1 GiB of `\u` escapes of lone surrogates, from a 1.6 MB gzip, had held 519 MiB in one string; it is refused holding 11 MiB, read to its end in 8 s. The time hard links take grows with their depth, and only the limits bound it: at them, 8.4 million hard links spread over 128 chains of directories 4,096 levels deep, each file linked from every chain, took up to 12.6 minutes (8.0 and 12.6 in two runs, by the host's load; 8.4 million links to one file 4,096 levels down, 5 minutes), and Ctrl-C waits for that count: sent 2 minutes in, it ended the import 6 minutes later, saving nothing. All measured on Linux x86_64 with release builds, each import under a memory limit (a `systemd-run --scope` with `MemoryMax`, or a watchdog), its peak the resident set; mimalloc's figures with the build described below the table, for a file not gzipped |
 
 **Globs in a tool call.** duscope compiles each glob it matches with the regex crate, which counts
 what it builds and holds each part to a limit; the figures in the table are those limits times the
@@ -228,6 +228,50 @@ applies:
   waiting. A planted file from the review (86 KB on disk, claiming 16 TiB, named to be opened
   first) is refused as it opens: `top` and the MCP server's `duscope_top` answer from the honest
   scan as they do without it, in 0.02 s.
+- **An import of a regular file not gzipped** is held to that file's size: no limit applies to
+  its entries or its depth, so a tree larger than the limits of a gzipped file (the table above)
+  imports from its file decompressed. (A pipe, or anything else that is not a regular file, has
+  no size, and is held to the limits of a gzipped file.) What the import holds grows with the
+  file: at most 23 times its size and 18 MiB, on arm64 macOS and on Linux x86_64, whether it
+  allocates with mimalloc, as the Linux archives and `.deb`s do, or with glibc's allocator, as
+  `cargo install duscope` builds it on a glibc system, and whether SQLite sorts the index's keys
+  through its temporary file or, where it cannot write one, in memory
+  ([Index files](#3-index-files)). The sort in memory is what sets the bound: with it the import
+  holds up to about 150 MiB more at 33 MB. The bound lies above the most measured where it is
+  costliest: on macOS, a release build with the system's allocator, by 5% or more (the highest
+  of up to 80 runs of a file, whose peak varies by up to 14 MiB from run to run); on Linux by
+  6.9% or more with mimalloc's giving back of freed memory turned off
+  (`MIMALLOC_PURGE_DELAY=-1`), as on a machine fast enough that none comes before the peak, by
+  16% or more with mimalloc as it runs, and by 27% or more with glibc (the highest of up to 15
+  runs of a file). Through the sort file the margins are 17% or more on macOS and 24% or more on
+  Linux, with either allocator. mimalloc gives freed memory back to the system after a delay, so
+  its peak varies with how fast the import runs (116 to 140 MiB for one file of 8.2 MB). That is
+  a file of entries each with its own extension, the shortest extensions first (the 39 of one
+  character, then those of two, three, four and five: 15 to 19 bytes an entry in ncdu's format),
+  just past seven eighths of a power of two of them, where the table of extensions the index's
+  writer keeps doubles, holding its old buckets and the new at once: 549 MiB for 33 MB on macOS
+  (17.4 times), and on Linux 469 MiB with glibc (14.9 times, and 10 times one entry fewer) and
+  429 MiB with mimalloc; 1.8 GiB for 137 MB on Linux with glibc (14.2 times). With the sort in
+  memory, 701 MiB for 33 MB on macOS (22.3 times), and on Linux with mimalloc's giving back off
+  618 MiB for 33 MB and 99.7 MiB for 4.1 MB (25.7 times). A small file holds more for its size,
+  11 to 13 MiB being the import's own: for 2 MB, through the sort file, up to 51 MiB on macOS,
+  and on Linux 46.6 MiB with mimalloc and 39 MiB with glibc; with the sort in memory up to
+  54 MiB on macOS and 50 MiB on Linux. A chain of directories holds about 11 to 13 times its
+  size (for 4 million levels of 15 bytes, 748 MiB on macOS, and on Linux 649 MiB with glibc,
+  164 bytes a level, 622 MiB with mimalloc and 762 MiB with its giving back off), and up to
+  16.8 times with the sort in memory (on Linux, mimalloc with its giving back off: 962 MiB with a
+  build for musl, 943 MiB with the build described below). All
+  measured with release builds, `duscope import FILE --json --max-chars 0` reading the file by
+  path, the peak the import's resident set as `wait4` reports it; on Linux, mimalloc's figures
+  with a build of the same code for glibc's target that allocates with mimalloc, compiled as the
+  archives' is, its SQLite allocating with glibc's allocator where theirs has musl's, so that
+  what SQLite holds (its page cache of about 2 MB, and with the sort in memory the keys it
+  sorts) is glibc's figure, not the archives'. A build for musl, as the archives are (without
+  the dependency list they embed), measured the same way, held 0.86 to 1.04 times what that build
+  held on each file, and the bound lies above its most by 7.2% or more with mimalloc's giving
+  back off (99.4 MiB for 4.1 MB, with the sort in memory) and by 26% or more as it runs;
+  gzipped, its costliest tree held 4.05 GiB with the giving back off and the sort in memory, 10%
+  under 4.5 GiB. Not measured: Linux on aarch64; macOS on Intel.
 - **The files a person names for duscope's settings** (the configuration file, `--classes`
   and `[classes] extra`, `--theme`) are read whole from a shell, by path, as the person's other
   programs read theirs: the user's own, which no saved scan names. In an MCP tool call the
@@ -742,9 +786,13 @@ virtual tables and crafted pages.
     overwritten: set it to a directory on an encrypted volume. The first file is about as large
     as the largest index being built, about 12 MB for a tree of a million files, and the second
     about 1 MB for every 16 runs.
-  - **If it fails.** Where the temporary directory is full, or no directory will take the file,
-    duscope builds the index file again with the sort in memory, and warns on stderr; in a
-    process that has read a saved scan first, under the 256 MiB heap limit above.
+  - **If it fails.** Where the temporary directory is full, no directory will take the file, or
+    the directory's path is too long for SQLite to name a file in it (about 490 bytes; on Linux
+    only where the filesystem cannot open an unnamed file), duscope builds the index file again
+    with the sort in memory, and warns on stderr; in a process that has read a saved scan first,
+    under the 256 MiB heap limit above. The sort in memory is what sets the bounds of an import
+    ([Limits on memory and time](#limits-on-memory-and-time)): 23 times the size of a file not
+    gzipped and 18 MiB, and 4.5 GiB for a gzipped one.
 
 #### 4. The scanned tree
 
@@ -911,13 +959,26 @@ A tree is anyone's: its names, links and sizes are input, as are the files of ot
   table: a client that writes within them may have written it, and would choose the names.
 - **Imports.** `import` reads ncdu's and gdu's JSON and GrandPerspective's XML with in-tree
   streaming parsers.
-  - Gzip is decompressed through a 1 GiB cap.
+  - Gzip is decompressed through a 1 GiB cap, and a gzipped file's tree held to 8,388,608
+    entries and 4,096 levels below its root, in proportion to it (the limits table above). An
+    input that is not a regular file, a pipe above all, has no size to bound its tree, and is
+    read through the same cap and held to the same limits, gzipped or not; a regular file not
+    gzipped is held by its size alone. A refusal past one of them hints at such a file and names
+    the person to choose it (`fixable_by` `user`), not an agent.
+  - A string of ncdu's or gdu's JSON is kept to 4 KiB as it is read, its escapes decoded a
+    character at a time, whatever they are; past that it is counted, not kept.
+  - A `.gpscan`'s XML is read an event at a time, each event of at most 2 MiB, an element's
+    name of at most 256 bytes, refused as its tag is read, and an element passed over nests at
+    most 4,096 deep, so that the names the reader keeps of those elements take 1 MiB at most;
+    the scan dump and its `ScanInfo` come once each.
   - Names must be names: no `/` or NUL, not `.` or `..`, at most 1 KiB, and unique in their
     directory. The root's path takes at most 4 KiB, as the file gives it and as it is saved,
     absolute (a relative one joined to the working directory). These are the bounds the reader
     of a saved scan holds its names and its root's row to (`NAME_BYTES`, `NAME_LENGTH`, above),
     so no import saves a scan the verbs then refuse: a file past one is refused with `usage`,
-    naming the length and the bound, before anything is saved.
+    naming the length and the bound, before anything is saved. In a `.gpscan` a name or root
+    whose tag takes more than 2 MiB in the file is refused as that tag, naming the 2 MiB a tag
+    may take, not its own length.
   - Each format has a fuzz target in `fuzz/`.
 
 ### The filesystem calls

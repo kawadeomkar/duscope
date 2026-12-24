@@ -4,7 +4,10 @@ use duscope_walk::{DirId, Kind, Skip};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 
-use super::{CoreError, DECOMPRESSED_CAP, ImportFormat, Imported, import, import_capped};
+use super::{
+    CoreError, DECOMPRESSED_CAP, DEPTH_MAX, ENTRIES_MAX, ENTRY_BYTES, ImportFormat, Imported,
+    LEVEL_BYTES, Origin, import, import_capped, import_within,
+};
 use crate::rollup::roll_up;
 
 fn gzip(bytes: &[u8]) -> Vec<u8> {
@@ -726,4 +729,697 @@ fn p5_sec_16_an_import_at_the_limits_reads_back_whole() {
         }
     }
     assert_eq!(saved, 15);
+}
+
+/// The formats an import reads, each in its own file.
+const FORMATS: [ImportFormat; 3] = [ImportFormat::Ncdu, ImportFormat::Gdu, ImportFormat::Gpscan];
+
+/// `format`'s file of the tree `/srv/t` whose entries below the root are
+/// `body`, written in that format.
+fn tree_of(format: ImportFormat, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + 512);
+    if format == ImportFormat::Gpscan {
+        out.extend_from_slice(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<GrandPerspectiveScanDump appVersion="3.8.1" formatVersion="7">
+<ScanInfo volumePath="/srv" scanTime="2027-01-15T08:00:00Z" fileSizeMeasure="physical">
+<Folder name="t">"#,
+        );
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"</Folder>\n</ScanInfo>\n</GrandPerspectiveScanDump>\n");
+    } else {
+        out.extend_from_slice(
+            format!(
+                r#"[1,2,{{"progname":"{}","timestamp":1800000000}},
+[{{"name":"/srv/t"}}"#,
+                format.as_str()
+            )
+            .as_bytes(),
+        );
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"]]\n");
+    }
+    out
+}
+
+/// `format`'s file of a chain: `depth` directories below the root, each in
+/// the one before, the last `depth` levels down holding `leaf`: a `file`,
+/// a `dir` with nothing in it, and in ncdu's and gdu's formats a directory
+/// written as an object (`dir object`) or one the tool did not enter
+/// (`skipped`).
+fn chain(format: ImportFormat, depth: usize, leaf: &str) -> Vec<u8> {
+    let mut body = Vec::with_capacity(depth * 26 + 64);
+    if format == ImportFormat::Gpscan {
+        for _ in 0..depth {
+            body.extend_from_slice(br#"<Folder name="d">"#);
+        }
+        body.extend_from_slice(match leaf {
+            "file" => br#"<File name="leaf" size="1"/>"#,
+            "dir" => br#"<Folder name="leaf"/>"#,
+            _ => unreachable!("{leaf}"),
+        });
+        for _ in 0..depth {
+            body.extend_from_slice(b"</Folder>");
+        }
+    } else {
+        for _ in 0..depth {
+            body.extend_from_slice(br#",[{"name":"d"}"#);
+        }
+        body.extend_from_slice(match leaf {
+            "file" => br#",{"name":"leaf","asize":1}"#,
+            "dir" => br#",[{"name":"leaf"}]"#,
+            "dir object" => br#",{"name":"leaf","mode":16877}"#,
+            "skipped" => br#",{"name":"leaf","excluded":"otherfs"}"#,
+            _ => unreachable!("{leaf}"),
+        });
+        body.extend(std::iter::repeat_n(b']', depth));
+    }
+    tree_of(format, &body)
+}
+
+/// The leaves [`chain`] writes in `format` that are directories.
+fn dir_leaves(format: ImportFormat) -> &'static [&'static str] {
+    if format == ImportFormat::Gpscan {
+        &["dir"]
+    } else {
+        &["dir", "dir object", "skipped"]
+    }
+}
+
+/// `format`'s file of a root holding `files` files and, in ncdu's and
+/// gdu's formats, `errors` entries the tool could not read (in a
+/// `.gpscan`, which has none, more files): `files + errors + 1` entries.
+fn flat(format: ImportFormat, files: usize, errors: usize) -> Vec<u8> {
+    let mut body = Vec::with_capacity((files + errors) * 40);
+    for i in 0..files + errors {
+        let entry = match format {
+            ImportFormat::Gpscan => format!(r#"<File name="f{i:x}" size="1"/>"#),
+            _ if i < files => format!(r#",{{"name":"f{i:x}","asize":1}}"#),
+            _ => format!(r#",{{"name":"f{i:x}","read_error":true}}"#),
+        };
+        body.extend_from_slice(entry.as_bytes());
+    }
+    tree_of(format, &body)
+}
+
+/// `input`'s refusal through a cap of `cap` bytes.
+fn refused_capped(input: &[u8], cap: u64) -> String {
+    match import_capped(input, None, cap) {
+        Err(CoreError::ImportInvalid(why)) => why,
+        Err(other) => panic!("not ImportInvalid: {other:?}"),
+        Ok(imported) => panic!("imported {} entries", imported.arena.len()),
+    }
+}
+
+/// What a refusal for the entries says, at a cap of `cap` bytes.
+fn too_many(cap: u64) -> String {
+    format!(
+        "the tree holds more than {} entries, the most a gzipped file may hold: one for each 128 bytes of the {cap} it may decompress to; a file not gzipped has no such limit",
+        cap / 128
+    )
+}
+
+/// What a refusal for the depth says, at a cap of `cap` bytes.
+fn too_deep(cap: u64) -> String {
+    format!(
+        "a directory lies more than {} levels below the root, the deepest a gzipped file may nest: a level for each 262144 bytes of the {cap} it may decompress to; a file not gzipped has no such limit",
+        cap >> 18
+    )
+}
+
+/// A gzipped file holds at most one entry for each 128 bytes of the cap it
+/// is read through, 8,388,608 at the cap: the root, every directory and
+/// file, and every entry the tool could not read count; one past it is
+/// refused as it is read, in every format. The limit moves with the cap,
+/// and a file not gzipped has none.
+#[test]
+fn p5_sec_17_a_gzipped_tree_holds_one_entry_for_each_128_bytes_of_the_cap() {
+    assert_eq!((ENTRY_BYTES, ENTRIES_MAX), (128, 8_388_608));
+    for cap in [1 << 20, 1 << 22] {
+        let limit = usize::try_from(cap / ENTRY_BYTES).unwrap();
+        for format in FORMATS {
+            for errors in [0, 2] {
+                let at = gzip(&flat(format, limit - 1 - errors, errors));
+                let imported = import_capped(&at[..], None, cap).unwrap();
+                let held = imported.arena.len() + imported.arena.errors().len();
+                assert_eq!(held, limit, "{format:?}");
+                let past = gzip(&flat(format, limit - errors, errors));
+                assert_eq!(refused_capped(&past, cap), too_many(cap), "{format:?}");
+            }
+            // Not gzipped, the same tree imports whole.
+            let plain = flat(format, limit + 10, 0);
+            assert_eq!(
+                import_capped(&plain[..], None, cap).unwrap().arena.len(),
+                limit + 11
+            );
+        }
+    }
+    // An entry an exclude pattern left out is counted, not held, and so
+    // not counted against the limit.
+    let cap = 1 << 20;
+    let limit = usize::try_from(cap / ENTRY_BYTES).unwrap();
+    let mut body = Vec::new();
+    for i in 0..limit - 1 {
+        body.extend_from_slice(format!(r#",{{"name":"f{i:x}"}}"#).as_bytes());
+    }
+    for i in 0..100 {
+        body.extend_from_slice(format!(r#",{{"name":"x{i}","excluded":"pattern"}}"#).as_bytes());
+    }
+    let file = gzip(&tree_of(ImportFormat::Ncdu, &body));
+    let imported = import_capped(&file[..], None, cap).unwrap();
+    assert_eq!((imported.arena.len(), imported.excluded), (limit, 100));
+}
+
+/// A gzipped file's directories lie at most one level below the root for
+/// each 256 KiB of the cap, 4,096 at the cap, as the index's `depth`
+/// counts them: a file in the deepest imports, and a directory below it,
+/// opened or written as a leaf, is refused, in every format. The limit
+/// moves with the cap, and a file not gzipped has none.
+#[test]
+fn p5_sec_17_a_gzipped_tree_nests_4096_levels_below_its_root_and_no_more() {
+    assert_eq!((LEVEL_BYTES, DEPTH_MAX), (1 << 18, 4096));
+    for (cap, depth) in [(DECOMPRESSED_CAP, 4096), (1 << 20, 4), (1 << 21, 8)] {
+        assert_eq!(cap / LEVEL_BYTES, depth as u64);
+        for format in FORMATS {
+            let at = gzip(&chain(format, depth, "file"));
+            let mut imported = import_capped(&at[..], None, cap).unwrap();
+            assert_eq!(totals(&mut imported).3 as usize, depth, "{format:?}");
+            let deepest = imported
+                .arena
+                .dir(DirId::new(u32::try_from(depth).unwrap()));
+            assert_eq!(usize::from(deepest.depth), depth, "{format:?}");
+            for leaf in dir_leaves(format) {
+                let past = gzip(&chain(format, depth, leaf));
+                assert_eq!(
+                    refused_capped(&past, cap),
+                    too_deep(cap),
+                    "{format:?} {leaf}"
+                );
+            }
+            let past = gzip(&chain(format, depth + 1, "file"));
+            assert_eq!(refused_capped(&past, cap), too_deep(cap), "{format:?}");
+            // Not gzipped, deeper still.
+            let plain = chain(format, depth + 10, "dir");
+            assert_eq!(
+                import_capped(&plain[..], None, cap)
+                    .unwrap()
+                    .arena
+                    .dir_count(),
+                depth + 12
+            );
+        }
+    }
+}
+
+/// A chain of directories as the 2 MB file that held 15 GiB writes it,
+/// `,[{"name":"a"}` for each level and as long as the cap allows, but
+/// sized for a test: within a cap of 1 MiB, then 200,000 levels at the
+/// cap, then as a `.gpscan`. Each is refused at the depth limit, though
+/// it decompresses within the cap.
+#[test]
+fn p5_sec_17_a_chain_like_the_2_mb_gzip_is_refused_within_the_cap() {
+    let head = br#"[1,2,{"progname":"ncdu","progver":"2.4","timestamp":1766400000},[{"name":"/r"}"#;
+    let unit = br#",[{"name":"a"}"#;
+    let cap: u64 = 1 << 20;
+    // head + root + (levels - 1) units + levels + 1 closing brackets.
+    let levels = (usize::try_from(cap).unwrap() - head.len() - 1 + unit.len()) / (unit.len() + 1);
+    let mut json = head.to_vec();
+    for _ in 1..levels {
+        json.extend_from_slice(unit);
+    }
+    json.extend(std::iter::repeat_n(b']', levels + 1));
+    assert!(json.len() as u64 <= cap && json.len() as u64 > cap - 16);
+    let mut gz = GzEncoder::new(Vec::new(), Compression::best());
+    gz.write_all(&json).unwrap();
+    let gz = gz.finish().unwrap();
+    assert!(gz.len() < json.len() / 100, "{} bytes of gzip", gz.len());
+    assert_eq!(refused_capped(&gz, cap), too_deep(cap));
+    // 200,000 levels at the cap.
+    let mut json = head.to_vec();
+    for _ in 1..200_000 {
+        json.extend_from_slice(unit);
+    }
+    json.extend(std::iter::repeat_n(b']', 200_001));
+    assert_eq!(
+        refused_capped(&gzip(&json), DECOMPRESSED_CAP),
+        too_deep(DECOMPRESSED_CAP)
+    );
+    // A `.gpscan` of `<Folder name="a">` for each level.
+    let deep = chain(ImportFormat::Gpscan, 200_000, "file");
+    assert_eq!(
+        refused_capped(&gzip(&deep), DECOMPRESSED_CAP),
+        too_deep(DECOMPRESSED_CAP)
+    );
+}
+
+/// Names are checked for one that comes twice in a directory when it
+/// closes: among files, directories and entries the tool could not read,
+/// with a directory's own entries between, at any depth; a name in two
+/// directories is no repeat, nor are two names whose hashes are equal.
+#[test]
+fn p5_sec_17_a_name_twice_in_a_directory_is_found_at_its_close() {
+    let ncdu = |body: &str| tree_of(ImportFormat::Ncdu, body.as_bytes());
+    let twice: &[(&str, &str)] = &[
+        (
+            r#",{"name":"x"},[{"name":"s"},{"name":"y"}],{"name":"x"}"#,
+            "x",
+        ),
+        (r#",[{"name":"s"},{"name":"y"},{"name":"y"}]"#, "y"),
+        (r#",[{"name":"s"}],[{"name":"s"}]"#, "s"),
+        (r#",{"name":"x"},[{"name":"x"}]"#, "x"),
+        (r#",{"name":"x"},{"name":"x","excluded":"otherfs"}"#, "x"),
+        (r#",{"name":"x"},{"name":"x","read_error":true}"#, "x"),
+        (
+            r#",{"name":"e","read_error":true},{"name":"e","read_error":true}"#,
+            "e",
+        ),
+        (
+            r#",[{"name":"a"},[{"name":"b"},{"name":"z"},{"name":"q"},{"name":"z"}]]"#,
+            "z",
+        ),
+    ];
+    for (body, name) in twice {
+        let file = ncdu(body);
+        let want = format!("the name \"{name}\" comes twice in one directory");
+        assert_eq!(refused(&file, None), want, "{body}");
+        assert_eq!(refused(&gzip(&file), None), want, "{body}");
+    }
+    let once = [
+        r#",{"name":"x"},[{"name":"s"},{"name":"x"},[{"name":"t"},{"name":"x"}]],{"name":"y"}"#,
+        r#",[{"name":"a"},{"name":"x"}],[{"name":"b"},{"name":"x"}],{"name":"x"}"#,
+        r#",{"name":"x"},{"name":"x.","read_error":true},{"name":"x","excluded":"pattern"}"#,
+    ];
+    for body in once {
+        import(&ncdu(body)[..], None).unwrap();
+    }
+    let gpscan = tree_of(
+        ImportFormat::Gpscan,
+        br#"<File name="x" size="1"/><Folder name="s"><File name="x" size="1"/></Folder><Folder name="x"/>"#,
+    );
+    assert_eq!(
+        refused(&gzip(&gpscan), None),
+        "the name \"x\" comes twice in one directory"
+    );
+    // Two names of one hash are told apart by their bytes.
+    let mut seen = std::collections::HashMap::new();
+    let (a, b) = (0u32..)
+        .find_map(|i| {
+            let name = format!("n{i}");
+            let other = seen.insert(super::name_hash(name.as_bytes()), name.clone())?;
+            Some((other, name))
+        })
+        .unwrap();
+    assert_ne!(a, b);
+    let pair = format!(r#",{{"name":"{a}"}},{{"name":"z"}},{{"name":"{b}"}}"#);
+    assert_eq!(import(&ncdu(&pair)[..], None).unwrap().arena.len(), 4);
+    let again = format!(r#"{pair},{{"name":"{a}"}}"#);
+    assert_eq!(
+        refused(&ncdu(&again), None),
+        format!("the name \"{a}\" comes twice in one directory")
+    );
+    // One directory of 100,000 names, the last a repeat.
+    let mut body = String::new();
+    for i in 0..100_000 {
+        body.push_str(r#",{"name":""#);
+        body.push_str(&i.to_string());
+        body.push_str(r#""}"#);
+    }
+    import(&ncdu(&body)[..], None).unwrap();
+    body.push_str(r#",{"name":"31337"}"#);
+    assert_eq!(
+        refused(&ncdu(&body), None),
+        "the name \"31337\" comes twice in one directory"
+    );
+}
+
+/// What the import keeps for the open directories: 24 bytes for each, and
+/// 8 for each of their entries so far, which go when their directory
+/// closes; a chain keeps one entry for each level open.
+#[test]
+fn p5_sec_17_an_open_directory_keeps_8_bytes_for_each_entry_until_it_closes() {
+    use super::{Builder, Item, Limits, Open, Sibling};
+
+    assert_eq!((size_of::<Open>(), size_of::<Sibling>()), (24, 8));
+    let item = |name: String, kind| Item::new(name.into_bytes(), kind);
+    let mut tree = Builder::new(Limits::NONE);
+    tree.open(&item("/r".to_owned(), Kind::Dir)).unwrap();
+    for i in 0..1000 {
+        tree.leaf(&item(format!("f{i}"), Kind::File)).unwrap();
+    }
+    tree.open(&item("sub".to_owned(), Kind::Dir)).unwrap();
+    for i in 0..10 {
+        tree.leaf(&item(format!("f{i}"), Kind::File)).unwrap();
+    }
+    assert_eq!(tree.siblings.len(), 1011);
+    tree.close().unwrap();
+    assert_eq!(tree.siblings.len(), 1001);
+    tree.close().unwrap();
+    assert!(tree.siblings.is_empty());
+    let mut tree = Builder::new(Limits::NONE);
+    tree.open(&item("/r".to_owned(), Kind::Dir)).unwrap();
+    for _ in 0..5000 {
+        tree.open(&item("d".to_owned(), Kind::Dir)).unwrap();
+    }
+    assert_eq!((tree.depth(), tree.siblings.len()), (5001, 5000));
+    for _ in 0..=5000 {
+        tree.close().unwrap();
+    }
+    assert!(tree.siblings.is_empty());
+    assert_eq!(
+        tree.finish(ImportFormat::Ncdu, None).unwrap().arena.len(),
+        5001
+    );
+}
+
+/// In a `.gpscan`, an element the reader passes over nests at most 4,096
+/// deep, whatever the file, as a skipped JSON value does: the XML reader
+/// keeps the name of every element open. The file's
+/// `GrandPerspectiveScanDump` and its `ScanInfo` come once each.
+#[test]
+fn p5_sec_17_a_gpscan_element_passed_over_nests_at_most_4096_deep() {
+    let nested = |depth: usize| {
+        let mut body = Vec::new();
+        for _ in 0..depth {
+            body.extend_from_slice(b"<x>");
+        }
+        for _ in 0..depth {
+            body.extend_from_slice(b"</x>");
+        }
+        tree_of(ImportFormat::Gpscan, &body)
+    };
+    import(&nested(4096)[..], None).unwrap();
+    import(&gzip(&nested(4096))[..], None).unwrap();
+    assert_eq!(refused(&nested(4097), None), "an element nests too deep");
+    assert_eq!(
+        refused(&gzip(&nested(100_000)), None),
+        "an element nests too deep"
+    );
+    let head = r#"<GrandPerspectiveScanDump appVersion="3.8.1" formatVersion="7">"#;
+    let info = r#"<ScanInfo volumePath="/srv" fileSizeMeasure="physical">"#;
+    let cases = [
+        (
+            format!(
+                "{head}{head}{info}<Folder name=\"t\"/></ScanInfo></GrandPerspectiveScanDump></GrandPerspectiveScanDump>"
+            ),
+            "the file holds a second GrandPerspectiveScanDump",
+        ),
+        (
+            format!(
+                "{head}{info}{info}<Folder name=\"t\"/></ScanInfo></ScanInfo></GrandPerspectiveScanDump>"
+            ),
+            "the file holds a second ScanInfo",
+        ),
+        (
+            format!(
+                "{head}{info}<Folder name=\"t\">{info}</ScanInfo></Folder></ScanInfo></GrandPerspectiveScanDump>"
+            ),
+            "the file holds a second ScanInfo",
+        ),
+    ];
+    for (file, why) in cases {
+        assert_eq!(refused(file.as_bytes(), None), why, "{file}");
+    }
+}
+
+/// In a `.gpscan`, one event the XML reader reads, which it holds whole,
+/// takes at most 2 MiB, whatever the file: a tag with its attributes, the
+/// `>` within an attribute's value counted; a comment, the `<` within it
+/// counted; and a text, with the `<` that ends it.
+#[test]
+fn p5_sec_17_a_gpscan_event_takes_at_most_2_mib() {
+    const MAX: usize = 1 << 21;
+    let within = |body: Vec<u8>| tree_of(ImportFormat::Gpscan, &body);
+    let tag = |len: usize, fill: u8| {
+        let mut tag = br#"<x a=""#.to_vec();
+        tag.resize(len - 3, fill);
+        tag.extend_from_slice(br#""/>"#);
+        assert_eq!(tag.len(), len);
+        tag
+    };
+    let comment = |len: usize| {
+        let mut comment = b"<!--".to_vec();
+        comment.resize(len - 3, b'<');
+        comment.extend_from_slice(b"-->");
+        comment
+    };
+    let text = |len: usize| vec![b' '; len];
+    let why = "an element, or a text between elements, takes more than 2097152 bytes";
+    for (case, at, past) in [
+        ("a tag", tag(MAX, b'a'), tag(MAX + 1, b'a')),
+        ("a tag of >", tag(MAX, b'>'), tag(MAX + 1, b'>')),
+        ("a comment", comment(MAX), comment(MAX + 1)),
+        ("a text", text(MAX - 1), text(MAX)),
+    ] {
+        let at = within(at);
+        import(&at[..], None).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        import(&gzip(&at)[..], None).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        let past = within(past);
+        assert_eq!(refused(&past, None), why, "{case}");
+        assert_eq!(refused(&gzip(&past), None), why, "{case}");
+    }
+    // An attribute of 100 MB, gzipped, is refused at its first 2 MiB.
+    let mut big = br#"<File name=""#.to_vec();
+    big.resize(100_000_000, b'a');
+    big.extend_from_slice(br#"" size="1"/>"#);
+    assert_eq!(refused(&gzip(&within(big)), None), why);
+}
+
+/// A name or root that is a run of lone surrogate escapes, 100,000 of them
+/// (U+FFFD each, 300,000 bytes), is refused with its length, from ncdu's
+/// and gdu's files, gzipped or not, as a longer name of other characters is.
+#[test]
+fn p5_sec_17_a_name_of_lone_surrogates_is_refused_with_its_length() {
+    let run = r"\ud800".repeat(100_000);
+    for progname in ["ncdu", "gdu"] {
+        for kind in KINDS {
+            let file = ncdu_with(progname, b"/srv/imported", kind, run.as_bytes());
+            for (packed, input) in [("plain", file.clone()), ("gzipped", gzip(&file))] {
+                let why = refused(&input, None);
+                assert!(
+                    why.starts_with("the name \"\u{fffd}")
+                        && why.ends_with(
+                            "takes 300000 bytes, more than 1024, the longest a saved scan reads"
+                        ),
+                    "{progname} {kind} {packed}: {why}"
+                );
+            }
+        }
+        let root = format!("/{run}");
+        let why = refused(&ncdu_with(progname, root.as_bytes(), "file", b"x"), None);
+        assert!(
+            why.starts_with("the root's path \"/\u{fffd}")
+                && why.ends_with(
+                    "takes 300001 bytes, more than 4096, the longest a saved scan reads"
+                ),
+            "{progname} root: {why}"
+        );
+    }
+}
+
+/// `input`'s refusal as a stream through a cap of `cap` bytes.
+fn refused_streamed(input: &[u8], cap: u64) -> String {
+    match import_within(input, None, cap, Origin::Stream) {
+        Err(CoreError::ImportInvalid(why)) => why,
+        Err(other) => panic!("not ImportInvalid: {other:?}"),
+        Ok(imported) => panic!("imported {} entries", imported.arena.len()),
+    }
+}
+
+/// A stream not gzipped, a pipe above all, has no size to hold the tree it
+/// describes, so it is held to the cap and the limits a gzipped file is:
+/// one entry for each 128 bytes of the cap and a level for each 256 KiB,
+/// in every format, and no more than the cap read; its refusals name a
+/// pipe. A gzipped stream is held as a gzipped file is, and a regular file
+/// not gzipped is not held at all.
+#[test]
+fn p5_sec_17_a_stream_not_gzipped_is_held_to_the_cap_and_the_limits_of_a_gzipped_file() {
+    let tail = "a file not gzipped has no such limit";
+    for cap in [1 << 20, 1 << 22] {
+        let limit = usize::try_from(cap / ENTRY_BYTES).unwrap();
+        let piped = format!(
+            "the tree holds more than {limit} entries, the most a pipe may hold: one for each 128 bytes of the {cap} read from it; {tail}"
+        );
+        for format in FORMATS {
+            let at = flat(format, limit - 3, 2);
+            let imported = import_within(&at[..], None, cap, Origin::Stream).unwrap();
+            assert_eq!(imported.arena.len() + imported.arena.errors().len(), limit);
+            let past = flat(format, limit - 2, 2);
+            assert_eq!(refused_streamed(&past, cap), piped, "{format:?}");
+            // As a regular file, the same tree imports whole.
+            import_within(&past[..], None, cap, Origin::File).unwrap();
+            // Gzipped, a stream is a gzipped file.
+            assert_eq!(refused_streamed(&gzip(&past), cap), too_many(cap));
+        }
+    }
+    for (cap, depth) in [(DECOMPRESSED_CAP, 4096), (1 << 20, 4)] {
+        let too_deep = format!(
+            "a directory lies more than {depth} levels below the root, the deepest a pipe may nest: a level for each 262144 bytes of the {cap} read from it; {tail}"
+        );
+        for format in FORMATS {
+            let at = chain(format, depth, "file");
+            let mut imported = import_within(&at[..], None, cap, Origin::Stream).unwrap();
+            assert_eq!(totals(&mut imported).3 as usize, depth, "{format:?}");
+            let past = chain(format, depth + 1, "file");
+            assert_eq!(refused_streamed(&past, cap), too_deep, "{format:?}");
+            import_within(&past[..], None, cap, Origin::File).unwrap();
+        }
+    }
+    // Past the cap, whatever it holds; a file of the same bytes is read.
+    let cap = 1 << 16;
+    let mut padded = tree_of(ImportFormat::Ncdu, br#",{"name":"x"}"#);
+    padded.resize(usize::try_from(cap).unwrap() + 1, b' ');
+    assert_eq!(
+        refused_streamed(&padded, cap),
+        format!("the pipe gives more than {cap} bytes, the most an import reads from one; {tail}")
+    );
+    padded.truncate(usize::try_from(cap).unwrap());
+    import_within(&padded[..], None, cap, Origin::Stream).unwrap();
+    padded.resize(usize::try_from(cap).unwrap() * 2, b' ');
+    import_within(&padded[..], None, cap, Origin::File).unwrap();
+    // At the cap, through `import_from`.
+    let past = chain(ImportFormat::Ncdu, 4097, "file");
+    assert!(matches!(
+        super::import_from(&past[..], None, Origin::Stream),
+        Err(CoreError::ImportInvalid(_))
+    ));
+    import(&past[..], None).unwrap();
+}
+
+/// A refusal for a limit of a gzipped file or a pipe (the cap, the
+/// entries, the depth) is told from every other, which a file not gzipped
+/// would not lift: its words say so, and `past_limits` reads them.
+#[test]
+fn p5_sec_17_a_refusal_for_a_limit_is_told_from_one_for_the_file() {
+    use super::past_limits;
+
+    let cap = 1 << 20;
+    let limit = usize::try_from(cap / ENTRY_BYTES).unwrap();
+    let mut padded = tree_of(ImportFormat::Ncdu, b"");
+    padded.resize(usize::try_from(cap).unwrap() + 1, b' ');
+    let limits = [
+        refused_capped(&gzip(&flat(ImportFormat::Ncdu, limit, 0)), cap),
+        refused_capped(&gzip(&chain(ImportFormat::Gpscan, 5, "file")), cap),
+        refused_capped(&gzip(&padded), cap),
+        refused_streamed(&flat(ImportFormat::Gdu, limit, 0), cap),
+        refused_streamed(&chain(ImportFormat::Ncdu, 5, "file"), cap),
+        refused_streamed(&padded, cap),
+    ];
+    for why in &limits {
+        assert!(past_limits(why), "{why}");
+    }
+    let mut long = br#"<File name=""#.to_vec();
+    long.resize(3 << 20, b'a');
+    long.extend_from_slice(br#"" size="1"/>"#);
+    let others = [
+        refused(b"no tree", None),
+        refused(
+            &tree_of(ImportFormat::Ncdu, br#",{"name":"x"},{"name":"x"}"#),
+            None,
+        ),
+        refused(
+            &gzip(&tree_of(ImportFormat::Ncdu, br#",{"name":"a/b"}"#)),
+            None,
+        ),
+        refused(&tree_of(ImportFormat::Gpscan, &long), None),
+        refused_streamed(&tree_of(ImportFormat::Gpscan, b"<Folder>"), cap),
+        refused_streamed(b"[1,2,{}", cap),
+    ];
+    for why in &others {
+        assert!(!past_limits(why), "{why}");
+    }
+}
+
+/// In a `.gpscan`, an element's name takes at most 256 bytes, whatever the
+/// file: the XML reader keeps the name of each element open, so 4,096
+/// elements passed over hold 1 MiB of names at most. A longer name is
+/// refused as its tag is read, opened or empty, passed over or not, where
+/// names of up to an event each had let a 1 MB gzip hold 1 GiB.
+#[test]
+fn p5_sec_17_a_gpscan_element_name_takes_at_most_256_bytes() {
+    let name = |len: usize| "n".repeat(len);
+    let within = |body: String| tree_of(ImportFormat::Gpscan, body.as_bytes());
+    let why = |len: usize| format!("an element's name takes {len} bytes, more than 256");
+    for len in [256, 257, 2_000_000] {
+        let n = name(len);
+        let cases = [
+            format!("<{n}></{n}>"),
+            format!("<{n}/>"),
+            format!(r#"<File name="x" size="1"><{n}></{n}></File>"#),
+            format!("<a><b><{n}/></b></a>"),
+        ];
+        for body in cases {
+            let file = within(body);
+            if len == 256 {
+                import(&file[..], None).unwrap();
+            } else {
+                assert_eq!(refused(&file, None), why(len));
+                assert_eq!(refused(&gzip(&file), None), why(len));
+            }
+        }
+    }
+    // Before the scan dump, as within it.
+    let before = format!(
+        "<{}/>{}",
+        name(300),
+        String::from_utf8(within(String::new())).unwrap()
+    );
+    assert_eq!(refused(before.as_bytes(), None), why(300));
+    // 4,096 elements passed over, each named 256 bytes, read; one more
+    // byte in the deepest's name is refused, gzipped or not.
+    let nested = |last: usize| {
+        let mut body = String::new();
+        for depth in 0..4096 {
+            let len = if depth == 4095 { last } else { 256 };
+            body.push('<');
+            body.push_str(&name(len));
+            body.push('>');
+        }
+        for depth in (0..4096).rev() {
+            let len = if depth == 4095 { last } else { 256 };
+            body.push_str("</");
+            body.push_str(&name(len));
+            body.push('>');
+        }
+        within(body)
+    };
+    import(&gzip(&nested(256))[..], None).unwrap();
+    assert_eq!(refused(&nested(257), None), why(257));
+    assert_eq!(refused(&gzip(&nested(257)), None), why(257));
+}
+
+/// An element's name with a prefix (`p:name`) is counted whole, prefix and
+/// all, as the XML reader keeps it: 256 bytes import and 257 are refused,
+/// whether the local name or the prefix makes them long, opened or empty,
+/// passed over or not, gzipped or not; a prefix of 2 MB to a name of one
+/// byte is refused as its tag is read.
+#[test]
+fn p5_sec_17_a_gpscan_element_name_with_a_prefix_takes_at_most_256_bytes() {
+    let within = |body: String| tree_of(ImportFormat::Gpscan, body.as_bytes());
+    let why = |len: usize| format!("an element's name takes {len} bytes, more than 256");
+    for len in [256, 257] {
+        let long_name = format!("p:{}", "n".repeat(len - 2));
+        let long_prefix = format!("{}:x", "p".repeat(len - 2));
+        for n in [long_name, long_prefix] {
+            assert_eq!(n.len(), len);
+            let cases = [
+                format!("<{n}></{n}>"),
+                format!("<{n}/>"),
+                format!(r#"<File name="x" size="1"><{n}></{n}></File>"#),
+                format!("<a><b><{n}/></b></a>"),
+            ];
+            for body in cases {
+                let file = within(body);
+                if len == 256 {
+                    import(&file[..], None).unwrap();
+                } else {
+                    assert_eq!(refused(&file, None), why(len), "{n}");
+                    assert_eq!(refused(&gzip(&file), None), why(len), "{n}");
+                }
+            }
+        }
+    }
+    let n = format!("{}:x", "p".repeat(2_000_000));
+    let file = within(format!("<a><{n}></{n}></a>"));
+    assert_eq!(refused(&file, None), why(2_000_002));
+    assert_eq!(refused(&gzip(&file), None), why(2_000_002));
 }

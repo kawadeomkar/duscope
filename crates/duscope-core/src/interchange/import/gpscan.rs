@@ -14,32 +14,70 @@
 // GrandPerspective is a name, not code.
 #![allow(clippy::doc_markdown)]
 
-use std::io::BufRead;
+use std::io::{self, BufRead, Read};
 
 use duscope_walk::Kind;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 
-use super::{Builder, ImportFormat, Imported, Item, invalid, read_error};
+use super::{Builder, ImportFormat, Imported, Item, SKIP_DEPTH_MAX, invalid, read_error};
 use crate::CoreError;
 
+/// The most bytes one event the XML reader reads may take: a tag with its
+/// attributes, a text between tags with the `<` that ends it, a comment:
+/// 2 MiB, far above the longest a `.gpscan` writes (a name of 1 KiB,
+/// escaped, and a few numbers and times), and room for a name of 1 MiB,
+/// which is then refused with its length as from the other formats. The
+/// reader holds each event whole as it reads it, so a longer one is
+/// refused as it is read, whatever the file.
+const EVENT_MAX: usize = 1 << 21;
+
+/// The longest name an element may take: 256 bytes, ten times the longest
+/// a `.gpscan` writes (`GrandPerspectiveScanDump`, 24). The XML reader
+/// keeps the name of every element open, to check its end tag against, so
+/// the elements passed over, at most [`SKIP_DEPTH_MAX`] deep, hold 1 MiB of
+/// names at most, where names of up to an event each had let them hold the
+/// file. A longer one is refused as its tag is read, before it is passed
+/// over, whatever the file.
+const ELEMENT_NAME_MAX: usize = 1 << 8;
+
 /// Reads the tree.
-pub(super) fn read(input: &mut dyn BufRead) -> Result<Imported, CoreError> {
-    let mut reader = Reader::from_reader(input);
+pub(super) fn read(input: &mut dyn BufRead, mut tree: Builder) -> Result<Imported, CoreError> {
+    let mut reader = Reader::from_reader(Metered {
+        inner: input,
+        left: EVENT_MAX,
+    });
     let mut buf = Vec::new();
-    let mut tree = Builder::new();
     let mut volume: Option<Vec<u8>> = None;
     let mut scanned_at = None;
+    // Inside the file's `GrandPerspectiveScanDump`, and past its `ScanInfo`:
+    // one of each, so that neither nests.
     let mut dump = false;
-    // Inside an element passed over, as deep as this.
+    let mut info = false;
+    // Inside an element passed over, as deep as this, at most
+    // [`SKIP_DEPTH_MAX`]: the XML reader keeps the name of each element
+    // open, of at most [`ELEMENT_NAME_MAX`] bytes.
     let mut skipping = 0usize;
     loop {
         buf.clear();
+        reader.get_mut().left = EVENT_MAX;
         let event = reader
             .read_event_into(&mut buf)
             .map_err(|e| xml_error(&e, reader.error_position()))?;
+        if let Event::Start(e) | Event::Empty(e) = &event {
+            let name = e.name();
+            if name.as_ref().len() > ELEMENT_NAME_MAX {
+                return Err(invalid(&format!(
+                    "an element's name takes {} bytes, more than {ELEMENT_NAME_MAX}",
+                    name.as_ref().len()
+                )));
+            }
+        }
         if skipping > 0 {
             match event {
+                Event::Start(_) if skipping == SKIP_DEPTH_MAX => {
+                    return Err(invalid("an element nests too deep"));
+                }
                 Event::Start(_) => skipping += 1,
                 Event::End(_) => skipping -= 1,
                 Event::Eof => return Err(invalid("the file ends inside an element")),
@@ -49,11 +87,16 @@ pub(super) fn read(input: &mut dyn BufRead) -> Result<Imported, CoreError> {
         }
         match event {
             Event::Start(e) => match e.name().as_ref() {
+                "GrandPerspectiveScanDump" if dump => {
+                    return Err(invalid("the file holds a second GrandPerspectiveScanDump"));
+                }
                 "GrandPerspectiveScanDump" => dump = true,
+                "ScanInfo" if info => return Err(invalid("the file holds a second ScanInfo")),
                 "ScanInfo" if dump => {
-                    let info = attributes(&e, &["volumePath", "scanTime"])?;
-                    volume.clone_from(&info[0]);
-                    scanned_at = info[1].as_deref().map(time).transpose()?;
+                    info = true;
+                    let [path, time_of_scan] = attributes(&e, &["volumePath", "scanTime"])?;
+                    volume = path;
+                    scanned_at = time_of_scan.as_deref().map(time).transpose()?;
                 }
                 "Folder" if dump => {
                     let item = folder(&e, &tree, volume.as_deref())?;
@@ -181,7 +224,62 @@ fn time(text: &[u8]) -> Result<i64, CoreError> {
 /// A quick-xml error: the file's, or the XML's.
 fn xml_error(error: &quick_xml::Error, at: u64) -> CoreError {
     match error {
+        quick_xml::Error::Io(e)
+            if e.get_ref()
+                .is_some_and(<dyn std::error::Error + Send + Sync>::is::<EventPassed>) =>
+        {
+            invalid(&format!(
+                "an element, or a text between elements, takes more than {EVENT_MAX} bytes"
+            ))
+        }
         quick_xml::Error::Io(e) => read_error(e),
         e => invalid(&format!("the XML is malformed at byte {at}: {e}")),
     }
 }
+
+/// The file, as the XML reader reads it: at most `left` bytes more, which
+/// the read loop sets to [`EVENT_MAX`] before each event, then a failure.
+struct Metered<'a> {
+    inner: &'a mut dyn BufRead,
+    left: usize,
+}
+
+impl Read for Metered<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = {
+            let buf = self.fill_buf()?;
+            let n = buf.len().min(out.len());
+            out[..n].copy_from_slice(&buf[..n]);
+            n
+        };
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for Metered<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.left == 0 {
+            return Err(io::Error::other(EventPassed));
+        }
+        let buf = self.inner.fill_buf()?;
+        Ok(&buf[..buf.len().min(self.left)])
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.left = self.left.saturating_sub(n);
+        self.inner.consume(n);
+    }
+}
+
+/// Past [`EVENT_MAX`] in one event.
+#[derive(Debug)]
+struct EventPassed;
+
+impl std::fmt::Display for EventPassed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an XML event past its limit")
+    }
+}
+
+impl std::error::Error for EventPassed {}
