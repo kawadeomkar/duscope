@@ -224,6 +224,18 @@ its own to the `bench-results` branch, where `compare.py` reads baselines. Resul
 means to keep (`thread-sweep-*.json`, `rescan-<platform>.json`, `results/1.0/`) have other names
 and are committed.
 
+On `bench-results` each file also carries the workflow run that measured it: the publish job
+names it `<date>-<platform>-<run id>.json` (and `<date>-<platform>-index-<run id>.json`, `-save-`,
+`-rescan-`, `-redraw-` beside it), so that a second run on one date adds its files beside the
+first's, and adds `github_run`, `{"id": <GITHUB_RUN_ID>, "url": <the run's page>}`, to each. It
+prints the commit of `bench-results` that holds them. A gate line that reads a nightly cites
+that commit and the file's name, `bench-results@<commit>:<file>`, which no later run can
+change. The job then compares each harness result with the four weeks before it on the branch
+(`compare.py CURRENT . --tree all --window-days 28 --annotate warning`, [Reading
+results](#reading-results)) and prints each gate line of the index and redraw files that fails
+as a warning on the run. Neither fails the job: a gate failing is no failure of the run, and
+the warning is where it shows.
+
 Every field is always present; a field that does not apply is `null`. Times are seconds.
 
 | Field | Type | Meaning |
@@ -299,6 +311,18 @@ Within a file, `subject_ratio_p50` is the fairer comparison than the ratio of tw
 each of its ratios comes from runs a moment apart. The phase gates are judged on the nightly
 runners' cold and warm p50s, never on shared CI runners.
 
+`compare.py CURRENT BASELINE...` holds a result to the median of the newest `--last` (5) results
+of its kind before it from the same machine and trees, each p50 and each ratio within
+`--tolerance` (15%). A rolling median follows a slow slowdown: four steps of 14% pass one by one
+and add up to 69%. So when more than `--last` results are baselines, each figure is also held to
+the median of the oldest `--last` of them, within `--drift-tolerance` (30%): in that example the
+third step is caught. `--window-days N` takes the results of the N days before CURRENT alone,
+which sets how old the oldest are; the nightly passes 28, so that an intended slowdown warns for
+four weeks at most. Only results of CURRENT's `kind` count (a harness result has none), since the
+index, main path and rescan files on `bench-results` time duscope on the same trees too. `--tree
+all` compares every tree CURRENT measured; `--annotate warning` makes a regression a warning
+annotation in GitHub Actions rather than an error.
+
 ## Attribute costs on macOS
 
 `gab_bench.c` measures what each `getattrlistbulk` attribute set costs per entry, apart from
@@ -344,10 +368,21 @@ and `default` is null. `--trees-dir`, `--cold-trees-dir` and `--cold-cmd` mean w
 `run`, so bench-macos sweeps the trees its harness reads: warm on the internal disk, cold on the
 disk image ([Cold runs](#cold-runs)).
 
-The default is set by a fixed rule (P1-BENCH-01): among the warm T1 rows, the smallest thread
+The counts run in rounds: each round runs every count once in one hyperfine invocation, the order
+turned around every other round, so that a machine that drifts during the sweep slows every count
+alike rather than the ones measured last (`harness.order` in the file). The run prints each
+count's margin over the best on warm T1 and T2 (`16 threads: +5.8% on T1, +4.0% on T2`).
+
+The default is set by a fixed rule. P1-BENCH-01's: among the warm T1 rows, the smallest thread
 count whose p50 is within 5% of the best p50, rounded to the nearest of 4, 8, 16 and 32, ties to
-the smaller. The bench runners run the sweep on a dispatch of `nightly-bench.yml` with `sweep`
-ticked (and `macos` for bench-macos while it is paused), in place of the harness (so the day's nightly result stays as it was), which leaves each
+the smaller. macOS's file records Gate 5's instead (plan/SPEC.md, Gate 5 → 1.0): 16, the count
+the provider runs, stays unless the sweep has it more than 5% slower than the best count on warm
+T1 or on warm T2; then the default is the smallest count within 5% of the best on both trees, not
+rounded. The file's `rule` names the one it holds (`P1-BENCH-01` or `gate 5`). The committed
+macOS sweep (2026-10-27) has 16 at +5.8% on T1 and +4.0% on T2, so Gate 5's rule answers 20
+(+1.3% and +2.4%); the file still records 16, P1-BENCH-01's answer when it was made, which the
+next macOS sweep replaces. The bench runners run the sweep on a dispatch of `nightly-bench.yml` with `sweep`
+ticked (and `macos` for bench-macos while it is paused), in place of the harness (so the dispatch publishes no result file), which leaves each
 runner's file as a `thread-sweep-<platform>` artifact. A full dispatch (three trees, warm and
 cold, a cache drop before every cold run) may not fit the job's 300 minutes on bench-linux:
 dispatch one tree at a time with `trees`, T1 first, since the rule reads only its warm rows.
@@ -692,10 +727,17 @@ It runs three parts, in this order, and writes `results/1.0/<platform>.json` (`-
   ([sharkdp/diskus#38](https://github.com/sharkdp/diskus/issues/38)), and the `run` part has it
   already (P5-BENCH-04, DEV-213). The part holds `threads`, `default_threads`, `modes`, the
   diskus `version`, and `run`, the harness's file, or null with the `reason`.
+- **`pick`**: the candidates of each target that chooses, timed alone on each tree in `--runs`
+  rounds of their own, every candidate once a round, the order turned around every other round:
+  diskus at its default and at `-j` the CPUs and twice them, in the modes a diskus target binds,
+  and pdu and fdu warm on Linux. The judge takes the fastest by these p50s and reads its ratio
+  from `run` or `diskus`, rounds the choice did not see. The part holds `threads`, `modes`,
+  `runs`, `tools` (each candidate's status), `results` (rows as in `run`, without a pair) and the
+  `reason` when it timed nothing.
 
 The file holds the usual header (`host`, `harness.commit`, the duscope `version`), `run`, `index`,
-`rescan` and `diskus` (each null when the part could not run), and `failures`, what could not be
-measured.
+`rescan`, `diskus` and `pick` (each null when the part could not run), and `failures`, what could
+not be measured.
 The command ends by judging its own platform's targets on stderr, and exits 1 when something
 could not be measured, never because a target was missed.
 
@@ -709,22 +751,39 @@ state them:
 
 | Goal | Target | Read from | Source |
 | --- | --- | --- | --- |
-| 1 | Linux warm p50 ≤ 1.2× diskus, on T1–T3 | diskus at its best: the largest of its `subject_ratio_p50` at its default (`run`) and at `-j` the CPUs and twice them (`diskus`) | goal 1; target (1); Gate 1 → 2; DEV-213 |
-| 1 | Linux warm p50 ≤ 1.15× the faster of pdu and fdu | the larger of the two ratios | goal 1; target (1); Gate 1 → 2 |
+| 1 | Linux warm p50 ≤ 1.2× diskus, on T1–T3 | diskus at its best: its `subject_ratio_p50` at the count of its default (`run`) and `-j` the CPUs and twice them (`diskus`) that `pick` timed fastest | goal 1; target (1); Gate 1 → 2; DEV-213 |
+| 1 | Linux warm p50 ≤ 1.15× the faster of pdu and fdu | the ratio of the one `pick` timed faster | goal 1; target (1); Gate 1 → 2 |
 | 1 | Linux cold p50 ≤ 1.15× diskus | diskus's cold ratio at its best | goal 1; target (1); Gate 1 → 2; DEV-213 |
 | 1 | macOS warm p50 ≤ 1.0× diskus, ≤ 1.2× dua, ≤ 1.3× dumac | each one's warm ratio, diskus's at its best | goal 1; target (2); deferred from Gate 1 → 2 (DEV-52) |
 | 1 | macOS cold p50 ≤ 1.2× dua | dua's cold ratio | goal 1; target (2); deferred from Gate 1 → 2 (DEV-52) |
 | 2 | Linux warm index write ≤ 2.75 µs per entry, on T2 | `index`: `write_us_per_entry_warm_p50` | goal 2; target (3); DEV-107; Gate 2 → 3 |
 
 The ratio is the harness's paired one (`subject_ratio_p50`, [Reading results](#reading-results)):
-the median over the pair's rounds of duscope's time over the competitor's. A competitor that was
-not measured leaves its line `not measured` with the tool's reason; for the faster of pdu and fdu
-the one measured is judged, and the line says the other was not. A diskus target takes the
-fastest diskus of the three the file measured and says which (`diskus at -j 20, the fastest of
-its default, -j 10 and -j 20`); a file without the `diskus` part is judged at diskus's default,
-and the line says so. The judge also says when a file
-was not measured as the targets name it: a scaled run, Linux trees off ext4, macOS trees off APFS
-or a Mac off Apple silicon. Goal 2's other half, that the write starts only after the treemap or
+the median over the pair's rounds of duscope's time over the competitor's. A target is met only
+on everything it names: a competitor that was not measured leaves its line `not measured` with
+the tool's reason, and so does either of pdu and fdu, or diskus at any of its three counts. Where
+a target chooses (the faster of pdu and fdu, diskus at its best), the `pick` part chooses, on
+rounds of its own, and the line says what (`against fdu, the faster`; `diskus at -j 20, the
+fastest of its default, -j 10 and -j 20`): taking the largest of the ratios instead would read
+each ratio's noise as the choice, high every time. A file whose run failed somewhere
+(`failures`) or was not measured as the targets name it (a scaled run, Linux trees off ext4,
+macOS trees off APFS or a Mac off Apple silicon) meets no target, and the judge says why.
+
+Linux's goal 1 is judged on the nightlies (plan/SPEC.md, Gate 5 → 1.0): with a directory
+`nightlies/` beside the files (`results/1.0/nightlies/`: a checkout of `bench-results`, or a copy
+of its files), each Linux goal-1 target is the median of the quiet Linux nightlies of the 14 days
+before the acceptance run, of its machine and its trees at full scale, against the competitor the
+acceptance file's `pick` chose. The line gives the range, the nights over the limit and the run's
+own figure beside it: one night over is reported, not a miss. A night is quiet when each
+competitor no Linux target names (du, dua, dust, gdu and ncdu) ran its warm scan of every tree
+within 15% of its second-fastest night in the window (the second, so that one unusually fast
+night moves no bound), a rule that reads neither duscope nor the tools the targets hold it to. In
+every 14-day window of bench-linux's nights from 2026-11-17 to 12-22, no night's slowest such
+scan fell between 13.2% and 20.9% over that bound. Fewer than three quiet nights judge
+nothing, and so does a `pick` that chose diskus at a count the nightlies do not time (they run its
+default alone). The judge lists every nightly it read, quiet or noisy, by its file name and run,
+and the commit when the directory is a checkout of `bench-results`: what Gate 5's line cites.
+Goal 2's other half, that the write starts only after the treemap or
 JSON is out, is no number: `p2_idx_02_the_write_starts_after_the_output` holds it on every
 platform. The write's share of a cold scan is printed and holds no target (DEV-108). A missed
 target is a Deviation entry's to explain, not the judge's.
@@ -798,8 +857,11 @@ rule, and `nfs.py judge FILE` prints the answer from a file's counts.
 
 The decision gate **stats on network filesystems** has a fixed rule: a directory's stats move to
 the worker that listed it, for the network class, when the scan issues more than one GETATTR per
-ten entries where `du` issues none. `nfs.py` reads "none" as at most one per thousand entries,
-which leaves the mount's own few calls out. The fix, if the rule calls for it, is a row of its own.
+ten entries more than `du` does. `du` stats every entry too, so on a mount whose listings carry
+the attributes it issues GETATTRs of its own (0.22 per entry in the committed run), and a rule
+that asked for none from it, as the gate's first wording did, could never answer "changed". The
+fix, if the rule calls for it, is a row of its own. Only NFSv4.2 was measured in full; the one
+round under `--vers 3` below is no measurement the rule reads.
 
 The committed run (2026-11-23, NFSv4.2 between two VMs on one Proxmox host) answers **kept**. Every
 command issued one READDIR and one GETATTR per directory (25,001 each, 0.2 per entry), and no
