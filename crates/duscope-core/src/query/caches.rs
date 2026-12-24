@@ -198,8 +198,10 @@ pub struct CacheRows {
     root_total: u64,
     /// The size rows are shown by.
     size: SizeKind,
-    /// The rows' paths, in order ([`listed_paths`]).
-    paths: Vec<(Vec<u8>, Within)>,
+    /// The rows' paths, in order ([`listed_paths`]), each taken out by the
+    /// row built from it, so that the rows written do not hold a second
+    /// copy of the paths: a row built again spells its path anew.
+    paths: RefCell<Vec<(Vec<u8>, Within)>>,
 }
 
 /// Where the path of a listed cache's project is.
@@ -258,14 +260,22 @@ impl CacheRows {
         let f = &self.caches[at];
         let node = view.node(f.id);
         let (name, name_raw) = name_fields(&view.name(f.id));
-        let (path_bytes, project) = match self.paths.get(at) {
+        // A path spelled whole is never empty: an empty one was taken out
+        // by this row, built before.
+        let listed = self
+            .paths
+            .borrow_mut()
+            .get_mut(at)
+            .filter(|(path, _)| !path.is_empty())
+            .map(|(path, within)| (std::mem::take(path), std::mem::replace(within, Within::Not)));
+        let (path_bytes, project) = match listed {
             Some((path, within)) => {
                 let project = match within {
-                    Within::Prefix(len) => path.get(..*len).map(<[u8]>::to_vec),
-                    Within::Apart(project) => Some(project.clone()),
+                    Within::Prefix(len) => path.get(..len).map(<[u8]>::to_vec),
+                    Within::Apart(project) => Some(project),
                     Within::Not => f.project.map(|p| p.path(view)),
                 };
-                (path.clone(), project)
+                (path, project)
             }
             None => (spelled(view, f.id), f.project.map(|p| p.path(view))),
         };
@@ -349,7 +359,7 @@ pub fn cache_rows(view: &(impl TreeView + ?Sized), q: &CachesQuery<'_>) -> Cache
         caches,
         root_total,
         size: q.size,
-        paths,
+        paths: RefCell::new(paths),
     }
 }
 

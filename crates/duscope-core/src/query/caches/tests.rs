@@ -1740,3 +1740,37 @@ fn p5_sec_19_caches_spell_the_paths_they_list_in_the_scans_order() {
         }
     }
 }
+
+/// P5-SEC-19: a `caches` row takes its path out of those the rows hold,
+/// and does not copy it, so that the rows built while they are written
+/// hold each path listed once; a row built again spells its path anew, and
+/// is the same.
+#[test]
+fn p5_sec_19_cache_rows_take_their_paths_out() {
+    let vendored = Caches::vendored();
+    let mut tree = MemProvider::new("/r");
+    tree.file("app/package.json", 0)
+        .file("app/node_modules/x", 2 * 4096)
+        .file("lib/package.json", 0)
+        .file("lib/node_modules/y", 4096);
+    let (arena, rollup) = scan(&tree);
+    let view = ArenaView::new(&arena, &rollup, tree.root_path().to_owned());
+    let rows = super::cache_rows(&view, &query(&vendored, &nothing_above));
+    assert_eq!(rows.len(), 2);
+    let built: Vec<_> = (0..rows.len()).map(|at| rows.row(&view, at)).collect();
+    let listed: Vec<(&str, Option<&str>)> = built
+        .iter()
+        .map(|e| (e.path.as_str(), e.project_root.as_deref()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("/r/app/node_modules", Some("/r/app")),
+            ("/r/lib/node_modules", Some("/r/lib"))
+        ]
+    );
+    let held: Vec<usize> = rows.paths.borrow().iter().map(|(p, _)| p.len()).collect();
+    assert_eq!(held, [0, 0], "the rows' paths were copied, not taken");
+    let again: Vec<_> = (0..rows.len()).map(|at| rows.row(&view, at)).collect();
+    assert_eq!(again, built);
+}
