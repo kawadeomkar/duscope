@@ -249,5 +249,83 @@ class Compare(unittest.TestCase):
         self.assertIn("::notice title=bench-regression::T1 warm du: no baseline", out)
 
 
+class Drift(unittest.TestCase):
+    """P5-BENCH-09: a slowdown in steps each within the tolerance of the
+    rolling baseline is caught against the oldest results, only results of
+    the current file's kind are baselines, and the nightly's publish job
+    compares every tree with warnings."""
+
+    setUp = Compare.setUp
+    write = Compare.write
+    run_compare = Compare.run_compare
+
+    def night(self, day: int, warm: float, **kwargs) -> dict:
+        return result({"warm": warm}, started_at=f"2026-11-{day:02d}T10:00:00Z", **kwargs)
+
+    def test_p5_bench_09_a_slow_creep_is_caught_against_the_oldest_results(self):
+        # Five nights at 1.0, then three steps of 14%, five nights each; the
+        # fourth step's first night is within 15% of the median of the five
+        # before it, and 68.9% slower than the first five.
+        values = [1.0] * 5 + [1.14 ** step for step in range(1, 4) for _ in range(5)]
+        base = [self.write(self.night(1 + i, v)) for i, v in enumerate(values)]
+        current = self.write(self.night(21, 1.14 ** 4))
+        code, out = self.run_compare([current, *base])
+        self.assertEqual(code, 1, out)
+        self.assertIn("over 5 results (+14.0%)", out)
+        self.assertIn("against the oldest 5, a median of 1.000 s (+68.9%): drift beyond 30%", out)
+        # Two steps of 14% are +30.0%, within the drift tolerance.
+        code, out = self.run_compare([self.write(self.night(11, 1.14 ** 2)), *base[:10]])
+        self.assertEqual(code, 0, out)
+        self.assertIn("against the oldest 5, a median of 1.000 s (+30.0%): ok", out)
+        # --drift-tolerance sets the bound; --window-days takes the days
+        # before the current result alone, which moves the oldest results.
+        code, out = self.run_compare([current, *base, "--drift-tolerance", "0.7"])
+        self.assertEqual(code, 0, out)
+        code, out = self.run_compare([current, *base, "--window-days", "5"])
+        self.assertEqual(code, 0, out)
+        self.assertIn("over 5 results (+14.0%): ok", out)
+        self.assertNotIn("oldest", out)
+        # A ratio drifts the same way.
+        ratios = [0.5] * 5 + [0.5 * 1.14 ** step for step in range(1, 4) for _ in range(5)]
+        base = [self.write(self.night(1 + i, 1.0, ratios={"warm/diskus": r})) for i, r in enumerate(ratios)]
+        current = self.write(self.night(21, 1.0, ratios={"warm/diskus": 0.5 * 1.14 ** 4}))
+        code, out = self.run_compare([current, *base])
+        self.assertEqual(code, 1, out)
+        self.assertIn("T1 warm du/diskus: ratio 0.844 against a median of 0.741 over 5 results (+14.0%)", out)
+        self.assertIn("against the oldest 5, a median of 0.500 (+68.9%): drift beyond 30%", out)
+        self.assertIn("T1 warm du: p50 1.000 s against a median of 1.000 s over 5 results (+0.0%), "
+                      "against the oldest 5, a median of 1.000 s (+0.0%): ok", out)
+
+    def test_p5_bench_09_only_results_of_the_same_kind_are_baselines(self):
+        # A bench-results checkout holds the index, save and rescan files
+        # beside the harness's; their rows name duscope on T1 warm too.
+        base = [self.write(self.night(1 + i, 1.0)) for i in range(5)]
+        for i in range(5):
+            other = self.night(10 + i, 0.2)
+            other["kind"] = "save"
+            self.write(other)
+        current = self.write(self.night(20, 1.0))
+        code, out = self.run_compare([current, self.dir.name])
+        self.assertEqual(code, 0, out)
+        self.assertIn("median of 1.000 s over 5 results (+0.0%): ok", out)
+        self.assertEqual(len(base), 5)
+
+    def test_p5_bench_09_every_tree_with_warnings_for_the_nightly(self):
+        trees_ = []
+        for tree, now in (("T1", 1.0), ("T2", 2.0)):
+            trees_.append((tree, [self.write(result({"warm": 1.0}, tree=tree, digest=f"d{tree}",
+                                                   started_at=f"2026-11-0{1 + i}T10:00:00Z")) for i in range(5)]))
+        current = result({"warm": 1.0}, tree="T1", digest="dT1", started_at="2026-11-09T10:00:00Z")
+        current["trees"].append({"name": "T2", "digest": "dT2"})
+        current["results"].append({"tree": "T2", "mode": "warm", "tool": "du", "p50_s": 2.0})
+        path = self.write(current)
+        code, out = self.run_compare([path, *trees_[0][1], *trees_[1][1], "--tree", "all", "--annotate", "warning"],
+                                     github=True)
+        self.assertEqual(code, 1, out)
+        self.assertIn("T1 warm du: p50 1.000 s against a median of 1.000 s over 5 results (+0.0%): ok", out)
+        self.assertIn("::warning title=bench-regression::T2 warm du: p50 2.000 s", out)
+        self.assertNotIn("::error", out)
+
+
 if __name__ == "__main__":
     unittest.main()
