@@ -62,7 +62,7 @@ impl What {
     }
 }
 
-/// A change found, before it is spelled as a row: 48 bytes, held for
+/// A change found, before it is spelled as a row: 40 bytes, held for
 /// each change ranked among the first `--limit` so far, or for every one
 /// with no limit.
 #[derive(Debug, Clone)]
@@ -77,8 +77,11 @@ struct Change {
     old_bytes: u64,
     /// Its bytes in the new scan; 0 for `removed`, which has none.
     new_bytes: u64,
-    /// The entries an added or removed directory holds, it included.
-    collapsed: Option<u64>,
+    /// Whether it is a directory added or removed, which `entries`
+    /// counts: a flag, not an `Option`, so that a change takes 40 bytes.
+    whole_dir: bool,
+    /// The entries such a directory holds, it included; 0 for any other.
+    entries: u64,
 }
 
 impl Change {
@@ -156,7 +159,7 @@ impl DiffRows {
             old_bytes: c.before(),
             new_bytes: c.after(),
             delta_bytes: i64::try_from(c.delta()).unwrap_or(i64::MAX),
-            collapsed_count: c.collapsed,
+            collapsed_count: c.whole_dir.then_some(c.entries),
             path_raw,
         }
     }
@@ -458,7 +461,8 @@ impl Found {
                 under,
                 old_bytes: bytes,
                 new_bytes: 0,
-                collapsed: node.is_dir().then(|| entries(&node)),
+                whole_dir: node.is_dir(),
+                entries: if node.is_dir() { entries(&node) } else { 0 },
             };
             self.push(removed);
         }
@@ -477,7 +481,8 @@ impl Found {
                 under: 0,
                 old_bytes: 0,
                 new_bytes: bytes,
-                collapsed: node.is_dir().then(|| entries(&node)),
+                whole_dir: node.is_dir(),
+                entries: if node.is_dir() { entries(&node) } else { 0 },
             };
             self.push(added);
         }
@@ -511,7 +516,8 @@ impl Found {
                 under: 0,
                 old_bytes,
                 new_bytes,
-                collapsed: None,
+                whole_dir: false,
+                entries: 0,
             };
             self.push(changed);
         }
@@ -531,7 +537,8 @@ impl Found {
                 under: 0,
                 old_bytes,
                 new_bytes,
-                collapsed: None,
+                whole_dir: false,
+                entries: 0,
             };
             self.push(resized);
         }
