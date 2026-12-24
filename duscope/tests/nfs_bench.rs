@@ -177,3 +177,38 @@ fn p5_bench_07_the_committed_result_follows_the_rule() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// P5-BENCH-09: the gate holds the scan's GETATTRs to du's: `du` stats every
+/// entry, so on a mount whose listings carry the attributes it too issues
+/// some (0.22 per entry in the committed run), and a rule that needs du at
+/// none could never answer "changed".
+#[test]
+fn p5_bench_09_the_nfs_gate_holds_the_scan_to_du() {
+    let env = TestEnv::new();
+    // The committed run's counts: the scan issues fewer than du.
+    let (out, decision) = judge(&env, &result(25_001, 27_566, "kept"));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(decision["answer"], "kept");
+    // A scan at 0.48 per entry where du is at 0.001: changed, which the
+    // old rule answered "kept" because du was above one per thousand.
+    let (_, decision) = judge(&env, &result(60_000, 126, "changed"));
+    assert_eq!(decision["answer"], "changed");
+    // More than one per ten entries above du's own: changed; exactly one per
+    // ten above it: kept.
+    let (_, decision) = judge(&env, &result(40_067, 27_566, "changed"));
+    assert_eq!(decision["answer"], "changed");
+    let (_, decision) = judge(&env, &result(40_066, 27_566, "kept"));
+    assert_eq!(decision["answer"], "kept");
+    assert_eq!(decision["scan_above_du_by"], 0.1);
+    assert!(
+        decision["rule"]
+            .as_str()
+            .unwrap()
+            .contains("more than du does"),
+        "{decision}"
+    );
+}
