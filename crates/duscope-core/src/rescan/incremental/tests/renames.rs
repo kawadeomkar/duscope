@@ -13,12 +13,12 @@ use std::time::Duration;
 
 use duscope_testkit::TestEnv;
 use duscope_walk::fsevents::Replay;
-use duscope_walk::{Attrs, FsEventsError, FsEventsMark, provider};
+use duscope_walk::{Attrs, FsEventsError, FsEventsMark, WalkOptions, provider};
 
 use super::super::{FsEvents, path_moved};
 use super::{
     Answer, Checks, Fallback, History, Index, MAX_AGE_NS, Stop, assert_same, file, full, merge,
-    meta, opts, plan, reporting, script, settled_ns, write,
+    meta, opts, plan, reporting, scan_mark, script, settled_ns, write,
 };
 use crate::arena::Arena;
 use crate::rescan::{Baseline, ScanOptions, option_files};
@@ -94,20 +94,35 @@ fn rescanned_at(
     history: &dyn History,
     now_ns: i64,
 ) -> Result<(Index, u64), Stop> {
+    rescanned_by(&opts(), parent, root, dir, history, now_ns, || {})
+}
+
+/// [`rescanned_at`] with the walk's options `walk`, and `between` run after
+/// the plan, its replays done, and before the merge's walk.
+fn rescanned_by(
+    walk: &WalkOptions,
+    parent: &Index,
+    root: &Path,
+    dir: &Path,
+    history: &dyn History,
+    now_ns: i64,
+    between: impl FnOnce(),
+) -> Result<(Index, u64), Stop> {
     let checks = Checks {
         now_ns,
         max_age_ns: MAX_AGE_NS,
         tool_version: "0.0.0",
         costs: None,
     };
-    let native = provider(&opts()).unwrap();
+    let native = provider(walk).unwrap();
     let planned = plan(parent, &checks, history, &*native)?;
+    between();
     let mut arena = Arena::new(Attrs::Basic);
     let merged = merge(
         &planned,
         parent,
         root,
-        &opts(),
+        walk,
         &*native,
         history,
         &mut |event| arena.push(event).unwrap(),
@@ -323,6 +338,94 @@ fn p5_core_20_a_directory_whose_ctime_stayed_is_not_read_whole() {
     // The root, its three subdirectories, and pad/p001: pad's other 59 and
     // everything below D and keep are taken from the saved scan.
     assert_eq!(read, 5);
+}
+
+/// A history that reports `dirs` changed from whatever mark it is asked
+/// from: a rescan's own volumes carry its event id, which [`super::Script`]
+/// does not take.
+struct Since(&'static [&'static str]);
+
+impl History for Since {
+    fn now(&self) -> Option<u64> {
+        Some(300)
+    }
+
+    fn replay(
+        &self,
+        _dev: u64,
+        _mark: &FsEventsMark,
+        under: &Path,
+        _limit: Duration,
+    ) -> Result<Replay, FsEventsError> {
+        Ok(reporting(under, self.0))
+    }
+
+    fn mark(&self, _dev: u64, now: u64) -> Option<FsEventsMark> {
+        Some(FsEventsMark {
+            event_id: now,
+            ..scan_mark()
+        })
+    }
+
+    fn reusable(&self, _fs_type: &str) -> bool {
+        true
+    }
+}
+
+/// A directory renamed away and back after a rescan's replay, before its
+/// walk, a file two levels below it grown meanwhile, while its parent is
+/// read on the way down to a sibling the history reports: the rescan, whose
+/// history holds none of it, and the next one, whose history holds the
+/// renames and the growth under the other name, each equal a full scan.
+#[test]
+fn p5_core_20_a_directory_renamed_away_and_back_after_the_replay_is_read_whole() {
+    let env = TestEnv::new();
+    let base = fs::canonicalize(env.tmp_dir()).unwrap();
+    let root = base.join("tree");
+    for k in 0..60 {
+        file(&root.join(format!("keep/k{k}/f.txt")), 100);
+    }
+    file(&root.join("a/x/deep/deeper/f.bin"), 1000);
+    file(&root.join("a/w/g.txt"), 10);
+    let started = settled_ns();
+    let (saved, _) = full(&root, &base.join("saved"), "saved", started, "{}");
+    file(&root.join("a/w/g2.txt"), 10);
+    // The ctimes are nanoseconds, but a rename in the same tick as the
+    // tree's making would leave one alone.
+    std::thread::sleep(Duration::from_millis(20));
+    let renamed = || {
+        fs::rename(root.join("a/x"), root.join("a/y")).unwrap();
+        let mut grown = fs::OpenOptions::new()
+            .append(true)
+            .open(root.join("a/y/deep/deeper/f.bin"))
+            .unwrap();
+        std::io::Write::write_all(&mut grown, &vec![7u8; 1 << 20]).unwrap();
+        grown.sync_all().unwrap();
+        fs::rename(root.join("a/y"), root.join("a/x")).unwrap();
+    };
+    let hour = 3_600_000_000_000;
+    let (first, _) = rescanned_by(
+        &opts(),
+        &saved,
+        &root,
+        &base.join("first"),
+        &Since(&["a/w"]),
+        started + hour,
+        renamed,
+    )
+    .unwrap();
+    let (fresh, _) = full(&root, &base.join("fresh"), "fresh", started, "{}");
+    assert_same(&first, &fresh);
+    let history = Since(&["a", "a/y", "a/y/deep", "a/y/deep/deeper"]);
+    let (next, _) = rescanned_at(
+        &first,
+        &root,
+        &base.join("next"),
+        &history,
+        started + 2 * hour,
+    )
+    .unwrap();
+    assert_same(&next, &fresh);
 }
 
 #[test]

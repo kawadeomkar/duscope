@@ -125,7 +125,8 @@ its saved times until the mapping goes, and one with a hole punched in it
 and nothing else written keeps its saved allocated size.
 A directory renamed away and back leaves no record of what changed in it
 meanwhile, so a rescan reads whole each directory whose status\-change time
-moved below one the history reports; and, by the status\-change times a
+moved below one the history reports, or where the history reports neither
+its entries nor its parent's; and, by the status\-change times a
 scan records of the root and of each directory above it, the whole tree
 where two of them next to each other both changed, as a project directory
 and the home directory that holds it often do.

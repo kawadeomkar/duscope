@@ -1753,8 +1753,15 @@ impl Plan {
         // other path: its parent's entries changed, and its ctime moved. Its
         // own entries changed, or its attributes, move its ctime too, which
         // its times alone cannot tell from a rename: either way, where its
-        // parent's entries changed, it is read whole.
-        if entry.ctime_ns != saved.ctime && self.changes.changed.contains(&parent_rel) {
+        // parent's entries changed, it is read whole. So is one whose ctime
+        // moved where the history reports neither its parent's entries nor
+        // its own: renamed away and back after the replay, while its parent
+        // is read for another reason, it would be saved with its new ctime,
+        // and the next rescan, whose history holds the rename, would find
+        // that ctime unmoved.
+        if entry.ctime_ns != saved.ctime
+            && (self.changes.changed.contains(&parent_rel) || !self.changes.changed.contains(&rel))
+        {
             return Decision::Read(None);
         }
         if self.changes.reads(&parent_rel, &rel, saved.id) || !self.saved.entered(saved) {

@@ -177,7 +177,10 @@ FSEvents reports the directories whose entries changed. A directory renamed
 away and back between two scans leaves no record of what changed inside it while
 it was away, and a rename moves none of its times but its status-change time.
 So an incremental rescan reads whole each directory whose status-change time
-moved below a directory whose entries the history reports. The history of the
+moved below a directory whose entries the history reports, and each one it
+reaches on the way to another change whose status-change time moved where the
+history reports neither its entries nor its parent's: renamed away and back
+after the rescan read the history. The history of the
 startup disk's volumes may hold nothing above the root, so a scan also records
 the status-change times of the root and of each directory above it up to its
 volume's root: where two of them next to each other both moved, one may have
