@@ -183,6 +183,63 @@ pub(crate) fn cachedir_tag(_dir: &std::path::Path) -> bool {
     false
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use posix::output::{nobody_reads, open_to_write_no_wait, write_waiting};
+
+/// `path` opened to be written, neither made nor emptied: an open that may
+/// wait, on this platform.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn open_to_write_no_wait(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().write(true).open(path)
+}
+
+/// Whether `e` says a FIFO nobody reads: never, as the open waits here.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn nobody_reads(_e: &std::io::Error) -> bool {
+    false
+}
+
+/// Whether the character device numbered `rdev` is one of `/dev/rdiskN`,
+/// names only the kernel or root makes: an lstat of each, so no disk is
+/// opened. A block device's number says nothing: one that is no disk can
+/// have a terminal's (an APFS image's `/dev/apfs-raw-device.2.0` has that of
+/// `/dev/tty`).
+#[cfg(target_os = "macos")]
+pub(crate) fn raw_disk(rdev: u64) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    for entry in std::fs::read_dir("/dev")? {
+        let entry = entry?;
+        if entry.file_name().as_encoded_bytes().starts_with(b"rdisk")
+            && std::fs::symlink_metadata(entry.path()).is_ok_and(|at| at.rdev() == rdev)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the character device numbered `rdev` is a raw disk, by its
+/// major ([`linux::raw_disk`]): nothing is listed or opened.
+#[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_wraps)] // an error where the platform lists `/dev`
+pub(crate) fn raw_disk(rdev: u64) -> std::io::Result<bool> {
+    Ok(linux::raw_disk(rdev))
+}
+
+/// Whether the character device numbered `rdev` is a raw disk: none is
+/// known on this platform, for which no rule is built.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[allow(clippy::unnecessary_wraps)] // an error where the platform lists `/dev`
+pub(crate) fn raw_disk(_rdev: u64) -> std::io::Result<bool> {
+    Ok(false)
+}
+
+/// Writes `buf` through `file`: a plain write, as the open waits here.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn write_waiting(mut file: &std::fs::File, buf: &[u8]) -> std::io::Result<usize> {
+    std::io::Write::write(&mut file, buf)
+}
+
 /// The regular file at `path`, at most `cap` bytes.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn read_regular(

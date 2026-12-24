@@ -389,10 +389,19 @@ open_regular: .metadata(), File::open
   The other platforms' open of a saved scan's file (posix/data.rs open_regular
   on Linux and macOS): opened to read, its type checked through the descriptor.
   Reads no contents.
+open_to_write_no_wait: OpenOptions::new
+  The binary's -o file (out/file.rs opened), on a system other than Linux and
+  macOS, where no open is made without waiting: an ordinary open to write,
+  neither O_CREAT nor O_TRUNC, whose descriptor decides what is written, as on
+  Linux and macOS.
 other_device: fs::metadata
   The directory above an item clean plans from a shell (a person's item): a
   stat for its device. For an MCP tool call the plan reads that device through
   the directory's descriptor (CheckedDir::mount_point), nothing by path.
+raw_disk: fs::read_dir, fs::symlink_metadata
+  The -o file, when its open reached a character device (macOS): the names in
+  /dev, where only the kernel or root makes them, and an lstat of each raw
+  disk's, rdiskN, for the number the open's fstat gave. Opens no device.
 
 ## crates/duscope-walk/src/platform/posix/data.rs
 
@@ -464,6 +473,16 @@ writable: libc::access
   move can be made. Follows links, as a move by path does; it decides only whether to
   try, and the move still checks the entry itself (trash.rs, unlink.rs).
   Nothing read or changed.
+
+## crates/duscope-walk/src/platform/posix/output.rs
+
+open_to_write_no_wait: OpenOptions::new
+  The binary's -o file (out/file.rs opened): opened O_WRONLY|O_NONBLOCK|
+  O_NOCTTY, neither O_CREAT nor O_TRUNC, so a FIFO nobody reads fails ENXIO
+  at once instead of holding the run before its descriptor is checked; the
+  caller decides from the descriptor's fstat and writes through it with
+  write_waiting, which waits for room with select where a write would wait
+  and changes no flag of the open.
 
 ## crates/duscope-walk/src/platform/posix/stamp.rs
 
@@ -550,11 +569,60 @@ write_skill: File::create_new, fs::create_dir, fs::create_dir_all, fs::remove_fi
 log: .metadata()
   Not a filesystem call: log::Record::metadata.
 
-## duscope/src/out/mod.rs
+## duscope/src/out/file.rs
 
-sink: File::create
-  The -o file a person names (no MCP tool takes one): created or truncated, as
-  a shell's redirection would.
+hold_descriptor: OpenOptions::new
+  The -o file a person names (no MCP tool takes one), when it names one of the
+  process's own descriptors (/dev/stdin, /dev/stdout, /dev/stderr, /dev/fd/N,
+  /proc/self/fd/N, empty and . components dropped; where only the kernel or
+  root makes names): opened once to append, neither made nor emptied, first
+  thing in main, before duscope opens anything of its own, so it reaches only
+  a descriptor the process was started with, never the index duscope opens
+  later. write_as writes through that open, whatever it reached.
+write_as: .metadata()
+  Not a call by path: the fstat of the descriptor opened made, which alone
+  decides: a block device or a raw disk refused (not_a_disk), a character
+  device reached through a link at FILE in a shared sticky folder refused
+  (not_a_linked_device), and another user's FIFO or file reached through a
+  link at FILE or named in a shared sticky folder, where only the folder
+  owner's file is let through (allowed, not_another_users), anything else but
+  a regular file written through that descriptor, a regular file closed
+  unwritten and replaced.
+opened: fs::metadata
+  The -o file a person names, any name but a descriptor's, after
+  duscope_walk::open_to_write_no_wait opened it (neither O_CREAT nor O_TRUNC,
+  O_NONBLOCK) and failed ENXIO, as a FIFO nobody reads does: a stat, as the
+  path resolves, as a hint only. A FIFO the rule refuses (not_another_users)
+  is refused at once; for one it allows, that same open is tried again after
+  a pause, and each open that succeeds is decided by its own descriptor. No
+  open of the -o file waits.
+facts: fs::metadata, fs::symlink_metadata
+  The -o file, when what its open reached is a character device
+  (not_a_linked_device) or another user's FIFO or regular file
+  (not_another_users): an lstat of the name itself, following no link, for
+  whether it is a symbolic link and whether its (dev, ino) is the
+  descriptor's, and a stat of its folder as named, as that path resolves,
+  for its owner and mode (sticky, writable by group or others). It only
+  refuses, and refuses when either fails: what is written is decided by the
+  descriptor. Also when its open reached a regular file of the user's own
+  (only_name): the replacement gets the permission bits the umask took away
+  only when the name itself is the descriptor's file, its link count 1, in a
+  folder that is not shared; any other answer, a failure included, leaves it
+  those bits less the umask. Reads no contents.
+create: OpenOptions::new
+  The -o file's temporary file, .<name>.<pid>.<16 random hex digits>.part
+  beside it (the name cut short to fit the folder's 255 bytes; another user
+  cannot know it before), made with O_CREAT|O_EXCL so a link planted at that
+  name is never followed (a name taken is tried again with new digits, 8
+  names in all), and with the permission bits of the user's own regular file
+  it replaces from its first moment (the umask only narrows them).
+filled: .metadata()
+  Not a call by path: an fstat of the temporary file create made, for the
+  bits the umask took away, given back with fchmod only then.
+replace_with: fs::remove_file, fs::rename
+  The -o file's temporary file, which create made: renamed over the -o file
+  once whole, which replaces a symbolic or a hard link there and never
+  follows one; removed after a failure.
 
 ## duscope/src/out/spill.rs
 
@@ -580,15 +648,6 @@ found: fs::symlink_metadata
   The path a handle is issued for, a person's: an lstat for the (dev, ino) the
   handle signs. An agent's, bound within --roots, is read through descriptors
   instead (source.rs live_stat), before the facts and again after them.
-
-## duscope/src/verbs/export.rs
-
-whole: File::create_new, fs::metadata, fs::remove_file, fs::rename
-  The -o file a person names: a stat (a FIFO or a device is written directly),
-  else the export goes to .<name>.<pid>.part beside it, made with
-  O_CREAT|O_EXCL so a link planted at that name, which others who may write the
-  directory can guess, is never followed, and is renamed over the file once
-  whole.
 
 ## duscope/src/verbs/import.rs
 

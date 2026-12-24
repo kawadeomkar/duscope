@@ -351,6 +351,9 @@ read, a move to the Trash failed for a reason other than a volume without one
 (on macOS, no permission or a locked file), the envelope could not be written to
 its spill file, or the scan was too large to hold
 ([limits.md](limits.md#at-most-4-gib-of-names)). The message names what failed.
+An `-o FILE` that cannot be written fails this way too, and is left as it was;
+[Writing `-o FILE`](#writing--o-file) lists the cases, and a message that names
+`.FILE.<…>.part` says that file could not be made.
 A spill refuses an index directory whose `out` is a symbolic link, even one to
 nothing, before it writes or changes anything: it writes to the index
 directory's own folder alone.
@@ -747,3 +750,143 @@ Some lines on stderr carry no code:
   memory in place of disk. To give the file room, set `SQLITE_TMPDIR` to a
   directory that has it; [SECURITY.md](../SECURITY.md#3-index-files) says where
   the file goes otherwise and what it holds.
+
+## Writing `-o FILE`
+
+`-o FILE` writes a command's output whole or not at all. Unless FILE is a FIFO,
+a terminal or another character device, or names one of duscope's own
+descriptors (below), duscope writes the output to `.FILE.<…>.part` beside FILE
+(its pid and random digits in place of `…`, the name cut short where FILE's is
+near the longest a folder takes), and renames that over FILE once the output is
+whole. So the file a link at FILE leads to is never written, and a command that
+fails leaves FILE as it was. What follows from it:
+
+- **FILE appears only at the end.** It is made or changed when the output is
+  whole, so `tail -f FILE` sees nothing until then, and then still follows the
+  old file. To watch the output as it comes, write it to stdout instead
+  (`duscope top ~ --format ndjson > FILE`).
+- **The folder must take a new name.** A message that names the `.part` file
+  says it could not be made: its folder is not there, or you may not make a
+  file in it, even where you may write FILE. Make FILE in a folder you may
+  write.
+- **A FILE you may not write is refused** (`Permission denied`), by every verb,
+  `export` and `render` included, which used to replace it: the open that would
+  write it is refused, and duscope takes no way around a refusal. Change its
+  mode, or remove it, if you mean to replace it.
+- **A FILE that is a mount point** (a file bind-mounted into a container)
+  cannot be replaced: the rename fails with `Resource busy`. Mount its folder
+  instead, or write to stdout.
+- **A disk is refused** (`it is a block device`, or `it is a disk` for a raw
+  disk: macOS's `/dev/rdiskN`; on Linux the raw driver's `/dev/raw/rawN`, SCSI
+  generic `/dev/sgN`, whose write is a SCSI command to the device, and MTD's
+  `/dev/mtdN`, whose write is the flash's), named or through a link, for root
+  too: no output means anything over a disk's first blocks. A tape is written,
+  as it is meant to be. `bsg` and NVMe generic devices (`/dev/bsg/…`,
+  `/dev/ng0n1`) take no write, so the command fails at its first write. On
+  macOS, where `/dev` cannot be listed (a sandbox), a raw disk cannot be told
+  from another device, so each is refused (`cannot list /dev to tell whether it
+  is a disk`): write to `-o /dev/stdout`, or redirect.
+- **Another user's FIFO or file is refused through a link, and in a shared
+  folder** (`it is a link to another user's FIFO`, `it is another user's
+  FIFO, in a shared folder`, and the same with `file`). Through a link: FILE
+  is a symbolic link to it, wherever it lies and whoever made the link or
+  owns FILE's folder, so a link of your own to a colleague's file or FIFO is
+  refused too, which earlier versions replaced or wrote through, and so is a
+  link to a FIFO or file of the folder's owner: name that FIFO or file itself
+  instead, outside a shared folder. In a shared folder: FILE names it in a
+  folder that is sticky and others may write, as `/tmp` is, so someone else
+  chose that name before you, and would receive the output or could read it.
+  A FIFO is refused there whoever owns the folder, as anyone who may make
+  names in it could have put its owner's FIFO at FILE; a file of the
+  folder's owner is not, but the sticky bit keeps you from replacing it. To
+  write into a FIFO the folder's owner keeps there, have it kept in a folder
+  that is not shared, or let the shell open it (`--json > FIFO`, or
+  `-o /dev/stdout > FIFO`). Choose a name of your own, or a folder of your
+  own, or point your link at a file of your own.
+- **`Operation not permitted`, in a shared folder:** someone else put an entry
+  of theirs at FILE after duscope opened it, and the folder's sticky bit kept
+  the finished output from being renamed over it. Nothing was written, and the
+  `.part` file is removed. Choose a name of your own, or a folder of your own.
+- **A device through a link in a shared folder is refused** (`it is a link to
+  a device, in a shared folder`): FILE, in a sticky folder its group or every
+  user may write, such as `/tmp`, is a symbolic link to a terminal,
+  `/dev/null` or another device, a link of your own included, which earlier
+  versions wrote through. Anyone who may make names there could have put the
+  link at FILE, and a terminal they hold would get the output; the device's
+  owner is not asked, as on macOS anyone may hold the other end of some of
+  root's terminals. Name the device itself (`-o /dev/null`, `-o "$(tty)"`),
+  write to `-o /dev/stdout` or redirect, or keep the link in a folder that
+  is not shared. There any device but a disk is written, however FILE
+  reaches it. A device FILE no longer names once it is opened is refused too
+  (`it is a device, no longer at that name`).
+- **How this compares with Linux's settings.** duscope reads FILE itself and
+  its folder as you named it, never the folder a link leads to nor who made
+  the link, and refuses whatever `fs.protected_fifos`, `fs.protected_regular`
+  and `fs.protected_symlinks` are set to, on macOS and for root as well. Those
+  settings describe Linux's own rules. The first two meet only an open that
+  may create the file, and duscope's open does not; their rule reads the
+  folder the links lead to: at 1, systemd's default, it refuses another
+  user's FIFO or file in a sticky folder every user may write, and at 2 in
+  one only its group may write too, but never the FIFO or file of the
+  folder's owner; it also refuses another user's device or socket in a sticky
+  folder every user may write, but not the folder owner's. So duscope refuses
+  another user's FIFO or file wherever that rule does at 2, and through every
+  link besides, and the folder owner's FIFO, which that rule allows. For a
+  device it asks no owner: it refuses one that FILE, in a shared folder, one
+  only its group may write included, reaches through a link, whoever owns the
+  device or made the link, and writes one named there, as only root can make one
+  that opens; a socket cannot be opened. `fs.protected_symlinks`, at 1, follows
+  a link in a sticky folder every user may write only when you or the folder's
+  owner made it; duscope follows a link someone else made at FILE to a FIFO of
+  yours.
+- **A folder is shared by its mode.** A sticky folder that only an ACL lets
+  others write (on macOS, `chmod +a "group:staff allow add_file"`) is not
+  seen as shared, so another user's FIFO named there, or a link there to a
+  terminal, is written through. Let its mode say who may write it.
+- **A FIFO nobody reads yet is waited for.** duscope never waits inside an
+  open of FILE, other than of one of its own descriptors (below): it tries
+  again after a short pause, at most a tenth of a second, until a reader
+  comes or the run is stopped, as long as the FIFO it finds is one it may
+  write, and decides each open by what it reached. Someone who can place names
+  at FILE can keep it waiting, as with earlier versions, but in a shared folder
+  cannot get a byte through any FIFO but yours. `kill` ends the wait, and so
+  does Ctrl-C, except once the walk of `scan`, `import` or a verb that scans
+  first is over.
+- **FILE is a new file.** It gets the mode any new file gets, or, when FILE
+  reached a file of yours, that file's permission bits. It gets the bits your
+  umask would take away only when FILE itself was that file, under its only
+  name, in a folder that is not shared: through a link at FILE, when the
+  file has another name too, or in a shared folder, such as `/tmp`, it gets
+  those bits less your umask, as someone else may have chosen which file it
+  is (set the mode after the command to widen it). It does not keep FILE's
+  owner, group, ACL, extended attributes or file flags. An ACL entry that
+  kept someone from reading FILE goes with it, so set it again after the
+  command; one that denies deleting FILE makes the command fail. A symbolic
+  link at FILE, yours too, is replaced by the output rather than followed
+  (when it leads to a file of yours; to another user's, it is refused,
+  above), and other hard links to the old file keep the old contents.
+- **A command stopped while it writes** (Ctrl-C, except during `scan`,
+  `import` and a verb that scans first, such as `top DIR` with no saved scan,
+  which finish their output once their walk is over; `kill`; or `kill -9`,
+  which no program can answer) leaves FILE as it was and `.FILE.<…>.part`
+  beside it, holding part of the output. Remove it; nothing else uses it.
+
+`/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/N` and `/proc/self/fd/N`
+name duscope's own descriptors, spelt with extra `/` or `.` too (`/dev//stdout`,
+`/dev/./stdout`) but not with `..`: the output is written through the
+descriptor, onto whatever the shell opened there, a file included.
+A descriptor the shell did not hand duscope is refused: `-o /dev/fd/3` without
+`3>` fails as a closed descriptor does. A link of your own to one of these names
+is any other FILE: it is replaced when the descriptor is open on a regular file
+of yours, followed and written through when it is a pipe, or a terminal or
+another device outside a shared folder, leaving that descriptor's flags as they
+were, and refused when it is another user's FIFO or file (on Linux, a pipe
+another user made too), or a terminal or another device and the link is in a
+shared folder, all of which `-o /dev/stdout` itself still writes through. On
+Linux these names open the file again, to append, and an open of a FIFO that
+nobody reads any more waits for a reader. `-o /dev/stdout >> FILE` adds to
+FILE, where earlier versions emptied it first, and `-o /dev/stdin < FILE` adds
+the output to FILE when you may write it. That open has its own offset, so with
+stderr on the same file (`-o /dev/stdout > FILE 2>&1`, or
+`-o /dev/stderr 2> FILE`) duscope's own lines on stderr can land over the
+output: open the file with `>>` instead (`>> FILE 2>&1`, `2>> FILE`).

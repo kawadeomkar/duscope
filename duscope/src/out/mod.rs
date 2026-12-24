@@ -8,6 +8,7 @@
 mod args;
 mod color;
 mod fields;
+mod file;
 mod format;
 mod spill;
 mod table;
@@ -28,6 +29,7 @@ use serde::Serialize;
 
 pub use args::{ColorWhen, FormatArg, OutputArgs};
 pub use fields::Fields;
+pub(crate) use file::hold_descriptor;
 pub use spill::{DEFAULT_MAX_CHARS, is_spill_name};
 
 /// A floating-point value as the JSON writes it (`3.0`, `1e300`); empty
@@ -1191,25 +1193,17 @@ impl Output {
         self.sink(|out| format::json(out, &stub))
     }
 
-    /// Writes to the `-o` file, created or emptied first, or to stdout; a
-    /// closed pipe on stdout ends the output quietly.
+    /// Writes to the `-o` file, whole or not at all and never through a
+    /// planted link at its name ([`file::write`]), or to stdout; a closed
+    /// pipe on stdout ends the output quietly.
     pub fn sink(
         &self,
         write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
     ) -> Result<(), Failure> {
-        let Some(path) = &self.file else {
-            return self.stdout(write);
-        };
-        let failed = |e: std::io::Error| {
-            Failure::new(
-                Exit::Runtime,
-                "io_error",
-                format!("cannot write {}: {e}", path.display()),
-            )
-        };
-        let file = std::fs::File::create(path).map_err(failed)?;
-        let mut out = std::io::BufWriter::new(file);
-        write(&mut out).and_then(|()| out.flush()).map_err(failed)
+        match &self.file {
+            Some(path) => file::write(path, write),
+            None => self.stdout(write),
+        }
     }
 
     /// Writes `bytes` as they are (the treemap's escapes and cells) to the

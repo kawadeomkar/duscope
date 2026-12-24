@@ -52,6 +52,11 @@ fn main() -> ExitCode {
         Ok(parsed) => parsed,
         Err(error) => return refused(&error, &args),
     };
+    // First, before duscope opens anything of its own: -o's name of a
+    // descriptor (/dev/fd/3) reaches only one the process was started with.
+    if let Some(file) = &cli.output.output {
+        out::hold_descriptor(file);
+    }
     log::init(match &cli.verb {
         Some(Verb::Mcp(McpArgs {
             log_level: Some(level),

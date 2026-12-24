@@ -59,14 +59,57 @@ upgrade.
   directory when a tree holds it. Outside the index directory it changes only what it is told
   to: `clean` moves or deletes the entries it is given, `-o FILE` writes that file, and
   `agent --skill` writes the skill's files into `.agents/skills/duscope/` and
-  `.claude/skills/duscope/` under `--dir` or the working directory. Each writes a regular file
-  through a temporary file beside it, made only where nothing is at its name. `agent --skill`
-  refuses a symbolic link at each folder below `--dir` and at each skill file before it writes
-  anything; it checks by path, so someone who can write those folders while it runs could still
-  swap one for a link, and the skill's own files would be written where it leads. Inside it,
-  `scans --prune` removes saved scans past keeping, the temporary files of index writes that
-  will not finish, and spilled envelopes over a week old, and nothing else: a file in `out`
-  without a spill's name stays, and an `out` that is a symbolic link is refused.
+  `.claude/skills/duscope/` under `--dir` or the working directory. `agent --skill` writes each
+  file through a temporary file beside it, made only where nothing is at its name, and refuses
+  a symbolic link at each folder below `--dir` and at each skill file before it writes
+  anything; it checks by path, so someone who can write those folders while it runs could
+  still swap one for a link, and the skill's own files would be written where it leads. Inside
+  the index directory, `scans --prune` removes saved scans past keeping, the temporary files
+  of index writes that will not finish, and spilled envelopes over a week old, and nothing
+  else: a file in `out` without a spill's name stays, and an `out` that is a symbolic link is
+  refused.
+
+  `-o FILE` follows these rules for every verb and every user, root included, whatever Linux's
+  `fs.protected_*` settings ([troubleshooting](docs/troubleshooting.md#writing--o-file) compares
+  them). duscope opens FILE without making or emptying it. It judges what each open reached, FILE
+  itself and FILE's folder as named, never the folder a link leads to or who made a link. A folder
+  is **shared** when its mode has the sticky bit and lets its group or every user write, as `/tmp`
+  does; one that only an ACL lets others write is not seen as shared.
+  - **Replaced:** a regular file, a symbolic or a hard link to one, or nothing. The output goes to
+    a new `.FILE.<…>.part` beside FILE (the process id and 16 random hex digits, made only where
+    nothing is, eight names tried) and is renamed over FILE once whole. What a link led to is left
+    as it was, and so is FILE when the command fails. The new FILE has the mode of any new file
+    or, when the open reached the user's own file, its bits less the umask, and the bits the umask
+    takes away only when FILE itself is that file, under its only name, in a folder that is not
+    shared.
+  - **Written through:** a FIFO, a terminal or another character device, with no flag of the open
+    changed; a write that would wait for room waits. No open of FILE but a descriptor's name
+    waits: a FIFO nobody reads yet is tried again after a short pause, while these rules allow it,
+    until a reader comes or the run is stopped. `/dev/stdin`, `/dev/stdout`, `/dev/stderr`,
+    `/dev/fd/N` and `/proc/self/fd/N` (never through `..`), names only the kernel or root makes,
+    are opened once, to append, before duscope opens anything else, and written through whatever
+    they reach. One duscope was not started with is refused.
+  - **Refused everywhere,** before anything is written: a block device; a raw disk, whose writes
+    reach a disk or its flash (macOS's `/dev/rdiskN`; on Linux the raw driver's `/dev/raw/rawN`,
+    SCSI generic `/dev/sgN` and MTD's `/dev/mtdN`); and another user's FIFO or regular file behind
+    a symbolic link at FILE. A tape is not refused, as it is meant to be written, nor are `bsg`
+    and NVMe generic devices, which take no write. On macOS, where `/dev` cannot be listed, a raw
+    disk cannot be told apart, so every character device is refused. Any other open refused (a
+    folder, a file that may not be written) fails the command.
+  - **Refused in a shared folder too:** another user's FIFO, the folder owner's included; another
+    user's regular file, unless the folder's owner owns it; and a character device behind a link,
+    the user's own link included (a device root made there is written). So nobody else there gets
+    a byte through a terminal, or through a FIFO that is not the user's own, whatever they put or
+    swap at FILE.
+  - **Not prevented:** someone who can make names beside FILE can keep the run waiting, or link
+    FILE to the user's own FIFO. In a folder that is not shared but that others may write, they
+    choose what FILE is, so a FIFO or a terminal of theirs, or any other character device but a
+    raw disk, gets the output: root should not point `-o` into a folder others may write. Someone
+    who may replace FILE there can hide a link to a third user's FIFO by swapping it during the
+    open. Any link in a folder that is not shared, whoever made it, is judged by that folder: if
+    it leads to another user's link in a shared one, that link can send the output to any
+    character device but a raw disk (Linux's `fs.protected_symlinks` prevents this in `/tmp`, not
+    in a 1770 group folder).
 - **What the scans reveal.** Every path a scan measured, and its sizes and times, stays private
   to the user who ran the scan, and to the MCP clients that user starts `duscope mcp` for,
   within its `--roots`.
@@ -83,7 +126,9 @@ upgrade.
 
 - **Anything the same user, or root, can do.** They can read the scans and the handle key, and
   run duscope with any flag.
-- **A filesystem or kernel that misreports metadata.** duscope reports what it is told.
+- **A filesystem or kernel that misreports metadata.** duscope reports what it is told. A
+  volume mounted with its owners ignored can show another user's FIFO or file as the user's
+  own, so `-o`'s rules about another user's do not hold on it.
 - **The build chain.** Release builds are reproducible and attested, which is how a build can
   be checked ([RELEASING.md](docs/RELEASING.md)), but this model does not cover the toolchain.
 

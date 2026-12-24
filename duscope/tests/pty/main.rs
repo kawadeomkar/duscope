@@ -9,5 +9,6 @@ mod nav_eval;
 mod nav_redraw;
 mod output;
 mod pixels;
+mod planted_links;
 mod view;
 mod views;

@@ -858,6 +858,39 @@ pub fn peak_resident() -> Option<u64> {
     platform::peak_resident()
 }
 
+/// The file at `path` opened to be written, neither made nor emptied, and
+/// without waiting: a FIFO nobody reads fails at once ([`nobody_reads`])
+/// where an open that may wait would wait for a reader, so what the open
+/// reached can be checked through its descriptor before anything waits on
+/// it. Write through it with [`write_waiting`]. The binary's `-o FILE`.
+pub fn open_to_write_no_wait(path: &Path) -> io::Result<std::fs::File> {
+    platform::open_to_write_no_wait(path)
+}
+
+/// Whether `e`, a failure of [`open_to_write_no_wait`], is the one a FIFO
+/// nobody reads gives (`ENXIO`; a socket gives it too on Linux).
+pub fn nobody_reads(e: &io::Error) -> bool {
+    platform::nobody_reads(e)
+}
+
+/// Whether the character device numbered `rdev` is a raw disk, one whose
+/// writes reach a disk or its flash as they come: macOS's `/dev/rdiskN`, the
+/// same disk as the block device `/dev/diskN`; on Linux, the raw driver's
+/// `/dev/raw/rawN` (kernels before 5.14), SCSI generic `/dev/sgN`, whose
+/// write is a command to the device, and MTD's `/dev/mtdN`. None on another
+/// system, where no rule is built. Fails only where `/dev` cannot be listed,
+/// on macOS.
+pub fn raw_disk(rdev: u64) -> io::Result<bool> {
+    platform::raw_disk(rdev)
+}
+
+/// Writes `buf` through `file`, opened by [`open_to_write_no_wait`], as an
+/// open that may wait would: a write that would wait for room (a FIFO's
+/// slow reader) waits for it, and no flag of the open is changed.
+pub fn write_waiting(file: &std::fs::File, buf: &[u8]) -> io::Result<usize> {
+    platform::write_waiting(file, buf)
+}
+
 /// Whether the process with id `pid` is running (`scans --prune` keeps the
 /// temporary file of a write still in progress).
 pub fn process_alive(pid: u32) -> bool {

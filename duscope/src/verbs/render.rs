@@ -16,7 +16,6 @@ use duscope_treemap::picture::PictureOpts;
 use duscope_treemap::png::{MAX_PIXELS, write_png};
 use duscope_treemap::svg::write_svg;
 
-use super::export::whole;
 use super::source;
 use super::{Exit, Failure, scan, treemap};
 use crate::cli::{ColorBy as ColorByArg, Layout, RenderArgs};
@@ -75,7 +74,7 @@ pub fn run(
     // An index that failed partway is the render's failure, found before
     // the picture replaces an -o file.
     let mut failed = None;
-    let written = whole(output, |out| {
+    let written = output.sink(|out| {
         tiles = if png {
             write_png(&*view, &opts, out)?
         } else {

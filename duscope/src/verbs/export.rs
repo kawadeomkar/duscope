@@ -9,8 +9,7 @@
 // GrandPerspective and QDirStat are names, not code.
 #![allow(clippy::doc_markdown)]
 
-use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::path::Path;
 
 use clap::ValueEnum;
@@ -87,9 +86,10 @@ pub fn run(
     }
     let version = env!("CARGO_PKG_VERSION");
     // An index error is the export's failure; a write error is the
-    // output's, which ends quietly on a closed pipe.
+    // output's, which ends quietly on a closed pipe. An -o file is written
+    // whole or not at all.
     let mut failed = None;
-    let written = whole(output, |out| {
+    let written = output.sink(|out| {
         let written = match format {
             FormatArg::Ncdu => {
                 let opts = ncdu::NcduOpts {
@@ -134,54 +134,6 @@ pub fn run(
         ));
     }
     Ok(())
-}
-
-/// Writes the export to the `-o` file whole or not at all: into a
-/// temporary file beside it, renamed over it once complete, so a failed
-/// export leaves the file as it was. Stdout, and an `-o` path that is not
-/// a regular file (a FIFO, `/dev/stdout`), are written as the rows come.
-pub(super) fn whole(
-    output: &Output,
-    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
-) -> Result<(), Failure> {
-    let regular = |path: &Path| fs::metadata(path).map_or(true, |m| m.is_file());
-    let Some((path, name)) = output
-        .file
-        .as_deref()
-        .filter(|path| regular(path))
-        .and_then(|path| Some((path, path.file_name()?)))
-    else {
-        return output.sink(write);
-    };
-    let part = path.with_file_name(format!(
-        ".{}.{}.part",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
-    // Made only where nothing is at the name (O_CREAT|O_EXCL), which anyone
-    // who may write the directory can guess: a symbolic link there is never
-    // followed. Its failure names the temporary file, the rest the output.
-    let written = fs::File::create_new(&part)
-        .map_err(|e| (part.as_path(), e))
-        .and_then(|file| {
-            let mut out = io::BufWriter::new(file);
-            write(&mut out)
-                .and_then(|()| out.flush())
-                .and_then(|()| fs::rename(&part, path))
-                .map_err(|e| (path, e))
-        });
-    written.map_err(|(failed, e)| {
-        if let Err(gone) = fs::remove_file(&part)
-            && gone.kind() != io::ErrorKind::NotFound
-        {
-            log::warn!("cannot remove {}: {gone}", part.display());
-        }
-        Failure::new(
-            Exit::Runtime,
-            "io_error",
-            format!("cannot write {}: {e}", failed.display()),
-        )
-    })
 }
 
 /// What `ScanInfo` says: the volume the exported entry lies on at the

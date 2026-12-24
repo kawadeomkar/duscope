@@ -30,6 +30,22 @@ use crate::{
     STREAM_CHUNK, ScanError, VolumeInfo, WalkOptions,
 };
 
+/// The character majors of Linux's raw disks, in the kernel's `major.h`:
+/// `RAW_MAJOR`, the raw driver's `/dev/raw/rawN`, which writes the block
+/// device bound to it (gone in 5.14); `SCSI_GENERIC_MAJOR`, `/dev/sgN`, whose
+/// write is a SCSI command to the device, a disk's included; and
+/// `MTD_CHAR_MAJOR`, `/dev/mtdN`, whose write is the flash's at the offset.
+/// Nobody sends a report to them. The devices of `bsg` and of the `nvme`
+/// driver's generic interface (`/dev/ngXnY`) take no write, and a tape is
+/// meant to be written, so none of them is here.
+const RAW_DISK_MAJORS: [libc::c_uint; 3] = [162, 21, 90];
+
+/// Whether the character device numbered `rdev` is a raw disk: one of
+/// [`RAW_DISK_MAJORS`], read from the number alone.
+pub(super) fn raw_disk(rdev: u64) -> bool {
+    RAW_DISK_MAJORS.contains(&libc::major(rdev))
+}
+
 /// Filesystems by the magic number `statfs` gives as their type
 /// (`linux/magic.h`).
 mod magic {

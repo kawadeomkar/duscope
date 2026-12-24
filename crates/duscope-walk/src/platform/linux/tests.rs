@@ -608,3 +608,36 @@ fn p5_core_10_linux_a_plain_entry_is_no_mount_point_and_proc_is_one() {
         }
     }
 }
+
+/// Linux's raw disks, by the number alone: nothing is opened, and no node
+/// need exist. Minors past 255 are kept apart from the major in the number.
+#[test]
+fn p5_sec_09_a_raw_disk_is_the_raw_driver_scsi_generic_or_mtd_by_its_major() {
+    for major in [162, 21, 90] {
+        for minor in [0, 1, 255, 256, 1 << 19] {
+            let rdev = libc::makedev(major, minor);
+            assert!(crate::raw_disk(rdev).unwrap(), "{major}:{minor}");
+        }
+    }
+    // Their neighbours, a virtual console, `/dev/tty`, a pty, `/dev/null`.
+    for (major, minor) in [
+        (161, 0),
+        (163, 0),
+        (20, 0),
+        (22, 0),
+        (89, 0),
+        (91, 0),
+        (4, 1),
+        (5, 0),
+        (136, 0),
+        (1, 3),
+    ] {
+        let rdev = libc::makedev(major, minor);
+        assert!(!crate::raw_disk(rdev).unwrap(), "{major}:{minor}");
+    }
+    // And the devices here a stat reads, opening none of them.
+    for name in ["/dev/null", "/dev/zero", "/dev/tty"] {
+        let rdev = fs::metadata(name).unwrap().rdev();
+        assert!(!crate::raw_disk(rdev).unwrap(), "{name}");
+    }
+}
