@@ -580,7 +580,7 @@ A directory the excludes kept the scan out of (flag bit 10, 11 or 13)
 counts nothing in its totals: its `cum_apparent`,
 `cum_allocated` and `cum_du_compatible` are 0, and its parents' leave it
 out, as `du --exclude` leaves it out whole. Its row keeps its own
-`apparent` and `allocated`. No column, table, key or flag bit changed.
+`apparent` and `allocated`.
 
 In a 2.0 or 2.1 file that a release wrote, such a directory counts its
 own size in those totals. Builds of `main` before 2.2 may have written
@@ -592,8 +592,18 @@ settled by the first excluded directory whose totals differ under the two
 `freeable_now_bytes` and `clean`'s plan add an excluded directory's own
 blocks back where a total leaves them out, so either prices alike.
 
+Four keys of `options` are new, each written where it applies
+([`scan_meta` keys](#scan_meta-keys)): `exclude_dialect`, how the scan read
+an exclude pattern ending in `/`, and `full_read_started_at`,
+`option_files` and `path_ctimes`, what the next incremental rescan checks
+the scan against.
+
 A reader of 2.0 or 2.1 opens a 2.2 file and reads its totals as stored:
-each excluded directory's own size is left out of them.
+each excluded directory's own size is left out of them. The four keys are
+options it does not know, so v0.4.0's `scan --reuse` and list verbs take a
+scan that holds one for a scan of other options. Builds of `main` before
+2.2 may have written the keys in files marked 2.1, where duscope reads them
+as in a 2.2 file.
 
 ### 2.1
 
