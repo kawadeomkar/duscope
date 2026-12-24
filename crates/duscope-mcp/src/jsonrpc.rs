@@ -3,13 +3,18 @@
 //! notification or response per line, never a batch.
 //!
 //! [`parse`] turns one line into an [`Incoming`] message, or into the
-//! [`Rejection`] the transport answers it with. Outgoing messages are written
-//! as compact JSON, whose strings escape every control character, so no
-//! message ever holds a newline.
+//! [`Rejection`] the transport answers it with. It reads the line as plain
+//! JSON, every key of every object a key and nothing more, so the server
+//! acts on the message the client sent, showed and had approved. Of a name
+//! an object holds twice, the last counts, as in most JSON readers: JSON
+//! leaves that to the reader.
+//! Outgoing messages are written as compact JSON, whose strings escape every
+//! control character, so no message ever holds a newline.
 
 use std::fmt;
 
 use serde::Serialize;
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
 /// The JSON-RPC version every message names.
@@ -182,8 +187,13 @@ impl Rejection {
 /// was read; `-32602` for a request's positional parameters, which no MCP
 /// method takes, while a notification with them is never answered). A
 /// request has an `id`; a notification has none. Other members are ignored.
+///
+/// The line is read as literal JSON: every member of every object, at any
+/// depth, is the key and the value the text holds, and no key has a meaning
+/// of its own. Of a name an object holds twice, the last counts, as in most
+/// JSON readers.
 pub fn parse(line: &[u8]) -> Result<Incoming, Rejection> {
-    let value: Value = serde_json::from_slice(line).map_err(|e| {
+    let Literal(value) = serde_json::from_slice(line).map_err(|e| {
         Rejection::without_id(RpcError::new(PARSE_ERROR, format!("parse error: {e}")))
     })?;
     let mut object = match value {
@@ -251,6 +261,81 @@ pub fn parse(line: &[u8]) -> Result<Incoming, Rejection> {
     })
 }
 
+/// A JSON value read as written, in which no key has a meaning of its own.
+///
+/// It reads as a [`Value`] reads, with the same numbers and strings, the
+/// last of duplicate keys and `serde_json`'s limit of 128 levels, but for one
+/// thing: `Value`'s own reader, with the `serde_json` features the workspace
+/// builds with, takes an object holding one key that crate reserves for
+/// itself as the JSON text in that key's string, parsed again. A message
+/// read that way can differ from the one the client sent and showed, and
+/// from the one a reader without that rule sees, so the server reads every
+/// message, and each value in it, through this reader alone.
+struct Literal(Value);
+
+impl<'de> Deserialize<'de> for Literal {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Literal, D::Error> {
+        deserializer.deserialize_any(LiteralVisitor).map(Literal)
+    }
+}
+
+/// Reads a [`Literal`].
+struct LiteralVisitor;
+
+impl<'de> Visitor<'de> for LiteralVisitor {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Value, E> {
+        Ok(Value::Number(value.into()))
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Value, E> {
+        Ok(Value::Number(value.into()))
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Value, E> {
+        Ok(Number::from_f64(value).map_or(Value::Null, Value::Number))
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Value, E> {
+        Ok(Value::String(value.to_owned()))
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Value, E> {
+        Ok(Value::String(value))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut values = Vec::new();
+        while let Some(Literal(value)) = seq.next_element()? {
+            values.push(value);
+        }
+        Ok(Value::Array(values))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut members = Map::new();
+        // Of a name the object holds twice, the last counts, as `Value` reads
+        // it and as most JSON readers do: JSON leaves that to the reader.
+        while let Some((key, Literal(value))) = map.next_entry::<String, Literal>()? {
+            members.insert(key, value);
+        }
+        Ok(Value::Object(members))
+    }
+}
+
 #[derive(Serialize)]
 struct ResultResponse<'a, R: ?Sized> {
     jsonrpc: &'static str,
@@ -309,3 +394,6 @@ pub fn notification_line(method: &str, params: Option<&Value>) -> serde_json::Re
         params,
     })
 }
+
+#[cfg(test)]
+mod tests;

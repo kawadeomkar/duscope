@@ -939,7 +939,12 @@ entry with no reason written.
 
 `duscope mcp` speaks JSON-RPC, one message per line, on its stdin and stdout, and has no other
 transport. Stdout carries protocol messages alone. The log goes to stderr, with control
-characters shown as escapes.
+characters shown as escapes. A message is read as plain JSON: every key of every object is a key,
+none with a meaning of its own to the JSON library the server is built with, so the server checks
+and acts on the arguments the client sent, as the person or the program that approves a call
+reads them. Of a name an object holds twice, the server keeps the last, as most JSON readers do.
+JSON leaves that to the reader, so a program that approves calls through a reader that keeps the
+first can read such a call otherwise.
 
 - **Tools.** A tool is its verb's command line, built from arguments checked against its input
   schema and through the roots: an argument the schema does not name is refused, and a value

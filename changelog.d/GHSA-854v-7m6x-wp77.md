@@ -1,0 +1,3 @@
+### Security
+
+- `duscope mcp` read each message with a JSON reader that gives one key a meaning of its own, so a tool call's arguments could read one way to the client, its approval prompt and its hooks, and another way to the server, which checked them and acted on its own reading: a `duscope_delete` call whose items, as the client read them, held no handle and whose `dry_run` was not `false` could move an entry to the Trash. The server now reads each message as plain JSON, every key a key, and a tool refuses an argument holding such a key as it refuses any value its input schema does not take (`usage`). Of a name an object holds twice, the server keeps the last, as before and as most JSON readers do. (GHSA-854v-7m6x-wp77)
