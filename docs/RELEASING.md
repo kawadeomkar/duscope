@@ -8,18 +8,24 @@ a patch `main` cannot carry, of its hotfix branch
 everything. Nothing is published by hand.
 
 Tags `v0.1.0` to `v0.4.0` close phases 1 to 4 and `v1.0.0` the phase-5 gate. Between gates a
-patch release (`v0.2.1`) carries `Fixed` and `Security` entries only, never features.
+patch release (`v0.2.1`) carries fixes, never features ([Patch releases](#patch-releases) says
+which entries it may hold), and a pre-release (`v1.0.0-rc.1`) may come before a release
+([Pre-releases](#pre-releases)).
 
 ## Release checklist
 
 1. **`main` is green and measured.** The last CI run on `main` passed on all three runners, and
    the latest nightly harness result on the `bench-results` branch is at most 72 hours old and
    within the phase's gate: bench-linux's, while bench-macos is paused
-   ([runners.md](runners.md#paused)).
+   ([runners.md](runners.md#paused)). No issue labelled `fuzz` is open: nightly-fuzz.yml files
+   one for each target that fails, and `verify-tag` refuses every tag while one is, a patch's
+   and a pre-release's too. Close it once its failure is fixed, or once the failure is handled
+   in private as a vulnerability ([SECURITY.md](../SECURITY.md#reporting-a-vulnerability)).
 
    ```sh
    gh run list --workflow ci.yml --branch main --limit 1
    gh run list --workflow nightly-bench.yml --branch main --limit 3
+   gh issue list --label fuzz --state open
    ```
 
 2. **The release commit.** On a branch `rel-vX.Y.Z` from `main`, assemble the changelog and bump
@@ -54,6 +60,12 @@ patch release (`v0.2.1`) carries `Fixed` and `Security` entries only, never feat
 
    `fuzz/Cargo.lock` names the workspace crates too, at their versions; without the second
    update it keeps the previous release's, which `cargo fuzz` rewrites on every run.
+
+   `X.Y.Z` is the tag's version: `X.Y.Z-rc.N` for a pre-release
+   ([Pre-releases](#pre-releases)). For a patch, `assemble` warns when the section would hold
+   an entry a patch may not ([Patch releases](#patch-releases)), whose tag `verify-tag` then
+   refuses: that change waits for the next minor, and the patch ships without it, from a
+   hotfix branch ([From a hotfix branch](#from-a-hotfix-branch)).
 
 3. **Within budget.** On the release commit:
 
@@ -197,10 +209,17 @@ patch release (`v0.2.1`) carries `Fixed` and `Security` entries only, never feat
 
 ### Patch releases
 
-A patch release (`vX.Y.Z` with Z > 0) follows steps 2 to 7, step 5 only when it is the newest
-release (the `homebrew` job bumps the tap's formula then, and not for a patch of an older
-minor). In place of step 1, the
-latest nightly result on `main` is at most 72 hours old; the gate is not re-judged.
+A patch release (`vX.Y.Z` with Z > 0) carries fixes, never features: its section of
+`CHANGELOG.md` holds `Changed`, `Fixed` and `Security` entries alone. `Changed` is there for
+what a fix changes, such as an input now refused or a narrower permission; a new flag, field or
+verb is `Added` and waits for the next minor, as does a `Deprecated` or `Removed` entry.
+`verify-tag` refuses a patch's tag whose section holds any other, and
+`scripts/changelog.py assemble` warns when the section it makes would (step 2).
+
+A patch release follows steps 2 to 7, step 5 only when it is the newest release (the
+`homebrew` job bumps the tap's formula then, and not for a patch of an older minor). In place
+of step 1, the latest nightly result on `main` is at most 72 hours old, and no issue labelled
+`fuzz` is open; the gate is not re-judged.
 
 A security release may be tagged without a nightly result of the last 72 hours when no bench
 runner reports (the nightly skips every platform:
@@ -225,8 +244,8 @@ it holds work since the minor's tag that a patch must not carry (a fragment wait
 `hotfix/vX.Y.Z`, a branch from the tag of the minor's latest release (`vX.Y.0`, or its
 latest patch). `verify-tag` accepts a tag whose commit is on `main` or on the hotfix branch of
 the tag's own name, and only a patch's: a `vX.Y.0` or a pre-release on a hotfix branch, and a
-tag on any other branch, release nothing. The branch holds the fix, the backports of `Fixed`
-entries, the version bump and the assembled changelog; nothing else ships. In order:
+tag on any other branch, release nothing. The branch holds the fix, the backports of other
+fixes, the version bump and the assembled changelog; nothing else ships. In order:
 
 1. **The branch.** Make it from the tag and push it:
 
@@ -241,7 +260,8 @@ entries, the version bump and the assembled changelog; nothing else ships. In or
    (`git log --oneline origin/main -- .github/workflows/release.yml` lists it), with any later
    fix of `release.yml` the release needs.
 2. **The fix and the backports.** Each is a `git cherry-pick -x` of its commit on `main`, with
-   its fragment cut to the `Fixed` or `Security` lines it ships, in a pull request into
+   its fragment cut to the lines it ships, of the sections a patch holds
+   ([Patch releases](#patch-releases)), in a pull request into
    `hotfix/vX.Y.Z` labelled `full-ci`, which runs `main`'s full set of checks. No branch
    protection holds a hotfix branch
    ([github-settings.md](github-settings.md#owned-by-other-packages)), so merge each only once
@@ -260,8 +280,11 @@ entries, the version bump and the assembled changelog; nothing else ships. In or
    git push origin vX.Y.Z
    ```
 
-   The GitHub Release is marked latest, and the tap's formula bumped, only when no release
-   tag names a higher version, so a patch of an older minor leaves both at the newer one.
+   The GitHub Release is marked latest, and the tap's formula bumped, only when no published
+   GitHub Release names a higher version, so a patch of an older minor leaves both at the
+   newer one. `verify-tag` counts the releases that are published and not pre-releases, not
+   the tags: a tag that released nothing, a draft, and a pulled release (marked a pre-release:
+   [Pulling a release](#pulling-a-release)) do not hold the patch back.
 5. **Back on `main`.** After the release, a pull request on `main`, `REL: vX.Y.Z on main` with
    the `no-changelog` label, adds the version's section to `CHANGELOG.md` and removes the
    fragments whose entries the release shipped, so the next minor does not list them again.
@@ -279,6 +302,24 @@ entries, the version bump and the assembled changelog; nothing else ships. In or
    git commit -am "REL: vX.Y.Z on main"
    ```
 
+### Pre-releases
+
+A pre-release (`vX.Y.Z-rc.N`, or another pre-release suffix `verify-tag` accepts) follows the
+release checklist from `main`, never from a hotfix branch. Step 2 runs
+`scripts/changelog.py assemble X.Y.Z-rc.N`, which assembles the fragments merged since the
+release or pre-release before it into the pre-release's section and deletes them, as for a
+release. The release `X.Y.Z` assembles as usual: `assemble X.Y.Z` takes in the entries of every
+`X.Y.Z-*` section, oldest first and ahead of the fragments merged after the last pre-release,
+and its section replaces theirs, so its notes list every change since the release before it.
+It needs no fragment of its own when nothing merged after the last pre-release. A
+pre-release's notes, the sentences above its first `###` heading, go with its section; the
+release's own notes go in its undated section, as [Patch releases](#patch-releases) shows.
+
+A pre-release is never GitHub's latest and never bumps the tap's formula (step 5). Its crates
+publish as pre-release versions, which `cargo install duscope` passes over unless asked for
+by `--version`, and the apt repository's `testing` suite holds it while `stable` keeps the
+release before ([apt.md](apt.md#the-testing-suite)).
+
 ### Security releases
 
 A vulnerability reported through [SECURITY.md](../SECURITY.md) is fixed in private, then ships
@@ -287,36 +328,41 @@ as a patch release of the latest minor, the only one supported before 1.0. In or
 1. **The advisory.** Accept the private report: it becomes the draft GitHub security advisory
    (GHSA). Set the affected versions (`< X.Y.Z`, the coming patch release) and the severity
    there, and keep the discussion in it.
-2. **The CVE.** Request one from the advisory page ("Request CVE"). GitHub assigns it, usually
-   within a few days, and it shows on the advisory.
+2. **The CVE.** Request one from the advisory page ("Request CVE") only when the rule in
+   [SECURITY.md](../SECURITY.md#security-releases) (step 2 there) gives the advisory one; GitHub
+   assigns it, usually within a few days, and it shows on the advisory. Otherwise the advisory
+   stands alone, and is published all the same.
 3. **The fix.** Open the advisory's temporary private fork ("Start a temporary private fork"),
    and invite the reporter to it when they want to review. The fix, its tests and a fragment
-   `changelog.d/GHSA-xxxx-xxxx-xxxx.md` go there, on a branch from `main`. The fragment holds
-   only a `### Security` heading and one line naming the advisory and the CVE. CI does not run
-   in the private fork, so run `just check-full` on both platforms before merging. Then merge
-   the fix from the advisory page into `main`.
+   `changelog.d/GHSA-xxxx-xxxx-xxxx.md` go there, on a branch from `main`. The fragment's
+   `### Security` section holds a line for each vulnerability the fix closes, naming its
+   advisory, and its CVE where it has one; `### Changed` and `### Fixed`, the other sections a
+   patch may hold ([Patch releases](#patch-releases)), say what else the fix changes. CI does
+   not run in the private fork, so run `just check-full` on both platforms before merging.
+   Then merge the fix from the advisory page into `main`.
 4. **The release.** Follow [Patch releases](#patch-releases) at once, without a recent nightly
    result if no bench runner reports, as it says. The release ships from `main` only when the
    fix's fragment is the only one waiting there: `main` then holds no user-visible change since
-   the latest release but the fix, and `scripts/changelog.py assemble` makes the `Security`
-   section alone. When any other fragment waits, `main` holds work a patch must not carry and
+   the latest release but the fix, and `scripts/changelog.py assemble` makes a section of the
+   fix's lines. When any other fragment waits, `main` holds work a patch must not carry and
    its notes would not list, since a tag on `main` ships whatever `main` holds, so the release
    ships from `hotfix/vX.Y.Z` ([From a hotfix branch](#from-a-hotfix-branch)): the fix, once
-   merged into `main`, is cherry-picked onto the branch with its fragment, beside any `Fixed`
-   backports, and the section holds their lines alone; the pull request back on `main`
+   merged into `main`, is cherry-picked onto the branch with its fragment, beside any
+   backported fixes, and the section lists what the branch ships; the pull request back on `main`
    removes the fix's fragment with the others the release shipped. No fragment is moved aside
    for an assemble, on `main` or on the branch: the notes of a release list what its binary
    carries.
 5. **Disclosure.** Publish the advisory once the release's assets and crates are live, and no
-   later than 90 days after the report. Publishing it adds it, with the CVE, to the GitHub
-   Advisory Database, from which Dependabot alerts the crates' dependents.
-6. **RUSTSEC.** When a library crate is affected (`duscope-core`, `duscope-walk`,
-   `duscope-treemap`, `duscope-tui` or `duscope-mcp`), open a pull request in
+   later than 90 days after the report. Publishing it adds it, with its CVE if it has one, to
+   the GitHub Advisory Database, from which Dependabot alerts the crates' dependents.
+6. **RUSTSEC.** When an affected library crate (`duscope-core`, `duscope-walk`,
+   `duscope-treemap`, `duscope-tui` or `duscope-mcp`) has dependents of its own, as
+   [SECURITY.md](../SECURITY.md#security-releases) says (step 5 there), open a pull request in
    [rustsec/advisory-db](https://github.com/rustsec/advisory-db) that adds
    `crates/<crate>/RUSTSEC-0000-0000.md` (the database assigns the number), with the crate,
-   the date, the advisory's URL, the GHSA and CVE ids as `aliases`, and the fixed version
-   under `patched`. `cargo audit` and `cargo deny` then report the vulnerable versions to the
-   crate's dependents.
+   the date, the advisory's URL, the GHSA id, and the CVE id where there is one, as
+   `aliases`, and the fixed version under `patched`. `cargo audit` and `cargo deny` then
+   report the vulnerable versions to the crate's dependents.
 7. **The affected versions.** A version too dangerous to leave installable is pulled as
    [Pulling a release](#pulling-a-release) says. Otherwise it stays, and the advisory names
    the fix.
@@ -393,6 +439,13 @@ When a release must be withdrawn, in this order:
    phase 5). `apt.yml` rebuilds the repository from the releases that still have their
    `.deb`s, so once step 2 has deleted the assets, run it for the previous release, which
    `stable` then holds again: `gh workflow run apt.yml -f tag=vX.Y.W`.
-5. Add a `Removed` line for the version to `CHANGELOG.md` through a fragment.
+5. Say so in the next release's notes, in one sentence: before its assemble, add its section
+   undated with the sentence under it, as [Patch releases](#patch-releases) shows for the
+   nightly's (`X.Y.Z was pulled: ...`). It is a note, not an entry: a `Removed` line would
+   make a patch's tag fail `verify-tag`, and the pulled version's own section stays as it was
+   released.
 
-The version number is burned: the fix ships as the next patch release. Tags are never deleted.
+The version number is burned: the fix ships as the next patch release. A released tag is never
+deleted; only a tag `verify-tag` refused, which published nothing, is moved (step 4). The pulled
+release, now a pre-release, no longer counts as the newest: the next patch of an older minor
+can be latest again.
