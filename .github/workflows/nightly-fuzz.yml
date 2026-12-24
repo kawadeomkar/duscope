@@ -20,8 +20,9 @@
 # that bundle is uploaded, as the artifact `fuzz-<target>`; without the variable
 # nothing is. CONTRIBUTING.md's "Fuzzing" section says how to open it. The report
 # job files an issue labelled `fuzz` for each target that failed, or comments on
-# its open one. The fuzzing jobs keep a read-only token; only the report job may
-# write issues.
+# its open one; release.yml's verify-tag refuses every tag while one is open
+# (docs/RELEASING.md, step 1). The fuzzing jobs keep a read-only token; only the
+# report job may write issues.
 
 name: Nightly fuzz
 
@@ -197,7 +198,7 @@ jobs:
           FAILED: ${{ toJSON(needs.fuzz.outputs) }}
         run: |
           gh label create fuzz --color B60205 --force \
-            --description "A crash nightly-fuzz.yml found; it blocks the next release"
+            --description "A failure nightly-fuzz.yml found; release.yml releases no tag while it is open"
           for target in $(jq -r 'keys[]' <<< "$FAILED"); do
             failed=$(jq -r --arg target "$target" '.[$target]' <<< "$FAILED")
             kind=$(jq -r .kind <<< "$failed")
