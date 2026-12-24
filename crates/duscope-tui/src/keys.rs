@@ -488,6 +488,24 @@ mod tests {
     }
 
     #[test]
+    fn p5_tui_04_question_mark_names_the_sorts_as_the_viewer_shows_them() {
+        use crate::views::Sort;
+        // The sorts in the order `s` steps through them from the start, by
+        // the words the panes' titles and the key line show.
+        let mut words = Vec::new();
+        let mut sort = Sort::default();
+        loop {
+            words.push(sort.word());
+            sort = sort.next();
+            if sort == Sort::default() {
+                break;
+            }
+        }
+        assert_eq!(words, ["size", "name", "newest", "count"]);
+        assert_eq!(SORT.what.to_string(), words.join(" "));
+    }
+
+    #[test]
     fn p4_doc_01_the_documented_rows_name_every_key_of_the_map() {
         let rows = key_rows();
         assert_eq!(rows.len(), ALL.len());
