@@ -397,7 +397,7 @@ fn p5_pkg_02_each_licence_file_is_listed_and_each_text_held_once() {
                 "below the top of a package without `links`\n",
             ),
         Crate::new("beta", "2.0.0", "Apache-2.0 OR MIT")
-            .file("COPYRIGHT", "Copyright Beta.\n")
+            .file("COPYRIGHT", "Copyright Beta.\rAll rights reserved.\r")
             .file("LICENSE-APACHE", APACHE)
             .file("license.rs", "fn main() {}\n"),
         sys,
@@ -430,9 +430,10 @@ fn p5_pkg_02_each_licence_file_is_listed_and_each_text_held_once() {
     ] {
         assert!(!notices.contains(absent), "`{absent}` in\n{notices}");
     }
-    // One block per distinct text, line endings made LF and trailing blanks
-    // removed: alpha's and beta's Apache text, and the C library's two copies,
-    // are one each; musl's is the MIT text of a package without a file.
+    // One block per distinct text, line endings (CRLF and lone CR) made LF and
+    // trailing blanks removed: alpha's and beta's Apache text, and the C
+    // library's two copies, are one each; musl's is the MIT text of a package
+    // without a file.
     assert_eq!(notices.matches("\n==== text ").count(), 6, "{notices}");
     assert_eq!(notices.matches("Apache License\n").count(), 1, "{notices}");
     assert_eq!(
@@ -442,6 +443,10 @@ fn p5_pkg_02_each_licence_file_is_listed_and_each_text_held_once() {
     );
     assert!(!notices.contains('\r'), "{notices}");
     assert!(notices.contains("\nPermission is hereby granted, free of charge.\n"));
+    assert!(
+        notices.contains("\nCopyright Beta.\nAll rights reserved.\n"),
+        "lone CRs too"
+    );
     assert!(notices.contains("\n\tTERMS AND CONDITIONS\n"), "tabs stay");
     // Each tag names the text that follows it.
     for line in notices.lines().filter(|l| l.contains(": text ")) {
