@@ -579,7 +579,7 @@ fn p4_tui_02_the_mockups_tree_renders_with_its_pane_contents() {
             "parent    ████████░░░░░░░░  51.7%",
             "scan      █░░░░░░░░░░░░░░░   3.8%",
             "type      ● data · db, cache, blobs, json",
-            "modified  2026-10-21 23:14",
+            "modified  2026-10-21 23:14Z",
             "mode      —",
         ]
     );

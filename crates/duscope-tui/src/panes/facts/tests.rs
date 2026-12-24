@@ -309,7 +309,7 @@ fn p4_tui_04_i_grows_the_selected_pane_into_the_facts_and_esc_closes_it() {
     assert_eq!(pane[0], "Cache.db-wal");
     assert_eq!(pane[9], "mode      —");
     assert_eq!(
-        &pane[11..23],
+        &pane[11..24],
         [
             "apparent  1.84 GiB",
             "links     1",
@@ -320,7 +320,8 @@ fn p4_tui_04_i_grows_the_selected_pane_into_the_facts_and_esc_closes_it() {
             "",
             "volume    500.00 GiB · 120.00 GiB free",
             "not found 3.00 GiB",
-            "scanned   2026-10-21 23:20 · 6.8s",
+            "scanned   2026-10-21 23:20Z",
+            "took      6.8s",
             "measure   allocated",
             "threads   8",
         ]
@@ -344,7 +345,7 @@ fn p4_tui_04_i_grows_the_selected_pane_into_the_facts_and_esc_closes_it() {
     let pane: Vec<String> = (3..43).map(|y| cols(&rows[y], 116, 159)).collect();
     assert_eq!(pane[0], "com.apple.Safari");
     assert!(
-        pane.contains(&"newest    2026-10-21 23:14".to_owned()),
+        pane.contains(&"newest    2026-10-21 23:14Z".to_owned()),
         "{pane:#?}"
     );
     assert!(
@@ -379,7 +380,7 @@ fn p4_tui_04_folded_the_facts_open_over_the_map() {
     );
     // The scan's rows in a column of their own.
     assert_eq!(right[0], "volume    500.00 GiB · 120.00 GiB free");
-    assert_eq!(right[4], "threads   8");
+    assert_eq!(right[5], "threads   8");
     press(&mut app, &mut terminal, &key(KeyCode::Esc));
     assert!(screen(&terminal)[2].starts_with("╭─ treemap ·"));
 }

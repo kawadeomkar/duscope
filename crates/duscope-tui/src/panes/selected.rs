@@ -43,13 +43,29 @@ fn type_text(ctx: &Context<'_>, node: &Node) -> String {
     .to_owned()
 }
 
-/// The mode as `ls -l` writes it, a folder's with `d`, or `—` where the
-/// scan did not collect it.
+/// The mode as `ls -l` writes it, or `—` where the scan did not collect
+/// it. Its first letter is the kind its file-type bits name, as `ls -l`
+/// writes it: `-` a regular file, `d` a folder, `l` a symbolic link, `p` a
+/// FIFO, `s` a socket, `c` and `b` a character and a block device, `?` a
+/// kind it does not know; for a mode without them, `d` for a folder
+/// (`dir`) and `-` for anything else.
 pub(super) fn mode_text(mode: Option<u32>, dir: bool) -> String {
     let Some(mode) = mode else {
         return "—".to_owned();
     };
-    let mut text = String::from(if dir { "d" } else { "-" });
+    // `S_IFMT` and its kinds, the same on Linux and macOS.
+    let kind = match mode & 0o170_000 {
+        0 if dir => 'd',
+        0 | 0o100_000 => '-',
+        0o040_000 => 'd',
+        0o120_000 => 'l',
+        0o010_000 => 'p',
+        0o140_000 => 's',
+        0o020_000 => 'c',
+        0o060_000 => 'b',
+        _ => '?',
+    };
+    let mut text = String::from(kind);
     for (shift, special, set) in [(6, 0o4000, 's'), (3, 0o2000, 's'), (0, 0o1000, 't')] {
         let bits = (mode >> shift) & 7;
         text.push(if bits & 4 != 0 { 'r' } else { '-' });

@@ -11,10 +11,12 @@
 //! of the viewer's. Shift is part of the code a terminal sends: `Z`, `G`
 //! and `BackTab` arrive as themselves.
 
+use std::fmt;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::cursor::{Dir, Nav};
-use crate::views::{Focus, Tab};
+use crate::views::{Focus, Sort, Tab};
 use crate::widgets::KeyItem;
 
 /// What a key asks the viewer for.
@@ -95,7 +97,38 @@ pub struct Binding {
     /// Their stand-in without UTF-8.
     pub ascii: &'static str,
     /// What the help says they do.
-    pub what: &'static str,
+    pub what: What,
+}
+
+/// What `?` says a binding does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum What {
+    /// These words.
+    Text(&'static str),
+    /// The sorts, in the order `s` steps through them from the viewer's
+    /// start, each by the word the panes' titles and the key line show for
+    /// it ([`Sort::word`]). Bare, as the views' row lists the views: with
+    /// `sort:` ahead they would not fit a column of `?` at 80 columns.
+    Sorts,
+}
+
+impl fmt::Display for What {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            What::Text(text) => f.write_str(text),
+            What::Sorts => {
+                let mut sort = Sort::default();
+                f.write_str(sort.word())?;
+                loop {
+                    sort = sort.next();
+                    if sort == Sort::default() {
+                        return Ok(());
+                    }
+                    write!(f, " {}", sort.word())?;
+                }
+            }
+        }
+    }
 }
 
 impl Binding {
@@ -121,49 +154,49 @@ pub static MOVE: Binding = Binding {
     ],
     label: "←↓↑→ hjkl",
     ascii: "arrows hjkl",
-    what: "move on the map or a list",
+    what: What::Text("move on the map or a list"),
 };
 /// `⏎`.
 pub static OPEN: Binding = Binding {
     strokes: &[key(KeyCode::Enter, Action::Nav(Nav::Open))],
     label: "⏎",
     ascii: "enter",
-    what: "open, or filter by a row",
+    what: What::Text("open, or filter by a row"),
 };
 /// `⌫`.
 pub static UP: Binding = Binding {
     strokes: &[key(KeyCode::Backspace, Action::Nav(Nav::Up))],
     label: "⌫",
     ascii: "bksp",
-    what: "up the path",
+    what: What::Text("up the path"),
 };
 /// `Esc`.
 pub static BACK: Binding = Binding {
     strokes: &[key(KeyCode::Esc, Action::Back)],
     label: "Esc",
     ascii: "Esc",
-    what: "close, clear filter, or up",
+    what: What::Text("close, clear filter, or up"),
 };
 /// `z`.
 pub static ZOOM: Binding = Binding {
     strokes: &[key(KeyCode::Char('z'), Action::Nav(Nav::Zoom))],
     label: "z",
     ascii: "z",
-    what: "zoom to the cursor",
+    what: What::Text("zoom to the cursor"),
 };
 /// `Z`.
 pub static OUT: Binding = Binding {
     strokes: &[key(KeyCode::Char('Z'), Action::Nav(Nav::Out))],
     label: "Z",
     ascii: "Z",
-    what: "zoom out one step",
+    what: What::Text("zoom out one step"),
 };
 /// `0`.
 pub static RESET: Binding = Binding {
     strokes: &[key(KeyCode::Char('0'), Action::Nav(Nav::Reset))],
     label: "0",
     ascii: "0",
-    what: "zoom all the way out",
+    what: What::Text("zoom all the way out"),
 };
 /// `g`, `Home`.
 pub static FIRST: Binding = Binding {
@@ -173,7 +206,7 @@ pub static FIRST: Binding = Binding {
     ],
     label: "g Home",
     ascii: "g Home",
-    what: "first sibling or row",
+    what: What::Text("first sibling or row"),
 };
 /// `G`, `End`.
 pub static LAST: Binding = Binding {
@@ -183,7 +216,7 @@ pub static LAST: Binding = Binding {
     ],
     label: "G End",
     ascii: "G End",
-    what: "last sibling or row",
+    what: What::Text("last sibling or row"),
 };
 /// `PgUp`, `PgDn`.
 pub static PAGE: Binding = Binding {
@@ -193,7 +226,7 @@ pub static PAGE: Binding = Binding {
     ],
     label: "PgUp PgDn",
     ascii: "PgUp PgDn",
-    what: "page of siblings or rows",
+    what: What::Text("page of siblings or rows"),
 };
 /// `1`–`4`.
 pub static VIEWS: Binding = Binding {
@@ -205,105 +238,105 @@ pub static VIEWS: Binding = Binding {
     ],
     label: "1 2 3 4",
     ascii: "1 2 3 4",
-    what: "treemap list largest types",
+    what: What::Text("treemap list largest types"),
 };
 /// `s`.
 pub static SORT: Binding = Binding {
     strokes: &[key(KeyCode::Char('s'), Action::Sort)],
     label: "s",
     ascii: "s",
-    what: "sort: size name date count",
+    what: What::Sorts,
 };
 /// `t`.
 pub static LABELS: Binding = Binding {
     strokes: &[key(KeyCode::Char('t'), Action::Labels)],
     label: "t",
     ascii: "t",
-    what: "labels on tiles from 8×2",
+    what: What::Text("labels on tiles from 8×2"),
 };
 /// `c`.
 pub static COLOR: Binding = Binding {
     strokes: &[key(KeyCode::Char('c'), Action::Color)],
     label: "c",
     ascii: "c",
-    what: "cycle the color mode",
+    what: What::Text("cycle the color mode"),
 };
 /// `p`.
 pub static PACK: Binding = Binding {
     strokes: &[key(KeyCode::Char('p'), Action::Pack)],
     label: "p",
     ascii: "p",
-    what: "cycle the theme pack",
+    what: What::Text("cycle the theme pack"),
 };
 /// `/`.
 pub static FILTER: Binding = Binding {
     strokes: &[key(KeyCode::Char('/'), Action::Filter)],
     label: "/",
     ascii: "/",
-    what: "filter by a glob",
+    what: What::Text("filter by a glob"),
 };
 /// `⇥`.
 pub static NEXT_PANE: Binding = Binding {
     strokes: &[key(KeyCode::Tab, Action::FocusNext)],
     label: "⇥",
     ascii: "tab",
-    what: "focus the next pane",
+    what: What::Text("focus the next pane"),
 };
 /// `Shift-⇥`.
 pub static PREV_PANE: Binding = Binding {
     strokes: &[key(KeyCode::BackTab, Action::FocusPrev)],
     label: "Shift-⇥",
     ascii: "Shift-tab",
-    what: "focus the previous pane",
+    what: What::Text("focus the previous pane"),
 };
 /// `i`.
 pub static FACTS: Binding = Binding {
     strokes: &[key(KeyCode::Char('i'), Action::Facts)],
     label: "i",
     ascii: "i",
-    what: "the selection's full facts",
+    what: What::Text("the selection's full facts"),
 };
 /// `y`.
 pub static COPY: Binding = Binding {
     strokes: &[key(KeyCode::Char('y'), Action::Copy)],
     label: "y",
     ascii: "y",
-    what: "copy the path",
+    what: What::Text("copy the path"),
 };
 /// `o`.
 pub static OPEN_OUT: Binding = Binding {
     strokes: &[key(KeyCode::Char('o'), Action::Open)],
     label: "o",
     ascii: "o",
-    what: "show in the file manager",
+    what: What::Text("show in the file manager"),
 };
 /// `d`.
 pub static MARK: Binding = Binding {
     strokes: &[key(KeyCode::Char('d'), Action::Mark)],
     label: "d",
     ascii: "d",
-    what: "mark or unmark for Trash",
+    what: What::Text("mark or unmark for Trash"),
 };
 /// `D`.
 pub static MARKS: Binding = Binding {
     strokes: &[key(KeyCode::Char('D'), Action::MarkPane)],
     label: "D",
     ascii: "D",
-    what: "mark pane: review, confirm",
+    what: What::Text("mark pane: review, confirm"),
 };
 /// `r`.
 pub static RESCAN: Binding = Binding {
     strokes: &[key(KeyCode::Char('r'), Action::Rescan)],
     label: "r",
     ascii: "r",
-    what: "rescan the root, reload",
+    what: What::Text("rescan the root, reload"),
 };
 /// `?`.
 pub static HELP: Binding = Binding {
     strokes: &[key(KeyCode::Char('?'), Action::Help)],
     label: "?",
     ascii: "?",
-    what: "this help",
+    what: What::Text("this help"),
 };
 /// `q`, `Ctrl-C`.
 pub static QUIT: Binding = Binding {
@@ -313,7 +346,7 @@ pub static QUIT: Binding = Binding {
     ],
     label: "q Ctrl-C",
     ascii: "q Ctrl-C",
-    what: "quit",
+    what: What::Text("quit"),
 };
 
 /// Every binding, in the order the help lists them.

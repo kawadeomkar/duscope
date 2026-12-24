@@ -95,8 +95,8 @@ pub enum Sort {
     Size,
     /// By name.
     Name,
-    /// The newest change in the subtree first.
-    Modified,
+    /// The newest change in the subtree first (`max_mtime`).
+    Newest,
     /// The most files first.
     Count,
 }
@@ -107,19 +107,20 @@ impl Sort {
     pub fn next(self) -> Sort {
         match self {
             Sort::Size => Sort::Name,
-            Sort::Name => Sort::Modified,
-            Sort::Modified => Sort::Count,
+            Sort::Name => Sort::Newest,
+            Sort::Newest => Sort::Count,
             Sort::Count => Sort::Size,
         }
     }
 
-    /// The sort's word (`size`, `name`, `modified`, `count`).
+    /// The sort's word (`size`, `name`, `newest`, `count`): the panes'
+    /// titles, the key line and `?` name it so.
     #[must_use]
     pub fn word(self) -> &'static str {
         match self {
             Sort::Size => "size",
             Sort::Name => "name",
-            Sort::Modified => "modified",
+            Sort::Newest => "newest",
             Sort::Count => "count",
         }
     }
@@ -128,7 +129,7 @@ impl Sort {
         match self {
             Sort::Size => SortKey::Size,
             Sort::Name => SortKey::Path,
-            Sort::Modified => SortKey::Mtime,
+            Sort::Newest => SortKey::Mtime,
             Sort::Count => SortKey::Count,
         }
     }

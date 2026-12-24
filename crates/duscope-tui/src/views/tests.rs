@@ -387,7 +387,7 @@ fn p4_tui_05_snapshots_of_the_sorts_and_the_siblings_pane_shows_them() {
     let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
     let mut app = viewer(&view, &mocha, &classes);
     let mut terminal = first_frame(&app, 120, 40);
-    for sort in ["name", "modified", "count", "size"] {
+    for sort in ["name", "newest", "count", "size"] {
         assert_eq!(press(&mut app, &mut terminal, &char('s')), Flow::Redraw);
         let buf = terminal.backend().buffer();
         let text = text_of(buf);
@@ -791,7 +791,7 @@ fn p4_tui_05_a_frame_in_a_large_folder_reads_what_it_draws() {
     let (read, _, text) = frame(&key(KeyCode::Tab), "the siblings pane");
     assert!(text.contains("more"), "{text}");
     assert!(read < 2_000, "a focus change read {read} entries");
-    for sort in ["name", "modified", "count", "size"] {
+    for sort in ["name", "newest", "count", "size"] {
         let (read, missed, text) = frame(&char('s'), sort);
         assert!(text.contains(&format!("s sort {sort}")), "{text}");
         assert!(
