@@ -619,7 +619,8 @@ fn p0_doc_01_ci_changelog_job_requires_a_fragment_or_the_label() {
 // --- P5-REL-01: every tag form verify-tag accepts, pre-releases, patches ---
 
 /// A changelog with one release, which the P5-REL-01 tests assemble above.
-const RELEASED: &str = "# Changelog\n\n## [0.0.1] - 2026-10-30\n\n### Added\n\n- The placeholder binary.\n";
+const RELEASED: &str =
+    "# Changelog\n\n## [0.0.1] - 2026-10-30\n\n### Added\n\n- The placeholder binary.\n";
 
 impl Scratch {
     /// Lays out a repository root from text: `changelog` as `CHANGELOG.md`,
@@ -638,7 +639,11 @@ impl Scratch {
     /// `assemble VERSION` at [`DATE`], which must succeed; returns its stderr.
     fn assemble(&self, version: &str) -> String {
         let out = changelog_py(&self.0, &["assemble", version, "--date", DATE]);
-        assert!(out.status.success(), "assemble {version}\n{}", describe(&out));
+        assert!(
+            out.status.success(),
+            "assemble {version}\n{}",
+            describe(&out)
+        );
         stderr(&out)
     }
 }
@@ -769,11 +774,18 @@ fn p5_rel_01_a_release_takes_in_its_pre_releases_and_replaces_them() {
     let out = changelog_py(scratch.path(), &["assemble", "0.1.1", "--date", DATE]);
     assert!(!out.status.success(), "{}", describe(&out));
     assert!(stderr(&out).contains("no fragments"), "{}", describe(&out));
-    assert_eq!(scratch.changelog(), pre_releases, "CHANGELOG.md is unchanged");
+    assert_eq!(
+        scratch.changelog(),
+        pre_releases,
+        "CHANGELOG.md is unchanged"
+    );
 
     scratch.write(
         &pre_releases,
-        &[("P5-CCC-03.md", "### Security\n\n- A security fix, after rc.2.\n")],
+        &[(
+            "P5-CCC-03.md",
+            "### Security\n\n- A security fix, after rc.2.\n",
+        )],
     );
     scratch.assemble("0.1.0");
     assert_eq!(
