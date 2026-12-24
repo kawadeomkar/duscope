@@ -8,7 +8,12 @@
 //! pre-order (a directory, its files, then its subdirectories, each
 //! bytewise, as the index numbers them), read from the index's two entry
 //! tables in id order and merged, so an export holds a row in memory at a
-//! time.
+//! time; a format that names each row by its path builds it in one buffer,
+//! cut back on the way up, so that the path takes the depth times a name,
+//! the depth the rows' last ids nest to (`Paths`). The row's text beside
+//! it takes a few times the path: in CSV, for a path that is not UTF-8,
+//! about eight (the path as text, three bytes for each byte that is not
+//! UTF-8, its base64, and the record).
 
 pub mod flat;
 pub mod gpscan;
@@ -323,35 +328,55 @@ fn unentered(index: &Index) -> HashMap<u32, &'static str> {
         .collect()
 }
 
-/// The absolute path of each row, read from the rows in pre-order.
+/// The absolute path of each row, read from the rows in pre-order: one
+/// path, grown by a name on the way down and cut back on the way up, as
+/// `scans --check` holds the directories above the one it has reached
+/// ([`crate::ancestry`]), so that what it holds is the depth times a name,
+/// never a path for each directory open. The depth is how deep the rows'
+/// last ids nest, whatever their `depth` column says: directories a file
+/// calls siblings nest here when each one's last id covers the next.
 #[derive(Debug, Default)]
 pub(crate) struct Paths {
-    /// The open directories: their last id and path.
-    open: Vec<(u32, Vec<u8>)>,
+    /// The path of the row read last.
+    path: Vec<u8>,
+    /// The directories open, the innermost last: each one's last id and
+    /// the length of its path, which begins the path of every row under it.
+    open: Vec<(u32, usize)>,
 }
 
 impl Paths {
-    /// `row`'s absolute path; a directory's opens for the rows under it.
-    pub(crate) fn path(&mut self, row: &Row) -> Vec<u8> {
-        while self.open.last().is_some_and(|(last, _)| *last < row.id) {
+    /// `row`'s absolute path: its parent's, a `/` unless that ends in one,
+    /// and its name; a directory's opens for the rows under it.
+    pub(crate) fn path(&mut self, row: &Row) -> &[u8] {
+        while self.open.last().is_some_and(|&(last, _)| last < row.id) {
             self.open.pop();
         }
-        let path = match self.open.last() {
+        match self.open.last() {
             // The exported entry, named by its absolute path.
-            None => row.name.clone(),
-            Some((_, parent)) => {
-                let mut path = parent.clone();
-                if path.last() != Some(&b'/') {
-                    path.push(b'/');
-                }
-                path.extend_from_slice(&row.name);
-                path
+            None => {
+                self.path.clear();
+                self.path.extend_from_slice(&row.name);
             }
-        };
-        if let Some(dir) = row.dir {
-            self.open.push((dir.last_id, path.clone()));
+            Some(&(_, parent)) => {
+                self.path.truncate(parent);
+                if self.path.last() != Some(&b'/') {
+                    self.path.push(b'/');
+                }
+                self.path.extend_from_slice(&row.name);
+            }
         }
-        path
+        if let Some(dir) = row.dir {
+            self.open.push((dir.last_id, self.path.len()));
+        }
+        &self.path
+    }
+
+    /// The bytes it holds, as allocated: its path's and an entry for each
+    /// directory open. A vector never gives back what it allocated as it
+    /// shrinks, so this is the most it has held at once.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        self.path.capacity() + self.open.capacity() * std::mem::size_of::<(u32, usize)>()
     }
 }
 
@@ -359,3 +384,6 @@ impl Paths {
 pub(crate) fn seconds(ns: i64) -> i64 {
     ns.div_euclid(1_000_000_000)
 }
+
+#[cfg(test)]
+mod tests;

@@ -41,6 +41,20 @@ pub fn write(
     version: &str,
     out: &mut dyn Write,
 ) -> Result<(), CoreError> {
+    write_with(index, base, version, out, &mut Paths::default())
+}
+
+/// [`write`], each row's path built in `paths`, and each line in a buffer
+/// every row reuses, so that the rows allocate for a directory's line, which
+/// names it by its path, as often as the longest grows, not once a row (as
+/// the flat formats build their records).
+pub(crate) fn write_with(
+    index: &Index,
+    base: u32,
+    version: &str,
+    out: &mut dyn Write,
+    paths: &mut Paths,
+) -> Result<(), CoreError> {
     if index.attrs() != Attrs::Full {
         return Err(CoreError::AttrsNotCollected("export --format qdirstat"));
     }
@@ -52,15 +66,18 @@ pub fn write(
          #\n\
          # Type\tpath\tsize\tuid\tgid\tperm.\tmtime\t<optional fields>\n\n"
     )?;
-    let mut paths = Paths::default();
+    let mut line = String::new();
     walk(index, base, |row| {
         let path = paths.path(row);
-        let mut line = String::new();
-        let (kind, name) = if row.dir.is_some() {
-            ("D", encode(&path))
+        line.clear();
+        if row.dir.is_some() {
+            line.push_str("D\t");
+            encode_into(&mut line, path);
         } else {
-            (kind(row), encode(&row.name))
-        };
+            line.push_str(kind(row));
+            line.push('\t');
+            encode_into(&mut line, &row.name);
+        }
         let mtime = seconds(row.mtime_ns);
         let mtime = if mtime >= 0 {
             format!("0x{mtime:x}")
@@ -69,7 +86,7 @@ pub fn write(
         };
         let _ = write!(
             line,
-            "{kind}\t{name}\t{}\t{}\t{}\t{:04o}\t{mtime}",
+            "\t{}\t{}\t{}\t{:04o}\t{mtime}",
             row.apparent,
             row.uid.unwrap_or(0),
             row.gid.unwrap_or(0),
@@ -107,10 +124,9 @@ fn kind(row: &Row) -> &'static str {
     }
 }
 
-/// `bytes` URL-encoded: printable ASCII but `%` as it is, every other byte
-/// as `%XX`.
-fn encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len());
+/// Appends `bytes` to `out` URL-encoded: printable ASCII but `%` as it is,
+/// every other byte as `%XX`.
+fn encode_into(out: &mut String, bytes: &[u8]) {
     for &b in bytes {
         if b.is_ascii_graphic() && b != b'%' {
             out.push(char::from(b));
@@ -118,6 +134,13 @@ fn encode(bytes: &[u8]) -> String {
             let _ = write!(out, "%{b:02X}");
         }
     }
+}
+
+/// `bytes` URL-encoded ([`encode_into`]).
+#[cfg(test)]
+fn encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    encode_into(&mut out, bytes);
     out
 }
 
