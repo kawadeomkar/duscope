@@ -222,11 +222,23 @@ pub(super) fn fgetattrlist(
     attrs: &libc::attrlist,
     buf: &mut AttrBuf,
 ) -> io::Result<()> {
+    fgetattrlist_with(fd, attrs, buf, 0)
+}
+
+/// [`fgetattrlist`] with `options` (`FSOPT_*`).
+pub(super) fn fgetattrlist_with(
+    fd: BorrowedFd<'_>,
+    attrs: &libc::attrlist,
+    buf: &mut AttrBuf,
+    options: u32,
+) -> io::Result<()> {
     let mut attrs = *attrs;
     let len = buf.len();
     let ptr = buf.as_mut_ptr();
     // SAFETY: as in getattrlistbulk.
-    retry(|| unsafe { libc::fgetattrlist(fd.as_raw_fd(), (&raw mut attrs).cast(), ptr, len, 0) })?;
+    retry(|| unsafe {
+        libc::fgetattrlist(fd.as_raw_fd(), (&raw mut attrs).cast(), ptr, len, options)
+    })?;
     Ok(())
 }
 

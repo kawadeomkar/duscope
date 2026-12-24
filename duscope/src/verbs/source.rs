@@ -230,7 +230,8 @@ thread_local! {
 
 /// Where a test changes the tree under a verb run for an MCP tool call:
 /// after `explain` first reads the bound path, and after `scan` holds its
-/// root, before the walk. Nothing outside the tests.
+/// root, before the walk; and under a scan from a shell, after it resolves
+/// its root, before it holds it. Nothing outside the tests.
 pub(super) fn between_reads() {
     #[cfg(test)]
     if let Some(change) = BETWEEN_READS.with(|hook| hook.borrow_mut().take()) {

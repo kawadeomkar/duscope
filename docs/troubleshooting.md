@@ -117,9 +117,18 @@ something (a build, a package manager, a browser's cache) was changing the tree
 while it was read. `count` says how many, for the whole scan: a saved scan does
 not record where they were, so a verb that reads part of it gives the whole
 scan's count. A directory that disappeared after its parent listed it keeps its
-row, empty, and counts both among the directories and among the vanished.
+row, empty, and counts both among the directories and among the vanished. So
+does one that something else took the place of after the listing (another
+directory, a symbolic link, a filesystem mounted on it after the listing),
+which the scan does not read ([SECURITY.md](../SECURITY.md#4-the-scanned-tree)).
+So does a directory that opening mounts where the scan does not enter what it
+mounts: a name in any directory on an autofs mount without `--include-network`
+or with `-x`, on Linux a ZFS snapshot under `-x`
+([limits.md](limits.md#automount-points-linux),
+[macOS](limits.md#automount-points-macos)).
 
-What to do: scan again once the tree is quiet.
+What to do: scan again once the tree is quiet; for an automounted name, scan
+with the flags that enter it, or leave it out (`--exclude`).
 
 ### `full_disk_access_missing`
 

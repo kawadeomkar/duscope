@@ -1,9 +1,15 @@
 //! P1-WALK-08: what a scan reports of unreadable directories, symbolic
 //! links and its root, and how Ctrl-C ends it.
+//!
+//! P5-SEC-12: a root given through a symbolic link, and a link followed
+//! under `--follow-symlinks`, are read whole when the walk keeps fewer
+//! descriptors than the tree's directories; on macOS the Data volume's root
+//! is read where a scan enters it by its mount point.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 use std::io::Read;
+use std::path::Path;
 use std::process::{Command as StdCommand, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -101,6 +107,216 @@ fn p1_walk_08_a_root_link_that_leads_nowhere_fails() {
     assert_eq!(out.status.code(), Some(1));
     let error: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(error["error"]["code"], "io_error");
+}
+
+/// The `--json` envelope of `args` under a limit of 64 descriptors, soft and
+/// hard: the walk keeps 32 directories' descriptors open, and opens a
+/// directory whose parent's is not kept by the names below the nearest one
+/// it keeps.
+fn envelope_under_64(env: &TestEnv, args: &[&str]) -> serde_json::Value {
+    let mut scan = env.cmd();
+    scan.args(args).arg("--json");
+    let out = env
+        .command("/bin/sh")
+        .args(["-c", "ulimit -n 64 && exec \"$@\"", "sh"])
+        .arg(scan.get_program())
+        .args(scan.get_args())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+/// A spine of `levels` directories `mNNN` below `root`, each level also
+/// holding an empty directory on either side of the next (`aNNN`, `zNNN`)
+/// and a file `f` of as many bytes as its depth. One thread takes its
+/// newest job first, so a level whose spine directory is not the first
+/// listed keeps its descriptor while the spine below is read: under a limit
+/// of 64 the walk keeps 32, and opens the levels past them by their names
+/// below the nearest one it keeps.
+fn spine(root: &Path, levels: usize) {
+    let mut dir = root.to_path_buf();
+    for level in 0..levels {
+        for side in ["a", "m", "z"] {
+            std::fs::create_dir_all(dir.join(format!("{side}{level:03}"))).unwrap();
+        }
+        std::fs::write(dir.join("f"), vec![b'x'; level + 1]).unwrap();
+        dir.push(format!("m{level:03}"));
+    }
+}
+
+/// What a scan found: its root, directories, files, bytes, errors and
+/// vanished entries.
+fn found(envelope: &serde_json::Value) -> [serde_json::Value; 6] {
+    let scan = &envelope["scan"];
+    [
+        "root",
+        "dir_count",
+        "file_count",
+        "total_apparent_bytes",
+        "error_count",
+        "vanished_count",
+    ]
+    .map(|field| scan[field].clone())
+}
+
+#[test]
+fn p5_sec_12_a_root_given_through_a_link_is_scanned_whole_past_the_keep_limit() {
+    // The root as a person may give it: a link to the tree, a path through
+    // a link to its parent, and on macOS the path under /var or /tmp, links
+    // into /private. Under a limit of 64 descriptors each reads what a scan
+    // of the resolved path reads under the usual limit: the scan holds the
+    // resolved root and opens what lies below it through the root's
+    // descriptor, never by a path through the link.
+    let env = TestEnv::new();
+    let top = env.tmp_dir().join("top");
+    let tree = top.join("tree");
+    spine(&tree, 120);
+    let real = std::fs::canonicalize(&tree).unwrap();
+    let (link, via) = (env.tmp_dir().join("link"), env.tmp_dir().join("via"));
+    std::os::unix::fs::symlink(&tree, &link).unwrap();
+    std::os::unix::fs::symlink(&top, &via).unwrap();
+    let mut given = vec![link, via.join("tree")];
+    if cfg!(target_os = "macos") {
+        let short = real
+            .strip_prefix("/private")
+            .expect("a directory under /private");
+        given.push(Path::new("/").join(short));
+    }
+    let real = real.to_str().unwrap();
+    let whole = envelope(&env, &["scan", real, "--threads", "1"]);
+    assert_eq!(whole["scan"]["file_count"], 120);
+    assert_eq!(whole["scan"]["error_count"], 0);
+    assert_eq!(whole["scan"]["vanished_count"], 0);
+    for path in &given {
+        let path = path.to_str().unwrap();
+        let limited = envelope_under_64(&env, &["scan", path, "--threads", "1"]);
+        assert_eq!(found(&limited), found(&whole), "{path}");
+        assert_eq!(limited["scan"]["root_as_given"], path);
+        assert_eq!(limited["warnings"], serde_json::json!([]), "{path}");
+    }
+}
+
+#[test]
+fn p5_sec_12_a_link_followed_mid_tree_is_scanned_whole_past_the_keep_limit() {
+    // root/a/b/link, a link to a spine outside the root, scanned with
+    // --follow-symlinks under a limit of 64 descriptors: what a scan under
+    // the usual limit reads, the spine once, nothing vanished. Below the
+    // followed directory a directory is opened by the names below the
+    // nearest kept descriptor at or below it, or below the followed
+    // directory opened again by the path the link resolved to.
+    let env = TestEnv::new();
+    let (root, target) = (env.tmp_dir().join("root"), env.tmp_dir().join("target"));
+    std::fs::create_dir_all(root.join("a/b")).unwrap();
+    std::fs::write(root.join("a/b/own"), b"own").unwrap();
+    spine(&target, 120);
+    std::os::unix::fs::symlink(&target, root.join("a/b/link")).unwrap();
+    let args = [
+        "scan",
+        root.to_str().unwrap(),
+        "--threads",
+        "1",
+        "--follow-symlinks",
+    ];
+    let whole = envelope(&env, &args);
+    assert_eq!(whole["scan"]["file_count"], 121);
+    assert_eq!(whole["scan"]["error_count"], 0);
+    assert_eq!(whole["scan"]["vanished_count"], 0);
+    let limited = envelope_under_64(&env, &args);
+    assert_eq!(found(&limited), found(&whole));
+    assert_eq!(limited["warnings"], serde_json::json!([]));
+}
+
+#[test]
+fn p5_sec_12_a_root_that_may_be_read_but_not_searched_is_scanned_with_its_errors() {
+    // Mode 0444: the root's names may be listed, but nothing in it looked
+    // up. The scan holds it and reads its entry through the descriptor it
+    // holds, which needs no search permission, and lists it: one directory,
+    // its one file an entry that could not be read.
+    use std::os::unix::fs::PermissionsExt as _;
+    let env = TestEnv::new();
+    let uid = env.command("id").arg("-u").output().unwrap();
+    if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+        eprintln!("skipped: root passes any mode");
+        return;
+    }
+    let root = env.tmp_dir().join("read-only");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("file"), b"x").unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let out = duscope(&env)
+        .args(["scan", root.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        out.status.success(),
+        "{:?}: {}{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["scan"]["dir_count"], 1, "{value}");
+    assert_eq!(value["scan"]["error_count"], 1, "{value}");
+    assert_eq!(value["scan"]["vanished_count"], 0, "{value}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn p5_sec_12_macos_a_scan_of_the_system_volumes_reads_the_data_volumes_root() {
+    // A scan rooted at /System/Volumes enters the Data volume by its mount
+    // point, whose listing and descriptor give the volume's own device and
+    // inode 2 (`FSOPT_RETURN_REALDEV`), where `fstat` gives another inode.
+    // The volume has not changed: it has its row and nothing vanished. What
+    // it holds is left out, so the scan reads the small volumes beside it.
+    if !Path::new("/System/Volumes/Data").is_dir() {
+        duscope_testkit::skip("no /System/Volumes/Data here");
+        return;
+    }
+    let env = TestEnv::new();
+    let value = envelope(&env, &["scan", "/System/Volumes", "--exclude", "Data/*"]);
+    assert_eq!(value["scan"]["vanished_count"], 0, "{}", value["warnings"]);
+    let rows: Vec<&str> = value["scan"]["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|volume| volume["mount_point"].as_str().unwrap())
+        .collect();
+    assert!(rows.contains(&"/System/Volumes/Data"), "{rows:?}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn p5_sec_12_macos_a_followed_link_to_another_volume_gives_that_volumes_row() {
+    // Under --follow-symlinks a link to a directory on another volume
+    // crosses into that volume. A scan from a shell holds its root and reads
+    // each volume it enters through a descriptor: the descriptor of the
+    // directory the link leads to, opened by the path it resolved to, never
+    // the link's own name, which is on the root's volume and is a link. The
+    // volume the link leads to (the system's swap volume) has its row.
+    let vm = Path::new("/System/Volumes/VM");
+    if !vm.is_dir() {
+        duscope_testkit::skip("no /System/Volumes/VM here");
+        return;
+    }
+    let env = TestEnv::new();
+    let root = env.tmp_dir().join("follow");
+    std::fs::create_dir(&root).unwrap();
+    std::os::unix::fs::symlink(vm, root.join("vm")).unwrap();
+    let value = envelope(&env, &["scan", root.to_str().unwrap(), "--follow-symlinks"]);
+    let rows: Vec<&str> = value["scan"]["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|volume| volume["mount_point"].as_str().unwrap())
+        .collect();
+    assert!(rows.contains(&"/System/Volumes/VM"), "{rows:?}");
+    assert_eq!(value["scan"]["vanished_count"], 0, "{}", value["warnings"]);
 }
 
 /// What a child wrote to one of its pipes, read to the end on a thread of

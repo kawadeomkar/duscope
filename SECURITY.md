@@ -187,10 +187,15 @@ applies:
   Its memory grows in proportion to the depth, as each directory on the way down holds its name,
   not its path: a chain of 3,000 directories peaked at 11.7 MB, 1.6 MB more than a scan of an
   empty directory (arm64 macOS). Its time grows faster than the depth, and nothing bounds it but
-  the tree: duscope reads a tree deeper than `PATH_MAX` whole, so only a cap on depth could bound
-  the time of a deep chain, and by decision there is none. A chain of 20,000 directories took
-  36 s on macOS; at 3,000 levels a walker that builds no paths took as long as duscope, so that
-  time is the kernel's for each open of a deep directory.
+  the tree: duscope reads a tree deeper than `PATH_MAX` whole, past the descriptors it keeps open
+  too (it then opens a directory by the names below the nearest directory it holds, in pieces
+  shorter than `PATH_MAX`, each checked), so only a cap on depth could bound
+  the time of a deep chain, and by decision there is none. A chain of 20,000 directories, each
+  opened by its name in its parent, took 36 s on macOS; at 3,000 levels a walker that builds no
+  paths took as long as duscope, so that time is the kernel's for each open of a deep directory.
+  Past the descriptors it keeps, each open looks up every name below the nearest directory it
+  holds: a comb of 2,600 levels with two more directories beside each (7,801 in all) took 8.4 s
+  on one thread, which reaches past them, and 3.6 s on 16 (arm64 macOS).
 - **A query or a verb on a saved scan** takes time and memory that grow with the scan. No single
   read of the file runs past its step budget ([Index files](#3-index-files)), and once one read
   has met it every later read of the file fails at once, but a crafted file can stop each read
@@ -356,11 +361,11 @@ with one exception a person opts into: a server started with `--allow-delete` of
   - **Scans of the bound directory.** `duscope_scan` opens the bound directory that way and
     hands the descriptor to its walk, which lists that directory and reads its entry and its
     volume through it: whatever the path leads to by then, the walk reads the directory that
-    was bound. Below it, the walk opens each directory relative to its parent's descriptor and
-    reads each volume it enters through one; past the 1,024 descriptors it keeps open it opens
-    a directory by path, read only when it is the directory its parent listed (by device and
-    inode on Linux; on macOS with `O_NOFOLLOW_ANY`, so no link on the way is followed, and by
-    inode). The saved scan's root is the bound path, so the server never saves a scan its roots
+    was bound. Below it, the walk reads each directory and each volume it enters as every walk
+    does ([The scanned tree](#4-the-scanned-tree)): relative to
+    its parent's descriptor, or past the descriptors it keeps open by the names below the
+    nearest directory it holds, and only when it is the directory its parent listed. The saved
+    scan's root is the bound path, so the server never saves a scan its roots
     hide. `duscope_delete`'s plan holds and walks each directory it measures the same way. A
     directory it cannot hold fails the plan with its cause: `path_changed` only where the
     directory is gone, no longer a directory or another one; `permission_denied` where it may
@@ -729,6 +734,77 @@ A tree is anyone's: its names, links and sizes are input, as are the files of ot
   without `--include-network`. On Linux it does not enter an automount point the kernel has not
   mounted, which reading would mount: under `-x` never, and otherwise only with
   `--include-network`, as a network filesystem.
+- **The directories it lists.** Every walk (a scan, a `rescan`, `clean`'s plan, a tool call's
+  scan) reads a directory only when it is the one its parent listed. It opens the directory by
+  its name relative to the parent's descriptor; past the descriptors it keeps open (1,024, or
+  half the soft descriptor limit when that is less), by the names below the nearest directory
+  it holds open, the root at least, in pieces shorter than `PATH_MAX`, and a stat batch opens
+  it again the same way. After each open it compares the directory's device and inode with
+  what the listing read (on macOS read as a listing reads them, with each volume's own device).
+  A directory that differs, swapped for another, moved, or mounted on since its parent was
+  listed, is not read and is reported vanished (`vanished`); the walk goes on.
+  - **No link on the way.** No symbolic link is followed in any component of such an open: the
+    open refuses a link at the directory's name or on the way to it, and the directory is
+    reported vanished (`vanished`), as the tree changed since the listing; that is no error,
+    and `--strict` does not fail for it. macOS opens with `O_NOFOLLOW_ANY`, honoured since
+    macOS 11, the oldest macOS duscope runs on; Linux with `openat2` and `RESOLVE_NO_SYMLINKS`
+    (Linux 5.6). Where neither is to be had (Linux 5.4 and 5.5, a seccomp filter that refuses
+    `openat2`, a build from crates.io run on a macOS older than 11, which ignores the flag and
+    is said so once on stderr), the walk opens each name on its own with `O_NOFOLLOW`, which
+    refuses a link as well.
+  - **A mount after the listing.** A directory something is mounted on after its parent was
+    listed is not read: the walk decided whether to enter it (`-x`, network and kernel
+    filesystems) on the directory listed, and the mount's root is another directory, so it is
+    reported vanished, `-x` or not. The exceptions are where opening a directory can mount a
+    filesystem on it, and only where the walk enters a filesystem of that kind: on Linux an
+    automount point (`--include-network` without `-x`), a name in any directory on an autofs mount,
+    which mounts what the map gives there (the same), and a snapshot in a ZFS dataset's
+    `.zfs/snapshot` (without `-x`); on macOS the root of an autofs mount and a name in any
+    directory on it, which mount what the map gives (`--include-network` without `-x`). Such an
+    open is read when it gives the root of a mount on another device (on macOS, a volume's root by
+    its mount status); on Linux before 5.8, which marks no mount's root, when it gives another
+    device at the point's one name opened with no link followed, where nothing but what was mounted
+    there can be. On a filesystem whose inode numbers are not stable (see "Not promised" below), a
+    directory is also asked which mount it is on, where the kernel says (Linux 5.8 and later);
+    before 5.8 and on macOS, where it does not, a mount of another directory of the same volume
+    made at a listed name during the scan, by someone with the right to mount, is read. On Linux
+    5.8 to 6.7 the mount id is the mount table's, which the next mount is given as soon as it is
+    freed: there, where someone with the right to mount unmounts a listed mount during the scan and
+    mounts another directory of the same volume in its place, and the new mount takes the freed id,
+    its root is read as the one listed, on any filesystem. From Linux 6.8 the id is never given to
+    another mount.
+  - **The root is held.** A scan from a shell resolves its root once, as before, then opens it
+    from `/` one name at a time with no link followed and reads what it holds: its entry, its
+    volume and its tree. A root, or a directory on the way to it, swapped for a symbolic link
+    after it was resolved fails the scan with `path_changed`, and nothing is read or saved. A
+    root of `/` is opened by its path: no link can stand in for it. On macOS 11 and 12, which
+    open each directory on the way to read it, a `scan` or `rescan` whose root lies below a
+    directory that may be searched but not read fails (`permission_denied`)
+    ([docs/limits.md](docs/limits.md#a-folder-that-may-be-searched-but-not-read-on-macos-11-and-12)).
+  - **Names.** A name a listing gives that is not one path component (empty, `.` or `..` where
+    a filesystem's bulk read reports them, or holding `/` or NUL) is never an entry, from any
+    filesystem or provider: it is not opened, read or saved. The walk warns of it on stderr,
+    naming the directory, and counts it as an entry that could not be read (`partial_read`).
+  - **Not promised.** The comparison is of the device and inode numbers the filesystem reports.
+    A directory removed and another made at its name between the listing and the open, given
+    the same inode number, is read as the one listed. On filesystems whose inode numbers aren't
+    stable (FAT, exFAT, FUSE, overlays without xino, …), a directory moved in between its listing
+    and its open from elsewhere on the same filesystem as the mount shows it, for an overlay from
+    any of its layers' filesystems, is read; nothing is read through a link, from another
+    filesystem, or, where the kernel gives a mount id, from another mount, but on Linux 5.8 to
+    6.7 a mount of the same volume that took a listed mount's freed id (above)
+    ([docs/limits.md](docs/limits.md#filesystems-whose-inode-numbers-are-not-stable)). An
+    overlay knows a directory that a lower layer also holds by the lower directory's number, so
+    its upper part, changed beneath the mount, is read as the one listed, `xino` or not; writing
+    into a mounted overlay's layers is outside what the kernel defines. A listed mount's root
+    that opens with another number on the same device (a FUSE filesystem numbers its root again
+    when the open asks it) is read, on any filesystem, when it is the root of the mount listed,
+    by the mount's id. From Linux 6.8 that id is never given to another mount; Linux 5.8 to 6.7
+    gives it to the next mount once it is freed, so there a mount of the same volume made in the
+    listed one's place and given its id is read.
+    Under `--follow-symlinks` a link to a directory is resolved by its path when it is met, and
+    the directory it led to is read only when it is the one resolved; `--exclude-caches` looks
+    for `CACHEDIR.TAG` by path, which decides only whether a directory is left out.
 - **No reads of contents.** The scanner reads file metadata only, never file contents. There are
   two exceptions:
   - the 43-byte `CACHEDIR.TAG` check;

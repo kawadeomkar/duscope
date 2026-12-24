@@ -176,6 +176,10 @@ platform-tests:
       p5_walk_06_linux_an_untriggered_automount_is_not_entered
       p5_walk_06_linux_a_systemd_automount_is_not_triggered
       p5_walk_06_linux_a_skipped_automount_point_counts_in_mounts_excluded
+      p5_sec_12_linux_a_mount_after_the_listing_is_not_read
+      p5_sec_12_linux_a_followed_link_is_classified_and_measured_by_its_target
+      p5_sec_12_linux_an_autofs_mount_entered_reads_what_it_mounts
+      p5_sec_12_linux_filesystems_whose_inode_numbers_change_are_read_whole
       p5_core_10_linux_an_overlays_files_go_to_its_trash_and_its_mounts_stay
       platform::posix::unlink::tests::p5_core_10_linux_a_bound_file_is_a_mount_point_and_an_overlays_file_is_not
       p5_sec_06_a_release_build_ignores_the_test_variables
@@ -199,11 +203,11 @@ platform-tests:
     cargo_test() { DUSCOPE_TEST_PLATFORM=1 cargo test --release --workspace --locked "$@"; }
     debug_test() { DUSCOPE_TEST_PLATFORM=1 cargo test -p duscope --test incremental --locked "$@"; }
     # Each platform builds its own share of the lists: forty-eight in release and two in debug
-    # on macOS, thirty-one in release on Linux. A renamed test must not drop out unnoticed. A
+    # on macOS, thirty-five in release on Linux. A renamed test must not drop out unnoticed. A
     # build that fails says so (cargo's errors are above), not that the tests were not found.
     case "$(uname -s)" in
       Darwin) expected=48 debug_expected=2 ;;
-      *) expected=31 debug_expected=0 ;;
+      *) expected=35 debug_expected=0 ;;
     esac
     listed=$(cargo_test --quiet -- --ignored --exact --list "${tests[@]}") \
       || { echo "platform-tests: the tests did not build" >&2; exit 1; }

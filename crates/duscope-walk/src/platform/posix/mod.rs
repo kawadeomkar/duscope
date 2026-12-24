@@ -2,6 +2,7 @@
 //! raising the descriptor limit.
 
 pub(crate) mod data;
+mod identity;
 pub(crate) mod output;
 pub(crate) mod signal;
 pub(crate) mod stamp;
@@ -21,6 +22,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::{DirHandle, DirId};
+use identity::{Listed, Reached};
 
 /// The descriptor limit a scan asks for (spec: `min(hard, 65536)`).
 const NOFILE_TARGET: libc::rlim_t = 65_536;
@@ -289,7 +291,7 @@ pub(crate) fn with_c_name<R>(
 }
 
 /// How a directory is opened to read: never through a final symlink, so a
-/// directory replaced by one after it was listed fails with `ELOOP` rather
+/// directory replaced by one after it was listed fails (`ENOTDIR`) rather
 /// than leading the walk elsewhere.
 const OPEN_DIR: libc::c_int =
     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
@@ -322,20 +324,21 @@ pub(crate) fn open_with(
     parked(|| unsafe { libc::openat(dir, path.as_ptr(), flags) })
 }
 
-/// Opens `dir` to read it: by its name relative to its parent's descriptor
-/// while the walk keeps that, and by path otherwise (the root, a directory
-/// reached through a link, a subdirectory of one opened beyond the limit),
-/// which only then is built. The descriptor is kept in the handle while
-/// fewer than [`KEEP_LIMIT`] are.
+/// Opens `dir` to read it, and reads it only if it is the directory its
+/// parent listed ([`listed`]): by its name relative to its parent's
+/// descriptor while the walk keeps that, and otherwise below the nearest
+/// directory on the way that the walk holds open ([`open_unkept`]). The
+/// descriptor is kept in the handle while fewer than [`KEEP_LIMIT`] are; the
+/// root's always is, for the whole walk, so that what is opened below it is
+/// opened from it and its path is never looked up again. A directory that
+/// is not the one listed, or that something else has taken the place of,
+/// on the way or at its name, is `ENOENT`, vanished ([`as_listed`]).
 ///
 /// The root of a checked walk
 /// ([`WalkOptions::held_root`](crate::WalkOptions::held_root)) was
 /// opened through descriptors before the walk
 /// ([`CheckedDir::hold`](crate::CheckedDir::hold)), and is read through that
-/// descriptor. Below it, a directory such a walk opens by path
-/// is read only when it is the directory its parent listed, and fails as
-/// vanished (`ENOENT`) otherwise: a directory on the way swapped for a link
-/// since cannot lead it elsewhere.
+/// descriptor.
 pub(crate) fn open_handle(dir: &DirHandle) -> io::Result<Arc<DirFd>> {
     if dir.checked
         && dir.id() == DirId::ROOT
@@ -344,11 +347,10 @@ pub(crate) fn open_handle(dir: &DirHandle) -> io::Result<Arc<DirFd>> {
         return Ok(fd);
     }
     let fd = match dir.take_parent_fd() {
-        Some(parent) => with_c_name(dir.name().as_bytes(), |name| {
-            open_at(Some(parent.as_fd()), name)
-        })?,
-        None => checked_by_path(dir)?,
-    };
+        Some(parent) => open_by_name(parent.as_fd(), dir),
+        None => open_unkept(dir),
+    }
+    .map_err(|e| as_listed(e, dir))?;
     let limit = KEEP_LIMIT.load(Ordering::Relaxed);
     let kept = KEPT
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
@@ -358,7 +360,7 @@ pub(crate) fn open_handle(dir: &DirHandle) -> io::Result<Arc<DirFd>> {
     #[cfg(test)]
     KEPT_PEAK.fetch_max(KEPT.load(Ordering::Relaxed), Ordering::Relaxed);
     let fd = Arc::new(DirFd { fd, kept });
-    if kept {
+    if kept || dir.parent().is_none() {
         dir.keep_fd(Arc::clone(&fd));
     }
     Ok(fd)
@@ -366,96 +368,391 @@ pub(crate) fn open_handle(dir: &DirHandle) -> io::Result<Arc<DirFd>> {
 
 /// Opens `dir` again, for a stat batch: as `.` relative to the descriptor
 /// the walk keeps for it, so the batch reads the directory that was listed,
-/// and by path when none is kept. Each batch reads through a descriptor of
-/// its own: in a process with more than one thread, every call through a
-/// descriptor takes and drops a reference on the open file behind it, and
-/// the workers reading one directory's batches through the one kept
-/// descriptor slowed warm T3, a directory of 1,000,000 files, by 4% on
-/// bench-linux.
+/// and as [`open_unkept`] opens it when none is kept; either way checked to
+/// be the directory its parent listed. Each batch reads through a
+/// descriptor of its own: in a process with more than one thread, every
+/// call through a descriptor takes and drops a reference on the open file
+/// behind it, and the workers reading one directory's batches through the
+/// one kept descriptor slowed warm T3, a directory of 1,000,000 files, by 4%
+/// on bench-linux.
 pub(crate) fn reopen(dir: &DirHandle) -> io::Result<OwnedFd> {
     match dir.kept_fd() {
-        Some(fd) => open_at(Some(fd.as_fd()), c"."),
-        None => checked_by_path(dir),
+        Some(kept) => {
+            let fd = open_at(Some(kept.as_fd()), c".")?;
+            listed(fd, dir, Reached::Name(kept.as_fd(), b"."))
+        }
+        None => open_unkept(dir).map_err(|e| as_listed(e, dir)),
     }
 }
 
-/// Opens `dir` by its path; under
-/// [`WalkOptions::held_root`](crate::WalkOptions::held_root), with no
-/// symbolic link followed in any component on macOS ([`no_link_flag`]), and
-/// only when it is the directory its parent listed, else `ENOENT`, as a
-/// directory that vanished.
+/// Opens `dir` by its name relative to `parent`, its parent's descriptor,
+/// never through a final symlink, and checks it is the directory listed.
+fn open_by_name(parent: BorrowedFd<'_>, dir: &DirHandle) -> io::Result<OwnedFd> {
+    let name = dir.name().as_bytes();
+    if !crate::names::one_component(name) {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    let fd = with_c_name(name, |name| open_at(Some(parent), name))?;
+    listed(fd, dir, Reached::Name(parent, name))
+}
+
+/// The most bytes of a path opened in one piece below a directory's
+/// descriptor: `PATH_MAX` with its terminating NUL.
+#[allow(clippy::cast_sign_loss)] // PATH_MAX is 1,024 on macOS and 4,096 on Linux
+const PIECE_BYTES: usize = libc::PATH_MAX as usize - 1;
+
+/// Where [`open_unkept`] starts: a descriptor the walk keeps, or one it
+/// opened for the purpose.
+enum Start {
+    Kept(Arc<DirFd>),
+    Opened(OwnedFd),
+}
+
+impl Start {
+    fn fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Start::Kept(fd) => fd.as_fd(),
+            Start::Opened(fd) => fd.as_fd(),
+        }
+    }
+}
+
+/// Opens `dir`, whose parent's descriptor the walk does not hold (it was
+/// opened past [`KEEP_LIMIT`], or has been read already): by the names from
+/// the nearest directory on the way that the walk holds open (one it is
+/// reading, or the root, held for the whole walk) down to `dir`; where
+/// none is held below the start of the path, from that start opened by its
+/// path ([`checked_by_path`]: a directory reached through a link under
+/// `--follow-symlinks`, or the root of a walk that could not keep it).
+///
+/// The names are opened as paths of up to [`PIECE_BYTES`] at a time, never
+/// through a symbolic link in any component ([`open_no_links`]), and the
+/// directory at the end of each piece is checked to be the one listed there
+/// ([`listed`]): a directory on the way swapped for a link fails the open,
+/// one swapped for another directory, moved or mounted on since fails the
+/// check, neither leads the walk elsewhere, and a directory deeper than
+/// `PATH_MAX` below the start is read whole. An automount point the walk
+/// enters is a piece of its own, opened by its name from its parent's
+/// checked descriptor.
+fn open_unkept(dir: &DirHandle) -> io::Result<OwnedFd> {
+    if dir.base.is_some() {
+        return checked_by_path(dir);
+    }
+    // The directories to open, from `dir` up to the start.
+    let mut below = vec![dir];
+    let mut at = dir;
+    let start = loop {
+        // Only a handle that starts a path has no parent.
+        let Some(parent) = at.parent() else {
+            return Err(io::Error::from_raw_os_error(libc::ENOENT));
+        };
+        if let Some(fd) = parent.kept_fd() {
+            break Start::Kept(fd);
+        }
+        if parent.base.is_some() {
+            break Start::Opened(checked_by_path(parent)?);
+        }
+        below.push(parent);
+        at = parent;
+    };
+    let mut from = start;
+    let mut down = below.iter().rev().peekable();
+    while let Some(&first) = down.next() {
+        let name = first.name().as_bytes();
+        if !crate::names::one_component(name) {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL));
+        }
+        let mut end = first;
+        let mut path = name.to_vec();
+        while let Some(&&next) = down.peek() {
+            let name = next.name().as_bytes();
+            if first.automount
+                || next.automount
+                || path.len() + 1 + name.len() > PIECE_BYTES
+                || !crate::names::one_component(name)
+            {
+                break;
+            }
+            path.push(b'/');
+            path.extend_from_slice(name);
+            end = next;
+            down.next();
+        }
+        let (fd, reached) = if std::ptr::eq(end, first) {
+            let fd = with_c_name(&path, |path| open_at(Some(from.fd()), path))?;
+            (fd, Reached::Name(from.fd(), &path))
+        } else {
+            let fd = open_no_links(Some(from.fd()), &path)?;
+            (fd, Reached::Path(Some(from.fd()), &path))
+        };
+        let fd = listed(fd, end, reached)?;
+        from = Start::Opened(fd);
+    }
+    match from {
+        Start::Opened(fd) => Ok(fd),
+        // `below` holds `dir`, so at least one piece was opened.
+        Start::Kept(_) => Err(io::Error::from_raw_os_error(libc::ENOENT)),
+    }
+}
+
+/// Opens the directory at `path`, relative to the directory open on `from`
+/// or else from `/`, as [`OPEN_DIR`] does, following no symbolic link in
+/// any component: a link on the way fails the open, with `ELOOP`, wherever
+/// it leads. macOS opens with `O_NOFOLLOW_ANY` where the kernel honours it
+/// (macOS 11, duscope's floor), Linux with `openat2(2)` and
+/// `RESOLVE_NO_SYMLINKS` where the kernel has it (5.6) and no seccomp filter
+/// refuses it ([`super::linux::openat2`]); elsewhere each name is opened on
+/// its own relative to the one before, with `O_NOFOLLOW`
+/// ([`one_name_at_a_time`], where a link is `ENOTDIR`).
+fn open_no_links(from: Option<BorrowedFd<'_>>, path: &[u8]) -> io::Result<OwnedFd> {
+    #[cfg(target_os = "macos")]
+    if let Some(flag) = no_link_flag() {
+        return with_c_name(path, |path| {
+            open_with(from, path, (OPEN_DIR & !libc::O_NOFOLLOW) | flag)
+        });
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(opened) = with_c_name(path, |path| {
+        Ok(super::linux::openat2::no_links(from, path, OPEN_DIR))
+    })? {
+        return opened;
+    }
+    one_name_at_a_time(from, path)
+}
+
+/// [`open_no_links`] where the kernel offers no open that refuses a link on
+/// the way: each name of `path` opened relative to the directory before it,
+/// the first relative to `from`, or to `/` for an absolute path, with
+/// `O_NOFOLLOW` and `O_DIRECTORY`; the last to read ([`OPEN_DIR`]), every
+/// one before it to pass through ([`PASS_THROUGH`]), as a lookup by path
+/// passes through it. A link on the way is `ENOTDIR`: given `O_DIRECTORY`
+/// with `O_NOFOLLOW`, Linux and macOS both check for a directory first.
+fn one_name_at_a_time(from: Option<BorrowedFd<'_>>, path: &[u8]) -> io::Result<OwnedFd> {
+    let mut names = path
+        .split(|&byte| byte == b'/')
+        .filter(|name| !name.is_empty())
+        .peekable();
+    let flags = |last: bool| if last { OPEN_DIR } else { PASS_THROUGH };
+    let mut at = match path.first() {
+        Some(b'/') => Some(open_with(None, c"/", flags(names.peek().is_none()))?),
+        _ => None,
+    };
+    while let Some(name) = names.next() {
+        let dir = at.as_ref().map(AsFd::as_fd).or(from);
+        let flags = flags(names.peek().is_none());
+        at = Some(with_c_name(name, |name| open_with(dir, name, flags))?);
+    }
+    at.ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))
+}
+
+/// How [`one_name_at_a_time`] opens each directory on the way to the one it
+/// reads: never through a symbolic link, and to pass through it only, which
+/// asks for search permission on it and none to read it, as a lookup by
+/// path does: so a directory that may be searched but not listed (mode
+/// 0711) is passed through. On Linux as a path only (`O_PATH`), which
+/// serves as the directory of the next `openat`; on macOS for search only
+/// (`O_SEARCH`, from macOS 13). macOS takes this route only where the
+/// kernel does not honour `O_NOFOLLOW_ANY` (before macOS 11, a build from
+/// crates.io), where `O_SEARCH`'s bit is no flag, so each such directory is
+/// opened to read and needs read permission. The limit docs/limits.md gives
+/// for macOS 11 and 12 is the hold's ([`unlink`]), not this route's.
+#[cfg(target_os = "linux")]
+const PASS_THROUGH: libc::c_int =
+    libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+#[cfg(not(target_os = "linux"))]
+const PASS_THROUGH: libc::c_int =
+    libc::O_SEARCH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+/// Opens `dir`, a handle that starts a path (the root, a directory reached
+/// through a link under `--follow-symlinks`), by that path, and checks it is
+/// the directory its entry was read from ([`listed`]): a link's resolved
+/// target, and the root of a checked walk
+/// ([`WalkOptions::held_root`](crate::WalkOptions::held_root)), with no
+/// symbolic link followed in any component ([`open_no_links`]); the root of
+/// a walk that does not hold it, as its caller spelled it, links on the way
+/// followed as when its entry was read.
 fn checked_by_path(dir: &DirHandle) -> io::Result<OwnedFd> {
-    if !dir.checked {
-        return open_dir(&dir.path());
+    let path = dir.path();
+    let path = path.as_os_str().as_bytes();
+    if dir.checked || dir.parent().is_some() {
+        let fd = open_no_links(None, path)?;
+        listed(fd, dir, Reached::Path(None, path))
+    } else {
+        let fd = with_c_name(path, |path| open_at(None, path))?;
+        listed(fd, dir, Reached::Followed)
     }
-    let fd = open_no_link(&dir.path(), no_link_flag())?;
-    if !same_dir(fd.as_fd(), dir)? {
-        return Err(io::Error::from_raw_os_error(libc::ENOENT));
-    }
-    Ok(fd)
 }
 
-/// The flag a checked walk adds to a by-path open so that no link in any
-/// component is followed: macOS's `O_NOFOLLOW_ANY`, `None` where the kernel
-/// does not honour it.
+/// The flag an open adds so that no link in any component is followed:
+/// macOS's `O_NOFOLLOW_ANY`, `None` where the kernel does not honour it.
 #[cfg(target_os = "macos")]
 fn no_link_flag() -> Option<libc::c_int> {
+    #[cfg(test)]
+    if NO_LINK_OPEN_REFUSED.load(Ordering::Relaxed) {
+        return None;
+    }
     super::macos::nofollow::nofollow_any()
 }
 
-/// The flag a checked walk adds to a by-path open: none on Linux, where the
-/// directory opened is the one listed only when its device and inode are
-/// ([`same_dir`]), and a device there is the file system's own.
-#[cfg(target_os = "linux")]
+/// Test builds: no open that refuses a link on the way is to be had, so
+/// [`open_no_links`] opens one name at a time. On Linux `openat2` answers
+/// `EPERM`, as under a seccomp filter that refuses it, and the process stops
+/// asking for it ([`super::linux::openat2`]; a kernel before 5.6 answers
+/// `ENOSYS`, which takes the same route); on macOS `O_NOFOLLOW_ANY` is taken
+/// as not honoured, as before macOS 11. It is the process's: set only in a
+/// child process (`listed_tests`).
+#[cfg(test)]
+pub(in crate::platform) static NO_LINK_OPEN_REFUSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Linux has no such flag: [`open_no_links`] asks `openat2(2)` instead.
+#[cfg(all(test, target_os = "linux"))]
 #[allow(clippy::unnecessary_wraps)] // macOS's is `None` where unsupported
 fn no_link_flag() -> Option<libc::c_int> {
     Some(0)
 }
 
-/// Opens the directory at `path` as [`OPEN_DIR`] does, with `flag` added in
-/// place of `O_NOFOLLOW`, which it covers (macOS refuses the two together
-/// with `EINVAL`); with no flag (a macOS that does not honour
-/// `O_NOFOLLOW_ANY`), refused (`ENOTSUP`), unopened.
+/// [`open_no_links`] of `path`, an absolute path; with no flag, as from a
+/// macOS kernel that does not honour `O_NOFOLLOW_ANY`, refused (`ENOTSUP`),
+/// unopened, as a checked walk's open by path was before it could open one
+/// name at a time.
+#[cfg(test)]
 fn open_no_link(path: &Path, flag: Option<libc::c_int>) -> io::Result<OwnedFd> {
-    let Some(flag) = flag else {
+    if flag.is_none() {
         return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
-    };
-    let flags = if flag == 0 {
-        OPEN_DIR
-    } else {
-        (OPEN_DIR & !libc::O_NOFOLLOW) | flag
-    };
-    open_with(None, &c_path(path)?, flags)
-}
-
-/// Whether the directory open on `fd` is the one `dir`'s entry was read
-/// from: the same inode, and on Linux the same device. A macOS entry's
-/// device is its volume's own (`FSOPT_RETURN_REALDEV`), which `fstat`'s
-/// `st_dev` is not on a volume group's volumes.
-fn same_dir(fd: BorrowedFd<'_>, dir: &DirHandle) -> io::Result<bool> {
-    let (dev, ino) = unlink::fd_ident(fd)?;
-    let _ = dev;
-    #[cfg(target_os = "linux")]
-    if dev != dir.dev {
-        return Ok(false);
     }
-    Ok(ino == dir.ino)
+    open_no_links(None, path.as_os_str().as_bytes())
 }
 
-/// Opens the directory `name` of `dir` to read, relative to a descriptor of
-/// `dir` ([`reopen`]) and without following a link: how a checked walk
-/// reads the volume of a directory it enters through descriptors.
-pub(crate) fn open_child(dir: &DirHandle, name: &crate::NameRef) -> io::Result<OwnedFd> {
+/// The error of an open of `dir` as the walk records it: for a directory
+/// its parent listed, [`changed`]; the root, which no listing gave, keeps
+/// its error.
+fn as_listed(error: io::Error, dir: &DirHandle) -> io::Error {
+    if dir.parent().is_some() {
+        changed(error)
+    } else {
+        error
+    }
+}
+
+/// The error of an open of a directory a listing gave: a name on the way
+/// that is no longer a directory, its own included, is the tree changed
+/// since the listing, and the directory vanished (`ENOENT`), as one that
+/// fails its identity check ([`listed`]): a symbolic link (`ELOOP`, or
+/// `ENOTDIR` from an open of one name, which checks for a directory
+/// first) or a file (`ENOTDIR`). No such open follows a link, so
+/// `ELOOP` means nothing else.
+fn changed(error: io::Error) -> io::Error {
+    match error.raw_os_error() {
+        Some(libc::ELOOP | libc::ENOTDIR) => io::Error::from_raw_os_error(libc::ENOENT),
+        _ => error,
+    }
+}
+
+/// `fd`, when the directory open on it, reached by `reached`, is the one
+/// `dir`'s entry was read from ([`identity::accepts`]); else `ENOENT`, as a
+/// directory that vanished after it was listed: one swapped for another,
+/// moved, or mounted on since.
+fn listed(fd: OwnedFd, dir: &DirHandle, reached: Reached<'_>) -> io::Result<OwnedFd> {
+    let listed = Listed {
+        dev: dir.dev,
+        ino: dir.ino,
+        mnt_id: dir.mnt_id,
+        mount_root: dir.mount_root,
+        automount: dir.automount,
+    };
+    is_listed(fd, &listed, reached)
+}
+
+/// `fd` when the directory open on it, reached by `reached`, is the one
+/// `listed` was read from; else `ENOENT`.
+fn is_listed(fd: OwnedFd, listed: &Listed, reached: Reached<'_>) -> io::Result<OwnedFd> {
+    let opened = identity::Opened {
+        fd: fd.as_fd(),
+        reached,
+    };
+    if identity::accepts(listed, &opened)? {
+        Ok(fd)
+    } else {
+        Err(io::Error::from_raw_os_error(libc::ENOENT))
+    }
+}
+
+/// The device and inode of `path`, a final link not followed, as a listing
+/// reads an entry's (on macOS the volume's own device and the file id): the
+/// identity of a test's handle of a directory no listing gave.
+#[cfg(test)]
+pub(crate) fn ident_of_path(path: &Path) -> (u64, u64) {
+    #[cfg(target_os = "macos")]
+    return super::macos::ident::of_path(path).unwrap_or((0, 0));
+    #[cfg(not(target_os = "macos"))]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::symlink_metadata(path).map_or((0, 0), |meta| (meta.dev(), meta.ino()))
+    }
+}
+
+/// Opens the directory `entry` of `dir` to read, relative to a descriptor
+/// of `dir` ([`reopen`]) and without following a link, and checks it is
+/// the directory `entry` was read from ([`identity::accepts`]; with
+/// `automount`, an automount point the walk enters), else `ENOENT`, as for
+/// anything else at its name ([`changed`]): how a checked walk reads the
+/// volume of a directory it enters through descriptors.
+pub(crate) fn open_child(
+    dir: &DirHandle,
+    entry: &crate::Entry,
+    automount: bool,
+) -> io::Result<OwnedFd> {
+    let name = entry.name.as_bytes();
+    if !crate::names::one_component(name) {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
     let parent = reopen(dir)?;
-    with_c_name(name.as_bytes(), |c_name| {
-        open_at(Some(parent.as_fd()), c_name)
-    })
+    let fd = with_c_name(name, |c_name| open_at(Some(parent.as_fd()), c_name)).map_err(changed)?;
+    is_listed(
+        fd,
+        &listed_entry(entry, automount),
+        Reached::Name(parent.as_fd(), name),
+    )
+}
+
+/// Opens the directory `entry`, which a link the walk followed under
+/// `--follow-symlinks` leads to, by `target`, the path the link resolved
+/// to, with no link followed in any component ([`open_no_links`]), and
+/// checks it is the directory `entry` was read from, else `ENOENT`: how a
+/// checked walk reads the volume such a directory is on, never through the
+/// link's own name.
+pub(crate) fn open_target(
+    target: &Path,
+    entry: &crate::Entry,
+    automount: bool,
+) -> io::Result<OwnedFd> {
+    let target = target.as_os_str().as_bytes();
+    let fd = open_no_links(None, target).map_err(changed)?;
+    is_listed(
+        fd,
+        &listed_entry(entry, automount),
+        Reached::Path(None, target),
+    )
+}
+
+/// What the listing read of the directory `entry`; with `automount`, an
+/// automount point the walk enters.
+fn listed_entry(entry: &crate::Entry, automount: bool) -> Listed {
+    Listed {
+        dev: entry.dev,
+        ino: entry.ino,
+        mnt_id: entry.mnt_id,
+        mount_root: entry.flags.contains(crate::Flags::MOUNT_ROOT),
+        automount,
+    }
 }
 
 /// The descriptor `open` returns, retrying on `EINTR` and parking on
 /// `EMFILE` or `ENFILE` with a growing pause, for up to [`PARK_LIMIT`] in
 /// all, until another worker closes one.
-fn parked(mut open: impl FnMut() -> libc::c_int) -> io::Result<OwnedFd> {
+pub(in crate::platform) fn parked(mut open: impl FnMut() -> libc::c_int) -> io::Result<OwnedFd> {
     let mut parked = Duration::ZERO;
     let mut pause = Duration::from_millis(1);
     loop {
@@ -490,6 +787,17 @@ pub(crate) fn statvfs(path: &CStr) -> io::Result<libc::statvfs> {
     }
     // SAFETY: statvfs succeeded, so it filled the struct.
     Ok(unsafe { buf.assume_init() })
+}
+
+/// `fstat(2)` of the file open on `fd`.
+#[cfg(target_os = "macos")]
+pub(crate) fn fstat(fd: BorrowedFd<'_>) -> io::Result<libc::stat> {
+    let mut stat = MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fd` is open for the borrow and `stat` is writable for one
+    // `struct stat`.
+    retry(|| unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) })?;
+    // SAFETY: fstat succeeded, so it filled the struct.
+    Ok(unsafe { stat.assume_init() })
 }
 
 /// `fstatvfs(3)` of the filesystem holding the file open on `fd`.
@@ -586,6 +894,45 @@ pub(crate) fn list_names(dir: BorrowedFd<'_>) -> io::Result<Vec<crate::NameRef>>
     let mut names = Vec::new();
     each_name(dir, &mut |name| names.push(name))?;
     Ok(names)
+}
+
+/// The names of the entries of `dir`, a directory of the walk open on
+/// `fd`; see [`each_walk_name`].
+pub(crate) fn walk_names(
+    fd: BorrowedFd<'_>,
+    dir: &DirHandle,
+    refused: &mut Vec<crate::ScanError>,
+) -> io::Result<Vec<crate::NameRef>> {
+    let mut names = Vec::new();
+    each_walk_name(fd, dir, &mut |name| names.push(name), refused)?;
+    Ok(names)
+}
+
+/// [`each_name`] for the walk's listing of `dir`, open on `fd`: a name that
+/// is not one path component ([`crate::names`]) is never given to `each`,
+/// and becomes an error in `refused` instead, with a warning.
+pub(crate) fn each_walk_name(
+    fd: BorrowedFd<'_>,
+    dir: &DirHandle,
+    each: &mut dyn FnMut(crate::NameRef),
+    refused: &mut Vec<crate::ScanError>,
+) -> io::Result<()> {
+    each_name(fd, &mut |name| walk_name(dir, name, each, refused))
+}
+
+/// Gives `name`, from the listing of `dir`, to `each` when it is one path
+/// component ([`crate::names`]), and an error to `refused` when not.
+fn walk_name(
+    dir: &DirHandle,
+    name: crate::NameRef,
+    each: &mut dyn FnMut(crate::NameRef),
+    refused: &mut Vec<crate::ScanError>,
+) {
+    if crate::names::one_component(name.as_bytes()) {
+        each(name);
+    } else {
+        refused.push(crate::names::refused(dir, name.as_bytes()));
+    }
 }
 
 /// Calls `each` with the name of every entry in the directory open on
@@ -689,6 +1036,9 @@ pub(crate) mod calls {
         )
     }
 }
+
+#[cfg(test)]
+mod listed_tests;
 
 #[cfg(test)]
 mod tests {

@@ -1486,3 +1486,59 @@ fn p5_walk_07_the_knob_keeps_the_class_in_a_debug_build_alone() {
     assert!(!super::keeps_qos(value("user_initiated").as_deref()));
     assert!(!super::keeps_qos(None));
 }
+
+#[test]
+fn p5_sec_12_a_record_whose_name_is_not_one_component_is_never_an_entry() {
+    // Hand-packed records through the real decoder and the real filing of
+    // what it decodes (`take`): names that are not one path component, as a
+    // filesystem's driver or a record decoded wrongly could give, each as a
+    // complete directory, a mount point read again by name, a file and an
+    // error. None becomes an entry and none is read by name: each is warned
+    // of and counted as an entry that could not be read, with no name.
+    let env = TestEnv::new();
+    let root = env.tmp_dir().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("a/b")).unwrap();
+    let fd = posix::open_dir(&root).unwrap();
+    let dir = DirHandle::detached(&root, 0);
+    let opts = WalkOptions::default();
+    let request = Request::bulk(&opts);
+    let names: [&'static [u8]; 6] = [b"..", b".", b"a/b", b"/etc", b"", b"a\0b"];
+    let mut single = ffi::AttrBuf::new(stat::BUFFER_BYTES);
+    let (mut out, mut errs) = (Vec::new(), Vec::new());
+    let before = posix::calls::now();
+    for name in names {
+        for record in [
+            Packed::dir(name, 0),
+            Packed::dir(name, libc::DIR_MNTSTATUS_MNTPOINT),
+            Packed::file(name, 1, 512),
+            Packed::file(name, 0, 0).error(libc::EACCES),
+        ] {
+            let record = record.bytes(&request);
+            let decoded =
+                bulk::parse(&record, &request).map_or(Decoded::Nameless, |r| r.decode(&request));
+            super::take(
+                &dir,
+                fd.as_fd(),
+                &opts,
+                &mut single,
+                decoded,
+                &mut out,
+                &mut errs,
+            );
+        }
+    }
+    assert_eq!(posix::calls::now(), before, "a name was read");
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(errs.len(), names.len() * 4);
+    for error in &errs {
+        assert_eq!((error.name.as_bytes(), error.errno), (&b""[..], crate::EIO));
+    }
+    // The empty name is a record with no name, counted the same.
+    for name in names.iter().filter(|name| !name.is_empty()) {
+        assert!(
+            crate::names::tests::was_refused(name),
+            "{} was not warned of",
+            name.escape_ascii()
+        );
+    }
+}

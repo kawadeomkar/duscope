@@ -741,8 +741,13 @@ pub(super) fn scan_by<E>(
     let (root, held_root) = walk_root(&cwd, &given)?;
     let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
     let mut opts = options(walk_args, excludes, home.as_deref())?;
-    opts.held_root = held_root;
     super::source::between_reads();
+    opts.held_root = match held_root {
+        Some(held) => Some(held),
+        // `/`, bound by a tool call, which no link can stand in for.
+        None if super::mcp::bound_roots().is_some() => None,
+        None => hold_root(&root, &given)?,
+    };
     // The probe of the home's protected folders, when the root holds them,
     // before the walk meets them.
     let full_disk_access_missing = home.as_deref().is_some_and(|home| {
@@ -1402,16 +1407,18 @@ pub fn report_interrupt() {
     }
 }
 
-/// The root a scan walks, absolute, of `given` (relative to `cwd`), and
-/// the hold on it. A root given as a symbolic link, or through one, is read
-/// as the path it leads to; the envelope keeps the path as given beside it.
-/// A root an MCP tool call bound is resolved already, and read as bound: it
-/// is held open through descriptors ([`super::source::live_hold`]), and the
-/// walk reads what it holds, its entry, its volume and its tree, whatever
-/// its path leads to by then (P5-SEC-07). One that is gone is
-/// `scan_not_found`, as a walk of it would be; one with a symbolic link or a
-/// file in a directory's place on the way, `path_changed`, as is one that is
-/// itself a symbolic link once the walk reads it ([`root_changed`]).
+/// The root a scan walks, absolute, of `given` (relative to `cwd`), and,
+/// for a root an MCP tool call bound, the hold on it. A root given as a
+/// symbolic link, or through one, is read as the path it leads to; the
+/// envelope keeps the path as given beside it; it is held once its options
+/// are read ([`hold_root`]). A root an MCP tool call bound is resolved
+/// already, and read as bound: it is held open through descriptors
+/// ([`super::source::live_hold`]), and the walk reads what it holds, its
+/// entry, its volume and its tree, whatever its path leads to by then
+/// (P5-SEC-07). One that is gone is `scan_not_found`, as a walk of it would
+/// be; one with a symbolic link or a file in a directory's place on the
+/// way, `path_changed`, as is one that is itself a symbolic link once the
+/// walk reads it ([`root_changed`]).
 fn walk_root(cwd: &Path, given: &Path) -> Result<(PathBuf, Option<Arc<HeldRoot>>), Failure> {
     if super::mcp::bound_roots().is_some() {
         let root = cwd.join(given);
@@ -1435,8 +1442,40 @@ fn walk_root(cwd: &Path, given: &Path) -> Result<(PathBuf, Option<Arc<HeldRoot>>
     Ok((root, None))
 }
 
-/// `path_changed`: the root a tool call bound is no longer the directory it
-/// was.
+/// The hold on `root`, the root of a scan from a shell, resolved from
+/// `given`: opened through descriptors from `/` with no link followed
+/// ([`duscope_core::live::hold`]), so the walk reads the directory the path
+/// was resolved to, its entry, its volume and its tree, whatever the path
+/// leads to by then; `None` for `/`, which no link can stand in for. One
+/// that cannot be held fails as the walk of it would have: nothing there,
+/// or a file in a directory's place on the way, is `scan_not_found`; a
+/// symbolic link in its place or in a directory's on the way, since it was
+/// resolved, `path_changed` ([`root_changed`]); one that cannot be opened,
+/// as [`walk_failure`] says.
+fn hold_root(root: &Path, given: &Path) -> Result<Option<Arc<HeldRoot>>, Failure> {
+    let unheld = |source: io::Error| {
+        walk_failure(
+            given,
+            WalkError::Root {
+                path: root.to_owned(),
+                source,
+            },
+        )
+    };
+    match duscope_core::live::hold(root) {
+        Ok(Some(held)) => Ok(Some(Arc::new(held))),
+        Ok(None) if root.parent().is_none() => Ok(None),
+        Ok(None) => Err(unheld(io::ErrorKind::NotFound.into())),
+        Err(duscope_core::live::Unread::Changed { .. }) => match std::fs::metadata(root) {
+            Err(e) => Err(unheld(e)),
+            Ok(_) => Err(root_changed(given)),
+        },
+        Err(duscope_core::live::Unread::Io { source, .. }) => Err(unheld(source)),
+    }
+}
+
+/// `path_changed`: the root, as a tool call bound it or a scan resolved it,
+/// is no longer the directory it was.
 fn root_changed(root: &Path) -> Failure {
     Failure::new(
         Exit::Runtime,
@@ -2075,5 +2114,70 @@ pub(super) mod tests {
         );
         // The vendored rules are far from it.
         assert!(duscope_core::rules::CACHES_TOML.len() as u64 * 100 < OPTION_FILE_CAP);
+    }
+
+    /// Runs `scan --save --json` of `path` as from a shell, in this
+    /// process, `change` run once its root is resolved: the exit code and
+    /// the envelope.
+    fn shell_scan(
+        env: &TestEnv,
+        path: &Path,
+        change: impl FnOnce() + 'static,
+    ) -> (u8, serde_json::Value) {
+        crate::verbs::source::BETWEEN_READS
+            .with(|hook| *hook.borrow_mut() = Some(Box::new(change)));
+        let argv: Vec<std::ffi::OsString> = vec![
+            "duscope".into(),
+            "scan".into(),
+            "--save".into(),
+            "--json".into(),
+            "--index-dir".into(),
+            env.index_dir().into(),
+            "--config".into(),
+            "none".into(),
+            path.into(),
+        ];
+        let (code, written) = crate::run_captured(argv);
+        (code, serde_json::from_slice(&written).unwrap())
+    }
+
+    /// The saved scans in the index directory.
+    fn saved_count(env: &TestEnv) -> usize {
+        fs::read_dir(env.index_dir().join("scans"))
+            .map_or(0, |entries| entries.filter_map(Result::ok).count())
+    }
+
+    #[test]
+    fn p5_sec_12_a_root_swapped_for_a_link_after_its_resolution_saves_nothing() {
+        // A scan from a shell holds the root it resolved, through
+        // descriptors from `/` with no link followed, and reads what it
+        // holds: a root, or a directory on the way to it, swapped for a link
+        // to another directory once the path is resolved is `path_changed`,
+        // and nothing is read or saved.
+        let env = TestEnv::new();
+        let base = env.tmp_dir().canonicalize().unwrap();
+        let (root, outside) = (base.join("root"), base.join("outside"));
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/own.txt"), b"x").unwrap();
+        fs::create_dir_all(outside.join("sub")).unwrap();
+        fs::write(outside.join("sub/secret"), vec![0u8; 7777]).unwrap();
+        let aside = base.join("root.d");
+        for scanned in [root.clone(), root.join("sub")] {
+            let (from, to, link) = (root.clone(), aside.clone(), outside.clone());
+            let (code, envelope) = shell_scan(&env, &scanned, move || {
+                fs::rename(&from, &to).unwrap();
+                std::os::unix::fs::symlink(&link, &from).unwrap();
+            });
+            assert_eq!(code, Exit::Runtime.code(), "{envelope:#}");
+            assert_eq!(envelope["error"]["code"], "path_changed", "{envelope:#}");
+            assert_eq!(saved_count(&env), 0, "{}", scanned.display());
+            fs::remove_file(&root).unwrap();
+            fs::rename(&aside, &root).unwrap();
+        }
+        // Unchanged, the root is read and saved as before.
+        let (code, envelope) = shell_scan(&env, &root.join("sub"), || {});
+        assert_eq!(code, 0, "{envelope:#}");
+        assert_eq!(envelope["scan"]["file_count"], 1, "{envelope:#}");
+        assert_eq!(saved_count(&env), 1);
     }
 }

@@ -1,10 +1,10 @@
 //! `O_NOFOLLOW_ANY`: an open that follows no symbolic link in any component
 //! of its path, so a directory on the way swapped for a link fails the open
 //! (`ELOOP`) whatever the link's target is. macOS 11 and later, and not in
-//! `libc` 0.2.191. A checked walk
-//! ([`WalkOptions::held_root`](crate::WalkOptions::held_root)) opens a
-//! directory by path with it, past the descriptors it keeps. And
-//! `/.nofollow`, the same for a call that takes only a path.
+//! `libc` 0.2.191. The walk opens with it a directory whose parent's
+//! descriptor it does not keep, by the names below the nearest directory it
+//! holds, and the start of a path it opens by path. And `/.nofollow`, the
+//! same for a call that takes only a path.
 
 use std::io;
 use std::os::fd::{FromRawFd, OwnedFd};
@@ -15,9 +15,10 @@ use std::sync::OnceLock;
 pub(in crate::platform) const O_NOFOLLOW_ANY: libc::c_int = 0x2000_0000;
 
 /// `O_NOFOLLOW_ANY` where this kernel honours it, and `None` where it does
-/// not: an older system ignores an unknown open flag, and a checked walk
-/// then refuses its by-path opens rather than follow a link. Asked once
-/// per process, of `/tmp`, a symbolic link on every macOS.
+/// not: an older system ignores an unknown open flag. The walk then opens
+/// each name of such a path on its own, with `O_NOFOLLOW`, relative to the
+/// directory before it. Asked once per process, of `/tmp`, a symbolic link
+/// on every macOS.
 pub(in crate::platform) fn nofollow_any() -> Option<libc::c_int> {
     static HONOURED: OnceLock<bool> = OnceLock::new();
     let honoured = *HONOURED.get_or_init(|| {
@@ -25,8 +26,8 @@ pub(in crate::platform) fn nofollow_any() -> Option<libc::c_int> {
         if !honoured {
             log::warn!(
                 "this system does not refuse a symbolic link in a path opened with \
-                 O_NOFOLLOW_ANY (macOS 11 or later): an MCP tool call's scan reads no \
-                 directory by its path"
+                 O_NOFOLLOW_ANY (macOS 11 or later): the scan opens each directory \
+                 below another one name at a time"
             );
         }
         honoured

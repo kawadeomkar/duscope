@@ -239,9 +239,6 @@ extents_with: .metadata()
 openat: libc::openat
   One component of the path explain --clones maps (a person's, or an agent's
   within --roots), opened O_PATH|O_NOFOLLOW relative to the one before.
-openat2: libc::SYS_openat2
-  The same path opened whole, O_PATH with RESOLVE_NO_SYMLINKS: no component may
-  be a link.
 reopen: .metadata(), OpenOptions::new
   The regular file checked, opened to read through /proc/self/fd/<fd> (the file
   checked, not its name again), O_NONBLOCK|O_NOCTTY, its (dev, ino) compared
@@ -274,6 +271,18 @@ real: fs::canonicalize
   (fd_path), and nothing is resolved by path.
 volume: fs::canonicalize
   The root of each volume the walk enters, resolved to find its mount.
+
+## crates/duscope-walk/src/platform/linux/openat2.rs
+
+no_links: libc::SYS_openat2
+  openat2(2) with RESOLVE_NO_SYMLINKS, so no component of the path may be a
+  link (ELOOP), for two callers: the walk's pieces of names below a directory
+  it holds, and the path of a link's target under --follow-symlinks, opened
+  O_DIRECTORY (posix/mod.rs open_no_links, the tree); and the path explain
+  --clones maps, opened O_PATH (fiemap.rs resolve, a person's, or an agent's
+  within --roots). Where the kernel has no openat2 (ENOSYS) or a seccomp filter
+  refuses it (EPERM), never asked again, and each caller opens one component at
+  a time.
 
 ## crates/duscope-walk/src/platform/linux/statx.rs
 
@@ -455,6 +464,19 @@ open_checked: .metadata(), OpenOptions::new, fs::symlink_metadata
   the first unopened, and nothing waits. Reads no contents here; the
   descriptor is SQLite's file on macOS and the read budget's source.
 
+## crates/duscope-walk/src/platform/posix/identity.rs
+
+stat_at: libc::fstatat
+  The check of a directory of the tree the walk just opened whose device and
+  inode differ from its listing's, on a filesystem whose inode numbers are not
+  stable (FAT, exFAT, FUSE, an overlay without xino, CIFS with noserverino):
+  fstatat(2) of the names the open took (a name in its parent's descriptor,
+  the names below the nearest directory the walk holds, or from `/` the path
+  of a checked root or of a followed link's target, opened with no link on
+  the way), a final link not followed and, on Linux, no automount triggered.
+  The directory is read only when they lead to the descriptor's device and
+  inode. Metadata only: nothing opened.
+
 ## crates/duscope-walk/src/platform/posix/mod.rs
 
 cachedir_tag: .metadata(), OpenOptions::new, fs::symlink_metadata
@@ -478,7 +500,14 @@ lstat_at: libc::fstatat
   sweep. Metadata only: nothing opened.
 open_with: libc::openat
   Every directory the walk reads (the tree), opened O_DIRECTORY|O_NOFOLLOW
-  relative to its parent's descriptor; the staleness sweep of a scan that
+  relative to its parent's descriptor, or, where the walk does not keep that,
+  by the names below the nearest directory it holds (the root, held for the
+  whole walk), in pieces under PATH_MAX, no link followed in any name
+  (O_NOFOLLOW_ANY on macOS, openat2 on Linux: linux/openat2.rs; else one name
+  at a time, O_NOFOLLOW each); the root of a walk not held by path, and the
+  target of a link followed under --follow-symlinks by path with no link on
+  the way, as the pieces; each read only when its device and inode are the
+  entry's that was listed; the staleness sweep of a scan that
   followed links opens the pieces of a long path without O_NOFOLLOW, as that
   scan read them. unlink.rs CheckedDir::open's way from `/`, O_NOFOLLOW each
   component, to the directory clean removes from, to the index directory's
@@ -731,6 +760,12 @@ folder_alone: fs::canonicalize
 
 ## duscope/src/verbs/scan.rs
 
+hold_root: fs::metadata
+  The scan's root (a person's path, resolved), only once holding it through
+  descriptors from `/` found a file or a symbolic link on the way: a stat, to
+  tell a path that never led to a directory (scan_not_found, as the walk said
+  before the root was held) from one a link was put on since (path_changed).
+  Nothing is read through it.
 unresolved_link: fs::metadata, fs::symlink_metadata
   The scan's root (a person's path; an agent's is held open through
   descriptors, source.rs live_hold): an lstat and a stat, to tell a link that

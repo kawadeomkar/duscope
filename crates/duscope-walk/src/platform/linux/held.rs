@@ -15,12 +15,20 @@ use crate::{DirHandle, Entry, NameRef, VolumeInfo, WalkOptions};
 /// automount there, as the walk's open of a root by path does), anything
 /// else by name in its directory, a link not followed. A kernel before 5.8
 /// gives no mount id; the entry takes the one of the mount the kernel's
-/// path of the descriptor lies on.
+/// path of the descriptor lies on. Under the fallback provider
+/// ([`WalkOptions::fallback`]), whose entries take their ids from the mount
+/// table, the root asks for that kind alone (`STATX_MNT_ID`), so the walk
+/// compares the root's id with its entries' of the same kind.
 pub(crate) fn held_entry(held: &HeldRoot, opts: &WalkOptions) -> io::Result<Entry> {
     let name = NameRef::from(held.name());
+    let mask = if opts.fallback {
+        statx::mask(opts) & !libc::STATX_MNT_ID_UNIQUE
+    } else {
+        statx::mask(opts)
+    };
     let stx = match held.dir_fd() {
-        Some(dir) => statx::statx_fd(dir.as_fd(), statx::mask(opts))?,
-        None => statx::statx_at(held.parent_fd(), &name, statx::mask(opts))?,
+        Some(dir) => statx::statx_fd(dir.as_fd(), mask)?,
+        None => statx::statx_at(held.parent_fd(), &name, mask)?,
     };
     let mut entry = statx::entry(name, &stx, opts.attrs);
     if entry.mnt_id == 0 {
@@ -38,10 +46,22 @@ pub(crate) fn held_volume(held: &HeldRoot) -> io::Result<VolumeInfo> {
     }
 }
 
-/// The volume of the directory `name` of `dir`, which a checked walk enters:
-/// read through a descriptor of it opened relative to `dir`'s.
-pub(crate) fn checked_volume(dir: &DirHandle, name: &NameRef) -> io::Result<VolumeInfo> {
-    let child = posix::open_child(dir, name)?;
+/// The volume of the directory `entry` of `dir`, which a checked walk
+/// enters: read through a descriptor of it opened relative to `dir`'s, or
+/// for a directory a followed link leads to by `target`, the path the link
+/// resolved to (never through the link's name), and only when it is the
+/// directory `entry` was read from; with `automount`, the root of what the
+/// open mounted on an automount point.
+pub(crate) fn checked_volume(
+    dir: &DirHandle,
+    entry: &Entry,
+    target: Option<&std::path::Path>,
+    automount: bool,
+) -> io::Result<VolumeInfo> {
+    let child = match target {
+        Some(target) => posix::open_target(target, entry, automount)?,
+        None => posix::open_child(dir, entry, automount)?,
+    };
     mounts::volume_of_fd(child.as_fd())
 }
 

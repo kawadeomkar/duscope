@@ -11,13 +11,14 @@
 # duscope` from crates.io builds mimalloc with its own defaults.
 #
 # macOS 11 (Big Sur) is the oldest macOS duscope runs on, on both
-# architectures: an MCP tool call's scan opens a directory by its path with
-# O_NOFOLLOW_ANY, which macOS 11 added, so that no symbolic link on the way is
-# followed (P5-SEC-07). aarch64-apple-darwin's own minimum is 11 already;
-# x86_64's would be Rust's default, 10.12. The same variable set in the
-# environment replaces it; `cargo install duscope` from crates.io does not read
-# this file, so the binary checks at run time that the kernel refuses a link
-# with the flag, and where it does not, such a scan reads no directory by path.
+# architectures: a walk opens a directory whose parent's descriptor it does not
+# keep by the names below a directory it holds with O_NOFOLLOW_ANY, which macOS
+# 11 added, so that no symbolic link on the way is followed (P5-SEC-07,
+# P5-SEC-12). aarch64-apple-darwin's own minimum is 11 already; x86_64's would
+# be Rust's default, 10.12. The same variable set in the environment replaces
+# it; `cargo install duscope` from crates.io does not read this file, so the
+# binary checks at run time that the kernel refuses a link with the flag, and
+# where it does not, it opens each name of such a path on its own.
 [env]
 MACOSX_DEPLOYMENT_TARGET = "11.0"
 CFLAGS_aarch64_unknown_linux_musl = "-DMI_DEFAULT_ARENA_EAGER_COMMIT=0 -DMI_DEFAULT_ALLOW_THP=0"

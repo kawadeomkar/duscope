@@ -22,6 +22,7 @@ mod excludes;
 pub mod fsevents;
 pub mod glob;
 mod mem;
+mod names;
 mod options;
 mod platform;
 mod scheduler;
@@ -280,6 +281,7 @@ pub trait Provider: Send + Sync {
 /// is kept alive by it, so a handle that held its path would make a chain
 /// `n` levels deep hold about `n²` bytes; [`path`](DirHandle::path) builds
 /// the path from the names when it is asked for.
+#[allow(clippy::struct_excessive_bools)] // four facts of the directory, each yes or no
 pub struct DirHandle {
     id: DirId,
     /// The name its parent listed it by: under `--follow-symlinks`, a
@@ -301,10 +303,21 @@ pub struct DirHandle {
     /// This directory's descriptor, from its first open until the walk has
     /// read the directory whole.
     fd: Mutex<Option<Arc<platform::DirFd>>>,
-    /// Whether a walk under [`WalkOptions::held_root`] reads it: opened by
-    /// path, it is read only when it is the directory its parent listed,
-    /// and the volumes it holds are read through descriptors.
+    /// Whether a walk under [`WalkOptions::held_root`] reads it: the
+    /// volumes it holds are read through descriptors.
     checked: bool,
+    /// Whether it is an automount point not yet triggered that the walk
+    /// enters ([`Provider::untriggered_automount`]): opening it mounts
+    /// another filesystem on it, whose root is what is read.
+    automount: bool,
+    /// Whether its listing read it as the root of a mount.
+    mount_root: bool,
+    /// Whether the mount it is on, as the walk met it, is an automounter's
+    /// ([`platform::automounter`]): the names it lists can mount a
+    /// filesystem when they are opened. The walk's root takes its volume's
+    /// answer, a directory the walk crossed into its mount's, any other its
+    /// parent's.
+    on_automounter: bool,
 }
 
 impl DirHandle {
@@ -328,6 +341,9 @@ impl DirHandle {
             ino: entry.ino,
             mnt_id: entry.mnt_id,
             checked: parent.as_ref().is_some_and(|p| p.checked),
+            automount: false,
+            mount_root: entry.flags.contains(Flags::MOUNT_ROOT),
+            on_automounter: false,
             parent,
             parent_fd: Mutex::new(parent_fd),
             fd: Mutex::new(None),
@@ -356,8 +372,13 @@ impl DirHandle {
     }
 
     /// Lets go of the directory's descriptor once it has been read whole;
-    /// a subdirectory not yet opened still holds it.
+    /// a subdirectory not yet opened still holds it. The root's is held
+    /// for the whole walk: a directory whose parent's descriptor is not
+    /// held is opened below it.
     fn release_fd(&self) {
+        if self.parent.is_none() {
+            return;
+        }
         let fd = self
             .fd
             .lock()
@@ -366,8 +387,16 @@ impl DirHandle {
         drop(fd);
     }
 
+    /// The device and inode of the directory at `path` for a test's
+    /// handle, as a listing would read them; zero when nothing is there.
+    #[cfg(test)]
+    fn ident_of(path: &Path) -> (u64, u64) {
+        platform::ident_of_path(path)
+    }
+
     /// A handle for tests: `path`, `depth` levels below a root, with a
-    /// handle for each directory between them. A path with no last name
+    /// handle for each directory between them, each with the device and
+    /// inode of the directory its path names now. A path with no last name
     /// to join (`/`, `a/..`) starts a path of its own, as the root does.
     #[cfg(test)]
     pub(crate) fn detached(path: impl Into<PathBuf>, depth: u32) -> DirHandle {
@@ -382,22 +411,27 @@ impl DirHandle {
                 Some(path.clone()),
             ),
         };
+        let (dev, ino) = DirHandle::ident_of(&path);
         DirHandle {
             id: DirId::ROOT,
             name,
             base,
             depth,
-            dev: 0,
-            ino: 0,
+            dev,
+            ino,
             mnt_id: 0,
             parent,
             parent_fd: Mutex::new(None),
             fd: Mutex::new(None),
             checked: false,
+            automount: false,
+            mount_root: false,
+            on_automounter: false,
         }
     }
 
-    /// A handle for tests: the directory `name` inside `parent`.
+    /// A handle for tests: the directory `name` inside `parent`, with no
+    /// device or inode (it is never opened).
     #[cfg(test)]
     pub(crate) fn below(parent: Arc<DirHandle>, name: &str) -> DirHandle {
         DirHandle {
@@ -412,6 +446,9 @@ impl DirHandle {
             parent_fd: Mutex::new(None),
             fd: Mutex::new(None),
             checked: false,
+            automount: false,
+            mount_root: false,
+            on_automounter: false,
         }
     }
 
@@ -1421,6 +1458,7 @@ fn root_volume<P: Provider + ?Sized>(
 /// cancelled ([`WalkError::Cancelled`]), directory ids ran out, or the root
 /// [`WalkOptions::held_root`] holds is not of the kind it was held as
 /// ([`WalkError::RootChanged`]).
+#[allow(clippy::too_many_lines)] // the root's entry, volume and handle, then the pool
 pub fn walk_with<P: Provider + ?Sized>(
     provider: &P,
     root: &Path,
@@ -1460,6 +1498,7 @@ pub fn walk_with<P: Provider + ?Sized>(
     let (root_dev, root_mnt_id) = (entry.dev, entry.mnt_id);
     sink(ScanEvent::Entry(entry));
     if let Some(volume) = root_volume(provider, root, opts, (root_dev, root_mnt_id)) {
+        root_dir.on_automounter = platform::automounter(&volume);
         summary.volumes += 1;
         sink(ScanEvent::Volume(volume));
     }
@@ -1554,6 +1593,12 @@ fn containers<P: Provider + ?Sized>(provider: &P, opts: &WalkOptions) -> Vec<(u6
         .filter(|entry| entry.kind == Kind::Dir)
         .map(|entry| (entry.dev, entry.ino))
         .collect()
+}
+
+/// Whether `entry`, listed in `dir`, is on another mount than `dir`: its
+/// mount id is not `dir`'s, or its listing marks a mount boundary at it.
+fn crossing(dir: &DirHandle, entry: &Entry) -> bool {
+    entry.mnt_id != dir.mnt_id || entry.boundary == Boundary::Mount
 }
 
 /// Hands one directory's batch to the sink: its entries, its errors, then
@@ -1912,9 +1957,10 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
     }
 
     /// Whether the directory at `path` holds the `CACHEDIR.TAG` that
-    /// --exclude-caches leaves out, when it asks: read by path. A checked
-    /// walk never asks: it is an MCP tool call's scan, which never takes
-    /// --exclude-caches, or a delete plan's walk, which has no excludes.
+    /// --exclude-caches leaves out, when it asks: read by path, which decides
+    /// only whether the directory is left out. An MCP tool call's scan never
+    /// asks, as it never takes --exclude-caches, nor does a delete plan's
+    /// walk, which has no excludes.
     fn tagged(&self, path: &ChildPath<'_>) -> bool {
         self.excludes.as_ref().is_some_and(Excludes::wants_tags)
             && self.provider.cachedir_tag(path.get())
@@ -1961,6 +2007,9 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
             Vec::new()
         };
         let mut left_out = Vec::new();
+        // Where an automounter mounts on what this directory lists, asked
+        // at its first subdirectory entered.
+        let automounts = OnceCell::new();
         for (i, entry) in entries.iter_mut().enumerate() {
             entry.parent = dir.id;
             entry.dir = None;
@@ -1996,7 +2045,7 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
                 }
                 if skip.is_none() {
                     let met = adopted.volumes.len();
-                    skip = self.decide(dir, entry, &path, &mut adopted.volumes);
+                    skip = self.decide(dir, entry, &path, &mut adopted.volumes, &automounts);
                     // The tag is read only in a directory the walk would
                     // enter, so a skipped mount is never touched.
                     if skip.is_none() && self.tagged(&path) {
@@ -2023,13 +2072,16 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
                 } else {
                     None
                 };
-                jobs.push(Job::ReadDir(Arc::new(DirHandle::new(
-                    id,
-                    target,
-                    entry,
-                    Some(Arc::clone(dir)),
-                    parent_fd,
-                ))));
+                let on_automounter = if crossing(dir, entry) {
+                    self.automounter_at(entry.mnt_id)
+                } else {
+                    dir.on_automounter
+                };
+                let mut handle =
+                    DirHandle::new(id, target, entry, Some(Arc::clone(dir)), parent_fd);
+                handle.automount = self.mounts_on_open(dir, entry, on_automounter, &automounts);
+                handle.on_automounter = on_automounter;
+                jobs.push(Job::ReadDir(Arc::new(handle)));
             }
         }
         if !left_out.is_empty() {
@@ -2138,12 +2190,12 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
         entry: &Entry,
         path: &ChildPath<'_>,
         volumes: &mut Vec<VolumeInfo>,
+        automounts: &OnceCell<Option<VolumeClass>>,
     ) -> Option<Skip> {
         let cycle = dir
             .ancestors()
             .any(|a| (a.dev, a.ino) == (entry.dev, entry.ino));
-        let crossing = entry.mnt_id != dir.mnt_id || entry.boundary == Boundary::Mount;
-        if !crossing {
+        if !crossing(dir, entry) {
             return if cycle {
                 Some(Skip::BindCycle)
             } else {
@@ -2179,8 +2231,12 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
         // volume through its firmlinks), so it reports no volume of its own.
         let provider_skip = skip.is_some_and(|s| s == Skip::Firmlinked);
         if !provider_skip && self.claim(entry.mnt_id) {
+            let on_automounter = met.as_ref().is_some_and(platform::automounter);
             let volume = match skip {
-                None if dir.checked => platform::checked_volume(dir, &entry.name).ok(),
+                None if dir.checked => {
+                    let automount = self.mounts_on_open(dir, entry, on_automounter, automounts);
+                    platform::checked_volume(dir, entry, path.target, automount).ok()
+                }
                 None => self.provider.volume(path.get()).ok(),
                 Some(_) => met,
             };
@@ -2197,7 +2253,10 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
     /// What [`Provider::mount_info`] says of the mount `entry` of `dir`
     /// crossed into at `path`, read the first time the mount is met; `None`
     /// when it cannot be read. A checked walk reads it through `dir`'s
-    /// descriptor, never by path ([`WalkOptions::held_root`]).
+    /// descriptor, never by path ([`WalkOptions::held_root`]), but for a
+    /// directory a followed link leads to: the link's name is not the
+    /// directory's, so its mount is read at the path the link resolved to,
+    /// as an unchecked walk reads it.
     fn met(&self, dir: &DirHandle, entry: &Entry, path: &ChildPath<'_>) -> Option<VolumeInfo> {
         if let Some(met) = self
             .mounts
@@ -2207,7 +2266,7 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
         {
             return met.info.clone();
         }
-        let info = if dir.checked {
+        let info = if dir.checked && path.target.is_none() {
             platform::checked_mount_info(dir, entry).ok()
         } else {
             self.provider.mount_info(path.get(), entry.dev).ok()
@@ -2222,6 +2281,54 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
             })
             .info
             .clone()
+    }
+
+    /// Whether opening `entry`, a directory of `dir` the walk enters, mounts
+    /// a filesystem on it, whose root is then what the walk reads
+    /// ([`DirHandle::automount`]): an automount point not yet triggered
+    /// ([`Provider::untriggered_automount`]); and, never under `-x`, a point
+    /// an automounter mounts on with no mark on its entry: the root of an
+    /// autofs mount the walk crossed into ([`platform::automounter`]; a
+    /// crossing by its mount id where the listing marks no mount's root, as
+    /// before Linux 5.8), and a directory listed where such a mount is made
+    /// at each name ([`platform::automounts_below`]: an indirect map's keys,
+    /// ZFS's snapshots), there only where the walk enters a mount of that
+    /// class (a network one under `--include-network`). Anything else
+    /// mounted on a directory after its listing is not read.
+    /// `on_automounter` is the entry's answer to
+    /// [`DirHandle::on_automounter`], which a crossing takes from the mount
+    /// it met.
+    fn mounts_on_open(
+        &self,
+        dir: &DirHandle,
+        entry: &Entry,
+        on_automounter: bool,
+        automounts: &OnceCell<Option<VolumeClass>>,
+    ) -> bool {
+        if self.provider.untriggered_automount(entry) {
+            return true;
+        }
+        if self.opts.one_file_system {
+            return false;
+        }
+        if crossing(dir, entry) {
+            return on_automounter;
+        }
+        match *automounts.get_or_init(|| platform::automounts_below(dir)) {
+            Some(VolumeClass::Network) => self.opts.include_network,
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// Whether the mount `mnt_id`, as the walk met it, is an automounter's
+    /// ([`platform::automounter`]); `false` for one it could not read.
+    fn automounter_at(&self, mnt_id: u64) -> bool {
+        let mounts = self.mounts.lock().unwrap_or_else(PoisonError::into_inner);
+        mounts
+            .get(&mnt_id)
+            .and_then(|met| met.info.as_ref())
+            .is_some_and(platform::automounter)
     }
 
     /// Claims the report of the volume of `mnt_id`: true for the one caller

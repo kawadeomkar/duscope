@@ -1853,3 +1853,135 @@ fn p5_walk_08_a_walk_out_of_ids_never_answers_ok() {
     }
     assert!(answered.is_empty(), "{answered:#?}");
 }
+
+/// A [`Mounted`] whose mount at `autofs` is an automounter's (type
+/// `autofs`), whose listing marks no mount's root where `marks_roots` is
+/// false (Linux before 5.8, where a crossing is known by its mount id
+/// alone), and which records, for each directory read, whether the walk
+/// opened it as an automount point and as on an automounter's mount.
+struct Automounter<'a> {
+    inner: &'a Mounted<'a>,
+    autofs: &'static str,
+    marks_roots: bool,
+    read: Mutex<HashMap<PathBuf, (bool, bool)>>,
+}
+
+impl Automounter<'_> {
+    fn fix(&self, entry: &mut Entry) {
+        if !self.marks_roots {
+            entry.flags.remove(Flags::MOUNT_ROOT);
+            if entry.boundary == Boundary::Mount {
+                entry.boundary = Boundary::None;
+            }
+        }
+    }
+
+    fn typed(&self, path: &Path, mut volume: VolumeInfo) -> VolumeInfo {
+        if self
+            .inner
+            .mount_of(path)
+            .is_some_and(|m| m.path == self.autofs)
+        {
+            volume.fs_type = "autofs".to_owned();
+        }
+        volume
+    }
+}
+
+impl Provider for Automounter<'_> {
+    fn read_dir(
+        &self,
+        dir: &DirHandle,
+        opts: &WalkOptions,
+        out: &mut Vec<Entry>,
+        errs: &mut Vec<ScanError>,
+    ) -> io::Result<()> {
+        self.read
+            .lock()
+            .unwrap()
+            .insert(dir.path(), (dir.automount, dir.on_automounter));
+        let start = out.len();
+        self.inner.read_dir(dir, opts, out, errs)?;
+        for entry in &mut out[start..] {
+            self.fix(entry);
+        }
+        Ok(())
+    }
+
+    fn untriggered_automount(&self, entry: &Entry) -> bool {
+        self.inner.untriggered_automount(entry)
+    }
+
+    fn skip(&self, dir: &DirHandle, entry: &Entry, opts: &WalkOptions) -> Option<Skip> {
+        self.inner.skip(dir, entry, opts)
+    }
+
+    fn volume(&self, path: &Path) -> io::Result<VolumeInfo> {
+        Ok(self.typed(path, self.inner.volume(path)?))
+    }
+
+    fn mount_info(&self, path: &Path, dev: u64) -> io::Result<VolumeInfo> {
+        Ok(self.typed(path, self.inner.mount_info(path, dev)?))
+    }
+
+    fn root(&self, path: &Path, opts: &WalkOptions) -> io::Result<Entry> {
+        let mut entry = self.inner.root(path, opts)?;
+        self.fix(&mut entry);
+        Ok(entry)
+    }
+}
+
+/// An autofs mount the walk enters (`--include-network`): its root, a
+/// direct map's point, and the keys an indirect map lists in it are opened
+/// as automount points, whose open mounts what is then read; a share
+/// already mounted on a key, and anything on another mount, is not. The
+/// same where the listing marks no mount's root and the walk knows the
+/// crossing by its mount id alone.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn p5_sec_12_the_walk_opens_an_autofs_mount_and_its_keys_as_automount_points() {
+    let mut tree = MemProvider::new("/mem");
+    tree.file("auto/key/f", 1)
+        .file("auto/mounted/sub/f", 1)
+        .file("disk/d/f", 1);
+    let mounted = Mounted::new(
+        &tree,
+        vec![
+            row("/mem", 1, VolumeClass::Local),
+            row("/mem/auto", 2, VolumeClass::Network),
+            row("/mem/auto/mounted", 3, VolumeClass::Network),
+            row("/mem/disk", 4, VolumeClass::Local),
+        ],
+    );
+    let opts = WalkOptions {
+        include_network: true,
+        ..WalkOptions::default()
+    };
+    for marks_roots in [true, false] {
+        let provider = Automounter {
+            inner: &mounted,
+            autofs: "/mem/auto",
+            marks_roots,
+            read: Mutex::new(HashMap::new()),
+        };
+        walk_events(&provider, tree.root_path(), &opts).0.unwrap();
+        let read = provider.read.into_inner().unwrap();
+        // (opened as an automount point, on an automounter's mount)
+        let expected = [
+            ("/mem", (false, false)),
+            ("/mem/auto", (true, true)),
+            ("/mem/auto/key", (true, true)),
+            ("/mem/auto/mounted", (false, false)),
+            ("/mem/auto/mounted/sub", (false, false)),
+            ("/mem/disk", (false, false)),
+            ("/mem/disk/d", (false, false)),
+        ];
+        for (path, answer) in expected {
+            assert_eq!(
+                read.get(Path::new(path)),
+                Some(&answer),
+                "{path}, mount roots marked: {marks_roots}"
+            );
+        }
+    }
+}

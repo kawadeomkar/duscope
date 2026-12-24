@@ -7,6 +7,13 @@
 //! On macOS it reads no clone ids or extended flags, which only
 //! `getattrlist` returns: the filesystems that refuse bulk reads (SMB,
 //! FUSE) have none.
+//!
+//! On Linux it reads no `statx`, so it lists an automount point that only
+//! `statx` marks (an NFS submount, debugfs's `tracing`) as the plain
+//! directory it is until something is mounted there, on its directory's
+//! device and mount. A walk with it opens the point, which mounts the
+//! filesystem whatever `-x` and `--include-network` say, and records it
+//! vanished: what the open gives is the root of a mount on another device.
 
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
@@ -130,7 +137,7 @@ impl FallbackProvider {
         errs: &mut Vec<ScanError>,
         later: &mut Vec<NameRef>,
     ) -> io::Result<()> {
-        let mut names = posix::list_names(fd)?;
+        let mut names = posix::walk_names(fd, dir, errs)?;
         if names.len() > STAT_BATCH {
             later.extend(names.drain(STAT_BATCH..));
         }

@@ -376,6 +376,20 @@ pub(in crate::platform) fn volume_of_fd(fd: BorrowedFd<'_>) -> io::Result<Volume
     ))
 }
 
+/// The options of the mount holding the file open on `fd` (the per-mount
+/// ones, then the superblock's), from the mount table's line of its mount:
+/// by the id `statx` gives (the reusable one, as the table lists it), or by
+/// the descriptor's own path on a kernel before 5.8 that gives none.
+pub(in crate::platform) fn options_of_fd(fd: BorrowedFd<'_>) -> io::Result<Vec<String>> {
+    let stx = statx::statx_fd(fd, libc::STATX_MNT_ID)?;
+    let mnt_id = (stx.stx_mask & libc::STATX_MNT_ID != 0).then_some(stx.stx_mnt_id);
+    let real = match mnt_id {
+        Some(_) => PathBuf::new(),
+        None => fd_path(fd)?,
+    };
+    Ok(Mounts::default().lookup(&real, mnt_id, false)?.options)
+}
+
 /// The volume mounted at `name` in the directory open on `parent`, as
 /// [`Mounts::mount_info`] reads one at a path, through descriptors: the
 /// entry's mount id from `statx` relative to `parent`, without triggering an

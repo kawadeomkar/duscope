@@ -35,11 +35,15 @@ const SLOW_WRITE_MS: u64 = 60_000;
 
 /// The names the binary's crates hold in their test modules alone, outside
 /// the files named `tests.rs`: duscope-walk's descriptor tests name a
-/// directory to the copy of themselves they start, and duscope-core's
+/// directory to the copy of themselves they start, its listed-directory
+/// tests a case, a directory and a route to theirs, and duscope-core's
 /// sweep test the index its child process reads.
-const IN_TEST_MODULES: [&str; 3] = [
+const IN_TEST_MODULES: [&str; 6] = [
     "DUSCOPE_TEST_EMFILE_DIR",
     "DUSCOPE_TEST_KEEP_DIR",
+    "DUSCOPE_TEST_LISTED_CASE",
+    "DUSCOPE_TEST_LISTED_DIR",
+    "DUSCOPE_TEST_LISTED_ROUTE",
     "DUSCOPE_TEST_SWEEP_INDEX",
 ];
 

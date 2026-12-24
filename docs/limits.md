@@ -90,18 +90,22 @@ bytes are not in the totals.
 
 ### A folder that may be searched but not read, on macOS 11 and 12
 
-Where duscope reads or removes through descriptors (`clean`, `scans --prune`,
-and what an MCP tool call reads of the tree), it opens each directory on the
-way from `/` without following a link. On Linux (`O_PATH`) and on macOS 13 and
+Where duscope holds what it reads or removes through descriptors (the root of
+a `scan` or `rescan`, `clean`'s items, `scans --prune`, and what an MCP tool
+call reads of the tree), it opens each directory on the way to it from `/`, one
+at a time, without following a link. On Linux (`O_PATH`) and on macOS 13 and
 later (`O_SEARCH`) that open needs only the permission to search the directory,
-as a lookup by path does. macOS 11 and 12 have no such open: their kernel takes
-`O_SEARCH`'s bit as no flag at all and opens the directory to read it. So on
-those systems a directory on the way that may be searched but not read (mode
-`0711`, another user's) stops each of them below it: `clean` cannot plan an
-item there (`scan_not_found`, "cannot stat"), to the Trash or with
-`--permanent`, `scans --prune` fails with `io_error`, and neither removes
-anything; and a tool call reads nothing below it: the call fails, or leaves the
-fact it would have read unread.
+as a lookup by path does. (The walk below a held root opens a directory past
+the descriptors it keeps by its path in one open that follows no link, which
+needs only search permission on the way on every macOS duscope runs on.) macOS 11 and 12 have no such open: their kernel takes `O_SEARCH`'s
+bit as no flag at all and opens the directory to read it. So on those systems a
+directory on the way that may be searched but not read (mode `0711`, another
+user's) stops each of them below it: a `scan` or `rescan` of a root below it
+fails (`permission_denied`) and saves nothing, `clean` cannot plan an item
+there (`scan_not_found`, "cannot stat"), to the Trash or with `--permanent`,
+`scans --prune` fails with `io_error`, and neither removes anything; and a tool
+call reads nothing below it: the call fails, or leaves the fact it would have
+read unread.
 
 ### `~/Library/Containers` can be slow (macOS)
 
@@ -292,11 +296,97 @@ any scan is read.
 The rule holds from Linux 4.11, whose `statx` marks such a point. Before 5.13
 (5.10.36 in the 5.10 series) the kernel sets the mark without vouching for it
 in `stx_attributes_mask`; duscope reads it all the same, since a kernel that
-does not know the mark never sets it.
+does not know the mark never sets it. A point the scan enters is read when its
+open gives the root of a mount on another device. Before 5.8 the kernel marks
+no mount's root: there another device at the point, opened by its one name
+with no link followed, is taken as the root of what the open mounted, since
+nothing but what was mounted there can be.
 
 Under `--follow-symlinks`, a symbolic link that leads to such a point mounts
 it when the scan follows the link, whatever `-x` and `--include-network` say;
 whether the scan then enters what was mounted follows the usual rules.
+
+Some directories mount a filesystem when they are opened with no mark a listing
+can see: the root of an autofs mount (a direct map's point), the names an
+autofs mount lists (an indirect map's keys), and each snapshot in a ZFS
+dataset's `.zfs/snapshot` (with `snapdir=visible`). The root of an autofs mount
+is a network filesystem's, entered only with `--include-network` without `-x`.
+A name in any directory on an autofs mount is opened as the directory it was
+listed as, and so mounted where the map has it; what the open mounted is read
+only where the scan enters such a mount: an autofs map's share with
+`--include-network` without `-x`, a snapshot without `-x`. Elsewhere the name
+counts as vanished (`vanished`) and is not read: a scan rooted in an indirect
+map's mount without `--include-network`, or with `-x`, reports its names
+vanished each time.
+
+### Automount points (macOS)
+
+macOS mounts its automounter's maps with autofs (`/net`, `auto_home` on
+`/System/Volumes/Data/home`, a direct map's points). An autofs mount is a
+network filesystem's, entered only with `--include-network` without `-x`. Its
+root and the names it lists are opened as the directories they were listed
+as, and so mounted; what the open mounted is read where the scan enters the
+autofs mount, when it is the root of a volume on another device. Elsewhere
+(a scan rooted in an autofs mount without `--include-network`, or with `-x`)
+a name it mounted counts as vanished (`vanished`) and is not read.
+
+### Filesystems whose inode numbers are not stable
+
+Every walk reads a directory only when its device and inode numbers are the
+ones its parent's listing gave ([SECURITY.md](../SECURITY.md#4-the-scanned-tree)):
+a directory swapped, moved or mounted on since it was listed is reported
+vanished, not read. Some filesystems number a directory again when it leaves
+the kernel's caches, so a directory can open with another number than it was
+listed with though nothing changed. On these the walk reads a directory whose
+number differs when it is on the device listed, was reached with no symbolic
+link followed, and its name still leads to it after the open:
+
+- Linux: FAT (`msdos`, `vfat`), exFAT, FUSE (`fuse`, `fuseblk`), an overlay
+  whose mount options do not show `xino=on`, CIFS and SMB3 whose mount options
+  do not show `serverino` (mounted `noserverino`, or the client gave the
+  server's numbers up), VirtualBox's shared folders (`vboxsf`), and `/proc` as
+  a scan's root;
+- macOS: `msdos`, `exfat` and macFUSE (a type name that starts `macfuse` or
+  `osxfuse`).
+
+So on those a directory moved in at a listed name between the listing and the
+open, from elsewhere on the same filesystem as the mount shows it, is read in
+place of the one listed; for an overlay that is any of its layers'
+filesystems, so a directory renamed into its upper layer from elsewhere on
+that layer's filesystem is read too. Where the kernel gives a mount id (Linux
+5.8 and later) the directory must also be on the mount listed, and not a
+mount's root unless the listing read one, so a mount made at the name during
+the scan is not read; before 5.8 and on macOS, a mount of another directory
+of the same volume made there is. From Linux 6.8 the mount id is never given
+to another mount. From 5.8 to 6.7 it is the mount table's, which the next
+mount is given as soon as it is freed: there a listed mount's root, unmounted
+during the scan and replaced by a mount of another directory of the same
+volume that takes the freed id, is read, on any filesystem.
+An overlay that keeps its numbers without showing `xino=on` (its layers on one
+filesystem, or `xino=auto` that could turn xino on) takes the same rule: its
+options do not say so. Every other filesystem (ext4, XFS, btrfs, ZFS, tmpfs,
+NFS, CIFS with the server's numbers, APFS, HFS+) keeps the full comparison;
+one that numbers a directory again all the same gives a directory vanished
+that was not, unread, and a `rescan` reads it again.
+
+An overlay knows a directory that a lower layer also holds by the lower
+directory's number, with `xino` or without. So its upper part, changed in the
+upper layer beneath the mount between the listing and the open, is read as the
+directory listed, under every rule. Writing into a mounted overlay's layers is
+outside what the kernel defines (the kernel's overlayfs documentation,
+"Changes to underlying filesystems").
+
+A Linux listing reads a mount's root without asking its filesystem, and the
+open asks it: a FUSE filesystem's root reports the number 1 until the kernel
+first asks the filesystem for it (ntfs-3g, for one). A mount's root that opens
+on the same device with a number other than its listing gave is read, on any
+filesystem, when it is the root of the mount listed, by the mount's id: from
+Linux 6.8 an id never given to another mount; from 5.8 to 6.7 the mount
+table's, which the next mount is given as soon as it is freed, so a mount of
+another directory of the same volume, made in the listed one's place between
+the listing and the open and given its id, is read. Linux before 5.8 gives no
+mount id; there such a root is read only under the rule above, on the
+filesystems it names.
 
 ### No `--one-subvolume` (Linux)
 
@@ -777,13 +867,16 @@ handles"). These differences from the command line follow from that.
   before 5.8, whose `statx` gives no mount id, and on any kernel for a btrfs
   subvolume or ZFS dataset mounted below the root), it takes the path from the
   kernel's name for the directory it holds (`/proc/self/fd`) and the entry's
-  name, never from the path it was given.
-- On macOS a walk opens by path the directories it reaches while it already
-  holds 1,024 descriptors open. For a tool call those opens follow no link in
-  any component (`O_NOFOLLOW_ANY`, macOS 11), and each is read only when its
-  inode is the one its parent listed. On a system that does not refuse a link
-  with that flag, such a scan reads none of those directories: each counts as
-  unreadable.
+  name, never from the path it was given. On Linux before 5.8 a walk reads
+  each directory's path from `/proc/self/fd` to find its mount, and a scan
+  takes up to about 8% longer (measured on kernel 6.8 with the walk made to
+  take that route).
+- A walk opens the directories it reaches while it already holds 1,024
+  descriptors open by their names below the nearest directory it holds, the
+  bound directory at least, as every walk does
+  ([SECURITY.md](../SECURITY.md#4-the-scanned-tree)): with no link followed
+  in any component, and each read only when it is the directory its parent
+  listed.
 
 ### What a refusal outside the roots still tells a client
 

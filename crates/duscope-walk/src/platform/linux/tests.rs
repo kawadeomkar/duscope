@@ -245,6 +245,34 @@ fn p1_walk_02_listings_parse_dirent_records() {
 }
 
 #[test]
+fn p5_sec_12_a_dirent_whose_name_is_not_one_component_is_never_an_entry() {
+    // Hand-packed `linux_dirent64` records, as a filesystem's driver could
+    // give them past a kernel's own check (Linux 5.4 and later refuse a
+    // name holding `/`): `.` and `..` are dropped, as every listing gives
+    // them; a name that is not one path component is refused, and the walk
+    // warns of it and counts it as an entry that could not be read, with
+    // no name (it ends at its first NUL, so `a\0b` is `a`).
+    let record = |name: &[u8]| {
+        let reclen = (19 + name.len() + 1).div_ceil(8) * 8;
+        let mut r = vec![0u8; reclen];
+        r[16..18].copy_from_slice(&u16::try_from(reclen).unwrap().to_ne_bytes());
+        r[18] = 4;
+        r[19..19 + name.len()].copy_from_slice(name);
+        r
+    };
+    let mut buf = Vec::new();
+    for name in [&b"."[..], b"..", b"a/b", b"/etc", b"", b"ok"] {
+        buf.extend(record(name));
+    }
+    let (mut names, mut refused) = (Vec::new(), Vec::new());
+    dents::parse_into(&buf, &mut names, &mut refused).unwrap();
+    let names: Vec<&[u8]> = names.iter().map(NameRef::as_bytes).collect();
+    assert_eq!(names, [&b"ok"[..]]);
+    let refused: Vec<&[u8]> = refused.iter().map(NameRef::as_bytes).collect();
+    assert_eq!(refused, [&b"a/b"[..], b"/etc", b""]);
+}
+
+#[test]
 fn p1_walk_02_mountinfo_lines_parse() {
     let text = b"22 1 0:21 / /proc rw,nosuid shared:12 - proc proc rw\n\
         36 35 98:0 /mnt1 /mnt/with\\040space rw,noatime master:1 - ext4 /dev/root rw\n\

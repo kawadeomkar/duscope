@@ -105,12 +105,16 @@ pub struct WalkOptions {
     /// entry, its volume and, for a directory, its entries through those
     /// descriptors, whatever the root's path leads to by then, and fails
     /// with [`WalkError::RootChanged`](crate::WalkError::RootChanged) where
-    /// the entry is no longer of the kind it was held as; each directory
-    /// below it that it opens by path, not relative to its parent's
-    /// descriptor, only when it is the directory its parent listed, else
-    /// reports it vanished; and the volume of each mount it meets through a
-    /// descriptor of the directory listing it. `None`, the default, reads
-    /// whatever the path names.
+    /// the entry is no longer of the kind it was held as; below it, each
+    /// directory as every walk does, only when it is the directory its
+    /// parent listed; and the volume of each mount it meets through a
+    /// descriptor of a directory on it, never by path, but for one thing: a
+    /// mount a link the walk follows leads into (`--follow-symlinks`) has
+    /// what the walk decides on before entering it (its type and class,
+    /// for `-x` and the network and kernel rules) read by the link's
+    /// resolved path; the volume it then reports is read through a
+    /// descriptor opened by that path with no link followed, and checked.
+    /// `None`, the default, reads whatever the path names.
     pub held_root: Option<Arc<HeldRoot>>,
 }
 

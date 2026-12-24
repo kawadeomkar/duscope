@@ -6,6 +6,7 @@ mod bulk;
 mod ffi;
 pub(in crate::platform) mod fsevents;
 pub(in crate::platform) mod held;
+pub(in crate::platform) mod ident;
 pub(in crate::platform) mod nofollow;
 mod open_files;
 mod stat;
@@ -360,19 +361,26 @@ impl Provider for MacProvider {
                     .map(|e| e.name.clone())
                     .chain(errs[errs_start..].iter().map(|e| e.name.clone()))
                     .collect();
-                posix::each_name(fd.as_fd(), &mut |name| {
-                    if !seen.contains(&name) {
-                        later.push(name);
-                        if later.len() >= STREAM_CHUNK {
-                            flush(out, errs, later);
+                let mut refused = Vec::new();
+                posix::each_walk_name(
+                    fd.as_fd(),
+                    dir,
+                    &mut |name| {
+                        if !seen.contains(&name) {
+                            later.push(name);
+                            if later.len() >= STREAM_CHUNK {
+                                flush(out, errs, later);
+                            }
                         }
-                    }
-                })?;
+                    },
+                    &mut refused,
+                )?;
+                errs.append(&mut refused);
             }
             // Each child is listed as an entry that cannot be read, as `du`
             // and the stat queue report them.
             Outcome::Unsearchable => {
-                for name in posix::list_names(fd.as_fd())? {
+                for name in posix::walk_names(fd.as_fd(), dir, errs)? {
                     errs.push(ScanError {
                         dir: dir.id(),
                         name,
@@ -499,6 +507,17 @@ fn take(
     out: &mut Vec<Entry>,
     errs: &mut Vec<ScanError>,
 ) {
+    // A name that is not one path component names no entry of `dir`: it
+    // is neither read nor kept.
+    let name = match &item {
+        Decoded::Entry(entry) => Some(&entry.name),
+        Decoded::Error(name, _) | Decoded::Restat(name, _) => Some(name),
+        Decoded::Nameless => None,
+    };
+    if let Some(name) = name.filter(|name| !crate::names::one_component(name.as_bytes())) {
+        errs.push(crate::names::refused(dir, name.as_bytes()));
+        return;
+    }
     match item {
         Decoded::Entry(entry) => out.push(entry),
         Decoded::Error(name, errno) => errs.push(ScanError {

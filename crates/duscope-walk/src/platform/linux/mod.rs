@@ -6,7 +6,9 @@
 mod dents;
 pub(in crate::platform) mod fiemap;
 pub(in crate::platform) mod held;
+pub(in crate::platform) mod ident;
 mod mounts;
+pub(in crate::platform) mod openat2;
 mod statx;
 pub(in crate::platform) mod trash;
 
@@ -98,9 +100,11 @@ pub(crate) struct LinuxProvider {
 
 impl LinuxProvider {
     /// The provider. Making one sets up the process (see
-    /// [`platform::setup`](super::setup)).
+    /// [`platform::setup`](super::setup)) and starts a scan
+    /// ([`ident::new_scan`]).
     pub(crate) fn new() -> LinuxProvider {
         super::setup();
+        ident::new_scan();
         LinuxProvider::default()
     }
 
@@ -228,9 +232,9 @@ impl Provider for LinuxProvider {
         let timed = opts.counters != Counters::Off;
         let listing = timed.then(Timer::start);
         let fd = posix::open_handle(dir)?;
-        let mut names = Vec::new();
+        let (mut names, mut refused) = (Vec::new(), Vec::new());
         let listed = DENTS.with_borrow_mut(|buf| {
-            dents::list(fd.as_fd(), buf, &mut names, &mut |names| {
+            dents::list(fd.as_fd(), buf, &mut names, &mut refused, &mut |names| {
                 if names.len() > STAT_BATCH {
                     later.extend(names.drain(STAT_BATCH..));
                     if later.len() >= STREAM_CHUNK {
@@ -242,6 +246,9 @@ impl Provider for LinuxProvider {
         if let Some(listing) = listing {
             let took = listing.elapsed();
             counters::add(|tally| tally.listing += took);
+        }
+        for name in refused {
+            errs.push(crate::names::refused(dir, name.as_bytes()));
         }
         listed?;
         let stat = timed.then(Timer::start);

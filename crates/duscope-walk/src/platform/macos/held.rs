@@ -12,16 +12,28 @@ use crate::platform::posix::{self, unlink::HeldRoot};
 use crate::{DirHandle, Entry, NameRef, VolumeInfo, WalkOptions};
 
 /// The entry of the walk root `held`: the directory read through its own
-/// descriptor (`getattrlistat` of `.`), anything else by name in its
-/// directory, a link not followed.
+/// descriptor (`fgetattrlist`, which needs no permission to search it),
+/// anything else by name in its directory, a link not followed. Under the
+/// fallback provider ([`WalkOptions::fallback`]), whose entries carry
+/// `stat`'s device, the root is read with `stat` too (`fstat`, or `fstatat`
+/// by name): on the System volume that device is the volume group's, where
+/// `fgetattrlist` gives the volume's own.
 pub(crate) fn held_entry(held: &HeldRoot, opts: &WalkOptions) -> io::Result<Entry> {
     let name = NameRef::from(held.name());
+    if opts.fallback {
+        let stat = match held.dir_fd() {
+            Some(dir) => posix::fstat(dir.as_fd())?,
+            None => posix::with_c_name(name.as_bytes(), |c_name| {
+                posix::lstat_at(held.parent_fd(), c_name)
+            })?,
+        };
+        return Ok(stat::from_stat(name, &stat, opts.attrs));
+    }
+    if let Some(dir) = held.dir_fd() {
+        return stat::entry_of_fd(dir.as_fd(), name, opts);
+    }
     let mut buf = AttrBuf::new(stat::BUFFER_BYTES);
-    let mut attrs = true;
-    let mut entry = match held.dir_fd() {
-        Some(dir) => stat::entry_at(dir.as_fd(), &NameRef::new(b"."), opts, &mut buf, &mut attrs)?,
-        None => stat::entry_at(held.parent_fd(), &name, opts, &mut buf, &mut attrs)?,
-    };
+    let mut entry = stat::entry_at(held.parent_fd(), &name, opts, &mut buf, &mut true)?;
     entry.name = name;
     Ok(entry)
 }
@@ -35,10 +47,22 @@ pub(crate) fn held_volume(held: &HeldRoot) -> io::Result<VolumeInfo> {
     }
 }
 
-/// The volume of the directory `name` of `dir`, which a checked walk enters:
-/// read through a descriptor of it opened relative to `dir`'s.
-pub(crate) fn checked_volume(dir: &DirHandle, name: &NameRef) -> io::Result<VolumeInfo> {
-    let child = posix::open_child(dir, name)?;
+/// The volume of the directory `entry` of `dir`, which a checked walk
+/// enters: read through a descriptor of it opened relative to `dir`'s, or
+/// for a directory a followed link leads to by `target`, the path the link
+/// resolved to (never through the link's name), and only when it is the
+/// directory `entry` was read from; with `automount`, the root of what the
+/// open mounted on an automount point.
+pub(crate) fn checked_volume(
+    dir: &DirHandle,
+    entry: &Entry,
+    target: Option<&std::path::Path>,
+    automount: bool,
+) -> io::Result<VolumeInfo> {
+    let child = match target {
+        Some(target) => posix::open_target(target, entry, automount)?,
+        None => posix::open_child(dir, entry, automount)?,
+    };
     volume::of_fd(child.as_fd())
 }
 

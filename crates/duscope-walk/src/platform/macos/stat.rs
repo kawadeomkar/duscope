@@ -54,6 +54,39 @@ pub(super) fn entry_at(
     })
 }
 
+/// The entry of the file open on `fd`, named `name`: `fgetattrlist(2)` of
+/// the descriptor, which asks no permission of the directory, where a read
+/// of `.` relative to it asks to search it; `fstat` where the filesystem
+/// cannot answer.
+pub(super) fn entry_of_fd(
+    fd: BorrowedFd<'_>,
+    name: NameRef,
+    opts: &WalkOptions,
+) -> io::Result<Entry> {
+    let mut buf = AttrBuf::new(BUFFER_BYTES);
+    let mut request = Request::single(opts);
+    let options = |request: &Request| request.options & !libc::FSOPT_NOFOLLOW;
+    let mut read = ffi::fgetattrlist_with(fd, &request.attrs, &mut buf, options(&request));
+    if let Err(e) = &read
+        && request.extended()
+        && bulk::unsupported(e)
+    {
+        request = request.without_extended();
+        read = ffi::fgetattrlist_with(fd, &request.attrs, &mut buf, options(&request));
+    }
+    match read {
+        Ok(()) => {
+            if let Some(entry) = decode(&buf, &request, &name)? {
+                return Ok(entry);
+            }
+        }
+        Err(e) if !bulk::unsupported(&e) => return Err(e),
+        Err(_) => {}
+    }
+    let stat = posix::fstat(fd)?;
+    Ok(from_stat(name, &stat, opts.attrs))
+}
+
 /// The entry at `path`, not following a final symlink, named `name`.
 pub(super) fn entry_of_path(path: &Path, name: NameRef, opts: &WalkOptions) -> io::Result<Entry> {
     let c_path = posix::c_path(path)?;

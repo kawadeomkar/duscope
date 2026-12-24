@@ -27,11 +27,13 @@ impl DentBuf {
 
 /// Appends the name of every entry of the directory open on `dir` to
 /// `names`, without `.` and `..`, handing `names` to `drain` after each
-/// buffer, which may take some.
+/// buffer, which may take some. A name that is not one path component
+/// ([`crate::names`]) goes to `refused` instead.
 pub(super) fn list(
     dir: BorrowedFd<'_>,
     buf: &mut DentBuf,
     names: &mut Vec<NameRef>,
+    refused: &mut Vec<NameRef>,
     drain: &mut dyn FnMut(&mut Vec<NameRef>),
 ) -> io::Result<()> {
     loop {
@@ -57,14 +59,29 @@ pub(super) fn list(
             return Ok(());
         }
         let read = usize::try_from(read).map_err(|_| io::ErrorKind::InvalidData)?;
-        parse(&buf.bytes()[..read.min(len)], names)?;
+        parse_into(&buf.bytes()[..read.min(len)], names, refused)?;
         drain(names);
     }
 }
 
+/// The names in a buffer of `linux_dirent64` records, as [`parse_into`]
+/// reads them, a name that is not one path component left out.
+#[cfg(test)]
+pub(super) fn parse(bytes: &[u8], names: &mut Vec<NameRef>) -> io::Result<()> {
+    parse_into(bytes, names, &mut Vec::new())
+}
+
 /// The names in a buffer of `linux_dirent64` records: `d_ino` (8 bytes),
 /// `d_off` (8), `d_reclen` (2), `d_type` (1), then the NUL-terminated name.
-pub(super) fn parse(mut bytes: &[u8], names: &mut Vec<NameRef>) -> io::Result<()> {
+/// `.` and `..` are left out, and a name that is not one path component
+/// ([`crate::names`]: empty, or holding `/`; a name ends at its first NUL)
+/// goes to `refused`. Linux 5.4 and later refuse such a name themselves
+/// (`verify_dirent_name`), from any filesystem.
+pub(super) fn parse_into(
+    mut bytes: &[u8],
+    names: &mut Vec<NameRef>,
+    refused: &mut Vec<NameRef>,
+) -> io::Result<()> {
     const NAME_AT: usize = 19;
     let invalid = || {
         io::Error::new(
@@ -83,8 +100,12 @@ pub(super) fn parse(mut bytes: &[u8], names: &mut Vec<NameRef>) -> io::Result<()
             .ok_or_else(invalid)?;
         let name = &record[NAME_AT..];
         let name = &name[..name.iter().position(|&b| b == 0).ok_or_else(invalid)?];
-        if name != b"." && name != b".." {
+        if name == b"." || name == b".." {
+            // The directory itself and its parent.
+        } else if crate::names::one_component(name) {
             names.push(NameRef::new(name));
+        } else {
+            refused.push(NameRef::new(name));
         }
         bytes = &bytes[reclen..];
     }

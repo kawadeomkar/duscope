@@ -24,9 +24,8 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path};
-use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::magic;
+use super::{magic, openat2};
 use crate::Extents;
 use crate::platform::posix;
 
@@ -104,17 +103,14 @@ const MAPPED: [u32; 6] = [
 const LEAF: libc::c_int = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
 /// How a path is resolved: by `openat2` with `RESOLVE_NO_SYMLINKS`
-/// (Linux 5.6), or one component at a time with `openat`, as on the kernels
-/// before it (the floor is 5.4) and where a seccomp filter refuses it.
+/// (Linux 5.6), where the kernel offers it ([`openat2`]), or one component
+/// at a time with `openat`, as on the kernels before it (the floor is 5.4)
+/// and where a seccomp filter refuses it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Resolve {
     Openat2,
     Walk,
 }
-
-/// Set once `openat2` has failed with `ENOSYS` or `EPERM`: the process
-/// walks from then on.
-static NO_OPENAT2: AtomicBool = AtomicBool::new(false);
 
 /// The extents of the regular file at `path`: their bytes, and of those the
 /// bytes the filesystem shares with another file or a snapshot.
@@ -131,7 +127,7 @@ static NO_OPENAT2: AtomicBool = AtomicBool::new(false);
 /// (`O_NONBLOCK`), so a lease another process holds on the file cannot
 /// stall `explain`.
 pub(in crate::platform) fn extents(path: &Path) -> io::Result<Extents> {
-    let how = if NO_OPENAT2.load(Ordering::Relaxed) {
+    let how = if openat2::unavailable() {
         Resolve::Walk
     } else {
         Resolve::Openat2
@@ -158,52 +154,15 @@ fn extents_with(path: &Path, how: Resolve) -> io::Result<Extents> {
 }
 
 /// The descriptor of `path`, opened as a path only ([`LEAF`]), with no
-/// symbolic link followed in any component.
+/// symbolic link followed in any component: by `openat2`, else ([`walk`])
+/// one component at a time.
 fn resolve(path: &Path, how: Resolve) -> io::Result<OwnedFd> {
-    if how == Resolve::Openat2 {
-        match openat2(&posix::c_path(path)?) {
-            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
-                NO_OPENAT2.store(true, Ordering::Relaxed);
-            }
-            other => return other,
-        }
+    if how == Resolve::Openat2
+        && let Some(opened) = openat2::no_links(None, &posix::c_path(path)?, LEAF)
+    {
+        return opened;
     }
     walk(path)
-}
-
-/// `struct open_how` (`linux/openat2.h`), which libc marks non-exhaustive.
-#[repr(C)]
-struct OpenHow {
-    flags: u64,
-    mode: u64,
-    resolve: u64,
-}
-
-/// `openat2(2)` of `path`, relative to the working directory, refusing a
-/// symbolic link in any component (`RESOLVE_NO_SYMLINKS`, which refuses
-/// `/proc`'s magic links too) and opening a path only.
-fn openat2(path: &CStr) -> io::Result<OwnedFd> {
-    let how = OpenHow {
-        // The flags are positive: the cast keeps their bits.
-        #[allow(clippy::cast_sign_loss)]
-        flags: LEAF as u64,
-        mode: 0,
-        resolve: libc::RESOLVE_NO_SYMLINKS,
-    };
-    // The system call itself: neither glibc before 2.42 nor musl wraps it.
-    // SAFETY: `path` is NUL-terminated and outlives the call, `how` is a
-    // `struct open_how` whose size is passed with it, read by the kernel
-    // during the call only; the arguments are the system call's, in order.
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            libc::AT_FDCWD,
-            path.as_ptr(),
-            &raw const how,
-            std::mem::size_of::<OpenHow>(),
-        )
-    };
-    owned(rc)
 }
 
 /// `path` resolved one component at a time, each opened as a path only

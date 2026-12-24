@@ -19,10 +19,16 @@ use crate::Provider;
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::held::{checked_mount_info, checked_volume, held_entry, held_volume};
+#[cfg(target_os = "linux")]
+pub(crate) use linux::ident::{automounter, automounts_below};
 #[cfg(target_os = "macos")]
 pub(crate) use macos::held::{checked_mount_info, checked_volume, held_entry, held_volume};
+#[cfg(target_os = "macos")]
+pub(crate) use macos::ident::{automounter, automounts_below};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use posix::DirFd;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(crate) use posix::ident_of_path;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use posix::unlink::CheckedDir;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -85,9 +91,25 @@ pub(crate) fn held_volume(held: &HeldRoot) -> std::io::Result<crate::VolumeInfo>
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn checked_volume(
     _dir: &crate::DirHandle,
-    _name: &crate::NameRef,
+    _entry: &crate::Entry,
+    _target: Option<&std::path::Path>,
+    _automount: bool,
 ) -> std::io::Result<crate::VolumeInfo> {
     Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Where an automounter mounts a filesystem on a directory when the walk
+/// opens it, with no mark on its entry: nowhere on this platform.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn automounts_below(_dir: &crate::DirHandle) -> Option<crate::VolumeClass> {
+    None
+}
+
+/// Whether a mount the walk crossed into is an automounter's: none on this
+/// platform.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn automounter(_mount: &crate::VolumeInfo) -> bool {
+    false
 }
 
 /// The volume mounted at a directory a checked walk meets: there is no
@@ -159,6 +181,8 @@ pub(crate) fn native() -> Option<Box<dyn Provider>> {
 #[allow(clippy::unnecessary_wraps)] // `None` where no provider is built
 pub(crate) fn fallback() -> Option<Box<dyn Provider>> {
     setup();
+    #[cfg(target_os = "linux")]
+    linux::ident::new_scan();
     Some(Box::new(fallback::FallbackProvider::default()))
 }
 

@@ -26,6 +26,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use duscope_testkit::TestEnv;
+#[cfg(target_os = "linux")]
+use duscope_walk::{DirHandle, Flush, NameRef, Provider, ScanError, walk_with};
 use duscope_walk::{
     DirId, Entry, ScanEvent, Skip, VolumeClass, VolumeInfo, WalkOptions, WalkSummary, walk,
 };
@@ -1070,6 +1072,759 @@ fn p5_walk_02_linux_an_overlay_is_entered_and_confined_by_its_own_mount() {
     let inside = walk_root(&root.join("merged"), &opts);
     assert!(inside.paths.contains(&root.join("merged/from-lower")));
     assert_eq!(inside.summary.mounts_excluded, 0);
+}
+
+/// Wraps the platform's provider; once the root has been read, mounts
+/// `kind` (a bind mount of `src`, or a tmpfs) on `at`, a directory the
+/// root's listing gave, and writes a file into what was mounted: a mount
+/// that appears after the listing.
+#[cfg(target_os = "linux")]
+struct MountAfter<'a> {
+    inner: Box<dyn Provider>,
+    env: &'a TestEnv,
+    kind: &'static str,
+    src: PathBuf,
+    at: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl MountAfter<'_> {
+    fn mount_after(&self, dir: &DirHandle) {
+        if dir.depth() != 0 {
+            return;
+        }
+        match self.kind {
+            "bind" => run(self.env, "mount", &[&"--bind", &self.src, &self.at]),
+            _ => run(self.env, "mount", &[&"-t", &"tmpfs", &"tmpfs", &self.at]),
+        }
+        fs::write(self.at.join("from-the-mount"), vec![7u8; 4096]).unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Provider for MountAfter<'_> {
+    fn read_dir(
+        &self,
+        dir: &DirHandle,
+        opts: &WalkOptions,
+        out: &mut Vec<Entry>,
+        errs: &mut Vec<ScanError>,
+    ) -> std::io::Result<()> {
+        let read = self.inner.read_dir(dir, opts, out, errs);
+        self.mount_after(dir);
+        read
+    }
+
+    fn read_dir_split(
+        &self,
+        dir: &DirHandle,
+        opts: &WalkOptions,
+        out: &mut Vec<Entry>,
+        errs: &mut Vec<ScanError>,
+        later: &mut Vec<NameRef>,
+    ) -> std::io::Result<()> {
+        let read = self.inner.read_dir_split(dir, opts, out, errs, later);
+        self.mount_after(dir);
+        read
+    }
+
+    fn read_dir_streaming(
+        &self,
+        dir: &DirHandle,
+        opts: &WalkOptions,
+        out: &mut Vec<Entry>,
+        errs: &mut Vec<ScanError>,
+        later: &mut Vec<NameRef>,
+        flush: &mut Flush<'_>,
+    ) -> std::io::Result<()> {
+        let read = self
+            .inner
+            .read_dir_streaming(dir, opts, out, errs, later, flush);
+        self.mount_after(dir);
+        read
+    }
+
+    fn stat_names(
+        &self,
+        dir: &DirHandle,
+        names: &[NameRef],
+        opts: &WalkOptions,
+        out: &mut Vec<Entry>,
+        errs: &mut Vec<ScanError>,
+    ) -> std::io::Result<()> {
+        self.inner.stat_names(dir, names, opts, out, errs)
+    }
+
+    fn skip(&self, dir: &DirHandle, entry: &Entry, opts: &WalkOptions) -> Option<Skip> {
+        self.inner.skip(dir, entry, opts)
+    }
+
+    fn untriggered_automount(&self, entry: &Entry) -> bool {
+        self.inner.untriggered_automount(entry)
+    }
+
+    fn volume(&self, path: &Path) -> std::io::Result<VolumeInfo> {
+        self.inner.volume(path)
+    }
+
+    fn mount_info(&self, path: &Path, dev: u64) -> std::io::Result<VolumeInfo> {
+        self.inner.mount_info(path, dev)
+    }
+
+    fn root(&self, path: &Path, opts: &WalkOptions) -> std::io::Result<Entry> {
+        self.inner.root(path, opts)
+    }
+
+    fn default_threads(&self) -> usize {
+        self.inner.default_threads()
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "mounts a bind mount and a tmpfs as root; DUSCOPE_TEST_PLATFORM=1"]
+fn p5_sec_12_linux_a_mount_after_the_listing_is_not_read() {
+    // `t`, listed as a directory of the root's filesystem, is mounted on
+    // once the root is read: a bind mount of another directory of it (the
+    // same device, another inode) and a tmpfs (another device). Whether the
+    // walk enters mounts or not (`-x`), it decided on `t` as it was listed:
+    // what is mounted on it since is not that directory, and is not read;
+    // `t` is reported vanished. Mounted before the walk, the same mounts
+    // are met as mounts, entered, or left out under `-x`.
+    let env = TestEnv::new();
+    if !as_root(&env) {
+        return;
+    }
+    let work = env.tmp_dir().join("platform");
+    let (root, src) = (work.join("root"), work.join("src"));
+    fs::create_dir_all(root.join("t")).unwrap();
+    fs::write(root.join("t/own"), b"x").unwrap();
+    fs::create_dir_all(&src).unwrap();
+    let from_the_mount = root.join("t/from-the-mount");
+    for kind in ["bind", "tmpfs"] {
+        for one_file_system in [false, true] {
+            let opts = WalkOptions {
+                one_file_system,
+                threads: 1,
+                ..WalkOptions::default()
+            };
+            let provider = MountAfter {
+                inner: duscope_walk::provider(&opts).unwrap(),
+                env: &env,
+                kind,
+                src: src.clone(),
+                at: root.join("t"),
+            };
+            let mounted = Mounted {
+                env: &env,
+                points: vec![root.join("t")],
+            };
+            let mut dirs: BTreeMap<DirId, PathBuf> = BTreeMap::new();
+            let (mut paths, mut vanished) = (Vec::new(), Vec::new());
+            walk_with(&provider, &root, &opts, |event| match event {
+                ScanEvent::Entry(entry) => {
+                    let path = if entry.dir == Some(DirId::ROOT) {
+                        root.clone()
+                    } else {
+                        dirs[&entry.parent].join(entry.name.as_os_str())
+                    };
+                    if let Some(id) = entry.dir {
+                        dirs.insert(id, path.clone());
+                    }
+                    paths.push(path);
+                }
+                ScanEvent::Vanished { dir, name } => vanished.push(match name {
+                    Some(name) => dirs[&dir].join(name.as_os_str()),
+                    None => dirs[&dir].clone(),
+                }),
+                _ => {}
+            })
+            .unwrap();
+            drop(mounted);
+            let case = format!("{kind}, -x {one_file_system}");
+            assert!(!paths.contains(&from_the_mount), "{case}: read the mount");
+            assert!(
+                !paths.contains(&root.join("t/own")),
+                "{case}: read below it"
+            );
+            assert!(paths.contains(&root.join("t")), "{case}: t was listed");
+            assert_eq!(vanished, [root.join("t")], "{case}");
+
+            // Mounted before the walk: a mount, entered or left out.
+            match kind {
+                "bind" => run(&env, "mount", &[&"--bind", &src, &root.join("t")]),
+                _ => run(&env, "mount", &[&"-t", &"tmpfs", &"tmpfs", &root.join("t")]),
+            }
+            let mounted = Mounted {
+                env: &env,
+                points: vec![root.join("t")],
+            };
+            fs::write(&from_the_mount, vec![7u8; 4096]).unwrap();
+            let seen = walk_root(&root, &opts);
+            drop(mounted);
+            assert_eq!(
+                seen.paths.contains(&from_the_mount),
+                !one_file_system,
+                "{case}, mounted before"
+            );
+            if one_file_system {
+                assert_eq!(
+                    seen.skipped.get(&root.join("t")),
+                    Some(&Skip::OneFileSystem),
+                    "{case}, mounted before"
+                );
+            }
+            assert_eq!(seen.summary.vanished, 0, "{case}, mounted before");
+        }
+    }
+}
+
+/// The hold a scan from a shell takes on `root` (`WalkOptions::held_root`):
+/// its parent opened from `/` one name at a time, and `root` held below it.
+#[cfg(target_os = "linux")]
+fn held(root: &Path) -> std::sync::Arc<duscope_walk::HeldRoot> {
+    let parent = duscope_walk::CheckedDir::open(root.parent().unwrap()).unwrap();
+    std::sync::Arc::new(parent.hold(root.file_name().unwrap()).unwrap())
+}
+
+/// The volume rows of a walk, as `mount point:type:reason`, for a failure's
+/// message.
+#[cfg(target_os = "linux")]
+fn rows(seen: &Seen) -> Vec<String> {
+    seen.volumes
+        .iter()
+        .map(|v| format!("{}:{}:{:?}", v.mount_point.display(), v.fs_type, v.reason))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "mounts a tmpfs as root; DUSCOPE_TEST_PLATFORM=1"]
+fn p5_sec_12_linux_a_followed_link_is_classified_and_measured_by_its_target() {
+    // A scan from a shell holds its root and reads each volume it enters
+    // through descriptors. Under --follow-symlinks a link to a directory on
+    // another mount crosses into that mount: classified by the directory the
+    // link leads to and measured through that directory, never by the
+    // link's own name, which is on the root's filesystem. A link to a tmpfs
+    // is entered, with the tmpfs's row; under -x it is left out with that
+    // row. A link into /proc is never entered: a kernel filesystem.
+    let env = TestEnv::new();
+    if !as_root(&env) {
+        return;
+    }
+    let work = env.tmp_dir().join("followed");
+    let (root, point) = (work.join("root"), work.join("tmpfs"));
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&point).unwrap();
+    run(
+        &env,
+        "mount",
+        &[&"-t", &"tmpfs", &"-o", &"size=1m", &"tmpfs", &point],
+    );
+    let _mounted = Mounted {
+        env: &env,
+        points: vec![point.clone()],
+    };
+    fs::create_dir(point.join("dir")).unwrap();
+    fs::write(point.join("dir/on-tmpfs"), b"t").unwrap();
+    std::os::unix::fs::symlink(point.join("dir"), root.join("to-tmpfs")).unwrap();
+    std::os::unix::fs::symlink("/proc/sys/kernel/random", root.join("to-proc")).unwrap();
+    for one_file_system in [false, true] {
+        let case = format!("-x {one_file_system}");
+        let opts = WalkOptions {
+            follow_symlinks: true,
+            one_file_system,
+            held_root: Some(held(&root)),
+            ..WalkOptions::default()
+        };
+        let seen = walk_root(&root, &opts);
+        assert_eq!(seen.summary.vanished, 0, "{case}");
+        let tmpfs = seen
+            .volumes
+            .iter()
+            .find(|v| v.mount_point == point)
+            .unwrap_or_else(|| panic!("{case}: no row for the tmpfs: {:?}", rows(&seen)));
+        assert_eq!(
+            (tmpfs.fs_type.as_str(), tmpfs.class, tmpfs.reason),
+            (
+                "tmpfs",
+                VolumeClass::Memory,
+                one_file_system.then_some(Skip::OneFileSystem)
+            ),
+            "{case}"
+        );
+        assert_eq!(
+            seen.paths.contains(&root.join("to-tmpfs/on-tmpfs")),
+            !one_file_system,
+            "{case}"
+        );
+        assert_eq!(
+            seen.skipped.get(&root.join("to-proc")),
+            Some(&Skip::Kernel),
+            "{case}: {:?}",
+            rows(&seen)
+        );
+        let proc = seen
+            .volumes
+            .iter()
+            .find(|v| v.reason == Some(Skip::Kernel))
+            .unwrap_or_else(|| panic!("{case}: no row for /proc: {:?}", rows(&seen)));
+        assert!(
+            proc.fs_type == "proc" && proc.mount_point.starts_with("/proc"),
+            "{case}: {:?}",
+            rows(&seen)
+        );
+        // Nothing else: the root's filesystem has no row of its own here
+        // but the root's.
+        assert!(
+            !seen.volumes[1..]
+                .iter()
+                .any(|v| v.mount_point == seen.volumes[0].mount_point),
+            "{case}: {:?}",
+            rows(&seen)
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "starts a transient systemd automount of an ext4 image as root; DUSCOPE_TEST_PLATFORM=1"]
+fn p5_sec_12_linux_an_autofs_mount_entered_reads_what_it_mounts() {
+    // A systemd automount (an autofs direct map) of an ext4 image holding
+    // 120 files. Under --include-network a scan enters it as a network
+    // mount, and its open mounts the image on it: what is open is the root
+    // of the image, on another device than the one listed, and is what the
+    // scan reads. The image's files are counted, nothing vanished, and the
+    // image has its row.
+    let env = TestEnv::new();
+    if !as_root(&env) {
+        return;
+    }
+    let work = env.tmp_dir().join("autofs-image");
+    let (root, image, fill) = (work.join("root"), work.join("img.ext4"), work.join("fill"));
+    let point = root.join("auto");
+    fs::create_dir_all(&point).unwrap();
+    fs::write(root.join("plain"), b"plain").unwrap();
+    let mut mounted = Mounted {
+        env: &env,
+        points: Vec::new(),
+    };
+    if let Err(why) = loop_mount(
+        &env,
+        &mut mounted,
+        &image,
+        "32M",
+        &["mkfs.ext4", "-q", "-F"],
+        &[],
+        &fill,
+    ) {
+        duscope_testkit::skip_fs("ext4", &format!("no ext4 image here ({why})"));
+        return;
+    }
+    for dir in ["a", "b", "c"] {
+        fs::create_dir(fill.join(dir)).unwrap();
+        for i in 0..40 {
+            fs::write(fill.join(dir).join(format!("f{i}")), b"x").unwrap();
+        }
+    }
+    drop(mounted);
+    let device = env
+        .command("losetup")
+        .args(["-f", "--show"])
+        .arg(&image)
+        .output()
+        .unwrap();
+    assert!(
+        device.status.success(),
+        "{}",
+        String::from_utf8_lossy(&device.stderr)
+    );
+    let device = String::from_utf8(device.stdout).unwrap().trim().to_owned();
+    let _detach = Detach {
+        env: &env,
+        device: device.clone(),
+    };
+    let started = attempt(
+        &env,
+        "systemd-mount",
+        &[
+            &"--automount=yes",
+            &"--collect",
+            &"--fsck=no",
+            &"-t",
+            &"ext4",
+            &device,
+            &point,
+        ],
+    );
+    if let Err(why) = started {
+        duscope_testkit::skip(&format!("no transient automount here ({why})"));
+        return;
+    }
+    let _unit = Automount {
+        env: &env,
+        point: point.clone(),
+    };
+    assert_eq!(mounted_at(&point), ["autofs"]);
+    let opts = WalkOptions {
+        include_network: true,
+        held_root: Some(held(&root)),
+        ..WalkOptions::default()
+    };
+    let seen = walk_root(&root, &opts);
+    assert_eq!(
+        mounted_at(&point),
+        ["autofs", "ext4"],
+        "the open mounted it"
+    );
+    assert_eq!(seen.summary.vanished, 0, "{:?}", rows(&seen));
+    let files = seen
+        .paths
+        .iter()
+        .filter(|path| path.starts_with(&point) && path.parent() != Some(point.as_path()))
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with('f'))
+        })
+        .count();
+    assert_eq!(files, 120, "{:?}", rows(&seen));
+    assert!(
+        seen.volumes
+            .iter()
+            .any(|v| v.mount_point == point && v.fs_type == "ext4"),
+        "{:?}",
+        rows(&seen)
+    );
+}
+
+/// Detaches a loop device the test set up, however it ends.
+#[cfg(target_os = "linux")]
+struct Detach<'a> {
+    env: &'a TestEnv,
+    device: String,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Detach<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .env
+            .command("losetup")
+            .arg("-d")
+            .arg(&self.device)
+            .output();
+    }
+}
+
+/// Wraps the platform's provider and runs `after` with each directory once
+/// it has been read, before the walk opens what it listed.
+#[cfg(target_os = "linux")]
+struct AfterRead<'a> {
+    inner: Box<dyn Provider>,
+    after: &'a (dyn Fn(&DirHandle) + Sync),
+}
+
+#[cfg(target_os = "linux")]
+impl Provider for AfterRead<'_> {
+    fn read_dir(
+        &self,
+        dir: &DirHandle,
+        opts: &WalkOptions,
+        out: &mut Vec<Entry>,
+        errs: &mut Vec<ScanError>,
+    ) -> std::io::Result<()> {
+        let read = self.inner.read_dir(dir, opts, out, errs);
+        (self.after)(dir);
+        read
+    }
+
+    fn read_dir_split(
+        &self,
+        dir: &DirHandle,
+        opts: &WalkOptions,
+        out: &mut Vec<Entry>,
+        errs: &mut Vec<ScanError>,
+        later: &mut Vec<NameRef>,
+    ) -> std::io::Result<()> {
+        let read = self.inner.read_dir_split(dir, opts, out, errs, later);
+        (self.after)(dir);
+        read
+    }
+
+    fn read_dir_streaming(
+        &self,
+        dir: &DirHandle,
+        opts: &WalkOptions,
+        out: &mut Vec<Entry>,
+        errs: &mut Vec<ScanError>,
+        later: &mut Vec<NameRef>,
+        flush: &mut Flush<'_>,
+    ) -> std::io::Result<()> {
+        let read = self
+            .inner
+            .read_dir_streaming(dir, opts, out, errs, later, flush);
+        (self.after)(dir);
+        read
+    }
+
+    fn stat_names(
+        &self,
+        dir: &DirHandle,
+        names: &[NameRef],
+        opts: &WalkOptions,
+        out: &mut Vec<Entry>,
+        errs: &mut Vec<ScanError>,
+    ) -> std::io::Result<()> {
+        self.inner.stat_names(dir, names, opts, out, errs)
+    }
+
+    fn skip(&self, dir: &DirHandle, entry: &Entry, opts: &WalkOptions) -> Option<Skip> {
+        self.inner.skip(dir, entry, opts)
+    }
+
+    fn untriggered_automount(&self, entry: &Entry) -> bool {
+        self.inner.untriggered_automount(entry)
+    }
+
+    fn volume(&self, path: &Path) -> std::io::Result<VolumeInfo> {
+        self.inner.volume(path)
+    }
+
+    fn mount_info(&self, path: &Path, dev: u64) -> std::io::Result<VolumeInfo> {
+        self.inner.mount_info(path, dev)
+    }
+
+    fn root(&self, path: &Path, opts: &WalkOptions) -> std::io::Result<Entry> {
+        self.inner.root(path, opts)
+    }
+
+    fn default_threads(&self) -> usize {
+        self.inner.default_threads()
+    }
+}
+
+/// What a walk of `root` held as a scan from a shell holds it, through
+/// `provider`, read: the paths, and the directories it reported vanished.
+#[cfg(target_os = "linux")]
+fn walk_held_with(provider: &dyn Provider, root: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let opts = WalkOptions {
+        threads: 1,
+        held_root: Some(held(root)),
+        ..WalkOptions::default()
+    };
+    let mut dirs: BTreeMap<DirId, PathBuf> = BTreeMap::new();
+    let (mut paths, mut vanished) = (Vec::new(), Vec::new());
+    walk_with(provider, root, &opts, |event| match event {
+        ScanEvent::Entry(entry) => {
+            let path = if entry.dir == Some(DirId::ROOT) {
+                root.to_owned()
+            } else {
+                dirs[&entry.parent].join(entry.name.as_os_str())
+            };
+            if let Some(id) = entry.dir {
+                dirs.insert(id, path.clone());
+            }
+            paths.push(path);
+        }
+        ScanEvent::Vanished { dir, name } => vanished.push(match name {
+            Some(name) => dirs[&dir].join(name.as_os_str()),
+            None => dirs[&dir].clone(),
+        }),
+        _ => {}
+    })
+    .unwrap();
+    (paths, vanished)
+}
+
+/// Makes `dirs` directories in `root`, each holding `files` files; returns
+/// the files' paths.
+#[cfg(target_os = "linux")]
+fn spread(root: &Path, dirs: usize, files: usize) -> Vec<PathBuf> {
+    let mut made = Vec::new();
+    for d in 0..dirs {
+        let dir = root.join(format!("d{d}"));
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        for f in 0..files {
+            let file = dir.join("sub").join(format!("f{f}"));
+            fs::write(&file, b"x").unwrap();
+            made.push(file);
+        }
+    }
+    made
+}
+
+/// Mounts what [`p5_sec_12_linux_filesystems_whose_inode_numbers_change_are_read_whole`]
+/// reads under `work`: a vfat and an exFAT image, and an overlay of two ext4
+/// images with xino off, whose lower layer holds a tree at `l/root`. Returns
+/// each type and its mount point, and the lower layer's mount point; a
+/// type this machine lacks is skipped (`duscope_testkit::skip_fs`).
+#[cfg(target_os = "linux")]
+fn unstable_mounts(
+    env: &TestEnv,
+    mounted: &mut Mounted<'_>,
+    work: &Path,
+) -> (Vec<(&'static str, PathBuf)>, PathBuf) {
+    let mut points = Vec::new();
+    for (name, mkfs) in [("vfat", "mkfs.vfat"), ("exfat", "mkfs.exfat")] {
+        let point = work.join(name);
+        let image = work.join(format!("{name}.img"));
+        match loop_mount(env, mounted, &image, "64M", &[mkfs], &[], &point) {
+            Ok(()) => points.push((name, point)),
+            Err(why) => duscope_testkit::skip_fs(name, &format!("no {name} here ({why})")),
+        }
+    }
+    let (lower, upper, overlay) = (work.join("lower"), work.join("upper"), work.join("overlay"));
+    let mut made = Ok(());
+    for layer in [&lower, &upper] {
+        if made.is_ok() {
+            let ext4 = ["mkfs.ext4", "-q", "-F"];
+            made = loop_mount(
+                env,
+                mounted,
+                &layer.with_extension("img"),
+                "64M",
+                &ext4,
+                &[],
+                layer,
+            );
+        }
+    }
+    let made = made.and_then(|()| {
+        spread(&lower.join("l/root"), 30, 3);
+        for dir in [upper.join("u"), upper.join("w"), overlay.clone()] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let options = format!(
+            "lowerdir={},upperdir={},workdir={},xino=off",
+            lower.join("l").display(),
+            upper.join("u").display(),
+            upper.join("w").display()
+        );
+        let args: [&dyn AsRef<std::ffi::OsStr>; 6] =
+            [&"-t", &"overlay", &"overlay", &"-o", &options, &overlay];
+        attempt(env, "mount", &args)
+    });
+    match made {
+        Ok(()) => {
+            mounted.points.push(overlay.clone());
+            points.push(("overlay", overlay));
+        }
+        Err(why) => duscope_testkit::skip_fs("overlay", &format!("no overlay here ({why})")),
+    }
+    (points, lower)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "mounts vfat, exFAT and an overlay of two ext4 images as root; DUSCOPE_TEST_PLATFORM=1"]
+fn p5_sec_12_linux_filesystems_whose_inode_numbers_change_are_read_whole() {
+    // FAT and exFAT number a directory each time its inode is read in, and
+    // an overlay of two filesystems without xino numbers its directories
+    // itself: a directory evicted from the kernel's caches between its
+    // listing and its open comes back with another number. With the caches
+    // dropped after each directory is read, each such tree is read whole:
+    // nothing vanished. A link put at a listed name on the overlay is still
+    // not followed, and on FAT a directory moved in at a listed name from
+    // elsewhere on the volume is read, as SECURITY.md says.
+    let env = TestEnv::new();
+    if !as_root(&env) {
+        return;
+    }
+    let work = env.tmp_dir().join("unstable");
+    let mut mounted = Mounted {
+        env: &env,
+        points: Vec::new(),
+    };
+    let (points, lower) = unstable_mounts(&env, &mut mounted, &work);
+    let drop_caches = |_: &DirHandle| {
+        fs::write("/proc/sys/vm/drop_caches", b"2").unwrap();
+    };
+    for (name, point) in &points {
+        let root = point.join("root");
+        let files = if *name == "overlay" {
+            // The lower layer's tree, merged at the root, and the upper
+            // layer's beside it.
+            let mut files: Vec<PathBuf> = fs::read_dir(lower.join("l/root"))
+                .unwrap()
+                .map(|d| d.unwrap().file_name())
+                .flat_map(|d| (0..3).map(move |f| (d.clone(), f)))
+                .map(|(d, f)| root.join(d).join("sub").join(format!("f{f}")))
+                .collect();
+            files.extend(spread(&root.join("upper"), 10, 3));
+            files
+        } else {
+            spread(&root, 30, 3)
+        };
+        let provider = AfterRead {
+            inner: duscope_walk::provider(&WalkOptions::default()).unwrap(),
+            after: &drop_caches,
+        };
+        for run in 0..3 {
+            let (paths, vanished) = walk_held_with(&provider, &root);
+            assert_eq!(vanished, Vec::<PathBuf>::new(), "{name}, run {run}");
+            let missing = files.iter().filter(|f| !paths.contains(f)).count();
+            assert_eq!(missing, 0, "{name}, run {run}: files missing");
+        }
+    }
+    if let Some((_, point)) = points.iter().find(|(name, _)| *name == "overlay") {
+        a_link_at_a_listed_name_is_not_followed(point);
+    }
+    if let Some((_, point)) = points.iter().find(|(name, _)| *name == "vfat") {
+        a_directory_moved_in_from_the_volume_is_read(point);
+    }
+}
+
+/// On the overlay mounted at `point`, whose directories' numbers are not
+/// stable: a link put at a listed name is not followed, and the name is
+/// reported vanished.
+#[cfg(target_os = "linux")]
+fn a_link_at_a_listed_name_is_not_followed(point: &Path) {
+    let (root, outside) = (point.join("swap"), point.join("outside"));
+    fs::create_dir_all(root.join("s")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret"), b"s").unwrap();
+    let swap = |dir: &DirHandle| {
+        if dir.depth() == 0 {
+            fs::remove_dir(root.join("s")).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("s")).unwrap();
+        }
+    };
+    let provider = AfterRead {
+        inner: duscope_walk::provider(&WalkOptions::default()).unwrap(),
+        after: &swap,
+    };
+    let (paths, vanished) = walk_held_with(&provider, &root);
+    assert!(
+        !paths.contains(&root.join("s/secret")),
+        "the link was followed"
+    );
+    assert_eq!(vanished, [root.join("s")]);
+}
+
+/// On the FAT volume mounted at `point`, whose directories' numbers are not
+/// stable: a directory moved in at a listed name from elsewhere on the
+/// volume, between the listing and the open, is read.
+#[cfg(target_os = "linux")]
+fn a_directory_moved_in_from_the_volume_is_read(point: &Path) {
+    let (root, elsewhere) = (point.join("moved"), point.join("elsewhere"));
+    fs::create_dir_all(root.join("t")).unwrap();
+    fs::write(root.join("t/listed"), b"l").unwrap();
+    fs::create_dir_all(elsewhere.join("in")).unwrap();
+    fs::write(elsewhere.join("in/moved-in"), b"m").unwrap();
+    let move_in = |dir: &DirHandle| {
+        if dir.depth() == 0 {
+            fs::rename(root.join("t"), point.join("t-away")).unwrap();
+            fs::rename(elsewhere.join("in"), root.join("t")).unwrap();
+        }
+    };
+    let provider = AfterRead {
+        inner: duscope_walk::provider(&WalkOptions::default()).unwrap(),
+        after: &move_in,
+    };
+    let (paths, vanished) = walk_held_with(&provider, &root);
+    assert!(paths.contains(&root.join("t/moved-in")), "not read");
+    assert!(!paths.contains(&root.join("t/listed")));
+    assert_eq!(vanished, Vec::<PathBuf>::new());
 }
 
 /// The full attributes of the entries a walk of `root` read, by path.
