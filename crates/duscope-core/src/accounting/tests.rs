@@ -1024,3 +1024,36 @@ fn p5_core_17_files_that_may_share_at_depth_roll_up_in_about_the_time_of_plain_f
         "the files that may share took {shared:?}, the plain files {plain:?}"
     );
 }
+
+/// P5-CORE-17: a stream cut short leaves a directory whose entry never
+/// arrived, and the entries in it outside the numbered tree. A later link
+/// of an inode there was counted in no total, and comes out of none; the
+/// walk from it to the root stopped at that directory with a panic.
+#[test]
+fn p5_core_17_a_link_in_a_directory_whose_entry_never_arrived_comes_out_of_no_total() {
+    let mut arena = Arena::new(Attrs::Basic);
+    // Directory 2's entry never arrived; directory 3's did.
+    for e in [
+        dir("root", 0, 0),
+        dir("a", 0, 1),
+        dir("c", 0, 3),
+        link("x", 1),
+        link("y", 2),
+    ] {
+        arena.push(ScanEvent::Entry(e)).unwrap();
+    }
+    assert!(!arena.has_dir(DirId::new(2)));
+    let rollup = roll_up(&mut arena);
+    let charges = rollup.charges();
+    let group = charges.hardlinks(&arena).next().unwrap();
+    let names: Vec<&[u8]> = group.sites.iter().map(|&s| arena.entry(s).name).collect();
+    assert_eq!(names, [b"x".as_slice(), b"y"]);
+    assert!(charges.charged(group.sites[0]) && !charges.charged(group.sites[1]));
+    let root = arena.dir(DirId::ROOT);
+    assert_eq!(
+        (root.cum_apparent, root.cum_allocated),
+        (3 * 64 + 1000, 4096)
+    );
+    let a = arena.dir(DirId::new(1));
+    assert_eq!((a.cum_apparent, a.cum_allocated), (64 + 1000, 4096));
+}
