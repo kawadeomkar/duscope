@@ -23,10 +23,12 @@ job to finish, at one particular moment. TLC tries every order of the model's at
 
 ## Does the change touch the verified code?
 
-Last confirmed against: **7ff5d3b8**, the last commit of P5-WALK-08 (#348), 2026-12-10. That SHA is not on
-main: #348 squash-merges as a commit of its own, whose three files below are those of 7ff5d3b8 unless another
-change to them merges first. Run, with `base=7ff5d3b8`, or once #348 is merged
-`base=$(git log -1 --format=%h --grep='(#348)$' origin/main)`:
+Last confirmed against: the commit P5-TEST-07 squash-merges as, 2026-12-25, its three files below read on
+that pull request's branch. Since the model's last run (P5-WALK-08, "Last result"), `walk_with` takes a held
+root's entry and its volume row and `adopt` the automount decisions; neither adds, moves or removes any of the
+steps listed below, and `scheduler.rs` is unchanged. A change to these files that merged after that branch's
+base and before it is not covered: read its diff too. Run, with
+`base=$(git log -1 --format=%h --grep='^P5-TEST-07: ' origin/main)`:
 
     git diff --stat "$base" -- crates/duscope-walk/src/scheduler.rs crates/duscope-walk/src/lib.rs crates/duscope-walk/src/entry.rs
 
@@ -44,24 +46,24 @@ A change that drops or moves either `fence(SeqCst)` of the idle handshake (sched
 the model as it is, and `check.sh` still passes; but the wake-ups then lose what "Scope" says about them, so
 read such a change against that paragraph.
 
-| Model (Walk.tla) | Code at 7ff5d3b8 |
+| Model (Walk.tla) | Code at that commit |
 |---|---|
 | `injector`, `deque`, `W_injector`, `W_pop`, `W_steal` | scheduler.rs `find_job` (270): the injector, its own newest job, then each stealer's oldest |
 | `W_loop`, `W_idle`, `W_park`, `W_unidle`, `W_found`, `idle`, `token` | scheduler.rs `worker_loop` (186): the `stop` check (195), idle store (199) and its `fence(SeqCst)` (203, no step of its own), second `find_job` (204), `park` (205), idle reset (206, 209), a steal's `wake_worker` (216) |
 | `WakeWorker` (`WW_first`, `WW_cas`, `WW_unpark`) | scheduler.rs `wake_worker` (97): its `fence(SeqCst)` (101, no step of its own), the cursor and the compare-exchange (107-111), `unpark` (114) |
 | `StopPool` | scheduler.rs `PoolShared::stop` (129), `wake_workers` (121) |
 | `SD_push` | scheduler.rs `schedule_jobs` (298): push each job, then one `wake_worker` |
-| `M_inject` | lib.rs `walk_with`: `pool.inject` (1326); scheduler.rs `inject` (224) |
-| `M_recv`, `M_cancel`, `M_finish`, `M_drop`, `M_join`, `result` | lib.rs `walk_with`'s loop (1327-1338), `pool.finish` (1339) and its answer (1346-1348; the model never sets `out_of_ids`); scheduler.rs `shut_down` (240) |
-| `log` starting with the root's entry | lib.rs `walk_with`: `sink(ScanEvent::Entry(entry))` (1273) |
-| `Deliver` | lib.rs `deliver` (1379) |
-| `W_run`, `W_pend`, `W_finished`, `pending` | lib.rs `Walk::run` (1449): the cancel check, the job, `fetch_sub` and `Event::Finished` |
-| `W_run`'s stat branch | lib.rs `Walk::stat` (1677): `send` (1728), then `finish_part` (1729) |
-| `R_chunk`, `R_split` | lib.rs `read_dir` (1472): the flush closure (1488-1502), `send_chunk` (1590), `split_off(all = false)` (1643) |
-| `R_end`, `R_split2` | lib.rs `read_dir` after the provider returns: `if stopped` (1520), `split_off(all = true)` (1555), `send` (1578), then `finish_part` or `release_fd` (1579-1582) |
-| `ReadJobs` | lib.rs `adopt` (1738): a ReadDir job per directory entered |
-| `Send` (`SD_pending`, `SD_send`, `SD_push`) | lib.rs `Walk::send` (2045): `fetch_add`, the batch's send, `schedule_jobs` |
-| `P_part`, `P_close`, `parts` | lib.rs `finish_part` (2066), `Split::parts` |
+| `M_inject` | lib.rs `walk_with`: `pool.inject` (1891); scheduler.rs `inject` (224) |
+| `M_recv`, `M_cancel`, `M_finish`, `M_drop`, `M_join`, `result` | lib.rs `walk_with`'s loop (1892-1903), `pool.finish` (1904) and its answer (1911-1913; the model never sets `out_of_ids`); scheduler.rs `shut_down` (240) |
+| `log` starting with the root's entry | lib.rs `walk_with`: `sink(ScanEvent::Entry(entry))` (1841) |
+| `Deliver` | lib.rs `deliver` (1950) |
+| `W_run`, `W_pend`, `W_finished`, `pending` | lib.rs `Walk::run` (2020): the cancel check, the job, `fetch_sub` and `Event::Finished` |
+| `W_run`'s stat branch | lib.rs `Walk::stat` (2248): `send` (2299), then `finish_part` (2300) |
+| `R_chunk`, `R_split` | lib.rs `read_dir` (2043): the flush closure (2059-2073), `send_chunk` (2161), `split_off(all = false)` (2214) |
+| `R_end`, `R_split2` | lib.rs `read_dir` after the provider returns: `if stopped` (2091), `split_off(all = true)` (2126), `send` (2149), then `finish_part` or `release_fd` (2150-2153) |
+| `ReadJobs` | lib.rs `adopt` (2319): a ReadDir job per directory entered |
+| `Send` (`SD_pending`, `SD_send`, `SD_push`) | lib.rs `Walk::send` (2721): `fetch_add`, the batch's send, `schedule_jobs` |
+| `P_part`, `P_close`, `parts` | lib.rs `finish_part` (2742), `Split::parts` |
 
 Each label is one atomic step: at most one shared operation of the code, plus the worker's own bookkeeping,
 which no other thread sees. Keep it that way when you edit the model (see "A real bug or a modelling error?").
@@ -210,11 +212,11 @@ worker, or a longer streamed read than these is outside it. It assumes the follo
 - **Sequential consistency.** TLC interleaves atomic steps, so the memory orderings (`Relaxed`, `AcqRel`,
   the `SeqCst` fences) are not checked. A review of the orderings at 83c68fb9 (by reading, a ThreadSanitizer
   run and litmus tests, not machine-checked) found the event order sound under Rust's memory model, and the
-  code it covers is the same at 7ff5d3b8:
-  - `pending`: each job's `Relaxed` `fetch_add` (lib.rs:2052) comes before the push that publishes its jobs,
+  code it covers is the same at the commit above:
+  - `pending`: each job's `Relaxed` `fetch_add` (lib.rs:2728) comes before the push that publishes its jobs,
     whose `fence(Release)` pairs with the thief's `Acquire` load of `back` (crossbeam-deque 0.8.8,
     deque.rs:439 and :672), so it precedes any thief's `fetch_sub` in the counter's modification order;
-  - `Finished`: every `fetch_sub` is `AcqRel` (lib.rs:1461) and `pending` sees only read-modify-writes, so
+  - `Finished`: every `fetch_sub` is `AcqRel` (lib.rs:2032) and `pending` sees only read-modify-writes, so
     the last one synchronizes with every earlier job;
   - a split directory: `parts` works the same way, and carries `errno` and `vanished` to the closer.
 
@@ -238,7 +240,7 @@ Left out entirely:
 - the ids running out (`TooManyDirectories`) and worker panics. The job that fails to allocate an id drops
   a directory's batch and `DirClosed` and still decrements `pending`, so `Finished` can come all the same;
   `walk_with` then answers `TooManyDirectories`, not `Ok`, as it checks `out_of_ids` beside `cancel`
-  (lib.rs:1346-1348, since P5-WALK-08). The model has no ids, so its `ok` is the code's answer when they
+  (lib.rs:1911-1913, since P5-WALK-08). The model has no ids, so its `ok` is the code's answer when they
   never run out, which takes about 4.3 billion directories in one walk;
 - the `dir` field of an `Error`: ScanEvent's doc allows one Error after its directory's DirClosed, and the
   model checks batches by the directory they belong to;

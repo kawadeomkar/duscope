@@ -7,6 +7,12 @@ buffers and `duscope --help`. The tests compare through `duscope_testkit::golden
 tree's path, times, volumes, the version, a table footer's duration); a test replaces what only
 its output holds, such as the thread count, with `duscope_testkit::replace_values`.
 
+The fixture tree's times are relative to its manifest's `instant`, 2037-01-01, which a debug
+build of duscope reads as now (`DUSCOPE_TEST_NOW`; a release build reads the real clock). So the
+goldens hold in a debug build alone, and the stale ones only for a tree built before 2036-07-05,
+the instant less `stale`'s default 180 days; `tests/fixtures/mktree/manifest.toml` says why the
+instant lies ahead.
+
 A file whose output differs between the platforms has one copy per OS, `name@macos.snap` and
 `name@linux.snap`; one that does not (`help_text_duscope.snap`) has a single copy. No golden
 is skipped on either OS.
