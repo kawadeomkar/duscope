@@ -604,13 +604,15 @@ fn p5_cli_13_the_text_block_shows_a_names_escapes_and_the_envelope_keeps_it() {
     let value = serde_json::to_value(&result).unwrap();
     assert_eq!(
         value["content"][0]["text"],
-        "cannot read /t/a\\x1b[31m\\x1b]0;T\\x07\\x9b\\x7f\\x202ecod.exe\\x200b\\x2028 z. Check \\ \"it\""
+        "cannot read /t/a\\x1b[31m\\x1b]0;T\\x07\\x9b\\x7f\\x202ecod.exe\\x200b\\x2028 z. Check \\\\ \"it\""
     );
 }
 
 #[test]
 fn p5_cli_13_the_text_block_escapes_what_the_command_line_escapes() {
-    assert_eq!(printable("plain \\ name"), "plain \\ name");
+    // A backslash shows doubled, so a name cannot pass for an escape.
+    assert_eq!(printable("plain \\ name"), "plain \\\\ name");
+    assert_eq!(printable("a\\x1b"), "a\\\\x1b");
     assert_eq!(
         printable(
             "\u{1b}\u{7f}\u{80}\u{9f}\u{61c}\u{200b}\u{200d}\u{200e}\u{2029}\u{202a}\u{2060}\u{2066}\u{feff}"
