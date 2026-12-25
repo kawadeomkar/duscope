@@ -1822,32 +1822,60 @@ fn as_macos_26() -> impl Drop {
 
 /// A folder `deep` in the test environment, with folders below it until the
 /// last one's path is `length` bytes long, each made in the one above it,
-/// whose path is at least 99 bytes shorter: never past 1,023 bytes.
-fn deep_folder(env: &TestEnv, length: usize) -> PathBuf {
-    let mut dir = fs::canonicalize(env.tmp_dir()).unwrap().join("deep");
-    fs::create_dir(&dir).unwrap();
-    while dir.as_os_str().len() < length {
-        let room = length - dir.as_os_str().len() - 1;
-        let name = "d".repeat(if room <= 200 {
-            room
-        } else {
-            (room - 100).min(200)
-        });
-        let out = env
-            .command("mkdir")
-            .current_dir(&dir)
-            .arg(&name)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        dir.push(name);
+/// whose path is at least 99 bytes shorter: never past 1,023 bytes. The
+/// whole tree is removed when dropped, by `rm`, which walks it by
+/// descriptor: the test environment removes a tree by its paths, and a path
+/// past 1,023 bytes leads to nothing.
+struct Deep<'a> {
+    env: &'a TestEnv,
+    top: PathBuf,
+    path: PathBuf,
+}
+
+impl<'a> Deep<'a> {
+    fn new(env: &'a TestEnv, length: usize) -> Deep<'a> {
+        let top = fs::canonicalize(env.tmp_dir()).unwrap().join("deep");
+        fs::create_dir(&top).unwrap();
+        let mut dir = top.clone();
+        while dir.as_os_str().len() < length {
+            let room = length - dir.as_os_str().len() - 1;
+            let name = "d".repeat(if room <= 200 {
+                room
+            } else {
+                (room - 100).min(200)
+            });
+            let out = env
+                .command("mkdir")
+                .current_dir(&dir)
+                .arg(&name)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            dir.push(name);
+        }
+        assert_eq!(dir.as_os_str().len(), length);
+        Deep {
+            env,
+            top,
+            path: dir,
+        }
     }
-    assert_eq!(dir.as_os_str().len(), length);
-    dir
+}
+
+impl Drop for Deep<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .env
+            .command("rm")
+            .arg("-rf")
+            .arg("deep")
+            .current_dir(self.top.parent().unwrap())
+            .output();
+    }
 }
 
 /// The planned entry `n...` of a path `length` bytes long, made in `held`,
@@ -1901,14 +1929,15 @@ fn p5_sec_10b_a_path_too_long_for_a_lookup_by_id_is_said_so() {
     // nothing is handed to Foundation's move.
     let env = TestEnv::new();
     let longest = longest();
-    let dir = deep_folder(&env, 880);
-    let held = CheckedDir::open(&dir).unwrap();
+    let deep = Deep::new(&env, 880);
+    let dir = &deep.path;
+    let held = CheckedDir::open(dir).unwrap();
     let mut n = 0;
     for macos_26 in [true, false] {
         let _system = macos_26.then(as_macos_26);
         // Past the longest, at MAXPATHLEN and past it.
         for length in [longest + 1, longest + 11, longest + 60] {
-            let (item, name, expect) = long_item(&held, &dir, n, length);
+            let (item, name, expect) = long_item(&held, dir, n, length);
             n += 1;
             assert_eq!(
                 failed(held_move(&held, &item, &name, expect)),
@@ -1918,7 +1947,7 @@ fn p5_sec_10b_a_path_too_long_for_a_lookup_by_id_is_said_so() {
             assert_eq!(held.stat(&name).unwrap().ident(), expect);
         }
         // The longest reaches the move, which the test keeps.
-        let (item, name, expect) = long_item(&held, &dir, n, longest);
+        let (item, name, expect) = long_item(&held, dir, n, longest);
         n += 1;
         let _moves = Moves::keep();
         let _answer = answering(|_| Answer::Unknown);
@@ -1936,8 +1965,9 @@ fn p5_sec_10b_a_folder_past_maxpathlen_keeps_its_items_as_too_long() {
     // macOS 26 cannot name a folder whose own path is past 1,023 bytes by
     // its id; macOS 27 can. Either way its items stay, as too long.
     let env = TestEnv::new();
-    let dir = deep_folder(&env, 1030);
-    let held = CheckedDir::open(&dir).unwrap();
+    let deep = Deep::new(&env, 1030);
+    let dir = &deep.path;
+    let held = CheckedDir::open(dir).unwrap();
     let name = OsStr::new("a.bin");
     std::io::Write::write_all(&mut crate::create_checked(&held, name).unwrap(), b"planned")
         .unwrap();
@@ -1962,7 +1992,7 @@ fn p5_sec_10b_a_path_by_id_unread_before_the_move_is_no_move() {
     // entry changed where it is gone. Never a move unchecked.
     let env = TestEnv::new();
     let base = fs::canonicalize(env.tmp_dir()).unwrap();
-    let deep = deep_folder(&env, 1015);
+    let deep = Deep::new(&env, 1015);
     for macos_26 in [true, false] {
         let _system = macos_26.then(as_macos_26);
         let dir = base.join("dir");
@@ -1972,7 +2002,7 @@ fn p5_sec_10b_a_path_by_id_unread_before_the_move_is_no_move() {
         let held = CheckedDir::open(&dir).unwrap();
         let name = OsStr::new("a.bin");
         let expect = ident(&item);
-        let deeper = deep.join("dir");
+        let deeper = deep.path.join("dir");
         let to = deeper.clone();
         let from = dir.clone();
         let moved_deeper = before(Check::Id, move || fs::rename(&from, &to).unwrap());
