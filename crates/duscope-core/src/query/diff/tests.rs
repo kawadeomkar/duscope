@@ -10,8 +10,9 @@ use super::{DEFAULT_MIN_DELTA, DiffQuery, diff};
 use crate::arena::Arena;
 use crate::envelope::{DiffEntry, DiffTotals};
 use crate::query::tests::{
-    BROOM, Beside, CHAIN_ROOT, DEEP, DEEP_GROWTH, NamesRead, broom_tree, chain_entry, chains,
-    grown, in_a_child, measurable, measuring, opened, written,
+    BROOM, Beside, CHAIN_ROOT, DEEP, DEEP_GROWTH, NamesRead, SIDED, broom_tree, chain_entry,
+    chains, grown, in_a_child, measurable, measuring, opened, sided_bound, sided_path, sided_tree,
+    written,
 };
 use crate::query::{ArenaView, Page, SizeKind, Subtree};
 use crate::rollup::{RollUp, roll_up};
@@ -798,5 +799,54 @@ fn p5_sec_19_diff_spells_the_paths_it_lists_in_the_scans_order() {
                 "{change} limit={limit:?}: {read} reads, more than {bound}"
             );
         }
+    }
+}
+
+/// P5-SEC-19: `diff` of 200 files, each in a directory of its own side by
+/// side at the bottom of a chain of 300 directories, against the same
+/// files each grown by 4 KiB, whose paths are in the reverse order of
+/// their directories' names, which the walk follows, `--limit 5` and
+/// `--limit 100`, orders the changes that tie without copying the
+/// directories above each: each change found ranks before those kept and
+/// takes the worst one's place, and the changes kept hold the directories
+/// above them, shared, so ordering them writes each directory once and a
+/// few ids for each change, where a copy of the chain for each took 301
+/// ids for each.
+#[test]
+fn p5_sec_19_diff_ties_hold_the_directories_above_them_without_a_copy_each() {
+    let (levels, _, rows) = SIDED;
+    let bound = sided_bound(rows);
+    let old = sided_tree(levels, rows, true, &[("f", 4096)]);
+    let new = sided_tree(levels, rows, true, &[("f", 8192)]);
+    let (old_arena, old_rollup) = scan(&old);
+    let (new_arena, new_rollup) = scan(&new);
+    let old = ArenaView::new(&old_arena, &old_rollup, PathBuf::from(CHAIN_ROOT));
+    let new = ArenaView::new(&new_arena, &new_rollup, PathBuf::from(CHAIN_ROOT));
+    for limit in [5, 100] {
+        crate::query::ties::ids_written();
+        let (page, _) = diff(
+            &old,
+            &new,
+            &DiffQuery {
+                min_delta: 0,
+                limit: Some(limit),
+                ..query()
+            },
+        );
+        let wrote = crate::query::ties::ids_written();
+        eprintln!("--limit {limit}: diff wrote {wrote} ids");
+        assert_eq!(page.entries.len(), limit);
+        assert_eq!(
+            page.entries[0].path,
+            sided_path(levels, rows - 1, true, "f")
+        );
+        assert_eq!(
+            page.entries[1].path,
+            sided_path(levels, rows - 2, true, "f")
+        );
+        assert!(
+            wrote <= bound,
+            "--limit {limit}: wrote {wrote} ids, more than {bound}"
+        );
     }
 }

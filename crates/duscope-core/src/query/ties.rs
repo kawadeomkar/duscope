@@ -499,9 +499,13 @@ impl Cursor {
 
     fn push(&mut self, id: u32, last: u32) {
         let at = self.len;
+        #[cfg(test)]
+        wrote(1);
         // A row held reads the id this one replaces: the ids above it
         // are copied, and the rows held keep theirs.
         if self.held > at && Rc::strong_count(&self.ids) > 1 {
+            #[cfg(test)]
+            wrote(at);
             let above: Vec<u32> = self.ids.borrow().iter().take(at).copied().collect();
             self.ids = Rc::new(RefCell::new(above));
             self.held = 0;
@@ -702,3 +706,21 @@ impl<P: Places + ?Sized> PartialEq for Tie<'_, P> {
 }
 
 impl<P: Places + ?Sized> Eq for Tie<'_, P> {}
+
+#[cfg(test)]
+thread_local! {
+    /// The ids written into the chains rows hold, in this thread.
+    static WRITTEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn wrote(ids: usize) {
+    WRITTEN.with(|written| written.set(written.get() + ids as u64));
+}
+
+/// The ids this thread wrote into the chains rows hold since it asked
+/// last.
+#[cfg(test)]
+pub(crate) fn ids_written() -> u64 {
+    WRITTEN.with(|written| written.replace(0))
+}

@@ -14,8 +14,8 @@ use super::{CachesQuery, Entries, caches, looked_for, projects, rule_markers};
 use crate::arena::Arena;
 use crate::index::{Index, IndexWriter, ScanId, ScanMeta, index_path};
 use crate::query::tests::{
-    BROOM, Beside, CHAIN_ROOT, DEEP, DEEP_GROWTH, NamesRead, chain_entry, chains, grown,
-    in_a_child, measurable, measuring, opened, written,
+    BROOM, Beside, CHAIN_ROOT, DEEP, DEEP_GROWTH, NamesRead, SIDED, chain_entry, chains, grown,
+    in_a_child, measurable, measuring, opened, sided_bound, sided_path, sided_tree, written,
 };
 use crate::query::{ArenaView, Filters, SizeKind, SortKey, Subtree, TreeView};
 use crate::rollup::{RollUp, roll_up};
@@ -1773,4 +1773,60 @@ fn p5_sec_19_cache_rows_take_their_paths_out() {
     assert_eq!(held, [0, 0], "the rows' paths were copied, not taken");
     let again: Vec<_> = (0..rows.len()).map(|at| rows.row(&view, at)).collect();
     assert_eq!(again, built);
+}
+
+/// P5-SEC-19: `caches`, over caches of one size, each in a project of its
+/// own side by side at the bottom of a chain of 300 directories, `--limit
+/// 5` and `--limit 100`, orders the rows that tie without copying the
+/// directories above each: under `--sort path -r` over 2,000 caches, and
+/// by size over 200 whose paths are in the reverse order of their
+/// projects' names, which the walk follows, each row found ranks before
+/// those kept and takes the worst one's place, and the rows kept hold the
+/// directories above them, shared, so ordering them writes each directory
+/// once and a few ids for each row, where a copy of the chain for each row
+/// took 302 ids for each.
+#[test]
+fn p5_sec_19_cache_ties_hold_the_directories_above_them_without_a_copy_each() {
+    let vendored = Caches::vendored();
+    let (levels, rising, dotted) = SIDED;
+    for (rows, sort, reverse) in [
+        (rising, SortKey::Path, true),
+        (dotted, SortKey::Size, false),
+    ] {
+        let is_dotted = rows == dotted;
+        let tree = sided_tree(
+            levels,
+            rows,
+            is_dotted,
+            &[("package.json", 0), ("node_modules/x", 4096)],
+        );
+        let (arena, rollup) = scan(&tree);
+        let view = ArenaView::new(&arena, &rollup, PathBuf::from(CHAIN_ROOT));
+        let bound = sided_bound(rows);
+        let shape = format!("{rows} rows {sort:?} reverse={reverse}");
+        for limit in [5, 100] {
+            crate::query::ties::ids_written();
+            let page = caches(
+                &view,
+                &CachesQuery {
+                    sort,
+                    reverse,
+                    limit: Some(limit),
+                    ..query(&vendored, &nothing_above)
+                },
+            );
+            let wrote = crate::query::ties::ids_written();
+            eprintln!("{shape} --limit {limit}: caches wrote {wrote} ids");
+            assert_eq!(page.total_count, rows as u64, "{shape}");
+            assert_eq!(page.entries.len(), limit, "{shape}");
+            for (at, row) in [(0, rows - 1), (1, rows - 2)] {
+                let path = sided_path(levels, row, is_dotted, "node_modules");
+                assert_eq!(page.entries[at].path, path, "{shape}");
+            }
+            assert!(
+                wrote <= bound,
+                "{shape} --limit {limit}: wrote {wrote} ids, more than {bound}"
+            );
+        }
+    }
 }

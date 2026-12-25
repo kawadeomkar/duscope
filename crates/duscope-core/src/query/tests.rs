@@ -2297,3 +2297,139 @@ fn p5_sec_19_the_paths_listed_hold_each_step_to_its_parents_ids() {
         page.entries
     );
 }
+
+/// P5-SEC-19: the levels of the chain of a [`sided_tree`], the rows at its
+/// bottom named in the order of their paths, and those named so that their
+/// paths are in the reverse order.
+pub(crate) const SIDED: (usize, usize, usize) = (300, 2_000, 200);
+
+/// P5-SEC-19: the name of row `row` of a [`sided_tree`]: `e00000`,
+/// `e00001`, … or, `dotted`, `e`, `e.`, `e..`, …, whose paths are in the
+/// reverse order of the names (`e./f` sorts before `e/f`, for `.` sorts
+/// before `/`), so that the walk finds them from the last path to the
+/// first.
+pub(crate) fn sided_name(row: usize, dotted: bool) -> String {
+    if dotted {
+        format!("e{}", ".".repeat(row))
+    } else {
+        format!("e{row:05}")
+    }
+}
+
+/// P5-SEC-19: a tree below [`CHAIN_ROOT`] of `rows` directories side by
+/// side at the bottom of a chain of `levels` directories named `d`, each
+/// holding `beside` (paths below it, and their sizes), named by
+/// [`sided_name`].
+pub(crate) fn sided_tree(
+    levels: usize,
+    rows: usize,
+    dotted: bool,
+    beside: &[(&str, u64)],
+) -> MemProvider {
+    let chain = vec!["d"; levels].join("/");
+    let mut tree = MemProvider::new(CHAIN_ROOT);
+    for row in 0..rows {
+        let name = sided_name(row, dotted);
+        for (path, bytes) in beside {
+            tree.file(format!("{chain}/{name}/{path}"), *bytes);
+        }
+    }
+    tree
+}
+
+/// P5-SEC-19: the path of `below` in row `row` of a [`sided_tree`].
+pub(crate) fn sided_path(levels: usize, row: usize, dotted: bool, below: &str) -> String {
+    let name = sided_name(row, dotted);
+    format!("{CHAIN_ROOT}{}/{name}/{below}", "/d".repeat(levels))
+}
+
+/// P5-SEC-19: the most ids ordering `rows` rows of a [`sided_tree`] may
+/// write into the chains the rows hold: each directory above them once,
+/// twice to spare, and for each row the one directory it does not share
+/// with the row taken before it, and up to 32 more, copied to keep a
+/// chain's last ids together. A copy of the chain for each row is 301 ids
+/// for each.
+pub(crate) fn sided_bound(rows: usize) -> u64 {
+    let (levels, ..) = SIDED;
+    (2 * (levels + 2) + 34 * rows) as u64
+}
+
+/// P5-SEC-19: `top --files` and `stale`, over files of one size, each in a
+/// directory of its own side by side at the bottom of a chain of 300
+/// directories, order the rows that tie without copying the directories
+/// above each, `--limit 5` and `--limit 100`: under `--sort path -r` over
+/// 2,000 files, where each row found ranks before those kept and takes the
+/// worst one's place, and in a sort by size or path over 200 files whose
+/// paths are in the reverse order of their names, which the walk follows,
+/// where each row does the same. The rows kept hold the directories above
+/// them, shared: ordering them writes each directory once and a few ids
+/// for each row ([`sided_bound`]), where a copy of the chain for each row
+/// took 301 ids for each (60 GB at 100,000 rows 300 levels down… of
+/// writes, not of memory: each copy is freed when its row is replaced).
+#[test]
+fn p5_sec_19_ties_hold_the_directories_above_them_without_a_copy_each() {
+    let (levels, rising, dotted) = SIDED;
+    for (rows, sort, reverse) in [
+        (rising, SortKey::Path, true),
+        (dotted, SortKey::Size, false),
+        (dotted, SortKey::Path, false),
+    ] {
+        let is_dotted = rows == dotted;
+        let tree = sided_tree(levels, rows, is_dotted, &[("f", 4096)]);
+        let (arena, rollup) = scan(&tree);
+        let view = view(&arena, &rollup, &tree);
+        let bound = sided_bound(rows);
+        // The last row first: by its name under `-r`, else by its dots.
+        let (first, second) = (rows - 1, rows - 2);
+        let shape = format!("{rows} rows {sort:?} reverse={reverse}");
+        for limit in [5, 100] {
+            super::ties::ids_written();
+            let by_top = top(
+                &view,
+                &TopQuery {
+                    files: true,
+                    sort,
+                    reverse,
+                    limit: Some(limit),
+                    ..TopQuery::default()
+                },
+            );
+            let top_wrote = super::ties::ids_written();
+            let by_stale = stale(
+                &view,
+                &StaleQuery {
+                    now: 1_800_000_000_000_000_000,
+                    sort,
+                    reverse,
+                    limit: Some(limit),
+                    ..StaleQuery::default()
+                },
+            )
+            .unwrap();
+            let stale_wrote = super::ties::ids_written();
+            eprintln!("{shape} --limit {limit}: top wrote {top_wrote}, stale {stale_wrote} ids");
+            let top_paths: Vec<&String> = by_top.entries.iter().map(|e| &e.path).collect();
+            let stale_paths: Vec<&String> = by_stale.entries.iter().map(|e| &e.path).collect();
+            for (verb, paths, wrote) in [
+                ("top", top_paths, top_wrote),
+                ("stale", stale_paths, stale_wrote),
+            ] {
+                assert_eq!(paths.len(), limit, "{verb} {shape}");
+                assert_eq!(
+                    *paths[0],
+                    sided_path(levels, first, is_dotted, "f"),
+                    "{verb} {shape}"
+                );
+                assert_eq!(
+                    *paths[1],
+                    sided_path(levels, second, is_dotted, "f"),
+                    "{verb} {shape}"
+                );
+                assert!(
+                    wrote <= bound,
+                    "{verb} {shape} --limit {limit}: wrote {wrote} ids, more than {bound}"
+                );
+            }
+        }
+    }
+}
