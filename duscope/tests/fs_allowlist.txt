@@ -443,10 +443,11 @@ open_regular: .metadata(), File::open
   on Linux and macOS): opened to read, its type checked through the descriptor.
   Reads no contents.
 open_to_write_no_wait: OpenOptions::new
-  The binary's -o file (out/file.rs opened), on a system other than Linux and
-  macOS, where no open is made without waiting: an ordinary open to write,
-  neither O_CREAT nor O_TRUNC, whose descriptor decides what is written, as on
-  Linux and macOS.
+  The binary's -o file (out/file.rs opened; out/mod.rs to_terminal, for a
+  character device alone, to ask whether it is a terminal), on a system other
+  than Linux and macOS, where no open is made without waiting: an ordinary
+  open to write, neither O_CREAT nor O_TRUNC, whose descriptor decides what is
+  written, or asked, as on Linux and macOS.
 other_device: fs::metadata
   duscope_walk::is_mount_point's look at the directory above a path, for its
   device: no verb calls it. clean's plan reads that device through the
@@ -546,12 +547,14 @@ statvfs: libc::statvfs
 ## crates/duscope-walk/src/platform/posix/output.rs
 
 open_to_write_no_wait: OpenOptions::new
-  The binary's -o file (out/file.rs opened): opened O_WRONLY|O_NONBLOCK|
-  O_NOCTTY, neither O_CREAT nor O_TRUNC, so a FIFO nobody reads fails ENXIO
-  at once instead of holding the run before its descriptor is checked; the
-  caller decides from the descriptor's fstat and writes through it with
-  write_waiting, which waits for room with select where a write would wait
-  and changes no flag of the open.
+  The binary's -o file (out/file.rs opened; out/mod.rs to_terminal, for a
+  character device alone, which writes nothing and only asks whether it is a
+  terminal): opened O_WRONLY|O_NONBLOCK|O_NOCTTY, neither O_CREAT nor
+  O_TRUNC, so a FIFO nobody reads fails ENXIO at once instead of holding the
+  run before its descriptor is checked; the caller decides from the
+  descriptor's fstat and writes through it with write_waiting, which waits
+  for room with select where a write would wait and changes no flag of the
+  open.
 
 ## crates/duscope-walk/src/platform/posix/stamp.rs
 
