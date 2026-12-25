@@ -44,7 +44,8 @@ pub fn write_svg(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" font-family="Inter, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="{font}">"#
     )?;
     // The title, the tree's path, shown as the labels are: control,
-    // bidirectional and separator characters as escapes (`\x202e`).
+    // bidirectional, zero-width and separator characters as escapes
+    // (`\x202e`), a backslash as `\\`.
     writeln!(out, "<title>{}</title>", xml(&shown(&opts.title)))?;
     writeln!(
         out,

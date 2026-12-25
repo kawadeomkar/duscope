@@ -680,16 +680,18 @@ fn one_line(text: &str) -> String {
 /// formatting character, zero-width space or joiner, and line or paragraph
 /// separator as its escape, `\x` and its code point in hex (`\x1b`, `\x9b`,
 /// `\x202e`), so that a file name in a text block a client prints can
-/// neither drive its terminal nor reorder, hide or break the text around it.
-/// A backslash stays as it is.
+/// neither drive its terminal nor reorder, hide or break the text around it;
+/// and a backslash as `\\`, so that no name passes for an escape.
 #[must_use]
 pub fn printable(text: &str) -> Cow<'_, str> {
-    if !text.chars().any(escaped) {
+    if !text.chars().any(|c| c == '\\' || escaped(c)) {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len() + 8);
     for c in text.chars() {
-        if escaped(c) {
+        if c == '\\' {
+            out.push_str("\\\\");
+        } else if escaped(c) {
             let _ = write!(out, "\\x{:02x}", u32::from(c));
         } else {
             out.push(c);

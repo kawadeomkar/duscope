@@ -663,6 +663,17 @@ write_skill: File::create_new, fs::create_dir, fs::create_dir_all, fs::remove_fi
 log: .metadata()
   Not a filesystem call: log::Record::metadata.
 
+## duscope/src/out/mod.rs
+
+to_terminal: fs::metadata
+  The -o file a person names (no MCP tool takes one; a verb an MCP tool runs
+  never asks): a stat, as the path resolves, to tell whether it is a character
+  device, which alone is then opened with duscope_walk::open_to_write_no_wait
+  (O_NONBLOCK|O_NOCTTY, neither O_CREAT nor O_TRUNC), nothing written, to ask
+  whether it is a terminal, so that render refuses a PNG there as at stdout. A
+  FIFO or a file is never opened here; file::write decides what is written by
+  its own open.
+
 ## duscope/src/out/file.rs
 
 hold_descriptor: OpenOptions::new

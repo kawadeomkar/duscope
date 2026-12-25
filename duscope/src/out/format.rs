@@ -2,6 +2,16 @@
 //! compact JSON, `ndjson` lines, `--plain` records, the error envelope, and
 //! stdout itself.
 //!
+//! A `--plain` field is written as people are shown text ([`printable`]),
+//! wherever it goes and whatever chose the format: read as UTF-8, a byte
+//! that is not shown as U+FFFD; a control character (a tab and a newline
+//! among them), a bidirectional formatting character, a zero-width space or
+//! joiner, or a line or paragraph separator as `\x` and its code point in
+//! hex; and a backslash as `\\`. So a field holds no tab or newline, a
+//! record splits on its tabs into its fields, and no field drives a terminal
+//! that shows it. The exact bytes of a name are in `--json` (`name_raw`,
+//! `path_raw`).
+//!
 //! The decision, first match wins: an explicit flag; `DUSCOPE_FORMAT`; an
 //! agent's environment (`CLAUDECODE`, `CODEX_THREAD_ID`/`CODEX_VERSION`,
 //! `GEMINI_CLI`: JSON); `CI` (plain); a terminal (the verb's human format);
@@ -18,6 +28,7 @@ use duscope_core::envelope::{
 use serde::Serialize;
 
 use super::Format;
+use super::table::printable;
 use crate::verbs::{Exit, Failure};
 
 /// The environment the decisions read, captured once.
@@ -171,7 +182,8 @@ pub fn ndjson_listing<T: Serialize>(out: &mut dyn Write, listing: &Listing<T>) -
 }
 
 /// `--plain`: one record per row, fields tab-separated, each record ended
-/// by a newline or, with `-0`, a NUL.
+/// by a newline or, with `-0`, a NUL; with `header`, the fields' names
+/// first.
 pub fn plain<'a>(
     out: &mut dyn Write,
     fields: &[&str],
@@ -180,7 +192,7 @@ pub fn plain<'a>(
     header: bool,
 ) -> io::Result<()> {
     if header {
-        record(out, &[Cow::Borrowed(fields.join("\t").as_bytes())], null)?;
+        heading(out, fields, null)?;
     }
     for row in rows {
         record(out, &row, null)?;
@@ -188,14 +200,32 @@ pub fn plain<'a>(
     Ok(())
 }
 
-/// One `--plain` record: its fields tab-separated, ended by a newline or,
-/// with `null`, a NUL.
+/// `--header`'s record: the fields' `names`, each written as a field is.
+pub fn heading(out: &mut dyn Write, names: &[&str], null: bool) -> io::Result<()> {
+    let names: Vec<Cow<'_, [u8]>> = names
+        .iter()
+        .map(|name| Cow::Borrowed(name.as_bytes()))
+        .collect();
+    record(out, &names, null)
+}
+
+/// One `--plain` record: its fields tab-separated, each written as people
+/// are shown text (the module's rule), ended by a newline or, with `null`,
+/// a NUL.
 pub fn record(out: &mut dyn Write, fields: &[Cow<'_, [u8]>], null: bool) -> io::Result<()> {
     for (i, field) in fields.iter().enumerate() {
         if i > 0 {
             out.write_all(b"\t")?;
         }
-        out.write_all(field)?;
+        // Numbers, times, kinds and most paths: printable ASCII, as it is.
+        if field
+            .iter()
+            .all(|&b| matches!(b, b' '..=b'~') && b != b'\\')
+        {
+            out.write_all(field)?;
+        } else {
+            out.write_all(printable(&String::from_utf8_lossy(field)).as_bytes())?;
+        }
     }
     out.write_all(if null { b"\0" } else { b"\n" })
 }
