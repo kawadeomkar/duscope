@@ -844,7 +844,8 @@ pub(super) fn scan_by<E>(
         holds_protected_folders(&root, &home, &opts)
             && duscope_walk::full_disk_access_missing(&home)
     });
-    // The walk's setup, before the interrupt watcher starts a thread.
+    // The walk's setup, before the process's first scan, arming below,
+    // starts its one Ctrl-C watcher thread.
     duscope_walk::prepare();
     // Ctrl-C stops the walk; if it has not stopped soon after, the process
     // ends anyway. Nothing is written before a scan completes, and once the
