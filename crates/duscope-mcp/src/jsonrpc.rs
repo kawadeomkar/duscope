@@ -8,11 +8,14 @@
 //! acts on the message the client sent, showed and had approved. Of a name
 //! an object holds twice, the last counts, as in most JSON readers: JSON
 //! leaves that to the reader.
-//! Outgoing messages are written as compact JSON, whose strings escape every
-//! control character, so no message ever holds a newline.
+//! Outgoing messages are written as compact JSON, as duscope writes it
+//! ([`duscope_core::envelope::json`]): its strings escape every control
+//! character, DEL and C1 among them, so no message ever holds a newline, or
+//! a character a terminal showing it would act on.
 
 use std::fmt;
 
+use duscope_core::envelope::json;
 use serde::Serialize;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
@@ -360,14 +363,15 @@ struct OutgoingNotification<'a> {
 }
 
 fn line(message: &impl Serialize) -> serde_json::Result<Vec<u8>> {
-    let mut line = serde_json::to_vec(message)?;
+    let mut line = json::to_vec(message)?;
     line.push(b'\n');
     Ok(line)
 }
 
 /// The line of the response to `id` with `result`, newline included:
 /// a [`Value`], or JSON already written ([`serde_json::value::RawValue`]),
-/// which goes out as it is.
+/// which goes out as it is but for DEL and C1, escaped there too (the same
+/// value).
 pub fn result_line<R: Serialize + ?Sized>(id: &Id, result: &R) -> serde_json::Result<Vec<u8>> {
     line(&ResultResponse {
         jsonrpc: VERSION,

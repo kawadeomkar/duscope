@@ -905,9 +905,9 @@ fn value(value: ValueRef<'_>) -> SqlValue {
     }
 }
 
-/// The bytes `value` takes as the envelope writes it, counted as it is
-/// written and never held.
-fn written(value: &impl serde::Serialize) -> usize {
+/// The bytes `value` takes as the envelope writes it ([`json`](crate::envelope::json)),
+/// counted as it is written and never held.
+pub(crate) fn written(value: &impl serde::Serialize) -> usize {
     struct Count(usize);
     impl std::io::Write for Count {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -921,7 +921,7 @@ fn written(value: &impl serde::Serialize) -> usize {
     let mut count = Count(0);
     // Nothing fails: the count takes every byte, and every value can be
     // written.
-    let _ = serde_json::to_writer(&mut count, value);
+    let _ = crate::envelope::json::to_writer(&mut count, value);
     count.0
 }
 

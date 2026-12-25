@@ -8,7 +8,9 @@
 //! 3339), and for a directory `subtree_allocated_bytes` and
 //! `subtree_apparent_bytes` (null, or empty in CSV, for anything else).
 //! NDJSON adds `path_raw` (base64) for a path that is not UTF-8, as the
-//! envelope does for names; CSV writes such a path lossily.
+//! envelope does for names, and writes JSON as the envelope does (DEL and C1
+//! as `\u` escapes, [`json`](crate::envelope::json)); CSV writes such a path
+//! lossily.
 
 use std::fmt::Write as _;
 use std::io::Write;
@@ -17,7 +19,7 @@ use serde::Serialize;
 
 use super::{Paths, Row, RowKind, walk};
 use crate::CoreError;
-use crate::envelope::base64;
+use crate::envelope::{base64, json};
 use crate::index::Index;
 use crate::query::timegrammar::iso8601;
 
@@ -114,7 +116,7 @@ pub(crate) fn write_with(
         };
         match flat {
             Flat::Ndjson => {
-                serde_json::to_writer(&mut *out, &row).map_err(std::io::Error::other)?;
+                json::to_writer(&mut *out, &row).map_err(std::io::Error::other)?;
                 out.write_all(b"\n")?;
             }
             Flat::Csv => {
