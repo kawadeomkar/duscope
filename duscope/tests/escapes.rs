@@ -333,3 +333,109 @@ fn p5_cli_13_the_treemap_shows_zero_width_characters_and_a_backslash_as_escapes(
     let label = "─ zw-a\\x200bb\\x200cc\\x200dd\\x2060e\\xfefff\\\\g · ";
     assert!(text.contains(label), "no {label:?} in:\n{text}");
 }
+
+/// Long names that hold, near their start, ESC, the text `\x1b`, and a
+/// zero-width space, so that every place that cuts a name to its room
+/// shows the start of each: the name, and its start as people are shown it.
+const CUT: [(&str, &str); 3] = [
+    ("c0-\u{1b}[31mRED-", "c0-\\x1b[31m"),
+    ("bs-\\x1b-", "bs-\\\\x1b-"),
+    ("zw-a\u{200b}b-", "zw-a\\x200bb-"),
+];
+
+/// What a cut name would show had it been escaped twice.
+const TWICE: [&str; 3] = ["c0-\\\\x1b", "bs-\\\\\\\\x1b", "zw-a\\\\x200b"];
+
+/// `root/NAME…/NAME…` for each of [`CUT`], each name 120 characters, the
+/// files of sizes near enough that each box has room for a name's start.
+fn cut_tree(env: &TestEnv) -> PathBuf {
+    let long = |start: &str| format!("{start}{}", "x".repeat(120 - start.chars().count()));
+    let root = fs::canonicalize(env.work_dir()).unwrap().join("cut");
+    for (n, (start, _)) in CUT.iter().enumerate() {
+        let dir = root.join(long(start));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(long(start)), vec![0u8; (8 - n) << 19]).unwrap();
+    }
+    root
+}
+
+#[test]
+fn p5_cli_13_a_cut_name_shows_its_escapes_once_in_the_treemap_and_the_svgs_labels() {
+    let env = TestEnv::new();
+    let root = cut_tree(&env);
+    // The treemap in the terminal: each box's title and tile's label.
+    let out = env
+        .cmd()
+        .args(["scan", "--treemap", "always", "--threads", "2"])
+        .arg(&root)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let frame = shown(&out.stdout, "stdout");
+    // The picture: each tile's label.
+    let svg = env.work_dir().join("cut.svg");
+    let out = env
+        .cmd()
+        .arg("render")
+        .arg(&root)
+        .arg("-o")
+        .arg(&svg)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let picture = fs::read_to_string(&svg).unwrap();
+    let labels = picture
+        .lines()
+        .filter(|line| line.contains("<text "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (which, text) in [("treemap", frame.as_str()), ("picture", labels.as_str())] {
+        for (_, start) in CUT {
+            assert!(text.contains(start), "{which}: no {start:?} in:\n{text}");
+        }
+        for twice in TWICE {
+            assert!(!text.contains(twice), "{which}: {twice:?} in:\n{text}");
+        }
+    }
+}
+
+#[test]
+fn p5_cli_13_a_plain_field_with_a_backslash_and_nothing_else_to_escape_shows_it_doubled() {
+    let env = TestEnv::new();
+    let root = fs::canonicalize(env.work_dir()).unwrap().join("tree");
+    // A name that is only a backslash, and one with a backslash between
+    // printable ASCII: no other character sends the field to the escape.
+    for name in ["\\", "a\\b"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+        fs::write(root.join(name).join("f"), "x").unwrap();
+    }
+    let out = stdout_of(
+        &env,
+        &[
+            OsStr::new("top"),
+            root.as_os_str(),
+            OsStr::new("--plain"),
+            OsStr::new("--fields"),
+            OsStr::new("name,path"),
+        ],
+        &[],
+    );
+    let text = records(&out, "stdout");
+    let root = root.display();
+    for (name, shown) in [("\\", "\\\\"), ("a\\b", "a\\\\b")] {
+        let record = format!("{shown}\t{root}/{shown}\n");
+        assert!(
+            text.contains(&record),
+            "{name:?}: no {record:?} in:\n{text}"
+        );
+    }
+}

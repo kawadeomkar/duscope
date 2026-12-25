@@ -430,4 +430,24 @@ mod tests {
             assert_eq!(out, [field.as_bytes(), b"\n"].concat(), "{field:?}");
         }
     }
+
+    #[test]
+    fn p5_cli_13_a_printable_field_with_a_backslash_shows_it_doubled() {
+        // Printable ASCII but for nothing else than a backslash: the one
+        // character that keeps such a field from being written as it is.
+        for (field, shown) in [
+            ("a\\b", "a\\\\b"),
+            ("\\", "\\\\"),
+            ("/tmp/x/\\", "/tmp/x/\\\\"),
+            ("\\x1b", "\\\\x1b"),
+        ] {
+            let mut out = Vec::new();
+            record(&mut out, &[Cow::Borrowed(field.as_bytes())], false).unwrap();
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                format!("{shown}\n"),
+                "{field:?}"
+            );
+        }
+    }
 }
