@@ -52,14 +52,18 @@ pub fn grid(columns: &[&str], cells: &[Vec<String>], color: bool) -> String {
 /// `text` as people are shown it: each character [`escaped`] names as its
 /// escape, `\x` and its code point in hex (`\x1b`, `\x9b`, `\x202e`), so a
 /// file name can neither move the cursor nor change colours, nor reorder,
-/// hide or break the text around it. A backslash stays as it is.
+/// hide or break the text around it; and a backslash as `\\`, so that no
+/// name passes for an escape (a name holding the four characters `\x1b`
+/// shows as `\\x1b`). `--plain` writes each field by this rule too.
 pub fn printable(text: &str) -> Cow<'_, str> {
-    if !text.chars().any(escaped) {
+    if !text.chars().any(|c| c == '\\' || escaped(c)) {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len() + 8);
     for c in text.chars() {
-        if escaped(c) {
+        if c == '\\' {
+            out.push_str("\\\\");
+        } else if escaped(c) {
             let _ = write!(out, "\\x{:02x}", u32::from(c));
         } else {
             out.push(c);
@@ -74,8 +78,8 @@ pub fn printable(text: &str) -> Cow<'_, str> {
 /// U+200E-U+200F, U+202A-U+202E, U+2066-U+2069); a zero-width space or
 /// joiner, which hides between two characters (U+200B-U+200D, U+2060,
 /// U+FEFF); or a line or paragraph separator (U+2028, U+2029). The MCP
-/// server's text block escapes the same characters
-/// (`duscope_mcp::tools::printable`).
+/// server's text block (`duscope_mcp::tools::printable`) and the treemap
+/// (`duscope_treemap`'s `width.rs`) escape the same characters.
 fn escaped(c: char) -> bool {
     c.is_control()
         || matches!(

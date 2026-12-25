@@ -902,16 +902,18 @@ A tree is anyone's: its names, links and sizes are input, as are the files of ot
 - **Names are bytes.** The index stores them as BLOBs. JSON carries invalid UTF-8 as a lossy `name`
   and the bytes in base64 (`name_raw`). Output for people (every line of the table format, the line
   under a table, `clean`'s plan and its line for each item that failed; the files `agent --skill`
-  lists; the treemap, and the picture `render` draws, its title included; the text block of an MCP
-  tool's result, on one line; and messages and logs on stderr) shows as escapes (`\x1b`, `\x202e`)
-  the characters that would drive a terminal or change how the text around them reads: control
-  characters (C0, DEL and C1), the bidirectional formatting characters (U+061C, U+200E, U+200F,
-  U+202A to U+202E, U+2066 to U+2069), the zero-width spaces and joiners (U+200B to U+200D, U+2060,
-  U+FEFF), and the line and paragraph separators (U+2028, U+2029). The treemap escapes all but the
-  zero-width ones, which it leaves out or draws with the character before them, as it draws a
-  combining accent. SVG output escapes names as XML. The formats for programs (`--plain`, JSON and
-  the formats of `export`) carry names as data, not for people: a program that shows a name it read
-  from them should escape it as it shows it. Names reach an agent as they are, in JSON and in an MCP
+  lists; the treemap, in the terminal and in the picture `render` draws, its title included; the
+  text block of an MCP tool's result, on one line; and messages and logs on stderr) shows as escapes
+  (`\x1b`, `\x202e`) the characters that would drive a terminal or change how the text around them
+  reads: control characters (C0, DEL and C1), the bidirectional formatting characters (U+061C,
+  U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069), the zero-width spaces and joiners (U+200B to
+  U+200D, U+2060, U+FEFF), and the line and paragraph separators (U+2028, U+2029); and it shows a
+  backslash as `\\`, so that a name cannot pass for an escape. `--plain` writes every field by the
+  same rule, a byte that is not UTF-8 as U+FFFD, whatever chose the format (the flag, `-o`, `CI`,
+  `DUSCOPE_FORMAT` or the configuration) and wherever it goes, so a record holds no tab or newline
+  but its own and nothing in it drives a terminal. SVG output escapes names as XML. JSON and the
+  formats of `export` carry names as data, not for people: a program that shows a name it read from
+  them should escape it as it shows it. Names reach an agent as they are, in JSON and in an MCP
   tool's structured content: a client should read them as data, whatever they say.
 - **Links.** The scanner never follows symbolic links unless `--follow-symlinks` is given. It
   does not cross onto another filesystem with `-x`, and it does not enter network filesystems

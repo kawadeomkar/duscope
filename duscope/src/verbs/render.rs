@@ -7,7 +7,6 @@
 //! verbs. The picture goes to stdout or the `-o` file, written whole; a
 //! line for people to stderr.
 
-use std::io::IsTerminal;
 use std::path::Path;
 
 use duscope_treemap::Algorithm;
@@ -105,7 +104,7 @@ pub fn run(
 /// Whether the picture is a PNG, and its width and height: the format
 /// asked for (`--format`, else the `-o` file's extension, else SVG), and
 /// what refuses it before any scan: another format, `--json` or `--plain`,
-/// a PNG to a terminal or over [`MAX_PIXELS`].
+/// a PNG to a terminal (stdout or the `-o` file) or over [`MAX_PIXELS`].
 fn checked(
     args: &RenderArgs,
     format: Option<FormatArg>,
@@ -131,7 +130,9 @@ fn checked(
         args.width.unwrap_or(DEFAULT_SIZE.0),
         args.height.unwrap_or(DEFAULT_SIZE.1),
     );
-    if png && output.file.is_none() && std::io::stdout().is_terminal() {
+    // Wherever the picture would reach a terminal: stdout, or an -o file that
+    // is one (`-o /dev/tty`).
+    if png && output.to_terminal() {
         return Err(Failure::new(
             Exit::Usage,
             "usage",

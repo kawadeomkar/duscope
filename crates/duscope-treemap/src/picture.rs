@@ -30,7 +30,6 @@
 //!   its cursor on them.
 
 use std::borrow::Cow;
-use std::fmt::Write as _;
 use std::io;
 
 use duscope_core::query::{Node, TreeView, children};
@@ -681,33 +680,15 @@ fn from_hsb(hue: f64, saturation: f64, brightness: f64) -> Rgb {
 
 /// `text` as the picture shows it: control characters, separators,
 /// bidirectional controls and zero-width characters as escapes (`\x1b`,
-/// `\x200b`), as the command line shows them to people.
+/// `\x200b`), and a backslash as `\\`, as the command line shows them to
+/// people.
 pub(crate) fn shown(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for glyph in glyphs(&visible(text), false) {
+    for glyph in glyphs(text, false) {
         out.push(glyph.ch);
         out.extend(glyph.marks.iter().filter(|&&m| m != '\0'));
     }
     out
-}
-
-/// `text` with each zero-width space or joiner (U+200B-U+200D, U+2060,
-/// U+FEFF), which [`glyphs`] would carry unseen on the character before it,
-/// shown as its escape: in a label it would hide between two characters.
-fn visible(text: &str) -> Cow<'_, str> {
-    let hidden = |c: char| matches!(c, '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}');
-    if !text.chars().any(hidden) {
-        return Cow::Borrowed(text);
-    }
-    let mut out = String::with_capacity(text.len() + 8);
-    for c in text.chars() {
-        if hidden(c) {
-            let _ = write!(out, "\\x{:02x}", u32::from(c));
-        } else {
-            out.push(c);
-        }
-    }
-    Cow::Owned(out)
 }
 
 #[cfg(test)]

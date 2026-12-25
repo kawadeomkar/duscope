@@ -1,14 +1,16 @@
 //! Names as the map prints them: how many terminal columns a character
 //! takes, and text made safe to show.
 //!
-//! A control character, or a bidirectional formatting one that would
-//! reorder what follows it, is shown as its escape (`\x1b`, `\x202e`), as
-//! the table output shows it, so a file name cannot move the cursor, set
-//! the window title or break a row. Widths are `unicode-width`'s, from the
-//! Unicode tables of every script: a combining mark or another zero-width
-//! character rides on the glyph before it (macOS keeps names decomposed:
-//! `e` then U+0301), and an East Asian wide character or emoji takes two
-//! columns. Under ASCII glyphs every other non-ASCII character is `?`.
+//! A control character, a bidirectional formatting one that would reorder
+//! what follows it, a zero-width space or joiner that would hide between two
+//! characters, or a line or paragraph separator, is shown as its escape
+//! (`\x1b`, `\x202e`, `\x200b`), and a backslash as `\\`, as the table
+//! output shows them, so a file name cannot move the cursor, set the window
+//! title, break a row, or pass for another name or an escape. Widths are
+//! `unicode-width`'s, from the Unicode tables of every script: a combining
+//! mark rides on the glyph before it (macOS keeps names decomposed: `e` then
+//! U+0301), and an East Asian wide character or emoji takes two columns.
+//! Under ASCII glyphs every other non-ASCII character is `?`.
 
 use std::fmt::Write as _;
 
@@ -42,6 +44,10 @@ impl Glyph {
 pub(crate) fn glyphs(text: &str, ascii: bool) -> Vec<Glyph> {
     let mut out: Vec<Glyph> = Vec::with_capacity(text.len());
     for c in text.chars() {
+        if c == '\\' {
+            out.extend(['\\'; 2].map(Glyph::narrow));
+            continue;
+        }
         if escaped(c) {
             let mut escape = String::new();
             let _ = write!(escape, "\\x{:02x}", u32::from(c));
@@ -75,16 +81,19 @@ pub fn columns(text: &str, ascii: bool) -> usize {
 }
 
 /// Whether `c` is shown as its escape: a control character, a line or
-/// paragraph separator, or a bidirectional formatting character.
+/// paragraph separator, a bidirectional formatting character, or a
+/// zero-width space or joiner; the characters the command line's tables
+/// show as escapes.
 fn escaped(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
             '\u{061c}'
-                | '\u{200e}'
-                | '\u{200f}'
+                | '\u{200b}'..='\u{200f}'
                 | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'
                 | '\u{2066}'..='\u{2069}'
+                | '\u{feff}'
         )
 }
 
