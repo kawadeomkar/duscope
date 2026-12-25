@@ -896,6 +896,8 @@ mod tests {
             }
             for (chain, ids) in &held {
                 prop_assert_eq!(chain.len, ids.len());
+                let held = holds(chain);
+                prop_assert!(held <= 2 * chain.len, "{held} ids held for {}", chain.len);
                 for (level, &id) in ids.iter().enumerate() {
                     prop_assert_eq!(chain.at(level), Some(id));
                 }
@@ -909,6 +911,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The ids the runs of `chain` hold.
+    fn holds(chain: &Chain) -> usize {
+        let (mut holds, mut run) = (0, chain.last.as_ref());
+        while let Some(at) = run {
+            holds += at.ids.len();
+            run = at.up.as_ref();
+        }
+        holds
+    }
+
+    /// P5-SEC-19: rows at the bottoms of branches 2,000 levels down, each
+    /// parting from the row taken before it one level deeper (a comb),
+    /// hand each row a chain that holds at most twice the ids it reads,
+    /// and copy no more ids again than they climb and 32 a row: each run
+    /// cut short and kept whole would hold two million ids for the last.
+    #[test]
+    fn p5_sec_19_a_chain_holds_at_most_twice_the_ids_it_reads() {
+        const DEPTH: usize = 2_000;
+        let mut cursor = Cursor::default();
+        let mut chain = Chain::default();
+        let (mut next, mut climbed) = (0, 0);
+        super::ids_written();
+        for row in 0..DEPTH {
+            cursor.cut(row);
+            while cursor.ids.len() < DEPTH {
+                cursor.push(next, u32::MAX);
+                next += 1;
+                climbed += 1;
+            }
+            chain = cursor.hold();
+            let held = holds(&chain);
+            assert!(held <= 2 * DEPTH, "row {row}: {held} ids held");
+        }
+        let written = super::ids_written();
+        let bound = 2 * climbed + (super::RUN * DEPTH) as u64;
+        assert!(written <= bound, "{written} ids written, more than {bound}");
+        assert_eq!(chain.at(DEPTH - 1), Some(next - 1));
     }
 
     /// P5-SEC-19: a chain a million levels deep, handed out at each level,
