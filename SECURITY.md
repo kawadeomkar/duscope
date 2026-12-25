@@ -210,7 +210,12 @@ applies:
   shorter than `PATH_MAX`, each checked), so only a cap on depth could bound
   the time of a deep chain, and by decision there is none. A chain of 20,000 directories, each
   opened by its name in its parent, took 36 s on macOS; at 3,000 levels a walker that builds no
-  paths took as long as duscope, so that time is the kernel's for each open of a deep directory.
+  paths took as long as duscope, so on macOS that time is the kernel's for each open of a deep
+  directory. On Linux such an open takes about as long at any depth, and duscope's own test of
+  each directory for a bind mount's cycle nearly so: it compares the directory one by one with
+  those nearest the root, and finds a deeper one by its device, inode and depth, looking at a
+  number of directories that grows with the logarithm of the depth. There a chain's time grows
+  with its depth, as `du -s`'s does.
   Past the descriptors it keeps, each open looks up every name below the nearest directory it
   holds: a comb of 2,600 levels with two more directories beside each (7,801 in all) took 8.4 s
   on one thread, which reaches past them, and 3.6 s on 16 (arm64 macOS).
