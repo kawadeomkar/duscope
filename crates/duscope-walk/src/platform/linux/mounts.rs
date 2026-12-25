@@ -983,7 +983,7 @@ mod tests {
         // A real filesystem's, read through a path: what it uses is at most
         // its size, and at least what a user cannot write of it.
         let env = TestEnv::new();
-        let c_path = crate::platform::posix::c_path(env.tmp_dir()).unwrap();
+        let c_path = crate::platform::posix::c_path(&env.tmp_dir()).unwrap();
         let real = super::sizes(&c_path).unwrap();
         let used = real.used.unwrap();
         assert!(used <= real.total, "{real:?}");
