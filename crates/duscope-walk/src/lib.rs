@@ -795,14 +795,16 @@ pub fn prepare() {
 ///
 /// The process has one watcher thread for this, started by the first walk
 /// armed, which takes each Ctrl-C to the walks armed when it came, every
-/// one of them, and to none armed later or stood down before. A Ctrl-C
-/// while no walk is armed sets the flag of the walk stood down last, which
-/// the save after its walk may read, and calls nothing. Arming and standing
-/// down never wait on the watcher or on another walk's arm, and leave no
-/// thread behind. `action` is called on the watcher, or on the thread that
-/// arms or stands down a walk once the Ctrl-C came, under a lock every arm
-/// and stand-down takes, so that dropping a guard waits for an action
-/// begun: it must not arm or stand down a walk itself.
+/// one of them, and to none armed later or stood down before; one that
+/// comes while the call arming the process's first walk installs the
+/// handler reaches that walk. A Ctrl-C while no walk is armed sets the flag
+/// of the walk stood down last, which the save after its walk may read, and
+/// calls nothing. Arming and standing down never wait on the watcher or on
+/// another walk's arm, and leave no thread behind. `action` is called on
+/// the watcher, or on the thread that arms or stands down a walk once the
+/// Ctrl-C came, under a lock every arm and stand-down takes, so that
+/// dropping a guard waits for an action begun: it must not arm or stand
+/// down a walk itself.
 ///
 /// Returns `None`, arming nothing, when the process inherited SIGINT
 /// ignored (a background job), Ctrl-C not being meant for it, or when the
