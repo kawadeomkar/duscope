@@ -308,15 +308,12 @@ fn capped(message: &str, paths: &[&str]) -> String {
             .iter()
             .filter(|path| rest.starts_with(**path))
             .max_by_key(|path| path.len());
-        let taken = match here {
-            Some(path) => {
-                out.push_str(&quoted(path));
-                path.len()
-            }
-            None => {
-                out.push(c);
-                c.len_utf8()
-            }
+        let taken = if let Some(path) = here {
+            out.push_str(&quoted(path));
+            path.len()
+        } else {
+            out.push(c);
+            c.len_utf8()
         };
         rest = &rest[taken..];
     }
