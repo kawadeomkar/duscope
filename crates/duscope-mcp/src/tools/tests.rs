@@ -351,7 +351,7 @@ fn p3_mcp_03_a_call_carries_the_verbs_envelope_byte_for_byte() {
     assert_eq!(
         text,
         format!(
-            r#"{{"content":[{{"type":"text","text":"rows: 7 end"}}],"structuredContent":{envelope},"isError":false}}"#
+            r#"{{"content":[{{"type":"text","text":"rows: 7\\x0aend"}}],"structuredContent":{envelope},"isError":false}}"#
         )
     );
     let ran = runner.ran.lock().unwrap();
@@ -605,7 +605,7 @@ fn p5_cli_13_the_text_block_shows_a_names_escapes_and_the_envelope_keeps_it() {
     let value = serde_json::to_value(&result).unwrap();
     assert_eq!(
         value["content"][0]["text"],
-        "cannot read /t/a\\x1b[31m\\x1b]0;T\\x07\\x9b\\x7f\\x202ecod.exe\\x200b\\x2028 z. Check \\\\ \"it\""
+        "cannot read /t/a\\x1b[31m\\x1b]0;T\\x07\\x9b\\x7f\\x202ecod.exe\\x200b\\x2028\\x0az. Check \\\\ \"it\""
     );
 }
 
@@ -620,8 +620,10 @@ fn p5_cli_13_the_text_block_escapes_what_the_command_line_escapes() {
         ),
         "\\x1b\\x7f\\x80\\x9f\\x61c\\x200b\\x200d\\x200e\\x2029\\x202a\\x2060\\x2066\\xfeff"
     );
-    // A line break is a space in the one line, not an escape.
-    assert_eq!(one_line("a\r\n\u{202e}b\n"), "a \\x202eb");
+    // A line break and a carriage return are escapes, as on the command
+    // line: the text stays one line, and `a<LF>b` does not read as `a b`.
+    assert_eq!(one_line("a\r\n\u{202e}b\n"), "a\\x0d\\x0a\\x202eb\\x0a");
+    assert_eq!(one_line("a b"), "a b");
 }
 
 /// Every word of what sends the agent to the person after a dry run.
