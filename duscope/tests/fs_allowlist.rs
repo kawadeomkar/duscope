@@ -132,10 +132,10 @@ const PATH_METHODS: [&str; 2] = [
 /// a caller anywhere in the code read reaches the call. The entry's reason
 /// ends with the sentence `<wrapper>'s callers: <file> <function>, …`, one
 /// pair for each function that calls the wrapper, the file as the list's
-/// `## ` lines write it. A function of the wrapper's own name hands its caller's call on
-/// (`live::cachedir_tag` to `duscope_walk::cachedir_tag` to the platform's,
-/// and a provider's method to the walk's), so its callers are named in its
-/// place.
+/// `## ` lines write it. A function of the wrapper's own name hands its
+/// caller's call on (`live::cachedir_tag` to `duscope_walk::cachedir_tag` to
+/// the platform's, and a provider's method to the walk's), so its callers
+/// are named in its place.
 const WRAPPERS: [(&str, &str, &str); 5] = [
     (
         "read_regular",
