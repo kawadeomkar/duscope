@@ -214,7 +214,7 @@ under [Auditing](#auditing) read it again.
   ```
 
 - [x] Workflows from fork pull requests wait for approval, for every outside
-  contributor. Today only first-time contributors wait.
+  contributor.
 
   ```sh
   gh api -X PUT repos/kawadeomkar/duscope/actions/permissions/fork-pr-contributor-approval -f approval_policy=all_external_contributors
