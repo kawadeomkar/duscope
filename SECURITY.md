@@ -374,7 +374,9 @@ newest 8 ([The MCP server](#the-mcp-server), Writes).
 - **Handles.** `explain --json` and the `duscope_explain` tool return a handle: an HMAC-SHA256
   tag over the path, its device and inode, its size on disk, the scan, and an expiry fifteen
   minutes on.
-  - **The key** is 32 random bytes in `handle.key` in the index directory, mode 0600.
+  - **The key** is 32 random bytes in `handle.key` in the index directory, mode 0600: the one
+    `--index-dir`, `DUSCOPE_INDEX_DIR` or the configuration names, if any, so a handle holds
+    only for a `clean` that uses the index directory of the `explain` that made it.
   - **A key that cannot be trusted** issues no handle: a symbolic link in its place, another
     user's key, or one others may read. A warning says why.
   - **Checking a handle:** the tag is compared in constant time before anything in the
