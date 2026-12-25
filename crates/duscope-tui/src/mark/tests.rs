@@ -2165,3 +2165,67 @@ fn p5_core_19_a_plan_refusing_one_mark_takes_no_yes_and_starts_nothing() {
     assert_eq!(pane.moved(&iec), None);
     assert!(root.join("big.bin").exists() && root.join("small.bin").exists());
 }
+
+#[test]
+fn p5_core_19_a_plan_made_again_given_up_on_after_its_read_failed_keeps_that_read() {
+    let env = TestEnv::new();
+    let (root, index) = on_disk(&env);
+    // A repository holds the tree: a plan asks for the environment, for
+    // git's configuration, once it has looked the mark up and walked it.
+    fs::create_dir(root.join(".git")).unwrap();
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let mut app = viewer_of(&index, &mocha, &classes);
+    let jobs = planning(&mut app);
+    let mut terminal = first_frame(&app, 200, 40);
+    let (dir, small) = (id_of(&index, "dir"), id_of(&index, "small.bin"));
+    app.jump(dir);
+    press(&mut app, &mut terminal, &char('d'));
+    press(&mut app, &mut terminal, &char('D'));
+    land(&mut app, &mut terminal, &jobs);
+    let text = text_of(terminal.backend().buffer());
+    assert!(text.contains("Type yes"), "{text}");
+    for c in ['y', 'e', 's'] {
+        press(&mut app, &mut terminal, &char(c));
+    }
+    press(&mut app, &mut terminal, &key(KeyCode::Enter));
+    let job = jobs.borrow_mut().remove(0);
+    // The index of folders by name is damaged while the plan is made again
+    // after `yes`: its own connection meets the damage looking the mark up,
+    // and keeps that read. `Esc` lands at its first read of the environment:
+    // the pane goes, and the plan, given up on, stops before it ends, having
+    // moved nothing.
+    damage_folders_by_name(index.file());
+    let (app, terminal) = (RefCell::new(app), RefCell::new(terminal));
+    let gave_up = Cell::new(false);
+    let env_then_esc = |_: &str| -> Option<OsString> {
+        if !gave_up.replace(true) {
+            let esc = key(KeyCode::Esc);
+            press(&mut app.borrow_mut(), &mut terminal.borrow_mut(), &esc);
+        }
+        None
+    };
+    let planned = job.run(&env_then_esc);
+    let (mut app, mut terminal) = (app.into_inner(), terminal.into_inner());
+    assert!(gave_up.get() && !app.pane_open());
+    assert!(!index.failed());
+    // The read it failed is the viewer's all the same, as any plan's is.
+    assert_eq!(app.input(Input::Planned(planned)), Flow::Redraw);
+    terminal
+        .draw(|f| app.draw(f.area(), f.buffer_mut()))
+        .unwrap();
+    let named = "cannot read the saved scan: ";
+    let line = key_line(&terminal);
+    assert!(line.contains(named), "{line}");
+    app.jump(small);
+    press(&mut app, &mut terminal, &char('d'));
+    let line = key_line(&terminal);
+    assert!(line.contains(named), "{line}");
+    assert_eq!(app.marked_ids(), [dir]);
+    assert_eq!(app.session().moved_count, 0);
+    assert!(root.join("dir").exists());
+    let failed = app.take_failed_read();
+    assert!(
+        matches!(failed, Some(CoreError::IndexCorrupt { .. })),
+        "{failed:?}"
+    );
+}

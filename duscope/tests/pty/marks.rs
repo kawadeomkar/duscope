@@ -7,7 +7,8 @@
 //! reaches the real Trash. `r` rescans and reloads.
 //!
 //! P5-CORE-19: `yes` makes the plan again beside the viewer before anything
-//! moves, and a mark that grew while the question waited moves nothing.
+//! moves, and a mark that grew while the question waited moves nothing; nor
+//! does one whose plan made again meets a failed read of the saved scan.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -927,4 +928,95 @@ fn p5_core_19_yes_measures_again_and_a_mark_grown_meanwhile_moves_nothing() {
     wait(&mut terminal, "exit=0");
     assert!(!terminal.screen().full_text().contains("moved 1 item"));
     assert_eq!(fs::metadata(&a).unwrap().len(), (512 + 1024) * 1024);
+}
+
+/// The one saved scan in `env`.
+fn saved_file(env: &TestEnv) -> PathBuf {
+    let mut saved: Vec<PathBuf> = fs::read_dir(env.index_dir().join("scans"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "db"))
+        .collect();
+    assert_eq!(saved.len(), 1, "{saved:?}");
+    saved.swap_remove(0)
+}
+
+/// Overwrites the first 8 bytes of the root page of the index `name` of the
+/// saved scan `file` with `0xFF`, as a damaged page would: no read of that
+/// index gets past its header.
+fn damage_root_page(file: &Path, name: &str) {
+    use rusqlite::{Connection, OpenFlags};
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    let (page_size, page) = {
+        let uri = format!("file:{}?immutable=1", file.display());
+        let db = Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .unwrap();
+        let page_size: i64 = db
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap();
+        let page: i64 = db
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name = ?1",
+                [name],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (
+            u64::try_from(page_size).unwrap(),
+            u64::try_from(page).unwrap(),
+        )
+    };
+    assert!(page > 1, "{page}");
+    let mut out = fs::OpenOptions::new().write(true).open(file).unwrap();
+    out.seek(SeekFrom::Start((page - 1) * page_size)).unwrap();
+    out.write_all(&[0xFF; 8]).unwrap();
+}
+
+#[test]
+fn p5_core_19_a_read_that_fails_as_yes_measures_again_moves_nothing_and_stands() {
+    let env = TestEnv::new();
+    let root = work_tree(&env);
+    let proj = root.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join("big.bin"), vec![1u8; 1024 * 1024]).unwrap();
+    fs::write(proj.join("small.bin"), vec![2u8; 64 * 1024]).unwrap();
+    fs::write(root.join("other.bin"), vec![3u8; 32 * 1024]).unwrap();
+    saved(&env, &root);
+    let file = saved_file(&env);
+    // The viewer of `proj`, below the scan's root, starts on `big.bin`.
+    let mut terminal = viewer(&env, &proj, 120, 40);
+    wait(&mut terminal, "treemap · ");
+    terminal.send(Key::Char('d')).unwrap();
+    wait(&mut terminal, "1 marked");
+    terminal.send(Key::Char('D')).unwrap();
+    wait(&mut terminal, "Type yes to move them");
+    // The index of folders by name is damaged while the question waits:
+    // the plan made again after `yes`, on a connection of its own, meets it
+    // finding the mark's folder, a read that leaves the entry empty rather
+    // than return its error. It goes through the plan's one rule, which
+    // asks the connection for its failure, so the plan made again fails
+    // rather than price the mark from nothing and move it.
+    damage_root_page(&file, "dirs_parent_name");
+    send(&mut terminal, "yes");
+    wait(&mut terminal, "yes▌");
+    terminal.send(Key::Enter).unwrap();
+    wait(&mut terminal, "cannot read the saved scan: ");
+    wait(&mut terminal, "nothing was moved");
+    let screen = terminal.screen().text();
+    assert!(!screen.contains("to the Trash, "), "{screen}");
+    assert!(!screen.contains("failed: "), "{screen}");
+    assert!(!screen.contains("Type yes"), "{screen}");
+    assert!(proj.join("big.bin").exists());
+    // The failed read is the viewer's from then on: the key line names it,
+    // and the session ends with it.
+    terminal.send(Key::Esc).unwrap();
+    wait_gone(&mut terminal, "mark pane");
+    wait(&mut terminal, "cannot read the saved scan: ");
+    terminal.send(Key::Char('q')).unwrap();
+    wait(&mut terminal, "exit=5");
+    assert!(!terminal.screen().full_text().contains("to the Trash, "));
+    assert!(proj.join("big.bin").exists());
 }
