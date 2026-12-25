@@ -1,0 +1,161 @@
+-- index_version 3.0: crates/duscope-core/tests/index.rs, p5_walk_14_write_the_v3_0_fixture, wrote this file and dumped it with sqlite3's .dump
+PRAGMA foreign_keys=OFF;
+BEGIN TRANSACTION;
+CREATE TABLE scan_meta (
+    key   TEXT NOT NULL PRIMARY KEY,
+    value
+) WITHOUT ROWID;
+INSERT INTO scan_meta VALUES('attrs','basic');
+INSERT INTO scan_meta VALUES('clones_unavailable',0);
+INSERT INTO scan_meta VALUES('error_count',0);
+INSERT INTO scan_meta VALUES('excluded_count',1);
+INSERT INTO scan_meta VALUES('finished_at',1800000001000000000);
+INSERT INTO scan_meta VALUES('incremental',0);
+INSERT INTO scan_meta VALUES('index_version','3.0');
+INSERT INTO scan_meta VALUES('n_entries',20);
+INSERT INTO scan_meta VALUES('options','{"clones":true,"one_file_system":false,"include_network":false,"follow_symlinks":false,"excludes":[],"exclude_files":[],"ignore_files":[],"exclude_caches":false,"caches_extra":null,"skip_containers":true,"threads":0,"size_kind":"allocated"}');
+INSERT INTO scan_meta VALUES('parent_scan_id',NULL);
+INSERT INTO scan_meta VALUES('platform','Linux 6.8.0');
+INSERT INTO scan_meta VALUES('root',x'2f66697874757265');
+INSERT INTO scan_meta VALUES('root_as_given',x'2f66697874757265');
+INSERT INTO scan_meta VALUES('scan_id','f17ed0000300');
+INSERT INTO scan_meta VALUES('scanning_uid',1000);
+INSERT INTO scan_meta VALUES('sibling_order','bytewise');
+INSERT INTO scan_meta VALUES('size_kind','allocated');
+INSERT INTO scan_meta VALUES('source','scan');
+INSERT INTO scan_meta VALUES('started_at',1800000000000000000);
+INSERT INTO scan_meta VALUES('thread_count',4);
+INSERT INTO scan_meta VALUES('tool_version','0.4.0');
+INSERT INTO scan_meta VALUES('unaccounted_bytes',549747380224);
+INSERT INTO scan_meta VALUES('vanished_count',0);
+INSERT INTO scan_meta VALUES('volume_free',549755813888);
+INSERT INTO scan_meta VALUES('volume_total',1099511627776);
+CREATE TABLE scan_volumes (
+    dev               INTEGER NOT NULL,
+    mnt_id            INTEGER NOT NULL,
+    mount_point       BLOB    NOT NULL,
+    fs_type           TEXT    NOT NULL,
+    read_only         INTEGER NOT NULL,
+    entered           INTEGER NOT NULL,
+    reason            TEXT,
+    case_sensitive    INTEGER,
+    normalization     TEXT    NOT NULL,
+    fsevents_uuid     TEXT,
+    fsevents_event_id INTEGER,
+    os_build          TEXT,
+    total_bytes       INTEGER,
+    free_bytes        INTEGER,
+    options           TEXT,
+    used_bytes        INTEGER
+);
+INSERT INTO scan_volumes VALUES(1,1,x'2f66697874757265','mem',0,1,NULL,1,'none',NULL,NULL,NULL,1099511627776,549755813888,'',549755813888);
+CREATE TABLE dirs (
+    id                INTEGER PRIMARY KEY,
+    last_id           INTEGER NOT NULL,
+    files_end         INTEGER NOT NULL,
+    parent_id         INTEGER,
+    depth             INTEGER NOT NULL,
+    name              BLOB    NOT NULL,
+    apparent          INTEGER NOT NULL,
+    allocated         INTEGER NOT NULL,
+    cum_apparent      INTEGER NOT NULL,
+    cum_allocated     INTEGER NOT NULL,
+    cum_du_compatible INTEGER NOT NULL,
+    n_files           INTEGER NOT NULL,
+    n_dirs            INTEGER NOT NULL,
+    mtime             INTEGER NOT NULL,
+    ctime             INTEGER NOT NULL,
+    max_mtime         INTEGER NOT NULL,
+    dev               INTEGER NOT NULL,
+    flags             INTEGER NOT NULL,
+    errors            INTEGER,
+    atime             INTEGER,
+    btime             INTEGER,
+    mode              INTEGER,
+    uid               INTEGER,
+    gid               INTEGER
+);
+INSERT INTO dirs VALUES(0,19,2,NULL,0,x'2f66697874757265',0,0,8419009,8433664,8433664,8,11,1792627200000000000,1792627200000000000,1792627200000000000,1,0,NULL,NULL,NULL,NULL,NULL,NULL);
+INSERT INTO dirs VALUES(3,6,3,0,1,x'4c696272617279',0,0,4096,4096,4096,1,2,1792627200000000000,1792627200000000000,1792627200000000000,1,0,NULL,NULL,NULL,NULL,NULL,NULL);
+INSERT INTO dirs VALUES(4,4,4,3,2,x'436f6e7461696e657273',0,0,0,0,0,0,0,1792627200000000000,1792627200000000000,1792627200000000000,1,9216,NULL,NULL,NULL,NULL,NULL,NULL);
+INSERT INTO dirs VALUES(5,6,6,3,2,x'4c6f6773',0,0,4096,4096,4096,1,0,1792627200000000000,1792627200000000000,1792627200000000000,1,0,NULL,NULL,NULL,NULL,NULL,NULL);
+INSERT INTO dirs VALUES(7,12,7,0,1,x'636f6465',0,0,5012000,5013504,5013504,2,3,1792627200000000000,1792627200000000000,1792627200000000000,1,0,NULL,NULL,NULL,NULL,NULL,NULL);
+INSERT INTO dirs VALUES(8,9,9,7,2,x'737263',0,0,12000,12288,12288,1,0,1792627200000000000,1792627200000000000,1792627200000000000,1,0,NULL,NULL,NULL,NULL,NULL,NULL);
+INSERT INTO dirs VALUES(10,12,10,7,2,x'746172676574',0,0,5000000,5001216,5001216,1,1,1792627200000000000,1792627200000000000,1792627200000000000,1,0,NULL,NULL,NULL,NULL,NULL,NULL);
+INSERT INTO dirs VALUES(11,12,12,10,3,x'6465627567',0,0,5000000,5001216,5001216,1,0,1792627200000000000,1792627200000000000,1792627200000000000,1,0,NULL,NULL,NULL,NULL,NULL,NULL);
+INSERT INTO dirs VALUES(13,14,13,0,1,x'6d6e74',0,0,0,0,0,0,1,1792627200000000000,1792627200000000000,1792627200000000000,1,0,NULL,NULL,NULL,NULL,NULL,NULL);
+INSERT INTO dirs VALUES(14,14,14,13,2,x'6175746f',0,0,0,0,0,0,0,1792627200000000000,1792627200000000000,1792627200000000000,1,16384,NULL,NULL,NULL,NULL,NULL,NULL);
+INSERT INTO dirs VALUES(15,19,16,0,1,x'70686f746f73',0,0,3400900,3407872,3407872,3,1,1792627200000000000,1792627200000000000,1792627200000000000,1,0,NULL,NULL,NULL,NULL,NULL,NULL);
+INSERT INTO dirs VALUES(17,19,19,15,2,x'32303334',0,0,3000900,3006464,3006464,2,0,1792627200000000000,1792627200000000000,1792627200000000000,1,0,NULL,NULL,NULL,NULL,NULL,NULL);
+CREATE TABLE files (
+    id        INTEGER PRIMARY KEY,
+    parent_id INTEGER NOT NULL,
+    name      BLOB    NOT NULL,
+    apparent  INTEGER NOT NULL,
+    allocated INTEGER NOT NULL,
+    charged   INTEGER NOT NULL,
+    mtime     INTEGER NOT NULL,
+    ctime     INTEGER NOT NULL,
+    atime     INTEGER,
+    btime     INTEGER,
+    mode      INTEGER,
+    uid       INTEGER,
+    gid       INTEGER,
+    nlink     INTEGER NOT NULL,
+    kind      TEXT    NOT NULL,
+    flags     INTEGER NOT NULL,
+    ext       TEXT    NOT NULL
+);
+INSERT INTO files VALUES(1,0,x'6c6174657374',13,4096,1,1792627200000000000,1792627200000000000,NULL,NULL,NULL,NULL,NULL,1,'symlink',0,'');
+INSERT INTO files VALUES(2,0,x'726561646d652e6d64',2000,4096,1,1792627200000000000,1792627200000000000,NULL,NULL,NULL,NULL,NULL,1,'file',0,'md');
+INSERT INTO files VALUES(6,5,x'6170702e6c6f67',4096,4096,1,1792627200000000000,1792627200000000000,NULL,NULL,NULL,NULL,NULL,1,'file',0,'log');
+INSERT INTO files VALUES(9,8,x'6d61696e2e7273',12000,12288,1,1792627200000000000,1792627200000000000,NULL,NULL,NULL,NULL,NULL,1,'file',0,'rs');
+INSERT INTO files VALUES(12,11,x'617070',5000000,5001216,1,1792627200000000000,1792627200000000000,NULL,NULL,NULL,NULL,NULL,1,'file',0,'');
+INSERT INTO files VALUES(16,15,x'636f7665722e706e67',400000,401408,1,1792627200000000000,1792627200000000000,NULL,NULL,NULL,NULL,NULL,1,'file',0,'png');
+INSERT INTO files VALUES(18,17,x'62656163682e6a7067',3000000,3002368,1,1792627200000000000,1792627200000000000,NULL,NULL,NULL,NULL,NULL,1,'file',0,'jpg');
+INSERT INTO files VALUES(19,17,x'6e6f7465732e747874',900,4096,1,1792627200000000000,1792627200000000000,NULL,NULL,NULL,NULL,NULL,1,'file',0,'txt');
+CREATE TABLE hardlinks (
+    dev      INTEGER NOT NULL,
+    ino      INTEGER NOT NULL,
+    first_id INTEGER NOT NULL,
+    nlink    INTEGER NOT NULL,
+    seen     INTEGER NOT NULL,
+    PRIMARY KEY (dev, ino)
+) WITHOUT ROWID;
+CREATE TABLE clones (
+    dev      INTEGER NOT NULL,
+    clone_id INTEGER NOT NULL,
+    first_id INTEGER NOT NULL,
+    PRIMARY KEY (dev, clone_id)
+) WITHOUT ROWID;
+CREATE TABLE shared_members (
+    id          INTEGER PRIMARY KEY,
+    link_first  INTEGER,
+    clone_first INTEGER
+);
+CREATE TABLE scan_errors (
+    dir_id INTEGER NOT NULL,
+    name   BLOB    NOT NULL,
+    errno  INTEGER NOT NULL,
+    PRIMARY KEY (dir_id, name)
+) WITHOUT ROWID;
+CREATE TABLE type_stats (
+    ext       TEXT    NOT NULL PRIMARY KEY,
+    n         INTEGER NOT NULL,
+    allocated INTEGER NOT NULL,
+    apparent  INTEGER NOT NULL
+);
+INSERT INTO type_stats VALUES('jpg',1,3002368,3000000);
+INSERT INTO type_stats VALUES('log',1,4096,4096);
+INSERT INTO type_stats VALUES('md',1,4096,2000);
+INSERT INTO type_stats VALUES('',2,5005312,5000013);
+INSERT INTO type_stats VALUES('png',1,401408,400000);
+INSERT INTO type_stats VALUES('rs',1,12288,12000);
+INSERT INTO type_stats VALUES('txt',1,4096,900);
+CREATE INDEX dirs_parent_name ON dirs (parent_id, name);
+CREATE INDEX files_allocated ON files (allocated DESC);
+CREATE INDEX dirs_errors ON dirs (id) WHERE errors IS NOT NULL;
+CREATE INDEX dirs_excluded ON dirs (id) WHERE flags & 3072 != 0;
+CREATE INDEX files_dataless ON files (id) WHERE flags & 4 != 0;
+CREATE INDEX dirs_automount ON dirs (id) WHERE flags & 16384 != 0;
+COMMIT;

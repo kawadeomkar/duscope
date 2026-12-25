@@ -254,9 +254,9 @@ fn p5_core_18_an_index_this_release_writes_says_3_0() {
 /// from its first row, as 2.2 was: one that counts its own size, in its
 /// totals and every total above it, is refused at its row by `scans
 /// --check` and by `clean`'s hold of a directory that holds it, though no
-/// other excluded directory settled anything before it. (v0.3.0's fixture,
-/// whose excluded container holds no bytes of its own, has no `used_bytes`
-/// and cannot be marked 3.0.)
+/// other excluded directory settled anything before it. An excluded
+/// directory whose own size is 0 counts alike either way, and passes: the
+/// container of the 3.0 fixture (`tests/fixtures/index/v3.0.sql`).
 #[test]
 fn p5_core_18_a_3_0_file_whose_excluded_directory_holds_totals_is_index_corrupt() {
     let env = TestEnv::new();
@@ -283,6 +283,14 @@ fn p5_core_18_a_3_0_file_whose_excluded_directory_holds_totals_is_index_corrupt(
         held(&now),
         Err(format!("0: {}", counts_its_own_in_2_2(5, 64)))
     );
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/index/v3.0.sql");
+    let copy = env.tmp_dir().join("v3.0.db");
+    Connection::open(&copy)
+        .unwrap()
+        .execute_batch(&std::fs::read_to_string(fixture).unwrap())
+        .unwrap();
+    assert_eq!(excluded_rows(&copy), [(4, [0, 0], [0; 3])]);
+    assert_eq!((checked(&copy), held(&copy)), (Ok(()), Ok(())));
 }
 
 /// The same rows in a file marked 2.2, 2.1 or 2.0, as v0.4.0 and the
