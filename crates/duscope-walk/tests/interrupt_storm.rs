@@ -1,14 +1,16 @@
 //! P5-WALK-15: SIGINT over and over, at the threads that arm and stand down
-//! walks, often while one of them holds the lock of the walks armed: no
-//! thread stalls, since the handler only records the Ctrl-C and writes a
-//! byte, and the watcher then still takes a Ctrl-C to the walk armed. On
-//! Linux each signal names an arming thread, whose kernel then has that
-//! thread take it; on macOS it names the process, and the kernel gives it to
-//! a thread not already in the handler. The storm runs in a copy of this
-//! binary, which the test ends if it has not finished in a minute: were a
-//! thread to wait in the handler for a lock, every thread of that process
-//! would end up waiting there, none left to fail the test. In a binary of
-//! its own, since the copy installs a process-wide handler.
+//! walks, often while one of them holds the lock of the walks armed: no thread
+//! stalls, since the handler only records the Ctrl-C and writes a byte, and the
+//! watcher then still takes a Ctrl-C to the walk armed. Every signal is for the
+//! whole process, on both systems: on Linux the storm gives kill(2) the arming
+//! threads' ids, but kill given a thread's id signals that thread's process
+//! (only tgkill(2) names a thread), as the pid does on macOS; either kernel
+//! gives each signal to a thread of its choice not already in the handler,
+//! often an arming one. The storm runs in a copy of this binary, which the test
+//! ends if it has not finished in a minute: were a thread to wait in the
+//! handler for a lock, every thread of that process would end up waiting there,
+//! none left to fail the test. In a binary of its own, since the copy installs
+//! a process-wide handler.
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
@@ -31,8 +33,8 @@ fn counted() {
     CALLS.fetch_add(1, Ordering::SeqCst);
 }
 
-/// The calling thread's id, which Linux's kill(2) takes; `None` where there
-/// is no `/proc`.
+/// The calling thread's id, `None` where there is no `/proc`. Linux's kill(2)
+/// takes it, but signals the thread's process with it, not the thread.
 fn thread_id() -> Option<String> {
     let link = fs::read_link("/proc/thread-self").ok()?;
     Some(link.file_name()?.to_str()?.to_owned())
