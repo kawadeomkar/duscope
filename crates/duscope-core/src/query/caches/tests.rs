@@ -1629,21 +1629,27 @@ fn zigzag_caches(caches: usize) -> Vec<String> {
 /// depth of a chain of 400 directories, ranked in zigzag order (the
 /// deepest, the shallowest, the second deepest, …), with every size apart,
 /// with each size shared by two projects far apart, and with eleven caches
-/// of one size in each project, of which `--by-project` lists ten,
-/// `--limit 100` and with no limit, spell the paths they list in the order
-/// of the scan, not of the ranking, and order a project's caches from its
-/// directory down: beyond what they read with nothing to list, they read at
-/// most a name and an entry for each directory on the paths listed (twice
-/// for `caches`, which orders the rows of a key by paths of its own, and
-/// builds its rows' afterwards) and a few for each cache ranked. Each path
-/// spelled from the one listed before it would climb about half the chain:
-/// 80,000 names and entries and more with no limit; and a project's caches
-/// ordered from the root would climb the chain to the project once for
-/// each project, 20,000 with 100 projects listed and 80,000 with no limit.
+/// of one size in each project, of which `--by-project` lists ten (and
+/// these under `--loose` too), `--limit 100` and with no limit, spell the
+/// paths they list in the order of the scan, not of the ranking, and order
+/// a project's caches from its directory down: beyond what they read with
+/// nothing to list, they read at most a name and an entry for each
+/// directory on the paths listed (twice for `caches`, which orders the rows
+/// of a key by paths of its own, and builds its rows' afterwards) and a few
+/// for each cache ranked. Each path spelled from the one listed before it
+/// would climb about half the chain: 80,000 names and entries and more with
+/// no limit; and a project's caches ordered from the root would climb the
+/// chain to the project once for each project, 20,000 with 100 projects
+/// listed and 80,000 with no limit.
 #[test]
 fn p5_sec_19_caches_spell_the_paths_they_list_in_the_scans_order() {
     let vendored = Caches::vendored();
-    for (pairs, each) in [(false, 1), (true, 1), (false, 11)] {
+    for (pairs, each, loose) in [
+        (false, 1, false),
+        (true, 1, false),
+        (false, 11, false),
+        (false, 11, true),
+    ] {
         let (tree, depths) = zigzag_spine(pairs, each);
         let (arena, rollup) = scan(&tree);
         let view = ArenaView::new(&arena, &rollup, PathBuf::from(CHAIN_ROOT));
@@ -1654,10 +1660,11 @@ fn p5_sec_19_caches_spell_the_paths_they_list_in_the_scans_order() {
         // below the project's.
         let shown = each.min(super::PROJECT_CACHES);
         let steps = below.first().map_or(0, |c| c.split('/').count());
-        let shape = format!("pairs={pairs} caches={each}");
+        let shape = format!("pairs={pairs} caches={each} loose={loose}");
         for limit in [Some(100), None] {
             let q = |limit| CachesQuery {
                 limit,
+                loose,
                 ..query(&vendored, &nothing_above)
             };
             let listed = limit.unwrap_or(ZIGZAG);
