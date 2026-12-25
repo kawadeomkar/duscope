@@ -544,7 +544,7 @@ impl Walk<'_, '_, '_> {
         let room = usize::try_from(width / cell_w)
             .unwrap_or(0)
             .saturating_sub(3);
-        let mut lines = vec![truncate(&shown(name), room, Glyphs::Unicode)];
+        let mut lines = vec![shown(&truncate(name, room, Glyphs::Unicode))];
         if let Some(size) = size
             && width >= 8 * cell_w
             && height >= 2 * cell_h
@@ -602,7 +602,7 @@ fn under(canvas: &mut dyn Canvas, opts: &PictureOpts<'_>, metrics: Metrics) -> i
     canvas.text(
         cell_w,
         baseline + cell_h,
-        &truncate(&shown(&opts.summary), room, Glyphs::Unicode),
+        &shown(&truncate(&opts.summary, room, Glyphs::Unicode)),
         text,
     )
 }

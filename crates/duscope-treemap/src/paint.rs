@@ -52,7 +52,7 @@ use duscope_core::rules::{Class, Classes};
 
 use crate::cells::{Cell, CellBuffer, Color, lay_out};
 use crate::packs::Pack;
-use crate::width::{columns, glyphs};
+use crate::width::columns;
 use crate::{Algorithm, Rect, layout};
 
 /// What colours the tiles.
@@ -1106,13 +1106,14 @@ pub fn compact(bytes: u64) -> String {
     format!("{whole}{}", UNITS[unit])
 }
 
-/// `text` cut to `room` columns, the last one `…` (`~` in ASCII) when
-/// cut.
+/// `text` cut to `room` columns as it is drawn, the last one `…` (`~` in
+/// ASCII) when cut. What it returns is still the text's own characters, cut
+/// between two of them, never inside the escape one is drawn as: whatever
+/// draws it shows each escape once.
 #[must_use]
 pub fn truncate(text: &str, room: usize, style: Glyphs) -> String {
     let ascii = style == Glyphs::Ascii;
-    let glyphs = glyphs(text, ascii);
-    if glyphs.iter().map(|g| g.columns()).sum::<usize>() <= room {
+    if columns(text, ascii) <= room {
         return text.to_owned();
     }
     if room == 0 {
@@ -1120,13 +1121,14 @@ pub fn truncate(text: &str, room: usize, style: Glyphs) -> String {
     }
     let mut cut = String::new();
     let mut used = 0;
-    for glyph in glyphs {
-        if used + glyph.columns() > room - 1 {
+    for c in text.chars() {
+        // A combining mark takes none: it rides on the character before.
+        let width = columns(c.encode_utf8(&mut [0; 4]), ascii);
+        if used + width > room - 1 {
             break;
         }
-        used += glyph.columns();
-        cut.push(glyph.ch);
-        cut.extend(glyph.marks.iter().filter(|&&m| m != '\0'));
+        used += width;
+        cut.push(c);
     }
     cut.push(if ascii { '~' } else { '…' });
     cut

@@ -28,7 +28,7 @@ use duscope_core::envelope::{
 use serde::Serialize;
 
 use super::Format;
-use super::table::printable;
+use super::table::{printable, quoted};
 use crate::verbs::{Exit, Failure};
 
 /// The environment the decisions read, captured once.
@@ -91,7 +91,8 @@ pub fn decide(
     if let Some(name) = &env.duscope_format {
         return Format::from_name(name).ok_or_else(|| {
             format!(
-                "DUSCOPE_FORMAT={name:?} is not a format: use json, plain, table, treemap or ndjson"
+                "DUSCOPE_FORMAT={} is not a format: use json, plain, table, treemap or ndjson",
+                quoted(name)
             )
         });
     }

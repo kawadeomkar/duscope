@@ -49,6 +49,15 @@ pub fn grid(columns: &[&str], cells: &[Vec<String>], color: bool) -> String {
     out
 }
 
+/// `value`, a value a message names, between double quotes, as it is: the
+/// line that shows the message to people shows it by [`printable`]'s rule
+/// (`"a\x1bb"`), as it shows every other text, once; JSON carries it as
+/// data. Rust's debug quoting (`{:?}`) would show it in a second notation
+/// (`\u{1b}`), its backslashes doubled again.
+pub fn quoted(value: &str) -> String {
+    format!("\"{value}\"")
+}
+
 /// `text` as people are shown it: each character [`escaped`] names as its
 /// escape, `\x` and its code point in hex (`\x1b`, `\x9b`, `\x202e`), so a
 /// file name can neither move the cursor nor change colours, nor reorder,
