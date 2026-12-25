@@ -5,8 +5,9 @@
 //! in the limit. An `out` that is a symbolic link is refused, and `out` is
 //! given 0700 only when it is this user's own directory. Each file is made
 //! through `out` opened once, from `/` without following a link, so an
-//! `out` swapped for a link meanwhile never gets one. `scans --prune`
-//! removes such files after a week.
+//! `out` swapped for a link meanwhile never gets one. A file from the
+//! command line stays until `scans --prune`, which removes those over a
+//! week old, as `--max-chars`' help says.
 //!
 //! A verb an MCP tool runs spills sooner, and names its file `mcp-` before
 //! the verb: its envelope, and its stub whole, must leave the tool's result

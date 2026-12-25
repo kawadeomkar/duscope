@@ -100,7 +100,7 @@ pub fn run(args: &RescanArgs, index_dir: Option<&Path>, output: &Output) -> Resu
         top_envelope(fresh, &walk, None, "rescan", false, true, None, output)?;
     saved_as(&mut envelope, id.to_string());
     let file = index_path(&dir, &id);
-    envelope.next = next::list(&envelope, Some(&file), None);
+    envelope.next = next::list(&envelope, Some(&file));
     let how = how(read_again, envelope.scan.dir_count, took, fallback);
     let footer = format!(
         "{footer}{how} · rescan of saved scan {}",

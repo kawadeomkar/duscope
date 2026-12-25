@@ -16,7 +16,7 @@ Verbs:
   summary      A scan's totals: per volume, as du counts them, and what it left unfound
   diff         What changed between two saved scans of one tree
   explain      Facts about one path: links, clones, what deleting it frees, caches, git
-  clean        Move paths to the Trash: a plan first, and nothing moves without --yes
+  clean        Move paths to the Trash: a plan first; nothing moves until --yes or a typed yes
   query        One read-only SQL statement over a saved scan's tables
   view         The treemap in the interactive viewer, on a saved scan or a new one
   schema       The index's tables and columns, and each verb's envelope schema
@@ -214,9 +214,13 @@ Output:
 
       --fields <FIELDS>
           The fields of each row, comma-separated, in that order (help lists them)
+          
+          For a verb that lists rows, under --json, ndjson and --plain (tables keep their columns); the verbs that answer one object or text refuse it
 
       --detail
           Every field of each row
+          
+          As --fields: for a verb that lists rows, under --json, ndjson and --plain
 
   -o, --output <FILE>
           Write the output to FILE, with no --limit cap and no --max-chars
@@ -224,7 +228,9 @@ Output:
       --max-chars <N>
           Put a JSON envelope over N characters in a file; print its first rows
           
-          Kept a week in the index directory's out/; default 24000, 0 never
+          The file goes in the index directory's out/, and stays there until scans --prune, which removes those over a week old
+          
+          Default 24000; 0 never
 
       --config <FILE>
           The configuration file, or none for the built-in defaults

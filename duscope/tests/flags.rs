@@ -1,0 +1,479 @@
+//! P5-CLI-09: each verb takes the flags it acts on. A verb that prints text
+//! of its own refuses the output flags; `--fields` and `--detail` belong to
+//! the verbs that list rows, `--cursor` to those that page; a former flag's
+//! name works with a warning; a mistyped verb is a usage error; and the next
+//! page's hint never keeps `-o`.
+
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+
+use duscope_testkit::TestEnv;
+use serde_json::Value;
+
+fn run(env: &TestEnv, args: &[&str]) -> Output {
+    env.cmd().args(args).stdin(Stdio::null()).output().unwrap()
+}
+
+fn stdout(out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "{e}: {}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    })
+}
+
+/// The error of a command that exits 2, as its envelope says it.
+fn refused(env: &TestEnv, args: &[&str]) -> Value {
+    let out = run(env, args);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    stdout(&out)["error"].clone()
+}
+
+/// A tree of three directories of one file each, under the temporary
+/// directory: its path.
+fn small_tree(env: &TestEnv) -> PathBuf {
+    let root = env.tmp_dir().canonicalize().unwrap().join("t");
+    for (dir, size) in [("a", 3000), ("b", 2000), ("c", 1000)] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("f"), vec![b'x'; size]).unwrap();
+    }
+    root
+}
+
+fn text(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+#[test]
+fn p5_cli_09_a_verb_of_text_of_its_own_refuses_the_output_flags() {
+    let env = TestEnv::new();
+    let roots = env.tmp_dir().canonicalize().unwrap();
+    let file = roots.join("written");
+    let verbs: [(&[&str], &str); 4] = [
+        (&["agent"], "agent prints the briefing as Markdown"),
+        (&["man"], "man prints the manual page in roff"),
+        (
+            &["completions", "bash"],
+            "completions prints a shell's completion script",
+        ),
+        (
+            &["mcp", "--roots", text(&roots)],
+            "mcp speaks MCP on stdin and stdout",
+        ),
+    ];
+    let flags: [&[&str]; 9] = [
+        &["--json"],
+        &["--plain"],
+        &["--format", "plain"],
+        &["-o", text(&file)],
+        &["--max-chars", "100"],
+        &["--fields", "path"],
+        &["--detail"],
+        &["--header"],
+        &["-0"],
+    ];
+    for (verb, does) in verbs {
+        for flag in flags {
+            if verb[0] == "mcp" && flag[0] == "--max-chars" {
+                continue;
+            }
+            let args = [verb, flag].concat();
+            let out = run(&env, &args);
+            assert_eq!(out.status.code(), Some(2), "{args:?}");
+            let message = format!("{does}, and takes no {}", flag[0]);
+            let hint = format!("Run duscope {} without {}", verb[0], flag[0]);
+            if flag[0] == "--json" && verb[0] != "mcp" {
+                let error = stdout(&out)["error"].clone();
+                assert_eq!(error["code"], "usage", "{args:?}");
+                assert_eq!(error["message"], message.as_str(), "{args:?}");
+                assert_eq!(error["hint"], hint.as_str(), "{args:?}");
+            } else {
+                // Not a byte on stdout; the refusal on stderr.
+                assert!(out.stdout.is_empty(), "{args:?}");
+                let said = String::from_utf8_lossy(&out.stderr);
+                assert!(said.contains(&message), "{args:?}: {said}");
+                assert!(said.contains(&hint), "{args:?}: {said}");
+            }
+            assert!(!file.exists(), "{args:?} wrote {}", file.display());
+        }
+    }
+    // agent --skill takes --json, for its failures, and refuses the rest.
+    let project = roots.join("project");
+    fs::create_dir(&project).unwrap();
+    let skill = ["agent", "--skill", "--force", "--dir", text(&project)];
+    let out = run(&env, &[&skill[..], &["-o", text(&file)]].concat());
+    assert_eq!(out.status.code(), Some(2));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("agent --skill lists the files it writes, and takes no -o"),
+        "{said}"
+    );
+    assert!(
+        said.contains("Run duscope agent --skill without -o"),
+        "{said}"
+    );
+    assert!(!project.join(".agents").exists());
+    for json in [&["--json"][..], &["--format", "json"]] {
+        let out = run(&env, &[&skill[..], json].concat());
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(project.join(".agents/skills/duscope/SKILL.md").is_file());
+    // mcp caps its results with --max-chars.
+    let out = run(
+        &env,
+        &["mcp", "--roots", text(&roots), "--max-chars", "4000"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Each says so in its help.
+    for verb in ["agent", "man", "completions"] {
+        let out = run(&env, &[verb, "--help"]);
+        let help = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            help.contains("It prints text of its own, to stdout: --json, --plain, --format, -o,"),
+            "{verb}: {help}"
+        );
+    }
+}
+
+#[test]
+fn p5_cli_09_fields_belong_to_the_verbs_that_list_rows() {
+    let env = TestEnv::new();
+    let root = small_tree(&env);
+    for (args, verb, flag) in [
+        (
+            &["explain", text(&root), "--fields", "path", "--json"][..],
+            "explain PATH",
+            "--fields",
+        ),
+        (
+            &["explain", text(&root), "--fields", "help", "--json"],
+            "explain PATH",
+            "--fields",
+        ),
+        (
+            &["summary", text(&root), "--detail", "--json"],
+            "summary",
+            "--detail",
+        ),
+        (
+            &["schema", "--fields", "help", "--json"],
+            "schema",
+            "--fields",
+        ),
+        (
+            &["clean", text(&root), "--fields", "path", "--json"],
+            "clean",
+            "--fields",
+        ),
+    ] {
+        let error = refused(&env, args);
+        assert_eq!(error["code"], "usage", "{args:?}");
+        assert_eq!(
+            error["message"],
+            format!("{verb} lists no rows, whose fields {flag} would choose").as_str(),
+            "{args:?}"
+        );
+    }
+    // Nothing was scanned, saved or moved.
+    assert!(!env.index_dir().join("scans").exists());
+    assert!(root.join("a").join("f").exists());
+    // A verb's fields, in the envelope's shape.
+    let out = run(&env, &["diff", "a", "b", "--fields", "help", "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let listed = stdout(&out);
+    assert_eq!(listed["ok"], true);
+    assert_eq!(listed["command"], "diff");
+    assert_eq!(listed["tool"]["name"], "duscope");
+    assert_eq!(listed["warnings"], serde_json::json!([]));
+    assert_eq!(listed["next"], serde_json::json!([]));
+    let fields: Vec<&str> = listed["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().unwrap())
+        .collect();
+    assert!(fields.contains(&"delta_bytes"), "{fields:?}");
+    // Outside --json, one name a line.
+    let out = run(&env, &["top", "--fields", "help"]);
+    assert!(out.status.success());
+    let names = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(names.lines().next(), Some("path"), "{names}");
+    // The help says which verbs take them.
+    let out = run(&env, &["top", "--help"]);
+    let help = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        help.contains("the verbs that answer one object or text refuse it"),
+        "{help}"
+    );
+}
+
+#[test]
+fn p5_cli_09_a_verb_that_does_not_page_takes_no_cursor() {
+    let env = TestEnv::new();
+    let root = small_tree(&env);
+    for (args, verb) in [
+        (
+            &["tree", text(&root), "--cursor", "x", "--json"][..],
+            "tree",
+        ),
+        (&["by-type", text(&root), "--cursor=x", "--json"], "by-type"),
+        (
+            &["summary", text(&root), "--cursor", "x", "--json"],
+            "summary",
+        ),
+        (&["scan", text(&root), "--cursor", "x", "--json"], "scan"),
+        (&[text(&root), "--cursor", "x", "--json"], "scan"),
+        (&["--cursor", "x", "--json"], "scan"),
+    ] {
+        let error = refused(&env, args);
+        assert_eq!(error["code"], "invalid_cursor", "{args:?}");
+        assert_eq!(
+            error["message"],
+            format!("{verb} does not page: --cursor pages top, stale and caches").as_str(),
+            "{args:?}"
+        );
+    }
+    let error = refused(
+        &env,
+        &[
+            "caches",
+            text(&root),
+            "--by-project",
+            "--cursor",
+            "x",
+            "--json",
+        ],
+    );
+    assert_eq!(error["code"], "invalid_cursor");
+    assert!(!env.index_dir().join("scans").exists());
+    for (verb, pages) in [
+        ("top", true),
+        ("stale", true),
+        ("caches", true),
+        ("tree", false),
+    ] {
+        let help = String::from_utf8(run(&env, &[verb, "--help"]).stdout).unwrap();
+        assert_eq!(help.contains("--cursor"), pages, "{verb}: {help}");
+    }
+}
+
+#[test]
+fn p5_cli_09_a_former_flag_s_name_works_with_a_warning() {
+    let env = TestEnv::new();
+    let root = small_tree(&env);
+    let codes = |answer: &Value| -> Vec<String> {
+        answer["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["code"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let former = run(&env, &["explain", text(&root), "--clones", "--json"]);
+    let former = stdout(&former);
+    assert_eq!(former["ok"], true, "{former}");
+    assert!(
+        codes(&former).contains(&"deprecated_flag".to_owned()),
+        "{former}"
+    );
+    let warning = former["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["code"] == "deprecated_flag")
+        .unwrap();
+    assert_eq!(
+        warning["hint"],
+        "Run duscope explain with --extents in place of --clones"
+    );
+    let named = stdout(&run(&env, &["explain", text(&root), "--extents", "--json"]));
+    assert_eq!(named["ok"], true, "{named}");
+    assert!(
+        !codes(&named).contains(&"deprecated_flag".to_owned()),
+        "{named}"
+    );
+    let help = String::from_utf8(run(&env, &["explain", "--help"]).stdout).unwrap();
+    assert!(help.contains("--extents"), "{help}");
+    // mcp's --log-level: a warning on stderr, before the server starts.
+    let roots = env.tmp_dir().canonicalize().unwrap();
+    let out = run(
+        &env,
+        &["mcp", "--roots", text(&roots), "--log-level", "warn"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stdout.is_empty());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("warning: mcp --log-level is deprecated"),
+        "{said}"
+    );
+    assert!(said.contains("hint: Run duscope mcp with -q"), "{said}");
+    let out = run(
+        &env,
+        &["mcp", "--roots", text(&roots), "--log-level", "warn", "-q"],
+    );
+    assert!(out.status.success());
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("deprecated"));
+    let help = String::from_utf8(run(&env, &["mcp", "--help"]).stdout).unwrap();
+    assert!(!help.contains("--log-level"), "{help}");
+    assert!(help.contains("-q errors alone,"), "{help}");
+    assert!(
+        help.contains("-v what the server does, --debug every message"),
+        "{help}"
+    );
+}
+
+#[test]
+fn p5_cli_09_a_mistyped_verb_is_a_usage_error() {
+    let env = TestEnv::new();
+    let error = refused(&env, &["tpo", "--json"]);
+    assert_eq!(error["code"], "usage");
+    assert_eq!(error["message"], "tpo is neither a verb nor a path");
+    assert_eq!(error["hint"], "Run duscope top");
+    // A path that says it is one is looked for as one.
+    let out = run(&env, &["./tpo", "--json"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(stdout(&out)["error"]["code"], "scan_not_found");
+    let out = run(&env, &["quarterly", "--json"]);
+    assert_eq!(out.status.code(), Some(3));
+    // A directory of that name is scanned.
+    fs::create_dir(env.work_dir().join("tpo")).unwrap();
+    let out = run(&env, &["tpo", "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn p5_cli_09_no_scan_says_which_saved_scans_it_takes() {
+    let env = TestEnv::new();
+    let root = small_tree(&env);
+    let out = run(&env, &["top", text(&root), "--no-scan", "--json"]);
+    assert_eq!(out.status.code(), Some(3));
+    let error = stdout(&out)["error"].clone();
+    assert_eq!(error["code"], "scan_not_found");
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.contains("taken with this command's scan options"),
+        "{message}"
+    );
+    assert_eq!(
+        error["hint"],
+        format!(
+            "Run duscope scans {} to list its saved scans and name one with --scan, or drop --no-scan",
+            root.display()
+        )
+        .as_str()
+    );
+}
+
+#[test]
+fn p5_cli_09_the_next_page_s_hint_leaves_out_the_output_file() {
+    let env = TestEnv::new();
+    let root = small_tree(&env);
+    let file = env.tmp_dir().canonicalize().unwrap().join("page.json");
+    for spelled in [
+        vec!["-qo".to_owned(), text(&file).to_owned()],
+        vec![format!("--output={}", file.display())],
+        vec![format!("-o{}", file.display())],
+    ] {
+        let mut args = vec!["top", text(&root), "--limit", "1", "--json"];
+        args.extend(spelled.iter().map(String::as_str));
+        let out = run(&env, &args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let page: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert!(page["next_cursor"].is_string(), "{page}");
+        let next: Vec<&str> = page["next"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n.as_str().unwrap())
+            .collect();
+        let hint = next
+            .iter()
+            .find(|n| n.contains("--cursor"))
+            .unwrap_or_else(|| panic!("{next:?}"));
+        assert!(hint.starts_with(&format!("duscope top {} --limit 1 --json", root.display())));
+        assert!(
+            !hint.contains(" -o") && !hint.contains("--output"),
+            "{hint}"
+        );
+        assert!(!hint.contains("page.json"), "{hint}");
+        fs::remove_file(&file).unwrap();
+    }
+}
+
+#[test]
+fn p5_cli_09_a_suggested_command_pastes_with_a_quote_in_its_path() {
+    let env = TestEnv::new();
+    let root = env.tmp_dir().canonicalize().unwrap().join("it's a 'tree'");
+    for (dir, size) in [("a", 3000), ("b", 2000), ("c", 1000)] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("f"), vec![b'x'; size]).unwrap();
+    }
+    let first = stdout(&run(&env, &["top", text(&root), "--limit", "1", "--json"]));
+    let hint = first["next"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|n| n.contains("--cursor"))
+        .unwrap_or_else(|| panic!("{first}"))
+        .to_owned();
+    // A single quote is quoted without a backslash, which a display that
+    // escapes backslashes would double.
+    assert!(!hint.contains('\\'), "{hint}");
+    assert!(hint.contains(r#"'"'"'"#), "{hint}");
+    // Run as a shell reads it, the hint reaches the same tree.
+    let bin = duscope_testkit::duscope_bin();
+    let path = format!(
+        "{}:{}",
+        bin.parent().unwrap().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = env
+        .command("sh")
+        .arg("-c")
+        .arg(&hint)
+        .env("PATH", path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let second = stdout(&out);
+    assert_eq!(second["ok"], true, "{second}");
+    assert_eq!(second["query"]["path"], first["query"]["path"]);
+    assert_eq!(second["query"]["path"], text(&root));
+    assert_ne!(second["entries"], first["entries"]);
+}

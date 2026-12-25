@@ -2,12 +2,13 @@
 //! it (or `--scan`), else from a fresh `stat`; and with `--errors`, what a
 //! saved scan could not read.
 
+use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use duscope_core::envelope::{
     Envelope, Explain, ObjectEnvelope, ObjectQuery, QueryBlock, SCHEMA_VERSION, ScanBlock,
-    ScanErrorEntry, Tool, path_fields,
+    ScanErrorEntry, Tool, Warning, path_fields,
 };
 use duscope_core::handle::{Handle, HandlePayload, Key, LIFETIME_NS};
 use duscope_core::index::Index;
@@ -72,13 +73,14 @@ pub fn run(args: &ExplainArgs, index_dir: Option<&Path>, output: &Output) -> Res
     let resolved = lookup.resolve(&selector, Some(&path))?;
     let (scan, file, mut result, warnings) = if let Some(r) = resolved {
         let mut facts = explain(&r.index, r.base, &q).map_err(core_failure)?;
-        if args.clones {
+        if args.extents {
             shared_extents(Some(&r.index), r.base, &path, &mut facts).map_err(core_failure)?;
         }
         let warnings = r
             .stale
             .then(|| stale_index(&r.index, &lookup.max_age))
             .into_iter()
+            .chain(clones_named(&crate::command_line()))
             .collect();
         let size = if r.index.meta().size_kind == "apparent" {
             SizeKind::Apparent
@@ -96,10 +98,11 @@ pub fn run(args: &ExplainArgs, index_dir: Option<&Path>, output: &Output) -> Res
         )
     } else {
         let mut facts = live.unindexed(&path, &q)?;
-        if args.clones {
+        if args.extents {
             shared_extents(None, 0, &path, &mut facts).map_err(core_failure)?;
         }
-        (None, None, facts, Vec::new())
+        let warnings = clones_named(&crate::command_line()).into_iter().collect();
+        (None, None, facts, warnings)
     };
     let found = live.found(&path)?;
     result.handle = handle(
@@ -127,6 +130,25 @@ pub fn run(args: &ExplainArgs, index_dir: Option<&Path>, output: &Output) -> Res
     };
     let lines = people(&envelope.result, output);
     output.object(&envelope, &plain(&envelope.result), &lines)
+}
+
+/// `deprecated_flag` where the command line `ran` names `--extents` by its
+/// former name, `--clones`, which works until the next minor release
+/// removes it. explain has no other `--clones`, and no flag of its takes a
+/// value that starts with a dash, so the word before any `--` is the flag.
+fn clones_named(ran: &[OsString]) -> Option<Warning> {
+    ran.iter()
+        .skip(1)
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--clones")
+        .then(|| Warning {
+            code: "deprecated_flag",
+            message: "explain --clones is deprecated, and the next minor release removes it: \
+                      --extents is its name"
+                .to_owned(),
+            count: None,
+            hint: Some("Run duscope explain with --extents in place of --clones".to_owned()),
+        })
 }
 
 /// How `explain` reads the entry at its path.
@@ -299,7 +321,7 @@ fn people(e: &Explain, output: &Output) -> Vec<(String, String)> {
         lines.push(("links outside".to_owned(), thousands(outside)));
     }
     if e.is_clone == Some(true) || e.clone_members_outside.is_some_and(|n| n > 0) {
-        // An extent map (`--clones` on btrfs, XFS) says that extents are
+        // An extent map (`--extents` on btrfs, XFS) says that extents are
         // shared, not with whom.
         let clones = match (e.clone_group_size, e.clone_members_outside) {
             (None, None) => "shares extents with other files or snapshots".to_owned(),
