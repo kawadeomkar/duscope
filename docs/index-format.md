@@ -142,9 +142,10 @@ disks.
 | `fsevents_uuid` | TEXT | yes | macOS: the UUID of the volume's FSEvents database, upper-case and hyphenated, for incremental rescans; NULL on Linux, for a volume the scan did not enter, and where macOS keeps no history of the volume (logging turned off with `.fseventsd/no_log`, a disk image attached with `-nobrowse`) |
 | `fsevents_event_id` | INTEGER | yes | macOS: the system's latest FSEvents event id, read before the scan read anything, so every later change has a larger id; NULL where `fsevents_uuid` is |
 | `os_build` | TEXT | yes | macOS: the build of the system the event id was read under (`kern.osversion`), since an upgrade can discard the history; NULL where `fsevents_uuid` is |
-| `total_bytes` | INTEGER | yes | the volume's size when the scan met it |
-| `free_bytes` | INTEGER | yes | the bytes free on it for an unprivileged user |
+| `total_bytes` | INTEGER | yes | the volume's size when the scan met it; on macOS, the size of its APFS container, which each volume of the container reports, as the scan read it when it first met one of them |
+| `free_bytes` | INTEGER | yes | the bytes free on it for an unprivileged user, read as `total_bytes` is |
 | `options` | TEXT | yes | its mount options, comma-separated (`rw,noatime`), which tell whether access times are kept |
+| `used_bytes` | INTEGER | yes | the bytes its filesystem counts as used, read as `total_bytes` is: its blocks less all its free blocks (`f_blocks − f_bfree`, `df`'s used column), so that the blocks held back for root (ext4's 5 % by default) count free, where `free_bytes` leaves them out; on macOS, for an APFS volume, its container's, the container's size less its free space; NULL in a file written before 2.2 (see [2.2](#22)) |
 
 ### `dirs`
 
@@ -373,7 +374,7 @@ stays 0; bits 7 to 11, 13 and 14 are set on directories only, and bit 12 on file
 | `size_kind` | TEXT | the size output shows by default, `allocated` or `apparent`; both are stored |
 | `volume_total` | INTEGER | the size of the root's volume |
 | `volume_free` | INTEGER | the bytes free on it for an unprivileged user |
-| `unaccounted_bytes` | INTEGER | for a root that is a mount point, the volume's used bytes the scan did not find; NULL for any other root |
+| `unaccounted_bytes` | INTEGER | for a root that is a mount point, the volume's used bytes (its `used_bytes`) the scan did not find on it and on the volumes it shares them with (on macOS, the other volumes of its APFS container); NULL for any other root |
 | `error_count` | INTEGER | directories and entries the scan could not read |
 | `vanished_count` | INTEGER | entries that disappeared during the scan |
 | `excluded_count` | INTEGER | files left out and directories not entered because an exclude or cache rule matched them, or `--skip-containers` left them out |
@@ -494,7 +495,9 @@ duscope opens every index file the same way, trusted or not ([SECURITY.md](../SE
   one where the budget was cut, say what the file claims and what it holds.
 - **The shape.** Each table of this document that a file has must have the
   columns listed for it, of the type and nullability listed, none with a
-  default and none generated, and the primary key the writer declares
+  default and none generated, but for a column a minor added after 2.0, which
+  a file written before it may lack and is read as NULL (`scan_volumes`'
+  `used_bytes`, 2.2), and the primary key the writer declares
   (`schema.sql`): `id` is the `INTEGER PRIMARY KEY`, the rowid, of `dirs`,
   `files` and `shared_members`. A column a file adds must be plain and
   nullable: without a default, not generated, in no key. duscope takes each
@@ -598,12 +601,28 @@ an exclude pattern ending in `/`, and `full_read_started_at`,
 `option_files` and `path_ctimes`, what the next incremental rescan checks
 the scan against.
 
+`scan_volumes` has a column more, `used_bytes`: what each volume's
+filesystem counts as used, its blocks held back for root counted free. A
+2.2 file's `unaccounted_bytes` is those bytes the scan did not find, as the
+key says. A 2.0 or 2.1 file holds none, and its `unaccounted_bytes` counts
+the volume's size less its free space as used: on Linux, the blocks held
+back for root among the bytes not found (5 % of an ext4 volume by
+default). On macOS, a 2.2 file gives the volumes of one APFS container the
+container's size, free space and used bytes as the scan first read them;
+in a 2.0 or 2.1 file each was read when the scan met it, and where they
+differ `unaccounted_bytes` counts the bytes found on the later ones (the
+Data volume of a scan of `/`) as not found. duscope reads a file without
+the column as one whose used bytes are unknown: a volume's size less its
+free space stands for them.
+
 A reader of 2.0 or 2.1 opens a 2.2 file and reads its totals as stored:
 each excluded directory's own size is left out of them. The four keys are
 options it does not know, so v0.4.0's `scan --reuse` and list verbs take a
-scan that holds one for a scan of other options. Builds of `main` before
-2.2 may have written the keys in files marked 2.1, where duscope reads them
-as in a 2.2 file.
+scan that holds one for a scan of other options. It ignores `used_bytes`,
+so its `summary` of a 2.2 file counts the blocks held back for root as
+used and not found, where the stored `unaccounted_bytes` does not. Builds
+of `main` before 2.2 may have written the keys in files marked 2.1, where
+duscope reads them as in a 2.2 file, and 2.2 files without `used_bytes`.
 
 ### 2.1
 
