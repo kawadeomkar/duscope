@@ -405,12 +405,11 @@ through masks of the bits it knows. A minor version only adds plain nullable
 columns (without a default, not generated, in no key), tables, keys or flag
 bits, and each addition takes one; adding or dropping a
 secondary index changes no version. A change to what an existing column means
-is a new major version, but for 2.2's: it changed what an excluded
-directory's totals count, which duscope prices alike either way, and its
-minor tells the two apart ([2.2](#22)). A reader refuses a file of any other
-major, older or newer, and an `index_version` that is not `major.minor`,
-before it reads the other tables: `index_version_mismatch`, exit 5, with a
-hint to scan again.
+is a new major version (2.2, which only builds of `main` wrote, changed
+what an excluded directory's totals count as a minor; [2.2](#22)). A reader
+refuses a file of any other major, older or newer, and an `index_version`
+that is not `major.minor`, before it reads the other tables:
+`index_version_mismatch`, exit 5, with a hint to scan again.
 
 A reader relies on no secondary index. duscope names `files_allocated`
 (`INDEXED BY`, for `top --files`, `stale` and `by-type`'s examples) only when
@@ -555,18 +554,11 @@ duscope opens every index file the same way, trusted or not ([SECURITY.md](../SE
   from the scan to that directory's rows, and those rows to the same rules.
   A directory the excludes kept the
   scan out of counts nothing in those totals ([Excluded
-  directories](#accounting)): in a file of `index_version` 2.2 or later,
-  which records it, one that counts its own size is refused, from the
-  first such row. A 2.0 or 2.1 file does not say which it holds (a release
-  that writes one counts its own size, and builds of `main` before 2.2 may
-  have counted nothing), so each check holds the rows it reads of such a
-  file to one of the two throughout: the first such directory whose totals
-  differ under the two settles which, by what it stores, and one that
-  counts the other way is refused. Either prices a plan alike. The rule is
-  the one the file's `index_version` names, a row like any other: a 2.2
-  file whose excluded directory was edited to count its own size is
-  refused, but one whose `index_version` was edited to 2.1 as well is held
-  as a 2.1 file, and prices a plan alike.
+  directories](#accounting)), as every file duscope opens records
+  (`index_version` 2.2 and later): one that counts its own size is
+  refused, from the first such row. A 2.0 or 2.1 file, which may count it
+  either way, is of another major and refused before a row of it is read
+  ([Compatibility](#compatibility)), its `index_version` edited or not.
 
 A scan whose `started_at` or `finished_at` lies more than an hour after now
 is never taken as the latest scan of a path, and `scans --prune` removes it.
