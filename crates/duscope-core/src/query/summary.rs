@@ -242,9 +242,9 @@ pub struct VolumeUse<'a> {
     /// Its free space, what an unprivileged user can still write.
     pub free: Option<u64>,
     /// What its filesystem counts as used, the blocks held back for root
-    /// counted free (`f_blocks − f_bfree`); `None` where the scan did not
-    /// record it (one an earlier version saved), whose used bytes are its
-    /// size less its free space.
+    /// counted free (`f_blocks − f_bfree`; on APFS, its container's);
+    /// `None` where the scan did not record it (one an earlier version
+    /// saved), whose used bytes are its size less its free space.
     pub used: Option<u64>,
     /// Whether the scan entered it.
     pub entered: bool,

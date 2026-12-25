@@ -405,16 +405,18 @@ pub struct VolumeInfo {
     /// The bytes the filesystem counts as used, read as `total_bytes` is:
     /// its blocks less every free one, the blocks it holds back for root
     /// (which `free_bytes` leaves out) counted free, as `df` counts its
-    /// used column (`f_blocks − f_bfree`). `None` where the sizes were not
-    /// read (`total_bytes` 0), and from a provider that reads no real
+    /// used column (`f_blocks − f_bfree`). On APFS, whose volumes report
+    /// their container's size and free space, the container's: its size
+    /// less its free space. `None` where the sizes were not read
+    /// (`total_bytes` 0), and from a provider that reads no real
     /// filesystem.
     pub used_bytes: Option<u64>,
     /// The space the volume shares with other volumes, named alike for
     /// each of them: on macOS its APFS container (`disk3`), whose volumes
-    /// each report the container's size and free space. `None` where the
-    /// volume has its space to itself, or the platform does not tell. The
-    /// walk reports each volume's sizes as it read them, at its own moment;
-    /// a scan keeps one reading of a space, its first.
+    /// each report the container's size, free space and used bytes. `None`
+    /// where the volume has its space to itself, or the platform does not
+    /// tell. The walk reports each volume's sizes as it read them, at its
+    /// own moment; a scan keeps one reading of a space, its first.
     pub space: Option<String>,
     /// Why the walk did not enter the volume; `None` when it did.
     pub reason: Option<Skip>,

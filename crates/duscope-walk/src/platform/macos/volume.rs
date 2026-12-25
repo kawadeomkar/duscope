@@ -194,6 +194,15 @@ fn describe(fs: &libc::statfs, dev: u64) -> VolumeInfo {
     let space = (fs_type == "apfs")
         .then(|| container(&c_chars(&fs.f_mntfromname)))
         .flatten();
+    // An APFS volume's free blocks are its container's, less the blocks
+    // only it uses (`df` shows those as its used): its container's used
+    // bytes are its size less the free space it shares, where no blocks
+    // are held back for root.
+    let used_free = if fs_type == "apfs" {
+        fs.f_bavail
+    } else {
+        fs.f_bfree
+    };
     VolumeInfo {
         dev,
         mnt_id: dev,
@@ -210,7 +219,7 @@ fn describe(fs: &libc::statfs, dev: u64) -> VolumeInfo {
         fs_type,
         total_bytes: fs.f_blocks.saturating_mul(block),
         free_bytes: fs.f_bavail.saturating_mul(block),
-        used_bytes: Some(fs.f_blocks.saturating_sub(fs.f_bfree).saturating_mul(block)),
+        used_bytes: Some(fs.f_blocks.saturating_sub(used_free).saturating_mul(block)),
         space,
         reason: None,
         fsevents: None,
@@ -604,16 +613,17 @@ mod tests {
         ] {
             assert_eq!(named(from), None, "{from:?}");
         }
-        // A statfs record: its used bytes count every block not free, its
-        // free ones what a user can write; an APFS volume names its
-        // container, a volume of another type none.
-        let record = |fs_type: &[u8], from: &[u8]| {
+        // A statfs record of 1,000 blocks, 350 free to a user and `bfree`
+        // free: a volume's used bytes count every block not free, its free
+        // ones what a user can write; an APFS volume names its container,
+        // a volume of another type none.
+        let record = |fs_type: &[u8], from: &[u8], bfree: u64| {
             // SAFETY: statfs is plain integers and byte arrays, for which
             // all zeroes is a valid value.
             let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
             fs.f_bsize = 4096;
             fs.f_blocks = 1_000;
-            fs.f_bfree = 400;
+            fs.f_bfree = bfree;
             fs.f_bavail = 350;
             for (to, from) in [
                 (&mut fs.f_fstypename[..], fs_type),
@@ -625,13 +635,21 @@ mod tests {
             }
             fs
         };
-        let volume = describe(&record(b"apfs", b"/dev/disk3s5"), 7);
+        let hfs = describe(&record(b"hfs", b"/dev/disk4s2", 400), 7);
         assert_eq!(
-            (volume.total_bytes, volume.free_bytes, volume.used_bytes),
+            (hfs.total_bytes, hfs.free_bytes, hfs.used_bytes),
             (1_000 * 4096, 350 * 4096, Some(600 * 4096))
         );
-        assert_eq!(volume.space.as_deref(), Some("disk3"));
-        assert_eq!(describe(&record(b"hfs", b"/dev/disk4s2"), 7).space, None);
+        assert_eq!(hfs.space, None);
+        // An APFS volume counts free its container's free blocks and those
+        // its other volumes use (`df` shows 20 used here): its used bytes
+        // are the container's, all but the 350 free blocks.
+        let apfs = describe(&record(b"apfs", b"/dev/disk3s5", 980), 7);
+        assert_eq!(
+            (apfs.total_bytes, apfs.free_bytes, apfs.used_bytes),
+            (1_000 * 4096, 350 * 4096, Some(650 * 4096))
+        );
+        assert_eq!(apfs.space.as_deref(), Some("disk3"));
         // The system's own: / and its Data volume are one container's.
         let data = Path::new(super::DATA_MOUNT);
         if !data.is_dir() || super::firmlinks().is_empty() {
@@ -642,6 +660,9 @@ mod tests {
         assert!(root.space.is_some(), "{root:?}");
         assert_eq!(root.space, data.space);
         assert_eq!(root.total_bytes, data.total_bytes);
+        for v in [&root, &data] {
+            assert!(v.used_bytes.is_some_and(|u| u <= v.total_bytes), "{v:?}");
+        }
     }
 
     #[test]
