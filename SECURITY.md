@@ -132,10 +132,11 @@ upgrade.
   `open -R` exiting with any failure, such as nothing at the path), nothing else is started: the
   viewer's key line shows the path of the folder holding the entry, to open by hand, each control
   character in it as its escape (`\x1b`), as names are shown. A path holding any character but
-  ASCII letters, digits and `/._-+,:@%`, or longer than the line, is shown in single quotes (`'\''`
-  for a quote, `'\\'` for a backslash), a longer one cut from the front inside them, the cut's mark
-  (`…`, or `~` without UTF-8) inside them too, so that pasted into a shell it is one word and runs
-  nothing a name in it holds.
+  ASCII letters, digits and `/._-+,:@%`, or longer than the line, is shown in single quotes
+  (`'"'"'` for a quote), a longer one cut from the front inside them, the cut's mark (`…`, or `~`
+  without UTF-8) inside them too, so that pasted into a shell it is one word and runs nothing a
+  name in it holds. A backslash is shown doubled (`\\`), as in names: pasted, a path holding one,
+  or a character shown as its escape, reads as the text shown, not as the path.
   Each untrusted input's memory and time are bounded by a fixed limit or by the size of the tree
   or saved scan it asked about, as [Limits on memory and time](#limits-on-memory-and-time) sets
   out.
