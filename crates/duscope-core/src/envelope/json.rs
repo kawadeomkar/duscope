@@ -52,7 +52,8 @@ where
 {
     let mut start = 0;
     let mut at = 0;
-    while at < bytes.len() {
+    while let Some(found) = candidate(&bytes[at..]) {
+        at += found;
         let (code, width) = match (bytes[at], bytes.get(at + 1)) {
             (0x7f, _) => (0x7f, 1),
             (0xc2, Some(&next @ 0x80..=0x9f)) => (next, 2),
@@ -67,6 +68,32 @@ where
         start = at;
     }
     writer.write_all(&bytes[start..])
+}
+
+/// Where the first 0x7F or 0xC2 in `bytes` is, the bytes DEL and a C1
+/// character start with. It reads eight bytes at a time: every string
+/// duscope writes as JSON passes here, and almost none holds either.
+fn candidate(bytes: &[u8]) -> Option<usize> {
+    const ONES: u64 = u64::from_ne_bytes([0x01; 8]);
+    const HIGHS: u64 = u64::from_ne_bytes([0x80; 8]);
+    const DEL: u64 = u64::from_ne_bytes([0x7f; 8]);
+    const LEAD: u64 = u64::from_ne_bytes([0xc2; 8]);
+    // Whether a byte of `word` is zero (exact as to whether, though not as
+    // to which: a borrow from a zero byte can mark the one above it too).
+    let zero = |word: u64| word.wrapping_sub(ONES) & !word & HIGHS != 0;
+    let (words, _) = bytes.as_chunks::<8>();
+    let mut skipped = 0;
+    for word in words {
+        let word = u64::from_ne_bytes(*word);
+        if zero(word ^ DEL) || zero(word ^ LEAD) {
+            break;
+        }
+        skipped += 8;
+    }
+    bytes[skipped..]
+        .iter()
+        .position(|&b| b == 0x7f || b == 0xc2)
+        .map(|at| skipped + at)
 }
 
 /// `\u00XX` for the code point `code`, its hex digits lowercase as
@@ -267,6 +294,36 @@ mod tests {
             prop_assert_eq!(fit::written(&text, Count::Chars) + 2, string.chars().count());
             prop_assert_eq!(fit::written(&text, Count::Utf16) + 2, string.encode_utf16().count());
             prop_assert_eq!(crate::query::sql::written(&text), string.len());
+        }
+
+        /// For any bytes, mostly DEL, 0xC2 and the bytes that may follow it,
+        /// at every offset in and across the eight-byte words the scan reads:
+        /// [`write_fragment`] writes what a pass over each byte in turn does.
+        #[test]
+        fn p5_core_29_the_scan_finds_del_and_c1_at_any_offset(bytes in prop::collection::vec(
+            prop_oneof![
+                3 => prop::sample::select(vec![0x7f_u8, 0xc2, 0x80, 0x9b, 0x9f, 0xa0, 0x7e, 0xc3]),
+                2 => any::<u8>(),
+                3 => Just(b'a'),
+            ],
+            0..80,
+        )) {
+            let mut written = Vec::new();
+            write_fragment(&mut written, &bytes).unwrap();
+            let mut expected = Vec::new();
+            let mut at = 0;
+            while at < bytes.len() {
+                match (bytes[at], bytes.get(at + 1)) {
+                    (0x7f, _) => expected.extend_from_slice(b"\\u007f"),
+                    (0xc2, Some(&next @ 0x80..=0x9f)) => {
+                        expected.extend_from_slice(format!("\\u{next:04x}").as_bytes());
+                        at += 1;
+                    }
+                    (byte, _) => expected.push(byte),
+                }
+                at += 1;
+            }
+            prop_assert_eq!(written, expected);
         }
     }
 }
