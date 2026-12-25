@@ -1881,9 +1881,9 @@ fn p5_walk_17_a_walk_lists_the_directories_firmlinks_lead_to_and_reads_the_rest(
     // volume" the directories they lead to, a folder they do not lead to,
     // and a folder above firmlinked ones.
     for (path, bytes) in [
-        ("Users/me/a.bin", 4096),
+        ("Users/u/a.bin", 4096),
         ("System/Library/Caches/x.bin", 4096),
-        ("sv/data/Users/me/a.bin", 4096),
+        ("sv/data/Users/u/a.bin", 4096),
         ("sv/data/sw/b.bin", 65536),
         ("sv/data/System/Library/Caches/c.bin", 4096),
         ("sv/data/System/Library/Other/d.bin", 4096),
@@ -1932,7 +1932,7 @@ fn p5_walk_17_a_walk_lists_the_directories_firmlinks_lead_to_and_reads_the_rest(
         }
         assert_eq!(walked.skipped.len(), 2, "{:?}", walked.skipped);
         for file in [
-            "Users/me/a.bin",
+            "Users/u/a.bin",
             "System/Library/Caches/x.bin",
             "sv/data/sw/b.bin",
             "sv/data/System/Library/Other/d.bin",
@@ -1944,7 +1944,7 @@ fn p5_walk_17_a_walk_lists_the_directories_firmlinks_lead_to_and_reads_the_rest(
         for below in [root.join("sv"), mount.clone()] {
             let walked = walk_all(&provider, &below, &opts);
             assert!(walked.skipped.is_empty(), "{:?}", walked.skipped);
-            assert!(walked.entries.contains_key(&mount.join("Users/me/a.bin")));
+            assert!(walked.entries.contains_key(&mount.join("Users/u/a.bin")));
         }
     }
 }
@@ -2043,8 +2043,8 @@ fn p5_walk_17_macos_x_enters_the_data_volume_from_the_groups_root_alone() {
     let data = Provider::root(&MacProvider::new(), &mount, &opts).unwrap();
     assert_ne!(data.dev, root_entry.dev, "the image is a volume of its own");
     for (path, bytes) in [
-        ("Users/me/a.bin", 4096),
-        ("sv/data/Users/me/a.bin", 4096),
+        ("Users/u/a.bin", 4096),
+        ("sv/data/Users/u/a.bin", 4096),
         ("sv/data/sw/b.bin", 65536),
     ] {
         let path = root.join(path);
@@ -2083,7 +2083,7 @@ fn p5_walk_17_macos_x_enters_the_data_volume_from_the_groups_root_alone() {
             "{label}"
         );
         assert!(!walked.read_below(&mount.join("Users")), "{label}");
-        for file in ["Users/me/a.bin", "sv/data/sw/b.bin"] {
+        for file in ["Users/u/a.bin", "sv/data/sw/b.bin"] {
             assert!(
                 walked.entries.contains_key(&root.join(file)),
                 "{label} {file}"
@@ -2101,7 +2101,7 @@ fn p5_walk_17_macos_x_enters_the_data_volume_from_the_groups_root_alone() {
     assert!(!walked.read_below(&mount));
     let walked = walk_all(&provider, &below, &opts);
     assert!(walked.skipped.is_empty(), "{:?}", walked.skipped);
-    assert!(walked.entries.contains_key(&mount.join("Users/me/a.bin")));
+    assert!(walked.entries.contains_key(&mount.join("Users/u/a.bin")));
     // This system's layout is not the tree's: -x keeps the mount point out.
     let walked = walk_all(&MacProvider::new(), &root, &x);
     assert_eq!(
