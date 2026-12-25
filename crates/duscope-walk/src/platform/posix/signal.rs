@@ -308,7 +308,8 @@ fn watches() -> MutexGuard<'static, Watches> {
     WATCHES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A walk armed for Ctrl-C ([`watch`]); dropping it stands the walk down.
+/// A walk armed for Ctrl-C ([`watch_interrupt`](crate::watch_interrupt));
+/// dropping it stands the walk down.
 #[derive(Debug)]
 #[must_use = "dropping it stands the walk down"]
 pub struct InterruptWatch {
