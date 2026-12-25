@@ -13,11 +13,9 @@
 //! a reader opens every minor of its major and refuses the others;
 //! `tool_version` must name a duscope version. Then each table of the
 //! layout must have the shape the writer gives it, before a row of it is
-//! read: each column of the writer's as declared and never generated (but
-//! one a minor added after 2.0, which a file written before it lacks and a
-//! read gives as NULL: `ADDED_COLUMNS`), `id` the rowid where it is the
-//! key, and any column added plain and nullable, as a later minor adds one.
-//! Every statement then runs under a budget of
+//! read: each column of the writer's as declared and never generated, `id`
+//! the rowid where it is the key, and any column added plain and nullable,
+//! as a later minor adds one. Every statement then runs under a budget of
 //! steps drawn from the pages the file holds on disk (`Budget`), so that a
 //! file whose pages lead back to one another fails a read instead of
 //! holding it.
@@ -99,12 +97,13 @@ use crate::CoreError;
 use crate::query::{Dataless, Node, TreeView, abs_path};
 
 /// The major version of the index this build reads.
-const MAJOR: u32 = 2;
+const MAJOR: u32 = 3;
 
-/// The first minor of [`MAJOR`] that records that a directory the excludes
-/// kept the scan out of counts nothing in its totals: 2.2. A 2.0 or 2.1
-/// file does not say which it holds.
-const EXCLUDED_COUNT_NOTHING: u32 = 2;
+/// The first version, major and minor, that records that a directory the
+/// excludes kept the scan out of counts nothing in its totals: 2.2. A 2.0
+/// or 2.1 file does not say which it holds; it is of another major than
+/// [`MAJOR`], so this build opens none.
+const EXCLUDED_COUNT_NOTHING: (u32, u32) = (2, 2);
 
 /// The longest statement the connection parses, the schema's included: an
 /// index's longest, `dirs`' `CREATE TABLE`, is under 1 KiB, and the
@@ -392,7 +391,7 @@ pub struct IndexVolume {
     /// The bytes free on it, where recorded.
     pub free_bytes: Option<u64>,
     /// The bytes its filesystem counts as used, the blocks held back for
-    /// root counted free, where recorded (a scan saved since index 2.2).
+    /// root counted free, where recorded.
     pub used_bytes: Option<u64>,
     /// Its mount options.
     pub options: Vec<String>,
@@ -421,9 +420,6 @@ pub struct Index {
     /// ([`has_parent_index`]); without one, a directory's subdirectories
     /// are read from sibling to sibling.
     parents_indexed: bool,
-    /// Whether `scan_volumes` has `used_bytes`, which a file written before
-    /// index 2.2 lacks ([`ADDED_COLUMNS`]).
-    volumes_used: bool,
     /// The blocks read last, the latest first.
     blocks: RefCell<Vec<Block>>,
     /// Entries read one at a time, until their block has been missed
@@ -614,7 +610,6 @@ impl Index {
         Ok(Index {
             sizes_indexed: has_size_index(&db).map_err(|e| corrupt(read_error(&e)))?,
             parents_indexed: has_parent_index(&db).map_err(|e| corrupt(read_error(&e)))?,
-            volumes_used: has_column(&tables, "scan_volumes", "used_bytes"),
             db,
             held,
             path: path.to_owned(),
@@ -709,17 +704,6 @@ impl Index {
         self.sizes_indexed
     }
 
-    /// `scan_volumes.used_bytes` where the file has the column, and `NULL`
-    /// where it was written before index 2.2 added it: what a query selects
-    /// for it.
-    pub(crate) fn used_bytes_column(&self) -> &'static str {
-        if self.volumes_used {
-            "used_bytes"
-        } else {
-            "NULL"
-        }
-    }
-
     /// The index version the file records.
     pub fn version(&self) -> &str {
         &self.version
@@ -727,10 +711,13 @@ impl Index {
 
     /// Whether the file records that a directory the excludes kept the scan
     /// out of counts nothing in its totals, its own and every total above
-    /// it: `index_version` 2.2 or later. A 2.0 or 2.1 file does not say:
-    /// a release that writes one counts its own size there.
+    /// it: `index_version` 2.2 or later, as every file this build opens is.
+    /// A 2.0 or 2.1 file does not say: a release that writes one counts its
+    /// own size there.
     pub(crate) fn excluded_count_nothing(&self) -> bool {
-        minor(&self.version).is_some_and(|minor| minor >= EXCLUDED_COUNT_NOTHING)
+        major(&self.version)
+            .zip(minor(&self.version))
+            .is_some_and(|version| version >= EXCLUDED_COUNT_NOTHING)
     }
 
     /// The attributes the scan collected.
@@ -758,11 +745,10 @@ impl Index {
     pub fn volumes(&self) -> Vec<IndexVolume> {
         let read = || -> rusqlite::Result<Vec<IndexVolume>> {
             let mut kept = self.kept("scan_volumes");
-            let mut stmt = self.db.prepare(&format!(
+            let mut stmt = self.db.prepare(
                 "SELECT mount_point, fs_type, read_only, entered, reason, total_bytes, \
-                 free_bytes, options, dev, {} FROM scan_volumes ORDER BY rowid",
-                self.used_bytes_column()
-            ))?;
+                 free_bytes, options, dev, used_bytes FROM scan_volumes ORDER BY rowid",
+            )?;
             let rows = stmt.query_map([], |row| {
                 let mount_point: Vec<u8> = row.get(0)?;
                 let fs_type: String = row.get(1)?;
@@ -3753,24 +3739,9 @@ fn index_version(db: &Connection, found: &[Shape]) -> Result<String, String> {
     .map_err(|e| e.to_string())
 }
 
-/// The columns a minor added to a table of [`SCHEMA`] after 2.0, by table:
-/// a file written before the minor lacks them, and is read as though each
-/// held NULL (`scan_volumes.used_bytes`, index 2.2).
-pub(crate) const ADDED_COLUMNS: [(&str, &str); 1] = [("scan_volumes", "used_bytes")];
-
-/// Whether table `table` of `found` has column `column`.
-fn has_column(found: &[Shape], table: &str, column: &str) -> bool {
-    found
-        .iter()
-        .filter(|t| t.name.eq_ignore_ascii_case(table))
-        .flat_map(|t| &t.columns)
-        .any(|c| c.name.eq_ignore_ascii_case(column))
-}
-
 /// Holds each table of `found` that [`SCHEMA`] has to the shape the writer
 /// gives it: why not, if one departs from it. Each column of the writer's
-/// is there as it declares it, never generated, or absent where a minor
-/// added it after 2.0 ([`ADDED_COLUMNS`]); `id`,
+/// is there as it declares it, never generated; `id`,
 /// where it is the key, is the rowid (`INTEGER PRIMARY KEY`, so no key
 /// index of its own); an added column is plain and nullable, as the
 /// format's minor rule allows. A table `SQLite` does not have
@@ -3809,12 +3780,6 @@ fn departure(table: &Shape, written: &Shape) -> Result<(), String> {
     }
     for w in &written.columns {
         let Some(c) = column(&w.name) else {
-            if ADDED_COLUMNS
-                .iter()
-                .any(|&(table, added)| table == t && added == w.name)
-            {
-                continue;
-            }
             return Err(format!("{t} has no column {}", w.name));
         };
         if c.hidden != 0 {

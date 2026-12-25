@@ -1322,10 +1322,8 @@ impl Saved {
         let corrupt = |e: rusqlite::Error| index.corrupt(&e);
         let db = index.db();
         let dirs = load_dirs(db, index.len(), index.kept("dirs")).map_err(corrupt)?;
-        let volumes = long_values(db, || {
-            load_volumes(db, index.used_bytes_column(), index.kept("scan_volumes"))
-        })
-        .map_err(corrupt)?;
+        let volumes =
+            long_values(db, || load_volumes(db, index.kept("scan_volumes"))).map_err(corrupt)?;
         let mut children: HashMap<u32, HashMap<Box<[u8]>, usize>> = HashMap::new();
         for (at, dir) in dirs.iter().enumerate().skip(1) {
             children
@@ -1495,14 +1493,13 @@ fn load_dirs(db: &Connection, len: u32, mut kept: Kept) -> rusqlite::Result<Vec<
 }
 
 /// The volumes the saved scan met, holding no more than the file does
-/// (`kept`): read under the longer limit (`long_values`). `used` is what
-/// the file selects for `used_bytes` ([`Index::used_bytes_column`]).
-fn load_volumes(db: &Connection, used: &str, mut kept: Kept) -> rusqlite::Result<Vec<SavedVolume>> {
-    let mut stmt = db.prepare(&format!(
+/// (`kept`): read under the longer limit (`long_values`).
+fn load_volumes(db: &Connection, mut kept: Kept) -> rusqlite::Result<Vec<SavedVolume>> {
+    let mut stmt = db.prepare(
         "SELECT dev, mnt_id, mount_point, fs_type, read_only, entered, reason, case_sensitive, \
          normalization, fsevents_uuid, fsevents_event_id, os_build, total_bytes, free_bytes, \
-         options, {used} FROM scan_volumes ORDER BY rowid",
-    ))?;
+         options, used_bytes FROM scan_volumes ORDER BY rowid",
+    )?;
     let rows = stmt.query_map([], |row| {
         let uuid: Option<String> = row.get(9)?;
         let event_id: Option<i64> = row.get(10)?;

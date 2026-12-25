@@ -6,8 +6,8 @@ directory, mode 0600. The index directory is the one `--index-dir`,
 `$XDG_CACHE_HOME/duscope` (an absolute `XDG_CACHE_HOME`), else
 `~/Library/Caches/duscope` on macOS and `~/.cache/duscope` on Linux. duscope writes the file once,
 after the scan, and never changes it: a rescan writes a new file. This page
-describes `index_version` 2.2, whose DDL is
-[schemas/index/v2.sql](../schemas/index/v2.sql).
+describes `index_version` 3.0, whose DDL is
+[schemas/index/v3.sql](../schemas/index/v3.sql).
 
 ## Reading the file
 
@@ -145,7 +145,7 @@ disks.
 | `total_bytes` | INTEGER | yes | the volume's size when the scan met it; on macOS, the size of its APFS container, which each volume of the container reports, as the scan read it when it first met one of them |
 | `free_bytes` | INTEGER | yes | the bytes free on it for an unprivileged user, read as `total_bytes` is |
 | `options` | TEXT | yes | its mount options, comma-separated (`rw,noatime`), which tell whether access times are kept |
-| `used_bytes` | INTEGER | yes | the bytes its filesystem counts as used, read as `total_bytes` is: its blocks less all its free blocks (`f_blocks − f_bfree`, `df`'s used column), so that the blocks held back for root (ext4's 5 % by default) count free, where `free_bytes` leaves them out; on macOS, for an APFS volume, its container's, the container's size less its free space; NULL in a file written before 2.2 (see [2.2](#22)) |
+| `used_bytes` | INTEGER | yes | the bytes its filesystem counts as used, read as `total_bytes` is: its blocks less all its free blocks (`f_blocks − f_bfree`, `df`'s used column), so that the blocks held back for root (ext4's 5 % by default) count free, where `free_bytes` leaves them out; on macOS, for an APFS volume, its container's, the container's size less its free space; NULL where the scan read no sizes for it |
 
 ### `dirs`
 
@@ -360,7 +360,7 @@ stays 0; bits 7 to 11, 13 and 14 are set on directories only, and bit 12 on file
 
 | Key | Value | Meaning |
 | --- | --- | --- |
-| `index_version` | TEXT | this file's version, `major.minor`: `2.2` (`2.1` from v0.3.0, `2.0` before it) |
+| `index_version` | TEXT | this file's version, `major.minor`: `3.0` (`2.1` from v0.3.0, `2.0` before it) |
 | `scan_id` | TEXT | the scan's id: the first 12 lowercase hex digits of SHA-256(root ‖ `started_at` ‖ 8 random bytes), and the file's name |
 | `root` | BLOB | the scanned root, symbolic links resolved |
 | `root_as_given` | BLOB | the root as it was typed |
@@ -495,9 +495,7 @@ duscope opens every index file the same way, trusted or not ([SECURITY.md](../SE
   one where the budget was cut, say what the file claims and what it holds.
 - **The shape.** Each table of this document that a file has must have the
   columns listed for it, of the type and nullability listed, none with a
-  default and none generated, but for a column a minor added after 2.0, which
-  a file written before it may lack and is read as NULL (`scan_volumes`'
-  `used_bytes`, 2.2), and the primary key the writer declares
+  default and none generated, and the primary key the writer declares
   (`schema.sql`): `id` is the `INTEGER PRIMARY KEY`, the rowid, of `dirs`,
   `files` and `shared_members`. A column a file adds must be plain and
   nullable: without a default, not generated, in no key. duscope takes each
@@ -577,6 +575,30 @@ A program that writes index files for duscope to read keeps within these.
 
 ## Changelog
 
+### 3.0
+
+What `unaccounted_bytes` stores changed on Linux, so the major changed: it
+is the volume's used bytes the scan did not find, as the key says, where
+2.x counted the volume's size less its free space as used, and so the
+blocks a filesystem holds back for root (5 % of an ext4 volume by
+default) among the bytes not found. A 2.x file's figure on a fresh 1 GiB
+ext4 volume is 67 MiB where a 3.0 file's is one block.
+
+`scan_volumes` has a column more, `used_bytes`, the figure that one comes
+from: what each volume's filesystem counts as used, its blocks held back
+for root counted free. On macOS a 3.0 file gives the volumes of one APFS
+container the container's size, free space and used bytes as the scan
+first read them; in a 2.x file each was read when the scan met it, and
+where they differ `unaccounted_bytes` counts the bytes found on the later
+ones (the Data volume of a scan of `/`) as not found.
+
+A reader of 2.x refuses a 3.0 file, and duscope refuses a 2.x file, each
+with the hint to scan again (`index_version_mismatch`, exit 5): the
+releases before 3.0 cannot read what this one saves, and the scans they
+saved are scanned again. Builds of `main` before 3.0 wrote `used_bytes`
+and the new figure in files marked 2.2, which duscope refuses with the
+rest of 2.x.
+
 ### 2.2
 
 A directory the excludes kept the scan out of (flag bit 10, 11 or 13)
@@ -601,28 +623,12 @@ an exclude pattern ending in `/`, and `full_read_started_at`,
 `option_files` and `path_ctimes`, what the next incremental rescan checks
 the scan against.
 
-`scan_volumes` has a column more, `used_bytes`: what each volume's
-filesystem counts as used, its blocks held back for root counted free. A
-2.2 file's `unaccounted_bytes` is those bytes the scan did not find, as the
-key says. A 2.0 or 2.1 file holds none, and its `unaccounted_bytes` counts
-the volume's size less its free space as used: on Linux, the blocks held
-back for root among the bytes not found (5 % of an ext4 volume by
-default). On macOS, a 2.2 file gives the volumes of one APFS container the
-container's size, free space and used bytes as the scan first read them;
-in a 2.0 or 2.1 file each was read when the scan met it, and where they
-differ `unaccounted_bytes` counts the bytes found on the later ones (the
-Data volume of a scan of `/`) as not found. duscope reads a file without
-the column as one whose used bytes are unknown: a volume's size less its
-free space stands for them.
-
 A reader of 2.0 or 2.1 opens a 2.2 file and reads its totals as stored:
 each excluded directory's own size is left out of them. The four keys are
 options it does not know, so v0.4.0's `scan --reuse` and list verbs take a
-scan that holds one for a scan of other options. It ignores `used_bytes`,
-so its `summary` of a 2.2 file counts the blocks held back for root as
-used and not found, where the stored `unaccounted_bytes` does not. Builds
-of `main` before 2.2 may have written the keys in files marked 2.1, where
-duscope reads them as in a 2.2 file, and 2.2 files without `used_bytes`.
+scan that holds one for a scan of other options. Builds of `main` before
+2.2 may have written the keys in files marked 2.1, where duscope reads them
+as in a 2.2 file.
 
 ### 2.1
 
