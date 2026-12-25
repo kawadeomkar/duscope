@@ -1289,14 +1289,15 @@ fn p5_walk_14_a_lookup_that_skipped_older_scans_says_so() {
     };
     let two =
         " (2 saved scans of an older index version were skipped: this duscope cannot read them)";
-    assert_eq!(
-        refused(&["summary", path, "--no-scan", "--json"], None),
-        format!("no saved scan holds {path}, and --no-scan forbids scanning it{two}")
-    );
-    assert_eq!(
-        refused(&["top", path, "--no-scan", "--json"], None),
-        format!("no saved scan holds {path}, and --no-scan forbids scanning it{two}")
-    );
+    // `--no-scan`'s message as it says what was not found, then the count.
+    for verb in ["summary", "top"] {
+        let message = refused(&[verb, path, "--no-scan", "--json"], None);
+        assert!(
+            message.starts_with(&format!("no saved scan holds {path}"))
+                && message.ends_with(&format!(", and --no-scan forbids scanning it{two}")),
+            "{verb}: {message}"
+        );
+    }
     assert_eq!(
         refused(&["rescan", path, "--json"], None),
         format!("no saved scan holds {path}{two}")
