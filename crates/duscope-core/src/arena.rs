@@ -512,6 +512,19 @@ impl Arena {
                 .find(|v| v.space.as_ref() == Some(space) && v.total_bytes > 0)
         });
         if let Some(first) = first {
+            log::debug!(
+                "{} shares {} with {}: keeps its reading of size {}, free {}, used {:?} \
+                 (read now: size {}, free {}, used {:?})",
+                volume.mount_point.display(),
+                volume.space.as_deref().unwrap_or_default(),
+                first.mount_point.display(),
+                first.total_bytes,
+                first.free_bytes,
+                first.used_bytes,
+                volume.total_bytes,
+                volume.free_bytes,
+                volume.used_bytes,
+            );
             volume.total_bytes = first.total_bytes;
             volume.free_bytes = first.free_bytes;
             volume.used_bytes = first.used_bytes;
