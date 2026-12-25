@@ -396,7 +396,9 @@ struct Run {
     up: Option<Rc<Run>>,
     /// A run further up, that a climb to a level above this run's skips
     /// to (a skew-binary jump: the climb to any level takes a number of
-    /// steps in the logarithm of the runs between).
+    /// steps in the logarithm of the runs between). The jumps keep the
+    /// recursion that frees a chain's runs as shallow: a run frees those
+    /// above it up to its jump's, which it holds, before letting that go.
     jump: Option<Rc<Run>>,
     /// The runs above it.
     depth: usize,
@@ -425,26 +427,6 @@ impl Run {
             up,
             jump,
             depth,
-        }
-    }
-}
-
-impl Drop for Run {
-    /// Frees the runs above that no other chain holds one at a time, not
-    /// in a recursion as deep as the chain. A run's jump is to a run above
-    /// it, which the runs between still hold, so letting it go frees
-    /// nothing.
-    fn drop(&mut self) {
-        drop(self.jump.take());
-        let mut up = self.up.take();
-        while let Some(run) = up {
-            match Rc::try_unwrap(run) {
-                Ok(mut run) => {
-                    drop(run.jump.take());
-                    up = run.up.take();
-                }
-                Err(_) => break,
-            }
         }
     }
 }
@@ -966,21 +948,25 @@ mod tests {
     }
 
     /// P5-SEC-19: a chain a million levels deep, handed out at each level,
-    /// so held in runs of a few dozen ids, is freed one run at a time: a
-    /// recursion as deep as its 31,250 runs overflows a test thread's
-    /// stack.
+    /// so held in runs of a few dozen ids, is freed on a thread of a
+    /// 128 KiB stack: its runs' jumps keep the recursion of their drops to
+    /// a few KiB, where runs that each jumped to the one above would free
+    /// its 31,250 runs in a recursion as deep, several MiB.
     #[test]
     fn p5_sec_19_a_deep_chain_is_freed_without_a_deep_recursion() {
-        let mut cursor = Cursor::default();
-        let mut chain = Chain::default();
-        for id in 0..1_000_000 {
-            cursor.push(id, u32::MAX);
-            chain = cursor.hold();
-        }
-        assert_eq!(chain.len, 1_000_000);
-        assert_eq!(chain.at(0), Some(0));
-        assert_eq!(chain.at(999_999), Some(999_999));
-        drop(cursor);
-        drop(chain);
+        let thread = std::thread::Builder::new().stack_size(128 << 10).spawn(|| {
+            let mut cursor = Cursor::default();
+            let mut chain = Chain::default();
+            for id in 0..1_000_000 {
+                cursor.push(id, u32::MAX);
+                chain = cursor.hold();
+            }
+            assert_eq!(chain.len, 1_000_000);
+            assert_eq!(chain.at(0), Some(0));
+            assert_eq!(chain.at(999_999), Some(999_999));
+            drop(cursor);
+            drop(chain);
+        });
+        thread.unwrap().join().unwrap();
     }
 }
