@@ -4,13 +4,17 @@
 //! byte, and the watcher then still takes a Ctrl-C to the walk armed. On
 //! Linux each signal names an arming thread, whose kernel then has that
 //! thread take it; on macOS it names the process, and the kernel gives it to
-//! a thread not already in the handler. In a binary of its own, since it
-//! installs a process-wide handler and signals this process.
+//! a thread not already in the handler. The storm runs in a copy of this
+//! binary, which the test ends if it has not finished in a minute: were a
+//! thread to wait in the handler for a lock, every thread of that process
+//! would end up waiting there, none left to fail the test. In a binary of
+//! its own, since the copy installs a process-wide handler.
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 use std::fs;
+use std::io::Read;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -45,6 +49,8 @@ impl Storm {
             .args(["-c", "while kill -INT \"$@\"; do :; done", "storm"])
             .args(targets)
             .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .unwrap();
         Storm(child)
@@ -58,9 +64,52 @@ impl Drop for Storm {
     }
 }
 
+/// The argument, beside the test's name, that has a copy of this binary
+/// run the storm itself.
+const STORM: &str = "p5_walk_15_storm";
+
 #[test]
 fn p5_walk_15_a_sigint_storm_on_the_arming_threads_stalls_none() {
+    const NAME: &str = "p5_walk_15_a_sigint_storm_on_the_arming_threads_stalls_none";
     let env = TestEnv::new();
+    if std::env::args().any(|arg| arg == STORM) {
+        storm(&env);
+        return;
+    }
+    let mut child = env
+        .command(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, STORM, "--test-threads=1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let began = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if began.elapsed() > Duration::from_secs(60) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "the storm's process had not finished after a minute: a thread waits in the handler"
+            );
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    let mut stdout = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut stdout)
+        .unwrap();
+    assert!(status.success() && stdout.contains("1 passed"), "{stdout}");
+}
+
+/// The storm, in the copy of this binary the test starts.
+fn storm(env: &TestEnv) {
     // The first walk armed installs the handler, for the rest of the
     // process: no signal below meets SIGINT's default action.
     let first = Arc::new(AtomicBool::new(false));
@@ -92,7 +141,7 @@ fn p5_walk_15_a_sigint_storm_on_the_arming_threads_stalls_none() {
         .collect();
     let mut targets: Vec<String> = rx.iter().take(8).flatten().collect();
     targets.push(std::process::id().to_string());
-    let mut storm = Storm::start(&env, &targets);
+    let mut storm = Storm::start(env, &targets);
     // For three seconds, every arming thread goes on: none waits five
     // seconds for a round.
     let mut seen = [(0, Instant::now()); 8];
