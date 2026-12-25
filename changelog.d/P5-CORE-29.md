@@ -1,0 +1,3 @@
+### Changed
+
+- JSON and ndjson write DEL and the C1 control characters (U+007F to U+009F) as `\u` escapes (`\u009b`), as they wrote the other control characters, wherever duscope writes JSON: `--json`, `--format ndjson`, `export --format ncdu` and `--format ndjson`, and the messages of `duscope mcp`. A JSON reader reads the same characters, and a name holding C1's CSI no longer drives a terminal that shows the JSON. They were written as they were. Every limit on how long the JSON is counts each escape as written: whether an envelope fits `--max-chars`, the preview of one that does not, the size an MCP tool's result declares, and the 16 MiB a `query` answer may take.
