@@ -25,11 +25,18 @@
 # Mac takes the label and MACOS_NIGHTLY below becomes true; a dispatch with
 # `macos` ticked runs bench-macos too (docs/runners.md, "Paused").
 #
-# A public repository's pull requests must never reach a self-hosted machine.
-# This workflow has no pull_request trigger, every job on a bench-* label also
-# carries `if: github.event_name != 'pull_request'`, and only main's copy of the
-# workflow reaches the runners (duscope/tests/nightly_bench.rs checks every
-# workflow for these). Tokens stay on GitHub-hosted runners: the probe reads the
+# A public repository's pull requests must never reach a self-hosted machine,
+# and the bench runners take main's nightly only: this workflow from main,
+# started by its schedule or by a dispatch of main. A branch can edit its own
+# copy of a workflow, conditions included, so each runner holds that rule
+# itself: its job-started hook (scripts/runners/job-started.sh, installed on the
+# machine as docs/runners.md says) refuses every other job before it starts.
+# The workflow says the same: it has no pull_request trigger, and every job on a
+# bench-* label carries `if: github.event_name != 'pull_request'`, the two
+# events and `github.ref == 'refs/heads/main'` (duscope/tests/nightly_bench.rs
+# checks every workflow for these, and runs the hook).
+#
+# Tokens stay on GitHub-hosted runners: the probe reads the
 # runners' status with BENCH_RUNNERS_TOKEN (Administration read, nothing else),
 # the publish job pushes with the run's own GITHUB_TOKEN, given contents: write
 # there alone, and the bench jobs get no secret and a read-only GITHUB_TOKEN.
@@ -220,7 +227,9 @@ jobs:
   bench-macos:
     name: bench-macos
     needs: probe
-    if: github.event_name != 'pull_request' && needs.probe.outputs.macos == 'online'
+    # main's nightly only, as the runner's job-started hook holds it
+    # (docs/runners.md); the first clause is the rule every self-hosted job carries.
+    if: github.event_name != 'pull_request' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.probe.outputs.macos == 'online'
     runs-on: [self-hosted, bench-macos]
     timeout-minutes: 300
     steps:
@@ -512,7 +521,9 @@ jobs:
   bench-linux:
     name: bench-linux
     needs: probe
-    if: github.event_name != 'pull_request' && needs.probe.outputs.linux == 'online'
+    # main's nightly only, as the runner's job-started hook holds it
+    # (docs/runners.md); the first clause is the rule every self-hosted job carries.
+    if: github.event_name != 'pull_request' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.probe.outputs.linux == 'online'
     runs-on: [self-hosted, bench-linux]
     timeout-minutes: 300
     steps:

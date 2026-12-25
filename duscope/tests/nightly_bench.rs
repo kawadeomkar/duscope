@@ -9,7 +9,9 @@
 //! origin repository; the fixture-budget step, against stand-ins for cargo,
 //! rustup and caffeinate. They need bash, jq and git on PATH, as the runners
 //! have them, and the publish step the Python that `bench/run.sh` picks, under
-//! which the unit tests of bench/compare.py run too. These tests never run the duscope binary.
+//! which the unit tests of bench/compare.py run too. The runners' job-started
+//! hook, scripts/runners/job-started.sh, runs under bash with the variables a
+//! runner gives a job and nothing else. These tests never run the duscope binary.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
@@ -434,6 +436,372 @@ fn p0_bench_02_nightly_runs_at_03_17_pacific_on_main_only() {
             n + 1
         );
     }
+}
+
+/// The job-started hook each bench runner runs before a job it is given
+/// (docs/runners.md, "The job-started hook").
+const HOOK: &str = "scripts/runners/job-started.sh";
+
+/// The repository whose jobs the runners take.
+const REPOSITORY: &str = "kawadeomkar/duscope";
+
+const MAIN: &str = "refs/heads/main";
+
+/// The variables a runner gives a job, by name.
+type Vars = Vec<(String, String)>;
+
+/// The variables a runner gives a job of `workflow`, a file under
+/// `.github/workflows`, at `git_ref`, started by `event`.
+fn job_vars(event: &str, git_ref: &str, workflow: &str) -> Vars {
+    [
+        ("GITHUB_REPOSITORY", REPOSITORY.to_owned()),
+        ("GITHUB_EVENT_NAME", event.to_owned()),
+        ("GITHUB_REF", git_ref.to_owned()),
+        (
+            "GITHUB_WORKFLOW_REF",
+            format!("{REPOSITORY}/.github/workflows/{workflow}@{git_ref}"),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_owned(), value))
+    .collect()
+}
+
+/// `vars` with `name` set to `value`, or left out when `value` is `None`.
+fn with_var(vars: Vars, name: &str, value: Option<&str>) -> Vars {
+    vars.into_iter()
+        .filter_map(|(n, v)| match (n == name, value) {
+            (false, _) => Some((n, v)),
+            (true, Some(value)) => Some((n, value.to_owned())),
+            (true, None) => None,
+        })
+        .collect()
+}
+
+/// The hook's exit code, stdout and stderr.
+struct Verdict {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+/// Runs the hook as a runner does, with PATH and `vars` its whole
+/// environment: the tests may run under Actions, whose own `GITHUB_*`
+/// variables must not reach it.
+fn run_hook(vars: &[(String, String)]) -> Verdict {
+    let out = Command::new(tool("bash", "bash (apt-get install bash)"))
+        .arg(root().join(HOOK))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .envs(vars.iter().map(|(name, value)| (name, value)))
+        .output()
+        .unwrap();
+    Verdict {
+        code: out.status.code(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+/// Asserts the hook accepted the job: status 0 and the one line that says so.
+fn assert_accepted(verdict: &Verdict, event: &str, what: &str) {
+    assert_eq!(
+        verdict.code,
+        Some(0),
+        "{what}: refused\n{}{}",
+        verdict.stdout,
+        verdict.stderr
+    );
+    assert_eq!(
+        verdict.stdout,
+        format!(
+            "duscope job-started hook: accepted: .github/workflows/nightly-bench.yml@refs/heads/main, {event}\n"
+        ),
+        "{what}"
+    );
+    assert_eq!(verdict.stderr, "", "{what}");
+}
+
+/// Asserts the hook refused the job: status 1, nothing on stdout, and one
+/// line on stderr that gives `why`.
+fn assert_refused(verdict: &Verdict, why: &str, what: &str) {
+    assert_eq!(
+        verdict.code,
+        Some(1),
+        "{what}: not refused\n{}{}",
+        verdict.stdout,
+        verdict.stderr
+    );
+    assert_eq!(verdict.stdout, "", "{what}");
+    assert_eq!(
+        verdict.stderr.lines().count(),
+        1,
+        "{what}: {}",
+        verdict.stderr
+    );
+    assert!(
+        verdict
+            .stderr
+            .starts_with(&format!("duscope job-started hook: refused: {why}")),
+        "{what}: {}",
+        verdict.stderr
+    );
+}
+
+/// A job the hook refuses: what it is, its variables, and the reason the
+/// hook gives.
+struct Refused {
+    what: String,
+    vars: Vars,
+    why: String,
+}
+
+/// Every kind of job a runner could be given that is not main's nightly.
+fn jobs_the_hook_refuses() -> Vec<Refused> {
+    let nightly = "nightly-bench.yml";
+    let refused = |what: &str, vars: Vars, why: &str| Refused {
+        what: what.to_owned(),
+        vars,
+        why: why.to_owned(),
+    };
+    let event = |event: &str| format!("the event is {event}, not schedule or workflow_dispatch");
+    let mut jobs = vec![
+        refused(
+            "a pull request's job",
+            job_vars("pull_request", "refs/pull/7/merge", nightly),
+            &event("pull_request"),
+        ),
+        refused(
+            "a push to a branch",
+            job_vars("push", "refs/heads/topic", nightly),
+            &event("push"),
+        ),
+        refused(
+            "a push to main",
+            job_vars("push", MAIN, nightly),
+            &event("push"),
+        ),
+        // These two run main's copy of a workflow, on main's ref, for code
+        // that is not main's.
+        refused(
+            "pull_request_target",
+            job_vars("pull_request_target", MAIN, nightly),
+            &event("pull_request_target"),
+        ),
+        refused(
+            "workflow_run",
+            job_vars("workflow_run", MAIN, nightly),
+            &event("workflow_run"),
+        ),
+        refused(
+            "another branch's schedule",
+            job_vars("schedule", "refs/heads/topic", nightly),
+            "the ref is refs/heads/topic, not refs/heads/main",
+        ),
+        refused(
+            "another branch's dispatch",
+            job_vars("workflow_dispatch", "refs/heads/topic", nightly),
+            "the ref is refs/heads/topic, not refs/heads/main",
+        ),
+        refused(
+            "a tag's dispatch",
+            job_vars("workflow_dispatch", "refs/tags/v1.0.0", nightly),
+            "the ref is refs/tags/v1.0.0, not refs/heads/main",
+        ),
+        refused(
+            "another workflow of main",
+            job_vars("schedule", MAIN, "ci.yml"),
+            &format!(
+                "the workflow is {REPOSITORY}/.github/workflows/ci.yml@refs/heads/main, \
+                 not .github/workflows/nightly-bench.yml@refs/heads/main"
+            ),
+        ),
+    ];
+    // The hook reads both refs, and the workflow's repository.
+    for workflow_ref in [
+        format!("{REPOSITORY}/.github/workflows/nightly-bench.yml@refs/heads/topic"),
+        "someone/duscope/.github/workflows/nightly-bench.yml@refs/heads/main".to_owned(),
+    ] {
+        let vars = job_vars("schedule", MAIN, nightly);
+        jobs.push(refused(
+            "a workflow of another ref or repository on main's ref",
+            with_var(vars, "GITHUB_WORKFLOW_REF", Some(&workflow_ref)),
+            &format!("the workflow is {workflow_ref}"),
+        ));
+    }
+    // A workflow's name is the branch's to choose: what the hook prints of it
+    // stays one line of plain characters.
+    jobs.push(refused(
+        "a workflow named with a line break",
+        job_vars("schedule", MAIN, "x\n::error::y.yml"),
+        &format!("the workflow is {REPOSITORY}/.github/workflows/x???error??y.yml@refs/heads/main"),
+    ));
+    // A variable the runner did not set, or set empty, refuses the job.
+    for name in [
+        "GITHUB_REPOSITORY",
+        "GITHUB_EVENT_NAME",
+        "GITHUB_REF",
+        "GITHUB_WORKFLOW_REF",
+    ] {
+        for value in [None, Some("")] {
+            jobs.push(refused(
+                &format!("{name} as {value:?}"),
+                with_var(job_vars("schedule", MAIN, nightly), name, value),
+                &format!("{name} is not set"),
+            ));
+        }
+    }
+    jobs
+}
+
+/// P5-CI-02: the hook accepts main's nightly, nightly-bench.yml from main
+/// started by its schedule or by a dispatch of main, and refuses every other
+/// job a runner could be given, each with one line that says why: a pull
+/// request's, a push's, another branch's or a tag's copy of nightly-bench.yml,
+/// another workflow of main, and a job missing a variable it reads.
+#[test]
+fn p5_ci_02_the_job_started_hook_takes_mains_nightly_only() {
+    for event in ["schedule", "workflow_dispatch"] {
+        let vars = job_vars(event, MAIN, "nightly-bench.yml");
+        assert_accepted(&run_hook(&vars), event, &format!("main's {event}"));
+    }
+    for job in jobs_the_hook_refuses() {
+        assert_refused(
+            &run_hook(&job.vars),
+            &job.why,
+            &format!("{} {:?}", job.what, job.vars),
+        );
+    }
+}
+
+/// P5-CI-02: every self-hosted job's condition says what the hook holds:
+/// main's ref, and the events a workflow with a self-hosted job may have,
+/// which are the events the hook accepts on main. Every other event a
+/// workflow here has, the hook refuses on main.
+#[test]
+fn p5_ci_02_the_self_hosted_jobs_say_what_the_hook_holds() {
+    let events = SELF_HOSTED_TRIGGERS
+        .iter()
+        .map(|event| format!("github.event_name == '{event}'"))
+        .collect::<Vec<_>>()
+        .join(" || ");
+    let events = format!("({events})");
+    let mut self_hosted = 0;
+    let mut other_events = std::collections::BTreeSet::new();
+    for (name, workflow) in workflows() {
+        other_events.extend(
+            triggers(&workflow)
+                .into_iter()
+                .filter(|t| !SELF_HOSTED_TRIGGERS.contains(&t.as_str())),
+        );
+        for job in jobs(&workflow).iter().filter(|j| j.self_hosted()) {
+            let condition = job.key("if").unwrap_or_default();
+            for wanted in [events.as_str(), "github.ref == 'refs/heads/main'"] {
+                assert!(
+                    condition.contains(wanted),
+                    "{name}: job `{}` on a self-hosted runner lacks `{wanted}`: if: {condition}",
+                    job.id
+                );
+            }
+            self_hosted += 1;
+        }
+    }
+    assert!(self_hosted > 0, "no job on a self-hosted runner");
+    for event in SELF_HOSTED_TRIGGERS {
+        let vars = job_vars(event, MAIN, "nightly-bench.yml");
+        assert_accepted(&run_hook(&vars), event, &format!("main's {event}"));
+    }
+    assert!(
+        other_events.contains("pull_request") && other_events.contains("push"),
+        "the workflows' other events: {other_events:?}"
+    );
+    for event in &other_events {
+        let vars = job_vars(event, MAIN, "nightly-bench.yml");
+        assert_refused(
+            &run_hook(&vars),
+            &format!("the event is {event}, not schedule or workflow_dispatch"),
+            &format!("main's nightly-bench.yml started by {event}"),
+        );
+    }
+}
+
+/// P5-CI-02: docs/runners.md installs the hook at the path the runner's
+/// `.env` gives it, checks that copy by hand with the variables of a pull
+/// request's job and of main's nightly (which the hook here refuses and
+/// accepts, as the doc says), shows the line an accepted job prints, and
+/// undoes both steps; docs/github-settings.md points at those steps.
+#[test]
+fn p5_ci_02_the_runners_doc_installs_the_hook_it_checks() {
+    let doc = read(RUNNERS_DOC);
+    assert!(
+        doc.contains("\n### The job-started hook\n"),
+        "{RUNNERS_DOC}"
+    );
+    let env_line = doc
+        .lines()
+        .find_map(|l| l.strip_prefix("echo 'ACTIONS_RUNNER_HOOK_JOB_STARTED="))
+        .expect("docs/runners.md writes the hook's line into the runner's .env");
+    let (installed, rest) = env_line.split_once('\'').unwrap();
+    assert_eq!(
+        rest, " | sudo -u runner tee -a ~runner/actions-runner/.env",
+        "the runner's .env, written as runner"
+    );
+    let (dir, _) = installed.rsplit_once('/').unwrap();
+    assert!(
+        installed.starts_with('/') && !installed.contains("actions-runner"),
+        "the hook lives outside the runner's directory: {installed}"
+    );
+    for line in [
+        format!("sudo install -d -o root -g 0 -m 755 {dir}"),
+        format!("sudo install -o root -g 0 -m 755 {HOOK} {installed}"),
+        "sudo -u runner sed -i.bak '/^ACTIONS_RUNNER_HOOK_JOB_STARTED=/d' ~runner/actions-runner/.env"
+            .to_owned(),
+        format!("sudo rm -r {dir}"),
+        "sudo launchctl bootstrap system /Library/LaunchDaemons/actions.runner.kawadeomkar-duscope.bench-macos.plist"
+            .to_owned(),
+        "sudo systemctl restart actions.runner.kawadeomkar-duscope.bench-linux.service".to_owned(),
+    ] {
+        assert!(
+            doc.lines().any(|l| l.split("  #").next().unwrap().trim_end() == line),
+            "{RUNNERS_DOC} lacks the line `{line}`"
+        );
+    }
+    // The hand checks run the installed copy; the copy here gives the exit
+    // status the doc says each gives.
+    let checks: Vec<Vars> = doc
+        .lines()
+        .filter_map(|l| l.strip_prefix("sudo -u runner env -i "))
+        .map(|l| {
+            let (vars, command) = l.split_once(" bash ").unwrap();
+            assert_eq!(command, format!("{installed}; echo \"exit $?\""));
+            vars.split_whitespace()
+                .map(|v| {
+                    let (name, value) = v.split_once('=').unwrap();
+                    (name.to_owned(), value.to_owned())
+                })
+                .collect()
+        })
+        .collect();
+    assert_eq!(checks.len(), 2, "a refused job and an accepted one");
+    assert_refused(
+        &run_hook(&checks[0]),
+        "the event is pull_request",
+        "the doc's first check",
+    );
+    assert_accepted(&run_hook(&checks[1]), "schedule", "the doc's second check");
+    // The line an accepted job's Set up runner step shows, as the hook prints it.
+    let accepted = run_hook(&job_vars("workflow_dispatch", MAIN, "nightly-bench.yml"));
+    let prose = doc.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        prose.contains(&format!("`{}`", accepted.stdout.trim())),
+        "{RUNNERS_DOC} quotes another line than the hook prints: {}",
+        accepted.stdout
+    );
+    let settings = read("docs/github-settings.md");
+    assert!(
+        settings.contains(HOOK) && settings.contains("(runners.md#the-job-started-hook)"),
+        "docs/github-settings.md points at the hook's steps"
+    );
 }
 
 /// A scratch directory with a stand-in for `gh` on PATH, for running a step
