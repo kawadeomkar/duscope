@@ -198,6 +198,16 @@ pub trait Tool: Send + Sync {
             None => self.summary(envelope),
         }
     }
+
+    /// The text block of a call refused before its verb ran, or whose verb
+    /// failed, for a call of `arguments`: the error's message and hint
+    /// ([`error_text`]). A tool whose errors name what the call sent, at any
+    /// length, shortens those names, so that the reason and the hint fit the
+    /// text block.
+    fn failure_text(&self, envelope: &Value, arguments: &Map<String, Value>) -> String {
+        let _ = arguments;
+        error_text(envelope)
+    }
 }
 
 /// Runs a tool's verb: the binary, in its own process.
@@ -567,7 +577,7 @@ impl CallResult {
         let text = if outcome.ok {
             tool.text(&parsed, arguments)
         } else {
-            error_text(&parsed)
+            tool.failure_text(&parsed, arguments)
         };
         // An error is never spilled: past the envelope's share of the limit,
         // a failed delete's plan leaves out its last items, which the text
@@ -632,8 +642,14 @@ impl CallResult {
 
 /// An error envelope's message and hint, as one line of two sentences.
 fn error_text(envelope: &Value) -> String {
+    error_text_naming(envelope, &str::to_owned)
+}
+
+/// An error envelope's message, as `named` writes it, and its hint, as one
+/// line of two sentences.
+fn error_text_naming(envelope: &Value, named: &dyn Fn(&str) -> String) -> String {
     let error = &envelope["error"];
-    let message = error["message"].as_str().unwrap_or("the verb failed");
+    let message = named(error["message"].as_str().unwrap_or("the verb failed"));
     let stop = if message.ends_with(['.', '!', '?']) {
         ""
     } else {
