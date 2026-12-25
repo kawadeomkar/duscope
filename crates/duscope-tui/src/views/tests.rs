@@ -1669,9 +1669,10 @@ fn pasted(env: &duscope_testkit::TestEnv, shell: &str, line: &str) -> (String, S
 fn p5_walk_10_the_folder_line_is_shell_quoted_where_the_path_holds_a_metacharacter() {
     // The folder line is there to be pasted into a shell. A path with any
     // character but ASCII letters, digits and `/._-+,:@%` is shown in single
-    // quotes, a quote as `'\''` and a backslash as `'\\'`; a plain one as it
-    // is. Pasted, each is one word, the folder's own spelling, and runs
-    // nothing its names hold.
+    // quotes, a quote as `'"'"'`; a plain one as it is. Pasted, each is one
+    // word, the folder's own spelling, and runs nothing its names hold. A
+    // backslash is drawn doubled, as the viewer draws every one, and read
+    // doubled: one word that runs nothing, but not the folder's spelling.
     let env = duscope_testkit::TestEnv::new();
     let tree = mockup();
     let view = mockup_view(&tree);
@@ -1713,18 +1714,18 @@ fn p5_walk_10_the_folder_line_is_shell_quoted_where_the_path_holds_a_metacharact
         ),
         (
             "/tmp/it's".into(),
-            r"'/tmp/it'\''s'".into(),
+            r#"'/tmp/it'"'"'s'"#.into(),
             "/tmp/it's".into(),
         ),
         (
             "/tmp/x';echo PWNED >&2;'".into(),
-            r"'/tmp/x'\'';echo PWNED >&2;'\'''".into(),
+            r#"'/tmp/x'"'"';echo PWNED >&2;'"'"''"#.into(),
             "/tmp/x';echo PWNED >&2;'".into(),
         ),
         (
             r"/tmp/a\';echo PWNED >&2;'b".into(),
-            r"'/tmp/a'\\''\'';echo PWNED >&2;'\''b'".into(),
-            r"/tmp/a\';echo PWNED >&2;'b".into(),
+            r#"'/tmp/a\\'"'"';echo PWNED >&2;'"'"'b'"#.into(),
+            r"/tmp/a\\';echo PWNED >&2;'b".into(),
         ),
         ("/tmp/*".into(), "'/tmp/*'".into(), "/tmp/*".into()),
         ("/tmp/café".into(), "'/tmp/café'".into(), "/tmp/café".into()),
@@ -1741,9 +1742,14 @@ fn p5_walk_10_the_folder_line_is_shell_quoted_where_the_path_holds_a_metacharact
             format!("…{}", &long[long.len() - 97..]),
         ),
         (
+            format!("/d/{a}'{}", b(92)),
+            format!(r#"'…'"'"'{}'"#, b(92)),
+            format!("…'{}", b(92)),
+        ),
+        (
             format!("/d/{a}'{}", b(93)),
-            format!(r"'…'\''{}'", b(93)),
-            format!("…'{}", b(93)),
+            format!("'…{}'", b(93)),
+            format!("…{}", b(93)),
         ),
         (
             format!("/d/{a}'{}", b(94)),
@@ -1841,10 +1847,13 @@ fn p5_walk_10_each_character_outside_the_plain_set_has_the_folder_line_quoted() 
     for c in "!~=#^{}\t \"'\\$`;|&<>()*?[]\x7f".chars() {
         assert!(!plain(c), "{c:?}");
     }
-    // As drawn: a control character, or a bidi one, as its escape.
+    // As drawn: a control character, or a bidi one, as its escape, and a
+    // backslash doubled.
     let drawn = |c: char| {
         if c.is_control() || c == '\u{202e}' {
             format!("\\x{:02x}", u32::from(c))
+        } else if c == '\\' {
+            r"\\".to_owned()
         } else {
             c.to_string()
         }
@@ -1861,8 +1870,7 @@ fn p5_walk_10_each_character_outside_the_plain_set_has_the_folder_line_quoted() 
         } else {
             quoted += 1;
             let spelled = match c {
-                '\'' => r"'\''".to_owned(),
-                '\\' => r"'\\'".to_owned(),
+                '\'' => r#"'"'"'"#.to_owned(),
                 c => drawn(c),
             };
             format!("'/t/a{spelled}b'")
@@ -1928,8 +1936,8 @@ fn cut_folder_lines(glyphs: Glyphs, mark: &str) {
         ),
         (
             quoted,
-            format!(r"'{mark}ex/x/projects/it'\''s a $(dir)/duscope/target/debug/build'"),
-            format!("{mark}ex/x/projects/it's a $(dir)/duscope/target/debug/build"),
+            format!(r#"'{mark}x/x/projects/it'"'"'s a $(dir)/duscope/target/debug/build'"#),
+            format!("{mark}x/x/projects/it's a $(dir)/duscope/target/debug/build"),
         ),
     ];
     let canvas = Canvas::new(40, 1, &mocha, glyphs);
@@ -1987,6 +1995,78 @@ fn p5_walk_10_a_cut_folder_line_keeps_its_mark_inside_the_quotes() {
     // With UTF-8 the mark is `…`, which no shell reads; a cut line is
     // quoted all the same, one rule in both glyphs.
     cut_folder_lines(Glyphs::Unicode, "…");
+}
+
+#[test]
+fn p5_cli_13_a_folder_line_holding_a_quote_parses_as_the_key_row_draws_it() {
+    // The viewer draws every backslash doubled (`\\`), the folder line's
+    // too, so the line spells a quote without one (`'"'"'`): the key row as
+    // drawn, whole or cut, in both glyphs, is a line sh parses (`sh -n`),
+    // and pasted it reads the folder, or the cut's mark and its end.
+    let env = duscope_testkit::TestEnv::new();
+    let tree = mockup();
+    let view = mockup_view(&tree);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let a = "a".repeat(120);
+    let b = "b".repeat(92);
+    for (glyphs, word, mark) in [
+        (Glyphs::Unicode, " not shown · folder ", "…"),
+        (Glyphs::Ascii, " not shown - folder ", "~"),
+    ] {
+        let mut app = App::new(
+            &view,
+            duscope_treemap::paint::PaintOpts {
+                glyphs,
+                ..opts(&mocha, &classes, ColorBy::Type)
+            },
+            Depth::TrueColor,
+            Some(Path::new("/Users/alex")),
+            status(&view),
+            None,
+        );
+        let mut terminal = first_frame(&app, 120, 40);
+        // The folder and what sh reads from its line; the last one cut
+        // right after the quote, its spelling the first thing after the
+        // mark.
+        for (folder, read) in [
+            ("/tmp/it's".to_owned(), "/tmp/it's".to_owned()),
+            (
+                "/tmp/x';echo PWNED >&2;'".to_owned(),
+                "/tmp/x';echo PWNED >&2;'".to_owned(),
+            ),
+            (format!("/d/{a}'{b}"), format!("{mark}'{b}")),
+        ] {
+            app.input(Input::NotShown(Path::new(&folder).join("x")));
+            terminal
+                .draw(|f| app.draw(f.area(), f.buffer_mut()))
+                .unwrap();
+            let key_row = row(terminal.backend().buffer(), 39);
+            let line = key_row
+                .trim_end()
+                .strip_prefix(word)
+                .unwrap_or_else(|| panic!("{key_row:?}"));
+            assert!(line.contains(r#"'"'"'"#), "{line}");
+            let parsed = std::process::Command::new("/bin/sh")
+                .args(["-n", "-c", &format!("printf '[%s]' {line}")])
+                .env_clear()
+                .envs(env.vars())
+                .env("PATH", "/usr/bin:/bin")
+                .current_dir(env.work_dir())
+                .stdin(std::process::Stdio::null())
+                .output()
+                .unwrap();
+            assert!(
+                parsed.status.success() && parsed.stderr.is_empty(),
+                "{line}: {}",
+                String::from_utf8_lossy(&parsed.stderr)
+            );
+            assert_eq!(
+                pasted(&env, "/bin/sh", line),
+                (format!("[{read}]"), String::new()),
+                "{line}"
+            );
+        }
+    }
 }
 
 #[test]

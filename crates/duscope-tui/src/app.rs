@@ -2209,14 +2209,14 @@ fn shell_plain(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || "/._-+,:@%".contains(ch)
 }
 
-/// `ch` inside a shell's single quotes: itself, but for a quote and a
-/// backslash, each closing the quotes, escaped and opening them again
-/// (`'\''`, `'\\'`): a POSIX shell reads nothing else in single quotes,
-/// and fish reads `\'` and `\\` there too.
+/// `ch` inside a shell's single quotes: itself, but for a quote, which
+/// closes the quotes, stands in double quotes and opens them again
+/// (`'"'"'`), as the commands duscope suggests spell one. So the line
+/// holds a backslash only where the path does, and the viewer draws that
+/// one doubled (`\\`), as it draws every backslash.
 fn quoted_char(ch: char) -> String {
     match ch {
-        '\'' => r"'\''".to_owned(),
-        '\\' => r"'\\'".to_owned(),
+        '\'' => r#"'"'"'"#.to_owned(),
         _ => ch.to_string(),
     }
 }
@@ -2226,11 +2226,16 @@ fn quoted_char(ch: char) -> String {
 /// fits, as it is. Else in single quotes ([`quoted_char`]); where that is
 /// longer than the room, the end kept inside the quotes, the cut's mark
 /// its first character (`'…end'`, `'~end'` in ASCII glyphs), and a
-/// quote's or a backslash's spelling kept whole or left out, never split.
-/// So a cut line is quoted, a plain path's too: the mark is not plain, and
-/// a `~` that starts a word is a home folder to a shell. Whole or cut, a
-/// shell reads it as one word and runs nothing in it. Control characters
-/// are spelled as escapes when drawn, inside the quotes.
+/// quote's spelling kept whole or left out, never split. So a cut line is
+/// quoted, a plain path's too: the mark is not plain, and a `~` that
+/// starts a word is a home folder to a shell. The line is drawn as names
+/// are, a backslash doubled and a control character as its escape
+/// (`\\`, `\x1b`), inside the quotes, and its columns here are the drawn
+/// ones. Whole or cut, sh reads the drawn line as one word and runs
+/// nothing in it. Where the path holds no backslash and no character
+/// drawn as an escape, the word is the path, or the cut's mark and the
+/// path's end; where it holds one, the word is the line as drawn, not the
+/// path.
 pub(crate) fn folder_line(canvas: &Canvas<'_>, folder: &str, room: u16) -> String {
     if folder.chars().all(shell_plain) && canvas.width(folder) <= room {
         return folder.to_owned();
