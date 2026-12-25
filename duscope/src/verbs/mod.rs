@@ -175,7 +175,7 @@ pub fn run(cli: Cli, output: &Output) -> Result<(), Failure> {
             "duscope mcp runs from the command line, not inside the server",
         )
         .hint("Run duscope mcp --roots DIR from the MCP client's configuration")),
-        Some(Verb::Agent(args)) => crate::agent::run(&args),
+        Some(Verb::Agent(args)) => crate::agent::run(&args, output),
         Some(Verb::Man) => man::run(),
         Some(Verb::Completions(args)) => completions::run(args.shell),
     }
@@ -209,8 +209,9 @@ pub struct OwnText {
     pub verb: &'static str,
     /// What it writes, as a sentence's predicate.
     pub does: &'static str,
-    /// Whether `--json` (or `--format json`) writes its failures as
-    /// envelopes: `agent --skill`'s, which can fail on a file in the way.
+    /// Whether `--json` (or `--format json`) is taken: `agent --skill`'s
+    /// answer (`written`, the files it wrote) and failures are then
+    /// envelopes.
     pub json_errors: bool,
 }
 
@@ -218,7 +219,8 @@ pub struct OwnText {
 /// format, a file, the fields or the records of an answer it does not give:
 /// `usage`, rather than an answer in another format than the one asked for
 /// (`--json` getting Markdown). `mcp` takes `--max-chars`, which caps its
-/// tools' results; `agent --skill` takes `--json`, for its failures.
+/// tools' results; `agent --skill` takes `--json`, for its answer and
+/// failures.
 pub fn refuse_output_flags(output: &OutputArgs, does: OwnText) -> Result<(), Failure> {
     let json = |format: Option<FormatArg>| does.json_errors && format == Some(FormatArg::Json);
     let given = [

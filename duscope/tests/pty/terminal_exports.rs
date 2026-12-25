@@ -145,6 +145,29 @@ fn p5_cli_09_no_export_format_goes_to_a_terminal() {
 }
 
 #[test]
+fn p5_cli_09_a_terminal_is_refused_before_any_scan() {
+    let env = TestEnv::new();
+    // A tree no scan holds, which export would scan and save first.
+    let root = env.tmp_dir().join("unscanned");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join(OsStr::from_bytes(RED)), [b'y'; 50]).unwrap();
+    let tty = [OsStr::new("-o"), OsStr::new("/dev/tty")];
+    for extra in [&[][..], &tty[..]] {
+        for format in ["csv", "gpscan"] {
+            assert_refused(format, &on_a_terminal(&env, &root, format, extra));
+        }
+    }
+    let out = env.cmd().args(["scans", "--json"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let scans: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(scans["total_count"], 0, "{scans}");
+}
+
+#[test]
 fn p5_cli_09_a_fifo_s_reader_gets_the_whole_export() {
     let env = TestEnv::new();
     let root = saved(&env);

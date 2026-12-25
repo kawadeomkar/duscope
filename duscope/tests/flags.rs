@@ -151,6 +151,85 @@ fn p5_cli_09_a_verb_of_text_of_its_own_refuses_the_output_flags() {
             "{verb}: {help}"
         );
     }
+    let help = String::from_utf8(run(&env, &["mcp", "--help"]).stdout).unwrap();
+    assert!(
+        help.contains(
+            "It speaks MCP on stdin and stdout: --json, --plain, --format, -o,\n\
+             --fields, --detail, --header and -0 are refused, the error on stderr"
+        ),
+        "{help}"
+    );
+}
+
+#[test]
+fn p5_cli_09_agent_skill_answers_json_with_the_files_written() {
+    let env = TestEnv::new();
+    let project = env.tmp_dir().canonicalize().unwrap().join("project");
+    fs::create_dir(&project).unwrap();
+    let skill = ["agent", "--skill", "--force", "--dir", text(&project)];
+    let files: Vec<String> = [".agents", ".claude"]
+        .iter()
+        .flat_map(|client| {
+            ["SKILL.md", "references/sql.md"].map(|file| {
+                let path = project.join(client).join("skills/duscope").join(file);
+                path.to_str().unwrap().to_owned()
+            })
+        })
+        .collect();
+    for json in [&["--json"][..], &["--format", "json"]] {
+        let out = run(&env, &[&skill[..], json].concat());
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let answer = stdout(&out);
+        let keys: Vec<&str> = answer
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "next",
+                "ok",
+                "schema_version",
+                "tool",
+                "warnings",
+                "written"
+            ],
+            "{answer}"
+        );
+        assert_eq!(answer["ok"], true);
+        assert_eq!(answer["schema_version"], "0.2");
+        assert_eq!(answer["tool"]["name"], "duscope");
+        assert_eq!(answer["warnings"], Value::Array(Vec::new()));
+        assert_eq!(answer["next"], Value::Array(Vec::new()));
+        let mut written: Vec<String> = answer["written"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|path| path.as_str().unwrap().to_owned())
+            .collect();
+        written.sort();
+        assert_eq!(written, files, "{answer}");
+        for path in &written {
+            assert!(Path::new(path).is_file(), "{path}");
+        }
+        assert_eq!(out.stdout.last(), Some(&b'\n'));
+    }
+    // For people, a path a line, as before.
+    let out = run(&env, &skill);
+    assert!(out.status.success());
+    let mut listed: Vec<String> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    listed.sort();
+    assert_eq!(listed, files);
 }
 
 #[test]
@@ -347,6 +426,46 @@ fn p5_cli_09_a_former_flag_s_name_works_with_a_warning() {
         help.contains("-v what the server does, --debug every message"),
         "{help}"
     );
+}
+
+/// What clap's refusal of `arg`, an argument `top` does not take, shows on
+/// stderr, by the rule people's text is shown by.
+fn clap_refusal(env: &TestEnv, arg: &str) -> String {
+    let out = run(env, &["top", arg]);
+    assert_eq!(out.status.code(), Some(2), "{arg:?}");
+    assert!(out.stdout.is_empty(), "{arg:?}");
+    let shown = String::from_utf8(out.stderr).unwrap();
+    assert!(shown.contains("error: unexpected argument '"), "{shown}");
+    assert!(shown.contains("Usage:"), "{shown}");
+    shown
+}
+
+#[test]
+fn p5_cli_09_clap_s_refusal_shows_a_bidi_character_as_its_escape() {
+    let env = TestEnv::new();
+    let shown = clap_refusal(&env, "--bogus\u{202e}exe.txt");
+    assert!(!shown.contains('\u{202e}'), "{shown:?}");
+    assert!(shown.contains("'--bogus\\x202eexe.txt'"), "{shown}");
+}
+
+#[test]
+fn p5_cli_09_clap_s_refusal_shows_a_zero_width_character_as_its_escape() {
+    let env = TestEnv::new();
+    let shown = clap_refusal(&env, "--bo\u{200b}gus");
+    assert!(!shown.contains('\u{200b}'), "{shown:?}");
+    assert!(shown.contains("'--bo\\x200bgus'"), "{shown}");
+}
+
+#[test]
+fn p5_cli_09_clap_s_refusal_tells_a_backslash_from_an_escape() {
+    let env = TestEnv::new();
+    // The four characters `\x1b`, typed, and the escape character itself.
+    let typed = clap_refusal(&env, "--bo\\x1bgus");
+    let escape = clap_refusal(&env, "--bo\x1bgus");
+    assert!(typed.contains("'--bo\\\\x1bgus'"), "{typed}");
+    assert!(escape.contains("'--bo\\x1bgus'"), "{escape}");
+    assert!(!escape.contains('\x1b'), "{escape:?}");
+    assert_ne!(typed, escape);
 }
 
 #[test]
