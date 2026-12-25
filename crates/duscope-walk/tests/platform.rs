@@ -2685,10 +2685,12 @@ fn p5_test_01_linux_iso_9660_and_erofs_images_are_read_only() {
     };
     // The type and the command that makes an image of `source`, its options
     // before the image and the source. Rock Ridge names keep the source's:
-    // ISO 9660's own are 8.3 and upper case.
+    // ISO 9660's own are 8.3 and upper case. mkfs.erofs is given no
+    // `--quiet`, which an older erofs-utils (Debian 11's 1.2.1) refuses;
+    // `attempt` keeps what it prints.
     let cases = [
         ("iso9660", &["genisoimage", "-quiet", "-R", "-o"][..]),
-        ("erofs", &["mkfs.erofs", "--quiet"][..]),
+        ("erofs", &["mkfs.erofs"][..]),
     ];
     let mut met = Vec::new();
     for (fs_type, make) in cases {

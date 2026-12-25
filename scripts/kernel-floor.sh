@@ -7,11 +7,9 @@
 # crate that makes the scan's and clean's system calls), then as root the Linux platform tests
 # of the justfile's platform-tests list, which mount filesystems, a release build with the
 # duscope binary beside them, as `just platform-tests` runs them. A test that would skip for a
-# missing tool fails, as in CI, but two, skipped by name where HOST lacks their tool: the HFS+
-# test where it has no mkfs.hfsplus (hfsprogs), the ISO 9660 and EROFS test where its
-# mkfs.erofs takes no --quiet (Debian 11's 1.2.1 takes none). A filesystem the kernel has no
-# driver for is probed as CI's platform job probes it, and the parts of the tests that mount it
-# skip. The commit's files go along, at the path they were built from, for the tests that read
+# missing tool fails, as in CI, but one: the HFS+ test, skipped by name where HOST has no
+# mkfs.hfsplus (hfsprogs, which Debian 11 does not have). A filesystem the kernel has no driver
+# for is probed as CI's platform job probes it, and the parts of the tests that mount it skip. The commit's files go along, at the path they were built from, for the tests that read
 # them. Run before each release (docs/RELEASING.md, step 3).
 #
 #   scripts/kernel-floor.sh [--keep] HOST    build here, run on HOST over ssh: a machine booted
@@ -23,7 +21,7 @@
 # target/kernel-floor/build. HOST: the same architecture; `ssh HOST` without a password; `sudo`
 # without one, for the platform tests; the tools CI's platform job installs
 # (.github/workflows/ci.yml), exfatprogs without exfat-fuse, so that exFAT mounts with the
-# kernel's driver. Nothing is fetched from the internet, here or on HOST. The tests are built
+# kernel's driver, on root's PATH (/usr/sbin), where the script looks for them. Nothing is fetched from the internet, here or on HOST. The tests are built
 # and run in /var/tmp/duscope-kernel-floor-<user> ($KERNEL_FLOOR_DIR for another parent than
 # /var/tmp), the same path here and on HOST, outside target/: removed when the script exits,
 # unless --keep (its floor/run.sh runs the tests again); a run killed before it could remove the
@@ -96,14 +94,11 @@ expected=$(sed -n 's/^[[:space:]]*\*) expected=\([0-9]*\).*/\1/p' <<< "$recipe")
 filesystems=$(sed -n '/^[[:space:]]*for fs in /,/; do$/p' .github/workflows/ci.yml \
   | sed 's/^[[:space:]]*for fs in //; s/; do$//; s/\\$//' | tr -s '[:space:]' ' ')
 [[ $filesystems == *btrfs* ]] || die "found no filesystem probe in ci.yml's platform job"
-# The floor, and the tests skipped by name where HOST lacks their tool (run.sh checks on HOST).
+# The floor, and the test skipped by name where HOST lacks its tool (run.sh checks on HOST).
 floor_version=5.10
 hfsplus_test=p5_test_01_linux_hfsplus_is_foreign_with_links_and_case_unknown
-erofs_test=p5_test_01_linux_iso_9660_and_erofs_images_are_read_only
-for name in "$hfsplus_test" "$erofs_test"; do
-  grep -qx -- "$name" < <(printf '%s\n' "${platform[@]}") \
-    || die "the justfile's list has no $name: update the tests kernel-floor.sh skips by name"
-done
+grep -qx -- "$hfsplus_test" < <(printf '%s\n' "${platform[@]}") \
+  || die "the justfile's list has no $hfsplus_test: update the test kernel-floor.sh skips by name"
 
 commit=$(git rev-parse HEAD)
 short=${commit:0:12}
@@ -187,8 +182,8 @@ done < "$stage/release.tsv"
 cat > "$floor/run.sh" << 'RUN'
 #!/usr/bin/env bash
 # Runs the test binaries kernel-floor.sh put beside it: run.sh [PLATFORM_TEST...], with
-# FILESYSTEMS the ones to probe the kernel for, and HFSPLUS_TEST and EROFS_TEST the tests to
-# skip by name where this machine lacks their tool.
+# FILESYSTEMS the ones to probe the kernel for, and HFSPLUS_TEST the test to skip by name where
+# this machine lacks its tool.
 set -uo pipefail
 dir=$(cd "$(dirname "$0")" && pwd)
 export TMPDIR="$dir/tmp" CI=true
@@ -221,8 +216,8 @@ if sudo -n true 2> /dev/null; then
     grep -qw "$fs" /proc/filesystems || missing+=("$fs")
   done
   echo "kernel-floor-missing ${missing[*]}"
-  # Two tests skipped by name, with why, where root's PATH has no tool for them, or one that
-  # takes another command line; any other tool missing fails its test.
+  # A test skipped by name, with why, where root's PATH has no tool for it; any other tool
+  # missing fails its test.
   names=("$@")
   skip() {
     echo "kernel-floor-skipped-test $1 $2"
@@ -234,11 +229,6 @@ if sudo -n true 2> /dev/null; then
   }
   sudo -n sh -c 'command -v mkfs.hfsplus' > /dev/null \
     || skip "${HFSPLUS_TEST:?}" "no mkfs.hfsplus here (hfsprogs)"
-  if sudo -n sh -c 'command -v mkfs.erofs' > /dev/null; then
-    help=$(sudo -n sh -c 'mkfs.erofs --help 2>&1' || true)
-    [[ $help == *--quiet* ]] \
-      || skip "${EROFS_TEST:?}" "this mkfs.erofs takes no --quiet, which the test passes; the ISO 9660 image is not made either"
-  fi
   while read -r binary; do
     run root "$binary" sudo -n env CI=true DUSCOPE_TEST_PLATFORM=1 \
       DUSCOPE_TEST_MISSING_FS="${missing[*]}" TMPDIR="$TMPDIR" \
@@ -269,7 +259,7 @@ mkdir -p target/kernel-floor
 log="target/kernel-floor/${where//[^A-Za-z0-9._-]/_}-$short.log"
 started=$SECONDS
 set +e
-on_host "FILESYSTEMS=$(printf %q "$filesystems") HFSPLUS_TEST=$hfsplus_test EROFS_TEST=$erofs_test $qsrc/floor/run.sh $(printf '%q ' "${platform[@]}")" \
+on_host "FILESYSTEMS=$(printf %q "$filesystems") HFSPLUS_TEST=$hfsplus_test $qsrc/floor/run.sh $(printf '%q ' "${platform[@]}")" \
   2>&1 | tee "$log" | sed -un 's/^kernel-floor-run \([a-z]*\) \(.*\)/kernel-floor: \1: \2/p' >&2
 rc=${PIPESTATUS[0]}
 set -e
