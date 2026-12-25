@@ -440,9 +440,9 @@ fn p0_ci_05_macos_platform_has_30_minutes_and_linux_20() {
 
 /// DEV-141: macOS's clippy and both test legs share one runner, so its
 /// locale leg leaves out the fixture tree's timed rebuild, which reads no
-/// locale, and the job has 30 minutes.
+/// locale, and the job has its own budget, [`MACOS_CHECKS_BUDGET_MINUTES`].
 #[test]
-fn p0_ci_01_macos_checks_has_30_minutes_and_a_locale_leg_without_the_rebuild() {
+fn p0_ci_01_macos_checks_has_its_budget_and_a_locale_leg_without_the_rebuild() {
     let workflow = read(WORKFLOW);
     let jobs = jobs(&workflow);
     let checks = jobs
