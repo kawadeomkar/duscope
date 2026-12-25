@@ -102,12 +102,20 @@ which entries it may hold), and a pre-release (`v1.0.0-rc.1`) may come before a 
    ([limits.md](limits.md#linux-510-and-later)); CI's runners have newer kernels, where the
    tests answer as the older ones only by emulation. From a Linux machine with the musl target
    (`just setup`), run the tests on a machine whose kernel is 5.10: a VM booted from Debian
-   11's cloud image, on its own kernel rather than a backport's, with the tools CI's `platform`
-   job installs (exfatprogs without exfat-fuse, so that exFAT mounts with the kernel's driver),
-   that `ssh HOST` reaches without a password and where `sudo` asks for none:
+   11's cloud image, on its own kernel rather than a backport's, that `ssh HOST` reaches
+   without a password and where `sudo` asks for none. Debian 11's security suite has moved to
+   the archive: in its `/etc/apt/sources.list`, take `bullseye-security` from
+   `http://archive.debian.org/debian-security` (and the other suites from
+   `http://archive.debian.org/debian` once they move there too) before `apt-get update`. Then
+   install the tools CI's `platform` job installs but hfsprogs, which Debian 11 does not have
+   (the HFS+ test is skipped, so HFS+ is not tested at the floor), and without exfat-fuse, so
+   that exFAT mounts with the kernel's driver. The mkfs tools go to `/usr/sbin`, which root's
+   `PATH` holds and the user's does not; the script looks for them as root:
 
    ```sh
-   scripts/kernel-floor.sh HOST   # duscope-walk's tests as the user, the platform tests as root
+   sudo apt-get install -y exfatprogs dosfstools btrfs-progs xfsprogs ntfs-3g squashfs-tools \
+     f2fs-tools genisoimage erofs-utils   # on HOST
+   scripts/kernel-floor.sh HOST   # here: duscope-walk's tests as the user, the platform tests as root
    ```
 
    The script fetches nothing: it builds offline, copies the test binaries and the files they

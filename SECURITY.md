@@ -946,10 +946,10 @@ A tree is anyone's: its names, links and sizes are input, as are the files of ot
     reported vanished (`vanished`), as the tree changed since the listing; that is no error,
     and `--strict` does not fail for it. macOS opens with `O_NOFOLLOW_ANY`, honoured since
     macOS 11, the oldest macOS duscope runs on; Linux with `openat2` and `RESOLVE_NO_SYMLINKS`
-    (Linux 5.6). Where neither is to be had (Linux 5.4 and 5.5, a seccomp filter that refuses
-    `openat2`, a build from crates.io run on a macOS older than 11, which ignores the flag and
-    is said so once on stderr), the walk opens each name on its own with `O_NOFOLLOW`, which
-    refuses a link as well.
+    (Linux 5.6, older than the oldest Linux duscope supports, 5.10). Where neither is to be had
+    (a seccomp filter that refuses `openat2`, a build from crates.io run on a macOS older than
+    11, which ignores the flag and is said so once on stderr), the walk opens each name on its
+    own with `O_NOFOLLOW`, which refuses a link as well.
   - **A mount after the listing.** A directory something is mounted on after its parent was
     listed is not read: the walk decided whether to enter it (`-x`, network and kernel
     filesystems) on the directory listed, and the mount's root is another directory, so it is

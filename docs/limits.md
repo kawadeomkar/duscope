@@ -417,9 +417,7 @@ be wrong:
 - A filesystem mounted below the scan's root is still left out under `-x`,
   or entered or not by its class, with its row in `scan.volumes`, but the
   index does not record it as a mount: `summary` gives the volumes below the
-  root 0 bytes and counts their bytes in the volume around them, and an
-  incremental rescan after a filesystem is mounted or unmounted below the
-  root can hold other totals than a fresh scan.
+  root 0 bytes and counts their bytes in the volume around them.
 - Under `--follow-symlinks`, a link to a folder inside a mount, not to the
   mount's root, is not classed by that mount: a kernel filesystem such as
   `/proc` is entered, and a network one without `--include-network`.
@@ -437,8 +435,10 @@ where the Linux provider's tests also read trees with `statx` answering as
 Linux 5.10 to 6.7 and 6.8 to 6.9 do, and with `openat2` refused, as a
 seccomp filter older than the call refuses it. Before each release the
 tests, built for musl as the release binaries are, run on Linux 5.10 itself:
-the scanner's as a user, and those that mount filesystems as root ([the
-release checklist](RELEASING.md#release-checklist), step 3).
+the scanner's as a user, and those that mount filesystems as root, all but
+the HFS+ one, since Debian 11, where they run, has no tools to make HFS+
+(CI reads HFS+ on its newer kernel; [the release
+checklist](RELEASING.md#release-checklist), step 3).
 
 ### Automount points (Linux)
 
