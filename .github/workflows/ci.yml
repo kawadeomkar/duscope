@@ -1,7 +1,7 @@
 # duscope CI: the merge gate for every pull request (plan/SPEC.md "CI/CD", P0-CI-01).
 #
 # Budget: 20 minutes per job, enforced by `timeout-minutes: 20` on every job but
-# `checks (macos-26)`, which has 30 (DEV-141), and
+# `checks (macos-26)`, which has 60 (DEV-141), and
 # `platform (macos-26)`, which has 30 (DEV-169); the target is under 10 minutes
 # of wall time per job.
 #
@@ -329,12 +329,13 @@ jobs:
     # release build and root runs take about 20 minutes (DEV-169). Clippy and
     # the two legs took 17 to 20 minutes by November 2026 and twice ran into the
     # 20-minute budget, so the locale leg leaves out the fixture tree's timed
-    # rebuild, which reads no locale (`just test-locale`), and the job has 30
-    # minutes (DEV-141).
+    # rebuild, which reads no locale (`just test-locale`), and the job had 30
+    # minutes (DEV-141). By December 2026 the first leg alone took 18 to 22
+    # minutes on the hosted runner and the job ran into 30 twice, so it has 60.
     name: checks (macos-26)
     if: github.event_name != 'pull_request' || github.base_ref == 'main' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
