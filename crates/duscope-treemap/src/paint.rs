@@ -1278,6 +1278,7 @@ mod tests {
     use super::{Glyphs, compact, luminance, readable, truncate};
     use crate::cells::Color;
     use crate::packs::Pack;
+    use crate::width::{columns, glyphs};
 
     #[test]
     fn p1_map_02_labels_read_on_every_fill() {
@@ -1324,6 +1325,34 @@ mod tests {
         assert_eq!(
             truncate("e\u{301}e\u{301}e\u{301}", 3, Glyphs::Unicode),
             "e\u{301}e\u{301}e\u{301}"
+        );
+    }
+
+    #[test]
+    fn p5_cli_13_a_cut_name_is_its_own_characters_so_its_escapes_are_drawn_once() {
+        let drawn = |text: &str, ascii: bool| -> String {
+            glyphs(text, ascii).iter().map(|g| g.ch).collect()
+        };
+        // Cut by the columns each takes as drawn, an escape counted whole.
+        for (name, room, cut, shown) in [
+            ("c0-\u{1b}[31mRED-tail", 10, "c0-\u{1b}[3…", "c0-\\x1b[3…"),
+            ("bs-\\x1b-tail", 9, "bs-\\x1b…", "bs-\\\\x1b…"),
+            ("zw-a\u{200b}b-tail", 12, "zw-a\u{200b}b…", "zw-a\\x200bb…"),
+            // Never inside an escape: one that does not fit whole goes.
+            ("ab\u{200b}cdef", 5, "ab…", "ab…"),
+            ("ab\u{1b}cdef", 5, "ab…", "ab…"),
+            ("ab\\cdef", 3, "ab…", "ab…"),
+        ] {
+            let got = truncate(name, room, Glyphs::Unicode);
+            assert_eq!(got, cut, "{name:?}");
+            assert_eq!(drawn(&got, false), shown, "{name:?}");
+            assert!(columns(&got, false) <= room, "{name:?}");
+        }
+        // Under ASCII glyphs too, where the draw shows `?` for the rest.
+        assert_eq!(truncate("写真フォルダ", 5, Glyphs::Ascii), "写真フォ~");
+        assert_eq!(
+            drawn(&truncate("写真フォルダ", 5, Glyphs::Ascii), true),
+            "????~"
         );
     }
 }

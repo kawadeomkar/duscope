@@ -1,6 +1,7 @@
 //! P3-MCP-03: the registry: names, schemas and what `tools/call` answers,
 //! with a runner that records what it is asked to run.
 
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use duscope_testkit::TestEnv;
@@ -621,4 +622,159 @@ fn p5_cli_13_the_text_block_escapes_what_the_command_line_escapes() {
     );
     // A line break is a space in the one line, not an escape.
     assert_eq!(one_line("a\r\n\u{202e}b\n"), "a \\x202eb");
+}
+
+/// Every word of what sends the agent to the person after a dry run.
+const ASK_WHOLE: &str = "Show the plan to the person. Only on their explicit yes, call \
+                         duscope_delete again with the same items and dry_run set to false";
+
+/// A registry of the shipped tools, `duscope_delete` among them.
+fn shipped_registry() -> Registry {
+    let mut registry = Registry::new(24_000, true);
+    for tool in shipped() {
+        registry.register(tool).unwrap();
+    }
+    registry
+}
+
+/// The text block of a dry run of `paths` whose verb wrote `envelope`.
+fn dry_run_text_of(setup: &Setup, paths: &[String], envelope: &Value) -> String {
+    let registry = shipped_registry();
+    let index_dir = setup.env.index_dir();
+    let context = Context {
+        roots: &setup.roots,
+        index_dir: &index_dir,
+    };
+    let items: Vec<Value> = paths
+        .iter()
+        .map(|path| json!({"path": path, "handle": "aA0-_", "expect_bytes": 4096}))
+        .collect();
+    let params = json!({"name": "duscope_delete", "arguments": {"items": items}});
+    let prepared = registry.prepare(params.as_object(), &context).unwrap();
+    let result = prepared
+        .result(Outcome {
+            json: envelope.to_string(),
+            ok: true,
+        })
+        .unwrap();
+    serde_json::to_value(&result).unwrap()["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn p5_cli_13_a_dry_runs_sentences_stay_whole_whatever_its_names_escape_to() {
+    let setup = Setup::new();
+    let root = setup.root();
+    // Names whose quotes and backslashes the text block shows as two
+    // characters each, then JSON as four: the paths take what fits, the
+    // sentences around them never shorten.
+    let mut cases: Vec<Vec<String>> = Vec::new();
+    for n in (0..=300).step_by(3) {
+        cases.push(vec![format!("{root}/q{}", "\"".repeat(n))]);
+        cases.push(vec![format!("{root}/b{}", "\\".repeat(n))]);
+        cases.push(vec![
+            format!("{root}/a.bin"),
+            format!("{root}/m{}", "\"\\".repeat(n)),
+        ]);
+    }
+    cases.push(
+        (0..10)
+            .map(|n| format!("{root}/{n}{}", "\\\"".repeat(20)))
+            .collect(),
+    );
+    for paths in &cases {
+        let items: Vec<Value> = paths
+            .iter()
+            .map(|path| {
+                json!({"path": path, "kind": "file", "allocated_bytes": 4096,
+                               "frees_bytes": 4096, "action": "trash", "reason": null,
+                               "outcome": null, "error": null})
+            })
+            .collect();
+        let envelopes = [
+            json!({"ok": true, "result": {"plan": {"items": items, "total_allocated_bytes": 4096,
+                    "total_frees_bytes": 4096, "method": "trash", "confirmation_required": true},
+                    "trashed_count": 0, "trashed_bytes": 0}, "warnings": [], "next": []}),
+            json!({"ok": true, "spilled": {"path": "/index/out/3f9a0c1d2e4b-mcp-clean.json",
+                    "rows": paths.len(), "bytes": 812_345}, "preview": [],
+                    "preview_truncated": true, "warnings": []}),
+        ];
+        for envelope in &envelopes {
+            let text = dry_run_text_of(&setup, paths, envelope);
+            assert!(text.contains(ASK_WHOLE), "{paths:?}: {text}");
+            assert!(!text.ends_with('…'), "{paths:?}: {text}");
+            assert!(
+                fit::written(&text, Count::Utf16) <= TEXT_CHARS,
+                "{paths:?}: {text}"
+            );
+            // A path it names, it names whole, as people are shown it.
+            let named = paths
+                .iter()
+                .filter(|path| text.contains(printable(&format!("{path:?}")).as_ref()))
+                .count();
+            assert!(
+                named > 0 || text.contains("too long to name here"),
+                "{paths:?}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn p5_cli_13_a_refusals_reason_and_hint_stay_whole_whatever_its_path_escapes_to() {
+    use std::os::unix::ffi::OsStrExt;
+
+    use duscope_core::handle::{Handle, HandlePayload, Key};
+
+    let setup = Setup::new();
+    let root = PathBuf::from(setup.root());
+    let index_dir = setup.env.index_dir();
+    let handle_of = |path: &Path| {
+        let key = Key::open(&index_dir).unwrap();
+        let payload = HandlePayload {
+            path: path.as_os_str().as_bytes().to_vec(),
+            dev: 0,
+            ino: 0,
+            allocated: 4096,
+            scan_id: "3f9a0c1d2e4b".to_owned(),
+            expires_at: duscope_core::query::clock::now() + duscope_core::handle::LIFETIME_NS,
+        };
+        Handle::issue(&key, &payload)
+    };
+    std::fs::write(root.join("one.bin"), b"1").unwrap();
+    let named = handle_of(&root.join("one.bin"));
+    let not_utf8 = handle_of(&root.join(std::ffi::OsStr::from_bytes(b"caf\xe9.bin")));
+    let registry = shipped_registry();
+    let runner = Recorder::new("{}", true);
+    let sent = [
+        "\\".repeat(400),
+        "\"".repeat(400),
+        format!("{}/{}", root.display(), "\\\"".repeat(300)),
+        format!("{}/{}end.bin", root.display(), "\u{1}\\".repeat(200)),
+    ];
+    for sent in &sent {
+        for (handle, reason) in [
+            (&named, "is not the path its handle names"),
+            (&not_utf8, "is not UTF-8"),
+        ] {
+            let item = json!({"path": sent, "handle": handle, "expect_bytes": 1});
+            let result = setup
+                .call(
+                    &registry,
+                    &runner,
+                    &json!({"name": "duscope_delete", "arguments": {"items": [item]}}),
+                )
+                .unwrap();
+            assert!(result.is_error());
+            let refusal = runner.refused.lock().unwrap().pop().unwrap();
+            let value = serde_json::to_value(&result).unwrap();
+            let text = value["content"][0]["text"].as_str().unwrap();
+            assert!(fit::written(text, Count::Utf16) <= TEXT_CHARS, "{text}");
+            assert!(text.starts_with("items[0].path \""), "{text}");
+            assert!(text.contains(reason), "{text}");
+            assert!(text.ends_with(&refusal.hint), "{text}");
+        }
+    }
 }

@@ -732,6 +732,82 @@ mod tests {
         // A backslash shows doubled, so a name cannot pass for an escape.
         assert_eq!(shown("a\\x1b\u{1b}"), "a\\\\x1b\\x1b");
     }
+
+    #[test]
+    fn p5_cli_13_a_cut_label_and_the_summary_show_their_escapes_once() {
+        use std::path::PathBuf;
+
+        use duscope_core::interchange::import::{ImportFormat, import};
+        use duscope_core::query::{ArenaView, SizeKind};
+        use duscope_core::rollup::roll_up;
+        use duscope_core::rules::{Class, Classes};
+
+        use super::PictureOpts;
+        use crate::Algorithm;
+        use crate::packs::Pack;
+        use crate::paint::{ColorBy, Glyphs, PaintOpts};
+        use crate::svg::write_svg;
+
+        // Three files whose long names hold ESC, the text `\x1b` and a
+        // zero-width space near their start, as JSON writes them.
+        let tail = "x".repeat(100);
+        let file = |name: &str, size: u32| {
+            format!(r#",{{"name":"{name}-{tail}","asize":{size},"dsize":{size}}}"#)
+        };
+        let json = format!(
+            r#"[1,2,{{"progname":"ncdu","timestamp":2114380800}},[{{"name":"/t","asize":0,"dsize":0}}{}{}{}]]"#,
+            file(r"c0-\u001b[31mRED", 4_000_000),
+            file(r"bs-\\x1b", 3_500_000),
+            file(r"zw-a\u200bb", 3_000_000),
+        );
+        let mut arena = import(json.as_bytes(), Some(ImportFormat::Ncdu))
+            .unwrap()
+            .arena;
+        let rollup = roll_up(&mut arena);
+        let view = ArenaView::new(&arena, &rollup, PathBuf::from("/t"));
+        let (pack, classes) = (Pack::mocha(), Classes::vendored());
+        let opts = PictureOpts {
+            paint: PaintOpts {
+                pack: &pack,
+                color_by: ColorBy::Type,
+                glyphs: Glyphs::Unicode,
+                depth: None,
+                min_tile: 1,
+                pool_files: false,
+                size: SizeKind::Apparent,
+                now: 0,
+                classes: &classes,
+            },
+            algorithm: Algorithm::Squarify,
+            width: 1200,
+            height: 600,
+            title: "/t".to_owned(),
+            legend: vec![(Class::Other, 100.0)],
+            summary: format!("sum-\u{1b}-\\x1b-\u{200b}-{}", "y".repeat(400)),
+        };
+        let mut svg = Vec::new();
+        write_svg(&view, &opts, &mut svg).unwrap();
+        let svg = String::from_utf8(svg).unwrap();
+        let texts = svg
+            .lines()
+            .filter(|line| line.contains("<text "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for once in [
+            r"c0-\x1b[31mRED-x",
+            r"bs-\\x1b-x",
+            r"zw-a\x200bb-x",
+            r"sum-\x1b-\\x1b-\x200b-y",
+        ] {
+            assert!(texts.contains(once), "no {once:?} in:\n{texts}");
+        }
+        for twice in [r"\\x1b[", r"\\\\x1b", r"\\x200b"] {
+            assert!(!texts.contains(twice), "{twice:?} in:\n{texts}");
+        }
+        // Each cut after its own characters, then an ellipsis.
+        assert!(texts.contains("x…<"), "{texts}");
+        assert!(texts.contains("y…<"), "{texts}");
+    }
 }
 
 #[cfg(test)]
