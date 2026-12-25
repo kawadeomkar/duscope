@@ -125,6 +125,8 @@ platform-tests:
       p2_qry_01_macos_an_apfs_image_folds_case_and_nfc
       p2_qry_03_linux_a_mounted_image_has_unaccounted_bytes
       p2_qry_03_macos_a_mounted_image_has_unaccounted_bytes
+      p5_walk_14_linux_the_blocks_held_back_for_root_are_not_missing
+      p5_walk_14_macos_two_volumes_of_one_container_are_one_space
       p4_core_01_macos_a_trashed_file_round_trips_on_an_image
       marks::p4_tui_06_macos_mark_two_items_confirm_and_both_are_in_the_images_trash
       nav_eval::p4_test_01_macos_the_trash_tasks_move_a_file_on_an_image
@@ -212,12 +214,12 @@ platform-tests:
     )
     cargo_test() { DUSCOPE_TEST_PLATFORM=1 cargo test --release --workspace --locked "$@"; }
     debug_test() { DUSCOPE_TEST_PLATFORM=1 cargo test -p duscope --test incremental --locked "$@"; }
-    # Each platform builds its own share of the lists: forty-nine in release and five in debug
-    # on macOS, forty-one in release on Linux. A renamed test must not drop out unnoticed. A
+    # Each platform builds its own share of the lists: fifty in release and five in debug on
+    # macOS, forty-two in release on Linux. A renamed test must not drop out unnoticed. A
     # build that fails says so (cargo's errors are above), not that the tests were not found.
     case "$(uname -s)" in
-      Darwin) expected=49 debug_expected=5 ;;
-      *) expected=41 debug_expected=0 ;;
+      Darwin) expected=50 debug_expected=5 ;;
+      *) expected=42 debug_expected=0 ;;
     esac
     listed=$(cargo_test --quiet -- --ignored --exact --list "${tests[@]}") \
       || { echo "platform-tests: the tests did not build" >&2; exit 1; }
