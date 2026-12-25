@@ -257,8 +257,9 @@ stress:
       platform::macos::trash::tests::p5_sec_10_stress_a_folder_above_exchanged_is_no_volume_without_ids
       p5_sec_12_a_wide_walk_past_its_kept_descriptors_reads_only_what_it_listed
     )
+    # Every loop runs when one fails (--no-fail-fast), so a night's log holds each one's answer.
     stress() {
-      DUSCOPE_TEST_PLATFORM=1 DUSCOPE_TEST_STRESS=1 cargo test --release --locked \
+      DUSCOPE_TEST_PLATFORM=1 DUSCOPE_TEST_STRESS=1 cargo test --release --locked --no-fail-fast \
         -p duscope-core -p duscope-walk -p duscope \
         --lib --test roots_race --test planted_links --test stress "$@"
     }
