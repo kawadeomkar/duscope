@@ -204,8 +204,8 @@ applies:
 - **A scan** takes memory and time that grow with the tree: no limit on its entries or its depth.
   Its memory grows in proportion to the depth, as each directory on the way down holds its name,
   not its path: a chain of 3,000 directories peaked at 11.7 MB, 1.6 MB more than a scan of an
-  empty directory (arm64 macOS). Its time grows faster than the depth, and nothing bounds it but
-  the tree: duscope reads a tree deeper than `PATH_MAX` whole, past the descriptors it keeps open
+  empty directory (arm64 macOS). Its time grows with the depth on Linux and faster on macOS, and
+  nothing bounds it but the tree: duscope reads a tree deeper than `PATH_MAX` whole, past the descriptors it keeps open
   too (it then opens a directory by the names below the nearest directory it holds, in pieces
   shorter than `PATH_MAX`, each checked), so only a cap on depth could bound
   the time of a deep chain, and by decision there is none. A chain of 20,000 directories, each
