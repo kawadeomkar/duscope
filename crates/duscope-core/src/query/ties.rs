@@ -12,9 +12,10 @@
 //! directory above many of them is climbed once for all, and each row kept
 //! holds the ids of the directories above it ([`Chain`]), in runs it
 //! shares with the rows taken before and after it, until it is listed or
-//! dropped: a row adds to them only the ids it does not share with the row
-//! taken before it, and copies at most [`RUN`] more, whatever rows the
-//! ranking keeps.
+//! dropped: a row adds to them the ids it does not share with the row
+//! taken before it, and all rows together copy no more ids again than
+//! they add and [`RUN`] for each, whatever rows the ranking keeps; a chain
+//! holds at most twice the ids it reads.
 
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
@@ -378,11 +379,10 @@ pub(crate) fn order<P: Places + ?Sized>(
     }
 }
 
-/// The most ids a row taken copies beside those it does not share with
-/// the row taken before it: a chain's last run, where it holds fewer, is
-/// copied with them into one, so that any run and the one below it hold
-/// more than this many ids between them, and a climb to a level of a deep
-/// chain skips most of its ids.
+/// The most ids of a chain's last run a row copies with those it does not
+/// share with the row taken before it, to keep them in one run, so that
+/// rows that part from the row before them a level or a few up, siblings
+/// at the bottom of a chain, do not each add a run of a few ids.
 const RUN: usize = 32;
 
 /// Some of the ids of a chain: those from level `base` down, below the
@@ -629,20 +629,33 @@ impl Cursor {
 
     /// The cursor's ids as a chain a row holds: those climbed since the
     /// last row was handed its chain are copied into a run below the
-    /// chain held, or, where its last run holds fewer than [`RUN`] with
-    /// them, into one with that run's.
+    /// chain held. The ids the chain reads of its last run are copied with
+    /// them into one where the two are no more than [`RUN`], and, climbed
+    /// or not, where that run, cut short, holds more ids below the chain
+    /// than in it: so no run a chain holds is more than twice what the
+    /// chain reads of it. A run copied leaves the cursor's chain for good,
+    /// and holds more ids it drops than it hands on, so ids copied so are
+    /// fewer than those climbed and the [`RUN`] for each row.
     fn hold(&mut self) -> Chain {
         let (held, len) = (self.held.len, self.ids.len());
-        if held < len {
-            let climbed = self.ids.get(held..).unwrap_or_default();
-            let run = match &self.held.last {
-                Some(last) if held - last.base + climbed.len() <= RUN => {
-                    let kept = last.ids.get(..held - last.base).unwrap_or_default();
+        let climbed = self.ids.get(held..).unwrap_or_default();
+        let run = match &self.held.last {
+            Some(last) => {
+                let read = held - last.base;
+                let below = last.ids.len().saturating_sub(read);
+                if below > read || (!climbed.is_empty() && read + climbed.len() <= RUN) {
+                    let kept = last.ids.get(..read).unwrap_or_default();
                     let ids = kept.iter().chain(climbed).copied().collect();
-                    Run::new(ids, last.base, last.up.clone())
+                    Some(Run::new(ids, last.base, last.up.clone()))
+                } else if climbed.is_empty() {
+                    None
+                } else {
+                    Some(Run::new(climbed.into(), held, Some(Rc::clone(last))))
                 }
-                last => Run::new(climbed.into(), held, last.clone()),
-            };
+            }
+            None => (!climbed.is_empty()).then(|| Run::new(climbed.into(), held, None)),
+        };
+        if let Some(run) = run {
             self.held = Chain {
                 last: Some(Rc::new(run)),
                 len,
