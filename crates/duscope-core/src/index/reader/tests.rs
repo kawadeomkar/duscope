@@ -231,16 +231,16 @@ fn p2_idx_03_a_subtree_reads_as_a_scan_of_that_directory() {
 fn p2_idx_03_another_major_version_is_refused() {
     let env = TestEnv::new();
     let dir = env.tmp_dir();
-    let file = &dir.join("v3.db");
+    let file = &dir.join("v4.db");
     let db = Connection::open(file).unwrap();
     db.execute_batch(
         "CREATE TABLE scan_meta (key TEXT PRIMARY KEY, value); \
-         INSERT INTO scan_meta VALUES ('index_version', '3.0');",
+         INSERT INTO scan_meta VALUES ('index_version', '4.0');",
     )
     .unwrap();
     drop(db);
     match Index::open(file) {
-        Err(CoreError::IndexVersion { found, .. }) => assert_eq!(found, "3.0"),
+        Err(CoreError::IndexVersion { found, .. }) => assert_eq!(found, "4.0"),
         other => panic!("{other:?}"),
     }
 }

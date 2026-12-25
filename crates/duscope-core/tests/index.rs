@@ -1,8 +1,10 @@
-//! P2-IDX-03: indexes written by earlier versions open under this reader.
+//! P2-IDX-03: indexes written by earlier versions open under this reader,
+//! or are refused as another major.
 //!
 //! `tests/fixtures/index/` holds one file per index minor version, written
 //! by the release that introduced it, never regenerated afterwards: each
-//! must still open and answer `top`. `p2_idx_03_write_the_v2_0_fixture`
+//! opened and answered `top` under the readers of its major, and a reader of
+//! another major (3, from 3.0) refuses it. `p2_idx_03_write_the_v2_0_fixture`
 //! wrote `v2.0.db`, and `p5_sec_11_write_the_v2_1_fixture` wrote `v2.1.db`
 //! from v0.3.0's source; each is kept, ignored, as the record of what its
 //! file holds.
@@ -12,9 +14,9 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use duscope_core::CoreError;
 use duscope_core::arena::Arena;
 use duscope_core::index::{Index, IndexWriter, ScanId, ScanMeta, index_path};
-use duscope_core::query::{self, TopQuery, TreeView};
 use duscope_core::rescan::ScanOptions;
 use duscope_core::rollup::roll_up;
 use duscope_testkit::TestEnv;
@@ -80,35 +82,15 @@ fn p2_idx_03_write_the_v2_0_fixture() {
     std::fs::copy(index_path(&dir, &id), fixtures().join("v2.0.db")).unwrap();
 }
 
+/// `v2.0.db` is of another major than this reader's: refused before a
+/// table of it is read.
 #[test]
-fn p2_idx_03_the_v2_0_fixture_opens_and_answers_top() {
+fn p2_idx_03_the_v2_0_fixture_is_another_major() {
     let _env = TestEnv::new();
-    let index = Index::open(&fixtures().join("v2.0.db")).unwrap();
-    assert_eq!(index.version(), "2.0");
-    assert_eq!(index.meta().scan_id.as_str(), "f17ed0000200");
-    assert_eq!(index.root_path(), Path::new("/fixture"));
-    let page = query::top(&index, &TopQuery::default());
-    let rows: Vec<(&str, u64)> = page
-        .entries
-        .iter()
-        .map(|e| (e.path.as_str(), e.allocated_bytes))
-        .collect();
-    assert_eq!(
-        rows,
-        [("/fixture/code", 5_013_504), ("/fixture/photos", 3_407_872)]
-    );
-    let files = query::top(
-        &index,
-        &TopQuery {
-            files: true,
-            ..TopQuery::default()
-        },
-    );
-    assert_eq!(files.entries[0].path, "/fixture/code/target/debug/app");
-    // Six files and the link.
-    assert_eq!(files.total_count, 7);
-    assert!(index.failure().is_none());
-    assert!(index.quick_check().unwrap().is_empty());
+    match Index::open(&fixtures().join("v2.0.db")) {
+        Err(CoreError::IndexVersion { found, .. }) => assert_eq!(found, "2.0"),
+        other => panic!("{other:?}"),
+    }
 }
 
 /// The tree `v2.1.db` holds: `v2.0.db`'s, beside a container directory
@@ -219,62 +201,13 @@ fn p5_sec_11_write_the_v2_1_fixture() {
     std::fs::copy(index_path(&dir, &id), fixtures().join("v2.1.db")).unwrap();
 }
 
-/// `v2.1.db` opens under the current reader and answers as `v2.0.db` does,
-/// its two flags read as v0.3.0 wrote them: the container left out by
-/// `--skip-containers`, the automount point not entered.
+/// `v2.1.db`, which v0.3.0 wrote, is of another major than this reader's:
+/// refused before a table of it is read, as `v2.0.db` is.
 #[test]
-fn p5_sec_11_the_v2_1_fixture_opens_and_answers_as_v2_0_does() {
+fn p5_sec_11_the_v2_1_fixture_is_another_major() {
     let _env = TestEnv::new();
-    let index = Index::open(&fixtures().join("v2.1.db")).unwrap();
-    assert_eq!(index.version(), "2.1");
-    assert_eq!(index.meta().scan_id.as_str(), "f17ed0000210");
-    assert_eq!(index.meta().tool_version, "0.3.0");
-    assert_eq!(index.root_path(), Path::new("/fixture"));
-    let options: ScanOptions = serde_json::from_str(&index.meta().options).unwrap();
-    assert!(options.skip_containers);
-    let page = query::top(&index, &TopQuery::default());
-    let rows: Vec<(&str, u64)> = page
-        .entries
-        .iter()
-        .map(|e| (e.path.as_str(), e.allocated_bytes))
-        .collect();
-    assert_eq!(
-        rows,
-        [
-            ("/fixture/code", 5_013_504),
-            ("/fixture/photos", 3_407_872),
-            ("/fixture/Library", 4_096),
-            ("/fixture/mnt", 0),
-        ]
-    );
-    let files = query::top(
-        &index,
-        &TopQuery {
-            files: true,
-            ..TopQuery::default()
-        },
-    );
-    assert_eq!(files.entries[0].path, "/fixture/code/target/debug/app");
-    // v2.0's six files and the link, and the log: what the walk entered.
-    assert_eq!(files.total_count, 8);
-    let id = |path: &str| {
-        (0..index.len())
-            .find(|&id| index.path(id) == path.as_bytes())
-            .unwrap_or_else(|| panic!("no {path}"))
-    };
-    let excluded: Vec<(Vec<u8>, &str)> = index
-        .excluded()
-        .into_iter()
-        .map(|(id, reason)| (index.path(id), reason))
-        .collect();
-    assert_eq!(
-        excluded,
-        [(b"Library/Containers".to_vec(), "skipped_containers")]
-    );
-    assert!(!index.entered(id("Library/Containers")));
-    assert_eq!(index.automount_points(0), 1);
-    assert_eq!(index.automount_points(id("mnt")), 1);
-    assert!(!index.entered(id("mnt/auto")));
-    assert!(index.failure().is_none());
-    assert!(index.quick_check().unwrap().is_empty());
+    match Index::open(&fixtures().join("v2.1.db")) {
+        Err(CoreError::IndexVersion { found, .. }) => assert_eq!(found, "2.1"),
+        other => panic!("{other:?}"),
+    }
 }

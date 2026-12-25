@@ -256,16 +256,16 @@ fn p2_idx_03_each_selector_and_its_failure() {
         5,
         "index_corrupt",
     );
-    let v3 = env.tmp_dir().join("v3.db");
-    let db = Connection::open(&v3).unwrap();
+    let v4 = env.tmp_dir().join("v4.db");
+    let db = Connection::open(&v4).unwrap();
     db.execute_batch(
         "CREATE TABLE scan_meta (key TEXT PRIMARY KEY, value); \
-         INSERT INTO scan_meta VALUES ('index_version', '3.0');",
+         INSERT INTO scan_meta VALUES ('index_version', '4.0');",
     )
     .unwrap();
     drop(db);
-    let v3 = v3.to_str().unwrap();
-    let out = run(&env, &["top", "--json", "--trust", v3, "--scan", v3]);
+    let v4 = v4.to_str().unwrap();
+    let out = run(&env, &["top", "--json", "--trust", v4, "--scan", v4]);
     assert_eq!(out.status.code(), Some(5));
     let error = &envelope(&out)["error"];
     assert_eq!(error["code"], "index_version_mismatch");
@@ -828,7 +828,7 @@ fn p2_idx_03_scans_lists_and_checks_the_saved_scans() {
     );
     let row = &listed["entries"][0];
     assert_eq!(row["root"], home);
-    assert_eq!(row["index_version"], "2.2");
+    assert_eq!(row["index_version"], "3.0");
     assert_eq!(
         row["allocated_bytes"],
         second["scan"]["total_allocated_bytes"]
