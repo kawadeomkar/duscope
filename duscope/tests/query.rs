@@ -83,7 +83,14 @@ fn p2_qry_07_golden_of_plain_on_a_tree() {
     save(&env, &root);
     let out = run(
         &env,
-        &["query", root.to_str().unwrap(), "--sql", LARGEST, "--plain"],
+        &[
+            "query",
+            root.to_str().unwrap(),
+            "--sql",
+            LARGEST,
+            "--plain",
+            "--header",
+        ],
     );
     assert!(out.status.success());
     // A heading line, then a record per row.
@@ -420,6 +427,7 @@ fn p2_qry_07_people_get_a_table_and_a_footer() {
             "--sql",
             "SELECT 3.0 AS x, 1e300 AS y, 9e999 AS z",
             "--plain",
+            "--header",
         ],
     );
     assert_eq!(
