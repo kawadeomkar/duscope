@@ -1682,6 +1682,46 @@ fn p5_walk_16_a_chain_held_twice_costs_each_test_no_more() {
     assert_eq!(held.len(), 0);
 }
 
+/// P5-WALK-16: the table of deep directories tells devices apart. A second
+/// chain on another device, 3,000 levels down another branch, has the
+/// first chain's inode numbers, as a snapshot of a subvolume has its
+/// source's. Built level by level as the walk builds it, each directory's
+/// test of the next one, which no handle holds yet, compares the 64
+/// directories at the top of its path and looks at nothing more, though
+/// the first chain holds that inode number higher up on its own device.
+#[test]
+fn p5_walk_16_the_table_tells_devices_apart() {
+    const LEVELS: u32 = 5_000;
+    const SHIFT: u32 = 3_000;
+    let held = Arc::new(DeepDirs::new());
+    let root = Arc::new(DirHandle::detached("/devices", 0));
+    let first = handles(Arc::clone(&root), LEVELS, u64::from, &held);
+    let mut branch = handles(root, SHIFT, |n| u64::from(n) + 1_000_000, &held);
+    let mut dir = branch.pop().unwrap();
+    drop(branch);
+    for n in 1..=LEVELS {
+        // The walk tests a directory it lists before it makes its handle.
+        let next = (8, u64::from(n));
+        let mut looked = 0;
+        assert!(!dir.search(next, &mut looked), "{n}");
+        assert_eq!(
+            looked, DEEP as usize,
+            "the test of level {n} of the second chain"
+        );
+        let mut handle = DirHandle::below(Arc::clone(&dir), "d");
+        (handle.dev, handle.ino) = next;
+        handle.deepen(&dir, &held);
+        dir = Arc::new(handle);
+    }
+    assert_eq!(dir.depth(), SHIFT + LEVELS);
+    for n in DEEP..=LEVELS {
+        assert!(dir.on_path(8, u64::from(n)), "{n} on the second device");
+        assert!(!dir.on_path(7, u64::from(n)), "{n} on the first device");
+    }
+    drop((first, dir));
+    assert_eq!(held.len(), 0);
+}
+
 /// P5-WALK-16: the table of deep directories keeps the depth of each
 /// handle of a directory until that handle lets it go, in any order.
 #[test]
