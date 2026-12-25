@@ -433,6 +433,20 @@ mod tests {
     }
 
     #[test]
+    fn p5_cli_13_a_refused_duscope_format_is_quoted_as_people_are_shown_text() {
+        // The message names the value between double quotes, as it is: the
+        // line on stderr shows it by the one rule, once, ESC as `\x1b` and
+        // a backslash doubled, never Rust's `\u{1b}`.
+        let vars = env(&[("DUSCOPE_FORMAT", "ya\u{1b}[31m\\ml")]);
+        let refused = decide(None, &vars, true, Format::Table).unwrap_err();
+        assert_eq!(
+            crate::out::table::printable(&refused),
+            "DUSCOPE_FORMAT=\"ya\\x1b[31m\\\\ml\" is not a format: use json, plain, table, \
+             treemap or ndjson"
+        );
+    }
+
+    #[test]
     fn p5_cli_13_a_printable_field_with_a_backslash_shows_it_doubled() {
         // Printable ASCII but for nothing else than a backslash: the one
         // character that keeps such a field from being written as it is.
