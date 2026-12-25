@@ -57,7 +57,8 @@ pub enum TreemapError {
         /// The colours it has.
         found: usize,
     },
-    /// A role drawn as a border or fill has a class's colour.
+    /// A role drawn as a border or fill has a class's colour, or one
+    /// quantised alike at 256 colours.
     #[error(
         "{file}: a role drawn as a border or fill equals a class colour: {}",
         clashes.join(", ")
@@ -66,6 +67,20 @@ pub enum TreemapError {
         /// The theme file.
         file: String,
         /// Each clash as `role = class`.
+        clashes: Vec<String>,
+    },
+    /// A tile colour (a class, `cycle` or `age` colour, or the tint every
+    /// second sibling takes of one) is drawn like the viewer's cursor
+    /// (`accent`) or the borders of its path (`link`), so the cursor would
+    /// vanish on such a tile.
+    #[error(
+        "{file}: a tile colour equals a colour the viewer's cursor or path is drawn in: {}",
+        clashes.join(", ")
+    )]
+    ThemeCursorClash {
+        /// The theme file.
+        file: String,
+        /// Each clash as `cycle colour 7 = accent` (`Pack::cursor_clashes`).
         clashes: Vec<String>,
     },
     /// `--treemap pixels` in a build without the `pixels` feature.

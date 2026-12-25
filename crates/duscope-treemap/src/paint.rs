@@ -38,11 +38,13 @@
 //! the viewer's cursor moves between; [`paint_viewer_labelled`] is the same
 //! map with `t`'s labels on tiles of at least 8×2 cells.
 //!
-//! A folder drawn as one tile, and the `--pool-files` tile of a folder's
-//! files, take the colour of the class holding most of the bytes under it
-//! ([`dominant`]), a walk of its subtree for each. The viewer works every
-//! folder's out once, in the pass that classifies the scan
-//! ([`classify_scan`]), and paints with them ([`paint_viewer_worked`]).
+//! By type, a folder drawn as one tile, and the `--pool-files` tile of a
+//! folder's files, take the colour of the class holding most of the bytes
+//! under it ([`dominant`]), a walk of its subtree for each. The viewer works
+//! every folder's out once, in the pass that classifies the scan
+//! ([`classify_scan`]), and paints with them ([`paint_viewer_worked`]). By
+//! folder, level or age the files tile takes the colour one of its files
+//! would: its top-level folder's, its depth's, the newest file's age.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -52,8 +54,12 @@ use duscope_core::rules::{Class, Classes};
 
 use crate::cells::{Cell, CellBuffer, Color, lay_out};
 use crate::packs::Pack;
-use crate::width::columns;
+use crate::width::{columns, pieces};
 use crate::{Algorithm, Rect, layout};
+
+/// How far, in percent, every second sibling's fill is mixed toward the
+/// pack's base.
+pub(crate) const TINT: u8 = 20;
 
 /// What colours the tiles.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -570,8 +576,8 @@ fn most(bytes: &[u64; 7]) -> Class {
 enum Item {
     Entry(u32),
     /// A directory's files, under `--pool-files`: the directory's id, the
-    /// number of files.
-    Files(u32, u64),
+    /// number of files, the newest's modification time.
+    Files(u32, u64, i64),
 }
 
 impl<V: TreeView + ?Sized> Painter<'_, '_, '_, V> {
@@ -584,12 +590,15 @@ impl<V: TreeView + ?Sized> Painter<'_, '_, '_, V> {
         let size = self.opts.size;
         let mut items: Vec<Item> = Vec::new();
         let mut weights: Vec<(u64, usize)> = Vec::new();
-        let mut pooled_files = (0u64, 0u64);
+        // Under --pool-files: the files' bytes, their number, the newest's
+        // modification time.
+        let mut pooled_files = (0u64, 0u64, i64::MIN);
         for id in children(self.view, dir) {
             let node = self.view.node(id);
             if self.opts.pool_files && !node.is_dir() {
-                pooled_files.0 += node.counted(size);
+                pooled_files.0 = pooled_files.0.saturating_add(node.counted(size));
                 pooled_files.1 += 1;
+                pooled_files.2 = pooled_files.2.max(node.max_mtime_ns);
                 continue;
             }
             weights.push((node.counted(size), items.len()));
@@ -597,7 +606,7 @@ impl<V: TreeView + ?Sized> Painter<'_, '_, '_, V> {
         }
         if pooled_files.1 > 0 {
             weights.push((pooled_files.0, items.len()));
-            items.push(Item::Files(dir.id, pooled_files.1));
+            items.push(Item::Files(dir.id, pooled_files.1, pooled_files.2));
         }
         let laid = layout(
             &weights,
@@ -623,11 +632,31 @@ impl<V: TreeView + ?Sized> Painter<'_, '_, '_, V> {
                     };
                     self.record(id, dir.id, tile.rect, kind);
                 }
-                Item::Files(dir_id, count) => {
+                Item::Files(dir_id, count, newest) => {
+                    // Coloured as `--color-by` colours one of the files:
+                    // by the class of most of their bytes, the top-level
+                    // folder, their depth, or the newest's age; under
+                    // lscolors as a folder is.
                     let class = self.dominant(dir_id, true);
-                    let color = self.tinted(self.opts.pack.class(class), tint);
+                    let files = Node {
+                        max_mtime_ns: newest,
+                        ..*dir
+                    };
+                    let folder = folder.or(places.then_some(order));
+                    let base = tile_color(
+                        self.view,
+                        self.opts,
+                        &files,
+                        class,
+                        depth + 1 + self.depth_base,
+                        folder,
+                    );
+                    let color = self.tinted(base, tint);
                     self.fill(tile.rect, color, clamp_depth(depth + 1));
-                    let label = format!("{count} files");
+                    let label = match count {
+                        1 => "1 file".to_owned(),
+                        _ => format!("{count} files"),
+                    };
                     self.label(tile.rect, &label, None, color, class);
                     self.record(dir_id, dir_id, tile.rect, DrawnKind::Files);
                 }
@@ -776,7 +805,7 @@ impl<V: TreeView + ?Sized> Painter<'_, '_, '_, V> {
     /// `color`, mixed 20% toward the base for every second sibling.
     fn tinted(&self, color: Color, tint: bool) -> Color {
         if tint {
-            color.mix(self.opts.pack.roles.base, 20)
+            color.mix(self.opts.pack.roles.base, TINT)
         } else {
             color
         }
@@ -839,14 +868,15 @@ impl<V: TreeView + ?Sized> Painter<'_, '_, '_, V> {
         };
         let full = format!("{name} {dot} {}", compact(node.size(self.opts.size)));
         let ascii = self.opts.glyphs == Glyphs::Ascii;
+        // The outline alone where not one character of the name fits.
         let text = if columns(&full, ascii) <= room {
             full
         } else {
-            truncate(&name, room, self.opts.glyphs)
+            match cut_name(&name, room, self.opts.glyphs) {
+                Some(cut) => cut,
+                None => return,
+            }
         };
-        if text.is_empty() {
-            return;
-        }
         let pack = self.opts.pack;
         let label = format!(" {text} ");
         let max = u16::try_from(room + 2).unwrap_or(u16::MAX);
@@ -886,12 +916,21 @@ impl<V: TreeView + ?Sized> Painter<'_, '_, '_, V> {
         };
         let room = usize::from(rect.w.saturating_sub(3));
         let ascii = self.opts.glyphs == Glyphs::Ascii;
+        // No label where not one character of the name fits; with shades,
+        // the class letter alone.
         let name = if pack.shades {
-            format!("{} {name}", class_key(class))
+            let key = class_key(class);
+            match cut_name(name, room.saturating_sub(2), self.opts.glyphs) {
+                Some(cut) => format!("{key} {cut}"),
+                None => key.to_string(),
+            }
         } else {
-            name.to_owned()
+            match cut_name(name, room, self.opts.glyphs) {
+                Some(cut) => cut,
+                None => return,
+            }
         };
-        let mut lines = vec![truncate(&name, room, self.opts.glyphs)];
+        let mut lines = vec![name];
         if let Some(size) = size
             && rect.w >= 8
             && rows >= 2
@@ -1086,13 +1125,19 @@ pub fn class_key(class: Class) -> char {
     }
 }
 
-/// A size as the map prints it: `1.8G`, `932M`, `12K`, `512B`.
+/// A size as the map prints it: `1.8G`, `932M`, `12K`, `512B`; what rounds
+/// to 1024 of a unit is the next (`1.0M`), and the largest is `16E`.
 #[must_use]
 pub fn compact(bytes: u64) -> String {
-    const UNITS: [&str; 6] = ["B", "K", "M", "G", "T", "P"];
+    const UNITS: [&str; 7] = ["B", "K", "M", "G", "T", "P", "E"];
     let mut unit = 0;
     let mut divisor = 1u64;
     while bytes / divisor >= 1024 && unit + 1 < UNITS.len() {
+        divisor *= 1024;
+        unit += 1;
+    }
+    let whole = (u128::from(bytes) + u128::from(divisor) / 2) / u128::from(divisor);
+    if whole >= 1024 && unit + 1 < UNITS.len() {
         divisor *= 1024;
         unit += 1;
     }
@@ -1108,8 +1153,9 @@ pub fn compact(bytes: u64) -> String {
 
 /// `text` cut to `room` columns as it is drawn, the last one `…` (`~` in
 /// ASCII) when cut. What it returns is still the text's own characters, cut
-/// between two of them, never inside the escape one is drawn as: whatever
-/// draws it shows each escape once.
+/// between two glyphs, never inside the escape one is drawn as nor between
+/// a character and the marks on it: whatever draws it shows each escape
+/// once, and each glyph as it is in the whole text.
 #[must_use]
 pub fn truncate(text: &str, room: usize, style: Glyphs) -> String {
     let ascii = style == Glyphs::Ascii;
@@ -1119,19 +1165,60 @@ pub fn truncate(text: &str, room: usize, style: Glyphs) -> String {
     if room == 0 {
         return String::new();
     }
-    let mut cut = String::new();
+    let mut end = 0;
     let mut used = 0;
-    for c in text.chars() {
-        // A combining mark takes none: it rides on the character before.
-        let width = columns(c.encode_utf8(&mut [0; 4]), ascii);
+    for (range, width) in pieces(text, ascii) {
         if used + width > room - 1 {
             break;
         }
         used += width;
-        cut.push(c);
+        end = range.end;
     }
-    cut.push(if ascii { '~' } else { '…' });
+    let mut cut = text[..end].to_owned();
+    cut.push(ellipsis(style));
     cut
+}
+
+/// `text` cut to `room` columns from the front, the first one `…` (`~` in
+/// ASCII) when cut: the end of a path is what tells it apart. Cut between
+/// two glyphs, as [`truncate`] cuts, so no mark is left to ride on the `…`.
+#[must_use]
+pub fn truncate_start(text: &str, room: usize, style: Glyphs) -> String {
+    let ascii = style == Glyphs::Ascii;
+    if columns(text, ascii) <= room {
+        return text.to_owned();
+    }
+    if room == 0 {
+        return String::new();
+    }
+    let mut start = text.len();
+    let mut used = 0;
+    for (range, width) in pieces(text, ascii).into_iter().rev() {
+        if used + width > room - 1 {
+            break;
+        }
+        used += width;
+        start = range.start;
+    }
+    let mut cut = String::from(ellipsis(style));
+    cut.push_str(&text[start..]);
+    cut
+}
+
+/// `text` cut to `room` columns as [`truncate`] cuts it; `None` where the
+/// cut keeps none of its characters, and would show only the `…`.
+fn cut_name(text: &str, room: usize, style: Glyphs) -> Option<String> {
+    let cut = truncate(text, room, style);
+    let none_kept = cut.is_empty() || (cut != text && cut.len() == ellipsis(style).len_utf8());
+    (!none_kept).then_some(cut)
+}
+
+/// What a cut ends or starts with.
+fn ellipsis(style: Glyphs) -> char {
+    match style {
+        Glyphs::Unicode => '…',
+        Glyphs::Ascii => '~',
+    }
 }
 
 /// The colour of a label on `fill`. The drawing rule, crust on light fills
@@ -1404,5 +1491,366 @@ mod p5_sec_04 {
         assert!(!drawn.is_empty());
         let picture = Picture::draw(&view, &opts, 20, 6, (8, 16), Some(&[]), Base::default());
         assert!(picture.is_ok());
+    }
+}
+
+#[cfg(test)]
+mod p5_map_01 {
+    use std::borrow::Cow;
+    use std::fmt::Write as _;
+    use std::path::{Path, PathBuf};
+
+    use duscope_core::arena::Arena;
+    use duscope_core::interchange::import::{ImportFormat, import};
+    use duscope_core::query::{ArenaView, Node, SizeKind, TreeView};
+    use duscope_core::rollup::{RollUp, roll_up};
+    use duscope_core::rules::Classes;
+    use unicode_width::UnicodeWidthStr as _;
+
+    use super::{
+        Base, ColorBy, Glyphs, LsColors, PaintOpts, TINT, classes_of, compact, cut_name, paint,
+        paint_viewer, truncate, truncate_start,
+    };
+    use crate::cells::{CellBuffer, Color, Depth};
+    use crate::packs::{NAMES, Pack, alike};
+
+    const MIB: u64 = 1 << 20;
+    const DAY: i64 = 86_400;
+    /// The tests' clock, in seconds.
+    const NOW: i64 = 2_000_000_000;
+
+    enum Item {
+        File(String, u64, i64),
+        Dir(String, Vec<Item>),
+    }
+
+    fn insert(items: &mut Vec<Item>, path: &str, bytes: u64, days: i64) {
+        match path.split_once('/') {
+            None => items.push(Item::File(path.to_owned(), bytes, days)),
+            Some((dir, rest)) => {
+                let at = items
+                    .iter()
+                    .position(|i| matches!(i, Item::Dir(name, _) if name == dir))
+                    .unwrap_or_else(|| {
+                        items.push(Item::Dir(dir.to_owned(), Vec::new()));
+                        items.len() - 1
+                    });
+                if let Item::Dir(_, children) = &mut items[at] {
+                    insert(children, rest, bytes, days);
+                }
+            }
+        }
+    }
+
+    fn json(items: &[Item], out: &mut String) {
+        for item in items {
+            match item {
+                Item::File(name, bytes, days) => {
+                    let mtime = NOW - days * DAY;
+                    let _ = write!(
+                        out,
+                        r#",{{"name":"{name}","asize":{bytes},"dsize":{bytes},"mtime":{mtime}}}"#
+                    );
+                }
+                Item::Dir(name, children) => {
+                    let _ = write!(out, r#",[{{"name":"{name}"}}"#);
+                    json(children, out);
+                    out.push(']');
+                }
+            }
+        }
+    }
+
+    /// A scan of `/t` from an ncdu export: each file as its path, its
+    /// bytes and its age in days, the folders as the paths need them.
+    fn tree(files: &[(&str, u64, i64)]) -> (Arena, RollUp) {
+        let mut items = Vec::new();
+        for &(path, bytes, days) in files {
+            insert(&mut items, path, bytes, days);
+        }
+        let mut text = String::from(r#"[1,2,{"progname":"ncdu"},[{"name":"/t"}"#);
+        json(&items, &mut text);
+        text.push_str("]]");
+        let mut arena = import(text.as_bytes(), Some(ImportFormat::Ncdu))
+            .unwrap()
+            .arena;
+        let rollup = roll_up(&mut arena);
+        (arena, rollup)
+    }
+
+    fn opts<'a>(
+        pack: &'a Pack,
+        classes: &'a Classes,
+        color_by: ColorBy,
+        pool_files: bool,
+    ) -> PaintOpts<'a> {
+        PaintOpts {
+            pack,
+            color_by,
+            glyphs: Glyphs::Unicode,
+            depth: None,
+            min_tile: 1,
+            pool_files,
+            size: SizeKind::Apparent,
+            now: NOW * 1_000_000_000,
+            classes,
+        }
+    }
+
+    /// Every colour `buffer` draws, foreground and background.
+    fn colors(buffer: &CellBuffer) -> Vec<Color> {
+        (0..buffer.height())
+            .flat_map(|y| (0..buffer.width()).map(move |x| (x, y)))
+            .filter_map(|(x, y)| buffer.get(x, y))
+            .flat_map(|cell| [cell.fg, cell.bg])
+            .collect()
+    }
+
+    const COLOR_BYS: [ColorBy; 4] = [ColorBy::Type, ColorBy::Folder, ColorBy::Level, ColorBy::Age];
+
+    #[test]
+    fn p5_map_01_no_fill_is_drawn_like_the_cursor_or_its_path() {
+        // Twelve top-level folders of every class and age, one of them
+        // eleven levels deep.
+        let mut files: Vec<(String, u64, i64)> = Vec::new();
+        let exts = ["rs", "mp4", "zip", "db", "so", "pdf", "xyz"];
+        let ages = [0, 3, 10, 100, 1000];
+        for (i, mib) in (0..12).zip((13..=24).rev()) {
+            let (ext, days) = (exts[i % exts.len()], ages[i % ages.len()]);
+            files.push((format!("d{i:02}/f.{ext}"), mib * MIB, days));
+            files.push((format!("d{i:02}/g.{ext}"), mib / 2 * MIB, days + 2));
+        }
+        let mut deep = String::from("d00");
+        for level in 1..=11 {
+            let _ = write!(deep, "/c{level}");
+            let ext = exts[level % exts.len()];
+            let days = ages[level % ages.len()];
+            files.push((format!("{deep}/x.{ext}"), 4 * MIB, days));
+        }
+        let files: Vec<(&str, u64, i64)> =
+            files.iter().map(|(p, b, d)| (p.as_str(), *b, *d)).collect();
+        let tree = tree(&files);
+        let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/t"));
+        let classes = Classes::vendored();
+        let class_of = classes_of(&view, &classes);
+        let by: Vec<ColorBy> = COLOR_BYS
+            .into_iter()
+            .chain([ColorBy::LsColors(LsColors::default())])
+            .collect();
+        for name in NAMES {
+            let pack = Pack::named(name).unwrap();
+            let (accent, link) = (pack.roles.accent, pack.roles.link);
+            for color_by in &by {
+                for pool_files in [false, true] {
+                    let opts = opts(&pack, &classes, color_by.clone(), pool_files);
+                    let map = paint(&view, &opts, 160, 50);
+                    let (viewer, drawn) =
+                        paint_viewer(&view, &opts, 160, 50, &class_of, Base::default());
+                    assert!(drawn.len() > 30, "{name} {color_by:?}");
+                    for color in colors(&map).into_iter().chain(colors(&viewer)) {
+                        let case = format!("{name} {color_by:?} pool {pool_files}: {color:?}");
+                        assert_eq!(alike(color, accent), None, "accent, {case}");
+                        assert_eq!(alike(color, link), None, "link, {case}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn p5_map_01_pooled_files_follow_color_by() {
+        // Files with no suffix are `other`, a colour in no pack's cycle or
+        // ramp.
+        let tree = tree(&[
+            ("a/f1", 8 * MIB, 2),
+            ("a/f2", 4 * MIB, 100),
+            ("a/s/g", 2 * MIB, 10),
+            ("b/h", 6 * MIB, 400),
+        ]);
+        let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/t"));
+        let classes = Classes::vendored();
+        let mocha = Pack::mocha();
+        let other = mocha.class(duscope_core::rules::Class::Other);
+        let painted = |color_by: ColorBy| {
+            let map = paint(&view, &opts(&mocha, &classes, color_by, true), 60, 20);
+            let found = colors(&map);
+            let text = map.to_ansi(Depth::None);
+            let has = move |color: Color| {
+                found.contains(&color) || found.contains(&color.mix(mocha.roles.base, TINT))
+            };
+            (has, text)
+        };
+        // By type, the files' class.
+        let (has, text) = painted(ColorBy::Type);
+        assert!(has(other));
+        assert!(
+            text.contains("2 files") && text.contains("1 file "),
+            "{text}"
+        );
+        assert!(!text.contains("1 files"), "{text}");
+        // By folder, a's files in a's colour, b's in b's.
+        let (has, _) = painted(ColorBy::Folder);
+        assert!(has(mocha.cycle[0]) && has(mocha.cycle[1]));
+        assert!(!has(other));
+        // By level, the files' depth, 2.
+        let (has, _) = painted(ColorBy::Level);
+        assert!(has(mocha.cycle[2]));
+        assert!(!has(other));
+        // By age, the newest file's: a's files are two days old (f2 alone
+        // would be a hundred), b's four hundred.
+        let (has, _) = painted(ColorBy::Age);
+        assert!(has(mocha.age[1]) && has(mocha.age[4]));
+        assert!(!has(mocha.age[3]) && !has(other));
+    }
+
+    /// A view whose files `x` and `y` are 2^63 bytes each, and their
+    /// folders `u64::MAX`, as a walk of sparse files can make them (an
+    /// import refuses such a tree).
+    struct Huge<'a>(ArenaView<'a>);
+
+    impl TreeView for Huge<'_> {
+        fn len(&self) -> u32 {
+            self.0.len()
+        }
+
+        fn node(&self, id: u32) -> Node {
+            let mut node = self.0.node(id);
+            let size = match self.0.name(id).as_ref() {
+                b"x" | b"y" => 1 << 63,
+                b"z" => MIB,
+                _ => u64::MAX,
+            };
+            (node.apparent, node.allocated) = (size, size);
+            node
+        }
+
+        fn root_path(&self) -> &Path {
+            self.0.root_path()
+        }
+
+        fn full_attrs(&self) -> bool {
+            self.0.full_attrs()
+        }
+
+        fn name(&self, id: u32) -> Cow<'_, [u8]> {
+            self.0.name(id)
+        }
+    }
+
+    #[test]
+    fn p5_map_01_pooled_bytes_past_the_largest_size_saturate() {
+        let tree = tree(&[("d/x", MIB, 1), ("d/y", MIB, 1), ("d/z", MIB, 1)]);
+        let view = Huge(ArenaView::new(&tree.0, &tree.1, PathBuf::from("/t")));
+        let classes = Classes::vendored();
+        let mocha = Pack::mocha();
+        for size in [SizeKind::Apparent, SizeKind::Allocated] {
+            let opts = PaintOpts {
+                size,
+                ..opts(&mocha, &classes, ColorBy::Type, true)
+            };
+            let text = paint(&view, &opts, 60, 20).to_ansi(Depth::None);
+            assert!(text.contains("3 files"), "{text}");
+            assert!(text.contains("d · 16E"), "{text}");
+        }
+    }
+
+    #[test]
+    fn p5_map_01_sizes_carry_into_the_next_unit() {
+        assert_eq!(compact(1023), "1023B");
+        assert_eq!(compact(1_047_552), "1023K");
+        // Rounds to 1024K: the next unit.
+        assert_eq!(compact(1_048_575), "1.0M");
+        assert_eq!(compact(1_048_576), "1.0M");
+        assert_eq!(compact((1 << 50) - 1), "1.0P");
+        assert_eq!(compact((1 << 60) - 1), "1.0E");
+        assert_eq!(compact(u64::MAX), "16E");
+    }
+
+    #[test]
+    fn p5_map_01_a_name_with_no_character_in_its_room_is_not_drawn() {
+        assert_eq!(cut_name("Pictures", 1, Glyphs::Unicode), None);
+        assert_eq!(cut_name("Pictures", 0, Glyphs::Unicode), None);
+        assert_eq!(cut_name("\u{5199}\u{771f}", 2, Glyphs::Unicode), None);
+        assert_eq!(cut_name("P", 1, Glyphs::Unicode).as_deref(), Some("P"));
+        assert_eq!(
+            cut_name("Pictures", 3, Glyphs::Ascii).as_deref(),
+            Some("Pi~")
+        );
+        // A box seven columns wide has room for one: its outline alone,
+        // where a one-letter name is shown whole.
+        let classes = Classes::vendored();
+        let mocha = Pack::mocha();
+        for (name, top) in [("Pictures", "┌─────┐"), ("P", "┌─ P ─┐")] {
+            let path = format!("{name}/a.jpg");
+            let tree = tree(&[(&path, MIB, 1)]);
+            let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/t"));
+            let map = paint(&view, &opts(&mocha, &classes, ColorBy::Type, false), 7, 8);
+            let text = map.to_ansi(Depth::None);
+            assert_eq!(text.lines().next(), Some(top), "{text}");
+        }
+        // With shades a leaf five columns wide has room for the class
+        // letter alone.
+        let tree = tree(&[("photo.jpg", MIB, 1)]);
+        let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/t"));
+        let shades = Pack::named("no-color").unwrap();
+        let map = paint(&view, &opts(&shades, &classes, ColorBy::Type, false), 5, 4);
+        let text = map.to_ansi(Depth::None);
+        assert!(text.contains("  m ") && !text.contains('…'), "{text}");
+    }
+
+    #[test]
+    fn p5_map_01_a_cut_keeps_whole_glyphs_from_either_end() {
+        // From the end: no accent is left to ride on the ellipsis.
+        assert_eq!(
+            truncate_start("ae\u{301}\u{5199}", 3, Glyphs::Unicode),
+            "…\u{5199}"
+        );
+        assert_eq!(
+            truncate_start("/Users/alex/Cache.db", 10, Glyphs::Unicode),
+            "…/Cache.db"
+        );
+        assert_eq!(
+            truncate_start("/Users/alex/Cache.db", 10, Glyphs::Ascii),
+            "~/Cache.db"
+        );
+        assert_eq!(truncate_start("short", 10, Glyphs::Unicode), "short");
+        assert_eq!(truncate_start("short", 0, Glyphs::Unicode), "");
+        // From the front: a toned emoji is cut whole.
+        assert_eq!(
+            truncate("e\u{301}e\u{301}e\u{301}x", 3, Glyphs::Unicode),
+            "e\u{301}e\u{301}…"
+        );
+        assert_eq!(
+            truncate("\u{1f44d}\u{1f3fd}abc", 3, Glyphs::Unicode),
+            "\u{1f44d}\u{1f3fd}…"
+        );
+    }
+
+    #[test]
+    fn p5_map_01_a_row_with_emoji_names_keeps_its_width() {
+        let tree = tree(&[
+            ("\u{2764}\u{fe0f} love letters/a.txt", 5 * MIB, 1),
+            ("\u{2600}\u{fe0f} summer/b.jpg", 4 * MIB, 1),
+            ("\u{1f44d}\u{1f3fd} thumbs/c.jpg", 4 * MIB, 1),
+            (
+                "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} family/d.jpg",
+                4 * MIB,
+                1,
+            ),
+            ("plain/e.txt", 3 * MIB, 1),
+            ("\u{2764}\u{fe0f}.txt", 3 * MIB, 1),
+        ]);
+        let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/t"));
+        let classes = Classes::vendored();
+        let mocha = Pack::mocha();
+        for (w, h) in [(80, 20), (120, 30)] {
+            let map = paint(&view, &opts(&mocha, &classes, ColorBy::Type, false), w, h);
+            let text = map.to_ansi(Depth::None);
+            for line in text.lines() {
+                assert_eq!(line.width(), usize::from(w), "{line:?}");
+            }
+            assert!(text.contains("\u{2764} love"), "{text}");
+            assert!(!text.contains('\u{fe0f}'), "{text}");
+        }
     }
 }

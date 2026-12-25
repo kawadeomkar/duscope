@@ -43,7 +43,12 @@
 //!
 //! The roles drawn as borders or fills (`link`, `overlay1`, `surface1`,
 //! `surface2`, `accent`) never share a colour with a class, so a tile and a
-//! border never look alike ([`Pack::clashes`]).
+//! border never look alike ([`Pack::clashes`]); and no tile is filled like
+//! the viewer's cursor (`accent`) or the borders of its path (`link`),
+//! whatever colours it: no class, `cycle` or `age` colour, nor the tint
+//! every second sibling takes of it, is either ([`Pack::cursor_clashes`]).
+//! Both compare the colours as `#rrggbb` and as the 256-colour index each
+//! is drawn with when `COLORTERM` does not promise 24-bit colour.
 
 use std::collections::BTreeMap;
 
@@ -52,6 +57,7 @@ use serde::Deserialize;
 
 use crate::TreemapError;
 use crate::cells::Color;
+use crate::paint::TINT;
 
 /// The roles every part of the UI draws with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,10 +176,10 @@ impl Pack {
                 "#89b4fa", "#f5c2e7", "#fab387", "#94e2d5", "#cba6f7", "#a6e3a1", "#6c7086",
             ]),
             cycle: rgbs([
-                "#89b4fa", "#f5c2e7", "#fab387", "#94e2d5", "#cba6f7", "#a6e3a1", "#f9e2af",
-                "#eba0ac", "#74c7ec", "#b4befe",
+                "#89b4fa", "#f5c2e7", "#fab387", "#94e2d5", "#cba6f7", "#a6e3a1", "#f38ba8",
+                "#eba0ac", "#f5e0dc", "#b4befe",
             ]),
-            age: rgbs(["#a6e3a1", "#94e2d5", "#f9e2af", "#fab387", "#f38ba8"]),
+            age: rgbs(["#a6e3a1", "#94e2d5", "#cba6f7", "#fab387", "#f38ba8"]),
             shades: false,
         }
     }
@@ -203,10 +209,10 @@ impl Pack {
                     "#7dcfff", "#f7768e", "#ff9e64", "#73daca", "#bb9af7", "#9ece6a", "#737aa2",
                 ]),
                 cycle: rgbs([
-                    "#7dcfff", "#f7768e", "#ff9e64", "#73daca", "#bb9af7", "#9ece6a", "#e0af68",
-                    "#2ac3de", "#7aa2f7", "#ff007c",
+                    "#7dcfff", "#f7768e", "#ff9e64", "#73daca", "#bb9af7", "#9ece6a", "#c0caf5",
+                    "#2ac3de", "#737aa2", "#ff007c",
                 ]),
-                age: rgbs(["#9ece6a", "#73daca", "#e0af68", "#ff9e64", "#f7768e"]),
+                age: rgbs(["#9ece6a", "#73daca", "#bb9af7", "#ff9e64", "#f7768e"]),
                 shades: false,
             },
             "dracula" => Pack {
@@ -220,10 +226,10 @@ impl Pack {
                     "#bd93f9", "#ff79c6", "#ffb86c", "#a4ffff", "#ff5555", "#50fa7b", "#6272a4",
                 ]),
                 cycle: rgbs([
-                    "#bd93f9", "#ff79c6", "#ffb86c", "#8be9fd", "#50fa7b", "#ff5555", "#f1fa8c",
+                    "#bd93f9", "#ff79c6", "#ffb86c", "#d6acff", "#50fa7b", "#ff5555", "#f8f8f2",
                     "#6272a4", "#ffd1e8", "#a4ffff",
                 ]),
-                age: rgbs(["#50fa7b", "#8be9fd", "#f1fa8c", "#ffb86c", "#ff5555"]),
+                age: rgbs(["#50fa7b", "#bd93f9", "#ff79c6", "#ffb86c", "#ff5555"]),
                 shades: false,
             },
             "gruvbox" => Pack {
@@ -234,13 +240,13 @@ impl Pack {
                     "#ebdbb2", "#fabd2f", "#d3869b", "#83a598", "#fb4934", "#b8bb26",
                 ),
                 classes: rgbs([
-                    "#458588", "#d3869b", "#fe8019", "#8ec07c", "#fb4934", "#b8bb26", "#7c6f64",
+                    "#458588", "#d3869b", "#fe8019", "#689d6a", "#fb4934", "#b8bb26", "#7c6f64",
                 ]),
                 cycle: rgbs([
-                    "#83a598", "#d3869b", "#fe8019", "#8ec07c", "#fb4934", "#b8bb26", "#fabd2f",
+                    "#076678", "#d3869b", "#fe8019", "#427b58", "#fb4934", "#b8bb26", "#d65d0e",
                     "#458588", "#b16286", "#689d6a",
                 ]),
-                age: rgbs(["#b8bb26", "#8ec07c", "#fabd2f", "#fe8019", "#fb4934"]),
+                age: rgbs(["#b8bb26", "#689d6a", "#d3869b", "#fe8019", "#fb4934"]),
                 shades: false,
             },
             // terminal.css: #fff base, #151515 text, #727578 secondary,
@@ -250,7 +256,7 @@ impl Pack {
                 dark: false,
                 roles: roles(
                     "#ffffff", "#f4f4f4", "#151515", "#e0e0e0", "#c8c8c8", "#9e9e9e", "#727578",
-                    "#151515", "#1a95e0", "#151515", "#0d6aa8", "#d20962", "#2e7d32",
+                    "#151515", "#1a95e0", "#151515", "#0b4f7c", "#d20962", "#2e7d32",
                 ),
                 classes: rgbs([
                     "#1565c0", "#c2185b", "#ef6c00", "#00897b", "#7b1fa2", "#2e7d32", "#8d8d8d",
@@ -320,9 +326,10 @@ impl Pack {
         self.classes[i]
     }
 
-    /// Where a class colour equals a role drawn as a border or fill: each
-    /// clash as `role = class`. Empty for every built-in pack; a theme file
-    /// with a clash is refused.
+    /// Where a class colour is drawn like a role drawn as a border or fill:
+    /// each clash as `role = class`, ` at 256 colours` after it where the
+    /// two differ but quantise to one index ([`alike`]). Empty for every
+    /// built-in pack; a theme file with a clash is refused.
     #[must_use]
     pub fn clashes(&self) -> Vec<String> {
         let drawn = [
@@ -335,8 +342,41 @@ impl Pack {
         let mut clashes = Vec::new();
         for (role, color) in drawn {
             for (class, &class_color) in Class::ALL.iter().zip(&self.classes) {
-                if color != Color::Reset && color == class_color {
-                    clashes.push(format!("{role} = {}", class.as_str()));
+                if let Some(how) = alike(color, class_color) {
+                    clashes.push(format!("{role} = {}{how}", class.as_str()));
+                }
+            }
+        }
+        clashes
+    }
+
+    /// Where a tile would be filled like the viewer's cursor (`accent`, which
+    /// fills a tile under 2×2 cells) or the borders of its path (`link`):
+    /// each class, `cycle` and `age` colour, and the tint every second
+    /// sibling takes of it, drawn alike with either ([`alike`]); each clash
+    /// as `cycle colour 7 = accent`, the colour counted from 1 as a theme
+    /// file lists it, `, tinted,` after it where it is the tint, and ` at
+    /// 256 colours` where only the 256-colour index is one. Empty for every
+    /// built-in pack; a theme file with a clash is refused.
+    #[must_use]
+    pub fn cursor_clashes(&self) -> Vec<String> {
+        let mut fills: Vec<(String, Color)> = Class::ALL
+            .iter()
+            .zip(self.classes)
+            .map(|(class, color)| (class.as_str().to_owned(), color))
+            .collect();
+        for (list, colors) in [("cycle", &self.cycle[..]), ("age", &self.age[..])] {
+            for (i, &color) in colors.iter().enumerate() {
+                fills.push((format!("{list} colour {}", i + 1), color));
+            }
+        }
+        let mut clashes = Vec::new();
+        for (role, drawn) in [("accent", self.roles.accent), ("link", self.roles.link)] {
+            for (what, fill) in &fills {
+                if let Some(how) = alike(*fill, drawn) {
+                    clashes.push(format!("{what} = {role}{how}"));
+                } else if let Some(how) = alike(fill.mix(self.roles.base, TINT), drawn) {
+                    clashes.push(format!("{what}, tinted, = {role}{how}"));
                 }
             }
         }
@@ -345,13 +385,16 @@ impl Pack {
 
     /// A pack from a user's theme file (`docs/rules.md`): every colour
     /// `#rrggbb`, thirteen roles, seven classes, ten cycle and five age
-    /// colours, no role drawn as a border equal to a class.
+    /// colours, no role drawn as a border like a class
+    /// ([`Pack::clashes`]), no tile filled like the cursor or its path
+    /// ([`Pack::cursor_clashes`]).
     ///
     /// # Errors
     ///
     /// The first thing wrong with the file, as a [`TreemapError`] naming
     /// `name`: its syntax, a missing or unknown role or class, a colour
-    /// that is not `#rrggbb`, a list of the wrong length, or a clash.
+    /// that is not `#rrggbb`, a list of the wrong length, a border like a
+    /// class, or a fill like the cursor or its path.
     pub fn from_toml(text: &str, name: &str) -> Result<Pack, TreemapError> {
         let file: ThemeFile = toml::from_str(text).map_err(|e| TreemapError::ThemeSyntax {
             file: name.to_owned(),
@@ -441,14 +484,42 @@ impl Pack {
             age,
             shades: false,
         };
-        let conflicts = pack.clashes();
-        if !conflicts.is_empty() {
-            return Err(TreemapError::ThemeClash {
-                file: name.to_owned(),
-                clashes: conflicts,
-            });
+        pack.refuse_clashes(name)
+    }
+
+    /// The pack, or the first rule it breaks, a border like a class before
+    /// a fill like the cursor or its path, as a [`TreemapError`] naming
+    /// theme file `name` and each clash.
+    fn refuse_clashes(self, name: &str) -> Result<Pack, TreemapError> {
+        let file = name.to_owned();
+        let clashes = self.clashes();
+        if !clashes.is_empty() {
+            return Err(TreemapError::ThemeClash { file, clashes });
         }
-        Ok(pack)
+        let clashes = self.cursor_clashes();
+        if !clashes.is_empty() {
+            return Err(TreemapError::ThemeCursorClash { file, clashes });
+        }
+        Ok(self)
+    }
+}
+
+/// Whether `a` and `b` are drawn alike: `Some("")` when they are one
+/// colour, `Some(" at 256 colours")` when they are two RGB colours that
+/// quantise to one index of the 256 (the map's colours when `COLORTERM`
+/// does not promise 24-bit colour), `None` when they differ, or either is
+/// the terminal's own.
+#[must_use]
+pub(crate) fn alike(a: Color, b: Color) -> Option<&'static str> {
+    if a == Color::Reset || b == Color::Reset {
+        return None;
+    }
+    if a == b {
+        return Some("");
+    }
+    match (a.to_256(), b.to_256()) {
+        (Some(x), Some(y)) if x == y => Some(" at 256 colours"),
+        _ => None,
     }
 }
 
@@ -547,5 +618,101 @@ mod tests {
             "{err}"
         );
         assert_eq!(Color::hex("#a6e3a1"), Some(pack.roles.green));
+    }
+
+    #[test]
+    fn p5_map_01_no_pack_fills_a_tile_like_the_cursor_or_its_path() {
+        for name in NAMES {
+            let pack = Pack::named(name).unwrap();
+            // Every fill against accent and link, and every border against
+            // the classes, in RGB and at 256 colours.
+            assert_eq!(pack.cursor_clashes(), Vec::<String>::new(), "{name}");
+            assert_eq!(pack.clashes(), Vec::<String>::new(), "{name}");
+            // The cycle's ten colours stay ten at 256 colours, and the
+            // ramp's five stay five, so neighbours keep apart.
+            for (list, colors) in [("cycle", &pack.cycle[..]), ("age", &pack.age[..])] {
+                let mut indexes: Vec<u8> = colors.iter().filter_map(|c| c.to_256()).collect();
+                if indexes.is_empty() {
+                    continue;
+                }
+                indexes.sort_unstable();
+                indexes.dedup();
+                assert_eq!(indexes.len(), colors.len(), "{name} {list}");
+            }
+        }
+        // Each case the rule names: one colour, one index, one tint.
+        let mut pack = Pack::mocha();
+        pack.cycle[6] = pack.roles.accent;
+        pack.age[2] = Color::hex("#ffd7af").unwrap();
+        pack.cycle[8] = pack.roles.link;
+        assert_eq!(
+            pack.cursor_clashes(),
+            [
+                "cycle colour 7 = accent",
+                "age colour 3 = accent at 256 colours",
+                "cycle colour 9 = link",
+            ]
+        );
+        let mut pack = Pack::mocha();
+        pack.roles.accent = Color::hex("#c8b48c").unwrap();
+        pack.cycle[1] = Color::hex("#f2c191").unwrap();
+        assert_eq!(
+            pack.cursor_clashes(),
+            ["cycle colour 2, tinted, = accent at 256 colours"]
+        );
+        // The terminal's own colours never clash.
+        assert_eq!(Pack::named("no-color").unwrap().cursor_clashes().len(), 0);
+    }
+
+    #[test]
+    fn p5_map_01_a_theme_file_that_hides_the_cursor_is_refused() {
+        let doc = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/rules.md"),
+        )
+        .unwrap();
+        let start = doc.find("```toml theme\n").unwrap() + "```toml theme\n".len();
+        let end = start + doc[start..].find("```").unwrap();
+        let theme = &doc[start..end];
+        // The cycle's seventh colour the accent, the ramp's third one the
+        // accent's index at 256 colours.
+        let hidden = theme
+            .replacen("\"#f38ba8\", \"#eba0ac\"", "\"#f9e2af\", \"#eba0ac\"", 1)
+            .replacen(
+                "age = [\"#a6e3a1\", \"#94e2d5\", \"#cba6f7\"",
+                "age = [\"#a6e3a1\", \"#94e2d5\", \"#ffd7af\"",
+                1,
+            );
+        assert_ne!(hidden, theme);
+        let err = Pack::from_toml(&hidden, "t").unwrap_err();
+        assert_eq!(
+            err,
+            TreemapError::ThemeCursorClash {
+                file: "t".to_owned(),
+                clashes: vec![
+                    "cycle colour 7 = accent".to_owned(),
+                    "age colour 3 = accent at 256 colours".to_owned(),
+                ],
+            }
+        );
+        assert_eq!(
+            err.to_string(),
+            "t: a tile colour equals a colour the viewer's cursor or path is drawn in: \
+             cycle colour 7 = accent, age colour 3 = accent at 256 colours"
+        );
+        // The message docs/rules.md shows is the one given.
+        assert!(doc.contains(&format!(
+            "duscope: --theme t.toml: {}",
+            &err.to_string()[3..]
+        )));
+        // A border one index away from a class at 256 colours is refused
+        // as a border clash, first.
+        let border = theme.replace("link = \"#74c7ec\"", "link = \"#87afff\"");
+        assert_eq!(
+            Pack::from_toml(&border, "t").unwrap_err(),
+            TreemapError::ThemeClash {
+                file: "t".to_owned(),
+                clashes: vec!["link = code at 256 colours".to_owned()],
+            }
+        );
     }
 }

@@ -120,6 +120,65 @@ fn p1_map_02_pixels_and_bad_themes_are_refused() {
 }
 
 #[test]
+fn p5_map_01_a_theme_file_that_hides_the_cursor_is_refused() {
+    let env = TestEnv::new();
+    let tree = env.fixtures().case_root("empty");
+    let doc = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/rules.md")).unwrap();
+    let from = doc.find("```toml theme\n").unwrap() + "```toml theme\n".len();
+    let to = from + doc[from..].find("```").unwrap();
+    // The cycle's seventh colour is the accent the cursor is drawn in.
+    let hidden = doc[from..to].replacen("\"#f38ba8\", \"#eba0ac\"", "\"#f9e2af\", \"#eba0ac\"", 1);
+    let theme = env.tmp_dir().join("t.toml");
+    fs::write(&theme, hidden).unwrap();
+    let out = duscope(&env)
+        .args(["scan", "--treemap", "always"])
+        .arg(&tree)
+        .arg("--theme")
+        .arg(&theme)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "--theme {}: a tile colour equals a colour the viewer's cursor or path is drawn in: \
+             cycle colour 7 = accent",
+            theme.display()
+        )),
+        "{stderr}"
+    );
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn p5_map_01_no_box_is_titled_with_an_ellipsis_alone() {
+    let env = TestEnv::new();
+    let root = env.fixtures().path("home");
+    let (arena, rollup) = scan_tree(&root);
+    let view = ArenaView::new(&arena, &rollup, root.clone());
+    let classes = Classes::vendored();
+    let footer = Footer {
+        summary: "<summary>".to_owned(),
+        next: "<next>".to_owned(),
+        ..Footer::default()
+    };
+    for pack in ["mocha", "no-color"] {
+        let pack = Pack::named(pack).unwrap();
+        for (glyphs, cut) in [(Glyphs::Unicode, "─ … ─"), (Glyphs::Ascii, "- ~ -")] {
+            for (w, h) in [(80, 24), (120, 40), (60, 12)] {
+                let opts = PaintOpts {
+                    size: SizeKind::Allocated,
+                    ..opts(&pack, &classes, glyphs)
+                };
+                let text =
+                    frame(&view, &opts, &footer, w, h).to_ansi(duscope_treemap::cells::Depth::None);
+                assert!(!text.contains(cut), "{w}x{h}:\n{text}");
+            }
+        }
+    }
+}
+
+#[test]
 fn p1_map_02_refused_map_flags_are_refused_before_the_scan() {
     let env = TestEnv::new();
     // On a path that does not exist the usage error wins over

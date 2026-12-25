@@ -11,8 +11,9 @@ use duscope_core::envelope::Warning;
 use duscope_core::query::{self, ByTypeQuery, Filters, TreeView, timegrammar};
 use duscope_core::rules::{Class, Classes};
 use duscope_treemap::cells::{CellBuffer, Color, Depth};
+use duscope_treemap::columns;
 use duscope_treemap::packs::Pack;
-use duscope_treemap::paint::{ColorBy, Footer, Glyphs, LsColors, PaintOpts, frame};
+use duscope_treemap::paint::{ColorBy, Footer, Glyphs, LsColors, PaintOpts, frame, truncate};
 use duscope_treemap::pixels::{self, Pixels};
 
 use super::scan::{self, Scanned};
@@ -431,9 +432,19 @@ pub(super) fn frame_warning(warnings: &[Warning]) -> Option<String> {
 
 /// The `next` line: `top`, `by-type` and `stale` of the same tree, each
 /// with `root` (shell-quoted) when the tree is not the current directory;
-/// the ones after the first that do not fit in `width` columns are left
-/// out rather than cut.
+/// the ones after the first that do not fit in `width` columns, as the
+/// frame draws them, are left out rather than cut. The first is cut where
+/// it does not fit, ending in `…`, so a cut command never reads as whole.
+/// `dot`, the separator, is the frame's: `·`, or `-` without UTF-8, where
+/// the line is measured as ASCII glyphs draw it.
 fn next_line(root: Option<&str>, dot: &str, width: u16) -> String {
+    let glyphs = if dot.is_ascii() {
+        Glyphs::Ascii
+    } else {
+        Glyphs::Unicode
+    };
+    let ascii = glyphs == Glyphs::Ascii;
+    let width = usize::from(width);
     let arg = root
         .map(|r| format!(" {}", shell_quote(r)))
         .unwrap_or_default();
@@ -442,10 +453,14 @@ fn next_line(root: Option<&str>, dot: &str, width: u16) -> String {
         format!("duscope by-type{arg}"),
         format!("duscope stale{arg}"),
     ];
-    let mut line = format!("next: {}", commands[0]);
+    let line = format!("next: {}", commands[0]);
+    if columns(&line, ascii) > width {
+        return truncate(&line, width, glyphs);
+    }
+    let mut line = line;
     for command in &commands[1..] {
         let more = format!(" {dot} {command}");
-        if line.chars().count() + more.chars().count() > usize::from(width) {
+        if columns(&line, ascii) + columns(&more, ascii) > width {
             break;
         }
         line.push_str(&more);
@@ -744,6 +759,34 @@ mod tests {
         assert_eq!(shell_quote("it's"), r#"'it'"'"'s'"#);
         assert_eq!(shell_quote("/tmp/a-b_c.d"), "/tmp/a-b_c.d");
         assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn p5_map_01_the_next_line_is_measured_in_columns() {
+        use duscope_treemap::columns;
+        // Nine wide characters: by-type no longer fits in 80 columns,
+        // though it would in 80 characters.
+        let wide = "写真写真写真写真写";
+        let line = next_line(Some(wide), "·", 80);
+        assert_eq!(line, format!("next: duscope top --depth 2 '{wide}'"));
+        assert_eq!(columns(&line, false), 48);
+        // A first command too long for the row is cut visibly.
+        let long = "写".repeat(40);
+        let line = next_line(Some(&long), "·", 60);
+        assert_eq!(columns(&line, false), 60);
+        assert!(line.ends_with('…'), "{line}");
+        // A control character is drawn as its escape, four columns.
+        let line = next_line(Some("a\nb"), "·", 60);
+        assert_eq!(line, "next: duscope top --depth 2 'a\nb'");
+        assert_eq!(columns(&next_line(Some("a\nb"), "·", 63), false), 63);
+        // Without UTF-8 each wide character is one `?`, and the cut ends
+        // in `~`.
+        let line = next_line(Some(wide), "-", 80);
+        assert_eq!(
+            line,
+            format!("next: duscope top --depth 2 '{wide}' - duscope by-type '{wide}'")
+        );
+        assert!(next_line(Some(&long), "-", 40).ends_with('~'));
     }
 
     #[test]
