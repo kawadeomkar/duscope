@@ -2160,3 +2160,176 @@ fn p5_core_17_a_link_into_the_tree_reads_its_target_beside_the_tree() {
     }
     assert_eq!(found.len(), 8, "{found:?}");
 }
+
+/// The relative path of the directory `levels` down a chain of `d`s.
+fn chain(levels: usize) -> PathBuf {
+    std::iter::repeat_n("d", levels).collect()
+}
+
+/// The depths around the 64th level, where the cycle test of a directory
+/// turns from comparing each directory above it to looking the deeper
+/// ones up, that a test of a directory `levels` down binds or links to:
+/// the root, each side of that level, and each side of `levels`.
+fn depths_above(levels: usize) -> Vec<usize> {
+    let mut depths: Vec<usize> = [0, 1, 62, 63, 64, 65]
+        .into_iter()
+        .chain([65, 64, 63, 2, 1].map(|up| levels.saturating_sub(up)))
+        .filter(|&depth| depth < levels)
+        .collect();
+    depths.sort_unstable();
+    depths.dedup();
+    depths
+}
+
+/// A [`MemProvider`] in which each directory of `binds` has the identity
+/// of another, as a bind mount gives its mount point its source's, and the
+/// mount id around it, as a kernel before 5.8 or the fallback provider
+/// reports a bind mount on the same device: no crossing tells it.
+struct Bound<'a> {
+    inner: &'a MemProvider,
+    /// Mount points and their sources, by path.
+    binds: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Provider for Bound<'_> {
+    fn read_dir(
+        &self,
+        dir: &DirHandle,
+        opts: &WalkOptions,
+        out: &mut Vec<Entry>,
+        errs: &mut Vec<ScanError>,
+    ) -> io::Result<()> {
+        let start = out.len();
+        self.inner.read_dir(dir, opts, out, errs)?;
+        let path = dir.path();
+        for entry in &mut out[start..] {
+            let at = path.join(entry.name.as_os_str());
+            if let Some((_, source)) = self.binds.iter().find(|(point, _)| *point == at) {
+                let source = self.inner.root(source, opts)?;
+                (entry.dev, entry.ino) = (source.dev, source.ino);
+            }
+        }
+        Ok(())
+    }
+
+    fn volume(&self, path: &Path) -> io::Result<VolumeInfo> {
+        self.inner.volume(path)
+    }
+
+    fn root(&self, path: &Path, opts: &WalkOptions) -> io::Result<Entry> {
+        self.inner.root(path, opts)
+    }
+}
+
+/// P5-WALK-16: a directory bound onto a directory below it is never
+/// entered, wherever the two lie: at each depth around the 64th level,
+/// where the walk's test of a directory turns from comparing it with each
+/// directory above to looking the deeper ones up, and each side of the
+/// mount point, with no mount to tell the bind.
+#[test]
+fn p5_walk_16_a_bind_cycle_is_stopped_at_any_depth() {
+    for point in [1, 2, 62, 63, 64, 65, 66, 100, 129, 130] {
+        for source in depths_above(point) {
+            let mut tree = MemProvider::new("/t");
+            tree.file(chain(point).join("f"), 1);
+            let root = tree.root_path().to_owned();
+            let at = root.join(chain(point));
+            let provider = Bound {
+                inner: &tree,
+                binds: vec![(at.clone(), root.join(chain(source)))],
+            };
+            let (result, events) = walk_events(&provider, &root, &WalkOptions::default());
+            let summary = result.unwrap();
+            let (paths, dirs) = replay(&root, &events);
+            let case = format!("level {source} bound {point} levels down");
+            let skipped: Vec<(&Path, Skip)> = events
+                .iter()
+                .filter_map(|event| match event {
+                    ScanEvent::Skipped { dir, reason, .. } => Some((dirs[dir].as_path(), *reason)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(skipped, [(at.as_path(), Skip::BindCycle)], "{case}");
+            assert!(!paths.contains(&at.join("f")), "{case}: entered");
+            assert_eq!(summary.dirs, u64::try_from(point).unwrap() + 1, "{case}");
+        }
+    }
+}
+
+/// P5-WALK-16: under `--follow-symlinks`, a link to a directory above it
+/// loops wherever the two lie, at each depth around the 64th level.
+#[test]
+fn p5_walk_16_a_link_to_a_directory_above_it_loops_at_any_depth() {
+    let opts = WalkOptions {
+        follow_symlinks: true,
+        ..WalkOptions::default()
+    };
+    for link in [1, 2, 63, 64, 65, 66, 100, 130] {
+        for target in depths_above(link) {
+            let mut tree = MemProvider::new("/t");
+            let root = tree.root_path().to_owned();
+            let up = chain(link - 1).join("up");
+            tree.link(&up, root.join(chain(target)));
+            let (result, events) = walk_events(&tree, &root, &opts);
+            result.unwrap();
+            let (paths, _) = replay(&root, &events);
+            let case = format!("a link {link} levels down to level {target}");
+            let errors: Vec<(&[u8], i32)> = events
+                .iter()
+                .filter_map(|event| match event {
+                    ScanEvent::Error(error) => Some((error.name.as_bytes(), error.errno)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(errors, [(&b"up"[..], libc::ELOOP)], "{case}");
+            assert!(!paths.contains(&root.join(&up)), "{case}: followed");
+        }
+    }
+}
+
+/// P5-WALK-16: a deep directory with the identity of another the walk
+/// holds, which is not above it, is entered: two siblings 100 levels down,
+/// the second bound onto the first, and a directory 70 levels down one
+/// branch bound onto one 70 levels down another.
+#[test]
+fn p5_walk_16_a_deep_directory_held_twice_is_entered_where_it_is_not_above() {
+    let mut tree = MemProvider::new("/t");
+    let root = tree.root_path().to_owned();
+    let bottom = chain(100);
+    let (a, b) = (
+        Path::new("a").join(chain(70)),
+        Path::new("b").join(chain(70)),
+    );
+    tree.file(bottom.join("x/f"), 1)
+        .file(bottom.join("y/f"), 1)
+        .file(a.join("f"), 1)
+        .file(b.join("f"), 1);
+    let provider = Bound {
+        inner: &tree,
+        binds: vec![
+            (root.join(&bottom).join("y"), root.join(&bottom).join("x")),
+            (root.join(&b), root.join(&a)),
+        ],
+    };
+    for threads in [1, 4] {
+        let opts = WalkOptions {
+            threads,
+            ..WalkOptions::default()
+        };
+        let (result, events) = walk_events(&provider, &root, &opts);
+        let summary = result.unwrap();
+        let (paths, _) = replay(&root, &events);
+        for file in [
+            bottom.join("x/f"),
+            bottom.join("y/f"),
+            a.join("f"),
+            b.join("f"),
+        ] {
+            assert!(
+                paths.contains(&root.join(&file)),
+                "{file:?} ({threads} threads)"
+            );
+        }
+        assert_eq!(summary.skipped_dirs, 0, "{threads} threads");
+    }
+}
