@@ -193,19 +193,7 @@ pub trait TreeView {
                 at = self.node(at).parent;
                 continue;
             };
-            let parent = self.node(child.parent);
-            if !places(&parent, &child) {
-                let table = if child.is_dir() { "dirs" } else { "files" };
-                out_of_layout(self, table, at, |base| {
-                    format!(
-                        "its parent_id {} does not place it: that directory's own files end at \
-                         {} and its subtree at {}",
-                        child.parent.saturating_add(base),
-                        parent.files_end.saturating_add(base),
-                        parent.last_id.saturating_add(base)
-                    )
-                });
-            }
+            let parent = climbed(self, at, &child);
             at = child.parent;
             node = Some(parent);
         }
@@ -833,6 +821,27 @@ pub(crate) fn unfilled(view: &(impl TreeView + ?Sized), dir: u32, files_end: u32
             last.saturating_add(base)
         )
     });
+}
+
+/// The parent of `child`, entry `at` of the saved scan `view`, as a path
+/// climbs to it: `child` is held to lie where its parent's ids place it
+/// ([`places`]), and one that does not is the scan's failed read, as each
+/// step of [`TreeView::path`] is. The parent's node, for the next step.
+pub(crate) fn climbed(view: &(impl TreeView + ?Sized), at: u32, child: &Node) -> Node {
+    let parent = view.node(child.parent);
+    if !places(&parent, child) {
+        let table = if child.is_dir() { "dirs" } else { "files" };
+        out_of_layout(view, table, at, |base| {
+            format!(
+                "its parent_id {} does not place it: that directory's own files end at {} and \
+                 its subtree at {}",
+                child.parent.saturating_add(base),
+                parent.files_end.saturating_add(base),
+                parent.last_id.saturating_add(base)
+            )
+        });
+    }
+    parent
 }
 
 /// Whether directory `parent`'s ids place `child`, whose parent it is: a

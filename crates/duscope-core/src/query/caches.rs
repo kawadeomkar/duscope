@@ -146,17 +146,24 @@ impl Project {
 /// ([`Open::enter`]): the root's path, then each name below it, after a
 /// `/` unless the path so far ends in one.
 pub(super) fn spelled(view: &(impl TreeView + ?Sized), id: u32) -> Vec<u8> {
+    // On a saved scan each step is held to the layout, as a path's is
+    // ([`super::climbed`]).
+    let saved = view.as_index().is_some();
     let mut names = Vec::new();
     let mut at = id;
+    let mut node = None;
     while at != 0 {
         names.push(view.name(at));
-        let parent = view.node(at).parent;
+        let child = node.take().unwrap_or_else(|| view.node(at));
         // A parent at or after its child is a damaged row, which the
         // view has reported; the climb ends there.
-        if parent >= at {
+        if child.parent >= at {
             break;
         }
-        at = parent;
+        if saved {
+            node = Some(super::climbed(view, at, &child));
+        }
+        at = child.parent;
     }
     let root = view.root_path().as_os_str().as_bytes();
     // Built at its exact length, which the names give.

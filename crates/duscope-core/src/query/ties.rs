@@ -86,10 +86,14 @@ impl Speller {
         }
         // Up to the deepest directory of the last path: ids grow down a
         // path, so the chain is sorted. The names read on the way, from the
-        // row up, one after another, and each one's id and length.
+        // row up, one after another, and each one's id and length. On a
+        // saved scan each step is held to the layout, as a path's is
+        // ([`super::climbed`]).
+        let saved = view.as_index().is_some();
         let mut names: Vec<u8> = Vec::new();
         let mut climbed: Vec<(u32, usize)> = Vec::new();
         let mut at = id;
+        let mut node = None;
         let shared = loop {
             if let Ok(shared) = self.chain.binary_search_by_key(&at, |link| link.id) {
                 break shared;
@@ -97,13 +101,16 @@ impl Speller {
             let name = view.name(at);
             names.extend_from_slice(&name);
             climbed.push((at, name.len()));
-            let parent = view.node(at).parent;
+            let child = node.take().unwrap_or_else(|| view.node(at));
             // A parent at or after its child is a damaged row, which the
             // view reports: the path is the view's own.
-            if parent >= at {
+            if child.parent >= at {
                 return self.whole(view, id);
             }
-            at = parent;
+            if saved {
+                node = Some(super::climbed(view, at, &child));
+            }
+            at = child.parent;
         };
         self.chain.truncate(shared + 1);
         let Some(&Link { len, mut blank, .. }) = self.chain.last() else {
@@ -130,8 +137,8 @@ impl Speller {
                 blank,
             });
         }
-        // Below a directory of the view's ([`super::Subtree`]) a path with
-        // an empty name is not the names joined: the view spells it.
+        // A path with an empty name, which only a damaged scan holds, is
+        // spelled as the view spells it.
         if blank && self.spell == Spell::Rel {
             return view.path(id);
         }

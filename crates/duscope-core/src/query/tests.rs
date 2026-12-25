@@ -2194,3 +2194,106 @@ fn p5_sec_19_rows_of_one_key_and_one_path_keep_the_order_they_were_found_in() {
         }
     }
 }
+
+/// P5-SEC-19: a saved scan of `/t` holding `g` (4 KiB) and `a`, which
+/// holds `b` holding `f` (of `f_bytes`), written under `dir`, then changed
+/// by `sql`.
+fn forged_steps(dir: &Path, f_bytes: u64, sql: &str) -> crate::index::Index {
+    let file = written(
+        dir,
+        vec![
+            chain_entry(b"t", 0, Some(0), 0),
+            chain_entry(b"g", 0, None, 4096),
+            chain_entry(b"a", 0, Some(1), 0),
+            chain_entry(b"b", 1, Some(2), 0),
+            chain_entry(b"f", 2, None, f_bytes),
+        ],
+    );
+    let db = rusqlite::Connection::open(&file).unwrap();
+    db.execute_batch(sql).unwrap();
+    drop(db);
+    crate::index::Index::open(&file).unwrap()
+}
+
+/// P5-SEC-19: the path of a row a verb lists is built from its parents'
+/// names, each step held to lie where its parent's ids place it, as
+/// [`TreeView::path`] holds it: `f` naming `a`, whose ids hold no file, as
+/// its parent fails `top --files` and `stale` where they list it, as the
+/// scan's failed read, not a row whose path, `t/a/f`, names nothing; and
+/// so does `diff` against a scan where `f` was smaller.
+#[test]
+fn p5_sec_19_the_paths_listed_hold_each_step_to_its_parents_ids() {
+    let env = TestEnv::new();
+    let dir = env.tmp_dir();
+    let failure = "files row 4: its parent_id 2 does not place it: that directory's own files \
+                   end at 2 and its subtree at 4";
+    let forged = || {
+        forged_steps(
+            &dir.join("forged"),
+            8192,
+            "UPDATE files SET parent_id = 2 WHERE id = 4",
+        )
+    };
+    let index = forged_steps(&dir.join("honest"), 8192, "");
+    let page = top(
+        &index,
+        &TopQuery {
+            files: true,
+            limit: Some(1),
+            ..TopQuery::default()
+        },
+    );
+    assert_eq!(page.entries[0].path, "/t/a/b/f");
+    assert_eq!(index.failure(), None);
+    let index = forged();
+    let page = top(
+        &index,
+        &TopQuery {
+            files: true,
+            limit: Some(1),
+            ..TopQuery::default()
+        },
+    );
+    assert!(
+        index.failure().is_some_and(|f| f.starts_with(failure)),
+        "top: {:?} {:?}",
+        index.failure(),
+        page.entries
+    );
+    let index = forged();
+    let page = stale(
+        &index,
+        &StaleQuery {
+            now: 1,
+            older_than: 0,
+            min_size: 0,
+            limit: Some(1),
+            ..StaleQuery::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        index.failure().is_some_and(|f| f.starts_with(failure)),
+        "stale: {:?} {:?}",
+        index.failure(),
+        page.entries
+    );
+    let old = forged_steps(&dir.join("old"), 4096, "");
+    let new = forged();
+    let (page, _) = super::diff::diff(
+        &old,
+        &new,
+        &super::diff::DiffQuery {
+            min_delta: 1,
+            depth: None,
+            size: SizeKind::Allocated,
+            limit: Some(1),
+        },
+    );
+    assert!(
+        new.failure().is_some(),
+        "diff: {:?} {:?}",
+        new.failure(),
+        page.entries
+    );
+}
