@@ -2264,4 +2264,49 @@ pub(super) mod tests {
             assert_eq!(read, options);
         }
     }
+
+    /// A scan whose options need no dialect (no pattern ending in `/`, no
+    /// `--exclude-from` file), here `--exclude build --ignore-from /i`,
+    /// still saves beside its options what the next rescan checks it
+    /// against: the start of the full read it carries on, the ctimes of its
+    /// root's path and the stamp of the file `--ignore-from` names. The
+    /// rescan reads back each of them and the same options.
+    #[test]
+    fn p5_core_20_a_scan_without_an_exclude_dialect_records_what_the_next_rescan_checks() {
+        use duscope_core::rescan::{self, Baseline, FileStamp};
+        let flags = ["--exclude", "build", "--ignore-from", "/i"];
+        let argv = ["duscope", "scan"].iter().chain(&flags).chain(&["/t"]);
+        let Some(Verb::Scan(scan)) = Cli::try_parse_from(argv).unwrap().verb else {
+            panic!("not scan");
+        };
+        let options = super::scan_options(&scan.walk, &scan.exclude);
+        assert!(!super::may_leave_out_dirs_only(&options), "{options:?}");
+        let baseline = Baseline {
+            full_read_started_at: Some(1_700_000_000_000_000_000),
+            path_ctimes: Some(vec![3, 2, 1]),
+            option_files: [(
+                "/i".to_owned(),
+                FileStamp {
+                    dev: 1,
+                    ino: 2,
+                    ctime: 3,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        };
+        let mut scanned = scanned(true);
+        scanned.baseline = baseline.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let id = ScanId::new(b"/t", 0, [0; 8]);
+        write_index(&scanned, &scan.walk, &scan.exclude, &id, dir.path()).unwrap();
+        let index = Index::open(&index_path(dir.path(), &id)).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&index.meta().options).unwrap();
+        for key in ["full_read_started_at", "path_ctimes", "option_files"] {
+            assert!(saved.get(key).is_some(), "{key}: {saved}");
+        }
+        assert!(saved.get(super::EXCLUDE_DIALECT.0).is_none(), "{saved}");
+        assert_eq!(rescan::baseline(&index), baseline, "{saved}");
+        assert_eq!(rescan::options(&index).unwrap().0, options, "{saved}");
+    }
 }
