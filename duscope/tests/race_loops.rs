@@ -117,7 +117,7 @@ fn p5_sec_22b_just_stress_runs_every_race_loop_in_release() {
     );
     let body = body.join("\n");
     for needed in [
-        "cargo test --release",
+        "cargo test --release --locked --no-fail-fast",
         "--ignored --exact",
         "DUSCOPE_TEST_PLATFORM=1",
         "DUSCOPE_TEST_STRESS=1",
