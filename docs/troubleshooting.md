@@ -507,12 +507,17 @@ the tree again, `duscope scan --save PATH`.
 ### `index_version_mismatch`
 
 Exit 5. The saved scan was written in an index format whose major version this
-duscope does not read: it reads `index_version` 2.x
+duscope does not read: it reads `index_version` 3.x
 ([index-format.md](index-format.md)), and the file is of another major version,
-written by an older or a newer duscope.
+written by an older or a newer duscope. v0.4.1 and the releases before it save
+2.x scans.
 
 What to do: scan the tree again with this duscope, or read the file with the
-duscope that wrote it.
+duscope that wrote it. A scan named by `--scan` gets this error; `latest`
+passes over such a file, and where it then finds no scan, a `scan_not_found`
+message says how many of an older index version it skipped. `duscope scans`
+counts them, and `duscope scans --prune` removes the scans of an older index
+version (not those of a newer one).
 
 ### `untrusted_index`
 
@@ -818,7 +823,9 @@ Some lines on stderr carry no code:
   mode is the cause, the line names the `chmod` that makes them private again.
 - `duscope scans` writes a `duscope: warn:` line for each file in the index
   directory it cannot read as an index, and lists the others (see
-  [`index_corrupt`](#index_corrupt)).
+  [`index_corrupt`](#index_corrupt)); one more line counts those of an older
+  index version, with the hint to scan again
+  ([`index_version_mismatch`](#index_version_mismatch)).
 - `duscope: warn: no handle: …`: `explain --json` answered with a null
   `handle` and nothing in `warnings`, because the path has changed since the
   saved scan (another kind, or for anything but a directory another

@@ -3910,6 +3910,14 @@ fn is_version(text: &str) -> bool {
             .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Whether `version`, a file's `index_version`, is of an older major than
+/// the one this build reads: a file an earlier release wrote, which no
+/// lookup reads and `scans --prune` removes. A newer major, or a version
+/// that is not `major.minor`, is not older.
+pub fn older_major(version: &str) -> bool {
+    major(version).is_some_and(|major| major < MAJOR)
+}
+
 /// The major of a `major.minor` version.
 fn major(version: &str) -> Option<u32> {
     let (major, minor) = version.split_once('.')?;

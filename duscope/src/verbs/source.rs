@@ -14,12 +14,12 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use duscope_core::envelope::{Envelope, ExcludedEntry, ScanBlock, VolumeEntry, Warning};
-use duscope_core::index::{Index, IndexVolume, ScanId, index_path};
+use duscope_core::index::{Index, IndexVolume, ScanId, index_path, older_major};
 use duscope_core::interchange::import;
 use duscope_core::live::{self, Unread};
 use duscope_core::query::{
-    self, Resolved, ScanQuery, ScanSelector, SizeKind, Subtree, TreeView, clock, resolve_scan,
-    short_id, timegrammar,
+    self, Resolved, ScanQuery, ScanSelector, SizeKind, Subtree, TreeView, clock, index_files,
+    resolve_scan, short_id, timegrammar,
 };
 use duscope_core::resolve::resolve_path;
 use duscope_core::{CoreError, TimedOut};
@@ -139,7 +139,8 @@ pub fn source(
             ScanSelector::Latest => (
                 format!(
                     "no saved scan holds {shown} that was taken with this command's scan \
-                     options, and --no-scan forbids scanning it"
+                     options, and --no-scan forbids scanning it{}",
+                    older_skipped(index_dir)
                 ),
                 format!(
                     "Run duscope scans {shown} to list its saved scans and name one with --scan, \
@@ -147,7 +148,10 @@ pub fn source(
                 ),
             ),
             _ => (
-                format!("no saved scan holds {shown}, and --no-scan forbids scanning it"),
+                format!(
+                    "no saved scan holds {shown}, and --no-scan forbids scanning it{}",
+                    older_skipped(index_dir)
+                ),
                 format!("Run duscope scan --save {shown}, or drop --no-scan"),
             ),
         };
@@ -293,6 +297,35 @@ fn io_failure(path: &Path, error: &std::io::Error) -> Failure {
 /// or another time and is read only where `--scan` names it.
 pub fn scanned(index: &Index) -> bool {
     index.meta().source == "scan"
+}
+
+/// What the message of a lookup that found no saved scan adds where it
+/// skipped saved scans in `index_dir` of an older index version, which
+/// this duscope cannot read (an earlier release saved them): how many, in
+/// parentheses after the message; else nothing. The lookup itself passes
+/// over every file it cannot read, so this one reads each again, as only
+/// a failure does.
+pub(super) fn older_skipped(index_dir: Option<&Path>) -> String {
+    let count = index_dir
+        .and_then(|dir| index_files(dir).ok())
+        .unwrap_or_default()
+        .iter()
+        .filter(|(_, file)| {
+            matches!(
+                Index::open(file),
+                Err(CoreError::IndexVersion { found, .. }) if older_major(&found)
+            )
+        })
+        .count();
+    match count {
+        0 => String::new(),
+        1 => " (1 saved scan of an older index version was skipped: this duscope cannot read it)"
+            .to_owned(),
+        n => format!(
+            " ({n} saved scans of an older index version were skipped: this duscope cannot \
+             read them)"
+        ),
+    }
 }
 
 /// The newest saved scan of exactly `walk`'s path, taken with its options

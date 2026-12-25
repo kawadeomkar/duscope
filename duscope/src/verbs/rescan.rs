@@ -30,7 +30,7 @@ use duscope_walk::{ScanEvent, Skip, WalkOptions};
 use super::next;
 use super::query::top_envelope;
 use super::scan::{self, Scanned};
-use super::source::{Source, core_failure, saved_as, scanned};
+use super::source::{Source, core_failure, older_skipped, saved_as, scanned};
 use super::treemap::shell_quote;
 use super::{Exit, Failure};
 use crate::cli::{AttrsArg, RescanArgs, SizeKind, WalkArgs};
@@ -564,7 +564,11 @@ fn parent(args: &RescanArgs, dir: &Path) -> Result<Parent, Failure> {
         Failure::new(
             Exit::NotFound,
             "scan_not_found",
-            format!("no saved scan holds {}", path.display()),
+            format!(
+                "no saved scan holds {}{}",
+                path.display(),
+                older_skipped(Some(dir))
+            ),
         )
         .hint(format!("Run duscope scan --save {} first", path.display()))
     })?;
