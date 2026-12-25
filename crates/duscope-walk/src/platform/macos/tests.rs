@@ -858,16 +858,15 @@ fn p1_walk_07_a_scan_of_slash_skips_the_data_volume_mount() {
         crate::Provider::skip(&provider, &dir, &data, &opts)
     };
     let skip = |root_depth| skip_in("/System/Volumes", root_depth);
-    // Rooted at /: every firmlink lies under the root.
-    assert_eq!(skip(2), Some(crate::Skip::Firmlinked));
+    // Rooted at /: every firmlink lies under the root, and the mount point
+    // is entered too, for what the volume holds outside them; the
+    // directories they lead to below it are listed instead.
+    assert_eq!(skip(2), None);
     // Rooted at /System/Volumes or /System: the volume is the only way in.
     assert_eq!(skip(0), None);
     assert_eq!(skip(1), None);
-    // A root spelled /System/.. is /: the decision is made on its real path.
-    assert_eq!(
-        skip_in("/System/../System/Volumes", 2),
-        Some(crate::Skip::Firmlinked)
-    );
+    // A root spelled /System/.. is /, decided alike.
+    assert_eq!(skip_in("/System/../System/Volumes", 2), None);
 }
 
 #[test]
@@ -982,14 +981,12 @@ fn p4_tui_06_a_folder_whose_ways_in_are_decided_alike_walks_as_its_root_does() {
 
 #[test]
 fn p4_tui_06_under_x_only_the_mount_point_itself_differs() {
-    // -x keeps the mount point out of every walk that meets it and the
-    // firmlinks in, whatever the root.
-    for (root, folder) in [
-        ("/", "/System"),
-        ("/", "/System/Volumes"),
-        ("/System", "/System/Library"),
-    ] {
-        assert!(!differs(root, folder, true, false), "{root} {folder}");
+    // -x keeps the firmlinks in, whatever the root, and the mount point out
+    // of every walk that meets it but one of /, which enters it and lists
+    // the directories the firmlinks lead to below it.
+    assert!(!differs("/System", "/System/Library", true, false));
+    for folder in ["/System", "/System/Volumes"] {
+        assert!(differs("/", folder, true, false), "{folder}");
     }
     // A scan of the mount point itself enters what -x left out.
     assert!(differs("/", "/System/Volumes/Data", true, false));
@@ -1033,14 +1030,15 @@ fn p4_tui_06_the_systems_table_decides_the_public_answer() {
     assert!(answer("/", "/System", &plain));
     assert!(answer("/", "/System/Volumes", &plain));
     assert!(answer("/System", "/System/Library", &plain));
-    assert!(!answer("/", "/System", &x));
+    assert!(answer("/", "/System", &x));
     assert!(!answer("/", "/System/Library", &plain));
     assert!(!answer("/", "/Users/a/proj", &plain));
 }
 
 /// A scan of `/` on the machine running the test: `/Users` is counted once,
-/// through its firmlink, and `/System/Volumes/Data` is listed but not
-/// entered. It reads the whole disk, so it runs only with
+/// through its firmlink, and `/System/Volumes/Data` is entered, -x as it
+/// is, while the directories the firmlinks lead to below it are listed but
+/// not entered. It reads the whole disk, so it runs only with
 /// `DUSCOPE_TEST_PLATFORM=1` (`just check-full`).
 #[test]
 #[ignore = "reads the whole disk; DUSCOPE_TEST_PLATFORM=1"]
@@ -1050,8 +1048,15 @@ fn p1_walk_07_a_scan_of_slash_counts_users_once() {
     }
     let env = TestEnv::new();
     let mut dirs: BTreeMap<crate::DirId, PathBuf> = BTreeMap::new();
-    let (mut users, mut under_data, mut skipped) = (0u64, 0u64, Vec::new());
+    let (mut users, mut under_targets, mut skipped) = (0u64, 0u64, Vec::new());
     let mut seen = std::collections::HashSet::new();
+    // What the firmlinks lead to, below the Data volume's mount point.
+    let targets: Vec<PathBuf> = super::Layout::system()
+        .links
+        .iter()
+        .map(|link| Path::new(super::DATA_MOUNT).join(&link.target))
+        .collect();
+    assert!(!targets.is_empty(), "this system has no firmlinks");
     walk_with(
         &MacProvider::new(),
         Path::new("/"),
@@ -1078,11 +1083,12 @@ fn p1_walk_07_a_scan_of_slash_counts_users_once() {
                     users += entry.allocated;
                 }
                 // Path::starts_with compares components: count what lies
-                // below the mount point, not the mount point itself.
-                if path.starts_with("/System/Volumes/Data")
-                    && path != Path::new("/System/Volumes/Data")
+                // below a firmlinked directory, not the directory itself.
+                if targets
+                    .iter()
+                    .any(|target| path.starts_with(target) && path != *target)
                 {
-                    under_data += 1;
+                    under_targets += 1;
                 }
             }
             ScanEvent::Skipped { dir, reason, .. } => skipped.push((dirs[&dir].clone(), reason)),
@@ -1091,15 +1097,23 @@ fn p1_walk_07_a_scan_of_slash_counts_users_once() {
     )
     .unwrap();
     assert_eq!(
-        under_data, 0,
-        "nothing under the Data volume's mount point is read"
+        under_targets, 0,
+        "nothing below a firmlinked directory is read by its second path"
     );
-    // Listed, not entered: under -x as another volume.
+    // The mount point is entered under -x; each firmlinked directory below
+    // it is listed, not entered.
     assert!(
-        skipped
+        !skipped
             .iter()
-            .any(|(path, _)| path == Path::new("/System/Volumes/Data"))
+            .any(|(path, _)| path == Path::new(super::DATA_MOUNT))
     );
+    for target in &targets {
+        assert!(
+            skipped.contains(&(target.clone(), crate::Skip::Firmlinked)),
+            "{}",
+            target.display()
+        );
+    }
     let out = env.command("du").args(["-skx", "/Users"]).output().unwrap();
     let du: u64 = String::from_utf8(out.stdout)
         .unwrap()
