@@ -777,6 +777,20 @@ entries = [
         file
     }
 
+    /// Whether `step` holds within five seconds, tried every 10 ms. A lock
+    /// this process lets go of can outlast it for a moment: a process another
+    /// test is starting holds a copy of each descriptor until its exec closes
+    /// those marked close-on-exec, and with it the lock.
+    fn eventually(mut step: impl FnMut() -> bool) -> bool {
+        for _ in 0..500 {
+            if step() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
     /// A process id that names no process.
     fn dead_pid() -> String {
         let mut dead = Command::new("true").spawn().unwrap();
@@ -818,9 +832,11 @@ entries = [
         out.release(&plan).unwrap();
         assert!(armed(&out, &plan), "released under a live holder");
         drop(other);
-        out.hold(&plan).unwrap();
-        out.release(&plan).unwrap();
-        assert!(at_rest(&out, &plan));
+        assert!(eventually(|| {
+            out.hold(&plan).unwrap();
+            out.release(&plan).unwrap();
+            at_rest(&out, &plan)
+        }));
         assert_eq!(fs::read_dir(out.holders()).unwrap().count(), 0);
         remove_tree(out.path()).unwrap();
     }
@@ -843,7 +859,7 @@ entries = [
         out.hold(&plan).unwrap();
         out.release(&plan).unwrap();
         assert!(!me.exists());
-        probe.try_lock().unwrap();
+        assert!(eventually(|| probe.try_lock().is_ok()), "still locked");
         assert!(at_rest(&out, &plan));
         let names: Vec<_> = fs::read_dir(out.holders()).unwrap().collect();
         assert!(names.is_empty(), "{names:?}");
@@ -874,7 +890,11 @@ entries = [
         // An up-to-date tree is still handed out beside the holder.
         assert!(!out.ensure(&plan, false).unwrap().1);
         drop(other);
-        assert!(out.ensure(&plan, true).unwrap().1);
+        assert!(eventually(|| match out.ensure(&plan, true) {
+            Ok((_, built)) => built,
+            Err(err) if err.to_string().contains("is held by") => false,
+            Err(err) => panic!("{err}"),
+        }));
         assert!(!out.holders().exists());
         remove_tree(out.path()).unwrap();
     }
