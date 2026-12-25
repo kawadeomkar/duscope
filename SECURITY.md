@@ -1214,6 +1214,17 @@ bans from the dependency tree the HTTP clients and servers, libcurl, the TLS sta
 crate and the asynchronous runtime: `reqwest`, `hyper`, `h2`, `ureq`, `minreq`, `isahc`,
 `attohttpc`, `curl`, `curl-sys`, `openssl`, `native-tls`, `rustls`, `socket2` and `tokio`.
 
+A test checks the binary too (`duscope/tests/symbols.rs`): the duscope binary CI builds imports
+no C library call that opens a socket other than a local pair, gives one an address or takes
+connections on one, and none that resolves a name. CI checks the debug binary in its test jobs,
+the release binary in its platform job and the `pixels` build in its own, on macOS and Linux.
+The test cannot see a system call made without the C library, a call looked up by name while
+the binary runs, or a program the binary starts. The Linux release archives' binaries link the
+C library statically (musl) and import none of its calls by name, so the test, which refuses
+such a binary rather than pass it, checks the same code linked against glibc. A socket the
+process is given, inherited from its parent or received over a Unix-domain socket, is outside it
+too: the calls that move data on a socket stay allowed, as the pair below needs them.
+
 The one socket it opens is local: while `view` or `scan -i` runs, the terminal library's event
 reader (crossterm's) opens a pair of Unix-domain sockets connected only to each other, through
 which its signal handler tells the event loop that the window was resized. The pair has no

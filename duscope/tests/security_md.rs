@@ -68,3 +68,49 @@ fn p5_sec_22b_security_md_names_the_process_reads_of_the_full_disk_access_warnin
         );
     }
 }
+
+/// SECURITY.md's "No network" says which binaries the symbol test checks in
+/// CI: the debug binary in the test jobs, the release binary in the platform
+/// job (`just platform-tests`) and the `pixels` build in its job (`just
+/// pixels`). Each recipe runs it.
+#[test]
+fn p5_sec_22b_security_md_says_which_binaries_the_symbol_test_checks() {
+    let page = one_line(&read("SECURITY.md"));
+    let section = page
+        .split("### No network")
+        .nth(1)
+        .and_then(|rest| rest.split(" ### ").next())
+        .expect("SECURITY.md has no \"No network\" section");
+    for named in [
+        "`duscope/tests/symbols.rs`",
+        "the debug binary in its test jobs",
+        "the release binary in its platform job",
+        "the `pixels` build in its own",
+        "A socket the process is given",
+    ] {
+        assert!(
+            section.contains(named),
+            "SECURITY.md's \"No network\" lacks {named:?}"
+        );
+    }
+    let justfile = read("justfile");
+    let recipe = |name: &str| -> String {
+        justfile
+            .lines()
+            .skip_while(|line| *line != format!("{name}:"))
+            .skip(1)
+            .take_while(|line| line.starts_with(' ') || line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(
+        recipe("platform-tests")
+            .contains("p5_sec_22b_the_release_binary_imports_no_network_socket_or_resolver_call"),
+        "just platform-tests does not run the symbol test on the release binary"
+    );
+    let pixels = recipe("pixels");
+    assert!(
+        pixels.contains("--test symbols") && pixels.contains("p5_sec_22a_the_binary_imports_"),
+        "just pixels does not run the symbol test on the pixels build"
+    );
+}
