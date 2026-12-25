@@ -3372,6 +3372,12 @@ fn p5_mcp_02_a_failed_move_past_the_budget_keeps_its_count_and_error() {
     mode(&shut, 0o755);
     let moved = files.iter().filter(|file| !file.exists()).count();
     assert!(moved <= 30, "{moved}");
+    // On macOS nothing may leave the tree: its items lie on the startup
+    // volume, whose Trash is the account's own, and the test environment
+    // keeps every move out of it.
+    if std::env::consts::OS == "macos" {
+        assert_eq!(moved, 0, "an item of the startup volume left the tree");
+    }
     assert_eq!(result["isError"], true);
     let length = units(&result);
     assert!(length <= 24_000, "{length}");
