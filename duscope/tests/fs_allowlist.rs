@@ -1388,3 +1388,67 @@ fn p5_sec_22b_a_new_caller_of_a_wrapper_fails_until_its_entry_names_it() {
         "{failure}"
     );
 }
+
+/// CLAUDE.md's invariant lists what of a file's contents the scanner reads:
+/// the 43-byte `CACHEDIR.TAG` check, explain's FIEMAP ioctl, the two system
+/// tables that describe the layout, macOS's /usr/share/firmlinks and Linux's
+/// /proc/self/mountinfo, each read whole, and explain's reads of git's files,
+/// each under a cap, through `duscope_walk::read_regular`. A whole read in
+/// `duscope-walk` (`fs::read` or `fs::read_to_string`) is of one of the two
+/// tables: each such call in a file that makes one names a table's fixed
+/// path, and the invariant says that the two are read whole.
+#[test]
+fn p5_sec_22b_the_walk_reads_whole_only_the_two_system_tables() {
+    const TABLES: [&str; 2] = ["/usr/share/firmlinks", "/proc/self/mountinfo"];
+    let whole = |call: &str| {
+        matches!(
+            call.strip_prefix("use ").unwrap_or(call),
+            "fs::read" | "fs::read_to_string"
+        )
+    };
+    let files: BTreeSet<String> = inventory(&modules())
+        .into_iter()
+        .filter(|((file, _), calls)| {
+            file.starts_with("crates/duscope-walk/") && calls.keys().any(|call| whole(call))
+        })
+        .map(|((file, _), _)| file)
+        .collect();
+    let mut tables = BTreeSet::new();
+    for file in &files {
+        let text = fs::read_to_string(repo().join(file)).unwrap();
+        for (at, _) in text.match_indices("fs::read") {
+            let rest = &text[at + "fs::read".len()..];
+            let Some(argument) = rest
+                .strip_prefix('(')
+                .or_else(|| rest.strip_prefix("_to_string("))
+            else {
+                continue;
+            };
+            let table = TABLES
+                .iter()
+                .find(|table| argument.starts_with(&format!("\"{table}\")")));
+            let line = text[..at].lines().count();
+            assert!(
+                table.is_some(),
+                "{file}:{line} reads a file whole that is not one of the two system tables \
+                 CLAUDE.md's invariant names: {}",
+                rest.lines().next().unwrap_or_default()
+            );
+            tables.extend(table);
+        }
+    }
+    assert_eq!(
+        tables,
+        BTreeSet::from(TABLES.each_ref()),
+        "the walk's whole reads, in {files:?}"
+    );
+    let claude = fs::read_to_string(repo().join("CLAUDE.md")).unwrap();
+    let claude = claude.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        claude.contains(
+            "the two system tables that describe the layout, macOS's /usr/share/firmlinks \
+             and Linux's /proc/self/mountinfo, each read whole,"
+        ),
+        "CLAUDE.md's invariant does not say that the two system tables are read whole"
+    );
+}
