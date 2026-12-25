@@ -1432,6 +1432,12 @@ impl Interrupts {
         }
         Interrupts { flag, over, armed }
     }
+
+    /// Whether Ctrl-C is armed for the scan.
+    #[cfg(test)]
+    pub(super) fn is_armed(&self) -> bool {
+        self.armed
+    }
 }
 
 impl Drop for Interrupts {
@@ -2310,5 +2316,67 @@ pub(super) mod tests {
         assert!(saved.get(super::EXCLUDE_DIALECT.0).is_none(), "{saved}");
         assert_eq!(rescan::baseline(&index), baseline, "{saved}");
         assert_eq!(rescan::options(&index).unwrap().0, options, "{saved}");
+    }
+
+    /// Arms Ctrl-C for a scan, as from a shell; one that armed nothing
+    /// (SIGINT inherited ignored, as by a background job) proves nothing.
+    fn armed() -> super::Interrupts {
+        let armed = super::Interrupts::arm();
+        assert!(armed.is_armed(), "SIGINT is ignored here: the test proves nothing");
+        armed
+    }
+
+    /// Runs `work` on a thread of its own, failing the test if it has not
+    /// returned within a minute: an arm or a stand-down that waits forever
+    /// would otherwise hold the whole test binary.
+    fn within_a_minute(what: &str, work: impl FnOnce() + Send + 'static) {
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || {
+            work();
+            let _ = done.send(());
+        });
+        match finished.recv_timeout(Duration::from_secs(60)) {
+            Ok(()) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!("{what}: still arming or standing down after a minute")
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("{what}: the work panicked"),
+        }
+    }
+
+    #[test]
+    fn p5_walk_15_eight_threads_arming_and_standing_down_never_hang() {
+        // Eight threads, as parallel scans in one process do: each arms
+        // Ctrl-C for a scan and stands it down, over and over. None may wait
+        // on what another armed or stood down.
+        within_a_minute("eight threads", || {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    thread::spawn(|| {
+                        for _ in 0..2_000 {
+                            drop(armed());
+                        }
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn p5_walk_15_a_stand_down_then_an_arm_at_once_never_hangs() {
+        // One thread, as a rescan that falls back to a full scan does: a
+        // scan stands down while Ctrl-C is watched for it, and the next one
+        // arms at once.
+        within_a_minute("a stand-down then an arm", || {
+            for _ in 0..1_000 {
+                let scan = armed();
+                // The walk, long enough for a watcher to wait.
+                thread::sleep(Duration::from_micros(200));
+                drop(scan);
+            }
+        });
     }
 }
