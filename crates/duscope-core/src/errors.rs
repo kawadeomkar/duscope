@@ -57,6 +57,21 @@ pub enum CoreError {
         /// such a file.
         budget_cut: bool,
     },
+    /// A saved scan's file, or the directory of saved scans, that the
+    /// system did not let duscope open or read: its permissions, the
+    /// descriptor limit, a failing disk or a server gone, never what the
+    /// file holds, which [`CoreError::IndexCorrupt`] answers. The message
+    /// names the file or directory and the system's error.
+    #[error("{message}")]
+    IndexUnreadable {
+        /// The file's, or the directory's, path.
+        file: String,
+        /// What failed, the path named in it.
+        message: String,
+        /// The kind of the system's error: `PermissionDenied` where its
+        /// permissions refused it.
+        kind: std::io::ErrorKind,
+    },
     /// A saved scan was written in an index version this build cannot
     /// read.
     #[error("the index {file} is version {found}, which this duscope cannot read")]

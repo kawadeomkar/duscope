@@ -58,27 +58,55 @@ impl ScanSelector {
 
 /// The index files under `index_dir` (`scans/<id>.db`), by id. Temporary
 /// files, other names and anything but a regular file (a link to a file
-/// elsewhere above all) are left out; none where `scans` does not exist.
+/// elsewhere above all) are left out, as is a file gone between the listing
+/// and the look at its type; none where `scans` does not exist, or is not
+/// a directory (a save then says why it cannot write there).
 ///
 /// # Errors
 ///
 /// [`CoreError::LinkedScans`] when `scans` is a symbolic link: nothing is
-/// read through it.
+/// read through it. [`CoreError::IndexUnreadable`] when the system refuses
+/// the listing, or the look at a saved scan's name (its permissions, the
+/// descriptor limit, a failing disk): never an empty list in place of the
+/// saved scans it could not see.
 pub fn index_files(index_dir: &Path) -> Result<Vec<(ScanId, PathBuf)>, CoreError> {
     let scans = crate::index::scans_dir(index_dir)?;
     warn_if_open(index_dir);
-    let Ok(dir) = std::fs::read_dir(scans) else {
-        return Ok(Vec::new());
+    let unlisted = |e: &std::io::Error| CoreError::IndexUnreadable {
+        file: scans.display().to_string(),
+        message: format!("cannot list the saved scans in {}: {e}", scans.display()),
+        kind: e.kind(),
     };
-    let mut files: Vec<(ScanId, PathBuf)> = dir
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let id = name.to_str()?.strip_suffix(".db")?;
-            Some((ScanId::parse(id)?, entry.path()))
-        })
-        .collect();
+    let dir = match std::fs::read_dir(&scans) {
+        Ok(dir) => dir,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(unlisted(&e)),
+    };
+    let mut files = Vec::new();
+    for entry in dir {
+        let entry = entry.map_err(|e| unlisted(&e))?;
+        let name = entry.file_name();
+        let Some(id) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".db"))
+            .and_then(ScanId::parse)
+        else {
+            continue;
+        };
+        match entry.file_type() {
+            Ok(kind) if kind.is_file() => files.push((id, entry.path())),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(unlisted(&e)),
+        }
+    }
     files.sort();
     Ok(files)
 }
@@ -310,9 +338,19 @@ fn latest(
     let path = q.path.unwrap_or(q.cwd);
     let mut found: Option<(Index, u32)> = None;
     for (_, file) in index_files(q.index_dir)? {
-        // A file that cannot be read is no candidate; `scans` lists it.
-        let Ok(index) = Index::open(&file) else {
-            continue;
+        // A file that cannot be read is no candidate. One of another index
+        // version, which `scans` counts, or gone since the listing, is
+        // passed over without a word; one damaged or refused by the system
+        // may be the newest scan of the path, so stderr says it is passed
+        // over.
+        let index = match Index::open(&file) {
+            Ok(index) => index,
+            Err(CoreError::IndexVersion { .. }) => continue,
+            Err(_) if std::fs::symlink_metadata(&file).is_err() => continue,
+            Err(e) => {
+                log::warn!("{e}; the latest saved scan is chosen without it");
+                continue;
+            }
         };
         if index.meta().in_the_future(q.now) {
             log::warn!(

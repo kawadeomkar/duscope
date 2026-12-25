@@ -4834,3 +4834,225 @@ fn p5_walk_14_an_index_of_major_2_is_refused() {
         assert_eq!(crate::index::older_major(version), older, "{version:?}");
     }
 }
+
+/// P5-CORE-30: an `index_version` that is not text, or not `major.minor`
+/// of ASCII digits, is a version this build cannot read, as the format
+/// says: `IndexVersion`, never a damaged file, and never read as a
+/// version it is not (`+3.0` as 3.0). None of them is an older major.
+#[test]
+fn p5_core_30_an_index_version_not_text_or_not_major_minor_is_a_version_mismatch() {
+    let env = TestEnv::new();
+    for (name, value, found) in [
+        ("integer", "3", "3 (stored as an integer, not as text)"),
+        ("real", "3.0", "3 (stored as a real, not as text)"),
+        ("blob", "X'332E30'", "a blob, not text"),
+        ("null", "NULL", "NULL, not text"),
+        ("signed", "'+3.0'", "+3.0"),
+        ("spaced", "' 3.0'", " 3.0"),
+        ("three-parts", "'3.0.1'", "3.0.1"),
+        ("suffixed", "'3.0x'", "3.0x"),
+        ("minus", "'3.-0'", "3.-0"),
+    ] {
+        let file = hostile(
+            &env.tmp_dir(),
+            name,
+            &format!("UPDATE scan_meta SET value = {value} WHERE key = 'index_version';"),
+        );
+        match Index::open(&file) {
+            Err(CoreError::IndexVersion { found: read, .. }) => {
+                assert_eq!(read, found, "{name}");
+                assert!(!crate::index::older_major(&read), "{name}");
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+    for version in ["+2.1", "2.+1", " 2.1", "2.1 "] {
+        assert!(!crate::index::older_major(version), "{version:?}");
+    }
+    // The version as the writer stores it opens.
+    let file = hostile(&env.tmp_dir(), "text", "SELECT 1;");
+    Index::open(&file).unwrap();
+}
+
+/// P5-CORE-30: a read of an id the scan's entries do not reach (one a
+/// crafted row names) fails naming the id and `n_entries`, as every other
+/// layout failure names what it breaks, never "Query returned no rows".
+#[test]
+fn p5_core_30_an_id_past_n_entries_fails_naming_it() {
+    let env = TestEnv::new();
+    let mut tree = MemProvider::new("/t");
+    tree.file("x", 1);
+    let file = small_index(&env.tmp_dir(), &tree, "abcdef012345", 1);
+    let index = Index::open(&file).unwrap();
+    assert_eq!(index.len(), 2);
+    let _ = index.node(7);
+    let failure = index.failure().unwrap();
+    assert_eq!(failure, "a row names id 7, which is not below n_entries 2");
+    assert!(!failure.contains("no rows"), "{failure}");
+}
+
+/// P5-CORE-30: a saved scan the system will not let duscope open is
+/// `IndexUnreadable`, with the system's error kind (`PermissionDenied`
+/// for a file of mode 000), not `IndexCorrupt`: the file may be whole. A
+/// file gone from its path, a directory or a link there stay what they
+/// were: the file's, not the system's.
+#[test]
+fn p5_core_30_a_scan_the_system_refuses_is_unreadable_not_corrupt() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::new();
+    let mut tree = MemProvider::new("/t");
+    tree.file("x", 1);
+    let file = small_index(&env.tmp_dir(), &tree, "abcdef012345", 1);
+    if duscope_walk::effective_uid() == 0 {
+        duscope_testkit::skip("root opens a file of mode 000");
+    } else {
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        let opened = Index::open(&file);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        match opened {
+            Err(CoreError::IndexUnreadable {
+                kind,
+                message,
+                file: named,
+            }) => {
+                assert_eq!(kind, std::io::ErrorKind::PermissionDenied);
+                assert_eq!(named, file.display().to_string());
+                assert!(
+                    message.starts_with(&format!("cannot read the index {}: ", file.display()))
+                        && message.contains("Permission denied"),
+                    "{message}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    Index::open(&file).unwrap();
+    let gone = env.tmp_dir().join("gone.db");
+    let dir = env.tmp_dir().join("dir.db");
+    fs::create_dir(&dir).unwrap();
+    for path in [gone, dir] {
+        assert!(
+            matches!(Index::open(&path), Err(CoreError::IndexCorrupt { .. })),
+            "{}",
+            path.display()
+        );
+    }
+}
+
+/// P5-CORE-30: which of `SQLite`'s errors, met as a saved scan opens or
+/// its schema loads, are the system's: a refused open (but of a link), an
+/// I/O error (but a short read), `SQLITE_PERM`; never what the file's
+/// content decides, nor memory past the limit a crafted file can claim.
+#[test]
+fn p5_core_30_sqlites_errors_are_the_systems_or_the_files() {
+    use rusqlite::ffi;
+    use std::io::ErrorKind;
+
+    let error = |code| rusqlite::Error::SqliteFailure(ffi::Error::new(code), None);
+    for (code, system) in [
+        (ffi::SQLITE_CANTOPEN, Some(ErrorKind::Other)),
+        (ffi::SQLITE_IOERR, Some(ErrorKind::Other)),
+        (ffi::SQLITE_IOERR_READ, Some(ErrorKind::Other)),
+        (ffi::SQLITE_IOERR_FSTAT, Some(ErrorKind::Other)),
+        (ffi::SQLITE_PERM, Some(ErrorKind::PermissionDenied)),
+        (ffi::SQLITE_CANTOPEN_SYMLINK, None),
+        (ffi::SQLITE_IOERR_SHORT_READ, None),
+        (ffi::SQLITE_IOERR_NOMEM, None),
+        (ffi::SQLITE_NOMEM, None),
+        (ffi::SQLITE_CORRUPT, None),
+        (ffi::SQLITE_NOTADB, None),
+        (ffi::SQLITE_INTERRUPT, None),
+    ] {
+        assert_eq!(super::system_refusal(&error(code)), system, "{code}");
+    }
+    assert_eq!(
+        super::system_refusal(&rusqlite::Error::QueryReturnedNoRows),
+        None
+    );
+}
+
+/// P5-CORE-30: a `scans` the system will not list is an error naming it,
+/// never an empty list; one that does not exist, or is not a directory,
+/// holds no saved scans.
+#[test]
+fn p5_core_30_saved_scans_that_cannot_be_listed_are_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::new();
+    let dir = env.tmp_dir().join("index");
+    assert!(query::index_files(&dir).unwrap().is_empty());
+    let mut tree = MemProvider::new("/t");
+    tree.file("x", 1);
+    small_index(&dir, &tree, "abcdef012345", 1);
+    assert_eq!(query::index_files(&dir).unwrap().len(), 1);
+    let scans = dir.join("scans");
+    if duscope_walk::effective_uid() == 0 {
+        duscope_testkit::skip("root lists a directory of mode 000");
+    } else {
+        fs::set_permissions(&scans, fs::Permissions::from_mode(0o000)).unwrap();
+        let listed = query::index_files(&dir);
+        fs::set_permissions(&scans, fs::Permissions::from_mode(0o700)).unwrap();
+        match listed {
+            Err(CoreError::IndexUnreadable { kind, message, .. }) => {
+                assert_eq!(kind, std::io::ErrorKind::PermissionDenied);
+                assert!(
+                    message.starts_with(&format!(
+                        "cannot list the saved scans in {}: ",
+                        scans.display()
+                    )),
+                    "{message}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let file = env.tmp_dir().join("file-index");
+    fs::create_dir(&file).unwrap();
+    fs::write(file.join("scans"), b"").unwrap();
+    assert!(query::index_files(&file).unwrap().is_empty());
+}
+
+/// P5-CORE-30: the latest scan of a path passes over a newer saved scan it
+/// cannot read, damaged (cut to half its length, as a copy that stopped
+/// leaves it) or refused by the system, and answers from the older one, as
+/// before; stderr says which it passed over (the binary's tests read it).
+#[test]
+fn p5_core_30_latest_passes_over_a_newer_scan_it_cannot_read() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::new();
+    let dir = env.tmp_dir();
+    let mut tree = MemProvider::new("/t");
+    tree.file("x", 1);
+    small_index(&dir, &tree, "100000000000", DAY);
+    let newer = small_index(&dir, &tree, "200000000000", 2 * DAY);
+    let latest = || {
+        resolve_scan(
+            &ScanSelector::Latest,
+            &q(&dir, Some(Path::new("/t")), Path::new("/"), 3 * DAY),
+            |_: &Index| true,
+        )
+        .unwrap()
+        .unwrap()
+        .index
+        .meta()
+        .scan_id
+        .to_string()
+    };
+    assert_eq!(latest(), "200000000000");
+    if duscope_walk::effective_uid() != 0 {
+        fs::set_permissions(&newer, fs::Permissions::from_mode(0o000)).unwrap();
+        let chosen = latest();
+        fs::set_permissions(&newer, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(chosen, "100000000000");
+    }
+    let length = fs::metadata(&newer).unwrap().len();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&newer)
+        .unwrap()
+        .set_len(length / 2)
+        .unwrap();
+    assert_eq!(latest(), "100000000000");
+}

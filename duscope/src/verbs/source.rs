@@ -772,8 +772,8 @@ impl Source {
                 } else {
                     root.allocated
                 };
-                let dir = index.file().parent().and_then(Path::parent);
                 let id = index.meta().scan_id.as_str();
+                let dir = index_dir_of(index.file(), id);
                 let finished = iso8601(index.meta().finished_at);
                 format!(
                     "{} {} · {} files · {} dirs · saved scan {} from {}",
@@ -916,8 +916,8 @@ impl Source {
     ) -> Result<Indexed, Failure> {
         match self {
             Source::Saved { index, base, .. } => {
-                let dir = index.file().parent().and_then(Path::parent);
                 let id = index.meta().scan_id.as_str();
+                let dir = index_dir_of(index.file(), id);
                 let short = dir.map_or_else(|| id.to_owned(), |dir| short_id(dir, id));
                 Ok(Indexed {
                     index,
@@ -955,6 +955,16 @@ impl Source {
             }
         }
     }
+}
+
+/// The index directory `file`, saved scan `id`'s file, lies in, where it
+/// is in the `scans/<id>.db` layout of one; `None` for a file elsewhere
+/// (one `--trust` named), whose grandparent is no index directory: its
+/// scans are not listed for a short id, nor its privacy checked.
+fn index_dir_of<'a>(file: &'a Path, id: &str) -> Option<&'a Path> {
+    let in_layout = file.file_name() == Some(OsStr::new(&format!("{id}.db")))
+        && file.parent().and_then(Path::file_name) == Some(OsStr::new("scans"));
+    file.parent().and_then(Path::parent).filter(|_| in_layout)
 }
 
 /// A new directory, the owner's only, for the index of a scan not to be
@@ -1282,6 +1292,7 @@ pub fn core_failure(error: CoreError) -> Failure {
             };
             Failure::new(Exit::Index, "index_corrupt", error.to_string()).hint(hint)
         }
+        CoreError::IndexUnreadable { .. } => unreadable(&error),
         CoreError::IndexVersion { .. } => {
             Failure::new(Exit::Index, "index_version_mismatch", error.to_string())
                 .hint("Run duscope scan --save to write the index this duscope reads")
@@ -1369,6 +1380,38 @@ pub fn core_failure(error: CoreError) -> Failure {
                 .hint(duscope_core::index::LINKED_SCANS_HINT)
         }
         other => Failure::new(Exit::Runtime, "io_error", other.to_string()),
+    }
+}
+
+/// The failure of `error`, a saved scan, or the directory of saved scans,
+/// that the system did not let duscope read ([`CoreError::IndexUnreadable`]),
+/// not what the file holds: `permission_denied` where its permissions
+/// refused it, which the user can change, with the `chmod` for it; else
+/// `io_error`, which a later run may not meet (the descriptor limit, a
+/// failing disk, a server gone).
+fn unreadable(error: &CoreError) -> Failure {
+    match error {
+        CoreError::IndexUnreadable {
+            kind: std::io::ErrorKind::PermissionDenied,
+            file,
+            ..
+        } => {
+            let access = if Path::new(file).is_dir() {
+                "u+rwx"
+            } else {
+                "u+r"
+            };
+            let hint = format!(
+                "Run chmod {access} {} where it is yours, or rerun duscope as a user who can read \
+                 it",
+                shell_quote(file)
+            );
+            Failure::new(Exit::Permission, "permission_denied", error.to_string()).hint(hint)
+        }
+        _ => Failure::new(Exit::Runtime, "io_error", error.to_string()).hint(
+            "Rerun the command once the system can read the file again (the descriptor limit \
+             raised with ulimit -n, the disk or the file server back)",
+        ),
     }
 }
 
