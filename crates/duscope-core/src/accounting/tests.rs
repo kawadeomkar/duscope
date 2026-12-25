@@ -349,6 +349,8 @@ fn p1_core_03_links_on_an_overlay_are_not_deduplicated() {
         options: Vec::new(),
         total_bytes: 0,
         free_bytes: 0,
+        used_bytes: None,
+        space: None,
         reason: None,
         fsevents: None,
     };

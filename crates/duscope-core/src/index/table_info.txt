@@ -17,6 +17,7 @@ scan_volumes
   12|total_bytes|INTEGER|0||0
   13|free_bytes|INTEGER|0||0
   14|options|TEXT|0||0
+  15|used_bytes|INTEGER|0||0
 dirs
   0|id|INTEGER|0||1
   1|last_id|INTEGER|1||0

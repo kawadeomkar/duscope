@@ -239,8 +239,13 @@ pub struct VolumeUse<'a> {
     pub fs_type: &'a str,
     /// Its size, as `statfs` reported it.
     pub total: Option<u64>,
-    /// Its free space.
+    /// Its free space, what an unprivileged user can still write.
     pub free: Option<u64>,
+    /// What its filesystem counts as used, the blocks held back for root
+    /// counted free (`f_blocks − f_bfree`); `None` where the scan did not
+    /// record it (one an earlier version saved), whose used bytes are its
+    /// size less its free space.
+    pub used: Option<u64>,
     /// Whether the scan entered it.
     pub entered: bool,
     /// Its mount options.
@@ -249,13 +254,17 @@ pub struct VolumeUse<'a> {
     pub found: u64,
 }
 
-/// What the volume mounted at `root` uses that the scan did not find: its
-/// size less its free space, less the bytes found on it and on every
-/// volume that reports the same filesystem (the volumes of one APFS
-/// container, or bind mounts of one filesystem, report its size and free
-/// space alike). `None` where `root` is no entered volume's mount point,
-/// the sizes are unknown, or the mount is a btrfs subvolume's, whose size
-/// and free space are the whole filesystem's.
+/// What the volume mounted at `root` uses that the scan did not find: the
+/// bytes its filesystem counts as used (the blocks held back for root, such
+/// as ext4's 5 % reserve, counted free: they hold nothing to find), less
+/// the bytes found on it and on every volume that reports the same
+/// filesystem (the volumes of one APFS container, which a scan records with
+/// one reading of the container's size and free space, or bind mounts of
+/// one filesystem, report them alike). A scan that did not record what is
+/// used (one an earlier version saved) gives its size less its free space,
+/// the reserve counted used. `None` where `root` is no entered volume's mount
+/// point, the sizes are unknown, or the mount is a btrfs subvolume's, whose
+/// size and free space are the whole filesystem's.
 pub fn unaccounted(root: &Path, volumes: &[VolumeUse<'_>]) -> Option<u64> {
     let mount = volumes
         .iter()
@@ -269,7 +278,10 @@ pub fn unaccounted(root: &Path, volumes: &[VolumeUse<'_>]) -> Option<u64> {
         return None;
     }
     let (total, free) = (mount.total?, mount.free?);
-    let used = total.checked_sub(free)?;
+    let used = match mount.used {
+        Some(used) => used.min(total),
+        None => total.checked_sub(free)?,
+    };
     let found: u64 = volumes
         .iter()
         .filter(|v| {
@@ -382,6 +394,7 @@ mod unaccounted_tests {
             fs_type: "apfs",
             total: Some(total),
             free: Some(free),
+            used: None,
             entered: true,
             options,
             found,
@@ -408,6 +421,47 @@ mod unaccounted_tests {
         let subvol = ["rw".to_owned(), "subvol=/@home".to_owned()];
         let home = [volume("/home", 200, 100, 40, &subvol)];
         assert_eq!(unaccounted(Path::new("/home"), &home), None);
+    }
+
+    #[test]
+    fn p5_walk_14_not_found_leaves_out_the_blocks_held_back_for_root() {
+        // An ext4 volume of 1,000 bytes: 400 free on it, 350 of them for a
+        // user (50 held back for root), 590 found on it.
+        let ext4 = |used, found| VolumeUse {
+            fs_type: "ext4",
+            used,
+            ..volume("/", 1_000, 350, found, &[])
+        };
+        // What the filesystem uses, 600, less what was found: the reserve is
+        // free, not used and unfound.
+        assert_eq!(
+            unaccounted(Path::new("/"), &[ext4(Some(600), 590)]),
+            Some(10)
+        );
+        // A scan that did not record what is used: its size less what a user
+        // can write, the reserve among the unfound, as before.
+        assert_eq!(unaccounted(Path::new("/"), &[ext4(None, 590)]), Some(60));
+        // At least 0, and never more than the volume.
+        assert_eq!(
+            unaccounted(Path::new("/"), &[ext4(Some(600), 700)]),
+            Some(0)
+        );
+        assert_eq!(
+            unaccounted(Path::new("/"), &[ext4(Some(5_000), 590)]),
+            Some(410)
+        );
+        // APFS holds nothing back: used is size less free, as before.
+        let both = [
+            VolumeUse {
+                used: Some(100),
+                ..volume("/", 200, 100, 20, &[])
+            },
+            VolumeUse {
+                used: Some(100),
+                ..volume("/System/Volumes/Data", 200, 100, 70, &[])
+            },
+        ];
+        assert_eq!(unaccounted(Path::new("/"), &both), Some(10));
     }
 }
 

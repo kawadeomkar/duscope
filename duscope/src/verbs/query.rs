@@ -2125,6 +2125,8 @@ mod tests {
             options: options.iter().map(|&o| o.to_owned()).collect(),
             total_bytes: 0,
             free_bytes: 0,
+            used_bytes: None,
+            space: None,
             reason,
             fsevents: None,
         }

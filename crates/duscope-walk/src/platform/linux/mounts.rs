@@ -390,21 +390,20 @@ impl Mounts {
             class(&mount.fs_type.to_lowercase()),
             VolumeClass::Network | VolumeClass::Kernel
         );
-        let (total, free) = if quiet {
-            sizes(&c_path).unwrap_or((0, 0))
+        let sizes = if quiet {
+            sizes(&c_path).unwrap_or_default()
         } else {
-            (0, 0)
+            Sizes::default()
         };
         Ok(describe(
             libc::makedev(stx.stx_dev_major, stx.stx_dev_minor),
             mount,
-            total,
-            free,
+            sizes,
         ))
     }
 
-    /// The volume holding `path`; sizes from `statvfs`, free bytes being
-    /// `f_bavail × f_frsize`. The walk enters it, so an automount there is
+    /// The volume holding `path`; sizes from `statvfs` ([`Sizes`]). The
+    /// walk enters it, so an automount there is
     /// triggered and the mounted volume described. `mnt_id` is the reusable
     /// id mountinfo lists; the walk puts the entries' id in its place.
     pub(in crate::platform) fn volume(&self, path: &Path) -> io::Result<VolumeInfo> {
@@ -414,8 +413,7 @@ impl Mounts {
         let mnt_id = (stx.stx_mask & libc::STATX_MNT_ID != 0).then_some(stx.stx_mnt_id);
         let real = fs::canonicalize(path)?;
         let mount = self.lookup(&real, mnt_id, false, None)?;
-        let (total, free) = sizes(&c_path)?;
-        Ok(describe(entry.dev, mount, total, free))
+        Ok(describe(entry.dev, mount, sizes(&c_path)?))
     }
 }
 
@@ -433,12 +431,11 @@ pub(in crate::platform) fn volume_of_fd(fd: BorrowedFd<'_>) -> io::Result<Volume
         None => fd_path(fd)?,
     };
     let mount = Mounts::default().lookup(&real, mnt_id, false, None)?;
-    let (total, free) = fd_sizes(fd)?;
+    let sizes = fd_sizes(fd)?;
     Ok(describe(
         libc::makedev(stx.stx_dev_major, stx.stx_dev_minor),
         mount,
-        total,
-        free,
+        sizes,
     ))
 }
 
@@ -478,7 +475,7 @@ pub(in crate::platform) fn mount_info_at(
         class(&mount.fs_type.to_lowercase()),
         VolumeClass::Network | VolumeClass::Kernel
     );
-    let (total, free) = if quiet {
+    let sizes = if quiet {
         posix::with_c_name(name.as_bytes(), |c_name| {
             posix::open_with(
                 Some(parent),
@@ -487,15 +484,14 @@ pub(in crate::platform) fn mount_info_at(
             )
         })
         .and_then(|fd| fd_sizes(fd.as_fd()))
-        .unwrap_or((0, 0))
+        .unwrap_or_default()
     } else {
-        (0, 0)
+        Sizes::default()
     };
     Ok(describe(
         libc::makedev(stx.stx_dev_major, stx.stx_dev_minor),
         mount,
-        total,
-        free,
+        sizes,
     ))
 }
 
@@ -506,7 +502,7 @@ pub(in crate::platform) fn fd_path(fd: BorrowedFd<'_>) -> io::Result<PathBuf> {
 }
 
 /// [`sizes`] of the filesystem holding the file open on `fd`.
-fn fd_sizes(fd: BorrowedFd<'_>) -> io::Result<(u64, u64)> {
+fn fd_sizes(fd: BorrowedFd<'_>) -> io::Result<Sizes> {
     Ok(vfs_sizes(&posix::fstatvfs(fd)?))
 }
 
@@ -606,26 +602,43 @@ fn nearest_under(table: &[Mount], dir: &Path) -> io::Result<Option<PathBuf>> {
         .map(|m| m.path.clone()))
 }
 
-/// The size and the bytes free of the filesystem holding `path`, from
-/// `statvfs`: free bytes are `f_bavail × f_frsize`.
-fn sizes(path: &std::ffi::CStr) -> io::Result<(u64, u64)> {
+/// A filesystem's sizes from `statvfs`, in bytes: all of it, what an
+/// unprivileged user can still write (`f_bavail`), and what it counts as
+/// used (`f_blocks − f_bfree`), where the blocks it holds back for root
+/// (ext2/3/4's reserve, 5 % of the volume by default, and ext4's reserved
+/// clusters) count as free, as `df` counts them; all 0, and nothing used,
+/// where they were not read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Sizes {
+    total: u64,
+    free: u64,
+    used: Option<u64>,
+}
+
+/// The sizes of the filesystem holding `path`, from `statvfs`.
+fn sizes(path: &std::ffi::CStr) -> io::Result<Sizes> {
     Ok(vfs_sizes(&posix::statvfs(path)?))
 }
 
-/// The size and the bytes free of a `statvfs` record.
-fn vfs_sizes(vfs: &libc::statvfs) -> (u64, u64) {
+/// The sizes a `statvfs` record gives.
+fn vfs_sizes(vfs: &libc::statvfs) -> Sizes {
     // The fields are 32-bit on 32-bit targets.
     #[allow(clippy::useless_conversion)]
-    let (frsize, blocks, avail) = (
+    let (frsize, blocks, bfree, avail) = (
         u64::from(vfs.f_frsize),
         u64::from(vfs.f_blocks),
+        u64::from(vfs.f_bfree),
         u64::from(vfs.f_bavail),
     );
-    (blocks.saturating_mul(frsize), avail.saturating_mul(frsize))
+    Sizes {
+        total: blocks.saturating_mul(frsize),
+        free: avail.saturating_mul(frsize),
+        used: Some(blocks.saturating_sub(bfree).saturating_mul(frsize)),
+    }
 }
 
 /// A volume record from a mount and its sizes.
-fn describe(dev: u64, mount: Mount, total_bytes: u64, free_bytes: u64) -> VolumeInfo {
+fn describe(dev: u64, mount: Mount, sizes: Sizes) -> VolumeInfo {
     let fs_type = mount.fs_type.to_lowercase();
     VolumeInfo {
         dev,
@@ -641,8 +654,10 @@ fn describe(dev: u64, mount: Mount, total_bytes: u64, free_bytes: u64) -> Volume
         },
         options: mount.options,
         fs_type,
-        total_bytes,
-        free_bytes,
+        total_bytes: sizes.total,
+        free_bytes: sizes.free,
+        used_bytes: sizes.used,
+        space: None,
         reason: None,
         fsevents: None,
     }
@@ -656,8 +671,8 @@ mod tests {
     use duscope_testkit::TestEnv;
 
     use super::{
-        Mount, Mounts, Table, case_sensitive, is_mount_point, nearest_under, parse_mountinfo,
-        subvolume_of,
+        Mount, Mounts, Sizes, Table, case_sensitive, is_mount_point, nearest_under,
+        parse_mountinfo, subvolume_of, vfs_sizes,
     };
     use crate::DirHandle;
 
@@ -937,5 +952,41 @@ mod tests {
                 "directory {dir}, another device {other_device}, mount root {root:?}"
             );
         }
+    }
+
+    #[test]
+    fn p5_walk_14_a_volume_counts_the_blocks_held_back_for_root_free() {
+        // An ext4 volume's statvfs as the kernel gives it: 1,000 blocks of
+        // 4 KiB, 400 free, of which 50 are held back for root (the reserve
+        // and the reserved clusters), so a user can write 350.
+        // SAFETY: statvfs is plain integers, for which all zeroes is a
+        // valid value.
+        let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
+        vfs.f_frsize = 4096;
+        vfs.f_bsize = 4096;
+        vfs.f_blocks = 1_000;
+        vfs.f_bfree = 400;
+        vfs.f_bavail = 350;
+        assert_eq!(
+            vfs_sizes(&vfs),
+            Sizes {
+                total: 1_000 * 4096,
+                free: 350 * 4096,
+                used: Some(600 * 4096),
+            }
+        );
+        // The fragment size, not the block size, is the unit.
+        vfs.f_bsize = 1 << 20;
+        assert_eq!(vfs_sizes(&vfs).used, Some(600 * 4096));
+        // Sizes not read: nothing used.
+        assert_eq!(Sizes::default().used, None);
+        // A real filesystem's, read through a path: what it uses is at most
+        // its size, and at least what a user cannot write of it.
+        let env = TestEnv::new();
+        let c_path = crate::platform::posix::c_path(env.tmp_dir()).unwrap();
+        let real = super::sizes(&c_path).unwrap();
+        let used = real.used.unwrap();
+        assert!(used <= real.total, "{real:?}");
+        assert!(real.total - used >= real.free, "{real:?}");
     }
 }

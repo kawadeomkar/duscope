@@ -1,6 +1,8 @@
 //! P2-QRY-03: `summary` on the fixture tree (a golden), clones as `du`
 //! counts them, a path inside a saved scan, and `unaccounted_bytes` on a
-//! mounted image (platform tests, which mount and attach images).
+//! mounted image (platform tests, which mount and attach images). P5-WALK-14:
+//! what is not found leaves out the blocks held back for root (Linux) and
+//! counts one APFS container once (macOS).
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
@@ -275,4 +277,216 @@ fn p2_qry_03_macos_a_mounted_image_has_unaccounted_bytes() {
         point: mount.clone(),
     };
     unaccounted_on_a_mount(&env, &mount);
+}
+
+/// The index file a saved scan `id` was written to (`scans --json`).
+fn index_file(env: &TestEnv, id: &str) -> PathBuf {
+    let listed = ok(&run(env, &["scans", "--json"]));
+    let file = listed["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == id)
+        .unwrap()["index_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    PathBuf::from(file)
+}
+
+/// `scan_volumes.used_bytes` of a saved scan of `root`, one per volume in
+/// the scan's order, and its `unaccounted_bytes`.
+fn saved_used_bytes(env: &TestEnv, root: &Path) -> (Vec<Option<i64>>, Option<i64>) {
+    let saved = ok(&run(
+        env,
+        &["scan", root.to_str().unwrap(), "--save", "--json"],
+    ));
+    let id = saved["scan"]["id"].as_str().unwrap();
+    let db = rusqlite::Connection::open(index_file(env, id)).unwrap();
+    let mut stmt = db
+        .prepare("SELECT used_bytes FROM scan_volumes ORDER BY rowid")
+        .unwrap();
+    let used = stmt
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let unaccounted = db
+        .query_row(
+            "SELECT value FROM scan_meta WHERE key = 'unaccounted_bytes'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    (used, unaccounted)
+}
+
+/// On Linux "not found" is what the filesystem counts as used, as `df`
+/// does (`f_blocks - f_bfree`), less what the scan found: ext4's blocks
+/// held back for root, free to root alone, are no bytes in use, and the
+/// index keeps the used bytes. Free space stays what anyone can write.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "mounts an ext4 image; DUSCOPE_TEST_PLATFORM=1, as root"]
+fn p5_walk_14_linux_the_blocks_held_back_for_root_are_not_missing() {
+    let env = TestEnv::new();
+    if !platform_tests() {
+        return;
+    }
+    let work = env.tmp_dir().join("ext4-reserved");
+    let mount = work.join("mnt");
+    fs::create_dir_all(&mount).unwrap();
+    let image = work.join("ext4.img");
+    system(&env, "truncate", &[&"-s", &"64M", &image]);
+    system(&env, "mkfs.ext4", &[&"-q", &"-F", &"-m", &"5", &image]);
+    system(&env, "mount", &[&"-o", &"loop", &image, &mount]);
+    let _mounted = Mounted {
+        env: &env,
+        point: mount.clone(),
+    };
+    fs::write(mount.join("data.bin"), vec![7u8; 1 << 20]).unwrap();
+    system(&env, "sync", &[]);
+    let mount = fs::canonicalize(&mount).unwrap();
+    // The blocks, free blocks, blocks free to anyone and the block size,
+    // as `df` reads them.
+    let statfs = || -> [u64; 4] {
+        let out = env
+            .command("stat")
+            .args(["-f", "-c", "%b %f %a %S"])
+            .arg(&mount)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        let read: Vec<u64> = text
+            .split_whitespace()
+            .map(|n| n.parse().unwrap())
+            .collect();
+        read.try_into().unwrap()
+    };
+    let before = statfs();
+    let facts = summary(&env, &mount, &["--no-save"]);
+    let (saved, stored) = saved_used_bytes(&env, &mount);
+    assert_eq!(statfs(), before, "the volume changed while it was read");
+    let [blocks, bfree, bavail, unit] = before;
+    let used = (blocks - bfree) * unit;
+    let held_back = (bfree - bavail) * unit;
+    let result = &facts["result"];
+    let volume = &result["volumes"][0];
+    assert_eq!(volume["total_bytes"], blocks * unit, "{result}");
+    assert_eq!(volume["free_bytes"], bavail * unit, "{result}");
+    let found = volume["allocated_bytes"].as_u64().unwrap();
+    assert!(found >= 1 << 20, "{result}");
+    let unaccounted = result["unaccounted_bytes"].as_u64().unwrap();
+    assert_eq!(unaccounted, used.saturating_sub(found), "{result}");
+    // 5 % of the blocks and more held back (ext4 keeps some for itself
+    // too), which the volume's size less its free space counted as used
+    // and not found: far more than what is not found now.
+    assert!(held_back >= blocks * unit / 20, "{held_back}");
+    assert!(unaccounted < held_back / 8, "{unaccounted} of {held_back}");
+    let used = i64::try_from(used).unwrap();
+    assert_eq!(saved, [Some(used)]);
+    assert_eq!(stored, Some(i64::try_from(unaccounted).unwrap()));
+}
+
+/// On macOS the volumes of one APFS container share its space, and each
+/// reports all of it: a scan that enters two of them reads the container
+/// once, and "not found" is its used bytes less what the scan found on
+/// both, the second volume's file found and not missing. The index keeps
+/// the one reading for each.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "attaches a disk image; DUSCOPE_TEST_PLATFORM=1"]
+fn p5_walk_14_macos_two_volumes_of_one_container_are_one_space() {
+    let env = TestEnv::new();
+    if !platform_tests() {
+        return;
+    }
+    let work = env.tmp_dir().join("apfs");
+    let mount = work.join("mnt");
+    fs::create_dir_all(&mount).unwrap();
+    // Sparse, and 1 GiB: a container of 256 MiB takes no second volume.
+    env.hdiutil(&[
+        &"create",
+        &"-ov",
+        &"-size",
+        &"1g",
+        &"-type",
+        &"SPARSE",
+        &"-fs",
+        &"APFS",
+        &"-volname",
+        &"DUSCOPE",
+        &work.join("image"),
+    ]);
+    let image = work.join("image.sparseimage");
+    env.hdiutil(&[&"attach", &"-nobrowse", &"-mountpoint", &mount, &image]);
+    // Detaching the first volume's mount ejects the image, both volumes.
+    let _mounted = Mounted {
+        env: &env,
+        point: mount.clone(),
+    };
+    let diskutil = |args: &[&dyn AsRef<std::ffi::OsStr>]| -> String {
+        let out = env.command("diskutil").args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "diskutil failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let info = diskutil(&[&"info", &mount]);
+    let container = info
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("APFS Container:"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    diskutil(&[
+        &"apfs",
+        &"addVolume",
+        &container,
+        &"APFS",
+        &"DUSCOPE2",
+        &"-nomount",
+    ]);
+    let inner = mount.join("inner");
+    fs::create_dir(&inner).unwrap();
+    let second = format!("{container}s2");
+    diskutil(&[&"mount", &"nobrowse", &"-mountPoint", &inner, &second]);
+    fs::write(mount.join("data.bin"), vec![7u8; 1 << 20]).unwrap();
+    fs::write(inner.join("data.bin"), vec![7u8; 1 << 20]).unwrap();
+    let out = env.command("sync").output().unwrap();
+    assert!(out.status.success());
+    let mount = fs::canonicalize(&mount).unwrap();
+    let facts = summary(&env, &mount, &["--no-save"]);
+    let result = &facts["result"];
+    let volumes = result["volumes"].as_array().unwrap();
+    assert_eq!(volumes.len(), 2, "{result}");
+    assert!(volumes.iter().all(|v| v["entered"] == true), "{result}");
+    // One reading of the container for both.
+    let (total, free) = (&volumes[0]["total_bytes"], &volumes[0]["free_bytes"]);
+    assert_eq!(&volumes[1]["total_bytes"], total, "{result}");
+    assert_eq!(&volumes[1]["free_bytes"], free, "{result}");
+    let used = total.as_u64().unwrap() - free.as_u64().unwrap();
+    let found: u64 = volumes
+        .iter()
+        .map(|v| v["allocated_bytes"].as_u64().unwrap())
+        .sum();
+    assert!(
+        volumes
+            .iter()
+            .all(|v| v["allocated_bytes"].as_u64().unwrap() >= 1 << 20),
+        "{result}"
+    );
+    let unaccounted = result["unaccounted_bytes"].as_u64().unwrap();
+    assert_eq!(unaccounted, used.saturating_sub(found), "{result}");
+    // The container's own metadata and the volumes' are what is not
+    // found; the second volume's file is found.
+    assert!(unaccounted < 1 << 20, "{unaccounted}: {result}");
+    let (saved, _) = saved_used_bytes(&env, &mount);
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0], saved[1]);
+    assert!(saved[0].is_some());
 }

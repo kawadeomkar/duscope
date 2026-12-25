@@ -77,6 +77,7 @@ pub fn run(args: &SummaryArgs, index_dir: Option<&Path>, output: &Output) -> Res
             fs_type: &v.fs_type,
             total: (v.total_bytes > 0).then_some(v.total_bytes),
             free: (v.total_bytes > 0).then_some(v.free_bytes),
+            used: v.used_bytes.filter(|_| v.total_bytes > 0),
             entered: v.entered,
             options: &v.options,
             found: share.allocated,

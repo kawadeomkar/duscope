@@ -4741,3 +4741,74 @@ fn p5_core_18_names_and_the_root_name_the_entries_their_rows_describe() {
         assert_eq!(index.failure(), None, "{case}");
     }
 }
+
+/// `scan_volumes.used_bytes` (index 2.2) keeps what each volume's
+/// filesystem counts as used; a file written before it, without the column,
+/// opens, reads as it did, and gives each volume's as unknown, and so does
+/// `query --sql`'s connection, which holds the layout as the open does.
+#[test]
+fn p5_walk_14_a_volumes_used_bytes_are_kept_or_unknown() {
+    let env = TestEnv::new();
+    let dir = env.tmp_dir();
+    let mut tree = MemProvider::new("/t");
+    tree.file("a/x", 10).file("b/y", 20);
+    let mut arena = Arena::new(Attrs::Basic);
+    walk_with(&tree, tree.root_path(), &WalkOptions::default(), |e| {
+        let e = match e {
+            ScanEvent::Volume(mut v) => {
+                v.used_bytes = Some(3 << 30);
+                ScanEvent::Volume(v)
+            }
+            e => e,
+        };
+        arena.push(e).unwrap();
+    })
+    .unwrap();
+    let rollup = roll_up(&mut arena);
+    let id = ScanId::parse("abcdef012345").unwrap();
+    IndexWriter::write(
+        &arena,
+        &rollup,
+        &meta(id.clone(), tree.root_path(), 1),
+        &dir,
+    )
+    .unwrap();
+    let file = index_path(&dir, &id);
+    let index = Index::open(&file).unwrap();
+    let volumes = index.volumes();
+    assert_eq!(
+        volumes.iter().map(|v| v.used_bytes).collect::<Vec<_>>(),
+        [Some(3 << 30)]
+    );
+    assert_eq!(volumes[0].total_bytes, Some(1 << 40));
+    // Written before 2.2: no column.
+    let before = changed_copy(
+        &file,
+        "before",
+        "ALTER TABLE scan_volumes DROP COLUMN used_bytes;",
+    );
+    let read = before.volumes();
+    assert!(before.failure().is_none(), "{:?}", before.failure());
+    assert_eq!(
+        read.iter().map(|v| v.used_bytes).collect::<Vec<_>>(),
+        [None]
+    );
+    let without = |v: &super::IndexVolume| super::IndexVolume {
+        used_bytes: None,
+        ..v.clone()
+    };
+    assert_eq!(read, volumes.iter().map(without).collect::<Vec<_>>());
+    assert!(answers(&before, false) == answers(&index, false));
+    let sql = before.connect_again().unwrap();
+    let count: i64 = sql
+        .query_row("SELECT count(*) FROM scan_volumes", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+    // Every other column of the writer's is still required.
+    let missing = hostile(
+        &dir,
+        "no-free",
+        "ALTER TABLE scan_volumes DROP COLUMN free_bytes;",
+    );
+    assert_eq!(refused(&missing), "scan_volumes has no column free_bytes");
+}

@@ -265,6 +265,8 @@ fn overlay() -> VolumeInfo {
         options: Vec::new(),
         total_bytes: 0,
         free_bytes: 0,
+        used_bytes: None,
+        space: None,
         reason: None,
         fsevents: None,
     }

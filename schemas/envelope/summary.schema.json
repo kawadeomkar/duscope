@@ -375,7 +375,7 @@
           "type": "integer"
         },
         "unaccounted_bytes": {
-          "description": "Where the path is a mount point, what the volume uses that the scan\ndid not find (its total less its free space, less its bytes found);\nnull elsewhere.",
+          "description": "Where the path is a mount point, what the volume uses that the scan\ndid not find: the bytes its filesystem counts as used (the blocks\nheld back for root counted free; on macOS, its APFS container's),\nless the bytes found on it and on the volumes that share its space;\nnull elsewhere.",
           "format": "uint64",
           "minimum": 0,
           "type": [
