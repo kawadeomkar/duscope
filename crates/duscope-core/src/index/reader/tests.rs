@@ -4791,7 +4791,8 @@ fn p5_walk_14_a_volumes_used_bytes_are_kept() {
 /// A file of index 2 is another major: the files releases wrote, 2.0 and
 /// 2.1, and a 2.2 file a build of `main` before 3.0 wrote, each refused
 /// before a table of it is read, whose `unaccounted_bytes` counted the
-/// blocks held back for root as used on Linux.
+/// blocks held back for root as used on Linux: an older major
+/// ([`crate::index::older_major`]).
 #[test]
 fn p5_walk_14_an_index_of_major_2_is_refused() {
     let env = TestEnv::new();
@@ -4808,8 +4809,28 @@ fn p5_walk_14_an_index_of_major_2_is_refused() {
     files.push(("2.2", marked));
     for (version, file) in files {
         match Index::open(&file) {
-            Err(CoreError::IndexVersion { found, .. }) => assert_eq!(found, version),
+            Err(CoreError::IndexVersion { found, .. }) => {
+                assert_eq!(found, version);
+                assert!(crate::index::older_major(&found), "{found}");
+            }
             other => panic!("{version}: {other:?}"),
         }
+    }
+    // What `scans` counts and `scans --prune` removes: an older major
+    // alone, not this one, a newer one, or a version that is not
+    // `major.minor`.
+    for (version, older) in [
+        ("1.0", true),
+        ("2.9", true),
+        ("3.0", false),
+        ("3.7", false),
+        ("4.0", false),
+        ("10.2", false),
+        ("2", false),
+        ("2.x", false),
+        ("two", false),
+        ("", false),
+    ] {
+        assert_eq!(crate::index::older_major(version), older, "{version:?}");
     }
 }

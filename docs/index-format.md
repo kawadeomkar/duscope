@@ -409,7 +409,8 @@ is a new major version (2.2, which only builds of `main` wrote, changed
 what an excluded directory's totals count as a minor; [2.2](#22)). A reader
 refuses a file of any other major, older or newer, and an `index_version`
 that is not `major.minor`, before it reads the other tables:
-`index_version_mismatch`, exit 5, with a hint to scan again.
+`index_version_mismatch`, exit 5, with a hint to scan again. `scans` counts
+the files of an older major it finds, and `scans --prune` removes them.
 
 A reader relies on no secondary index. duscope names `files_allocated`
 (`INDEXED BY`, for `top --files`, `stale` and `by-type`'s examples) only when
@@ -584,12 +585,14 @@ first read them; in a 2.x file each was read when the scan met it, and
 where they differ `unaccounted_bytes` counts the bytes found on the later
 ones (the Data volume of a scan of `/`) as not found.
 
-A reader of 2.x refuses a 3.0 file, and duscope refuses a 2.x file, each
-with the hint to scan again (`index_version_mismatch`, exit 5): the
-releases before 3.0 cannot read what this one saves, and the scans they
-saved are scanned again. Builds of `main` before 3.0 wrote `used_bytes`
-and the new figure in files marked 2.2, which duscope refuses with the
-rest of 2.x.
+A reader of 2.x (v0.4.1 and the releases before it) refuses a 3.0 file,
+and duscope refuses a 2.x file named by `--scan`, each with the hint to
+scan again (`index_version_mismatch`, exit 5): the releases before 3.0
+cannot read what this one saves, and the scans they saved are scanned
+again. `latest` passes over a 2.x file; `scans` counts them, and `scans
+--prune` removes them. Builds of `main` before 3.0 wrote `used_bytes` and
+the new figure in files marked 2.2, which duscope refuses with the rest of
+2.x.
 
 ### 2.2
 

@@ -362,7 +362,9 @@ pub struct ScansArgs {
 
     /// Remove saved scans past keeping, and stray temporary files
     ///
-    /// Keeps the five newest scans of each root and any under seven days old
+    /// Keeps the five newest scans of each root and any under seven days old;
+    /// removes every scan of an older index version, which this duscope
+    /// cannot read
     #[arg(long, conflicts_with = "check")]
     pub prune: bool,
 
