@@ -2333,3 +2333,137 @@ fn p5_walk_16_a_deep_directory_held_twice_is_entered_where_it_is_not_above() {
         assert_eq!(summary.skipped_dirs, 0, "{threads} threads");
     }
 }
+
+/// Records, for each directory read, how many directories its cycle test
+/// compares with a directory on no path, and whether it finds the root,
+/// its parent and itself on its path.
+struct Compared<'a> {
+    inner: &'a MemProvider,
+    root: DevIno,
+    /// By depth.
+    seen: Mutex<HashMap<u32, (usize, [bool; 3])>>,
+}
+
+impl Provider for Compared<'_> {
+    fn read_dir(
+        &self,
+        dir: &DirHandle,
+        opts: &WalkOptions,
+        out: &mut Vec<Entry>,
+        errs: &mut Vec<ScanError>,
+    ) -> io::Result<()> {
+        let nowhere = dir.compared(u64::MAX, u64::MAX).count();
+        let parent = dir.parent().map_or(self.root, |p| (p.dev(), p.ino()));
+        let found =
+            [self.root, parent, (dir.dev(), dir.ino())].map(|(dev, ino)| dir.on_path(dev, ino));
+        self.seen
+            .lock()
+            .unwrap()
+            .insert(dir.depth(), (nowhere, found));
+        self.inner.read_dir(dir, opts, out, errs)
+    }
+
+    fn volume(&self, path: &Path) -> io::Result<VolumeInfo> {
+        self.inner.volume(path)
+    }
+
+    fn root(&self, path: &Path, opts: &WalkOptions) -> io::Result<Entry> {
+        self.inner.root(path, opts)
+    }
+}
+
+/// P5-WALK-16: the cycle test of a directory compares at most 64
+/// directories one by one however deep it lies, where it compared every
+/// directory above it, so that a chain's walk grew with the square of its
+/// depth: down a chain 3,000 deep, each directory's test of a directory on
+/// no path compares itself and each directory above it down to the 63rd
+/// level, and those 64 below it, and still finds the root, its parent and
+/// itself on its path.
+#[test]
+fn p5_walk_16_the_cycle_test_compares_at_most_64_directories_at_any_depth() {
+    const LEVELS: u32 = 3_000;
+    let mut tree = MemProvider::new("/mem");
+    tree.dir(chain(LEVELS as usize));
+    let root = tree
+        .root(tree.root_path(), &WalkOptions::default())
+        .unwrap();
+    let provider = Compared {
+        inner: &tree,
+        root: (root.dev, root.ino),
+        seen: Mutex::default(),
+    };
+    let summary = walk_with(&provider, tree.root_path(), &WalkOptions::default(), |_| {}).unwrap();
+    assert_eq!(summary.dirs, u64::from(LEVELS) + 1);
+    let seen = provider.seen.into_inner().unwrap();
+    assert_eq!(DEEP, 64);
+    for depth in 0..=LEVELS {
+        let (nowhere, found) = seen[&depth];
+        assert_eq!(
+            nowhere,
+            depth.min(DEEP - 1) as usize + 1,
+            "{depth} levels down"
+        );
+        assert_eq!(found, [true; 3], "{depth} levels down");
+    }
+}
+
+/// P5-WALK-16: a deep directory's identity is held from its handle's making
+/// to its drop, once for each handle, and the test of a deep directory
+/// compares the deep directories above it one by one only when the walk
+/// holds the identity it looks for. Handles built in memory, a chain
+/// 10,000 deep.
+#[test]
+fn p5_walk_16_a_deep_directory_is_held_while_its_handle_is() {
+    const LEVELS: u32 = 10_000;
+    let held = Arc::new(DeepDirs::new());
+    let mut dir = Arc::new(DirHandle::detached("/chain", 0));
+    let mut kept = None;
+    for depth in 1..=LEVELS {
+        let mut handle = DirHandle::below(Arc::clone(&dir), "d");
+        (handle.dev, handle.ino) = (7, u64::from(depth));
+        handle.deepen(&dir, &held);
+        dir = Arc::new(handle);
+        if depth == LEVELS / 2 {
+            kept = Some(Arc::clone(&dir));
+        }
+    }
+    let kept = kept.unwrap();
+    // Every level from the 64th down is deep, each sharing what the 64th
+    // level started, with the 63rd as the anchor.
+    assert_eq!(held.len(), (LEVELS - DEEP + 1) as usize);
+    let deep = dir.deep.as_ref().unwrap();
+    assert!(Arc::ptr_eq(deep, kept.deep.as_ref().unwrap()));
+    assert_eq!(deep.anchor.depth(), DEEP - 1);
+    assert!(
+        dir.ancestors()
+            .all(|d| d.deep.is_some() == (d.depth() >= DEEP))
+    );
+    // A directory on no path: the 64 above the 64th level, one by one.
+    let nowhere = u64::from(LEVELS) + 1;
+    assert_eq!(dir.compared(7, nowhere).count(), DEEP as usize);
+    assert!(!dir.on_path(7, nowhere));
+    // A deep directory above: each directory on the path, once.
+    assert_eq!(dir.compared(7, 5_000).count(), LEVELS as usize + 1);
+    for depth in [1, 62, 63, 64, 65, 5_000, LEVELS - 1, LEVELS] {
+        assert!(dir.on_path(7, u64::from(depth)), "{depth} levels down");
+    }
+    // A second handle of the bottom's directory, beside it (a bind mount):
+    // held twice, and still held once that handle is dropped.
+    let parent = Arc::clone(dir.parent.as_ref().unwrap());
+    let mut twin = DirHandle::below(Arc::clone(&parent), "twin");
+    (twin.dev, twin.ino) = (7, u64::from(LEVELS));
+    twin.deepen(&parent, &held);
+    drop(parent);
+    assert!(!twin.on_path(7, nowhere));
+    assert!(twin.on_path(7, u64::from(LEVELS)), "the twin is itself");
+    assert_eq!(held.len(), (LEVELS - DEEP + 1) as usize);
+    drop(twin);
+    assert!(held.holds((7, u64::from(LEVELS))));
+    // Dropped, each handle lets its directory go: those below the kept
+    // handle, then the rest.
+    drop(dir);
+    assert!(!held.holds((7, u64::from(LEVELS))));
+    assert_eq!(held.len(), (LEVELS / 2 - DEEP + 1) as usize);
+    drop(kept);
+    assert_eq!(held.len(), 0);
+}
