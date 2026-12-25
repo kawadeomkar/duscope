@@ -1806,11 +1806,11 @@ mod p5_map_01 {
             "…\u{5199}"
         );
         assert_eq!(
-            truncate_start("/Users/alex/Cache.db", 10, Glyphs::Unicode),
+            truncate_start("/srv/data/Cache.db", 10, Glyphs::Unicode),
             "…/Cache.db"
         );
         assert_eq!(
-            truncate_start("/Users/alex/Cache.db", 10, Glyphs::Ascii),
+            truncate_start("/srv/data/Cache.db", 10, Glyphs::Ascii),
             "~/Cache.db"
         );
         assert_eq!(truncate_start("short", 10, Glyphs::Unicode), "short");
