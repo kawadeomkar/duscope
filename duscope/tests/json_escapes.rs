@@ -219,6 +219,36 @@ fn p5_core_29_exports_write_del_and_c1_as_u_escapes_and_read_back() {
     assert!(names(&written(&top.stdout, ESCAPED, "top of the import")));
 }
 
+/// `agent --skill --json` names the files it wrote, whose paths come from
+/// `--dir` (or the working directory), so from a tree: under a folder
+/// named with DEL and C1, its answer holds them as escapes.
+#[test]
+fn p5_core_29_agent_skill_names_the_files_it_wrote_with_u_escapes() {
+    let env = TestEnv::new();
+    let dir = fs::canonicalize(env.work_dir())
+        .unwrap()
+        .join(OsStr::from_bytes(NAME));
+    fs::create_dir_all(&dir).unwrap();
+    let out = run(
+        &env,
+        &[
+            "agent".as_ref(),
+            "--skill".as_ref(),
+            "--dir".as_ref(),
+            dir.as_os_str(),
+            "--json".as_ref(),
+        ],
+    );
+    let values = written(&out.stdout, ESCAPED, "agent --skill --json");
+    assert!(names(&values), "{}", values[0]);
+    let paths = values[0]["written"].as_array().unwrap();
+    assert!(!paths.is_empty(), "{}", values[0]);
+    for path in paths {
+        let path = path.as_str().unwrap();
+        assert!(path.starts_with(dir.to_str().unwrap()), "{path}");
+    }
+}
+
 /// An envelope of `n` U+009B is written whole within `--max-chars` of its
 /// characters as written, escapes counted at six, and spilled one under:
 /// the count that decides is what is written.
