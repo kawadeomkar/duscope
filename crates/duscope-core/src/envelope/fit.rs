@@ -2,7 +2,7 @@
 //! and cutting its strings until it is shorter: what makes a spilled
 //! envelope's preview fit `--max-chars`, and an MCP tool's result fit the
 //! size it declares. What is counted is the JSON duscope writes
-//! ([`json`](super::json)).
+//! ([`json`]).
 
 use std::io;
 
