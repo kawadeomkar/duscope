@@ -617,9 +617,12 @@ fn jobs_the_hook_refuses() -> Vec<Refused> {
             ),
         ),
     ];
-    // The hook reads both refs, and the workflow's repository.
+    // The hook reads both refs, each whole, and the workflow's repository: a
+    // workflow ref that only begins with main's is another branch's.
     for workflow_ref in [
         format!("{REPOSITORY}/.github/workflows/nightly-bench.yml@refs/heads/topic"),
+        format!("{REPOSITORY}/.github/workflows/nightly-bench.yml@refs/heads/main-x"),
+        format!("{REPOSITORY}/.github/workflows/nightly-bench.yml@refs/heads/main/x"),
         "someone/duscope/.github/workflows/nightly-bench.yml@refs/heads/main".to_owned(),
     ] {
         let vars = job_vars("schedule", MAIN, nightly);
@@ -672,6 +675,49 @@ fn p5_ci_02_the_job_started_hook_takes_mains_nightly_only() {
             &format!("{} {:?}", job.what, job.vars),
         );
     }
+    // The hook sees only the variables each case gives it. This test runs
+    // again with main's nightly in its own environment: were the test's
+    // environment to reach the hook, a case that leaves a variable out would
+    // be accepted there. Under main's nightly the environment is that already,
+    // and the test runs once.
+    let main_nightly = job_vars("schedule", MAIN, "nightly-bench.yml");
+    let under_main_nightly = main_nightly
+        .iter()
+        .all(|(name, value)| std::env::var(name).is_ok_and(|v| v == *value));
+    if !under_main_nightly {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "p5_ci_02_the_job_started_hook_takes_mains_nightly_only",
+                "--test-threads=1",
+            ])
+            .envs(main_nightly.iter().map(|(name, value)| (name, value)))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains(" 1 passed;"),
+            "with main's nightly in the test's own environment:\n{stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// Whether `condition` has a `||` outside parentheses and quotes, which would
+/// make either side of it enough.
+fn has_top_level_or(condition: &str) -> bool {
+    let bytes = condition.as_bytes();
+    let (mut depth, mut quoted) = (0usize, false);
+    for (i, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'\'' => quoted = !quoted,
+            b'(' if !quoted => depth += 1,
+            b')' if !quoted => depth = depth.saturating_sub(1),
+            b'|' if !quoted && depth == 0 && bytes.get(i + 1) == Some(&b'|') => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// P5-CI-02: every self-hosted job's condition says what the hook holds:
@@ -703,10 +749,18 @@ fn p5_ci_02_the_self_hosted_jobs_say_what_the_hook_holds() {
                     job.id
                 );
             }
+            // Each clause holds: none is one side of an `||`.
+            assert!(
+                !has_top_level_or(condition),
+                "{name}: job `{}` on a self-hosted runner joins its clauses with `||`: if: {condition}",
+                job.id
+            );
             self_hosted += 1;
         }
     }
     assert!(self_hosted > 0, "no job on a self-hosted runner");
+    assert!(has_top_level_or("a == 'x' || b"));
+    assert!(!has_top_level_or("(a || b) && c == '||'"));
     for event in SELF_HOSTED_TRIGGERS {
         let vars = job_vars(event, MAIN, "nightly-bench.yml");
         assert_accepted(&run_hook(&vars), event, &format!("main's {event}"));
