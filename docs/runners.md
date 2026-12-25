@@ -547,9 +547,10 @@ runs the hook of the third:
   the bench jobs carry main's nightly too: the event `schedule` or
   `workflow_dispatch`, and `github.ref == 'refs/heads/main'`; the probe stops a
   dispatch of any other branch as well. These conditions are in
-  the file a branch can edit: a branch whose copy of a workflow drops them,
+  the files a branch can edit: a branch whose copy of a workflow drops them,
   pushed by anyone with write access to the repository or a tool holding such
-  a token, would reach the runners but for the next rule.
+  a token, or a fork's pull request that adds a workflow of its own, once a
+  maintainer approves its run, would reach the runners but for the next rule.
 - Each runner's [job-started hook](#the-job-started-hook), installed on the
   machine, refuses every job but main's nightly before any of its steps runs.
   The dispatch of `main` it accepts needs write access to the repository.
