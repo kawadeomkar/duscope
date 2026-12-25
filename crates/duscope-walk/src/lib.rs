@@ -30,7 +30,7 @@ mod scheduler;
 mod tests;
 
 use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
@@ -322,6 +322,13 @@ pub struct DirHandle {
     /// shared with the deep directories below the same one `DEEP - 1`
     /// levels down; set by [`DirHandle::deepen`]. `None` above that depth.
     deep: Option<Arc<Deep>>,
+    /// For a deep directory below the first deep level, a deep directory
+    /// above it that the search for the one at a given depth
+    /// ([`DirHandle::deep_at`]) can skip to: its parent, or as far up as its
+    /// parent's own skip twice over when the two are as long (skew-binary
+    /// jump pointers), so that the search passes a number of directories
+    /// that grows with the logarithm of the distance. `None` elsewhere.
+    jump: Option<Arc<DirHandle>>,
     /// The parent's descriptor, to open this directory relative to, until
     /// it is opened.
     parent_fd: Mutex<Option<Arc<platform::DirFd>>>,
@@ -369,6 +376,7 @@ impl DirHandle {
             ino: entry.ino,
             mnt_id: entry.mnt_id,
             deep: None,
+            jump: None,
             checked: parent.as_ref().is_some_and(|p| p.checked),
             automount: false,
             mount_root: entry.flags.contains(Flags::MOUNT_ROOT),
@@ -453,6 +461,7 @@ impl DirHandle {
             ino,
             mnt_id: 0,
             deep: None,
+            jump: None,
             parent,
             parent_fd: Mutex::new(None),
             fd: Mutex::new(None),
@@ -477,6 +486,7 @@ impl DirHandle {
             ino: 0,
             mnt_id: 0,
             deep: None,
+            jump: None,
             parent: Some(parent),
             parent_fd: Mutex::new(None),
             fd: Mutex::new(None),
@@ -556,51 +566,81 @@ impl DirHandle {
     ///
     /// It compares one by one the directories on the path down to
     /// `DEEP - 1` levels below the root, [`DEEP`] at most however deep this
-    /// one lies. It looks the deeper ones up by identity among the deep
-    /// directories the walk holds ([`DeepDirs`]), and compares them one by
-    /// one only when it finds one there: a directory above this one, or one
-    /// the walk holds twice at once (a bind mount elsewhere, a directory
-    /// hard link). Comparing each directory with every directory above it
+    /// one lies. The deeper ones it finds by identity: the walk's table of
+    /// the deep directories it holds ([`DeepDirs`]) gives the depth of each
+    /// handle of `(dev, ino)`, and for each, the search for the deep
+    /// directory on the path at that depth ([`DirHandle::deep_at`]) passes
+    /// a number of directories that grows with the logarithm of the
+    /// distance. Comparing each directory with every directory above it
     /// made the walk of a chain grow with the square of its depth.
     pub(crate) fn on_path(&self, dev: u64, ino: u64) -> bool {
-        self.compared(dev, ino)
-            .any(|dir| (dir.dev, dir.ino) == (dev, ino))
+        self.search((dev, ino), &mut 0)
     }
 
-    /// The directories [`on_path`](DirHandle::on_path) compares with the
-    /// directory `(dev, ino)`, one by one. A directory above the deep levels
-    /// ([`DEEP`]) compares itself and each directory above it. A deep one
-    /// compares its [`Deep`]'s anchor and each directory above that; and
-    /// first itself and the deep directories above it, but only when the
-    /// walk holds a deep directory `(dev, ino)`.
-    fn compared(&self, dev: u64, ino: u64) -> impl Iterator<Item = &DirHandle> {
-        let deep = self.deep.as_deref();
-        let held = deep
-            .filter(|deep| deep.held.holds((dev, ino)))
-            .map(|_| self.ancestors().take_while(|dir| dir.deep.is_some()));
-        let above = deep.map_or(self, |deep| &*deep.anchor);
-        held.into_iter().flatten().chain(above.ancestors())
+    /// [`on_path`](DirHandle::on_path), adding to `looked` each directory
+    /// it looks at.
+    fn search(&self, ident: DevIno, looked: &mut usize) -> bool {
+        let mut is = |dir: &DirHandle| {
+            *looked += 1;
+            (dir.dev, dir.ino) == ident
+        };
+        let Some(deep) = self.deep.as_deref() else {
+            return self.ancestors().any(&mut is);
+        };
+        if deep.anchor.ancestors().any(&mut is) {
+            return true;
+        }
+        deep.held.any_depth(ident, |depth| {
+            self.deep_at(depth, looked)
+                .is_some_and(|dir| (dir.dev, dir.ino) == ident)
+        })
+    }
+
+    /// The deep directory ([`DEEP`]) on this one's path `depth` levels
+    /// below the root, this one included, through the skips
+    /// ([`DirHandle::jump`]); `None` if there is none so deep and no deeper
+    /// than this one. It adds to `looked` each directory it passes.
+    fn deep_at(&self, depth: u32, looked: &mut usize) -> Option<&DirHandle> {
+        let mut dir = self;
+        while dir.depth > depth {
+            *looked += 1;
+            dir = match dir.jump.as_deref() {
+                Some(jump) if jump.depth >= depth => jump,
+                _ => dir
+                    .parent
+                    .as_deref()
+                    .filter(|parent| parent.deep.is_some())?,
+            };
+        }
+        (dir.depth == depth).then_some(dir)
     }
 
     /// Makes this handle, of a directory listed in `parent`, deep if it
     /// lies [`DEEP`] or more levels below the root: it shares its parent's
-    /// [`Deep`], or the first level down starts one with its parent as the
-    /// anchor, and `held`, the walk's, holds its identity until the handle
-    /// is dropped.
+    /// [`Deep`] and skips from it ([`DirHandle::jump`]), or the first level
+    /// down starts one with its parent as the anchor; and `held`, the
+    /// walk's, holds its identity and depth until the handle is dropped.
     fn deepen(&mut self, parent: &Arc<DirHandle>, held: &Arc<DeepDirs>) {
         if self.depth < DEEP {
             return;
         }
-        let deep = parent.deep.as_ref().map_or_else(
-            || {
-                Arc::new(Deep {
-                    held: Arc::clone(held),
-                    anchor: Arc::clone(parent),
-                })
-            },
-            Arc::clone,
-        );
-        deep.held.hold((self.dev, self.ino));
+        let deep = if let Some(deep) = &parent.deep {
+            let once = parent.jump.as_ref().unwrap_or(parent);
+            let twice = once.jump.as_ref().unwrap_or(once);
+            let jump = if parent.depth - once.depth == once.depth - twice.depth {
+                twice
+            } else {
+                parent
+            };
+            self.jump = Some(Arc::clone(jump));
+            Arc::clone(deep)
+        } else {
+            Arc::new(Deep {
+                held: Arc::clone(held),
+                anchor: Arc::clone(parent),
+            })
+        };
+        deep.held.hold((self.dev, self.ino), self.depth);
         self.deep = Some(deep);
     }
 
@@ -666,12 +706,13 @@ impl DirHandle {
 /// of its holders, even when two of its children are dropped at once on
 /// two workers, so each parent is dropped once. A deep directory's
 /// identity leaves the walk's table of them (`DeepDirs`) as its handle is
-/// dropped.
+/// dropped, and its skip first, which the parent still holds above it.
 impl Drop for DirHandle {
     fn drop(&mut self) {
         if let Some(deep) = &self.deep {
-            deep.held.release((self.dev, self.ino));
+            deep.held.release((self.dev, self.ino), self.depth);
         }
+        drop(self.jump.take());
         let mut next = self.parent.take();
         while let Some(mut parent) = next.and_then(Arc::into_inner) {
             next = parent.parent.take();
@@ -714,15 +755,24 @@ struct Deep {
 }
 
 /// The identities, `(dev, ino)`, of the deep directories ([`DEEP`]) whose
-/// handles the walk holds, each counted once for each handle: a directory
-/// reached twice at once, through a bind mount or a directory hard link,
-/// is held twice. A handle holds its parent's, so while a directory is
-/// read every directory above it is held, and a deep one is found here.
+/// handles the walk holds, with each handle's depth: a directory reached
+/// twice at once, through a bind mount, a directory hard link or a link
+/// followed under `--follow-symlinks`, is held twice. A handle holds its
+/// parent's, so while a directory is read every directory above it is
+/// held, and a deep one is found here at its depth.
 ///
 /// The table is cut into shards by key as [`LinkedDirs`] is, each behind
 /// its own lock.
 struct DeepDirs {
-    shards: Box<[Mutex<HashMap<DevIno, u32>>]>,
+    shards: Box<[Mutex<HashMap<DevIno, Holders>>]>,
+}
+
+/// The depths of the handles of one deep directory the walk holds.
+struct Holders {
+    /// One handle's.
+    first: u32,
+    /// The others', while the walk holds the directory more than once.
+    more: Vec<u32>,
 }
 
 impl DeepDirs {
@@ -736,7 +786,7 @@ impl DeepDirs {
     }
 
     /// The shard `ident` is kept in, locked.
-    fn shard(&self, ident: DevIno) -> std::sync::MutexGuard<'_, HashMap<DevIno, u32>> {
+    fn shard(&self, ident: DevIno) -> std::sync::MutexGuard<'_, HashMap<DevIno, Holders>> {
         let (dev, ino) = ident;
         // Fibonacci hashing of the inode number, whose low bits vary most.
         let mixed = (ino ^ dev.rotate_left(32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -746,29 +796,52 @@ impl DeepDirs {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Holds one handle more of the directory `ident`.
-    fn hold(&self, ident: DevIno) {
-        let mut shard = self.shard(ident);
-        let handles = shard.entry(ident).or_insert(0);
-        *handles = handles.saturating_add(1);
-    }
-
-    /// Lets go of one handle of the directory `ident`, and of the
-    /// directory with its last.
-    fn release(&self, ident: DevIno) {
-        let mut shard = self.shard(ident);
-        if let std::collections::hash_map::Entry::Occupied(mut held) = shard.entry(ident) {
-            if *held.get() > 1 {
-                *held.get_mut() -= 1;
-            } else {
-                held.remove();
+    /// Holds a handle of the directory `ident`, `depth` levels down.
+    fn hold(&self, ident: DevIno, depth: u32) {
+        match self.shard(ident).entry(ident) {
+            hash_map::Entry::Vacant(held) => {
+                held.insert(Holders {
+                    first: depth,
+                    more: Vec::new(),
+                });
             }
+            hash_map::Entry::Occupied(mut held) => held.get_mut().more.push(depth),
         }
     }
 
-    /// Whether the walk holds a handle of the directory `ident`.
-    fn holds(&self, ident: DevIno) -> bool {
-        self.shard(ident).contains_key(&ident)
+    /// Lets go of a handle of the directory `ident`, `depth` levels down,
+    /// and of the directory with its last.
+    fn release(&self, ident: DevIno, depth: u32) {
+        let mut shard = self.shard(ident);
+        let hash_map::Entry::Occupied(mut held) = shard.entry(ident) else {
+            return;
+        };
+        let holders = held.get_mut();
+        if let Some(at) = holders.more.iter().position(|&more| more == depth) {
+            holders.more.swap_remove(at);
+        } else if let Some(more) = holders.more.pop() {
+            holders.first = more;
+        } else {
+            held.remove();
+        }
+    }
+
+    /// Whether `found` is true of the depth of a handle the walk holds of
+    /// the directory `ident`; asked under the shard's lock.
+    fn any_depth(&self, ident: DevIno, mut found: impl FnMut(u32) -> bool) -> bool {
+        self.shard(ident).get(&ident).is_some_and(|holders| {
+            std::iter::once(holders.first)
+                .chain(holders.more.iter().copied())
+                .any(&mut found)
+        })
+    }
+
+    /// The handles held of the directory `ident`.
+    #[cfg(test)]
+    fn handles(&self, ident: DevIno) -> usize {
+        self.shard(ident)
+            .get(&ident)
+            .map_or(0, |holders| 1 + holders.more.len())
     }
 
     /// The directories held, each once however many handles hold it.
