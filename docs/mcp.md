@@ -69,8 +69,15 @@ directories the client may reach, and it can be given several:
   server wrote it: any other cursor, whatever it names, a prefix of an id
   among them, is refused with `invalid_cursor`, the same refusal for each.
   With no `scan_id`, or `latest`, a tool reads the newest saved scan that the
-  roots show and that holds the path, chosen as `latest` chooses on the
-  command line.
+  roots show and that holds the path, but the tools do not all weigh the
+  scan's options: `duscope_query` and `duscope_schema` take the newest
+  whatever options it was taken with (an import aside), and
+  `duscope_explain` the newest whatever its options, as `duscope explain`
+  does; every other tool chooses as its verb's `latest` chooses on the
+  command line, the newest taken with the options it would scan with. So
+  where a newer scan of a root was taken with other options (`--exclude`,
+  `-x`, `--attrs`, clones), the first three read it and the others an older
+  one: name the scan with `scan_id` for every tool to read the same one.
 - A result read at a path names the excluded directories (`scan.excluded`) and
   the volumes (`scan.volumes`) within that path alone: no excluded directory
   outside a root, and of the volumes those the root lies on, each at its own
