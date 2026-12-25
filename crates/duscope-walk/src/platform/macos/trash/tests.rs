@@ -22,9 +22,9 @@ use duscope_testkit::TestEnv;
 use objc2_foundation::{NSCocoaErrorDomain, NSInteger};
 
 use super::{
-    Answer, BEFORE, COCOA_ERROR_DOMAIN, Check, Home, Kept, MOVES, RECORD_FOR, RecordFor, STARTUP,
-    TRASH_FOR, Unnamed, VOLFS, account_home, classify, dir_by_id, entry_id, ffi,
-    foundation_trash_for, longest, move_held, move_item, nofollow, provider_keeps, read_home,
+    Answer, BEFORE, BY_ID_LONGEST, COCOA_ERROR_DOMAIN, Check, Home, Kept, MOVES, RECORD_FOR,
+    RecordFor, STARTUP, TRASH_FOR, Unnamed, VOLFS, account_home, classify, dir_by_id, entry_id,
+    ffi, foundation_trash_for, longest, move_held, move_item, nofollow, provider_keeps, read_home,
     same_place, trash, url_text, volume, without_nofollow, worded,
 };
 use crate::TrashError;
@@ -1803,4 +1803,224 @@ fn p5_sec_10_macos_a_home_that_is_a_link_keeps_the_items_of_its_volume() {
     trash(&moved, ident(&moved), true).unwrap();
     assert_eq!(fs::read(image.trash.join("a.bin")).unwrap(), b"moved");
     linked();
+}
+
+/// Has the system answer, on this thread until the guard drops, as macOS 26
+/// does for a path past `MAXPATHLEN` (1,024 bytes, its NUL included): a
+/// lookup through a folder's id that would resolve to a longer path, and
+/// the path of an id that is longer, are refused (`ENAMETOOLONG`).
+fn as_macos_26() -> impl Drop {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            BY_ID_LONGEST.set(None);
+        }
+    }
+    BY_ID_LONGEST.set(Some(1023));
+    Clear
+}
+
+/// A folder `deep` in the test environment, with folders below it until the
+/// last one's path is `length` bytes long, each made in the one above it,
+/// whose path is at least 99 bytes shorter: never past 1,023 bytes. The
+/// whole tree is removed when dropped, by `rm`, which walks it by
+/// descriptor: the test environment removes a tree by its paths, and a path
+/// past 1,023 bytes leads to nothing.
+struct Deep<'a> {
+    env: &'a TestEnv,
+    top: PathBuf,
+    path: PathBuf,
+}
+
+impl<'a> Deep<'a> {
+    fn new(env: &'a TestEnv, length: usize) -> Deep<'a> {
+        let top = fs::canonicalize(env.tmp_dir()).unwrap().join("deep");
+        fs::create_dir(&top).unwrap();
+        let mut dir = top.clone();
+        while dir.as_os_str().len() < length {
+            let room = length - dir.as_os_str().len() - 1;
+            let name = "d".repeat(if room <= 200 {
+                room
+            } else {
+                (room - 100).min(200)
+            });
+            let out = env
+                .command("mkdir")
+                .current_dir(&dir)
+                .arg(&name)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            dir.push(name);
+        }
+        assert_eq!(dir.as_os_str().len(), length);
+        Deep {
+            env,
+            top,
+            path: dir,
+        }
+    }
+}
+
+impl Drop for Deep<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .env
+            .command("rm")
+            .arg("-rf")
+            .arg("deep")
+            .current_dir(self.top.parent().unwrap())
+            .output();
+    }
+}
+
+/// The planned entry `n...` of a path `length` bytes long, made in `held`,
+/// the folder `dir`: its path, its name and its device and inode.
+fn long_item(
+    held: &CheckedDir,
+    dir: &Path,
+    n: usize,
+    length: usize,
+) -> (PathBuf, OsString, (u64, u64)) {
+    let name = format!("{n}{}", "f".repeat(length - dir.as_os_str().len() - 2));
+    let item = dir.join(&name);
+    assert_eq!(item.as_os_str().len(), length);
+    let name = OsString::from(name);
+    std::io::Write::write_all(&mut crate::create_checked(held, &name).unwrap(), b"planned")
+        .unwrap();
+    let expect = held.stat(&name).unwrap().ident();
+    (item, name, expect)
+}
+
+/// [`move_held`] of the entry `name` in `held`, the item at `item`, when it
+/// is `expect`, which fails the test if it reaches Foundation's move;
+/// Foundation's answer for the item's Trash is none a provider gives.
+fn held_move(
+    held: &CheckedDir,
+    item: &Path,
+    name: &OsStr,
+    expect: (u64, u64),
+) -> Result<(), TrashError> {
+    let _no_move =
+        hook::on_step(|at| panic!("the move of {} was handed to Foundation", at.display()));
+    let _answer = answering(|_| Answer::Unknown);
+    move_held(item, held, name, expect)
+}
+
+/// The answer for an item whose path is too long for the Trash.
+fn too_long(item: &Path) -> String {
+    format!(
+        "{} was not moved to the Trash: its path is longer than the {} bytes the Trash can take",
+        item.display(),
+        longest()
+    )
+}
+
+#[test]
+fn p5_sec_10b_a_path_too_long_for_a_lookup_by_id_is_said_so() {
+    // On macOS 26 the system finds nothing by a name through the folder's id
+    // that resolves past 1,023 bytes, where macOS 27 finds the item: either
+    // way, an item past the longest stays, and the answer is the length's,
+    // before anything is looked up through that name. On the startup volume,
+    // nothing is handed to Foundation's move.
+    let env = TestEnv::new();
+    let longest = longest();
+    let deep = Deep::new(&env, 880);
+    let dir = &deep.path;
+    let held = CheckedDir::open(dir).unwrap();
+    let mut n = 0;
+    for macos_26 in [true, false] {
+        let _system = macos_26.then(as_macos_26);
+        // Past the longest, at MAXPATHLEN and past it.
+        for length in [longest + 1, longest + 11, longest + 60] {
+            let (item, name, expect) = long_item(&held, dir, n, length);
+            n += 1;
+            assert_eq!(
+                failed(held_move(&held, &item, &name, expect)),
+                too_long(&item),
+                "{length}, as macOS 26: {macos_26}"
+            );
+            assert_eq!(held.stat(&name).unwrap().ident(), expect);
+        }
+        // The longest reaches the move, which the test keeps.
+        let (item, name, expect) = long_item(&held, dir, n, longest);
+        n += 1;
+        let _moves = Moves::keep();
+        let _answer = answering(|_| Answer::Unknown);
+        assert_eq!(
+            failed(move_held(&item, &held, &name, expect)),
+            format!("cannot move {}: the test keeps it", item.display())
+        );
+        assert_eq!(moves_given(), [named(&held).join(&name)]);
+        assert_eq!(held.stat(&name).unwrap().ident(), expect);
+    }
+}
+
+#[test]
+fn p5_sec_10b_a_folder_past_maxpathlen_keeps_its_items_as_too_long() {
+    // macOS 26 cannot name a folder whose own path is past 1,023 bytes by
+    // its id; macOS 27 can. Either way its items stay, as too long.
+    let env = TestEnv::new();
+    let deep = Deep::new(&env, 1030);
+    let dir = &deep.path;
+    let held = CheckedDir::open(dir).unwrap();
+    let name = OsStr::new("a.bin");
+    std::io::Write::write_all(&mut crate::create_checked(&held, name).unwrap(), b"planned")
+        .unwrap();
+    let expect = held.stat(name).unwrap().ident();
+    let item = dir.join(name);
+    for macos_26 in [true, false] {
+        let _system = macos_26.then(as_macos_26);
+        assert_eq!(
+            failed(held_move(&held, &item, name, expect)),
+            too_long(&item),
+            "as macOS 26: {macos_26}"
+        );
+        assert_eq!(held.stat(name).unwrap().ident(), expect);
+    }
+}
+
+#[test]
+fn p5_sec_10b_a_path_by_id_unread_before_the_move_is_no_move() {
+    // The planned entry's path by its id, read just before the move, is a
+    // refusal when the system cannot give it: too long where the folder was
+    // moved deeper after the first check (macOS 26 gives no such path), the
+    // entry changed where it is gone. Never a move unchecked.
+    let env = TestEnv::new();
+    let base = fs::canonicalize(env.tmp_dir()).unwrap();
+    let deep = Deep::new(&env, 1015);
+    for macos_26 in [true, false] {
+        let _system = macos_26.then(as_macos_26);
+        let dir = base.join("dir");
+        fs::create_dir(&dir).unwrap();
+        let item = dir.join("a.bin");
+        fs::write(&item, b"planned").unwrap();
+        let held = CheckedDir::open(&dir).unwrap();
+        let name = OsStr::new("a.bin");
+        let expect = ident(&item);
+        let deeper = deep.path.join("dir");
+        let to = deeper.clone();
+        let from = dir.clone();
+        let moved_deeper = before(Check::Id, move || fs::rename(&from, &to).unwrap());
+        assert_eq!(
+            failed(held_move(&held, &item, name, expect)),
+            too_long(&item),
+            "as macOS 26: {macos_26}"
+        );
+        drop(moved_deeper);
+        assert_eq!(held.stat(name).unwrap().ident(), expect);
+        // Back where it was, and gone: changed.
+        fs::rename(&deeper, &dir).unwrap();
+        let gone = item.clone();
+        let _gone = before(Check::Id, move || fs::remove_file(&gone).unwrap());
+        let moved = held_move(&held, &item, name, expect);
+        assert!(changed(&moved), "{moved:?}, as macOS 26: {macos_26}");
+        assert!(held.stat(name).is_err());
+        drop(held);
+        fs::remove_dir(&dir).unwrap();
+    }
 }

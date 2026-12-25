@@ -140,6 +140,10 @@ fn move_held(
             )));
         }
         Err(Unnamed::Changed) => return Err(changed()),
+        // A folder whose own path is past `MAXPATHLEN`, on macOS 26.
+        Err(Unnamed::Io(e)) if e.raw_os_error() == Some(libc::ENAMETOOLONG) => {
+            return Err(too_long(path));
+        }
         Err(Unnamed::Io(e)) => {
             return Err(TrashError::Failed(format!(
                 "cannot move {item}: its folder cannot be named by its id: {e}"
@@ -149,6 +153,16 @@ fn move_held(
     let volume = ffi::fstatfs(dir.fd()).map_err(|e| {
         TrashError::Failed(format!("cannot move {item}: cannot read its volume: {e}"))
     })?;
+    // The item's path, as its held folder's and its name, before anything is
+    // looked up through that folder's id: macOS 26 refuses a lookup by id
+    // whose path is past `MAXPATHLEN` (`ENAMETOOLONG`), where macOS 27
+    // resolves it.
+    let folder = unlink::fd_ident(dir.fd())
+        .and_then(|held| path_by_id(volume.f_fsid, held.1))
+        .map_err(|e| unread(path, &e))?;
+    if !fits(&folder.join(name)) {
+        return Err(too_long(path));
+    }
     // What the name Foundation is given leads to now.
     let url = by_id.join(name);
     #[cfg(test)]
@@ -193,16 +207,9 @@ fn move_held(
     let Some(id) = entry_id(dir, name, expect.1) else {
         return Err(changed());
     };
-    let now =
-        || ffi::path_by_id(volume.f_fsid, id).map(|path| PathBuf::from(OsString::from_vec(path)));
-    if let Ok(at) = now()
-        && !fits(&at)
-    {
-        return Err(TrashError::Failed(format!(
-            "{item} was not moved to the Trash: its path is longer than the {} bytes the \
-             Trash can take",
-            longest()
-        )));
+    let now = || path_by_id(volume.f_fsid, id);
+    if !fits(&now().map_err(|e| unread(path, &e))?) {
+        return Err(too_long(path));
     }
     #[cfg(test)]
     hook::step(path);
@@ -231,6 +238,31 @@ fn move_held(
     )))
 }
 
+/// The refusal of the item at `path`, whose path is longer than the Trash
+/// can take.
+fn too_long(path: &Path) -> TrashError {
+    TrashError::Failed(format!(
+        "{} was not moved to the Trash: its path is longer than the {} bytes the Trash can take",
+        path.display(),
+        longest()
+    ))
+}
+
+/// The refusal of the item at `path` where the system cannot give a path by
+/// an id (`e`): too long for it, gone, or unread. Never a move unchecked.
+fn unread(path: &Path, e: &io::Error) -> TrashError {
+    match e.raw_os_error() {
+        Some(libc::ENAMETOOLONG | libc::ENOSPC) => too_long(path),
+        Some(libc::ENOENT) => TrashError::Changed {
+            path: path.to_owned(),
+        },
+        _ => TrashError::Failed(format!(
+            "cannot move {}: its path cannot be read: {e}",
+            path.display()
+        )),
+    }
+}
+
 /// The longest path of an item [`fits`] lets through: `MAXPATHLEN` of
 /// `sys/param.h`, its NUL left out, less the prefix that has the lookup
 /// follow no link.
@@ -241,9 +273,64 @@ fn longest() -> usize {
 
 /// Whether the system can find `at`, the item's path, from the name
 /// [`dir_by_id`] gives its folder: for a longer one, Foundation answers that
-/// it "doesn't exist" (measured).
+/// it "doesn't exist" (measured on macOS 27), and past `MAXPATHLEN` macOS 26
+/// finds nothing by that name (`ENAMETOOLONG`).
 fn fits(at: &Path) -> bool {
     at.as_os_str().len() <= longest()
+}
+
+/// The path of the object `id`, an inode or a link's id, of the volume
+/// `fsid`, wherever it is now ([`ffi::path_by_id`]).
+fn path_by_id(fsid: libc::fsid_t, id: u64) -> io::Result<PathBuf> {
+    let at = PathBuf::from(OsString::from_vec(ffi::path_by_id(fsid, id)?));
+    #[cfg(test)]
+    if BY_ID_LONGEST
+        .get()
+        .is_some_and(|longest| at.as_os_str().len() > longest)
+    {
+        return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+    }
+    Ok(at)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The longest path the system resolves an id to, on this thread, where
+    /// a test has it answer as macOS 26 does past `MAXPATHLEN`: a longer one
+    /// is refused (`ENAMETOOLONG`), a lookup through a folder's id
+    /// ([`refused_by_id`]) and, the worst case, [`path_by_id`]. `None`: the
+    /// system's own answers.
+    static BY_ID_LONGEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The refusal a lookup of `path` meets where a test has the system answer
+/// as macOS 26 does ([`BY_ID_LONGEST`]): `path` names an entry through a
+/// folder's id, and that folder's path and the rest of `path` are longer
+/// than the system resolves.
+#[cfg(test)]
+fn refused_by_id(path: &Path) -> io::Result<()> {
+    use std::os::fd::AsFd as _;
+    let Some(longest) = BY_ID_LONGEST.get() else {
+        return Ok(());
+    };
+    let root = format!("{}{}/", nofollow::nofollow_prefix(), volfs());
+    let Some(rest) = path.to_str().and_then(|path| path.strip_prefix(&root)) else {
+        return Ok(());
+    };
+    let mut parts = rest.splitn(3, '/');
+    let (Some(dev), Some(ino)) = (parts.next(), parts.next()) else {
+        return Ok(());
+    };
+    let below = parts.next().map_or(0, |below| below.len() + 1);
+    let folder = std::fs::File::open(format!("{root}{dev}/{ino}"))?;
+    let fsid = ffi::fstatfs(folder.as_fd())?.f_fsid;
+    let ino = ino
+        .parse()
+        .map_err(|_| io::Error::from_raw_os_error(libc::ENOENT))?;
+    if ffi::path_by_id(fsid, ino)?.len() + below > longest {
+        return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+    }
+    Ok(())
 }
 
 /// Why [`provider_keeps`] leaves an item where it is.
@@ -662,6 +749,8 @@ fn same_place(a: &Path, b: &Path) -> bool {
 
 /// The device and inode at `path`, not following a link at it.
 fn ident(path: &Path) -> io::Result<(u64, u64)> {
+    #[cfg(test)]
+    refused_by_id(path)?;
     std::fs::symlink_metadata(path).map(|meta| (meta.dev(), meta.ino()))
 }
 
