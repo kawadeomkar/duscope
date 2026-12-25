@@ -841,17 +841,21 @@ fn p5_cli_13_a_handle_outside_the_roots_is_refused_with_its_hint_whatever_its_pa
         format!("{outside}/{}", "\u{1b}".repeat(300)),
     ] {
         let handle = handle_to(&index_dir, Path::new(&path));
-        let (text, is_error) = delete_text(&setup, &runner, &[(&path, &handle)]);
-        assert!(is_error, "{text}");
-        let refusal = runner.refused.lock().unwrap().pop().unwrap();
-        assert!(fit::written(&text, Count::Utf16) <= TEXT_CHARS, "{text}");
-        assert!(text.contains(" is outside the roots. "), "{text}");
-        assert!(text.ends_with(&refusal.hint), "{text}");
-        // The path, past the cap, is shown by its start and its end.
-        assert!(text.starts_with(&format!("\"{outside}/")), "{text}");
-        let path = &text[..text.find(" is outside the roots").unwrap()];
-        assert!(fit::written(path, Count::Utf16) <= 160, "{path}");
-        assert!(path.contains('…'), "{path}");
+        // The item names the handle's path, or another: the roots are
+        // checked first, and the refusal names the handle's.
+        for sent in [path.as_str(), "/duscope-not-a-root/other.bin"] {
+            let (text, is_error) = delete_text(&setup, &runner, &[(sent, &handle)]);
+            assert!(is_error, "{text}");
+            let refusal = runner.refused.lock().unwrap().pop().unwrap();
+            assert!(fit::written(&text, Count::Utf16) <= TEXT_CHARS, "{text}");
+            assert!(text.contains(" is outside the roots. "), "{text}");
+            assert!(text.ends_with(&refusal.hint), "{text}");
+            // The path, past the cap, is shown by its start and its end.
+            assert!(text.starts_with(&format!("\"{outside}/")), "{text}");
+            let shown = &text[..text.find(" is outside the roots").unwrap()];
+            assert!(fit::written(shown, Count::Utf16) <= 160, "{shown}");
+            assert!(shown.contains('…'), "{shown}");
+        }
     }
     // A path within the cap is named as before.
     let path = format!("{outside}/short.bin");
