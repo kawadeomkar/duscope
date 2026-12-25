@@ -220,16 +220,15 @@ under [Auditing](#auditing) read it again.
   gh api -X PUT repos/kawadeomkar/duscope/actions/permissions/fork-pr-contributor-approval -f approval_policy=all_external_contributors
   ```
 
-- [ ] The self-hosted bench runners take main's nightly only: nightly-bench.yml
-  from `main`, started by its schedule or by a dispatch of `main`. No setting
-  does this for a repository of a personal account (runner groups, which can
-  hold runners to chosen workflows, belong to organizations), and the
-  workflows' own conditions are in files a branch can edit. So each runner
-  refuses every other job itself, with the job-started hook
-  `scripts/runners/job-started.sh`, installed on the machine. The author
-  installs it on each runner by the steps in
-  [runners.md](runners.md#the-job-started-hook), which also check it and undo
-  it, and ticks this item.
+The self-hosted bench runners take main's nightly only: nightly-bench.yml from
+`main`, started by its schedule or by a dispatch of `main`. No setting does this
+for a repository of a personal account (runner groups, which can hold runners to
+chosen workflows, belong to organizations), and the workflows' own conditions
+are in files a branch can edit. So it is no item of this checklist: each runner
+refuses every other job itself, with the job-started hook
+`scripts/runners/job-started.sh`. The author installs it on each runner machine
+by the steps in [runners.md](runners.md#the-job-started-hook), which also check
+it and undo it.
 
 ## Security
 
