@@ -231,9 +231,10 @@ fn freeable(
 /// a cache rule, a container): their own blocks, which the totals of the
 /// directories holding them leave out, as `du --exclude` does, and which
 /// deleting those directories frees. What lies under them the scan never
-/// read. An index an earlier release wrote counts these blocks in its
-/// totals already, and gives 0: an excluded directory's total is its own
-/// size there, and 0 now.
+/// read. An excluded directory's total is 0 in every index this build
+/// opens (`index_version` 2.2 and later); one an earlier release wrote,
+/// whose totals counted these blocks already, is of another major and
+/// never read.
 pub(crate) fn excluded_bytes(index: &Index, first: u32, last: u32) -> rusqlite::Result<u64> {
     // The mask as the partial index `dirs_excluded` spells it, so the
     // database reads that index, empty where the scan excluded nothing,
