@@ -10,8 +10,11 @@
 //! two names undecided, and then both paths are spelled whole. The rows are
 //! taken in the order of their places in the tree ([`Cursor`]), so that a
 //! directory above many of them is climbed once for all, and each row kept
-//! holds the ids of the directories above it, shared with the rows kept
-//! beside it, until it is listed or dropped.
+//! holds the ids of the directories above it ([`Chain`]), in runs it
+//! shares with the rows taken before and after it, until it is listed or
+//! dropped: a row adds to them only the ids it does not share with the row
+//! taken before it, and copies at most [`RUN`] more, whatever rows the
+//! ranking keeps.
 
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
@@ -375,13 +378,153 @@ pub(crate) fn order<P: Places + ?Sized>(
     }
 }
 
+/// The most ids a row taken copies beside those it does not share with
+/// the row taken before it: a chain's last run, where it holds fewer, is
+/// copied with them into one, so that any run and the one below it hold
+/// more than this many ids between them, and a climb to a level of a deep
+/// chain skips most of its ids.
+const RUN: usize = 32;
+
+/// Some of the ids of a chain: those from level `base` down, below the
+/// first `base` ids of the chain `up` ends with. Runs are never changed
+/// once made: chains that part below a run share it, and each reads it
+/// down to its own length.
+#[derive(Debug)]
+struct Run {
+    ids: Box<[u32]>,
+    base: usize,
+    up: Option<Rc<Run>>,
+    /// A run further up, that a climb to a level above this run's skips
+    /// to (a skew-binary jump: the climb to any level takes a number of
+    /// steps in the logarithm of the runs between).
+    jump: Option<Rc<Run>>,
+    /// The runs above it.
+    depth: usize,
+}
+
+impl Run {
+    fn new(ids: Box<[u32]>, base: usize, up: Option<Rc<Run>>) -> Run {
+        #[cfg(test)]
+        wrote(ids.len());
+        let depth = up.as_ref().map_or(0, |up| up.depth + 1);
+        let jump = up.as_ref().map(|up| {
+            let further = up
+                .jump
+                .as_ref()
+                .and_then(|jump| jump.jump.as_ref().map(|next| (jump, next)));
+            match further {
+                Some((jump, next)) if up.depth - jump.depth == jump.depth - next.depth => {
+                    Rc::clone(next)
+                }
+                _ => Rc::clone(up),
+            }
+        });
+        Run {
+            ids,
+            base,
+            up,
+            jump,
+            depth,
+        }
+    }
+}
+
+impl Drop for Run {
+    /// Frees the runs above that no other chain holds one at a time, not
+    /// in a recursion as deep as the chain. A run's jump is to a run above
+    /// it, which the runs between still hold, so letting it go frees
+    /// nothing.
+    fn drop(&mut self) {
+        drop(self.jump.take());
+        let mut up = self.up.take();
+        while let Some(run) = up {
+            match Rc::try_unwrap(run) {
+                Ok(mut run) => {
+                    drop(run.jump.take());
+                    up = run.up.take();
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
+
 /// The ids of the directories above a row's place, from its tree's top
-/// down (for a leaf, down to its `under`): the first `len` of `ids`, which
-/// rows taken one after another share.
-#[derive(Debug, Clone)]
+/// down (for a leaf, down to its `under`): `len` of them, the first ids of
+/// the runs that end at `last`, which rows taken one after another share.
+#[derive(Debug, Clone, Default)]
 struct Chain {
-    ids: Rc<RefCell<Vec<u32>>>,
+    last: Option<Rc<Run>>,
     len: usize,
+}
+
+impl Chain {
+    /// The run that holds the id at `level`.
+    fn run_at(&self, level: usize) -> Option<&Rc<Run>> {
+        if level >= self.len {
+            return None;
+        }
+        let mut run = self.last.as_ref()?;
+        while run.base > level {
+            run = match &run.jump {
+                Some(jump) if jump.base > level => jump,
+                _ => run.up.as_ref()?,
+            };
+        }
+        Some(run)
+    }
+
+    /// The id at `level`: the top's at 0.
+    fn at(&self, level: usize) -> Option<u32> {
+        let run = self.run_at(level)?;
+        run.ids.get(level - run.base).copied()
+    }
+
+    /// Its first `len` ids.
+    fn prefix(&self, len: usize) -> Chain {
+        if len >= self.len {
+            return self.clone();
+        }
+        Chain {
+            last: len
+                .checked_sub(1)
+                .and_then(|level| self.run_at(level).cloned()),
+            len,
+        }
+    }
+
+    /// How many of the first `shortest` ids it shares with `other`. Two
+    /// chains of one tree are climbs from its top by each directory's
+    /// parent, so they are one down to a level and part below it: it is
+    /// sought from the deepest level up, in steps that double, then by
+    /// halves, for rows taken one after another mostly part a level or two
+    /// above their places.
+    fn shared(&self, other: &Chain, shortest: usize) -> usize {
+        let same = |level: usize| {
+            let id = self.at(level);
+            id.is_some() && id == other.at(level)
+        };
+        let (mut from, mut to) = (0, shortest);
+        let mut step = 1;
+        while step <= to - from {
+            let probe = to - step;
+            if same(probe) {
+                from = probe + 1;
+                break;
+            }
+            to = probe;
+            step *= 2;
+        }
+        while from < to {
+            let mid = from + (to - from) / 2;
+            if same(mid) {
+                from = mid + 1;
+            } else {
+                to = mid;
+            }
+        }
+        from
+    }
 }
 
 /// The directories above the row taken last, from the tree's top down,
@@ -392,12 +535,10 @@ struct Chain {
 #[derive(Debug, Default)]
 struct Cursor {
     tree: Option<u8>,
-    ids: Rc<RefCell<Vec<u32>>>,
+    ids: Vec<u32>,
     lasts: Vec<u32>,
-    len: usize,
-    /// The longest chain handed out of `ids`: the rows that hold it read
-    /// that many of its ids.
-    held: usize,
+    /// The first ids of `ids`, as the rows taken hold them.
+    held: Chain,
 }
 
 impl Cursor {
@@ -423,11 +564,7 @@ impl Cursor {
         if !self.reach(places, tree, to) {
             return None;
         }
-        self.held = self.held.max(self.len);
-        Some(Chain {
-            ids: Rc::clone(&self.ids),
-            len: self.len,
-        })
+        Some(self.hold())
     }
 
     /// Makes the cursor the directories from the tree's top
@@ -440,18 +577,16 @@ impl Cursor {
             return true;
         };
         // The directories whose subtrees hold `to` stay.
-        let mut keep = self.len;
-        {
-            let ids = self.ids.borrow();
-            while keep > 0 {
-                let (Some(&id), Some(&last)) = (ids.get(keep - 1), self.lasts.get(keep - 1)) else {
-                    break;
-                };
-                if id <= to && to <= last {
-                    break;
-                }
-                keep -= 1;
+        let mut keep = self.ids.len();
+        while keep > 0 {
+            let (Some(&id), Some(&last)) = (self.ids.get(keep - 1), self.lasts.get(keep - 1))
+            else {
+                break;
+            };
+            if id <= to && to <= last {
+                break;
             }
+            keep -= 1;
         }
         // Where a climb stops: the directory every row lies below.
         let stop = places.top(tree);
@@ -459,7 +594,7 @@ impl Cursor {
         let mut at = to;
         loop {
             if keep > 0 {
-                let top = self.ids.borrow().get(keep - 1).copied();
+                let top = self.ids.get(keep - 1).copied();
                 match top {
                     Some(top) if top == at => break,
                     Some(top) if at < top => {
@@ -492,31 +627,41 @@ impl Cursor {
         true
     }
 
+    /// The cursor's ids as a chain a row holds: those climbed since the
+    /// last row was handed its chain are copied into a run below the
+    /// chain held, or, where its last run holds fewer than [`RUN`] with
+    /// them, into one with that run's.
+    fn hold(&mut self) -> Chain {
+        let (held, len) = (self.held.len, self.ids.len());
+        if held < len {
+            let climbed = self.ids.get(held..).unwrap_or_default();
+            let run = match &self.held.last {
+                Some(last) if held - last.base + climbed.len() <= RUN => {
+                    let kept = last.ids.get(..held - last.base).unwrap_or_default();
+                    let ids = kept.iter().chain(climbed).copied().collect();
+                    Run::new(ids, last.base, last.up.clone())
+                }
+                last => Run::new(climbed.into(), held, last.clone()),
+            };
+            self.held = Chain {
+                last: Some(Rc::new(run)),
+                len,
+            };
+        }
+        self.held.clone()
+    }
+
     fn cut(&mut self, len: usize) {
-        self.len = len;
+        self.ids.truncate(len);
         self.lasts.truncate(len);
+        if self.held.len > len {
+            self.held = self.held.prefix(len);
+        }
     }
 
     fn push(&mut self, id: u32, last: u32) {
-        let at = self.len;
-        #[cfg(test)]
-        wrote(1);
-        // A row held reads the id this one replaces: the ids above it
-        // are copied, and the rows held keep theirs.
-        if self.held > at && Rc::strong_count(&self.ids) > 1 {
-            #[cfg(test)]
-            wrote(at);
-            let above: Vec<u32> = self.ids.borrow().iter().take(at).copied().collect();
-            self.ids = Rc::new(RefCell::new(above));
-            self.held = 0;
-        }
-        {
-            let mut ids = self.ids.borrow_mut();
-            ids.truncate(at);
-            ids.push(id);
-        }
+        self.ids.push(id);
         self.lasts.push(last);
-        self.len += 1;
     }
 }
 
@@ -601,42 +746,37 @@ impl<P: Places + ?Sized> Tie<'_, P> {
         if other.place.tree() != Some(tree) {
             return None;
         }
-        let (a_ids, b_ids) = (a.ids.borrow(), b.ids.borrow());
-        let (a_up, b_up) = (a_ids.get(..a.len)?, b_ids.get(..b.len)?);
-        let shortest = a_up.len().min(b_up.len());
+        let shortest = a.len.min(b.len);
         // Two chains agree down to the deepest directory they share, and
-        // part below it; chains of one buffer are both its first ids.
-        let mut shared = shortest;
-        if !Rc::ptr_eq(&a.ids, &b.ids) {
-            let mut from = 0;
-            while from < shared {
-                let mid = from + (shared - from) / 2;
-                if a_up.get(mid) == b_up.get(mid) {
-                    from = mid + 1;
-                } else {
-                    shared = mid;
-                }
-            }
-        }
+        // part below it; chains that end in one run are both its first ids.
+        let one_run = match (&a.last, &b.last) {
+            (Some(a_last), Some(b_last)) => Rc::ptr_eq(a_last, b_last),
+            _ => true,
+        };
+        let mut shared = if one_run {
+            shortest
+        } else {
+            a.shared(b, shortest)
+        };
         if shared == shortest {
             // One chain holds the other: the row at the shorter one's end
             // is the other's directory there, or beside it.
             let (a_own, b_own) = (self.place.entry(), other.place.entry());
-            let one = match a_up.len().cmp(&b_up.len()) {
-                Ordering::Less => a_own.is_some() && a_own == b_up.get(shortest).copied(),
-                Ordering::Greater => b_own.is_some() && b_own == a_up.get(shortest).copied(),
+            let one = match a.len.cmp(&b.len) {
+                Ordering::Less => a_own.is_some() && a_own == b.at(shortest),
+                Ordering::Greater => b_own.is_some() && b_own == a.at(shortest),
                 Ordering::Equal => a_own.is_some() && a_own == b_own,
             };
             if one {
                 shared += 1;
             }
         }
-        let step = |up: &[u32]| match up.get(shared) {
-            Some(&id) => Step::Below(id),
-            None if shared == up.len() => Step::Own,
+        let step = |chain: &Chain| match chain.at(shared) {
+            Some(id) => Step::Below(id),
+            None if shared == chain.len => Step::Own,
             None => Step::End,
         };
-        let (a_step, b_step) = (step(a_up), step(b_up));
+        let (a_step, b_step) = (step(a), step(b));
         let a_name = self.token(tree, a_step);
         let b_name = other.token(tree, b_step);
         parted(
@@ -723,4 +863,70 @@ fn wrote(ids: usize) {
 #[cfg(test)]
 pub(crate) fn ids_written() -> u64 {
     WRITTEN.with(|written| written.replace(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::{Chain, Cursor};
+
+    proptest! {
+        /// P5-SEC-19: each chain a cursor hands out reads at each level the
+        /// id the cursor held there when it was handed out, and two chains
+        /// share the ids they have in common, however the cursor was cut
+        /// and climbed between them; each id climbed is a directory of its
+        /// own, as in a tree.
+        #[test]
+        fn p5_sec_19_a_held_chain_reads_the_ids_it_was_handed(
+            steps in prop::collection::vec((0usize..80, 0usize..80), 1..60),
+        ) {
+            let mut cursor = Cursor::default();
+            let mut next = 0u32;
+            let mut held: Vec<(Chain, Vec<u32>)> = Vec::new();
+            for (cut, climb) in steps {
+                let len = cursor.ids.len();
+                cursor.cut(len - cut.min(len));
+                for _ in 0..climb {
+                    cursor.push(next, u32::MAX);
+                    next += 1;
+                }
+                let chain = cursor.hold();
+                held.push((chain, cursor.ids.clone()));
+            }
+            for (chain, ids) in &held {
+                prop_assert_eq!(chain.len, ids.len());
+                for (level, &id) in ids.iter().enumerate() {
+                    prop_assert_eq!(chain.at(level), Some(id));
+                }
+                prop_assert_eq!(chain.at(ids.len()), None);
+            }
+            for (a, a_ids) in &held {
+                for (b, b_ids) in &held {
+                    let shortest = a_ids.len().min(b_ids.len());
+                    let common = a_ids.iter().zip(b_ids).take_while(|(x, y)| x == y).count();
+                    prop_assert_eq!(a.shared(b, shortest), common);
+                }
+            }
+        }
+    }
+
+    /// P5-SEC-19: a chain a million levels deep, handed out at each level,
+    /// so held in runs of a few dozen ids, is freed one run at a time: a
+    /// recursion as deep as its 31,250 runs overflows a test thread's
+    /// stack.
+    #[test]
+    fn p5_sec_19_a_deep_chain_is_freed_without_a_deep_recursion() {
+        let mut cursor = Cursor::default();
+        let mut chain = Chain::default();
+        for id in 0..1_000_000 {
+            cursor.push(id, u32::MAX);
+            chain = cursor.hold();
+        }
+        assert_eq!(chain.len, 1_000_000);
+        assert_eq!(chain.at(0), Some(0));
+        assert_eq!(chain.at(999_999), Some(999_999));
+        drop(cursor);
+        drop(chain);
+    }
 }
