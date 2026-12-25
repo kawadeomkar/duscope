@@ -264,10 +264,12 @@ fn p5_cli_01_a_non_utf8_ancestor_yields_path_raw() {
         "{}",
         String::from_utf8_lossy(header)
     );
+    // The path as the table shows it, U+FFFD for the byte that is not
+    // UTF-8; path_raw, last, holds the bytes.
     let record = out
         .stdout
         .split(|&b| b == b'\n')
-        .find(|r| r.starts_with(inside.as_os_str().as_bytes()))
+        .find(|r| r.starts_with(lossy(&inside).as_bytes()))
         .unwrap();
     assert!(record.ends_with(raw(&inside).as_bytes()));
 
