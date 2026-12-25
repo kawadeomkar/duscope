@@ -379,11 +379,13 @@ fn p5_walk_14_linux_the_blocks_held_back_for_root_are_not_missing() {
     assert!(found >= 1 << 20, "{result}");
     let unaccounted = result["unaccounted_bytes"].as_u64().unwrap();
     assert_eq!(unaccounted, used.saturating_sub(found), "{result}");
-    // 5 % of the blocks and more held back (ext4 keeps some for itself
-    // too), which the volume's size less its free space counted as used
-    // and not found: far more than what is not found now.
+    // What is not found is within a few blocks: 1 (4,096 bytes) measured
+    // on Linux 6.8 with e2fsprogs 1.47.0, at 64 MiB and at 1 GiB; 16 leave
+    // room. 5 % of the blocks and more are held back (ext4 keeps some for
+    // itself too), which the volume's size less its free space counted as
+    // used and not found.
+    assert!(unaccounted <= 16 * unit, "{unaccounted}: {result}");
     assert!(held_back >= blocks * unit / 20, "{held_back}");
-    assert!(unaccounted < held_back / 8, "{unaccounted} of {held_back}");
     let used = i64::try_from(used).unwrap();
     assert_eq!(saved, [Some(used)]);
     assert_eq!(stored, Some(i64::try_from(unaccounted).unwrap()));
