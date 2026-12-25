@@ -9,7 +9,7 @@
 //! `subtree_apparent_bytes` (null, or empty in CSV, for anything else).
 //! NDJSON adds `path_raw` (base64) for a path that is not UTF-8, as the
 //! envelope does for names, and writes JSON as the envelope does (DEL and C1
-//! as `\u` escapes, [`json`](crate::envelope::json)); CSV writes such a path
+//! as `\u` escapes, [`json`]); CSV writes such a path
 //! lossily.
 
 use std::fmt::Write as _;
