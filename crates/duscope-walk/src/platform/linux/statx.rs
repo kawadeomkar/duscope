@@ -252,11 +252,13 @@ pub(super) fn as_before_5_8(mut stx: libc::statx) -> libc::statx {
     stx
 }
 
-/// The kernels from the floor, Linux 5.4, whose `statx` lacks something
+/// The kernels from the floor, Linux 5.10, whose `statx` lacks something
 /// the provider asks, by band: what a test has its thread's `statx` answer
 /// as ([`answer_as`]), whatever kernel runs it. The call asks the running
 /// kernel only what the band knows, as a kernel ignores a mask bit it does
 /// not know, and the answer loses what the running kernel gives unasked.
+/// Linux 5.4 to 5.9 are below the floor ([`as_before_5_8`] answers as 5.4 to
+/// 5.7 do, for the tests of the code kept for them).
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kernel {
@@ -264,24 +266,17 @@ pub(super) enum Kernel {
     Running,
     /// Linux 6.8 and 6.9: no subvolume id (`STATX_SUBVOL`, 6.10).
     Before6_10,
-    /// Linux 5.8 to 6.7: no subvolume id, and only the mount id a later
+    /// Linux 5.10 to 6.7: no subvolume id, and only the mount id a later
     /// mount can be given (`STATX_MNT_ID`; `STATX_MNT_ID_UNIQUE` is 6.8's);
-    /// as 5.8 to 5.12, the automount mark not vouched for in the mask
-    /// (5.13).
+    /// and the automount mark not vouched for in the mask, as the first
+    /// 5.10 releases answer (5.13 vouches for it, as later 5.10 ones do).
     Before6_8,
-    /// Linux 5.4 to 5.7 ([`as_before_5_8`]).
-    Before5_8,
 }
 
 #[cfg(test)]
 impl Kernel {
     /// Every band, the running kernel first.
-    pub(super) const ALL: [Kernel; 4] = [
-        Kernel::Running,
-        Kernel::Before6_10,
-        Kernel::Before6_8,
-        Kernel::Before5_8,
-    ];
+    pub(super) const ALL: [Kernel; 3] = [Kernel::Running, Kernel::Before6_10, Kernel::Before6_8];
 
     /// The bits of a `statx` mask the band does not know.
     fn unknown(self) -> u32 {
@@ -289,20 +284,14 @@ impl Kernel {
             Kernel::Running => 0,
             Kernel::Before6_10 => libc::STATX_SUBVOL,
             Kernel::Before6_8 => libc::STATX_SUBVOL | libc::STATX_MNT_ID_UNIQUE,
-            Kernel::Before5_8 => {
-                libc::STATX_SUBVOL | libc::STATX_MNT_ID_UNIQUE | libc::STATX_MNT_ID
-            }
         }
     }
 
     /// `stx`, the running kernel's answer to a mask without the band's
-    /// [`unknown`](Kernel::unknown) bits, as the band answers it: from 5.8
-    /// the kernel gives `STATX_MNT_ID` and the mark of a mount's root
-    /// unasked, and a filesystem may give its subvolume so.
+    /// [`unknown`](Kernel::unknown) bits, as the band answers it: the
+    /// kernel gives `STATX_MNT_ID` unasked, and a filesystem may give its
+    /// subvolume so.
     fn answer(self, mut stx: libc::statx) -> libc::statx {
-        if self == Kernel::Before5_8 {
-            return as_before_5_8(stx);
-        }
         stx.stx_mask &= !self.unknown();
         if self.unknown() & libc::STATX_SUBVOL != 0 {
             stx.stx_subvol = 0;
@@ -403,12 +392,12 @@ mod tests {
 
     use duscope_testkit::TestEnv;
 
-    use super::super::{LinuxProvider, Mounts, ident};
+    use super::super::{LinuxProvider, Mounts, ident, mounts};
     use super::{BASIC, KERNEL, Kernel, answer_as, entry, statx, statx_at, statx_fd};
     use crate::{
         Attrs, Boundary, CheckedDir, DirHandle, DirId, Entry, Flags, Flush, HeldRoot, MountPoint,
-        NameRef, Provider, ScanError, ScanEvent, Skip, VolumeInfo, WalkOptions, WalkSummary,
-        walk_with,
+        NameRef, Provider, ScanError, ScanEvent, Skip, VolumeClass, VolumeInfo, WalkOptions,
+        WalkSummary, walk_with,
     };
 
     /// The bit of a `statx` attribute, as `stx_attributes` holds it.
@@ -419,7 +408,7 @@ mod tests {
     #[test]
     fn p5_test_06_each_kernel_band_answers_without_what_it_lacks() {
         // A directory of the test's own, and /proc, a mount's root, which
-        // the kernel marks so from 5.8.
+        // every kernel from the floor marks so.
         let env = TestEnv::new();
         let own = File::open(env.tmp_dir()).unwrap();
         let read = |kernel| {
@@ -429,9 +418,9 @@ mod tests {
                 statx(None, c"/proc", BASIC).unwrap(),
             )
         };
-        let (now, proc_now) = read(Kernel::Running);
+        let (now, _) = read(Kernel::Running);
         // The id the mount table lists the directory's mount by, which a
-        // kernel gives from 5.8 (`STATX_MNT_ID` alone).
+        // kernel from the floor gives (`STATX_MNT_ID` alone).
         let listed = ident::table_mount_id(own.as_fd()).unwrap();
         let ids = libc::STATX_MNT_ID | libc::STATX_MNT_ID_UNIQUE;
         let (root, auto) = (
@@ -463,30 +452,16 @@ mod tests {
                     assert_eq!((mask & libc::STATX_MNT_ID != 0).then_some(mnt_id), listed);
                     assert_eq!(proc_stx.stx_attributes_mask & auto, 0);
                 }
-                // No mount id and no mark of a mount's root.
-                Kernel::Before5_8 => {
-                    assert_eq!((mask & (ids | libc::STATX_SUBVOL), mnt_id), (0, 0));
-                    assert_eq!(proc_stx.stx_attributes & root, 0);
-                    assert_eq!(proc_stx.stx_attributes_mask & (root | auto), 0);
-                }
             }
-            // /proc's entry: the root of a mount where the band and the
-            // running kernel mark roots; before 5.8 a directory like any
-            // other, without a mount id, which the provider then finds in
-            // the mount table.
-            let marked = proc_now.stx_attributes_mask & root != 0 && kernel != Kernel::Before5_8;
+            // /proc's entry: the root of a mount, marked and vouched for, on
+            // a mount of its own.
+            assert_ne!(proc_stx.stx_attributes & root, 0, "{kernel:?}");
+            assert_ne!(proc_stx.stx_attributes_mask & root, 0, "{kernel:?}");
             let proc_entry = entry(NameRef::from("proc"), &proc_stx, Attrs::Basic);
-            assert_eq!(
-                (
-                    proc_entry.boundary == Boundary::Mount,
-                    proc_entry.flags.contains(Flags::MOUNT_ROOT)
-                ),
-                (marked, marked),
-                "{kernel:?}"
-            );
-            if kernel == Kernel::Before5_8 {
-                assert_eq!(proc_entry.mnt_id, 0);
-            }
+            assert_eq!(proc_entry.boundary, Boundary::Mount, "{kernel:?}");
+            assert!(proc_entry.flags.contains(Flags::MOUNT_ROOT), "{kernel:?}");
+            assert_ne!(proc_entry.mnt_id, 0, "{kernel:?}");
+            assert_ne!(proc_entry.mnt_id, mnt_id, "{kernel:?}");
         }
     }
 
@@ -524,25 +499,64 @@ mod tests {
     }
 
     #[test]
-    fn p5_test_06_before_linux_5_8_a_mount_below_a_folder_is_found_by_its_path() {
-        // Without `STATX_MNT_ID`, a folder on another device than the
-        // folder listing it takes the mount the table gives for its path:
-        // /proc's own below /, not the mount of /.
-        let _band = answer_as(Kernel::Before5_8);
-        let provider = LinuxProvider::new();
+    fn p5_test_06_each_kernel_band_meets_a_mount_below_a_folder_and_the_mount_around_a_folder() {
+        // As each band answers: /proc, listed in /, is the root of a mount
+        // of its own, which the walk does not cross unasked; and a folder in
+        // /proc, which nothing is mounted on, is on /proc's mount, a kernel
+        // filesystem, however the provider reads its mount: at its path (a
+        // link followed into the middle of a mount), at its name in its
+        // folder, through a descriptor of it, or entered.
         let slash = Path::new("/");
-        let top = provider.root(slash, &WalkOptions::default()).unwrap();
-        let dir = DirHandle::new(DirId::ROOT, Some(slash.to_path_buf()), &top, None, None);
-        let fd = File::open(slash).unwrap();
-        let stx = statx_at(fd.as_fd(), &NameRef::from("proc"), BASIC).unwrap();
-        let mut proc = entry(NameRef::from("proc"), &stx, Attrs::Basic);
-        assert_eq!(proc.mnt_id, 0, "no mount id before 5.8");
-        assert_ne!(proc.dev, dir.dev(), "/proc is a filesystem of its own");
-        provider.mounts.fill_mnt_id(&mut proc, &dir, fd.as_fd());
+        let inside = Path::new("/proc/self/fdinfo");
         let table = Mounts::default().mnt_id_of(Path::new("/proc"));
         assert_ne!(table, 0);
-        assert_eq!(proc.mnt_id, table);
-        assert_ne!(proc.mnt_id, dir.mnt_id());
+        for kernel in Kernel::ALL {
+            let _band = answer_as(kernel);
+            let provider = LinuxProvider::new();
+            let opts = WalkOptions::default();
+            let top = provider.root(slash, &opts).unwrap();
+            let dir = DirHandle::new(DirId::ROOT, Some(slash.to_path_buf()), &top, None, None);
+            let (mut listed, mut errs) = (Vec::new(), Vec::new());
+            provider
+                .read_dir(&dir, &opts, &mut listed, &mut errs)
+                .unwrap();
+            let proc = listed
+                .iter()
+                .find(|e| e.name.as_bytes() == b"proc")
+                .unwrap_or_else(|| panic!("{kernel:?}: no /proc in {errs:?}"));
+            assert_eq!(proc.boundary, Boundary::Mount, "{kernel:?}");
+            assert!(proc.flags.contains(Flags::MOUNT_ROOT), "{kernel:?}");
+            assert!(!provider.untriggered_automount(proc), "{kernel:?}");
+            assert_ne!(proc.mnt_id, 0, "{kernel:?}");
+            assert_ne!(proc.mnt_id, dir.mnt_id(), "{kernel:?}");
+            if kernel == Kernel::Before6_8 {
+                assert_eq!(proc.mnt_id, table);
+            }
+            let parent = File::open(inside.parent().unwrap()).unwrap();
+            let held = File::open(inside).unwrap();
+            let read = [
+                ("at its path", provider.mount_info(inside, 0)),
+                (
+                    "at its name",
+                    mounts::mount_info_at(parent.as_fd(), &NameRef::from("fdinfo")),
+                ),
+                ("through a descriptor", mounts::volume_of_fd(held.as_fd())),
+                ("entered", provider.volume(inside)),
+            ];
+            for (how, volume) in read {
+                let volume = volume.unwrap();
+                assert_eq!(
+                    (
+                        volume.mount_point.as_path(),
+                        volume.fs_type.as_str(),
+                        volume.class
+                    ),
+                    (Path::new("/proc"), "proc", VolumeClass::Kernel),
+                    "{kernel:?}, {how}"
+                );
+                assert_eq!(volume.mnt_id, table, "{kernel:?}, {how}");
+            }
+        }
     }
 
     /// The Linux provider, every `statx` of it answering as `kernel` does
@@ -685,8 +699,8 @@ mod tests {
     }
 
     /// An entry as every kernel from the floor reads it: without its mount
-    /// id, whose kind is the band's, and the ids the walk numbers its
-    /// directories by.
+    /// id, whose kind is the band's (the unique one from 6.8), and the ids
+    /// the walk numbers its directories by.
     fn alike(entry: &Entry) -> Entry {
         Entry {
             parent: DirId::ROOT,
@@ -703,7 +717,7 @@ mod tests {
         // Linux provider answering as each band does, from a shell's held
         // root and without one, following links and not: the same entries,
         // each on the one mount, the one volume row; before 6.8 by the id the
-        // mount table lists, which 5.4 to 5.7 find there by path.
+        // mount table lists.
         let env = TestEnv::new();
         let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
         fs::create_dir_all(root.join("a/b/c")).unwrap();
@@ -755,7 +769,7 @@ mod tests {
                     let ids: BTreeSet<u64> = seen.entries.values().map(|e| e.mnt_id).collect();
                     assert_eq!(ids.len(), 1, "{case}: {ids:?}");
                     assert!(!ids.contains(&0), "{case}");
-                    if matches!(kernel, Kernel::Before6_8 | Kernel::Before5_8) {
+                    if *kernel == Kernel::Before6_8 {
                         assert_eq!(ids, BTreeSet::from([table]), "{case}");
                     }
                 }

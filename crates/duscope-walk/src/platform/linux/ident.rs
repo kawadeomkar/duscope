@@ -235,9 +235,9 @@ mod tests {
         );
         for (what, file) in [("own", &own), ("/proc", &proc)] {
             let fd = file.as_fd();
-            // As the running kernel answers: the mark of a mount's root and
-            // the id the table lists from 5.8, which is the one a listing
-            // reads to 6.7 and the unique one from 6.8.
+            // As the running kernel answers: the mark of a mount's root, and
+            // the id the table lists, which is the one a listing reads to
+            // 6.7, and the unique one from 6.8.
             let (root, id) = mount_of(fd).unwrap();
             let listed = table_mount_id(fd).unwrap();
             for kernel in Kernel::ALL {
@@ -245,57 +245,51 @@ mod tests {
                 let want = match kernel {
                     Kernel::Running | Kernel::Before6_10 => ((root, id), listed),
                     Kernel::Before6_8 => ((root, listed), listed),
-                    Kernel::Before5_8 => ((None, None), None),
                 };
                 let got = (mount_of(fd).unwrap(), table_mount_id(fd).unwrap());
                 assert_eq!(got, want, "{what}, {kernel:?}");
             }
-            // Where the kernel marks roots, /proc is one and the test's
-            // directory is not.
-            if let Some(root) = root {
-                assert_eq!(root, what == "/proc", "{what}");
-            }
+            // /proc is a mount's root and the test's directory is not, each
+            // on a mount the table lists.
+            assert_eq!(root, Some(what == "/proc"), "{what}");
+            assert!(id.is_some() && listed.is_some(), "{what}");
         }
     }
 
     #[test]
-    fn p5_test_06_before_linux_5_8_a_mounts_options_are_kept_for_the_scan() {
-        // An overlay's or a CIFS mount's directory, read as Linux 5.4 to 5.7
-        // answers: its mount has no id, so the answer of its options is kept
-        // for the scan and read again by the next, and the options are found
-        // by the descriptor's path in the mount table.
+    fn p5_test_06_each_kernel_band_keeps_a_mounts_options_by_its_id() {
+        // An overlay's or a CIFS mount's directory: the answer of its
+        // options is kept by its mount's id, to 6.7 the one the table lists,
+        // from 6.8 the one no other mount is given, so the next scan has it
+        // without reading the table again; the options are the table's line
+        // of that mount.
         let env = TestEnv::new();
         let dir = File::open(env.tmp_dir()).unwrap();
         let fd = dir.as_fd();
         let options = mounts::options_of_fd(fd).unwrap();
         let (_, id) = mount_of(fd).unwrap();
         let listed = table_mount_id(fd).unwrap();
-        {
-            let _band = answer_as(Kernel::Before5_8);
-            assert_eq!(mounts::options_of_fd(fd).unwrap(), options);
+        for (kernel, id) in [
+            (Kernel::Running, id),
+            (Kernel::Before6_10, id),
+            (Kernel::Before6_8, listed),
+        ] {
+            let _band = answer_as(kernel);
+            assert_eq!(mounts::options_of_fd(fd).unwrap(), options, "{kernel:?}");
             let first = options_key(fd, magic::OVERLAY).unwrap();
-            assert!(matches!(first.1, MountKey::Scan(_)), "{first:?}");
+            assert_eq!(first.1, MountKey::Id(id.unwrap()), "{kernel:?}");
             new_scan();
-            let next = options_key(fd, magic::OVERLAY).unwrap();
-            assert!(matches!(next.1, MountKey::Scan(_)), "{next:?}");
-            assert_ne!(next, first);
+            assert_eq!(
+                options_key(fd, magic::OVERLAY).unwrap(),
+                first,
+                "{kernel:?}"
+            );
             for magic in [magic::OVERLAY, magic::CIFS] {
                 assert_eq!(
                     unstable_mount(fd, magic),
                     unstable_by_options(magic, &options),
-                    "{magic:#x}"
+                    "{kernel:?}, {magic:#x}"
                 );
-            }
-        }
-        // From 5.8 by the mount's id: to 6.7 the one the table lists, from
-        // 6.8 the one no other mount is given; by the scan on a kernel that
-        // gives none.
-        for (kernel, id) in [(Kernel::Before6_8, listed), (Kernel::Running, id)] {
-            let _band = answer_as(kernel);
-            let (_, mount, _) = options_key(fd, magic::OVERLAY).unwrap();
-            match id {
-                Some(id) => assert_eq!(mount, MountKey::Id(id), "{kernel:?}"),
-                None => assert!(matches!(mount, MountKey::Scan(_)), "{kernel:?}"),
             }
         }
     }

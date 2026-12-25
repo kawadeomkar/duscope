@@ -401,34 +401,44 @@ matches no pattern of this syntax.
 
 ## Filesystems
 
-### Linux 5.4 and later
+### Linux 5.10 and later
 
-duscope runs on Linux 5.4 and later; it checks no version. Linux 5.4 to 5.7
-have `statx`, but not the two answers it gives from 5.8 that a scan reads
-mounts by: each entry's mount id, and the mark on a mount's root. There a
-scan finds each folder's mount in the mount table (`/proc/self/mountinfo`)
-by the folder's path, the longest mount point that path starts with. It
-reads the table as it starts, and again wherever that mount's device is not
-the folder's own, so a filesystem mounted during the scan below a folder it
-has not listed yet is still met as a mount: left out under `-x`, entered or
-not by its class, with its row in `scan.volumes`. A bind mount of a folder
-of the same filesystem, made during the scan, has the device of the mount
-around it, and is read as part of that mount; from 5.8 its mount id tells
-it apart. A folder whose device the table never gives (a btrfs subvolume
-that is only a folder) has the table read once more for it, once for each
-such device under each mount. What else those kernels lack is said where it
-matters: [Automount points (Linux)](#automount-points-linux), [Filesystems
-whose inode numbers are not stable](#filesystems-whose-inode-numbers-are-not-stable)
-and [What a tool reads of the tree, it reads through
+duscope supports Linux 5.10 and later; it checks no version. A scan reads
+mounts by two answers `statx` gives from 5.8, each entry's mount id and the
+mark on a mount's root, and finds each folder's mount in the mount table
+(`/proc/self/mountinfo`) by that id.
+
+Linux 5.4 to 5.9 are not supported. duscope runs there and keeps its code
+for kernels before 5.8, where a scan finds each folder's mount by the
+folder's path in the table, the longest mount point that path starts with,
+but no release is tested on them, and before 5.8 some answers are known to
+be wrong:
+
+- A filesystem mounted below the scan's root is still left out under `-x`,
+  or entered or not by its class, with its row in `scan.volumes`, but the
+  index does not record it as a mount: `summary` gives the volumes below the
+  root 0 bytes and counts their bytes in the volume around them, and an
+  incremental rescan after a filesystem is mounted or unmounted below the
+  root can hold other totals than a fresh scan.
+- Under `--follow-symlinks`, a link to a folder inside a mount, not to the
+  mount's root, is not classed by that mount: a kernel filesystem such as
+  `/proc` is entered, and a network one without `--include-network`.
+- A bind mount of a folder of the same filesystem, made during the scan, has
+  the device of the mount around it, and is read as part of that mount.
+
+What else those kernels lack is said where it matters: [Automount points
+(Linux)](#automount-points-linux), [Filesystems whose inode numbers are not
+stable](#filesystems-whose-inode-numbers-are-not-stable) and [What a tool
+reads of the tree, it reads through
 descriptors](#what-a-tool-reads-of-the-tree-it-reads-through-descriptors).
 
 What runs on which kernel: CI runs every change's tests on a newer kernel,
 where the Linux provider's tests also read trees with `statx` answering as
-Linux 5.4 to 5.7, 5.8 to 6.7 and 6.8 to 6.9 do, and with `openat2` refused,
-the way it takes before 5.6. Before each release the tests, built for musl
-as the release binaries are, run on Linux 5.4 itself: the scanner's as a
-user, and those that mount filesystems as root ([the release
-checklist](RELEASING.md#release-checklist), step 3).
+Linux 5.10 to 6.7 and 6.8 to 6.9 do, and with `openat2` refused, as a
+seccomp filter older than the call refuses it. Before each release the
+tests, built for musl as the release binaries are, run on Linux 5.10 itself:
+the scanner's as a user, and those that mount filesystems as root ([the
+release checklist](RELEASING.md#release-checklist), step 3).
 
 ### Automount points (Linux)
 
