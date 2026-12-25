@@ -7,9 +7,8 @@ use std::convert::Infallible;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use duscope_core::CoreError;
@@ -1364,89 +1363,62 @@ fn walk_failure(root: &Path, error: WalkError) -> Failure {
 }
 
 /// Ctrl-C while a tree is read: a scan's walk, or the file `import` reads.
-/// While armed, SIGINT sets `flag`, the walk's cancellation flag, and a
-/// watcher thread reports it and ends the process with exit 130 at once.
-/// Nothing is written until the tree is read, so there is nothing to finish
-/// first; waiting for the walk to wind down took over 200 ms on machines
-/// whose timers overshoot, and an import's read of a pipe or a terminal,
-/// which the kernel restarts after the handler (`SA_RESTART`), may never
-/// end. The watcher blocks until SIGINT or the stand-down, without polling.
-/// Dropping the guard once the tree is read ends the watcher; the two share
-/// a lock, so a Ctrl-C while the output is written lets it finish rather
-/// than cut it off from another thread. The handler stays: a later Ctrl-C
-/// still sets the flag, which the index write reads ([`write_index`]),
-/// stopping it and removing its temporary file before the process exits
-/// 130; an output waiting on a full pipe goes on waiting, since the kernel
-/// restarts its write after the handler, and the save stops once the pipe
-/// drains. Where SIGINT was inherited ignored (a background job), nothing is
-/// installed; where the watcher cannot be started, SIGINT gets back the
-/// action the handler replaced. Either way Ctrl-C keeps its usual effect.
+/// While armed, SIGINT sets `flag`, the walk's cancellation flag, and the
+/// process's Ctrl-C watcher reports it and ends the process with exit 130
+/// at once ([`interrupted`]). Nothing is written until the tree is read, so
+/// there is nothing to finish first; waiting for the walk to wind down took
+/// over 200 ms on machines whose timers overshoot, and an import's read of
+/// a pipe or a terminal, which the kernel restarts after the handler
+/// (`SA_RESTART`), may never end. The watcher is one thread for the
+/// process, started by the first scan armed, which blocks until a Ctrl-C
+/// without polling and takes it to the scans armed when it came: a second
+/// scan in one process (a rescan that falls back to a full scan, the
+/// viewer's `r`) neither waits on the first one's watcher nor leaves a
+/// thread behind, and a Ctrl-C reaches the scan armed now, never one that
+/// stood down. Dropping the guard once the tree is read stands the scan
+/// down; it waits for an exit begun, so a Ctrl-C while the output is
+/// written lets it finish rather than cut it off from another thread. A
+/// later Ctrl-C, while no other scan is armed, still sets the flag, which
+/// the index write reads ([`write_index`]), stopping it and removing its
+/// temporary file before the process exits 130; an output waiting on a
+/// full pipe goes on waiting, since the kernel restarts its write after the
+/// handler, and the save stops once the pipe drains. Where SIGINT was
+/// inherited ignored (a background job), nothing is installed; where the
+/// watcher cannot be started, SIGINT gets back the action the handler
+/// replaced. Either way Ctrl-C keeps its usual effect.
 pub(super) struct Interrupts {
     pub(super) flag: Arc<AtomicBool>,
-    /// Set once the tree is read, under the lock the watcher exits under.
-    over: Arc<Mutex<bool>>,
-    armed: bool,
+    /// The scan's Ctrl-C, while armed; dropping it stands the scan down.
+    #[cfg_attr(not(test), allow(dead_code))] // held for its drop
+    watch: Option<duscope_walk::InterruptWatch>,
 }
 
 impl Interrupts {
     /// The walk's flag, `flag`, which Ctrl-C does not set.
     pub(super) fn unarmed(flag: Arc<AtomicBool>) -> Interrupts {
-        Interrupts {
-            flag,
-            over: Arc::default(),
-            armed: false,
-        }
+        Interrupts { flag, watch: None }
     }
 
     pub(super) fn arm() -> Interrupts {
         let flag = Arc::new(AtomicBool::new(false));
-        let over = Arc::new(Mutex::new(false));
-        let armed = matches!(duscope_walk::cancel_on_interrupt(&flag), Ok(true));
-        if armed {
-            let walk_over = Arc::clone(&over);
-            let watcher = thread::Builder::new()
-                .name("interrupt".to_owned())
-                .spawn(move || {
-                    if duscope_walk::wait_for_interrupt() {
-                        // Held until the exit, so the walk cannot end and its
-                        // result start between this check and the exit.
-                        let over = walk_over.lock().unwrap_or_else(PoisonError::into_inner);
-                        if !*over {
-                            report_interrupt();
-                            std::process::exit(i32::from(Exit::Interrupted.code()));
-                        }
-                    }
-                });
-            if watcher.is_err() {
-                // No thread would end the process, and a read of a pipe or
-                // a terminal, which the kernel restarts after the handler,
-                // might never end: SIGINT gets its earlier action back, one
-                // sigaction(2) returned and so does not refuse.
-                let _ = duscope_walk::restore_interrupt();
-                return Interrupts {
-                    flag,
-                    over,
-                    armed: false,
-                };
-            }
-        }
-        Interrupts { flag, over, armed }
+        let watch = duscope_walk::watch_interrupt(&flag, interrupted)
+            .ok()
+            .flatten();
+        Interrupts { flag, watch }
     }
 
     /// Whether Ctrl-C is armed for the scan.
     #[cfg(test)]
     pub(super) fn is_armed(&self) -> bool {
-        self.armed
+        self.watch.is_some()
     }
 }
 
-impl Drop for Interrupts {
-    fn drop(&mut self) {
-        if self.armed {
-            *self.over.lock().unwrap_or_else(PoisonError::into_inner) = true;
-            duscope_walk::stand_down_interrupt();
-        }
-    }
+/// A Ctrl-C while a tree is read: reported, and the process ends with exit
+/// 130 at once.
+fn interrupted() {
+    report_interrupt();
+    std::process::exit(i32::from(Exit::Interrupted.code()));
 }
 
 /// Reports Ctrl-C: one line on stderr, once, whatever the format.
@@ -2322,7 +2294,10 @@ pub(super) mod tests {
     /// (SIGINT inherited ignored, as by a background job) proves nothing.
     fn armed() -> super::Interrupts {
         let armed = super::Interrupts::arm();
-        assert!(armed.is_armed(), "SIGINT is ignored here: the test proves nothing");
+        assert!(
+            armed.is_armed(),
+            "SIGINT is ignored here: the test proves nothing"
+        );
         armed
     }
 
