@@ -1019,6 +1019,14 @@ A tree is anyone's: its names, links and sizes are input, as are the files of ot
   process's descriptors, as root may, so that a file any user's process holds open for
   writing is read again.
 
+  When macOS's privacy protections refuse a scan the folders they guard, the
+  `full_disk_access_missing` warning names the app the grant belongs to. To find it, duscope
+  asks libproc for its parent process's executable path (`proc_pidpath`), then for each
+  ancestor's in turn (its parent's id by `PROC_PIDT_SHORTBSDINFO`, at most 64 levels up), until
+  one runs from an app bundle. These questions go to another user's process too where one is on
+  the way (`login`, between a terminal and its shell, is root's), and need no privilege. Of the
+  answers, a parent's id and an executable's path, only the app's name is kept, in the warning.
+
   `explain`, and so the `duscope_explain` tool, is not the scanner: for its git facts it reads
   what git reads (`.git` and what it names, `.gitignore`, `info/exclude`, the configuration and
   the file its `core.excludesFile` names, and the repository's index). It parses them and runs
