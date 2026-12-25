@@ -25,6 +25,7 @@ use duscope_core::envelope::{
     ByTypeEntry, CacheEntry, CheckedEntry, CleanEnvelope, DiffEntry, DiffEnvelope, DiffTotals,
     Envelope, ErrorEnvelope, Listing, ObjectEnvelope, ProjectEntry, PrunedEntry, SavedScanEntry,
     ScanErrorEntry, SqlQueryBlock, SqlResult, SqlValue, StaleEntry, TopEntry, TreeEntry, Warning,
+    json,
 };
 use serde::Serialize;
 
@@ -709,7 +710,7 @@ impl Output {
                 &envelope.warnings,
                 envelope.scan.as_ref().and_then(|scan| scan.id.as_deref()),
                 envelope.query.command,
-                |out| serde_json::to_writer(out, envelope).map_err(std::io::Error::from),
+                |out| json::to_writer(out, envelope).map_err(std::io::Error::from),
             ),
             Format::Json | Format::Ndjson => self.sink(|out| format::json(out, envelope)),
             Format::Plain => self.sink(|out| {
@@ -757,7 +758,7 @@ impl Output {
                 &envelope.warnings,
                 envelope.scan.as_ref().and_then(|scan| scan.id.as_deref()),
                 "clean",
-                |out| serde_json::to_writer(out, envelope).map_err(std::io::Error::from),
+                |out| json::to_writer(out, envelope).map_err(std::io::Error::from),
             ),
             Format::Json | Format::Ndjson => self.sink(|out| format::json(out, envelope)),
             Format::Plain => self.sink(|out| {
@@ -1200,7 +1201,7 @@ impl Output {
         verb: &str,
     ) -> Result<(), Failure> {
         self.spillable(ok, rows, warnings, scan, verb, |out| {
-            serde_json::to_writer(out, value).map_err(std::io::Error::from)
+            json::to_writer(out, value).map_err(std::io::Error::from)
         })
     }
 
@@ -1362,7 +1363,7 @@ fn under(out: &mut dyn Write, table: &str, footer: &str) -> std::io::Result<()> 
 /// The error envelope of `failure` as `--json` writes it, without the
 /// newline.
 pub fn error_json(failure: &Failure) -> String {
-    serde_json::to_string(&format::error_envelope(failure)).unwrap_or_default()
+    json::to_string(&format::error_envelope(failure)).unwrap_or_default()
 }
 
 /// Warnings for people, on stderr.

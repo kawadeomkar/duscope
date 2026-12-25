@@ -107,9 +107,10 @@ pub fn decide(
     })
 }
 
-/// One JSON value, compact, and a newline.
+/// One JSON value, compact (DEL and C1 as `\u` escapes, as every writer of
+/// JSON writes them: [`duscope_core::envelope::json`]), and a newline.
 pub fn json(out: &mut dyn Write, value: &impl Serialize) -> io::Result<()> {
-    serde_json::to_writer(&mut *out, value).map_err(io::Error::from)?;
+    duscope_core::envelope::json::to_writer(&mut *out, value).map_err(io::Error::from)?;
     out.write_all(b"\n")
 }
 
@@ -290,7 +291,9 @@ mod tests {
     use std::ffi::OsString;
     use std::io;
 
-    use super::{EnvVars, Format, decide, error_envelope, plain, quiet_on_broken_pipe, record};
+    use super::{
+        EnvVars, Format, decide, error_envelope, json, plain, quiet_on_broken_pipe, record,
+    };
     use crate::verbs::{Exit, Failure};
 
     fn env(vars: &[(&str, &str)]) -> EnvVars {
@@ -464,5 +467,25 @@ mod tests {
                 "{field:?}"
             );
         }
+    }
+
+    #[test]
+    fn p5_core_29_a_json_line_and_the_error_envelope_write_del_and_c1_as_u_escapes() {
+        // DEL and C1 at a string's ends and beside the characters JSON
+        // escapes itself, in a key and a value.
+        let value = serde_json::json!({"\u{9b}k": "\u{7f}\"\u{80}\n\u{9f}\\\u{7f}"});
+        let mut out = Vec::new();
+        json(&mut out, &value).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "{\"\\u009bk\":\"\\u007f\\\"\\u0080\\n\\u009f\\\\\\u007f\"}\n"
+        );
+        // The error envelope an MCP tool's refusal carries, as written.
+        let failure = Failure::new(Exit::Usage, "usage", "a\u{9b}2J\u{7f}b");
+        let written = crate::out::error_json(&failure);
+        assert!(
+            written.contains("\"message\":\"a\\u009b2J\\u007fb\""),
+            "{written}"
+        );
     }
 }

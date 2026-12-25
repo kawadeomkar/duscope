@@ -268,3 +268,70 @@ fn p5_sec_14_any_other_value_reads_as_serde_json_s_value_reads_it() {
         );
     }
 }
+
+/// Whether `line` holds DEL or a C1 character as it is.
+fn holds_del_or_c1(line: &[u8]) -> bool {
+    line.contains(&0x7f)
+        || line
+            .windows(2)
+            .any(|w| w[0] == 0xc2 && (0x80..=0x9f).contains(&w[1]))
+}
+
+/// P5-CORE-29: every line the server writes, a result (a value, or JSON
+/// already written, as a tool's envelope is), an error and a notification,
+/// carries DEL and C1 as `\u` escapes, and reads back as what was sent:
+/// the id a client chose included.
+#[test]
+fn p5_core_29_every_line_writes_del_and_c1_as_u_escapes() {
+    let name = "a\u{7f}\"\u{9b}2J\n\u{80}\u{9f}";
+    let id = Id::String("r\u{85}".to_owned());
+    let value = json!({"name": name, "n\u{9b}": [name]});
+    let raw = serde_json::value::to_raw_value(&value).unwrap();
+    assert!(holds_del_or_c1(raw.get().as_bytes()));
+    let lines = [
+        result_line(&id, &value).unwrap(),
+        result_line(&id, &*raw).unwrap(),
+        result_line(
+            &id,
+            &std::collections::BTreeMap::from([("structuredContent", &*raw)]),
+        )
+        .unwrap(),
+        error_line(
+            Some(&id),
+            &RpcError::internal(name).with_data(value.clone()),
+        )
+        .unwrap(),
+        notification_line("notifications/message", Some(&value)).unwrap(),
+    ];
+    for line in &lines {
+        let text = String::from_utf8_lossy(line);
+        assert!(!holds_del_or_c1(line), "{text}");
+        assert!(
+            text.contains("\\u007f") && text.contains("\\u009b"),
+            "{text}"
+        );
+        // One line: its only newline its end.
+        assert_eq!(
+            line.iter().position(|&b| b == b'\n'),
+            Some(line.len() - 1),
+            "{text}"
+        );
+        let back: Value = serde_json::from_slice(line).unwrap();
+        if back.get("id").is_some() {
+            assert_eq!(back["id"], "r\u{85}", "{text}");
+        }
+    }
+    let back = |at: usize| serde_json::from_slice::<Value>(&lines[at]).unwrap();
+    assert_eq!(back(0)["result"], value);
+    assert_eq!(back(1)["result"], value);
+    assert_eq!(back(2)["result"]["structuredContent"], value);
+    assert_eq!(
+        back(3)["error"]["message"],
+        format!("internal error: {name}")
+    );
+    assert_eq!(back(3)["error"]["data"], value);
+    assert_eq!(back(4)["params"], value);
+    // Written as it is but for the escapes: the raw value's line is the
+    // value's.
+    assert_eq!(lines[0], lines[1]);
+}
