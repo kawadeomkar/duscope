@@ -892,7 +892,9 @@ jobs:
     # JSON summary and the HTML report kept as an artifact, the totals in the
     # job's summary. A test that fails here fails the job, and the report is
     # kept all the same. The artifact's name leaves it out of publish's
-    # bench-* download.
+    # bench-* download. Cargo's target directory lies outside the checkout
+    # here, as a contributor's CARGO_TARGET_DIR may put it, so that the
+    # tests are seen to hold wherever it lies; ci.yml's jobs keep it in.
     name: coverage (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -935,6 +937,10 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: brew install bash fish
+      - name: Put cargo's target directory outside the checkout
+        # For the steps after this one: cargo llvm-cov builds in its
+        # llvm-cov-target directory below it, and its report reads it there.
+        run: echo "CARGO_TARGET_DIR=$RUNNER_TEMP/target" >> "$GITHUB_ENV"
       - name: The workspace's tests under cargo llvm-cov
         id: tests
         run: cargo llvm-cov --workspace --locked --no-report --no-fail-fast

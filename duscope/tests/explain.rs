@@ -26,8 +26,8 @@ fn ok(out: &Output) -> serde_json::Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
-/// The checkout, the repository the fixture tree lies in (under `target/`,
-/// which it ignores).
+/// The checkout, the repository the fixture tree lies in when cargo's
+/// target directory is `target/` (which it ignores).
 fn checkout() -> PathBuf {
     fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("..")).unwrap()
 }
@@ -48,6 +48,66 @@ fn normalize(text: &str, root: &Path, id: &str) -> String {
     }
     for key in ["uid", "gid"] {
         replace_values(&mut text, &format!("\"{key}\":"), ',', "<id>");
+    }
+    text
+}
+
+/// The end of the JSON string that opens at `start` in `text` (the byte
+/// after its closing quote).
+fn string_end(text: &str, start: usize) -> usize {
+    let mut escaped = false;
+    for (i, c) in text[start + 1..].char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => return start + 1 + i + 1,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// `text` without the facts of the repository that holds the fixture tree:
+/// the checkout's where cargo's target directory lies in it, another's or
+/// none where it lies elsewhere. `git` reads `"<enclosing repository>"`,
+/// and its evidence line is left out. For the cases that are not about git;
+/// the ignored and precious cases read the fixture's own repository.
+fn without_enclosing_git(text: &str) -> String {
+    let mut text = text.to_owned();
+    let key = "\"git\":";
+    if let Some(at) = text.find(key) {
+        let start = at + key.len();
+        let end = if text[start..].starts_with("null") {
+            start + "null".len()
+        } else {
+            let mut end = start;
+            let mut at = start;
+            while let Some(c) = text[at..].chars().next() {
+                match c {
+                    '"' => at = string_end(&text, at),
+                    '}' => {
+                        end = at + 1;
+                        break;
+                    }
+                    _ => at += c.len_utf8(),
+                }
+            }
+            end
+        };
+        text.replace_range(start..end, "\"<enclosing repository>\"");
+    }
+    for opening in [",\"git: ", "[\"git: "] {
+        while let Some(at) = text.find(opening) {
+            let start = at + 1;
+            let end = string_end(&text, start);
+            if opening.starts_with(',') {
+                text.replace_range(at..end, "");
+            } else if text[end..].starts_with(',') {
+                text.replace_range(start..=end, "");
+            } else {
+                text.replace_range(start..end, "");
+            }
+        }
     }
     text
 }
@@ -91,11 +151,18 @@ fn p2_qry_04_goldens_for_each_kind_of_fact() {
         ),
         ("unknown", loose.clone()),
     ];
+    // The cases about links, clones and node_modules show no git facts:
+    // theirs are those of the repository the target directory lies in.
+    let about_git = ["ignored", "precious", "unknown"];
     for (name, path) in &cases {
         let out = run(&env, &["explain", path.to_str().unwrap(), "--json"]);
         ok(&out);
         let text = String::from_utf8(out.stdout).unwrap();
-        let text = normalize(&text, &root, &id).replace(env.tmp_dir().to_str().unwrap(), "<tmp>");
+        let mut text =
+            normalize(&text, &root, &id).replace(env.tmp_dir().to_str().unwrap(), "<tmp>");
+        if !about_git.contains(name) {
+            text = without_enclosing_git(&text);
+        }
         golden(&format!("explain_json_{name}@{os}.snap"), &text);
     }
     // The facts the goldens show, said plainly.
