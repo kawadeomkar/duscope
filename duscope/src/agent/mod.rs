@@ -75,7 +75,7 @@ pub fn run(args: &AgentArgs, output: &Output) -> Result<(), Failure> {
     let written = write_skill(&base, args.force)?;
     if output.is_json() {
         return output.sink(|out| {
-            serde_json::to_writer(&mut *out, &Written::of(&written))
+            duscope_core::envelope::json::to_writer(&mut *out, &Written::of(&written))
                 .map_err(io::Error::from)
                 .and_then(|()| out.write_all(b"\n"))
         });
