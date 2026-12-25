@@ -1,6 +1,7 @@
 ### Changed
 
-- `agent`, `man` and `completions`, which print text of their own, refuse `--json`, `--plain`, `--format`, `-o`, `--max-chars`, `--fields`, `--detail`, `--header` and `-0` with a usage error (exit 2), where they ignored them; under `--json` the error is an envelope. `mcp` refuses the same flags but `--max-chars`, which caps its results. Each verb's help and the manual page say so.
+- `agent`, `man` and `completions`, which print text of their own, refuse `--json`, `--plain`, `--format`, `-o`, `--max-chars`, `--fields`, `--detail`, `--header` and `-0` with a usage error (exit 2), where they ignored them; under `--json` the error is an envelope. `mcp` refuses the same flags but `--max-chars`, which caps its results, with the error on stderr, since its stdout is the protocol. Each verb's help and the manual page say so.
+- `agent --skill --json` (and `--format json`) answers with an envelope: `written`, the paths of the files the skill was written to, beside the shared fields `ok`, `schema_version`, `tool`, `warnings` and `next`, where it printed a path a line as without `--json`. `schemas/README.md` describes it, and the object `--fields help --json` prints; neither has a schema file.
 - `--fields` and `--detail` are refused with a usage error by the verbs that list no rows (`explain PATH`, `summary`, `schema`, `clean`, `query`, `export`, `render`, `view`), where those ignored them, `--fields help` included.
 - `--cursor` is a flag of `top`, `stale` and `caches`, the verbs that page, alone: the help of the others no longer lists it, and given to one of them it still fails with `invalid_cursor`, which now names the verbs that page.
 - `--fields help --json` adds `tool`, `warnings` and `next` to its object, as every envelope has them.
@@ -9,7 +10,7 @@
 - The manual page lists each flag under the verbs that take it: the scan flags once, naming the verbs that take them, and each verb's own flags under that verb, where `duscope scan`'s own flags (the treemap's, `--save`, `--reuse`) appeared among the output options every verb takes. The output options say which verbs refuse them, and the page ends with the address of this release's documents.
 - The next page's hint is the command as it was parsed, with the path in its place: it never keeps `-o` however it was spelled (`-qo FILE`, `-oFILE`, `--output=FILE`), and a flag's value that equals the path stays that value.
 - A command duscope suggests (a hint, the treemap's `next` line, `clean`'s commands) quotes a single quote in a path as `'"'"'`, where it wrote `'\''`, so that it holds a backslash only where the path does and pastes as shown wherever a display escapes backslashes.
-- `export` writes none of its formats to a terminal, where it refused only `--format gpscan` on a terminal's stdout: with stdout a terminal, or an `-o` file that opens one (`-o /dev/tty`), every format fails with a usage error (exit 2) whose hint names `-o FILE` and a pipe, and writes nothing. A file or a pipe still gets the data byte for byte, nothing in it escaped. `export`'s help says so.
+- `export` writes none of its formats to a terminal, where it refused only `--format gpscan` on a terminal's stdout: with stdout a terminal, or an `-o` file that opens one (`-o /dev/tty`), every format fails with a usage error (exit 2) whose hint names `-o FILE` and a pipe, before any scan, and writes none of the export (under `--format ndjson` the failure is the error envelope, as every failure in that format is). A file or a pipe still gets the data byte for byte, nothing in it escaped. `export`'s help says so.
 - The message of `--no-scan` without a saved scan with this command's scan options says so, and its hint names `duscope scans` to list the path's saved scans.
 
 ### Deprecated
@@ -20,4 +21,5 @@
 ### Security
 
 - A verb that scans with no saved scan to keep (`--no-save`, or no index directory) puts its index in a directory named `duscope-<verb>-` and 16 hex digits from the system's random source, where the name was the process id and a count, which another user of a shared temporary directory could make first and so make the verb fail.
+- A usage error clap writes (an unknown flag, a value it refuses) shows the argument it repeats with a backslash as `\\`, and a control, bidirectional formatting, zero-width or line-separator character as `\x` and its code point, where it escaped control characters alone, so that `--bo\x1bgus` typed and `--bo` ESC `gus` no longer look the same.
 - A saved scan's options are compared, and its `one_file_system` read, as the file spells them, so an index whose options hold `serde_json`'s private raw-value key no longer reads as another scan's options.

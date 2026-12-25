@@ -68,6 +68,21 @@ The schemas list the values of the enumerated fields, from `WARNING_CODES`,
 
 A field only one platform fills is marked `x-platforms`.
 
+## Answers without a file
+
+Two answers to `--json` are not a verb's envelope and have no file here: they
+hold no scan and no query, only the envelope's shared fields (`ok`,
+`schema_version`, `tool`, and `warnings` and `next`, both empty) and one or two
+of their own. A failure of either is the error envelope (`error.schema.json`).
+
+- `duscope VERB --fields help --json`: `command`, the verb (a string), and
+  `fields`, the names `--fields` takes for that verb's rows (an array of
+  strings).
+- `duscope agent --skill --json` (from 0.5): `written`, the paths of the files
+  the skill was written to (an array of strings: under the working directory,
+  or `--dir` as given, in the order they were written; a path that is not UTF-8
+  as `to_string_lossy` gives it).
+
 ## Checks
 
 - `duscope/tests/schemas.rs` applies the rules above to every file.

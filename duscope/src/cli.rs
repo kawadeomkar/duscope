@@ -193,14 +193,16 @@ pub enum Verb {
     /// Serve the saved scans to an MCP client over stdin and stdout
     #[command(
         after_help = "The log goes to stderr: warnings by default, -q errors alone,\n\
-                      -v what the server does, --debug every message"
+                      -v what the server does, --debug every message.\n\
+                      It speaks MCP on stdin and stdout: --json, --plain, --format, -o,\n\
+                      --fields, --detail, --header and -0 are refused, the error on stderr"
     )]
     Mcp(McpArgs),
     /// Print the briefing an AI agent reads before it uses duscope
     #[command(after_help = concat!(
         "It prints text of its own, to stdout: --json, --plain, --format, -o,\n",
         "--max-chars, --fields, --detail, --header and -0 are refused, but --json\n",
-        "with --skill, which writes its errors as JSON envelopes"
+        "with --skill, whose answer (the files written) and errors are then envelopes"
     ))]
     Agent(AgentArgs),
     /// Print the manual page, in roff, to stdout

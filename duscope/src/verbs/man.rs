@@ -43,7 +43,8 @@ const OUTPUT_LEAD: &str = "Every verb takes these, before or after its name; but
                            completions and mcp, which write text of their own, refuse \
                            --json, --plain, --format, -o, --fields, --detail, --header and -0, \
                            and all but mcp refuse --max-chars. agent --skill takes --json, \
-                           and writes its errors as JSON envelopes.";
+                           and then writes its answer (written, the files it wrote) and its \
+                           errors as JSON envelopes.";
 
 /// The hand-written sections, in order.
 const SECTIONS: [&str; 10] = [
