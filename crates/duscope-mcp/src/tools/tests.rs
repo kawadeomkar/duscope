@@ -29,7 +29,7 @@ const SCHEMA: &str = r#"{
     "path": { "type": "string", "description": "A path, with  two spaces and a \" quote" },
     "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
     "size": { "type": "string", "enum": ["allocated", "apparent"] },
-    "fields": { "type": "array", "items": { "type": "string", "pattern": "^[a-z_]+$" }, "maxLength": 3 },
+    "fields": { "type": "array", "items": { "type": "string", "pattern": "^[a-z_]+$" }, "maxItems": 3 },
     "detail": { "type": "boolean" }
   },
   "required": ["path"],
@@ -258,7 +258,7 @@ fn p3_mcp_03_tools_list_carries_names_annotations_schemas_and_the_size_cap() {
         r#"[{"name":"a_tool","description":"A fake tool.","inputSchema":"#,
         r#"{"type":"object","properties":{"path":{"type":"string","description":"A path, with  two spaces and a \" quote"},"#,
         r#""limit":{"type":"integer","minimum":1,"maximum":100},"size":{"type":"string","enum":["allocated","apparent"]},"#,
-        r#""fields":{"type":"array","items":{"type":"string","pattern":"^[a-z_]+$"},"maxLength":3},"detail":{"type":"boolean"}},"#,
+        r#""fields":{"type":"array","items":{"type":"string","pattern":"^[a-z_]+$"},"maxItems":3},"detail":{"type":"boolean"}},"#,
         r#""required":["path"],"additionalProperties":false},"#,
         r#""annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false},"#,
         r#""_meta":{"anthropic/maxResultSizeChars":1234}},"#,
