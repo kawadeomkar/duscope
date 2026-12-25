@@ -16,7 +16,8 @@ use crate::platform::posix::{self, unlink};
 use crate::{MountPoint, Normalization, VolumeClass, VolumeInfo, WalkOptions};
 
 /// The volume holding `path`. Free bytes are `f_bavail × f_bsize`, what an
-/// unprivileged user can still write.
+/// unprivileged user can still write; used ones `(f_blocks − f_bfree) ×
+/// f_bsize`, the same on APFS, which holds nothing back for root.
 pub(in crate::platform) fn of(path: &Path) -> io::Result<VolumeInfo> {
     let c_path = posix::c_path(path)?;
     let fs = ffi::statfs(&c_path)?;
@@ -184,11 +185,15 @@ fn spelled_below(
     listed
 }
 
-/// A volume record from its `statfs`, case sensitivity not read.
+/// A volume record from its `statfs`, case sensitivity not read: an APFS
+/// volume's space is its container's ([`container`]).
 fn describe(fs: &libc::statfs, dev: u64) -> VolumeInfo {
     let block = u64::from(fs.f_bsize);
     let fs_type = String::from_utf8_lossy(&c_chars(&fs.f_fstypename)).to_lowercase();
     let mount_point = PathBuf::from(OsStr::from_bytes(&c_chars(&fs.f_mntonname)));
+    let space = (fs_type == "apfs")
+        .then(|| container(&c_chars(&fs.f_mntfromname)))
+        .flatten();
     VolumeInfo {
         dev,
         mnt_id: dev,
@@ -205,9 +210,29 @@ fn describe(fs: &libc::statfs, dev: u64) -> VolumeInfo {
         fs_type,
         total_bytes: fs.f_blocks.saturating_mul(block),
         free_bytes: fs.f_bavail.saturating_mul(block),
+        used_bytes: Some(fs.f_blocks.saturating_sub(fs.f_bfree).saturating_mul(block)),
+        space,
         reason: None,
         fsevents: None,
     }
+}
+
+/// The APFS container an APFS volume mounted from `from` (`f_mntfromname`)
+/// is a volume of: the disk its device is a slice of, `disk3` for
+/// `/dev/disk3s5` and for the System volume's snapshot `/dev/disk3s1s1`
+/// (mounted as `name@/dev/disk3s1` too). The container's volumes report its
+/// size and free space, each read at its own moment. `None` for a source
+/// that names no slice of a disk.
+fn container(from: &[u8]) -> Option<String> {
+    let device = from.rsplit(|&b| b == b'@').next()?;
+    let name = device.strip_prefix(b"/dev/")?.strip_prefix(b"disk")?;
+    let digits = name.iter().take_while(|b| b.is_ascii_digit()).count();
+    let rest = &name[digits..];
+    let slice = rest.strip_prefix(b"s")?;
+    if digits == 0 || !slice.first().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(format!("disk{}", String::from_utf8_lossy(&name[..digits])))
 }
 
 /// The platform matrix's class of a macOS filesystem type.
@@ -406,7 +431,10 @@ fn app_name(path: &Path) -> Option<String> {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{app_name, full_disk_access_missing, host_app, nearest_under, reaches_by, refused};
+    use super::{
+        app_name, container, describe, full_disk_access_missing, host_app, nearest_under,
+        reaches_by, refused,
+    };
     use crate::WalkOptions;
 
     #[test]
@@ -551,6 +579,69 @@ mod tests {
                 .any(|m| m.path == Path::new("/") && m.dev == walked),
             "{walked}: {real:?}"
         );
+    }
+
+    #[test]
+    fn p5_walk_14_macos_an_apfs_volume_names_its_container() {
+        let named = |from: &[u8]| container(from);
+        for from in [
+            b"/dev/disk3s5".as_slice(),
+            b"/dev/disk3s1s1",
+            b"com.apple.os.update-0123ABCD@/dev/disk3s1",
+        ] {
+            assert_eq!(named(from).as_deref(), Some("disk3"), "{from:?}");
+        }
+        assert_eq!(named(b"/dev/disk12s2").as_deref(), Some("disk12"));
+        // Not a slice of a disk: a whole disk, a network share, devfs.
+        for from in [
+            b"/dev/disk3".as_slice(),
+            b"/dev/disks3",
+            b"/dev/disk3sx",
+            b"//user@server/share",
+            b"devfs",
+            b"map auto_home",
+            b"",
+        ] {
+            assert_eq!(named(from), None, "{from:?}");
+        }
+        // A statfs record: its used bytes count every block not free, its
+        // free ones what a user can write; an APFS volume names its
+        // container, a volume of another type none.
+        let record = |fs_type: &[u8], from: &[u8]| {
+            // SAFETY: statfs is plain integers and byte arrays, for which
+            // all zeroes is a valid value.
+            let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+            fs.f_bsize = 4096;
+            fs.f_blocks = 1_000;
+            fs.f_bfree = 400;
+            fs.f_bavail = 350;
+            for (to, from) in [
+                (&mut fs.f_fstypename[..], fs_type),
+                (&mut fs.f_mntfromname[..], from),
+            ] {
+                for (c, &b) in to.iter_mut().zip(from) {
+                    *c = b.cast_signed();
+                }
+            }
+            fs
+        };
+        let volume = describe(&record(b"apfs", b"/dev/disk3s5"), 7);
+        assert_eq!(
+            (volume.total_bytes, volume.free_bytes, volume.used_bytes),
+            (1_000 * 4096, 350 * 4096, Some(600 * 4096))
+        );
+        assert_eq!(volume.space.as_deref(), Some("disk3"));
+        assert_eq!(describe(&record(b"hfs", b"/dev/disk4s2"), 7).space, None);
+        // The system's own: / and its Data volume are one container's.
+        let data = Path::new(super::DATA_MOUNT);
+        if !data.is_dir() || super::firmlinks().is_empty() {
+            duscope_testkit::skip("this system has no Data volume");
+            return;
+        }
+        let (root, data) = (super::of(Path::new("/")).unwrap(), super::of(data).unwrap());
+        assert!(root.space.is_some(), "{root:?}");
+        assert_eq!(root.space, data.space);
+        assert_eq!(root.total_bytes, data.total_bytes);
     }
 
     #[test]

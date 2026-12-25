@@ -116,6 +116,7 @@ pub fn unaccounted(scanned: &Scanned) -> Option<u64> {
             fs_type: &v.fs_type,
             total: Some(v.total_bytes).filter(|&t| t > 0),
             free: Some(v.free_bytes).filter(|_| v.total_bytes > 0),
+            used: v.used_bytes.filter(|_| v.total_bytes > 0),
             entered: v.entered(),
             options: &v.options,
             found: shares
@@ -205,6 +206,7 @@ pub fn scan_block(
                 read_only: v.read_only,
                 total_bytes: v.total_bytes,
                 free_bytes: v.free_bytes,
+                used_bytes: v.used_bytes,
                 dev: v.dev,
                 options: v.options.clone(),
             })

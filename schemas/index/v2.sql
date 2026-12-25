@@ -33,7 +33,8 @@ CREATE TABLE scan_volumes (
     os_build          TEXT,
     total_bytes       INTEGER,
     free_bytes        INTEGER,
-    options           TEXT
+    options           TEXT,
+    used_bytes        INTEGER
 );
 
 -- Directories, with their own sizes and their subtree totals.

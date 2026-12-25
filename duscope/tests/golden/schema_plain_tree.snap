@@ -15,6 +15,7 @@ scan_volumes	os_build	TEXT	true	macos	1
 scan_volumes	total_bytes	INTEGER	true	macos,linux	1
 scan_volumes	free_bytes	INTEGER	true	macos,linux	1
 scan_volumes	options	TEXT	true	macos,linux	1
+scan_volumes	used_bytes	INTEGER	true	macos,linux	1
 dirs	id	INTEGER	false	macos,linux	5
 dirs	last_id	INTEGER	false	macos,linux	5
 dirs	files_end	INTEGER	false	macos,linux	5

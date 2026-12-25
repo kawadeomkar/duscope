@@ -93,6 +93,7 @@ fn saved(dirs: &[(&str, u64, u32)], volumes: &[(u64, bool)]) -> Saved {
             mark: entered.then(scan_mark),
             total_bytes: None,
             free_bytes: None,
+            used_bytes: None,
             options: Vec::new(),
         })
         .collect();
