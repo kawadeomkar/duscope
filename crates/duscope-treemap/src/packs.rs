@@ -328,7 +328,7 @@ impl Pack {
 
     /// Where a class colour is drawn like a role drawn as a border or fill:
     /// each clash as `role = class`, ` at 256 colours` after it where the
-    /// two differ but quantise to one index ([`alike`]). Empty for every
+    /// two differ but quantise to one index. Empty for every
     /// built-in pack; a theme file with a clash is refused.
     #[must_use]
     pub fn clashes(&self) -> Vec<String> {
@@ -353,7 +353,7 @@ impl Pack {
     /// Where a tile would be filled like the viewer's cursor (`accent`, which
     /// fills a tile under 2×2 cells) or the borders of its path (`link`):
     /// each class, `cycle` and `age` colour, and the tint every second
-    /// sibling takes of it, drawn alike with either ([`alike`]); each clash
+    /// sibling takes of it, drawn alike with either; each clash
     /// as `cycle colour 7 = accent`, the colour counted from 1 as a theme
     /// file lists it, `, tinted,` after it where it is the tint, and ` at
     /// 256 colours` where only the 256-colour index is one. Empty for every
