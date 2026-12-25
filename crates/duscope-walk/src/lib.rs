@@ -764,15 +764,17 @@ struct Deep {
 /// The table is cut into shards by key as [`LinkedDirs`] is, each behind
 /// its own lock.
 struct DeepDirs {
-    shards: Box<[Mutex<HashMap<DevIno, Holders>>]>,
+    shards: Box<[Mutex<DeepShard>]>,
 }
 
-/// The depths of the handles of one deep directory the walk holds.
-struct Holders {
-    /// One handle's.
-    first: u32,
-    /// The others', while the walk holds the directory more than once.
-    more: Vec<u32>,
+/// The deep directories of one shard of [`DeepDirs`], by the depths of
+/// their handles.
+#[derive(Default)]
+struct DeepShard {
+    /// One handle's depth for each directory held.
+    first: HashMap<DevIno, u32>,
+    /// The other handles' depths, for each directory held more than once.
+    more: HashMap<DevIno, Vec<u32>>,
 }
 
 impl DeepDirs {
@@ -786,7 +788,7 @@ impl DeepDirs {
     }
 
     /// The shard `ident` is kept in, locked.
-    fn shard(&self, ident: DevIno) -> std::sync::MutexGuard<'_, HashMap<DevIno, Holders>> {
+    fn shard(&self, ident: DevIno) -> std::sync::MutexGuard<'_, DeepShard> {
         let (dev, ino) = ident;
         // Fibonacci hashing of the inode number, whose low bits vary most.
         let mixed = (ino ^ dev.rotate_left(32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -798,14 +800,11 @@ impl DeepDirs {
 
     /// Holds a handle of the directory `ident`, `depth` levels down.
     fn hold(&self, ident: DevIno, depth: u32) {
-        match self.shard(ident).entry(ident) {
-            hash_map::Entry::Vacant(held) => {
-                held.insert(Holders {
-                    first: depth,
-                    more: Vec::new(),
-                });
-            }
-            hash_map::Entry::Occupied(mut held) => held.get_mut().more.push(depth),
+        let mut shard = self.shard(ident);
+        if let hash_map::Entry::Vacant(first) = shard.first.entry(ident) {
+            first.insert(depth);
+        } else {
+            shard.more.entry(ident).or_default().push(depth);
         }
     }
 
@@ -813,35 +812,41 @@ impl DeepDirs {
     /// and of the directory with its last.
     fn release(&self, ident: DevIno, depth: u32) {
         let mut shard = self.shard(ident);
-        let hash_map::Entry::Occupied(mut held) = shard.entry(ident) else {
+        let shard = &mut *shard;
+        let hash_map::Entry::Occupied(mut more) = shard.more.entry(ident) else {
+            shard.first.remove(&ident);
             return;
         };
-        let holders = held.get_mut();
-        if let Some(at) = holders.more.iter().position(|&more| more == depth) {
-            holders.more.swap_remove(at);
-        } else if let Some(more) = holders.more.pop() {
-            holders.first = more;
-        } else {
-            held.remove();
+        let depths = more.get_mut();
+        if let Some(at) = depths.iter().position(|&other| other == depth) {
+            depths.swap_remove(at);
+        } else if let (Some(other), Some(first)) = (depths.pop(), shard.first.get_mut(&ident)) {
+            *first = other;
+        }
+        if depths.is_empty() {
+            more.remove();
         }
     }
 
     /// Whether `found` is true of the depth of a handle the walk holds of
     /// the directory `ident`; asked under the shard's lock.
     fn any_depth(&self, ident: DevIno, mut found: impl FnMut(u32) -> bool) -> bool {
-        self.shard(ident).get(&ident).is_some_and(|holders| {
-            std::iter::once(holders.first)
-                .chain(holders.more.iter().copied())
-                .any(&mut found)
-        })
+        let shard = self.shard(ident);
+        let Some(&first) = shard.first.get(&ident) else {
+            return false;
+        };
+        found(first)
+            || shard
+                .more
+                .get(&ident)
+                .is_some_and(|more| more.iter().any(|&depth| found(depth)))
     }
 
     /// The handles held of the directory `ident`.
     #[cfg(test)]
     fn handles(&self, ident: DevIno) -> usize {
-        self.shard(ident)
-            .get(&ident)
-            .map_or(0, |holders| 1 + holders.more.len())
+        let shard = self.shard(ident);
+        usize::from(shard.first.contains_key(&ident)) + shard.more.get(&ident).map_or(0, Vec::len)
     }
 
     /// The directories held, each once however many handles hold it.
@@ -849,7 +854,7 @@ impl DeepDirs {
     fn len(&self) -> usize {
         self.shards
             .iter()
-            .map(|shard| shard.lock().unwrap().len())
+            .map(|shard| shard.lock().unwrap().first.len())
             .sum()
     }
 }
@@ -2436,23 +2441,6 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
         Some(adopted)
     }
 
-    /// The handle of `entry`, a directory of `dir` the walk enters, numbered
-    /// `id`, deep if it lies [`DEEP`] or more levels below the root
-    /// ([`DirHandle::deepen`]). `target` and `parent_fd` are as
-    /// [`DirHandle::new`] takes them.
-    fn child(
-        &self,
-        dir: &Arc<DirHandle>,
-        id: DirId,
-        target: Option<PathBuf>,
-        entry: &Entry,
-        parent_fd: Option<Arc<platform::DirFd>>,
-    ) -> DirHandle {
-        let mut handle = DirHandle::new(id, target, entry, Some(Arc::clone(dir)), parent_fd);
-        handle.deepen(dir, &self.deep);
-        handle
-    }
-
     /// Whether the walk has met the directory `entry` through a link before
     /// ([`LinkedDirs`]); if not, it has now.
     fn met_before(&self, entry: &Entry) -> bool {
@@ -2618,6 +2606,23 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
             }
         }
         skip
+    }
+
+    /// The handle of `entry`, a directory of `dir` the walk enters, numbered
+    /// `id`, deep if it lies [`DEEP`] or more levels below the root
+    /// ([`DirHandle::deepen`]). `target` and `parent_fd` are as
+    /// [`DirHandle::new`] takes them.
+    fn child(
+        &self,
+        dir: &Arc<DirHandle>,
+        id: DirId,
+        target: Option<PathBuf>,
+        entry: &Entry,
+        parent_fd: Option<Arc<platform::DirFd>>,
+    ) -> DirHandle {
+        let mut handle = DirHandle::new(id, target, entry, Some(Arc::clone(dir)), parent_fd);
+        handle.deepen(dir, &self.deep);
+        handle
     }
 
     /// What [`Provider::mount_info`] says of the mount `entry` of `dir`
