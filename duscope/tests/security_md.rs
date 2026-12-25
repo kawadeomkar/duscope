@@ -114,3 +114,56 @@ fn p5_sec_22b_security_md_says_which_binaries_the_symbol_test_checks() {
         "just pixels does not run the symbol test on the pixels build"
     );
 }
+
+/// SECURITY.md puts a deep chain's time where it is spent: on macOS in the
+/// kernel's opens; on Linux, where an open takes about as long at any
+/// depth, in the walk's own test for a bind mount's cycle (`decide`,
+/// through `DirHandle::on_path`), which compares a directory one by one
+/// only with those nearest the root and finds a deeper one by its device,
+/// inode and depth, so that a chain's time grows with its depth. A walk
+/// whose test changes fails here, so that the page changes with it.
+#[test]
+fn p5_sec_22b_security_md_says_where_a_deep_chains_time_goes() {
+    let walk = read("crates/duscope-walk/src/lib.rs");
+    let body = |head: &str| {
+        walk.split(head)
+            .nth(1)
+            .and_then(|rest| rest.split("\n    }\n").next())
+            .unwrap_or_else(|| panic!("the walk has no {head:?}"))
+            .to_owned()
+    };
+    let change = "say what a deep chain costs on Linux in SECURITY.md";
+    assert!(
+        body("    fn decide(").contains("dir.on_path(entry.dev, entry.ino)"),
+        "decide no longer tests the entry with on_path: {change}"
+    );
+    let search = body("    fn search(");
+    for step in [
+        "deep.anchor.ancestors().any(",
+        "deep.held.any_depth(",
+        "self.deep_at(",
+    ] {
+        assert!(
+            search.contains(step),
+            "the cycle test no longer takes {step:?}: {change}"
+        );
+    }
+    let page = one_line(&read("SECURITY.md"));
+    let scan = page
+        .split("- **A scan** takes memory and time that grow with the tree")
+        .nth(1)
+        .and_then(|rest| rest.split(" - **").next())
+        .expect("SECURITY.md has no account of a scan's cost");
+    for said in [
+        "so on macOS that time is the kernel's for each open of a deep directory",
+        "On Linux such an open takes about as long at any depth",
+        "compares the directory one by one with those nearest the root",
+        "grows with the logarithm of the depth",
+        "as `du -s`'s does",
+    ] {
+        assert!(
+            scan.contains(said),
+            "SECURITY.md's account of a scan's cost lacks {said:?}"
+        );
+    }
+}
