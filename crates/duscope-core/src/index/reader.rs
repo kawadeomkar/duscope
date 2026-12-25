@@ -15,7 +15,7 @@
 //! layout must have the shape the writer gives it, before a row of it is
 //! read: each column of the writer's as declared and never generated (but
 //! one a minor added after 2.0, which a file written before it lacks and a
-//! read gives as NULL: [`ADDED_COLUMNS`]), `id` the rowid where it is the
+//! read gives as NULL: `ADDED_COLUMNS`), `id` the rowid where it is the
 //! key, and any column added plain and nullable, as a later minor adds one.
 //! Every statement then runs under a budget of
 //! steps drawn from the pages the file holds on disk (`Budget`), so that a
