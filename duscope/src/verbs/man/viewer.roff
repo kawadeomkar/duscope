@@ -300,6 +300,13 @@ in full, then
 .BR Enter ,
 moves the items to the Trash; any other answer closes the pane and moves
 nothing.
+After
+.B yes
+the plan is made again before anything moves, as
+.B clean
+makes it again after its question: past 1% of what the pane showed,
+nothing moves and the pane says what changed, and an item gone or
+replaced since is not moved.
 A plan that refuses an item moves nothing, as
 .B clean
 does without
@@ -319,7 +326,9 @@ Whichever read fails (the viewer's own, one
 .B i
 makes, one of the plan
 .B D
-asks for, or one of the rescan
+asks for or of that plan made again after
+.BR yes ,
+or one of the rescan
 .B r
 starts),
 .BR d ,
