@@ -238,6 +238,42 @@ platform-tests:
       debug_test -- --ignored --exact "${debug_tests[@]}"
     fi
 
+# The ignored tests that race a change of the tree, an entry swapped for a symbolic link or
+# exchanged with one, against a clean plan, an MCP tool call, a write, a move to the Trash or
+# a walk, thousands of times each, and fail on any answer the change led astray. The
+# deterministic tests stage one interleaving each; these look for the rest, so they run in
+# release, at the speed the races are meant for. A race loop joins them only when it is
+# listed; the two macOS loops attach a disk image and take the platform flag, the walk's
+# takes its own. None needs root.
+# The race loops, in release (nightly-fuzz.yml's stress job)
+stress:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tests=(
+      clean::tests::p5_sec_07_stress_no_plan_differs_with_where_its_path_leads
+      p5_sec_07_stress_no_reply_names_or_measures_the_tree_outside_the_roots
+      p5_sec_09_a_link_swapped_between_a_fifo_and_a_file_is_never_written_through
+      platform::macos::trash::tests::p5_sec_10_stress_no_move_is_led_elsewhere
+      platform::macos::trash::tests::p5_sec_10_stress_a_folder_above_exchanged_is_no_volume_without_ids
+      p5_sec_12_a_wide_walk_past_its_kept_descriptors_reads_only_what_it_listed
+    )
+    stress() {
+      DUSCOPE_TEST_PLATFORM=1 DUSCOPE_TEST_STRESS=1 cargo test --release --locked \
+        -p duscope-core -p duscope-walk -p duscope \
+        --lib --test roots_race --test planted_links --test stress "$@"
+    }
+    # Six on macOS, four on Linux, which builds no macOS loop. A renamed loop must not drop
+    # out unnoticed.
+    case "$(uname -s)" in
+      Darwin) expected=6 ;;
+      *) expected=4 ;;
+    esac
+    listed=$(stress --quiet -- --ignored --exact --list "${tests[@]}") \
+      || { echo "stress: the tests did not build" >&2; exit 1; }
+    found=$(grep -c ': test$' <<<"$listed" || true)
+    [[ $found -eq $expected ]] || { echo "stress: $found of this platform's $expected race loops found; update the list" >&2; exit 1; }
+    stress -- --ignored --exact --nocapture "${tests[@]}"
+
 fmt:
     cargo fmt --all --check
 
