@@ -523,6 +523,28 @@ mod tests {
         assert!(!subvolume(&other_mount));
     }
 
+    #[test]
+    fn p5_test_06_before_linux_5_8_a_mount_below_a_folder_is_found_by_its_path() {
+        // Without `STATX_MNT_ID`, a folder on another device than the
+        // folder listing it takes the mount the table gives for its path:
+        // /proc's own below /, not the mount of /.
+        let _band = answer_as(Kernel::Before5_8);
+        let provider = LinuxProvider::new();
+        let slash = Path::new("/");
+        let top = provider.root(slash, &WalkOptions::default()).unwrap();
+        let dir = DirHandle::new(DirId::ROOT, Some(slash.to_path_buf()), &top, None, None);
+        let fd = File::open(slash).unwrap();
+        let stx = statx_at(fd.as_fd(), &NameRef::from("proc"), BASIC).unwrap();
+        let mut proc = entry(NameRef::from("proc"), &stx, Attrs::Basic);
+        assert_eq!(proc.mnt_id, 0, "no mount id before 5.8");
+        assert_ne!(proc.dev, dir.dev(), "/proc is a filesystem of its own");
+        provider.mounts.fill_mnt_id(&mut proc, &dir, fd.as_fd());
+        let table = Mounts::default().mnt_id_of(Path::new("/proc"));
+        assert_ne!(table, 0);
+        assert_eq!(proc.mnt_id, table);
+        assert_ne!(proc.mnt_id, dir.mnt_id());
+    }
+
     /// The Linux provider, every `statx` of it answering as `kernel` does
     /// on the walk's workers; the test sets the band on its own thread,
     /// which reads the root.
