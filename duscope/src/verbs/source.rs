@@ -927,19 +927,24 @@ impl Source {
                 })
             }
             Source::Fresh { scanned, save } => {
-                let (id, dir, label, scratch, hint) = if let Some((id, dir)) = save {
-                    let label = format!("saved as {}", short_id(&dir, id.as_str()));
-                    (id, dir, label, Scratch(None), SAVE_HINT)
+                let (id, dir, saved, scratch, hint) = if let Some((id, dir)) = save {
+                    (id, dir, true, Scratch(None), SAVE_HINT)
                 } else {
                     let id = scan::scan_id(&scanned)?;
                     let dir = scratch_dir(&std::env::temp_dir(), verb, draw)?;
-                    let label = "not saved".to_owned();
-                    (id, dir.clone(), label, Scratch(Some(dir)), SCRATCH_HINT)
+                    (id, dir.clone(), false, Scratch(Some(dir)), SCRATCH_HINT)
                 };
                 // Not scan::save, whose failure comes after the output.
                 // On a failure below, `scratch` goes, and its directory.
-                scan::write_index(&scanned, walk, excludes, &id, &dir)
+                // The scan's id is the one it is saved under, a fresh one
+                // where `id` names a saved scan by now.
+                let id = scan::write_index(&scanned, walk, excludes, &id, &dir)
                     .map_err(|failure| scan::save_hint(failure, hint))?;
+                let label = if saved {
+                    format!("saved as {}", short_id(&dir, id.as_str()))
+                } else {
+                    "not saved".to_owned()
+                };
                 let index = Index::open(&index_path(&dir, &id)).map_err(core_failure)?;
                 Ok(Indexed {
                     index: Box::new(index),

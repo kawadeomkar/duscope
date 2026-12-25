@@ -126,7 +126,9 @@ pub fn scan(args: &ScanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
     let mut file = None;
     if args.save {
         let id = scan::scan_id(&scanned)?;
-        scan::save(
+        // The id it is saved under, a fresh one where `id` names a saved
+        // scan by then.
+        let id = scan::save_under(
             &scanned,
             &args.walk,
             &args.exclude,

@@ -24,9 +24,9 @@
 //! [`CoreError::HandleExpired`].
 
 use std::fmt::Write as _;
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use hmac::{Hmac, KeyInit, Mac};
@@ -139,7 +139,7 @@ impl Key {
     /// key got there first; where the filesystem has no hard links, creates
     /// `file` itself, unless it exists.
     fn create(dir: &Path, file: &Path) -> std::io::Result<()> {
-        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        crate::index::writer::make_private_dir(dir)?;
         let mut key = [0; 32];
         let mut salt = [0; 8];
         let mut random = File::open("/dev/urandom")?;

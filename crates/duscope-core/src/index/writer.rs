@@ -13,7 +13,11 @@
 //! transaction of prepared inserts, then the indexes, which cost less built
 //! once than kept up to date row by row. The file is then synced and renamed
 //! into place, so a crash or a kill leaves no `<id>.db`, only a temporary
-//! file `scans --prune` removes. The rows come from the arena and its
+//! file `scans --prune` removes. The rename never replaces a file at the
+//! name: a scan id that names a saved scan already is drawn afresh
+//! ([`write_with`]), and where the filesystem cannot rename without
+//! replacing, the file is linked into place instead ([`place`]). The rows
+//! come from the arena and its
 //! roll-up, which numbered the entries and charged the hard links and clones
 //! (DEV-36).
 //!
@@ -40,6 +44,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fmt::Display;
 use std::fs::{self, DirBuilder, File};
+use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -169,7 +174,9 @@ pub struct IndexWriter;
 impl IndexWriter {
     /// Writes the index of a rolled-up arena under the index directory
     /// `dir` (`scans/<id>.db`, mode 0600 in a 0700 directory) and returns
-    /// its id. On failure no file is left behind.
+    /// the id it is saved under: `meta`'s, or a fresh one where that names a
+    /// saved scan already, which is never replaced. On failure no file is
+    /// left behind.
     pub fn write(
         arena: &Arena,
         rollup: &RollUp,
@@ -236,6 +243,54 @@ fn write_between(
     create_indexes: &dyn Fn(&Connection, &str) -> rusqlite::Result<()>,
     between: &dyn Fn(Step, &Path),
 ) -> Result<ScanId, CoreError> {
+    let seams = Seams {
+        create_indexes,
+        between,
+        rename: &duscope_walk::rename_no_replace,
+        link: &duscope_walk::link_no_replace,
+        draw: &super::random_bytes,
+    };
+    write_with(arena, rollup, meta, dir, stop, &seams)
+}
+
+/// What a save calls that a test replaces.
+struct Seams<'a> {
+    /// Builds the indexes.
+    create_indexes: &'a dyn Fn(&Connection, &str) -> rusqlite::Result<()>,
+    /// Runs at each [`Step`] with the temporary file's path.
+    between: &'a dyn Fn(Step, &Path),
+    /// Renames a name in `scans` to another, never replacing what is there
+    /// ([`duscope_walk::rename_no_replace`]).
+    rename: &'a dyn Fn(&CheckedDir, &OsStr, &OsStr) -> io::Result<()>,
+    /// Links a file in `scans` to another name there, never replacing what
+    /// is there ([`duscope_walk::link_no_replace`]).
+    link: &'a dyn Fn(&CheckedDir, &OsStr, &OsStr) -> io::Result<()>,
+    /// The random bytes of a fresh scan id ([`super::random_bytes`]).
+    draw: &'a dyn Fn() -> io::Result<[u8; 8]>,
+}
+
+/// The scan ids a save tries before it gives up: the scan's own, then a
+/// fresh one each time the one before names a saved scan already. With
+/// 48-bit ids that takes a fresh one about once in 3 x 10^11 saves into an
+/// index directory of a thousand scans (computed: 1,000 / 2^48), and four
+/// in a row never but by a fault.
+const ID_TRIES: usize = 4;
+
+/// [`write_between`] with every seam a test may replace.
+///
+/// A save never replaces a saved scan: its file is renamed into place only
+/// where nothing is at its name. Where a file is, the scan id names a saved
+/// scan already (two ids drawn alike), and the scan is saved under a fresh
+/// id instead, [`ID_TRIES`] ids at most, the one it is saved under
+/// returned.
+fn write_with(
+    arena: &Arena,
+    rollup: &RollUp,
+    meta: &ScanMeta,
+    dir: &Path,
+    stop: &Arc<AtomicBool>,
+    seams: &Seams<'_>,
+) -> Result<ScanId, CoreError> {
     let stopped = || stop.load(Ordering::Relaxed);
     if stopped() {
         return Err(CoreError::IndexWriteStopped);
@@ -243,22 +298,17 @@ fn write_between(
     // Refused before anything is made or written: a `scans` that is a link
     // leads outside the index directory.
     let scans = super::scans_dir(dir)?;
-    let path = index_path(dir, &meta.scan_id);
-    let fail = |e: &dyn Display| {
+    let failed = |id: &ScanId, e: &dyn Display| {
         if stopped() {
             CoreError::IndexWriteStopped
         } else {
             CoreError::IndexWrite {
-                file: path.display().to_string(),
+                file: index_path(dir, id).display().to_string(),
                 message: e.to_string(),
             }
         }
     };
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&scans)
-        .map_err(|e| fail(&e))?;
+    make_private_dir(&scans).map_err(|e| failed(&meta.scan_id, &e))?;
     // Every path of the save from here on is under the index directory made
     // canonical, `scans` and the file's name joined after it unresolved: an
     // index directory reached through a link (`--index-dir`, a cache
@@ -266,55 +316,248 @@ fn write_between(
     // component is refused, `scans` swapped for one since `scans_dir` looked
     // included: by `CheckedDir::open`, and by `SQLite` where it is handed the
     // path ([`connect_path`]).
-    let scans = fs::canonicalize(dir).map_err(|e| fail(&e))?.join("scans");
-    let name = format!("{}.db.tmp-{}", meta.scan_id, std::process::id());
-    let tmp = scans.join(&name);
+    let scans = fs::canonicalize(dir)
+        .map_err(|e| failed(&meta.scan_id, &e))?
+        .join("scans");
     // `scans` opened once, from `/` one component at a time without
-    // following a link: the file is created, and removed after a failure,
-    // through it, and the rename synced, never through what was put at
-    // `scans` or above it since.
-    let folder = CheckedDir::open(&scans).map_err(|e| fail(&e))?;
-    let made = create_empty(&folder, &name).map_err(|e| fail(&e))?;
-    between(Step::Created, &tmp);
-    let written = write_file_until(arena, rollup, meta, &tmp, &made, stop, create_indexes)
+    // following a link: the file is created, renamed, and removed after a
+    // failure, through it, and the rename synced, never through what was
+    // put at `scans` or above it since.
+    let folder = CheckedDir::open(&scans).map_err(|e| failed(&meta.scan_id, &unopened(&e)))?;
+    let mut drawn = std::borrow::Cow::Borrowed(meta);
+    for tried in 1..=ID_TRIES {
+        match save_as(arena, rollup, &drawn, &scans, &folder, stop, seams) {
+            Ok(()) => return Ok(drawn.scan_id.clone()),
+            Err(Attempt::Stopped) => return Err(CoreError::IndexWriteStopped),
+            Err(Attempt::Failed(message)) => return Err(failed(&drawn.scan_id, &message)),
+            Err(Attempt::Taken) if tried < ID_TRIES => {
+                let random = (seams.draw)().map_err(|e| {
+                    failed(
+                        &drawn.scan_id,
+                        &format!("cannot read random bytes for a fresh scan id: {e}"),
+                    )
+                })?;
+                let fresh = ScanId::new(&meta.root, meta.started_at, random);
+                log::info!(
+                    "the scan id {} names a saved scan already: saving under {fresh}",
+                    drawn.scan_id
+                );
+                drawn.to_mut().scan_id = fresh;
+            }
+            Err(Attempt::Taken) => {}
+        }
+    }
+    Err(failed(
+        &drawn.scan_id,
+        &format!(
+            "each of the {ID_TRIES} scan ids drawn for it names a saved scan already, so \
+             nothing was saved, and nothing replaced"
+        ),
+    ))
+}
+
+/// Why one try of a save ([`save_as`]) did not put the scan in place.
+enum Attempt {
+    /// A saved scan, or another regular file, has the name already: the
+    /// save tries a fresh id.
+    Taken,
+    /// The stop flag was set.
+    Stopped,
+    /// Anything else, as a message.
+    Failed(String),
+}
+
+/// One try of a save: the scan, under `meta`'s id, built in a temporary
+/// file in `folder` (`scans`, opened once, at the canonical `scans`) and
+/// given its name there, never in place of what has it ([`place`]). On a
+/// failure the temporary file goes.
+fn save_as(
+    arena: &Arena,
+    rollup: &RollUp,
+    meta: &ScanMeta,
+    scans: &Path,
+    folder: &CheckedDir,
+    stop: &Arc<AtomicBool>,
+    seams: &Seams<'_>,
+) -> Result<(), Attempt> {
+    let stopped = || stop.load(Ordering::Relaxed);
+    let fail = |e: &dyn Display| {
+        if stopped() {
+            Attempt::Stopped
+        } else {
+            Attempt::Failed(e.to_string())
+        }
+    };
+    let name = format!("{}.db.tmp-{}", meta.scan_id, std::process::id());
+    let target = format!("{}.db", meta.scan_id);
+    let tmp = scans.join(&name);
+    let made = create_empty(folder, &name).map_err(|e| fail(&e))?;
+    (seams.between)(Step::Created, &tmp);
+    let written = write_file_until(arena, rollup, meta, &tmp, &made, stop, seams.create_indexes)
         .map_err(|e| fail(&e))
         .and_then(|()| {
             kill_before_rename();
             if stopped() {
-                return Err(CoreError::IndexWriteStopped);
+                return Err(Attempt::Stopped);
             }
-            // The scan is in the file duscope created, and that file is
-            // still at the name the rename moves: else another put a file
-            // or a link there, or at `scans`, and that is not saved. One
-            // put there between this look and the rename is, as one put at
-            // the scan's name after it would be.
+            // The scan is in the file duscope created, and that file is still
+            // at the name the rename moves: else another put a file or a link
+            // there, or at `scans`, and that is not saved. One put there
+            // between this look and the rename is, as one put at the scan's
+            // name after it would be.
             if !names(&tmp, &made) || made.metadata().map_or(true, |m| m.len() == 0) {
                 return Err(fail(&replaced(&tmp)));
             }
-            fs::rename(&tmp, scans.join(format!("{}.db", meta.scan_id))).map_err(|e| fail(&e))?;
-            between(Step::Renamed, &tmp);
+            place(folder, scans, &name, &target, &made, seams)?;
+            (seams.between)(Step::Renamed, &tmp);
             // The rename itself is durable once the directory is synced:
             // through the `scans` opened above, as a FIFO put at its path
             // would hold an open of that.
-            duscope_walk::sync_checked(&folder).map_err(|e| CoreError::IndexWrite {
-                file: path.display().to_string(),
-                message: e.to_string(),
-            })
+            duscope_walk::sync_checked(folder).map_err(|e| Attempt::Failed(e.to_string()))
         });
     if written.is_err() {
-        remove_own(&folder, &name, &made);
+        remove_own(folder, &name, &made);
     }
-    written.map(|()| meta.scan_id.clone())
+    written
+}
+
+/// Gives the file duscope made, `made` at `name` in `folder`, the name
+/// `target` there, never in place of what has it: renamed where nothing
+/// is at `target` (`seams.rename`). Where the filesystem has no such rename
+/// (NFS, some FUSE and overlay setups on Linux; some filesystems on macOS),
+/// never a plain rename, which would replace: the file is linked at
+/// `target` where nothing is there (`seams.link`), then its temporary name
+/// removed. A crash between the two leaves that name beside the scan, a
+/// second link to its file, which `scans --prune` removes once the writer
+/// is gone or a day has passed; a removal that fails leaves it the same
+/// way, with a warning. A filesystem that has neither refuses the save.
+///
+/// A regular file at `target` is a saved scan, or what is in its place:
+/// [`Attempt::Taken`], and the save tries a fresh id. Anything else there
+/// fails the save, which leaves it as it is.
+fn place(
+    folder: &CheckedDir,
+    scans: &Path,
+    name: &str,
+    target: &str,
+    made: &File,
+    seams: &Seams<'_>,
+) -> Result<(), Attempt> {
+    let (from, to) = (OsStr::new(name), OsStr::new(target));
+    let taken = || match fs::symlink_metadata(scans.join(target)) {
+        Ok(found) if !found.is_file() => Attempt::Failed(format!(
+            "{} is not a saved scan's file, and a save never replaces what is at its name",
+            scans.join(target).display()
+        )),
+        _ => Attempt::Taken,
+    };
+    let renamed = match (seams.rename)(folder, from, to) {
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => e,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(taken()),
+        renamed => return renamed.map_err(|e| Attempt::Failed(e.to_string())),
+    };
+    match (seams.link)(folder, from, to) {
+        Ok(()) => {
+            use std::os::unix::fs::MetadataExt;
+            // The temporary name goes only while it is still the file
+            // made, as `remove_own` removes it.
+            let removed = match made.metadata() {
+                Ok(held) => {
+                    duscope_walk::unlink_checked(folder, from, (held.dev(), held.ino()), &mut 0)
+                        .map_err(|e| e.to_string())
+                }
+                Err(e) => Err(e.to_string()),
+            };
+            if let Err(e) = removed {
+                log::warn!(
+                    "the scan is saved, but its temporary name {} is left beside it ({e}): \
+                     duscope scans --prune removes it",
+                    scans.join(name).display()
+                );
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(taken()),
+        Err(linked) => Err(Attempt::Failed(format!(
+            "the filesystem of {} can neither rename a file without replacing what has its new \
+             name ({renamed}) nor link one ({linked})",
+            scans.display()
+        ))),
+    }
+}
+
+/// What a failure to open `scans` says, in an open's words: the error
+/// `CheckedDir::open` shares with a removal would say "cannot remove".
+fn unopened(e: &duscope_walk::RemoveError) -> String {
+    match e {
+        duscope_walk::RemoveError::Io { path, source } => {
+            format!("cannot open {}: {source}", path.display())
+        }
+        duscope_walk::RemoveError::Changed { path } => format!(
+            "cannot open {}: it, or a directory on the way to it, is not a directory, or was \
+             replaced while it was opened",
+            path.display()
+        ),
+        other => other.to_string(),
+    }
+}
+
+/// Makes the directory `path` and each one missing above it, the owner's
+/// alone (0700) whatever the umask: each made with that mode, which the
+/// umask may narrow, then given it through a descriptor of the directory,
+/// opened as a directory alone and never through a symbolic link, where it
+/// is this user's. A umask that clears the owner's write or search bit
+/// would otherwise leave a directory no later save could write in, whatever
+/// the umask then. A directory there already, or made meanwhile by another
+/// process, is left as it is (DEV-161).
+pub(crate) fn make_private_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let mut missing = Vec::new();
+    let mut at = Some(path);
+    while let Some(dir) = at.filter(|dir| !dir.as_os_str().is_empty()) {
+        match fs::symlink_metadata(dir) {
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                missing.push(dir);
+                at = dir.parent();
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        match DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {
+                let opened = duscope_walk::open_directory(dir)?;
+                if opened.metadata()?.uid() == duscope_walk::effective_uid() {
+                    opened.set_permissions(fs::Permissions::from_mode(0o700))?;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Creates the temporary file `name`, empty, mode 0600 whatever the umask,
 /// where nothing was (`O_CREAT|O_EXCL`), in the directory `folder`, `scans`
 /// opened without following a link (`duscope_walk::CheckedDir`), through its
 /// descriptor (`duscope_walk::create_checked`): wherever `scans` is, or
-/// whatever is at its path, by now. The file a build has `SQLite` open
-/// ([`connect`]), which takes an empty file as an empty database.
-fn create_empty(folder: &CheckedDir, name: &str) -> std::io::Result<File> {
-    duscope_walk::create_checked(folder, OsStr::new(name))
+/// whatever is at its path, by now. The file is made 0600 less the umask,
+/// then given 0600 itself through its descriptor, so a umask that clears
+/// the owner's write bit leaves a file `SQLite` can still open to write.
+/// The file a build has `SQLite` open ([`connect`]), which takes an empty
+/// file as an empty database.
+fn create_empty(folder: &CheckedDir, name: &str) -> io::Result<File> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let made = duscope_walk::create_checked(folder, OsStr::new(name))?;
+    if let Err(e) = made.set_permissions(fs::Permissions::from_mode(0o600)) {
+        remove_own(folder, name, &made);
+        return Err(e);
+    }
+    Ok(made)
 }
 
 /// Whether `path` names `made` now, the file itself and not where a link
@@ -430,7 +673,7 @@ fn write_file_until(
     }
     // The file duscope created, through its descriptor, never what the
     // path names now.
-    made.sync_all().map_err(|e| e.to_string())
+    duscope_walk::sync_file(made).map_err(|e| e.to_string())
 }
 
 /// What a build's progress handler does: whether `stop` is set, which
@@ -509,7 +752,7 @@ fn build(
     stop: &Arc<AtomicBool>,
     create_indexes: &dyn Fn(&Connection, &str) -> rusqlite::Result<()>,
 ) -> Result<(), Failure> {
-    let other = |e: &dyn Display| Failure::Other(e.to_string());
+    let other = |e: &rusqlite::Error| Failure::Other(write_error(e));
     db.progress_handler(PROGRESS_OPS, Some(until_stopped(stop)))
         .map_err(|e| other(&e))?;
     let (tables, indexes) = schema_parts();
@@ -519,12 +762,27 @@ fn build(
     tx.commit().map_err(|e| other(&e))?;
     create_indexes(&db, indexes).map_err(|e| {
         if from_sort_file(&e) {
-            Failure::SortFile(e.to_string())
+            Failure::SortFile(write_error(&e))
         } else {
             other(&e)
         }
     })?;
     db.close().map_err(|(_, e)| other(&e))
+}
+
+/// What a build's failure `e` says: `SQLite`'s words, and where it was
+/// refused a write of the file for a reason other than a full disk
+/// (`SQLITE_IOERR_WRITE`, "disk I/O error"), what that may be: a disk
+/// quota reached gives it as a failing disk does (`EDQUOT`), where a full
+/// disk is `SQLITE_FULL`, "database or disk is full".
+fn write_error(e: &rusqlite::Error) -> String {
+    match e.sqlite_error() {
+        Some(error) if error.extended_code == rusqlite::ffi::SQLITE_IOERR_WRITE => format!(
+            "{e}: the system refused a write of the file, as it does once the user's disk quota \
+             on the index directory's filesystem is reached, or when the disk fails"
+        ),
+        _ => e.to_string(),
+    }
 }
 
 /// `SQLite`'s connection to `made`, the temporary file duscope created at
