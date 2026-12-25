@@ -458,10 +458,13 @@ fn p5_walk_14_macos_two_volumes_of_one_container_are_one_space() {
         point: mount.clone(),
     };
     // Each call within a minute, three tries: a `diskutil mount` of the
-    // second volume once waited on Disk Arbitration for ten minutes.
+    // second volume once waited on Disk Arbitration for ten minutes. An
+    // `apfs addVolume` gets one: a try killed late may have made the
+    // volume, and another would make a third.
     let diskutil = |args: &[&dyn AsRef<std::ffi::OsStr>]| -> String {
         let mut tries = Vec::new();
-        for _ in 0..3 {
+        let adds = args.first().is_some_and(|a| a.as_ref() == "apfs");
+        for _ in 0..if adds { 1 } else { 3 } {
             let mut child = env
                 .command("diskutil")
                 .args(args)
@@ -491,7 +494,7 @@ fn p5_walk_14_macos_two_volumes_of_one_container_are_one_space() {
                 String::from_utf8_lossy(&out.stderr)
             ));
         }
-        panic!("diskutil failed three times: {tries:?}");
+        panic!("diskutil failed: {tries:?}");
     };
     let info = diskutil(&[&"info", &mount]);
     let container = info
