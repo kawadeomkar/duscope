@@ -379,28 +379,22 @@ fn call(id: u64, tool: &str, arguments: &Value) -> Value {
     }})
 }
 
-/// An MCP tool's result, the envelope in its structured content, is
-/// written with DEL and C1 as escapes, and reads back as the command
-/// line's envelope does.
-#[test]
-fn p5_core_29_an_mcp_tool_result_writes_del_and_c1_as_u_escapes() {
-    let env = TestEnv::new();
-    let (root, _) = saved(&env);
+/// The responses of `duscope mcp --roots ROOT ARGS` to `requests`: each
+/// one's line, as written, and what it reads as, in the order of the ids.
+fn serve(env: &TestEnv, root: &Path, args: &[&str], requests: &[Value]) -> Vec<(Vec<u8>, Value)> {
     let mut child = env
         .cmd()
         .arg("mcp")
         .arg("--roots")
-        .arg(&root)
+        .arg(root)
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    for request in [
-        call(1, "duscope_top", &json!({"path": root, "files": true})),
-        call(2, "duscope_query", &json!({"path": root, "sql": VALUE_SQL})),
-    ] {
+    for request in requests {
         writeln!(stdin, "{request}").unwrap();
     }
     drop(stdin);
@@ -410,29 +404,129 @@ fn p5_core_29_an_mcp_tool_result_writes_del_and_c1_as_u_escapes() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let lines: Vec<&[u8]> = output
+    let mut responses: Vec<(Vec<u8>, Value)> = output
         .stdout
         .split(|&b| b == b'\n')
         .filter(|line| !line.is_empty())
+        .map(|line| (line.to_vec(), serde_json::from_slice(line).unwrap()))
         .collect();
-    let response = |id: u64| {
-        lines
-            .iter()
-            .find_map(|line| {
-                let message: Value = serde_json::from_slice(line).ok()?;
-                (message["id"] == id).then_some((*line, message))
-            })
-            .unwrap_or_else(|| panic!("no response to {id}"))
-    };
-    let (line, top) = response(1);
+    responses.sort_by_key(|(_, message)| message["id"].as_u64());
+    assert_eq!(responses.len(), requests.len(), "{responses:?}");
+    responses
+}
+
+/// `structuredContent` as the response's `line` holds it, byte for byte.
+fn structured(line: &[u8]) -> &str {
+    let line = std::str::from_utf8(line).unwrap();
+    let key = r#""structuredContent":"#;
+    let start = line.find(key).unwrap_or_else(|| panic!("{line}")) + key.len();
+    let (mut depth, mut in_string, mut escaped) = (0, false, false);
+    for (i, c) in line[start..].char_indices() {
+        match (in_string, escaped, c) {
+            (true, true, _) => escaped = false,
+            (true, false, '\\') => escaped = true,
+            (true, false, '"') => in_string = false,
+            (false, _, '"') => in_string = true,
+            (false, _, '{' | '[') => depth += 1,
+            (false, _, '}' | ']') => {
+                depth -= 1;
+                if depth == 0 {
+                    return &line[start..=start + i];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("structuredContent does not end: {line}")
+}
+
+/// An MCP tool's result, the envelope in its structured content, is
+/// written with DEL and C1 as escapes, and reads back as what the verb
+/// answered.
+#[test]
+fn p5_core_29_an_mcp_tool_result_writes_del_and_c1_as_u_escapes() {
+    let env = TestEnv::new();
+    let (root, _) = saved(&env);
+    let responses = serve(
+        &env,
+        &root,
+        &[],
+        &[
+            call(1, "duscope_top", &json!({"path": root, "files": true})),
+            call(2, "duscope_query", &json!({"path": root, "sql": VALUE_SQL})),
+        ],
+    );
+    let (line, top) = &responses[0];
     let values = written(line, ESCAPED, "duscope_top");
     assert_eq!(top["result"]["isError"], false, "{top}");
     assert!(names(&values));
-    let (line, answer) = response(2);
+    let (line, answer) = &responses[1];
     written(line, VALUE_ESCAPED, "duscope_query");
     assert_eq!(
         answer["result"]["structuredContent"]["result"]["rows"][0][0],
         "\u{7f}\"\u{9b}\n\u{80}\u{9f}",
         "{answer}"
     );
+}
+
+/// A tool's envelope spills by its length as written, escapes counted at
+/// six: `duscope_explain`'s and a dry run of `duscope_delete`'s, of the
+/// name, are whole within the server's `--max-chars` (less the 1,000 it
+/// keeps for the rest of the result) of their UTF-16 units as written, and
+/// spill one under.
+#[test]
+fn p5_core_29_an_mcp_result_spills_by_its_length_as_written() {
+    let env = TestEnv::new();
+    let (root, _) = saved(&env);
+    let dir = root.join(OsStr::from_bytes(NAME));
+    let file = dir.join("f");
+    let facts = run(
+        &env,
+        &["explain".as_ref(), file.as_os_str(), "--json".as_ref()],
+    );
+    let facts: Value = serde_json::from_slice(&facts.stdout).unwrap();
+    let item = json!({
+        "path": file,
+        "handle": facts["result"]["handle"],
+        "expect_bytes": facts["result"]["freeable_now_bytes"],
+    });
+    let requests = [
+        call(1, "duscope_explain", &json!({"path": dir})),
+        call(
+            2,
+            "duscope_delete",
+            &json!({"items": [item], "dry_run": true}),
+        ),
+    ];
+    let at = |max: usize| {
+        let max = max.to_string();
+        serve(
+            &env,
+            &root,
+            &["--allow-delete", "--max-chars", &max],
+            &requests,
+        )
+    };
+    let whole = at(0);
+    for (at_id, (line, response)) in whole.iter().enumerate() {
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        written(line, ESCAPED, &format!("request {}", at_id + 1));
+        let envelope = structured(line);
+        assert!(!envelope.contains(r#""spilled":"#), "{envelope}");
+        let units = envelope.encode_utf16().count();
+        let fits = &at(units + 1_000)[at_id];
+        assert_eq!(structured(&fits.0), envelope, "{units}");
+        let spilled = &at(units + 999)[at_id];
+        let stub = &spilled.1["result"]["structuredContent"];
+        assert!(stub.get("spilled").is_some(), "{units}: {stub}");
+        assert!(!holds_del_or_c1(&spilled.0), "{stub}");
+        // The file holds the envelope as the whole result did.
+        let path = Path::new(stub["spilled"]["path"].as_str().unwrap());
+        let spill = fs::read(path).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&spill).unwrap().trim_end_matches('\n'),
+            envelope
+        );
+        fs::remove_file(path).unwrap();
+    }
 }
