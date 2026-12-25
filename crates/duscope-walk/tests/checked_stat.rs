@@ -16,7 +16,8 @@ use std::sync::Arc;
 
 use duscope_testkit::TestEnv;
 use duscope_walk::{
-    CheckedDir, Kind, RemoveError, ScanEvent, VolumeInfo, WalkError, WalkOptions, walk,
+    Attrs, CheckedDir, DirId, Kind, RemoveError, ScanEvent, VolumeInfo, WalkError, WalkOptions,
+    walk,
 };
 
 /// `root/inside` (a directory holding `file`, 3,000 bytes, and `sub/deep`)
@@ -38,6 +39,27 @@ fn tree(env: &TestEnv) -> PathBuf {
 fn ident(path: &Path) -> (u64, u64) {
     let meta = fs::symlink_metadata(path).unwrap();
     (meta.dev(), meta.ino())
+}
+
+/// The creation time a walk of `dir` reading full attributes gives its entry
+/// `name`.
+fn walked_btime(dir: &Path, name: &str) -> Option<i64> {
+    let opts = WalkOptions {
+        attrs: Attrs::Full,
+        ..WalkOptions::default()
+    };
+    let mut btime = None;
+    walk(dir, &opts, |event| {
+        if let ScanEvent::Entry(entry) = event
+            && entry.parent == DirId::ROOT
+            && entry.dir != Some(DirId::ROOT)
+            && entry.name.as_bytes() == name.as_bytes()
+        {
+            btime = Some(entry.full.unwrap().btime_ns);
+        }
+    })
+    .unwrap();
+    btime.unwrap()
 }
 
 #[test]
@@ -62,10 +84,16 @@ fn p5_sec_07_checked_stat_reads_an_entry_as_lstat_does() {
         stat.ctime_ns,
         meta.ctime() * 1_000_000_000 + meta.ctime_nsec()
     );
-    // The creation time where the system keeps one, as std reads it.
-    let btime = meta.created().ok().map(|t| {
-        i64::try_from(t.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()).unwrap()
-    });
+    // The creation time where the system keeps one, as std reads it, or
+    // where std reads none (a musl build's std does not call `statx`), as a
+    // walk reading full attributes does, by a call of its own.
+    let btime = meta
+        .created()
+        .ok()
+        .map(|t| {
+            i64::try_from(t.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()).unwrap()
+        })
+        .or_else(|| walked_btime(&root.join("inside"), "file"));
     assert_eq!(stat.btime_ns, btime);
     let sub = dir.stat(OsStr::new("sub")).unwrap();
     assert_eq!(sub.kind, Kind::Dir);

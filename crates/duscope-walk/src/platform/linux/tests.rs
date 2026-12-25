@@ -345,12 +345,13 @@ fn p1_walk_05_full_attrs_match_lstat() {
             ns(meta.atime(), meta.atime_nsec()),
             "atime {path:?}"
         );
-        // std reads the creation time with statx too; None where the
-        // filesystem keeps none.
-        let created = meta.created().ok().map(|time| {
-            let since = time.duration_since(std::time::UNIX_EPOCH).unwrap();
-            i64::try_from(since.as_nanos()).unwrap()
-        });
+        // The creation time `statx` reads of the path, which std's
+        // `created` reads only in a glibc build; None where the filesystem
+        // keeps none.
+        let c_path = crate::platform::posix::c_path(path).unwrap();
+        let stx = super::statx::statx(None, &c_path, libc::STATX_BTIME).unwrap();
+        let created = (stx.stx_mask & libc::STATX_BTIME != 0)
+            .then(|| ns(stx.stx_btime.tv_sec, i64::from(stx.stx_btime.tv_nsec)));
         assert_eq!(full.btime_ns, created, "btime {path:?}");
     }
     let basic = walk_paths(&LinuxProvider::new(), &root, &WalkOptions::default());
