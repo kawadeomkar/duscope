@@ -607,6 +607,46 @@ handle whose path is not UTF-8 (`refused_path`). So no tool can be asked
 about an entry whose path is not UTF-8. A tool can still be asked about a
 directory above it whose path is.
 
+### What "not found" counts
+
+`summary` of a mount point gives `unaccounted_bytes`, and the viewer's facts
+pane "not found": the bytes the volume's filesystem counts as used less the
+bytes the scan found on it. On Linux those are `df`'s used bytes, the
+volume's blocks less all its free ones. The blocks a filesystem holds back
+for root (5 % of an ext2, ext3 or ext4 volume by default, and ext4's own
+reserved clusters) are free blocks no ordinary user can write: they count
+neither as used nor in the volume's free space (`free_bytes`, what any user
+can write), so the volume's size less its free space is more than its used
+bytes by them.
+
+What is left is what the scan could not see, and what the filesystem
+counts as used without a file to show for it: the bytes of files deleted
+while a process holds them open, of directories the scan could not read, of
+files hidden under a volume mounted over their directory, of snapshots, and
+the filesystem's own metadata where it counts that as used. A fresh 1 GiB
+volume holding a 1 MiB file, scanned whole as root on Linux 6.8 (each
+filesystem made by its `mkfs` with no options), leaves 1 block not found on
+ext2 and ext4 and 10 on ext3; XFS counts the space it sets aside for its
+metadata as used, 50.7 MiB of the 1 GiB, and btrfs its metadata, kept twice,
+5.8 MiB.
+
+On macOS the volumes of one APFS container share its space: each reports
+the container's size and free space, and "not found" counts the
+container's used bytes, its size less its free space, less what the scan
+found on all its volumes that it entered. What the container's other
+volumes hold (Preboot, Recovery, VM's swap files, where the scan did not
+enter them) and its own metadata are not found. A scan reads the
+container's figures once, when it meets the first of its volumes, and gives
+every volume of the container that reading.
+
+A scan saved by an earlier version counts the volume's size less its free
+space as used: on Linux the blocks held back for root are among its bytes
+not found (67 MiB of the 1 GiB ext4 volume above). On macOS it read each
+volume of a container when it met it, and where a write came between two
+of those readings, its "not found" counts the bytes found on the later
+volume (the Data volume, in a scan of `/`) as not found. Scan again for the
+figure as described here.
+
 ## Output
 
 ### `--limit` does not apply to `--format ndjson`
