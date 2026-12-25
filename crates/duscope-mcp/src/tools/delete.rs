@@ -41,7 +41,8 @@ use duscope_core::query::clock;
 use serde_json::{Map, Value};
 
 use super::{
-    Annotations, CommandLine, Context, Count, Invocation, TEXT_CHARS, Tool, fit, spilled_text,
+    Annotations, CommandLine, Context, Count, Invocation, TEXT_CHARS, Tool, fit, one_line,
+    spilled_text,
 };
 use crate::roots::Refusal;
 
@@ -53,8 +54,9 @@ const ASK: &str = "Show the plan to the person. Only on their explicit yes, call
 /// The most paths a dry run's text names.
 const NAMED: usize = 10;
 
-/// The most characters of a refused item's quoted path a refusal shows, so
-/// that its reason and hint fit the text block whatever the path.
+/// The most characters a refused item's quoted path takes in a refusal's
+/// text block, as the block writes it ([`written`]), so that its reason and
+/// hint fit whatever the path.
 const SHOWN: usize = 160;
 
 /// `clean --from HANDLE --expect-item-bytes N … (--dry-run | --yes)`.
@@ -223,18 +225,45 @@ fn named_by_its_handle(at: usize, item: &Value, named: &[u8]) -> Result<(), Refu
 }
 
 /// `sent`, quoted with its control characters, quotes and backslashes
-/// escaped; past [`SHOWN`] characters, its start and its end around an
-/// ellipsis, which tell it apart, so that a refusal's reason and hint are
-/// never cut from the text block.
+/// escaped; past [`SHOWN`] characters as the text block writes it, its start
+/// and its end around an ellipsis, cut between two of its characters, which
+/// tell it apart, so that a refusal's reason and hint are never cut from the
+/// text block.
 fn quoted(sent: &str) -> String {
-    let quoted = format!("{sent:?}");
-    let length = quoted.chars().count();
-    if length <= SHOWN {
-        return quoted;
+    let whole = format!("{sent:?}");
+    if written(&whole) <= SHOWN {
+        return whole;
     }
-    let start: String = quoted.chars().take(SHOWN / 2).collect();
-    let end: String = quoted.chars().skip(length - SHOWN / 2).collect();
-    format!("{start}…{end}")
+    let chars: Vec<char> = sent.chars().collect();
+    let half = (SHOWN - written("\"…\"")) / 2;
+    let start = fitting(chars.iter().copied(), half);
+    let end = fitting(chars.iter().rev().copied(), half);
+    let start = format!("{:?}", chars[..start].iter().collect::<String>());
+    let end = format!(
+        "{:?}",
+        chars[chars.len() - end..].iter().collect::<String>()
+    );
+    // Each without the quote on the ellipsis's side.
+    format!("{}…{}", &start[..start.len() - 1], &end[1..])
+}
+
+/// How many of `chars` take at most `most` characters in the text block,
+/// each escaped as a quoted string escapes it.
+fn fitting(chars: impl Iterator<Item = char>, most: usize) -> usize {
+    let mut used = 0;
+    chars
+        .take_while(|&c| {
+            let one = format!("{:?}", c.to_string());
+            used += written(&one[1..one.len() - 1]);
+            used <= most
+        })
+        .count()
+}
+
+/// The characters `text` takes in the text block, as a client counts them:
+/// as it is shown to people ([`one_line`]), then as JSON writes that.
+fn written(text: &str) -> usize {
+    fit::written(&one_line(text), Count::Utf16)
 }
 
 /// What a refused item's path should have been.
@@ -251,16 +280,19 @@ fn would_move(count: u64, bytes: Option<&str>) -> String {
 }
 
 /// A dry run's text: `head`; the first of `paths`, whole, as many as fit
-/// within [`TEXT_CHARS`] and at most [`NAMED`], and how many more; [`ASK`];
-/// then `tail`. Each path is quoted with its control characters, quotes and
-/// backslashes escaped, so that the line names it as it is.
+/// within [`TEXT_CHARS`] as the text block writes them and at most
+/// [`NAMED`], and how many more; [`ASK`]; then `tail`. Each path is quoted
+/// with its control characters, quotes and backslashes escaped, so that one
+/// name cannot pass for two; the text block then shows each backslash
+/// doubled, which the fit counts, so the sentences around the paths are
+/// never cut.
 fn dry_run_text(head: &str, paths: &[&str], tail: &str) -> String {
     let compose =
         |shown: usize| format!("{head}; nothing moved.{} {ASK}{tail}", names(paths, shown));
     (0..=paths.len().min(NAMED))
         .rev()
         .map(compose)
-        .find(|text| fit::written(text, Count::Utf16) <= TEXT_CHARS)
+        .find(|text| written(text) <= TEXT_CHARS)
         .unwrap_or_else(|| compose(0))
 }
 

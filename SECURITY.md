@@ -912,9 +912,10 @@ A tree is anyone's: its names, links and sizes are input, as are the files of ot
   same rule, a byte that is not UTF-8 as U+FFFD, whatever chose the format (the flag, `-o`, `CI`,
   `DUSCOPE_FORMAT` or the configuration) and wherever it goes, so a record holds no tab or newline
   but its own and nothing in it drives a terminal. SVG output escapes names as XML. JSON and the
-  formats of `export` carry names as data, not for people: a program that shows a name it read from
-  them should escape it as it shows it. Names reach an agent as they are, in JSON and in an MCP
-  tool's structured content: a client should read them as data, whatever they say.
+  formats of `export` carry names as data, not for people, and `export` never writes its formats to
+  a terminal: a program that shows a name it read from them should escape it as it shows it. Names
+  reach an agent as they are, in JSON and in an MCP tool's structured content: a client should read
+  them as data, whatever they say.
 - **Links.** The scanner never follows symbolic links unless `--follow-symlinks` is given. It
   does not cross onto another filesystem with `-x`, and it does not enter network filesystems
   without `--include-network`. On Linux it does not enter an automount point the kernel has not
