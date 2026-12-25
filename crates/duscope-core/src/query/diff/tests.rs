@@ -508,10 +508,8 @@ proptest! {
     /// P5-SEC-19: under a limit, `diff` lists the changes the whole list
     /// lists first, in its order, for scans of names only a damaged scan
     /// holds (empty, holding a `/`, or twice in a directory), the old one
-    /// read below its directory `x` ([`Subtree`]), whose paths are cut from
-    /// the scan's, and the new one a scan of `x` alone: one path, whose
-    /// removed entries' paths are not the new scan's directories' joined
-    /// with their names.
+    /// read below its directory `x` ([`Subtree`]), and the new one a scan of
+    /// `x` alone.
     #[test]
     fn p5_sec_19_a_limits_diff_of_odd_names_lists_what_the_whole_list_lists_first(
         old in prop::collection::vec((any::<u8>(), any::<u8>(), any::<bool>(), any::<u8>()), 0..16),
@@ -538,9 +536,10 @@ proptest! {
 /// P5-SEC-19: below a directory of an empty name, which only a damaged
 /// scan holds, a file removed from the old scan, read below its directory
 /// `x`, and one of its size added in the new scan of `x` are listed in the
-/// order of their paths, under a limit as in the whole list: the removed
-/// file's path keeps the `/` the empty name leaves (`/b`), which sorts it
-/// before the added one's (`a`), where its name alone would sort it after.
+/// order of their paths, under a limit as in the whole list: the empty name
+/// leaves a name of each undecided, so both paths are spelled whole, the
+/// removed file's as its names below `x` joined (`b`), after the added
+/// one's (`a`).
 #[test]
 fn p5_sec_19_diff_orders_a_change_below_an_empty_name_by_its_path() {
     // ODD_NAMES: 0 is `a`, 1 the empty name, 6 `b`.
@@ -567,7 +566,8 @@ fn p5_sec_19_diff_orders_a_change_below_an_empty_name_by_its_path() {
     };
     let all = rows(None);
     let changes: Vec<&str> = all.iter().map(|(change, _)| *change).collect();
-    assert_eq!(changes, ["removed", "added"], "{all:?}");
+    assert_eq!(changes, ["added", "removed"], "{all:?}");
+    assert!(all[0].1 < all[1].1, "{all:?}");
     for limit in 1..=4 {
         let page = rows(Some(limit));
         assert_eq!(&page[..], &all[..page.len()], "limit {limit}");
