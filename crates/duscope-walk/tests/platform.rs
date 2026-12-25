@@ -614,6 +614,9 @@ fn p5_walk_13_linux_the_fallback_leaves_an_automount_point_untriggered() {
     // opening it would mount tracefs. From a shell's held root and without
     // one, the fallback lists the point, leaves it unopened and marks it,
     // as the platform provider does, and enters it only when asked.
+    // debugfs is one tree wherever it is mounted, and other tests' loop
+    // devices and mounts come and go in it (under `block` and `bdi`): the
+    // walks read its top level alone, which they do not change.
     let env = TestEnv::new();
     if !as_root(&env) {
         return;
@@ -641,6 +644,7 @@ fn p5_walk_13_linux_the_fallback_leaves_an_automount_point_untriggered() {
         return;
     }
     assert!(mounted_at(&tracing).is_empty(), "triggered before the walk");
+    let top_level = top_level_but(&root, "tracing");
     for fallback in [false, true] {
         for holds in [false, true] {
             for (one_file_system, include_network, reason) in [
@@ -657,6 +661,7 @@ fn p5_walk_13_linux_the_fallback_leaves_an_automount_point_untriggered() {
                     include_network,
                     fallback,
                     held_root: holds.then(|| held(&root)),
+                    excludes: top_level.clone(),
                     ..WalkOptions::default()
                 };
                 let seen = walk_root(&root, &opts);
@@ -695,6 +700,27 @@ fn p5_walk_13_linux_the_fallback_leaves_an_automount_point_untriggered() {
         seen.paths.iter().any(|p| p.parent() == Some(&tracing)),
         "tracefs's entries were read"
     );
+}
+
+/// Excludes that keep a walk of `root` to its top level: no name `root`
+/// lists now but `keep` is entered, and below a name that comes later,
+/// nothing is entered or counted.
+#[cfg(target_os = "linux")]
+fn top_level_but(root: &Path, keep: &str) -> duscope_walk::glob::Set {
+    let glob = |pattern: &str| {
+        globset::GlobBuilder::new(pattern)
+            .literal_separator(true)
+            .build()
+            .unwrap()
+    };
+    let mut globs = vec![glob("*/*")];
+    for entry in fs::read_dir(root).unwrap() {
+        let name = entry.unwrap().file_name();
+        if name != keep {
+            globs.push(glob(&globset::escape(name.to_str().unwrap())));
+        }
+    }
+    duscope_walk::glob::Set::new(&globs, duscope_walk::glob::Limits::Shell).unwrap()
 }
 
 /// Stops a transient automount, and the mount under it, however the test
