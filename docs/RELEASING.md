@@ -98,6 +98,24 @@ which entries it may hold), and a pre-release (`v1.0.0-rc.1`) may come before a 
    `build-time` (against the ceiling `BUILD_TIME_BUDGET_SECS` in `ci.yml`) on that
    commit must be green too.
 
+   The kernel floor runs on the release commit as well. duscope supports Linux 5.4 and later
+   ([limits.md](limits.md#linux-54-and-later)); CI's runners have newer kernels, where the
+   tests answer as the older ones only by emulation. From a Linux machine with the musl target
+   (`just setup`), run the tests on a machine whose kernel is 5.4: a VM booted from Ubuntu
+   20.04's cloud image, with the tools CI's `platform` job installs, that `ssh HOST` reaches
+   without a password and where `sudo` asks for none:
+
+   ```sh
+   scripts/kernel-floor.sh HOST   # the workspace's tests, built for musl, run on HOST
+   ```
+
+   The script fetches nothing: it builds offline, copies the test binaries and the files they
+   read to HOST, runs duscope-walk's tests there as the user and the `platform-tests` list as
+   root, as CI runs them, removes what it copied, and prints a summary. Paste the summary, from its kernel line
+   to `PASS`, into the release commit's pull request (step 2). A `FAIL` is fixed before the
+   tag. The summary names each filesystem the 5.4 kernel has no driver for, whose parts of
+   the platform tests skip, as they do in CI; a tool missing on HOST fails its test.
+
 4. **Tag and watch.** Sign the tag on the release commit, the `REL: vX.Y.Z` squash on `main`,
    with the key in [.github/allowed_signers](../.github/allowed_signers) and push it. Name the
    commit by its SHA, never by `main`'s tip: a pull request merged after the release commit
