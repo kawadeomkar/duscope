@@ -200,10 +200,10 @@ pub trait Tool: Send + Sync {
     }
 
     /// The text block of a call refused before its verb ran, or whose verb
-    /// failed, for a call of `arguments`: the error's message and hint
-    /// ([`error_text`]). A tool whose errors name what the call sent, at any
-    /// length, shortens those names, so that the reason and the hint fit the
-    /// text block.
+    /// failed, for a call of `arguments`: the error's message and hint, as
+    /// one line of two sentences. A tool whose errors name what the call
+    /// sent, at any length, shortens those names, so that the reason and the
+    /// hint fit the text block.
     fn failure_text(&self, envelope: &Value, arguments: &Map<String, Value>) -> String {
         let _ = arguments;
         error_text(envelope)
