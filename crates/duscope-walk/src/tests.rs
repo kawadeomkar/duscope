@@ -1558,6 +1558,12 @@ fn p5_walk_16_a_deep_directory_is_held_while_its_handle_is() {
             held.handles((7, u64::from(d.depth()))),
             usize::from(d.depth() >= DEEP)
         );
+        // The search for the directory a skip leads to takes the skip.
+        if let Some(jump) = d.jump.as_deref() {
+            let mut passed = 0;
+            let found = d.deep_at(jump.depth(), &mut passed).unwrap();
+            assert!(std::ptr::eq(found, jump) && passed == 1, "{}", d.depth());
+        }
     }
     // The search for each deep level, from the bottom and from halfway.
     let mut most = 0;
