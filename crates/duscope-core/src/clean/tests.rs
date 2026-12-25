@@ -42,8 +42,8 @@ use crate::arena::{Arena, DirRec};
 use crate::envelope::PlanItem;
 use crate::index::{AUTOMOUNT, Index, IndexWriter, ScanId, ScanMeta, index_path};
 use crate::live::tests::{Deep, Limit, bound, counted};
-use crate::query::{ExplainQuery, TreeView};
 use crate::query::tests::{grown, in_a_child, measurable, measuring};
+use crate::query::{ExplainQuery, TreeView};
 use crate::rollup::roll_up;
 use crate::rules::Caches;
 
