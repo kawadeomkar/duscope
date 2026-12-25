@@ -158,9 +158,9 @@ trailing slash, a `..`), refuses the whole call with `usage` before anything is 
 message names the item by its place (`items[1].path`) and the path as sent. A handle whose path is
 not UTF-8, which no argument can spell, is refused with `refused_path`: such an entry is removed
 with `duscope clean` in a terminal, or in `duscope view`. The dry run's text names the items' paths,
-as many of the first ten as fit in its 600 characters, and how many more, and the tool's
-description and that text say what the agent briefing says for `clean`: show the plan to the
-person, and only on their explicit yes call again with `dry_run` set to `false`.
+as many of the first ten as fit in its 600 characters, as the text block writes them, and how many
+more, and the tool's description and that text say what the agent briefing says for `clean`: show
+the plan to the person, and only on their explicit yes call again with `dry_run` set to `false`.
 
 Over MCP, the person who says yes is the client's approval prompt: duscope deletes nothing on its
 own, and asks the client to have a person confirm each call, but cannot tell whether one did. A
@@ -188,9 +188,9 @@ with the command that lists the saved scans; and a few errors say to run `duscop
 once a directory is readable or a volume is unmounted. They send the agent to a shell, where the person's own approval of a shell
 command and the Trash still apply. None names `--permanent`, `--skip-refused` or `--yes`.
 
-A refused item's path is quoted with its escapes, and a path past 160 characters as quoted is
-shown by its start and its end, so that the reason and the hint always fit the text block's 600
-characters.
+A refused item's path is quoted, and a path that takes more than 160 of the text block's characters,
+as it writes them, is shown by its start and its end, so that the reason and the hint always fit
+the text block's 600 characters.
 
 ## Limits
 
