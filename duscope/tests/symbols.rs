@@ -22,13 +22,15 @@
 //!   Linux std's `Command::spawn` holds the code that passes a pidfd through
 //!   one (`sendmsg`, `recvmsg`, `recv`).
 //!
-//! `just test` checks the debug binary, on macOS and on Linux. It holds
-//! every socket call the release binary can make: no code is built only
-//! without debug assertions, the release profile's link-time optimisation
-//! only takes code out, and the optimiser adds memory routines alone (the
-//! release binary imports macOS's `memset_pattern16`, the debug one does
-//! not). `cargo test --release -p duscope --test symbols` checks the release
-//! binary, whose stripped symbol table keeps its imports.
+//! `just test` checks the debug binary, on macOS and on Linux. Today it
+//! holds every socket call the release binary can make: no code is built
+//! only without debug assertions, the release profile's link-time
+//! optimisation only takes code out, and the optimiser adds memory routines
+//! alone (the release binary imports macOS's `memset_pattern16`, the debug
+//! one does not). A call built only into the release binary would pass that
+//! check, so `just platform-tests` (CI's platform job) checks the release
+//! binary too, whose stripped symbol table keeps its imports, and `just
+//! pixels` the binary built with the `pixels` feature.
 //!
 //! Not seen: a system call made without the C library (`libc::syscall`, or
 //! rustix's own Linux backend, whose `net` feature no crate turns on), a
@@ -253,4 +255,23 @@ fn p5_sec_22a_the_binary_imports_no_network_socket_or_resolver_call() {
          {calls:?}; the binary opens no network socket (SECURITY.md, \"No network\")",
         bin.display()
     );
+}
+
+/// The release binary's check, which `just platform-tests` runs: a call
+/// built only without debug assertions is in no debug binary.
+#[test]
+#[ignore = "checks the release binary; just platform-tests, DUSCOPE_TEST_PLATFORM=1"]
+fn p5_sec_22b_the_release_binary_imports_no_network_socket_or_resolver_call() {
+    if std::env::var_os("DUSCOPE_TEST_PLATFORM").is_none_or(|v| v != "1") {
+        eprintln!("skipped: set DUSCOPE_TEST_PLATFORM=1");
+        return;
+    }
+    if cfg!(debug_assertions) {
+        duscope_testkit::skip(
+            "this build's binary is the debug one, which p5_sec_22a_ checks: run this in \
+             release, as just platform-tests does",
+        );
+        return;
+    }
+    p5_sec_22a_the_binary_imports_no_network_socket_or_resolver_call();
 }
