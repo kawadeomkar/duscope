@@ -654,6 +654,41 @@ fn p5_sec_16_a_root_path_past_4_kib_is_refused_and_nothing_is_saved() {
     }
 }
 
+/// P5-CORE-18: a relative root is held to the 4,096 bytes a saved scan's
+/// reader reads once it is the path the scan is saved with, joined to the
+/// working directory and its `.` and `..` resolved, not before. A root of
+/// `./u/../` and a path that the working directory makes 4,096 bytes long
+/// takes more joined as the file gives it; it is imported, and saved as
+/// the resolved path.
+#[test]
+fn p5_core_18_a_relative_root_is_measured_once_resolved() {
+    let env = TestEnv::new();
+    fs::create_dir_all(env.tmp_dir()).unwrap();
+    fs::create_dir_all(env.work_dir()).unwrap();
+    // The working directory as the import's process finds it.
+    let cwd = fs::canonicalize(env.work_dir()).unwrap();
+    let cwd = cwd.to_str().unwrap();
+    let saved_as = path_of(cwd, 4096);
+    let root = format!("./u/../{}", &saved_as[cwd.len() + 1..]);
+    let joined = format!("{cwd}/{root}");
+    assert!(
+        root.len() <= 4096 && joined.len() > 4096,
+        "given {} bytes, joined {}",
+        root.len(),
+        joined.len()
+    );
+    let file = env.tmp_dir().join("relative-root");
+    fs::write(&file, export_of("ncdu", &root, "f")).unwrap();
+    let before = saved_files(&env);
+    let imported = json(&import_json(&env, &file));
+    assert_eq!(imported["scan"]["root"], saved_as.as_str());
+    let id = imported["scan"]["id"].as_str().unwrap();
+    assert_eq!(saved_files(&env).len(), before.len() + 1);
+    let db = index(&env, id);
+    assert_eq!(meta(&db, "root"), saved_as);
+    assert_eq!(dirs(&db)[0].1, saved_as.as_bytes());
+}
+
 /// `format`'s file of `/srv/deep` holding a chain of `depth` directories,
 /// each in the one before, and a file in the last.
 fn chain_of(format: &str, depth: usize) -> Vec<u8> {
