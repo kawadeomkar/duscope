@@ -252,7 +252,11 @@ else
 fi
 
 echo "kernel-floor: $where: $(sed -n 's/^kernel-floor-kernel //p' "$log")"
-echo "kernel-floor: commit $short, $target, $size copied"
+if (( here )); then
+  echo "kernel-floor: commit $short, $target, $size of tests and files, run in place"
+else
+  echo "kernel-floor: commit $short, $target, $size of tests and files copied"
+fi
 echo "kernel-floor: as the user, duscope-walk's tests (debug); as root, the justfile's $expected Linux platform tests (release)"
 while read -r _ phase name code result; do
   counts=${result#test result: }
