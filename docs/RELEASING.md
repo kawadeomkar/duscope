@@ -116,9 +116,8 @@ which entries it may hold), and a pre-release (`v1.0.0-rc.1`) may come before a 
    its kernel line to `PASS`, into the release commit's pull request (step 2). A `FAIL` is
    fixed before the tag. The summary names the commit with its subject and tree, each
    filesystem the kernel has no driver for, whose parts of the platform tests skip, as they do
-   in CI, and the tests skipped by name where HOST lacks their tool: the HFS+ test without
-   `mkfs.hfsplus`, the ISO 9660 and EROFS test where `mkfs.erofs` takes no `--quiet` (Debian
-   11's takes none). Any other tool missing on HOST fails its test. The filesystem modules the
+   in CI, and the test skipped by name where HOST lacks its tool: the HFS+ test without
+   `mkfs.hfsplus`. Any other tool missing on HOST fails its test. The filesystem modules the
    run loaded stay loaded on HOST.
 
 4. **Tag and watch.** Sign the tag on the release commit, the `REL: vX.Y.Z` squash on `main`,
