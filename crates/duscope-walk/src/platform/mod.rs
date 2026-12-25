@@ -30,6 +30,8 @@ pub(crate) use posix::DirFd;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use posix::ident_of_path;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use posix::signal::InterruptWatch;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use posix::unlink::CheckedDir;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use posix::unlink::HeldRoot;
@@ -43,6 +45,11 @@ pub(crate) use posix::unlink::{create_checked, remove_dir_checked, unlink_checke
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[derive(Debug)]
 pub enum HeldRoot {}
+
+/// A walk armed for Ctrl-C: none is armed on this platform.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[derive(Debug)]
+pub enum InterruptWatch {}
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl HeldRoot {
@@ -192,6 +199,15 @@ pub(crate) fn cancel_on_interrupt(
     flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<bool> {
     posix::signal::cancel_on_interrupt(flag)
+}
+
+/// Arms Ctrl-C for a walk, through the process's one watcher.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn watch_interrupt(
+    flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    action: fn(),
+) -> std::io::Result<Option<InterruptWatch>> {
+    posix::signal::watch(flag, action)
 }
 
 /// Whether the directory at `dir` holds a valid `CACHEDIR.TAG`.
@@ -713,6 +729,15 @@ pub(crate) fn terminal_size() -> Option<(u16, u16)> {
 pub(crate) fn cancel_on_interrupt(
     _flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<bool> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Arms Ctrl-C for a walk: not on this platform.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn watch_interrupt(
+    _flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    _action: fn(),
+) -> std::io::Result<Option<InterruptWatch>> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 

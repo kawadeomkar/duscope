@@ -148,9 +148,11 @@ pub fn run(args: &ImportArgs, index_dir: Option<&Path>, output: &Output) -> Resu
 }
 
 /// `read`'s result, or `interrupted` for a read that failed once `stop` was
-/// set: the pipe it read ends when the same Ctrl-C ends the program writing
-/// it, which may beat the watcher to the guard's lock. A read that
-/// succeeded stands; the flag then stops the save.
+/// set. The pipe it read ends when the same Ctrl-C ends the program writing
+/// it, which may come before the Ctrl-C watcher takes the Ctrl-C to the
+/// import; dropping the guard then takes it there, and the process ends
+/// with exit 130 as it would have. A read that succeeded stands; the flag
+/// then stops the save.
 fn unless_stopped<T>(read: Result<T, Failure>, stop: &AtomicBool) -> Result<T, Failure> {
     match read {
         Err(_) if stop.load(Ordering::SeqCst) => Err(Failure::new(
