@@ -489,6 +489,48 @@ autofs mount, when it is the root of a volume on another device. Elsewhere
 (a scan rooted in an autofs mount without `--include-network`, or with `-x`)
 a name it mounted counts as vanished (`vanished`) and is not read.
 
+### A scan of `/` and the Data volume (macOS)
+
+macOS shows the two volumes of its boot volume group as one tree: the System
+volume at `/`, and the Data volume mounted at `/System/Volumes/Data`, whose
+folders the System volume's firmlinks show in place (`/usr/share/firmlinks`:
+`/Users`, `/Applications`, `/Library`, `/private`, `/usr/local` and the
+others). Each of those folders has two paths, `/Users` and
+`/System/Volumes/Data/Users`, and a scan counts it once:
+
+- A scan of `/` reads each through its firmlink, and enters the mount point
+  for what the Data volume holds outside them: a staged system update
+  (`macOS Install Data`), `Previous System`, `MobileSoftwareUpdate`, `sw`,
+  the Spotlight and FSEvents stores. Below the mount point it lists each
+  folder a firmlink leads to without entering it (`firmlinked`). With `-x`
+  it does the same: the Data volume counts as the root's own there, where
+  the group shows its volumes as one tree.
+- A scan of a folder that holds the mount point but not every firmlink
+  (`/System`, `/System/Volumes`) reads all of the Data volume below the mount
+  point, and lists the firmlinks below the folder (`/System/Library/Caches`)
+  without entering them. With `-x` it leaves the mount point out, another
+  volume, and enters those firmlinks.
+- A scan rooted on the Data volume, by either path, reads what lies below
+  its root.
+
+A folder listed and not entered counts its own size, as the listing reads
+it, beside the same folder read by its other path. On APFS a directory
+takes no blocks (`stat -f %b` reads 0 for each of the 18 folders the
+firmlinks lead to on macOS 27.2), so the disk usage of a scan of `/` is
+exact, and its apparent size holds those folders' own sizes twice: 11,616
+bytes there.
+
+A scan of `/` by a user who is not root counts the Data volume's
+root-only folders (`.Spotlight-V100`, `.fseventsd`,
+`.DocumentRevisions-V100`) as folders it could not read (`partial_read`),
+and lists `/System/Volumes/Data/home`, where the automounter mounts
+`auto_home`, as a network mount it does not enter (above).
+
+BSD `du -x /` enters the mount point too, as the group's volumes share one
+device number (`stat -f %d`), and reads each firmlinked folder by both
+paths: `du -skx /usr/share/snmp /System/Volumes/Data/usr/share/snmp` counts
+the folder once for each.
+
 ### Filesystems whose inode numbers are not stable
 
 Every walk reads a directory only when its device and inode numbers are the

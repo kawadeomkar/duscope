@@ -670,6 +670,21 @@ pub(crate) fn reaches(
     path.starts_with(root)
 }
 
+/// The mount id `-x` keeps a walk of `root` on beside the root's own
+/// ([`Provider::joined_volume`](crate::Provider::joined_volume)), by this
+/// system's layout.
+#[cfg(target_os = "macos")]
+pub(crate) fn joined_volume(root: &std::path::Path) -> Option<u64> {
+    macos::joined_volume(root)
+}
+
+/// The mount id `-x` keeps a walk of `root` on beside the root's own: none
+/// on this platform, where `-x` keeps to the root's mount alone.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn joined_volume(_root: &std::path::Path) -> Option<u64> {
+    None
+}
+
 /// Whether a walk rooted at `folder` goes differently under it than a walk
 /// of `root` does.
 #[cfg(target_os = "macos")]

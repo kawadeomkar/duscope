@@ -921,9 +921,8 @@ fn differs(root: &str, folder: &str, one_file_system: bool, follow_symlinks: boo
         .into_iter()
         .filter_map(super::Firmlink::parse)
         .collect();
-    let sources: Vec<&Path> = table.iter().map(|link| link.source.as_path()).collect();
     super::differs_by(
-        &sources,
+        &table,
         Path::new(root),
         Path::new(folder),
         one_file_system,
@@ -1719,5 +1718,396 @@ fn p5_sec_12_a_record_whose_name_is_not_one_component_is_never_an_entry() {
             "{} was not warned of",
             name.escape_ascii()
         );
+    }
+}
+
+/// What a walk met: every entry by its path, each directory it listed
+/// without entering and why, and the volumes it reported.
+struct Walked {
+    entries: BTreeMap<PathBuf, Entry>,
+    skipped: BTreeMap<PathBuf, crate::Skip>,
+    volumes: Vec<crate::VolumeInfo>,
+    summary: crate::WalkSummary,
+}
+
+impl Walked {
+    /// Whether the walk read anything below `dir`.
+    fn read_below(&self, dir: &Path) -> bool {
+        self.entries
+            .keys()
+            .any(|path| path.starts_with(dir) && path != dir)
+    }
+}
+
+fn walk_all(provider: &MacProvider, root: &Path, opts: &WalkOptions) -> Walked {
+    let mut dirs: BTreeMap<crate::DirId, PathBuf> = BTreeMap::new();
+    let (mut entries, mut skipped, mut volumes) = (BTreeMap::new(), BTreeMap::new(), Vec::new());
+    let summary = walk_with(provider, root, opts, |event| match event {
+        ScanEvent::Entry(entry) => {
+            let path = if entry.dir == Some(crate::DirId::ROOT) {
+                root.to_owned()
+            } else {
+                dirs[&entry.parent].join(entry.name.as_os_str())
+            };
+            if let Some(id) = entry.dir {
+                dirs.insert(id, path.clone());
+            }
+            entries.insert(path, entry);
+        }
+        ScanEvent::Skipped { dir, reason, .. } => {
+            skipped.insert(dirs[&dir].clone(), reason);
+        }
+        ScanEvent::Volume(volume) => volumes.push(volume),
+        _ => {}
+    })
+    .unwrap();
+    Walked {
+        entries,
+        skipped,
+        volumes,
+        summary,
+    }
+}
+
+/// [`FIRMLINK_TABLE`]'s firmlinks.
+fn firmlink_table() -> Vec<super::Firmlink> {
+    FIRMLINK_TABLE
+        .into_iter()
+        .filter_map(super::Firmlink::parse)
+        .collect()
+}
+
+#[test]
+fn p5_walk_17_a_root_that_holds_every_firmlink_lists_what_they_lead_to() {
+    let table = firmlink_table();
+    let mount = Path::new(super::DATA_MOUNT);
+    let out = |way, root: &str, one_file_system| {
+        super::left_out(way, mount, &table, Path::new(root), one_file_system)
+    };
+    for one_file_system in [false, true] {
+        // A scan of / reads each firmlinked directory through its
+        // firmlink, so below the mount point it is listed, not entered.
+        assert!(out(super::Way::Target, "/", one_file_system));
+        assert!(!out(super::Way::Firmlink, "/", one_file_system));
+        // Every other root reads it below the mount point, where it meets it.
+        for root in [
+            "/System",
+            "/System/Volumes",
+            "/System/Volumes/Data",
+            "/Users",
+        ] {
+            assert!(!out(super::Way::Target, root, one_file_system), "{root}");
+        }
+    }
+    // A scan of /System enters the mount point, and leaves out the
+    // firmlinks below it; under -x it keeps the firmlinks.
+    assert!(out(super::Way::Firmlink, "/System", false));
+    assert!(!out(super::Way::Firmlink, "/System", true));
+    // -x keeps a scan of / on the Data volume too, and no other root.
+    let layout = super::Layout {
+        dev: Some(7),
+        links: table.clone(),
+        ..super::Layout::default()
+    };
+    assert_eq!(layout.joined(Path::new("/")), Some(7));
+    for root in [
+        "/System",
+        "/System/Volumes",
+        "/Users",
+        "/System/Volumes/Data",
+    ] {
+        assert_eq!(layout.joined(Path::new(root)), None, "{root}");
+    }
+    // No firmlinks, no volume group to keep to.
+    let none = super::Layout {
+        dev: Some(7),
+        ..super::Layout::default()
+    };
+    assert_eq!(none.joined(Path::new("/")), None);
+}
+
+#[test]
+fn p5_walk_17_a_folder_below_slash_differs_where_slash_lists_a_firmlinked_directory() {
+    for one_file_system in [false, true] {
+        // A scan of the mount point, or of a folder holding it, reads the
+        // firmlinked directories below it, which a scan of / lists.
+        for folder in [
+            "/System",
+            "/System/Volumes",
+            "/System/Volumes/Data",
+            "/System/Volumes/Data/Users",
+            "/System/Volumes/Data/System/Library",
+        ] {
+            assert!(
+                differs("/", folder, one_file_system, false),
+                "{folder} -x {one_file_system}"
+            );
+        }
+        // Nothing the rule decides lies below these, or both roots decide it
+        // alike.
+        for folder in ["/System/Volumes/Data/sw", "/Users", "/System/Library"] {
+            assert!(
+                !differs("/", folder, one_file_system, false),
+                "{folder} -x {one_file_system}"
+            );
+        }
+    }
+    // -x enters the mount point in a scan of /, and in no scan of a folder
+    // below /: in a scan of /System it stays out, as it does in a scan of
+    // /System/Volumes.
+    assert!(!differs("/System", "/System/Volumes", true, false));
+}
+
+#[test]
+fn p5_walk_17_a_walk_lists_the_directories_firmlinks_lead_to_and_reads_the_rest() {
+    let env = TestEnv::new();
+    let root = std::fs::canonicalize(env.tmp_dir()).unwrap().join("group");
+    let mount = root.join("sv/data");
+    // The firmlinks' own paths, plain directories here, and on the "Data
+    // volume" the directories they lead to, a folder they do not lead to,
+    // and a folder above firmlinked ones.
+    for (path, bytes) in [
+        ("Users/me/a.bin", 4096),
+        ("System/Library/Caches/x.bin", 4096),
+        ("sv/data/Users/me/a.bin", 4096),
+        ("sv/data/sw/b.bin", 65536),
+        ("sv/data/System/Library/Caches/c.bin", 4096),
+        ("sv/data/System/Library/Other/d.bin", 4096),
+    ] {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, vec![1u8; bytes]).unwrap();
+    }
+    let opts = WalkOptions::default();
+    let dev = Provider::root(&MacProvider::new(), &root, &opts)
+        .unwrap()
+        .dev;
+    let links = vec![
+        super::Firmlink {
+            source: root.join("Users"),
+            target: PathBuf::from("Users"),
+        },
+        super::Firmlink {
+            source: root.join("System/Library/Caches"),
+            target: PathBuf::from("System/Library/Caches"),
+        },
+    ];
+    let provider = MacProvider {
+        layout: Some(super::Layout::read(mount.clone(), Some(dev), links)),
+        ..MacProvider::default()
+    };
+    let layout = provider.layout.as_ref().unwrap();
+    assert_eq!(layout.targets.len(), 2, "{layout:?}");
+    let firmlinked = [mount.join("Users"), mount.join("System/Library/Caches")];
+    for one_file_system in [false, true] {
+        let opts = WalkOptions {
+            one_file_system,
+            ..WalkOptions::default()
+        };
+        // The root holds every firmlink: each firmlinked directory is read
+        // through its firmlink and listed, not entered, below the mount
+        // point; the rest of the "volume" is read.
+        let walked = walk_all(&provider, &root, &opts);
+        for dir in &firmlinked {
+            assert_eq!(
+                walked.skipped.get(dir),
+                Some(&crate::Skip::Firmlinked),
+                "-x {one_file_system}"
+            );
+            assert!(!walked.read_below(dir), "{}", dir.display());
+        }
+        assert_eq!(walked.skipped.len(), 2, "{:?}", walked.skipped);
+        for file in [
+            "Users/me/a.bin",
+            "System/Library/Caches/x.bin",
+            "sv/data/sw/b.bin",
+            "sv/data/System/Library/Other/d.bin",
+        ] {
+            assert!(walked.entries.contains_key(&root.join(file)), "{file}");
+        }
+        // The roots that do not hold every firmlink read those directories
+        // where they meet them.
+        for below in [root.join("sv"), mount.clone()] {
+            let walked = walk_all(&provider, &below, &opts);
+            assert!(walked.skipped.is_empty(), "{:?}", walked.skipped);
+            assert!(walked.entries.contains_key(&mount.join("Users/me/a.bin")));
+        }
+    }
+}
+
+#[test]
+fn p5_walk_17_this_systems_firmlinks_lead_to_directories_below_the_mount_point() {
+    if super::data_volume().is_none() || !Path::new(super::DATA_MOUNT).exists() {
+        duscope_testkit::skip("this system has no Data volume at /System/Volumes/Data");
+        return;
+    }
+    // Reads the firmlink table, stats its paths and lists /,
+    // /System/Volumes and the Data volume's top directory; walks nothing.
+    let layout = super::Layout::system();
+    assert_eq!(layout.dev, super::data_volume());
+    assert_eq!(layout.targets.len(), layout.links.len(), "{layout:?}");
+    let users_link = read_one("/", 0)
+        .into_iter()
+        .find(|e| e.name.as_bytes() == b"Users")
+        .unwrap();
+    let top = read_one(super::DATA_MOUNT, 3);
+    let users = top.iter().find(|e| e.name.as_bytes() == b"Users").unwrap();
+    // The firmlink and the directory it leads to are one directory.
+    assert_eq!(users.boundary, Boundary::None);
+    assert_eq!((users.dev, users.ino), (users_link.dev, users_link.ino));
+    assert!(layout.targets.contains(&users.ino));
+    let provider = MacProvider::new();
+    let opts = WalkOptions::default();
+    // The Data volume's top directory, read as it is in a scan rooted
+    // `root_depth` levels up.
+    let skip = |entry: &Entry, root_depth: u32| {
+        let mut dir = crate::DirHandle::detached(super::DATA_MOUNT, root_depth);
+        dir.mnt_id = entry.mnt_id;
+        Provider::skip(&provider, &dir, entry, &opts)
+    };
+    assert_eq!(skip(users, 3), Some(crate::Skip::Firmlinked), "rooted at /");
+    assert_eq!(skip(users, 2), None, "rooted at /System");
+    assert_eq!(skip(users, 0), None, "rooted at the mount point");
+    // A directory no firmlink leads to is read in a scan of /: Data's usr
+    // holds firmlinked directories, and is not one.
+    if let Some(usr) = top.iter().find(|e| e.name.as_bytes() == b"usr") {
+        assert_eq!(skip(usr, 3), None);
+    }
+    // The mount point itself is entered from every root.
+    let data = read_one("/System/Volumes", 2)
+        .into_iter()
+        .find(|e| e.name.as_bytes() == b"Data")
+        .unwrap();
+    assert_eq!(data.boundary, Boundary::Mount);
+    for root_depth in [0, 1, 2] {
+        let dir = crate::DirHandle::detached("/System/Volumes", root_depth);
+        assert_eq!(Provider::skip(&provider, &dir, &data, &opts), None);
+    }
+    // And -x enters it in a scan of /, spelled any way, alone.
+    assert_eq!(super::joined_volume(Path::new("/")), Some(data.mnt_id));
+    assert_eq!(
+        super::joined_volume(Path::new("/System/..")),
+        Some(data.mnt_id)
+    );
+    assert_eq!(super::joined_volume(Path::new("/System")), None);
+    assert_eq!(provider.joined_volume(Path::new("/")), Some(data.mnt_id));
+}
+
+/// The walk of a tree holding a mounted volume, which a layout makes the
+/// "Data volume" of a volume group rooted at the tree: `-x` enters it from
+/// that root alone, and every walk counts each file once. It attaches a disk
+/// image, so it runs only with `DUSCOPE_TEST_PLATFORM=1`
+/// (`just platform-tests`).
+#[test]
+#[ignore = "attaches a disk image; DUSCOPE_TEST_PLATFORM=1"]
+fn p5_walk_17_macos_x_enters_the_data_volume_from_the_groups_root_alone() {
+    let env = TestEnv::new();
+    if std::env::var_os("DUSCOPE_TEST_PLATFORM").is_none_or(|v| v != "1") {
+        eprintln!("skipped: set DUSCOPE_TEST_PLATFORM=1");
+        return;
+    }
+    let work = std::fs::canonicalize(env.tmp_dir()).unwrap().join("image");
+    let root = work.join("group");
+    let mount = root.join("sv/data");
+    std::fs::create_dir_all(&mount).unwrap();
+    let image = work.join("data.dmg");
+    env.hdiutil(&[
+        &"create",
+        &"-ov",
+        &"-size",
+        &"32m",
+        &"-fs",
+        &"APFS",
+        &"-volname",
+        &"DUSCOPE",
+        &image,
+    ]);
+    env.hdiutil(&[&"attach", &"-nobrowse", &"-mountpoint", &mount, &image]);
+    let _detach = Detach(&env, mount.clone());
+    let opts = WalkOptions::default();
+    let root_entry = Provider::root(&MacProvider::new(), &root, &opts).unwrap();
+    let data = Provider::root(&MacProvider::new(), &mount, &opts).unwrap();
+    assert_ne!(data.dev, root_entry.dev, "the image is a volume of its own");
+    for (path, bytes) in [
+        ("Users/me/a.bin", 4096),
+        ("sv/data/Users/me/a.bin", 4096),
+        ("sv/data/sw/b.bin", 65536),
+    ] {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, vec![1u8; bytes]).unwrap();
+    }
+    let links = vec![super::Firmlink {
+        source: root.join("Users"),
+        target: PathBuf::from("Users"),
+    }];
+    let provider = MacProvider {
+        layout: Some(super::Layout::read(mount.clone(), Some(data.dev), links)),
+        ..MacProvider::default()
+    };
+    let x = WalkOptions {
+        one_file_system: true,
+        ..WalkOptions::default()
+    };
+    for opts in [&opts, &x] {
+        let label = format!("-x {}", opts.one_file_system);
+        let walked = walk_all(&provider, &root, opts);
+        // The mount point is entered, the Data volume reported once, entered.
+        assert!(!walked.skipped.contains_key(&mount), "{label}");
+        let reported: Vec<bool> = walked
+            .volumes
+            .iter()
+            .filter(|v| v.mnt_id == data.mnt_id)
+            .map(crate::VolumeInfo::entered)
+            .collect();
+        assert_eq!(reported, [true], "{label}");
+        assert_eq!(walked.summary.mounts_excluded, 0, "{label}");
+        // What the firmlink leads to is read through it, once.
+        assert_eq!(
+            walked.skipped.get(&mount.join("Users")),
+            Some(&crate::Skip::Firmlinked),
+            "{label}"
+        );
+        assert!(!walked.read_below(&mount.join("Users")), "{label}");
+        for file in ["Users/me/a.bin", "sv/data/sw/b.bin"] {
+            assert!(
+                walked.entries.contains_key(&root.join(file)),
+                "{label} {file}"
+            );
+        }
+    }
+    // Below the group's root, -x keeps the mount point out, as it does any
+    // other volume's; without -x the walk enters it and reads all of it.
+    let below = root.join("sv");
+    let walked = walk_all(&provider, &below, &x);
+    assert_eq!(
+        walked.skipped.get(&mount),
+        Some(&crate::Skip::OneFileSystem)
+    );
+    assert!(!walked.read_below(&mount));
+    let walked = walk_all(&provider, &below, &opts);
+    assert!(walked.skipped.is_empty(), "{:?}", walked.skipped);
+    assert!(walked.entries.contains_key(&mount.join("Users/me/a.bin")));
+    // This system's layout is not the tree's: -x keeps the mount point out.
+    let walked = walk_all(&MacProvider::new(), &root, &x);
+    assert_eq!(
+        walked.skipped.get(&mount),
+        Some(&crate::Skip::OneFileSystem)
+    );
+    env.hdiutil(&[&"detach", &mount]);
+}
+
+/// Detaches the image mounted at its path, if it is still attached, when
+/// dropped.
+struct Detach<'a>(&'a TestEnv, PathBuf);
+
+impl Drop for Detach<'_> {
+    fn drop(&mut self) {
+        let _ = self
+            .0
+            .command("hdiutil")
+            .args(["detach", "-force"])
+            .arg(&self.1)
+            .output();
     }
 }

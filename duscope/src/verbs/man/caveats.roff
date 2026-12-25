@@ -9,11 +9,18 @@ counts as a volume of its own:
 leaves it out, where BSD
 .B du \-x
 enters it.
-The firmlinks of the system volume are entered, so
+The firmlinks of the system volume are entered.
+A scan of
+.I /
+is the one exception, as the group shows its volumes as one tree there:
 .B duscope \-x /
-measures what
+enters the Data volume as
 .B du \-x /
-does.
+does, and reads each folder the firmlinks lead to once, through its
+firmlink, where
+.B du \-x /
+reads it twice, again below
+.IR /System/Volumes/Data .
 .PP
 On Linux,
 .B \-x

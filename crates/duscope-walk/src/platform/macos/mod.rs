@@ -38,8 +38,8 @@ use ffi::AttrBuf;
 use crate::platform::fallback::FallbackProvider;
 use crate::platform::posix;
 use crate::{
-    Boundary, DirHandle, Entry, Flush, MountPoint, NameRef, Provider, STREAM_CHUNK, ScanError,
-    Skip, VolumeInfo, WalkOptions,
+    Boundary, DirHandle, Entry, Flush, Kind, MountPoint, NameRef, Provider, STREAM_CHUNK,
+    ScanError, Skip, VolumeInfo, WalkOptions,
 };
 
 thread_local! {
@@ -71,6 +71,9 @@ pub(crate) struct MacProvider {
     /// How many directories the probe handed to the stat queue.
     #[cfg(test)]
     switched: std::sync::atomic::AtomicUsize,
+    /// The volume group's layout in place of this system's.
+    #[cfg(test)]
+    layout: Option<Layout>,
 }
 
 impl MacProvider {
@@ -84,19 +87,28 @@ impl MacProvider {
         }
     }
 
-    /// The real path of the walk root `given`, which may hold `..` or be
-    /// relative, resolved once per root: the firmlink decisions compare
-    /// absolute, normalised paths.
-    fn real_root(&self, given: &Path) -> Option<PathBuf> {
+    /// The [`real_root`] of the walk root `given`, resolved once per root.
+    fn resolved_root(&self, given: &Path) -> Option<PathBuf> {
         let mut root = self.root.lock().ok()?;
         match &*root {
             Some((cached, real)) if cached == given => real.clone(),
             _ => {
-                let real = fs::canonicalize(given).ok();
+                let real = real_root(given);
                 *root = Some((given.to_owned(), real.clone()));
                 real
             }
         }
+    }
+
+    /// The volume group's layout: this system's, or in a test the one it
+    /// gave.
+    #[cfg_attr(not(test), allow(clippy::unused_self))] // the test's is a field
+    fn layout(&self) -> &Layout {
+        #[cfg(test)]
+        if let Some(layout) = &self.layout {
+            return layout;
+        }
+        Layout::system()
     }
 
     /// Notes whether the volume of the directory open on `fd`, which holds
@@ -164,25 +176,103 @@ fn firmlinks() -> &'static [Firmlink] {
 /// Where the Data volume is mounted in the boot volume group.
 const DATA_MOUNT: &str = "/System/Volumes/Data";
 
-/// The firmlinks of the System volume that exist here, as their paths.
-fn firmlink_sources() -> Vec<&'static Path> {
+/// The firmlinks of the System volume that exist here.
+fn firmlink_sources() -> Vec<&'static Firmlink> {
     firmlinks()
         .iter()
-        .map(|link| link.source.as_path())
-        .filter(|source| source.exists())
+        .filter(|link| link.source.exists())
         .collect()
 }
 
+/// The boot volume group as the walk meets it: where the Data volume is
+/// mounted, its device, the firmlinks that lead into it, and the
+/// directories they lead to there.
+#[derive(Debug, Clone, Default)]
+struct Layout {
+    /// The Data volume's mount point.
+    mount: PathBuf,
+    /// The Data volume's device, read as entries read theirs.
+    dev: Option<u64>,
+    /// The firmlinks that exist here.
+    links: Vec<Firmlink>,
+    /// The inode numbers on the Data volume of the directories the
+    /// firmlinks lead to, each the directory its firmlink shows.
+    targets: Vec<u64>,
+}
+
+impl Layout {
+    /// This system's layout, read once: [`DATA_MOUNT`], the
+    /// [`data_volume`], the [`firmlink_sources`], and a read of each
+    /// firmlink's place below the mount point.
+    fn system() -> &'static Layout {
+        static SYSTEM: OnceLock<Layout> = OnceLock::new();
+        SYSTEM.get_or_init(|| {
+            let links = firmlink_sources().into_iter().cloned().collect();
+            Layout::read(PathBuf::from(DATA_MOUNT), data_volume(), links)
+        })
+    }
+
+    /// The layout of the Data volume of device `dev` mounted at `mount`,
+    /// with the firmlinks `links`: each firmlink's place below `mount` is
+    /// read for its inode number, kept where it is a directory on `dev`.
+    fn read(mount: PathBuf, dev: Option<u64>, links: Vec<Firmlink>) -> Layout {
+        let opts = WalkOptions::default();
+        let targets = links
+            .iter()
+            .filter_map(|link| {
+                let path = mount.join(&link.target);
+                let name = NameRef::from(path.file_name()?);
+                let entry = stat::entry_of_path(&path, name, &opts).ok()?;
+                (Some(entry.dev) == dev && entry.kind == Kind::Dir).then_some(entry.ino)
+            })
+            .collect();
+        Layout {
+            mount,
+            dev,
+            links,
+            targets,
+        }
+    }
+
+    /// The Data volume's device, for a walk of `root`, absolute and
+    /// resolved, that keeps to the volume group under `-x`: one that holds
+    /// every firmlink (`/`).
+    fn joined(&self, root: &Path) -> Option<u64> {
+        self.dev.filter(|_| holds_every(&self.links, root))
+    }
+}
+
+/// Whether every firmlink of `links` lies at or below `root`, absolute and
+/// resolved: the root of the volume group's one tree, `/`.
+fn holds_every(links: &[Firmlink], root: &Path) -> bool {
+    !links.is_empty() && links.iter().all(|link| link.source.starts_with(root))
+}
+
+/// A way the walk meets a directory of the Data volume besides the volume's
+/// own mount point, which it enters wherever it meets it, and `-x` keeps out
+/// but for a root that holds every firmlink ([`Layout::joined`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    /// A firmlink of the System volume.
+    Firmlink,
+    /// The directory a firmlink leads to, met below the mount point.
+    Target,
+}
+
 /// Whether a walk rooted at `root`, absolute and resolved, leaves out the
-/// Data volume's way in at `way`, by the firmlink `sources`: see
-/// [`MacProvider::skip`]. A walk rooted at the way in enters it, and `-x`
-/// keeps the mount point out before this is asked.
-fn left_out(way: Boundary, sources: &[&Path], root: &Path, one_file_system: bool) -> bool {
-    let every = !sources.is_empty() && sources.iter().all(|source| source.starts_with(root));
+/// Data volume's way in `way`, for the volume mounted at `mount` and the
+/// firmlinks `links`: see [`MacProvider::skip`].
+fn left_out(
+    way: Way,
+    mount: &Path,
+    links: &[Firmlink],
+    root: &Path,
+    one_file_system: bool,
+) -> bool {
+    let every = holds_every(links, root);
     match way {
-        Boundary::Firmlink => !every && !one_file_system && Path::new(DATA_MOUNT).starts_with(root),
-        Boundary::Mount => every,
-        _ => false,
+        Way::Firmlink => !every && !one_file_system && mount.starts_with(root),
+        Way::Target => every,
     }
 }
 
@@ -191,7 +281,7 @@ fn left_out(way: Boundary, sources: &[&Path], root: &Path, one_file_system: bool
 /// `root` goes there.
 pub(super) fn walk_differs_below(root: &Path, folder: &Path, opts: &WalkOptions) -> bool {
     differs_by(
-        &firmlink_sources(),
+        &Layout::system().links,
         root,
         folder,
         opts.one_file_system,
@@ -199,30 +289,45 @@ pub(super) fn walk_differs_below(root: &Path, folder: &Path, opts: &WalkOptions)
     )
 }
 
-/// [`walk_differs_below`], by the firmlink `sources`. Each way in that a
-/// walk of the folder can meet is asked of the two roots, its mount point
-/// and its firmlinks alike: at or below the folder, or anywhere when a
-/// followed link can lead there. The folder itself is a walk's root, which
-/// it always enters.
+/// [`walk_differs_below`], by the firmlinks `links` of the Data volume at
+/// [`DATA_MOUNT`]. Each way in that a walk of the folder can meet is asked
+/// of the two roots, the mount point, the firmlinks and the directories they
+/// lead to alike: at or below the folder, or anywhere when a followed link
+/// can lead there. The folder itself is a walk's root, which it always
+/// enters.
 fn differs_by(
-    sources: &[&Path],
+    links: &[Firmlink],
     root: &Path,
     folder: &Path,
     one_file_system: bool,
     follow_symlinks: bool,
 ) -> bool {
-    let leaves_out = |way: Boundary, from: &Path| {
-        (way == Boundary::Mount && one_file_system) || left_out(way, sources, from, one_file_system)
-    };
-    let differs_at = |way: Boundary, at: &Path| {
+    let mount = Path::new(DATA_MOUNT);
+    let differs_at = |at: &Path, leaves_out: &dyn Fn(&Path) -> bool| {
         (follow_symlinks || at.starts_with(folder))
-            && leaves_out(way, root) != (at != folder && leaves_out(way, folder))
+            && leaves_out(root) != (at != folder && leaves_out(folder))
     };
-    !sources.is_empty()
-        && (differs_at(Boundary::Mount, Path::new(DATA_MOUNT))
-            || sources
-                .iter()
-                .any(|&source| differs_at(Boundary::Firmlink, source)))
+    let mount_out = |from: &Path| one_file_system && !holds_every(links, from);
+    let out = |way| move |from: &Path| left_out(way, mount, links, from, one_file_system);
+    !links.is_empty()
+        && (differs_at(mount, &mount_out)
+            || links.iter().any(|link| {
+                differs_at(&link.source, &out(Way::Firmlink))
+                    || differs_at(&mount.join(&link.target), &out(Way::Target))
+            }))
+}
+
+/// The mount id `-x` keeps a walk of `root` on beside the root's own: the
+/// Data volume's, for a root that holds every firmlink
+/// ([`Layout::joined`]), by this system's layout.
+pub(super) fn joined_volume(root: &Path) -> Option<u64> {
+    Layout::system().joined(&real_root(root)?)
+}
+
+/// The real path of the walk root `given`, which may hold `..` or be
+/// relative: the firmlink decisions compare absolute, normalised paths.
+fn real_root(given: &Path) -> Option<PathBuf> {
+    fs::canonicalize(given).ok()
 }
 
 /// The device of the Data volume: the one the firmlinks lead to, read
@@ -423,30 +528,53 @@ impl Provider for MacProvider {
 
     /// The Data volume is reached two ways: through its own mount point,
     /// `/System/Volumes/Data`, and through the firmlinks (`/Users`,
-    /// `/Applications`, `/System/Library/Caches` ...). Whichever way the
-    /// scan does not need is listed but not entered, so nothing is counted
-    /// twice. A root that holds every firmlink (a scan of `/`) keeps the
-    /// firmlinks and skips the mount point; a root that holds the mount
-    /// point but not every firmlink (a scan of `/System`) enters the mount
-    /// point and skips the firmlinks below the root. A scan rooted inside
-    /// the Data volume is ordinary. Under `-x` the mount point stays out
-    /// (another volume), so the firmlinks are the way in and are kept.
+    /// `/Applications`, `/System/Library/Caches` ...), each the directory
+    /// it leads to below the mount point. The mount point is entered
+    /// wherever the walk meets it, so what the volume holds outside the
+    /// firmlinks (a staged system update, `/System/Volumes/Data/sw`) is
+    /// read; of each firmlinked directory, the way the scan does not need
+    /// is listed but not entered, so nothing is counted twice. A root that
+    /// holds every firmlink (a scan of `/`) keeps the firmlinks and skips
+    /// the directories they lead to below the mount point; a root that holds
+    /// the mount point but not every firmlink (a scan of `/System`) skips
+    /// the firmlinks below the root and reads those directories below the
+    /// mount point. A scan rooted inside the Data volume is ordinary. Under
+    /// `-x` the mount point is another volume, kept out but for a root that
+    /// holds every firmlink ([`Provider::joined_volume`]), so where it stays
+    /// out the firmlinks are the way in and are kept.
     fn skip(&self, dir: &DirHandle, entry: &Entry, opts: &WalkOptions) -> Option<Skip> {
-        if Some(entry.dev) != data_volume()
-            || !matches!(entry.boundary, Boundary::Mount | Boundary::Firmlink)
-        {
+        let layout = self.layout();
+        if Some(entry.dev) != layout.dev {
             return None;
         }
+        let way = match entry.boundary {
+            Boundary::Firmlink => Way::Firmlink,
+            // One of the volume's own directories, listed in another: the
+            // firmlink itself is a crossing, listed on the System volume.
+            Boundary::None
+                if entry.kind == Kind::Dir
+                    && entry.mnt_id == dir.mnt_id()
+                    && layout.targets.contains(&entry.ino) =>
+            {
+                Way::Target
+            }
+            _ => return None,
+        };
         // The walk root's own path, resolved: below a followed link the
         // directory's path is the link's target, not under the root.
-        let root = self.real_root(&dir.ancestors().last()?.path())?;
+        let root = self.resolved_root(&dir.ancestors().last()?.path())?;
         left_out(
-            entry.boundary,
-            &firmlink_sources(),
+            way,
+            &layout.mount,
+            &layout.links,
             &root,
             opts.one_file_system,
         )
         .then_some(Skip::Firmlinked)
+    }
+
+    fn joined_volume(&self, root: &Path) -> Option<u64> {
+        self.layout().joined(&self.resolved_root(root)?)
     }
 
     fn clones_unavailable(&self, _opts: &WalkOptions) -> bool {

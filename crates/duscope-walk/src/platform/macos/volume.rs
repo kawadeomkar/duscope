@@ -300,7 +300,8 @@ fn c_chars(chars: &[libc::c_char]) -> Vec<u8> {
 /// was given. By the provider's rule for the Data volume (`skip`), a walk
 /// reaches the directory from any root its firmlink path lies under, and
 /// from a root its mount point path lies under when that root is on the
-/// Data volume or the walk enters the mount point, which `-x` keeps out.
+/// Data volume or the walk enters the mount point, which `-x` keeps out but
+/// for a root that holds every firmlink (`/`).
 pub(in crate::platform) fn reaches(root: &Path, path: &Path, opts: &WalkOptions) -> bool {
     reaches_by(firmlinks(), root, path, opts.one_file_system)
 }
@@ -310,7 +311,8 @@ fn reaches_by(table: &[Firmlink], root: &Path, path: &Path, one_file_system: boo
     let Some((through, data)) = data_paths(table, path) else {
         return path.starts_with(root);
     };
-    let enters_mount = !one_file_system || root.starts_with(DATA_MOUNT);
+    let enters_mount =
+        !one_file_system || root.starts_with(DATA_MOUNT) || super::holds_every(table, root);
     through.is_some_and(|through| through.starts_with(root))
         || (enters_mount && data.starts_with(root))
 }

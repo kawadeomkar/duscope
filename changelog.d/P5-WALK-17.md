@@ -1,0 +1,3 @@
+### Fixed
+
+- On macOS, a scan of `/` reads what the Data volume holds outside the firmlinks. A staged system update (`macOS Install Data`), `Previous System`, `MobileSoftwareUpdate`, `/System/Volumes/Data/sw` and the Spotlight and FSEvents stores were in no row of the result, and no warning named them. The scan now enters `/System/Volumes/Data` and lists, without entering, the folders below it that the firmlinks lead to, so each folder still counts once. Under `-x` a scan of `/` (and no other) enters the Data volume too, as the volume group shows it as part of one tree. A scan of `/` saved by an earlier release lacks those bytes; `rescan` of it reads the whole tree again (docs/limits.md, "A scan of `/` and the Data volume").
