@@ -5,7 +5,8 @@
 //! target/fixtures.noindex/
 //!   tree/          the reference tree tests scan
 //!   record.toml    the build record (manifest hash, skipped cases)
-//!   holders/<pid>  processes holding the test modes (unreadable directories)
+//!   holders/<pid>  processes holding the test modes (unreadable directories),
+//!                  each file locked by its process while it holds the tree
 //!   .lock/         the lock serialising builds and test-mode changes
 //!   .mktree        the marker that lets a rebuild replace what is here
 //! ```
@@ -20,11 +21,12 @@
 //! -rf` and CI caches (tar) can always walk the tree, and get their test
 //! mode (000, 0444) only while a test environment holds the tree.
 
-use std::fs::{self, Permissions};
-use std::io;
+use std::fs::{self, File, Permissions, TryLockError};
+use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::build::{abs, build_tree};
@@ -37,6 +39,17 @@ const LOCK_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// The file that marks a directory as a mktree output directory.
 const MARKER: &str = ".mktree";
+
+/// What a holder's file says when its process keeps it locked (`flock`)
+/// while it holds the tree. The lock ends with the process, however it ends,
+/// so such a holder is live while the lock is held, whatever its pid has
+/// come to name since. A file without it (one written where the filesystem
+/// takes no lock) is live while its pid is.
+const LOCKED: &[u8] = b"locked by its process while it holds the tree\n";
+
+/// The holder files this process keeps open, and locked, while it holds a
+/// tree.
+static HELD: Mutex<Vec<(PathBuf, File)>> = Mutex::new(Vec::new());
 
 fn io_err(what: &str, path: &Path, err: &io::Error) -> Error {
     Error::new(format!("{what} {}: {err}", path.display()))
@@ -160,6 +173,10 @@ impl OutDir {
     /// swapped in; the record is written last, so a tree without a matching
     /// record is never mistaken for a finished one. Returns the record and
     /// whether a build ran.
+    ///
+    /// A build is refused while another live process holds the tree: it
+    /// would change the tree under that process's tests, and forget it as a
+    /// holder.
     pub fn ensure(&self, plan: &Plan, force: bool) -> Result<(Record, bool)> {
         let _lock = self.lock()?;
         self.claim()?;
@@ -180,6 +197,16 @@ impl OutDir {
         {
             return Ok((record, false));
         }
+        let others = self.other_live_holders();
+        if !others.is_empty() {
+            return Err(Error::new(format!(
+                "{} is held by {} other live test process(es) ({}): a build would change it \
+                 under their tests; build again once they finish",
+                self.tree().display(),
+                others.len(),
+                others.join(", ")
+            )));
+        }
         self.remove_leftovers()?;
         let pid = std::process::id();
         let tmp = self.path.join(format!(".tmp-{pid}"));
@@ -197,6 +224,7 @@ impl OutDir {
             fs::rename(self.tree(), &old).map_err(|err| io_err("rename", &self.tree(), &err))?;
             remove_tree(&old)?;
         }
+        forget_held(&self.holders());
         remove_tree(&self.holders())?;
         fs::rename(tmp.join("tree"), self.tree()).map_err(|err| io_err("rename", &tmp, &err))?;
         fs::rename(&tmp_record, self.record_path())
@@ -223,17 +251,25 @@ impl OutDir {
     /// another live holder the tree is armed already, so only the test modes
     /// are applied: restoring the modes at rest first, as [`arm`] does, would
     /// open the unreadable directories under that holder's tests.
+    ///
+    /// The holder's file, `holders/<pid>`, stays open and locked until
+    /// [`release`](OutDir::release) or the end of the process.
     pub fn hold(&self, plan: &Plan) -> Result<()> {
         let _lock = self.lock()?;
         let others = self.other_live_holders();
         let holders = self.holders();
         fs::create_dir_all(&holders).map_err(|err| io_err("create", &holders, &err))?;
         let me = holders.join(std::process::id().to_string());
-        fs::write(&me, b"").map_err(|err| io_err("write", &me, &err))?;
-        if others > 0 {
-            apply_test_modes(&self.tree(), plan)
-        } else {
+        let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        if !(held.iter().any(|(path, _)| *path == me) && me.is_file()) {
+            held.retain(|(path, _)| *path != me);
+            held.push((me.clone(), write_holder(&me)?));
+        }
+        drop(held);
+        if others.is_empty() {
             arm(&self.tree(), plan)
+        } else {
+            apply_test_modes(&self.tree(), plan)
         }
     }
 
@@ -241,31 +277,36 @@ impl OutDir {
     /// holder remains.
     pub fn release(&self, plan: &Plan) -> Result<()> {
         let _lock = self.lock()?;
-        let _ = fs::remove_file(self.holders().join(std::process::id().to_string()));
-        if self.other_live_holders() == 0 {
+        let me = self.holders().join(std::process::id().to_string());
+        let _ = fs::remove_file(&me);
+        HELD.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(path, _)| *path != me);
+        if self.other_live_holders().is_empty() {
             disarm(&self.tree(), plan)?;
         }
         Ok(())
     }
 
-    /// The live holders other than this process; forgets the dead ones.
-    /// Called under the lock.
-    fn other_live_holders(&self) -> usize {
+    /// The live holders other than this process, by their file's name;
+    /// forgets the dead ones. Called under the lock.
+    fn other_live_holders(&self) -> Vec<String> {
         let me = std::process::id().to_string();
-        let mut live = 0;
+        let mut live = Vec::new();
         if let Ok(entries) = fs::read_dir(self.holders()) {
             for entry in entries.flatten() {
-                let pid = entry.file_name().to_string_lossy().into_owned();
-                if pid == me {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == me {
                     continue;
                 }
-                if alive(&pid) {
-                    live += 1;
+                if holder_live(&entry.path(), &name) {
+                    live.push(name);
                 } else {
                     let _ = fs::remove_file(entry.path());
                 }
             }
         }
+        live.sort();
         live
     }
 
@@ -279,9 +320,48 @@ impl OutDir {
     /// --disarm`, for a tree left armed by a crashed test process).
     pub fn disarm(&self, plan: &Plan) -> Result<()> {
         let _lock = self.lock()?;
+        forget_held(&self.holders());
         remove_tree(&self.holders())?;
         disarm(&self.tree(), plan)
     }
+}
+
+/// Writes this process's holder file `path`, locked where the filesystem
+/// takes the lock, and returns it open: the lock lasts while it is. It is
+/// written beside and renamed into place, so that a holder file is never
+/// found without what it says.
+fn write_holder(path: &Path) -> Result<File> {
+    let part = path.with_file_name(format!(".{}.part", std::process::id()));
+    let mut file = File::create(&part).map_err(|err| io_err("create", &part, &err))?;
+    if file.try_lock().is_ok() {
+        file.write_all(LOCKED)
+            .map_err(|err| io_err("write", &part, &err))?;
+    }
+    fs::rename(&part, path).map_err(|err| io_err("rename", &part, &err))?;
+    Ok(file)
+}
+
+/// Whether the holder whose file is `path`, named `name`, is live: while
+/// the file is locked, if it says it is kept locked; else while a process
+/// has its name for a pid.
+fn holder_live(path: &Path, name: &str) -> bool {
+    if fs::read(path).is_ok_and(|text| text == LOCKED) {
+        match File::open(path).map(|file| file.try_lock()) {
+            Ok(Err(TryLockError::WouldBlock)) => return true,
+            Ok(Ok(())) => return false,
+            // A lock that cannot be tested: the pid decides.
+            Ok(Err(TryLockError::Error(_))) | Err(_) => {}
+        }
+    }
+    alive(name)
+}
+
+/// Closes, and so unlocks, the holder files this process keeps in
+/// `holders`, which a rebuild or `mktree --disarm` removes.
+fn forget_held(holders: &Path) {
+    HELD.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|(path, _)| !path.starts_with(holders));
 }
 
 /// Applies the test modes of `plan` to the tree at `root`: restores the
@@ -409,11 +489,17 @@ fn removed(result: io::Result<()>) -> io::Result<()> {
     }
 }
 
-/// Whether a process id is alive (`kill -0`).
+/// Whether a process id is alive: `kill -0`, or, where that is refused (a
+/// process of another user), `ps`.
 fn alive(pid: &str) -> bool {
     pid.parse::<u32>().is_ok()
         && Command::new("sh")
-            .args(["-c", "kill -0 \"$1\" 2>/dev/null", "sh", pid])
+            .args([
+                "-c",
+                "kill -0 \"$1\" 2>/dev/null || ps -p \"$1\" >/dev/null 2>&1",
+                "sh",
+                pid,
+            ])
             .status()
             .is_ok_and(|s| s.success())
 }
@@ -653,6 +739,153 @@ entries = [
         assert_eq!(fs::symlink_metadata(&a).unwrap().mode() & 0o7777, 0o000);
         drop(other);
         remove_tree(out.path()).unwrap();
+    }
+
+    /// Whether each entry of `plan` with a test mode carries it.
+    fn armed(out: &OutDir, plan: &Plan) -> bool {
+        plan.entries
+            .iter()
+            .filter(|e| e.test_mode.is_some())
+            .all(|e| {
+                let path = abs(&out.tree(), &e.path);
+                fs::symlink_metadata(path).unwrap().mode() & 0o7777 == e.test_mode.unwrap()
+            })
+    }
+
+    /// Whether each entry of `plan` with a test mode carries its mode at
+    /// rest.
+    fn at_rest(out: &OutDir, plan: &Plan) -> bool {
+        plan.entries
+            .iter()
+            .filter(|e| e.test_mode.is_some())
+            .all(|e| {
+                let path = abs(&out.tree(), &e.path);
+                fs::symlink_metadata(path).unwrap().mode() & 0o7777 == e.mode
+            })
+    }
+
+    /// A holder file for `name` that says it is kept locked, and the file
+    /// open and locked when `locked`, as another process's would be.
+    fn other_holder(out: &OutDir, name: &str, locked: bool) -> File {
+        fs::create_dir_all(out.holders()).unwrap();
+        let path = out.holders().join(name);
+        fs::write(&path, LOCKED).unwrap();
+        let file = File::open(&path).unwrap();
+        if locked {
+            file.try_lock().unwrap();
+        }
+        file
+    }
+
+    /// A process id that names no process.
+    fn dead_pid() -> String {
+        let mut dead = Command::new("true").spawn().unwrap();
+        dead.wait().unwrap();
+        dead.id().to_string()
+    }
+
+    /// A holder killed without unwinding leaves its file; its pid can name
+    /// another process by the next release. Its lock went with it, so it is
+    /// forgotten and the modes at rest return.
+    #[test]
+    fn p5_test_07_a_holder_whose_pid_names_another_process_now_is_forgotten() {
+        let plan = armed_plan();
+        let temp = tempfile::tempdir().unwrap();
+        let out = OutDir::new(temp.path().join("out"));
+        out.ensure(&plan, false).unwrap();
+        let recycled = OtherProcess(Command::new("sleep").arg("60").spawn().unwrap());
+        let pid = recycled.0.id().to_string();
+        drop(other_holder(&out, &pid, false));
+        out.hold(&plan).unwrap();
+        assert!(armed(&out, &plan));
+        out.release(&plan).unwrap();
+        assert!(at_rest(&out, &plan), "released under a holder that is gone");
+        assert!(!out.holders().join(&pid).exists());
+        drop(recycled);
+        remove_tree(out.path()).unwrap();
+    }
+
+    /// A holder is live while its file is locked, whatever its pid names: a
+    /// process of another user, which `kill -0` cannot signal, or none.
+    #[test]
+    fn p5_test_07_a_holder_that_keeps_its_file_locked_is_live_whatever_its_pid() {
+        let plan = armed_plan();
+        let temp = tempfile::tempdir().unwrap();
+        let out = OutDir::new(temp.path().join("out"));
+        out.ensure(&plan, false).unwrap();
+        let other = other_holder(&out, &dead_pid(), true);
+        out.hold(&plan).unwrap();
+        out.release(&plan).unwrap();
+        assert!(armed(&out, &plan), "released under a live holder");
+        drop(other);
+        out.hold(&plan).unwrap();
+        out.release(&plan).unwrap();
+        assert!(at_rest(&out, &plan));
+        assert_eq!(fs::read_dir(out.holders()).unwrap().count(), 0);
+        remove_tree(out.path()).unwrap();
+    }
+
+    /// This process's holder file says it is kept locked, and is, until the
+    /// release removes it.
+    #[test]
+    fn p5_test_07_a_holder_keeps_its_file_locked_until_it_releases() {
+        let plan = armed_plan();
+        let temp = tempfile::tempdir().unwrap();
+        let out = OutDir::new(temp.path().join("out"));
+        out.ensure(&plan, false).unwrap();
+        out.hold(&plan).unwrap();
+        let me = out.holders().join(std::process::id().to_string());
+        assert_eq!(fs::read(&me).unwrap(), LOCKED);
+        let probe = File::open(&me).unwrap();
+        assert!(matches!(probe.try_lock(), Err(TryLockError::WouldBlock)));
+        assert!(holder_live(&me, "0"));
+        // Held twice, it stays one holder.
+        out.hold(&plan).unwrap();
+        out.release(&plan).unwrap();
+        assert!(!me.exists());
+        probe.try_lock().unwrap();
+        assert!(at_rest(&out, &plan));
+        let names: Vec<_> = fs::read_dir(out.holders()).unwrap().collect();
+        assert!(names.is_empty(), "{names:?}");
+        remove_tree(out.path()).unwrap();
+    }
+
+    /// A rebuild while another process holds the tree would change it under
+    /// that process's tests and forget the holder: it is refused, and runs
+    /// once the holder is gone.
+    #[test]
+    fn p5_test_07_a_rebuild_is_refused_while_another_process_holds_the_tree() {
+        let plan = armed_plan();
+        let temp = tempfile::tempdir().unwrap();
+        let out = OutDir::new(temp.path().join("out"));
+        out.ensure(&plan, false).unwrap();
+        let other = other_holder(&out, &dead_pid(), true);
+        arm(&out.tree(), &plan).unwrap();
+        let inode = fs::metadata(out.tree()).unwrap().ino();
+        let err = out.ensure(&plan, true).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("is held by 1 other live test process(es)"),
+            "{err}"
+        );
+        assert_eq!(fs::metadata(out.tree()).unwrap().ino(), inode);
+        assert!(armed(&out, &plan));
+        assert_eq!(fs::read_dir(out.holders()).unwrap().count(), 1);
+        // An up-to-date tree is still handed out beside the holder.
+        assert!(!out.ensure(&plan, false).unwrap().1);
+        drop(other);
+        assert!(out.ensure(&plan, true).unwrap().1);
+        assert!(!out.holders().exists());
+        remove_tree(out.path()).unwrap();
+    }
+
+    /// A process `kill -0` may not signal, another user's, is alive.
+    #[test]
+    fn p5_test_07_a_process_of_another_user_is_alive() {
+        assert!(alive("1"));
+        assert!(alive(&std::process::id().to_string()));
+        assert!(!alive(&dead_pid()));
+        assert!(!alive("not a pid"));
     }
 
     #[test]
