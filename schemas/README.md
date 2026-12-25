@@ -9,7 +9,7 @@ against, and the DDL of the index.
 | `envelope/history/<schema_version>/` | the envelope as the release that published that `schema_version` printed it, for the compatibility tests: `0.2/` alone until 1.0 | P2-CLI-01 |
 | `mcp/<tool>.input.json`, `mcp/<tool>.output.json` | the input and output schema of each MCP tool | P3-MCP-04, P3-MCP-07 |
 | `mcp/MAPPING.md` | per tool: the verb flags exposed, renamed and excluded | P3-MCP-04, P3-MCP-07 |
-| `index/v2.sql` | the DDL of the index, `index_version` 2 | P2-IDX-01 |
+| `index/v3.sql` | the DDL of the index, `index_version` 3 (`v2.sql` until 3.0) | P2-IDX-01, P5-WALK-14 |
 
 ## Rules
 

@@ -4742,12 +4742,11 @@ fn p5_core_18_names_and_the_root_name_the_entries_their_rows_describe() {
     }
 }
 
-/// `scan_volumes.used_bytes` (index 2.2) keeps what each volume's
-/// filesystem counts as used; a file written before it, without the column,
-/// opens, reads as it did, and gives each volume's as unknown, and so does
-/// `query --sql`'s connection, which holds the layout as the open does.
+/// `scan_volumes.used_bytes` keeps what each volume's filesystem counts as
+/// used, and a file without the column is refused, as one without any other
+/// column of the writer's is.
 #[test]
-fn p5_walk_14_a_volumes_used_bytes_are_kept_or_unknown() {
+fn p5_walk_14_a_volumes_used_bytes_are_kept() {
     let env = TestEnv::new();
     let dir = env.tmp_dir();
     let mut tree = MemProvider::new("/t");
@@ -4781,34 +4780,36 @@ fn p5_walk_14_a_volumes_used_bytes_are_kept_or_unknown() {
         [Some(3 << 30)]
     );
     assert_eq!(volumes[0].total_bytes, Some(1 << 40));
-    // Written before 2.2: no column.
-    let before = changed_copy(
-        &file,
-        "before",
-        "ALTER TABLE scan_volumes DROP COLUMN used_bytes;",
-    );
-    let read = before.volumes();
-    assert!(before.failure().is_none(), "{:?}", before.failure());
-    assert_eq!(
-        read.iter().map(|v| v.used_bytes).collect::<Vec<_>>(),
-        [None]
-    );
-    let without = |v: &super::IndexVolume| super::IndexVolume {
-        used_bytes: None,
-        ..v.clone()
-    };
-    assert_eq!(read, volumes.iter().map(without).collect::<Vec<_>>());
-    assert!(answers(&before, false) == answers(&index, false));
-    let sql = before.connect_again().unwrap();
-    let count: i64 = sql
-        .query_row("SELECT count(*) FROM scan_volumes", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(count, 1);
-    // Every other column of the writer's is still required.
     let missing = hostile(
         &dir,
-        "no-free",
-        "ALTER TABLE scan_volumes DROP COLUMN free_bytes;",
+        "no-used",
+        "ALTER TABLE scan_volumes DROP COLUMN used_bytes;",
     );
-    assert_eq!(refused(&missing), "scan_volumes has no column free_bytes");
+    assert_eq!(refused(&missing), "scan_volumes has no column used_bytes");
+}
+
+/// A file of index 2 is another major: the files releases wrote, 2.0 and
+/// 2.1, and a 2.2 file a build of `main` before 3.0 wrote, each refused
+/// before a table of it is read, whose `unaccounted_bytes` counted the
+/// blocks held back for root as used on Linux.
+#[test]
+fn p5_walk_14_an_index_of_major_2_is_refused() {
+    let env = TestEnv::new();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/index");
+    let mut files = vec![
+        ("2.0", fixtures.join("v2.0.db")),
+        ("2.1", fixtures.join("v2.1.db")),
+    ];
+    let marked = hostile(
+        &env.tmp_dir(),
+        "marked",
+        "UPDATE scan_meta SET value = '2.2' WHERE key = 'index_version';",
+    );
+    files.push(("2.2", marked));
+    for (version, file) in files {
+        match Index::open(&file) {
+            Err(CoreError::IndexVersion { found, .. }) => assert_eq!(found, version),
+            other => panic!("{version}: {other:?}"),
+        }
+    }
 }

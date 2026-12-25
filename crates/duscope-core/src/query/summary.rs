@@ -243,8 +243,8 @@ pub struct VolumeUse<'a> {
     pub free: Option<u64>,
     /// What its filesystem counts as used, the blocks held back for root
     /// counted free (`f_blocks − f_bfree`; on APFS, its container's);
-    /// `None` where the scan did not record it (one an earlier version
-    /// saved), whose used bytes are its size less its free space.
+    /// `None` where the scan did not record it, whose used bytes are then
+    /// its size less its free space.
     pub used: Option<u64>,
     /// Whether the scan entered it.
     pub entered: bool,
@@ -260,9 +260,9 @@ pub struct VolumeUse<'a> {
 /// the bytes found on it and on every volume that reports the same
 /// filesystem (the volumes of one APFS container, which a scan records with
 /// one reading of the container's size and free space, or bind mounts of
-/// one filesystem, report them alike). A scan that did not record what is
-/// used (one an earlier version saved) gives its size less its free space,
-/// the reserve counted used. `None` where `root` is no entered volume's mount
+/// one filesystem, report them alike). A volume without a record of what
+/// is used gives its size less its free space, the reserve counted used.
+/// `None` where `root` is no entered volume's mount
 /// point, the sizes are unknown, or the mount is a btrfs subvolume's, whose
 /// size and free space are the whole filesystem's.
 pub fn unaccounted(root: &Path, volumes: &[VolumeUse<'_>]) -> Option<u64> {
