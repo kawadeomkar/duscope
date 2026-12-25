@@ -44,7 +44,7 @@
 //! no part of a schema goes unchecked; so does a length on what is not a
 //! string, which JSON Schema would not check. An integer is any number with
 //! no fraction, `5.0` and `1e2` among them, and its verb is given it in
-//! digits ([`Schema::integers`]). Every integer a shipped tool takes has a
+//! digits (`Schema::integers`). Every integer a shipped tool takes has a
 //! `minimum` and a `maximum` its verb takes, each within 2^53 of zero, where
 //! a JSON number holds every integer exactly, so the checks compare exactly
 //! and the verb takes every value they let through.
