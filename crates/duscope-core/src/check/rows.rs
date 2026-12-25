@@ -16,14 +16,10 @@
 //! holds at once is the depth of the tree, and one entry an extension.
 //!
 //! A directory the excludes kept the scan out of (flag bit 10 or 11)
-//! counts nothing in the totals of a file of `index_version` 2.2 or later,
-//! which records it: a pass holds such a file to that from its first row.
-//! A 2.0 or 2.1 file, with the same keys and flags, does not say which it
-//! holds: a release that writes one counts the directory's own size, and
-//! builds before 2.2 may have counted nothing. A pass holds such
-//! a file to one of the two throughout, and the first excluded directory
-//! whose two readings differ settles which, by what it stores
-//! ([`Excluded`]).
+//! counts nothing in the totals, its own and every total above it, as
+//! every file this build opens records (`index_version` 2.2 and later; a
+//! reader of 3 opens no other): a pass holds the rows to that from the
+//! first.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -126,77 +122,9 @@ struct Open {
     depth: i64,
     stored: Stored,
     sums: Sums,
-    /// For a directory the excludes kept the scan out of, its own apparent
-    /// and allocated bytes, which `sums` leaves out and which the file
-    /// counts or not ([`Excluded`]).
-    excluded: Option<(u64, u64)>,
-}
-
-/// How the directories the excludes kept a scan out of count in the
-/// totals of the rows a pass reads: nothing, where the file's
-/// `index_version` records it; otherwise settled by the first whose subtree
-/// makes two different totals with its own size and without it, from what
-/// it stores, and held for the rest. Each settled variant names that
-/// directory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Excluded {
-    /// Each counts nothing, as the file's `index_version`, 2.2 or later,
-    /// records ([`Index::excluded_count_nothing`]).
-    Recorded,
-    /// No excluded directory has settled it yet.
-    Unsettled,
-    /// Each counts nothing, as a 2.1 file a build before 2.2 wrote may
-    /// count it.
-    Nothing(u32),
-    /// Each counts its own size, as a 2.0 or 2.1 file a release wrote
-    /// counts it.
-    OwnSize(u32),
-}
-
-/// Why an excluded directory's stored totals are held to the figures they
-/// are, for the message when one is not.
-enum Rule {
-    /// The file's `index_version` records that each counts nothing.
-    Recorded,
-    /// The rule an earlier excluded directory settled: what one counts,
-    /// and that directory's id.
-    Settled(&'static str, u32),
-    /// Unsettled, the totals that counting its own size would make, which
-    /// its stored totals are not either.
-    Neither([u64; 3]),
-}
-
-impl Excluded {
-    /// What excluded directory `id`, which stores `stored`, adds up to:
-    /// `bare`, its subtree's rows without its own `size`, or the same with
-    /// it, as the rule counts it, which it settles if it is the first whose
-    /// two differ. With why, when the rule decided it.
-    fn counted(
-        &mut self,
-        id: u32,
-        stored: [u64; 3],
-        bare: Sums,
-        (apparent, allocated): (u64, u64),
-    ) -> (Sums, Option<Rule>) {
-        let mut own = bare;
-        own.apparent = own.apparent.saturating_add(apparent);
-        own.allocated = own.allocated.saturating_add(allocated);
-        match *self {
-            Excluded::Recorded => (bare, Some(Rule::Recorded)),
-            Excluded::Nothing(by) => (bare, Some(Rule::Settled("nothing", by))),
-            Excluded::OwnSize(by) => (own, Some(Rule::Settled("its own size", by))),
-            Excluded::Unsettled if bare.totals() == own.totals() => (bare, None),
-            Excluded::Unsettled if stored == own.totals() => {
-                *self = Excluded::OwnSize(id);
-                (own, None)
-            }
-            Excluded::Unsettled if stored == bare.totals() => {
-                *self = Excluded::Nothing(id);
-                (bare, None)
-            }
-            Excluded::Unsettled => (bare, Some(Rule::Neither(own.totals()))),
-        }
-    }
+    /// Whether the excludes kept the scan out of it: its own apparent and
+    /// allocated bytes count in no total, `sums`' included.
+    excluded: bool,
 }
 
 /// What a pass holds the rows it reads to.
@@ -373,11 +301,6 @@ fn pass(
     let mut files = file_rows.query([first, last])?;
     let mut open: Vec<Open> = Vec::new();
     let mut members = Members::new(db)?;
-    let mut excluded = if index.excluded_count_nothing() {
-        Excluded::Recorded
-    } else {
-        Excluded::Unsettled
-    };
     let mut types: BTreeMap<String, Tally> = BTreeMap::new();
     let mut kept = index.kept("type_stats");
     let all = hold == Hold::All;
@@ -391,7 +314,7 @@ fn pass(
             (Some(id), None) | (None, Some(id)) => id,
         };
         while open.last().is_some_and(|o| o.last < id) {
-            close(&mut open, &mut excluded, hold)?;
+            close(&mut open, hold)?;
         }
         if dir_id == Some(id) {
             let Some(row) = dir else { break };
@@ -428,7 +351,7 @@ fn pass(
                 } else {
                     Sums::dir(apparent, allocated, mtime)
                 },
-                excluded: left_out.then_some((apparent, allocated)),
+                excluded: left_out,
             });
             dir = dirs.next()?;
         } else {
@@ -483,7 +406,7 @@ fn pass(
         }
     }
     while !open.is_empty() {
-        close(&mut open, &mut excluded, hold)?;
+        close(&mut open, hold)?;
     }
     members.exist(db)?;
     Ok(types)
@@ -506,9 +429,9 @@ fn is_a_name(table: &str, id: u32, name: &[u8]) -> rusqlite::Result<()> {
 /// that a file whose rows match the tree cannot price it at another figure.
 /// So are the stored totals of each excluded directory in the subtree,
 /// whose own blocks the plan adds back where its total leaves them out
-/// (`excluded_bytes`): the subtree counts them one way throughout
-/// ([`Excluded`]). One pass over the subtree's rows of `dirs` and of
-/// `files`; an entry that is not a directory holds no totals.
+/// (`excluded_bytes`): each counts nothing in its totals. One pass over the
+/// subtree's rows of `dirs` and of `files`; an entry that is not a
+/// directory holds no totals.
 pub(crate) fn hold_totals(index: &Index, id: u32) -> rusqlite::Result<()> {
     let last: Option<u32> = index
         .db()
@@ -527,35 +450,26 @@ pub(crate) fn hold_totals(index: &Index, id: u32) -> rusqlite::Result<()> {
 }
 
 /// Holds the innermost open directory to what its subtree's rows add up
-/// to, as `hold` says, and adds them to its parent's; an excluded one, as
-/// the rows read so far count one (`excluded`).
-fn close(open: &mut Vec<Open>, excluded: &mut Excluded, hold: Hold) -> rusqlite::Result<()> {
+/// to, as `hold` says, and adds them to its parent's; an excluded one
+/// counts nothing of its own.
+fn close(open: &mut Vec<Open>, hold: Hold) -> rusqlite::Result<()> {
     let Some(dir) = open.pop() else {
         return Ok(());
     };
-    let (sums, rule) = match dir.excluded {
-        Some(own) => excluded.counted(dir.id, dir.stored.totals, dir.sums, own),
-        None => (dir.sums, None),
-    };
-    if hold == Hold::All || open.is_empty() || dir.excluded.is_some() {
+    let sums = dir.sums;
+    if hold == Hold::All || open.is_empty() || dir.excluded {
         let names = ["cum_apparent", "cum_allocated", "cum_du_compatible"];
-        for (i, (name, (stored, made))) in names
+        for (name, (stored, made)) in names
             .iter()
             .zip(dir.stored.totals.into_iter().zip(sums.totals()))
-            .enumerate()
         {
             if stored == made {
                 continue;
             }
-            let why = match &rule {
-                None => String::new(),
-                Some(Rule::Recorded) => ": an excluded directory counts nothing in a file of \
-                                         index_version 2.2 or later"
-                    .to_owned(),
-                Some(Rule::Settled(counts, by)) => format!(
-                    ": an excluded directory counts {counts} in this file, as dirs row {by} does"
-                ),
-                Some(Rule::Neither(own)) => format!(", or {} with its own size", own[i]),
+            let why = if dir.excluded {
+                ": an excluded directory counts nothing in a file of index_version 2.2 or later"
+            } else {
+                ""
             };
             return Err(misplaced(
                 "dirs",

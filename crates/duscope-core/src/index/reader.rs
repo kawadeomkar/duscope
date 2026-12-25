@@ -99,12 +99,6 @@ use crate::query::{Dataless, Node, TreeView, abs_path};
 /// The major version of the index this build reads.
 const MAJOR: u32 = 3;
 
-/// The first version, major and minor, that records that a directory the
-/// excludes kept the scan out of counts nothing in its totals: 2.2. A 2.0
-/// or 2.1 file does not say which it holds; it is of another major than
-/// [`MAJOR`], so this build opens none.
-const EXCLUDED_COUNT_NOTHING: (u32, u32) = (2, 2);
-
 /// The longest statement the connection parses, the schema's included: an
 /// index's longest, `dirs`' `CREATE TABLE`, is under 1 KiB, and the
 /// reader's own are under 2 KiB. The parser stops at this many bytes, so
@@ -707,17 +701,6 @@ impl Index {
     /// The index version the file records.
     pub fn version(&self) -> &str {
         &self.version
-    }
-
-    /// Whether the file records that a directory the excludes kept the scan
-    /// out of counts nothing in its totals, its own and every total above
-    /// it: `index_version` 2.2 or later, as every file this build opens is.
-    /// A 2.0 or 2.1 file does not say: a release that writes one counts its
-    /// own size there.
-    pub(crate) fn excluded_count_nothing(&self) -> bool {
-        major(&self.version)
-            .zip(minor(&self.version))
-            .is_some_and(|version| version >= EXCLUDED_COUNT_NOTHING)
     }
 
     /// The attributes the scan collected.
@@ -3932,11 +3915,6 @@ fn major(version: &str) -> Option<u32> {
     let (major, minor) = version.split_once('.')?;
     minor.parse::<u32>().ok()?;
     major.parse().ok()
-}
-
-/// The minor of a `major.minor` version.
-fn minor(version: &str) -> Option<u32> {
-    version.split_once('.')?.1.parse().ok()
 }
 
 /// An unsigned value from the index's signed integer with the same bits.
