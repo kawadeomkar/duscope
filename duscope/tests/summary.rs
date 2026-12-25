@@ -462,7 +462,27 @@ fn p5_walk_14_macos_two_volumes_of_one_container_are_one_space() {
     let out = env.command("sync").output().unwrap();
     assert!(out.status.success());
     let mount = fs::canonicalize(&mount).unwrap();
-    let facts = summary(&env, &mount, &["--no-save"]);
+    // The arena logs the reading it gives the second volume in place of its
+    // own: the container is read once.
+    let out = env
+        .cmd()
+        .args(["summary", mount.to_str().unwrap(), "--json", "--no-save"])
+        .env("DUSCOPE_LOG", "duscope_core::arena=debug")
+        .output()
+        .unwrap();
+    let facts = ok(&out);
+    let log = String::from_utf8_lossy(&out.stderr);
+    let shared = format!(
+        "{} shares {} with {}: keeps its reading",
+        inner.canonicalize().unwrap().display(),
+        container.trim_start_matches("/dev/"),
+        mount.display()
+    );
+    let line = log
+        .lines()
+        .find(|l| l.contains(&shared))
+        .unwrap_or_else(|| panic!("no {shared:?} in {log}"));
+    eprintln!("{line}");
     let result = &facts["result"];
     let volumes = result["volumes"].as_array().unwrap();
     assert_eq!(volumes.len(), 2, "{result}");
