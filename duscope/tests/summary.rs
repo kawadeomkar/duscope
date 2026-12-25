@@ -427,6 +427,7 @@ fn p5_walk_14_linux_the_blocks_held_back_for_root_are_not_missing() {
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "attaches a disk image; DUSCOPE_TEST_PLATFORM=1"]
+#[allow(clippy::too_many_lines)] // one image, a second volume in it, and the scan of both
 fn p5_walk_14_macos_two_volumes_of_one_container_are_one_space() {
     let env = TestEnv::new();
     if !platform_tests() {
