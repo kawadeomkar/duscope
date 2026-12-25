@@ -1662,8 +1662,58 @@ fn p5_walk_16_a_chain_held_twice_costs_each_test_no_more() {
         );
         assert!(!top.on_path(7, u64::from(depth) + 1_000_000));
     }
-    drop((first, second));
+    // Dropped, the first chain lets its directories go, and the second's
+    // are found as before at their own depths.
+    drop(first);
+    let bottom = second.last().unwrap();
+    for depth in DEEP..=LEVELS {
+        let ident = (7, u64::from(depth));
+        let second_holds = depth + SHIFT <= LEVELS;
+        assert_eq!(bottom.on_path(ident.0, ident.1), second_holds, "{depth}");
+        assert_eq!(held.handles(ident), usize::from(second_holds), "{depth}");
+    }
+    drop(second);
     assert_eq!(held.len(), 0);
+}
+
+/// P5-WALK-16: the table of deep directories keeps the depth of each
+/// handle of a directory until that handle lets it go, in any order.
+#[test]
+fn p5_walk_16_the_table_keeps_each_handles_depth_until_it_lets_go() {
+    let depths = |held: &DeepDirs, ident| {
+        let mut found = Vec::new();
+        held.any_depth(ident, |depth| {
+            found.push(depth);
+            false
+        });
+        found.sort_unstable();
+        found
+    };
+    let (x, y) = ((7, 1), (7, 2));
+    for order in [
+        [70, 80, 90],
+        [70, 90, 80],
+        [80, 70, 90],
+        [80, 90, 70],
+        [90, 70, 80],
+        [90, 80, 70],
+    ] {
+        let held = DeepDirs::new();
+        for depth in [70, 80, 90] {
+            held.hold(x, depth);
+        }
+        held.hold(y, 80);
+        let mut left = vec![70, 80, 90];
+        for depth in order {
+            assert_eq!(depths(&held, x), left, "{order:?}");
+            held.release(x, depth);
+            left.retain(|&other| other != depth);
+            assert_eq!(depths(&held, x), left, "{order:?}");
+            assert_eq!(held.handles(x), left.len(), "{order:?}");
+        }
+        assert_eq!(depths(&held, y), [80]);
+        assert_eq!(held.len(), 1);
+    }
 }
 
 /// Reads like a provider of a wide directory that streams: the first `keep`
