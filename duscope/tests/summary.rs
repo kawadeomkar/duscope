@@ -456,15 +456,41 @@ fn p5_walk_14_macos_two_volumes_of_one_container_are_one_space() {
         env: &env,
         point: mount.clone(),
     };
+    // Each call within a minute, three tries: a `diskutil mount` of the
+    // second volume once waited on Disk Arbitration for ten minutes.
     let diskutil = |args: &[&dyn AsRef<std::ffi::OsStr>]| -> String {
-        let out = env.command("diskutil").args(args).output().unwrap();
-        assert!(
-            out.status.success(),
-            "diskutil failed: {}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap()
+        let mut tries = Vec::new();
+        for _ in 0..3 {
+            let mut child = env
+                .command("diskutil")
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if child.try_wait().unwrap().is_none() {
+                let _ = child.kill();
+                let _ = child.wait();
+                tries.push("killed after 60 s".to_owned());
+                eprintln!("diskutil try {}: killed after 60 s", tries.len());
+                continue;
+            }
+            let out = child.wait_with_output().unwrap();
+            if out.status.success() {
+                return String::from_utf8(out.stdout).unwrap();
+            }
+            tries.push(format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        panic!("diskutil failed three times: {tries:?}");
     };
     let info = diskutil(&[&"info", &mount]);
     let container = info
@@ -486,7 +512,9 @@ fn p5_walk_14_macos_two_volumes_of_one_container_are_one_space() {
     let second = format!("{container}s2");
     diskutil(&[&"mount", &"nobrowse", &"-mountPoint", &inner, &second]);
     fs::write(mount.join("data.bin"), vec![7u8; 1 << 20]).unwrap();
-    fs::write(inner.join("data.bin"), vec![7u8; 1 << 20]).unwrap();
+    // More on the second volume than the container's metadata, so that
+    // its bytes not counted found would show.
+    fs::write(inner.join("data.bin"), vec![7u8; 16 << 20]).unwrap();
     let out = env.command("sync").output().unwrap();
     assert!(out.status.success());
     let mount = fs::canonicalize(&mount).unwrap();
@@ -533,8 +561,9 @@ fn p5_walk_14_macos_two_volumes_of_one_container_are_one_space() {
     let unaccounted = result["unaccounted_bytes"].as_u64().unwrap();
     assert_eq!(unaccounted, used.saturating_sub(found), "{result}");
     // The container's own metadata and the volumes' are what is not
-    // found; the second volume's file is found.
-    assert!(unaccounted < 1 << 20, "{unaccounted}: {result}");
+    // found, 3.2 MiB measured on macOS 27.2 for this image (8 MiB leaves
+    // room); the second volume's 16 MiB file is found.
+    assert!(unaccounted < 8 << 20, "{unaccounted}: {result}");
     let (saved, _) = saved_used_bytes(&env, &mount);
     assert_eq!(saved.len(), 2);
     assert_eq!(saved[0], saved[1]);
