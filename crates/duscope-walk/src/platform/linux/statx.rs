@@ -63,6 +63,11 @@ fn statx_with(
     mask: u32,
     flags: c_int,
 ) -> io::Result<libc::statx> {
+    // A test's thread may answer as an older kernel ([`answer_as`]).
+    #[cfg(test)]
+    let kernel = KERNEL.with(std::cell::Cell::get);
+    #[cfg(test)]
+    let mask = mask & !kernel.unknown();
     let at = dir.map_or(libc::AT_FDCWD, |fd| fd.as_raw_fd());
     let mut buf = MaybeUninit::<libc::statx>::uninit();
     loop {
@@ -83,7 +88,10 @@ fn statx_with(
         };
         if rc == 0 {
             // SAFETY: statx succeeded, so it filled the struct.
-            return Ok(unsafe { buf.assume_init() });
+            let stx = unsafe { buf.assume_init() };
+            #[cfg(test)]
+            let stx = kernel.answer(stx);
+            return Ok(stx);
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
@@ -244,6 +252,98 @@ pub(super) fn as_before_5_8(mut stx: libc::statx) -> libc::statx {
     stx
 }
 
+/// The kernels from the floor, Linux 5.4, whose `statx` lacks something
+/// the provider asks, by band: what a test has its thread's `statx` answer
+/// as ([`answer_as`]), whatever kernel runs it. The call asks the running
+/// kernel only what the band knows, as a kernel ignores a mask bit it does
+/// not know, and the answer loses what the running kernel gives unasked.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kernel {
+    /// The running kernel, as it answers.
+    Running,
+    /// Linux 6.8 and 6.9: no subvolume id (`STATX_SUBVOL`, 6.10).
+    Before6_10,
+    /// Linux 5.8 to 6.7: no subvolume id, and only the mount id a later
+    /// mount can be given (`STATX_MNT_ID`; `STATX_MNT_ID_UNIQUE` is 6.8's);
+    /// as 5.8 to 5.12, the automount mark not vouched for in the mask
+    /// (5.13).
+    Before6_8,
+    /// Linux 5.4 to 5.7 ([`as_before_5_8`]).
+    Before5_8,
+}
+
+#[cfg(test)]
+impl Kernel {
+    /// Every band, the running kernel first.
+    pub(super) const ALL: [Kernel; 4] = [
+        Kernel::Running,
+        Kernel::Before6_10,
+        Kernel::Before6_8,
+        Kernel::Before5_8,
+    ];
+
+    /// The bits of a `statx` mask the band does not know.
+    fn unknown(self) -> u32 {
+        match self {
+            Kernel::Running => 0,
+            Kernel::Before6_10 => libc::STATX_SUBVOL,
+            Kernel::Before6_8 => libc::STATX_SUBVOL | libc::STATX_MNT_ID_UNIQUE,
+            Kernel::Before5_8 => {
+                libc::STATX_SUBVOL | libc::STATX_MNT_ID_UNIQUE | libc::STATX_MNT_ID
+            }
+        }
+    }
+
+    /// `stx`, the running kernel's answer to a mask without the band's
+    /// [`unknown`](Kernel::unknown) bits, as the band answers it: from 5.8
+    /// the kernel gives `STATX_MNT_ID` and the mark of a mount's root
+    /// unasked, and a filesystem may give its subvolume so.
+    fn answer(self, mut stx: libc::statx) -> libc::statx {
+        if self == Kernel::Before5_8 {
+            return as_before_5_8(stx);
+        }
+        stx.stx_mask &= !self.unknown();
+        if self.unknown() & libc::STATX_SUBVOL != 0 {
+            stx.stx_subvol = 0;
+        }
+        if self == Kernel::Before6_8 {
+            stx.stx_attributes_mask &= !u64::from(libc::STATX_ATTR_AUTOMOUNT.cast_unsigned());
+        }
+        stx
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The band this thread's `statx` answers as ([`answer_as`]).
+    static KERNEL: std::cell::Cell<Kernel> = const { std::cell::Cell::new(Kernel::Running) };
+}
+
+/// Has every `statx` this thread makes through this module answer as
+/// `kernel` does, until the guard it returns is dropped: the provider's
+/// reads, its mount table's lookups, the walk's checks of what it opens
+/// ([`super::ident`]) and a checked walk's reads through descriptors
+/// ([`super::held`]). A walk's workers are other threads: a provider that
+/// wraps the Linux provider sets the band on each as it starts
+/// ([`Provider::worker_started`](crate::Provider::worker_started)).
+#[cfg(test)]
+pub(super) fn answer_as(kernel: Kernel) -> AnswerAs {
+    AnswerAs(KERNEL.with(|band| band.replace(kernel)))
+}
+
+/// The band before an [`answer_as`], which dropping the guard restores.
+#[cfg(test)]
+#[must_use = "the band holds until the guard is dropped"]
+pub(super) struct AnswerAs(Kernel);
+
+#[cfg(test)]
+impl Drop for AnswerAs {
+    fn drop(&mut self) {
+        KERNEL.with(|band| band.set(self.0));
+    }
+}
+
 /// The entry an `lstat` describes: what `statx` reports, less the mount id,
 /// the attribute flags and the creation time, which `stat` does not carry.
 pub(in crate::platform) fn from_stat(name: NameRef, stat: &libc::stat, attrs: Attrs) -> Entry {
@@ -287,4 +387,357 @@ fn ns(time: libc::statx_timestamp) -> i64 {
 fn time_ns(sec: i64, nsec: i64) -> i64 {
     let ns = i128::from(sec) * 1_000_000_000 + i128::from(nsec);
     i64::try_from(ns).unwrap_or(if ns < 0 { i64::MIN } else { i64::MAX })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::OnceCell;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs::{self, File};
+    use std::io;
+    use std::os::fd::AsFd as _;
+    use std::os::raw::c_int;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use duscope_testkit::TestEnv;
+
+    use super::super::{LinuxProvider, Mounts, ident};
+    use super::{BASIC, KERNEL, Kernel, answer_as, entry, statx, statx_at, statx_fd};
+    use crate::{
+        Attrs, Boundary, CheckedDir, DirHandle, DirId, Entry, Flags, Flush, HeldRoot, MountPoint,
+        NameRef, Provider, ScanError, ScanEvent, Skip, VolumeInfo, WalkOptions, WalkSummary,
+        walk_with,
+    };
+
+    /// The bit of a `statx` attribute, as `stx_attributes` holds it.
+    fn bit(attribute: c_int) -> u64 {
+        u64::from(attribute.cast_unsigned())
+    }
+
+    #[test]
+    fn p5_test_06_each_kernel_band_answers_without_what_it_lacks() {
+        // A directory of the test's own, and /proc, a mount's root, which
+        // the kernel marks so from 5.8.
+        let env = TestEnv::new();
+        let own = File::open(env.tmp_dir()).unwrap();
+        let read = |kernel| {
+            let _band = answer_as(kernel);
+            (
+                statx_fd(own.as_fd(), BASIC).unwrap(),
+                statx(None, c"/proc", BASIC).unwrap(),
+            )
+        };
+        let (now, proc_now) = read(Kernel::Running);
+        // The id the mount table lists the directory's mount by, which a
+        // kernel gives from 5.8 (`STATX_MNT_ID` alone).
+        let listed = ident::table_mount_id(own.as_fd()).unwrap();
+        let ids = libc::STATX_MNT_ID | libc::STATX_MNT_ID_UNIQUE;
+        let (root, auto) = (
+            bit(libc::STATX_ATTR_MOUNT_ROOT),
+            bit(libc::STATX_ATTR_AUTOMOUNT),
+        );
+        let same = |stx: &libc::statx| {
+            let (dev, ino) = ((stx.stx_dev_major, stx.stx_dev_minor), stx.stx_ino);
+            (dev, ino, stx.stx_mode, stx.stx_mtime.tv_sec)
+        };
+        for kernel in Kernel::ALL {
+            let (stx, proc_stx) = read(kernel);
+            // What every kernel from the floor gives, as the running one
+            // gives it.
+            assert_eq!(same(&stx), same(&now), "{kernel:?}");
+            let (mask, mnt_id) = (stx.stx_mask, stx.stx_mnt_id);
+            match kernel {
+                Kernel::Running => assert_eq!((mask, mnt_id), (now.stx_mask, now.stx_mnt_id)),
+                // No subvolume id; the mount id as the running kernel
+                // gives it.
+                Kernel::Before6_10 => {
+                    assert_eq!(mask & libc::STATX_SUBVOL, 0);
+                    assert_eq!((mask & ids, mnt_id), (now.stx_mask & ids, now.stx_mnt_id));
+                }
+                // The id the table lists, never the unique one, and the
+                // automount mark not vouched for.
+                Kernel::Before6_8 => {
+                    assert_eq!(mask & (libc::STATX_SUBVOL | libc::STATX_MNT_ID_UNIQUE), 0);
+                    assert_eq!((mask & libc::STATX_MNT_ID != 0).then_some(mnt_id), listed);
+                    assert_eq!(proc_stx.stx_attributes_mask & auto, 0);
+                }
+                // No mount id and no mark of a mount's root.
+                Kernel::Before5_8 => {
+                    assert_eq!((mask & (ids | libc::STATX_SUBVOL), mnt_id), (0, 0));
+                    assert_eq!(proc_stx.stx_attributes & root, 0);
+                    assert_eq!(proc_stx.stx_attributes_mask & (root | auto), 0);
+                }
+            }
+            // /proc's entry: the root of a mount where the band and the
+            // running kernel mark roots; before 5.8 a directory like any
+            // other, without a mount id, which the provider then finds in
+            // the mount table.
+            let marked = proc_now.stx_attributes_mask & root != 0 && kernel != Kernel::Before5_8;
+            let proc_entry = entry(NameRef::from("proc"), &proc_stx, Attrs::Basic);
+            assert_eq!(
+                (
+                    proc_entry.boundary == Boundary::Mount,
+                    proc_entry.flags.contains(Flags::MOUNT_ROOT)
+                ),
+                (marked, marked),
+                "{kernel:?}"
+            );
+            if kernel == Kernel::Before5_8 {
+                assert_eq!(proc_entry.mnt_id, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn p5_test_06_before_linux_6_10_a_subvolume_is_another_device_in_the_same_mount() {
+        // Without `STATX_SUBVOL`, a directory on another device than the
+        // directory listing it is another subvolume (btrfs's) where both are
+        // on one mount, and a mount where they are not.
+        let env = TestEnv::new();
+        let root = fs::canonicalize(env.tmp_dir()).unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+        let _band = answer_as(Kernel::Before6_10);
+        let provider = LinuxProvider::new();
+        let top = provider.root(&root, &WalkOptions::default()).unwrap();
+        let dir = DirHandle::new(DirId::ROOT, Some(root.clone()), &top, None, None);
+        let fd = File::open(&root).unwrap();
+        let stx = statx_at(fd.as_fd(), &NameRef::from("sub"), BASIC).unwrap();
+        assert_eq!(stx.stx_mask & libc::STATX_SUBVOL, 0);
+        let mut sub = entry(NameRef::from("sub"), &stx, Attrs::Basic);
+        provider.mounts.fill_mnt_id(&mut sub, &dir, fd.as_fd());
+        assert_ne!(sub.mnt_id, 0);
+        assert_eq!((sub.mnt_id, sub.dev), (dir.mnt_id(), dir.dev()));
+        let subvolume = |e: &Entry| provider.subvolume(fd.as_fd(), &dir, e, &stx, &OnceCell::new());
+        assert!(!subvolume(&sub));
+        let other_device = Entry {
+            dev: sub.dev ^ 1,
+            ..sub.clone()
+        };
+        assert!(subvolume(&other_device));
+        let other_mount = Entry {
+            mnt_id: sub.mnt_id + 1,
+            ..other_device
+        };
+        assert!(!subvolume(&other_mount));
+    }
+
+    /// The Linux provider, every `statx` of it answering as `kernel` does
+    /// on the walk's workers; the test sets the band on its own thread,
+    /// which reads the root.
+    struct AsKernel {
+        inner: LinuxProvider,
+        kernel: Kernel,
+    }
+
+    impl Provider for AsKernel {
+        fn read_dir(
+            &self,
+            dir: &DirHandle,
+            opts: &WalkOptions,
+            out: &mut Vec<Entry>,
+            errs: &mut Vec<ScanError>,
+        ) -> io::Result<()> {
+            self.inner.read_dir(dir, opts, out, errs)
+        }
+
+        fn read_dir_split(
+            &self,
+            dir: &DirHandle,
+            opts: &WalkOptions,
+            out: &mut Vec<Entry>,
+            errs: &mut Vec<ScanError>,
+            later: &mut Vec<NameRef>,
+        ) -> io::Result<()> {
+            self.inner.read_dir_split(dir, opts, out, errs, later)
+        }
+
+        fn read_dir_streaming(
+            &self,
+            dir: &DirHandle,
+            opts: &WalkOptions,
+            out: &mut Vec<Entry>,
+            errs: &mut Vec<ScanError>,
+            later: &mut Vec<NameRef>,
+            flush: &mut Flush<'_>,
+        ) -> io::Result<()> {
+            self.inner
+                .read_dir_streaming(dir, opts, out, errs, later, flush)
+        }
+
+        fn stat_names(
+            &self,
+            dir: &DirHandle,
+            names: &[NameRef],
+            opts: &WalkOptions,
+            out: &mut Vec<Entry>,
+            errs: &mut Vec<ScanError>,
+        ) -> io::Result<()> {
+            self.inner.stat_names(dir, names, opts, out, errs)
+        }
+
+        fn times_listing(&self) -> bool {
+            self.inner.times_listing()
+        }
+
+        fn untriggered_automount(&self, entry: &Entry) -> bool {
+            self.inner.untriggered_automount(entry)
+        }
+
+        fn clones_unavailable(&self, opts: &WalkOptions) -> bool {
+            self.inner.clones_unavailable(opts)
+        }
+
+        fn volume(&self, path: &Path) -> io::Result<VolumeInfo> {
+            self.inner.volume(path)
+        }
+
+        fn mount_info(&self, path: &Path, dev: u64) -> io::Result<VolumeInfo> {
+            self.inner.mount_info(path, dev)
+        }
+
+        fn mounts(&self, dir: &Path) -> io::Result<Vec<MountPoint>> {
+            self.inner.mounts(dir)
+        }
+
+        fn root(&self, path: &Path, opts: &WalkOptions) -> io::Result<Entry> {
+            self.inner.root(path, opts)
+        }
+
+        /// A worker lives as long as the walk: the band holds on it to the
+        /// end.
+        fn worker_started(&self) {
+            KERNEL.with(|band| band.set(self.kernel));
+            self.inner.worker_started();
+        }
+    }
+
+    /// What a walk read: each entry by its path, each volume row's type and
+    /// reason by its mount point, the directories it listed and did not
+    /// enter, and its summary.
+    struct Seen {
+        entries: BTreeMap<PathBuf, Entry>,
+        volumes: BTreeMap<PathBuf, (String, Option<Skip>)>,
+        skipped: BTreeMap<PathBuf, Skip>,
+        summary: WalkSummary,
+    }
+
+    fn walk(provider: &dyn Provider, root: &Path, opts: &WalkOptions) -> Seen {
+        let mut dirs: BTreeMap<DirId, PathBuf> = BTreeMap::new();
+        let (mut entries, mut volumes, mut skipped) =
+            (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+        let summary = walk_with(provider, root, opts, |event| match event {
+            ScanEvent::Entry(entry) => {
+                let path = if entry.dir == Some(DirId::ROOT) {
+                    root.to_owned()
+                } else {
+                    dirs[&entry.parent].join(entry.name.as_os_str())
+                };
+                if let Some(id) = entry.dir {
+                    dirs.insert(id, path.clone());
+                }
+                entries.insert(path, entry);
+            }
+            ScanEvent::Volume(volume) => {
+                volumes.insert(volume.mount_point, (volume.fs_type, volume.reason));
+            }
+            ScanEvent::Skipped { dir, reason, .. } => {
+                skipped.insert(dirs[&dir].clone(), reason);
+            }
+            _ => {}
+        })
+        .unwrap();
+        Seen {
+            entries,
+            volumes,
+            skipped,
+            summary,
+        }
+    }
+
+    /// The hold a scan from a shell takes on `root`.
+    fn hold(root: &Path) -> Arc<HeldRoot> {
+        let parent = CheckedDir::open(root.parent().unwrap()).unwrap();
+        Arc::new(parent.hold(root.file_name().unwrap()).unwrap())
+    }
+
+    /// An entry as every kernel from the floor reads it: without its mount
+    /// id, whose kind is the band's, and the ids the walk numbers its
+    /// directories by.
+    fn alike(entry: &Entry) -> Entry {
+        Entry {
+            parent: DirId::ROOT,
+            dir: entry.dir.map(|_| DirId::ROOT),
+            mnt_id: 0,
+            ..entry.clone()
+        }
+    }
+
+    #[test]
+    fn p5_test_06_a_walk_reads_a_tree_alike_as_each_kernel_band() {
+        // Each kind of entry, and a directory wider than one batch of
+        // `statx` calls, part of which other workers read. Walked by the
+        // Linux provider answering as each band does, from a shell's held
+        // root and without one, following links and not: the same entries,
+        // each on the one mount, the one volume row; before 6.8 by the id the
+        // mount table lists, which 5.4 to 5.7 find there by path.
+        let env = TestEnv::new();
+        let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+        fs::create_dir_all(root.join("a/b/c")).unwrap();
+        fs::write(root.join("a/b/c/file"), b"file").unwrap();
+        fs::write(root.join("a/linked"), b"linked").unwrap();
+        fs::hard_link(root.join("a/linked"), root.join("a/b/linked")).unwrap();
+        symlink("a/b", root.join("to-b")).unwrap();
+        symlink("nowhere", root.join("dangling")).unwrap();
+        fs::create_dir(root.join("wide")).unwrap();
+        for i in 0..2_500 {
+            fs::write(root.join(format!("wide/{i}")), b"").unwrap();
+        }
+        let table = Mounts::default().mnt_id_of(&root);
+        assert_ne!(table, 0);
+        for held in [false, true] {
+            for follow_symlinks in [false, true] {
+                let seen: Vec<(Kernel, Seen)> = Kernel::ALL
+                    .into_iter()
+                    .map(|kernel| {
+                        let _band = answer_as(kernel);
+                        let provider = AsKernel {
+                            inner: LinuxProvider::new(),
+                            kernel,
+                        };
+                        let opts = WalkOptions {
+                            follow_symlinks,
+                            threads: 4,
+                            held_root: held.then(|| hold(&root)),
+                            ..WalkOptions::default()
+                        };
+                        (kernel, walk(&provider, &root, &opts))
+                    })
+                    .collect();
+                let running = &seen[0].1;
+                assert!(running.entries.contains_key(&root.join("wide/2499")));
+                for (kernel, seen) in &seen {
+                    let case = format!("{kernel:?}, held {held}, following {follow_symlinks}");
+                    let read = |seen: &Seen| -> BTreeMap<PathBuf, Entry> {
+                        seen.entries
+                            .iter()
+                            .map(|(p, e)| (p.clone(), alike(e)))
+                            .collect()
+                    };
+                    assert_eq!(read(seen), read(running), "{case}");
+                    assert_eq!(seen.volumes, running.volumes, "{case}");
+                    assert_eq!(seen.volumes.len(), 1, "{case}");
+                    assert_eq!(seen.skipped, running.skipped, "{case}");
+                    assert_eq!(seen.summary.vanished, 0, "{case}");
+                    let ids: BTreeSet<u64> = seen.entries.values().map(|e| e.mnt_id).collect();
+                    assert_eq!(ids.len(), 1, "{case}: {ids:?}");
+                    assert!(!ids.contains(&0), "{case}");
+                    if matches!(kernel, Kernel::Before6_8 | Kernel::Before5_8) {
+                        assert_eq!(ids, BTreeSet::from([table]), "{case}");
+                    }
+                }
+            }
+        }
+    }
 }
