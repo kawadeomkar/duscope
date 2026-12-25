@@ -943,7 +943,7 @@ pub fn create_checked(parent: &CheckedDir, name: &OsStr) -> io::Result<std::fs::
 /// The open's error, or the sync's.
 pub fn sync_checked(dir: &CheckedDir) -> io::Result<()> {
     let opened = super::open_at(Some(dir.fd.as_fd()), c".")?;
-    std::fs::File::from(opened).sync_all()
+    super::place::sync_file(&std::fs::File::from(opened))
 }
 
 /// Creates the file `name`, `mode` before the umask, in the directory open

@@ -30,6 +30,8 @@ pub(crate) use posix::DirFd;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use posix::ident_of_path;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use posix::place::{link_no_replace, rename_no_replace, sync_file};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use posix::signal::InterruptWatch;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use posix::unlink::CheckedDir;
@@ -910,6 +912,32 @@ pub(crate) fn create_checked(
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn sync_checked(dir: &CheckedDir) -> std::io::Result<()> {
     match dir.never {}
+}
+
+/// Renames a file: there is no directory to rename it in here.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn rename_no_replace(
+    dir: &CheckedDir,
+    _from: &std::ffi::OsStr,
+    _to: &std::ffi::OsStr,
+) -> std::io::Result<()> {
+    match dir.never {}
+}
+
+/// Links a file: there is no directory to link it in here.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn link_no_replace(
+    dir: &CheckedDir,
+    _from: &std::ffi::OsStr,
+    _to: &std::ffi::OsStr,
+) -> std::io::Result<()> {
+    match dir.never {}
+}
+
+/// Syncs a file as `std` does.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn sync_file(file: &std::fs::File) -> std::io::Result<()> {
+    file.sync_all()
 }
 
 /// Removes a directory: there is no directory to remove it from here.
