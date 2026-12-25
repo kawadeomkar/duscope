@@ -111,11 +111,11 @@ proptest! {
         prop_assert_eq!(checked(&file), Ok(()));
     }
 
-    /// So does every index written as v0.4.0 and the releases before it
-    /// wrote one, each excluded directory counting its own size, both in
-    /// `scans --check` and in `clean`'s hold of each directory's totals.
+    /// Every index written as v0.4.0 and the releases before it wrote one,
+    /// each excluded directory counting its own size, is of another major
+    /// (2.1), which `scans --check` and `clean`'s hold refuse alike.
     #[test]
-    fn p5_core_18_scans_check_passes_every_index_an_earlier_release_wrote(
+    fn p5_core_18_scans_check_refuses_every_index_an_earlier_release_wrote(
         picks in prop::collection::vec(
             (any::<u16>(), any::<u8>(), 1u16..5000, any::<u8>()),
             0..120,
@@ -124,8 +124,8 @@ proptest! {
     ) {
         let env = TestEnv::new();
         let file = written_as_before(&tree(&picks), seed, &env.tmp_dir());
-        prop_assert_eq!(checked(&file), Ok(()));
-        prop_assert_eq!(held(&file), Ok(()));
+        prop_assert!(another_major(&checked(&file), "2.1"), "{:?}", checked(&file));
+        prop_assert!(another_major(&held(&file), "2.1"), "{:?}", held(&file));
     }
 }
 
@@ -146,13 +146,22 @@ fn p5_core_18_an_index_this_release_writes_counts_nothing_of_an_excluded_directo
     assert_eq!(held(&file), Ok(()));
 }
 
-/// An index v0.4.0 or an earlier release wrote counts an excluded
-/// directory's own size in its totals and its parents', and passes both
-/// checks as it stands: one written so, and the one v0.3.0 wrote
-/// (`tests/fixtures/index/v2.1.db`, whose excluded container holds no
-/// bytes of its own, so either rule reads it alike).
+/// Whether `checked` or `held` refused a file as of another major,
+/// `version`: this build reads major 3 alone.
+fn another_major(result: &Result<(), String>, version: &str) -> bool {
+    result.as_ref().is_err_and(|e| {
+        e.ends_with(&format!(
+            "is version {version}, which this duscope cannot read"
+        ))
+    })
+}
+
+/// An index v0.4.0 or an earlier release wrote, which counts an excluded
+/// directory's own size in its totals and its parents', is of another
+/// major: both checks refuse it, one written so and the one v0.3.0 wrote
+/// (`tests/fixtures/index/v2.1.db`) alike.
 #[test]
-fn p5_core_18_an_index_an_earlier_release_wrote_counts_an_excluded_directorys_own_size() {
+fn p5_core_18_an_index_an_earlier_release_wrote_is_another_major() {
     let env = TestEnv::new();
     let file = written_as_before(&every_case(), 1, &env.tmp_dir());
     let rows = excluded_rows(&file);
@@ -164,24 +173,29 @@ fn p5_core_18_an_index_an_earlier_release_wrote_counts_an_excluded_directorys_ow
             "dirs row {id}"
         );
     }
-    assert_eq!(checked(&file), Ok(()));
-    assert_eq!(held(&file), Ok(()));
+    assert!(
+        another_major(&checked(&file), "2.1"),
+        "{:?}",
+        checked(&file)
+    );
+    assert!(another_major(&held(&file), "2.1"), "{:?}", held(&file));
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/index/v2.1.db");
     let copy = env.tmp_dir().join("v2.1.db");
     std::fs::copy(fixture, &copy).unwrap();
     assert_eq!(excluded_rows(&copy), [(4, [0, 0], [0; 3])]);
-    assert_eq!(checked(&copy), Ok(()));
-    assert_eq!(held(&copy), Ok(()));
+    assert!(
+        another_major(&checked(&copy), "2.1"),
+        "{:?}",
+        checked(&copy)
+    );
+    assert!(another_major(&held(&copy), "2.1"), "{:?}", held(&copy));
 }
 
-/// A 2.1 file holds one of the two rules throughout: an excluded directory
-/// that counts its own size where the one before it counts nothing (in
-/// its own totals and every total above it alike) is refused, and so is
-/// one that counts nothing where the one before it counts its own size.
-/// Each check refuses it at that directory's row; `clean`'s hold, which
-/// reads one directory's subtree, refuses it in a directory that holds
-/// both. (A file this release writes, marked 2.1 as a build before 2.2
-/// marked one that counts nothing.)
+/// A file marked 2.1, whose excluded directories count one each way or
+/// not, is refused as of another major before a row of it is read: no
+/// check settles which rule a 2.x file holds, as none opens. (A file this
+/// release writes, marked 2.1 as a build before 2.2 marked one that counts
+/// nothing, and one written as v0.4.0 wrote it.)
 #[test]
 fn p5_core_18_a_file_whose_excluded_directories_count_two_ways_is_refused() {
     let env = TestEnv::new();
@@ -194,51 +208,10 @@ fn p5_core_18_a_file_whose_excluded_directories_count_two_ways_is_refused() {
     );
     assert_eq!(excluded_rows(&before)[1], (5, [64, 4096], [64, 4096, 4096]));
     for (file, sign) in [(&now, '+'), (&before, '-')] {
-        assert_eq!((checked(file), held(file)), (Ok(()), Ok(())));
         recount_the_last_excluded(file, sign);
+        assert!(another_major(&checked(file), "2.1"), "{:?}", checked(file));
+        assert!(another_major(&held(file), "2.1"), "{:?}", held(file));
     }
-    let counts_nothing = ": an excluded directory counts nothing in this file, as dirs row 4 does";
-    let counts_its_own =
-        ": an excluded directory counts its own size in this file, as dirs row 4 does";
-    assert_eq!(
-        checked(&now),
-        Err(format!(
-            "dirs row 5: its cum_apparent 64 is not what the rows of its subtree make, 0{counts_nothing}"
-        ))
-    );
-    assert_eq!(
-        held(&now),
-        Err(format!(
-            "0: dirs row 5: its cum_apparent 64 is not what the rows of its subtree make, 0{counts_nothing}"
-        ))
-    );
-    assert_eq!(
-        checked(&before),
-        Err(format!(
-            "dirs row 5: its cum_apparent 0 is not what the rows of its subtree make, 64{counts_its_own}"
-        ))
-    );
-    assert!(
-        held(&before).is_err_and(|e| e.starts_with("0: dirs row 5: its cum_apparent 0")),
-        "{:?}",
-        held(&before)
-    );
-    // Stored as neither rule makes it, an excluded directory is refused
-    // with both figures.
-    let neither = env.tmp_dir().join("neither.db");
-    std::fs::copy(&now, &neither).unwrap();
-    Connection::open(&neither)
-        .unwrap()
-        .execute("UPDATE dirs SET cum_apparent = 7 WHERE id = 4", [])
-        .unwrap();
-    assert_eq!(
-        checked(&neither),
-        Err(
-            "dirs row 4: its cum_apparent 7 is not what the rows of its subtree make, 0, or 64 with \
-             its own size"
-                .to_owned()
-        )
-    );
 }
 
 /// What the file a reader opens says its `index_version` is, and what its
@@ -256,8 +229,9 @@ fn version(file: &Path) -> (String, String) {
     (index.version().to_owned(), stored)
 }
 
-/// The message with which a 2.2 file's excluded directory `id` is refused
-/// for storing `apparent`, its own size, in its `cum_apparent`.
+/// The message with which a file's excluded directory `id` is refused for
+/// storing `apparent`, its own size, in its `cum_apparent`, where the file
+/// is of 2.2 or later, as every file this build opens is (3.0).
 fn counts_its_own_in_2_2(id: u32, apparent: u64) -> String {
     format!(
         "dirs row {id}: its cum_apparent {apparent} is not what the rows of its subtree make, 0: \
@@ -265,28 +239,29 @@ fn counts_its_own_in_2_2(id: u32, apparent: u64) -> String {
     )
 }
 
-/// Every index this release writes says `index_version` 2.2, the first
-/// whose excluded directories count nothing in their totals.
+/// Every index this release writes says `index_version` 3.0, a version
+/// whose excluded directories count nothing in their totals (2.2 and later).
 #[test]
-fn p5_core_18_an_index_this_release_writes_says_2_2() {
+fn p5_core_18_an_index_this_release_writes_says_3_0() {
     let env = TestEnv::new();
-    assert_eq!(crate::index::INDEX_VERSION, "2.2");
+    assert_eq!(crate::index::INDEX_VERSION, "3.0");
     let (_, _, file) = written(&every_case(), 1, &env.tmp_dir());
-    assert_eq!(version(&file), ("2.2".to_owned(), "2.2".to_owned()));
+    assert_eq!(version(&file), ("3.0".to_owned(), "3.0".to_owned()));
     assert_eq!(checked(&file), Ok(()));
 }
 
-/// A file marked 2.2 is held to counting nothing of an excluded directory
-/// from its first row: one that counts its own size, in its totals and
-/// every total above it, is refused at its row by `scans --check` and by
-/// `clean`'s hold of a directory that holds it, though no other excluded
-/// directory settled anything before it. An excluded directory whose own
-/// size is 0 counts alike either way, and passes.
+/// A file marked 3.0 is held to counting nothing of an excluded directory
+/// from its first row, as 2.2 was: one that counts its own size, in its
+/// totals and every total above it, is refused at its row by `scans
+/// --check` and by `clean`'s hold of a directory that holds it, though no
+/// other excluded directory settled anything before it. (v0.3.0's fixture,
+/// whose excluded container holds no bytes of its own, has no `used_bytes`
+/// and cannot be marked 3.0.)
 #[test]
-fn p5_core_18_a_2_2_file_whose_excluded_directory_holds_totals_is_index_corrupt() {
+fn p5_core_18_a_3_0_file_whose_excluded_directory_holds_totals_is_index_corrupt() {
     let env = TestEnv::new();
     let file = written_as_before(&two_excluded(), 1, &env.tmp_dir().join("before"));
-    marked(&file, "2.2");
+    marked(&file, "3.0");
     assert_eq!(
         excluded_rows(&file),
         [
@@ -308,67 +283,46 @@ fn p5_core_18_a_2_2_file_whose_excluded_directory_holds_totals_is_index_corrupt(
         held(&now),
         Err(format!("0: {}", counts_its_own_in_2_2(5, 64)))
     );
-    // v0.3.0's fixture marked 2.2: its excluded container holds no bytes
-    // of its own.
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/index/v2.1.db");
-    let copy = env.tmp_dir().join("v2.1.db");
-    std::fs::copy(fixture, &copy).unwrap();
-    marked(&copy, "2.2");
-    assert_eq!(excluded_rows(&copy), [(4, [0, 0], [0; 3])]);
-    assert_eq!((checked(&copy), held(&copy)), (Ok(()), Ok(())));
 }
 
-/// The same rows in a file marked 2.1 or 2.0, as v0.4.0 and the releases
-/// before it marked theirs, open and are held as before 2.2: to one rule
-/// throughout, which the first excluded directory whose two readings
-/// differ settles by what it stores. Each counting its own size passes;
-/// the last counting nothing where the first counts its own size is
-/// refused, naming the row that settled it. Marked 2.2, the same rows are
-/// refused.
+/// The same rows in a file marked 2.2, 2.1 or 2.0, as v0.4.0 and the
+/// releases before it marked theirs, are of another major: refused as they
+/// stand and with the last excluded directory counting nothing alike.
 #[test]
-fn p5_core_18_a_2_1_file_with_the_same_rows_opens_and_settles_as_before() {
+fn p5_core_18_a_2_x_file_with_the_same_rows_is_another_major() {
     let env = TestEnv::new();
     let file = written_as_before(&two_excluded(), 1, &env.tmp_dir().join("before"));
     let mixed = env.tmp_dir().join("mixed.db");
     std::fs::copy(&file, &mixed).unwrap();
     recount_the_last_excluded(&mixed, '-');
-    let counts_its_own =
-        ": an excluded directory counts its own size in this file, as dirs row 4 does";
     for marking in ["2.2", "2.1", "2.0"] {
         marked(&file, marking);
         marked(&mixed, marking);
-        assert_eq!(version(&file).0, marking);
-        if marking == "2.2" {
-            assert_eq!(checked(&file), Err(counts_its_own_in_2_2(4, 64)));
-            continue;
+        for file in [&file, &mixed] {
+            assert!(
+                another_major(&checked(file), marking),
+                "{marking}: {:?}",
+                checked(file)
+            );
+            assert!(
+                another_major(&held(file), marking),
+                "{marking}: {:?}",
+                held(file)
+            );
         }
-        assert_eq!((checked(&file), held(&file)), (Ok(()), Ok(())), "{marking}");
-        assert_eq!(
-            checked(&mixed),
-            Err(format!(
-                "dirs row 5: its cum_apparent 0 is not what the rows of its subtree make, \
-                 64{counts_its_own}"
-            )),
-            "{marking}"
-        );
-        assert!(
-            held(&mixed).is_err_and(|e| e.starts_with("0: dirs row 5: its cum_apparent 0")),
-            "{marking}: {:?}",
-            held(&mixed)
-        );
     }
 }
 
-/// A later minor of 2 (2.3, 2.10) keeps what 2.2 records, as each minor
+/// A later minor of 3 (3.1, 3.10) keeps what 3.0 records, as each minor
 /// keeps what the ones before it record: rows whose excluded directories
 /// count their own size, in a file marked so, are refused from the first
 /// such row by `scans --check` and by `clean`'s hold, as in a file marked
-/// 2.2.
+/// 3.0.
 #[test]
-fn p5_core_18_a_later_minor_is_held_as_2_2_is() {
+fn p5_core_18_a_later_minor_is_held_as_3_0_is() {
     let env = TestEnv::new();
     let file = written_as_before(&two_excluded(), 1, &env.tmp_dir().join("before"));
-    for marking in ["2.3", "2.10"] {
+    for marking in ["3.1", "3.10"] {
         marked(&file, marking);
         assert_eq!(version(&file).0, marking);
         assert_eq!(

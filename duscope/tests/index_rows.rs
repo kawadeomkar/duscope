@@ -929,13 +929,13 @@ fn p5_core_18_a_root_saved_with_dot_components_opens_as_its_directory() {
     }
 }
 
-/// A saved scan says `index_version` 2.2, and its excluded directory
+/// A saved scan says `index_version` 3.0, and its excluded directory
 /// counts nothing in its totals. A copy whose excluded directory counts its
 /// own size in its totals and every total above it, as v0.4.0 wrote them,
 /// is `index_corrupt`, exit 5, for `scans --check` and for `clean`'s plan
 /// of the folder that holds it. The same copy marked 2.1, as v0.4.0 marked
-/// it, opens and passes `scans --check`, and `clean` prices the folder as
-/// from the saved scan.
+/// it, is of another major: `index_version_mismatch`, exit 5, for `scans
+/// --check`, `summary` and `clean` alike.
 #[test]
 fn p5_core_18_a_saved_scans_excluded_totals_are_held_to_its_index_version() {
     let env = TestEnv::new();
@@ -958,7 +958,7 @@ fn p5_core_18_a_saved_scans_excluded_totals_are_held_to_its_index_version() {
     let id = scan["scan"]["id"].as_str().unwrap().to_owned();
     let (code, listed) = answer(&env, &env.index_dir(), &["scans"]);
     assert_eq!(code, Some(0), "{listed}");
-    assert_eq!(listed["entries"][0]["index_version"], "2.2", "{listed}");
+    assert_eq!(listed["entries"][0]["index_version"], "3.0", "{listed}");
     let counts_its_own = "UPDATE dirs SET cum_apparent = cum_apparent + e.apparent, \
          cum_allocated = cum_allocated + e.allocated, \
          cum_du_compatible = cum_du_compatible + e.allocated \
@@ -1001,16 +1001,16 @@ fn p5_core_18_a_saved_scans_excluded_totals_are_held_to_its_index_version() {
         let message = corrupt_message(&env, &as_2_2, "as-2-2", args);
         assert!(message.ends_with(&reported), "{args:?}: {message}");
     }
-    let (code, envelope) = answer(&env, &as_2_1, &["scans", "--check", &id]);
-    assert_eq!(code, Some(0), "{envelope}");
-    assert_eq!(envelope["entries"][0]["quick_check"], "ok");
-    let (code, envelope) = answer(&env, &as_2_1, &["summary", "--scan", &id]);
-    assert_eq!(code, Some(0), "{envelope}");
-    let plan = |dir: &Path| {
-        let (code, envelope) = answer(&env, dir, &["clean", app, "--scan", &id]);
-        assert_eq!(code, Some(1), "{envelope}");
-        assert_eq!(envelope["error"]["code"], "confirmation_required");
-        envelope["result"]["plan"].clone()
-    };
-    assert_eq!(plan(&as_2_1), plan(&env.index_dir()));
+    for args in [
+        &["scans", "--check", &id][..],
+        &["summary", "--scan", &id],
+        &["clean", app, "--scan", &id],
+    ] {
+        let (code, envelope) = answer(&env, &as_2_1, args);
+        assert_eq!(code, Some(5), "{args:?}: {envelope}");
+        assert_eq!(
+            envelope["error"]["code"], "index_version_mismatch",
+            "{args:?}: {envelope}"
+        );
+    }
 }

@@ -360,10 +360,10 @@ fn p0_repo_05_schemas_directory_has_the_layout() {
         root.join("mcp/MAPPING.md").is_file(),
         "schemas/mcp/MAPPING.md is missing"
     );
-    let ddl = fs::read_to_string(root.join("index/v2.sql")).unwrap();
+    let ddl = fs::read_to_string(root.join("index/v3.sql")).unwrap();
     assert!(
         ddl.starts_with("-- "),
-        "schemas/index/v2.sql starts with its header comment"
+        "schemas/index/v3.sql starts with its header comment"
     );
 }
 
