@@ -14,10 +14,11 @@
 #
 # The stress job runs the race loops, `just stress`, on ubuntu-24.04 and
 # macos-26: the ignored tests that race a change of the tree against a clean
-# plan, an MCP tool call, a write, a move to the Trash and a walk, thousands
-# of times each, in release. Its log is the tests' output, which says no more
-# than the loops in the repository do. A loop that fails fails the night's
-# run; it may be a vulnerability too (SECURITY.md), and no issue is filed.
+# plan, an MCP tool call, a write, a move to the Trash and a walk, hundreds
+# to thousands of times each, in release. Its log is the tests' output,
+# which says no more than the loops in the repository do. A loop that fails
+# fails the night's run; it may be a vulnerability too (SECURITY.md), and no
+# issue is filed.
 #
 # A crash, leak, timeout or out-of-memory input fails its job. It may be a
 # vulnerability (SECURITY.md), and this repository's logs, artifacts, caches and
@@ -233,8 +234,11 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-26]
     runs-on: ${{ matrix.os }}
-    # The release build and the six loops (to be measured).
-    timeout-minutes: 60
+    # On Linux, building with four jobs from a cold cache, `just stress` took
+    # 6.2 minutes: the build 4.7, the four Linux loops 1.5. macOS adds its two
+    # Trash loops on a disk image, and its build is slower (7 minutes in
+    # ci.yml's platform job, whose macOS leg has 30).
+    timeout-minutes: 30
     # Optimised as release is, without release's thin LTO and single codegen
     # unit, which only lengthen the build, as ci.yml's platform job builds.
     env:
