@@ -21,8 +21,8 @@ const SETTINGS: &str = "docs/github-settings.md";
 const JOB_BUDGET_MINUTES: u32 = 20;
 
 /// The budget of `checks (macos-26)`, clippy and both test legs on one
-/// runner (DEV-141).
-const MACOS_CHECKS_BUDGET_MINUTES: u32 = 30;
+/// runner (DEV-141's 30, raised to 60 when the two legs outgrew it).
+const MACOS_CHECKS_BUDGET_MINUTES: u32 = 60;
 
 /// The budget of `platform (macos-26)`, the macOS leg of the platform tests;
 /// its Linux legs keep [`JOB_BUDGET_MINUTES`] (DEV-169).
