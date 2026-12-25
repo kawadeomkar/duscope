@@ -749,6 +749,8 @@ fn p5_cli_13_a_refusals_reason_and_hint_stay_whole_whatever_its_path_escapes_to(
     let registry = shipped_registry();
     let runner = Recorder::new("{}", true);
     let sent = [
+        // 160 characters quoted, four times that as the block writes it.
+        "\\".repeat(79),
         "\\".repeat(400),
         "\"".repeat(400),
         format!("{}/{}", root.display(), "\\\"".repeat(300)),
@@ -756,8 +758,11 @@ fn p5_cli_13_a_refusals_reason_and_hint_stay_whole_whatever_its_path_escapes_to(
     ];
     for sent in &sent {
         for (handle, reason) in [
-            (&named, "is not the path its handle names"),
-            (&not_utf8, "is not UTF-8"),
+            (&named, " is not the path its handle names"),
+            (
+                &not_utf8,
+                " cannot name its entry: the path its handle names is not UTF-8",
+            ),
         ] {
             let item = json!({"path": sent, "handle": handle, "expect_bytes": 1});
             let result = setup
@@ -775,6 +780,10 @@ fn p5_cli_13_a_refusals_reason_and_hint_stay_whole_whatever_its_path_escapes_to(
             assert!(text.starts_with("items[0].path \""), "{text}");
             assert!(text.contains(reason), "{text}");
             assert!(text.ends_with(&refusal.hint), "{text}");
+            // The path takes at most 160 of the block's characters, as the
+            // block writes it.
+            let path = &text["items[0].path ".len()..text.find(reason).unwrap()];
+            assert!(fit::written(path, Count::Utf16) <= 160, "{path}");
         }
     }
 }
