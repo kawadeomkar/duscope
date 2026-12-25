@@ -181,6 +181,33 @@ impl Drop for Mounted<'_> {
     }
 }
 
+/// What the volume at `mount` uses, as `unaccounted_bytes` counts it: its
+/// blocks less its free blocks, the blocks held back for root (ext4's
+/// reserve) counted free, as `df` counts them (`stat -f`).
+#[cfg(target_os = "linux")]
+fn used_bytes(env: &TestEnv, mount: &Path, _volume: &Value) -> u64 {
+    let out = env
+        .command("stat")
+        .args(["-f", "-c", "%b %f %S"])
+        .arg(mount)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    let read: Vec<u64> = text
+        .split_whitespace()
+        .map(|n| n.parse().unwrap())
+        .collect();
+    (read[0] - read[1]) * read[2]
+}
+
+/// What the volume `volume` reports uses, as `unaccounted_bytes` counts
+/// it: an APFS volume's container's size less its free space.
+#[cfg(target_os = "macos")]
+fn used_bytes(_env: &TestEnv, _mount: &Path, volume: &Value) -> u64 {
+    volume["total_bytes"].as_u64().unwrap() - volume["free_bytes"].as_u64().unwrap()
+}
+
 /// `summary` of a freshly mounted volume at `mount` holding a file:
 /// `unaccounted_bytes` is what the volume uses that the scan did not find
 /// (its own metadata), an integer.
@@ -193,10 +220,11 @@ fn unaccounted_on_a_mount(env: &TestEnv, mount: &Path) {
     assert!(unaccounted.is_some(), "{result}");
     let volume = &result["volumes"][0];
     assert_eq!(volume["mount_point"], mount.to_str().unwrap());
-    let used = volume["total_bytes"].as_u64().unwrap() - volume["free_bytes"].as_u64().unwrap();
+    let used = used_bytes(env, &mount, volume);
     assert_eq!(
         unaccounted.unwrap(),
-        used.saturating_sub(volume["allocated_bytes"].as_u64().unwrap())
+        used.saturating_sub(volume["allocated_bytes"].as_u64().unwrap()),
+        "{result}"
     );
     assert!(result["allocated_bytes"].as_u64().unwrap() >= 1 << 20);
     // A saved scan of the mount point keeps the figure in its index.

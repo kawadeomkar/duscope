@@ -663,7 +663,7 @@ fn firmlinked(env: &TestEnv) -> (PathBuf, String) {
         db.execute(
             "INSERT INTO scan_volumes SELECT ?1, ?2, ?3, fs_type, ?4, ?5 IS NULL, ?5, \
              case_sensitive, normalization, fsevents_uuid, fsevents_event_id, os_build, \
-             total_bytes, free_bytes, options FROM walked",
+             total_bytes, free_bytes, options, used_bytes FROM walked",
             params![dev, mnt_id, mount_point, read_only, reason],
         )
         .unwrap();
