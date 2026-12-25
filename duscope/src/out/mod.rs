@@ -203,10 +203,11 @@ impl Output {
         })
     }
 
-    /// Whether a command line clap refused asked for JSON, through its own
-    /// flags as far as they can be read or through the environment: its
-    /// usage error is then the error envelope.
-    pub fn json_requested(args: &[String]) -> bool {
+    /// The JSON format a command line clap refused asked for, `--json` or
+    /// `--format ndjson`, through its own flags as far as they can be read
+    /// or through the environment: its usage error is then the error
+    /// envelope, in that format.
+    pub fn json_requested(args: &[String]) -> Option<Format> {
         // The flags rank as the decision ranks them: --json, then --plain,
         // then --format.
         let (mut json, mut plain, mut format) = (false, false, None);
@@ -233,10 +234,9 @@ impl Output {
         };
         let env = EnvVars::read(|name| std::env::var_os(name));
         let tty = std::io::stdout().is_terminal();
-        matches!(
-            format::decide(explicit, &env, tty, Format::Table),
-            Ok(Format::Json | Format::Ndjson)
-        )
+        format::decide(explicit, &env, tty, Format::Table)
+            .ok()
+            .filter(|format| matches!(format, Format::Json | Format::Ndjson))
     }
 
     /// Whether the format is for machines: JSON, `ndjson` or plain.
@@ -693,7 +693,8 @@ impl Row for ScanErrorEntry {
 
 impl Output {
     /// Writes a one-object answer (`explain`): the envelope under `--json`
-    /// and `--format ndjson`, `plain`'s name and value per line under
+    /// and as the one line of `--format ndjson` (`type` `result`),
+    /// `plain`'s name and value per line under
     /// `--plain`, `people`'s aligned under the table format. Warnings go in
     /// the envelope under JSON, on stderr otherwise.
     pub fn object<T: Serialize>(
@@ -712,7 +713,8 @@ impl Output {
                 envelope.query.command,
                 |out| json::to_writer(out, envelope).map_err(std::io::Error::from),
             ),
-            Format::Json | Format::Ndjson => self.sink(|out| format::json(out, envelope)),
+            Format::Json => self.sink(|out| format::json(out, envelope)),
+            Format::Ndjson => self.sink(|out| format::ndjson_answer(out, envelope)),
             Format::Plain => self.sink(|out| {
                 for (name, value) in plain {
                     let fields = [Cow::Borrowed(name.as_bytes()), Cow::Borrowed(&value[..])];
@@ -736,8 +738,8 @@ impl Output {
         written
     }
 
-    /// Writes `clean`'s answer: the envelope under `--json` and `--format
-    /// ndjson`; one line per item under `--plain` (action, refusal reason,
+    /// Writes `clean`'s answer: the envelope under `--json` and as the one
+    /// line of `--format ndjson`; one line per item under `--plain` (action, refusal reason,
     /// bytes on disk, bytes freed, outcome, path); under the table format the
     /// plan as a table (`table` false leaves it out, when the prompt showed
     /// it already), each item that failed, and `footer`, which the machine
@@ -760,7 +762,8 @@ impl Output {
                 "clean",
                 |out| json::to_writer(out, envelope).map_err(std::io::Error::from),
             ),
-            Format::Json | Format::Ndjson => self.sink(|out| format::json(out, envelope)),
+            Format::Json => self.sink(|out| format::json(out, envelope)),
+            Format::Ndjson => self.sink(|out| format::ndjson_answer(out, envelope)),
             Format::Plain => self.sink(|out| {
                 let rows = items.iter().map(|item| {
                     vec![
@@ -830,9 +833,10 @@ impl Output {
         written
     }
 
-    /// Writes `query`'s answer: the envelope under `--json` and `--format
-    /// ndjson` (spilled past `--max-chars` like a list's), tab-separated
-    /// values with a heading line under `--plain`, a table under the table
+    /// Writes `query`'s answer: the envelope under `--json` (spilled past
+    /// `--max-chars` like a list's) and as the one line of `--format
+    /// ndjson`, tab-separated values under `--plain` (the columns' names
+    /// first with `--header`, as every list's), a table under the table
     /// format. `footer` is the one line for people, after the table or on
     /// stderr in the machine formats.
     pub fn sql(
@@ -842,7 +846,7 @@ impl Output {
     ) -> Result<(), Failure> {
         let result = &envelope.result;
         let written = match self.format {
-            Format::Json | Format::Ndjson => self.json(
+            Format::Json => self.json(
                 envelope.ok,
                 envelope,
                 &result.rows,
@@ -850,6 +854,8 @@ impl Output {
                 envelope.scan.as_ref().and_then(|scan| scan.id.as_deref()),
                 "query",
             ),
+            // One line, never spilled, as no `ndjson` answer is.
+            Format::Ndjson => self.sink(|out| format::ndjson_answer(out, envelope)),
             Format::Plain => self.sink(|out| {
                 let columns: Vec<&str> = result.columns.iter().map(String::as_str).collect();
                 let records = result.rows.iter().map(|row| {
@@ -863,7 +869,7 @@ impl Output {
                         })
                         .collect()
                 });
-                format::plain(out, &columns, records, self.null, true)
+                format::plain(out, &columns, records, self.null, self.header)
             }),
             Format::Table | Format::Treemap => {
                 let columns: Vec<String> = result
@@ -1027,9 +1033,9 @@ impl Output {
                 ),
             },
             (Format::Ndjson, Some(chosen)) => {
-                self.sink(|out| format::ndjson(out, &fields::select(envelope, chosen)))
+                self.sink(|out| format::ndjson(out, &fields::select(envelope, chosen), totals))
             }
-            (Format::Ndjson, None) => self.sink(|out| format::ndjson(out, envelope)),
+            (Format::Ndjson, None) => self.sink(|out| format::ndjson(out, envelope, totals)),
             (Format::Plain, chosen) => {
                 self.sink(|out| self.plain(out, &envelope.entries, chosen.as_deref()))
             }
@@ -1063,6 +1069,30 @@ impl Output {
         settle: impl FnOnce() -> Result<(), Failure>,
         footer: &str,
     ) -> Result<(), Failure> {
+        self.rows_with(envelope, rows, None, settle, footer)
+    }
+
+    /// [`Output::list_rows`] of `diff`, whose `ndjson` names the two scans
+    /// in its first line and carries its totals in its last.
+    pub fn list_rows_diff<T: Row>(
+        &self,
+        envelope: &Envelope<T>,
+        rows: impl Iterator<Item = T>,
+        totals: &DiffTotals,
+        settle: impl FnOnce() -> Result<(), Failure>,
+        footer: &str,
+    ) -> Result<(), Failure> {
+        self.rows_with(envelope, rows, Some(totals), settle, footer)
+    }
+
+    fn rows_with<T: Row>(
+        &self,
+        envelope: &Envelope<T>,
+        rows: impl Iterator<Item = T>,
+        totals: Option<&DiffTotals>,
+        settle: impl FnOnce() -> Result<(), Failure>,
+        footer: &str,
+    ) -> Result<(), Failure> {
         debug_assert!(self.streams(), "list_rows in a format that holds its rows");
         let chosen = self.chosen::<T>(envelope.query.command)?;
         if let Some(chosen) = &chosen {
@@ -1081,10 +1111,10 @@ impl Output {
         let written = match (self.format, chosen.as_deref()) {
             (Format::Ndjson, Some(chosen)) => self.sink(|out| {
                 let rows = rows.map(|row| fields::selected(&row, chosen));
-                format::ndjson_rows(out, envelope, rows, settled)
+                format::ndjson_rows(out, envelope, rows, totals, settled)
             }),
             (Format::Ndjson, None) => {
-                self.sink(|out| format::ndjson_rows(out, envelope, rows, settled))
+                self.sink(|out| format::ndjson_rows(out, envelope, rows, totals, settled))
             }
             (_, chosen) => self.sink(|out| {
                 self.plain_rows(out, rows, chosen)?;
@@ -1121,7 +1151,7 @@ impl Output {
                         command: verb,
                         fields: T::NAMES,
                     };
-                    self.sink(|out| format::json(out, &listed))?;
+                    self.answer(&listed)?;
                 } else {
                     self.sink(|out| {
                         for name in T::NAMES {
@@ -1299,14 +1329,30 @@ impl Output {
         self.sink(|out| out.write_all(bytes))
     }
 
-    /// Reports a failure: the error envelope on stdout under JSON, two
-    /// lines on stderr otherwise.
+    /// Reports a failure: the error envelope on stdout under JSON (under
+    /// `--format ndjson` as a line, `type` `error`), two lines on stderr
+    /// otherwise.
     pub fn failure(&self, failure: &Failure) {
         self.report(
             failure,
-            |envelope| self.stdout(|out| format::json(out, envelope)),
+            |envelope| {
+                self.stdout(|out| match self.format {
+                    Format::Ndjson => format::ndjson_error(out, envelope),
+                    _ => format::json(out, envelope),
+                })
+            },
             to_stderr,
         );
+    }
+
+    /// Writes `value`, a one-object answer whose type is no envelope's
+    /// (`--fields help`'s, `agent --skill`'s): JSON under `--json`, the
+    /// one line of `--format ndjson` (`type` `result`) under that.
+    pub fn answer(&self, value: &impl Serialize) -> Result<(), Failure> {
+        self.sink(|out| match self.format {
+            Format::Ndjson => format::ndjson_answer(out, value),
+            _ => format::json(out, value),
+        })
     }
 
     /// The one line for people, on stderr in the machine formats. A verb
@@ -1423,10 +1469,39 @@ pub fn to_stderr(failure: &Failure) {
 
 #[cfg(test)]
 mod tests {
+    use duscope_core::envelope::{
+        ByTypeEntry, CacheEntry, CheckedEntry, DiffEntry, Fields as _, ProjectEntry, PrunedEntry,
+        SavedScanEntry, ScanErrorEntry, StaleEntry, TopEntry, TreeEntry,
+    };
+    use duscope_core::interchange::flat;
+
     use super::format::EnvVars;
     use super::{Format, FormatArg, Output, OutputArgs};
     use crate::cli::TreemapWhen;
     use crate::verbs::{Exit, Failure};
+
+    #[test]
+    fn p5_cli_08_no_row_has_a_field_named_type() {
+        // An ndjson line's `type` is the line's: a row's field of that name
+        // would be written beside it.
+        let rows: [(&str, &[&str]); 12] = [
+            ("top", TopEntry::NAMES),
+            ("tree", TreeEntry::NAMES),
+            ("by-type", ByTypeEntry::NAMES),
+            ("stale", StaleEntry::NAMES),
+            ("caches", CacheEntry::NAMES),
+            ("caches --by-project", ProjectEntry::NAMES),
+            ("diff", DiffEntry::NAMES),
+            ("scans", SavedScanEntry::NAMES),
+            ("scans --prune", PrunedEntry::NAMES),
+            ("scans --check", CheckedEntry::NAMES),
+            ("explain --errors", ScanErrorEntry::NAMES),
+            ("export", &flat::FIELDS),
+        ];
+        for (verb, names) in rows {
+            assert!(!names.contains(&"type"), "{verb}: {names:?}");
+        }
+    }
 
     #[test]
     fn p1_cli_02_scan_draws_a_treemap_on_a_terminal_and_the_flags_win() {

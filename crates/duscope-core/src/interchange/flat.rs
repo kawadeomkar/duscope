@@ -7,9 +7,11 @@
 //! hard link or a clone member charged elsewhere), `nlink`, `mtime` (RFC
 //! 3339), and for a directory `subtree_allocated_bytes` and
 //! `subtree_apparent_bytes` (null, or empty in CSV, for anything else).
-//! NDJSON adds `path_raw` (base64) for a path that is not UTF-8, as the
-//! envelope does for names, and writes JSON as the envelope does (DEL and C1
-//! as `\u` escapes, [`json`]); CSV writes such a path
+//! NDJSON starts each row with `"type": "entry"`, as every line of
+//! `--format ndjson` names its kind (a failure that ends the rows is a line
+//! of `type` `error`), adds `path_raw` (base64) for a path that is not
+//! UTF-8, as the envelope does for names, and writes JSON as the envelope
+//! does (DEL and C1 as `\u` escapes, [`json`]); CSV writes such a path
 //! lossily.
 
 use std::fmt::Write as _;
@@ -49,6 +51,9 @@ pub enum Flat {
 /// A row as the flat formats write it.
 #[derive(Serialize)]
 struct FlatRow<'a> {
+    /// The line's kind, `entry`, which NDJSON writes first.
+    #[serde(rename = "type")]
+    line: &'static str,
     path: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     path_raw: Option<&'a str>,
@@ -102,6 +107,7 @@ pub(crate) fn write_with(
             (lossy.as_str(), Some(base64ed.as_str()))
         };
         let row = FlatRow {
+            line: "entry",
             path,
             path_raw,
             kind: kind(row),

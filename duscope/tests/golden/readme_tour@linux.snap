@@ -51,7 +51,7 @@ $ duscope scans --json | jq -c '.entries[] | {root, entry_count, source}'
 $ duscope explain ~/dev/node_modules --json | jq -c '.result | {kind, allocated_bytes, freeable_now_bytes, regenerable_by, confidence}'
 {"kind":"dir","allocated_bytes":25624576,"freeable_now_bytes":25624576,"regenerable_by":"npm install","confidence":"high"}
 
-$ duscope query ~ --plain --sql "SELECT human_size(sum(apparent)) AS size, count(*) AS files, ext FROM files WHERE ext != '' GROUP BY ext ORDER BY sum(apparent) DESC, ext LIMIT 4"
+$ duscope query ~ --plain --header --sql "SELECT human_size(sum(apparent)) AS size, count(*) AS files, ext FROM files WHERE ext != '' GROUP BY ext ORDER BY sum(apparent) DESC, ext LIMIT 4"
 size	files	ext
 17.1 MiB	147	mov
 8.0 MiB	2	mkv

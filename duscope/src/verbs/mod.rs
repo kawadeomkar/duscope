@@ -299,11 +299,8 @@ fn fields_help(output: &Output, verb: &str, names: &'static [&'static str]) -> R
             warnings: Vec::new(),
             next: Vec::new(),
         };
-        output.sink(|out| {
-            duscope_core::envelope::json::to_writer(&mut *out, &listed)
-                .map_err(std::io::Error::from)?;
-            out.write_all(b"\n")
-        })
+        // A `result` line under ndjson.
+        output.answer(&listed)
     } else {
         output.sink(|out| names.iter().try_for_each(|name| writeln!(out, "{name}")))
     }

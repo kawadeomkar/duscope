@@ -28,14 +28,14 @@ use serde_json::Value;
 
 use crate::envelope::{
     ByTypeEntry, CacheEntry, CheckedEntry, CleanEnvelope, DiffEntry, DiffEnvelope, Envelope,
-    ErrorEnvelope, Explain, Listing, ObjectEnvelope, ProjectEntry, PrunedEntry, SavedScanEntry,
-    ScanErrorEntry, SchemaInfo, SpilledEnvelope, SqlQueryBlock, SqlResult, StaleEntry, Summary,
-    TopEntry, TreeEntry,
+    ErrorEnvelope, Explain, Listing, NdjsonLine, ObjectEnvelope, ProjectEntry, PrunedEntry,
+    SavedScanEntry, ScanErrorEntry, SchemaInfo, SpilledEnvelope, SqlQueryBlock, SqlResult,
+    StaleEntry, Summary, TopEntry, TreeEntry,
 };
 
 /// Each envelope schema file: its path under `schemas/`, and the schema derived
-/// from its type now: one file per verb, the error envelope, and the stub
-/// `--max-chars` prints. MCP tool output files need no entry here: each is
+/// from its type now: one file per verb, the error envelope, the stub
+/// `--max-chars` prints, and a line of `--format ndjson`. MCP tool output files need no entry here: each is
 /// checked against its verb's envelope (`tool_output_schemas`).
 fn derived_schemas() -> Vec<(&'static str, Value)> {
     vec![
@@ -85,6 +85,13 @@ fn derived_schemas() -> Vec<(&'static str, Value)> {
         (
             "envelope/spilled.schema.json",
             derive::<SpilledEnvelope<Value>>(),
+        ),
+        // A line of `--format ndjson` of any verb: a row (`entry`) and a
+        // one-object answer (`result`) as the verb's own file describes
+        // them.
+        (
+            "envelope/ndjson.schema.json",
+            derive::<NdjsonLine<'static, Value>>(),
         ),
     ]
 }

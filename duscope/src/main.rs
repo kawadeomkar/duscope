@@ -333,7 +333,8 @@ fn refused(error: &clap::Error, args: &[OsString]) -> ExitCode {
             | ErrorKind::DisplayVersion
             | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
     );
-    if !shown && !Output::json_requested(&args) {
+    let requested = Output::json_requested(&args);
+    if !shown && requested.is_none() {
         // clap repeats the argument it refused. Built without its `color`
         // feature, it styles nothing and so strips nothing: whatever that
         // argument holds survives `render().to_string()` as it is, so each
@@ -343,11 +344,13 @@ fn refused(error: &clap::Error, args: &[OsString]) -> ExitCode {
         text.trim_end().lines().for_each(out::stderr_line);
         return ExitCode::from(Exit::Usage.code());
     }
-    if shown || !Output::json_requested(&args) {
+    let Some(format) = requested.filter(|_| !shown) else {
         error.exit();
-    }
+    };
     let failure = usage_failure(error);
-    json_output(None).failure(&failure);
+    let mut output = json_output(None);
+    output.format = format;
+    output.failure(&failure);
     ExitCode::from(failure.exit.code())
 }
 

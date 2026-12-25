@@ -15,12 +15,12 @@ use duscope_core::query::{ScanQuery, ScanSelector, SizeKind, clock};
 use super::source::{core_failure, saved_block, scanned};
 use super::{Exit, Failure};
 use crate::cli::SchemaArgs;
-use crate::out::{Output, thousands};
+use crate::out::{Format, Output, thousands};
 
 /// Each envelope's JSON Schema, by the name `--envelope` takes: compact
 /// copies of `schemas/envelope/<name>.schema.json`, which the published
 /// crate does not carry (a test holds them equal).
-const ENVELOPES: [(&str, &str); 17] = [
+const ENVELOPES: [(&str, &str); 18] = [
     ("scan", include_str!("schema/scan.schema.json")),
     ("top", include_str!("schema/top.schema.json")),
     ("tree", include_str!("schema/tree.schema.json")),
@@ -38,6 +38,7 @@ const ENVELOPES: [(&str, &str); 17] = [
     ("schema", include_str!("schema/schema.schema.json")),
     ("error", include_str!("schema/error.schema.json")),
     ("spilled", include_str!("schema/spilled.schema.json")),
+    ("ndjson", include_str!("schema/ndjson.schema.json")),
 ];
 
 /// `schema`.
@@ -142,6 +143,19 @@ fn envelope(name: &str, output: &Output) -> Result<(), Failure> {
         )
         .hint("Run duscope schema --envelope to list the envelopes"));
     };
+    // A JSON Schema is no line of a stream: its own `type` would read as the
+    // line's.
+    if output.format == Format::Ndjson {
+        return Err(Failure::new(
+            Exit::Usage,
+            "usage",
+            format!(
+                "schema --envelope {name} prints one JSON Schema, which --format ndjson has no line \
+                 for"
+            ),
+        )
+        .hint(format!("Rerun duscope schema --envelope {name} with --json")));
+    }
     if output.is_machine() {
         return output.json_text(text, "schema");
     }

@@ -647,12 +647,15 @@ pub struct StaleEntry {
     pub path_raw: Option<String>,
 }
 
-/// A line of `--format ndjson`: the scan first, then each row, then the
-/// counts. It streams every row, so it has no cursor.
+/// A line of `--format ndjson`, its kind in `type`: a list's scan first,
+/// then each row, then the counts; a one-object answer as its one line; a
+/// failure as the last line. A list streams every row, so it has no cursor.
+/// No row has a field named `type`: it is the line's.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum NdjsonLine<'a, T> {
-    /// The first line.
+    /// The first line of a list.
     Scan {
         /// The version of the envelope's shape.
         schema_version: &'static str,
@@ -662,6 +665,9 @@ pub enum NdjsonLine<'a, T> {
         scan: &'a ScanBlock,
         /// What was asked.
         query: &'a QueryBlock,
+        /// `diff`'s alone: the two scans it compared.
+        #[serde(flatten)]
+        compared: Option<DiffScans<'a>>,
     },
     /// The first line of a listing of saved scans, which has no scan.
     Listing {
@@ -674,7 +680,7 @@ pub enum NdjsonLine<'a, T> {
     },
     /// A row.
     Entry(&'a T),
-    /// The last line.
+    /// The last line of a list.
     End {
         /// Rows written.
         returned_count: u64,
@@ -682,7 +688,71 @@ pub enum NdjsonLine<'a, T> {
         total_count: u64,
         /// Warnings, with their codes.
         warnings: &'a [Warning],
+        /// `diff`'s alone: what it adds up.
+        #[serde(flatten)]
+        totals: Option<DiffCounts>,
     },
+    /// The one line of a verb that answers with one object (`explain`,
+    /// `summary`, `schema`, `query --sql`, `clean`, `--fields help`): the
+    /// object `--json` prints, its fields after `type`.
+    #[serde(rename = "result")]
+    Answer(&'a T),
+    /// A failure: the error envelope, its fields after `type`. The last
+    /// line, after any rows written before it.
+    Error(&'a ErrorEnvelope),
+}
+
+/// The scans `diff` compared, as the first line of its `ndjson` names them:
+/// the fields of [`DiffTotals`] that say so.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct DiffScans<'a> {
+    /// The old scan's id.
+    pub old_scan: &'a str,
+    /// The new scan's id.
+    pub new_scan: &'a str,
+}
+
+/// What `diff` adds up, as the last line of its `ndjson` carries it: the
+/// fields of [`DiffTotals`] that count.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct DiffCounts {
+    /// Bytes in the entries added.
+    pub added_bytes: u64,
+    /// Bytes in the entries removed.
+    pub removed_bytes: u64,
+    /// The new total less the old.
+    pub net_bytes: i64,
+    /// Entries in the new scan only, those in added directories included.
+    pub added_count: u64,
+    /// Entries in the old scan only.
+    pub removed_count: u64,
+    /// Files in both whose own size differs, and entries in both whose
+    /// kind differs (beneath a directory `--depth` compares whole too).
+    pub changed_count: u64,
+}
+
+impl DiffTotals {
+    /// The scans compared, as `diff`'s first `ndjson` line names them.
+    pub fn scans(&self) -> DiffScans<'_> {
+        DiffScans {
+            old_scan: &self.old_scan,
+            new_scan: &self.new_scan,
+        }
+    }
+
+    /// The totals, as `diff`'s last `ndjson` line carries them.
+    pub fn counts(&self) -> DiffCounts {
+        DiffCounts {
+            added_bytes: self.added_bytes,
+            removed_bytes: self.removed_bytes,
+            net_bytes: self.net_bytes,
+            added_count: self.added_count,
+            removed_count: self.removed_count,
+            changed_count: self.changed_count,
+        }
+    }
 }
 
 /// A name as the envelope carries it: `name` is the bytes as UTF-8, with
