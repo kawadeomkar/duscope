@@ -20,6 +20,7 @@
     "depth": {
       "type": "integer",
       "minimum": 0,
+      "maximum": 4294967295,
       "description": "How many levels below the path to list. Default: 1 for directories, every level for files"
     },
     "min_size": {

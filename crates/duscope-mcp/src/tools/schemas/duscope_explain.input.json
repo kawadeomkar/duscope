@@ -7,7 +7,7 @@
   "properties": {
     "path": {
       "type": "string",
-      "description": "The file or directory to explain, under one of the server's roots: absolute, or relative to the scan's root. Default: the scan's root, or the server's root when it has one"
+      "description": "The file or directory to explain, under one of the server's roots: absolute, or relative to the scan's root; a symbolic link under a root is explained itself, not what it leads to. Default: the scan's root, or the server's root when it has one"
     },
     "scan_id": {
       "type": "string",

@@ -909,3 +909,289 @@ fn p5_cli_13_a_failure_naming_two_items_keeps_its_reason_and_hint_whatever_their
         assert!(!text.contains(&outer), "{text}");
     }
 }
+
+/// What the shipped tool `name` makes of `arguments` under the setup's
+/// roots: the command line its verb runs, or the refusal it answers.
+fn shipped_call(setup: &Setup, name: &str, arguments: &Value) -> Result<Invocation, Refusal> {
+    let registry = shipped_registry();
+    let runner = Recorder::new("{}", true);
+    setup
+        .call(
+            &registry,
+            &runner,
+            &json!({"name": name, "arguments": arguments}),
+        )
+        .unwrap();
+    if let Some(refusal) = runner.refused.lock().unwrap().first() {
+        return Err(refusal.clone());
+    }
+    Ok(runner.ran.lock().unwrap()[0].clone())
+}
+
+/// Whether `invocation`'s command line holds `arg`.
+fn holds(invocation: &Invocation, arg: &str) -> bool {
+    invocation.args.iter().any(|a| a == arg)
+}
+
+#[test]
+fn p5_mcp_06_an_integer_written_with_a_zero_fraction_is_an_integer() {
+    let setup = Setup::new();
+    let root = setup.root();
+    // JSON Schema counts any number with no fraction an integer; the verb
+    // is given it in digits.
+    for (limit, flag) in [
+        (json!(5.0), "--limit=5"),
+        (json!(1e2), "--limit=100"),
+        (json!(5), "--limit=5"),
+    ] {
+        let ran = shipped_call(
+            &setup,
+            "duscope_top",
+            &json!({"path": root, "limit": limit}),
+        )
+        .unwrap_or_else(|refusal| panic!("{limit}: {refusal}"));
+        assert!(holds(&ran, flag), "{limit}: {ran:?}");
+    }
+    let ran = shipped_call(
+        &setup,
+        "duscope_top",
+        &json!({"path": root, "depth": 4_294_967_295.0}),
+    )
+    .unwrap();
+    assert!(holds(&ran, "--depth=4294967295"), "{ran:?}");
+    // A fraction, or a value past a bound however written, is refused by
+    // the schema, before any verb runs.
+    for limit in [json!(2.5), json!(101.0), json!(1e3), json!(0.0)] {
+        let refusal = shipped_call(
+            &setup,
+            "duscope_top",
+            &json!({"path": root, "limit": limit}),
+        )
+        .unwrap_err();
+        assert_eq!(refusal.code, "usage", "{limit}");
+        assert!(
+            refusal.message.contains("must be an integer from 1 to 100"),
+            "{limit}: {refusal}"
+        );
+    }
+    // An integer inside an array's objects, as duscope_delete's items hold
+    // one, is written in digits too.
+    let delete = shipped()
+        .into_iter()
+        .find(|tool| tool.name() == "duscope_delete")
+        .unwrap();
+    let schema = Schema::read(&serde_json::from_str(delete.input_schema()).unwrap()).unwrap();
+    let item = |bytes: Value| json!({"path": "/r/x", "handle": "h", "expect_bytes": bytes});
+    let arguments = json!({"items": [item(json!(2000.0)), item(json!(7))], "dry_run": true});
+    let arguments = arguments.as_object().unwrap();
+    assert_eq!(schema.check("duscope_delete", arguments), Ok(()));
+    let written = schema.integers(arguments);
+    assert_eq!(written["items"][0]["expect_bytes"].as_u64(), Some(2000));
+    assert!(written["items"][0]["expect_bytes"].is_u64());
+    assert_eq!(written["items"][1], item(json!(7)));
+    assert_eq!(written["dry_run"], true);
+    // Arguments with every integer in digits are taken as they are.
+    let plain = json!({"items": [item(json!(7))]});
+    assert!(matches!(
+        schema.integers(plain.as_object().unwrap()),
+        Cow::Borrowed(_)
+    ));
+}
+
+#[test]
+fn p5_mcp_06_an_integer_enum_compares_numbers_by_value() {
+    let read = |text: &str| Schema::read(&serde_json::from_str(text).unwrap()).unwrap();
+    let schema = read(
+        r#"{"type":"object","properties":{"n":{"type":"integer","enum":[1,2]},
+            "x":{"type":"number","enum":[0.5,3]}},"additionalProperties":false}"#,
+    );
+    let args = |value: Value| value.as_object().unwrap().clone();
+    for ok in [
+        json!({"n": 1}),
+        json!({"n": 2.0}),
+        json!({"x": 0.5}),
+        json!({"x": 3.0}),
+    ] {
+        assert_eq!(validate(&schema, &args(ok.clone())), Ok(()), "{ok}");
+    }
+    for refused in [json!({"n": 3}), json!({"n": 1.5}), json!({"x": 1})] {
+        assert!(
+            validate(&schema, &args(refused.clone())).is_err(),
+            "{refused}"
+        );
+    }
+}
+
+#[test]
+fn p5_mcp_06_a_length_is_for_strings_and_an_item_count_for_arrays() {
+    let read = |property: &str| {
+        Schema::read(
+            &serde_json::from_str(&format!(
+                r#"{{"type":"object","properties":{{"p":{property}}},"additionalProperties":false}}"#
+            ))
+            .unwrap(),
+        )
+    };
+    // JSON Schema checks a length on a string alone: anywhere else the
+    // server refuses the keyword, as it refuses one it does not check.
+    for property in [
+        r#"{"type":"array","items":{"type":"string"},"maxLength":3}"#,
+        r#"{"type":"array","items":{"type":"string"},"minLength":1}"#,
+        r#"{"type":"integer","minimum":0,"maximum":9,"maxLength":1}"#,
+        r#"{"type":"boolean","minLength":1}"#,
+        r#"{"type":"array","items":{"type":"string","maxItems":2}}"#,
+    ] {
+        let error = read(property).unwrap_err();
+        assert!(
+            error.contains("are for strings") || error.contains("are for arrays"),
+            "{property}: {error}"
+        );
+    }
+    // A string's length counts its characters; an array's item count its
+    // items, and an array's strings their characters.
+    let schema = read(
+        r#"{"type":"array","items":{"type":"string","maxLength":2},"minItems":1,"maxItems":2}"#,
+    )
+    .unwrap();
+    let args = |value: Value| json!({"p": value}).as_object().unwrap().clone();
+    assert_eq!(validate(&schema, &args(json!(["ab", "c"]))), Ok(()));
+    for refused in [json!([]), json!(["a", "b", "c"]), json!(["abc"])] {
+        let message = validate(&schema, &args(refused.clone())).unwrap_err();
+        assert!(message.contains("1 to 2 long"), "{refused}: {message}");
+    }
+    let schema = read(r#"{"type":"string","minLength":2,"maxLength":3}"#).unwrap();
+    assert_eq!(validate(&schema, &args(json!("abc"))), Ok(()));
+    assert!(validate(&schema, &args(json!("a"))).is_err());
+}
+
+/// Each integer property in `schema`, an input schema, and in the objects
+/// an array of its holds: its name and its definition.
+fn integers_in(schema: &Value) -> Vec<(String, Value)> {
+    let mut found = Vec::new();
+    for (name, property) in schema["properties"].as_object().unwrap() {
+        if property["type"] == "integer" {
+            found.push((name.clone(), property.clone()));
+        }
+        let items = &property["items"];
+        if items["type"] == "integer" {
+            found.push((format!("{name}[]"), items.clone()));
+        }
+        if items["type"] == "object" {
+            for (inner, value) in integers_in(items) {
+                found.push((format!("{name}[].{inner}"), value));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn p5_mcp_06_every_integer_a_tool_takes_has_bounds_its_verb_takes() {
+    // 2^53 - 1: up to it a JSON number holds every integer exactly, so
+    // a bound compares exactly and a value within it converts exactly.
+    let exact = 9_007_199_254_740_991_i64;
+    let mut checked = 0;
+    for tool in shipped() {
+        let schema: Value = serde_json::from_str(tool.input_schema()).unwrap();
+        for (name, property) in integers_in(&schema) {
+            let at = format!("{} {name}", tool.name());
+            let bound = |key: &str| {
+                property[key]
+                    .as_i64()
+                    .unwrap_or_else(|| panic!("{at} has no integer {key}"))
+            };
+            let (lo, hi) = (bound("minimum"), bound("maximum"));
+            assert!(-exact <= lo && lo <= hi && hi <= exact, "{at}: {lo}..{hi}");
+            // A depth is the verbs' `--depth`, a u32.
+            if name == "depth" {
+                assert_eq!(hi, i64::from(u32::MAX), "{at}");
+            }
+            checked += 1;
+        }
+    }
+    // limit five times, examples, depth twice, expect_bytes.
+    assert_eq!(checked, 9);
+    // Past its maximum, a depth is the schema's refusal, never the verb's.
+    let setup = Setup::new();
+    for tool in ["duscope_top", "duscope_diff"] {
+        let mut arguments = json!({"path": setup.root(), "depth": 4_294_967_296_u64});
+        if tool == "duscope_diff" {
+            arguments["old"] = json!("latest");
+            arguments["new"] = json!("latest");
+        }
+        let refusal = shipped_call(&setup, tool, &arguments).unwrap_err();
+        assert_eq!(refusal.code, "usage", "{tool}: {refusal}");
+        assert!(
+            refusal
+                .message
+                .contains("depth must be an integer from 0 to 4294967295"),
+            "{tool}: {refusal}"
+        );
+        assert!(refusal.hint.contains(tool), "{tool}: {refusal}");
+    }
+}
+
+#[test]
+fn p5_mcp_06_no_tool_declares_an_output_schema() {
+    let listed = serde_json::to_value(shipped_registry().list()).unwrap();
+    for tool in listed.as_array().unwrap() {
+        assert!(tool.get("outputSchema").is_none(), "{tool}");
+    }
+    // Nor do the published files promise one.
+    let schemas = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+    for entry in std::fs::read_dir(schemas.join("mcp")).unwrap() {
+        let name = entry.unwrap().file_name();
+        let name = name.to_str().unwrap();
+        assert!(!name.contains("output"), "{name}");
+    }
+    for file in ["mcp/MAPPING.md", "README.md"] {
+        let text = std::fs::read_to_string(schemas.join(file)).unwrap();
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(!words.contains(".output.json"), "{file}");
+        assert!(words.contains("declares no output schema"), "{file}");
+    }
+}
+
+#[test]
+fn p5_mcp_06_a_tool_declares_no_larger_size_than_claude_code_takes() {
+    let declared = |max_chars: usize| {
+        let mut registry = Registry::new(max_chars, false);
+        registry.register(Box::new(fake("t"))).unwrap();
+        let listed = serde_json::to_value(registry.list()).unwrap();
+        listed[0]["_meta"]
+            .get("anthropic/maxResultSizeChars")
+            .cloned()
+    };
+    assert_eq!(MAX_RESULT_CHARS, 500_000);
+    assert_eq!(declared(24_000), Some(json!(24_000)));
+    assert_eq!(declared(500_000), Some(json!(500_000)));
+    assert_eq!(declared(500_001), Some(json!(500_000)));
+    assert_eq!(declared(usize::MAX), Some(json!(500_000)));
+    assert_eq!(declared(0), None);
+}
+
+#[test]
+fn p5_mcp_06_a_call_without_a_path_under_nested_roots_reads_the_outer_root() {
+    let env = TestEnv::new();
+    let outer = env.work_dir().canonicalize().unwrap();
+    let inner = outer.join("sub");
+    std::fs::create_dir_all(&inner).unwrap();
+    let setup = Setup {
+        roots: Roots::new([&inner, &outer]).unwrap(),
+        env,
+    };
+    for (tool, arguments) in [
+        ("duscope_summary", json!({})),
+        ("duscope_top", json!({})),
+        ("duscope_explain", json!({})),
+        ("duscope_scan", json!({})),
+    ] {
+        let ran = shipped_call(&setup, tool, &arguments)
+            .unwrap_or_else(|refusal| panic!("{tool}: {refusal}"));
+        assert_eq!(
+            ran.args.last(),
+            Some(&OsString::from(&outer)),
+            "{tool}: {ran:?}"
+        );
+    }
+}

@@ -25,7 +25,12 @@ or one longer than 4096 bytes is refused with
 .BR refused_path .
 A path is resolved as the file system resolves it before it is compared
 with the roots, so a link inside a root that leads out of it is refused
-too.
+too, and so is every path below it;
+.B duscope_explain
+alone takes such a link as the last part of its path and explains the
+link itself, never reading what it leads to.
+A root under another root is dropped as the server starts: the outer root
+holds it, and a tool called without a path reads the outer root.
 A saved scan of a directory under a root is seen as it is, one of a
 directory above a root is read at that root, and any other is not seen;
 nor is a scan taken with

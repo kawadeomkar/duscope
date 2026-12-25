@@ -4,7 +4,7 @@
 use serde_json::{Map, Value};
 
 use super::{
-    Annotations, CommandLine, Context, Invocation, READ_ONLY, Tool, path_argument, scan_argument,
+    Annotations, CommandLine, Context, Invocation, READ_ONLY, Tool, entry_argument, scan_argument,
 };
 use crate::roots::Refusal;
 
@@ -40,7 +40,9 @@ impl Tool for Explain {
         context: &Context<'_>,
     ) -> Result<Invocation, Refusal> {
         let scan = scan_argument(arguments, "scan_id", context)?;
-        let path = path_argument(arguments, "path", scan.as_ref(), context.roots)?;
+        // A link under a root is the entry explained, as on the command line:
+        // where it leads is never read.
+        let path = entry_argument(arguments, "path", scan.as_ref(), context.roots)?;
         let mut line = CommandLine::new(arguments);
         if let Some(scan) = scan {
             line.push("--scan").push(scan.selector);

@@ -437,3 +437,28 @@ fn p5_core_07_a_tool_calls_scan_stopped_during_its_write_answers_interrupted_alo
     }
     panic!("every write finished before its flag was set");
 }
+
+#[test]
+fn p5_mcp_06_max_chars_past_what_claude_code_takes_is_that_figure() {
+    use super::served_max_chars;
+    use duscope_mcp::tools::MAX_RESULT_CHARS;
+    assert_eq!(served_max_chars(None), None);
+    assert_eq!(served_max_chars(Some(0)), Some(0));
+    assert_eq!(served_max_chars(Some(24_000)), Some(24_000));
+    assert_eq!(
+        served_max_chars(Some(MAX_RESULT_CHARS)),
+        Some(MAX_RESULT_CHARS)
+    );
+    for given in [MAX_RESULT_CHARS + 1, 10_000_000, usize::MAX] {
+        assert_eq!(served_max_chars(Some(given)), Some(MAX_RESULT_CHARS));
+    }
+    // The verbs spill past the figure the tools declare.
+    let env = TestEnv::new();
+    let runner = VerbRunner {
+        max_chars: served_max_chars(Some(10_000_000)),
+        ..runner(&env)
+    };
+    let flags = runner.server_flags();
+    let at = flags.iter().position(|flag| flag == "--max-chars").unwrap();
+    assert_eq!(flags[at + 1], OsString::from("500000"));
+}
