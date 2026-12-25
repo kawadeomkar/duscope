@@ -1956,13 +1956,15 @@ fn walk_full(root: &Path) -> Seen {
     walk_root(root, &opts)
 }
 
-/// The creation time std reads (with `statx`), for comparing the walk's:
-/// `None` where the filesystem reports none.
+/// The creation time `statx` reads, for comparing the walk's: `None` where
+/// the filesystem reports none. Read by `CheckedDir::stat`, whose `statx` is
+/// not the walk's; std's `created` reads none in a musl build, whose std
+/// does not call `statx`.
 #[cfg(target_os = "linux")]
 fn created(path: &Path) -> Option<i64> {
-    let time = fs::symlink_metadata(path).unwrap().created().ok()?;
-    let since = time.duration_since(std::time::UNIX_EPOCH).unwrap();
-    Some(i64::try_from(since.as_nanos()).unwrap())
+    let parent = fs::canonicalize(path.parent().unwrap()).unwrap();
+    let dir = duscope_walk::CheckedDir::open(&parent).unwrap();
+    dir.stat(path.file_name().unwrap()).unwrap().btime_ns
 }
 
 /// On the exFAT or FAT volume mounted at `point`: a file cannot be linked
