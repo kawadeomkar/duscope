@@ -748,6 +748,8 @@ mod tests {
         assert_eq!(shown("\u{200b}x"), "\\x200bx");
         // A combining accent still rides on its letter.
         assert_eq!(shown("e\u{301}"), "e\u{301}");
+        // A backslash shows doubled, so a name cannot pass for an escape.
+        assert_eq!(shown("a\\x1b\u{1b}"), "a\\\\x1b\\x1b");
     }
 }
 

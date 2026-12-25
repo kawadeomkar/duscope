@@ -254,11 +254,12 @@ pub fn quiet_on_broken_pipe(result: io::Result<()>) -> Result<(), Failure> {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use std::collections::HashMap;
     use std::ffi::OsString;
     use std::io;
 
-    use super::{EnvVars, Format, decide, error_envelope, quiet_on_broken_pipe};
+    use super::{EnvVars, Format, decide, error_envelope, plain, quiet_on_broken_pipe, record};
     use crate::verbs::{Exit, Failure};
 
     fn env(vars: &[(&str, &str)]) -> EnvVars {
@@ -348,5 +349,55 @@ mod tests {
         .unwrap();
         assert_eq!(json["error"]["hint"], serde_json::Value::Null);
         assert_eq!(json["error"]["fixable_by"], "user");
+    }
+
+    #[test]
+    fn p5_cli_13_every_plain_field_shows_its_escapes() {
+        // A CSI, C1's CSI (UTF-8), DEL, a right-to-left override, a
+        // zero-width space, a line separator, a tab, a newline, NUL, a
+        // backslash before what reads as an escape, and a byte that is not
+        // UTF-8.
+        let name: &[u8] =
+            b"a\x1b[31m\xc2\x9b\x7f\xe2\x80\xae\xe2\x80\x8b\xe2\x80\xa8\t\n\0\\x1b\xffz";
+        let shown = "a\\x1b[31m\\x9b\\x7f\\x202e\\x200b\\x2028\\x09\\x0a\\x00\\\\x1b\u{fffd}z";
+        // Every field, not only the last, and the same with -0.
+        let fields = [
+            Cow::Borrowed(name),
+            Cow::Borrowed(&b"1024"[..]),
+            Cow::Borrowed(name),
+        ];
+        for (null, end) in [(false, "\n"), (true, "\0")] {
+            let mut out = Vec::new();
+            record(&mut out, &fields, null).unwrap();
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                format!("{shown}\t1024\t{shown}{end}")
+            );
+        }
+        // The heading line escapes each name as a value is: query's are the
+        // statement's.
+        let mut out = Vec::new();
+        plain(
+            &mut out,
+            &["path", "a\tb\\"],
+            std::iter::empty(),
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(out, b"path\ta\\x09b\\\\\n");
+        // What needs no escape is written as it is: numbers, times, paths of
+        // printable ASCII, accents, wide characters, an emoji with its
+        // presentation selector, an empty field.
+        for field in [
+            "2036-12-31T22:58:02Z",
+            "/Users/a b/c-d_e.txt",
+            "Beyonce\u{301} résumé 写真 \u{2764}\u{fe0f}",
+            "",
+        ] {
+            let mut out = Vec::new();
+            record(&mut out, &[Cow::Borrowed(field.as_bytes())], false).unwrap();
+            assert_eq!(out, [field.as_bytes(), b"\n"].concat(), "{field:?}");
+        }
     }
 }

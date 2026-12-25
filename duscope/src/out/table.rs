@@ -134,16 +134,26 @@ mod tests {
         }
         // What only draws stays: accents (decomposed too), wide characters,
         // emoji with their presentation selector, the neighbours of each
-        // escaped range, a backslash, and a no-break space.
+        // escaped range, quotes, and a no-break space.
         for text in [
             "Beyonce\u{301} résumé.mp3",
             "写真フォルダ",
             "\u{2764}\u{fe0f} love letters.txt",
             "\u{a0}\u{a1}\u{200a}\u{2010}\u{2027}\u{202f}\u{205f}\u{2061}\u{2065}\u{206a}\u{fefe}",
-            "it's \"a\" \\name",
+            "it's \"a\"",
         ] {
             assert!(matches!(printable(text), Cow::Borrowed(_)), "{text:?}");
         }
+    }
+
+    #[test]
+    fn p5_cli_13_a_backslash_shows_doubled_so_no_name_passes_for_an_escape() {
+        // A name holding the four characters `\x1b`, and one holding ESC,
+        // read apart.
+        assert_eq!(printable("a\\x1b"), "a\\\\x1b");
+        assert_eq!(printable("a\x1b"), "a\\x1b");
+        assert_eq!(printable("it's \"a\" \\name"), "it's \"a\" \\\\name");
+        assert_eq!(printable("\\\\"), "\\\\\\\\");
     }
 
     #[test]
@@ -155,7 +165,7 @@ mod tests {
             assert_eq!(shown, duscope_mcp::tools::printable(&text), "{c:?}");
             escapes += usize::from(matches!(shown, Cow::Owned(_)));
         }
-        // C0 and DEL (33), C1 (32), and the 19 others.
-        assert_eq!(escapes, 33 + 32 + 19);
+        // C0 and DEL (33), C1 (32), the 19 others, and the backslash.
+        assert_eq!(escapes, 33 + 32 + 19 + 1);
     }
 }

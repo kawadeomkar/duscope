@@ -134,4 +134,35 @@ mod tests {
         let ascii: String = glyphs("e\u{301}·写", true).iter().map(|g| g.ch).collect();
         assert_eq!(ascii, "e??");
     }
+
+    #[test]
+    fn p5_cli_13_zero_width_characters_and_backslashes_show_as_escapes() {
+        // Each zero-width space or joiner, which would ride unseen on the
+        // character before it, is its escape, column by column.
+        for (c, escape) in [
+            ('\u{200b}', "\\x200b"),
+            ('\u{200c}', "\\x200c"),
+            ('\u{200d}', "\\x200d"),
+            ('\u{2060}', "\\x2060"),
+            ('\u{feff}', "\\xfeff"),
+        ] {
+            let text = format!("a{c}b");
+            let shown: String = glyphs(&text, false).iter().map(|g| g.ch).collect();
+            assert_eq!(shown, format!("a{escape}b"), "{c:?}");
+            assert!(glyphs(&text, false).iter().all(|g| g.marks == ['\0'; 2]));
+            assert_eq!(columns(&text, false), 2 + escape.len(), "{c:?}");
+            // At the start, with no character before it, too.
+            let shown: String = glyphs(&format!("{c}x"), true)
+                .iter()
+                .map(|g| g.ch)
+                .collect();
+            assert_eq!(shown, format!("{escape}x"), "{c:?}");
+        }
+        // A backslash shows doubled: a name holding `\x1b` is not ESC's.
+        let shown: String = glyphs("a\\x1b\u{1b}", false).iter().map(|g| g.ch).collect();
+        assert_eq!(shown, "a\\\\x1b\\x1b");
+        assert_eq!(columns("\\", true), 2);
+        // A combining accent still rides on its letter.
+        assert_eq!(columns("e\u{301}", false), 1);
+    }
 }
