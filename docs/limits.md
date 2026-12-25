@@ -625,10 +625,10 @@ while a process holds them open, of directories the scan could not read, of
 files hidden under a volume mounted over their directory, of snapshots, and
 the filesystem's own metadata where it counts that as used. A fresh 1 GiB
 volume holding a 1 MiB file, scanned whole as root on Linux 6.8 (each
-filesystem made by its `mkfs` with no options), leaves 1 block not found on
-ext2 and ext4 and 10 on ext3; XFS counts the space it sets aside for its
-metadata as used, 50.7 MiB of the 1 GiB, and btrfs its metadata, kept twice,
-5.8 MiB.
+filesystem made by its `mkfs` with no options: e2fsprogs 1.47, xfsprogs 6.6,
+btrfs-progs 6.6), leaves 1 block not found on ext2 and ext4 and 10 on
+ext3; XFS counts the space it sets aside for its metadata as used, 50.7 MiB
+of the 1 GiB, and btrfs its metadata, kept twice, 5.8 MiB.
 
 On macOS the volumes of one APFS container share its space: each reports
 the container's size and free space, and "not found" counts the
