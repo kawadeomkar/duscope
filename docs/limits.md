@@ -594,7 +594,8 @@ A Linux name can be any bytes, and JSON holds text. Each row's `path` and
 `name` is the text with invalid bytes replaced, and `path_raw` and `name_raw`
 carry the exact bytes in base64 (standard, padded) when they are not UTF-8:
 decoded, they are the path to give a command on the command line. `--plain`
-writes each row's path as its bytes. Some fields have no such twin and stay
+writes each field as people are shown it, a byte that is not UTF-8 as U+FFFD,
+so the exact bytes are in `--json` alone. Some fields have no such twin and stay
 lossy, among them `scan.root`, `scan.excluded[].path`, `query.path`, `via`,
 `mount_point`, the commands in `next`, and the paths `scans` lists.
 
