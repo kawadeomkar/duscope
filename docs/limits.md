@@ -422,6 +422,14 @@ whose inode numbers are not stable](#filesystems-whose-inode-numbers-are-not-sta
 and [What a tool reads of the tree, it reads through
 descriptors](#what-a-tool-reads-of-the-tree-it-reads-through-descriptors).
 
+What runs on which kernel: CI runs every change's tests on a newer kernel,
+where the Linux provider's tests also read trees with `statx` answering as
+Linux 5.4 to 5.7, 5.8 to 6.7 and 6.8 to 6.9 do, and with `openat2` refused,
+the way it takes before 5.6. Before each release the tests, built for musl
+as the release binaries are, run on Linux 5.4 itself: the scanner's as a
+user, and those that mount filesystems as root ([the release
+checklist](RELEASING.md#release-checklist), step 3).
+
 ### Automount points (Linux)
 
 An automount point the kernel has not mounted yet (an NFS submount, debugfs's
