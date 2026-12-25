@@ -7,6 +7,7 @@
 use std::fs::{self, Permissions};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
 use std::process::Output;
 
 use duscope_core::CoreError;
@@ -96,4 +97,56 @@ fn p2_core_01_explain_hands_out_a_handle_that_verifies() {
         &["explain", elsewhere.to_str().unwrap(), "--json"],
     ));
     assert_eq!(explained["result"]["handle"], Value::Null);
+}
+
+/// The key is the index directory's, whichever names it (`--index-dir`,
+/// `DUSCOPE_INDEX_DIR`): a handle verifies only for a `clean` that uses the
+/// index directory whose key signed it.
+#[test]
+fn p5_sec_22b_a_handle_holds_only_in_the_index_directory_whose_key_signed_it() {
+    let env = TestEnv::new();
+    let root = env.tmp_dir().join("tree");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("big.bin"), vec![b'x'; 100_000]).unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let file = root.join("big.bin");
+    let (root, file) = (root.to_str().unwrap(), file.to_str().unwrap());
+    let other = env.tmp_dir().join("other-index");
+    let flag = other.to_str().unwrap();
+    // The environment's index directory (DUSCOPE_INDEX_DIR), and the one the
+    // flag names, each with a saved scan of the tree.
+    json(&run(&env, &["scan", root, "--save", "--json"]));
+    json(&run(
+        &env,
+        &["scan", root, "--save", "--index-dir", flag, "--json"],
+    ));
+    let handle = |args: &[&str]| {
+        let mut args = args.to_vec();
+        args.extend(["explain", file, "--json"]);
+        json(&run(&env, &args))["result"]["handle"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let here = handle(&[]);
+    let there = handle(&["--index-dir", flag]);
+    // A key in each, made by the explain that used it.
+    let keys = [env.index_dir().join(KEY_FILE), other.join(KEY_FILE)];
+    let [a, b] = keys.map(|key| fs::read(key).unwrap());
+    assert_ne!(a, b);
+    let code = |handle: &str, dir: Option<&str>| {
+        let mut args = vec!["clean", "--from", handle, "--json"];
+        args.extend(dir.into_iter().flat_map(|dir| ["--index-dir", dir]));
+        let out = run(&env, &args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        value["error"]["code"].as_str().unwrap().to_owned()
+    };
+    // Each handle plans in its own index directory, and is refused in the
+    // other, whose key did not sign it.
+    assert_eq!(code(&here, None), "confirmation_required");
+    assert_eq!(code(&here, Some(flag)), "handle_invalid");
+    assert_eq!(code(&there, Some(flag)), "confirmation_required");
+    assert_eq!(code(&there, None), "handle_invalid");
+    assert!(Path::new(file).exists());
 }
