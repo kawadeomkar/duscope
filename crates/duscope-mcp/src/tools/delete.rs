@@ -41,8 +41,8 @@ use duscope_core::query::clock;
 use serde_json::{Map, Value};
 
 use super::{
-    Annotations, CommandLine, Context, Count, Invocation, TEXT_CHARS, Tool, fit, one_line,
-    spilled_text,
+    Annotations, CommandLine, Context, Count, Invocation, TEXT_CHARS, Tool, error_text_naming, fit,
+    one_line, spilled_text,
 };
 use crate::roots::Refusal;
 
@@ -125,7 +125,12 @@ impl Tool for Delete {
                 };
                 let payload = Handle::verify(&key, token, now).map_err(|e| handle_refusal(&e))?;
                 let path = Path::new(OsStr::from_bytes(&payload.path));
-                context.roots.bound_item(path)?;
+                // The refusal names the handle's path, which may be long.
+                let shown = path.display().to_string();
+                context.roots.bound_item(path).map_err(|mut refusal| {
+                    refusal.message = capped(&refusal.message, &[&shown]);
+                    refusal
+                })?;
                 named_by_its_handle(at, item, &payload.path)?;
                 line.push(format!("--from={token}"));
                 line.push(format!("--expect-item-bytes={expected}"));
@@ -141,6 +146,21 @@ impl Tool for Delete {
 
     fn summary(&self, envelope: &Value) -> String {
         self.text(envelope, &Map::new())
+    }
+
+    /// The error's message and hint, each item's path it names past
+    /// [`SHOWN`] shown by its start and its end: clean's failures name the
+    /// items' paths, one inside another or one directory twice, which are
+    /// the paths the call sent.
+    fn failure_text(&self, envelope: &Value, arguments: &Map<String, Value>) -> String {
+        let paths: Vec<&str> = arguments
+            .get("items")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter_map(|item| item["path"].as_str())
+            .collect();
+        error_text_naming(envelope, &|message| capped(message, &paths))
     }
 
     /// A move's counts; a dry run's, with the paths the call named, as many
@@ -264,6 +284,43 @@ fn fitting(chars: impl Iterator<Item = char>, most: usize) -> usize {
 /// as it is shown to people ([`one_line`]), then as JSON writes that.
 fn written(text: &str) -> usize {
     fit::written(&one_line(text), Count::Utf16)
+}
+
+/// `message` with each of `paths` it names that takes more than [`SHOWN`]
+/// characters as the text block writes it shown by its start and its end
+/// ([`quoted`]), so that a message naming one or two of them keeps its reason
+/// and its hint within the block; one within the cap stays as it is. Where
+/// two of them start at one place, the longer is taken, so that a path is
+/// never read as the directory above it followed by text.
+fn capped(message: &str, paths: &[&str]) -> String {
+    let long: Vec<&str> = paths
+        .iter()
+        .copied()
+        .filter(|path| written(path) > SHOWN)
+        .collect();
+    if long.is_empty() {
+        return message.to_owned();
+    }
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(c) = rest.chars().next() {
+        let here = long
+            .iter()
+            .filter(|path| rest.starts_with(**path))
+            .max_by_key(|path| path.len());
+        let taken = match here {
+            Some(path) => {
+                out.push_str(&quoted(path));
+                path.len()
+            }
+            None => {
+                out.push(c);
+                c.len_utf8()
+            }
+        };
+        rest = &rest[taken..];
+    }
+    out
 }
 
 /// What a refused item's path should have been.
