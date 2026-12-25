@@ -726,10 +726,11 @@ fn p5_ci_02_the_self_hosted_jobs_say_what_the_hook_holds() {
 }
 
 /// P5-CI-02: docs/runners.md installs the hook at the path the runner's
-/// `.env` gives it, checks that copy by hand with the variables of a pull
-/// request's job and of main's nightly (which the hook here refuses and
-/// accepts, as the doc says), shows the line an accepted job prints, and
-/// undoes both steps; docs/github-settings.md points at those steps.
+/// `.env` gives it, on a line of its own, checks that copy by hand with the
+/// variables of a pull request's job and of main's nightly (which the hook
+/// here refuses and accepts, as the doc says), shows the line an accepted job
+/// prints, undoes both steps, and gives the one-time probe of what a
+/// workflow's `env:` can reach; docs/github-settings.md points at those steps.
 #[test]
 fn p5_ci_02_the_runners_doc_installs_the_hook_it_checks() {
     let doc = read(RUNNERS_DOC);
@@ -737,10 +738,18 @@ fn p5_ci_02_the_runners_doc_installs_the_hook_it_checks() {
         doc.contains("\n### The job-started hook\n"),
         "{RUNNERS_DOC}"
     );
-    let env_line = doc
-        .lines()
-        .find_map(|l| l.strip_prefix("echo 'ACTIONS_RUNNER_HOOK_JOB_STARTED="))
+    let lines: Vec<&str> = doc.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.starts_with("echo 'ACTIONS_RUNNER_HOOK_JOB_STARTED="))
         .expect("docs/runners.md writes the hook's line into the runner's .env");
+    let env_line = &lines[at]["echo 'ACTIONS_RUNNER_HOOK_JOB_STARTED=".len()..];
+    // On a line of its own, even when .env's last line has no newline.
+    assert_eq!(
+        lines[at - 1],
+        "[ -z \"$(sudo tail -c 1 ~runner/actions-runner/.env)\" ] || echo | sudo -u runner tee -a ~runner/actions-runner/.env",
+        "the line before step 2's echo ends .env's last line first"
+    );
     let (installed, rest) = env_line.split_once('\'').unwrap();
     assert_eq!(
         rest, " | sudo -u runner tee -a ~runner/actions-runner/.env",
@@ -797,10 +806,71 @@ fn p5_ci_02_the_runners_doc_installs_the_hook_it_checks() {
         "{RUNNERS_DOC} quotes another line than the hook prints: {}",
         accepted.stdout
     );
+    assert_the_probe(&doc);
     let settings = read("docs/github-settings.md");
     assert!(
         settings.contains(HOOK) && settings.contains("(runners.md#the-job-started-hook)"),
         "docs/github-settings.md points at the hook's steps"
+    );
+}
+
+/// docs/runners.md's probe, once: a branch's workflow on bench-linux that
+/// sets main's values and a `BASH_ENV` marker at workflow and at job level,
+/// which the hook must refuse as the push it is, with no marker in the log.
+fn assert_the_probe(doc: &str) {
+    let prose = doc.split_whitespace().collect::<Vec<_>>().join(" ");
+    let section = doc
+        .split("\n#### The probe, once\n")
+        .nth(1)
+        .expect("docs/runners.md has the one-time probe")
+        .split("\n## ")
+        .next()
+        .unwrap();
+    for line in [
+        "on: push",
+        "runs-on: [self-hosted, bench-linux]",
+        "- run: echo the job ran",
+        "git push origin --delete hook-probe && git switch main && git branch -D hook-probe",
+    ] {
+        assert!(
+            section.lines().any(|l| l.trim() == line),
+            "the probe lacks `{line}`"
+        );
+    }
+    let bash_env = "$(echo duscope-hook-env-probe-$((6*7)) >&2)";
+    let main_values = job_vars("schedule", MAIN, "nightly-bench.yml")
+        .into_iter()
+        .filter(|(name, _)| name != "GITHUB_REPOSITORY");
+    for (name, value) in main_values.chain([("BASH_ENV".to_owned(), format!("'{bash_env}'"))]) {
+        let line = format!("{name}: {value}");
+        assert_eq!(
+            section.lines().filter(|l| l.trim() == line).count(),
+            2,
+            "the probe sets `{line}` at workflow and at job level"
+        );
+    }
+    // Only bash expanding BASH_ENV prints the marker the doc looks for.
+    let marker = Command::new(tool("bash", "bash (apt-get install bash)"))
+        .args(["-c", "true"])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("BASH_ENV", bash_env)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&marker.stderr),
+        "duscope-hook-env-probe-42\n"
+    );
+    assert!(
+        prose.contains("`duscope-hook-env-probe-42`") && !section.contains("probe-42 >&2"),
+        "the probe's marker differs from its text"
+    );
+    // The refusal it expects is the hook's for the probe's own push.
+    let refusal = run_hook(&job_vars("push", "refs/heads/hook-probe", "hook-probe.yml"));
+    let reason = refusal.stderr.split(';').next().unwrap();
+    assert!(
+        prose.contains(&format!("`{reason}`")),
+        "{RUNNERS_DOC} expects another refusal than the hook prints: {reason}"
     );
 }
 

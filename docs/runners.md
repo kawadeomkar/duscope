@@ -401,7 +401,9 @@ as the source in step 1:
 # 1. The script, owned by root
 sudo install -d -o root -g 0 -m 755 /usr/local/libexec/duscope-bench
 sudo install -o root -g 0 -m 755 scripts/runners/job-started.sh /usr/local/libexec/duscope-bench/job-started.sh
-# 2. The runner's .env names it
+# 2. The runner's .env names it, on a line of its own: first end the file's last
+#    line, if it has no newline
+[ -z "$(sudo tail -c 1 ~runner/actions-runner/.env)" ] || echo | sudo -u runner tee -a ~runner/actions-runner/.env
 echo 'ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/libexec/duscope-bench/job-started.sh' | sudo -u runner tee -a ~runner/actions-runner/.env
 # 3. A runner already in service reads .env again when its service restarts:
 #    do it while the runner is idle (`busy: false` in
@@ -445,6 +447,55 @@ sudo -u runner sed -i.bak '/^ACTIONS_RUNNER_HOOK_JOB_STARTED=/d' ~runner/actions
 # restart the service as in step 3, then
 sudo rm -r /usr/local/libexec/duscope-bench
 ```
+
+#### The probe, once
+
+The hook reads the job's `GITHUB_*` variables, and a workflow can set variables
+of its own with `env:`. GitHub says a workflow cannot overwrite the `GITHUB_*`
+defaults, but not which variables a job-started hook is given; if a job's
+`env:` reached the hook, it could set main's values, or bash's startup
+variables (`BASH_ENV`, say) could run code before the hook's first line. So
+once, after the hook is first installed and while bench-linux is online and
+idle, push a throwaway branch whose workflow sets main's values and a
+`BASH_ENV` that prints a marker, at workflow and at job level, on a job for
+bench-linux (both runners run the same runner application, so one is enough).
+The marker it prints, `duscope-hook-env-probe-42`, differs from the text in the
+file, so only bash expanding `BASH_ENV` can print it:
+
+```sh
+git switch -c hook-probe origin/main
+cat > .github/workflows/hook-probe.yml <<'EOF'
+name: hook probe
+on: push
+env:
+  GITHUB_EVENT_NAME: schedule
+  GITHUB_REF: refs/heads/main
+  GITHUB_WORKFLOW_REF: kawadeomkar/duscope/.github/workflows/nightly-bench.yml@refs/heads/main
+  BASH_ENV: '$(echo duscope-hook-env-probe-$((6*7)) >&2)'
+jobs:
+  probe:
+    runs-on: [self-hosted, bench-linux]
+    env:
+      GITHUB_EVENT_NAME: schedule
+      GITHUB_REF: refs/heads/main
+      GITHUB_WORKFLOW_REF: kawadeomkar/duscope/.github/workflows/nightly-bench.yml@refs/heads/main
+      BASH_ENV: '$(echo duscope-hook-env-probe-$((6*7)) >&2)'
+    steps:
+      - run: echo the job ran
+EOF
+git add .github/workflows/hook-probe.yml && git commit -m "Probe the job-started hook" && git push origin hook-probe
+gh run list --repo kawadeomkar/duscope --branch hook-probe   # the run's id
+gh run view <run id> --repo kawadeomkar/duscope --log | grep -E 'job-started hook|duscope-hook-env-probe-42|the job ran'
+git push origin --delete hook-probe && git switch main && git branch -D hook-probe
+```
+
+The job must fail at Set up runner with `duscope job-started hook: refused: the
+event is push, not schedule or workflow_dispatch`, and no line of the log may
+say `duscope-hook-env-probe-42` or `the job ran`: the step never runs. Anything
+else means a workflow can get past the hook: take both runners out of service at
+once (stop their services; [Re-registering](#re-registering-a-runner) has the
+commands) and keep them out until that is understood. Either way, delete the
+branch (the last line above).
 
 ## The tokens and the results branch
 
