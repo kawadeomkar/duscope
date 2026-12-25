@@ -664,15 +664,11 @@ fn spilled_text(spill: &Value) -> String {
     )
 }
 
-/// `text` on one line, for people: line breaks become spaces, and the
-/// characters [`printable`] escapes are shown as escapes.
+/// `text` on one line, for people: the characters [`printable`] escapes
+/// are shown as escapes, a line break as `\x0a` and a carriage return as
+/// `\x0d`, as the command line shows them.
 fn one_line(text: &str) -> String {
-    let line = text
-        .split(['\n', '\r'])
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    printable(&line).into_owned()
+    printable(text).into_owned()
 }
 
 /// `text` as people are shown it, as the command line shows it in its
