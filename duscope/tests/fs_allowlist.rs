@@ -43,7 +43,10 @@
 //! `read`, `fstat`, `fstatfs`, `getdents64`, `getattrlistbulk`, the FIEMAP
 //! `ioctl`), which reach only what a listed call opened; a call made through
 //! a function of duscope's own is seen once, where that function makes it,
-//! and its entry says who calls it; and what a dependency does inside a call
+//! and its entry says who calls it (for the wrappers [`WRAPPERS`] names,
+//! whose callers reach a path from outside the walk, the entry's last
+//! sentence names each caller, and a caller it does not name, or one that is
+//! gone, fails the test too); and what a dependency does inside a call
 //! (`SQLite`'s own temporary files, the terminal library's) is not code read
 //! here.
 //!
@@ -123,6 +126,52 @@ const PATH_METHODS: [&str; 2] = [
     "trashItemAtURL_resultingItemURL_error",
     "URLForDirectory_inDomain_appropriateForURL_create_error",
 ];
+/// duscope's own functions that make a listed call for their callers, each
+/// with the file and function of the entry that lists the call: as a call
+/// spells the wrapper (its name, after its type for an associated function),
+/// a caller anywhere in the code read reaches the call. The entry's reason
+/// ends with the sentence `<wrapper>'s callers: <file> <function>, …`, one
+/// pair for each function that calls the wrapper, the file as the list's
+/// `## ` lines write it. A function of the wrapper's own name hands its caller's call on
+/// (`live::cachedir_tag` to `duscope_walk::cachedir_tag` to the platform's,
+/// and a provider's method to the walk's), so its callers are named in its
+/// place.
+const WRAPPERS: [(&str, &str, &str); 5] = [
+    (
+        "read_regular",
+        "crates/duscope-walk/src/platform/posix/mod.rs",
+        "read_regular",
+    ),
+    (
+        "cachedir_tag",
+        "crates/duscope-walk/src/platform/posix/mod.rs",
+        "cachedir_tag",
+    ),
+    (
+        "CheckedDir::open",
+        "crates/duscope-walk/src/platform/posix/mod.rs",
+        "open_with",
+    ),
+    (
+        "create_checked",
+        "crates/duscope-walk/src/platform/posix/unlink.rs",
+        "create_in",
+    ),
+    (
+        "unlink_checked",
+        "crates/duscope-walk/src/platform/posix/unlink.rs",
+        "remove_at",
+    ),
+];
+
+/// The wrapper of [`WRAPPERS`] a path names: its last segments are the
+/// wrapper's.
+fn wrapper(segments: &[&str]) -> Option<&'static str> {
+    WRAPPERS.iter().map(|(name, ..)| *name).find(|name| {
+        let words: Vec<&str> = name.split("::").collect();
+        segments.ends_with(&words)
+    })
+}
 
 /// A token of Rust source, as much as the audit needs: literals and
 /// lifetimes stand for themselves, comments are gone.
@@ -513,11 +562,27 @@ fn path_starts(toks: &[Tok], i: usize) -> bool {
         || (i >= 2 && !matches!(toks.get(i - 2), Some(Tok::Ident(_) | Tok::Punct('>'))))
 }
 
+/// The wrapper of [`WRAPPERS`] called at `i` by its name alone, or as a
+/// method of the same name (`CheckedDir::cachedir_tag` for
+/// `live::cachedir_tag`, a provider's for the walk's); after `fn`, the name
+/// is its declaration, and after `::`, the end of a path, which `scan` reads
+/// whole.
+fn wrapper_by_name(toks: &[Tok], i: usize) -> Option<&'static str> {
+    let before = i.checked_sub(1).and_then(|k| toks.get(k));
+    if !is(toks.get(i + 1), '(') || word(before) == Some("fn") || before == Some(&Tok::PathSep) {
+        return None;
+    }
+    wrapper(&[word(toks.get(i))?])
+}
+
 /// What one file holds for the audit.
 #[derive(Debug, Default, PartialEq)]
 struct FileScan {
     /// The calls, each with the function it is in (`(item)` outside one).
     calls: Vec<(String, String)>,
+    /// The calls of a wrapper of [`WRAPPERS`], or a path to one passed as a
+    /// value, each with the function it is in.
+    wrapped: Vec<(String, &'static str)>,
     /// The modules declared out of line, with the inline modules around each.
     mods: Vec<(Vec<String>, String)>,
     /// `#![cfg(test)]`: the whole file is for tests.
@@ -584,6 +649,9 @@ fn scan(toks: &[Tok]) -> FileScan {
     let mut i = 0;
     while i < toks.len() {
         let next = toks.get(i + 1);
+        if let Some(name) = wrapper_by_name(toks, i) {
+            found.wrapped.push((w.func(), name));
+        }
         match &toks[i] {
             Tok::Punct('#') if is(next, '[') || (is(next, '!') && is(toks.get(i + 2), '[')) => {
                 let open = if is(next, '!') { i + 2 } else { i + 1 };
@@ -641,6 +709,9 @@ fn scan(toks: &[Tok]) -> FileScan {
                 }
                 if let Some(call) = path_call(&segments, toks.get(j + 1)) {
                     found.calls.push((w.func(), call));
+                }
+                if let Some(name) = wrapper(&segments) {
+                    found.wrapped.push((w.func(), name));
                 }
                 i = j + 1;
                 continue;
@@ -748,9 +819,11 @@ fn module_file(file: &Path, is_root: bool, inline: &[String], name: &str) -> Pat
 /// function, with how many times each is made there.
 type Inventory = BTreeMap<(String, String), BTreeMap<String, usize>>;
 
-fn inventory() -> Inventory {
+/// Each file of the code read, by its path relative to the repository, with
+/// what [`scan`] found in it.
+fn modules() -> Vec<(String, FileScan)> {
     let repo = repo();
-    let mut calls = Inventory::new();
+    let mut files = Vec::new();
     let mut todo: Vec<(PathBuf, bool)> = crate_roots().into_iter().map(|r| (r, true)).collect();
     let mut seen = BTreeSet::new();
     while let Some((file, is_root)) = todo.pop() {
@@ -761,21 +834,29 @@ fn inventory() -> Inventory {
         if found.test_only {
             continue;
         }
+        for (inline, name) in &found.mods {
+            todo.push((module_file(&file, is_root, inline, name), false));
+        }
         let rel = file
             .strip_prefix(&repo)
             .unwrap()
             .to_str()
             .unwrap()
             .to_owned();
-        for (func, call) in found.calls {
+        files.push((rel, found));
+    }
+    files
+}
+
+fn inventory(modules: &[(String, FileScan)]) -> Inventory {
+    let mut calls = Inventory::new();
+    for (rel, found) in modules {
+        for (func, call) in &found.calls {
             *calls
-                .entry((rel.clone(), func))
+                .entry((rel.clone(), func.clone()))
                 .or_default()
-                .entry(call)
+                .entry(call.clone())
                 .or_default() += 1;
-        }
-        for (inline, name) in found.mods {
-            todo.push((module_file(&file, is_root, &inline, &name), false));
         }
     }
     calls
@@ -913,9 +994,76 @@ fn differences(found: &Inventory, list: &BTreeMap<(String, String), Entry>) -> S
     )
 }
 
+/// Who calls each wrapper of [`WRAPPERS`], by its name: the file and
+/// function of each call, but a call from a function of the wrapper's own
+/// name, which hands its caller's call on. A wrapper named after its type
+/// has none: a function `open` elsewhere is no `CheckedDir::open`.
+type Callers = BTreeMap<&'static str, BTreeSet<(String, String)>>;
+
+fn callers(modules: &[(String, FileScan)]) -> Callers {
+    let mut callers = Callers::new();
+    for (file, found) in modules {
+        for (func, name) in &found.wrapped {
+            if func.as_str() != *name {
+                callers
+                    .entry(*name)
+                    .or_default()
+                    .insert((file.clone(), func.clone()));
+            }
+        }
+    }
+    callers
+}
+
+/// The callers of the wrapper `name` a reason names: its last sentence,
+/// `<name>'s callers: ` and then `<file> <function>` pairs separated by
+/// `, `, ending in `.`.
+fn named_callers(reason: &str, name: &str) -> Option<BTreeSet<(String, String)>> {
+    let (_, list) = reason.rsplit_once(&format!("{name}'s callers: "))?;
+    list.strip_suffix('.')?
+        .split(", ")
+        .map(|pair| {
+            pair.split_once(' ')
+                .map(|(file, func)| (file.to_owned(), func.to_owned()))
+        })
+        .collect()
+}
+
+/// How the entries of [`WRAPPERS`] differ from the code: for each whose
+/// reason names other callers than call the wrapper, the sentence its
+/// reason must end with, the callers it leaves out and those that are gone.
+/// Empty when each names its callers.
+fn caller_differences(found: &Callers, list: &BTreeMap<(String, String), Entry>) -> String {
+    let pairs = |set: &BTreeSet<&(String, String)>| -> Vec<String> {
+        set.iter()
+            .map(|(file, func)| format!("{file} {func}"))
+            .collect()
+    };
+    let mut out = String::new();
+    for (name, file, func) in WRAPPERS {
+        let calls = found.get(name).cloned().unwrap_or_default();
+        let named = list
+            .get(&(file.to_owned(), func.to_owned()))
+            .and_then(|entry| named_callers(&entry.reason, name))
+            .unwrap_or_default();
+        if calls == named {
+            continue;
+        }
+        let _ = writeln!(
+            out,
+            "## {file}\n{func}, the entry for {name}: its reason must end with\n  {name}'s callers: {}.\n\
+             not named: {:?}\ngone: {:?}\n",
+            pairs(&calls.iter().collect()).join(", "),
+            pairs(&calls.difference(&named).collect()),
+            pairs(&named.difference(&calls).collect()),
+        );
+    }
+    out
+}
+
 #[test]
 fn p5_sec_01_every_fs_call_is_on_the_allow_list_with_its_reason() {
-    let found = inventory();
+    let found = inventory(&modules());
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fs_allowlist.txt");
     let list = allow_list(&fs::read_to_string(&path).unwrap());
     let differences = differences(&found, &list);
@@ -1119,4 +1267,124 @@ fn p5_sec_01_the_audit_reads_code_and_leaves_out_tests_comments_and_literals() {
     );
     assert!(!found.test_only);
     assert!(scan(&lex("#![cfg(test)]\nfn f() { std::fs::read(\"x\"); }")).test_only);
+}
+
+#[test]
+fn p5_sec_22b_each_wrappers_entry_names_the_functions_that_call_it() {
+    let found = callers(&modules());
+    for (name, ..) in WRAPPERS {
+        assert!(
+            found.contains_key(name),
+            "no call of {name} found: renamed? WRAPPERS names it"
+        );
+    }
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fs_allowlist.txt");
+    let list = allow_list(&fs::read_to_string(&path).unwrap());
+    let differences = caller_differences(&found, &list);
+    assert!(
+        differences.is_empty(),
+        "fs_allowlist.txt's entries for duscope's wrappers do not name who calls them:\n\
+         {differences}"
+    );
+}
+
+#[test]
+fn p5_sec_22b_a_new_caller_of_a_wrapper_fails_until_its_entry_names_it() {
+    let src = r#"
+        use duscope_walk::read_regular;
+        pub fn read_regular(path: &Path) -> Vec<u8> {
+            duscope_walk::read_regular(path, 1, true)
+        }
+        fn explain(path: &Path) {
+            let _ = read_regular(path);
+            let _ = crate::live::cachedir_tag(path);
+        }
+        fn tagged(&self, path: &Path) -> bool {
+            self.provider.cachedir_tag(path)
+        }
+        fn open(dir: &Path, name: &OsStr) {
+            let folder = duscope_walk::CheckedDir::open(dir).unwrap();
+            let _ = folder.open(name);
+            let _ = File::open(dir);
+        }
+        fn listed(paths: &[PathBuf]) {
+            let _ = paths.iter().map(duscope_walk::read_regular);
+        }
+        #[cfg(test)]
+        mod tests {
+            fn reads() {
+                read_regular(Path::new("x"));
+            }
+        }
+    "#;
+    let found = scan(&lex(src));
+    let wrapped: Vec<(&str, &str)> = found
+        .wrapped
+        .iter()
+        .map(|(func, name)| (func.as_str(), *name))
+        .collect();
+    assert_eq!(
+        wrapped,
+        [
+            ("read_regular", "read_regular"),
+            ("explain", "read_regular"),
+            ("explain", "cachedir_tag"),
+            ("tagged", "cachedir_tag"),
+            ("open", "CheckedDir::open"),
+            ("listed", "read_regular"),
+        ]
+    );
+    // The function of the wrapper's own name hands its callers' calls on.
+    let callers = callers(&[("a.rs".to_owned(), found)]);
+    let pair = |file: &str, func: &str| (file.to_owned(), func.to_owned());
+    assert_eq!(
+        callers["read_regular"],
+        BTreeSet::from([pair("a.rs", "explain"), pair("a.rs", "listed")])
+    );
+    // A function `open` is no `CheckedDir::open`, but its caller.
+    assert_eq!(
+        callers["CheckedDir::open"],
+        BTreeSet::from([pair("a.rs", "open")])
+    );
+    let entry = |reason: &str| {
+        allow_list(&format!(
+            "## crates/duscope-walk/src/platform/posix/mod.rs\n\
+             read_regular: fs::metadata\n  {reason}\n"
+        ))
+    };
+    let unnamed = |failure: &str| {
+        failure
+            .split("## ")
+            .find(|part| part.contains("the entry for read_regular"))
+            .map(str::to_owned)
+    };
+    // A reason that names no caller fails, with the sentence it needs.
+    let failure = caller_differences(&callers, &entry("A stat."));
+    assert!(
+        unnamed(&failure).is_some_and(|part| part.contains("read_regular's callers: a.rs explain, a.rs listed.")),
+        "{failure}"
+    );
+    // One that names both passes.
+    let failure = caller_differences(
+        &callers,
+        &entry("A stat. read_regular's callers: a.rs explain, a.rs listed."),
+    );
+    assert_eq!(unnamed(&failure), None, "{failure}");
+    // A new caller, or a caller that is gone, fails.
+    let failure = caller_differences(
+        &callers,
+        &entry("A stat. read_regular's callers: a.rs explain."),
+    );
+    assert!(
+        unnamed(&failure).is_some_and(|part| part.contains("not named: [\"a.rs listed\"]")),
+        "{failure}"
+    );
+    let failure = caller_differences(
+        &callers,
+        &entry("A stat. read_regular's callers: a.rs explain, a.rs listed, b.rs old."),
+    );
+    assert!(
+        unnamed(&failure).is_some_and(|part| part.contains("gone: [\"b.rs old\"]")),
+        "{failure}"
+    );
 }
