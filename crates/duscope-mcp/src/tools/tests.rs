@@ -789,3 +789,119 @@ fn p5_cli_13_a_refusals_reason_and_hint_stay_whole_whatever_its_path_escapes_to(
         }
     }
 }
+
+/// A handle to `path`, signed with the key in `index_dir`, as a scan
+/// issues one.
+fn handle_to(index_dir: &Path, path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+
+    use duscope_core::handle::{Handle, HandlePayload, Key};
+
+    let key = Key::open(index_dir).unwrap();
+    let payload = HandlePayload {
+        path: path.as_os_str().as_bytes().to_vec(),
+        dev: 0,
+        ino: 0,
+        allocated: 4096,
+        scan_id: "3f9a0c1d2e4b".to_owned(),
+        expires_at: duscope_core::query::clock::now() + duscope_core::handle::LIFETIME_NS,
+    };
+    Handle::issue(&key, &payload)
+}
+
+/// The text block of a `duscope_delete` call of `items` (path and handle),
+/// which `runner` answers, and the result's error flag.
+fn delete_text(setup: &Setup, runner: &Recorder, items: &[(&str, &str)]) -> (String, bool) {
+    let items: Vec<Value> = items
+        .iter()
+        .map(|(path, handle)| json!({"path": path, "handle": handle, "expect_bytes": 4096}))
+        .collect();
+    let result = setup
+        .call(
+            &shipped_registry(),
+            runner,
+            &json!({"name": "duscope_delete", "arguments": {"items": items}}),
+        )
+        .unwrap();
+    let value = serde_json::to_value(&result).unwrap();
+    let text = value["content"][0]["text"].as_str().unwrap().to_owned();
+    (text, result.is_error())
+}
+
+#[test]
+fn p5_cli_13_a_handle_outside_the_roots_is_refused_with_its_hint_whatever_its_path() {
+    let setup = Setup::new();
+    let index_dir = setup.env.index_dir();
+    let runner = Recorder::new("{}", true);
+    let outside = "/duscope-not-a-root";
+    for path in [
+        format!("{outside}/{}", "a".repeat(1000)),
+        format!("{outside}/{}", "\u{1f600}".repeat(300)),
+        format!("{outside}/{}", "\\\"".repeat(300)),
+        format!("{outside}/{}", "\u{1b}".repeat(300)),
+    ] {
+        let handle = handle_to(&index_dir, Path::new(&path));
+        let (text, is_error) = delete_text(&setup, &runner, &[(&path, &handle)]);
+        assert!(is_error, "{text}");
+        let refusal = runner.refused.lock().unwrap().pop().unwrap();
+        assert!(fit::written(&text, Count::Utf16) <= TEXT_CHARS, "{text}");
+        assert!(text.contains(" is outside the roots. "), "{text}");
+        assert!(text.ends_with(&refusal.hint), "{text}");
+        // The path, past the cap, is shown by its start and its end.
+        assert!(text.starts_with(&format!("\"{outside}/")), "{text}");
+        let path = &text[..text.find(" is outside the roots").unwrap()];
+        assert!(fit::written(path, Count::Utf16) <= 160, "{path}");
+        assert!(path.contains('…'), "{path}");
+    }
+    // A path within the cap is named as before.
+    let path = format!("{outside}/short.bin");
+    let handle = handle_to(&index_dir, Path::new(&path));
+    let (text, _) = delete_text(&setup, &runner, &[(&path, &handle)]);
+    assert!(
+        text.starts_with(&format!("{path} is outside the roots. ")),
+        "{text}"
+    );
+}
+
+#[test]
+fn p5_cli_13_a_failure_naming_two_items_keeps_its_reason_and_hint_whatever_their_paths() {
+    let setup = Setup::new();
+    let index_dir = setup.env.index_dir();
+    let root = PathBuf::from(setup.root());
+    // An item inside another, each path past the cap: the failures that name
+    // two items' paths, as clean writes them.
+    let outer = root.join("a".repeat(200)).join("\u{1f600}".repeat(60));
+    let inner = outer.join("c".repeat(200));
+    std::fs::create_dir_all(&inner).unwrap();
+    let (outer, inner) = (outer.display().to_string(), inner.display().to_string());
+    let hint = "Rerun duscope clean naming each item once, and none inside another";
+    let items = [
+        (inner.as_str(), handle_to(&index_dir, Path::new(&inner))),
+        (outer.as_str(), handle_to(&index_dir, Path::new(&outer))),
+    ];
+    let items: Vec<(&str, &str)> = items.iter().map(|(p, h)| (*p, h.as_str())).collect();
+    for (message, reason) in [
+        (
+            format!("{inner} lies inside {outer}, which the plan moves already"),
+            ", which the plan moves already. ",
+        ),
+        (
+            format!("{outer} and {inner} are one directory"),
+            " are one directory. ",
+        ),
+        (format!("{inner} is named twice"), " is named twice. "),
+    ] {
+        let envelope = json!({"ok": false, "error": {"code": "usage", "message": message,
+                              "hint": hint, "fixable_by": "agent"}, "warnings": []});
+        let runner = Recorder::new(Box::leak(envelope.to_string().into_boxed_str()), false);
+        let (text, is_error) = delete_text(&setup, &runner, &items);
+        assert!(is_error, "{text}");
+        assert!(fit::written(&text, Count::Utf16) <= TEXT_CHARS, "{text}");
+        assert!(text.contains(reason), "{text}");
+        assert!(text.ends_with(hint), "{text}");
+        // Each path by its start and its end, the outer never taken for the
+        // start of the inner.
+        assert!(text.starts_with('"'), "{text}");
+        assert!(!text.contains(&outer), "{text}");
+    }
+}
