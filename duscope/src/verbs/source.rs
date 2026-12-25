@@ -132,15 +132,26 @@ pub fn source(
         }
     }
     if index_args.no_scan {
+        // `latest` takes only a scan with this command's scan options; one
+        // `--scan` names is read whatever they were.
         let shown = path.as_deref().unwrap_or(&cwd).display().to_string();
-        return Err(Failure::new(
-            Exit::NotFound,
-            "scan_not_found",
-            format!("no saved scan holds {shown}, and --no-scan forbids scanning it"),
-        )
-        .hint(format!(
-            "Run duscope scan --save {shown}, or drop --no-scan"
-        )));
+        let (message, hint) = match selector {
+            ScanSelector::Latest => (
+                format!(
+                    "no saved scan holds {shown} that was taken with this command's scan \
+                     options, and --no-scan forbids scanning it"
+                ),
+                format!(
+                    "Run duscope scans {shown} to list its saved scans and name one with --scan, \
+                     or drop --no-scan"
+                ),
+            ),
+            _ => (
+                format!("no saved scan holds {shown}, and --no-scan forbids scanning it"),
+                format!("Run duscope scan --save {shown}, or drop --no-scan"),
+            ),
+        };
+        return Err(Failure::new(Exit::NotFound, "scan_not_found", message).hint(hint));
     }
     let scanned = scan::scan(walk, &[])?;
     let save = match (dir, index_args.no_save) {
@@ -351,8 +362,8 @@ fn usable_with(walk: &WalkArgs, excludes: &[String], index: &Index) -> bool {
         return false;
     }
     let content = |options: &str| {
-        let mut value: serde_json::Value = serde_json::from_str(options).unwrap_or_default();
-        if let Some(map) = value.as_object_mut() {
+        let mut value = serde_json::from_str::<Json>(options).ok();
+        if let Some(Json::Object(map)) = &mut value {
             map.remove("threads");
             map.remove("size_kind");
             // What a rescan checks the scan against, not how it read.
@@ -364,6 +375,93 @@ fn usable_with(walk: &WalkArgs, excludes: &[String], index: &Index) -> bool {
     };
     let attrs = walk.attrs == AttrsArg::Basic || index.attrs() == Attrs::Full;
     attrs && content(&scan::saved_options(walk, excludes)) == content(&index.meta().options)
+}
+
+/// A JSON value as its text spells it. `serde_json`'s own `Value`, with the
+/// `raw_value` feature this build turns on, reads an object whose first key
+/// is that crate's private raw-value token as the JSON the key's string
+/// holds, so a saved scan's options could read as other options than the
+/// file holds; this type reads every object as the keys and values it
+/// holds. Numbers compare as `serde_json`'s.
+#[derive(Debug, PartialEq)]
+enum Json {
+    Null,
+    Bool(bool),
+    Number(serde_json::Number),
+    String(String),
+    Array(Vec<Json>),
+    Object(std::collections::BTreeMap<String, Json>),
+}
+
+impl<'de> serde::Deserialize<'de> for Json {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Json, D::Error> {
+        deserializer.deserialize_any(JsonVisitor)
+    }
+}
+
+/// [`Json`]'s visitor.
+struct JsonVisitor;
+
+impl<'de> serde::de::Visitor<'de> for JsonVisitor {
+    type Value = Json;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Json, E> {
+        Ok(Json::Null)
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Json, E> {
+        Ok(Json::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Json, E> {
+        Ok(Json::Number(v.into()))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Json, E> {
+        Ok(Json::Number(v.into()))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Json, E> {
+        Ok(serde_json::Number::from_f64(v).map_or(Json::Null, Json::Number))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Json, E> {
+        Ok(Json::String(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Json, E> {
+        Ok(Json::String(v))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Json, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element()? {
+            items.push(item);
+        }
+        Ok(Json::Array(items))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
+        let mut object = std::collections::BTreeMap::new();
+        while let Some((key, value)) = map.next_entry::<String, Json>()? {
+            object.insert(key, value);
+        }
+        Ok(Json::Object(object))
+    }
+}
+
+/// Of a saved scan's options, what its scan block says: whether the scan
+/// stayed on its root's mount. Read as a struct of its own, which
+/// `serde_json` reads by its keys alone, never as a `Value` ([`Json`] says
+/// why).
+#[derive(Debug, Default, serde::Deserialize)]
+struct Confinement {
+    #[serde(default)]
+    one_file_system: bool,
 }
 
 /// `stale_index`: the saved scan finished longer ago than `--max-age`.
@@ -801,7 +899,7 @@ impl Source {
                     (id, dir, label, Scratch(None), SAVE_HINT)
                 } else {
                     let id = scan::scan_id(&scanned)?;
-                    let dir = scratch_dir(verb)?;
+                    let dir = scratch_dir(&std::env::temp_dir(), verb, draw)?;
                     let label = "not saved".to_owned();
                     (id, dir.clone(), label, Scratch(Some(dir)), SCRATCH_HINT)
                 };
@@ -822,25 +920,43 @@ impl Source {
 }
 
 /// A new directory, the owner's only, for the index of a scan not to be
-/// kept (`--no-save`, or no index directory): `duscope-<verb>-…` under the
-/// temporary directory.
-fn scratch_dir(verb: &str) -> Result<PathBuf, Failure> {
-    let mut n = 0;
+/// kept (`--no-save`, or no index directory) under `temp`, the temporary
+/// directory: `duscope-<verb>-` and 16 hex digits from `random`, the
+/// system's random source ([`draw`]), so that no other user of a shared
+/// temporary directory can make the name first and leave the verb without
+/// one. A name taken already is drawn again, a few times.
+fn scratch_dir(
+    temp: &Path,
+    verb: &str,
+    mut random: impl FnMut() -> std::io::Result<u64>,
+) -> Result<PathBuf, Failure> {
+    let failed = |e: std::io::Error| {
+        Failure::new(
+            Exit::Runtime,
+            "io_error",
+            format!("cannot make a directory for the scan's index: {e}"),
+        )
+        .hint(SCRATCH_HINT)
+    };
+    let mut tries = 0;
     loop {
-        let dir = std::env::temp_dir().join(format!("duscope-{verb}-{}-{n}", std::process::id()));
+        let dir = temp.join(format!("duscope-{verb}-{:016x}", random().map_err(failed)?));
         match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => return Ok(dir),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 100 => n += 1,
-            Err(e) => {
-                return Err(Failure::new(
-                    Exit::Runtime,
-                    "io_error",
-                    format!("cannot make a directory for the scan's index: {e}"),
-                )
-                .hint(SCRATCH_HINT));
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < SCRATCH_TRIES => {
+                tries += 1;
             }
+            Err(e) => return Err(failed(e)),
         }
     }
+}
+
+/// How many more names [`scratch_dir`] draws where the first is taken.
+const SCRATCH_TRIES: u32 = 4;
+
+/// 64 bits from the system's random source.
+fn draw() -> std::io::Result<u64> {
+    duscope_core::index::random_bytes().map(u64::from_ne_bytes)
 }
 
 /// The scan block of a saved scan read whole: every volume, every
@@ -864,7 +980,7 @@ pub(super) fn read_block(
 ) -> ScanBlock {
     let meta = index.meta();
     let root = index.node(0);
-    let options: serde_json::Value = serde_json::from_str(&meta.options).unwrap_or_default();
+    let options: Confinement = serde_json::from_str(&meta.options).unwrap_or_default();
     let volumes = index.volumes();
     let root_path = index.root_path();
     let whole = bases.contains(&0);
@@ -902,7 +1018,7 @@ pub(super) fn read_block(
         },
         thread_count: meta.thread_count,
         fs_type: volumes.first().map(|v| v.fs_type.clone()),
-        device_confined: options["one_file_system"].as_bool().unwrap_or(false),
+        device_confined: options.one_file_system,
         total_allocated_bytes: root.allocated,
         total_apparent_bytes: root.apparent,
         file_count: root.file_count,
@@ -1219,11 +1335,74 @@ pub fn core_failure(error: CoreError) -> Failure {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
     use duscope_core::{CoreError, TimedOut};
+    use duscope_testkit::TestEnv;
 
-    use super::{core_failure, volume_within};
+    use super::{Confinement, Json, SCRATCH_TRIES, core_failure, draw, scratch_dir, volume_within};
+
+    #[test]
+    fn p5_cli_09_a_scratch_directory_has_a_name_no_one_can_make_first() {
+        let env = TestEnv::new();
+        let temp = env.tmp_dir();
+        // The digits come from the random source: two names differ.
+        let first = scratch_dir(&temp, "top", draw).unwrap();
+        let second = scratch_dir(&temp, "top", draw).unwrap();
+        for dir in [&first, &second] {
+            let name = dir.file_name().unwrap().to_str().unwrap();
+            let digits = name.strip_prefix("duscope-top-").unwrap();
+            assert_eq!(digits.len(), 16, "{name}");
+            assert!(digits.bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{name}");
+        }
+        assert_ne!(first, second);
+        std::fs::remove_dir(&first).unwrap();
+        std::fs::remove_dir(&second).unwrap();
+        // A name made first is drawn again, past it.
+        let taken = temp.join(format!("duscope-export-{:016x}", 7));
+        std::fs::create_dir(&taken).unwrap();
+        let mut draws = [7_u64, 7, 9].into_iter();
+        let dir = scratch_dir(&temp, "export", || Ok(draws.next().unwrap())).unwrap();
+        assert_eq!(dir, temp.join(format!("duscope-export-{:016x}", 9)));
+        // Every name taken: io_error, with the hint, after a few draws.
+        let mut draws = 0;
+        let failure = scratch_dir(&temp, "export", || {
+            draws += 1;
+            Ok(7)
+        })
+        .unwrap_err();
+        assert_eq!(failure.code, "io_error");
+        assert_eq!(draws, SCRATCH_TRIES + 1);
+        assert!(failure.hint.unwrap().contains("--index-dir"));
+    }
+
+    #[test]
+    fn p5_cli_09_saved_options_read_as_the_file_spells_them() {
+        // serde_json's private token, as the first key: a `Value` would read
+        // the string as the options.
+        let token = r#"{"$serde_json::private::RawValue":"{\"one_file_system\":true}"}"#;
+        let plain: Json = serde_json::from_str(r#"{"one_file_system":true}"#).unwrap();
+        let spelled: Json = serde_json::from_str(token).unwrap();
+        assert_ne!(spelled, plain);
+        let Json::Object(map) = &spelled else {
+            panic!("{spelled:?}")
+        };
+        assert_eq!(
+            map.keys().collect::<Vec<_>>(),
+            ["$serde_json::private::RawValue"]
+        );
+        let confined: Confinement = serde_json::from_str(token).unwrap_or_default();
+        assert!(!confined.one_file_system);
+        let confined: Confinement = serde_json::from_str(r#"{"one_file_system":true}"#).unwrap();
+        assert!(confined.one_file_system);
+        // Equal options compare equal, numbers as numbers.
+        let a: Json = serde_json::from_str(r#"{"depth":3,"x":[1.5,null,"s",false]}"#).unwrap();
+        let b: Json = serde_json::from_str(r#"{"x":[1.5,null,"s",false],"depth":3}"#).unwrap();
+        assert_eq!(a, b);
+    }
 
     #[test]
     fn p5_core_14_a_statement_that_never_ran_is_offered_no_timeout() {

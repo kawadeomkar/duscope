@@ -25,8 +25,16 @@ pub use scan::report_interrupt;
 
 use std::fmt;
 
-use crate::cli::{Cli, Verb};
-use crate::out::Output;
+use clap::CommandFactory;
+use duscope_core::envelope::{
+    ByTypeEntry, CacheEntry, CheckedEntry, DiffEntry, Fields as RowFields, ProjectEntry,
+    PrunedEntry, SCHEMA_VERSION, SavedScanEntry, ScanErrorEntry, StaleEntry, Tool, TopEntry,
+    TreeEntry, Warning,
+};
+use serde::Serialize;
+
+use crate::cli::{Cli, Verb, visible_verbs};
+use crate::out::{Fields, FormatArg, Output, OutputArgs};
 
 /// The exit codes of the conventions appendix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,9 +129,20 @@ impl fmt::Display for Failure {
 
 /// Runs the verb `cli` names, writing as `output` says.
 pub fn run(cli: Cli, output: &Output) -> Result<(), Failure> {
+    if let Some(does) = own_text(cli.verb.as_ref()) {
+        refuse_output_flags(&cli.output, does)?;
+    }
+    if let Some(fields) = &output.fields {
+        match (row_fields(&cli), fields) {
+            (Some((verb, names)), Fields::Help) => return fields_help(output, verb, names),
+            (Some(_), _) => {}
+            (None, _) => return Err(no_rows(&cli, fields)),
+        }
+    }
     let index_dir = cli.global.index_dir.as_deref();
     match cli.verb {
-        None => scan::run(&cli.scan, index_dir, output),
+        None => scan::run(&cli.scan, index_dir, output)
+            .map_err(|failure| mistyped(cli.scan.walk.path.as_deref(), failure)),
         Some(Verb::Scan(args)) => scan::run(&args, index_dir, output),
         Some(Verb::Top(args)) => query::top(&args, index_dir, output),
         Some(Verb::Tree(args)) => query::tree(&args, index_dir, output),
@@ -159,5 +178,270 @@ pub fn run(cli: Cli, output: &Output) -> Result<(), Failure> {
         Some(Verb::Agent(args)) => crate::agent::run(&args),
         Some(Verb::Man) => man::run(),
         Some(Verb::Completions(args)) => completions::run(args.shell),
+    }
+}
+
+/// What a verb that writes text of its own, which no output flag
+/// describes, writes: `agent`, `man`, `completions` and `mcp`.
+pub fn own_text(verb: Option<&Verb>) -> Option<OwnText> {
+    let own = |verb, does| OwnText {
+        verb,
+        does,
+        json_errors: false,
+    };
+    match verb? {
+        Verb::Agent(args) if args.skill => Some(OwnText {
+            json_errors: true,
+            ..own("agent --skill", "lists the files it writes")
+        }),
+        Verb::Agent(_) => Some(own("agent", "prints the briefing as Markdown")),
+        Verb::Man => Some(own("man", "prints the manual page in roff")),
+        Verb::Completions(_) => Some(own("completions", "prints a shell's completion script")),
+        Verb::Mcp(_) => Some(own("mcp", "speaks MCP on stdin and stdout")),
+        _ => None,
+    }
+}
+
+/// A verb that writes text of its own, and what it writes.
+#[derive(Debug, Clone, Copy)]
+pub struct OwnText {
+    /// The verb.
+    pub verb: &'static str,
+    /// What it writes, as a sentence's predicate.
+    pub does: &'static str,
+    /// Whether `--json` (or `--format json`) writes its failures as
+    /// envelopes: `agent --skill`'s, which can fail on a file in the way.
+    pub json_errors: bool,
+}
+
+/// Refuses the output flags `does`'s verb cannot honour, which name a
+/// format, a file, the fields or the records of an answer it does not give:
+/// `usage`, rather than an answer in another format than the one asked for
+/// (`--json` getting Markdown). `mcp` takes `--max-chars`, which caps its
+/// tools' results; `agent --skill` takes `--json`, for its failures.
+pub fn refuse_output_flags(output: &OutputArgs, does: OwnText) -> Result<(), Failure> {
+    let json = |format: Option<FormatArg>| does.json_errors && format == Some(FormatArg::Json);
+    let given = [
+        ("--json", output.json && !does.json_errors),
+        ("--plain", output.plain),
+        ("--format", output.format.is_some() && !json(output.format)),
+        ("-o", output.output.is_some()),
+        (
+            "--max-chars",
+            output.max_chars.is_some() && does.verb != "mcp",
+        ),
+        ("--fields", output.fields.is_some()),
+        ("--detail", output.detail),
+        ("--header", output.header),
+        ("-0", output.null),
+    ];
+    match given.iter().find(|(_, given)| *given) {
+        Some((flag, _)) => Err(Failure::new(
+            Exit::Usage,
+            "usage",
+            format!("{} {}, and takes no {flag}", does.verb, does.does),
+        )
+        .hint(format!("Run duscope {} without {flag}", does.verb))),
+        None => Ok(()),
+    }
+}
+
+/// The verb `cli` names as `--fields` errors name it, and the fields of
+/// the rows it lists; `None` for a verb that lists none: one that answers
+/// one object (`explain PATH`, `summary`, `schema`), a plan (`clean`), a
+/// statement's rows (`query`), a file (`export`, `render`), the viewer or
+/// text of its own.
+fn row_fields(cli: &Cli) -> Option<(&'static str, &'static [&'static str])> {
+    Some(match &cli.verb {
+        None | Some(Verb::Scan(_)) => ("scan", TopEntry::NAMES),
+        Some(Verb::Top(_)) => ("top", TopEntry::NAMES),
+        Some(Verb::Tree(_)) => ("tree", TreeEntry::NAMES),
+        Some(Verb::ByType(_)) => ("by-type", ByTypeEntry::NAMES),
+        Some(Verb::Stale(_)) => ("stale", StaleEntry::NAMES),
+        Some(Verb::Caches(args)) if args.by_project => ("caches --by-project", ProjectEntry::NAMES),
+        Some(Verb::Caches(_)) => ("caches", CacheEntry::NAMES),
+        Some(Verb::Diff(_)) => ("diff", DiffEntry::NAMES),
+        Some(Verb::Rescan(_)) => ("rescan", TopEntry::NAMES),
+        Some(Verb::Import(_)) => ("import", TopEntry::NAMES),
+        Some(Verb::Scans(args)) if args.prune => ("scans --prune", PrunedEntry::NAMES),
+        Some(Verb::Scans(args)) if args.check.is_some() => ("scans --check", CheckedEntry::NAMES),
+        Some(Verb::Scans(_)) => ("scans", SavedScanEntry::NAMES),
+        Some(Verb::Explain(args)) if args.errors.is_some() => {
+            ("explain --errors", ScanErrorEntry::NAMES)
+        }
+        _ => return None,
+    })
+}
+
+/// `--fields help`: the fields of `verb`'s rows, one name a line; under
+/// JSON an envelope, the shared fields with the verb and the names.
+fn fields_help(output: &Output, verb: &str, names: &'static [&'static str]) -> Result<(), Failure> {
+    /// `--fields help --json`'s envelope.
+    #[derive(Serialize)]
+    struct Listed<'a> {
+        ok: bool,
+        schema_version: &'static str,
+        tool: Tool,
+        command: &'a str,
+        fields: &'static [&'static str],
+        warnings: Vec<Warning>,
+        next: Vec<String>,
+    }
+    if output.is_json() {
+        let listed = Listed {
+            ok: true,
+            schema_version: SCHEMA_VERSION,
+            tool: Tool::CURRENT,
+            command: verb,
+            fields: names,
+            warnings: Vec::new(),
+            next: Vec::new(),
+        };
+        output.sink(|out| {
+            serde_json::to_writer(&mut *out, &listed).map_err(std::io::Error::from)?;
+            out.write_all(b"\n")
+        })
+    } else {
+        output.sink(|out| names.iter().try_for_each(|name| writeln!(out, "{name}")))
+    }
+}
+
+/// `--fields` or `--detail` given to a verb that lists no rows.
+fn no_rows(cli: &Cli, fields: &Fields) -> Failure {
+    let flag = if matches!(fields, Fields::Detail) {
+        "--detail"
+    } else {
+        "--fields"
+    };
+    let verb = match &cli.verb {
+        Some(Verb::Explain(_)) => "explain PATH",
+        Some(verb) => verb_name(verb),
+        None => "scan",
+    };
+    Failure::new(
+        Exit::Usage,
+        "usage",
+        format!("{verb} lists no rows, whose fields {flag} would choose"),
+    )
+    .hint(format!(
+        "Run duscope {} without {flag}",
+        verb.split(' ').next().unwrap_or(verb)
+    ))
+}
+
+/// The name a verb is typed by.
+fn verb_name(verb: &Verb) -> &'static str {
+    match verb {
+        Verb::Scan(_) => "scan",
+        Verb::Top(_) => "top",
+        Verb::Tree(_) => "tree",
+        Verb::ByType(_) => "by-type",
+        Verb::Stale(_) => "stale",
+        Verb::Caches(_) => "caches",
+        Verb::Summary(_) => "summary",
+        Verb::Diff(_) => "diff",
+        Verb::Explain(_) => "explain",
+        Verb::Clean(_) => "clean",
+        Verb::Query(_) => "query",
+        Verb::View(_) => "view",
+        Verb::Schema(_) => "schema",
+        Verb::Scans(_) => "scans",
+        Verb::Rescan(_) => "rescan",
+        Verb::Export(_) => "export",
+        Verb::Import(_) => "import",
+        Verb::Render(_) => "render",
+        Verb::Mcp(_) => "mcp",
+        Verb::Agent(_) => "agent",
+        Verb::Man => "man",
+        Verb::Completions(_) => "completions",
+    }
+}
+
+/// The failure of `duscope WORD`, a scan without a verb, as `usage` where
+/// the scan found no WORD and WORD reads as a mistyped verb: a bare name, no
+/// `/` in it, within two edits of a verb's name (`duscope tpo`). A path with
+/// a `/` (`./tpo`), or one further from every verb, keeps the scan's
+/// `scan_not_found`, as does every other failure.
+fn mistyped(path: Option<&std::path::Path>, failure: Failure) -> Failure {
+    let Some(word) = path.and_then(std::path::Path::to_str) else {
+        return failure;
+    };
+    // The walk's failure for a root that is not there.
+    let missing = format!("{word} does not exist");
+    if word.contains('/') || failure.code != "scan_not_found" || failure.message != missing {
+        return failure;
+    }
+    let command = Cli::command();
+    let closest = visible_verbs(&command)
+        .map(|verb| (edits(word, verb.get_name()), verb.get_name().to_owned()))
+        .filter(|(n, _)| *n <= 2)
+        .min_by_key(|(n, _)| *n);
+    match closest {
+        Some((_, verb)) => Failure::new(
+            Exit::Usage,
+            "usage",
+            format!("{word} is neither a verb nor a path"),
+        )
+        .hint(format!("Run duscope {verb}")),
+        None => failure,
+    }
+}
+
+/// The Levenshtein distance between `a` and `b`, by character.
+fn edits(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (above + 1)
+                .min(row[j] + 1)
+                .min(diagonal + usize::from(ca != *cb));
+            diagonal = above;
+        }
+    }
+    row[b.len()]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{Exit, Failure, edits, mistyped};
+
+    #[test]
+    fn p5_cli_09_a_missing_bare_word_near_a_verb_is_a_mistyped_verb() {
+        assert_eq!(edits("tpo", "top"), 2);
+        assert_eq!(edits("scna", "scan"), 2);
+        assert_eq!(edits("tree", "tree"), 0);
+        assert_eq!(edits("", "man"), 3);
+        assert_eq!(edits("bytype", "by-type"), 1);
+        // The walk's failure for a root that is not there.
+        let missing = |word: &str| {
+            Failure::new(
+                Exit::NotFound,
+                "scan_not_found",
+                format!("{word} does not exist"),
+            )
+        };
+        let read = |word: &str| mistyped(Some(Path::new(word)), missing(word));
+        let failure = read("tpo");
+        assert_eq!(failure.code, "usage");
+        assert_eq!(failure.message, "tpo is neither a verb nor a path");
+        assert_eq!(failure.hint.as_deref(), Some("Run duscope top"));
+        assert_eq!(read("stael").hint.as_deref(), Some("Run duscope stale"));
+        // A path with a slash, or one further from every verb, keeps the
+        // scan's failure, as does another failure.
+        for word in ["./tpo", "tpo/", "quarterly-reports"] {
+            assert_eq!(read(word).code, "scan_not_found", "{word}");
+        }
+        let denied = Failure::new(Exit::Permission, "permission_denied", "permission denied");
+        assert_eq!(
+            mistyped(Some(Path::new("tpo")), denied).code,
+            "permission_denied"
+        );
+        assert_eq!(mistyped(None, missing("tpo")).code, "scan_not_found");
     }
 }

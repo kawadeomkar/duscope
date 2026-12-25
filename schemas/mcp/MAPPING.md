@@ -23,9 +23,9 @@ Each package owns one section, so the two can be edited side by side.
 | Flag | Parameter | Why |
 | --- | --- | --- |
 | `--config` | — | set by the server: the configuration file it was started with |
-| `--verbose` | — | the server's log, at its `--log-level`, takes the verb's |
-| `--debug` | — | the server's log, at its `--log-level`, takes the verb's |
-| `--quiet` | — | the server's log, at its `--log-level`, takes the verb's |
+| `--verbose` | — | the server's log, at the level the server's own `-q`, `-v` or `--debug` set, takes the verb's |
+| `--debug` | — | the server's log, at the level the server's own `-q`, `-v` or `--debug` set, takes the verb's |
+| `--quiet` | — | the server's log, at the level the server's own `-q`, `-v` or `--debug` set, takes the verb's |
 | `--index-dir` | — | set by the server: its index directory |
 | `--json` | — | set by the server: a tool returns the JSON envelope |
 | `--plain` | — | a tool returns the JSON envelope |
@@ -177,7 +177,6 @@ configuration's); a scan taken with others is read by its `scan_id`.
 | `--fields` | `fields` | joined with commas |
 | `--limit` | `limit` | 1 to 100 |
 | `--classes` | — | names a file to read, which a client would choose; the configuration's `[classes]` applies |
-| `--cursor` | — | `by-type` does not page |
 | `--all` | — | a tool returns one envelope |
 | `--depth` | — | the kinds count every file under the path |
 | `--min-depth` | — | the kinds count every file under the path |
@@ -328,7 +327,7 @@ the roots, so a scan whose root lies above a root is compared at that root.
 | `PATH` | `path` | absolute, or relative to the scan's root |
 | `--scan` | `scan_id` | `latest` or an id, never an index file |
 | `--errors` | — | lists the unreadable directories of a whole scan, which for a scan above a root lie outside the roots |
-| `--clones` | — | opens every file under the path to read its extent map: a cost on demand that the tool, which answers from the saved scan, does not take |
+| `--extents` | — | opens every file under the path to read its extent map: a cost on demand that the tool, which answers from the saved scan, does not take |
 | `--max-age` | — | the `stale_index` warning's threshold: the configuration's, or 7d |
 | `--trust` | — | names an index file outside the index directory; a client names saved scans by id |
 | `--test-now` | — | hidden: for tests |

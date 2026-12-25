@@ -7,14 +7,17 @@
 //! no hints. Where rows remain, the next page comes first: the command
 //! that ran, on the absolute path, with `--cursor`.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
+use clap::parser::ValueSource;
+use clap::{ArgAction, CommandFactory};
 use duscope_core::envelope::{
     ByTypeEntry, CacheEntry, Envelope, ProjectEntry, StaleEntry, TopEntry, TreeEntry,
 };
 
 use super::treemap::shell_quote;
+use crate::cli::Cli;
 
 /// The most hints an envelope carries.
 const MAX: usize = 3;
@@ -90,58 +93,24 @@ impl Hints {
     }
 
     /// The next page, when `cursor` says rows remain: the command that
-    /// ran, with `path`, absolute, for the path it was given (`given`;
-    /// the working directory when none was), this scan, and `cursor`. A
-    /// command line that is not UTF-8 gets no hint, nor do `-o`'s file
-    /// (the hint would write over it) and the flags the hint sets.
-    pub fn page(
-        &mut self,
-        cursor: Option<&str>,
-        verb: &str,
-        path: &str,
-        given: Option<&Path>,
-    ) -> &mut Hints {
+    /// ran ([`rerun`]) with `path`, absolute, this scan, and `cursor`. A
+    /// command line or a path that is not UTF-8 gets no hint.
+    pub fn page(&mut self, cursor: Option<&str>, path: &str) -> &mut Hints {
+        self.page_of(&crate::command_line(), cursor, path)
+    }
+
+    /// [`Hints::page`] of the command line `ran`, `duscope` first.
+    fn page_of(&mut self, ran: &[OsString], cursor: Option<&str>, path: &str) -> &mut Hints {
         let Some(cursor) = cursor else {
             return self;
         };
-        let Some(ran) = crate::command_line()
-            .into_iter()
-            .skip(1)
-            .map(|a| a.into_string().ok())
-            .collect::<Option<Vec<String>>>()
-        else {
+        // A path that is not UTF-8 (read lossily) names no file.
+        if path.contains('\u{fffd}') {
+            return self;
+        }
+        let Some(mut args) = rerun(ran, path) else {
             return self;
         };
-        let given = given.and_then(|p| p.to_str());
-        let mut args: Vec<String> = Vec::new();
-        let mut placed = false;
-        let mut ran = ran.into_iter();
-        while let Some(arg) = ran.next() {
-            match arg.as_str() {
-                "--cursor" | "--scan" | "--index-dir" | "--trust" | "-o" | "--output" => {
-                    ran.next();
-                }
-                _ if [
-                    "--cursor=",
-                    "--scan=",
-                    "--index-dir=",
-                    "--trust=",
-                    "--output=",
-                ]
-                .iter()
-                .any(|p| arg.starts_with(p))
-                    || (arg.starts_with("-o") && arg.len() > 2) => {}
-                _ if !placed && Some(arg.as_str()) == given => {
-                    args.push(path.to_owned());
-                    placed = true;
-                }
-                _ if !placed && given.is_none() && arg == verb => {
-                    args.extend([arg, path.to_owned()]);
-                    placed = true;
-                }
-                _ => args.push(arg),
-            }
-        }
         args.extend(self.scan.iter().cloned());
         args.extend(["--cursor".to_owned(), cursor.to_owned()]);
         self.hints.push(line(args.iter().map(String::as_str)));
@@ -180,6 +149,68 @@ impl Hints {
         hints.truncate(MAX);
         hints
     }
+}
+
+/// The flags a page's hint sets itself, by their ids, left out of the
+/// command it repeats: the cursor and the scan's selector.
+const SET_BY_HINT: [&str; 4] = ["cursor", "scan", "index_dir", "trust"];
+
+/// The command line `ran` (`duscope` first) as clap reads it, to run
+/// again after `duscope`: its verb, `path` in its path's place, and each
+/// flag it gave, written long (`--quiet`, `--limit 2`, `--glob=-x` for a
+/// value that starts with a dash), once for each time it was given. The
+/// parse, not the spelling, says what each argument is: a cluster
+/// (`-qo FILE`) is two flags and a value, and a value that equals the path
+/// stays the value. `-o`'s file is left out, since the hint would write over
+/// it, and so are the flags the hint sets ([`SET_BY_HINT`]). `None` where
+/// the command line is not UTF-8 or does not parse.
+fn rerun(ran: &[OsString], path: &str) -> Option<Vec<String>> {
+    let mut command = Cli::command();
+    let matches = command.try_get_matches_from_mut(ran).ok()?;
+    command.build();
+    let (verb, command, matches) = match matches.subcommand() {
+        Some((verb, sub)) => (Some(verb), command.find_subcommand(verb)?, sub),
+        None => (None, &command, &matches),
+    };
+    let mut args: Vec<String> = verb.map(str::to_owned).into_iter().collect();
+    args.push(path.to_owned());
+    for arg in command.get_arguments() {
+        let id = arg.get_id().as_str();
+        if id == "path"
+            || id == "output"
+            || SET_BY_HINT.contains(&id)
+            || matches.value_source(id) != Some(ValueSource::CommandLine)
+        {
+            continue;
+        }
+        let Some(long) = arg.get_long().map(|long| format!("--{long}")) else {
+            // A positional argument but the path: its values, as given.
+            for value in matches.get_raw(id)? {
+                args.push(value.to_str()?.to_owned());
+            }
+            continue;
+        };
+        match arg.get_action() {
+            ArgAction::SetTrue | ArgAction::SetFalse => args.push(long),
+            ArgAction::Count => {
+                args.extend(std::iter::repeat_n(
+                    long,
+                    usize::from(matches.get_count(id)),
+                ));
+            }
+            _ => {
+                for value in matches.get_raw(id)? {
+                    let value = value.to_str()?;
+                    if value.is_empty() || value.starts_with('-') {
+                        args.push(format!("{long}={value}"));
+                    } else {
+                        args.extend([long.clone(), value.to_owned()]);
+                    }
+                }
+            }
+        }
+    }
+    Some(args)
 }
 
 /// `duscope <verb> [path] <flags> <the scan>` for a person to run: the
@@ -236,19 +267,14 @@ fn plain_dir() -> Option<PathBuf> {
 }
 
 /// The hints of a list verb's envelope, by its verb: the scan is in
-/// `file`, and the verb was given `given`.
-pub fn list<T: Hinted>(e: &Envelope<T>, file: Option<&Path>, given: Option<&Path>) -> Vec<String> {
+/// `file`.
+pub fn list<T: Hinted>(e: &Envelope<T>, file: Option<&Path>) -> Vec<String> {
     let Some(mut hints) = Hints::new(e.scan.id.as_deref(), file) else {
         return Vec::new();
     };
     let path = Some(e.query.path.as_str());
     let first = e.entries.iter().find_map(Hinted::hint_path);
-    hints.page(
-        e.next_cursor.as_deref(),
-        e.query.command,
-        &e.query.path,
-        given,
-    );
+    hints.page(e.next_cursor.as_deref(), &e.query.path);
     match e.query.command {
         "scan" | "rescan" | "import" => {
             hints
@@ -285,9 +311,129 @@ fn line<'a>(args: impl IntoIterator<Item = &'a str>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
     use std::path::Path;
 
     use super::{Hints, command, line, selector};
+
+    /// The next-page hint of the command line `ran` for the saved scan in
+    /// another index directory, its path `/r/T`.
+    fn page(ran: &[&str]) -> Vec<String> {
+        let ran: Vec<OsString> = ran.iter().map(OsString::from).collect();
+        page_os(&ran, "/r/T")
+    }
+
+    fn page_os(ran: &[OsString], path: &str) -> Vec<String> {
+        let file = Path::new("/elsewhere/scans/3f9a0c1d2e3f.db");
+        let mut hints = Hints::new(Some("3f9a0c1d2e3f"), Some(file)).unwrap();
+        hints.page_of(ran, Some("CUR"), path).done()
+    }
+
+    /// What every hint below ends with: the scan, and the cursor.
+    const TAIL: &str = "--index-dir /elsewhere --scan 3f9a0c1d2e3f --cursor CUR";
+
+    #[test]
+    fn p5_cli_09_the_page_hint_never_keeps_o_however_it_is_spelled() {
+        for ran in [
+            &[
+                "duscope", "top", "T", "--limit", "2", "--json", "-qo", "out.json",
+            ][..],
+            &[
+                "duscope",
+                "top",
+                "T",
+                "--limit",
+                "2",
+                "--json",
+                "-q",
+                "-oout.json",
+            ],
+            &[
+                "duscope",
+                "top",
+                "T",
+                "--limit",
+                "2",
+                "--json",
+                "-q",
+                "--output=out.json",
+            ],
+            &[
+                "duscope", "top", "T", "--limit", "2", "--json", "-q", "--output", "out.json",
+            ],
+            &[
+                "duscope", "-q", "-o", "out.json", "top", "T", "--limit", "2", "--json",
+            ],
+            &["duscope", "top", "-qoout.json", "T", "--json", "--limit=2"],
+        ] {
+            assert_eq!(
+                page(ran),
+                [format!("duscope top /r/T --limit 2 --json --quiet {TAIL}")],
+                "{ran:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn p5_cli_09_the_page_hint_reads_the_command_as_the_parser_did() {
+        // A flag's value that equals the path stays the value; the path is
+        // the absolute one, in the path's place.
+        assert_eq!(
+            page(&["duscope", "top", "--exclude", "T", "T", "--files"]),
+            [format!("duscope top /r/T --exclude T --files {TAIL}")]
+        );
+        assert_eq!(
+            page(&["duscope", "stale", "T", "--exclude", "T"]),
+            [format!("duscope stale /r/T --exclude T {TAIL}")]
+        );
+        // The working directory's path where none was given; the flags the
+        // hint sets itself are left out, however they were given.
+        assert_eq!(
+            page(&[
+                "duscope",
+                "caches",
+                "--cursor",
+                "OLD",
+                "--scan=3f9a",
+                "--index-dir",
+                "/x",
+                "--trust",
+                "/y.db",
+            ]),
+            [format!("duscope caches /r/T {TAIL}")]
+        );
+        // A count once for each time, a value list a value at a time, and a
+        // value that starts with a dash attached to its flag.
+        assert_eq!(
+            page(&[
+                "duscope",
+                "top",
+                "-vv",
+                "--type",
+                "file,dir",
+                "--glob=-x*",
+                "T"
+            ]),
+            [format!(
+                "duscope top /r/T --type file --type dir '--glob=-x*' --verbose --verbose {TAIL}"
+            )]
+        );
+        // No cursor, no page; a command line or a path that is not UTF-8,
+        // no hint.
+        let file = Path::new("/elsewhere/scans/3f9a0c1d2e3f.db");
+        let mut hints = Hints::new(Some("3f9a0c1d2e3f"), Some(file)).unwrap();
+        let ran = [OsString::from("duscope"), OsString::from("top")];
+        assert!(hints.page_of(&ran, None, "/r/T").done().is_empty());
+        let odd = [
+            OsString::from("duscope"),
+            OsString::from("top"),
+            OsString::from("--glob"),
+            OsString::from_vec(vec![b'x', 0xff]),
+        ];
+        assert!(page_os(&odd, "/r/T").is_empty());
+        assert!(page_os(&ran, "/r/\u{fffd}").is_empty());
+    }
 
     #[test]
     fn p2_cli_01_a_hint_is_a_runnable_command_line() {

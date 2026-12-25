@@ -17,7 +17,7 @@ directories the client may reach, and it can be given several:
 - A path outside the roots is refused with `refused_path`, as is any path
   holding `..`. The refusal names the path as it was sent and says only that
   it is outside the roots: not what it resolves to, nor whether anything is
-  there. At debug level (`--log-level debug`, or `DUSCOPE_LOG` or `RUST_LOG`
+  there. At debug level (`duscope mcp --debug`, or `DUSCOPE_LOG` or `RUST_LOG`
   set to `debug`) the server logs where it led, for the person setting up
   `--roots`.
 - A path is walked from `/` one part at a time, through descriptors, and
@@ -258,6 +258,13 @@ never ran says too. A call that had begun to change something when the panic cam
 `duscope_delete` moving entries, says that some of the change may be done; `duscope_explain`
 shows what is still there. The client starts the server again; the panic's message is in the
 server's log, on stderr.
+
+The log holds warnings by default; `-q` keeps errors alone, `-v` adds what the server does, and
+`--debug` every message read and written; without one of them, `DUSCOPE_LOG` or `RUST_LOG` sets
+it, as for every verb. `--log-level`, which set it before, still works until the next minor
+release, with a `deprecated_flag` warning at start. Nothing but protocol messages goes to stdout,
+so the server refuses the output flags that name a format, a file or fields (`--json`, `--plain`,
+`--format`, `-o`, `--fields`, `--detail`, `--header`, `-0`); `--max-chars` caps its results.
 
 ## Ask before `duscope clean`
 

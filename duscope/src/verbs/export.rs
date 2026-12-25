@@ -9,6 +9,7 @@
 // GrandPerspective and QDirStat are names, not code.
 #![allow(clippy::doc_markdown)]
 
+use std::fs::File;
 use std::io::{self, IsTerminal};
 use std::path::Path;
 
@@ -50,14 +51,9 @@ pub fn run(
     let name = format
         .to_possible_value()
         .map_or_else(String::new, |v| v.get_name().to_owned());
-    if format == FormatArg::Gpscan && output.file.is_none() && std::io::stdout().is_terminal() {
-        return Err(Failure::new(
-            Exit::Usage,
-            "usage",
-            "a .gpscan file is gzip, which a terminal cannot show",
-        )
-        .hint("Rerun duscope export --format gpscan with -o FILE.gpscan"));
-    }
+    // Before any scan, and before anything is written. Held to the end, past
+    // the export's own write.
+    let _held = not_to_a_terminal(format, &name, output)?;
     let source = source::source(&args.walk, &args.index, index_dir)?;
     let warnings = source.warnings(&args.walk);
     let indexed = source.indexed("export", &args.walk, &[])?;
@@ -137,6 +133,56 @@ pub fn run(
         ));
     }
     Ok(())
+}
+
+/// The open of the `-o` file, held until the export is written, or the
+/// refusal of a terminal: stdout where there is no `-o` file, or the `-o`
+/// file as its open reaches it (`/dev/tty`, or `/dev/stdout` where stdout is
+/// one). Every format is data for another tool, its names byte for byte,
+/// which a terminal would act on rather than show, so none is written to
+/// one, and nothing in it is escaped. The `-o` file is opened as
+/// [`Output::sink`] first opens it ([`duscope_walk::open_to_write_no_wait`]:
+/// neither made nor emptied, without waiting, never taken as the
+/// controlling terminal), and its descriptor asked. A FIFO nobody reads
+/// fails that open, and the export waits for its reader as before; one that
+/// has a reader is held open here, so that reader sees no writer leave
+/// before the export's own has written.
+fn not_to_a_terminal(
+    format: FormatArg,
+    name: &str,
+    output: &Output,
+) -> Result<Option<File>, Failure> {
+    let (terminal, held) = match &output.file {
+        Some(path) => match duscope_walk::open_to_write_no_wait(path) {
+            Ok(file) => (file.is_terminal(), Some(file)),
+            Err(_) => (false, None),
+        },
+        None => (io::stdout().is_terminal(), None),
+    };
+    if !terminal {
+        return Ok(held);
+    }
+    let (what, extension) = match format {
+        FormatArg::Gpscan => (
+            "a .gpscan file is gzip, which a terminal cannot show".to_owned(),
+            "gpscan",
+        ),
+        _ => (
+            format!(
+                "export --format {name} is data for another tool, which a terminal cannot show \
+                 byte for byte"
+            ),
+            match format {
+                FormatArg::Ncdu => "json",
+                FormatArg::Qdirstat => "cache",
+                FormatArg::Csv => "csv",
+                _ => "ndjson",
+            },
+        ),
+    };
+    Err(Failure::new(Exit::Usage, "usage", what).hint(format!(
+        "Rerun duscope export --format {name} with -o FILE.{extension}, or into a pipe"
+    )))
 }
 
 /// What `ScanInfo` says: the volume the exported entry lies on at the

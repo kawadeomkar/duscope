@@ -454,7 +454,11 @@ fn next_line(root: Option<&str>, dot: &str, width: u16) -> String {
 }
 
 /// `text` as one word for a POSIX shell: as it is when it holds only
-/// characters no shell treats specially, single-quoted otherwise.
+/// characters no shell treats specially, single-quoted otherwise, each
+/// single quote in it as `'"'"'` (the quoted part closed, the quote in
+/// double quotes, the next part opened), so that the word holds a backslash
+/// only where `text` does, and a display that escapes backslashes shows the
+/// command as it pastes.
 pub(super) fn shell_quote(text: &str) -> String {
     let plain = !text.is_empty()
         && text
@@ -463,7 +467,7 @@ pub(super) fn shell_quote(text: &str) -> String {
     if plain {
         text.to_owned()
     } else {
-        format!("'{}'", text.replace('\'', "'\\''"))
+        format!("'{}'", text.replace('\'', r#"'"'"'"#))
     }
 }
 
@@ -737,9 +741,23 @@ mod tests {
             next_line(None, "·", 50),
             "next: duscope top --depth 2 · duscope by-type"
         );
-        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        assert_eq!(shell_quote("it's"), r#"'it'"'"'s'"#);
         assert_eq!(shell_quote("/tmp/a-b_c.d"), "/tmp/a-b_c.d");
         assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn p5_cli_09_a_quoted_word_holds_a_backslash_only_where_the_text_does() {
+        for text in ["it's", "'", "''", "a'b c", "x'\"y", "$HOME's", "\'"] {
+            let word = shell_quote(text);
+            assert_eq!(
+                word.matches('\\').count(),
+                text.matches('\\').count(),
+                "{text}: {word}"
+            );
+            assert!(word.starts_with('\'') && word.ends_with('\''), "{word}");
+        }
+        assert_eq!(shell_quote("'"), r#"''"'"''"#);
     }
 
     #[test]

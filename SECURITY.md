@@ -861,10 +861,13 @@ virtual tables and crafted pages.
   fixes it.
 - **A scan not kept.** A verb that scans a tree without saving the scan (`--no-save`, or no index
   directory) writes its index to a directory of its own in the temporary directory,
-  `duscope-<verb>-<pid>-<n>`, made 0700 where nothing was. It removes the directory when the verb
-  ends, whether it succeeds or fails, and so on Ctrl-C, which duscope handles. A run ended any
-  other way (killed by another signal, such as `SIGTERM` or `SIGKILL`, or a crash) leaves the
-  directory and the index in it, still 0700, until something else removes them.
+  `duscope-<verb>-` and 16 hex digits read from `/dev/urandom`, made 0700 where nothing was.
+  Another user of a shared temporary directory cannot know the name ahead of the verb, so cannot
+  make it first; where a name is taken all the same, duscope draws another, four times at most,
+  and then fails with `io_error`. It removes the directory when the verb ends, whether it
+  succeeds or fails, and so on Ctrl-C, which duscope handles. A run ended any other way (killed
+  by another signal, such as `SIGTERM` or `SIGKILL`, or a crash) leaves the directory and the
+  index in it, still 0700, until something else removes them.
 - **The sort's temporary files.** While a save builds an index file's indexes, SQLite sorts their
   keys in about 2 MB of memory and writes the rest to a temporary file, in sorted runs. Past 16
   runs, a tree of more than about a million files, it opens a second file to merge them. Both go

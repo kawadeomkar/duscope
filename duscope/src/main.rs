@@ -16,7 +16,7 @@ use std::io;
 use std::process::ExitCode;
 use std::rc::Rc;
 
-use clap::error::ErrorKind;
+use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches, ValueEnum};
 use duscope_core::CoreError;
@@ -67,7 +67,15 @@ fn main() -> ExitCode {
     // mcp's stdout carries the protocol alone: a failure to start goes to
     // stderr.
     if let Some(Verb::Mcp(args)) = &cli.verb {
-        return match verbs::mcp::serve(args, &cli.global, &cli.output) {
+        let served = verbs::own_text(cli.verb.as_ref())
+            .map_or(Ok(()), |does| verbs::refuse_output_flags(&cli.output, does))
+            .and_then(|()| {
+                if args.log_level.is_some() && !cli.global.quiet {
+                    out::warn(&[verbs::mcp::log_level_deprecated()]);
+                }
+                verbs::mcp::serve(args, &cli.global, &cli.output)
+            });
+        return match served {
             Ok(()) => ExitCode::SUCCESS,
             Err(failure) => {
                 out::to_stderr(&failure);
@@ -344,8 +352,18 @@ fn refused(error: &clap::Error, args: &[OsString]) -> ExitCode {
     ExitCode::from(failure.exit.code())
 }
 
-/// The usage error of a command line clap refused: its first line.
+/// The usage error of a command line clap refused: its first line. A
+/// `--cursor` given to a verb that has none, since it does not page, is
+/// `invalid_cursor`, as any cursor a verb cannot take is.
 fn usage_failure(error: &clap::Error) -> Failure {
+    if let Some(verb) = unpaged(error) {
+        return Failure::new(
+            Exit::Usage,
+            "invalid_cursor",
+            format!("{verb} does not page: --cursor pages top, stale and caches"),
+        )
+        .hint("Rerun the command without --cursor");
+    }
     let rendered = error.render().to_string();
     let message = rendered
         .lines()
@@ -355,6 +373,29 @@ fn usage_failure(error: &clap::Error) -> Failure {
         .to_owned();
     Failure::new(Exit::Usage, "usage", message)
         .hint("Run duscope --help for the verbs and their flags")
+}
+
+/// The verb of a command line clap refused for its `--cursor`, a flag only
+/// the verbs that page have: `scan` for a command line without a verb.
+fn unpaged(error: &clap::Error) -> Option<String> {
+    if error.kind() != ErrorKind::UnknownArgument {
+        return None;
+    }
+    match error.get(ContextKind::InvalidArg) {
+        Some(ContextValue::String(arg)) if arg == "--cursor" || arg.starts_with("--cursor=") => {}
+        _ => return None,
+    }
+    let Some(ContextValue::StyledStr(usage)) = error.get(ContextKind::Usage) else {
+        return None;
+    };
+    let usage = usage.to_string();
+    let verb = usage
+        .split_whitespace()
+        .skip_while(|word| *word != "duscope")
+        .nth(1)
+        .filter(|word| !word.starts_with(['[', '<']))
+        .unwrap_or("scan");
+    Some(verb.to_owned())
 }
 
 /// The output of a failure reported as the JSON envelope whatever the
