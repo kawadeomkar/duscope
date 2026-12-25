@@ -257,8 +257,14 @@ impl Watches {
     /// calls it for each byte it takes, and each arm and stand-down before
     /// it changes who is armed, so that a Ctrl-C reaches the walks armed
     /// when it came, however late the watcher wakes: none armed after it,
-    /// none stood down before it.
+    /// none stood down before it. One that comes before any walk was armed
+    /// or stood down, which only the first walk's own arming can precede,
+    /// between the handler's installation and the walk's arm, is left for
+    /// the watcher, which takes it to that walk.
     fn route(&self, ctrl_c: &AtomicBool) {
+        if self.armed.is_empty() && self.last.is_none() {
+            return;
+        }
         if !ctrl_c.swap(false, Ordering::SeqCst) {
             return;
         }
@@ -332,6 +338,9 @@ impl Drop for InterruptWatch {
 pub(crate) fn watch(flag: &Arc<AtomicBool>, action: fn()) -> io::Result<Option<InterruptWatch>> {
     let mut watches = watches();
     if !watches.running {
+        // A Ctrl-C the handler recorded for a watcher that did not start,
+        // or has ended, is not this walk's.
+        CTRL_C.store(false, Ordering::SeqCst);
         if !install(|| ptr::from_ref(&CTRL_C).cast_mut())? {
             return Ok(None);
         }
@@ -484,17 +493,46 @@ mod tests {
     }
 
     #[test]
+    fn p5_walk_15_a_ctrl_c_before_the_first_arm_reaches_the_first_walk() {
+        static CALLED: AtomicUsize = AtomicUsize::new(0);
+        fn called() {
+            CALLED.fetch_add(1, Ordering::SeqCst);
+        }
+        let (ctrl_c, mut watches) = (AtomicBool::new(false), Watches::new());
+        // The process's first walk: a Ctrl-C after the handler is installed
+        // and before the walk is armed. The arm leaves it for the watcher,
+        // which takes it to the walk.
+        ctrl_c.store(true, Ordering::SeqCst);
+        let a = flag();
+        let id = watches.arm(&ctrl_c, &a, called);
+        assert!(set(&ctrl_c) && !set(&a));
+        watches.route(&ctrl_c);
+        assert!(!set(&ctrl_c) && set(&a));
+        assert_eq!(CALLED.load(Ordering::SeqCst), 1);
+        // Taken once.
+        watches.route(&ctrl_c);
+        watches.stand_down(&ctrl_c, id);
+        assert_eq!(CALLED.load(Ordering::SeqCst), 1);
+        // Or the walk ends before the watcher wakes: the stand-down takes it
+        // to the walk.
+        let (ctrl_c, mut watches) = (AtomicBool::new(false), Watches::new());
+        ctrl_c.store(true, Ordering::SeqCst);
+        let b = flag();
+        let id = watches.arm(&ctrl_c, &b, called);
+        watches.stand_down(&ctrl_c, id);
+        assert!(!set(&ctrl_c) && set(&b));
+        assert_eq!(CALLED.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
     fn p5_walk_15_a_ctrl_c_before_an_arm_is_not_the_new_walks() {
         static CALLED: AtomicUsize = AtomicUsize::new(0);
         fn called() {
             CALLED.fetch_add(1, Ordering::SeqCst);
         }
         let (ctrl_c, mut watches) = (AtomicBool::new(false), Watches::new());
-        // No walk armed yet: a Ctrl-C reaches nothing, and is gone.
-        ctrl_c.store(true, Ordering::SeqCst);
         let (a, b) = (flag(), flag());
         let id = watches.arm(&ctrl_c, &a, called);
-        assert!(!set(&ctrl_c) && !set(&a));
         watches.stand_down(&ctrl_c, id);
         // A Ctrl-C between a stand-down and the next arm, which the watcher
         // has not taken yet: the arm takes it to the walk stood down, not
