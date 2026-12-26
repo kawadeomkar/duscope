@@ -541,6 +541,10 @@ cmd_self_test() {
   cat "$good/duscope.gpg" "$short/duscope.gpg" > "$keys/two.gpg"
   # The good key beside another key's secret, which gpg lists as `sec`, not
   # `pub`; and the good key armored, which the commands install as gpg exports it.
+  # What they install is compared with the good key as a keyring of its own
+  # exports it: gpg's import writes some signature numbers anew (a leading zero
+  # byte added, about one key in a hundred), the same each time, so the key as
+  # made and its export can differ while both verify.
   local home
   home=$(tempdir)/gnupg
   mkdir -m 700 "$home"
@@ -548,6 +552,7 @@ cmd_self_test() {
   cat "$good/duscope.gpg" "$keys/short-secret.gpg" > "$keys/secret-beside.gpg"
   gpg --homedir "$home" --batch --quiet --import "$good/duscope.gpg"
   gpg --homedir "$home" --batch --armor --export > "$keys/armored.asc"
+  gpg --homedir "$home" --batch --export "$(doc_value "$good/doc.md" fingerprint)" > "$keys/exported.gpg"
   # expect NAME WANT KEYRING SECRET COMMAND...: this script's COMMAND in a new
   # keyring, with APT_KEYRING=KEYRING, after importing the file SECRET unless
   # it is empty. An empty WANT: it passes; otherwise it fails, saying WANT.
@@ -610,7 +615,7 @@ cmd_self_test() {
     offline_commands "$root/docs/apt.md" "$dir/site" "$dir/etc" "$(doc_value "$good/doc.md" fingerprint)" > "$dir/commands"
     if GNUPGHOME=$dir/gnupg bash -e "$dir/commands" > "$keys/out" 2>&1; then
       [[ -z $want ]] || { cat "$keys/out" >&2; fail "self-test: $name passed"; }
-      cmp -s "$dir/etc/keyrings/duscope.gpg" "$good/duscope.gpg" ||
+      cmp -s "$dir/etc/keyrings/duscope.gpg" "$keys/exported.gpg" ||
         fail "self-test: $name: the key installed is not the good key as gpg exports it"
       expected_sources "file://$dir/site" | sed "s|/etc/apt/|$dir/etc/|" > "$dir/expected.sources"
       cmp -s "$dir/etc/sources.list.d/duscope.sources" "$dir/expected.sources" ||
