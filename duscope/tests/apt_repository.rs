@@ -206,8 +206,9 @@ fn p5_pkg_01_the_sources_file_names_the_repository_and_its_keyring() {
 }
 
 /// P5-PKG-01: docs/apt.md's install commands, which apt.yml runs as they
-/// stand: the key into its own keyring, then the sources file, then duscope;
-/// no `apt-key`, and each as root through sudo.
+/// stand: the key into its own keyring, then the sources file, which they
+/// write as apt/duscope.sources has it (a downloaded one could name a key of
+/// its own), then duscope; no `apt-key`, and each command as root through sudo.
 #[test]
 fn p5_pkg_01_the_install_commands_fetch_the_key_and_the_sources_then_install() {
     let commands = install_commands();
@@ -218,9 +219,13 @@ fn p5_pkg_01_the_install_commands_fetch_the_key_and_the_sources_then_install() {
             .unwrap_or_else(|| panic!("the install commands lack `{wanted}`: {commands:#?}"))
     };
     let key = position(&format!("sudo curl -fsSLo {KEYRING} {APT_URL}/duscope.gpg"));
-    let sources = position(&format!(
-        "sudo curl -fsSLo /etc/apt/sources.list.d/duscope.sources {APT_URL}/duscope.sources"
-    ));
+    let sources = position("sudo tee /etc/apt/sources.list.d/duscope.sources > /dev/null <<'EOF'");
+    let text = read(SOURCES);
+    let bare: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
+    let body = &commands[sources + 1..sources + 1 + bare.len()];
+    assert_eq!(body, bare, "the sources file the commands write");
+    let end = sources + 1 + bare.len();
+    assert_eq!(commands[end], "EOF", "{commands:#?}");
     let install = position("sudo apt-get install -y duscope");
     let updates: Vec<usize> = commands
         .iter()
@@ -234,8 +239,14 @@ fn p5_pkg_01_the_install_commands_fetch_the_key_and_the_sources_then_install() {
             && updates.first().is_some_and(|&u| u < key),
         "{commands:#?}"
     );
-    for line in &commands {
-        assert!(line.starts_with("sudo "), "`{line}` does not run as root");
+    for (n, line) in commands.iter().enumerate() {
+        if !(sources < n && n <= end) {
+            assert!(line.starts_with("sudo "), "`{line}` does not run as root");
+        }
+        assert!(
+            !line.contains("duscope.sources") || n == sources,
+            "`{line}` fetches the sources file"
+        );
         assert!(!line.contains("apt-key"), "`{line}`: apt-key is deprecated");
         assert!(
             !line.contains("trusted=yes"),
