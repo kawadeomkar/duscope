@@ -2036,13 +2036,64 @@ fn tag_only_jobs(jobs: &[Job]) -> BTreeSet<String> {
     }
 }
 
+/// The scopes a `permissions:` value grants write to, from its lines (the key's
+/// own line first, then the deeper lines of a block): `write-all` grants every
+/// scope (`*`), `read-all` and `{}` none; a flow map or a block lists them. A
+/// value of any other form is not read, and fails.
+fn write_grants(lines: &[&str]) -> BTreeSet<String> {
+    let head = lines[0].trim();
+    let value = head
+        .strip_prefix("permissions:")
+        .unwrap_or_else(|| panic!("not a permissions key: {head}"))
+        .split(" #")
+        .next()
+        .unwrap()
+        .trim();
+    let entries: Vec<String> = match value {
+        "write-all" => return BTreeSet::from(["*".to_owned()]),
+        "read-all" | "{}" => Vec::new(),
+        "" => {
+            let indent = lines[0].len() - lines[0].trim_start().len();
+            lines[1..]
+                .iter()
+                .take_while(|line| {
+                    line.trim().is_empty() || line.len() - line.trim_start().len() > indent
+                })
+                .map(|line| line.trim())
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .map(str::to_owned)
+                .collect()
+        }
+        flow => flow
+            .strip_prefix('{')
+            .and_then(|rest| rest.strip_suffix('}'))
+            .unwrap_or_else(|| panic!("a permissions value this test cannot read: {flow}"))
+            .split(',')
+            .map(|entry| entry.trim().to_owned())
+            .filter(|entry| !entry.is_empty())
+            .collect(),
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let (scope, level) = entry
+                .split_once(':')
+                .unwrap_or_else(|| panic!("a permission this test cannot read: {entry}"));
+            (level.split(" #").next().unwrap().trim() == "write").then(|| scope.trim().to_owned())
+        })
+        .collect()
+}
+
 /// P5-REL-02: a pull request runs this file, its own copy of it, so no job that
-/// runs on one holds the token's `id-token` or `attestations` write: an
-/// attestation the documented check accepts is made for a tag alone. The
-/// pull request's own jobs, the .debs' among them, hold neither.
+/// runs on one holds the token's `id-token` or `attestations` write, however
+/// the permissions are spelled (`write-all`, a flow map or a block, the job's
+/// own or the workflow's): an attestation the documented check accepts is made
+/// for a tag alone. The pull request's own jobs, the .debs' among them, hold
+/// neither.
 #[test]
 fn p5_rel_02_no_job_that_runs_on_a_pull_request_holds_id_token_or_attestations_write() {
-    let jobs = jobs(&read(WORKFLOW));
+    let workflow = read(WORKFLOW);
+    let jobs = jobs(&workflow);
     let tag_only = tag_only_jobs(&jobs);
     for id in ["verify-tag", "plan", "deb-assets", "deb", "deb-install"] {
         assert!(
@@ -2050,24 +2101,41 @@ fn p5_rel_02_no_job_that_runs_on_a_pull_request_holds_id_token_or_attestations_w
             "job `{id}` runs on pull requests, but reads as tag-only"
         );
     }
+    let widens = |grants: &BTreeSet<String>| -> Vec<String> {
+        ["id-token", "attestations"]
+            .into_iter()
+            .filter(|scope| grants.contains(*scope) || grants.contains("*"))
+            .map(str::to_owned)
+            .collect()
+    };
+    // The workflow's own permissions, which a job without its own inherits.
+    let top: Vec<&str> = workflow
+        .lines()
+        .skip_while(|line| !line.starts_with("permissions:"))
+        .take_while(|line| line.starts_with("permissions:") || line.starts_with(' '))
+        .collect();
+    assert!(!top.is_empty(), "release.yml sets no workflow permissions");
+    let inherited = widens(&write_grants(&top));
+    assert!(inherited.is_empty(), "every job inherits {inherited:?}");
     let mut attesting = Vec::new();
     for job in &jobs {
-        let widened: Vec<&str> = job
+        let at = job
             .lines
             .iter()
-            .map(|line| line.trim())
-            .filter(|line| *line == "id-token: write" || *line == "attestations: write")
-            .collect();
+            .position(|line| line.starts_with("    permissions:"));
+        let Some(at) = at else { continue };
+        let own: Vec<&str> = job.lines[at..].iter().map(String::as_str).collect();
+        let widened = widens(&write_grants(&own));
         if widened.is_empty() {
             continue;
         }
         assert!(
             tag_only.contains(&job.id),
-            "job `{}` holds {widened:?} and runs on pull requests: {:?}",
+            "job `{}` holds {widened:?} write and runs on pull requests: {:?}",
             job.id,
             job.key("if")
         );
-        if widened.contains(&"attestations: write") {
+        if widened.iter().any(|scope| scope == "attestations") {
             attesting.push(job.id.as_str());
         }
     }
@@ -2295,17 +2363,53 @@ fn environment(job: &Job) -> Option<&str> {
     }
 }
 
+/// The name of the step a line of the job belongs to (its `- name:`, or its
+/// first line), or None for a line above the steps.
+fn step_of(job: &Job, n: usize) -> Option<String> {
+    let start = job.lines[..=n].iter().rposition(|line| {
+        line.starts_with("      - ") && line.len() - line.trim_start().len() == 6
+    })?;
+    Some(
+        job.lines[start]
+            .trim()
+            .trim_start_matches("- ")
+            .trim_start_matches("name: ")
+            .to_owned(),
+    )
+}
+
 /// P5-REL-02: every secret release.yml and apt.yml read (the run's own
 /// `GITHUB_TOKEN` aside) lives in an environment that the job reading it
-/// names, and reaches only the steps that use it, never the job's `env:`.
-/// The environments are the ones docs/github-settings.md sets up, each with
-/// its deployment policy, and docs/RELEASING.md's Secrets table says where each
-/// secret is set.
+/// names, and reaches one step of one job, never a job's `env:`. Nothing reads
+/// the `secrets` context but by name (`toJSON(secrets)` or `secrets[...]`
+/// hands a job every repository secret), and no job passes them on
+/// (`secrets: inherit`).
 #[test]
 fn p5_rel_02_each_secret_lives_in_an_environment_its_job_names() {
-    let mut found: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut found = BTreeSet::new();
     for file in [WORKFLOW, ".github/workflows/apt.yml"] {
         let workflow = read(file);
+        // Comments aside, every `secrets` is `secrets.NAME`.
+        for (n, line) in workflow.lines().enumerate() {
+            if line.trim_start().starts_with('#') {
+                continue;
+            }
+            for (at, _) in line.match_indices("secrets") {
+                let before = line[..at].chars().next_back();
+                if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    continue;
+                }
+                let after = &line[at + "secrets".len()..];
+                assert!(
+                    after
+                        .strip_prefix('.')
+                        .and_then(|rest| rest.chars().next())
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_'),
+                    "{file}:{}: the secrets context read but by name: {line}",
+                    n + 1
+                );
+            }
+        }
         let before_jobs = &workflow[..workflow.find("\njobs:\n").unwrap()];
         assert!(
             !before_jobs.contains("secrets."),
@@ -2336,31 +2440,81 @@ fn p5_rel_02_each_secret_lives_in_an_environment_its_job_names() {
                         .rev()
                         .find(|l| l.trim() == "env:")
                         .map(|l| l.len() - l.trim_start().len());
-                    assert!(
-                        indent >= 10 && block == Some(indent - 2),
-                        "{file}: job `{}` gives {name} to more than one step: {line}",
-                        job.id
-                    );
-                    found.insert(name, (job.id.clone(), env.to_owned()));
+                    let step =
+                        step_of(&job, n).filter(|_| indent >= 10 && block == Some(indent - 2));
+                    let step = step.unwrap_or_else(|| {
+                        panic!(
+                            "{file}: job `{}` gives {name} to more than one step: {line}",
+                            job.id
+                        )
+                    });
+                    found.insert((name, job.id.clone(), env.to_owned(), step));
                 }
             }
         }
     }
-    let want: BTreeMap<String, (String, String)> = [
-        ("HOMEBREW_GITHUB_API_TOKEN", "homebrew", "tap"),
-        ("APT_SIGNING_SUBKEY", "build", "apt"),
-        ("APT_SIGNING_PASSPHRASE", "build", "apt"),
+    // One entry a secret: a second step, or a second job, reading one is a
+    // second entry.
+    let want: BTreeSet<(String, String, String, String)> = [
+        (
+            "HOMEBREW_GITHUB_API_TOKEN",
+            "homebrew",
+            "tap",
+            "Open the version-bump pull request in the tap",
+        ),
+        (
+            "APT_SIGNING_SUBKEY",
+            "build",
+            "apt",
+            "Import the signing subkey",
+        ),
+        (
+            "APT_SIGNING_PASSPHRASE",
+            "build",
+            "apt",
+            "Build, sign and verify the repository",
+        ),
     ]
     .into_iter()
-    .map(|(secret, job, env)| (secret.to_owned(), (job.to_owned(), env.to_owned())))
+    .map(|(a, b, c, d)| (a.to_owned(), b.to_owned(), c.to_owned(), d.to_owned()))
     .collect();
     assert_eq!(found, want);
-    // homebrew runs for a tag alone, so its environment's policy is the tags.
-    assert!(tag_only_jobs(&jobs(&read(WORKFLOW))).contains("homebrew"));
+}
+
+/// P5-REL-02: the jobs that name an environment, and the environments
+/// docs/github-settings.md sets up for them: `tap` (homebrew's token) and
+/// `release` (publish-crates, which crates.io's trusted publishers name, and
+/// which waits for the author's approval), each for `v*` tags, for jobs that run for a tag
+/// alone; `apt` (the signing secrets) and `github-pages` from `main`. RELEASING.md
+/// says where each secret and the publishing gate are set, and the gate's
+/// limit.
+#[test]
+fn p5_rel_02_the_environments_are_named_by_their_jobs_and_set_up() {
+    let mut named = BTreeSet::new();
+    for file in [WORKFLOW, ".github/workflows/apt.yml"] {
+        for job in jobs(&read(file)) {
+            if let Some(env) = environment(&job) {
+                named.insert((job.id.clone(), env.to_owned()));
+            }
+        }
+    }
+    let want: BTreeSet<(String, String)> = [
+        ("homebrew", "tap"),
+        ("publish-crates", "release"),
+        ("build", "apt"),
+        ("publish", "github-pages"),
+    ]
+    .into_iter()
+    .map(|(job, env)| (job.to_owned(), env.to_owned()))
+    .collect();
+    assert_eq!(named, want);
+    let tag_only = tag_only_jobs(&jobs(&read(WORKFLOW)));
+    assert!(tag_only.contains("homebrew") && tag_only.contains("publish-crates"));
 
     let settings = read("docs/github-settings.md");
     for (env, policy) in [
         ("tap", "-f name='v*' -f type=tag"),
+        ("release", "-f name='v*' -f type=tag"),
         ("apt", "-f name=main -f type=branch"),
         ("github-pages", "-f name=main -f type=branch"),
     ] {
@@ -2370,6 +2524,22 @@ fn p5_rel_02_each_secret_lives_in_an_environment_its_job_names() {
         assert!(
             settings.contains(&command),
             "docs/github-settings.md lacks `{command}`"
+        );
+    }
+    let release = settings
+        .split("\n- [ ] `release`: ")
+        .nth(1)
+        .and_then(|rest| rest.split("\n- [").next())
+        .expect("docs/github-settings.md sets up the release environment");
+    let release = release.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needle in [
+        "waits for the author's approval on the run's page",
+        "tick the protection rule that requires approval before a deployment",
+        "the workflow `release.yml` and the environment `release`: delete the one with no environment",
+    ] {
+        assert!(
+            release.contains(needle),
+            "the release environment's item lacks `{needle}`"
         );
     }
     let releasing = read("docs/RELEASING.md");
@@ -2386,7 +2556,23 @@ fn p5_rel_02_each_secret_lives_in_an_environment_its_job_names() {
             "RELEASING.md does not set {secret} in `{env}`: {row}"
         );
     }
-    assert!(releasing.contains("gh secret set HOMEBREW_GITHUB_API_TOKEN --env tap"));
+    let trusted = releasing
+        .lines()
+        .find(|line| line.starts_with("| crates.io trusted publishing |"))
+        .unwrap();
+    assert!(
+        trusted.contains("the `release` environment, which deploys from `v*` tags alone after the author's approval"),
+        "{trusted}"
+    );
+    let releasing = releasing.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needle in [
+        "each crate's one trusted publisher names `release` too",
+        "The limit: the environment stops a run of another ref and a run nobody approved, not a credential that administers the repository.",
+        "`publish-crates` waits for your approval in the `release` environment",
+        "gh secret set HOMEBREW_GITHUB_API_TOKEN --env tap",
+    ] {
+        assert!(releasing.contains(needle), "RELEASING.md lacks `{needle}`");
+    }
     assert!(
         read("docs/apt.md").contains("gh secret set APT_SIGNING_SUBKEY --env apt < subkey.asc")
     );

@@ -27,7 +27,8 @@
 #                marked latest when it is the newest release
 #   publish-crates
 #                the six crates on crates.io, in dependency order, through
-#                trusted publishing (no standing token; docs/RELEASING.md)
+#                trusted publishing (no standing token; docs/RELEASING.md), in the
+#                `release` environment, which the author approves
 #   homebrew     the version-bump pull request in kawadeomkar/homebrew-tap for the
 #                newest release (P1-PKG-02), in the `tap` environment, which holds
 #                the tap's token; the tap's own workflows build and publish bottles
@@ -752,6 +753,10 @@ jobs:
     # token that lives 30 minutes and is revoked when the job ends. The index
     # waits are held to 18 minutes so the last upload falls within it; a run that
     # outlives it anyway is re-run, and versions already published are skipped.
+    # The `release` environment deploys from `v*` tags alone and waits for the
+    # author's approval, and each crate's trusted publisher names it, so no run
+    # of another ref, nor one nobody approved, can publish (docs/RELEASING.md).
+    environment: release
     permissions:
       contents: read
       id-token: write

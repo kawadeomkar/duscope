@@ -151,7 +151,9 @@ which entries it may hold), and a pre-release (`v1.0.0-rc.1`) may come before a 
    violations"), check that both are gone, and tag again as above.
 
    Watch `verify-tag`, the builds, the `.deb` jobs and their install tests, `host` and
-   `publish-crates` to the end, then check the attestations:
+   `publish-crates` to the end. `publish-crates` waits for your approval in the `release`
+   environment: approve it (the run's page, "Review deployments") once `host` has published the
+   GitHub Release. Then check the attestations:
 
    ```sh
    gh release download vX.Y.Z --dir /tmp/duscope-vX.Y.Z
@@ -428,7 +430,7 @@ workflow run of every branch and pull request of the repository. `BENCH_RUNNERS_
 
 | Name | Where used | Scope | Where set | Created | Expires | Rotation owner |
 | --- | --- | --- | --- | --- | --- | --- |
-| crates.io trusted publishing | `release.yml`, `publish-crates`: `rust-lang/crates-io-auth-action` trades the job's OIDC token for a crates.io token that lives 30 minutes | the six `duscope*` crates, publishing from `kawadeomkar/duscope`'s `release.yml` only | crates.io, each crate's Settings → Trusted Publishing | at the v0.1.0 release | never (no standing secret) | author |
+| crates.io trusted publishing | `release.yml`, `publish-crates`: `rust-lang/crates-io-auth-action` trades the job's OIDC token for a crates.io token that lives 30 minutes | the six `duscope*` crates, publishing from `kawadeomkar/duscope`'s `release.yml` in the `release` environment only | crates.io, each crate's Settings → Trusted Publishing; the `release` environment, which deploys from `v*` tags alone after the author's approval | at the v0.1.0 release; the environment before the first tag whose `release.yml` names it | never (no standing secret) | author |
 | `CARGO_REGISTRY_TOKEN` | none from v0.1.0; v0.0.1 published with it | `publish-update` on `duscope*` (DEV-12) | repository secret, still set after v0.4.0 | 2026-10-25 | to be revoked on crates.io and the secret deleted, as was due after v0.1.0 ([github-settings.md](github-settings.md#environments)) | author |
 | `HOMEBREW_GITHUB_API_TOKEN` | `release.yml`, the `homebrew` job's one step that opens the tap's pull request: the version bump, or the first release's formula | fine-grained: contents and pull requests (write) on `kawadeomkar/homebrew-tap` only | the `tap` environment, which deploys from `v*` tags alone | at the v0.1.0 release | 12 months after creation | author |
 | `BENCH_RUNNERS_TOKEN` | `nightly-bench.yml`, the probe that lists the runners (DEV-4) | fine-grained: Administration (read) on `kawadeomkar/duscope`, nothing else | repository secret | 2026-10-25 | 12 months after creation | author |
@@ -464,9 +466,24 @@ not the long-lived `CARGO_REGISTRY_TOKEN`: no standing secret can be stolen and 
 publish, and a crate published from anywhere but `release.yml` on this repository is refused.
 crates.io allows it only for a crate that already exists, which all six do since v0.0.1. Before
 the v0.1.0 tag the author adds, on crates.io, a trusted publisher to each of the six crates
-(repository `kawadeomkar/duscope`, workflow `release.yml`, no environment); after v0.1.0 has
-published, the author revokes the token on crates.io and deletes the secret (still to do after
-v0.4.0: [github-settings.md](github-settings.md#environments)).
+(repository `kawadeomkar/duscope`, workflow `release.yml`); after v0.1.0 has published, the
+author revokes the token on crates.io and deletes the secret (still to do after v0.4.0:
+[github-settings.md](github-settings.md#environments)).
+
+A publisher that names no environment accepts any run of a file named `release.yml` in the
+repository, on any branch: whoever can push a changed one can publish. So `publish-crates`
+names the `release` environment, which deploys from `v*` tags alone and waits for the author's
+approval, and each crate's one trusted publisher names `release` too
+([github-settings.md](github-settings.md#environments): replace the publisher, never add a
+second, since one without an environment stays valid beside it).
+
+The limit: the environment stops a run of another ref and a run nobody approved, not a
+credential that administers the repository. Such a credential can change the environment's
+deployment policy and its approval rule, or approve its own deployment; the author's `gh`
+login, and any tool that acts with it, holds one. So the gate holds only while the author
+alone administers the repository and the tag-signing key cannot sign without the author (a
+passphrase or a touch at each use). It is revisited before anyone else gets push rights, and
+at 1.0.
 
 ## Pulling a release
 

@@ -284,9 +284,11 @@ environment's secrets only to a job that names the environment, and only on a
 ref the environment's deployment policy allows. The same policy is how GitHub
 Pages is deployed. Each job names its environment in its workflow; a test holds
 every secret release.yml and apt.yml read to a job that names one
-(P5-REL-02). Three environments, each with a deployment policy and no
-required approval. GitHub never shows a secret's value, so each is set from the
-token or key itself.
+(P5-REL-02). Four environments, each with a deployment policy; `release` also
+waits for the author's approval. GitHub never shows a secret's value, so each is
+set from the token or key itself. Set them once the pull request that names them
+has merged, before the next release tag and the key ceremony: a job that names
+an environment that does not exist yet makes it, with no policy.
 
 - [ ] `tap`: release.yml's `homebrew` job, for `v*` tags alone, holding
   `HOMEBREW_GITHUB_API_TOKEN`. Create it, set the secret in it, and once the
@@ -319,12 +321,13 @@ token or key itself.
 - [ ] `github-pages`: apt.yml's `publish` job deploys the site, the apt
   repository under `/apt`, with `actions/deploy-pages`, from `main` alone. Pages
   made this environment when it was set up, with the deployment policy
-  `gh-pages`. Two changes, before the key ceremony, since apt.yml publishes
-  nothing until then: Pages' source becomes GitHub Actions in place of the
-  `gh-pages` branch, so no branch holds what Pages serves and no run's
-  `contents: write` can change it; and the environment's policy becomes `main`
-  in place of `gh-pages`, so no other branch's copy of apt.yml can deploy. The
-  `gh-pages` branch, no longer served, can then be deleted.
+  `gh-pages`. Two changes, once the pull request that deploys from it has merged
+  (apt.yml publishes nothing before the key ceremony, so nothing is served
+  meanwhile): Pages' source becomes GitHub Actions in place of the `gh-pages`
+  branch, so no branch holds what Pages serves and no run's `contents: write`
+  can change it; and the environment's policy becomes `main` in place of
+  `gh-pages`, so no other branch's copy of apt.yml can deploy. The `gh-pages`
+  branch, no longer served, can be deleted after the first deployment.
 
   ```sh
   gh api -X PUT repos/kawadeomkar/duscope/pages -f build_type=workflow
@@ -334,6 +337,44 @@ token or key itself.
   gh api repos/kawadeomkar/duscope/environments/github-pages/deployment-branch-policies --jq '.branch_policies[] | [.id, .name, .type] | @tsv'
   gh api -X DELETE repos/kawadeomkar/duscope/environments/github-pages/deployment-branch-policies/<the id of gh-pages>
   gh api -X POST repos/kawadeomkar/duscope/environments/github-pages/deployment-branch-policies -f name=main -f type=branch
+  ```
+
+- [ ] `release`: release.yml's `publish-crates` job, for `v*` tags alone, which
+  waits for the author's approval on the run's page. Make the environment with
+  the commands below, then, in its settings (Settings, Environments, `release`),
+  tick the protection rule that requires approval before a deployment, name the
+  author as the one who approves, and leave "Prevent self-review" unticked, as
+  the author pushes the tag and approves the run. It holds no secret: crates.io's
+  trusted publishing trusts the job's OIDC token, which names the environment.
+  Then replace each of the six crates' trusted publisher on crates.io (the
+  crate's Settings, Trusted Publishing) with one for the repository
+  `kawadeomkar/duscope`, the workflow `release.yml` and the environment
+  `release`: delete the one with no environment, since it stays valid for any
+  run beside the new one. The limit of this gate is in
+  [RELEASING.md](RELEASING.md#secrets).
+
+  ```sh
+  gh api -X PUT repos/kawadeomkar/duscope/environments/release --input - <<'EOF'
+  { "deployment_branch_policy": { "protected_branches": false, "custom_branch_policies": true } }
+  EOF
+  gh api -X POST repos/kawadeomkar/duscope/environments/release/deployment-branch-policies -f name='v*' -f type=tag
+  # Once approval is required in the settings, the rules hold it and the tag policy:
+  gh api repos/kawadeomkar/duscope/environments/release --jq '[.protection_rules[].type]'
+  ```
+
+- [ ] Release immutability: once a release is published, its assets and its tag
+  cannot change, so nothing, a replaced tool in a later run included, can edit
+  an earlier release. No release step changes a published release: `host`
+  creates each one with its assets. One procedure does: pulling a release
+  ([RELEASING.md](RELEASING.md#pulling-a-release)) deletes its assets, and the
+  apt repository passes over it because it builds its suites from the releases
+  that still have both `.deb`s. An immutable release's assets cannot be deleted,
+  so turn this on once that procedure no longer depends on deleting them, not
+  before.
+
+  ```sh
+  gh api -X PUT repos/kawadeomkar/duscope/immutable-releases
+  gh api repos/kawadeomkar/duscope/immutable-releases --jq .enabled   # true
   ```
 
 - [ ] No repository secret that nothing reads. `CARGO_REGISTRY_TOKEN` published
@@ -434,7 +475,9 @@ gh api repos/kawadeomkar/duscope/rulesets
 gh api repos/kawadeomkar/duscope/actions/variables
 gh api repos/kawadeomkar/duscope/actions/secrets --jq '.secrets[].name'
 gh api repos/kawadeomkar/duscope/environments --jq '.environments[].name'
-for e in tap apt github-pages; do gh api "repos/kawadeomkar/duscope/environments/$e/deployment-branch-policies" --jq ".branch_policies[] | \"$e \\(.type) \\(.name)\""; gh api "repos/kawadeomkar/duscope/environments/$e/secrets" --jq '.secrets[].name'; done
+for e in tap apt github-pages release; do gh api "repos/kawadeomkar/duscope/environments/$e/deployment-branch-policies" --jq ".branch_policies[] | \"$e \\(.type) \\(.name)\""; gh api "repos/kawadeomkar/duscope/environments/$e/secrets" --jq '.secrets[].name'; done
+gh api repos/kawadeomkar/duscope/environments/release --jq '[.protection_rules[].type]'
 gh api repos/kawadeomkar/duscope/pages --jq .build_type
+gh api repos/kawadeomkar/duscope/immutable-releases --jq .enabled
 gh label list --repo kawadeomkar/duscope
 ```
