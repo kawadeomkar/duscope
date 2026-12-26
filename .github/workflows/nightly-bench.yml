@@ -923,6 +923,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: coverage
+          # The target directory the step below puts beside the checkout.
+          workspaces: ". -> ../target"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install zsh, fish, mandoc, ncdu and xmllint
         # As ci.yml's test job: in CI a test whose tool is missing fails.
@@ -938,9 +940,10 @@ jobs:
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: brew install bash fish
       - name: Put cargo's target directory outside the checkout
-        # For the steps after this one: cargo llvm-cov builds in its
-        # llvm-cov-target directory below it, and its report reads it there.
-        run: echo "CARGO_TARGET_DIR=$RUNNER_TEMP/target" >> "$GITHUB_ENV"
+        # Beside it, where rust-cache restores it, for the steps after this
+        # one: cargo llvm-cov builds in its llvm-cov-target directory below
+        # it, and its report reads it there.
+        run: echo "CARGO_TARGET_DIR=$(dirname "$GITHUB_WORKSPACE")/target" >> "$GITHUB_ENV"
       - name: The workspace's tests under cargo llvm-cov
         id: tests
         run: cargo llvm-cov --workspace --locked --no-report --no-fail-fast

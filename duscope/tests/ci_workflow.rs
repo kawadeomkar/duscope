@@ -1391,9 +1391,24 @@ fn p5_test_07_coverage_runs_the_tests_with_the_target_directory_outside_the_chec
     assert!(at(outside) < at("Write the report"));
     let text = step(coverage, outside).join("\n");
     assert!(
-        text.contains(r#"run: echo "CARGO_TARGET_DIR=$RUNNER_TEMP/target" >> "$GITHUB_ENV""#),
+        text.contains(
+            r#"run: echo "CARGO_TARGET_DIR=$(dirname "$GITHUB_WORKSPACE")/target" >> "$GITHUB_ENV""#
+        ),
         "{text}"
     );
+    // rust-cache, before it, restores and saves that directory, beside the
+    // checkout, and not the checkout's own `target/`.
+    let all_steps = steps(coverage);
+    let index = |start: &str| {
+        all_steps
+            .iter()
+            .position(|step| step[0].trim_start().starts_with(start))
+            .unwrap_or_else(|| panic!("coverage has no step `{start}`"))
+    };
+    let cache = index("- uses: Swatinem/rust-cache@");
+    assert!(cache < index(&format!("- name: {outside}")));
+    let cache = all_steps[cache].join("\n");
+    assert!(cache.contains(r#"workspaces: ". -> ../target""#), "{cache}");
     // No other step names a target directory of its own.
     let code: Vec<&str> = coverage
         .lines
