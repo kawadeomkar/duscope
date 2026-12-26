@@ -6,7 +6,7 @@
 
 ### Fixed
 
-- A name holding an emoji variation selector (`❤️`, `☀️`), a skin-tone modifier (`👍🏽`) or a zero-width joiner sequence no longer moves the rest of its row in the map or garbles its label in the viewer: a selector or modifier that would change how wide the emoji is drawn is left out, so the glyph takes the columns it was counted in on every terminal.
+- A name holding an emoji variation selector (`❤️`, `☀️`), a skin-tone modifier (`👍🏽`) or a zero-width joiner sequence no longer moves the rest of its row in the map or garbles its label in the viewer: a selector or modifier that would change how wide the emoji is drawn is left out, so the glyph takes the columns it was counted in whether the terminal measures each character or the whole sequence.
 - A name cut from the front (the viewer's paths) no longer leaves a combining accent on the `…`.
 - The map's `next:` line is measured in columns, so a path in wide characters or holding a control character no longer cuts a command in the middle; a first command too long for the row ends in `…`.
 - The pooled sum under `--pool-files` saturates where files' sizes add past 16 EiB, where a debug build panicked and a release build wrapped.
