@@ -399,7 +399,7 @@ fn usable(walk: &WalkArgs, index: &Index) -> bool {
 }
 
 /// [`usable`], for a scan that leaves out `excludes` besides.
-fn usable_with(walk: &WalkArgs, excludes: &[String], index: &Index) -> bool {
+pub(super) fn usable_with(walk: &WalkArgs, excludes: &[String], index: &Index) -> bool {
     if !scanned(index) {
         return false;
     }
@@ -409,7 +409,12 @@ fn usable_with(walk: &WalkArgs, excludes: &[String], index: &Index) -> bool {
             map.remove("threads");
             map.remove("size_kind");
             // What a rescan checks the scan against, not how it read.
-            for key in ["full_read_started_at", "path_ctimes", "option_files"] {
+            for key in [
+                "full_read_started_at",
+                "path_ctimes",
+                "option_files",
+                "option_file_sha256",
+            ] {
                 map.remove(key);
             }
         }
@@ -419,9 +424,13 @@ fn usable_with(walk: &WalkArgs, excludes: &[String], index: &Index) -> bool {
     // The files the options name hold the patterns the scan left out only
     // while each is the file it read, unchanged, as a rescan checks them: one
     // edited, replaced or gone since holds others, which a scan run now reads.
+    // Its stamp first, then its bytes, as the scan took them: a file written
+    // again within its stamp's tick keeps the stamp.
     let files_unchanged = || {
         rescan::options(index).is_ok_and(|(options, _)| {
-            rescan::changed_file(&options, &rescan::baseline(index)).is_none()
+            let baseline = rescan::baseline(index);
+            rescan::changed_file(&options, &baseline).is_none()
+                && scan::option_file_sha256(&options) == baseline.option_file_sha256
         })
     };
     attrs

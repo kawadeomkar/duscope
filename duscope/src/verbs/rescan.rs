@@ -12,6 +12,7 @@
 //! such history: every rescan there reads the whole tree, and `diff`
 //! compares it with its parent.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -23,7 +24,9 @@ use duscope_core::index::{Index, ScanId, index_path};
 use duscope_core::query::{
     ScanQuery, ScanSelector, TreeView, clock, resolve_scan, short_id, timegrammar,
 };
-use duscope_core::rescan::{self, Checks, Costs, Fallback, FsEvents, History, ScanOptions, Stop};
+use duscope_core::rescan::{
+    self, Baseline, Checks, Costs, Fallback, FileStamp, FsEvents, History, ScanOptions, Stop,
+};
 use duscope_core::resolve::resolve_path;
 use duscope_walk::{ScanEvent, Skip, WalkOptions};
 
@@ -457,17 +460,12 @@ fn incremental(
         Ok(scanned) => scanned,
         Err(stop) => return Ok(Err(stop)),
     };
-    // The option files as the walk read them must be the saved scan's,
-    // which the plan checked: one changed since would leave the new index
-    // with two sets of excludes. They are stamped before the walk reads
-    // them and again once it is done, so that one changed between the
-    // stamp and its read is found too.
     let saved = rescan::baseline(&parent.index);
     let after = rescan::option_files(&scan::scan_options(walk, excludes));
-    if scanned.baseline.option_files != saved.option_files || after != saved.option_files {
+    if let Some(why) = files_changed(&saved, &scanned.baseline, &after) {
         return Ok(Err(Stop::Fallback(
             Fallback::OptionsChanged,
-            "a file the scan's options name changed while the rescan read the tree".to_owned(),
+            why.to_owned(),
         )));
     }
     scanned.started_ns = began;
@@ -478,6 +476,27 @@ fn incremental(
     scanned.incremental = Some(read_again);
     scanned.volatile = Some(plan.volatile() as u64);
     Ok(Ok(scanned))
+}
+
+/// Why the option files as a rescan's walk read them are not the saved
+/// scan's, which the plan checked by their stamps: one changed since would
+/// leave the new index with two sets of excludes. `scanned` holds the
+/// stamps taken before the walk read them and the bytes read after those,
+/// and `after` the stamps again once the walk is done, so that one changed
+/// between the stamp and its read is found too; the bytes find one written
+/// again within the tick of the saved scan's stamp, which kept it.
+fn files_changed(
+    saved: &Baseline,
+    scanned: &Baseline,
+    after: &BTreeMap<String, FileStamp>,
+) -> Option<&'static str> {
+    if scanned.option_files != saved.option_files || *after != saved.option_files {
+        Some("a file the scan's options name changed while the rescan read the tree")
+    } else if scanned.option_file_sha256 != saved.option_file_sha256 {
+        Some("a file the scan's options name holds other bytes than the saved scan read")
+    } else {
+        None
+    }
 }
 
 /// What a rescan that could not read only what changed does instead:
@@ -609,18 +628,21 @@ impl Parent {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     use duscope_core::arena::Arena;
     use duscope_core::index::{Index, IndexWriter, ScanId, ScanMeta, index_path};
-    use duscope_core::rescan::{Fallback, ScanOptions};
+    use duscope_core::rescan::{Baseline, Fallback, FileStamp, ScanOptions};
     use duscope_core::rollup::roll_up;
     use duscope_walk::{Attrs, MemProvider, ScanEvent, Skip, WalkOptions, walk_with};
 
     use duscope_testkit::TestEnv;
 
-    use super::{Parent, folder_alone, how, lines_one_name, one_name, same_in_a_folder};
+    use super::{
+        Parent, files_changed, folder_alone, how, lines_one_name, one_name, same_in_a_folder,
+    };
     use crate::verbs::scan::OPTION_FILE_CAP;
     use crate::verbs::scan::tests::Witness;
 
@@ -878,6 +900,45 @@ mod tests {
         // The same names within it.
         std::fs::write(&long, line.repeat(lines - 1)).unwrap();
         assert!(alone_under(&excluded, "/tree", "/tree/proj"));
+    }
+
+    /// P5-CLI-10: an incremental rescan keeps what its walk read only while
+    /// the files of patterns are the saved scan's: by their stamps before
+    /// and after the walk, and by their bytes, which find one written again
+    /// within the tick of the saved scan's stamp.
+    #[test]
+    fn p5_cli_10_a_rescan_falls_back_where_a_file_holds_other_bytes() {
+        let stamp = FileStamp {
+            dev: 1,
+            ino: 2,
+            ctime: 3,
+        };
+        let stamps = BTreeMap::from([("/p".to_owned(), stamp)]);
+        let bytes = |hex: &str| BTreeMap::from([("/p".to_owned(), hex.to_owned())]);
+        let saved = Baseline {
+            option_files: stamps.clone(),
+            option_file_sha256: bytes("aa"),
+            ..Baseline::default()
+        };
+        assert_eq!(files_changed(&saved, &saved, &stamps), None);
+        // The same stamps, other bytes: written again in the stamp's tick.
+        let rewritten = Baseline {
+            option_file_sha256: bytes("bb"),
+            ..saved.clone()
+        };
+        let why = files_changed(&saved, &rewritten, &stamps).unwrap();
+        assert!(why.contains("other bytes"), "{why}");
+        // A file that did not read, or a saved scan that recorded no bytes.
+        let unread = Baseline {
+            option_file_sha256: BTreeMap::new(),
+            ..saved.clone()
+        };
+        assert!(files_changed(&saved, &unread, &stamps).is_some());
+        assert!(files_changed(&unread, &saved, &stamps).is_some());
+        // A stamp moved while the walk read the tree.
+        let moved = BTreeMap::from([("/p".to_owned(), FileStamp { ctime: 4, ..stamp })]);
+        let why = files_changed(&saved, &saved, &moved).unwrap();
+        assert!(why.contains("while the rescan read"), "{why}");
     }
 
     #[test]

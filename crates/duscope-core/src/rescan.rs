@@ -8,11 +8,13 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 use duscope_walk::Attrs;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::CoreError;
 use crate::index::Index;
@@ -242,6 +244,12 @@ pub struct Baseline {
     /// the scan read it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub option_files: BTreeMap<String, FileStamp>,
+    /// The SHA-256 of each file's bytes, lowercase hex, keyed as
+    /// `option_files`, read just after its stamp and before the scan read
+    /// it: a file written again within the tick of its status-change time
+    /// keeps its stamp, not its bytes ([`option_file_sha256`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub option_file_sha256: BTreeMap<String, String>,
 }
 
 /// A file's identity: replaced, or changed in place, it is another.
@@ -282,11 +290,36 @@ pub fn option_files(options: &ScanOptions) -> BTreeMap<String, FileStamp> {
         .collect()
 }
 
+/// The SHA-256 of each file `options` name that `read` reads, lowercase
+/// hex, by path as the options spell it; one that does not read is left
+/// out. What a scan records after the stamps ([`Baseline::option_file_sha256`]),
+/// and what a verb that would take a saved scan for its own compares with
+/// them: `read` is the binary's, which reads each file as the scan does.
+pub fn option_file_sha256(
+    options: &ScanOptions,
+    mut read: impl FnMut(&Path) -> Option<Vec<u8>>,
+) -> BTreeMap<String, String> {
+    options
+        .files()
+        .filter_map(|(text, path)| {
+            let digest = Sha256::digest(read(&path)?);
+            let hex = digest.iter().fold(String::new(), |mut hex, b| {
+                let _ = write!(hex, "{b:02x}");
+                hex
+            });
+            Some((text.clone(), hex))
+        })
+        .collect()
+}
+
 /// The first file `options` name that is not the one the scan read, as
 /// `baseline` stamped it before the read: changed in place, replaced, gone,
-/// or never stamped. `None` when each is the file the scan read, unchanged,
-/// so the scan left out what the options leave out now: what a rescan and
-/// a verb that would take the saved scan for its own both check.
+/// or never stamped. `None` when each is the file the scan read, unchanged
+/// as far as its stamp tells, so the scan left out what the options leave
+/// out now: what a rescan and a verb that would take the saved scan for its
+/// own both check. A file written again within the tick of its
+/// status-change time keeps its stamp; its bytes ([`option_file_sha256`])
+/// tell that.
 pub fn changed_file<'a>(options: &'a ScanOptions, baseline: &Baseline) -> Option<&'a String> {
     options
         .files()
@@ -366,6 +399,7 @@ mod tests {
 
     #[test]
     fn p5_cli_10_option_paths_read_back_by_their_bytes() {
+        use std::collections::BTreeMap;
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
         use std::path::{Path, PathBuf};
@@ -424,6 +458,15 @@ mod tests {
         assert_eq!(
             super::changed_file(&read, &Baseline::default()),
             Some(&"/lists/plain.txt".to_owned())
+        );
+        // Each file's SHA-256 by its text, read by its bytes; one that does
+        // not read is left out.
+        let digests =
+            super::option_file_sha256(&read, |path| (path == plain).then(|| b"abc".to_vec()));
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(
+            digests,
+            BTreeMap::from([("/lists/plain.txt".to_owned(), abc.to_owned())])
         );
     }
 }

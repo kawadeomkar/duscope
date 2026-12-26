@@ -2,7 +2,7 @@
 //! arena, then the roll-up; and the parts of the envelope that describe
 //! the scan (the scan block, its warnings, the footer for people).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -855,12 +855,15 @@ pub(super) fn scan_by<E>(
     let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
     // Before the option files are read and before the walk samples the
     // history's event id: a file changed, or a directory on the path
-    // renamed, after this, is one the next rescan sees.
+    // renamed, after this, is one the next rescan sees. Each file's bytes
+    // after its stamp: one written again in the stamp's tick keeps it.
+    let named = scan_options(walk_args, excludes);
     let baseline = Baseline {
         // A scan reads the whole tree: --max-age counts from its own start.
         full_read_started_at: None,
         path_ctimes: duscope_walk::fsevents::path_ctimes(&root),
-        option_files: rescan::option_files(&scan_options(walk_args, excludes)),
+        option_files: rescan::option_files(&named),
+        option_file_sha256: option_file_sha256(&named),
     };
     let mut opts = options(walk_args, excludes, home.as_deref())?;
     super::source::between_reads();
@@ -1346,6 +1349,15 @@ fn exclude_pattern(pattern: &str, flag: &str) -> Result<(Glob, bool), Failure> {
         .map_err(|e| Failure::new(Exit::Usage, "usage", format!("{flag} {pattern:?}: {e}")))
 }
 
+/// The SHA-256 of each file `options` name, read as a scan reads a file of
+/// patterns ([`read_flag_file`]); one that cannot be read is left out. A
+/// scan records it after the stamps ([`Baseline::option_file_sha256`]), and
+/// a saved scan answers for a verb only while each file still holds those
+/// bytes: no MCP tool names such a file, so this never reads for one.
+pub(super) fn option_file_sha256(options: &ScanOptions) -> BTreeMap<String, String> {
+    rescan::option_file_sha256(options, |file| read_flag_file(file, "").ok())
+}
+
 /// The contents of a file a flag names, a regular file of at most
 /// [`OPTION_FILE_CAP`] bytes, links followed; a file that cannot be read,
 /// or is refused (a FIFO, a device, a directory, a longer file), is a usage
@@ -1592,7 +1604,7 @@ pub(super) mod tests {
     use crate::cli::{Cli, Verb};
     use crate::out::{Format, Output, Units};
     use crate::verbs::query::top_envelope;
-    use crate::verbs::source::{Source, saved_block};
+    use crate::verbs::source::{Source, saved_block, usable_with};
     use crate::verbs::{Exit, Failure};
 
     /// A scan of a small in-memory tree; without its volume when `volume`
@@ -2322,6 +2334,52 @@ pub(super) mod tests {
         assert!(saved.get(super::EXCLUDE_DIALECT.0).is_none(), "{saved}");
         assert_eq!(rescan::baseline(&index), baseline, "{saved}");
         assert_eq!(rescan::options(&index).unwrap().0, options, "{saved}");
+    }
+
+    /// P5-CLI-10: a file of patterns written again within the tick of its
+    /// status-change time keeps the stamp a scan took before reading it, but
+    /// not the bytes it read: a verb takes the saved scan for its own only
+    /// while the file holds those bytes. Each saved scan here holds the
+    /// file's own stamp, as a second write in the stamp's tick leaves it.
+    #[test]
+    fn p5_cli_10_a_file_written_again_within_its_stamps_tick_answers_no_verb() {
+        use duscope_core::rescan::{self, Baseline};
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("patterns.txt");
+        std::fs::write(&list, "keep/\n").unwrap();
+        let argv = [
+            "duscope",
+            "scan",
+            "--exclude-from",
+            list.to_str().unwrap(),
+            "/t",
+        ];
+        let Some(Verb::Scan(scan)) = Cli::try_parse_from(argv).unwrap().verb else {
+            panic!("not scan");
+        };
+        let options = super::scan_options(&scan.walk, &scan.exclude);
+        let saved = |n: u8, read: Option<&[u8]>| {
+            let mut scanned = scanned(true);
+            scanned.baseline = Baseline {
+                option_files: rescan::option_files(&options),
+                option_file_sha256: read.map_or_else(Default::default, |read| {
+                    rescan::option_file_sha256(&options, |_| Some(read.to_vec()))
+                }),
+                ..Baseline::default()
+            };
+            assert_eq!(scanned.baseline.option_files.len(), 1);
+            let id = ScanId::new(b"/t", 0, [n; 8]);
+            write_index(&scanned, &scan.walk, &scan.exclude, &id, dir.path()).unwrap();
+            Index::open(&index_path(dir.path(), &id)).unwrap()
+        };
+        let usable = |index: &Index| usable_with(&scan.walk, &scan.exclude, index);
+        // The scan read `drop/`, then the file was written again in the same
+        // tick: its stamp is the one the scan took, its bytes are not.
+        assert!(!usable(&saved(0, Some(b"drop/\n"))));
+        // A scan of an earlier build, which recorded no bytes, answers none.
+        assert!(!usable(&saved(1, None)));
+        // The bytes the file holds: the saved scan answers.
+        assert!(usable(&saved(2, Some(b"keep/\n"))));
     }
 
     /// Arms Ctrl-C for a scan, as from a shell; one that armed nothing
