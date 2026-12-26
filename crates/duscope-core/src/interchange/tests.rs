@@ -659,3 +659,54 @@ fn p5_cli_14_an_export_of_a_directory_reads_to_the_end_of_its_subtree() {
         assert!(message.contains("parent_id"), "{format}: {message}");
     }
 }
+
+/// A file's row is read with its parent's, looked up by the parent's id,
+/// which `SQLite` finds through the `dirs` table's interior pages, where a
+/// range of rows is read through their child pointers alone. A damaged
+/// divider key there, read as 0, has every lookup of a directory in the
+/// first leaf miss while a range still reads it: each file under one of
+/// them is read with no parent's depth. Only the root of a scan of a single
+/// file has no parent row; any other file with none fails `IndexCorrupt`,
+/// where giving it depth 0 would export every row with exit 0, the files
+/// at the wrong depth.
+#[test]
+fn p5_cli_14_a_file_whose_parent_row_is_not_found_fails() {
+    let env = TestEnv::new();
+    let mut tree = MemProvider::new(ROOT);
+    for d in 0..300 {
+        let dir = format!("a-directory-with-a-long-name-{d:04}");
+        tree.dir(dir.clone());
+        tree.file(format!("{dir}/f"), 100);
+    }
+    let file = small_index(&env.tmp_dir().join("saved"), &tree, "abcdef012345", 1);
+    let whole = written_or(&Index::open(&file).unwrap(), 0, "ndjson").unwrap();
+    assert_eq!(String::from_utf8_lossy(&whole).lines().count(), 601);
+    let db = rusqlite::Connection::open(&file).unwrap();
+    let size: usize = db
+        .query_row("PRAGMA page_size", [], |row| row.get::<_, i64>(0))
+        .map(|n| usize::try_from(n).unwrap())
+        .unwrap();
+    let root: usize = db
+        .query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = 'dirs'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|n| usize::try_from(n).unwrap())
+        .unwrap();
+    drop(db);
+    let mut bytes = std::fs::read(&file).unwrap();
+    // A table's interior page: its type 0x05, its cells' offsets from 12,
+    // each cell a child's page number and then its divider key, a varint.
+    let at = (root - 1) * size;
+    let head = at + usize::from(root == 1) * 100;
+    assert_eq!(bytes[head], 0x05, "the dirs table's root page is a leaf");
+    let cell = at + usize::from(u16::from_be_bytes([bytes[head + 12], bytes[head + 13]]));
+    bytes[cell + 4] = 0;
+    std::fs::write(&file, &bytes).unwrap();
+    let index = Index::open(&file).unwrap();
+    let Err(CoreError::IndexCorrupt { message, .. }) = written_or(&index, 0, "ndjson") else {
+        panic!("no IndexCorrupt");
+    };
+    assert!(message.contains("is the id of no directory"), "{message}");
+}
