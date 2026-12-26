@@ -15,11 +15,10 @@
 //! into place, so a crash or a kill leaves no `<id>.db`, only a temporary
 //! file `scans --prune` removes. The rename never replaces a file at the
 //! name: a scan id that names a saved scan already is drawn afresh
-//! ([`write_with`]), and where the filesystem cannot rename without
-//! replacing, the file is linked into place instead ([`place`]). The rows
-//! come from the arena and its
-//! roll-up, which numbered the entries and charged the hard links and clones
-//! (DEV-36).
+//! (`write_with`), and where the filesystem cannot rename without
+//! replacing, the file is linked into place instead (`place`). The rows
+//! come from the arena and its roll-up, which numbered the entries and
+//! charged the hard links and clones (DEV-36).
 //!
 //! A write can be stopped ([`IndexWriter::write_until`]): Ctrl-C, or an MCP
 //! tool call cancelled or past its deadline, sets the flag the scan's walk
