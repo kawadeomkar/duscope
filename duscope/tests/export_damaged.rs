@@ -3,6 +3,8 @@
 //! damage lies: the rows before it written as they read, the failure last,
 //! and no line for people that counts rows the export did not write. The
 //! damage is done to a real save, at a page of rows the test finds in it.
+//! An honest scan of a single file still exports its one row, and the line
+//! for people counts the rows written, whatever a damaged count says.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
@@ -272,4 +274,103 @@ fn p5_cli_14_an_export_of_a_damaged_scan_counts_only_rows_it_wrote() {
     // The damage lands on rows at most of the twentieths.
     assert!(failures >= 10, "{failures} exports failed");
     fs::write(&file, &bytes).unwrap();
+}
+
+/// A scan of a single file stores the file as the root, with no directory
+/// row above it: its export writes the one row, under NDJSON and CSV,
+/// and says so, from a saved scan and from the scan the verb runs where no
+/// saved one holds the file; the formats that write a directory's tree
+/// refuse a file as before, a usage error.
+#[test]
+fn p5_cli_14_an_export_of_a_single_file_scan_writes_its_row() {
+    let env = TestEnv::new();
+    let dir = env.tmp_dir().join("single");
+    fs::create_dir_all(&dir).unwrap();
+    let dir = fs::canonicalize(dir).unwrap();
+    let one = dir.join("one.txt");
+    fs::write(&one, b"twelve bytes").unwrap();
+    let out = env
+        .cmd()
+        .args(["scan", one.to_str().unwrap(), "--save", "--json"])
+        .args(["--attrs", "full"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let scan: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let id = scan["scan"]["id"].as_str().unwrap().to_owned();
+    for format in ["ndjson", "csv", "ncdu", "gpscan", "qdirstat"] {
+        // A file no saved scan holds, which the verb scans and saves first.
+        let alone = dir.join(format!("alone.{format}.txt"));
+        fs::write(&alone, b"twelve bytes").unwrap();
+        let unsaved = env
+            .cmd()
+            .args(["export", alone.to_str().unwrap(), "--format", format])
+            .output()
+            .unwrap();
+        for (path, out) in [
+            (&one, export(&env, &one, &id, format, &[])),
+            (&alone, unsaved),
+        ] {
+            let what = format!("{format} {}", path.display());
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !matches!(format, "ndjson" | "csv") {
+                assert_eq!(out.status.code(), Some(2), "{what}: {stderr}");
+                assert!(stderr.contains("is a file"), "{what}: {stderr}");
+                continue;
+            }
+            assert!(out.status.success(), "{what}: {stderr}");
+            assert!(
+                stderr
+                    .lines()
+                    .any(|line| line.starts_with("exported 1 entries as ")),
+                "{what}: {stderr}"
+            );
+            let mut lines = lines(&out);
+            let row = lines.pop().unwrap_or_default();
+            if format == "ndjson" {
+                assert!(lines.is_empty(), "{what}: {lines:?}");
+                let row: serde_json::Value = serde_json::from_str(&row).unwrap();
+                assert_eq!(row["path"], path.to_str().unwrap(), "{what}: {row}");
+                assert_eq!(row["kind"], "file", "{what}: {row}");
+            } else {
+                assert_eq!(lines.len(), 1, "{what}: the heading, {lines:?}");
+                assert!(row.starts_with(path.to_str().unwrap()), "{what}: {row}");
+            }
+        }
+    }
+}
+
+/// The line for people counts the rows the export wrote, which are every
+/// id from the entry's to its `last_id`, not the counts the entry's row
+/// stores: a root whose stored file count reads 999, its rows whole,
+/// exports every row and says how many, in every format.
+#[test]
+fn p5_cli_14_the_exported_line_counts_the_rows_written() {
+    let env = TestEnv::new();
+    let (root, id, file) = saved(&env);
+    let rows = lines(&export(&env, &root, &id, "ndjson", &[])).len();
+    assert!(rows < 999, "{rows} rows");
+    let db = Connection::open(&file).unwrap();
+    db.execute("UPDATE dirs SET n_files = 999 WHERE id = 0", [])
+        .unwrap();
+    drop(db);
+    for format in ["ndjson", "csv", "ncdu", "gpscan", "qdirstat"] {
+        let out = export(&env, &root, &id, format, &[]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{format}: {stderr}");
+        // Fewer than a thousand: no comma in the count.
+        let said = format!("exported {rows} entries as {format} ");
+        assert!(
+            stderr.lines().any(|line| line.starts_with(&said)),
+            "{format}: {stderr}"
+        );
+        if matches!(format, "ndjson" | "csv") {
+            let heading = usize::from(format == "csv");
+            assert_eq!(lines(&out).len(), rows + heading, "{format}");
+        }
+    }
 }

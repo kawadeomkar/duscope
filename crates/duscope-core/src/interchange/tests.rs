@@ -468,9 +468,9 @@ fn many_pages(dir: &Path) -> PathBuf {
     small_index(dir, &tree, "abcdef012345", 1)
 }
 
-/// `index` from its root in `format`, any of the five, through the writers
-/// the binary calls: what it wrote, or its error.
-fn written_or(index: &Index, format: &str) -> Result<Vec<u8>, CoreError> {
+/// `index` from entry `base` in `format`, any of the five, through the
+/// writers the binary calls: what it wrote, or its error.
+fn written_or(index: &Index, base: u32, format: &str) -> Result<Vec<u8>, CoreError> {
     let mut out = Vec::new();
     match format {
         "ncdu" => {
@@ -478,7 +478,7 @@ fn written_or(index: &Index, format: &str) -> Result<Vec<u8>, CoreError> {
                 progver: "0.0.0",
                 timestamp: 0,
             };
-            ncdu::write(index, 0, &opts, &mut out)
+            ncdu::write(index, base, &opts, &mut out)
         }
         "gpscan" => {
             let opts = gpscan::GpscanOpts {
@@ -489,11 +489,11 @@ fn written_or(index: &Index, format: &str) -> Result<Vec<u8>, CoreError> {
                 scan_time_ns: 0,
                 app_version: "0.0.0",
             };
-            gpscan::write(index, 0, &opts, &mut out)
+            gpscan::write(index, base, &opts, &mut out)
         }
-        "qdirstat" => qdirstat::write(index, 0, "0.0.0", &mut out),
-        "csv" => flat::write(index, 0, Flat::Csv, &mut out),
-        _ => flat::write(index, 0, Flat::Ndjson, &mut out),
+        "qdirstat" => qdirstat::write(index, base, "0.0.0", &mut out),
+        "csv" => flat::write(index, base, Flat::Csv, &mut out),
+        _ => flat::write(index, base, Flat::Ndjson, &mut out),
     }
     .map(|()| out)
 }
@@ -521,7 +521,7 @@ fn p5_cli_14_an_export_of_the_root_reads_to_the_scans_last_id() {
     drop(db);
     let index = Index::open(&file).unwrap();
     for format in ["ncdu", "gpscan", "qdirstat", "csv", "ndjson"] {
-        let Err(CoreError::IndexCorrupt { message, .. }) = written_or(&index, format) else {
+        let Err(CoreError::IndexCorrupt { message, .. }) = written_or(&index, 0, format) else {
             panic!("{format}: no IndexCorrupt");
         };
         assert!(message.contains("last_id"), "{format}: {message}");
@@ -557,7 +557,7 @@ fn p5_cli_14_an_export_of_a_damaged_scan_writes_every_row_or_fails() {
             let Ok(index) = Index::open(&copy) else {
                 return Ok(());
             };
-            match written_or(&index, "ndjson") {
+            match written_or(&index, 0, "ndjson") {
                 Ok(out) => prop_assert_eq!(
                     String::from_utf8_lossy(&out).lines().count(),
                     rows,
@@ -576,4 +576,86 @@ fn p5_cli_14_an_export_of_a_damaged_scan_writes_every_row_or_fails() {
             Ok(())
         })
         .unwrap();
+}
+
+/// A saved scan under `dir` with directories inside directories: [`ROOT`]
+/// holds `a` and then `z`; `a` holds three files and then `b` and `c`, of
+/// three files each; `z` holds one. Taken as if with `--attrs full`, for
+/// the owners a `qdirstat` export needs. Each directory's id and `last_id`
+/// by its name.
+fn nested(dir: &Path) -> (PathBuf, std::collections::HashMap<String, (u32, u32)>) {
+    let mut tree = MemProvider::new(ROOT);
+    tree.dir("a");
+    for f in 0..3 {
+        tree.file(format!("a/f{f}"), 100);
+    }
+    for d in ["b", "c"] {
+        tree.dir(format!("a/{d}"));
+        for f in 0..3 {
+            tree.file(format!("a/{d}/f{f}"), 100);
+        }
+    }
+    tree.dir("z");
+    tree.file("z/f0", 100);
+    let file = small_index(dir, &tree, "abcdef012345", 1);
+    let db = rusqlite::Connection::open(&file).unwrap();
+    db.execute(
+        "UPDATE scan_meta SET value = 'full' WHERE key = 'attrs'",
+        [],
+    )
+    .unwrap();
+    let mut stmt = db
+        .prepare("SELECT name, id, last_id FROM dirs WHERE id > 0")
+        .unwrap();
+    let dirs = stmt
+        .query_map([], |row| {
+            let name: Vec<u8> = row.get(0)?;
+            Ok((String::from_utf8(name).unwrap(), (row.get(1)?, row.get(2)?)))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    drop(stmt);
+    drop(db);
+    (file, dirs)
+}
+
+/// A directory's `last_id` short of the end of its subtree, at the end of
+/// its first directory's, would have an export of it read the rows up to
+/// that one's and stop, its later directories left out, with no error: the
+/// row after the subtree it names is one of the directory's own. It fails
+/// instead, in every format, as the root's `last_id` does (above). The
+/// row after an honest subtree is a later directory of the one above it,
+/// or there is none: the exports of `b`, `c` and `z` hold each.
+#[test]
+fn p5_cli_14_an_export_of_a_directory_reads_to_the_end_of_its_subtree() {
+    let env = TestEnv::new();
+    let (file, dirs) = nested(&env.tmp_dir().join("saved"));
+    let formats = ["ncdu", "gpscan", "qdirstat", "csv", "ndjson"];
+    {
+        let index = Index::open(&file).unwrap();
+        for (name, rows) in [("a", 12), ("b", 4), ("c", 4), ("z", 2)] {
+            let (id, _) = dirs[name];
+            for format in formats {
+                let out = written_or(&index, id, format)
+                    .unwrap_or_else(|e| panic!("{name} {format}: {e}"));
+                if format == "ndjson" {
+                    let lines = String::from_utf8_lossy(&out).lines().count();
+                    assert_eq!(lines, rows, "{name}");
+                }
+            }
+        }
+    }
+    let ((a, _), (_, b_last)) = (dirs["a"], dirs["b"]);
+    let db = rusqlite::Connection::open(&file).unwrap();
+    db.execute("UPDATE dirs SET last_id = ?1 WHERE id = ?2", [b_last, a])
+        .unwrap();
+    drop(db);
+    let index = Index::open(&file).unwrap();
+    for format in formats {
+        let Err(CoreError::IndexCorrupt { message, .. }) = written_or(&index, a, format) else {
+            panic!("{format}: no IndexCorrupt");
+        };
+        assert!(message.contains("parent_id"), "{format}: {message}");
+    }
 }
