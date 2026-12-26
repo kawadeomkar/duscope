@@ -1,0 +1,281 @@
+//! P5-CLI-10: the files of patterns a saved scan's options name
+//! (`--exclude-from`, `--ignore-from`). A list verb, or `scan --reuse`,
+//! takes a saved scan for its own only while each file is the one the scan
+//! read, unchanged, as a rescan checks them; and a path that is not UTF-8
+//! is saved by its bytes, so that a rescan reads the file the scan read.
+
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use std::time::Duration;
+
+use duscope_core::query::timegrammar;
+use duscope_testkit::TestEnv;
+use serde_json::Value;
+
+/// `duscope ARGS` at `hours` after the environment's clock: a rescan
+/// starts after the scan it renews, which `latest` tells by.
+fn run_at(env: &TestEnv, hours: i64, args: &[&OsStr]) -> Output {
+    let now = timegrammar::parse_date(env.test_now()).unwrap().ns;
+    env.cmd()
+        .env(
+            "DUSCOPE_TEST_NOW",
+            timegrammar::iso8601(now + hours * 3_600_000_000_000),
+        )
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// The envelope of a command that succeeded.
+fn ok(out: &Output) -> Value {
+    assert!(
+        out.status.success(),
+        "exit {:?}: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn os(text: &str) -> &OsStr {
+    OsStr::new(text)
+}
+
+/// The scan block's id.
+fn id(envelope: &Value) -> String {
+    envelope["scan"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no scan id: {envelope}"))
+        .to_owned()
+}
+
+/// The saved scan `scan`'s options, as `scan_meta` holds them.
+fn options(env: &TestEnv, scan: &str) -> Value {
+    let answer = ok(&run_at(
+        env,
+        0,
+        &[
+            os("query"),
+            os("--scan"),
+            os(scan),
+            os("--sql"),
+            os("SELECT value FROM scan_meta WHERE key = 'options'"),
+            os("--max-chars"),
+            os("0"),
+            os("--json"),
+        ],
+    ));
+    serde_json::from_str(answer["result"]["rows"][0][0].as_str().unwrap()).unwrap()
+}
+
+/// A tree of its own: `drop/` holds 90,000 bytes, `keep/` 50,000.
+fn tree(base: &Path) -> PathBuf {
+    let root = base.join("tree");
+    for (dir, size) in [("keep", 50_000), ("drop", 90_000)] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("f"), vec![b'x'; size]).unwrap();
+    }
+    root
+}
+
+/// Writes `text` over `file` in place until its status-change time has
+/// moved, as an edit moves it: a write within the clock's last tick may
+/// leave it as it was.
+fn edit(file: &Path, text: &str) {
+    let stamp = |file: &Path| {
+        let meta = fs::metadata(file).unwrap();
+        (meta.ino(), meta.ctime(), meta.ctime_nsec())
+    };
+    let before = stamp(file);
+    for _ in 0..500 {
+        fs::write(file, text).unwrap();
+        if stamp(file) != before {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("{}: its ctime never moved", file.display());
+}
+
+/// Standard base64 (RFC 4648, padded), to check `_raw` against.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | (u32::from(b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[(n >> (18 - 6 * i)) as usize & 63]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn p5_cli_10_a_list_verb_scans_afresh_once_a_file_of_patterns_changed() {
+    for flag in ["--exclude-from", "--ignore-from"] {
+        let env = TestEnv::new();
+        let base = fs::canonicalize(env.tmp_dir()).unwrap();
+        let root = tree(&base);
+        let list = base.join("patterns.txt");
+        fs::write(&list, "drop/\n").unwrap();
+        let with_list = |verb: &[&str]| -> Vec<std::ffi::OsString> {
+            verb.iter()
+                .map(|arg| (*arg).into())
+                .chain([flag.into(), list.clone().into(), root.clone().into()])
+                .chain([os("--json").into()])
+                .collect()
+        };
+        let run = |verb: &[&str]| {
+            let args = with_list(verb);
+            let args: Vec<&OsStr> = args.iter().map(std::ffi::OsString::as_os_str).collect();
+            ok(&run_at(&env, 0, &args))
+        };
+        let saved = run(&["scan", "--save"]);
+        let first = id(&saved);
+        assert_eq!(saved["scan"]["excluded_count"], 1, "{flag}: {saved}");
+
+        // The same file, unchanged: the saved scan answers.
+        let top = run(&["top"]);
+        assert_eq!(id(&top), first, "{flag}: {top}");
+
+        // Edited in place, it leaves nothing out now: the saved scan holds
+        // another tree, and a scan run now answers, and is saved.
+        edit(&list, "");
+        let top = run(&["top"]);
+        let second = id(&top);
+        assert_ne!(second, first, "{flag}: {top}");
+        assert_eq!(top["scan"]["excluded_count"], 0, "{flag}: {top}");
+        assert!(
+            top["scan"]["total_allocated_bytes"].as_u64().unwrap()
+                > saved["scan"]["total_allocated_bytes"].as_u64().unwrap(),
+            "{flag}: {top} {saved}"
+        );
+        // That one answers the next, the file unchanged since it read it.
+        assert_eq!(id(&run(&["top"])), second, "{flag}");
+        let reused = run(&["scan", "--reuse", "1h"]);
+        assert_eq!(id(&reused), second, "{flag}: {reused}");
+
+        // Replaced by another file of the same text, through a rename:
+        // another file, which no saved scan read. `scan --reuse` scans (and
+        // saves nothing, so names no id); a list verb scans and saves.
+        let aside = base.join("patterns.new");
+        fs::write(&aside, "").unwrap();
+        fs::rename(&aside, &list).unwrap();
+        let fresh = run(&["scan", "--reuse", "1h"]);
+        assert!(fresh["scan"]["id"].is_null(), "{flag}: {fresh}");
+        let top = run(&["top"]);
+        assert!(![&first, &second].contains(&&id(&top)), "{flag}: {top}");
+    }
+}
+
+#[test]
+fn p5_cli_10_a_scan_saved_with_a_path_that_is_not_utf8_rescans_by_its_bytes() {
+    let env = TestEnv::new();
+    let base = fs::canonicalize(env.tmp_dir()).unwrap();
+    let root = tree(&base);
+    // Two files of patterns, the second's name not UTF-8 (Latin-1), and a
+    // file of gitignore lines whose name is not either.
+    let plain = base.join("plain.txt");
+    fs::write(&plain, "*.tmp\n").unwrap();
+    let latin1 = base.join(OsStr::from_bytes(b"caf\xe9.txt"));
+    if fs::write(&latin1, "drop\n").is_err() {
+        assert!(
+            !env.fixtures().built("non-utf8-names"),
+            "the fixtures hold a name that is not UTF-8, this directory refused one"
+        );
+        eprintln!("skipped: the filesystem refuses names that are not UTF-8");
+        return;
+    }
+    let ignore = base.join(OsStr::from_bytes(b"ign\xff"));
+    fs::write(&ignore, "keep/f\n").unwrap();
+    let flags = [
+        os("--exclude-from"),
+        plain.as_os_str(),
+        os("--exclude-from"),
+        latin1.as_os_str(),
+        os("--ignore-from"),
+        ignore.as_os_str(),
+    ];
+    let with = |head: &[&OsStr], hours| {
+        let mut args = head.to_vec();
+        args.extend(flags);
+        args.extend([root.as_os_str(), os("--json")]);
+        ok(&run_at(&env, hours, &args))
+    };
+    let saved = with(&[os("scan"), os("--save")], 0);
+    let parent = id(&saved);
+    // `drop/` excluded, `keep/f` ignored.
+    assert_eq!(saved["scan"]["excluded_count"], 2, "{saved}");
+    let lossy = |path: &Path| String::from_utf8_lossy(path.as_os_str().as_bytes()).into_owned();
+    let raw = |path: &Path| base64(path.as_os_str().as_bytes());
+    let recorded = options(&env, &parent);
+    assert_eq!(
+        recorded["exclude_files"],
+        serde_json::json!([lossy(&plain), lossy(&latin1)]),
+        "{recorded}"
+    );
+    assert_eq!(
+        recorded["exclude_files_raw"],
+        serde_json::json!([null, raw(&latin1)]),
+        "{recorded}"
+    );
+    assert_eq!(
+        recorded["ignore_files_raw"],
+        serde_json::json!([raw(&ignore)]),
+        "{recorded}"
+    );
+
+    // A full rescan, then one with neither flag, each of the scan before:
+    // both read the files the scan read, and leave out what it left out.
+    let mut scans = vec![parent];
+    for (hours, mode) in [(1, Some("--full")), (2, None)] {
+        let mut args = vec![os("rescan"), root.as_os_str(), os("--json")];
+        args.extend(mode.map(os));
+        let child = ok(&run_at(&env, hours, &args));
+        assert_eq!(child["scan"]["excluded_count"], 2, "{mode:?}: {child}");
+        assert_eq!(
+            child["scan"]["parent_scan_id"],
+            scans.last().unwrap().as_str(),
+            "{mode:?}: {child}"
+        );
+        scans.push(id(&child));
+        let carried = options(&env, scans.last().unwrap());
+        for key in ["exclude_files_raw", "ignore_files_raw"] {
+            assert_eq!(carried[key], recorded[key], "{mode:?} {key}: {carried}");
+        }
+    }
+
+    // A list verb with the same files takes the newest for its own; one
+    // naming the file whose UTF-8 name is the other's text, which holds
+    // other patterns, does not.
+    let latest = scans.last().unwrap();
+    let top = with(&[os("top")], 2);
+    assert_eq!(&id(&top), latest, "{top}");
+    let twin = base.join(lossy(&latin1));
+    fs::write(&twin, "keep\n").unwrap();
+    let mut args = vec![
+        os("top"),
+        os("--exclude-from"),
+        plain.as_os_str(),
+        os("--exclude-from"),
+        twin.as_os_str(),
+        os("--ignore-from"),
+        ignore.as_os_str(),
+    ];
+    args.extend([root.as_os_str(), os("--json")]);
+    let other = ok(&run_at(&env, 2, &args));
+    assert!(!scans.contains(&id(&other)), "{other}");
+}
