@@ -650,11 +650,9 @@ fn joined_cmp(above: &[u8], a: &(usize, Vec<u8>), b: &(usize, Vec<u8>)) -> Order
         return a.1.cmp(&b.1);
     }
     let both = a_head.len().min(b_head.len());
-    let unshared = |head: &'_ [u8], rest: &'_ [u8]| {
-        let head = head.get(both..).unwrap_or_default();
-        head.iter().chain(rest).copied().collect::<Vec<u8>>()
-    };
-    unshared(a_head, &a.1).cmp(&unshared(b_head, &b.1))
+    let a_rest = a_head.get(both..).unwrap_or_default().iter().chain(&a.1);
+    let b_rest = b_head.get(both..).unwrap_or_default().iter().chain(&b.1);
+    a_rest.cmp(b_rest)
 }
 
 /// A cache's `path` as a row holds it below its project's path `project`:
