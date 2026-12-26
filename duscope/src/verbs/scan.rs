@@ -465,7 +465,9 @@ pub(super) fn write_index(
 /// holds `--exclude`'s patterns and the configuration's, `exclude_files`
 /// and `ignore_files` the files `--exclude-from` and `--ignore-from` named
 /// (absolute, so that a rescan from elsewhere reads them), `caches_extra`
-/// the configuration's cache rules under `--exclude-caches`; and, where an
+/// the configuration's cache rules under `--exclude-caches`, each with its
+/// bytes beside it where they are not UTF-8 (`exclude_files_raw`,
+/// `ignore_files_raw`, `caches_extra_raw`); and, where an
 /// exclude pattern ending in `/` may lie, [`EXCLUDE_DIALECT`]. A save
 /// writes them with what the next rescan checks the scan against
 /// ([`written_options`]).
@@ -544,12 +546,19 @@ pub(super) fn excludes_read_otherwise(options: &ScanOptions, saved: &str) -> boo
 /// [`saved_options`], as the options themselves.
 pub(super) fn scan_options(walk: &WalkArgs, excludes: &[String]) -> ScanOptions {
     let cwd = std::env::current_dir().unwrap_or_default();
-    let absolute = |files: &[PathBuf]| -> Vec<String> {
-        files
-            .iter()
-            .map(|file| cwd.join(file).to_string_lossy().into_owned())
-            .collect()
+    // Each path as UTF-8, and its bytes beside it where they are not, so
+    // that a rescan reads the file the scan read.
+    let absolute = |files: &[PathBuf]| {
+        rescan::paths_text(&files.iter().map(|file| cwd.join(file)).collect::<Vec<_>>())
     };
+    let (exclude_files, exclude_files_raw) = absolute(&walk.exclude_from);
+    let (ignore_files, ignore_files_raw) = absolute(&walk.ignore_from);
+    let (caches_extra, caches_extra_raw) = walk
+        .caches_extra
+        .as_ref()
+        .filter(|_| walk.exclude_caches)
+        .map(|file| rescan::path_text(&cwd.join(file)))
+        .unzip();
     ScanOptions {
         clones: !walk.no_clones,
         one_file_system: walk.one_file_system,
@@ -560,14 +569,13 @@ pub(super) fn scan_options(walk: &WalkArgs, excludes: &[String]) -> ScanOptions 
             .chain(&walk.config_excludes)
             .cloned()
             .collect(),
-        exclude_files: absolute(&walk.exclude_from),
-        ignore_files: absolute(&walk.ignore_from),
+        exclude_files,
+        exclude_files_raw,
+        ignore_files,
+        ignore_files_raw,
         exclude_caches: walk.exclude_caches,
-        caches_extra: walk
-            .caches_extra
-            .as_ref()
-            .filter(|_| walk.exclude_caches)
-            .map(|file| cwd.join(file).to_string_lossy().into_owned()),
+        caches_extra,
+        caches_extra_raw: caches_extra_raw.flatten(),
         skip_containers: walk.skip_containers,
         threads: walk.threads.unwrap_or(0),
         size_kind: size_kind(walk).as_str().to_owned(),

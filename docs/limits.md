@@ -196,9 +196,11 @@ checks:
   cache rules) is not the one the scan read: another device, inode or
   status-change time, which a file moved or copied into its place with an older
   modification time also changes. A saved scan that recorded none of them for
-  such a file is not rescanned from the history. On either platform, the list
-  verbs and `scan --reuse` hold a saved scan to the same check of its files:
-  one whose file changed answers neither, and they scan the tree afresh.
+  such a file is not rescanned from the history, nor is one whose options name
+  two files whose paths differ only in bytes that are not UTF-8, which it
+  records under one text. On either platform, the list verbs and `scan
+  --reuse` hold a saved scan to the same check of its files: one whose file
+  changed answers neither, and they scan the tree afresh.
 - `post_check_failed`: the root, or a volume's mount point below it, is no
   longer the directory the scan read; or, before saving, it reads again 1% of
   the directories it took from the saved scan (at least 1,000, or all of them

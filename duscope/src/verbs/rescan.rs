@@ -291,11 +291,11 @@ fn same_in_a_folder(options: &ScanOptions, root: &Path, folder: &Path) -> bool {
     !duscope_walk::walk_differs_below(root, folder, &walk)
         && options.excludes.iter().all(|p| one_name(p))
         && options
-            .exclude_files
+            .exclude_paths()
             .iter()
-            .chain(&options.ignore_files)
+            .chain(&options.ignore_paths())
             .all(|file| {
-                duscope_walk::read_regular(Path::new(file), scan::OPTION_FILE_CAP, true)
+                duscope_walk::read_regular(file, scan::OPTION_FILE_CAP, true)
                     .is_ok_and(|text| lines_one_name(&text))
             })
 }
@@ -344,7 +344,7 @@ fn how(read_again: Option<u64>, dirs: u64, took: Duration, fallback: Option<Fall
 }
 
 /// The walk's flags for a rescan of `parent`: its saved options, no
-/// configuration's.
+/// configuration's, each file they name by its bytes.
 fn walk_args(parent: &Parent) -> WalkArgs {
     let saved = &parent.options;
     WalkArgs {
@@ -366,8 +366,8 @@ fn walk_args(parent: &Parent) -> WalkArgs {
         // Clones as the scan counted them, by default rather than asked.
         clones: false,
         no_clones: !saved.clones,
-        exclude_from: saved.exclude_files.iter().map(PathBuf::from).collect(),
-        ignore_from: saved.ignore_files.iter().map(PathBuf::from).collect(),
+        exclude_from: saved.exclude_paths(),
+        ignore_from: saved.ignore_paths(),
         exclude_caches: saved.exclude_caches,
         skip_containers: saved.skip_containers,
         provider: None,
@@ -376,7 +376,7 @@ fn walk_args(parent: &Parent) -> WalkArgs {
         // are not the saved scan's.
         config_excludes: Vec::new(),
         classes_extra: None,
-        caches_extra: saved.caches_extra.as_ref().map(PathBuf::from),
+        caches_extra: saved.caches_extra_path(),
     }
 }
 
