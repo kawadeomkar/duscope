@@ -72,53 +72,56 @@ fn mode(path: &Path) -> u32 {
 }
 
 /// P5-CORE-30: a save under a umask that clears the owner's write or
-/// search bit (0277) makes the index directory and `scans` 0700 and the
-/// file 0600 all the same, so the save succeeds, and the next save, under
-/// any umask, too. Before, `scans` was left 0500 and every later save
-/// failed "Permission denied".
+/// search bit (0277), the read bit too (0477), or every bit (0777) makes
+/// the index directory and `scans` 0700 and the file 0600 all the same, so
+/// the save succeeds, and the next save, under any umask, too. Before,
+/// `scans` was left 0500 (or 0200, or 0000) and every later save failed
+/// "Permission denied".
 #[test]
 fn p5_core_30_a_save_under_a_umask_that_clears_owner_bits_leaves_the_index_writable() {
     let env = TestEnv::new();
     let root = tree(&env, "umask");
-    let dir = env.tmp_dir().join("umask-index");
     let bin = env.cmd().get_program().to_owned();
-    let out = env
-        .command("/bin/sh")
-        .arg("-c")
-        .arg("umask 0277 && exec \"$0\" \"$@\"")
-        .arg(&bin)
-        .args([
-            "scan",
-            root.to_str().unwrap(),
-            "--save",
-            "--json",
-            "--index-dir",
-        ])
-        .arg(&dir)
-        .output()
-        .unwrap();
-    let first = saved_id(&out);
-    let file = dir.join("scans").join(format!("{first}.db"));
-    assert_eq!(mode(&dir), 0o700);
-    assert_eq!(mode(&dir.join("scans")), 0o700);
-    assert_eq!(mode(&file), 0o600);
-    let index_dir = dir.to_str().unwrap();
-    let second = saved_id(&run(
-        &env,
-        &[
-            "scan",
-            root.to_str().unwrap(),
-            "--save",
-            "--json",
-            "--index-dir",
-            index_dir,
-        ],
-    ));
-    for id in [&first, &second] {
-        ok(&run(
+    for umask in ["0277", "0477", "0777"] {
+        let dir = env.tmp_dir().join(format!("umask-{umask}"));
+        let out = env
+            .command("/bin/sh")
+            .arg("-c")
+            .arg(format!("umask {umask} && exec \"$0\" \"$@\""))
+            .arg(&bin)
+            .args([
+                "scan",
+                root.to_str().unwrap(),
+                "--save",
+                "--json",
+                "--index-dir",
+            ])
+            .arg(&dir)
+            .output()
+            .unwrap();
+        let first = saved_id(&out);
+        let file = dir.join("scans").join(format!("{first}.db"));
+        assert_eq!(mode(&dir), 0o700, "umask {umask}");
+        assert_eq!(mode(&dir.join("scans")), 0o700, "umask {umask}");
+        assert_eq!(mode(&file), 0o600, "umask {umask}");
+        let index_dir = dir.to_str().unwrap();
+        let second = saved_id(&run(
             &env,
-            &["summary", "--scan", id, "--index-dir", index_dir, "--json"],
+            &[
+                "scan",
+                root.to_str().unwrap(),
+                "--save",
+                "--json",
+                "--index-dir",
+                index_dir,
+            ],
         ));
+        for id in [&first, &second] {
+            ok(&run(
+                &env,
+                &["summary", "--scan", id, "--index-dir", index_dir, "--json"],
+            ));
+        }
     }
 }
 

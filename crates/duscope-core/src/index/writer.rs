@@ -503,15 +503,12 @@ fn unopened(e: &duscope_walk::RemoveError) -> String {
 
 /// Makes the directory `path` and each one missing above it, the owner's
 /// alone (0700) whatever the umask: each made with that mode, which the
-/// umask may narrow, then given it through a descriptor of the directory,
-/// opened as a directory alone and never through a symbolic link, where it
-/// is this user's. A umask that clears the owner's write or search bit
-/// would otherwise leave a directory no later save could write in, whatever
-/// the umask then. A directory there already, or made meanwhile by another
-/// process, is left as it is (DEV-161).
+/// umask may narrow, then given it ([`owner_alone`]). A umask that clears
+/// the owner's read, write or search bit would otherwise leave a directory
+/// no later save could write in, whatever the umask then. A directory there
+/// already, or made meanwhile by another process, is left as it is
+/// (DEV-161).
 pub(crate) fn make_private_dir(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
     let mut missing = Vec::new();
     let mut at = Some(path);
     while let Some(dir) = at.filter(|dir| !dir.as_os_str().is_empty()) {
@@ -526,17 +523,50 @@ pub(crate) fn make_private_dir(path: &Path) -> io::Result<()> {
     }
     for dir in missing.into_iter().rev() {
         match DirBuilder::new().mode(0o700).create(dir) {
-            Ok(()) => {
-                let opened = duscope_walk::open_directory(dir)?;
-                if opened.metadata()?.uid() == duscope_walk::effective_uid() {
-                    opened.set_permissions(fs::Permissions::from_mode(0o700))?;
-                }
-            }
+            Ok(()) => owner_alone(dir)?,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
     }
     Ok(())
+}
+
+/// Gives `dir`, which [`make_private_dir`] has just made, the mode 0700
+/// where it is a directory of this user's (an lstat, never a link): by its
+/// name, never through a symbolic link (`duscope_walk::make_private`),
+/// which needs no permission on the directory, so a umask that clears the
+/// owner's read bit too is undone. Where the C library cannot do that (an
+/// old glibc, Linux without `/proc`), through a descriptor of it opened as
+/// a directory alone without following a link, which such a umask refuses.
+/// What is not a directory by now fails.
+fn owner_alone(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let found = fs::symlink_metadata(dir)?;
+    if !found.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            format!("{} is not a directory", dir.display()),
+        ));
+    }
+    if found.uid() != duscope_walk::effective_uid() {
+        return Ok(());
+    }
+    match duscope_walk::make_private(dir) {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::Unsupported | io::ErrorKind::NotFound
+            ) =>
+        {
+            let opened = duscope_walk::open_directory(dir)?;
+            if opened.metadata()?.uid() == duscope_walk::effective_uid() {
+                opened.set_permissions(fs::Permissions::from_mode(0o700))?;
+            }
+            Ok(())
+        }
+        made => made,
+    }
 }
 
 /// Creates the temporary file `name`, empty, mode 0600 whatever the umask,

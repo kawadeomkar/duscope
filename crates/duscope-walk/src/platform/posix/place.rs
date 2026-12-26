@@ -1,13 +1,53 @@
 //! A file given its name in a directory without replacing what has that
-//! name, and a file synced to the disk: how a saved scan is put in place.
+//! name, a file synced to the disk, and a directory made the owner's
+//! alone: how a saved scan is put in place.
 
-use std::ffi::{CStr, OsStr};
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 
 use super::unlink::CheckedDir;
+
+/// Gives what is at `path` the mode 0700, the owner's alone, never through
+/// a symbolic link at its last component: `fchmodat(2)` with
+/// `AT_SYMLINK_NOFOLLOW`. Unlike a mode set through a descriptor, which
+/// needs the directory opened to read, this needs no permission on the
+/// directory itself, so one made under a umask that clears its owner's read
+/// bit is given its mode too.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::Unsupported`] where the C library cannot set a mode
+/// without following a link (glibc before 2.32; glibc without `/proc`), or
+/// where a symbolic link is at `path` on Linux, nothing changed; musl
+/// without `/proc` says [`io::ErrorKind::NotFound`]; otherwise the system's
+/// error.
+pub(crate) fn make_private(path: &Path) -> io::Result<()> {
+    let name = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    super::retry(|| {
+        // SAFETY: `name` is NUL-terminated and outlives the call; `AT_FDCWD`
+        // resolves a relative path as every path call of the process does.
+        unsafe {
+            libc::fchmodat(
+                libc::AT_FDCWD,
+                name.as_ptr(),
+                libc::S_IRWXU,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        }
+    })
+    .map_err(|e| match e.raw_os_error() {
+        Some(n) if n == libc::EINVAL || n == libc::ENOSYS || not_supported(n) => io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("cannot set a mode without following a link ({e})"),
+        ),
+        _ => e,
+    })
+}
 
 /// Renames `from` to `to`, both names in `dir`, only where nothing is at
 /// `to`: the system's rename that refuses a name taken, `renameat2(2)`'s
@@ -196,7 +236,7 @@ mod tests {
 
     use duscope_testkit::TestEnv;
 
-    use super::{fully_or_plainly, link_no_replace, rename_no_replace, sync_file};
+    use super::{fully_or_plainly, link_no_replace, make_private, rename_no_replace, sync_file};
     use crate::CheckedDir;
 
     /// A directory of the test's own, opened as a save opens `scans`.
@@ -293,5 +333,31 @@ mod tests {
         let file = env.tmp_dir().join("synced");
         fs::write(&file, b"x").unwrap();
         sync_file(&fs::File::open(&file).unwrap()).unwrap();
+    }
+
+    /// P5-CORE-30: a directory with no permission for its owner at all, as
+    /// a umask of 0777 makes one, is given 0700 by its name, which needs no
+    /// permission on it; a symbolic link at the name is never followed, so
+    /// the directory it leads to keeps its mode.
+    #[test]
+    fn p5_core_30_a_directory_its_owner_cannot_read_is_made_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let env = TestEnv::new();
+        let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let dir = env.tmp_dir().join("closed");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+        make_private(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        let target = env.tmp_dir().join("open");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = env.tmp_dir().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        // Linux refuses a link at the name (Unsupported); macOS sets the
+        // link's own mode. Neither touches the directory behind it.
+        let _ = make_private(&link);
+        assert_eq!(mode(&target), 0o755);
     }
 }

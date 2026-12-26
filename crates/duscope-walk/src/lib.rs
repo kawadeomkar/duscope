@@ -1376,6 +1376,23 @@ pub fn link_no_replace(dir: &CheckedDir, from: &OsStr, to: &OsStr) -> io::Result
     platform::link_no_replace(dir, from, to)
 }
 
+/// Gives what is at `path` the mode 0700, the owner's alone, by its name
+/// and never through a symbolic link at its last component (`fchmodat`
+/// with `AT_SYMLINK_NOFOLLOW`): no permission on the directory itself is
+/// needed, so a directory a save made under a umask that clears its
+/// owner's read bit is given its mode too.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::Unsupported`], nothing changed, where the C library
+/// cannot set a mode so (an old glibc, or glibc without `/proc`) or a
+/// symbolic link is at `path` on Linux; [`io::ErrorKind::NotFound`] from
+/// musl without `/proc` as from a path with nothing at it; otherwise the
+/// system's error.
+pub fn make_private(path: &Path) -> io::Result<()> {
+    platform::make_private(path)
+}
+
 /// Syncs `file`'s data to the disk: on macOS to the disk's medium
 /// (`F_FULLFSYNC`), with `fsync` where the filesystem has no such sync, as
 /// `SQLite` falls back (an SMB share, a FUSE filesystem); `fsync` on Linux.

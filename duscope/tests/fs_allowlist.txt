@@ -110,14 +110,12 @@ kill_before_rename: Command::new
   Debug builds only (DUSCOPE_TEST_KILL_BEFORE_RENAME, a test's knob): kill(1),
   found through PATH, given -KILL and this process's own id. No path from a
   person, an agent or the tree reaches it.
-make_private_dir: .metadata(), DirBuilder::new, fs::symlink_metadata
+make_private_dir: DirBuilder::new, fs::symlink_metadata
   The index directory's `scans`, once index.rs scans_dir has refused one that
   is a symbolic link, and for the handle key the index directory (handle.rs
   create): an lstat of it, and of each directory above it until one is
   there; each missing one made with mode 0700 (a mkdir, which never follows
-  a link at the name), opened as a directory without following a link
-  (duscope_walk::open_directory), fstat'd, and given 0700 through that
-  descriptor where it is this user's, whatever the umask. A directory there
+  a link at the name), then given that mode (owner_alone). A directory there
   already is left as it is. Reads no contents; no client path reaches it.
 names: .metadata(), fs::symlink_metadata
   The temporary file's path and the file create_empty made: an lstat of the
@@ -135,6 +133,16 @@ open: Connection::open_with_flags_and_vfs
   link at the file's name or at `scans` is refused, not written through. What
   passes on Linux: SECURITY.md, Index files. The scan id names the file; no
   client path reaches it.
+owner_alone: .metadata(), fs::symlink_metadata
+  Each directory make_private_dir has just made: an lstat, not followed,
+  refusing what is not a directory and leaving one not this user's; then
+  0700 set by its name, never through a link at it
+  (duscope_walk::make_private: fchmodat with AT_SYMLINK_NOFOLLOW, which needs
+  no permission on the directory, so a umask that clears the owner's read
+  bit is undone too), or, where the C library cannot do that, through a
+  descriptor of it opened as a directory without following a link
+  (duscope_walk::open_directory), fstat'd for its owner. Reads no contents;
+  no client path reaches it.
 place: .metadata(), fs::symlink_metadata
   The scan's name, <id>.db, in the canonical `scans` (write_with): the
   temporary file renamed to it through `scans`' descriptor only where nothing

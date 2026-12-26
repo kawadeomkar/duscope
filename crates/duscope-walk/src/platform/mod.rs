@@ -30,7 +30,7 @@ pub(crate) use posix::DirFd;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use posix::ident_of_path;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use posix::place::{link_no_replace, rename_no_replace, sync_file};
+pub(crate) use posix::place::{link_no_replace, make_private, rename_no_replace, sync_file};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use posix::signal::InterruptWatch;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -938,6 +938,12 @@ pub(crate) fn link_no_replace(
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn sync_file(file: &std::fs::File) -> std::io::Result<()> {
     file.sync_all()
+}
+
+/// Sets a mode without following a link: there are no modes here.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn make_private(_path: &std::path::Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 /// Removes a directory: there is no directory to remove it from here.
