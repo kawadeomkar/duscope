@@ -13,10 +13,11 @@ use duscope_testkit::TestEnv;
 use duscope_walk::MemProvider;
 
 use super::flat::{self, Flat};
-use super::{Paths, qdirstat};
+use super::{Paths, gpscan, ncdu, qdirstat};
 use crate::CoreError;
 use crate::index::Index;
 use crate::index::reader::tests::small_index;
+use crate::query::TreeView;
 
 /// The root of [`chain`]'s scan.
 const ROOT: &str = "/t";
@@ -449,4 +450,124 @@ fn p5_sec_18_a_scan_of_the_root_exports_one_slash_after_it() {
             vec!["/", "/ab%FF", "/c"],
         )
     );
+}
+
+/// A saved scan under `dir` whose `files` rows take many pages: twelve
+/// directories of sixty files, each with a long name.
+fn many_pages(dir: &Path) -> PathBuf {
+    let mut tree = MemProvider::new(ROOT);
+    for d in 0..12 {
+        tree.dir(format!("d{d:02}"));
+        for f in 0..60 {
+            tree.file(
+                format!("d{d:02}/a-file-with-a-long-name-{f:04}.bin"),
+                100 + f,
+            );
+        }
+    }
+    small_index(dir, &tree, "abcdef012345", 1)
+}
+
+/// `index` from its root in `format`, any of the five, through the writers
+/// the binary calls: what it wrote, or its error.
+fn written_or(index: &Index, format: &str) -> Result<Vec<u8>, CoreError> {
+    let mut out = Vec::new();
+    match format {
+        "ncdu" => {
+            let opts = ncdu::NcduOpts {
+                progver: "0.0.0",
+                timestamp: 0,
+            };
+            ncdu::write(index, 0, &opts, &mut out)
+        }
+        "gpscan" => {
+            let opts = gpscan::GpscanOpts {
+                apparent: false,
+                volume_path: b"/".to_vec(),
+                volume_size: 0,
+                free_space: 0,
+                scan_time_ns: 0,
+                app_version: "0.0.0",
+            };
+            gpscan::write(index, 0, &opts, &mut out)
+        }
+        "qdirstat" => qdirstat::write(index, 0, "0.0.0", &mut out),
+        "csv" => flat::write(index, 0, Flat::Csv, &mut out),
+        _ => flat::write(index, 0, Flat::Ndjson, &mut out),
+    }
+    .map(|()| out)
+}
+
+/// The root's `last_id` short of the scan's last id, at the end of a
+/// directory's subtree, would have an export of the root read the rows up
+/// to it and stop, every row after it left out: it fails instead, in
+/// every format.
+#[test]
+fn p5_cli_14_an_export_of_the_root_reads_to_the_scans_last_id() {
+    let env = TestEnv::new();
+    let file = many_pages(&env.tmp_dir().join("saved"));
+    let db = rusqlite::Connection::open(&file).unwrap();
+    db.execute(
+        "UPDATE dirs SET last_id = (SELECT last_id FROM dirs WHERE name = x'643035') WHERE id = 0",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    let index = Index::open(&file).unwrap();
+    for format in ["ncdu", "gpscan", "qdirstat", "csv", "ndjson"] {
+        let Err(CoreError::IndexCorrupt { message, .. }) = written_or(&index, format) else {
+            panic!("{format}: no IndexCorrupt");
+        };
+        assert!(message.contains("last_id"), "{format}: {message}");
+    }
+}
+
+/// Damage anywhere in a saved scan, up to a page and a half of 0xa5: its
+/// NDJSON export either writes every entry of the scan, or fails
+/// `IndexCorrupt`, never Ok with fewer. (A row whose values the damage
+/// changed and that still reads is written as it reads: the file holds no
+/// checksum.) A file that fails to open fails every verb before it writes.
+#[test]
+fn p5_cli_14_an_export_of_a_damaged_scan_writes_every_row_or_fails() {
+    use proptest::prelude::*;
+    use proptest::test_runner::{RngSeed, TestRunner};
+
+    let env = TestEnv::new();
+    let file = many_pages(&env.tmp_dir().join("saved"));
+    let bytes = std::fs::read(&file).unwrap();
+    let rows = usize::try_from(Index::open(&file).unwrap().len()).unwrap();
+    let copy = env.tmp_dir().join("damaged.db");
+    let config = ProptestConfig {
+        failure_persistence: None,
+        rng_seed: RngSeed::Fixed(0x5c1_1400),
+        ..ProptestConfig::with_cases(128)
+    };
+    TestRunner::new(config)
+        .run(&(0..bytes.len(), 1usize..6144), |(start, len)| {
+            let stop = (start + len).min(bytes.len());
+            let mut damaged = bytes.clone();
+            damaged[start..stop].fill(0xa5);
+            std::fs::write(&copy, &damaged).unwrap();
+            let Ok(index) = Index::open(&copy) else {
+                return Ok(());
+            };
+            match written_or(&index, "ndjson") {
+                Ok(out) => prop_assert_eq!(
+                    String::from_utf8_lossy(&out).lines().count(),
+                    rows,
+                    "damage at {}..{}",
+                    start,
+                    stop
+                ),
+                Err(e) => prop_assert!(
+                    matches!(e, CoreError::IndexCorrupt { .. }),
+                    "damage at {}..{}: {}",
+                    start,
+                    stop,
+                    e
+                ),
+            }
+            Ok(())
+        })
+        .unwrap();
 }
