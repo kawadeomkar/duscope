@@ -10,7 +10,7 @@ use duscope_walk::{Attrs, MemProvider, WalkOptions, walk, walk_with};
 use proptest::prelude::*;
 use rusqlite::Connection;
 
-use super::{CachesQuery, Entries, caches, looked_for, projects, rule_markers};
+use super::{CachesQuery, Entries, caches, joined_cmp, looked_for, projects, rule_markers};
 use crate::arena::Arena;
 use crate::index::{Index, IndexWriter, ScanId, ScanMeta, index_path};
 use crate::query::tests::{
@@ -1835,5 +1835,36 @@ fn p5_sec_19_cache_ties_hold_the_directories_above_them_without_a_copy_each() {
                 "{shape} --limit {limit}: wrote {wrote} ids, more than {bound}"
             );
         }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    /// P5-SEC-19: two caches' paths held below their project's path, each
+    /// as a count of its first bytes and the rest, are ordered as the paths
+    /// spelled whole, whatever count each holds (all of them, none, some,
+    /// or more than it has, which holds none) and whatever the rests hold.
+    #[test]
+    fn p5_sec_19_caches_below_a_project_order_as_their_whole_paths(
+        above in proptest::collection::vec(prop_oneof![Just(b'/'), Just(b'.'), Just(b'a'), Just(b'b')], 0..12),
+        held in proptest::collection::vec((0usize..16, proptest::collection::vec(prop_oneof![Just(b'/'), Just(b'.'), Just(b'a'), Just(b'b')], 0..6)), 2),
+    ) {
+        let below = |&(shared, ref rest): &(usize, Vec<u8>)| {
+            let shared = match shared % 4 {
+                0 => 0,
+                1 | 2 => above.len(),
+                _ => shared,
+            };
+            (shared, rest.clone())
+        };
+        let (a, b) = (below(&held[0]), below(&held[1]));
+        let whole = |(shared, rest): &(usize, Vec<u8>)| {
+            let mut path = above.get(..*shared).unwrap_or_default().to_vec();
+            path.extend_from_slice(rest);
+            path
+        };
+        prop_assert_eq!(joined_cmp(&above, &a, &b), whole(&a).cmp(&whole(&b)));
+        prop_assert_eq!(joined_cmp(&above, &b, &a), whole(&b).cmp(&whole(&a)));
     }
 }

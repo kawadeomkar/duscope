@@ -556,7 +556,7 @@ pub fn project_rows(view: &(impl TreeView + ?Sized), q: &CachesQuery<'_>) -> Pro
         let above = path.as_deref().unwrap_or_default();
         caches.sort_runs_by(|a, b| {
             let paths = match (&a.2.1, &b.2.1) {
-                (Some(x), Some(y)) => joined(above, x).cmp(joined(above, y)),
+                (Some(x), Some(y)) => joined_cmp(above, x, y),
                 (x, y) => x.is_some().cmp(&y.is_some()),
             };
             paths.then(a.1.cmp(&b.1))
@@ -639,14 +639,22 @@ fn spell_projects(view: &(impl TreeView + ?Sized), listing: &mut ProjectListing)
     }
 }
 
-/// The bytes of a cache's path, held as the first `shared` bytes of its
-/// project's path `above` and the `rest`: two compare as these do.
-fn joined<'a>(
-    above: &'a [u8],
-    (shared, rest): &'a (usize, Vec<u8>),
-) -> impl Iterator<Item = u8> + 'a {
-    let head = above.get(..*shared).unwrap_or_default();
-    head.iter().chain(rest.iter()).copied()
+/// Orders two caches' paths, each held as the first `shared` bytes of its
+/// project's path `above` and the `rest`, as the paths themselves are
+/// ordered, comparing none of the bytes of `above` both hold: all of them
+/// for two caches of one project, whose rests are compared alone.
+fn joined_cmp(above: &[u8], a: &(usize, Vec<u8>), b: &(usize, Vec<u8>)) -> Ordering {
+    let head = |(shared, _): &(usize, Vec<u8>)| above.get(..*shared).unwrap_or_default();
+    let (a_head, b_head) = (head(a), head(b));
+    if a_head.len() == b_head.len() {
+        return a.1.cmp(&b.1);
+    }
+    let both = a_head.len().min(b_head.len());
+    let unshared = |head: &'_ [u8], rest: &'_ [u8]| {
+        let head = head.get(both..).unwrap_or_default();
+        head.iter().chain(rest).copied().collect::<Vec<u8>>()
+    };
+    unshared(a_head, &a.1).cmp(&unshared(b_head, &b.1))
 }
 
 /// A cache's `path` as a row holds it below its project's path `project`:
