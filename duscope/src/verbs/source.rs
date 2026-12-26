@@ -134,14 +134,20 @@ pub fn source(
         }
     }
     if index_args.no_scan {
-        // `latest` takes only a scan with this command's scan options; one
+        // `latest` takes only a scan with this command's scan options, and
+        // the files of patterns they name unchanged since it read them; one
         // `--scan` names is read whatever they were.
         let shown = path.as_deref().unwrap_or(&cwd).display().to_string();
+        let files = if scan::scan_options(walk, &[]).files().next().is_some() {
+            " and unchanged files of patterns"
+        } else {
+            ""
+        };
         let (message, hint) = match selector {
             ScanSelector::Latest => (
                 format!(
                     "no saved scan holds {shown} that was taken with this command's scan \
-                     options, and --no-scan forbids scanning it{}",
+                     options{files}, and --no-scan forbids scanning it{}",
                     older_skipped(index_dir)
                 ),
                 format!(

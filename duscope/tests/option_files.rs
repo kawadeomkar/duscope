@@ -188,6 +188,17 @@ fn p5_cli_10_a_list_verb_scans_afresh_once_a_file_of_patterns_changed() {
         // modification time put back: another tree, which a scan run now
         // answers for.
         edit_keeping_size_and_times(&list, "keep/\n");
+        // `--no-scan` takes none, and says why.
+        let args = with_list(&["top", "--no-scan"]);
+        let args: Vec<&OsStr> = args.iter().map(std::ffi::OsString::as_os_str).collect();
+        let refused = run_at(&env, 0, &args);
+        assert_eq!(refused.status.code(), Some(3), "{flag}");
+        let refused: Value = serde_json::from_slice(&refused.stdout).unwrap();
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("this command's scan options and unchanged files of patterns"),
+            "{flag}: {message}"
+        );
         let top = run(&["top"]);
         let second = id(&top);
         assert_ne!(second, first, "{flag}: {top}");
