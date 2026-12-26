@@ -973,4 +973,29 @@ mod tests {
         });
         thread.unwrap().join().unwrap();
     }
+
+    /// P5-SEC-19: a chain handed out at each level of a descent of 1,000
+    /// levels holds its ids in runs of 32, not in a run a level: a hold
+    /// copies the run it parts from with the ids it climbed while the two
+    /// hold no more than 32 ids together, so the runs a chain reads and
+    /// frees, and the steps to reach a level, stay few.
+    #[test]
+    fn p5_sec_19_a_descent_of_one_level_a_hold_keeps_its_ids_in_runs_of_32() {
+        const LEVELS: usize = 1_000;
+        let mut cursor = Cursor::default();
+        let mut chain = Chain::default();
+        for id in 0..LEVELS {
+            cursor.push(u32::try_from(id).unwrap(), u32::MAX);
+            chain = cursor.hold();
+        }
+        let runs = chain.last.as_ref().map_or(0, |run| run.depth + 1);
+        assert_eq!(chain.len, LEVELS);
+        for level in [0, 31, 32, 33, 500, 999] {
+            assert_eq!(chain.at(level), u32::try_from(level).ok());
+        }
+        assert!(
+            runs <= LEVELS.div_ceil(super::RUN),
+            "{runs} runs for {LEVELS} levels"
+        );
+    }
 }
