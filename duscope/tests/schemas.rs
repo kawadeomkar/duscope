@@ -377,9 +377,12 @@ fn golden_verb(name: &str) -> Option<String> {
 
 /// A golden envelope as JSON, with what the golden masked put back as
 /// values of their types: an unquoted placeholder (`"uid":<id>`) as 0, a
-/// masked `volumes` array as empty.
+/// masked `volumes` array as empty, and the git facts of the repository
+/// that holds the fixture tree (explain's) as none.
 fn unmask(text: &str) -> Value {
-    let mut text = text.replace("\"volumes\":[\"<volumes>\"]", "\"volumes\":[]");
+    let mut text = text
+        .replace("\"volumes\":[\"<volumes>\"]", "\"volumes\":[]")
+        .replace("\"git\":\"<enclosing repository>\"", "\"git\":null");
     while let Some(at) = text.find(":<") {
         let end = text[at..].find('>').map_or(text.len(), |n| at + n + 1);
         text.replace_range(at + 1..end, "0");
