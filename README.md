@@ -227,7 +227,9 @@ around it as `\x` and its code point (`\x61c`, `\x200b` to `\x200f`,
 `\x2028` to `\x202e`, `\x2060`, `\x2066` to `\x2069`, `\xfeff`), a
 backslash as `\\`, and a byte that is not UTF-8 as U+FFFD; a list or an
 object is written as its JSON. Read `\\` as a backslash and `\x` with
-its digits as that character, and a field is the text `--json` gives;
+the hex digits after it as that character: two digits, or three when they
+start with `61` and four when they start with `20` or `fe`, as no control
+character's two do. A field read so is the text `--json` gives;
 the exact bytes of a name that is not UTF-8 are in `--json` alone, as
 `name_raw` and `path_raw`.
 

@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use duscope_core::envelope::{ObjectEnvelope, ObjectQuery, SCHEMA_VERSION, SchemaInfo, Tool};
+use duscope_core::envelope::{ObjectEnvelope, ObjectQuery, SCHEMA_VERSION, SchemaInfo, Tool, json};
 use duscope_core::index::{INDEX_VERSION, Index, SCHEMA, layout};
 use duscope_core::query::{ScanQuery, ScanSelector, SizeKind, clock};
 
@@ -229,7 +229,8 @@ const PLAIN: [&str; 6] = [
     "row_count",
 ];
 
-/// `--plain`'s records: a column of a table each, with the table's rows.
+/// `--plain`'s records: a column of a table each, with the table's rows;
+/// `platforms` as its JSON, as every list in a `--plain` field.
 fn plain(schema: &SchemaInfo) -> impl Iterator<Item = Vec<Cow<'_, [u8]>>> {
     schema.tables.iter().flat_map(|table| {
         let rows = table.row_count.map(|n| n.to_string()).unwrap_or_default();
@@ -239,7 +240,11 @@ fn plain(schema: &SchemaInfo) -> impl Iterator<Item = Vec<Cow<'_, [u8]>>> {
                 Cow::Borrowed(column.name.as_bytes()),
                 Cow::Borrowed(column.r#type.as_bytes()),
                 Cow::Owned(column.nullable.to_string().into_bytes()),
-                Cow::Owned(column.platforms.join(",").into_bytes()),
+                Cow::Owned(
+                    json::to_string(&column.platforms)
+                        .unwrap_or_default()
+                        .into_bytes(),
+                ),
                 Cow::Owned(rows.clone().into_bytes()),
             ]
         })

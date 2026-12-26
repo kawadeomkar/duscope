@@ -485,47 +485,42 @@ fn p5_cli_08_every_ndjson_line_carries_its_type() {
 fn p5_cli_08_diffs_stream_names_both_scans_and_carries_the_totals() {
     let env = TestEnv::new();
     let (_, old, new, _) = saved_twice(&env);
-    let json = ok(
-        run(
-            &env,
-            &[
-                os("diff"),
-                os(&old),
-                os(&new),
-                os("--min-delta"),
-                os("1"),
-                os("--json"),
-            ],
-        ),
-        "diff --json",
-    );
-    let json: Value = serde_json::from_slice(&json).unwrap();
-    let totals = json["diff"].as_object().unwrap();
-    assert_ne!(totals["added_bytes"], 0, "{json}");
-    for extra in [&[][..], &["--fields", "change,path"], &["--detail"]] {
-        let mut args = vec![os("diff"), os(&old), os(&new), os("--min-delta"), os("1")];
-        args.extend(extra.iter().map(|a| os(a)));
-        args.extend([os("--format"), os("ndjson")]);
-        let out = ok(run(&env, &args), "diff --format ndjson");
-        let lines = check_stream(&out, Shape::List, "diff --format ndjson");
-        let (first, last) = (&lines[0], &lines[lines.len() - 1]);
-        // The first line names both scans, as --json's diff block does; the
-        // new one is the scan the line describes.
-        assert_eq!(first["old_scan"], totals["old_scan"], "{first}");
-        assert_eq!(first["new_scan"], totals["new_scan"], "{first}");
-        assert_eq!(first["scan"]["id"], totals["new_scan"], "{first}");
-        // The last carries the byte totals and the three counts.
-        for key in [
-            "added_bytes",
-            "removed_bytes",
-            "net_bytes",
-            "added_count",
-            "removed_count",
-            "changed_count",
-        ] {
-            assert_eq!(last[key], totals[key], "{key}: {last}");
+    // Every change; then one that leaves the grown file (by about 70 KB) out
+    // of the rows, which the totals still count.
+    for (delta, rows) in [("1", 3), ("100000", 2)] {
+        let base = [os("diff"), os(&old), os(&new), os("--min-delta"), os(delta)];
+        let mut args = base.to_vec();
+        args.push(os("--json"));
+        let json: Value = serde_json::from_slice(&ok(run(&env, &args), "diff --json")).unwrap();
+        let totals = json["diff"].as_object().unwrap();
+        assert_eq!(totals["changed_count"], 1, "{json}");
+        for extra in [&[][..], &["--fields", "change,path"], &["--detail"]] {
+            let mut args = base.to_vec();
+            args.extend(extra.iter().map(|a| os(a)));
+            args.extend([os("--format"), os("ndjson")]);
+            let out = ok(run(&env, &args), "diff --format ndjson");
+            let what = format!("diff --min-delta {delta} {extra:?} --format ndjson");
+            let lines = check_stream(&out, Shape::List, &what);
+            let (first, last) = (&lines[0], &lines[lines.len() - 1]);
+            assert_eq!(lines.len() - 2, rows, "{what}");
+            // The first line names both scans, as --json's diff block does;
+            // the new one is the scan the line describes.
+            assert_eq!(first["old_scan"], totals["old_scan"], "{first}");
+            assert_eq!(first["new_scan"], totals["new_scan"], "{first}");
+            assert_eq!(first["scan"]["id"], totals["new_scan"], "{first}");
+            // The last carries the byte totals and the three counts.
+            for key in [
+                "added_bytes",
+                "removed_bytes",
+                "net_bytes",
+                "added_count",
+                "removed_count",
+                "changed_count",
+            ] {
+                assert_eq!(last[key], totals[key], "{key}: {last}");
+            }
+            assert_eq!(last["returned_count"], rows);
         }
-        assert_eq!(last["returned_count"], lines.len() - 2);
     }
     // No other verb's lines carry them.
     let out = ok(
