@@ -2320,6 +2320,7 @@ pub(super) mod tests {
             )]
             .into_iter()
             .collect(),
+            option_file_sha256: std::collections::BTreeMap::new(),
         };
         let mut scanned = scanned(true);
         scanned.baseline = baseline.clone();
