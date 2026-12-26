@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "duscope-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "duscope-walk",
  "flate2",
@@ -183,9 +183,10 @@ dependencies = [
 
 [[package]]
 name = "duscope-mcp"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "duscope-core",
+ "duscope-walk",
  "log",
  "serde",
  "serde_json",
@@ -193,7 +194,7 @@ dependencies = [
 
 [[package]]
 name = "duscope-treemap"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "duscope-core",
  "flate2",
@@ -205,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "duscope-walk"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "bitflags",
  "crossbeam-deque",
@@ -216,6 +217,7 @@ dependencies = [
  "log",
  "objc2",
  "objc2-foundation",
+ "regex",
  "thiserror",
 ]
 
