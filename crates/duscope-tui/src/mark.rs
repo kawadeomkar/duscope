@@ -8,14 +8,16 @@
 //! folder that leads elsewhere now fails the plan, so it never holds an
 //! entry but the one marked), printed as `clean` prints it: the same
 //! table, the same line under it and the same question, asked once. Only
-//! `yes` typed in full (and `⏎`) moves anything, through [`clean_execute`],
-//! to the Trash and nowhere else; any other answer closes the pane and
-//! moves nothing. `yes` is to the plan shown, which may have waited for it a
-//! long time: the plan is made again beside the viewer first
-//! ([`clean_recheck_until`]), and what the marks free now held to what the
-//! pane showed, within 1%. Past it nothing moves and the pane says what
-//! changed; a mark gone or replaced since is not moved, and the others go. A plan with a refused item moves nothing, as `clean`
-//! without `--skip-refused` does, and a plan that cannot be made says why.
+//! `yes` typed in full (and `⏎`) moves anything, through
+//! [`clean_execute`](duscope_core::clean::clean_execute), to the Trash and
+//! nowhere else; any other answer closes the pane and moves nothing. `yes`
+//! is to the plan shown, which may have waited for it a long time: the plan
+//! is made again beside the viewer first ([`clean_recheck_until`]), and
+//! what the marks free now held to what the pane showed, within 1%. Past it
+//! nothing moves and the pane says what changed; a mark gone or replaced
+//! since is not moved, and the others go. A plan with a refused item moves
+//! nothing, as `clean` without `--skip-refused` does, and a plan that
+//! cannot be made says why.
 //! A plan that measured items from the tree, since they changed after the
 //! saved scan, says so under its line, as `clean` warns of it
 //! (`changed_since_scan`): the map shows the scan's sizes, the pane what is
@@ -57,8 +59,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use duscope_core::CoreError;
 use duscope_core::clean::{
-    CleanItem, CleanOutcome, Drift, Method, Plan, clean_execute, clean_plan_until,
-    clean_recheck_until, plan_acts,
+    CleanItem, CleanOutcome, Drift, Method, Plan, clean_plan_until, clean_recheck_until, plan_acts,
 };
 use duscope_core::envelope::{CleanPlan, PlanItem};
 use duscope_core::index::Index;
@@ -605,6 +606,25 @@ fn refused_count(plan: &CleanPlan) -> usize {
         .count()
 }
 
+/// Moves what `plan` holds to the Trash, as `yes` asked
+/// ([`clean_execute`](duscope_core::clean::clean_execute)).
+#[cfg(not(test))]
+fn trash(plan: &mut Plan) -> CleanOutcome {
+    duscope_core::clean::clean_execute(plan)
+}
+
+/// In this crate's tests, nothing moves: they run in the caller's own
+/// environment, which `TestEnv` never changes, so the Trash would be the
+/// real one. A test that reaches the move fails here instead; the moves
+/// are tested through the binary, in `duscope/tests/pty`.
+#[cfg(test)]
+fn trash(plan: &mut Plan) -> CleanOutcome {
+    panic!(
+        "a test of the viewer reached the move of {} items, which would go to the real Trash",
+        plan.plan.items.len()
+    )
+}
+
 /// The line `clean` prints once it has moved them.
 fn moved_line(outcome: &CleanOutcome, size: &SizeText<'_>) -> String {
     let mut line = format!(
@@ -964,7 +984,7 @@ impl Pane {
                 if let Some(drift) = shown.drift(&now, None) {
                     State::Drifted(now, drift)
                 } else {
-                    let outcome = clean_execute(&mut now);
+                    let outcome = trash(&mut now);
                     self.unreported = true;
                     State::Acted(now, outcome)
                 }

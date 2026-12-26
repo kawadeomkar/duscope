@@ -5,9 +5,12 @@
 //! has become a link leads, the question asked once, a paste that is not
 //! keys. P5-CORE-04: what the pane says of an item that changed since the
 //! scan, and the pane measuring beside the viewer, each plan run here when
-//! the test says. Nothing here moves a file:
-//! `clean_execute` only runs through the binary, in `duscope/tests/pty`,
-//! where the test environment guards the real Trash.
+//! the test says. Nothing here moves a file. The plan made again after
+//! `yes` moves what it holds as it lands ([`Pane::land`]), but in these
+//! tests that move fails the test instead (`mark::trash`): a test process
+//! keeps the caller's own environment, and with it the real Trash. Moves
+//! are tested through the binary, in `duscope/tests/pty`, where the test
+//! environment keeps the Trash to the test's own.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
@@ -2228,4 +2231,20 @@ fn p5_core_19_a_plan_made_again_given_up_on_after_its_read_failed_keeps_that_rea
         matches!(failed, Some(CoreError::IndexCorrupt { .. })),
         "{failed:?}"
     );
+}
+
+#[test]
+#[should_panic(expected = "a test of the viewer reached the move of 0 items")]
+fn p5_core_19_a_test_that_reaches_the_move_fails_there() {
+    let env = TestEnv::new();
+    let (_root, index) = on_disk(&env);
+    let mut marks = Marks::default();
+    marks.toggle(&index, id_of(&index, "big.bin"));
+    let mut pane = planned_pane(&marks, &index);
+    let State::Planned(plan) = &mut pane.state else {
+        panic!("no plan");
+    };
+    // No item left, so nothing could move even past the guard.
+    plan.plan.items.clear();
+    let _ = super::trash(plan);
 }
