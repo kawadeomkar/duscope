@@ -384,20 +384,28 @@ fn p5_pkg_01_the_suites_take_the_newest_releases_with_both_debs() {
 }
 
 /// The key check of docs/apt.md's commands: as root, the one primary key of
-/// the keyring must have the fingerprint FPR, or the keyring is removed and
-/// the command fails.
+/// the keyring, public or secret, must have the fingerprint FPR; the keyring
+/// is then replaced by that key as gpg exports it from a keyring of its own.
+/// Otherwise, or should any step fail, the keyring is removed and the command
+/// fails.
 fn key_check(fingerprint: &str) -> String {
     format!(
-        "sudo sh -c 'test \"$(gpg --show-keys --with-colons {KEYRING} | sed -n \"/^pub:/{{n;p;}}\")\" = \
-         \"fpr:::::::::{fingerprint}:\" || {{ rm {KEYRING}; echo \"{KEYRING} is not the duscope apt key: removed it\" >&2; exit 1; }}'"
+        "sudo sh -c 'fpr={fingerprint} k={KEYRING}; g=$(mktemp -d) && \
+         test \"$(gpg --homedir \"$g\" --batch --quiet --show-keys --with-colons \"$k\" | grep -A1 -E \"^(pub|sec):\" | grep \"^fpr:\")\" = \"fpr:::::::::$fpr:\" && \
+         gpg --homedir \"$g\" --batch --quiet --import \"$k\" && \
+         gpg --homedir \"$g\" --batch --export \"$fpr\" > \"$g/key\" && test -s \"$g/key\" && \
+         install -m 0644 \"$g/key\" \"$k\"; r=$?; \
+         test -z \"$g\" || {{ gpgconf --homedir \"$g\" --kill all; rm -rf \"$g\"; }}; \
+         test \"$r\" = 0 || {{ rm -f \"$k\"; echo \"$k is not the duscope apt key: removed it\" >&2; exit 1; }}'"
     )
 }
 
 /// P5-REL-02: docs/apt.md's install commands check the key they fetched
 /// before the sources file makes apt trust it: one key, with the fingerprint
-/// the page records (its placeholder until the key ceremony), or the key is
-/// removed and the commands stop. The commands for a changed key check it the
-/// same way, and `gpg` is installed first.
+/// the page records (its placeholder until the key ceremony), installed as gpg
+/// exports it, or the key is removed and the commands stop. The sources file
+/// comes next, written by the commands, never fetched. The commands for a
+/// changed key check it the same way, and `gpg` is installed first.
 #[test]
 fn p5_rel_02_the_install_commands_check_the_key_before_the_sources_file() {
     let recorded = doc_value("fingerprint");
@@ -415,18 +423,19 @@ fn p5_rel_02_the_install_commands_check_the_key_before_the_sources_file() {
             .unwrap_or_else(|| panic!("the install commands lack `{wanted}`: {commands:#?}"))
     };
     let key = position(&format!("sudo curl -fsSLo {KEYRING} {APT_URL}/duscope.gpg"));
-    let sources = position(&format!(
-        "sudo curl -fsSLo /etc/apt/sources.list.d/duscope.sources {APT_URL}/duscope.sources"
-    ));
+    let sources = position("sudo tee /etc/apt/sources.list.d/duscope.sources > /dev/null <<'EOF'");
     assert_eq!(position(&check), key + 1, "{commands:#?}");
-    assert!(key + 1 < sources);
+    assert_eq!(sources, key + 2, "{commands:#?}");
     assert!(position("sudo apt-get install -y ca-certificates curl gpg") < key);
     assert_eq!(
+        commands.iter().filter(|line| line.contains("fpr=")).count(),
+        1
+    );
+    assert!(
         commands
             .iter()
-            .filter(|line| line.contains("fpr:::"))
-            .count(),
-        1
+            .all(|line| !line.contains(&format!("{APT_URL}/duscope.sources"))),
+        "{commands:#?}"
     );
     // After a rotation: fetch, check, update.
     let doc = read(DOC);
@@ -444,20 +453,19 @@ fn p5_rel_02_the_install_commands_check_the_key_before_the_sources_file() {
             "sudo apt-get update"
         ]
     );
-    assert_eq!(
-        doc.matches("fpr:::").count(),
-        2,
-        "two key checks on the page"
-    );
+    assert_eq!(doc.matches("fpr=").count(), 2, "two key checks on the page");
 }
 
 /// P5-REL-02: `scripts/apt-repo.sh self-test`, offline and without root:
 /// docs/apt.md's install commands, from the key's download to the sources
-/// file's, against files on this machine, pass the key they expect, and stop
-/// at another key and at a file of two keys, leaving neither the key nor the
-/// sources file; and `check-key` refuses the page when its key checks expect
-/// another fingerprint than the one it records. Linux's alone (apt is Linux's),
-/// with gpg, which every Linux CI runner has.
+/// file's writing, against files on this machine, pass the key they expect,
+/// armored too, installing it as gpg exports it and writing apt/duscope.sources
+/// where the site serves a sources file that trusts the repository with no
+/// key. They stop at another key, at a file of two keys and at the key beside
+/// another key's secret, leaving neither the key nor the sources file. And
+/// `check-key` refuses the page when its key checks expect another fingerprint
+/// than the one it records. Linux's alone (apt is Linux's), with gpg, which
+/// every Linux CI runner has.
 #[test]
 fn p5_rel_02_the_install_commands_stop_on_a_key_of_another_fingerprint() {
     if std::env::consts::OS != "linux" {
@@ -479,6 +487,8 @@ fn p5_rel_02_the_install_commands_stop_on_a_key_of_another_fingerprint() {
         "self-test: the install commands, the key docs/apt.md records: passes",
         "self-test: the install commands, another key: refused: /etc/apt/keyrings/duscope.gpg is not the duscope apt key: removed it",
         "self-test: the install commands, two keys: refused: /etc/apt/keyrings/duscope.gpg is not the duscope apt key: removed it",
+        "self-test: the install commands, another key's secret beside it: refused: /etc/apt/keyrings/duscope.gpg is not the duscope apt key: removed it",
+        "self-test: the install commands, the key armored: passes",
     ] {
         assert!(
             stdout.lines().any(|l| l == line),

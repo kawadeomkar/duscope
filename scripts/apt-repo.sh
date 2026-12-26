@@ -55,9 +55,9 @@ APT_URL=https://kawadeomkar.github.io/duscope/apt
 EXPIRY_DAYS=60
 # A release tag, as release.yml's verify-tag accepts it.
 TAG_RE='^v([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$'
-# The line the install commands' key check expects gpg to print after the one
-# primary key's `pub` line (sed's basic regular expression).
-FPR_RE='fpr:::::::::[^:]*:'
+# Where the install commands' key check names the fingerprint it expects of the
+# one primary key, and exports (sed's basic regular expression).
+FPR_RE='fpr=[0-9A-Za-z]*'
 # What the key check says when it refuses a key, after removing it.
 REFUSED='/etc/apt/keyrings/duscope.gpg is not the duscope apt key: removed it'
 APT_KEYRING=${APT_KEYRING:-$root/apt/duscope.gpg}
@@ -200,7 +200,7 @@ cmd_check_key() {
     fail "${doc#"$root"/} records no fingerprint (\"$(doc_value "$doc" fingerprint)\"): the key ceremony (P5-SEC-02) writes the primary key's there"
   # Each key check of the page, the install commands' among them, expects it.
   checks=$(grep -o "$FPR_RE" "$doc" | sort -u)
-  if [[ $checks != "fpr:::::::::$recorded:" ]] || ! grep -qF "fpr:::::::::$recorded:" <<<"$(install_commands "$doc")"; then
+  if [[ $checks != "fpr=$recorded" ]] || ! grep -qF "fpr=$recorded " <<<"$(install_commands "$doc")"; then
     fail "the install commands of ${doc#"$root"/} check for another fingerprint (${checks//$'\n'/, }) than the one it records, $recorded"
   fi
   actual=$(primary_fingerprint "$keyring")
@@ -361,18 +361,25 @@ install_commands() {
   commands=$(awk '/<!-- apt-install:begin -->/ { on = 1; next } /<!-- apt-install:end -->/ { on = 0 } on' "$1" | sed '/^```/d')
   [[ -n $commands ]] || fail "$1 has no install commands between <!-- apt-install:begin --> and <!-- apt-install:end -->"
   [[ $(grep -c "$FPR_RE" <<<"$commands") -eq 1 ]] ||
-    fail "the install commands of $1 do not check the key's fingerprint once (fpr:::::::::<fingerprint>:)"
+    fail "the install commands of $1 do not check the key's fingerprint once (fpr=<fingerprint>)"
   printf '%s\n' "$commands"
 }
 
-# docs/apt.md's install commands from the key's download to the sources file's,
-# as a shell runs them, but without root, apt or a network: sudo dropped, the
-# apt-get lines left out, /etc/apt/ under ETC, the files fetched from the
-# directory SITE (file://), and the key check expecting FINGERPRINT.
+# docs/apt.md's install commands from the key's download to the sources file's
+# writing, as a shell runs them, but without root, apt or a network: sudo
+# dropped, the apt-get lines left out, /etc/apt/ under ETC, the key fetched from
+# the directory SITE (file://), which the sources file names too, and the key
+# check expecting FINGERPRINT.
 offline_commands() {
   local doc=$1 site=$2 etc=$3 fingerprint=$4
   install_commands "$doc" | grep -v '^sudo apt-get ' |
-    sed -e 's/^sudo //' -e "s|$APT_URL|file://$site|g" -e "s|/etc/apt/|$etc/|g" -e "s/$FPR_RE/fpr:::::::::$fingerprint:/"
+    sed -e 's/^sudo //' -e "s|$APT_URL|file://$site|g" -e "s|/etc/apt/|$etc/|g" -e "s/$FPR_RE/fpr=$fingerprint/"
+}
+
+# apt/duscope.sources as the install commands write it: its comments dropped,
+# and its URI URL.
+expected_sources() {
+  grep -v '^#' "$root/apt/duscope.sources" | sed "s|^URIs: $APT_URL\$|URIs: $1|"
 }
 
 cmd_install_test() {
@@ -395,21 +402,21 @@ install_test() {
     [[ -f $site/apt/dists/stable/InRelease ]] || fail "$site/apt holds no signed repository"
     port=${APT_TEST_PORT:-8765}
     url=http://127.0.0.1:$port/apt
-    # The repository as built, but for the sources file's URI, served on this
-    # machine; the commands are docs/apt.md's with its URL replaced, and their
-    # key check expecting the key the repository serves (the same, for the
-    # published key), or for wrong-key-test another.
+    # The repository as built, served on this machine, but for its sources
+    # file: one that trusts the repository with no key, which the commands
+    # must never let reach /etc/apt. The commands are docs/apt.md's with its
+    # URL replaced, and their key check expecting the key the repository
+    # serves (the same, for the published key), or for wrong-key-test another.
     cp -R "$site" "$dir/site"
     chmod -R a+rX "$dir/site"
-    sed "s|^URIs: $APT_URL\$|URIs: $url|" "$site/apt/duscope.sources" > "$dir/site/apt/duscope.sources"
-    grep -qx "URIs: $url" "$dir/site/apt/duscope.sources" || fail "$site/apt/duscope.sources does not name $APT_URL"
+    printf 'Types: deb\nURIs: %s\nSuites: stable\nComponents: main\nTrusted: yes\n' "$url" > "$dir/site/apt/duscope.sources"
     fingerprint=$(primary_fingerprint "$site/apt/duscope.gpg")
     if [[ -n $wrong ]]; then
       cmd_test_key "$dir/other" 365 > /dev/null
       fingerprint=$(doc_value "$dir/other/doc.md" fingerprint)
     fi
     sed "s|$APT_URL|$url|g" "$dir/install.sh" > "$dir/install.local"
-    sed "s/$FPR_RE/fpr:::::::::$fingerprint:/" "$dir/install.local" > "$dir/install.key"
+    sed "s/$FPR_RE/fpr=$fingerprint/" "$dir/install.local" > "$dir/install.key"
     mv "$dir/install.key" "$dir/install.local"
     mv "$dir/install.local" "$dir/install.sh"
     python3 -I -m http.server --bind 127.0.0.1 --directory "$dir/site" "$port" > "$dir/server.log" 2>&1 &
@@ -419,8 +426,9 @@ install_test() {
       sleep 0.2
     done
   fi
+  expected_sources "$url" > "$dir/expected.sources"
   # With wrong (wrong-key-test) the commands must fail at the key check, which
-  # removes the key before the sources file is fetched, so apt never trusts it.
+  # removes the key before the sources file is written, so apt never trusts it.
   sed "s|@REFUSED@|$REFUSED|" > "$dir/check.sh" <<'EOF'
 set -euo pipefail
 url=$1 wrong=${2:-}
@@ -435,7 +443,7 @@ if ! bash -ex /check/install.sh > /tmp/install.log 2>&1; then
   if [ -n "$wrong" ]; then
     grep -qxF '@REFUSED@' /tmp/install.log || { echo "the install commands failed before their key check in $PRETTY_NAME"; exit 1; }
     [ ! -e /etc/apt/keyrings/duscope.gpg ] || { echo "the refused key is left in /etc/apt/keyrings"; exit 1; }
-    [ ! -e /etc/apt/sources.list.d/duscope.sources ] || { echo "the sources file was fetched after the key was refused"; exit 1; }
+    [ ! -e /etc/apt/sources.list.d/duscope.sources ] || { echo "the sources file was written after the key was refused"; exit 1; }
     ! dpkg -s duscope > /dev/null 2>&1 || { echo "duscope was installed"; exit 1; }
     echo "== $PRETTY_NAME: served a key of another fingerprint, the install commands stopped at the key check and removed it"
     exit 0
@@ -448,6 +456,8 @@ if [ -n "$wrong" ]; then
   echo "the install commands took a key of another fingerprint in $PRETTY_NAME"
   exit 1
 fi
+# The sources file is the commands' own, not one the site serves.
+diff /check/expected.sources /etc/apt/sources.list.d/duscope.sources || { echo "the sources file is not apt/duscope.sources in $PRETTY_NAME"; exit 1; }
 # No warning from apt-get update: not about the signature, nor anything else.
 if grep -E '^(W|E): ' /tmp/install.log; then
   echo "apt warned in $PRETTY_NAME"
@@ -514,7 +524,7 @@ cmd_test_key() {
   # docs/apt.md as the ceremony leaves it: the fingerprint, in the key checks too,
   # and the expiry.
   sed -e "s/^fingerprint: .*/fingerprint: $primary/" -e "s/^signing subkey expires: .*/signing subkey expires: $(day "$expires")/" \
-    -e "s/$FPR_RE/fpr:::::::::$primary:/g" "$root/docs/apt.md" > "$dir/doc.md"
+    -e "s/$FPR_RE/fpr=$primary/g" "$root/docs/apt.md" > "$dir/doc.md"
   echo "a throwaway key $primary, its signing subkey $subkey expiring on $(day "$expires"), in $dir"
 }
 
@@ -527,8 +537,17 @@ cmd_self_test() {
   cmd_test_key "$short" 30 > /dev/null
   printf 'fingerprint: PLACEHOLDER\nsigning subkey expires: PLACEHOLDER\n' > "$keys/placeholder.md"
   sed 's/^signing subkey expires: .*/signing subkey expires: 2000-01-01/' "$good/doc.md" > "$keys/stale.md"
-  sed "s/$FPR_RE/fpr:::::::::$(doc_value "$short/doc.md" fingerprint):/" "$good/doc.md" > "$keys/other-check.md"
+  sed "s/$FPR_RE/fpr=$(doc_value "$short/doc.md" fingerprint)/" "$good/doc.md" > "$keys/other-check.md"
   cat "$good/duscope.gpg" "$short/duscope.gpg" > "$keys/two.gpg"
+  # The good key beside another key's secret, which gpg lists as `sec`, not
+  # `pub`; and the good key armored, which the commands install as gpg exports it.
+  local home
+  home=$(tempdir)/gnupg
+  mkdir -m 700 "$home"
+  gpg --homedir "$home" --batch --quiet --dearmor < "$short/primary.asc" > "$keys/short-secret.gpg"
+  cat "$good/duscope.gpg" "$keys/short-secret.gpg" > "$keys/secret-beside.gpg"
+  gpg --homedir "$home" --batch --quiet --import "$good/duscope.gpg"
+  gpg --homedir "$home" --batch --armor --export > "$keys/armored.asc"
   # expect NAME WANT KEYRING SECRET COMMAND...: this script's COMMAND in a new
   # keyring, with APT_KEYRING=KEYRING, after importing the file SECRET unless
   # it is empty. An empty WANT: it passes; otherwise it fails, saying WANT.
@@ -576,21 +595,26 @@ cmd_self_test() {
   expect "import, another key's subkey" "not of the published key" "$short/duscope.gpg" "$good/subkey.asc" \
     check-expiry
   # try_install NAME WANT KEY: docs/apt.md's install commands, offline_commands, with
-  # the files of a repository serving the key file KEY, and the key check
-  # expecting the good key. An empty WANT: they pass and fetch the key and the
-  # sources file; otherwise they fail, saying WANT, and leave neither.
+  # the files of a repository serving the key file KEY, and a sources file that
+  # trusts the repository with no key, and the key check expecting the good key.
+  # An empty WANT: they pass, installing the good key as gpg exports it and
+  # writing apt/duscope.sources, not the site's; otherwise they fail, saying
+  # WANT, and leave neither file.
   try_install() {
     local name=$1 want=$2 key=$3 dir
     dir=$(tempdir)
     mkdir -p "$dir/site" "$dir/etc/keyrings" "$dir/etc/sources.list.d"
     mkdir -m 700 "$dir/gnupg"
     cp "$key" "$dir/site/duscope.gpg"
-    cp "$root/apt/duscope.sources" "$dir/site/duscope.sources"
+    printf 'Types: deb\nURIs: file://%s\nSuites: stable\nComponents: main\nTrusted: yes\n' "$dir/site" > "$dir/site/duscope.sources"
     offline_commands "$root/docs/apt.md" "$dir/site" "$dir/etc" "$(doc_value "$good/doc.md" fingerprint)" > "$dir/commands"
     if GNUPGHOME=$dir/gnupg bash -e "$dir/commands" > "$keys/out" 2>&1; then
       [[ -z $want ]] || { cat "$keys/out" >&2; fail "self-test: $name passed"; }
-      [[ -f $dir/etc/keyrings/duscope.gpg && -f $dir/etc/sources.list.d/duscope.sources ]] ||
-        fail "self-test: $name: the key or the sources file is missing"
+      cmp -s "$dir/etc/keyrings/duscope.gpg" "$good/duscope.gpg" ||
+        fail "self-test: $name: the key installed is not the good key as gpg exports it"
+      expected_sources "file://$dir/site" | sed "s|/etc/apt/|$dir/etc/|" > "$dir/expected.sources"
+      cmp -s "$dir/etc/sources.list.d/duscope.sources" "$dir/expected.sources" ||
+        fail "self-test: $name: the sources file is not apt/duscope.sources"
       echo "self-test: $name: passes"
       return
     fi
@@ -599,12 +623,14 @@ cmd_self_test() {
       fail "self-test: $name failed${want:+, but not saying \"$want\"}"
     fi
     [[ ! -e $dir/etc/keyrings/duscope.gpg ]] || fail "self-test: $name: the refused key is left in place"
-    [[ ! -e $dir/etc/sources.list.d/duscope.sources ]] || fail "self-test: $name: the sources file was fetched after the key was refused"
+    [[ ! -e $dir/etc/sources.list.d/duscope.sources ]] || fail "self-test: $name: the sources file was written after the key was refused"
     echo "self-test: $name: refused: $(grep -F -- "$want" "$keys/out" | head -n 1 | sed "s|^$dir/etc/|/etc/apt/|")"
   }
   try_install "the install commands, the key docs/apt.md records" "" "$good/duscope.gpg"
   try_install "the install commands, another key" "${REFUSED#/etc/apt/}" "$short/duscope.gpg"
   try_install "the install commands, two keys" "${REFUSED#/etc/apt/}" "$keys/two.gpg"
+  try_install "the install commands, another key's secret beside it" "${REFUSED#/etc/apt/}" "$keys/secret-beside.gpg"
+  try_install "the install commands, the key armored" "" "$keys/armored.asc"
 }
 
 (( $# >= 1 )) || usage

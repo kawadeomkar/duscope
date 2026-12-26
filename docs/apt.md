@@ -23,8 +23,15 @@ sudo apt-get update
 sudo apt-get install -y ca-certificates curl gpg
 sudo install -d -m 0755 /etc/apt/keyrings
 sudo curl -fsSLo /etc/apt/keyrings/duscope.gpg https://kawadeomkar.github.io/duscope/apt/duscope.gpg
-sudo sh -c 'test "$(gpg --show-keys --with-colons /etc/apt/keyrings/duscope.gpg | sed -n "/^pub:/{n;p;}")" = "fpr:::::::::PLACEHOLDER:" || { rm /etc/apt/keyrings/duscope.gpg; echo "/etc/apt/keyrings/duscope.gpg is not the duscope apt key: removed it" >&2; exit 1; }'
-sudo curl -fsSLo /etc/apt/sources.list.d/duscope.sources https://kawadeomkar.github.io/duscope/apt/duscope.sources
+sudo sh -c 'fpr=PLACEHOLDER k=/etc/apt/keyrings/duscope.gpg; g=$(mktemp -d) && test "$(gpg --homedir "$g" --batch --quiet --show-keys --with-colons "$k" | grep -A1 -E "^(pub|sec):" | grep "^fpr:")" = "fpr:::::::::$fpr:" && gpg --homedir "$g" --batch --quiet --import "$k" && gpg --homedir "$g" --batch --export "$fpr" > "$g/key" && test -s "$g/key" && install -m 0644 "$g/key" "$k"; r=$?; test -z "$g" || { gpgconf --homedir "$g" --kill all; rm -rf "$g"; }; test "$r" = 0 || { rm -f "$k"; echo "$k is not the duscope apt key: removed it" >&2; exit 1; }'
+sudo tee /etc/apt/sources.list.d/duscope.sources > /dev/null <<'EOF'
+Types: deb
+URIs: https://kawadeomkar.github.io/duscope/apt
+Suites: stable
+Components: main
+Architectures: amd64 arm64
+Signed-By: /etc/apt/keyrings/duscope.gpg
+EOF
 sudo apt-get update
 sudo apt-get install -y duscope
 ```
@@ -32,10 +39,16 @@ sudo apt-get install -y duscope
 
 The fifth command checks the key before apt trusts it: the file must hold one
 key, whose fingerprint is the one [The signing key](#the-signing-key) records.
-Any other key, or a second key beside it, and the command removes the file and
-fails; the commands after it then find no key, so apt installs nothing from the
-repository. Whoever controls what the site serves cannot hand you their own key
-this way. To see the key yourself:
+It then replaces the file with that key as gpg exports it from a keyring of its
+own, so what apt reads is the recorded key alone, never the bytes the site
+served. Any other key, or a second key beside it, public or secret, and the
+command removes the file and fails; the commands after it then find no key, so
+apt installs nothing from the repository. The sixth writes the sources file
+itself, as [apt/duscope.sources](../apt/duscope.sources) has it, rather than
+download it: a sources file can name a key of its own in `Signed-By`, or tell
+apt to trust the repository with no key at all, so one fetched from the site
+could undo the check. Whoever controls what the site serves cannot hand you
+their own key this way. To see the key yourself:
 
 ```sh
 gpg --show-keys /etc/apt/keyrings/duscope.gpg
@@ -43,8 +56,10 @@ gpg --show-keys /etc/apt/keyrings/duscope.gpg
 
 Each time it publishes the repository, the workflow that builds it runs these
 commands, as they stand here, in clean Debian 12 and Ubuntu 22.04 containers on
-amd64 and arm64, and fails if `apt-get update` prints a warning; a pull request
-that changes them also checks that they stop at a key of another fingerprint.
+amd64 and arm64. It fails if `apt-get update` prints a warning, or if the sources
+file they leave is not the one shown below, though the test's copy of the site
+serves one that trusts the repository with no key. A pull request that changes
+them also checks that they stop at a key of another fingerprint.
 
 The sources file is [apt/duscope.sources](../apt/duscope.sources):
 
@@ -123,7 +138,7 @@ second command, as in the install commands), and update:
 
 ```sh
 sudo curl -fsSLo /etc/apt/keyrings/duscope.gpg https://kawadeomkar.github.io/duscope/apt/duscope.gpg
-sudo sh -c 'test "$(gpg --show-keys --with-colons /etc/apt/keyrings/duscope.gpg | sed -n "/^pub:/{n;p;}")" = "fpr:::::::::PLACEHOLDER:" || { rm /etc/apt/keyrings/duscope.gpg; echo "/etc/apt/keyrings/duscope.gpg is not the duscope apt key: removed it" >&2; exit 1; }'
+sudo sh -c 'fpr=PLACEHOLDER k=/etc/apt/keyrings/duscope.gpg; g=$(mktemp -d) && test "$(gpg --homedir "$g" --batch --quiet --show-keys --with-colons "$k" | grep -A1 -E "^(pub|sec):" | grep "^fpr:")" = "fpr:::::::::$fpr:" && gpg --homedir "$g" --batch --quiet --import "$k" && gpg --homedir "$g" --batch --export "$fpr" > "$g/key" && test -s "$g/key" && install -m 0644 "$g/key" "$k"; r=$?; test -z "$g" || { gpgconf --homedir "$g" --kill all; rm -rf "$g"; }; test "$r" = 0 || { rm -f "$k"; echo "$k is not the duscope apt key: removed it" >&2; exit 1; }'
 sudo apt-get update
 ```
 
