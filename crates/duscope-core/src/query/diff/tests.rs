@@ -850,3 +850,59 @@ fn p5_sec_19_diff_ties_hold_the_directories_above_them_without_a_copy_each() {
         );
     }
 }
+
+/// P5-SEC-19: `diff` of two scans of different roots, each with a file in
+/// each of 100 directories side by side at the bottom of a chain of 300
+/// directories, the old scan's removed and the new scan's added, all of
+/// one size, `--limit 5` and `--limit 100`, lists what its whole list
+/// lists first and orders the changes without climbing a chain again for
+/// each directory. Its walk finds them directory by directory, a
+/// directory's removed file and then its added one, each below the chain
+/// of its own scan; ordering takes the changes of one scan together and
+/// then the other's, by their places, so it climbs each scan's chain once,
+/// where taking them in the order found would climb a whole chain at each
+/// directory: about 60,000 ids.
+#[test]
+fn p5_sec_19_diff_of_two_roots_takes_each_scans_ties_together() {
+    const LEVELS: usize = 300;
+    const DIRS: usize = 100;
+    const ROWS: usize = 2 * DIRS;
+    let chain = vec!["d"; LEVELS].join("/");
+    let mut old = MemProvider::new("/o");
+    let mut new = MemProvider::new("/n");
+    for dir in 0..DIRS {
+        old.file(format!("{chain}/e{dir:03}/a"), 4096);
+        new.file(format!("{chain}/e{dir:03}/b"), 4096);
+    }
+    let (old_arena, old_rollup) = scan(&old);
+    let (new_arena, new_rollup) = scan(&new);
+    let old = ArenaView::new(&old_arena, &old_rollup, PathBuf::from("/o"));
+    let new = ArenaView::new(&new_arena, &new_rollup, PathBuf::from("/n"));
+    let q = DiffQuery {
+        min_delta: 0,
+        ..query()
+    };
+    let (whole, _) = diff(&old, &new, &q);
+    assert_eq!(whole.entries.len(), ROWS);
+    // Each scan's chain once, and a few ids for each change.
+    let bound = (2 * 2 * (LEVELS + 3) + 34 * ROWS) as u64;
+    for limit in [5, 100] {
+        crate::query::ties::ids_written();
+        let (page, _) = diff(
+            &old,
+            &new,
+            &DiffQuery {
+                limit: Some(limit),
+                ..q
+            },
+        );
+        let wrote = crate::query::ties::ids_written();
+        eprintln!("--limit {limit}: diff wrote {wrote} ids");
+        assert_eq!(page.total_count, ROWS as u64);
+        assert_eq!(rows(&page), rows(&whole)[..limit]);
+        assert!(
+            wrote <= bound,
+            "--limit {limit}: wrote {wrote} ids, more than {bound}"
+        );
+    }
+}
