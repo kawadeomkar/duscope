@@ -122,7 +122,8 @@ impl Refusal {
     /// is there. A path through a link outside the roots, or through a root
     /// in a spelling it was not given in, is refused too; the hint says what
     /// makes it readable, the root given in that spelling as well. A link to
-    /// a directory below a root, so given, is a root of its own.
+    /// a directory below a root, so given, makes it readable too: its way is
+    /// recorded, though the root it names, under another, is dropped.
     fn outside(sent: &Path) -> Refusal {
         Refusal {
             code: "refused_path",

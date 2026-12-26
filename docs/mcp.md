@@ -26,8 +26,8 @@ directories the client may reach, and it can be given several:
   on the way to one as it was given: the path is refused at the first that
   does not, before anything below it is looked at. So a link inside a root
   that leads out of it is refused, whether or not what it leads to exists,
-  and so is every path below it. `duscope_explain` alone takes such a link as
-  the last part of its path, and explains the link itself, as on the command
+  and so is every path below it. `duscope_explain` alone takes a link in a
+  root, wherever it leads, as the last part of its path, and explains the link itself, as on the command
   line, from its own `lstat`: what it leads to is never read, and the reply
   names only the link. A path that leads into a root may still be refused for
   what it passes: a link outside the roots that leads to a root or into one
