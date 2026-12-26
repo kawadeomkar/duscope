@@ -12,8 +12,8 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, ErrorCode};
 
 use super::{
-    IndexWriter, ScanMeta, Seams, Step, connect_path, create_empty, index_path, write_between,
-    write_file_with, write_in, write_with,
+    IndexWriter, ScanMeta, Seams, Step, connect_path, create_empty, index_path, made_private,
+    write_between, write_file_with, write_in, write_with,
 };
 use crate::CoreError;
 use crate::arena::Arena;
@@ -1097,6 +1097,7 @@ fn save_with(
         rename,
         link,
         draw,
+        chmod: &duscope_walk::make_private,
     };
     write_with(&arena, &rollup, meta, dir, &Arc::default(), &seams)
 }
@@ -1361,4 +1362,78 @@ fn p5_core_30_the_directories_a_save_makes_are_0700_and_others_are_left() {
     written(&kept);
     assert_eq!(mode(&kept), 0o750);
     assert_eq!(mode(&kept.join("scans")), 0o700);
+}
+
+/// P5-CORE-30: a save under the usual umask (022) sets no mode by its name:
+/// mkdir's 0700 is the owner's already, so a sandbox that refuses the call
+/// (here, every call answered `EPERM`) never meets it, and the save, three
+/// directories made, succeeds.
+#[test]
+fn p5_core_30_a_save_under_the_usual_umask_sets_no_mode_by_name() {
+    let env = duscope_testkit::TestEnv::new();
+    let dir = env.index_dir().join("a").join("b");
+    let calls = Cell::new(0);
+    let refused = |_: &Path| {
+        calls.set(calls.get() + 1);
+        Err(std::io::Error::from_raw_os_error(1))
+    };
+    let (arena, rollup) = scanned();
+    let seams = Seams {
+        create_indexes: &|db: &Connection, ddl: &str| db.execute_batch(ddl),
+        between: &|_, _| (),
+        rename: &duscope_walk::rename_no_replace,
+        link: &duscope_walk::link_no_replace,
+        draw: &|| Ok([7; 8]),
+        chmod: &refused,
+    };
+    let meta = meta("a1b2c3d4e5f6");
+    let id = write_with(&arena, &rollup, &meta, &dir, &Arc::default(), &seams).unwrap();
+    assert!(index_path(&dir, &id).is_file());
+    assert_eq!(
+        calls.get(),
+        0,
+        "a mode was set by name under the usual umask"
+    );
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+    for made in [env.index_dir().join("a"), dir.clone(), dir.join("scans")] {
+        assert_eq!(mode(&made), 0o700, "{}", made.display());
+    }
+}
+
+/// P5-CORE-30: where the umask took a bit of the directory a save made and
+/// setting the mode by its name is refused (a sandbox's `EPERM`), the mode
+/// is set through a descriptor of the directory; where that cannot open it
+/// either (no read bit for its owner, as under umask 0777), the save fails
+/// and the directory goes, so nothing is left for a later save to fail on:
+/// beside an index directory of 0750 there already, which stays 0750, no
+/// `scans` of 0000 is left, and the next save makes it 0700.
+#[test]
+fn p5_core_30_a_mode_refused_by_name_is_set_through_the_directory_or_it_goes() {
+    if duscope_walk::effective_uid() == 0 {
+        duscope_testkit::skip("root opens a directory of mode 000");
+        return;
+    }
+    let env = duscope_testkit::TestEnv::new();
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+    let refused = |_: &Path| Err(std::io::Error::from_raw_os_error(1));
+    let readable = env.index_dir().join("readable");
+    fs::create_dir_all(&readable).unwrap();
+    fs::set_permissions(&readable, fs::Permissions::from_mode(0o500)).unwrap();
+    made_private(&readable, &refused).unwrap();
+    assert_eq!(mode(&readable), 0o700);
+    let kept = env.index_dir().join("kept");
+    fs::create_dir_all(&kept).unwrap();
+    fs::set_permissions(&kept, fs::Permissions::from_mode(0o750)).unwrap();
+    let scans = kept.join("scans");
+    fs::create_dir(&scans).unwrap();
+    fs::set_permissions(&scans, fs::Permissions::from_mode(0o000)).unwrap();
+    made_private(&scans, &refused).unwrap_err();
+    assert!(
+        fs::symlink_metadata(&scans).is_err(),
+        "a scans of 0000 is left"
+    );
+    assert_eq!(mode(&kept), 0o750);
+    written(&kept);
+    assert_eq!(mode(&kept), 0o750);
+    assert_eq!(mode(&scans), 0o700);
 }

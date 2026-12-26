@@ -1387,8 +1387,10 @@ pub fn link_no_replace(dir: &CheckedDir, from: &OsStr, to: &OsStr) -> io::Result
 /// [`io::ErrorKind::Unsupported`], nothing changed, where the C library
 /// cannot set a mode so (an old glibc, or glibc without `/proc`) or a
 /// symbolic link is at `path` on Linux; [`io::ErrorKind::NotFound`] from
-/// musl without `/proc` as from a path with nothing at it; otherwise the
-/// system's error.
+/// musl without `/proc` as from a path with nothing at it;
+/// [`io::ErrorKind::PermissionDenied`] from a sandbox that refuses the
+/// system call glibc 2.39 makes (`fchmodat2`) as from another user's
+/// directory; otherwise the system's error.
 pub fn make_private(path: &Path) -> io::Result<()> {
     platform::make_private(path)
 }

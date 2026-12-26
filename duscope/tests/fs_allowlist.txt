@@ -110,13 +110,20 @@ kill_before_rename: Command::new
   Debug builds only (DUSCOPE_TEST_KILL_BEFORE_RENAME, a test's knob): kill(1),
   found through PATH, given -KILL and this process's own id. No path from a
   person, an agent or the tree reaches it.
-make_private_dir: DirBuilder::new, fs::symlink_metadata
+made_private: fs::remove_dir
+  Each directory make_private_dir_with has just made, where owner_alone could
+  not give it mode 0700: removed (an rmdir, which never follows a link at the
+  name and removes only an empty directory), so a directory left 0000 by the
+  umask fails no later save. What is at the name and not an empty directory
+  is left. No client path reaches it.
+make_private_dir_with: DirBuilder::new, fs::symlink_metadata
   The index directory's `scans`, once index.rs scans_dir has refused one that
   is a symbolic link, and for the handle key the index directory (handle.rs
-  create): an lstat of it, and of each directory above it until one is
-  there; each missing one made with mode 0700 (a mkdir, which never follows
-  a link at the name), then given that mode (owner_alone). A directory there
-  already is left as it is. Reads no contents; no client path reaches it.
+  create, through make_private_dir): an lstat of it, and of each directory
+  above it until one is there; each missing one made with mode 0700 (a
+  mkdir, which never follows a link at the name), then given that mode where
+  the umask narrowed it (made_private). A directory there already is left as
+  it is. Reads no contents; no client path reaches it.
 names: .metadata(), fs::symlink_metadata
   The temporary file's path and the file create_empty made: an lstat of the
   path and an fstat of the file, compared by device and inode, so a link at the
@@ -134,15 +141,15 @@ open: Connection::open_with_flags_and_vfs
   passes on Linux: SECURITY.md, Index files. The scan id names the file; no
   client path reaches it.
 owner_alone: .metadata(), fs::symlink_metadata
-  Each directory make_private_dir has just made: an lstat, not followed,
-  refusing what is not a directory and leaving one not this user's; then
-  0700 set by its name, never through a link at it
-  (duscope_walk::make_private: fchmodat with AT_SYMLINK_NOFOLLOW, which needs
-  no permission on the directory, so a umask that clears the owner's read
-  bit is undone too), or, where the C library cannot do that, through a
-  descriptor of it opened as a directory without following a link
-  (duscope_walk::open_directory), fstat'd for its owner. Reads no contents;
-  no client path reaches it.
+  Each directory make_private_dir_with has just made: an lstat, not followed,
+  refusing what is not a directory and leaving one not this user's, or one
+  mode 0700 already (the umask took none of its bits); else 0700 set by its
+  name, never through a link at it (duscope_walk::make_private: fchmodat with
+  AT_SYMLINK_NOFOLLOW, which needs no permission on the directory, so a umask
+  that clears the owner's read bit is undone too), or, where the C library
+  cannot do that or a sandbox refuses it, through a descriptor of it opened
+  as a directory without following a link (duscope_walk::open_directory),
+  fstat'd for its owner. Reads no contents; no client path reaches it.
 place: .metadata(), fs::symlink_metadata
   The scan's name, <id>.db, in the canonical `scans` (write_with): the
   temporary file renamed to it through `scans`' descriptor only where nothing
@@ -166,7 +173,7 @@ save_as: .metadata()
   given the scan's name (place). Reads no contents.
 write_with: fs::canonicalize
   The index directory (a person's --index-dir or DUSCOPE_INDEX_DIR, else the
-  cache directory), once its `scans` is made (make_private_dir): made
+  cache directory), once its `scans` is made (make_private_dir_with): made
   canonical, `scans` and the file's name joined after it unresolved, for
   every path of the save; `scans` then opened from `/` without following a
   link (CheckedDir::open), and the file created, given its name (place),

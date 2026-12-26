@@ -248,6 +248,7 @@ fn write_between(
         rename: &duscope_walk::rename_no_replace,
         link: &duscope_walk::link_no_replace,
         draw: &super::random_bytes,
+        chmod: &duscope_walk::make_private,
     };
     write_with(arena, rollup, meta, dir, stop, &seams)
 }
@@ -266,6 +267,9 @@ struct Seams<'a> {
     link: &'a dyn Fn(&CheckedDir, &OsStr, &OsStr) -> io::Result<()>,
     /// The random bytes of a fresh scan id ([`super::random_bytes`]).
     draw: &'a dyn Fn() -> io::Result<[u8; 8]>,
+    /// Gives a directory the save made the mode 0700 by its name
+    /// ([`duscope_walk::make_private`]).
+    chmod: &'a dyn Fn(&Path) -> io::Result<()>,
 }
 
 /// The scan ids a save tries before it gives up: the scan's own, then a
@@ -307,7 +311,7 @@ fn write_with(
             }
         }
     };
-    make_private_dir(&scans).map_err(|e| failed(&meta.scan_id, &e))?;
+    make_private_dir_with(&scans, seams.chmod).map_err(|e| failed(&meta.scan_id, &e))?;
     // Every path of the save from here on is under the index directory made
     // canonical, `scans` and the file's name joined after it unresolved: an
     // index directory reached through a link (`--index-dir`, a cache
@@ -503,12 +507,17 @@ fn unopened(e: &duscope_walk::RemoveError) -> String {
 
 /// Makes the directory `path` and each one missing above it, the owner's
 /// alone (0700) whatever the umask: each made with that mode, which the
-/// umask may narrow, then given it ([`owner_alone`]). A umask that clears
-/// the owner's read, write or search bit would otherwise leave a directory
-/// no later save could write in, whatever the umask then. A directory there
-/// already, or made meanwhile by another process, is left as it is
-/// (DEV-161).
+/// umask may narrow, then given it where it was narrowed
+/// ([`made_private`]). A umask that clears the owner's read, write or
+/// search bit would otherwise leave a directory no later save could write
+/// in, whatever the umask then. A directory there already, or made
+/// meanwhile by another process, is left as it is (DEV-161).
 pub(crate) fn make_private_dir(path: &Path) -> io::Result<()> {
+    make_private_dir_with(path, &duscope_walk::make_private)
+}
+
+/// [`make_private_dir`], the mode set by its name through `chmod`.
+fn make_private_dir_with(path: &Path, chmod: &dyn Fn(&Path) -> io::Result<()>) -> io::Result<()> {
     let mut missing = Vec::new();
     let mut at = Some(path);
     while let Some(dir) = at.filter(|dir| !dir.as_os_str().is_empty()) {
@@ -523,7 +532,7 @@ pub(crate) fn make_private_dir(path: &Path) -> io::Result<()> {
     }
     for dir in missing.into_iter().rev() {
         match DirBuilder::new().mode(0o700).create(dir) {
-            Ok(()) => owner_alone(dir)?,
+            Ok(()) => made_private(dir, chmod)?,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
@@ -531,15 +540,32 @@ pub(crate) fn make_private_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// [`owner_alone`] of `dir`, which [`make_private_dir`] has just made, and
+/// where it fails, `dir` removed, empty as it was made: left with the mode
+/// the umask gave it (0000 under 0777), it would fail every later save,
+/// whatever the umask then. A removal that fails (what is at the name is
+/// not that directory by now) leaves what is there.
+fn made_private(dir: &Path, chmod: &dyn Fn(&Path) -> io::Result<()>) -> io::Result<()> {
+    owner_alone(dir, chmod).inspect_err(|_| {
+        if let Err(e) = fs::remove_dir(dir) {
+            log::debug!("{} is left as it is: {e}", dir.display());
+        }
+    })
+}
+
 /// Gives `dir`, which [`make_private_dir`] has just made, the mode 0700
-/// where it is a directory of this user's (an lstat, never a link): by its
-/// name, never through a symbolic link (`duscope_walk::make_private`),
-/// which needs no permission on the directory, so a umask that clears the
-/// owner's read bit too is undone. Where the C library cannot do that (an
-/// old glibc, Linux without `/proc`), through a descriptor of it opened as
-/// a directory alone without following a link, which such a umask refuses.
-/// What is not a directory by now fails.
-fn owner_alone(dir: &Path) -> io::Result<()> {
+/// where it is a directory of this user's (an lstat, never a link) and the
+/// umask took a bit of it: mkdir's 0700, which a umask can only narrow, is
+/// left as it is where the owner kept every bit, so the usual umask makes
+/// no further call, which a sandbox might refuse. Else by its name, never
+/// through a symbolic link (`chmod`: `duscope_walk::make_private`), which
+/// needs no permission on the directory, so a umask that clears the
+/// owner's read bit too is undone. Where that call is refused (an old
+/// glibc, Linux without `/proc`, a sandbox that answers `EPERM`), through a
+/// descriptor of it opened as a directory alone without following a link,
+/// which a umask that clears the owner's read bit refuses. What is not a
+/// directory by now fails.
+fn owner_alone(dir: &Path, chmod: &dyn Fn(&Path) -> io::Result<()>) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     let found = fs::symlink_metadata(dir)?;
@@ -549,14 +575,16 @@ fn owner_alone(dir: &Path) -> io::Result<()> {
             format!("{} is not a directory", dir.display()),
         ));
     }
-    if found.uid() != duscope_walk::effective_uid() {
+    if found.uid() != duscope_walk::effective_uid() || found.mode() & 0o777 == 0o700 {
         return Ok(());
     }
-    match duscope_walk::make_private(dir) {
+    match chmod(dir) {
         Err(e)
             if matches!(
                 e.kind(),
-                io::ErrorKind::Unsupported | io::ErrorKind::NotFound
+                io::ErrorKind::Unsupported
+                    | io::ErrorKind::NotFound
+                    | io::ErrorKind::PermissionDenied
             ) =>
         {
             let opened = duscope_walk::open_directory(dir)?;
