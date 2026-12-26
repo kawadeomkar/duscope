@@ -92,7 +92,7 @@ const METHOD_TYPES: [&str; 3] = ["Path", "PathBuf", "DirEntry"];
 /// The libc calls that take a path, or a name in a directory open on a
 /// descriptor: those that open, make, rename or remove an entry, and those
 /// that read its metadata or ask about it.
-const LIBC: [&str; 15] = [
+const LIBC: [&str; 16] = [
     "open",
     "openat",
     "mkdirat",
@@ -108,6 +108,7 @@ const LIBC: [&str; 15] = [
     "getattrlist",
     "getattrlistat",
     "readlinkat",
+    "fchmodat",
 ];
 /// The system calls of the same kinds libc may have no wrapper for.
 const SYSCALLS: [&str; 4] = [

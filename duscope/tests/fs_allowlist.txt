@@ -661,6 +661,16 @@ exclusive_rename: libc::SYS_renameat2
   descriptor instead (link_no_replace, a linkat that never replaces either
   and follows no link). Called by crates/duscope-core/src/index/writer.rs
   place alone.
+make_private: libc::fchmodat
+  A directory a save has just made in or above the index directory, which an
+  lstat found to be a directory of this user's whose mode the umask narrowed
+  (writer.rs owner_alone): given mode 0700 by its name, fchmodat with
+  AT_SYMLINK_NOFOLLOW, which never follows a link at the name (Linux refuses
+  one) and needs no permission on the directory. Only the mode changes;
+  nothing is read. The path is the index directory's (a person's --index-dir
+  or DUSCOPE_INDEX_DIR, else the cache directory); no client path reaches
+  it. Called by crates/duscope-core/src/index/writer.rs owner_alone alone,
+  passed to it by make_private_dir and write_between.
 
 ## crates/duscope-walk/src/platform/posix/stamp.rs
 
