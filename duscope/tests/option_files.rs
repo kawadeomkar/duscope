@@ -8,6 +8,7 @@
 
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -103,6 +104,37 @@ fn edit(file: &Path, text: &str) {
     panic!("{}: its ctime never moved", file.display());
 }
 
+/// Writes `text`, as long as what `file` holds, over it in place and puts
+/// its access and modification times back (as `touch -r` would), until its
+/// status-change time has moved: an edit its size and modification time do
+/// not tell.
+fn edit_keeping_size_and_times(file: &Path, text: &str) {
+    let before = fs::metadata(file).unwrap();
+    assert_eq!(before.len(), text.len() as u64, "{}", file.display());
+    let times = fs::FileTimes::new()
+        .set_accessed(before.accessed().unwrap())
+        .set_modified(before.modified().unwrap());
+    let stamp = |meta: &fs::Metadata| (meta.ino(), meta.ctime(), meta.ctime_nsec());
+    for _ in 0..500 {
+        let mut out = fs::OpenOptions::new().write(true).open(file).unwrap();
+        out.write_all(text.as_bytes()).unwrap();
+        out.set_times(times).unwrap();
+        drop(out);
+        let after = fs::metadata(file).unwrap();
+        if stamp(&after) != stamp(&before) {
+            assert_eq!(
+                (after.len(), after.modified().unwrap()),
+                (before.len(), before.modified().unwrap()),
+                "{}",
+                file.display()
+            );
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("{}: its ctime never moved", file.display());
+}
+
 /// Standard base64 (RFC 4648, padded), to check `_raw` against.
 fn base64(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -150,23 +182,31 @@ fn p5_cli_10_a_list_verb_scans_afresh_once_a_file_of_patterns_changed() {
         // The same file, unchanged: the saved scan answers.
         let top = run(&["top"]);
         assert_eq!(id(&top), first, "{flag}: {top}");
+        let total = |envelope: &Value| envelope["scan"]["total_allocated_bytes"].as_u64().unwrap();
+
+        // Edited in place to leave out `keep/` instead, its size and
+        // modification time put back: another tree, which a scan run now
+        // answers for.
+        edit_keeping_size_and_times(&list, "keep/\n");
+        let top = run(&["top"]);
+        let second = id(&top);
+        assert_ne!(second, first, "{flag}: {top}");
+        assert_eq!(top["scan"]["excluded_count"], 1, "{flag}: {top}");
+        assert!(total(&top) > total(&saved), "{flag}: {top} {saved}");
+        assert_eq!(id(&run(&["top"])), second, "{flag}");
 
         // Edited in place, it leaves nothing out now: the saved scan holds
         // another tree, and a scan run now answers, and is saved.
         edit(&list, "");
         let top = run(&["top"]);
-        let second = id(&top);
-        assert_ne!(second, first, "{flag}: {top}");
+        let third = id(&top);
+        assert!(![&first, &second].contains(&&third), "{flag}: {top}");
         assert_eq!(top["scan"]["excluded_count"], 0, "{flag}: {top}");
-        assert!(
-            top["scan"]["total_allocated_bytes"].as_u64().unwrap()
-                > saved["scan"]["total_allocated_bytes"].as_u64().unwrap(),
-            "{flag}: {top} {saved}"
-        );
+        assert!(total(&top) > total(&saved), "{flag}: {top} {saved}");
         // That one answers the next, the file unchanged since it read it.
-        assert_eq!(id(&run(&["top"])), second, "{flag}");
+        assert_eq!(id(&run(&["top"])), third, "{flag}");
         let reused = run(&["scan", "--reuse", "1h"]);
-        assert_eq!(id(&reused), second, "{flag}: {reused}");
+        assert_eq!(id(&reused), third, "{flag}: {reused}");
 
         // Replaced by another file of the same text, through a rename:
         // another file, which no saved scan read. `scan --reuse` scans (and
@@ -177,8 +217,62 @@ fn p5_cli_10_a_list_verb_scans_afresh_once_a_file_of_patterns_changed() {
         let fresh = run(&["scan", "--reuse", "1h"]);
         assert!(fresh["scan"]["id"].is_null(), "{flag}: {fresh}");
         let top = run(&["top"]);
-        assert!(![&first, &second].contains(&&id(&top)), "{flag}: {top}");
+        assert!(
+            ![&first, &second, &third].contains(&&id(&top)),
+            "{flag}: {top}"
+        );
     }
+}
+
+/// The configuration's cache rules (`[caches] extra`, read with
+/// `--exclude-caches`) are a file the options name too: edited in place,
+/// its size and modification time put back, the saved scan answers no
+/// list verb, and the scan run now is saved and answers the next.
+#[test]
+fn p5_cli_10_a_list_verb_scans_afresh_once_the_cache_rules_changed() {
+    let env = TestEnv::new();
+    let base = fs::canonicalize(env.tmp_dir()).unwrap();
+    let root = tree(&base);
+    // A marker above both: the rules' directory is a cache, left out.
+    fs::write(root.join("marker"), "").unwrap();
+    let rules = base.join("caches.toml");
+    let table = |name: &str| {
+        format!(
+            "[[rule]]\nname = \"{name}\"\nmarkers = [\"marker\"]\nregenerable_by = \"unknown\"\n"
+        )
+    };
+    fs::write(&rules, table("drop")).unwrap();
+    let config = env.xdg_config_home().join("duscope");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        format!("[caches]\nextra = {:?}\n", rules.to_str().unwrap()),
+    )
+    .unwrap();
+    let run = |verb: &str, more: &[&str]| {
+        let mut args = vec![os(verb)];
+        args.extend(more.iter().map(|arg| os(arg)));
+        args.extend([os("--exclude-caches"), root.as_os_str(), os("--json")]);
+        ok(&run_at(&env, 0, &args))
+    };
+    let total = |envelope: &Value| envelope["scan"]["total_allocated_bytes"].as_u64().unwrap();
+    let saved = run("scan", &["--save"]);
+    let first = id(&saved);
+    assert_eq!(
+        options(&env, &first)["caches_extra"],
+        rules.to_str().unwrap(),
+        "{saved}"
+    );
+    assert_eq!(id(&run("top", &[])), first);
+
+    // `keep` is the cache now, by the same file's other bytes.
+    edit_keeping_size_and_times(&rules, &table("keep"));
+    let top = run("top", &[]);
+    let second = id(&top);
+    assert_ne!(second, first, "{top}");
+    assert!(total(&top) > total(&saved), "{top} {saved}");
+    assert_eq!(id(&run("top", &[])), second);
+    assert_eq!(id(&run("scan", &["--reuse", "1h"])), second);
 }
 
 #[test]
