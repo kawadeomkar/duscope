@@ -50,8 +50,8 @@ use std::fs::{self, Permissions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 pub use mktree::{CaseRecord, Plan, Record, Status};
@@ -195,6 +195,62 @@ fn bin_beside(exe: &Path) -> PathBuf {
     profile
         .unwrap_or(dir)
         .join(format!("duscope{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// Held for writing while the testkit writes a program that a test then
+/// runs (the guard, and the stand-ins and fakes of the testkit's own tests),
+/// from its creation until it is closed; and for reading while the testkit
+/// starts a process, until the child runs its program. A child started from
+/// another thread holds the program open for writing until its own `exec`,
+/// and on Linux an `exec` of a file open for writing fails with "Text file
+/// busy" (ETXTBSY).
+static PROGRAMS: RwLock<()> = RwLock::new(());
+
+/// Writes `text` to `path` as a program, mode 0755, while no process starts
+/// from this one ([`PROGRAMS`]).
+pub(crate) fn write_program(path: &Path, text: &[u8]) -> std::io::Result<()> {
+    let _writing = PROGRAMS.write().unwrap_or_else(PoisonError::into_inner);
+    fs::write(path, text)?;
+    fs::set_permissions(path, Permissions::from_mode(0o755))
+}
+
+/// Starts `cmd` while the testkit writes no program ([`PROGRAMS`]). A
+/// program still open for writing is tried again a few times, a moment
+/// apart, with a line on stderr: one written by code that does not take the
+/// lock.
+pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<Child> {
+    let mut waits = [1, 2, 5, 10, 20, 50, 100].into_iter();
+    loop {
+        let started = {
+            let _starting = PROGRAMS.read().unwrap_or_else(PoisonError::into_inner);
+            cmd.spawn()
+        };
+        match (started, waits.next()) {
+            (Err(e), Some(ms)) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                // To the process's stderr itself, which the test harness
+                // does not keep back.
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "duscope-testkit: {} is open for writing in another process ({e}); \
+                     trying again in {ms} ms",
+                    Path::new(cmd.get_program()).display()
+                );
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            (started, _) => return started,
+        }
+    }
+}
+
+/// What `cmd` prints and how it ends, as [`Command::output`] gives it (stdin
+/// closed, stdout and stderr read), the process started by [`spawn`].
+pub(crate) fn output(cmd: &mut Command) -> std::io::Result<Output> {
+    spawn(
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?
+    .wait_with_output()
 }
 
 /// Builds a copy of the reference fixture tree of its own in `dir`, for a
@@ -486,12 +542,12 @@ const DISK_WORKERS: [&str; 6] = [
 /// killed after that, and its output given up. The error says why there is
 /// no output.
 fn output_within(mut cmd: Command, limit: Duration) -> Result<String, String> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("could not run: {e}"))?;
+    let mut child = spawn(
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .map_err(|e| format!("could not run: {e}"))?;
     // Read on threads of their own, so a full pipe cannot stop the program,
     // and left behind if it is killed: a child of its own may keep a pipe open.
     let readers = [
@@ -840,10 +896,7 @@ impl TestEnv {
         let mut tried: Vec<&dyn AsRef<OsStr>> = args.to_vec();
         let mut failures = Vec::new();
         for tries in 1..=waits.len() + 1 {
-            let out = self
-                .command(program)
-                .args(&tried)
-                .output()
+            let out = output(self.command(program).args(&tried))
                 .unwrap_or_else(|e| panic!("duscope-testkit: run {program}: {e}"));
             if out.status.success() {
                 return None;
@@ -1069,7 +1122,7 @@ impl TestEnv {
     /// whole disk first; `None` when it cannot be read. An image attached
     /// twice is listed twice.
     fn images(&self, tools: &Tools) -> Option<Vec<(String, Vec<PathBuf>)>> {
-        let out = self.command(tools.hdiutil).arg("info").output().ok()?;
+        let out = output(self.command(tools.hdiutil).arg("info")).ok()?;
         if !out.status.success() {
             return None;
         }
@@ -1689,14 +1742,13 @@ mod tests {
     /// in `tries`, and whose `info` lists one image, mounted at `mounted`:
     /// the `detach` of `target` by it, none waiting, and the tries it made.
     fn detach_unlisted(target: &Path, mounted: &Path) -> (Result<Option<String>, String>, u32) {
-        use std::os::unix::fs::PermissionsExt;
         use std::panic::{AssertUnwindSafe, catch_unwind};
 
         let env = super::TestEnv::new();
         let dir = env.tmp_dir();
         let tries = dir.join("tries");
         let hdiutil = dir.join("hdiutil");
-        std::fs::write(
+        super::write_program(
             &hdiutil,
             format!(
                 "#!/bin/sh\n\
@@ -1710,10 +1762,10 @@ mod tests {
                  printf '/dev/disk909s1\\t41504653-0000-11AA-AA11-00306543ECAC\\t%s\\n' '{}'\n",
                 tries.display(),
                 mounted.display()
-            ),
+            )
+            .as_bytes(),
         )
         .unwrap();
-        std::fs::set_permissions(&hdiutil, std::fs::Permissions::from_mode(0o755)).unwrap();
         let hdiutil = hdiutil.to_str().unwrap();
         let tools = super::Tools {
             tries: hdiutil,

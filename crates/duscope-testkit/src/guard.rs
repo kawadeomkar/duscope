@@ -34,13 +34,20 @@
 //! once, the server's roots aside), when it names its items by a handle
 //! (`--from`), and when the viewer shows a saved scan (`--scan`) or follows
 //! symbolic links (`--follow-symlinks`): what they reach is no argument.
+//! Before the verb, such an argument may take the words after it as its
+//! values, and clap then reads the verb further on than the guard does: a
+//! command holding one there is refused where any of its words may open a
+//! way (`view`, `clean`, or an option that opens one, long or among letters).
 //!
 //! The guard fails closed. Where duscope's completions or help cannot be
-//! read, do not parse or disagree, it refuses every command; and it refuses
-//! every command once the binary is no longer the one it read them from (by
-//! its inode, size and modification time). What no reading of the arguments
-//! can see is a hidden alias of an option that opens a way, a name clap
-//! accepts and prints nowhere: duscope defines none.
+//! read, do not parse or disagree, it refuses every command, as it does where
+//! the completions name a verb the help does not list by its name (an alias,
+//! or a hidden verb): the guard knows the viewer and `clean` by their names.
+//! It refuses every command too once the binary is no longer the one it read
+//! them from (by its inode, size and modification time, the same before the
+//! reading and after). What no reading of the arguments can see is a hidden
+//! alias, of a verb or of an option that opens a way, a name clap accepts and
+//! prints nowhere: duscope defines none.
 //!
 //! The startup volume is that of `/` and `/System/Volumes/Data`, the two
 //! mount points the walk's own guard names, by device; a path whose device
@@ -53,12 +60,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs::{self, Permissions};
+use std::fs;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::OnceLock;
 
 /// The exit status of a command the guard refuses.
@@ -130,28 +137,73 @@ pub(crate) fn startup_devices() -> Vec<u64> {
 /// Writes the guard of `real` as `dir/duscope`, with the grammar `real`
 /// prints and `startup` the devices it refuses, and returns its path.
 pub(crate) fn install(dir: &Path, real: &Path, startup: &[u64]) -> std::io::Result<PathBuf> {
-    install_with(dir, real, startup, &Grammar::read(real))
+    install_reading(dir, real, startup, Grammar::read)
+}
+
+/// [`install`], with the grammar `grammar_of` reads from `real`. The guard checks
+/// the identity `real` had before the grammar was read, and it must still
+/// have it after: a binary rebuilt meanwhile gives no grammar, where it
+/// would pair one binary's options with another's identity.
+fn install_reading(
+    dir: &Path,
+    real: &Path,
+    startup: &[u64],
+    grammar_of: impl FnOnce(&Path) -> Result<Grammar, String>,
+) -> std::io::Result<PathBuf> {
+    let known = identity(real);
+    let grammar = grammar_of(real).and_then(|grammar| {
+        if identity(real) == known {
+            Ok(grammar)
+        } else {
+            Err(format!(
+                "{} changed while the guard read them",
+                real.display()
+            ))
+        }
+    });
+    write_guard(dir, real, startup, &grammar, known.as_deref())
 }
 
 /// Writes the guard of `real` with `grammar` (or, where it could not be
-/// read, why not) as `dir/duscope`, and returns its path. Written beside and
-/// renamed into place, so that a test process starting it never finds it
-/// half written; one already there with the same text is kept.
+/// read, why not) as `dir/duscope`, and returns its path: for a test, which
+/// reads the grammar of another binary.
+#[cfg(test)]
 pub(crate) fn install_with(
     dir: &Path,
     real: &Path,
     startup: &[u64],
     grammar: &Result<Grammar, String>,
 ) -> std::io::Result<PathBuf> {
-    let text = script(real, startup, grammar);
+    write_guard(dir, real, startup, grammar, identity(real).as_deref())
+}
+
+/// The inode, size and modification time of `path`, as the guard's `stat`
+/// prints them; `None` where they cannot be read.
+fn identity(path: &Path) -> Option<String> {
+    fs::metadata(path)
+        .ok()
+        .map(|meta| format!("{} {} {}", meta.ino(), meta.size(), meta.mtime()))
+}
+
+/// Writes the guard as `dir/duscope`, with `known` the identity of the
+/// binary `grammar` is read from, and returns its path. Written beside and
+/// renamed into place, so that a test process starting it never finds it
+/// half written; one already there with the same text is kept.
+fn write_guard(
+    dir: &Path,
+    real: &Path,
+    startup: &[u64],
+    grammar: &Result<Grammar, String>,
+    known: Option<&str>,
+) -> std::io::Result<PathBuf> {
+    let text = script(real, startup, grammar, known);
     let guard = dir.join("duscope");
     if fs::read(&guard).is_ok_and(|there| there == text) {
         return Ok(guard);
     }
     fs::create_dir_all(dir)?;
     let part = dir.join(format!(".duscope-{}", std::process::id()));
-    fs::write(&part, &text)?;
-    fs::set_permissions(&part, Permissions::from_mode(0o755))?;
+    crate::write_program(&part, &text)?;
     fs::rename(&part, &guard)?;
     Ok(guard)
 }
@@ -283,14 +335,13 @@ impl Grammar {
     pub(crate) fn read(bin: &Path) -> Result<Grammar, String> {
         let ask = |args: &[&str]| -> Result<String, String> {
             let shown = format!("duscope {}", args.join(" "));
-            let out = Command::new(bin)
-                .args(["--config", "none"])
-                .args(args)
-                .env_clear()
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .output()
-                .map_err(|e| format!("{} did not start: {e}", bin.display()))?;
+            let out = crate::output(
+                Command::new(bin)
+                    .args(["--config", "none"])
+                    .args(args)
+                    .env_clear(),
+            )
+            .map_err(|e| format!("{} did not start: {e}", bin.display()))?;
             if !out.status.success() {
                 return Err(format!("`{shown}` ended with {}", out.status));
             }
@@ -385,7 +436,11 @@ impl Grammar {
                 || context.opts.iter().any(|opt| opt.role.opens())
         });
         for (ctx, context) in &mut contexts {
-            refine(ctx, context, &help(ctx)?)?;
+            let text = help(ctx)?;
+            if ctx.is_empty() {
+                listed(&text, &verbs)?;
+            }
+            refine(ctx, context, &text)?;
         }
         Ok(Grammar { verbs, contexts })
     }
@@ -546,6 +601,43 @@ fn fish_records(text: &str) -> Result<Vec<Vec<String>>, String> {
     Ok(records)
 }
 
+/// Checks that the verbs `help`, the top level's help, lists by name are
+/// `verbs`, those of the completions, which name each verb's visible aliases
+/// as verbs of their own and leave out no hidden verb. The guard reads the
+/// viewer and `clean` by their names, so a verb by another name (an alias,
+/// or one the help hides) gives no grammar.
+fn listed(help: &str, verbs: &[String]) -> Result<(), String> {
+    let mut in_help = Vec::new();
+    for line in help.lines() {
+        let Some(spec) = line.strip_prefix("  ") else {
+            continue;
+        };
+        let spec = spec.split("  ").next().unwrap_or_default();
+        if !spec.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+            continue;
+        }
+        if spec.contains([',', ' ']) {
+            return Err(format!(
+                "`duscope --help` lists the verb `{spec}`, by more than its name"
+            ));
+        }
+        in_help.push(spec);
+    }
+    let mut in_completions: Vec<&str> = verbs.iter().map(String::as_str).collect();
+    in_help.sort_unstable();
+    in_completions.sort_unstable();
+    if in_help == in_completions {
+        Ok(())
+    } else {
+        Err(format!(
+            "the completions name the verbs {}, and `duscope --help` lists {}: a verb by another \
+             name (an alias, or one the help hides) the guard cannot read",
+            in_completions.join(" "),
+            in_help.join(" ")
+        ))
+    }
+}
+
 /// Refines `context`, the options of `ctx` as the completions name them, by
 /// its help: what each takes, and its paths. The help must name the same
 /// options, by their own long names and letters, with a value where the
@@ -659,10 +751,53 @@ fn kinds(grammar: &Grammar, func: &str, names: impl Fn(&Opt) -> Vec<String>) -> 
     out
 }
 
+/// The script's function `opens`: whether `$1` is spelled as a way to the
+/// Trash anywhere in `grammar`, as the verb `view` or `clean`, or an option
+/// that opens one, long or among letters.
+fn opens(grammar: &Grammar) -> String {
+    let mut words: Vec<String> = ["view", "clean"]
+        .into_iter()
+        .filter(|verb| grammar.verbs.iter().any(|v| v == verb))
+        .map(str::to_owned)
+        .collect();
+    let mut letters = String::new();
+    for context in grammar.contexts.values() {
+        for opt in context.opts.iter().filter(|opt| opt.role.opens()) {
+            for long in &opt.longs {
+                words.extend([format!("--{long}"), format!("--{long}=*")]);
+            }
+            for &short in &opt.shorts {
+                if !letters.contains(short) {
+                    letters.push(short);
+                }
+            }
+        }
+    }
+    words.sort_unstable();
+    words.dedup();
+    let mut out = String::from(
+        "# Whether $1 is spelled as a way to the Trash anywhere in duscope's grammar.\nopens() {\n  case $1 in\n",
+    );
+    if !words.is_empty() {
+        let _ = writeln!(out, "    {}) return 0 ;;", words.join(" | "));
+    }
+    out.push_str("    --*) return 1 ;;\n");
+    if !letters.is_empty() {
+        let _ = writeln!(out, "    -*[{letters}]*) return 0 ;;");
+    }
+    out.push_str("  esac\n  return 1\n}\n");
+    out
+}
+
 /// The guard's text: a POSIX shell script that runs `real` with its
 /// arguments, but refuses what the module's documentation lists, by
 /// `grammar` and with `startup` the startup volume's devices.
-fn script(real: &Path, startup: &[u64], grammar: &Result<Grammar, String>) -> Vec<u8> {
+fn script(
+    real: &Path,
+    startup: &[u64],
+    grammar: &Result<Grammar, String>,
+    known: Option<&str>,
+) -> Vec<u8> {
     // BSD's stat on macOS; GNU's, which this module's tests use, elsewhere.
     let (device, identity) = if cfg!(target_os = "macos") {
         ("stat -L -f %d", "stat -L -f '%i %z %m'")
@@ -673,14 +808,13 @@ fn script(real: &Path, startup: &[u64], grammar: &Result<Grammar, String>) -> Ve
         let _ = write!(all, " {dev}");
         all
     });
-    let known = fs::metadata(real)
-        .map(|meta| format!("{} {} {}", meta.ino(), meta.size(), meta.mtime()))
-        .unwrap_or_default();
+    // An identity that could not be read matches no binary.
+    let known = known.unwrap_or("unknown");
     let mut text = b"#!/bin/sh\nbin=".to_vec();
     text.extend(quoted(real.as_os_str().as_bytes()));
     let head = HEAD
         .replace("@DEVICES@", &devices)
-        .replace("@KNOWN@", &known)
+        .replace("@KNOWN@", known)
         .replace("@IDENTITY@", identity)
         .replace("@REFUSED@", &REFUSED.to_string());
     text.extend_from_slice(head.as_bytes());
@@ -704,6 +838,7 @@ fn script(real: &Path, startup: &[u64], grammar: &Result<Grammar, String>) -> Ve
             tables.push_str(&kinds(grammar, "short", |opt| {
                 opt.shorts.iter().map(char::to_string).collect()
             }));
+            tables.push_str(&opens(grammar));
             let top = grammar
                 .contexts
                 .get("")
@@ -753,9 +888,11 @@ role() {
     reach) reach=1 ;;
   esac
 }
-# The first argument the grammar does not name as the guard binds it.
+# The first argument the grammar does not name as the guard binds it, and the
+# first such before the verb.
 odd() {
   [ -n "$odd" ] || odd=$1
+  [ -n "$ctx" ] || [ -n "$blind" ] || blind=$1
 }
 # $2, a value of an option of role $1: a root of the server is checked.
 value() {
@@ -874,9 +1011,19 @@ bind() {
     esac
   done
 }
-mode=count vtop= vverb= yes= keep= del= handle= saved= reach= odd= helped=
-acts= viewer= what=
+mode=count vtop= vverb= yes= keep= del= handle= saved= reach= odd= blind=
+helped= acts= viewer= what=
 bind "$@"
+# Before the verb, clap may bind the words after an argument the grammar does
+# not name as its values, and read the verb, and a way to the Trash, further on
+# than the guard does: a word anywhere that may open one refuses the command.
+if [ -n "$blind" ]; then
+  for arg do
+    if opens "$arg"; then
+      refuse "$blind comes before the verb, and the guard cannot bind it as duscope does, so it cannot tell what clap reads $arg as: it may open a way to the Trash"
+    fi
+  done
+fi
 # clap's help verb prints help and runs nothing.
 [ -z "$helped" ] || exec "$bin" "$@"
 if [ "$ctx" = view ] || [ -n "$vtop$vverb" ]; then viewer=1; fi
@@ -923,12 +1070,13 @@ exec "$bin" "$@"
 
 #[cfg(test)]
 mod tests {
-    use super::{Grammar, REFUSED, Role, Takes, guarded, install, install_with};
+    use super::{Grammar, REFUSED, Role, Takes, guarded, install, install_reading, install_with};
     use crate::TestEnv;
+    use std::fmt::Write as _;
     use std::fs;
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Output, Stdio};
+    use std::process::Output;
     use std::sync::OnceLock;
 
     /// The grammar of the duscope binary of this build, read once.
@@ -974,16 +1122,15 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             let ran = env.tmp_dir().join("ran");
             let real = dir.join("real duscope");
-            fs::write(
+            crate::write_program(
                 &real,
                 format!(
                     "#!/bin/sh\nfor arg do printf '%s\\n' \"$arg\"; done > '{}'\nexit 3\n",
                     ran.display()
-                ),
+                )
+                .as_bytes(),
             )
             .unwrap();
-            fs::set_permissions(&real, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-                .unwrap();
             let guard = install_with(&env.root().join("guard"), &real, startup, grammar).unwrap();
             Guarded {
                 env,
@@ -996,13 +1143,7 @@ mod tests {
         /// The guard run with `args` in `cwd`, stdin closed.
         fn run_in(&self, cwd: &Path, args: &[&str]) -> Output {
             let _ = fs::remove_file(&self.ran);
-            self.env
-                .command(&self.guard)
-                .current_dir(cwd)
-                .args(args)
-                .stdin(Stdio::null())
-                .output()
-                .unwrap()
+            crate::output(self.env.command(&self.guard).current_dir(cwd).args(args)).unwrap()
         }
 
         /// Whether `args`, run in `cwd`, were refused: the status, a line
@@ -1119,7 +1260,6 @@ mod tests {
             &["-i", "--save", tree],
             &[tree, "-i"],
             &["-x", "-qi", tree],
-            &["-x", "-ri", tree],
             &["--interactive", tree],
             &["-i"],
             &["scan", "-i", "--save"],
@@ -1127,6 +1267,9 @@ mod tests {
             let said = guarded.refuses(args);
             assert!(said.contains(": the viewer "), "{args:?}: {said}");
         }
+        // After a letter the grammar does not name, before the verb.
+        let said = guarded.refuses(&["-x", "-ri", tree]);
+        assert!(said.contains("-r comes before the verb"), "{said}");
         // No viewer: a scan without `-i`, long flags that hold an i, and an
         // `-i` after `--`, which is a path.
         guarded.runs(&["scan", tree, "-x", "--save"]);
@@ -1289,6 +1432,84 @@ mod tests {
         guarded.runs(&["scan", tree, "-Z"]);
     }
 
+    /// Before the verb, an argument the completions do not name may take
+    /// the next word as its value, as the hidden `--test-now` does: clap then
+    /// reads `top` as that value and `-i` as the top level's viewer. A word
+    /// anywhere after it that may open a way to the Trash refuses the
+    /// command, whatever the guard reads as the verb.
+    #[test]
+    fn p5_test_07_an_argument_the_grammar_does_not_name_before_the_verb_refuses_every_way() {
+        let env = TestEnv::new();
+        let guarded = Guarded::new(&env, &[device(&env)]);
+        let tree = env.work_dir();
+        let tree = text(&tree);
+        for args in [
+            &["--test-now", "top", "-i", "--save", tree][..],
+            &["--test-now", "clean", "-i", tree],
+            &["--test-now", "help", "-i"],
+            &["-Z", "top", "-qi", tree],
+            &["--no-such-option", "top", "view", tree],
+            &["--provider", "fallback", "top", tree, "--interactive"],
+            &["--test-now", "top", "clean", tree, "--yes"],
+            &["--test-now", "x", "mcp", "--roots", tree, "--allow-delete"],
+        ] {
+            let said = guarded.refuses(args);
+            assert!(said.contains("comes before the verb"), "{args:?}: {said}");
+        }
+        // No way to the Trash among its words; the value attached; or after
+        // the verb, where clap reads no verb.
+        guarded.runs(&["--test-now", "2030-01-01T00:00:00Z", "top", tree, "--json"]);
+        guarded.runs(&["--test-now=2030-01-01T00:00:00Z", "top", tree]);
+        guarded.runs(&["top", tree, "--test-now", "2030-01-01T00:00:00Z", "view"]);
+    }
+
+    /// The guard knows the viewer and `clean` by their names, so a verb the
+    /// completions name and the help does not list by its name alone gives
+    /// no grammar: an alias, which the completions name as a verb of its
+    /// own, a verb reached by a flag too, and a hidden verb.
+    #[test]
+    fn p5_test_07_a_verb_by_another_name_gives_no_grammar() {
+        let fish = |verbs: &[&str]| {
+            let mut fish = String::from(
+                "complete -c duscope -n \"__fish_duscope_needs_command\" -s h -l help -d 'Help'\n",
+            );
+            for verb in verbs {
+                let _ = write!(
+                    fish,
+                    "complete -c duscope -n \"__fish_duscope_needs_command\" -f -a \"{verb}\" \
+                     -d 'The viewer'\ncomplete -c duscope -n \"__fish_duscope_using_subcommand \
+                     {verb}\" -s h -l help -d 'Help'\n"
+                );
+            }
+            fish
+        };
+        let help = |listed: &'static str| {
+            move |verb: &str| -> Result<String, String> {
+                Ok(if verb.is_empty() {
+                    format!(
+                        "Usage: duscope [COMMAND]\n\nCommands:\n{listed}\n\nOptions:\n  -h, --help\n"
+                    )
+                } else {
+                    "Usage: duscope view\n\nOptions:\n  -h, --help\n".to_owned()
+                })
+            }
+        };
+        assert!(Grammar::parse(&fish(&["view"]), help("  view  The viewer")).is_ok());
+        for (verbs, listed, why) in [
+            (
+                &["view", "v"][..],
+                "  view  The viewer [aliases: v]",
+                "lists view",
+            ),
+            (&["view"], "  view, -V  The viewer", "by more than its name"),
+            (&["view", "debug"], "  view  The viewer", "lists view"),
+        ] {
+            let parsed = Grammar::parse(&fish(verbs), help(listed));
+            let said = parsed.expect_err(listed);
+            assert!(said.contains(why), "{listed}: {said}");
+        }
+    }
+
     /// Where the help says an option of a verb with a way to the Trash takes
     /// a value at times, or several at once, the guard cannot bind what
     /// follows it as clap does, and refuses the command.
@@ -1303,7 +1524,8 @@ complete -c duscope -n \"__fish_duscope_using_subcommand view\" -s h -l help -d 
 ";
         let help = |verb: &str| -> Result<String, String> {
             Ok(if verb.is_empty() {
-                "Usage: duscope [COMMAND]\n\nOptions:\n  -h, --help\n          Print help\n"
+                "Usage: duscope [COMMAND]\n\nCommands:\n  view  The viewer\n\nOptions:\n  -h, \
+                 --help\n          Print help\n"
             } else {
                 "Usage: duscope view [OPTIONS] [PATH]\n\nArguments:\n  [PATH]\n\nOptions:\n      \
                  --envelope [<VERB>]\n          A VERB, or none\n      --pair <A> <B>\n  -h, --help\n"
@@ -1351,9 +1573,27 @@ complete -c duscope -n \"__fish_duscope_using_subcommand view\" -s h -l help -d 
         guarded.runs(&["top", "--json"]);
         let mut real = fs::read(&guarded.real).unwrap();
         real.extend_from_slice(b"# rebuilt\n");
-        fs::write(&guarded.real, real).unwrap();
+        crate::write_program(&guarded.real, &real).unwrap();
         let said = guarded.refuses(&["top", "--json"]);
         assert!(said.contains("is not the binary the guard read"), "{said}");
+        // A binary rebuilt while the guard reads its options gives none.
+        let changed = install_reading(&env.root().join("changed"), &guarded.real, &[], |real| {
+            let mut text = fs::read(real).unwrap();
+            text.extend_from_slice(b"# rebuilt again\n");
+            crate::write_program(real, &text).unwrap();
+            Grammar::read(&crate::built_bin())
+        })
+        .unwrap();
+        let script = fs::read_to_string(&changed).unwrap();
+        assert!(
+            script.contains("changed while the guard read them"),
+            "{script}"
+        );
+        Guarded {
+            guard: changed,
+            ..guarded
+        }
+        .refuses(&["top", "--json"]);
         // Read from the binary itself: one that is not there gives none.
         let none = install(&env.root().join("none"), Path::new("/nowhere/duscope"), &[]);
         let script = fs::read_to_string(none.unwrap()).unwrap();

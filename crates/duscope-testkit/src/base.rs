@@ -137,9 +137,7 @@ fn account_temp_dir() -> Option<PathBuf> {
     if std::env::consts::OS != "macos" {
         return None;
     }
-    let out = Command::new("/usr/bin/getconf")
-        .arg("DARWIN_USER_TEMP_DIR")
-        .output()
+    let out = crate::output(Command::new("/usr/bin/getconf").arg("DARWIN_USER_TEMP_DIR"))
         .ok()
         .filter(|out| out.status.success())?;
     let text = String::from_utf8(out.stdout).ok()?;

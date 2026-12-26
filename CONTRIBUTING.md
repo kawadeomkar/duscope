@@ -130,8 +130,10 @@ from one of the templates.
   the options the binary itself prints (`duscope completions fish` and each verb's `--help`),
   and refuses such a command unless every path it may act on lies elsewhere: the paths it names,
   the working directory for a viewer that names none, and each root of the server. An option
-  those leave out (a hidden one) makes such a command refused too. A test of such a command runs
-  in a debug build, or on a disk image it attaches (`DUSCOPE_TEST_PLATFORM=1`).
+  those leave out (a hidden one) makes such a command refused too, and before the verb, where
+  clap may take the next word as its value, any command with a word that may open such a way. A
+  test of such a command runs in a debug build, or on a disk image it attaches
+  (`DUSCOPE_TEST_PLATFORM=1`).
 - Cargo's target directory may lie anywhere (`CARGO_TARGET_DIR`): the fixture tree is built in
   it, and the tests find the binary beside themselves. The nightly coverage job runs the tests
   with it outside the checkout.
