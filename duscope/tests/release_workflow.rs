@@ -1962,3 +1962,414 @@ fn p1_pkg_02_the_formula_template_builds_the_binary_and_tests_paths() {
         Err(_) => duscope_testkit::skip("ruby is not installed"),
     }
 }
+
+/// The conditions an `if:` joins with `&&` outside parentheses, `${{ }}` taken
+/// off.
+fn conjuncts(condition: &str) -> Vec<String> {
+    let inner = condition
+        .trim()
+        .strip_prefix("${{")
+        .and_then(|rest| rest.strip_suffix("}}"))
+        .unwrap_or(condition)
+        .trim();
+    let (mut parts, mut part, mut depth) = (Vec::new(), String::new(), 0_i32);
+    let mut rest = inner;
+    while let Some(c) = rest.chars().next() {
+        if depth == 0 && rest.starts_with(" && ") {
+            parts.push(part.trim().to_owned());
+            part.clear();
+            rest = &rest[4..];
+            continue;
+        }
+        depth += match c {
+            '(' => 1,
+            ')' => -1,
+            _ => 0,
+        };
+        part.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    parts.push(part.trim().to_owned());
+    parts
+}
+
+/// The jobs of release.yml that run for a tag alone: those whose `if:`
+/// requires plan's `publishing`; build-local-artifacts, whose other way in is
+/// dist's `pr-run-mode` `upload`, which dist-workspace.toml does not set; and,
+/// since a job without `always()` is skipped when a job it needs is, every job
+/// that needs one of those without `always()`.
+fn tag_only_jobs(jobs: &[Job]) -> BTreeSet<String> {
+    let pr_run_mode = dist_value(&read(DIST_CONFIG), "pr-run-mode").unwrap();
+    let mut tag_only = BTreeSet::new();
+    loop {
+        let before = tag_only.len();
+        for job in jobs {
+            let condition = job.key("if").unwrap_or_default();
+            let parts = conjuncts(condition);
+            let publishing = parts
+                .iter()
+                .any(|part| part == "needs.plan.outputs.publishing == 'true'");
+            let dist_upload = parts.iter().any(|part| {
+                part == "(needs.plan.outputs.publishing == 'true' || fromJson(needs.plan.outputs.val).ci.github.pr_run_mode == 'upload')"
+            }) && pr_run_mode != "\"upload\"";
+            let after_tag_only = !condition.contains("always()")
+                && job.needs().iter().any(|need| tag_only.contains(*need));
+            if publishing || dist_upload || after_tag_only {
+                tag_only.insert(job.id.clone());
+            }
+        }
+        if tag_only.len() == before {
+            return tag_only;
+        }
+    }
+}
+
+/// P5-REL-02: a pull request runs this file, its own copy of it, so no job that
+/// runs on one holds the token's `id-token` or `attestations` write: an
+/// attestation the documented check accepts is made for a tag alone. The
+/// pull request's own jobs, the .debs' among them, hold neither.
+#[test]
+fn p5_rel_02_no_job_that_runs_on_a_pull_request_holds_id_token_or_attestations_write() {
+    let jobs = jobs(&read(WORKFLOW));
+    let tag_only = tag_only_jobs(&jobs);
+    for id in ["verify-tag", "plan", "deb-assets", "deb", "deb-install"] {
+        assert!(
+            !tag_only.contains(id),
+            "job `{id}` runs on pull requests, but reads as tag-only"
+        );
+    }
+    let mut attesting = Vec::new();
+    for job in &jobs {
+        let widened: Vec<&str> = job
+            .lines
+            .iter()
+            .map(|line| line.trim())
+            .filter(|line| *line == "id-token: write" || *line == "attestations: write")
+            .collect();
+        if widened.is_empty() {
+            continue;
+        }
+        assert!(
+            tag_only.contains(&job.id),
+            "job `{}` holds {widened:?} and runs on pull requests: {:?}",
+            job.id,
+            job.key("if")
+        );
+        if widened.contains(&"attestations: write") {
+            attesting.push(job.id.as_str());
+        }
+    }
+    assert_eq!(
+        attesting,
+        ["build-local-artifacts", "build-global-artifacts"],
+        "the jobs that attest"
+    );
+}
+
+/// P5-REL-02: build-global-artifacts, for a tag alone, adds the two .debs to
+/// dist's `sha256.sum` and attests the shell installer, `sha256.sum` and the
+/// .debs; the release waits for it, and the .debs' install tests, whose
+/// containers come from Docker Hub, start only after it.
+#[test]
+fn p5_rel_02_the_installer_sha256_sum_and_the_debs_are_attested() {
+    let jobs = jobs(&read(WORKFLOW));
+    let global = job(&jobs, "build-global-artifacts");
+    assert!(tag_only_jobs(&jobs).contains("build-global-artifacts"));
+    assert!(global.needs().contains(&"deb"), "{:?}", global.needs());
+    let steps: Vec<&str> = global
+        .lines
+        .iter()
+        .filter_map(|line| line.trim().strip_prefix("- name: "))
+        .collect();
+    let at = |name: &str| {
+        steps
+            .iter()
+            .position(|step| *step == name)
+            .unwrap_or_else(|| panic!("build-global-artifacts has no step `{name}`: {steps:?}"))
+    };
+    assert!(
+        at("Fetch local artifacts") < at("Add the .debs to sha256.sum")
+            && at("Add the .debs to sha256.sum") < at("Attest")
+            && at("Attest") < at("\"Upload artifacts\""),
+        "{steps:?}"
+    );
+    let text = global.lines.join("\n");
+    let attest = &text[text.find("- name: Attest").unwrap()..];
+    let subjects: Vec<&str> = attest
+        .lines()
+        .skip_while(|line| line.trim() != "subject-path: |")
+        .skip(1)
+        .take_while(|line| line.starts_with("            "))
+        .map(str::trim)
+        .collect();
+    assert_eq!(
+        subjects,
+        [
+            "target/distrib/duscope-installer.sh",
+            "target/distrib/sha256.sum",
+            "target/distrib/duscope_*.deb"
+        ]
+    );
+    assert!(
+        attest.contains("uses: actions/attest@"),
+        "the step attests: {attest}"
+    );
+    let install = job(&jobs, "deb-install");
+    assert!(install.needs().contains(&"build-global-artifacts"));
+    let host = job(&jobs, "host").key("if").unwrap();
+    assert!(
+        host.contains("needs.build-global-artifacts.result == 'success'")
+            && !host.contains("needs.build-global-artifacts.result == 'skipped'"),
+        "a release without its attested installer is not published: {host}"
+    );
+
+    // The step itself, on files laid out as the job has them: dist's sum
+    // (`<sha256> *<name>`, then an empty line) gains the .debs' lines, in
+    // the same form, and checks.
+    if Command::new("sha256sum").arg("--version").output().is_err() {
+        duscope_testkit::skip("sha256sum is not installed");
+        return;
+    }
+    let script = global.step_script("Add the .debs to sha256.sum");
+    let run = |debs: &[&str]| {
+        let dir = tempfile::tempdir().unwrap();
+        let distrib = dir.path().join("target/distrib");
+        fs::create_dir_all(&distrib).unwrap();
+        for (name, bytes) in [("source.tar.gz", "source"), ("duscope-installer.sh", "sh")]
+            .into_iter()
+            .chain(debs.iter().map(|deb| (*deb, *deb)))
+        {
+            fs::write(distrib.join(name), bytes).unwrap();
+        }
+        let sum = Command::new("sha256sum")
+            .args(["--binary", "source.tar.gz"])
+            .current_dir(&distrib)
+            .output()
+            .unwrap();
+        let mut dist = String::from_utf8(sum.stdout).unwrap();
+        dist.push('\n');
+        fs::write(distrib.join("sha256.sum"), dist).unwrap();
+        let out = Command::new("bash")
+            .args(["-e", "-c", &script])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let sum = fs::read_to_string(distrib.join("sha256.sum")).unwrap();
+        (out, sum)
+    };
+    let (out, sum) = run(&["duscope_1.2.3_amd64.deb", "duscope_1.2.3_arm64.deb"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let names: Vec<&str> = sum
+        .lines()
+        .map(|line| {
+            let (hash, name) = line.split_once(" *").unwrap_or_else(|| panic!("{line:?}"));
+            assert!(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+            name
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "source.tar.gz",
+            "duscope_1.2.3_amd64.deb",
+            "duscope_1.2.3_arm64.deb"
+        ],
+        "{sum}"
+    );
+    let (out, _) = run(&["duscope_1.2.3_amd64.deb"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("expected the two .debs"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+/// P5-REL-02: dist writes a release's notes with `gh attestation verify
+/// <file> --repo kawadeomkar/duscope`, which an attestation made by any run of
+/// any workflow of the repository passes. host's step publishes them naming
+/// this file and the tag, as README.md's command does, and refuses notes with
+/// a check that names neither.
+#[test]
+fn p5_rel_02_the_release_notes_check_attestations_by_the_release_workflow_at_the_tag() {
+    let jobs = jobs(&read(WORKFLOW));
+    let host = job(&jobs, "host");
+    let script = host.step_script("Create GitHub Release");
+    assert!(
+        !script.contains("${{"),
+        "the step's script reads its values from env"
+    );
+    let dist = "## Verifying GitHub Artifact Attestations\n\n\
+        ```sh\ngh attestation verify <file-path of downloaded artifact> --repo kawadeomkar/duscope\n```\n\n\
+        ```sh\ngh attestation verify <file-path of downloaded artifact> --bundle <file-path of downloaded attestation> --repo kawadeomkar/duscope\n```\n";
+    let run = |body: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let gh = bin.join("gh");
+        fs::write(
+            &gh,
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  case $1 in --notes-file) cp \"$2\" \"$NOTES\" ;; esac\n  shift\ndone\necho \"$*\" > /dev/null\n",
+        )
+        .unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        let notes = dir.path().join("notes.md");
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let out = Command::new("bash")
+            .args(["-e", "-c", &script])
+            .current_dir(dir.path())
+            .env("PATH", path)
+            .env("RUNNER_TEMP", dir.path())
+            .env("NOTES", &notes)
+            .env("ANNOUNCEMENT_BODY", body)
+            .env("ANNOUNCEMENT_TITLE", "v1.2.3")
+            .env("PRERELEASE_FLAG", "")
+            .env("RELEASE_COMMIT", "0123456789abcdef0123456789abcdef01234567")
+            .env("LATEST", "true")
+            .env("TAG", "v1.2.3")
+            .output()
+            .unwrap();
+        (out, fs::read_to_string(&notes).unwrap_or_default())
+    };
+    let (out, notes) = run(&format!("## Release Notes\n\n- a change\n\n{dist}"));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let checks: Vec<&str> = notes
+        .lines()
+        .filter(|line| line.contains("gh attestation verify"))
+        .collect();
+    assert_eq!(checks.len(), 2, "{notes}");
+    for check in checks {
+        assert!(
+            check.ends_with(
+                " --repo kawadeomkar/duscope --signer-workflow kawadeomkar/duscope/.github/workflows/release.yml --source-ref refs/tags/v1.2.3"
+            ),
+            "{check}"
+        );
+    }
+    assert!(notes.contains("- a change"), "{notes}");
+    // A check the step cannot rewrite stops the release before it is made.
+    let (out, notes) = run("```sh\ngh attestation verify <file> --owner kawadeomkar\n```\n");
+    assert!(!out.status.success());
+    assert!(notes.is_empty(), "the release was created: {notes}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("::error::"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+/// A job's `environment:`, in either form.
+fn environment(job: &Job) -> Option<&str> {
+    match job.key("environment") {
+        Some("") => job
+            .block("environment")
+            .into_iter()
+            .find_map(|entry| entry.strip_prefix("name: ")),
+        other => other,
+    }
+}
+
+/// P5-REL-02: every secret release.yml and apt.yml read (the run's own
+/// `GITHUB_TOKEN` aside) lives in an environment that the job reading it
+/// names, and reaches only the steps that use it, never the job's `env:`.
+/// The environments are the ones docs/github-settings.md sets up, each with
+/// its deployment policy, and docs/RELEASING.md's Secrets table says where each
+/// secret is set.
+#[test]
+fn p5_rel_02_each_secret_lives_in_an_environment_its_job_names() {
+    let mut found: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for file in [WORKFLOW, ".github/workflows/apt.yml"] {
+        let workflow = read(file);
+        let before_jobs = &workflow[..workflow.find("\njobs:\n").unwrap()];
+        assert!(
+            !before_jobs.contains("secrets."),
+            "{file}: a secret outside a job"
+        );
+        for job in jobs(&workflow) {
+            for (n, line) in job.lines.iter().enumerate() {
+                let mut rest = line.as_str();
+                while let Some(at) = rest.find("secrets.") {
+                    rest = &rest[at + "secrets.".len()..];
+                    let name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if name == "GITHUB_TOKEN" {
+                        continue;
+                    }
+                    let env = environment(&job).unwrap_or_else(|| {
+                        panic!(
+                            "{file}: job `{}` reads {name} and names no environment",
+                            job.id
+                        )
+                    });
+                    // A step's `env:` is indented by ten spaces; the job's by six.
+                    let indent = line.len() - line.trim_start().len();
+                    let block = job.lines[..n]
+                        .iter()
+                        .rev()
+                        .find(|l| l.trim() == "env:")
+                        .map(|l| l.len() - l.trim_start().len());
+                    assert!(
+                        indent >= 10 && block == Some(indent - 2),
+                        "{file}: job `{}` gives {name} to more than one step: {line}",
+                        job.id
+                    );
+                    found.insert(name, (job.id.clone(), env.to_owned()));
+                }
+            }
+        }
+    }
+    let want: BTreeMap<String, (String, String)> = [
+        ("HOMEBREW_GITHUB_API_TOKEN", "homebrew", "tap"),
+        ("APT_SIGNING_SUBKEY", "build", "apt"),
+        ("APT_SIGNING_PASSPHRASE", "build", "apt"),
+    ]
+    .into_iter()
+    .map(|(secret, job, env)| (secret.to_owned(), (job.to_owned(), env.to_owned())))
+    .collect();
+    assert_eq!(found, want);
+    // homebrew runs for a tag alone, so its environment's policy is the tags.
+    assert!(tag_only_jobs(&jobs(&read(WORKFLOW))).contains("homebrew"));
+
+    let settings = read("docs/github-settings.md");
+    for (env, policy) in [
+        ("tap", "-f name='v*' -f type=tag"),
+        ("apt", "-f name=main -f type=branch"),
+        ("github-pages", "-f name=main -f type=branch"),
+    ] {
+        let command = format!(
+            "gh api -X POST repos/kawadeomkar/duscope/environments/{env}/deployment-branch-policies {policy}"
+        );
+        assert!(
+            settings.contains(&command),
+            "docs/github-settings.md lacks `{command}`"
+        );
+    }
+    let releasing = read("docs/RELEASING.md");
+    for (secret, env) in [
+        ("`HOMEBREW_GITHUB_API_TOKEN`", "tap"),
+        ("`APT_SIGNING_SUBKEY` and `APT_SIGNING_PASSPHRASE`", "apt"),
+    ] {
+        let row = releasing
+            .lines()
+            .find(|line| line.starts_with(&format!("| {secret} |")))
+            .unwrap_or_else(|| panic!("RELEASING.md's Secrets table has no row {secret}"));
+        assert!(
+            row.contains(&format!("| the `{env}` environment, ")),
+            "RELEASING.md does not set {secret} in `{env}`: {row}"
+        );
+    }
+    assert!(releasing.contains("gh secret set HOMEBREW_GITHUB_API_TOKEN --env tap"));
+    assert!(
+        read("docs/apt.md").contains("gh secret set APT_SIGNING_SUBKEY --env apt < subkey.asc")
+    );
+}

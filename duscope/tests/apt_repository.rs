@@ -8,7 +8,10 @@
 //! bash, which need jq alone (and `check-key` nothing more while there is no
 //! key). Building, signing and installing from the repository need reprepro,
 //! gpg and Docker on Linux: apt.yml's `repo-test` job does that with a
-//! throwaway key, and its `self-test` step runs the key checks.
+//! throwaway key, and its `self-test` step runs the key checks. P5-REL-02: the
+//! install commands check the key's fingerprint before apt trusts it, and on
+//! Linux with gpg the script's `self-test` runs that check offline against
+//! throwaway keys.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
@@ -378,4 +381,114 @@ fn p5_pkg_01_the_suites_take_the_newest_releases_with_both_debs() {
     let only_pre = vec![release("v0.1.0-rc.1", true, true, false)];
     let got = select("v0.1.0-rc.1", &only_pre).unwrap_err();
     assert!(got.contains("stable would be empty"), "{got}");
+}
+
+/// The key check of docs/apt.md's commands: as root, the one primary key of
+/// the keyring must have the fingerprint FPR, or the keyring is removed and
+/// the command fails.
+fn key_check(fingerprint: &str) -> String {
+    format!(
+        "sudo sh -c 'test \"$(gpg --show-keys --with-colons {KEYRING} | sed -n \"/^pub:/{{n;p;}}\")\" = \
+         \"fpr:::::::::{fingerprint}:\" || {{ rm {KEYRING}; echo \"{KEYRING} is not the duscope apt key: removed it\" >&2; exit 1; }}'"
+    )
+}
+
+/// P5-REL-02: docs/apt.md's install commands check the key they fetched
+/// before the sources file makes apt trust it: one key, with the fingerprint
+/// the page records (its placeholder until the key ceremony), or the key is
+/// removed and the commands stop. The commands for a changed key check it the
+/// same way, and `gpg` is installed first.
+#[test]
+fn p5_rel_02_the_install_commands_check_the_key_before_the_sources_file() {
+    let recorded = doc_value("fingerprint");
+    let fingerprint = if recorded.starts_with("PLACEHOLDER") {
+        "PLACEHOLDER".to_owned()
+    } else {
+        recorded.split_whitespace().collect::<String>()
+    };
+    let check = key_check(&fingerprint);
+    let commands = install_commands();
+    let position = |wanted: &str| {
+        commands
+            .iter()
+            .position(|line| line == wanted)
+            .unwrap_or_else(|| panic!("the install commands lack `{wanted}`: {commands:#?}"))
+    };
+    let key = position(&format!("sudo curl -fsSLo {KEYRING} {APT_URL}/duscope.gpg"));
+    let sources = position(&format!(
+        "sudo curl -fsSLo /etc/apt/sources.list.d/duscope.sources {APT_URL}/duscope.sources"
+    ));
+    assert_eq!(position(&check), key + 1, "{commands:#?}");
+    assert!(key + 1 < sources);
+    assert!(position("sudo apt-get install -y ca-certificates curl gpg") < key);
+    assert_eq!(
+        commands
+            .iter()
+            .filter(|line| line.contains("fpr:::"))
+            .count(),
+        1
+    );
+    // After a rotation: fetch, check, update.
+    let doc = read(DOC);
+    let changed = doc
+        .split("\n## When the key changes\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n```sh\n").nth(1))
+        .and_then(|block| block.split("\n```").next())
+        .unwrap();
+    assert_eq!(
+        changed.lines().collect::<Vec<_>>(),
+        [
+            format!("sudo curl -fsSLo {KEYRING} {APT_URL}/duscope.gpg").as_str(),
+            check.as_str(),
+            "sudo apt-get update"
+        ]
+    );
+    assert_eq!(
+        doc.matches("fpr:::").count(),
+        2,
+        "two key checks on the page"
+    );
+}
+
+/// P5-REL-02: `scripts/apt-repo.sh self-test`, offline and without root:
+/// docs/apt.md's install commands, from the key's download to the sources
+/// file's, against files on this machine, pass the key they expect, and stop
+/// at another key and at a file of two keys, leaving neither the key nor the
+/// sources file; and `check-key` refuses the page when its key checks expect
+/// another fingerprint than the one it records. Linux's alone (apt is Linux's),
+/// with gpg, which every Linux CI runner has.
+#[test]
+fn p5_rel_02_the_install_commands_stop_on_a_key_of_another_fingerprint() {
+    if std::env::consts::OS != "linux" {
+        eprintln!("skipped: the apt repository's self-test runs on Linux");
+        return;
+    }
+    if Command::new("gpg").arg("--version").output().is_err() {
+        duscope_testkit::skip("gpg is not installed");
+        return;
+    }
+    let out = script(&["self-test"], "");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for line in [
+        "self-test: the install commands, the key docs/apt.md records: passes",
+        "self-test: the install commands, another key: refused: /etc/apt/keyrings/duscope.gpg is not the duscope apt key: removed it",
+        "self-test: the install commands, two keys: refused: /etc/apt/keyrings/duscope.gpg is not the duscope apt key: removed it",
+    ] {
+        assert!(
+            stdout.lines().any(|l| l == line),
+            "no `{line}` in:\n{stdout}"
+        );
+    }
+    assert!(
+        stdout.contains(
+            "self-test: check-key, install commands that check for another key: refused: the install commands of "
+        ),
+        "{stdout}"
+    );
 }

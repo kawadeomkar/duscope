@@ -275,15 +275,84 @@ it and undo it.
   gh label create full-ci --repo kawadeomkar/duscope --color 0e8a16 --description "Run every CI job on a pull request into another branch than main (the top of a stack)"
   ```
 
+## Environments
+
+A secret that only a release step needs is a secret of a GitHub environment, not
+of the repository: GitHub gives a repository secret to every workflow run of a
+push or a pull request from a branch of the repository, on any branch, but an
+environment's secrets only to a job that names the environment, and only on a
+ref the environment's deployment policy allows. The same policy is how GitHub
+Pages is deployed. Each job names its environment in its workflow; a test holds
+every secret release.yml and apt.yml read to a job that names one
+(P5-REL-02). Three environments, each with a deployment policy and no reviewers.
+GitHub never shows a secret's value, so each is set from the token or key itself.
+
+- [ ] `tap`: release.yml's `homebrew` job, for `v*` tags alone, holding
+  `HOMEBREW_GITHUB_API_TOKEN`. Create it, set the secret in it, and once the
+  pull request that names it has merged, delete the repository's copy (until
+  then the job reads that one; with both, the environment's wins).
+
+  ```sh
+  gh api -X PUT repos/kawadeomkar/duscope/environments/tap --input - <<'EOF'
+  { "deployment_branch_policy": { "protected_branches": false, "custom_branch_policies": true } }
+  EOF
+  gh api -X POST repos/kawadeomkar/duscope/environments/tap/deployment-branch-policies -f name='v*' -f type=tag
+  gh secret set HOMEBREW_GITHUB_API_TOKEN --env tap --repo kawadeomkar/duscope
+  # Once the pull request that names the environment has merged:
+  gh secret delete HOMEBREW_GITHUB_API_TOKEN --repo kawadeomkar/duscope
+  ```
+
+- [ ] `apt`: apt.yml's `build` job, from `main` alone (apt.yml runs after a
+  release through `workflow_run`, and on a dispatch, both of `main`), where the
+  key ceremony (P5-SEC-02) sets `APT_SIGNING_SUBKEY` and
+  `APT_SIGNING_PASSPHRASE` ([apt.md](apt.md#rotating-the-signing-subkey)). No
+  repository secret of either name exists, and none is made.
+
+  ```sh
+  gh api -X PUT repos/kawadeomkar/duscope/environments/apt --input - <<'EOF'
+  { "deployment_branch_policy": { "protected_branches": false, "custom_branch_policies": true } }
+  EOF
+  gh api -X POST repos/kawadeomkar/duscope/environments/apt/deployment-branch-policies -f name=main -f type=branch
+  ```
+
+- [ ] `github-pages`: apt.yml's `publish` job deploys the site, the apt
+  repository under `/apt`, with `actions/deploy-pages`, from `main` alone. Pages
+  made this environment when it was set up, with the deployment policy
+  `gh-pages`. Two changes, before the key ceremony, since apt.yml publishes
+  nothing until then: Pages' source becomes GitHub Actions in place of the
+  `gh-pages` branch, so no branch holds what Pages serves and no run's
+  `contents: write` can change it; and the environment's policy becomes `main`
+  in place of `gh-pages`, so no other branch's copy of apt.yml can deploy. The
+  `gh-pages` branch, no longer served, can then be deleted.
+
+  ```sh
+  gh api -X PUT repos/kawadeomkar/duscope/pages -f build_type=workflow
+  gh api -X PUT repos/kawadeomkar/duscope/environments/github-pages --input - <<'EOF'
+  { "deployment_branch_policy": { "protected_branches": false, "custom_branch_policies": true } }
+  EOF
+  gh api repos/kawadeomkar/duscope/environments/github-pages/deployment-branch-policies --jq '.branch_policies[] | [.id, .name, .type] | @tsv'
+  gh api -X DELETE repos/kawadeomkar/duscope/environments/github-pages/deployment-branch-policies/<the id of gh-pages>
+  gh api -X POST repos/kawadeomkar/duscope/environments/github-pages/deployment-branch-policies -f name=main -f type=branch
+  ```
+
+- [ ] No repository secret that nothing reads. `CARGO_REGISTRY_TOKEN` published
+  v0.0.1, before trusted publishing ([RELEASING.md](RELEASING.md#secrets)), and
+  was still a repository secret after v0.4.0, with `publish-update` on all six
+  crates. Revoke the token on crates.io (Account Settings, API Tokens), then
+  delete the secret.
+
+  ```sh
+  gh api -X DELETE repos/kawadeomkar/duscope/actions/secrets/CARGO_REGISTRY_TOKEN
+  ```
+
 ## Owned by other packages
 
-- [x] GitHub Pages served from the `gh-pages` branch, for the apt repository:
-  P0-REPO-03. Served at https://kawadeomkar.github.io/duscope/ with HTTPS
-  enforced; the branch holds a placeholder page until apt.yml publishes `/apt`.
-  apt.yml's `publish` job (P5-PKG-01) needs no further setting: it pushes `apt/`
-  with its run's `GITHUB_TOKEN` (`contents: write`) and, since a push made with
-  that token starts no Pages build, requests one (`pages: write`); both in that
-  job alone.
+- [x] GitHub Pages, for the apt repository: P0-REPO-03. Served at
+  https://kawadeomkar.github.io/duscope/ with HTTPS enforced, from the `gh-pages`
+  branch, which holds a placeholder page until apt.yml publishes `/apt`. From
+  P5-REL-02, apt.yml's `publish` job deploys the site from the `github-pages`
+  environment, with `pages: write` and `id-token: write` in that job alone, once
+  Pages' source is GitHub Actions ([Environments](#environments)).
 - [x] Protection for `v*` tags (P0-CI-02): a tag ruleset under which only a
   repository administrator, the author, may create, move or delete a `v*` tag.
   Tags are never moved or deleted (a pulled release burns its number), and the
@@ -295,7 +364,11 @@ it and undo it.
   ([RELEASING.md](RELEASING.md#from-a-hotfix-branch)) as on `main`. No ruleset
   or protection covers `hotfix/*` branches (read on 2026-11-15), so pushing one
   needs no setting either, and no check is required before a pull request into
-  one merges.
+  one merges. So for a patch, verify-tag's check that the tag's commit is on its
+  hotfix branch proves only that someone pushed it there: the signed tag is the
+  gate, and the author signs only a commit whose checks passed. A ruleset on
+  `hotfix/*` that requires a pull request and `main`'s checks would make it mean
+  what it means for `main`; there is none.
 
   ```sh
   gh api -X POST repos/kawadeomkar/duscope/rulesets --input - <<'EOF'
@@ -358,5 +431,9 @@ gh api repos/kawadeomkar/duscope/private-vulnerability-reporting
 gh api repos/kawadeomkar/duscope/vulnerability-alerts --silent && echo "Dependabot alerts: on"
 gh api repos/kawadeomkar/duscope/rulesets
 gh api repos/kawadeomkar/duscope/actions/variables
+gh api repos/kawadeomkar/duscope/actions/secrets --jq '.secrets[].name'
+gh api repos/kawadeomkar/duscope/environments --jq '.environments[].name'
+for e in tap apt github-pages; do gh api "repos/kawadeomkar/duscope/environments/$e/deployment-branch-policies" --jq ".branch_policies[] | \"$e \\(.type) \\(.name)\""; gh api "repos/kawadeomkar/duscope/environments/$e/secrets" --jq '.secrets[].name'; done
+gh api repos/kawadeomkar/duscope/pages --jq .build_type
 gh label list --repo kawadeomkar/duscope
 ```

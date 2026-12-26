@@ -16,24 +16,35 @@
 #                one archive per target under the `just repro` environment, built
 #                with cargo-auditable and attested
 #   build-global-artifacts
-#                the shell installer and the checksums
+#                the shell installer and sha256.sum, to which the .debs' sums are
+#                added; the installer, sha256.sum and the .debs attested
 #   deb-assets   the man page and completions, written once by a host build
 #   deb          the .deb of each musl target with cargo-deb, from the binary of
-#                that target's archive, lintian-clean and attested (P1-PKG-01)
-#   deb-install  each .deb installed and run in Debian 12 and Ubuntu 22.04
+#                that target's archive, lintian-clean (P1-PKG-01)
+#   deb-install  each .deb installed and run in Debian 12 and Ubuntu 22.04, once
+#                the attestations are made
 #   host         the GitHub Release, its notes from CHANGELOG.md, with the .debs,
 #                marked latest when it is the newest release
 #   publish-crates
 #                the six crates on crates.io, in dependency order, through
 #                trusted publishing (no standing token; docs/RELEASING.md)
 #   homebrew     the version-bump pull request in kawadeomkar/homebrew-tap for the
-#                newest release (P1-PKG-02); the tap's own workflows build and
-#                publish bottles
+#                newest release (P1-PKG-02), in the `tap` environment, which holds
+#                the tap's token; the tap's own workflows build and publish bottles
 #   announce     nothing more yet (dist's last phase)
 #
 # Every job needs verify-tag, directly or through plan, and the jobs that use
 # always() still require plan or host to have succeeded, so a tag that fails
 # verification builds, hosts and publishes nothing.
+#
+# A pull request runs its own copy of this file. So no job that runs on a pull
+# request holds `id-token` or `attestations` write: the attesting jobs,
+# build-local-artifacts and build-global-artifacts, run for a tag alone, and the
+# documented check (`gh attestation verify --signer-workflow
+# kawadeomkar/duscope/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z`)
+# accepts only an attestation made by this file at a release's tag. A secret
+# lives in the environment of the one job that reads it (docs/RELEASING.md,
+# Secrets).
 #
 # This file began as the output of `dist generate` (cargo-dist 0.33.1, configured by
 # dist-workspace.toml) and is maintained by hand from there (`allow-dirty = ["ci"]`):
@@ -380,16 +391,29 @@ jobs:
             ${{ steps.cargo-dist.outputs.paths }}
             ${{ env.BUILD_MANIFEST_NAME }}
 
-  # Build and package all the platform-agnostic(ish) things
+  # Build and package all the platform-agnostic(ish) things: the shell installer
+  # and sha256.sum, which gains the .debs' lines; then attest the installer,
+  # sha256.sum and the .debs. For a tag alone, so the token's attestations and
+  # id-token write never reach a pull request's run, which builds .debs of its
+  # own in deb. deb-install, whose containers are pulled from Docker Hub, waits
+  # for this job: what is attested is what deb built.
   build-global-artifacts:
     needs:
       - plan
       - build-local-artifacts
+      - deb
+    if: ${{ needs.plan.outputs.publishing == 'true' }}
     runs-on: "ubuntu-24.04"
     timeout-minutes: 10
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       BUILD_MANIFEST_NAME: target/distrib/global-dist-manifest.json
+    # Attests the installer, sha256.sum and the .debs (Sigstore through the OIDC
+    # token).
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -401,7 +425,8 @@ jobs:
           name: cargo-dist-cache
           path: ~/.cargo/bin/
       - run: chmod +x ~/.cargo/bin/dist
-      # Get all the local artifacts for the global tasks to use (for e.g. checksums)
+      # Get all the local artifacts for the global tasks to use (for e.g. checksums),
+      # and the .debs (artifacts-deb-*)
       - name: Fetch local artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -420,6 +445,26 @@ jobs:
           echo "EOF" >> "$GITHUB_OUTPUT"
 
           cp dist-manifest.json "$BUILD_MANIFEST_NAME"
+      - name: Add the .debs to sha256.sum
+        # dist's sum lists its own artifacts, as `<sha256> *<name>` lines, and ends
+        # with an empty line (dist 0.33.1); the release also carries the two .debs.
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd target/distrib
+          shopt -s nullglob
+          debs=(duscope_*.deb)
+          (( ${#debs[@]} == 2 )) || { echo "::error::expected the two .debs in target/distrib, found ${#debs[@]}"; exit 1; }
+          { grep -v '^$' sha256.sum; sha256sum --binary "${debs[@]}"; } > sha256.sum.new
+          mv sha256.sum.new sha256.sum
+          sha256sum --check --strict sha256.sum
+      - name: Attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            target/distrib/duscope-installer.sh
+            target/distrib/sha256.sum
+            target/distrib/duscope_*.deb
       - name: "Upload artifacts"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -430,8 +475,8 @@ jobs:
 
   # The man page and completions both .debs carry, written once by a host build
   # of the commit (P1-PKG-01). The three .deb jobs run on pull requests too, so a
-  # release is never the first run of the packaging; only the attestation and
-  # the GitHub Release are a tag's alone.
+  # release is never the first run of the packaging; only the attestation
+  # (build-global-artifacts) and the GitHub Release are a tag's alone.
   deb-assets:
     needs:
       - plan
@@ -457,10 +502,12 @@ jobs:
           if-no-files-found: error
 
   # The .deb of each musl target: cargo-deb on the binary of that target's
-  # release archive, lintian-clean, attested. A pull request, which builds no
-  # archives (dist's pr-run-mode is plan), packages a build of its own made the
-  # same way; a tag never does. Its artifact is named artifacts-*, so host
-  # attaches it to the GitHub Release with the archives.
+  # release archive, lintian-clean. A pull request, which builds no archives
+  # (dist's pr-run-mode is plan), packages a build of its own made the same way;
+  # a tag never does. The job runs a pull request's justfile, so its token writes
+  # nothing: build-global-artifacts attests the packages, for a tag alone. Its
+  # artifact is named artifacts-*, so host attaches it to the GitHub Release
+  # with the archives.
   deb:
     name: deb (${{ matrix.arch }})
     needs:
@@ -484,11 +531,6 @@ jobs:
             arch: arm64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
-    # Attests the packages (Sigstore through the OIDC token).
-    permissions:
-      attestations: write
-      contents: read
-      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -552,11 +594,6 @@ jobs:
         # entry (before the first release after v0.0.1); the package is not
         # uploaded to Debian, so there is no bug to close.
         run: lintian --fail-on error,warning --display-info --suppress-tags initial-upload-closes-no-bugs target/debian/*.deb
-      - name: Attest
-        if: ${{ needs.plan.outputs.publishing == 'true' }}
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: "target/debian/*.deb"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: artifacts-deb-${{ matrix.arch }}
@@ -564,12 +601,15 @@ jobs:
           if-no-files-found: error
 
   # Each package installed with apt in a clean Debian 12 and Ubuntu 22.04, where
-  # it runs, and carries the man page and completions this build prints.
+  # it runs, and carries the man page and completions this build prints. For a
+  # tag it starts once build-global-artifacts has attested the packages: code in
+  # a pulled image runs beside the run's artifacts.
   deb-install:
     name: deb-install (${{ matrix.image }}, ${{ matrix.arch }})
     needs:
       - plan
       - deb
+      - build-global-artifacts
     # always(): on a pull request a job above deb is skipped, which would skip
     # this one too; it runs when deb succeeded.
     if: ${{ always() && needs.plan.result == 'success' && needs.deb.result == 'success' }}
@@ -615,10 +655,11 @@ jobs:
       - build-local-artifacts
       - build-global-artifacts
       - deb-install
-    # Only run if we're "publishing", and only if plan, local and global didn't fail (skipped is fine)
-    # and the .debs built and installed: deb-install runs whenever publishing is, so
-    # "skipped" there means a job it needs failed, and the release waits for a fix.
-    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') && needs.deb-install.result == 'success' }}
+    # Only run if we're "publishing", and only if plan and local didn't fail (skipped is fine),
+    # global succeeded (its attestations are part of the release), and the .debs built and
+    # installed: deb-install runs whenever publishing is, so "skipped" there means a job it
+    # needs failed, and the release waits for a fix.
+    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && needs.build-global-artifacts.result == 'success' && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') && needs.deb-install.result == 'success' }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     runs-on: "ubuntu-24.04"
@@ -679,11 +720,23 @@ jobs:
           # GitHub makes every new release its latest unless told otherwise, and
           # the shell installer's link follows the latest.
           LATEST: ${{ needs.plan.outputs.latest }}
+          TAG: ${{ needs.plan.outputs.tag }}
         run: |
+          # dist's notes check an attestation by the repository alone, which any
+          # workflow run of the repository can make: the notes' commands also name
+          # this file and the tag, as README.md's does.
+          # (The pattern is a variable: bash before 4 splits a literal one at its `/`.)
+          repo="--repo kawadeomkar/duscope"
+          signer="$repo --signer-workflow kawadeomkar/duscope/.github/workflows/release.yml --source-ref refs/tags/$TAG"
+          body=${ANNOUNCEMENT_BODY//"$repo"/"$signer"}
+          if grep -n 'gh attestation verify' <<<"$body" | grep -v -- "--source-ref refs/tags/$TAG"; then
+            echo "::error::a command in the release notes checks an attestation without the release workflow and the tag"
+            exit 1
+          fi
           # Write and read notes from a file to avoid quoting breaking things
-          echo "$ANNOUNCEMENT_BODY" > $RUNNER_TEMP/notes.txt
+          echo "$body" > "$RUNNER_TEMP/notes.txt"
 
-          gh release create "${{ needs.plan.outputs.tag }}" --target "$RELEASE_COMMIT" $PRERELEASE_FLAG --latest="$LATEST" --title "$ANNOUNCEMENT_TITLE" --notes-file "$RUNNER_TEMP/notes.txt" artifacts/*
+          gh release create "$TAG" --target "$RELEASE_COMMIT" $PRERELEASE_FLAG --latest="$LATEST" --title "$ANNOUNCEMENT_TITLE" --notes-file "$RUNNER_TEMP/notes.txt" artifacts/*
 
   # Publish the crates to crates.io after the GitHub Release, each crate after the
   # crates it depends on. A rerun skips the versions already published.
@@ -751,8 +804,11 @@ jobs:
     if: ${{ needs.plan.outputs.publishing == 'true' && needs.plan.outputs.latest == 'true' && !fromJson(needs.host.outputs.val).announcement_is_prerelease }}
     runs-on: macos-26
     timeout-minutes: 15
+    # The tap token is a secret of the `tap` environment, which deploys from v*
+    # tags alone (docs/github-settings.md): no other job, and no run of another
+    # ref, reads it.
+    environment: tap
     env:
-      HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.HOMEBREW_GITHUB_API_TOKEN }}
       TAG: ${{ needs.plan.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -760,8 +816,11 @@ jobs:
           persist-credentials: false
       - name: Open the version-bump pull request in the tap
         env:
-          # Reads and opens the tap's pull requests and pushes the first
-          # release's branch, which the tap token may.
+          # The one step that needs the token: bump-formula-pr reads it as
+          # HOMEBREW_GITHUB_API_TOKEN, and gh reads and opens the tap's pull
+          # requests and pushes the first release's branch with it, which the tap
+          # token may.
+          HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.HOMEBREW_GITHUB_API_TOKEN }}
           GH_TOKEN: ${{ secrets.HOMEBREW_GITHUB_API_TOKEN }}
         shell: bash
         run: |

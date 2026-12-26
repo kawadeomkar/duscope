@@ -161,3 +161,70 @@ fn p1_rel_01_the_index_waits_fit_the_crates_io_tokens_life() {
         waits / 60
     );
 }
+
+/// The `gh attestation verify` commands of a Markdown file's `sh` blocks, each
+/// on one line (a trailing backslash joins the next).
+fn verify_commands(text: &str) -> Vec<String> {
+    let mut commands = Vec::new();
+    let mut in_sh = false;
+    let mut command = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_sh = trimmed == "```sh";
+            continue;
+        }
+        if !in_sh {
+            continue;
+        }
+        if !command.is_empty() || trimmed.contains("gh attestation verify") {
+            command.push_str(trimmed.trim_end_matches('\\').trim_end());
+            command.push(' ');
+            if !trimmed.ends_with('\\') {
+                commands.push(command.trim().to_owned());
+                command.clear();
+            }
+        }
+    }
+    commands
+}
+
+/// P5-REL-02: the documented check of a release's files names the release
+/// workflow and the release's tag, as apt-repo.sh's `fetch` does: `--repo`
+/// alone accepts an attestation made by any workflow run of the repository,
+/// a pull request's included, while `--signer-workflow` refuses another
+/// workflow and `--source-ref` a pull request's ref (`refs/pull/N/merge`) or a
+/// branch's. Step 4 checks the installer and `sha256.sum` too.
+#[test]
+fn p5_rel_02_the_documented_verify_command_names_the_release_workflow_and_the_tag() {
+    let signer = "--repo kawadeomkar/duscope --signer-workflow kawadeomkar/duscope/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z";
+    for file in ["README.md", "docs/RELEASING.md"] {
+        let commands = verify_commands(&read(file));
+        assert!(
+            !commands.is_empty(),
+            "{file} shows no `gh attestation verify`"
+        );
+        for command in &commands {
+            assert!(command.ends_with(signer), "{file}: `{command}`");
+        }
+    }
+    let releasing = read("docs/RELEASING.md");
+    let step = releasing
+        .split("gh release download vX.Y.Z --dir /tmp/duscope-vX.Y.Z")
+        .nth(1)
+        .and_then(|rest| rest.split("```").next())
+        .unwrap();
+    for file in [
+        "/tmp/duscope-vX.Y.Z/duscope-*.tar.xz",
+        "/tmp/duscope-vX.Y.Z/*.deb",
+        "/tmp/duscope-vX.Y.Z/duscope-installer.sh",
+        "/tmp/duscope-vX.Y.Z/sha256.sum",
+    ] {
+        assert!(step.contains(file), "step 4 does not check {file}");
+    }
+    assert!(step.contains("sha256sum -c sha256.sum"), "{step}");
+    let script = read("scripts/apt-repo.sh");
+    assert!(script.contains(
+        "gh attestation verify \"$deb\" --repo \"$repo\" --signer-workflow \"$repo/.github/workflows/release.yml\" \\\n      --source-ref \"refs/tags/$tag\""
+    ));
+}

@@ -1,7 +1,7 @@
 # The signed apt repository (P5-PKG-01), https://kawadeomkar.github.io/duscope/apt:
 # reprepro's repository of the .debs release.yml attaches to the GitHub Releases,
-# signed with the subkey in APT_SIGNING_SUBKEY and served by GitHub Pages from
-# the gh-pages branch. docs/apt.md describes it, and records the key's
+# signed with the subkey in APT_SIGNING_SUBKEY and served by GitHub Pages, which
+# this workflow deploys. docs/apt.md describes it, and records the key's
 # fingerprint; scripts/apt-repo.sh does each step, here and on any Linux machine.
 #
 #   select         the public key, apt/duscope.gpg, exists and is the one
@@ -9,17 +9,23 @@
 #                  run fails here); the release the run is for; each suite's
 #   build          the suites' .debs, each checked against release.yml's
 #                  attestation; the subkey imported, and refused when it expires
-#                  within 60 days; the repository built, signed and verified
+#                  within 60 days; the repository built, signed and verified. The
+#                  two secrets are the `apt` environment's, which deploys from
+#                  main alone, so a run of another ref never reads them
 #   local-install  docs/apt.md's install commands, against that repository
 #                  served on the runner, in Debian 12 and Ubuntu 22.04 on amd64
 #                  and arm64, before anything is published
-#   publish        the repository replaces apt/ on gh-pages, and Pages builds it
+#   publish        the site, the repository under apt/, deployed to GitHub Pages
+#                  from the `github-pages` environment, which deploys from main
+#                  alone
 #   live-install   once Pages serves it, the same commands against the live URL
 #   repo-test      a pull request that changes these files: the key checks
 #                  against throwaway keys (a subkey with 30 days left fails the
-#                  expiry check), then the newest release's .debs built into a
+#                  expiry check, and the install commands refuse a key of another
+#                  fingerprint), then the newest release's .debs built into a
 #                  repository signed with a throwaway subkey, and installed from
-#                  it in both containers on both architectures
+#                  it in both containers on both architectures; the commands
+#                  stop at the key check when the key served is another
 #
 # The trigger. release.yml publishes the GitHub Release with its run's
 # GITHUB_TOKEN, and GitHub starts no workflow for an event that token causes
@@ -106,6 +112,8 @@ jobs:
     needs: select
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # The signing secrets are this environment's (docs/RELEASING.md, Secrets).
+    environment: apt
     # Reads the releases and their attestations; the job that holds the
     # signing secrets writes nothing.
     permissions:
@@ -184,13 +192,19 @@ jobs:
     needs: [select, build, local-install]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    # The push to gh-pages, and the Pages build after it: the only job whose
-    # token writes (DEV-4). A push made with the GITHUB_TOKEN starts no Pages
-    # build, so the job requests one.
+    # The site deployed to GitHub Pages, whose source is GitHub Actions: no
+    # branch holds it, so no run's contents write can change what Pages serves.
+    # The `github-pages` environment deploys from main alone
+    # (docs/github-settings.md), so a run of another ref's copy of this file
+    # cannot deploy. The only job whose token writes (DEV-4): Pages' deployment
+    # takes pages write and the OIDC token, and nothing else.
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}apt/
     permissions:
-      contents: write
       pages: write
-    # One push at a time; a second run waits for the first, never cancels it.
+      id-token: write
+    # One deployment at a time; a second run waits for the first, never cancels it.
     concurrency:
       group: apt-publish
       cancel-in-progress: false
@@ -199,35 +213,26 @@ jobs:
         with:
           name: apt-repository
           path: ${{ runner.temp }}/site/
-      # The run's GITHUB_TOKEN stays in the checkout's git config for the push.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: gh-pages
-          fetch-depth: 1
-      - name: Replace apt/ on gh-pages
+      - name: The site's front page
         env:
           TAG: ${{ needs.select.outputs.tag }}
           STABLE: ${{ needs.select.outputs.stable }}
           TESTING: ${{ needs.select.outputs.testing }}
         run: |
-          git rm -rq --ignore-unmatch apt
-          rm -rf apt
-          cp -R "$RUNNER_TEMP/site/apt" apt
-          git add apt
-          if git diff --cached --quiet; then
-            echo "::notice title=apt::gh-pages already holds this repository"
-            exit 0
-          fi
-          git -c user.name="duscope apt" \
-            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-            commit -q -m "apt: stable $STABLE, testing $TESTING" \
-            -m "Published by apt.yml for $TAG: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          git push -q origin HEAD:gh-pages
-          echo "published stable $STABLE and testing $TESTING to gh-pages" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Build the Pages site
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh api -X POST "repos/$GITHUB_REPOSITORY/pages/builds" --jq .status
+          {
+            echo '<!doctype html>'
+            echo '<html lang="en"><head><meta charset="utf-8"><title>duscope apt repository</title></head><body>'
+            echo '<p>The signed apt repository of <a href="https://github.com/kawadeomkar/duscope">duscope</a> is under <a href="apt/">apt/</a>;'
+            echo '<a href="https://github.com/kawadeomkar/duscope/blob/main/docs/apt.md">docs/apt.md</a> says how to install from it.</p>'
+            echo '</body></html>'
+          } > "$RUNNER_TEMP/site/index.html"
+          echo "deploying stable $STABLE and testing $TESTING, for $TAG" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: ${{ runner.temp }}/site/
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
   live-install:
     name: live-install (${{ matrix.image }}, ${{ matrix.arch }})
@@ -243,7 +248,7 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
-    # Pages builds the branch, and its CDN keeps a file up to 10 minutes.
+    # Pages' CDN keeps a file up to 10 minutes after a deployment.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -317,3 +322,5 @@ jobs:
           for image in debian:12 ubuntu:22.04; do
             scripts/apt-repo.sh install-test "$image" "$RUNNER_TEMP/site"
           done
+      - name: The install commands stop at a key of another fingerprint
+        run: scripts/apt-repo.sh wrong-key-test debian:12 "$RUNNER_TEMP/site"

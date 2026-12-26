@@ -20,18 +20,31 @@ with `Signed-By`, so apt trusts it for this repository and no other:
 <!-- apt-install:begin -->
 ```sh
 sudo apt-get update
-sudo apt-get install -y ca-certificates curl
+sudo apt-get install -y ca-certificates curl gpg
 sudo install -d -m 0755 /etc/apt/keyrings
 sudo curl -fsSLo /etc/apt/keyrings/duscope.gpg https://kawadeomkar.github.io/duscope/apt/duscope.gpg
+sudo sh -c 'test "$(gpg --show-keys --with-colons /etc/apt/keyrings/duscope.gpg | sed -n "/^pub:/{n;p;}")" = "fpr:::::::::PLACEHOLDER:" || { rm /etc/apt/keyrings/duscope.gpg; echo "/etc/apt/keyrings/duscope.gpg is not the duscope apt key: removed it" >&2; exit 1; }'
 sudo curl -fsSLo /etc/apt/sources.list.d/duscope.sources https://kawadeomkar.github.io/duscope/apt/duscope.sources
 sudo apt-get update
 sudo apt-get install -y duscope
 ```
 <!-- apt-install:end -->
 
+The fifth command checks the key before apt trusts it: the file must hold one
+key, whose fingerprint is the one [The signing key](#the-signing-key) records.
+Any other key, or a second key beside it, and the command removes the file and
+fails; the commands after it then find no key, so apt installs nothing from the
+repository. Whoever controls what the site serves cannot hand you their own key
+this way. To see the key yourself:
+
+```sh
+gpg --show-keys /etc/apt/keyrings/duscope.gpg
+```
+
 Each time it publishes the repository, the workflow that builds it runs these
 commands, as they stand here, in clean Debian 12 and Ubuntu 22.04 containers on
-amd64 and arm64, and fails if `apt-get update` prints a warning.
+amd64 and arm64, and fails if `apt-get update` prints a warning; a pull request
+that changes them also checks that they stop at a key of another fingerprint.
 
 The sources file is [apt/duscope.sources](../apt/duscope.sources):
 
@@ -42,14 +55,6 @@ Suites: stable
 Components: main
 Architectures: amd64 arm64
 Signed-By: /etc/apt/keyrings/duscope.gpg
-```
-
-To check the key you fetched, compare the fingerprint gpg prints with the one in
-[The signing key](#the-signing-key) (`sudo apt-get install -y gpg` first where
-gpg is missing, as in minimal images):
-
-```sh
-gpg --show-keys /etc/apt/keyrings/duscope.gpg
 ```
 
 ### The testing suite
@@ -90,16 +95,16 @@ repository, which apt.yml publishes beside the packages. The primary key's
 fingerprint and the signing subkey's expiry:
 
 ```text
-fingerprint: PLACEHOLDER, no key yet: the key ceremony (P5-SEC-02) writes the primary key's fingerprint here
+fingerprint: PLACEHOLDER, no key yet: the key ceremony (P5-SEC-02) writes the primary key's fingerprint here and in the key checks of the commands on this page
 signing subkey expires: PLACEHOLDER
 ```
 
 apt.yml publishes nothing unless `apt/duscope.gpg` exists, its primary key has the
-fingerprint above, and its newest signing subkey expires on the date above
-(`scripts/apt-repo.sh check-key`). Until the ceremony the file does not exist, so
-every run of apt.yml after a release, and every dispatch, fails at its first job's
-key check and says so; a pull request's `repo-test`, with a throwaway key, needs
-none.
+fingerprint above, which each key check on this page expects, and its newest
+signing subkey expires on the date above (`scripts/apt-repo.sh check-key`). Until
+the ceremony the file does not exist, so every run of apt.yml after a release, and
+every dispatch, fails at its first job's key check and says so; a pull request's
+`repo-test`, with a throwaway key, needs none.
 
 ## When the key changes
 
@@ -113,20 +118,20 @@ being upgraded, and warns, naming the new subkey:
 W: An error occurred during the signature verification. The repository is not updated and the previous index files will be used. GPG error: https://kawadeomkar.github.io/duscope/apt stable InRelease: The following signatures couldn't be verified because the public key is not available: NO_PUBKEY <the new subkey's ID>
 ```
 
-Fetch the key again, check that its fingerprint is still the one above, and
-update:
+Fetch the key again, check that its fingerprint is still the one above (the
+second command, as in the install commands), and update:
 
 ```sh
 sudo curl -fsSLo /etc/apt/keyrings/duscope.gpg https://kawadeomkar.github.io/duscope/apt/duscope.gpg
-gpg --show-keys /etc/apt/keyrings/duscope.gpg
+sudo sh -c 'test "$(gpg --show-keys --with-colons /etc/apt/keyrings/duscope.gpg | sed -n "/^pub:/{n;p;}")" = "fpr:::::::::PLACEHOLDER:" || { rm /etc/apt/keyrings/duscope.gpg; echo "/etc/apt/keyrings/duscope.gpg is not the duscope apt key: removed it" >&2; exit 1; }'
 sudo apt-get update
 ```
 
 The release notes of the first release signed by a new subkey say so. Should the
 primary key itself ever change (its token lost, or the key revoked), its
-fingerprint above changes, the release notes say why, and the same commands
-fetch the new key: check its fingerprint against this page on GitHub, not
-against the file you downloaded.
+fingerprint above changes, the release notes say why, and the commands on this
+page check for the new fingerprint: take them from this page on GitHub, not
+from a copy you saved.
 
 ### Rotating the signing subkey
 
@@ -149,9 +154,10 @@ the anniversary, when a twelve-month subkey has expired:
    subkey and the new one, and writes the new subkey's expiry into
    `signing subkey expires:` above. Until the secrets change, the old subkey
    still signs.
-3. Set the secrets (`gh secret set APT_SIGNING_SUBKEY < subkey.asc`, then
-   `gh secret set APT_SIGNING_PASSPHRASE`), delete `subkey.asc`, and record the
-   dates in the secrets table of [RELEASING.md](RELEASING.md#secrets).
+3. Set the secrets of the `apt` environment, the one apt.yml's `build` job
+   names (`gh secret set APT_SIGNING_SUBKEY --env apt < subkey.asc`, then
+   `gh secret set APT_SIGNING_PASSPHRASE --env apt`), delete `subkey.asc`, and
+   record the dates in the secrets table of [RELEASING.md](RELEASING.md#secrets).
 4. Run apt.yml for the newest release, which signs with the new subkey:
    `gh workflow run apt.yml -f tag=vX.Y.Z`.
 5. A `changelog.d` fragment under `### Changed` tells users to fetch the key
@@ -179,10 +185,25 @@ checks each against the attestation release.yml made for it at that tag, imports
 the subkey and fails when it expires within 60 days, builds and signs the
 repository and verifies its signatures against `apt/duscope.gpg`, installs
 duscope from it in Debian 12 and Ubuntu 22.04 containers on both architectures,
-and only then replaces `apt/` on the `gh-pages` branch, which GitHub Pages serves,
-and asks Pages to build the site (a push made with a workflow's `GITHUB_TOKEN`
-starts no Pages build). Once Pages serves the new files, it runs the install
-commands above against the live repository.
+and only then deploys the site, the repository under `apt/`, to GitHub Pages.
+Pages takes it from the workflow, not from a branch: the deployment comes from
+the `github-pages` environment, which deploys from `main` alone, so no other
+branch's workflow, and no push, changes what the site serves
+([github-settings.md](github-settings.md#environments)). The signing subkey and
+its passphrase are secrets of the `apt` environment, which also deploys from
+`main` alone, and only the `build` job names it. Once Pages serves the new
+files, the run tries the install commands above against the live repository.
+
+The `Release` files carry no `Valid-Until` field. With one, apt refuses a
+`Release` file older than its window, which stops a mirror, a proxy or anyone
+between you and the site from serving an old, validly signed repository for
+ever (a freeze: `apt upgrade` would then stay on an old release without a
+warning). The cost is a signing run before each window ends, release or not,
+which means a scheduled run with the signing subkey; apt.yml signs only after a
+release or on a dispatch, so the subkey is used no more often than that. So the
+files are valid until replaced: to check that apt sees the newest release,
+compare `apt-cache policy duscope` with the
+[releases](https://github.com/kawadeomkar/duscope/releases).
 
 [scripts/apt-repo.sh](../scripts/apt-repo.sh) does each of these steps, and runs
 on a Linux machine with `reprepro`, `gpg` and `gpgv`, `dpkg-deb`, `jq`, `curl`,

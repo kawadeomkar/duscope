@@ -52,10 +52,17 @@ installs `duscope` into `~/.cargo/bin`:
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/kawadeomkar/duscope/releases/latest/download/duscope-installer.sh | sh
 ```
 
-To check a downloaded archive was built by this repository's release workflow:
+The installer checks the archive it downloads against its SHA-256 only where
+`sha256sum` is installed (older macOS releases and some minimal Linux images
+lack it); elsewhere it says it skipped the check, and installs. Each archive and
+each `.deb` carries a build attestation, and from the release after v0.4.1 the
+installer and `sha256.sum` do too. To check that a downloaded file was built by
+this repository's release workflow at the release's tag (its version in place of
+X.Y.Z):
 
 ```sh
-gh attestation verify duscope-aarch64-apple-darwin.tar.xz --repo kawadeomkar/duscope
+gh attestation verify duscope-aarch64-apple-darwin.tar.xz --repo kawadeomkar/duscope \
+  --signer-workflow kawadeomkar/duscope/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z
 ```
 
 ### Homebrew

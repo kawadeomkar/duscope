@@ -632,3 +632,106 @@ fn p5_pkg_01_no_job_of_apt_yml_is_a_required_check() {
         "{SETTINGS} does not say apt.yml's repo-test is no check"
     );
 }
+
+/// P5-REL-02: Pages serves what apt.yml's publish job deploys from the
+/// `github-pages` environment, whose deployment policy is `main`
+/// (docs/github-settings.md): no branch holds the site, so no run's
+/// `contents: write` changes it, and no other ref's copy of this file deploys.
+/// The signing secrets are the `apt` environment's, which build alone names.
+#[test]
+fn p5_rel_02_pages_deploys_from_the_github_pages_environment_and_build_names_apt() {
+    let workflow = read(WORKFLOW);
+    let jobs = jobs(&workflow);
+    let publish = job(&jobs, "publish");
+    assert_eq!(
+        publish.block("environment"),
+        [
+            "name: github-pages",
+            "url: ${{ steps.deployment.outputs.page_url }}apt/"
+        ]
+    );
+    assert_eq!(
+        publish.block("permissions"),
+        ["pages: write", "id-token: write"]
+    );
+    let names = publish.step_names();
+    let at = |prefix: &str| {
+        names
+            .iter()
+            .position(|name| name.starts_with(prefix))
+            .unwrap_or_else(|| panic!("publish has no step `{prefix}`: {names:?}"))
+    };
+    assert!(
+        at("actions/download-artifact@") < at("The site's front page")
+            && at("The site's front page") < at("actions/upload-pages-artifact@")
+            && at("actions/upload-pages-artifact@") < at("Deploy to GitHub Pages"),
+        "{names:?}"
+    );
+    assert!(
+        publish
+            .step("Deploy to GitHub Pages")
+            .contains("uses: actions/deploy-pages@")
+    );
+    for line in &publish.lines {
+        assert!(
+            !line.contains("gh-pages") && !line.contains("git push") && !line.contains("checkout@"),
+            "publish writes to a branch: {line}"
+        );
+    }
+    for job in &jobs {
+        let named = job.key("environment").is_some();
+        assert_eq!(
+            named,
+            job.id == "publish" || job.id == "build",
+            "job `{}` and its environment",
+            job.id
+        );
+        assert_eq!(
+            job.lines.iter().any(|line| line.contains("id-token")),
+            job.id == "publish",
+            "job `{}` and the OIDC token",
+            job.id
+        );
+    }
+    assert_eq!(job(&jobs, "build").key("environment"), Some("apt"));
+}
+
+/// P5-REL-02: a pull request that changes the repository's files runs
+/// docs/apt.md's install commands against a repository serving a key of
+/// another fingerprint than the one their key check expects, and they must
+/// stop there, remove the key, and install nothing (`wrong-key-test`, after the
+/// installs that pass); the key checks run first in `self-test`, offline.
+#[test]
+fn p5_rel_02_repo_test_runs_the_install_commands_with_a_key_of_another_fingerprint() {
+    let jobs = jobs(&read(WORKFLOW));
+    let repo_test = job(&jobs, "repo-test");
+    let names = repo_test.step_names();
+    let at = |name: &str| {
+        names
+            .iter()
+            .position(|n| n == name)
+            .unwrap_or_else(|| panic!("repo-test has no step `{name}`: {names:?}"))
+    };
+    assert!(
+        at("Install from the repository as docs/apt.md says")
+            < at("The install commands stop at a key of another fingerprint"),
+        "{names:?}"
+    );
+    assert!(
+        repo_test
+            .step("The install commands stop at a key of another fingerprint")
+            .contains("run: scripts/apt-repo.sh wrong-key-test debian:12 \"$RUNNER_TEMP/site\"")
+    );
+    let script = read(SCRIPT);
+    for needle in [
+        "  wrong-key-test) cmd_wrong_key_test \"$@\" ;;",
+        "grep -qxF '@REFUSED@' /tmp/install.log",
+        "[ ! -e /etc/apt/keyrings/duscope.gpg ]",
+        "[ ! -e /etc/apt/sources.list.d/duscope.sources ]",
+        "! dpkg -s duscope > /dev/null 2>&1",
+        "try_install \"the install commands, another key\" \"${REFUSED#/etc/apt/}\" \"$short/duscope.gpg\"",
+        "try_install \"the install commands, two keys\" \"${REFUSED#/etc/apt/}\" \"$keys/two.gpg\"",
+    ] {
+        assert!(script.contains(needle), "{SCRIPT} lacks `{needle}`");
+    }
+}
