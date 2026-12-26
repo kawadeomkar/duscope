@@ -112,15 +112,15 @@ enum Damage {
 fn damaged(bytes: &[u8], page: usize, size: usize, damage: Damage) -> Vec<u8> {
     let mut bytes = bytes.to_vec();
     let at = (page - 1) * size;
-    let range = match damage {
+    let (start, stop) = match damage {
         Damage::Cells => {
-            let start = usize::from(u16::from_be_bytes([bytes[at + 5], bytes[at + 6]]));
-            at + start..at + size
+            let cells = usize::from(u16::from_be_bytes([bytes[at + 5], bytes[at + 6]]));
+            (at + cells, at + size)
         }
-        Damage::Header => at..at + 1,
-        Damage::Run => at + size / 2..(at + size / 2 + 4096).min(bytes.len()),
+        Damage::Header => (at, at + 1),
+        Damage::Run => (at + size / 2, (at + size / 2 + 4096).min(bytes.len())),
     };
-    bytes[range].fill(0xa5);
+    bytes[start..stop].fill(0xa5);
     bytes
 }
 

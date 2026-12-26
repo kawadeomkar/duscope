@@ -512,6 +512,12 @@ fn p5_cli_14_an_export_of_the_root_reads_to_the_scans_last_id() {
         [],
     )
     .unwrap();
+    // The owners a `qdirstat` export needs.
+    db.execute(
+        "UPDATE scan_meta SET value = 'full' WHERE key = 'attrs'",
+        [],
+    )
+    .unwrap();
     drop(db);
     let index = Index::open(&file).unwrap();
     for format in ["ncdu", "gpscan", "qdirstat", "csv", "ndjson"] {

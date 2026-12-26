@@ -120,12 +120,9 @@ pub fn run(
     written?;
     if !output.quiet {
         out::warn(&warnings);
-        let node = index.node(base);
-        let entries = if node.is_dir() {
-            node.file_count + node.dir_count
-        } else {
-            1
-        };
+        // The entries written: the export read every id from the entry's
+        // to its `last_id` (a file's is its own), or failed above.
+        let entries = u64::from(index.node(base).last_id.saturating_sub(base)) + 1;
         stderr_line(&format!(
             "exported {} entries as {name} · {}",
             thousands(entries),

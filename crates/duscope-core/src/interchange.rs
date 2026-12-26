@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::os::unix::ffi::OsStringExt;
 
 use crate::CoreError;
-use crate::index::reader::{Nesting, Placed, name_of};
+use crate::index::reader::{Nesting, Placed, layout_error, misplaced, missing, name_of};
 use crate::index::{AUTOMOUNT, EXCLUDED, EXCLUDED_CACHE, Index, LATER_LINK};
 use crate::query::TreeView;
 
@@ -193,20 +193,20 @@ pub fn walk(
         };
         Ok(Some((facts.file(r)?, placed)))
     };
-    let mut nesting = Nesting::new(base);
+    let mut ids = Ids::new(index, base, last).map_err(corrupt)?;
     let mut dir = next_dir().map_err(corrupt)?;
     let mut file = next_file().map_err(corrupt)?;
     // The two tables share one id sequence: the smaller id comes first.
     loop {
         match (dir.take(), file.take()) {
             (Some((d, at)), f) if f.as_ref().is_none_or(|(f, _)| d.id < f.id) => {
-                nesting.hold(&at).map_err(corrupt)?;
+                ids.hold(&at).map_err(corrupt)?;
                 each(&d)?;
                 dir = next_dir().map_err(corrupt)?;
                 file = f;
             }
             (d, Some((f, at))) => {
-                nesting.hold(&at).map_err(corrupt)?;
+                ids.hold(&at).map_err(corrupt)?;
                 each(&f)?;
                 file = next_file().map_err(corrupt)?;
                 dir = d;
@@ -214,7 +214,74 @@ pub fn walk(
             _ => break,
         }
     }
+    ids.done().map_err(corrupt)?;
     sound(index)
+}
+
+/// The ids [`walk`] reads, held to the layout as it reads them: every id
+/// from the exported entry's to its `last_id`, each a row of one table,
+/// in order and none left out, each row where the rows before it place it
+/// ([`Nesting`]); for the root, its `last_id` the last id of the scan.
+///
+/// A table's rows in a range of ids are read from its key, which says
+/// where the range ends: a damaged page whose key reads past `last_id`
+/// ends the read there, as the range's end would, without an error, and
+/// every row after it is left out. So the walk holds what it read to what
+/// the layout says it must read, and a read cut short fails at the first
+/// id it did not reach, before the walk returns.
+struct Ids<'a> {
+    index: &'a Index,
+    nesting: Nesting,
+    /// The id the next row must have; past `last`, none.
+    next: Option<u32>,
+    last: u32,
+}
+
+impl<'a> Ids<'a> {
+    /// The ids of the subtree of `base`, which ends at `last`.
+    fn new(index: &'a Index, base: u32, last: u32) -> rusqlite::Result<Ids<'a>> {
+        if base == 0 && u64::from(last) + 1 != u64::from(index.len()) {
+            return Err(layout_error(format!(
+                "the root's last_id {last} is not the scan's last id, one less than n_entries {}",
+                index.len()
+            )));
+        }
+        Ok(Ids {
+            index,
+            nesting: Nesting::new(base),
+            next: Some(base),
+            last,
+        })
+    }
+
+    /// Holds `row`, the next the walk reads.
+    fn hold(&mut self, row: &Placed) -> rusqlite::Result<()> {
+        let table = if row.dir.is_some() { "dirs" } else { "files" };
+        match self.next {
+            Some(next) if row.id > next => return Err(missing(next, self.index.len())),
+            Some(next) if row.id == next => {}
+            // A second row of an id, or one whose key reads below the
+            // id the walk has reached.
+            _ => {
+                return Err(misplaced(
+                    table,
+                    row.id,
+                    "a walk in id order has read a row of its id or a later one before it",
+                ));
+            }
+        }
+        self.nesting.hold(row)?;
+        self.next = (row.id < self.last).then(|| row.id + 1);
+        Ok(())
+    }
+
+    /// Holds that the walk read every id up to `last`.
+    fn done(&self) -> rusqlite::Result<()> {
+        match self.next {
+            Some(next) => Err(missing(next, self.index.len())),
+            None => Ok(()),
+        }
+    }
 }
 
 /// What turns the index's rows into [`Row`] values.
