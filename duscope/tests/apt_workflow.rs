@@ -687,9 +687,8 @@ fn p5_rel_02_pages_deploys_from_the_github_pages_environment_and_build_names_apt
         );
     }
     for job in &jobs {
-        let named = job.key("environment").is_some();
         assert_eq!(
-            named,
+            job.key("environment").is_some(),
             job.id == "publish" || job.id == "build",
             "job `{}` and its environment",
             job.id
