@@ -112,10 +112,8 @@ fn fully_or_plainly(
 ) -> io::Result<()> {
     match full() {
         Err(e)
-            if matches!(
-                e.raw_os_error(),
-                Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOTTY | libc::EINVAL)
-            ) =>
+            if e.raw_os_error()
+                .is_some_and(|n| n == libc::ENOTTY || n == libc::EINVAL || not_supported(n)) =>
         {
             plain()
         }
@@ -126,10 +124,16 @@ fn fully_or_plainly(
 /// Whether `error`, from [`exclusive_rename`], says the filesystem or the
 /// kernel refused its flag, having renamed nothing.
 fn refused_flag(error: &io::Error) -> bool {
-    matches!(
-        error.raw_os_error(),
-        Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP | libc::EOPNOTSUPP)
-    )
+    error
+        .raw_os_error()
+        .is_some_and(|n| n == libc::EINVAL || n == libc::ENOSYS || not_supported(n))
+}
+
+/// Whether the error number `n` says the operation is not supported:
+/// `ENOTSUP` or `EOPNOTSUPP`, two numbers on macOS and one on Linux, so a
+/// comparison each, where one pattern for both would be unreachable there.
+fn not_supported(n: i32) -> bool {
+    n == libc::ENOTSUP || n == libc::EOPNOTSUPP
 }
 
 /// `from` and `to`, each one name in a directory, or why not.
