@@ -2,6 +2,7 @@
 //! arena, then the roll-up; and the parts of the envelope that describe
 //! the scan (the scan block, its warnings, the footer for people).
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::io;
@@ -856,16 +857,20 @@ pub(super) fn scan_by<E>(
     // Before the option files are read and before the walk samples the
     // history's event id: a file changed, or a directory on the path
     // renamed, after this, is one the next rescan sees. Each file's bytes
-    // after its stamp: one written again in the stamp's tick keeps it.
+    // after its stamp, read once, the patterns built from them: one written
+    // again in the stamp's tick keeps it.
     let named = scan_options(walk_args, excludes);
+    let path_ctimes = duscope_walk::fsevents::path_ctimes(&root);
+    let option_files = rescan::option_files(&named);
+    let (mut opts, option_file_sha256) =
+        options(walk_args, excludes, home.as_deref(), &named, read_flag_file)?;
     let baseline = Baseline {
         // A scan reads the whole tree: --max-age counts from its own start.
         full_read_started_at: None,
-        path_ctimes: duscope_walk::fsevents::path_ctimes(&root),
-        option_files: rescan::option_files(&named),
-        option_file_sha256: option_file_sha256(&named),
+        path_ctimes,
+        option_files,
+        option_file_sha256,
     };
-    let mut opts = options(walk_args, excludes, home.as_deref())?;
     super::source::between_reads();
     opts.held_root = match held_root {
         Some(held) => Some(held),
@@ -1164,11 +1169,29 @@ fn excludes_budget(args: &WalkArgs, checked: bool) -> Result<(), Failure> {
 /// configuration's `[excludes]` hold at most [`CHECKED_GLOBS`] patterns and
 /// [`CHECKED_GLOB_TEXT`] bytes and are compiled within a tool call's
 /// [`Limits`], and the walk runs at most [`CHECKED_THREADS`] workers.
+///
+/// Beside them, the SHA-256 of each file `named` (these flags'
+/// [`scan_options`]) names, of the bytes its patterns were built from:
+/// `read` (a scan's is [`read_flag_file`]) reads each file once, however
+/// many flags name it, so that the saved scan is held to the bytes it left
+/// out by. On macOS `/dev/stdin` and `/dev/fd/N` open as the descriptor
+/// itself, whose offset a read moves: a second read finds the file empty.
 fn options(
     args: &WalkArgs,
     excludes: &[String],
     home: Option<&std::ffi::OsStr>,
-) -> Result<WalkOptions, Failure> {
+    named: &ScanOptions,
+    mut read: impl FnMut(&Path, &str) -> Result<Vec<u8>, Failure>,
+) -> Result<(WalkOptions, BTreeMap<String, String>), Failure> {
+    // By the path `named` spells: the working directory joined to each.
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let mut bytes: HashMap<PathBuf, Vec<u8>> = HashMap::new();
+    let mut read_once = |file: &Path, flag: &str| -> Result<Vec<u8>, Failure> {
+        match bytes.entry(cwd.join(file)) {
+            Entry::Occupied(read) => Ok(read.get().clone()),
+            Entry::Vacant(unread) => Ok(unread.insert(read(file, flag)?).clone()),
+        }
+    };
     let checked = duscope_core::live::is_checked();
     excludes_budget(args, checked)?;
     let mut globs: Vec<Glob> = Vec::new();
@@ -1189,7 +1212,7 @@ fn options(
             .map_err(|failure| super::mcp::unquoted(failure, super::mcp::CONFIGURATION))?;
     }
     for file in &args.exclude_from {
-        let text = read_flag_file(file, "--exclude-from")?;
+        let text = read_once(file, "--exclude-from")?;
         // One pattern a line, CRLF or LF; blank lines, `#` comments and the
         // blanks around a pattern are not part of any pattern.
         for line in String::from_utf8_lossy(&text).lines() {
@@ -1206,7 +1229,7 @@ fn options(
     })?;
     let mut ignore = IgnoreRules::new();
     for file in &args.ignore_from {
-        let text = read_flag_file(file, "--ignore-from")?;
+        let text = read_once(file, "--ignore-from")?;
         ignore.add(&text, file).map_err(|e| {
             Failure::new(
                 Exit::Usage,
@@ -1215,10 +1238,13 @@ fn options(
             )
         })?;
     }
-    let exclude_caches = if args.exclude_caches {
-        caches(args)?.compile()
-    } else {
-        Vec::new()
+    let exclude_caches = match args.caches_extra.as_deref() {
+        _ if !args.exclude_caches => Vec::new(),
+        None => Caches::vendored().compile(),
+        Some(file) => {
+            let text = read_once(file, "[caches] extra").map_err(caches_refused)?;
+            caches_with(file, text)?.compile()
+        }
     };
     let skip_containers = if args.skip_containers {
         Some(home.map(PathBuf::from).ok_or_else(|| {
@@ -1232,7 +1258,8 @@ fn options(
     } else {
         None
     };
-    Ok(WalkOptions {
+    let option_file_sha256 = rescan::option_file_sha256(named, |path| bytes.get(path));
+    let opts = WalkOptions {
         // Each worker keeps the excludes' lazy DFA of its own.
         threads: args
             .threads
@@ -1261,7 +1288,8 @@ fn options(
             Counters::Off
         },
         held_root: None,
-    })
+    };
+    Ok((opts, option_file_sha256))
 }
 
 /// The most read of a file a scan's options name: each `--exclude-from`
@@ -1274,12 +1302,6 @@ fn options(
 /// (DEV-154), whose patterns, parsed, take about 45 MB at most.
 pub(super) const OPTION_FILE_CAP: u64 = 1 << 20;
 
-/// The cache rules: the vendored ones, with the configuration's
-/// `[caches] extra` table merged over them.
-fn caches(args: &WalkArgs) -> Result<Caches, Failure> {
-    cache_rules(args.caches_extra.as_deref())
-}
-
 /// The cache rules: the vendored ones, with the `[caches] extra` table
 /// merged over them, the configuration's or on a rescan the saved scan's: a
 /// regular file of at most [`OPTION_FILE_CAP`] bytes, links followed.
@@ -1287,27 +1309,41 @@ pub(super) fn cache_rules(extra: Option<&Path>) -> Result<Caches, Failure> {
     let Some(file) = extra else {
         return Ok(Caches::vendored());
     };
-    let refused = |message: String| {
-        let failure = Failure::new(Exit::Usage, "usage", format!("[caches] extra {message}"))
-            .hint("Fix the configuration file, or run duscope with --config none");
-        super::mcp::unquoted(failure, "the file the configuration's [caches] extra names")
-    };
     // In an MCP tool call through descriptors, where the configuration led
     // (Config::load); from a shell by path.
-    let text = duscope_core::live::read_regular(file, OPTION_FILE_CAP, true)
-        .and_then(|bytes| {
-            // What read_to_string said.
-            String::from_utf8(bytes).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "stream did not contain valid UTF-8",
-                )
-            })
-        })
-        .map_err(|e| refused(format!("{}: {e}", file.display())))?;
-    let user =
-        Caches::parse(&text, &file.display().to_string()).map_err(|e| refused(e.to_string()))?;
+    let bytes = duscope_core::live::read_regular(file, OPTION_FILE_CAP, true)
+        .map_err(|e| caches_failure(&format!("{}: {e}", file.display())))?;
+    caches_with(file, bytes)
+}
+
+/// The vendored cache rules, with the `[caches] extra` table `file` held,
+/// `bytes`, merged over them.
+fn caches_with(file: &Path, bytes: Vec<u8>) -> Result<Caches, Failure> {
+    // What read_to_string said.
+    let text = String::from_utf8(bytes).map_err(|_| {
+        caches_failure(&format!(
+            "{}: stream did not contain valid UTF-8",
+            file.display()
+        ))
+    })?;
+    let user = Caches::parse(&text, &file.display().to_string())
+        .map_err(|e| caches_failure(&e.to_string()))?;
     Ok(Caches::vendored().merged(user))
+}
+
+/// The `[caches] extra` table refused, `message` saying why.
+fn caches_failure(message: &str) -> Failure {
+    caches_refused(Failure::new(
+        Exit::Usage,
+        "usage",
+        format!("[caches] extra {message}"),
+    ))
+}
+
+/// `failure`, of the `[caches] extra` table: the configuration's to fix.
+fn caches_refused(failure: Failure) -> Failure {
+    let failure = failure.hint("Fix the configuration file, or run duscope with --config none");
+    super::mcp::unquoted(failure, "the file the configuration's [caches] extra names")
 }
 
 /// An `--exclude` pattern as the walk matches it, against paths relative to
@@ -1351,9 +1387,10 @@ fn exclude_pattern(pattern: &str, flag: &str) -> Result<(Glob, bool), Failure> {
 
 /// The SHA-256 of each file `options` name, read as a scan reads a file of
 /// patterns ([`read_flag_file`]); one that cannot be read is left out. A
-/// scan records it after the stamps ([`Baseline::option_file_sha256`]), and
-/// a saved scan answers for a verb only while each file still holds those
-/// bytes: no MCP tool names such a file, so this never reads for one.
+/// scan records those of the bytes it built its patterns from
+/// ([`Baseline::option_file_sha256`]), and a saved scan answers for a verb
+/// only while each file still holds them: no MCP tool names such a file,
+/// so this never reads for one.
 pub(super) fn option_file_sha256(options: &ScanOptions) -> BTreeMap<String, String> {
     rescan::option_file_sha256(options, |file| read_flag_file(file, "").ok())
 }
@@ -1361,9 +1398,12 @@ pub(super) fn option_file_sha256(options: &ScanOptions) -> BTreeMap<String, Stri
 /// The contents of a file a flag names, a regular file of at most
 /// [`OPTION_FILE_CAP`] bytes, links followed; a file that cannot be read,
 /// or is refused (a FIFO, a device, a directory, a longer file), is a usage
-/// error.
+/// error. A scan reads its `[caches] extra` table here too, so it is read
+/// as [`cache_rules`] reads it: in an MCP tool call through descriptors
+/// (though no tool call names a file a scan's options read); from a shell
+/// by path.
 fn read_flag_file(file: &Path, flag: &str) -> Result<Vec<u8>, Failure> {
-    duscope_walk::read_regular(file, OPTION_FILE_CAP, true).map_err(|e| {
+    duscope_core::live::read_regular(file, OPTION_FILE_CAP, true).map_err(|e| {
         Failure::new(
             Exit::Usage,
             "usage",
@@ -1581,6 +1621,8 @@ fn unresolved_link(root: &Path, given: &Path) -> Result<(), Failure> {
 #[cfg(test)]
 pub(super) mod tests {
     use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::ffi::OsStr;
     use std::fs::{self, OpenOptions};
     use std::path::{Path, PathBuf};
     use std::sync::mpsc;
@@ -2337,6 +2379,49 @@ pub(super) mod tests {
         assert_eq!(rescan::options(&index).unwrap().0, options, "{saved}");
     }
 
+    /// `duscope scan --exclude-from FILE /t`, as parsed.
+    fn excluding_from(file: &Path) -> crate::cli::ScanArgs {
+        let argv = [
+            OsStr::new("duscope"),
+            OsStr::new("scan"),
+            OsStr::new("--exclude-from"),
+            file.as_os_str(),
+            OsStr::new("/t"),
+        ];
+        let Some(Verb::Scan(scan)) = Cli::try_parse_from(argv).unwrap().verb else {
+            panic!("not scan");
+        };
+        scan
+    }
+
+    /// A saved scan `n` of `scan` under `dir`, started at `started_ns`,
+    /// that holds the stamp of each file its options name as the file is
+    /// now, and as its bytes `read` (no digest at all when `None`).
+    fn saved_holding(
+        scan: &crate::cli::ScanArgs,
+        dir: &Path,
+        n: u8,
+        started_ns: i64,
+        read: Option<&[u8]>,
+    ) -> Index {
+        use duscope_core::rescan::{self, Baseline};
+        let options = super::scan_options(&scan.walk, &scan.exclude);
+        let mut scanned = scanned(true);
+        scanned.started_ns = started_ns;
+        scanned.finished_ns = started_ns;
+        scanned.baseline = Baseline {
+            option_files: rescan::option_files(&options),
+            option_file_sha256: read.map_or_else(Default::default, |read| {
+                rescan::option_file_sha256(&options, |_| Some(read))
+            }),
+            ..Baseline::default()
+        };
+        assert_eq!(scanned.baseline.option_files.len(), 1);
+        let id = ScanId::new(b"/t", started_ns, [n; 8]);
+        write_index(&scanned, &scan.walk, &scan.exclude, &id, dir).unwrap();
+        Index::open(&index_path(dir, &id)).unwrap()
+    }
+
     /// P5-CLI-10: a file of patterns written again within the tick of its
     /// status-change time keeps the stamp a scan took before reading it, but
     /// not the bytes it read: a verb takes the saved scan for its own only
@@ -2344,35 +2429,11 @@ pub(super) mod tests {
     /// file's own stamp, as a second write in the stamp's tick leaves it.
     #[test]
     fn p5_cli_10_a_file_written_again_within_its_stamps_tick_answers_no_verb() {
-        use duscope_core::rescan::{self, Baseline};
         let dir = tempfile::tempdir().unwrap();
         let list = dir.path().join("patterns.txt");
         std::fs::write(&list, "keep/\n").unwrap();
-        let argv = [
-            "duscope",
-            "scan",
-            "--exclude-from",
-            list.to_str().unwrap(),
-            "/t",
-        ];
-        let Some(Verb::Scan(scan)) = Cli::try_parse_from(argv).unwrap().verb else {
-            panic!("not scan");
-        };
-        let options = super::scan_options(&scan.walk, &scan.exclude);
-        let saved = |n: u8, read: Option<&[u8]>| {
-            let mut scanned = scanned(true);
-            scanned.baseline = Baseline {
-                option_files: rescan::option_files(&options),
-                option_file_sha256: read.map_or_else(Default::default, |read| {
-                    rescan::option_file_sha256(&options, |_| Some(read.to_vec()))
-                }),
-                ..Baseline::default()
-            };
-            assert_eq!(scanned.baseline.option_files.len(), 1);
-            let id = ScanId::new(b"/t", 0, [n; 8]);
-            write_index(&scanned, &scan.walk, &scan.exclude, &id, dir.path()).unwrap();
-            Index::open(&index_path(dir.path(), &id)).unwrap()
-        };
+        let scan = excluding_from(&list);
+        let saved = |n: u8, read: Option<&[u8]>| saved_holding(&scan, dir.path(), n, 0, read);
         let usable = |index: &Index| usable_with(&scan.walk, &scan.exclude, index);
         // The scan read `drop/`, then the file was written again in the same
         // tick: its stamp is the one the scan took, its bytes are not.
@@ -2381,6 +2442,94 @@ pub(super) mod tests {
         assert!(!usable(&saved(1, None)));
         // The bytes the file holds: the saved scan answers.
         assert!(usable(&saved(2, Some(b"keep/\n"))));
+    }
+
+    /// P5-CLI-10: a scan reads each file its options name once, however
+    /// many flags name it, builds the walk's patterns from those bytes, and
+    /// returns the digests of the same bytes, which the saved scan holds.
+    /// Here a file read a second time would give other bytes: `keep/` for
+    /// a file of patterns, a table that does not parse for the cache rules.
+    #[test]
+    fn p5_cli_10_one_read_of_each_file_feeds_its_patterns_and_its_digest() {
+        use duscope_core::rescan;
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("list.txt");
+        let ignore = dir.path().join("ignore.txt");
+        let rules = dir.path().join("caches.toml");
+        let first: HashMap<PathBuf, &[u8]> = HashMap::from([
+            (list.clone(), &b"drop/\n"[..]),
+            (ignore.clone(), &b"gone/\n"[..]),
+            (
+                rules.clone(),
+                &b"[[rule]]\nname = \"cache\"\nmarkers = [\"marker\"]\nregenerable_by = \"unknown\"\n"[..],
+            ),
+        ]);
+        let argv = [
+            OsStr::new("duscope"),
+            OsStr::new("scan"),
+            OsStr::new("--exclude-from"),
+            list.as_os_str(),
+            OsStr::new("--exclude-from"),
+            list.as_os_str(),
+            OsStr::new("--ignore-from"),
+            ignore.as_os_str(),
+            OsStr::new("--exclude-caches"),
+            OsStr::new("/t"),
+        ];
+        let Some(Verb::Scan(mut scan)) = Cli::try_parse_from(argv).unwrap().verb else {
+            panic!("not scan");
+        };
+        scan.walk.caches_extra = Some(rules.clone());
+        let named = super::scan_options(&scan.walk, &scan.exclude);
+        let mut reads: HashMap<PathBuf, usize> = HashMap::new();
+        let (opts, digests) = super::options(&scan.walk, &scan.exclude, None, &named, |file, _| {
+            let count = reads.entry(file.to_owned()).or_default();
+            *count += 1;
+            Ok(if *count == 1 {
+                first[file].to_vec()
+            } else if file == rules {
+                b"[[rule".to_vec()
+            } else {
+                b"keep/\n".to_vec()
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            reads,
+            HashMap::from([(list.clone(), 1), (ignore.clone(), 1), (rules.clone(), 1)])
+        );
+        assert_eq!(
+            digests,
+            rescan::option_file_sha256(&named, |path| first.get(path).copied())
+        );
+        assert_eq!(digests.len(), 3, "{digests:?}");
+        // The walk leaves out what the first reads held: `cache` by the
+        // marker beside it.
+        let mut tree = MemProvider::new("/t");
+        tree.file("drop/f", 10)
+            .file("gone/f", 10)
+            .file("keep/f", 10)
+            .file("marker", 0)
+            .file("cache/f", 10);
+        let mut arena = Arena::new(Attrs::Basic);
+        walk_with(&tree, Path::new("/t"), &opts, |event| {
+            arena.push(event).unwrap();
+        })
+        .unwrap();
+        let (left_out, _) = excluded(&arena, Path::new("/t"), None);
+        let mut left_out: Vec<(String, &str)> = left_out
+            .into_iter()
+            .map(|entry| (entry.path, entry.reason))
+            .collect();
+        left_out.sort();
+        assert_eq!(
+            left_out,
+            [
+                ("/t/cache".to_owned(), "excluded_cache"),
+                ("/t/drop".to_owned(), "excluded"),
+                ("/t/gone".to_owned(), "excluded"),
+            ]
+        );
     }
 
     /// Arms Ctrl-C for a scan, as from a shell; one that armed nothing

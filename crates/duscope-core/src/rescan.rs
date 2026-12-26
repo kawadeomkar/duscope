@@ -245,9 +245,10 @@ pub struct Baseline {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub option_files: BTreeMap<String, FileStamp>,
     /// The SHA-256 of each file's bytes, lowercase hex, keyed as
-    /// `option_files`, read just after its stamp and before the scan read
-    /// it: a file written again within the tick of its status-change time
-    /// keeps its stamp, not its bytes ([`option_file_sha256`]).
+    /// `option_files`: of the bytes the scan built its patterns from, read
+    /// once, after the stamp. A file written again within the tick of its
+    /// status-change time keeps its stamp, not its bytes
+    /// ([`option_file_sha256`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub option_file_sha256: BTreeMap<String, String>,
 }
@@ -290,14 +291,15 @@ pub fn option_files(options: &ScanOptions) -> BTreeMap<String, FileStamp> {
         .collect()
 }
 
-/// The SHA-256 of each file `options` name that `read` reads, lowercase
-/// hex, by path as the options spell it; one that does not read is left
-/// out. What a scan records after the stamps ([`Baseline::option_file_sha256`]),
-/// and what a verb that would take a saved scan for its own compares with
-/// them: `read` is the binary's, which reads each file as the scan does.
-pub fn option_file_sha256(
+/// The SHA-256 of each file `options` name that `read` has bytes of,
+/// lowercase hex, by path as the options spell it; one it has none of is
+/// left out. What a scan records of the bytes it read the file's patterns
+/// from ([`Baseline::option_file_sha256`]), and what a verb that would take
+/// a saved scan for its own compares with them, of the file as it reads
+/// now.
+pub fn option_file_sha256<B: AsRef<[u8]>>(
     options: &ScanOptions,
-    mut read: impl FnMut(&Path) -> Option<Vec<u8>>,
+    mut read: impl FnMut(&Path) -> Option<B>,
 ) -> BTreeMap<String, String> {
     options
         .files()

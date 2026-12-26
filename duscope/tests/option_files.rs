@@ -16,7 +16,7 @@ use std::process::Output;
 use std::time::Duration;
 
 use duscope_core::query::timegrammar;
-use duscope_testkit::TestEnv;
+use duscope_testkit::{TestEnv, duscope_bin};
 use serde_json::Value;
 
 /// `duscope ARGS` at `hours` after the environment's clock: a rescan
@@ -284,6 +284,57 @@ fn p5_cli_10_a_list_verb_scans_afresh_once_the_cache_rules_changed() {
     assert!(total(&top) > total(&saved), "{top} {saved}");
     assert_eq!(id(&run("top", &[])), second);
     assert_eq!(id(&run("scan", &["--reuse", "1h"])), second);
+}
+
+/// A file of patterns named as a descriptor on a regular file, as a shell
+/// hands one (`--exclude-from /dev/stdin < FILE`, `/dev/fd/3 3< FILE`):
+/// the scan leaves out what the file holds, the saved scan holds the
+/// digest of those bytes, and a list verb handed the same file takes it.
+/// On macOS such a name opens as the descriptor itself, whose offset a
+/// read moves, so a second read of it would find the file empty.
+#[test]
+fn p5_cli_10_a_file_of_patterns_named_as_a_descriptor_keeps_its_patterns() {
+    // The SHA-256 of `drop/\n`.
+    const DROP: &str = "e42706b98ff76ad4156d81eb066ba36cbb5bb6c9d8dd2a980e213f714f19a6a6";
+    for flag in ["--exclude-from", "--ignore-from"] {
+        for name in ["/dev/stdin", "/dev/fd/3"] {
+            let env = TestEnv::new();
+            let base = fs::canonicalize(env.tmp_dir()).unwrap();
+            let root = tree(&base);
+            let list = base.join("patterns.txt");
+            fs::write(&list, "drop/\n").unwrap();
+            let run = |verb: &str| {
+                let mut cmd = if name == "/dev/stdin" {
+                    let mut cmd = env.cmd();
+                    cmd.stdin(fs::File::open(&list).unwrap());
+                    cmd
+                } else {
+                    // Descriptor 3 on the file, which only a shell hands a
+                    // program.
+                    let mut cmd = env.command("/bin/sh");
+                    cmd.arg("-c")
+                        .arg("f=$1; shift; exec \"$0\" \"$@\" 3<\"$f\"")
+                        .arg(duscope_bin())
+                        .arg(&list);
+                    cmd
+                };
+                let out = cmd.args(verb.split(' ')).args([flag, name]).arg(&root);
+                ok(&out.arg("--json").output().unwrap())
+            };
+            let what = format!("{flag} {name}");
+            let saved = run("scan --save");
+            assert_eq!(saved["scan"]["excluded_count"], 1, "{what}: {saved}");
+            let first = id(&saved);
+            assert_eq!(
+                options(&env, &first)["option_file_sha256"][name],
+                DROP,
+                "{what}"
+            );
+            let top = run("top");
+            assert_eq!(id(&top), first, "{what}: {top}");
+            assert_eq!(top["scan"]["excluded_count"], 1, "{what}: {top}");
+        }
+    }
 }
 
 #[test]

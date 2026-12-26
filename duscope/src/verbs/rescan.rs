@@ -481,10 +481,11 @@ fn incremental(
 /// Why the option files as a rescan's walk read them are not the saved
 /// scan's, which the plan checked by their stamps: one changed since would
 /// leave the new index with two sets of excludes. `scanned` holds the
-/// stamps taken before the walk read them and the bytes read after those,
-/// and `after` the stamps again once the walk is done, so that one changed
-/// between the stamp and its read is found too; the bytes find one written
-/// again within the tick of the saved scan's stamp, which kept it.
+/// stamps taken before the files were read and the digests of the bytes
+/// the walk's patterns were built from, and `after` the stamps again once
+/// the walk is done, so that one changed between the stamp and its read is
+/// found too; the bytes find one written again within the tick of the saved
+/// scan's stamp, which kept it.
 fn files_changed(
     saved: &Baseline,
     scanned: &Baseline,
