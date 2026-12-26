@@ -83,6 +83,12 @@ connect: Connection::open_with_flags
   triggers off, the schema untrusted, limits lowered, SQLite's heap held to 256
   MiB, and the schema, layout and page size checked on every connection before
   its first statement (SECURITY.md, Index files).
+regular_at: fs::symlink_metadata
+  A saved scan's path (see connect) whose open or first read the system
+  failed: an lstat, not followed, so the failure is the system's only while a
+  regular file is still at the name, where a FIFO or a directory put there,
+  which SQLite opening by the name then fails to read, is the file's.
+  Metadata only.
 
 sqlite_name: fs::canonicalize
   The directory of a saved scan's path connect is handed where the platform

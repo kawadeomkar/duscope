@@ -4972,6 +4972,44 @@ fn p5_core_30_sqlites_errors_are_the_systems_or_the_files() {
     );
 }
 
+/// P5-CORE-30: a system's refusal is the system's only while a regular file
+/// is at the scan's name; a directory there (or a FIFO, which `SQLite`
+/// opening by the name fails to read), or nothing, is the file's.
+#[test]
+fn p5_core_30_a_refusal_with_no_regular_file_at_the_name_is_the_files() {
+    let env = TestEnv::new();
+    let refused = |at: &Path| {
+        let unopened = super::Unopened {
+            message: "disk I/O error".to_owned(),
+            system: Some(std::io::ErrorKind::Other),
+        };
+        unopened.error(&at.display().to_string(), |message| {
+            CoreError::IndexCorrupt {
+                file: at.display().to_string(),
+                message,
+                budget_cut: false,
+            }
+        })
+    };
+    let file = env.tmp_dir().join("000000000001.db");
+    fs::write(&file, b"x").unwrap();
+    assert!(
+        matches!(refused(&file), CoreError::IndexUnreadable { .. }),
+        "a regular file"
+    );
+    let dir = env.tmp_dir().join("000000000002.db");
+    fs::create_dir(&dir).unwrap();
+    assert!(
+        matches!(refused(&dir), CoreError::IndexCorrupt { .. }),
+        "a directory"
+    );
+    let gone = env.tmp_dir().join("000000000003.db");
+    assert!(
+        matches!(refused(&gone), CoreError::IndexCorrupt { .. }),
+        "nothing"
+    );
+}
+
 /// P5-CORE-30: a `scans` the system will not list is an error naming it,
 /// never an empty list; one that does not exist, or is not a directory,
 /// holds no saved scans.

@@ -3000,16 +3000,30 @@ impl Unopened {
     }
 
     /// As the error the scan at `file` answers: [`CoreError::IndexUnreadable`]
-    /// where the system refused it, `corrupt`'s otherwise.
+    /// where the system refused it and a regular file is still at `file`,
+    /// `corrupt`'s otherwise. What `SQLite` opens by the name may not be
+    /// the file duscope checked: a FIFO or a directory put at the name
+    /// fails its reads with an I/O error, which is what is at the name, as
+    /// [`duscope_walk::open_regular`] refuses those itself.
     fn error(self, file: &str, corrupt: impl FnOnce(String) -> CoreError) -> CoreError {
         match self.system {
-            Some(kind) => CoreError::IndexUnreadable {
+            Some(kind) if regular_at(file) => CoreError::IndexUnreadable {
                 file: file.to_owned(),
                 message: format!("cannot read the index {file}: {}", self.message),
                 kind,
             },
-            None => corrupt(self.message),
+            _ => corrupt(self.message),
         }
+    }
+}
+
+/// Whether a regular file is at `file` (an lstat, not followed), or what is
+/// there cannot be looked at either, which leaves the system's refusal as
+/// it is. Nothing at `file`, or anything but a regular file, is no.
+fn regular_at(file: &str) -> bool {
+    match std::fs::symlink_metadata(file) {
+        Ok(found) => found.file_type().is_file(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
     }
 }
 
