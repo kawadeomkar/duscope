@@ -269,14 +269,16 @@ fn p5_pkg_01_apt_runs_after_a_release_on_a_dispatch_and_on_pull_requests_that_ch
     );
 }
 
-/// P5-PKG-01 (DEV-4): the token is read-only but in publish, which pushes to
-/// gh-pages, requests the Pages build, and holds no secret; the two signing secrets reach build alone,
-/// each one step, and build runs only after select, never for a pull request.
+/// P5-PKG-01 (DEV-4): the token is read-only but in publish, which deploys
+/// the Pages site from the `github-pages` environment and holds no secret
+/// (P5-REL-02: no branch holds the site); the two signing secrets reach build
+/// alone, each one step, and build runs only after select, never for a pull
+/// request.
 #[test]
 fn p5_pkg_01_the_token_writes_in_publish_alone_and_each_secret_reaches_one_step() {
     let workflow = read(WORKFLOW);
     assert_eq!(block(&workflow, "permissions"), ["  contents: read"]);
-    assert!(!workflow.contains("write-all") && !workflow.contains("id-token"));
+    assert!(!workflow.contains("write-all"));
     let jobs = jobs(&workflow);
     for job in &jobs {
         let writes: Vec<&str> = job
@@ -285,10 +287,9 @@ fn p5_pkg_01_the_token_writes_in_publish_alone_and_each_secret_reaches_one_step(
             .map(|line| line.trim())
             .filter(|line| line.ends_with(": write"))
             .collect();
-        // The push to gh-pages, and the Pages build a push made with the
-        // GITHUB_TOKEN does not start.
+        // The Pages deployment, and the OIDC token it is made with.
         let want: &[&str] = if job.id == "publish" {
-            &["contents: write", "pages: write"]
+            &["pages: write", "id-token: write"]
         } else {
             &[]
         };
@@ -326,27 +327,34 @@ fn p5_pkg_01_the_token_writes_in_publish_alone_and_each_secret_reaches_one_step(
         "build has a job-level env, which every step would see"
     );
 
-    // One push to gh-pages at a time, never cancelled by the next.
+    // One deployment at a time, never cancelled by the next, from the
+    // environment whose deployment policy is main.
     let publish = job(&jobs, "publish");
     assert_eq!(
         publish.block("concurrency"),
         ["group: apt-publish", "cancel-in-progress: false"]
     );
+    assert_eq!(
+        publish.block("environment").first().copied(),
+        Some("name: github-pages")
+    );
     assert!(
         publish
+            .step_names()
+            .iter()
+            .any(|name| name.starts_with("actions/upload-pages-artifact@"))
+    );
+    assert!(
+        publish
+            .step("Deploy to GitHub Pages")
+            .contains("uses: actions/deploy-pages@")
+    );
+    assert!(
+        !publish
             .lines
             .iter()
-            .any(|line| line.trim() == "ref: gh-pages")
-    );
-    assert!(
-        publish
-            .step("Replace apt/ on gh-pages")
-            .contains("git push -q origin HEAD:gh-pages")
-    );
-    assert!(
-        publish
-            .step("Build the Pages site")
-            .contains("run: gh api -X POST \"repos/$GITHUB_REPOSITORY/pages/builds\"")
+            .any(|line| line.contains("gh-pages") || line.contains("git push")),
+        "publish writes to a branch"
     );
 }
 

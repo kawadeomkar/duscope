@@ -240,14 +240,18 @@ fn p0_ci_02_token_is_widened_only_where_a_job_needs_it() {
         "the workflow-wide permissions are `contents: read` alone"
     );
     // host creates the GitHub Release; build-local-artifacts attests the
-    // archives, and deb the packages.
+    // archives, and build-global-artifacts the installer, sha256.sum and the
+    // packages (P5-REL-02: deb runs on pull requests, so it writes nothing).
     let expected: BTreeMap<&str, Vec<&str>> = [
         ("host", vec!["contents: write"]),
         (
             "build-local-artifacts",
             vec!["attestations: write", "id-token: write"],
         ),
-        ("deb", vec!["attestations: write", "id-token: write"]),
+        (
+            "build-global-artifacts",
+            vec!["attestations: write", "id-token: write"],
+        ),
         // Trusted publishing to crates.io (DEV-22).
         ("publish-crates", vec!["id-token: write"]),
     ]
@@ -1642,10 +1646,18 @@ fn p1_pkg_01_the_debs_build_on_pull_requests() {
         ),
         "{condition}"
     );
-    // A pull request's packages are not attested.
-    assert_eq!(
-        step_condition(deb, "Attest"),
-        Some("${{ needs.plan.outputs.publishing == 'true' }}")
+    // A pull request's packages are not attested: deb, which runs on pull
+    // requests, has no Attest step and its token writes nothing (P5-REL-02:
+    // build-global-artifacts, for a tag alone, attests the packages).
+    assert!(
+        !deb.lines.iter().any(|line| line.trim() == "- name: Attest"),
+        "deb attests"
+    );
+    assert!(
+        !deb.lines
+            .iter()
+            .any(|line| line.trim().ends_with(": write")),
+        "deb's token writes"
     );
     let install = job(&jobs, "deb-install").key("if").unwrap();
     assert!(
