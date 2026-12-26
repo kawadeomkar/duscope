@@ -794,7 +794,7 @@ virtual tables and crafted pages.
     up to a few microseconds a row, 1.25 to 1.31 for `caches --by-project` over 20,000 or 50,000
     projects of one size 100 or five levels down, 1.20 for `caches` with no limit over the
     50,000, 1.14 for `diff --limit 5` over 100,000 files of one size five levels down (0.32 to
-    0.33 s where 0.28 s) and 1.09 with no limit (0.48 to 0.49 s where 0.44 s), and 1.24 for
+    0.33 s where 0.28 s) and 1.09 with no limit (0.48 to 0.49 s where 0.44 s), and 1.25 for
     `diff` at its default limit over 2,000,000 changes of one size, a million empty files in
     1,000 directories each renamed (3.79 to 3.81 s where 3.03 to 3.08 s, peaking at 112.7 to
     113.2 MiB where 240.0 to 240.3 MiB); about 1 µs for each directory a tied row does not share
