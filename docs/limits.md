@@ -502,7 +502,9 @@ others). Each of those folders has two paths, `/Users` and
   for what the Data volume holds outside them: a staged system update
   (`macOS Install Data`), `Previous System`, `MobileSoftwareUpdate`, `sw`,
   the Spotlight and FSEvents stores. Below the mount point it lists each
-  folder a firmlink leads to without entering it (`firmlinked`). With `-x`
+  folder a firmlink leads to without entering it: there the folder shows
+  empty, no bytes or files below it, as its contents count under its
+  firmlink. With `-x`
   it does the same: the Data volume counts as the root's own there, where
   the group shows its volumes as one tree.
 - A scan of a folder that holds the mount point but not every firmlink
@@ -525,6 +527,11 @@ root-only folders (`.Spotlight-V100`, `.fseventsd`,
 `.DocumentRevisions-V100`) as folders it could not read (`partial_read`),
 and lists `/System/Volumes/Data/home`, where the automounter mounts
 `auto_home`, as a network mount it does not enter (above).
+
+A scan of `/` saved by an earlier release holds none of what the Data
+volume holds outside the firmlinks. `rescan` of it reads the whole tree
+again (`options_changed`), as it does any scan another release took, and
+the new scan holds it.
 
 BSD `du -x /` enters the mount point too, as the group's volumes share one
 device number (`stat -f %d`), and reads each firmlinked folder by both
