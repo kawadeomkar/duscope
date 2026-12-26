@@ -1663,8 +1663,8 @@ fn p5_sec_19_caches_spell_the_paths_they_list_in_the_scans_order() {
         let shape = format!("pairs={pairs} caches={each} loose={loose}");
         for limit in [Some(100), None] {
             let q = |limit| CachesQuery {
-                limit,
                 loose,
+                limit,
                 ..query(&vendored, &nothing_above)
             };
             let listed = limit.unwrap_or(ZIGZAG);
