@@ -284,8 +284,9 @@ environment's secrets only to a job that names the environment, and only on a
 ref the environment's deployment policy allows. The same policy is how GitHub
 Pages is deployed. Each job names its environment in its workflow; a test holds
 every secret release.yml and apt.yml read to a job that names one
-(P5-REL-02). Three environments, each with a deployment policy and no reviewers.
-GitHub never shows a secret's value, so each is set from the token or key itself.
+(P5-REL-02). Three environments, each with a deployment policy and no
+required approval. GitHub never shows a secret's value, so each is set from the
+token or key itself.
 
 - [ ] `tap`: release.yml's `homebrew` job, for `v*` tags alone, holding
   `HOMEBREW_GITHUB_API_TOKEN`. Create it, set the secret in it, and once the

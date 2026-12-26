@@ -408,7 +408,9 @@ install_test() {
       cmd_test_key "$dir/other" 365 > /dev/null
       fingerprint=$(doc_value "$dir/other/doc.md" fingerprint)
     fi
-    sed -e "s|$APT_URL|$url|g" -e "s/$FPR_RE/fpr:::::::::$fingerprint:/" "$dir/install.sh" > "$dir/install.local"
+    sed "s|$APT_URL|$url|g" "$dir/install.sh" > "$dir/install.local"
+    sed "s/$FPR_RE/fpr:::::::::$fingerprint:/" "$dir/install.local" > "$dir/install.key"
+    mv "$dir/install.key" "$dir/install.local"
     mv "$dir/install.local" "$dir/install.sh"
     python3 -I -m http.server --bind 127.0.0.1 --directory "$dir/site" "$port" > "$dir/server.log" 2>&1 &
     server=$!
@@ -417,35 +419,11 @@ install_test() {
       sleep 0.2
     done
   fi
-  if [[ -n $wrong ]]; then
-    # The refusal: the commands stop at the key check, which removes the key
-    # before the sources file is fetched, so apt never trusts it.
-    sed "s|@REFUSED@|$REFUSED|" > "$dir/check.sh" <<'EOF'
+  # With wrong (wrong-key-test) the commands must fail at the key check, which
+  # removes the key before the sources file is fetched, so apt never trusts it.
+  sed "s|@REFUSED@|$REFUSED|" > "$dir/check.sh" <<'EOF'
 set -euo pipefail
-export DEBIAN_FRONTEND=noninteractive
-printf '#!/bin/sh\nexec "$@"\n' > /usr/local/bin/sudo
-chmod 755 /usr/local/bin/sudo
-. /etc/os-release
-echo "== $PRETTY_NAME: docs/apt.md's install commands, served a key of another fingerprint"
-if bash -ex /check/install.sh > /tmp/install.log 2>&1; then
-  cat /tmp/install.log
-  echo "the install commands took a key of another fingerprint in $PRETTY_NAME"
-  exit 1
-fi
-cat /tmp/install.log
-grep -qxF '@REFUSED@' /tmp/install.log || { echo "the install commands failed before their key check in $PRETTY_NAME"; exit 1; }
-[ ! -e /etc/apt/keyrings/duscope.gpg ] || { echo "the refused key is left in /etc/apt/keyrings"; exit 1; }
-[ ! -e /etc/apt/sources.list.d/duscope.sources ] || { echo "the sources file was fetched after the key was refused"; exit 1; }
-! dpkg -s duscope > /dev/null 2>&1 || { echo "duscope was installed"; exit 1; }
-echo "== $PRETTY_NAME: the install commands stopped at the key check and removed the key"
-EOF
-    timeout 900 "${docker[@]}" run --rm --network host -v "$dir:/check:ro" "$image" bash /check/check.sh || status=$?
-    (( status == 0 )) || fail "the install commands in $image did not stop at a key of another fingerprint (exit $status)"
-    return
-  fi
-  cat > "$dir/check.sh" <<'EOF'
-set -euo pipefail
-url=$1
+url=$1 wrong=${2:-}
 export DEBIAN_FRONTEND=noninteractive
 # The commands are written for a user with sudo; the container runs as root.
 printf '#!/bin/sh\nexec "$@"\n' > /usr/local/bin/sudo
@@ -454,10 +432,22 @@ chmod 755 /usr/local/bin/sudo
 echo "== $PRETTY_NAME: docs/apt.md's install commands"
 if ! bash -ex /check/install.sh > /tmp/install.log 2>&1; then
   cat /tmp/install.log
+  if [ -n "$wrong" ]; then
+    grep -qxF '@REFUSED@' /tmp/install.log || { echo "the install commands failed before their key check in $PRETTY_NAME"; exit 1; }
+    [ ! -e /etc/apt/keyrings/duscope.gpg ] || { echo "the refused key is left in /etc/apt/keyrings"; exit 1; }
+    [ ! -e /etc/apt/sources.list.d/duscope.sources ] || { echo "the sources file was fetched after the key was refused"; exit 1; }
+    ! dpkg -s duscope > /dev/null 2>&1 || { echo "duscope was installed"; exit 1; }
+    echo "== $PRETTY_NAME: served a key of another fingerprint, the install commands stopped at the key check and removed it"
+    exit 0
+  fi
   echo "the install commands failed in $PRETTY_NAME"
   exit 1
 fi
 cat /tmp/install.log
+if [ -n "$wrong" ]; then
+  echo "the install commands took a key of another fingerprint in $PRETTY_NAME"
+  exit 1
+fi
 # No warning from apt-get update: not about the signature, nor anything else.
 if grep -E '^(W|E): ' /tmp/install.log; then
   echo "apt warned in $PRETTY_NAME"
@@ -480,8 +470,12 @@ apt-cache policy duscope | tee /tmp/policy
 grep -qF " $url testing/main " /tmp/policy || { echo "testing does not offer duscope"; exit 1; }
 echo "== $PRETTY_NAME: duscope $(dpkg-query -W -f='${Version}' duscope) installed from $url"
 EOF
-  timeout 900 "${docker[@]}" run --rm --network host -v "$dir:/check:ro" "$image" bash /check/check.sh "$url" || status=$?
-  (( status == 0 )) || fail "installing from $url in $image failed (exit $status)"
+  timeout 900 "${docker[@]}" run --rm --network host -v "$dir:/check:ro" "$image" bash /check/check.sh "$url" "$wrong" || status=$?
+  if [[ -n $wrong ]]; then
+    (( status == 0 )) || fail "the install commands in $image did not stop at a key of another fingerprint (exit $status)"
+  else
+    (( status == 0 )) || fail "installing from $url in $image failed (exit $status)"
+  fi
 }
 
 cmd_wait_live() {
@@ -592,8 +586,8 @@ cmd_self_test() {
     mkdir -m 700 "$dir/gnupg"
     cp "$key" "$dir/site/duscope.gpg"
     cp "$root/apt/duscope.sources" "$dir/site/duscope.sources"
-    offline_commands "$root/docs/apt.md" "$dir/site" "$dir/etc" "$(doc_value "$good/doc.md" fingerprint)" > "$dir/install.sh"
-    if GNUPGHOME=$dir/gnupg bash -e "$dir/install.sh" > "$keys/out" 2>&1; then
+    offline_commands "$root/docs/apt.md" "$dir/site" "$dir/etc" "$(doc_value "$good/doc.md" fingerprint)" > "$dir/commands"
+    if GNUPGHOME=$dir/gnupg bash -e "$dir/commands" > "$keys/out" 2>&1; then
       [[ -z $want ]] || { cat "$keys/out" >&2; fail "self-test: $name passed"; }
       [[ -f $dir/etc/keyrings/duscope.gpg && -f $dir/etc/sources.list.d/duscope.sources ]] ||
         fail "self-test: $name: the key or the sources file is missing"
