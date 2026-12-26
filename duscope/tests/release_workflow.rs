@@ -2036,20 +2036,42 @@ fn tag_only_jobs(jobs: &[Job]) -> BTreeSet<String> {
     }
 }
 
+/// A YAML scalar without one pair of enclosing quotes, `"` or `'`.
+fn unquote(scalar: &str) -> &str {
+    let scalar = scalar.trim();
+    ['"', '\'']
+        .into_iter()
+        .find_map(|q| scalar.strip_prefix(q).and_then(|rest| rest.strip_suffix(q)))
+        .unwrap_or(scalar)
+}
+
+/// A YAML mapping entry's key, unquoted, and its value, unquoted, with any
+/// trailing comment dropped: `"id-token": 'write' # x` is (`id-token`, `write`).
+fn key_value(entry: &str) -> Option<(&str, &str)> {
+    let entry = entry.trim();
+    let (key, value) = match entry.chars().next() {
+        Some(q @ ('"' | '\'')) => {
+            let end = entry[1..].find(q)? + 1;
+            (
+                &entry[1..end],
+                entry[end + 1..].trim_start().strip_prefix(':')?,
+            )
+        }
+        _ => entry.split_once(':')?,
+    };
+    let value = value.split(" #").next().unwrap_or_default();
+    Some((key.trim(), unquote(value)))
+}
+
 /// The scopes a `permissions:` value grants write to, from its lines (the key's
 /// own line first, then the deeper lines of a block): `write-all` grants every
-/// scope (`*`), `read-all` and `{}` none; a flow map or a block lists them. A
-/// value of any other form is not read, and fails.
+/// scope (`*`), `read-all` and `{}` none; a flow map or a block lists them.
+/// Keys and levels are read without their quotes. A value of any other form is
+/// not read, and fails.
 fn write_grants(lines: &[&str]) -> BTreeSet<String> {
-    let head = lines[0].trim();
-    let value = head
-        .strip_prefix("permissions:")
-        .unwrap_or_else(|| panic!("not a permissions key: {head}"))
-        .split(" #")
-        .next()
-        .unwrap()
-        .trim();
-    let entries: Vec<String> = match value {
+    let (key, value) = key_value(lines[0]).unwrap_or_else(|| panic!("not a key: {}", lines[0]));
+    assert_eq!(key, "permissions", "not a permissions key: {}", lines[0]);
+    let entries: Vec<&str> = match value {
         "write-all" => return BTreeSet::from(["*".to_owned()]),
         "read-all" | "{}" => Vec::new(),
         "" => {
@@ -2061,7 +2083,6 @@ fn write_grants(lines: &[&str]) -> BTreeSet<String> {
                 })
                 .map(|line| line.trim())
                 .filter(|line| !line.is_empty() && !line.starts_with('#'))
-                .map(str::to_owned)
                 .collect()
         }
         flow => flow
@@ -2069,27 +2090,69 @@ fn write_grants(lines: &[&str]) -> BTreeSet<String> {
             .and_then(|rest| rest.strip_suffix('}'))
             .unwrap_or_else(|| panic!("a permissions value this test cannot read: {flow}"))
             .split(',')
-            .map(|entry| entry.trim().to_owned())
+            .map(str::trim)
             .filter(|entry| !entry.is_empty())
             .collect(),
     };
     entries
         .iter()
         .filter_map(|entry| {
-            let (scope, level) = entry
-                .split_once(':')
+            let (scope, level) = key_value(entry)
                 .unwrap_or_else(|| panic!("a permission this test cannot read: {entry}"));
-            (level.split(" #").next().unwrap().trim() == "write").then(|| scope.trim().to_owned())
+            (level == "write").then(|| scope.to_owned())
         })
         .collect()
 }
 
+/// Whether a line is the key `permissions`, quoted or not, at this indent.
+fn is_permissions(line: &str, indent: usize) -> bool {
+    line.len() - line.trim_start().len() == indent
+        && key_value(line).is_some_and(|(key, _)| key == "permissions")
+}
+
+/// What of `id-token` and `attestations` write a workflow grants: through its
+/// own permissions, which a job without its own inherits, and each job's that
+/// widens either, in order.
+fn widened(workflow: &str) -> (Vec<String>, Vec<(String, Vec<String>)>) {
+    let widens = |grants: &BTreeSet<String>| -> Vec<String> {
+        ["id-token", "attestations"]
+            .into_iter()
+            .filter(|scope| grants.contains(*scope) || grants.contains("*"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let top: Vec<&str> = workflow
+        .lines()
+        .skip_while(|line| !is_permissions(line, 0))
+        .enumerate()
+        .take_while(|(n, line)| *n == 0 || line.starts_with(' ') || line.is_empty())
+        .map(|(_, line)| line)
+        .collect();
+    assert!(
+        !top.is_empty(),
+        "the workflow sets no permissions of its own"
+    );
+    let inherited = widens(&write_grants(&top));
+    let mut by_job = Vec::new();
+    for job in jobs(workflow) {
+        let Some(at) = job.lines.iter().position(|line| is_permissions(line, 4)) else {
+            continue;
+        };
+        let own: Vec<&str> = job.lines[at..].iter().map(String::as_str).collect();
+        let scopes = widens(&write_grants(&own));
+        if !scopes.is_empty() {
+            by_job.push((job.id.clone(), scopes));
+        }
+    }
+    (inherited, by_job)
+}
+
 /// P5-REL-02: a pull request runs this file, its own copy of it, so no job that
 /// runs on one holds the token's `id-token` or `attestations` write, however
-/// the permissions are spelled (`write-all`, a flow map or a block, the job's
-/// own or the workflow's): an attestation the documented check accepts is made
-/// for a tag alone. The pull request's own jobs, the .debs' among them, hold
-/// neither.
+/// the permissions are spelled (`write-all`, a flow map or a block, keys and
+/// levels quoted or not, the job's own or the workflow's): an attestation the
+/// documented check accepts is made for a tag alone. The pull request's own
+/// jobs, the .debs' among them, hold neither.
 #[test]
 fn p5_rel_02_no_job_that_runs_on_a_pull_request_holds_id_token_or_attestations_write() {
     let workflow = read(WORKFLOW);
@@ -2101,42 +2164,18 @@ fn p5_rel_02_no_job_that_runs_on_a_pull_request_holds_id_token_or_attestations_w
             "job `{id}` runs on pull requests, but reads as tag-only"
         );
     }
-    let widens = |grants: &BTreeSet<String>| -> Vec<String> {
-        ["id-token", "attestations"]
-            .into_iter()
-            .filter(|scope| grants.contains(*scope) || grants.contains("*"))
-            .map(str::to_owned)
-            .collect()
-    };
-    // The workflow's own permissions, which a job without its own inherits.
-    let top: Vec<&str> = workflow
-        .lines()
-        .skip_while(|line| !line.starts_with("permissions:"))
-        .take_while(|line| line.starts_with("permissions:") || line.starts_with(' '))
-        .collect();
-    assert!(!top.is_empty(), "release.yml sets no workflow permissions");
-    let inherited = widens(&write_grants(&top));
+    let (inherited, by_job) = widened(&workflow);
     assert!(inherited.is_empty(), "every job inherits {inherited:?}");
     let mut attesting = Vec::new();
-    for job in &jobs {
-        let at = job
-            .lines
-            .iter()
-            .position(|line| line.starts_with("    permissions:"));
-        let Some(at) = at else { continue };
-        let own: Vec<&str> = job.lines[at..].iter().map(String::as_str).collect();
-        let widened = widens(&write_grants(&own));
-        if widened.is_empty() {
-            continue;
-        }
+    for (id, scopes) in &by_job {
+        let job = jobs.iter().find(|job| job.id == *id).unwrap();
         assert!(
-            tag_only.contains(&job.id),
-            "job `{}` holds {widened:?} write and runs on pull requests: {:?}",
-            job.id,
+            tag_only.contains(id),
+            "job `{id}` holds {scopes:?} write and runs on pull requests: {:?}",
             job.key("if")
         );
-        if widened.iter().any(|scope| scope == "attestations") {
-            attesting.push(job.id.as_str());
+        if scopes.iter().any(|scope| scope == "attestations") {
+            attesting.push(id.as_str());
         }
     }
     assert_eq!(
@@ -2144,6 +2183,61 @@ fn p5_rel_02_no_job_that_runs_on_a_pull_request_holds_id_token_or_attestations_w
         ["build-local-artifacts", "build-global-artifacts"],
         "the jobs that attest"
     );
+}
+
+/// P5-REL-02: the reader of the test above takes YAML's quotes off keys and
+/// levels, as GitHub does: `deb`, which runs on pull requests, given
+/// `id-token` or `attestations` write in each quoted spelling, or the
+/// workflow given it, reads as holding it.
+#[test]
+fn p5_rel_02_quoted_permission_keys_and_levels_are_read() {
+    let workflow = read(WORKFLOW);
+    let (inherited, by_job) = widened(&workflow);
+    assert!(inherited.is_empty() && by_job.iter().all(|(id, _)| id != "deb"));
+    for (permissions, want) in [
+        (
+            r#"    permissions: { contents: read, "id-token": write }"#,
+            "id-token",
+        ),
+        (
+            "    permissions: { contents: read, 'id-token': 'write' }",
+            "id-token",
+        ),
+        ("    permissions:\n      id-token: \"write\"", "id-token"),
+        (
+            "    permissions:\n      'attestations': 'write' # quoted",
+            "attestations",
+        ),
+        (
+            "    \"permissions\":\n      \"id-token\": write",
+            "id-token",
+        ),
+        ("    'permissions': \"write-all\"", "attestations"),
+    ] {
+        let given = workflow.replacen("\n  deb:\n", &format!("\n  deb:\n{permissions}\n"), 1);
+        let (_, by_job) = widened(&given);
+        let deb = by_job.iter().find(|(id, _)| id == "deb");
+        assert!(
+            deb.is_some_and(|(_, scopes)| scopes.iter().any(|scope| scope == want)),
+            "`deb` given\n{permissions}\nreads as {deb:?}"
+        );
+    }
+    for permissions in [
+        "permissions: { contents: read, 'id-token': \"write\" }",
+        "\"permissions\":\n  \"attestations\": write",
+    ] {
+        let given = workflow.replacen(
+            "\npermissions:\n  contents: read\n",
+            &format!("\n{permissions}\n"),
+            1,
+        );
+        assert_ne!(given, workflow);
+        let (inherited, _) = widened(&given);
+        assert!(
+            !inherited.is_empty(),
+            "the workflow given\n{permissions}\nreads as granting nothing"
+        );
+    }
 }
 
 /// P5-REL-02: build-global-artifacts, for a tag alone, adds the two .debs to
