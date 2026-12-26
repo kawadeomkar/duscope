@@ -12,16 +12,22 @@
 //! its profile directory) that runs duscope with the arguments it is given,
 //! but refuses a command that could move an item of the startup volume to
 //! the Trash, with exit status [`REFUSED`] and a line on stderr, and runs
-//! nothing. Such a command is:
+//! nothing. Such a command is known by the options that make it move,
+//! whatever the verb:
 //!
-//! - `clean` moving to the Trash (neither `--permanent` nor `--dry-run`)
-//!   that may act: with `--yes`, or with a terminal on its stdin, where a
-//!   typed yes acts. It is refused when it names an item by a handle
-//!   (`--from`), whose path the guard cannot read, or an item whose folder
-//!   lies on the startup volume;
-//! - `mcp --allow-delete`, unless it names a root and each lies elsewhere;
-//! - `view`, whose marks the viewer moves, unless it names a tree and each
-//!   lies elsewhere.
+//! - one told to move, by `--yes` (`clean`'s), or `clean` with a terminal on
+//!   its stdin, where a typed yes acts; neither with `--permanent` nor with
+//!   `--dry-run`, which move nothing to the Trash. It is refused when it
+//!   names an item by a handle (`--from`), whose path the guard cannot read,
+//!   or an item whose folder lies on the startup volume;
+//! - a server allowed to delete, by `--allow-delete` (`mcp`'s), unless it
+//!   names a root and each lies elsewhere;
+//! - the interactive viewer, which moves what is marked in it, however it is
+//!   opened: `view`, or `scan`'s `-i` alone, among other short flags
+//!   (`-qi`), long (`--interactive`) or before any verb (`duscope -i`);
+//!   unless it names a tree and each lies elsewhere.
+//!
+//! The options are read up to `--`; every argument after it is a path.
 //!
 //! The startup volume is that of `/` and `/System/Volumes/Data`, the two
 //! mount points the walk's own guard names, by device; a path whose device
@@ -43,11 +49,17 @@ use std::sync::OnceLock;
 /// The exit status of a command the guard refuses.
 pub(crate) const REFUSED: i32 = 86;
 
-/// Whether the tests run duscope through the guard: on macOS, in a build
-/// without debug assertions. Cargo builds the tests and the binary they run
-/// with one profile, and no profile of the workspace sets debug assertions
-/// per package, so this build's flag is the binary's.
-const ACTIVE: bool = cfg!(target_os = "macos") && !cfg!(debug_assertions);
+/// Whether the tests run duscope through the guard in a build for macOS or
+/// another OS, with debug assertions or without: on macOS, without.
+const fn guarded(macos: bool, debug_assertions: bool) -> bool {
+    macos && !debug_assertions
+}
+
+/// Whether the tests run duscope through the guard in this build. Cargo
+/// builds the tests and the binary they run with one profile, and no profile
+/// of the workspace sets debug assertions per package, so this build's flag
+/// is the binary's.
+const ACTIVE: bool = guarded(cfg!(target_os = "macos"), cfg!(debug_assertions));
 
 /// The mount points of the startup volume, as the walk's guard names them.
 const STARTUP: [&str; 2] = ["/", "/System/Volumes/Data"];
@@ -167,25 +179,30 @@ on_startup() {{
   case $startup in *" $dev "*) return 0 ;; esac
   return 1
 }}
-clean= view= mcp= yes= keep= handle= delete=
+# What the command may do, read from its options up to `--`; after it every
+# argument is a path. The viewer opens for `view` and for scan's `-i`, alone,
+# among other short flags (`-qi`), long (`--interactive`) or before any verb.
+clean= view= yes= keep= handle= mcp=
 for arg do
   case $arg in
+    --) break ;;
     clean) clean=1 ;;
-    view) view=1 ;;
-    mcp) mcp=1 ;;
+    view | --interactive) view=1 ;;
     --yes) yes=1 ;;
     --permanent | --dry-run) keep=1 ;;
     --from | --from=*) handle=1 ;;
-    --allow-delete) delete=1 ;;
+    --allow-delete) mcp=1 ;;
+    --*) ;;
+    -*i*) view=1 ;;
   esac
 done
+# A move without a person: told yes; or with one: a typed yes.
 acts=
-if [ -n "$clean" ] && [ -z "$keep" ] && {{ [ -n "$yes" ] || [ -t 0 ]; }}; then
+if [ -z "$keep" ] && {{ [ -n "$yes" ] || {{ [ -n "$clean" ] && [ -t 0 ]; }}; }}; then
   acts=1
 fi
-[ -n "$delete" ] || mcp=
-verb=view
-[ -n "$mcp" ] && verb="mcp --allow-delete"
+verb="the viewer"
+[ -n "$view" ] || verb="mcp --allow-delete"
 if [ -n "$acts$view$mcp" ]; then
   if [ -n "$acts" ] && [ -n "$handle" ]; then
     refuse "clean names an item by a handle (--from), whose path the test environment cannot check"
@@ -203,7 +220,7 @@ if [ -n "$acts$view$mcp" ]; then
         --) rest=1; continue ;;
         --config | --index-dir | --scan | --trust | -o | --output) skip=1; continue ;;
         -*) continue ;;
-        clean | view | mcp) if [ -z "$seen" ]; then seen=1; continue; fi ;;
+        clean | view | mcp | scan) if [ -z "$seen" ]; then seen=1; continue; fi ;;
       esac
     fi
     [ -e "$arg" ] || [ -L "$arg" ] || continue
@@ -229,7 +246,7 @@ exec "$bin" "$@"
 
 #[cfg(test)]
 mod tests {
-    use super::{REFUSED, install};
+    use super::{REFUSED, guarded, install};
     use crate::TestEnv;
     use std::fs;
     use std::os::unix::fs::MetadataExt;
@@ -344,6 +361,43 @@ mod tests {
         guarded.refuses(&["clean", "--yes", "--", "-n"]);
         fs::write(env.work_dir().join("clean"), b"kept").unwrap();
         guarded.refuses(&["clean", "clean", "--yes"]);
+        // After `--` an argument is a path, whatever it is spelled.
+        fs::write(env.work_dir().join("--dry-run"), b"kept").unwrap();
+        guarded.refuses(&["clean", "--yes", "--", "--dry-run"]);
+    }
+
+    /// The viewer moves what is marked in it, however it is opened: `view`,
+    /// or `scan`'s `-i`, spelled long, in a cluster of short flags, or
+    /// before any verb, as `duscope -i` scans.
+    #[test]
+    fn p5_test_07_every_way_into_the_viewer_is_refused_on_the_startup_volume() {
+        let env = TestEnv::new();
+        let guarded = Guarded::new(&env, &[device(&env)]);
+        let tree = env.work_dir();
+        let tree = text(&tree);
+        for args in [
+            &["view", tree][..],
+            &["scan", "-i", tree],
+            &["scan", "--interactive", tree],
+            &["scan", "-i", "--save", tree],
+            &["scan", "--interactive", "--save", tree],
+            &["scan", tree, "-qi"],
+            &["-i", tree],
+            &["-i", "--save", tree],
+            &[tree, "-i"],
+            &["-x", "-ri", tree],
+            &["--interactive", tree],
+            &["-i"],
+            &["scan", "-i", "--save"],
+        ] {
+            let said = guarded.refuses(args);
+            assert!(said.contains(": the viewer "), "{args:?}: {said}");
+        }
+        // No viewer: a scan without `-i`, long flags that hold an i, and an
+        // `-i` after `--`, which is a path.
+        guarded.runs(&["scan", tree, "-x", "--save"]);
+        guarded.runs(&["scan", tree, "--index-dir", tree, "--json"]);
+        guarded.runs(&["scan", "--", "-i"]);
     }
 
     #[test]
@@ -354,7 +408,7 @@ mod tests {
         let said = guarded.refuses(&["view", text(&tree)]);
         assert!(
             said.contains(&format!(
-                "view could move what lies under {},",
+                "the viewer could move what lies under {},",
                 tree.display()
             )),
             "{said}"
@@ -386,6 +440,37 @@ mod tests {
         guarded.runs(&[]);
     }
 
+    /// The tests run duscope through the guard in a build without debug
+    /// assertions on macOS, and in no other.
+    #[test]
+    fn p5_test_07_the_guard_is_on_in_a_build_without_debug_assertions_on_macos_alone() {
+        for (macos, debug_assertions, on) in [
+            (true, false, true),
+            (true, true, false),
+            (false, false, false),
+            (false, true, false),
+        ] {
+            assert_eq!(
+                guarded(macos, debug_assertions),
+                on,
+                "macOS {macos}, debug assertions {debug_assertions}"
+            );
+        }
+        let on = cfg!(target_os = "macos") && !cfg!(debug_assertions);
+        assert_eq!(super::ACTIVE, on);
+        let (real, bin) = (crate::built_bin(), crate::duscope_bin());
+        if on {
+            assert_eq!(bin, real.with_file_name("duscope-testkit").join("duscope"));
+            let script = String::from_utf8(fs::read(&bin).unwrap()).unwrap();
+            assert!(
+                script.contains(&format!("\nbin='{}'\n", real.display())),
+                "{script}"
+            );
+        } else {
+            assert_eq!(bin, real);
+        }
+    }
+
     #[test]
     fn p5_test_07_a_guard_already_written_is_kept_and_another_replaced() {
         let env = TestEnv::new();
@@ -405,17 +490,28 @@ mod tests {
         assert_eq!(names, ["duscope"]);
     }
 
-    /// The startup volume's devices hold the test environments, so the
-    /// guard refuses a test's own trees.
+    /// The startup volume's devices are those of `/` and of the data volume
+    /// beside it, and a guard written with them refuses a clean of a test's
+    /// own file where, and only where, the file lies on one of them: on a Mac
+    /// whose TMPDIR lies on the startup volume, as it does by default, every
+    /// test's.
     #[cfg(target_os = "macos")]
     #[test]
-    fn p5_test_07_macos_the_test_environments_lie_on_the_startup_volume() {
+    fn p5_test_07_macos_the_guard_refuses_what_lies_on_the_startup_volume() {
         let env = TestEnv::new();
         let startup = super::startup_devices();
-        assert!(
-            startup.contains(&fs::metadata("/").unwrap().dev()),
-            "{startup:?}"
-        );
-        assert!(startup.contains(&device(&env)), "{startup:?}");
+        for mount in super::STARTUP {
+            let dev = fs::metadata(mount).unwrap().dev();
+            assert!(startup.contains(&dev), "{mount}: {startup:?}");
+        }
+        let guarded = Guarded::new(&env, &startup);
+        let file = env.work_dir().join("a.bin");
+        fs::write(&file, b"kept").unwrap();
+        let args = ["clean", text(&file), "--yes"];
+        if startup.contains(&device(&env)) {
+            guarded.refuses(&args);
+        } else {
+            guarded.runs(&args);
+        }
     }
 }
