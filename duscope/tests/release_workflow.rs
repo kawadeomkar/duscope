@@ -2134,10 +2134,16 @@ fn p5_rel_02_the_installer_sha256_sum_and_the_debs_are_attested() {
             && !host.contains("needs.build-global-artifacts.result == 'skipped'"),
         "a release without its attested installer is not published: {host}"
     );
+}
 
-    // The step itself, on files laid out as the job has them: dist's sum
-    // (`<sha256> *<name>`, then an empty line) gains the .debs' lines, in
-    // the same form, and checks.
+/// P5-REL-02: build-global-artifacts' step that adds the .debs to
+/// `sha256.sum`, run on files laid out as the job has them: dist's sum
+/// (`<sha256> *<name>`, then an empty line, as dist 0.33.1 writes it) gains
+/// the two .debs' lines, in the same form, and checks; with one .deb it fails.
+#[test]
+fn p5_rel_02_the_sums_step_adds_the_debs_to_dists_sum() {
+    let jobs = jobs(&read(WORKFLOW));
+    let global = job(&jobs, "build-global-artifacts");
     if Command::new("sha256sum").arg("--version").output().is_err() {
         duscope_testkit::skip("sha256sum is not installed");
         return;
