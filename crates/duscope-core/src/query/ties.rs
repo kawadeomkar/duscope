@@ -350,7 +350,11 @@ pub(crate) fn order<P: Places + ?Sized>(
     if left == 0 {
         return;
     }
-    rows.sort_by_key(|(seq, row)| (places.place(row).taken(), *seq));
+    // Taken in any order, the rows are kept and listed by paths and
+    // `seq`, which order any two rows; the order they are taken in keeps
+    // the directories each climbs from those of the row taken before it.
+    // A sort in place: a stable one would take half the rows again.
+    rows.sort_unstable_by_key(|(seq, row)| (places.place(row).taken(), *seq));
     let mut cursor = Cursor::default();
     let mut kept: BinaryHeap<Tie<'_, P>> = BinaryHeap::new();
     for (seq, row) in rows {
