@@ -733,7 +733,7 @@ virtual tables and crafted pages.
     it shares with the rows taken before it, so that ordering them reads each directory above
     them once: for a row, those it does not share with the row taken before it. Beside those, a
     row copies the ids of a run it parts from midway where the run holds more ids below the part
-    than above it, or holds fewer than 32 with the new ones: together the rows copy no more ids
+    than above it, or holds 32 or fewer with the new ones: together the rows copy no more ids
     than ordering reads and 32 for each row, and a row holds at most twice its depth of ids and
     a run for each level at most (64 bytes beside its ids): ordering holds those of the
     `--limit` rows ranked first so far and of the row taken last. `caches --by-project`
