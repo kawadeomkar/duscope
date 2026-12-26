@@ -171,6 +171,20 @@ pub fn option_files(options: &ScanOptions) -> BTreeMap<String, FileStamp> {
         .collect()
 }
 
+/// The first file `options` name that is not the one the scan read, as
+/// `baseline` stamped it before the read: changed in place, replaced, gone,
+/// or never stamped. `None` when each is the file the scan read, unchanged,
+/// so the scan left out what the options leave out now: what a rescan and
+/// a verb that would take the saved scan for its own both check.
+pub fn changed_file<'a>(options: &'a ScanOptions, baseline: &Baseline) -> Option<&'a String> {
+    options.files().find(|file| {
+        baseline
+            .option_files
+            .get(*file)
+            .is_none_or(|saved| FileStamp::of(Path::new(file)).as_ref() != Some(saved))
+    })
+}
+
 /// What `index`'s scan recorded for the next rescan's checks: nothing a
 /// file without it, or with options that do not read, holds.
 pub fn baseline(index: &Index) -> Baseline {

@@ -4,7 +4,8 @@
 //!
 //! A saved scan is used only when it was taken with the options the verb
 //! would scan with (excludes, `-x`, clones, links, and `--attrs full` when
-//! asked): one taken otherwise holds another tree. `--scan` names a scan
+//! asked), and the files of patterns it read are unchanged: one taken
+//! otherwise holds another tree. `--scan` names a scan
 //! outright, `--no-scan` fails where no saved scan answers, and `--no-save`
 //! keeps a scan the verb runs from being saved.
 
@@ -21,6 +22,7 @@ use duscope_core::query::{
     self, Resolved, ScanQuery, ScanSelector, SizeKind, Subtree, TreeView, clock, index_files,
     resolve_scan, short_id, timegrammar,
 };
+use duscope_core::rescan;
 use duscope_core::resolve::resolve_path;
 use duscope_core::{CoreError, TimedOut};
 use duscope_mcp::roots::Visibility;
@@ -384,7 +386,8 @@ pub fn reusable(
 
 /// Whether `index` holds the tree a scan with `walk`'s options would: the
 /// same excludes, filesystems, clone and link handling, and the attributes
-/// the verb may ask for; a scan, never an import.
+/// the verb may ask for, and the same files of patterns, unchanged since it
+/// read them; a scan, never an import.
 fn usable(walk: &WalkArgs, index: &Index) -> bool {
     usable_with(walk, &[], index)
 }
@@ -407,7 +410,17 @@ fn usable_with(walk: &WalkArgs, excludes: &[String], index: &Index) -> bool {
         value
     };
     let attrs = walk.attrs == AttrsArg::Basic || index.attrs() == Attrs::Full;
-    attrs && content(&scan::saved_options(walk, excludes)) == content(&index.meta().options)
+    // The files the options name hold the patterns the scan left out only
+    // while each is the file it read, unchanged, as a rescan checks them: one
+    // edited, replaced or gone since holds others, which a scan run now reads.
+    let files_unchanged = || {
+        rescan::options(index).is_ok_and(|(options, _)| {
+            rescan::changed_file(&options, &rescan::baseline(index)).is_none()
+        })
+    };
+    attrs
+        && content(&scan::saved_options(walk, excludes)) == content(&index.meta().options)
+        && files_unchanged()
 }
 
 /// A JSON value as its text spells it. `serde_json`'s own `Value`, with the
