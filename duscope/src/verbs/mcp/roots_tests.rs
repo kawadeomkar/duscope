@@ -1034,3 +1034,98 @@ fn p5_mcp_06_a_call_without_a_path_under_nested_roots_reads_the_outer_root() {
         assert_eq!(reply["scan"]["id"], id.as_str(), "{name}: {reply:#}");
     }
 }
+
+/// `secs` after the epoch, as the envelope writes a time.
+fn iso(secs: i64) -> String {
+    duscope_core::query::timegrammar::iso8601(secs * 1_000_000_000)
+}
+
+/// Sets `path`'s access and modification times to 2001-09-09, a time
+/// nothing the test makes has.
+fn age(path: &Path) {
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    std::fs::File::open(path)
+        .unwrap()
+        .set_times(
+            std::fs::FileTimes::new()
+                .set_accessed(old)
+                .set_modified(old),
+        )
+        .unwrap();
+}
+
+#[test]
+fn p5_mcp_06_an_explained_links_sizes_times_and_handle_are_its_own() {
+    let env = TestEnv::new();
+    let tree = Tree::new(&env);
+    let roots = tree.roots();
+    let key = || Key::open(&env.index_dir()).unwrap();
+    // `R/probe` leads out of the roots in turn to a file of 8 MiB, to a
+    // directory and to nothing; the file and the directory are dated 2001.
+    let big = tree.outside.join("big-secret.leak");
+    std::fs::write(&big, vec![9u8; 8 << 20]).unwrap();
+    age(&big);
+    age(&tree.target);
+    let gone = tree.outside.join("gone-secret");
+    let probe = tree.root.join("probe");
+    let arguments = json!({"path": probe.to_str().unwrap()});
+    let mut checked = 0;
+    for with_scan in [false, true] {
+        for target in [&big, &tree.target, &gone] {
+            let _ = std::fs::remove_file(&probe);
+            symlink(target, &probe).unwrap();
+            let scans = env.index_dir().join("scans");
+            if scans.exists() {
+                std::fs::remove_dir_all(&scans).unwrap();
+            }
+            let scan = with_scan.then(|| save(&env, &tree.root, "2026-01-05T00:00:00Z"));
+            let invocation = bind(&env, &roots, "duscope_explain", &arguments);
+            let (ok, reply) = run_bound(&env, &roots, &invocation);
+            let link = std::fs::symlink_metadata(&probe).unwrap();
+            let shown = format!("{} scan={with_scan}: {reply:#}", target.display());
+            assert_inside("explain", &reply);
+            assert!(ok, "{shown}");
+            assert_eq!(reply["scan"]["id"].as_str(), scan.as_deref(), "{shown}");
+            // Every figure the answer gives is the link's own lstat's: its
+            // sizes, its times, and in its handle its device, inode and
+            // allocated bytes.
+            let result = &reply["result"];
+            let allocated = link.blocks() * 512;
+            assert_eq!(result["kind"], "symlink", "{shown}");
+            assert_eq!(result["apparent_bytes"], link.len(), "{shown}");
+            assert_eq!(result["allocated_bytes"], allocated, "{shown}");
+            assert_eq!(result["freeable_now_bytes"], allocated, "{shown}");
+            assert_eq!(result["mtime"], iso(link.mtime()), "{shown}");
+            assert_eq!(result["ctime"], iso(link.ctime()), "{shown}");
+            if !result["atime"].is_null() {
+                assert_eq!(result["atime"], iso(link.atime()), "{shown}");
+            }
+            if !result["btime"].is_null() {
+                let created = link
+                    .created()
+                    .unwrap()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                let created = i64::try_from(created).unwrap();
+                assert_eq!(result["btime"], iso(created), "{shown}");
+            }
+            let token = result["handle"].as_str().unwrap();
+            let payload = Handle::verify(&key(), token, clock::now()).unwrap();
+            assert_eq!(payload.path, probe.as_os_str().as_encoded_bytes());
+            assert_eq!((payload.dev, payload.ino), (link.dev(), link.ino()));
+            assert_eq!(payload.allocated, allocated, "{shown}");
+            // None of them is where the link leads.
+            if let Ok(led) = std::fs::metadata(target) {
+                assert_ne!(result["mtime"], iso(led.mtime()), "{shown}");
+                assert_ne!((payload.dev, payload.ino), (led.dev(), led.ino()));
+                if led.is_file() {
+                    assert_ne!(result["allocated_bytes"], led.blocks() * 512, "{shown}");
+                    assert_ne!(result["apparent_bytes"], led.len(), "{shown}");
+                }
+            }
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 6);
+}
