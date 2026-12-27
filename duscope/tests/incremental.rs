@@ -167,6 +167,125 @@ fn p5_core_01_the_rescan_modes_and_their_scan_block() {
     assert_eq!(out.status.code(), Some(2));
 }
 
+/// The options a saved scan records, as JSON.
+fn recorded_options(env: &TestEnv, id: &str) -> Value {
+    let path = env.index_dir().join("scans").join(format!("{id}.db"));
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let (options, started): (String, i64) = db
+        .query_row(
+            "SELECT (SELECT value FROM scan_meta WHERE key = 'options'), \
+             (SELECT value FROM scan_meta WHERE key = 'started_at')",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let mut options: Value = serde_json::from_str(&options).unwrap();
+    options["(started_at)"] = started.into();
+    options
+}
+
+/// A scan records with its options what the next rescan checks it
+/// against: each file its options name as it was before the scan read it,
+/// and, where the platform keeps a change history, the ctimes of the root's
+/// path. A scan reads the whole tree, so it records no older full read:
+/// `--max-age` counts from its own start, and a full rescan's options are
+/// its parent's. None of them changes which saved scan answers for a tree.
+#[test]
+fn p5_core_20_a_scan_records_what_the_next_rescan_checks() {
+    let env = TestEnv::new();
+    let base = fs::canonicalize(env.tmp_dir()).unwrap();
+    let root = base.join("tree");
+    fs::create_dir_all(root.join("a")).unwrap();
+    fs::write(root.join("a/f.txt"), b"bytes").unwrap();
+    fs::write(root.join("a/g.tmp"), b"left out").unwrap();
+    let excludes = base.join("excludes.txt");
+    fs::write(&excludes, "*.tmp\n").unwrap();
+    let from = excludes.to_str().unwrap();
+    let saved = ok(&run(
+        &env,
+        &[
+            "scan",
+            root.to_str().unwrap(),
+            "--exclude-from",
+            from,
+            "--save",
+            "--json",
+        ],
+    ));
+    let id = saved["scan"]["id"].as_str().unwrap();
+    let options = recorded_options(&env, id);
+    assert!(options.get("full_read_started_at").is_none(), "{options}");
+    let stamp = &options["option_files"][from];
+    assert_eq!(
+        stamp["ino"].as_u64(),
+        Some(std::os::unix::fs::MetadataExt::ino(
+            &fs::metadata(&excludes).unwrap()
+        )),
+        "{options}"
+    );
+    // The root's path, where the platform keeps a history to check it by.
+    match duscope_walk::fsevents::path_ctimes(&root) {
+        Some(now) => assert_eq!(options["path_ctimes"], serde_json::json!(now)),
+        None => assert!(options.get("path_ctimes").is_none(), "{options}"),
+    }
+    // The same scan asked for again is the saved one.
+    let reused = ok(&run(
+        &env,
+        &[
+            "scan",
+            root.to_str().unwrap(),
+            "--exclude-from",
+            from,
+            "--reuse",
+            "1h",
+            "--json",
+        ],
+    ));
+    assert_eq!(reused["scan"]["id"], id);
+    // A full rescan is a full read of its own.
+    let full = ok(&rescan(&env, &root, 1, &["--full", "--json"]));
+    let options = recorded_options(&env, full["scan"]["id"].as_str().unwrap());
+    assert!(options.get("full_read_started_at").is_none(), "{options}");
+    assert!(options["option_files"].get(from).is_some(), "{options}");
+}
+
+/// A scan whose options hold an exclude pattern ending in `/` records how
+/// it read the pattern, `exclude_dialect`, beside what the next rescan
+/// checks it against: the same scan asked for again is the saved one, and
+/// its rescan, which records the same, is not told its options changed.
+#[test]
+fn p5_core_20_a_scan_records_its_exclude_dialect_beside_what_the_next_rescan_checks() {
+    let env = TestEnv::new();
+    let base = fs::canonicalize(env.tmp_dir()).unwrap();
+    let root = base.join("tree");
+    fs::create_dir_all(root.join("a/build")).unwrap();
+    fs::write(root.join("a/f.txt"), b"bytes").unwrap();
+    fs::write(root.join("a/build/g.o"), b"left out").unwrap();
+    let scan = |more: &[&str]| {
+        let mut args = vec!["scan", root.to_str().unwrap(), "--exclude", "build/"];
+        args.extend_from_slice(more);
+        ok(&run(&env, &args))
+    };
+    let saved = scan(&["--save", "--json"]);
+    let id = saved["scan"]["id"].as_str().unwrap();
+    let options = recorded_options(&env, id);
+    assert_eq!(options["exclude_dialect"], "glob", "{options}");
+    match duscope_walk::fsevents::path_ctimes(&root) {
+        Some(now) => assert_eq!(options["path_ctimes"], serde_json::json!(now)),
+        None => assert!(options.get("path_ctimes").is_none(), "{options}"),
+    }
+    // The same scan asked for again is the saved one.
+    let reused = scan(&["--reuse", "1h", "--json"]);
+    assert_eq!(reused["scan"]["id"], id);
+    // Its rescan reads the pattern as the scan did.
+    let next = ok(&rescan(&env, &root, 1, &["--json"]));
+    assert_ne!(next["scan"]["fallback_reason"], "options_changed", "{next}");
+    let options = recorded_options(&env, next["scan"]["id"].as_str().unwrap());
+    assert_eq!(options["exclude_dialect"], "glob", "{options}");
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use std::collections::BTreeSet;
@@ -183,6 +302,25 @@ mod macos {
     use serde_json::Value;
 
     use super::{ok, rescan, run, save};
+
+    /// An APFS disk image of `size`, made at `path` and attached nowhere,
+    /// named `name`.
+    fn small_image(env: &TestEnv, path: &Path, size: &str, name: &str) -> PathBuf {
+        env.hdiutil(&[
+            &"create",
+            &"-ov",
+            &"-size",
+            &size,
+            &"-type",
+            &"SPARSE",
+            &"-fs",
+            &"APFS",
+            &"-volname",
+            &name,
+            &path,
+        ]);
+        path.with_extension("sparseimage")
+    }
 
     fn platform_tests() -> bool {
         if std::env::var_os("DUSCOPE_TEST_PLATFORM").is_none_or(|v| v != "1") {
@@ -553,13 +691,41 @@ mod macos {
     /// writes out what fseventsd holds of it in memory, so the replay that
     /// checks the scan's mark sees the history as every later one will.
     fn settled_scan(env: &TestEnv, image: &Path, mount: &Path, tree: &Path) -> (String, u64) {
+        settled_scan_with(env, image, mount, tree, None)
+    }
+
+    /// [`settled_scan`], the scan taken with `-x`, with `inner`, an image
+    /// and where in the tree to attach it (`-nobrowse`), attached there
+    /// for each scan, when given.
+    fn settled_scan_with(
+        env: &TestEnv,
+        image: &Path,
+        mount: &Path,
+        tree: &Path,
+        inner: Option<(&Path, &Path)>,
+    ) -> (String, u64) {
         let noise = mount.join("noise");
         fs::create_dir_all(&noise).unwrap();
         for round in 0..10 {
+            if let Some((_, at)) = inner {
+                // Attached on the image's volume: detached first.
+                let _ = env
+                    .command("hdiutil")
+                    .args(["detach", "-force"])
+                    .arg(at)
+                    .output();
+            }
             env.hdiutil(&[&"detach", &"-force", &mount]);
             attach(env, image, mount);
             let dev = dev_of(mount);
-            let id = save(env, tree);
+            let id = match inner {
+                None => save(env, tree),
+                Some((inner, at)) => {
+                    env.hdiutil(&[&"attach", &"-nobrowse", &"-mountpoint", &at, &inner]);
+                    assert_ne!(dev_of(at), dev);
+                    save_x(env, tree)
+                }
+            };
             let mark = mark_of(&index(env, &id), dev);
             // fseventsd numbers a change a moment after it is made.
             std::thread::sleep(Duration::from_secs(2));
@@ -580,6 +746,15 @@ mod macos {
             }
         }
         panic!("the history still reports the tree's making");
+    }
+
+    /// Saves a scan of `root` with `-x` and returns its id.
+    fn save_x(env: &TestEnv, root: &Path) -> String {
+        let saved = ok(&run(
+            env,
+            &["scan", root.to_str().unwrap(), "-x", "--save", "--json"],
+        ));
+        saved["scan"]["id"].as_str().unwrap().to_owned()
     }
 
     /// Appends `mib` MiB to `file`, written to the disk.
@@ -675,6 +850,287 @@ mod macos {
         // clock's scans, and nothing in it is sparse.
         assert_eq!(scan["volatile_count"], 1, "{scan}");
         drop(held);
+        drop(detach);
+    }
+
+    /// The incremental rescan against the full scan after a directory is
+    /// renamed away and back with a file below it grown meanwhile, on the
+    /// real history: first within the root (`mv D E`, the append, `mv E
+    /// D`), which the history reports as a change to the root's entries
+    /// and to `E/sub/deep`, a directory the rescan never finds; then the
+    /// root's parent (`mv up up2`, the append, `mv up2 up`), which it
+    /// reports above the root alone. The renamed directory is read whole,
+    /// and then the whole tree, where a rescan that went by the
+    /// directories' other times took `deep` from the saved scan, a file
+    /// 8 MiB short.
+    #[test]
+    #[ignore = "attaches a disk image and replays its FSEvents history; DUSCOPE_TEST_PLATFORM=1"]
+    fn p5_core_20_macos_a_directory_renamed_away_and_back_is_read_again() {
+        let env = TestEnv::new();
+        if !platform_tests() {
+            return;
+        }
+        assert!(
+            cfg!(debug_assertions),
+            "a release build dates the scans by the real clock, which puts the whole tree in the \
+             volatile window: run this test from a debug build (just platform-tests does)"
+        );
+        let work = fs::canonicalize(env.tmp_dir()).unwrap().join("image");
+        let mount = work.join("mnt");
+        fs::create_dir_all(&mount).unwrap();
+        let image = image(&env, &work, "128m");
+        attach(&env, &image, &mount);
+        let detach = Detach(&env, mount.clone());
+        let tree = mount.join("up/tree");
+        fs::create_dir_all(tree.join("D/sub/deep/inner")).unwrap();
+        fs::write(tree.join("D/top.txt"), b"top").unwrap();
+        append(
+            &mut fs::File::create(tree.join("D/sub/deep/file.bin")).unwrap(),
+            1,
+        );
+        // Enough directories that the ones the history reports stay under
+        // its 15% bound.
+        for i in 0..60 {
+            fs::create_dir_all(tree.join(format!("pad/p{i}"))).unwrap();
+            fs::write(tree.join(format!("pad/p{i}/x.txt")), i.to_string()).unwrap();
+        }
+        // `D`, wherever it is while away.
+        let grow = |d: &Path| {
+            let file = d.join("sub/deep/file.bin");
+            append(
+                &mut fs::OpenOptions::new().append(true).open(file).unwrap(),
+                8,
+            );
+        };
+        // Each sequence's rescan names its parent: the scans saved since
+        // are dated later by the test clock.
+        let agrees = |parent: &str, hours: i64| {
+            let args = ["--scan", parent, "--incremental", "--json"];
+            let answer = ok(&rescan(&env, &tree, hours, &args));
+            let scan = answer["scan"].clone();
+            assert_eq!(scan["incremental"], true, "{scan}");
+            let merged = scan["id"].as_str().unwrap().to_owned();
+            let fresh = save(&env, &tree);
+            let differences = index_differences(&index(&env, &merged), &index(&env, &fresh));
+            assert!(
+                differences.is_empty(),
+                "the incremental rescan's index differs from a full scan's:\n{}",
+                differences.join("\n")
+            );
+            scan
+        };
+
+        let (parent, dev) = settled_scan(&env, &image, &mount, &tree);
+        fs::rename(tree.join("D"), tree.join("E")).unwrap();
+        grow(&tree.join("E"));
+        fs::rename(tree.join("E"), tree.join("D")).unwrap();
+        let mark = mark_of(&index(&env, &parent), dev);
+        wait_for("the root's entries in the history", || {
+            let replayed = replay(dev, &mark, &tree, REPLAY_TIMEOUT).unwrap();
+            replayed.dirs.contains(&tree)
+        });
+        let scan = agrees(&parent, 1);
+        let read = scan["rescanned_dirs"].as_u64().unwrap();
+        let dirs = scan["dir_count"].as_u64().unwrap();
+        assert!(read < dirs / 4, "{read} of {dirs} directories read");
+
+        let (parent, dev) = settled_scan(&env, &image, &mount, &tree);
+        fs::rename(mount.join("up"), mount.join("up2")).unwrap();
+        grow(&mount.join("up2/tree/D"));
+        fs::rename(mount.join("up2"), mount.join("up")).unwrap();
+        let mark = mark_of(&index(&env, &parent), dev);
+        wait_for("the change above the root in the history", || {
+            replay(dev, &mark, &tree, REPLAY_TIMEOUT)
+                .unwrap()
+                .ancestors_changed
+        });
+        let scan = agrees(&parent, 2);
+        assert_eq!(scan["rescanned_dirs"], scan["dir_count"], "{scan}");
+        drop(detach);
+    }
+
+    /// The incremental rescan against the full scan after a volume is
+    /// mounted, since the scan, on a directory two levels below the root
+    /// that nothing else changes (`hdiutil attach -mountpoint`): mounting
+    /// writes nothing the covering volume's history records, and the
+    /// directory's parent, its times unchanged, would be taken from the
+    /// saved scan with the directory it covers, the volume left out. Then
+    /// the volume is detached, and the rescan of the one that read it finds
+    /// the covered directory again. The tree holds 10,101 directories, of
+    /// which the post-check reads 1,000 taken from the saved scan, so it
+    /// seldom finds the covered one in the rescan's place.
+    #[test]
+    #[ignore = "attaches two disk images and replays the FSEvents history of one; DUSCOPE_TEST_PLATFORM=1"]
+    fn p5_core_20_macos_a_volume_mounted_below_the_root_is_read() {
+        let env = TestEnv::new();
+        if !platform_tests() {
+            return;
+        }
+        assert!(
+            cfg!(debug_assertions),
+            "a release build dates the scans by the real clock, which puts the whole tree in the \
+             volatile window: run this test from a debug build (just platform-tests does)"
+        );
+        let work = fs::canonicalize(env.tmp_dir()).unwrap().join("image");
+        let mount = work.join("mnt");
+        fs::create_dir_all(&mount).unwrap();
+        let image = image(&env, &work, "256m");
+        attach(&env, &image, &mount);
+        let detach = Detach(&env, mount.clone());
+        let tree = mount.join("tree");
+        for d in 0..100 {
+            for s in 0..100 {
+                fs::create_dir_all(tree.join(format!("d{d:02}/s{s:02}"))).unwrap();
+            }
+        }
+        for d in [0, 10, 20, 30] {
+            fs::write(tree.join(format!("d{d:02}/file.txt")), b"a file").unwrap();
+        }
+        let covered = tree.join("d10/s10");
+        // The volume to mount there, filled at a mount point of its own,
+        // outside the tree, before the scan. Attached `-nobrowse`, as the
+        // other tests' images are: fseventsd keeps no history of it, and the
+        // rescans read it whole wherever they enter it.
+        let filling = work.join("filling");
+        fs::create_dir_all(&filling).unwrap();
+        env.hdiutil(&[
+            &"create",
+            &"-ov",
+            &"-size",
+            &"16m",
+            &"-type",
+            &"SPARSE",
+            &"-fs",
+            &"APFS",
+            &"-volname",
+            &"DUSCOPE-INNER",
+            &work.join("inner"),
+        ]);
+        let inner = work.join("inner.sparseimage");
+        env.hdiutil(&[&"attach", &"-nobrowse", &"-mountpoint", &filling, &inner]);
+        {
+            let _filled = Detach(&env, filling.clone());
+            fs::create_dir_all(filling.join("sub")).unwrap();
+            append(
+                &mut fs::File::create(filling.join("sub/payload.bin")).unwrap(),
+                2,
+            );
+        }
+        let payload = |id: &str| -> i64 {
+            index(&env, id)
+                .query_row(
+                    "SELECT count(*) FROM files WHERE name = CAST('payload.bin' AS BLOB)",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let agrees = |parent: &str, hours: i64| {
+            let args = ["--scan", parent, "--incremental", "--json"];
+            let answer = ok(&rescan(&env, &tree, hours, &args));
+            let scan = answer["scan"].clone();
+            assert_eq!(scan["incremental"], true, "{scan}");
+            let merged = scan["id"].as_str().unwrap().to_owned();
+            let fresh = save(&env, &tree);
+            let differences = index_differences(&index(&env, &merged), &index(&env, &fresh));
+            assert!(
+                differences.is_empty(),
+                "the incremental rescan's index differs from a full scan's:\n{}",
+                differences.join("\n")
+            );
+            (scan, merged)
+        };
+
+        let (parent, dev) = settled_scan(&env, &image, &mount, &tree);
+        env.hdiutil(&[&"attach", &"-nobrowse", &"-mountpoint", &covered, &inner]);
+        let detach_inner = Detach(&env, covered.clone());
+        assert_ne!(dev_of(&covered), dev);
+        let (scan, merged) = agrees(&parent, 1);
+        let read = scan["rescanned_dirs"].as_u64().unwrap();
+        let dirs = scan["dir_count"].as_u64().unwrap();
+        assert!(read < dirs / 4, "{read} of {dirs} directories read");
+        assert_eq!(payload(&merged), 1);
+
+        drop(detach_inner);
+        wait_for("the image detached", || dev_of(&covered) == dev);
+        let (_, unmounted) = agrees(&merged, 2);
+        assert_eq!(payload(&unmounted), 0);
+        drop(detach);
+    }
+
+    /// `-x`: a volume mounted, before the scan, on a directory two levels
+    /// below the root, which the scan crosses onto and does not enter, is
+    /// detached. Nothing replays the history of a volume the scan did not
+    /// enter, and detaching it writes nothing the covering volume's history
+    /// records: the rescan finds the directory it covered from the mount
+    /// table alone, which no longer lists a mount there. Without that, the
+    /// directory's parent, its times unchanged, would be taken from the
+    /// saved scan, with the boundary in it, and the file the volume hid
+    /// left out; the post-check, which reads 1,000 of the 10,101
+    /// directories taken from the saved scan, seldom finds it.
+    #[test]
+    #[ignore = "attaches two disk images and replays the FSEvents history of one; DUSCOPE_TEST_PLATFORM=1"]
+    fn p5_core_20_macos_a_volume_the_scan_did_not_enter_is_read_where_it_was_detached() {
+        let env = TestEnv::new();
+        if !platform_tests() {
+            return;
+        }
+        assert!(
+            cfg!(debug_assertions),
+            "a release build dates the scans by the real clock, which puts the whole tree in the \
+             volatile window: run this test from a debug build (just platform-tests does)"
+        );
+        let work = fs::canonicalize(env.tmp_dir()).unwrap().join("image");
+        let mount = work.join("mnt");
+        fs::create_dir_all(&mount).unwrap();
+        let image = image(&env, &work, "256m");
+        attach(&env, &image, &mount);
+        let detach = Detach(&env, mount.clone());
+        let tree = mount.join("tree");
+        for d in 0..100 {
+            for s in 0..100 {
+                fs::create_dir_all(tree.join(format!("d{d:02}/s{s:02}"))).unwrap();
+            }
+        }
+        for d in [0, 10, 20, 30] {
+            fs::write(tree.join(format!("d{d:02}/file.txt")), b"a file").unwrap();
+        }
+        let covered = tree.join("d10/s10");
+        fs::write(covered.join("covered.txt"), b"hidden by the mount").unwrap();
+        let inner = small_image(&env, &work.join("inner"), "16m", "DUSCOPE-INNER");
+        let named = |id: &str, name: &str| -> i64 {
+            index(&env, id)
+                .query_row(
+                    "SELECT count(*) FROM files WHERE name = CAST(?1 AS BLOB)",
+                    [name],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+
+        // Detached before the image it is attached on, however the test ends.
+        let detach_inner = Detach(&env, covered.clone());
+        let (parent, dev) =
+            settled_scan_with(&env, &image, &mount, &tree, Some((&inner, &covered)));
+        assert_eq!(named(&parent, "covered.txt"), 0, "the mount hides it");
+        drop(detach_inner);
+        wait_for("the image detached", || dev_of(&covered) == dev);
+        let args = ["--scan", &parent, "--incremental", "--json"];
+        let answer = ok(&rescan(&env, &tree, 1, &args));
+        let scan = answer["scan"].clone();
+        assert_eq!(scan["incremental"], true, "{scan}");
+        let read = scan["rescanned_dirs"].as_u64().unwrap();
+        let dirs = scan["dir_count"].as_u64().unwrap();
+        assert!(read < dirs / 4, "{read} of {dirs} directories read");
+        let merged = scan["id"].as_str().unwrap().to_owned();
+        let fresh = save_x(&env, &tree);
+        let differences = index_differences(&index(&env, &merged), &index(&env, &fresh));
+        assert!(
+            differences.is_empty(),
+            "the incremental rescan's index differs from a full scan's:\n{}",
+            differences.join("\n")
+        );
+        assert_eq!(named(&merged, "covered.txt"), 1);
         drop(detach);
     }
 

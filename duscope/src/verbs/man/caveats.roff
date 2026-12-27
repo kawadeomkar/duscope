@@ -117,13 +117,35 @@ files a process of the same user (any process, run as root) holds open
 for writing, the entries of
 the saved scan whose times lie within four hours before it, and its
 sparse files.
-A file idle at the saved scan that another user's process has opened since
-and is still writing is in neither, and keeps its saved size until it is
-closed.
+A file idle at the saved scan that another user's process holds open for
+writing, opened before the scan or since, is in neither, and keeps its saved
+size until it is closed.
+A file written through a mapping its process keeps after closing it keeps
+its saved times until the mapping goes, and one with a hole punched in it
+and nothing else written keeps its saved allocated size.
+A directory renamed away and back leaves no record of what changed in it
+meanwhile, so a rescan reads whole each directory whose status\-change time
+moved below one the history reports, or where the history reports neither
+its entries nor its parent's; and, by the status\-change times a
+scan records of the root and of each directory above it, the whole tree
+where two of them next to each other both changed, as a project directory
+and the home directory that holds it often do.
+A directory whose own entries the history reports, renamed away and back
+during the rescan with something changed two or more levels below it
+meanwhile, is listed rather than read whole, and what lies below it keeps
+its saved figures.
+Mounting or unmounting a volume changes no directory that history records,
+so a rescan reads the mount table and reads whole each mount point below
+the root where the saved scan did not hold the volume mounted there now,
+and each place where the scan crossed onto a volume no longer mounted
+there, or one it did not enter.
+Only an APFS volume's history is used: HFS+ times are whole seconds.
 The age limit
 .RB ( \-\-max\-age ,
-7 days by default) and the post\-check, which reads a sample of the
-directories again before the new scan is saved, stand behind it;
+7 days by default, counted from the last time the tree was read whole,
+whatever incremental rescans came since) and the post\-check, which reads
+a sample of the directories again before the new scan is saved, stand
+behind it;
 .B duscope rescan \-\-full
 reads the whole tree.
 Reading a file changes nothing that history records: a rescan of a scan

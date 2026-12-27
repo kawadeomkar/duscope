@@ -128,21 +128,27 @@ again before it saves. A check that fails makes it read the whole tree, and
 root, it reads that volume's part whole instead and records no reason. The
 checks:
 
-- `index_too_old`: the saved scan is older than `--max-age` (7 days by
-  default), or, taken with `--attrs full`, was itself an incremental rescan.
+- `index_too_old`: the tree was last read whole longer ago than `--max-age`
+  (7 days by default), or the saved scan, taken with `--attrs full`, was itself
+  an incremental rescan. A rescan that reads only what the history reports
+  carries on the time of the last full read, so a chain of them is read whole
+  again once that time is `--max-age` old; a saved scan that records no such
+  time is measured from its own start.
 - `volume_changed`: a volume's history is not the one the scan recorded
   (another device, another FSEvents database), or the scan recorded none.
 - `fsevents_disabled`: logging is off on the volume (`.fseventsd/no_log`), or
-  the volume is neither APFS nor HFS+. The history of a FAT or exFAT volume,
-  whose coarse times need not change when a directory's entries do, and of a
-  network volume, which holds none of the changes other machines make, is
-  never used.
+  the volume is not APFS. The history of a FAT or exFAT volume, whose coarse
+  times need not change when a directory's entries do, of an HFS+ volume, whose
+  times are whole seconds, so that a directory put in another's place within a
+  second passes for it, and of a network volume, which holds none of the
+  changes other machines make, is never used.
 - `history_gone`: the history cannot stand in for the scan: the system is
   another build (an update of macOS makes the next rescan a full one), the
   event ids went back or wrapped, the volume was mounted again since, the
   history was not read to its end within 30 seconds under `--incremental`
   (each place the scan entered a volume has its own 30 seconds), the scan
-  followed symbolic links, or the scan entered its root's volume at more than
+  followed symbolic links, the mount table could not be read, or the scan
+  entered its root's volume at more than
   64 directories, or its volumes at more than 256 in all, the most whose
   histories are replayed (a volume below the root past 64 is read whole).
 - `events_dropped`: FSEvents dropped events since the scan.
@@ -153,16 +159,50 @@ checks:
   about a second at the least whatever changed below the root, where a warm
   walk costs about 3.5 µs an entry: a saved scan of fewer than about 300,000
   entries is read whole, and the replays are given up for the walk once they
-  have run, together, twice the saved scan's own duration or 30 seconds,
-  whichever is less. `--incremental` replays whatever it costs.
+  have run, together, twice the saved scan's own duration (an incremental
+  rescan's counts its replays) or 30 seconds, whichever is less. `--incremental` replays whatever it costs.
 - `options_changed`: another version of duscope took the saved scan, or a file
   its options name (`--exclude-from`, `--ignore-from`, the configuration's
-  cache rules) changed since.
+  cache rules) is not the one the scan read: another device, inode or
+  status-change time, which a file moved or copied into its place with an older
+  modification time also changes. A saved scan that recorded none of them for
+  such a file is not rescanned from the history.
 - `post_check_failed`: the root, or a volume's mount point below it, is no
   longer the directory the scan read; or, before saving, it reads again 1% of
   the directories it took from the saved scan (at least 1,000, or all of them
   when there are fewer), and every file it took that shares its blocks or its
   inode, and one of them changed where the history reports no change.
+
+FSEvents reports the directories whose entries changed. A directory renamed
+away and back between two scans leaves no record of what changed inside it while
+it was away, and a rename moves none of its times but its status-change time.
+So an incremental rescan reads whole each directory whose status-change time
+moved below a directory whose entries the history reports, and each one it
+reaches on the way to another change whose status-change time moved where the
+history reports neither its entries nor its parent's: renamed away and back
+after the rescan read the history. The history of the
+startup disk's volumes may hold nothing above the root, so a scan also records
+the status-change times of the root and of each directory above it up to its
+volume's root: where two of them next to each other both moved, one may have
+been renamed away and back, and the rescan reads the whole tree. The cost: a
+tree is read whole where any two directories next to each other on that path
+both changed since the scan, as the root and its parent, or a project
+directory and the home directory it is in, often do.
+
+Mounting a volume on a directory, or unmounting one, changes no directory the
+history records: the directory it covers keeps its times, and so does the one
+that holds it. So an incremental rescan reads the system's mount table once,
+while it plans, unless it reads the tree whole, and reads whole each mount
+point below the root where the saved scan did not hold the volume mounted
+there now (one mounted since, on a directory the scan read), and each place
+below the root where the scan crossed onto a volume the table no longer lists
+mounted there, whether or not it is mounted elsewhere. The cost: a volume the
+scan entered, where it is still mounted, costs nothing; one it did not enter
+(`-x`, a network volume, a system one it only lists) costs the listings of the
+directories above it, from the root down, at each rescan, as the table cannot
+tell it from another volume given its device number since; two mounts stacked
+on one directory, of which the table does not say which is seen, cost those
+listings and the volume's read at each rescan.
 
 FSEvents records a change to a file's contents when the file is closed, not as
 it is written, so a file that grows while its writer holds it open (a virtual
@@ -179,9 +219,17 @@ directory of each entry of a volatile set, which `scan.volatile_count` counts:
 
 What it cannot see: on the startup disk's Data volume, changes made from
 recoveryOS or another system between a shutdown and the next startup (CAVEATS
-in `duscope man`); and a file idle at the saved scan that another user's
-process has opened for writing since and still holds open, which is in neither
-the history nor the volatile set, and keeps its saved size until it is closed.
+in `duscope man`); a file idle for four hours before the saved scan that
+another user's process holds open for writing, opened before the scan or since,
+which is in neither the history nor the volatile set, and keeps its saved size
+until it is closed; a file written through a memory mapping its process keeps
+after closing the file, which keeps its saved times until the mapping goes; a
+hole punched in a file (`fcntl(F_PUNCHHOLE)`) by a process that writes nothing
+else to it, which keeps the file's saved allocated size and flags; and a
+directory whose own entries the history reports, renamed away and back during
+the rescan with something changed two or more levels below it meanwhile, which
+is listed rather than read whole, so what lies below it keeps its saved rows.
+Each lasts at most until the tree is next read whole, which `--max-age` bounds.
 FSEvents records no reads either, so a rescan of a scan
 taken with `--attrs full` keeps the access times that scan read for what it
 takes from it, and `stale --atime` judges those files by the times read then.

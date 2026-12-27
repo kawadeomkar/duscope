@@ -171,9 +171,32 @@ pub fn mark(dev: u64, now: u64) -> Option<FsEventsMark> {
 /// logs FAT and exFAT volumes, whose coarse times need not change when a
 /// directory's entries do, and the history of a network volume holds none of
 /// the changes other machines make, so neither is ever reused.
+///
+/// A rescan also needs the volume's times to tell a directory from another
+/// put in its place: see [`exact_times`].
 #[must_use]
 pub fn reusable(fs_type: &str) -> bool {
     matches!(fs_type, "apfs" | "hfs")
+}
+
+/// Whether a volume of type `fs_type` keeps times fine enough for a rescan
+/// to tell, by a directory's times, whether it changed since the scan read
+/// it: APFS, in nanoseconds. HFS+ keeps whole seconds, so a directory put
+/// in another's place within the second the scan read it has the times it
+/// had, and a rescan reuses no HFS+ history either.
+#[must_use]
+pub fn exact_times(fs_type: &str) -> bool {
+    fs_type == "apfs"
+}
+
+/// The status-change times, Unix nanoseconds, of the directory `dir` and
+/// of each directory above it on its volume, up to the volume's root, `dir`
+/// first, as `FSEvents` spells their paths (without firmlinks): a directory
+/// renamed away and back moves its own and its parent's. `None` off macOS,
+/// and when one cannot be read.
+#[must_use]
+pub fn path_ctimes(dir: &Path) -> Option<Vec<i64>> {
+    platform::fsevents_path_ctimes(dir)
 }
 
 /// Wraps `sink` so that every volume the walk entered carries its mark at

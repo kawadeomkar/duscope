@@ -13,7 +13,7 @@ use std::sync::{Mutex, PoisonError};
 use super::statx;
 use crate::platform::posix;
 use crate::platform::posix::unlink::CheckedDir;
-use crate::{DirHandle, Entry, Kind, NameRef, Normalization, VolumeClass, VolumeInfo};
+use crate::{DirHandle, Entry, Kind, MountPoint, NameRef, Normalization, VolumeClass, VolumeInfo};
 
 /// One line of `/proc/self/mountinfo`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -523,6 +523,20 @@ pub(in crate::platform) fn mount_point_under(dir: &Path) -> io::Result<Option<Pa
     nearest_under(&parse_mountinfo(&fs::read("/proc/self/mountinfo")?), dir)
 }
 
+/// Every mount in this process's mount table, read now: where it is
+/// mounted, as the table spells it (real paths, as the walk's resolved root
+/// is), and its filesystem's device ([`Mount::fs_dev`]). No mounted
+/// filesystem is asked anything.
+pub(in crate::platform) fn mount_table() -> io::Result<Vec<MountPoint>> {
+    Ok(parse_mountinfo(&fs::read("/proc/self/mountinfo")?)
+        .into_iter()
+        .map(|mount| MountPoint {
+            path: mount.path,
+            dev: mount.fs_dev,
+        })
+        .collect())
+}
+
 /// Whether the entry at `path`, absolute and resolved, read as `meta`
 /// without following a link, is a mount point to `clean`. A directory on
 /// another device than its parent is one, as before: a mount, or a
@@ -846,6 +860,31 @@ mod tests {
             .unwrap();
         assert_eq!(by_id.id, 50);
         assert_eq!(reads.get(), 6);
+    }
+
+    #[test]
+    fn p5_core_20_linux_the_mount_table_lists_every_mount_with_its_filesystem_device() {
+        let table = super::mount_table().unwrap();
+        let parsed = parse_mountinfo(&std::fs::read("/proc/self/mountinfo").unwrap());
+        let root = |path: &Path| path == Path::new("/");
+        let listed: Vec<u64> = table
+            .iter()
+            .filter(|m| root(&m.path))
+            .map(|m| m.dev)
+            .collect();
+        let devs: Vec<u64> = parsed
+            .iter()
+            .filter(|m| root(&m.path))
+            .map(|m| m.fs_dev)
+            .collect();
+        assert!(!listed.is_empty(), "{table:?}");
+        assert_eq!(listed, devs);
+        let env = TestEnv::new();
+        let fresh = std::fs::canonicalize(env.tmp_dir()).unwrap();
+        assert!(
+            !table.iter().any(|m| m.path.starts_with(&fresh)),
+            "{table:?}"
+        );
     }
 
     #[test]

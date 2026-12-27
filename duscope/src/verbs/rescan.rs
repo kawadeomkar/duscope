@@ -391,8 +391,11 @@ fn incremental(
     mode: Mode,
     max_age_ns: i64,
 ) -> Result<Result<Scanned, Stop>, Failure> {
+    // The rescan starts with its checks and replays, which its duration
+    // counts: the next rescan gives its replays twice that.
+    let began = scan::now(walk)?;
     let checks = Checks {
-        now_ns: scan::now(walk)?,
+        now_ns: began,
         max_age_ns,
         tool_version: env!("CARGO_PKG_VERSION"),
         costs: matches!(mode, Mode::Auto).then(Costs::default),
@@ -449,12 +452,31 @@ fn incremental(
             Err(Stop::Walk(e)) => Ok(Err(e)),
             Err(stop) => Err(stop),
         };
-    let scanned = scan::scan_by(walk, excludes, read)?;
-    Ok(scanned.map(|mut scanned| {
-        scanned.incremental = Some(read_again);
-        scanned.volatile = Some(plan.volatile() as u64);
-        scanned
-    }))
+    let mut scanned = match scan::scan_by(walk, excludes, read)? {
+        Ok(scanned) => scanned,
+        Err(stop) => return Ok(Err(stop)),
+    };
+    // The option files as the walk read them must be the saved scan's,
+    // which the plan checked: one changed since would leave the new index
+    // with two sets of excludes. They are stamped before the walk reads
+    // them and again once it is done, so that one changed between the
+    // stamp and its read is found too.
+    let saved = rescan::baseline(&parent.index);
+    let after = rescan::option_files(&scan::scan_options(walk, excludes));
+    if scanned.baseline.option_files != saved.option_files || after != saved.option_files {
+        return Ok(Err(Stop::Fallback(
+            Fallback::OptionsChanged,
+            "a file the scan's options name changed while the rescan read the tree".to_owned(),
+        )));
+    }
+    scanned.started_ns = began;
+    // Carried on from the saved scan, unless this rescan read the whole
+    // tree itself: then --max-age counts from its own start.
+    scanned.baseline.full_read_started_at = plan.full_read_started_at();
+    scanned.baseline.path_ctimes = plan.path_ctimes().map(<[i64]>::to_vec);
+    scanned.incremental = Some(read_again);
+    scanned.volatile = Some(plan.volatile() as u64);
+    Ok(Ok(scanned))
 }
 
 /// What a rescan that could not read only what changed does instead:

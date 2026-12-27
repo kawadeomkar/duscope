@@ -771,6 +771,20 @@ pub(crate) fn fsevents_replay(
     macos::fsevents::replay(dev, mark, under, timeout)
 }
 
+/// The status-change times of `dir` and the directories above it on its
+/// volume, as `FSEvents` spells their paths.
+#[cfg(target_os = "macos")]
+pub(crate) fn fsevents_path_ctimes(dir: &std::path::Path) -> Option<Vec<i64>> {
+    macos::fsevents::path_ctimes(dir)
+}
+
+/// The times a volume's `FSEvents` history is checked with: none on this
+/// platform, which keeps no history.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn fsevents_path_ctimes(_dir: &std::path::Path) -> Option<Vec<i64>> {
+    None
+}
+
 /// A volume's `FSEvents` history: there is none on this platform.
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn fsevents_replay(

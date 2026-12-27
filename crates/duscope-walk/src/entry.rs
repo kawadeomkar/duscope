@@ -412,6 +412,17 @@ pub struct VolumeInfo {
     pub fsevents: Option<FsEventsMark>,
 }
 
+/// A mount the system's mount table lists ([`Provider::mounts`](crate::Provider::mounts)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountPoint {
+    /// Where the volume is mounted.
+    pub path: PathBuf,
+    /// The mounted filesystem's device, as the table gives it: on macOS the
+    /// device its entries report ([`Entry::dev`]); on Linux the one its
+    /// superblock has, which a btrfs subvolume's entries do not report.
+    pub dev: u64,
+}
+
 /// A volume's place in its `FSEvents` history: the `scan_volumes` columns
 /// `fsevents_uuid`, `fsevents_event_id` and `os_build`, which a rescan hands
 /// back to [`fsevents::replay`](crate::fsevents::replay).

@@ -18,7 +18,7 @@ use duscope_core::config::{CHECKED_GLOB_TEXT, CHECKED_GLOBS, CHECKED_THREADS};
 use duscope_core::envelope::{ExcludedEntry, ScanBlock, VolumeEntry, Warning};
 use duscope_core::index::{IndexWriter, ScanId, ScanMeta, index_path, random_bytes};
 use duscope_core::query::{self, ArenaView, Dataless, SizeKind, TreeView, clock, timegrammar};
-use duscope_core::rescan::ScanOptions;
+use duscope_core::rescan::{self, Baseline, ScanOptions};
 use duscope_core::resolve::{ResolvedPath, resolve_path};
 use duscope_core::rollup::{RollUp, roll_up};
 use duscope_core::rules::Caches;
@@ -80,6 +80,10 @@ pub struct Scanned {
     /// read, it stops the index write ([`write_index`]), which then leaves
     /// nothing.
     pub stop: Arc<AtomicBool>,
+    /// What the next rescan checks this scan against, recorded with its
+    /// options: when the tree was last read whole, the root's path's times
+    /// and the option files, each read before the walk.
+    pub baseline: Baseline,
 }
 
 /// Set while `duscope mcp` serves: the Full Disk Access warning then names
@@ -386,7 +390,7 @@ pub(super) fn write_index(
         root_as_given: scanned.root_as_given.as_os_str().as_bytes().to_vec(),
         started_at: scanned.started_ns,
         finished_at: scanned.finished_ns,
-        options: saved_options(walk, excludes),
+        options: written_options(walk, excludes, &scanned.baseline),
         platform: duscope_walk::system(),
         scanning_uid: duscope_walk::effective_uid(),
         thread_count: scanned.summary.threads as u64,
@@ -436,22 +440,42 @@ pub(super) fn write_index(
 /// and `ignore_files` the files `--exclude-from` and `--ignore-from` named
 /// (absolute, so that a rescan from elsewhere reads them), `caches_extra`
 /// the configuration's cache rules under `--exclude-caches`; and, where an
-/// exclude pattern ending in `/` may lie, [`EXCLUDE_DIALECT`].
+/// exclude pattern ending in `/` may lie, [`EXCLUDE_DIALECT`]. A save
+/// writes them with what the next rescan checks the scan against
+/// ([`written_options`]).
 pub(super) fn saved_options(walk: &WalkArgs, excludes: &[String]) -> String {
-    /// The options and the dialect they were read in, after them.
+    let options = scan_options(walk, excludes);
+    if !may_leave_out_dirs_only(&options) {
+        return options.to_json();
+    }
+    marked(&options, &Baseline::default())
+}
+
+/// `scan_meta.options` as a save writes it: [`saved_options`], and beside
+/// them `baseline`, what the next incremental rescan checks the scan
+/// against.
+fn written_options(walk: &WalkArgs, excludes: &[String], baseline: &Baseline) -> String {
+    let options = scan_options(walk, excludes);
+    if !may_leave_out_dirs_only(&options) {
+        return options.to_json_with(baseline);
+    }
+    marked(&options, baseline)
+}
+
+/// `options`, the dialect they were read in and `baseline`, in one object.
+fn marked(options: &ScanOptions, baseline: &Baseline) -> String {
     #[derive(serde::Serialize)]
     struct Marked<'a> {
         #[serde(flatten)]
         options: &'a ScanOptions,
         exclude_dialect: &'static str,
-    }
-    let options = scan_options(walk, excludes);
-    if !may_leave_out_dirs_only(&options) {
-        return options.to_json();
+        #[serde(flatten)]
+        baseline: &'a Baseline,
     }
     let marked = Marked {
-        options: &options,
+        options,
         exclude_dialect: EXCLUDE_DIALECT.1,
+        baseline,
     };
     serde_json::to_string(&marked).unwrap_or_default()
 }
@@ -795,6 +819,15 @@ pub(super) fn scan_by<E>(
     let cwd = std::env::current_dir().unwrap_or_default();
     let (root, held_root) = walk_root(&cwd, &given)?;
     let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
+    // Before the option files are read and before the walk samples the
+    // history's event id: a file changed, or a directory on the path
+    // renamed, after this, is one the next rescan sees.
+    let baseline = Baseline {
+        // A scan reads the whole tree: --max-age counts from its own start.
+        full_read_started_at: None,
+        path_ctimes: duscope_walk::fsevents::path_ctimes(&root),
+        option_files: rescan::option_files(&scan_options(walk_args, excludes)),
+    };
     let mut opts = options(walk_args, excludes, home.as_deref())?;
     super::source::between_reads();
     opts.held_root = match held_root {
@@ -895,6 +928,7 @@ pub(super) fn scan_by<E>(
         source: "scan",
         full_disk_access_missing,
         stop,
+        baseline,
     };
     phases(&scanned, walk_time, rollup_time);
     Ok(Ok(scanned))
@@ -1577,6 +1611,7 @@ pub(super) mod tests {
             source: "scan",
             full_disk_access_missing: false,
             stop: std::sync::Arc::default(),
+            baseline: duscope_core::rescan::Baseline::default(),
         }
     }
 
@@ -1640,6 +1675,7 @@ pub(super) mod tests {
             source: "scan",
             full_disk_access_missing: false,
             stop: std::sync::Arc::default(),
+            baseline: duscope_core::rescan::Baseline::default(),
         };
         let Some(Verb::Scan(args)) = Cli::try_parse_from(["duscope", "scan", "/"]).unwrap().verb
         else {
@@ -1730,6 +1766,7 @@ pub(super) mod tests {
             source: "scan",
             full_disk_access_missing: false,
             stop: std::sync::Arc::default(),
+            baseline: duscope_core::rescan::Baseline::default(),
         };
         let found = warnings(&placeholders);
         let dataless = found.iter().find(|w| w.code == "dataless_present").unwrap();
@@ -1943,6 +1980,7 @@ pub(super) mod tests {
             source: "scan",
             full_disk_access_missing: false,
             stop: std::sync::Arc::default(),
+            baseline: duscope_core::rescan::Baseline::default(),
         };
         let Some(Verb::Scan(args)) = Cli::try_parse_from(["duscope", "scan", "/t"]).unwrap().verb
         else {
@@ -2225,5 +2263,50 @@ pub(super) mod tests {
             let read: super::ScanOptions = serde_json::from_str(&saved).unwrap();
             assert_eq!(read, options);
         }
+    }
+
+    /// A scan whose options need no dialect (no pattern ending in `/`, no
+    /// `--exclude-from` file), here `--exclude build --ignore-from /i`,
+    /// still saves beside its options what the next rescan checks it
+    /// against: the start of the full read it carries on, the ctimes of its
+    /// root's path and the stamp of the file `--ignore-from` names. The
+    /// rescan reads back each of them and the same options.
+    #[test]
+    fn p5_core_20_a_scan_without_an_exclude_dialect_records_what_the_next_rescan_checks() {
+        use duscope_core::rescan::{self, Baseline, FileStamp};
+        let flags = ["--exclude", "build", "--ignore-from", "/i"];
+        let argv = ["duscope", "scan"].iter().chain(&flags).chain(&["/t"]);
+        let Some(Verb::Scan(scan)) = Cli::try_parse_from(argv).unwrap().verb else {
+            panic!("not scan");
+        };
+        let options = super::scan_options(&scan.walk, &scan.exclude);
+        assert!(!super::may_leave_out_dirs_only(&options), "{options:?}");
+        let baseline = Baseline {
+            full_read_started_at: Some(1_700_000_000_000_000_000),
+            path_ctimes: Some(vec![3, 2, 1]),
+            option_files: [(
+                "/i".to_owned(),
+                FileStamp {
+                    dev: 1,
+                    ino: 2,
+                    ctime: 3,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        };
+        let mut scanned = scanned(true);
+        scanned.baseline = baseline.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let id = ScanId::new(b"/t", 0, [0; 8]);
+        write_index(&scanned, &scan.walk, &scan.exclude, &id, dir.path()).unwrap();
+        let index = Index::open(&index_path(dir.path(), &id)).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&index.meta().options).unwrap();
+        for key in ["full_read_started_at", "path_ctimes", "option_files"] {
+            assert!(saved.get(key).is_some(), "{key}: {saved}");
+        }
+        assert!(saved.get(super::EXCLUDE_DIALECT.0).is_none(), "{saved}");
+        assert_eq!(rescan::baseline(&index), baseline, "{saved}");
+        assert_eq!(rescan::options(&index).unwrap().0, options, "{saved}");
     }
 }

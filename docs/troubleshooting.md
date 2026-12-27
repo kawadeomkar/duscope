@@ -243,7 +243,8 @@ scan's order, that the excludes (`scan --exclude`, `--exclude-from`,
 `summary`, `schema` and `explain` of a path, which name every one. `count` says
 how many more there are. `scan.excluded_count` is another figure: the
 directories not entered and the files left out by the excludes, in the whole
-scan.
+scan; after an incremental rescan that read only part of the tree, its files
+are those the saved scan left out.
 
 What to do: the command in the hint (`duscope summary --scan ID PATH --json`)
 lists every one under the path.

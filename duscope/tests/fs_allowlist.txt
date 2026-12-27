@@ -179,15 +179,16 @@ warn_if_open: .metadata(), fs::metadata, fs::read_dir
   the index files in it: stat'ed for owner and mode, to warn when they are not
   this user's alone. Nothing read or changed.
 
-## crates/duscope-core/src/rescan/incremental.rs
+## crates/duscope-core/src/rescan.rs
 
-options_unchanged: fs::metadata
-  The files the saved scan's options name (--exclude-from, --ignore-from,
-  [caches] extra), stat'ed to tell whether they changed since the scan. The
-  names come from the saved scan, which --trust may name from anyone: a stat
-  reads no contents, but follows links, and opens nothing, so a FIFO cannot
-  block it. The read that follows refuses anything but a regular file within
-  its cap (duscope_walk::read_regular).
+of: fs::metadata
+  The files a scan's options name (--exclude-from, --ignore-from, [caches]
+  extra): stat'ed by scan, from a person's flags and configuration, for the
+  device, inode and ctime it records; and by rescan --incremental, from the
+  saved scan, which --trust may name from anyone, to tell whether they are
+  still the files the scan read. A stat reads no contents, but follows links,
+  and opens nothing, so a FIFO cannot block it. The read that follows refuses
+  anything but a regular file within its cap (duscope_walk::read_regular).
 
 ## crates/duscope-core/src/resolve.rs
 
@@ -263,6 +264,10 @@ mnt_id_of: fs::canonicalize
 mount_point_under: fs::read
   /proc/self/mountinfo, read again before each move to the Trash and by
   --permanent (DEV-163).
+mount_table: fs::read
+  /proc/self/mountinfo, a fixed path: the kernel's table of the layout, read once
+  by an incremental rescan to compare the mounts below its root with the
+  volumes its saved scan entered.
 real: fs::canonicalize
   The walk's root (a person's path), resolved once per root, to find in the
   table the mount of an entry whose statx gave no mount id (before Linux 5.8)
@@ -350,6 +355,13 @@ open_dir: OpenOptions::new
   anything else that is no directory fails ENOTDIR unopened.
 no_log: fs::symlink_metadata
   .fseventsd/no_log at a volume's mount point: an lstat.
+path_ctimes: fs::symlink_metadata
+  On scan and rescan --incremental, the root (a person's, an agent's within
+  --roots, or a saved scan's, which --trust may name from anyone) and each
+  directory above it up to its volume's root, at the path fcntl gives for the
+  root opened by open_dir: an lstat of each, for its ctime. Reads no contents,
+  follows no link at the last component, opens nothing; anything that is no
+  directory ends it.
 
 ## crates/duscope-walk/src/platform/macos/mod.rs
 
