@@ -286,55 +286,330 @@ fn p5_cli_10_a_list_verb_scans_afresh_once_the_cache_rules_changed() {
     assert_eq!(id(&run("scan", &["--reuse", "1h"])), second);
 }
 
+/// How a command is handed its file of patterns as a descriptor, as a
+/// shell hands one: on its standard input (`< FILE`), or on descriptor 3
+/// (`3< FILE`), which only a shell hands a program.
+#[derive(Clone, Copy, Debug)]
+enum Feed {
+    Stdin,
+    Fd3,
+}
+
+/// `duscope ARGS` at `hours` after the environment's clock, `list` handed
+/// to it as `feed` says.
+fn fed(env: &TestEnv, hours: i64, list: &Path, feed: Feed, args: &[&OsStr]) -> Output {
+    let now = timegrammar::parse_date(env.test_now()).unwrap().ns;
+    let mut cmd = match feed {
+        Feed::Stdin => {
+            let mut cmd = env.cmd();
+            cmd.stdin(fs::File::open(list).unwrap());
+            cmd
+        }
+        Feed::Fd3 => {
+            let mut cmd = env.command("/bin/sh");
+            cmd.arg("-c")
+                .arg("f=$1; shift; exec \"$0\" \"$@\" 3<\"$f\"")
+                .arg(duscope_bin())
+                .arg(list);
+            cmd
+        }
+    };
+    cmd.env(
+        "DUSCOPE_TEST_NOW",
+        timegrammar::iso8601(now + hours * 3_600_000_000_000),
+    )
+    .args(args)
+    .output()
+    .unwrap()
+}
+
+/// The names of the descriptor `feed` hands a command that this system
+/// has: `/dev/stdin` or `/dev/fd/N`, another spelling of the folder, a
+/// link elsewhere to one and a name below a link to `/dev` (both made in
+/// `base`), and Linux's own names.
+fn descriptor_names(base: &Path, feed: Feed) -> Vec<PathBuf> {
+    let (fd, standard) = match feed {
+        Feed::Stdin => ("0", "/dev/stdin"),
+        Feed::Fd3 => ("3", "/dev/fd/3"),
+    };
+    let link = base.join(format!("link-to-{fd}"));
+    std::os::unix::fs::symlink(standard, &link).unwrap();
+    let dev = base.join(format!("dev-{fd}"));
+    std::os::unix::fs::symlink("/dev", &dev).unwrap();
+    let mut names = vec![
+        PathBuf::from(standard),
+        PathBuf::from(format!("/dev/../dev/fd/{fd}")),
+        link,
+        dev.join(format!("fd/{fd}")),
+    ];
+    if Path::new("/proc/self/fd").is_dir() {
+        names.push(PathBuf::from(format!("/proc/self/fd/{fd}")));
+    }
+    names
+}
+
 /// A file of patterns named as a descriptor on a regular file, as a shell
-/// hands one (`--exclude-from /dev/stdin < FILE`, `/dev/fd/3 3< FILE`):
-/// the scan leaves out what the file holds, the saved scan holds the
-/// digest of those bytes, and a list verb handed the same file takes it.
-/// On macOS such a name opens as the descriptor itself, whose offset a
-/// read moves, so a second read of it would find the file empty.
+/// hands one (`--exclude-from /dev/stdin < FILE`, `/dev/fd/3 3< FILE`),
+/// by any name of it: the descriptor's own, another spelling of its
+/// folder, a link elsewhere to it, Linux's `/proc/self/fd/N`. The scan
+/// leaves out what the file holds; the saved scan holds the file's stamp
+/// but no digest, since another run's descriptor holds other bytes (and on
+/// macOS a read takes them from the descriptor itself, whose offset it
+/// moves, so a second read finds none); so a list verb handed the same
+/// file scans afresh, and leaves out the same.
 #[test]
 fn p5_cli_10_a_file_of_patterns_named_as_a_descriptor_keeps_its_patterns() {
-    // The SHA-256 of `drop/\n`.
-    const DROP: &str = "e42706b98ff76ad4156d81eb066ba36cbb5bb6c9d8dd2a980e213f714f19a6a6";
-    for flag in ["--exclude-from", "--ignore-from"] {
-        for name in ["/dev/stdin", "/dev/fd/3"] {
+    for feed in [Feed::Stdin, Feed::Fd3] {
+        for flag in ["--exclude-from", "--ignore-from"] {
             let env = TestEnv::new();
             let base = fs::canonicalize(env.tmp_dir()).unwrap();
             let root = tree(&base);
             let list = base.join("patterns.txt");
             fs::write(&list, "drop/\n").unwrap();
-            let run = |verb: &str| {
-                let mut cmd = if name == "/dev/stdin" {
-                    let mut cmd = env.cmd();
-                    cmd.stdin(fs::File::open(&list).unwrap());
-                    cmd
-                } else {
-                    // Descriptor 3 on the file, which only a shell hands a
-                    // program.
-                    let mut cmd = env.command("/bin/sh");
-                    cmd.arg("-c")
-                        .arg("f=$1; shift; exec \"$0\" \"$@\" 3<\"$f\"")
-                        .arg(duscope_bin())
-                        .arg(&list);
-                    cmd
+            for name in descriptor_names(&base, feed) {
+                let what = format!("{feed:?} {flag} {}", name.display());
+                let run = |verb: &[&str]| {
+                    let mut args: Vec<&OsStr> = verb.iter().map(|word| os(word)).collect();
+                    args.extend([os(flag), name.as_os_str(), root.as_os_str(), os("--json")]);
+                    ok(&fed(&env, 0, &list, feed, &args))
                 };
-                let out = cmd.args(verb.split(' ')).args([flag, name]).arg(&root);
-                ok(&out.arg("--json").output().unwrap())
-            };
-            let what = format!("{flag} {name}");
-            let saved = run("scan --save");
-            assert_eq!(saved["scan"]["excluded_count"], 1, "{what}: {saved}");
-            let first = id(&saved);
-            assert_eq!(
-                options(&env, &first)["option_file_sha256"][name],
-                DROP,
-                "{what}"
-            );
-            let top = run("top");
-            assert_eq!(id(&top), first, "{what}: {top}");
-            assert_eq!(top["scan"]["excluded_count"], 1, "{what}: {top}");
+                let saved = run(&["scan", "--save"]);
+                assert_eq!(saved["scan"]["excluded_count"], 1, "{what}: {saved}");
+                let first = id(&saved);
+                let recorded = options(&env, &first);
+                let text = name.to_str().unwrap();
+                assert!(
+                    recorded["option_files"][text].is_object(),
+                    "{what}: {recorded}"
+                );
+                assert_eq!(
+                    recorded["option_file_sha256"][text],
+                    Value::Null,
+                    "{what}: {recorded}"
+                );
+                let top = run(&["top"]);
+                assert_ne!(id(&top), first, "{what}: a saved scan was taken: {top}");
+                assert_eq!(top["scan"]["excluded_count"], 1, "{what}: {top}");
+            }
         }
     }
+}
+
+/// A descriptor named by two flags, `--exclude-from /dev/stdin` twice or
+/// beside `--ignore-from /dev/stdin`, is read once: `scan --save`, then
+/// each list verb and `scan --reuse` handed the same file, leave out what
+/// it holds, each scanning afresh. On macOS a second read of the
+/// descriptor would find the file empty.
+#[test]
+fn p5_cli_10_a_descriptor_named_by_two_flags_keeps_its_patterns_in_every_verb() {
+    for (feed, name) in [(Feed::Stdin, "/dev/stdin"), (Feed::Fd3, "/dev/fd/3")] {
+        for second in ["--exclude-from", "--ignore-from"] {
+            let env = TestEnv::new();
+            let base = fs::canonicalize(env.tmp_dir()).unwrap();
+            let root = tree(&base);
+            let list = base.join("patterns.txt");
+            fs::write(&list, "drop/\n").unwrap();
+            let what = format!("--exclude-from {name} {second} {name}");
+            let run = |verb: &[&str]| {
+                let mut args: Vec<&OsStr> = verb.iter().map(|word| os(word)).collect();
+                args.extend([os("--exclude-from"), os(name), os(second), os(name)]);
+                args.extend([root.as_os_str(), os("--json")]);
+                ok(&fed(&env, 0, &list, feed, &args))
+            };
+            let saved = run(&["scan", "--save"]);
+            assert_eq!(saved["scan"]["excluded_count"], 1, "{what}: {saved}");
+            let mut seen = vec![id(&saved)];
+            for verb in [
+                &["top"][..],
+                &["tree"],
+                &["by-type"],
+                &["summary"],
+                &["scan", "--reuse", "1d"],
+            ] {
+                let answer = run(verb);
+                assert_eq!(
+                    answer["scan"]["excluded_count"], 1,
+                    "{what} {verb:?}: {answer}"
+                );
+                // `scan --reuse` saves no scan of its own: a fresh one has
+                // no id.
+                if verb[0] == "scan" {
+                    assert!(answer["scan"]["id"].is_null(), "{what} {verb:?}: {answer}");
+                    continue;
+                }
+                let taken = id(&answer);
+                assert!(
+                    !seen.contains(&taken),
+                    "{what} {verb:?}: took {taken}: {answer}"
+                );
+                seen.push(taken);
+            }
+        }
+    }
+}
+
+/// A descriptor's patterns hold beside saved scans of other roots taken
+/// with the same flag: a list verb's check of each reads nothing of it, and
+/// the scan it runs reads it whole.
+#[test]
+fn p5_cli_10_a_descriptor_keeps_its_patterns_beside_another_roots_saved_scan() {
+    let env = TestEnv::new();
+    let base = fs::canonicalize(env.tmp_dir()).unwrap();
+    let a = tree(&base.join("a"));
+    let b = tree(&base.join("b"));
+    let list = base.join("patterns.txt");
+    fs::write(&list, "drop/\n").unwrap();
+    let run = |verb: &[&str], root: &Path| {
+        let mut args: Vec<&OsStr> = verb.iter().map(|word| os(word)).collect();
+        args.extend([
+            os("--exclude-from"),
+            os("/dev/stdin"),
+            root.as_os_str(),
+            os("--json"),
+        ]);
+        ok(&fed(&env, 0, &list, Feed::Stdin, &args))
+    };
+    // Only another root's scan saved, then this root's too.
+    let other = run(&["scan", "--save"], &b);
+    assert_eq!(other["scan"]["excluded_count"], 1, "{other}");
+    for round in 0..2 {
+        for verb in ["top", "tree", "by-type", "summary"] {
+            let answer = run(&[verb], &a);
+            assert_eq!(
+                answer["scan"]["excluded_count"], 1,
+                "{round} {verb}: {answer}"
+            );
+            assert_ne!(id(&answer), id(&other), "{round} {verb}: {answer}");
+        }
+        let own = run(&["scan", "--save"], &a);
+        assert_eq!(own["scan"]["excluded_count"], 1, "{own}");
+    }
+}
+
+/// A FIFO of patterns is refused before it is opened, so it never blocks,
+/// whether a name of a file in the tree or `/dev/stdin` reaches it: no
+/// scan is run or saved, and no saved scan taken with the file it stands
+/// for now is taken.
+#[test]
+fn p5_cli_10_a_fifo_of_patterns_is_refused_and_never_reused() {
+    let env = TestEnv::new();
+    let base = fs::canonicalize(env.tmp_dir()).unwrap();
+    let root = tree(&base);
+    let list = base.join("patterns.txt");
+    fs::write(&list, "drop/\n").unwrap();
+    let args = |verb: &'static str| {
+        let mut args = vec![os(verb), os("--exclude-from"), list.as_os_str()];
+        args.extend([root.as_os_str(), os("--json")]);
+        args
+    };
+    let saved = ok(&run_at(
+        &env,
+        0,
+        &[&args("scan")[..], &[os("--save")]].concat(),
+    ));
+    assert_eq!(saved["scan"]["excluded_count"], 1, "{saved}");
+    let scans = || {
+        let listed = ok(&run_at(&env, 0, &[os("scans"), os("--json")]));
+        listed["entries"].as_array().unwrap().len()
+    };
+    assert_eq!(scans(), 1);
+    fs::remove_file(&list).unwrap();
+    let made = env.command("mkfifo").arg(&list).status().unwrap();
+    assert!(made.success(), "mkfifo {}", list.display());
+    // The refusal: on stdout under --json, else on stderr.
+    let refused = |out: &Output, what: &str| {
+        assert_eq!(out.status.code(), Some(2), "{what}: {out:?}");
+        let said = [&out.stdout[..], &out.stderr[..]].concat();
+        let said = String::from_utf8_lossy(&said);
+        assert!(said.contains("not a regular file"), "{what}: {said}");
+    };
+    for verb in ["top", "scan"] {
+        refused(&run_at(&env, 0, &args(verb)), verb);
+    }
+    refused(
+        &run_at(
+            &env,
+            0,
+            &[&args("scan")[..], &[os("--reuse"), os("1d")]].concat(),
+        ),
+        "scan --reuse",
+    );
+    // A pipe on standard input, as `cat FILE |` hands one.
+    let mut piped = env
+        .cmd()
+        .args([
+            os("top"),
+            os("--exclude-from"),
+            os("/dev/stdin"),
+            root.as_os_str(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    piped.stdin.take().unwrap().write_all(b"drop/\n").unwrap();
+    refused(&piped.wait_with_output().unwrap(), "a pipe");
+    assert_eq!(scans(), 1);
+}
+
+/// A saved scan whose options name a descriptor holds no digest of its
+/// bytes, so an incremental rescan takes none of its tree on trust: on
+/// macOS it says so before its walk reads anything (`options_changed`),
+/// and the rescan with neither flag reads the tree whole, leaving out what
+/// the descriptor holds. Linux keeps no history to rescan from.
+#[test]
+fn p5_cli_10_a_rescan_of_a_scan_that_named_a_descriptor_reads_the_tree_whole() {
+    let env = TestEnv::new();
+    let base = fs::canonicalize(env.tmp_dir()).unwrap();
+    let root = tree(&base);
+    let list = base.join("patterns.txt");
+    fs::write(&list, "drop/\n").unwrap();
+    let saved = ok(&fed(
+        &env,
+        0,
+        &list,
+        Feed::Stdin,
+        &[
+            os("scan"),
+            os("--save"),
+            os("--exclude-from"),
+            os("/dev/stdin"),
+            root.as_os_str(),
+            os("--json"),
+        ],
+    ));
+    let parent = id(&saved);
+    let rescan = |hours, mode: Option<&str>| {
+        let mut args = vec![os("rescan"), root.as_os_str(), os("--json")];
+        args.extend(mode.map(os));
+        fed(&env, hours, &list, Feed::Stdin, &args)
+    };
+    let refused = rescan(1, Some("--incremental"));
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    let error: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "not_available", "{error}");
+    let message = error["error"]["message"].as_str().unwrap();
+    if cfg!(target_os = "macos") {
+        assert!(
+            message.contains("(options_changed)")
+                && message.contains(&format!(
+                    "saved scan {parent} recorded no digest of /dev/stdin"
+                )),
+            "{message}"
+        );
+    } else {
+        assert!(message.contains("no change history"), "{message}");
+    }
+    let full = ok(&rescan(1, None));
+    assert_eq!(full["scan"]["excluded_count"], 1, "{full}");
+    assert_eq!(full["scan"]["parent_scan_id"], parent.as_str(), "{full}");
+    let reason = if cfg!(target_os = "macos") {
+        Value::from("options_changed")
+    } else {
+        Value::Null
+    };
+    assert_eq!(full["scan"]["fallback_reason"], reason, "{full}");
 }
 
 #[test]
