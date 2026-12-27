@@ -557,7 +557,12 @@ mod tests {
             let swapped = Cell::new(false);
             let denied = |path: &Path| {
                 if path == locked && !swapped.replace(true) {
+                    // macOS 15 refuses to rename a directory of mode 000
+                    // (EACCES), even within its parent: it is unlocked for
+                    // the move and locked again, as the removal found it.
+                    fs::set_permissions(&locked, Permissions::from_mode(0o700)).unwrap();
                     fs::rename(&locked, &aside).unwrap();
+                    fs::set_permissions(&aside, Permissions::from_mode(0o000)).unwrap();
                     if swap == "link" {
                         symlink(&kept, &locked).unwrap();
                     } else {
