@@ -421,6 +421,22 @@ fn incremental(
             ),
         )));
     }
+    // A saved scan that holds no digest of a file its options name, an
+    // earlier build's, cannot be held to its bytes: told before the walk
+    // reads the file, so that the read of the whole tree that follows reads
+    // it once (on macOS a file named as a descriptor, `/dev/stdin`, reads
+    // once).
+    if history.now().is_some()
+        && let Some(file) = rescan::unhashed_file(&parent.options, &rescan::baseline(&parent.index))
+    {
+        return Ok(Err(Stop::Fallback(
+            Fallback::OptionsChanged,
+            format!(
+                "saved scan {} recorded no digest of {file}, which its options name",
+                parent.id
+            ),
+        )));
+    }
     // This platform's provider, the one a rescan reads with: the plan asks
     // it for the files held open for writing, and the merge walks with it.
     let provider = match duscope_walk::provider(&WalkOptions::default()) {

@@ -334,6 +334,17 @@ pub fn changed_file<'a>(options: &'a ScanOptions, baseline: &Baseline) -> Option
         .map(|(text, _)| text)
 }
 
+/// The first file `options` name whose bytes `baseline` holds no digest
+/// of ([`option_file_sha256`]): the saved scan, an earlier build's, cannot
+/// be held to them. Told without reading the file, which the scan that
+/// follows reads.
+pub fn unhashed_file<'a>(options: &'a ScanOptions, baseline: &Baseline) -> Option<&'a String> {
+    options
+        .files()
+        .map(|(text, _)| text)
+        .find(|text| !baseline.option_file_sha256.contains_key(*text))
+}
+
 /// What `index`'s scan recorded for the next rescan's checks: nothing a
 /// file without it, or with options that do not read, holds.
 pub fn baseline(index: &Index) -> Baseline {
@@ -470,5 +481,20 @@ mod tests {
             digests,
             BTreeMap::from([("/lists/plain.txt".to_owned(), abc.to_owned())])
         );
+        // The first file whose bytes the scan holds no digest of: here the
+        // second, `odd`, which did not read.
+        let baseline = Baseline {
+            option_file_sha256: digests,
+            ..Baseline::default()
+        };
+        assert_eq!(
+            super::unhashed_file(&read, &baseline),
+            Some(&"/lists/caf\u{fffd}.txt".to_owned())
+        );
+        assert_eq!(
+            super::unhashed_file(&utf8, &Baseline::default()),
+            Some(&"/lists/plain.txt".to_owned())
+        );
+        assert_eq!(super::unhashed_file(&utf8, &baseline), None);
     }
 }

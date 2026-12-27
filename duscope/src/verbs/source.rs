@@ -425,11 +425,15 @@ pub(super) fn usable_with(walk: &WalkArgs, excludes: &[String], index: &Index) -
     // while each is the file it read, unchanged, as a rescan checks them: one
     // edited, replaced or gone since holds others, which a scan run now reads.
     // Its stamp first, then its bytes, as the scan took them: a file written
-    // again within its stamp's tick keeps the stamp.
+    // again within its stamp's tick keeps the stamp. A scan that holds no
+    // digest of a file (an earlier build's) is told before any is read: the
+    // scan run then reads it again, and on macOS a file named as a
+    // descriptor (`/dev/stdin`) reads once.
     let files_unchanged = || {
         rescan::options(index).is_ok_and(|(options, _)| {
             let baseline = rescan::baseline(index);
             rescan::changed_file(&options, &baseline).is_none()
+                && rescan::unhashed_file(&options, &baseline).is_none()
                 && scan::option_file_sha256(&options) == baseline.option_file_sha256
         })
     };

@@ -2444,6 +2444,28 @@ pub(super) mod tests {
         assert!(usable(&saved(2, Some(b"keep/\n"))));
     }
 
+    /// P5-CLI-10: a saved scan that holds no digest of a file its options
+    /// name answers no verb, and is told so before the file is read: the
+    /// verb's scan reads it next. On macOS `/dev/fd/N` opens as descriptor
+    /// N itself, whose offset a read moves, so a read here would leave this
+    /// test's own read of it empty (on Linux it opens the file again).
+    #[test]
+    fn p5_cli_10_a_saved_scan_without_digests_is_refused_before_a_read() {
+        use std::io::Read as _;
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("patterns.txt");
+        std::fs::write(&list, "keep/\n").unwrap();
+        let mut held = std::fs::File::open(&list).unwrap();
+        let named = PathBuf::from(format!("/dev/fd/{}", held.as_raw_fd()));
+        let scan = excluding_from(&named);
+        let unhashed = saved_holding(&scan, dir.path(), 0, 0, None);
+        assert!(!usable_with(&scan.walk, &scan.exclude, &unhashed));
+        let mut text = String::new();
+        held.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "keep/\n", "the check read {}", named.display());
+    }
+
     /// P5-CLI-10: a scan reads each file its options name once, however
     /// many flags name it, builds the walk's patterns from those bytes, and
     /// returns the digests of the same bytes, which the saved scan holds.
