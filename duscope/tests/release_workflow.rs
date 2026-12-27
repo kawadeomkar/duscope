@@ -3,19 +3,26 @@
 //! pinned, the crates publish in dependency order), the cargo-dist
 //! configuration, and the verify-tag step itself, run against throwaway
 //! repositories with tags signed by throwaway keys; and where its builds run
-//! cargo-auditable from (P5-SEC-01, DEV-229).
+//! cargo-auditable from (P5-SEC-01, DEV-229). P5-REL-01: verify-tag takes the
+//! changelog `scripts/changelog.py assemble` makes for every tag form, holds a
+//! patch to the sections a patch may hold, waits for open fuzz issues, and
+//! counts published releases, not tags, for the newest.
 //!
 //! release.yml is read as text, as `ci_workflow.rs` reads ci.yml: jobs are the
 //! keys indented by two spaces under `jobs:`, job-level keys by four. These
 //! tests never run the duscope binary. The verify-tag test needs git (2.34 or
 //! later, for SSH signatures), ssh-keygen, bash, jq and cargo on PATH, as the
-//! release runner has them; the cargo-auditable path test needs just and bash.
+//! release runner has them, and Python 3 for `scripts/changelog.py` (`$PYTHON`,
+//! else `/usr/bin/python3`, else `python3` from PATH); its `gh` is a stub that
+//! answers from files the test writes. The cargo-auditable path test needs just
+//! and bash.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -720,9 +727,12 @@ enum Release {
         tag: &'static str,
         branch: &'static str,
     },
-    /// `v0.0.1` on `hotfix/v0.0.1` after main's `v0.1.0`: a patch of an
-    /// older minor.
+    /// `v0.0.1` on `hotfix/v0.0.1` after main's `v0.1.0`, whose release is
+    /// published: a patch of an older minor.
     Superseded,
+    /// `v0.0.1` on `hotfix/v0.0.1` after main's tag `v0.1.0`, whose release
+    /// is not a published one.
+    Newer(Newer),
     /// `v0.0.1-rc.1` on main, with the workspace at that version.
     Prerelease,
     /// After tagging, main replaces the signer's key with another.
@@ -731,6 +741,66 @@ enum Release {
     Undated,
     /// A `changelog.d` fragment was left behind.
     Fragment,
+    /// The tag of the last of `steps`, on main, its changelog made by
+    /// `scripts/changelog.py assemble` of each step in turn, each from a
+    /// fragment with one entry under each of `sections`.
+    Assembled {
+        steps: &'static [&'static str],
+        sections: &'static [&'static str],
+    },
+    /// An issue labelled `fuzz` is open.
+    FuzzOpen,
+    /// `v0.0.1` as `Good`, but GitHub answers `Call` with `Answer`.
+    GitHub(Call, Answer),
+}
+
+/// A call verify-tag makes to GitHub through `gh`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Call {
+    /// The label `fuzz`, which must exist.
+    Label,
+    /// The open issues labelled `fuzz`.
+    Issues,
+    /// The repository's releases, every page.
+    Releases,
+}
+
+impl Call {
+    /// The stub's file for the call: `<name>.json`, and `<name>.fails`.
+    fn name(self) -> &'static str {
+        match self {
+            Call::Label => "label",
+            Call::Issues => "issues",
+            Call::Releases => "releases",
+        }
+    }
+}
+
+/// An answer other than the one verify-tag expects.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Answer {
+    /// `gh` exits 1, after printing GitHub's error, as for a missing label.
+    Fails,
+    /// Nothing, and exit 0.
+    Empty,
+    /// `null`.
+    Null,
+    /// A JSON object: GitHub's error, with exit 0.
+    Object,
+    /// Text that is not JSON.
+    Text,
+}
+
+/// What became of the release of the newer tag `v0.1.0`.
+#[derive(Clone, Copy, PartialEq)]
+enum Newer {
+    /// None was made: verify-tag refused the tag, or its run was abandoned.
+    Unreleased,
+    /// A draft, which only the repository's writers see.
+    Draft,
+    /// It was pulled: marked a pre-release (docs/RELEASING.md, Pulling a
+    /// release).
+    Pulled,
 }
 
 impl Release {
@@ -738,6 +808,7 @@ impl Release {
         match self {
             Release::Named(tag) | Release::Hotfix { tag, .. } => tag,
             Release::Prerelease => "v0.0.1-rc.1",
+            Release::Assembled { steps, .. } => steps[steps.len() - 1],
             _ => "v0.0.1",
         }
     }
@@ -756,9 +827,23 @@ impl Release {
     fn branch(self) -> Option<&'static str> {
         match self {
             Release::Hotfix { branch, .. } => Some(branch),
-            Release::Superseded => Some("hotfix/v0.0.1"),
+            Release::Superseded | Release::Newer(_) => Some("hotfix/v0.0.1"),
             _ => None,
         }
+    }
+}
+
+/// The interpreter of `scripts/changelog.py`, as `changelog.rs` picks it:
+/// `$PYTHON`, else `/usr/bin/python3`, else `python3` from `PATH`.
+fn python() -> OsString {
+    if let Some(python) = std::env::var_os("PYTHON").filter(|p| !p.is_empty()) {
+        return python;
+    }
+    let system = Path::new("/usr/bin/python3");
+    if system.is_file() {
+        system.into()
+    } else {
+        "python3".into()
     }
 }
 
@@ -819,6 +904,34 @@ impl Sandbox {
         let home = dir.join("home");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(dir.join("runner-temp")).unwrap();
+        // verify-tag's `gh`: the label fuzz, the repository's releases and
+        // its open fuzz issues, from the files `verify` writes, for the three
+        // calls it makes and no other. A call whose `.fails` file exists
+        // prints its answer and exits 1, as `gh api` does on an HTTP error.
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let gh = bin.join("gh");
+        fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\n\
+                 case \"$*\" in\n\
+                 \"api repos/owner/repo/labels/fuzz\") answer=label ;;\n\
+                 \"api --paginate repos/owner/repo/releases?per_page=100\") answer=releases ;;\n\
+                 \"issue list --repo owner/repo --state open --label fuzz --limit 100 --json number\") answer=issues ;;\n\
+                 *) echo \"gh (sandbox): unexpected arguments: $*\" >&2; exit 2 ;;\n\
+                 esac\n\
+                 cat '{0}'/\"$answer\".json\n\
+                 if [ -e '{0}'/\"$answer\".fails ]; then echo 'gh (sandbox): HTTP 404' >&2; exit 1; fi\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        )))
+        .unwrap();
         // No automatic maintenance: receive-pack would start a detached `git
         // maintenance run --auto` in origin.git that is still running when the
         // test clones it.
@@ -844,6 +957,8 @@ impl Sandbox {
             ("CARGO_NET_OFFLINE".into(), "true".into()),
             ("RUNNER_TEMP".into(), dir.join("runner-temp").into()),
             ("GITHUB_OUTPUT".into(), dir.join("github-output").into()),
+            ("GITHUB_REPOSITORY".into(), "owner/repo".into()),
+            ("PATH".into(), path),
         ];
         Sandbox {
             _temp: temp,
@@ -934,17 +1049,92 @@ impl Sandbox {
         } else {
             "2026-10-25"
         };
-        write(
-            "CHANGELOG.md",
-            &format!("# Changelog\n\n## [{version}] - {date}\n\n### Added\n\n- A probe.\n"),
-        );
         write("changelog.d/README.md", "The fragment format.\n");
+        if let Release::Assembled { steps, sections } = release {
+            // An earlier release, then each step's fragment assembled.
+            write(
+                "CHANGELOG.md",
+                "# Changelog\n\n## [0.0.1] - 2026-10-25\n\n### Added\n\n- A probe.\n",
+            );
+            for (n, step) in steps.iter().enumerate() {
+                let fragment = sections.iter().fold(String::new(), |text, section| {
+                    text + &format!("### {section}\n\n- {section}, in {step}.\n\n")
+                });
+                write(&format!("changelog.d/P9-X-{n:02}.md"), &fragment);
+                let out = Command::new(python())
+                    .arg(root().join("scripts/changelog.py"))
+                    .args(["assemble", step, "--date", "2026-10-25", "--root"])
+                    .arg(work)
+                    .env_remove("GITHUB_ACTIONS")
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "changelog.py assemble {step}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        } else {
+            // A patch's section holds what a patch may: `v0.0.1` is one.
+            write(
+                "CHANGELOG.md",
+                &format!("# Changelog\n\n## [{version}] - {date}\n\n### Fixed\n\n- A probe.\n"),
+            );
+        }
         if release == Release::Fragment {
             write("changelog.d/P9-X-01.md", "### Added\n\n- Late.\n");
         }
         write(".github/allowed_signers", signers);
         self.git(work, &["add", "-A"]);
         self.git(work, &["commit", "-q", "-m", "A release"]);
+    }
+
+    /// Writes what the `gh` stub answers for `release`: the releases in two
+    /// pages, as `gh api --paginate` prints them (an older release and one
+    /// under a tag that names no version first), the open issues labelled
+    /// fuzz, and the label.
+    fn answer_for(&self, release: Release) {
+        let newer = |draft: bool, prerelease: bool| {
+            format!(r#"[{{"tag_name": "v0.1.0", "draft": {draft}, "prerelease": {prerelease}}}]"#)
+        };
+        let page = match release {
+            Release::Superseded => newer(false, false),
+            Release::Newer(Newer::Draft) => newer(true, false),
+            Release::Newer(Newer::Pulled) => newer(false, true),
+            _ => "[]".to_owned(),
+        };
+        fs::write(
+            self.dir.join("releases.json"),
+            format!(
+                "[{{\"tag_name\": \"v0.0.0\", \"draft\": false, \"prerelease\": false}}, \
+                 {{\"tag_name\": \"nightly\", \"draft\": false, \"prerelease\": false}}]\n{page}\n"
+            ),
+        )
+        .unwrap();
+        let issues = if release == Release::FuzzOpen {
+            r#"[{"number": 12}, {"number": 15}]"#
+        } else {
+            "[]"
+        };
+        fs::write(self.dir.join("issues.json"), issues).unwrap();
+        fs::write(
+            self.dir.join("label.json"),
+            r#"{"name": "fuzz", "color": "B60205"}"#,
+        )
+        .unwrap();
+        if let Release::GitHub(call, answer) = release {
+            let error = r#"{"message": "Not Found", "status": "404"}"#;
+            let text = match answer {
+                Answer::Fails | Answer::Object => error,
+                Answer::Empty => "",
+                Answer::Null => "null",
+                Answer::Text => "<!DOCTYPE html>",
+            };
+            fs::write(self.dir.join(format!("{}.json", call.name())), text).unwrap();
+            if answer == Answer::Fails {
+                fs::write(self.dir.join(format!("{}.fails", call.name())), "").unwrap();
+            }
+        }
     }
 
     /// Builds `release` and runs release.yml's verify-tag script on it;
@@ -960,6 +1150,7 @@ impl Sandbox {
             sb.dir.join("work"),
             sb.dir.join("ci"),
         );
+        sb.answer_for(release);
         sb.git(&sb.dir, &["init", "-q", "--bare", &origin]);
         sb.git(&sb.dir, &["init", "-q", work.to_str().unwrap()]);
         sb.git(&work, &["remote", "add", "origin", &origin]);
@@ -1008,8 +1199,8 @@ impl Sandbox {
             sb.git(&work, &["commit", "-q", "--allow-empty", "-m", "Next"]);
             push.push(branch);
         }
-        if release == Release::Superseded {
-            // A newer minor, released from main.
+        if matches!(release, Release::Superseded | Release::Newer(_)) {
+            // A newer minor, tagged on main.
             sb.git(&work, &["tag", "-a", "-m", "v0.1.0", "v0.1.0"]);
             push.push("refs/tags/v0.1.0");
         }
@@ -1214,6 +1405,174 @@ fn p0_ci_02_verify_tag_refuses_an_unassembled_changelog() {
         Release::Fragment,
         Some("changelog.d still holds fragments (changelog.d/P9-X-01.md)"),
     );
+}
+
+/// What `scripts/changelog.py assemble` makes, verify-tag takes: a
+/// pre-release, the release after two of them, and a patch with the entries
+/// a patch may hold.
+#[test]
+fn p5_rel_01_verify_tag_takes_what_assemble_makes() {
+    let candidate = Release::Assembled {
+        steps: &["v0.1.0-rc.1"],
+        sections: &["Added", "Fixed"],
+    };
+    assert_eq!(latest(&check(candidate, None)), "false");
+    let release = Release::Assembled {
+        steps: &["v0.1.0-rc.1", "v0.1.0-rc.2", "v0.1.0"],
+        sections: &["Added", "Removed"],
+    };
+    assert_eq!(latest(&check(release, None)), "true");
+    let patch = Release::Assembled {
+        steps: &["v0.0.2"],
+        sections: &["Changed", "Fixed", "Security"],
+    };
+    assert_eq!(latest(&check(patch, None)), "true");
+}
+
+/// A patch tag (`vX.Y.Z`, Z > 0, no pre-release) whose section holds a
+/// heading outside the sections a patch may hold releases nothing; verify-tag
+/// and `assemble`'s warning hold the same set.
+#[test]
+fn p5_rel_01_verify_tag_refuses_a_patch_with_another_section() {
+    check(
+        Release::Assembled {
+            steps: &["v0.0.2"],
+            sections: &["Added", "Fixed"],
+        },
+        Some("holds only Changed, Fixed, Security, not Added (docs/RELEASING.md, Patch releases)"),
+    );
+    check(
+        Release::Assembled {
+            steps: &["v0.0.2"],
+            sections: &["Deprecated", "Removed", "Security"],
+        },
+        Some("holds only Changed, Fixed, Security, not Deprecated, Removed ("),
+    );
+    let script = job(&jobs(&read(WORKFLOW)), "verify-tag").step_script("Verify the tag");
+    let verify_tag: BTreeSet<&str> = script
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("patch_sections="))
+        .expect("verify-tag sets patch_sections")
+        .trim_matches('"')
+        .split(' ')
+        .collect();
+    let changelog = read("scripts/changelog.py");
+    let assemble: BTreeSet<&str> = changelog
+        .lines()
+        .find_map(|line| line.strip_prefix("PATCH_SECTIONS = ("))
+        .and_then(|rest| rest.strip_suffix(')'))
+        .expect("scripts/changelog.py sets PATCH_SECTIONS")
+        .split(',')
+        .map(|name| name.trim().trim_matches('"'))
+        .filter(|name| !name.is_empty())
+        .collect();
+    assert_eq!(verify_tag, assemble);
+    assert_eq!(verify_tag, BTreeSet::from(["Changed", "Fixed", "Security"]));
+}
+
+/// The newest release is counted among the published GitHub Releases that
+/// are not pre-releases: a newer tag whose release was never made, is a
+/// draft, or was pulled, leaves a patch of the minor before it the newest.
+#[test]
+fn p5_rel_01_latest_counts_published_releases_that_are_not_pre_releases() {
+    for newer in [Newer::Unreleased, Newer::Draft, Newer::Pulled] {
+        assert_eq!(latest(&check(Release::Newer(newer), None)), "true");
+    }
+    assert_eq!(latest(&check(Release::Superseded, None)), "false");
+}
+
+/// An open issue labelled `fuzz`, which nightly-fuzz.yml files for a target
+/// that failed, holds every release back.
+#[test]
+fn p5_rel_01_verify_tag_refuses_a_tag_while_a_fuzz_issue_is_open() {
+    check(
+        Release::FuzzOpen,
+        Some("an open issue labelled fuzz holds every release back, until it is closed: #12 #15"),
+    );
+    let workflow = read(WORKFLOW);
+    let jobs = jobs(&workflow);
+    let verify = job(&jobs, "verify-tag");
+    assert_eq!(
+        verify.block("permissions"),
+        ["contents: read", "issues: read"],
+        "verify-tag reads the issues, and nothing more"
+    );
+    assert!(
+        verify
+            .lines
+            .iter()
+            .any(|line| line.trim() == "GH_TOKEN: ${{ github.token }}"),
+        "verify-tag's gh has no token"
+    );
+    // The label verify-tag asks for is the one the nightly files under.
+    let label = nightly_label();
+    let script = verify.step_script("Verify the tag");
+    assert!(
+        script.contains(&format!("--state open --label {label} ")),
+        "verify-tag does not ask for the open issues labelled {label}"
+    );
+}
+
+/// The label nightly-fuzz.yml files its issues under.
+fn nightly_label() -> String {
+    read(".github/workflows/nightly-fuzz.yml")
+        .split("gh issue create ")
+        .nth(1)
+        .and_then(|rest| rest.split("--label ").nth(1))
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("nightly-fuzz.yml files its issues with a label")
+        .to_owned()
+}
+
+/// A renamed or deleted label `fuzz` would hide the issues it held from the
+/// query by label, so verify-tag refuses every tag while the label is
+/// missing: GitHub answers 404, and `gh` exits 1.
+#[test]
+fn p5_rel_01_verify_tag_refuses_a_tag_while_the_fuzz_label_is_missing() {
+    check(
+        Release::GitHub(Call::Label, Answer::Fails),
+        Some("the label fuzz is missing, or GitHub did not answer"),
+    );
+    let label = nightly_label();
+    let script = job(&jobs(&read(WORKFLOW)), "verify-tag").step_script("Verify the tag");
+    assert!(
+        script.contains(&format!(
+            "gh api \"repos/$GITHUB_REPOSITORY/labels/{label}\")"
+        )) && script.contains(&format!(".name == \"{label}\"")),
+        "verify-tag does not ask for the label {label}"
+    );
+}
+
+/// verify-tag takes each of GitHub's answers on its own, never through a
+/// pipe whose status is jq's, and refuses the tag on anything but the
+/// answer it expects: `gh` failing, or nothing, `null`, an object or text
+/// with exit 0, for each of its three calls.
+#[test]
+fn p5_rel_01_verify_tag_refuses_a_tag_when_github_does_not_answer() {
+    for (call, failed, unread) in [
+        (
+            Call::Label,
+            "the label fuzz is missing, or GitHub did not answer",
+            "cannot read the label fuzz: GitHub's answer is not that label",
+        ),
+        (
+            Call::Issues,
+            "cannot list the open issues labelled fuzz: gh failed",
+            "cannot read the open issues labelled fuzz: GitHub's answer is not a JSON list",
+        ),
+        (
+            Call::Releases,
+            "cannot list the GitHub Releases: gh failed",
+            "cannot read the GitHub Releases: GitHub's answer is not a JSON list",
+        ),
+    ] {
+        eprintln!("{call:?}, {:?}", Answer::Fails);
+        check(Release::GitHub(call, Answer::Fails), Some(failed));
+        for answer in [Answer::Empty, Answer::Null, Answer::Object, Answer::Text] {
+            eprintln!("{call:?}, {answer:?}");
+            check(Release::GitHub(call, answer), Some(unread));
+        }
+    }
 }
 
 #[test]
