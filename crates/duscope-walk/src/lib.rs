@@ -57,7 +57,7 @@ pub use excludes::{
 };
 pub use mem::MemProvider;
 pub use options::{Attrs, CONTAINERS, CacheRule, Counters, WalkOptions};
-pub use platform::{CheckedDir, HeldRoot};
+pub use platform::{CheckedDir, HeldRoot, InterruptWatch};
 
 use counters::{Flushing, Slot, Timer};
 use excludes::Excludes;
@@ -787,11 +787,44 @@ pub fn prepare() {
     platform::setup();
 }
 
+/// Arms Ctrl-C for a walk whose [`WalkOptions::cancel`] is `flag`: until
+/// the guard returned is dropped, SIGINT sets `flag`, so that a running
+/// walk stops within a directory per worker and returns
+/// [`WalkError::Cancelled`], and calls `action`, which a program that ends
+/// at once on Ctrl-C makes exit.
+///
+/// The process has one watcher thread for this, started by the first walk
+/// armed, which takes each Ctrl-C to the walks armed when it came, every
+/// one of them, and to none armed later or stood down before; one that
+/// comes while the call arming the process's first walk installs the
+/// handler reaches that walk. A Ctrl-C while no walk is armed sets the flag
+/// of the walk stood down last, which the save after its walk may read, and
+/// calls nothing. Arming and standing down never wait on the watcher or on
+/// another walk's arm, and leave no thread behind. `action` is called on
+/// the watcher, or on the thread that arms or stands down a walk once the
+/// Ctrl-C came, under a lock every arm and stand-down takes, so that
+/// dropping a guard waits for an action begun: it must not arm or stand
+/// down a walk itself.
+///
+/// Returns `None`, arming nothing, when the process inherited SIGINT
+/// ignored (a background job), Ctrl-C not being meant for it, or when the
+/// watcher cannot be started; SIGINT then keeps its usual effect. A
+/// process that arms its walks so does not also call
+/// [`cancel_on_interrupt`].
+pub fn watch_interrupt(flag: &Arc<AtomicBool>, action: fn()) -> io::Result<Option<InterruptWatch>> {
+    platform::watch_interrupt(flag, action)
+}
+
 /// Makes SIGINT set `flag`, the [`WalkOptions::cancel`] of the walks it is
 /// given to: a running walk then stops within a directory per worker and
-/// returns [`WalkError::Cancelled`]. A later call replaces the flag.
-/// Returns `false`, installing nothing, when the process inherited SIGINT
-/// ignored (a background job): Ctrl-C was not meant for it.
+/// returns [`WalkError::Cancelled`]. A later call replaces the flag. For a
+/// program with a thread of its own waiting for the Ctrl-C
+/// ([`wait_for_interrupt`]), one walk at a time: each call empties the
+/// wake-up pipe of Ctrl-Cs no thread waited for, and each stand-down wakes
+/// one waiting thread, whichever. A program that arms walk after walk uses
+/// [`watch_interrupt`] instead. Returns `false`, installing nothing, when
+/// the process inherited SIGINT ignored (a background job): Ctrl-C was not
+/// meant for it.
 pub fn cancel_on_interrupt(flag: &Arc<AtomicBool>) -> io::Result<bool> {
     platform::cancel_on_interrupt(flag)
 }
@@ -799,7 +832,8 @@ pub fn cancel_on_interrupt(flag: &Arc<AtomicBool>) -> io::Result<bool> {
 /// Blocks the calling thread until SIGINT arrives (`true`), or until
 /// [`stand_down_interrupt`] is called or no handler was installed
 /// (`false`). A thread that ends the process when a walk does not stop in
-/// time waits here instead of polling the flag.
+/// time waits here instead of polling the flag. A wake-up another thread
+/// takes first leaves this one waiting for the next.
 #[must_use]
 pub fn wait_for_interrupt() -> bool {
     platform::wait_for_interrupt()
