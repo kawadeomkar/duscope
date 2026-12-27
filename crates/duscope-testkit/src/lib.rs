@@ -11,6 +11,13 @@
 //! coverage and backtrace variables are passed through. A test that wants
 //! monochrome output sets `NO_COLOR` on its command itself.
 //!
+//! The environment's directory is made in `TMPDIR`, unless `TMPDIR` lies in
+//! a git repository or, on macOS in a run that attaches disk images
+//! (`DUSCOPE_TEST_PLATFORM=1`), outside the account's temporary directory:
+//! then in the system's temporary directory, and a line on stderr says so
+//! (`src/base.rs`). Dropping the environment removes the directory by
+//! descriptor, at any depth, without following a link (`src/remove.rs`).
+//!
 //! The environment applies to the commands the test environment builds
 //! ([`TestEnv::cmd`] for the duscope binary, [`TestEnv::command`] for any
 //! other program); the test process's own environment is never modified
@@ -45,6 +52,9 @@ use std::time::{Duration, Instant};
 
 pub use mktree::{CaseRecord, Plan, Record, Status};
 use mktree::{Manifest, OutDir};
+
+mod base;
+mod remove;
 
 /// Variables passed through from the caller when set: coverage profiles
 /// (`cargo llvm-cov`) and backtraces.
@@ -458,10 +468,13 @@ fn output_within(mut cmd: Command, limit: Duration) -> Result<String, String> {
 }
 
 /// A test's private environment. Dropping it removes its temporary
-/// directory (restoring permissions first) and releases the fixture tree. A
-/// mount left in the directory stays, with what it holds and the
-/// directories that lead to it, and a line on stderr names it
-/// ([`mktree::remove_tree`]).
+/// directory and releases the fixture tree. The directory goes by
+/// descriptor, however deep, without following a link, and with the
+/// permissions a test took from a directory given back first. A mount of
+/// another device left in it stays, with what it holds and the directories
+/// that lead to it; a bind mount of the same device is entered like any
+/// directory. What a removal leaves is named in a line on stderr; it never
+/// fails the test the environment ends.
 #[derive(Debug)]
 pub struct TestEnv {
     temp: Option<tempfile::TempDir>,
@@ -476,16 +489,20 @@ impl Default for TestEnv {
 }
 
 impl TestEnv {
-    /// A fresh environment with its directories created.
+    /// A fresh environment with its directories created, in `TMPDIR` or,
+    /// where a test would not hold there, in the system's temporary
+    /// directory (see the crate's documentation).
     ///
     /// # Panics
     ///
     /// When a directory cannot be created: it is test support, and a test
-    /// cannot run without it.
+    /// cannot run without it. When neither `TMPDIR` nor the system's
+    /// temporary directory serves (one lies in a git repository, say), with
+    /// what was found and the remedy.
     pub fn new() -> TestEnv {
         let temp = tempfile::Builder::new()
             .prefix("duscope-test-")
-            .tempdir()
+            .tempdir_in(base::base())
             .unwrap_or_else(|e| panic!("duscope-testkit: temporary directory: {e}"));
         // Resolve symlinks (macOS: /var -> /private/var) so paths printed by
         // the binary and paths built by the test compare equal.
@@ -1009,11 +1026,11 @@ impl Drop for TestEnv {
             Fixtures::shared().release();
         }
         if let Some(temp) = self.temp.take() {
-            // Restores permissions a test may have removed, and leaves a
-            // mount the test failed to unmount, with what it holds.
             let path = temp.keep();
-            if let Err(err) = mktree::remove_tree(&path) {
-                eprintln!("duscope-testkit: {err}");
+            if let Some(note) = remove::note(&path, &remove::remove_tree(&path)) {
+                // To the process's stderr itself, as for `hdiutil`: the
+                // harness keeps back what a test that passes prints.
+                let _ = writeln!(std::io::stderr(), "{note}");
             }
         }
     }

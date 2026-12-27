@@ -10,6 +10,9 @@ publish = false
 
 [dependencies]
 mktree.workspace = true
+# The removal of a test's directory by descriptor (`src/remove.rs`): `fs`,
+# which tempfile already turns on.
+rustix = { workspace = true, features = ["fs"] }
 tempfile.workspace = true
 
 [lints]
