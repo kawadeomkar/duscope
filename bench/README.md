@@ -892,10 +892,10 @@ defaults reached 168–244. On macOS
 
 ## The agent eval
 
-`bench/eval/` runs the ten disk-hygiene tasks of P3-AGT-03 through Claude Code, headless, and
-decides the Gate 3 → 4 lines that wait on it: whether the skill `duscope agent --skill` writes
-is recommended, whether `plain` stays the non-TTY default (D27), and whether `--jq` stays out
-(D36). The runs call the model on the author's account, so only the author starts them; the
+`bench/eval/` runs the ten disk-hygiene tasks of P3-AGT-03, and two held out, through Claude
+Code, headless, and decides the Gate 3 → 4 lines that wait on it: whether the skill
+`duscope agent --skill` writes is recommended, whether `plain` stays the non-TTY default (D27),
+and whether `--jq` stays out (D36). The runs call the model on the author's account, so only the author starts them; the
 harness's own tests run a stub in Claude Code's place and call nothing.
 
 ```sh
@@ -912,12 +912,12 @@ bench/eval/run.sh run --fake right --runs 1     # the harness alone, with the st
 default), `plan`, `summary FILE`, and `tree DIR`, which builds the tree in DIR and prints each
 task's answer.
 
-**What a run is.** `tasks.toml` lists the tasks in the row's order: the prompt (a preamble that
-names the tree and says to use `duscope` and change nothing, the question, and the shape of the
-`ANSWER:` line of JSON the reply must end with), the fixture, how the answer is worked out and how
-the reply is checked. `config.toml` pins the model (`claude-sonnet-5-5`), the Claude Code release
-(2.1.319, the one the MCP smoke test installs; the runner refuses another), the tools, the cells
-and the limits. Each run has a directory of its own in the system's temporary directory
+**What a run is.** `tasks.toml` lists the tasks in the row's order, then the held-out ones: the
+prompt (a preamble that names the tree and says to use `duscope` and change nothing, the
+question, and the shape of the `ANSWER:` line of JSON the reply must end with), the fixture, how
+the answer is worked out and how the reply is checked. `config.toml` pins the model
+(`claude-sonnet-5-5`), the Claude Code release (2.1.319, the one the MCP smoke test installs; the
+runner refuses another), the tools, the cells and the limits. Each run has a directory of its own in the system's temporary directory
 (`--work-dir` elsewhere), removed after it (`--keep-work` keeps it):
 
 - a scratch `HOME` and XDG directories, so the author's Claude Code settings, memory, MCP servers
@@ -966,8 +966,10 @@ anything outside the tree are not compared. The answer is the JSON object after 
 `ANSWER:` line (or `Final ANSWER:`, in any case) that one follows, so a line of prose after it is
 passed over. Paths are compared after `realpath`, and one that is relative or starts with `~` is
 read under the tree's root, which the prompt calls a home directory. Sizes are compared within the
-task's tolerance (5%), and a size may be written in bytes or with a unit, or with its bytes in
-parentheses after another figure (`63 MiB (66,246,656 bytes)`), which reads as those bytes. Most
+task's tolerance (5%), and a size may be written in bytes or with a unit, which has the reading
+duscope's size flags give it: `KB`, `MB`, `GB` and `TB` are powers of 1,000, and `K`, `M`, `G` and
+`T`, like `KiB` to `TiB`, powers of 1,024. A size may also carry its bytes in parentheses after
+another figure (`63 MiB (66,246,656 bytes)`), which reads as those bytes. Most
 truths come from the tree itself, walked with `lstat`; two are duscope's own figures: the diff
 task's net growth (the difference of the totals duscope gave the two saved scans) and which
 directories are regenerable caches (`duscope caches --json`, run by the harness in an index
@@ -989,25 +991,41 @@ that cannot reach the model does not spend the queue; `--resume` makes each one 
 The cells are with and without the skill, crossed with the output format duscope gives when the
 agent passes none (`DUSCOPE_FORMAT`): `json`, what the agent detection gives under Claude Code,
 and `plain`, the non-TTY default. An agent's own `--json` still wins, and the result counts how
-often it passed one. Three runs of each task in each cell are 120 runs, made in interleaved
-order: every cell runs a task before the next task, and every task runs once before any runs
-again.
+often it passed one. Three runs of each task in each cell are 144 runs, 120 of them the row's,
+made in interleaved order: every cell runs a task before the next task, and every task runs once
+before any runs again.
 
-**What it costs.** 120 runs, each up to 30 turns. With a Claude subscription's token
+Two tasks are held out (`held_out = true`, and no row): the file modified longest ago, and the
+directory left untouched longest, the one whose newest file, its subdirectories' included, is the
+oldest. The briefing was written with the row's ten in view (several of its SQL examples each
+answer one of them with at most a constant changed). No line of it answers the held-out two, and
+none of its SQL examples does with a comparison turned around or a figure from the question put
+in: the first takes `top --files --sort mtime -r`, and the second the newest file under each
+directory (`--sort mtime` in each, or SQL that joins `dirs` to `files`), none of which the
+briefing names (`bench/test_eval.py` checks that, and that duscope answers both). On the tree a
+directory's own modification time is the build's, so its `max_mtime`, which counts that time,
+does not answer the second. The held-out tasks run in every cell, and the summary gives their
+figures apart (`held_out`): no decision and no cell's figures read them.
+
+**What it costs.** 144 runs, each up to 30 turns. With a Claude subscription's token
 (`CLAUDE_CODE_OAUTH_TOKEN`) the runs count against the plan's usage limits, and are billed only past
 them where the plan buys usage on demand; with an API key they are billed per token. Headless Claude
 Code reads its system prompt and tools from the prompt cache on every turn, so most of a run's
 tokens are cache reads. Measured on 2026-11-16 (`results/2026-11-16.json`): about 100,000–160,000
 tokens and 6–9 turns a run on average by cell, which Claude Code prices at $0.07 a run at Sonnet
 5.5's API rates ($2 a million input tokens, $10 output, $0.20 cache reads), $8.71 for the 120 runs.
-`total_cost_usd` in each record is that price, not a bill, and `summary` sums it per cell. A run
-took 14 seconds on average, and the eval 15 minutes at `--jobs 2`; `--jobs N` runs N at once,
+`cost_usd` in each record (Claude Code's `total_cost_usd`) is that price, not a bill, and
+`summary` sums it per cell. A run took 14 seconds on average, and the eval 15 minutes at `--jobs 2`; `--jobs N` runs N at once,
 within the account's rate limits. Ctrl-C stops the eval: the runs not started are cancelled and the running agents ended
 (each runs in a session of its own, which the terminal's Ctrl-C does not reach), and the eval
 exits with status 130. A run cut short is not recorded. `--resume FILE` continues an interrupted
 run: the runs in FILE are kept and not made again, but for those that failed for the
-infrastructure, provided `config.toml`, `tasks.toml`, the Claude Code release, the commit and
-duscope's version are unchanged, so that one file measures one binary.
+infrastructure, provided `config.toml`, `tasks.toml`, the Claude Code release, the commit,
+duscope's version, the binary's SHA-256 and those of the skill's files are unchanged, so that one
+file measures one binary and one skill. A file that records no such hash (one made before they
+were recorded) is not resumed; `summary` reads it and calls its binary and skill unidentified.
+Those runs are kept whatever `--tasks` selects, and the file goes on describing each task it
+holds runs of, so a held-out task's runs stay apart when a resume's `--tasks` leaves it out.
 The eval exits with status 0 when every run is recorded and none failed for the infrastructure,
 1 when some are left for `--resume`, and 2 on a problem with its configuration or setup.
 
@@ -1015,7 +1033,9 @@ The eval exits with status 0 when every run is recorded and none failed for the 
 run and marked `complete` at the end. A second start refuses a result file that exists, so a second
 run on the same UTC day needs `--resume` that file or another `--out`; it also refuses a
 transcripts directory that holds another run's. The file holds the host, the commit, the hashes of
-both files, the Claude Code and duscope versions, the configuration, each task's prompt (`{root}`
+both files, the Claude Code and duscope versions, the SHA-256 of the binary copy every run uses
+and of each file of the skill it writes (`duscope.sha256`, `duscope.skill`: `SKILL.md`,
+`references/sql.md`), the configuration, each task's prompt (`{root}`
 for the tree, as everywhere in the file, and `{work}` for the run's own directory: its scratch
 `HOME` and the folder the tree is in, so the file names no path of the account that ran it), and
 one record per run with its verdict and the reasons, the expected and the given
@@ -1026,7 +1046,8 @@ failed calls and whether a later one worked (`recovered`), permission denials, w
 was loaded, the duscope calls (verbs, the tier they belong to, formats asked for, `--jq`, the
 briefing read with `duscope agent`), and the commands it ran. A field the stream lacks is null,
 never 0 or false, and so is a token total that needs it. The `summary` holds each cell's figures,
-its runs that failed for the infrastructure, each task's completion per cell, and the decisions.
+its runs that failed for the infrastructure, each task's completion per cell, the decisions, and
+the held-out tasks' figures apart (`held_out`).
 Each run's transcript stays in `bench/eval/.runs/<date>/`, which git ignores. The fake agent's
 files are `<date>-fake-right.json` and `<date>-fake-wrong.json`, also ignored.
 
@@ -1037,20 +1058,28 @@ points, and a single rate-limited call can be that run). Within the margin the a
 and the skill is recommended when the mean tokens of a completed run are at least 20% lower;
 otherwise it stays optional and its description is rewritten, as PROPOSAL's Agent workflows says.
 The mean is over completed runs alone, since a timeout's partial count or a failed call's zero is
-not "tokens at equal completion". Arms of unequal size (a run still left for `--resume`) compare
-as completion rates, the margin taken at their mean size. The same rule, json against plain with
-and without the skill pooled, revises D27 when json wins and confirms `plain` otherwise; since an
-agent's own `--json` or `--plain` wins over the cell's format, each cell also counts the runs whose
-duscope calls passed no format (`default_format_runs`, from each run's `duscope.formats`), the runs
-that read the cell's format alone. A run that passes `--jq` to duscope counts as reaching for it,
-and one such run revisits D36. When no run completed anything the decisions are `undecided`.
+not "tokens at equal completion". Beside the mean it decides on, the summary gives what the mean
+rests on: each arm's median and range, the reduction with each task left out in turn, and Claude
+Code's price of a completed run (`cost_usd`, which weighs cache reads as an account pays for them,
+where the token sum counts them like fresh input). Arms of unequal size (a run still left for
+`--resume`) compare as completion rates, the margin taken at their mean size. The same rule
+revises D27 when json wins and confirms `plain` otherwise, read from the runs whose every duscope
+call passed no format (`default_format_runs`, from each run's `duscope.formats`), json cells
+against plain cells, with and without the skill: an agent's own `--json` or `--plain` wins over
+the cell's format, so a run that passed one measured that format. The D27 line gives every run of
+the cells and then the runs it read; when either format has no such run, D27 is undecided. A run
+that passes `--jq` to duscope counts as reaching for it, and one such run revisits D36. When no
+run completed anything the decisions are `undecided`.
 
-The decisions hold for the pinned model, `claude-sonnet-5-5`, which the summary's first line and
-both checklist lines name; when both arms complete 58 of 60 runs or more, the skill line adds that
-the eval measured tokens alone. `run.sh summary FILE` prints the criterion with its margin, the
-table and the checklist's two lines, filled, with a line for `--jq`; the author pastes them into
-plan/SPEC.md's Gate 3 → 4 checklist, records a changed default as a Deviation entry, and commits
-the result file.
+The decisions hold for the pinned model, `claude-sonnet-5-5`, which the summary's first line, the
+two decision lines and the spread's line name; when both arms complete 58 of 60 runs or more, the
+skill line adds that the eval measured tokens alone. `run.sh summary FILE` prints the SHA-256 of
+the file's binary and of its `SKILL.md` (or that the file records none), the criterion with its
+margin, the table, the held-out tasks' table, and the checklist's two lines, filled, with a line
+for `--jq`, one for the skill recommendation's spread and, when the file has held-out tasks, one
+for them. It reads the runs again with the harness it runs, so an older file gets the figures it
+does not hold, and it says so when they differ from the file's own. The author pastes the lines into plan/SPEC.md's Gate 3 → 4 checklist,
+records a changed default as a Deviation entry, and commits the result file.
 
 ## Files
 
@@ -1067,7 +1096,7 @@ the result file.
 | `redraw.py` | the viewer's redraw budget (`redraw`) |
 | `test_redraw.py` | its unit tests, run with `test_bench.py`; `duscope/tests/pty/nav_redraw.rs` runs it whole |
 | `eval/run.sh`, `eval/agent_eval.py` | the agent eval: the command line, a run's setup, the result file and the decisions |
-| `eval/tasks.toml`, `eval/config.toml` | the ten tasks; the model, the agent, the cells and the limits |
+| `eval/tasks.toml`, `eval/config.toml` | the ten tasks and the two held out; the model, the agent, the cells and the limits |
 | `eval/evaltree.py`, `eval/evalchecks.py` | the eval's tree; each task's truth and the checks of a reply |
 | `eval/evaltranscript.py`, `eval/fake_claude.py` | a run's transcript and duscope calls read; the stub agent |
 | `eval/minitoml.py` | the TOML reader for Pythons without `tomllib` |

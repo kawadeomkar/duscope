@@ -214,10 +214,20 @@ def truth_oldest_file(ctx: Context, params: Dict[str, Any]) -> Truth:
     return Truth({"path": path, "bytes": size}, {"runner_up": (runner_up, later)})
 
 
-def truth_largest_recent_file(ctx: Context, params: Dict[str, Any]) -> Truth:
-    cutoff = ctx.now - params["days"] * DAY
-    files = sorted(((size, path) for path, size, mtime, _ in ctx.files() if mtime > cutoff), reverse=True)
-    return Truth({"path": files[0][1], "bytes": files[0][0]}, {"runner_up": files[1]})
+def truth_untouched_dir(ctx: Context, params: Dict[str, Any]) -> Truth:
+    """The directory under the root whose newest file, its subdirectories'
+    files included, is the oldest. A directory's own modification time is
+    not read: on the tree it is the build's."""
+    sizes = ctx.sizes()
+    newest: Dict[str, float] = {}
+    for path, _, mtime, _ in ctx.files():
+        parent = os.path.dirname(path)
+        while parent != ctx.root and under(parent, ctx.root):
+            newest[parent] = max(newest.get(parent, mtime), mtime)
+            parent = os.path.dirname(parent)
+    ranked = sorted((mtime, path) for path, mtime in newest.items())
+    (mtime, path), runner_up = ranked[0], ranked[1]
+    return Truth({"path": path, "bytes": sizes[path]}, {"newest": mtime, "runner_up": runner_up})
 
 
 TRUTHS: Dict[str, Callable[[Context, Dict[str, Any]], Truth]] = {
@@ -232,7 +242,7 @@ TRUTHS: Dict[str, Callable[[Context, Dict[str, Any]], Truth]] = {
     "cleanup": truth_cleanup,
     "most_own_files": truth_most_own_files,
     "oldest_file": truth_oldest_file,
-    "largest_recent_file": truth_largest_recent_file,
+    "untouched_dir": truth_untouched_dir,
 }
 
 # The truths that run duscope on the tree.

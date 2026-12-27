@@ -326,7 +326,10 @@ duscope (which verb answers which question, the handle `clean` checks, the exit 
 the SQL tables), in `.agents/skills/duscope/` and `.claude/skills/duscope/` under the working
 directory or `--dir`. The skill is recommended: in the project's evaluation, 120 runs of ten
 disk-hygiene tasks through Claude Code, agents completed every task with it and without it, and
-used 29.5% fewer tokens with it ([bench/README.md](bench/README.md#the-agent-eval),
+a completed run used 29.5% fewer tokens with it on average: 21.6% at the median, and 20.6% to
+32.3% with any one task left out, since two-fifths of the saving came from one task. At Claude
+Code's prices, which weigh the cache reads that make up most of a run's tokens, a completed run
+cost 5.1% less ([bench/README.md](bench/README.md#the-agent-eval),
 [the results](bench/eval/results/2026-11-16.json)). `duscope agent` prints the same briefing on
 stdout, and run by an agent's client every verb writes JSON.
 
