@@ -448,6 +448,46 @@ fn p5_cli_10_a_descriptor_named_by_two_flags_keeps_its_patterns_in_every_verb() 
     }
 }
 
+/// A descriptor named from its own folder (`--exclude-from stdin` run in
+/// `/dev`) is one too: the saved scan holds no digest of it, and `top`
+/// handed the same file scans afresh and leaves out the same.
+#[test]
+fn p5_cli_10_a_descriptor_named_from_its_own_folder_keeps_its_patterns() {
+    let env = TestEnv::new();
+    let base = fs::canonicalize(env.tmp_dir()).unwrap();
+    let root = tree(&base);
+    let list = base.join("patterns.txt");
+    fs::write(&list, "drop/\n").unwrap();
+    let run = |verb: &str| {
+        let mut cmd = env.cmd();
+        cmd.current_dir("/dev")
+            .stdin(fs::File::open(&list).unwrap())
+            .args([verb, "--exclude-from", "stdin"])
+            .arg(&root)
+            .arg("--json");
+        if verb == "scan" {
+            cmd.arg("--save");
+        }
+        ok(&cmd.output().unwrap())
+    };
+    let saved = run("scan");
+    assert_eq!(saved["scan"]["excluded_count"], 1, "{saved}");
+    let recorded = options(&env, &id(&saved));
+    assert_eq!(
+        recorded["exclude_files"],
+        serde_json::json!(["/dev/stdin"]),
+        "{recorded}"
+    );
+    assert_eq!(
+        recorded["option_file_sha256"]["/dev/stdin"],
+        Value::Null,
+        "{recorded}"
+    );
+    let top = run("top");
+    assert_ne!(id(&top), id(&saved), "a saved scan was taken: {top}");
+    assert_eq!(top["scan"]["excluded_count"], 1, "{top}");
+}
+
 /// A descriptor's patterns hold beside saved scans of other roots taken
 /// with the same flag: a list verb's check of each reads nothing of it, and
 /// the scan it runs reads it whole.

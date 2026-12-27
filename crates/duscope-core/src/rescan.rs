@@ -373,6 +373,12 @@ pub fn names_a_descriptor(path: &Path) -> bool {
         let (Some(folder), Some(name)) = (at.parent(), at.file_name()) else {
             return false;
         };
+        // A name alone lies in the working directory.
+        let folder = if folder.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            folder
+        };
         let Ok(folder) = std::fs::canonicalize(folder) else {
             return false;
         };
