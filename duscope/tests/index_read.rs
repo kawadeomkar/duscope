@@ -256,16 +256,16 @@ fn p2_idx_03_each_selector_and_its_failure() {
         5,
         "index_corrupt",
     );
-    let v3 = env.tmp_dir().join("v3.db");
-    let db = Connection::open(&v3).unwrap();
+    let v4 = env.tmp_dir().join("v4.db");
+    let db = Connection::open(&v4).unwrap();
     db.execute_batch(
         "CREATE TABLE scan_meta (key TEXT PRIMARY KEY, value); \
-         INSERT INTO scan_meta VALUES ('index_version', '3.0');",
+         INSERT INTO scan_meta VALUES ('index_version', '4.0');",
     )
     .unwrap();
     drop(db);
-    let v3 = v3.to_str().unwrap();
-    let out = run(&env, &["top", "--json", "--trust", v3, "--scan", v3]);
+    let v4 = v4.to_str().unwrap();
+    let out = run(&env, &["top", "--json", "--trust", v4, "--scan", v4]);
     assert_eq!(out.status.code(), Some(5));
     let error = &envelope(&out)["error"];
     assert_eq!(error["code"], "index_version_mismatch");
@@ -828,7 +828,7 @@ fn p2_idx_03_scans_lists_and_checks_the_saved_scans() {
     );
     let row = &listed["entries"][0];
     assert_eq!(row["root"], home);
-    assert_eq!(row["index_version"], "2.2");
+    assert_eq!(row["index_version"], "3.0");
     assert_eq!(
         row["allocated_bytes"],
         second["scan"]["total_allocated_bytes"]
@@ -1147,4 +1147,177 @@ fn p2_qry_01_macos_an_apfs_image_folds_case_and_nfc() {
     fs::create_dir_all(&stored).unwrap();
     fs::write(stored.join("Menu.txt"), vec![1u8; 9000]).unwrap();
     saved_scan_answers(&env, &mount, &mount.join("CAF\u{c9}"));
+}
+
+/// Copies of the index fixtures of an older major, `v2.0.db` and `v2.1.db`
+/// (as releases before index 3.0 saved theirs), and a saved scan marked
+/// 4.0 (as a later duscope would save one), put in the test's index
+/// directory beside its own scans, under their ids: the paths of the two
+/// older and of the newer.
+fn other_majors(env: &TestEnv, newest: &str) -> ([PathBuf; 2], PathBuf) {
+    let scans = env.index_dir().join("scans");
+    fs::create_dir_all(&scans).unwrap();
+    let fixtures =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/duscope-core/tests/fixtures/index");
+    let older = [("v2.0.db", "f17ed0000200"), ("v2.1.db", "f17ed0000210")].map(|(name, id)| {
+        let file = scans.join(format!("{id}.db"));
+        fs::copy(fixtures.join(name), &file).unwrap();
+        fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        file
+    });
+    let newer = scans.join("f17ed0000400.db");
+    fs::copy(scans.join(format!("{newest}.db")), &newer).unwrap();
+    Connection::open(&newer)
+        .unwrap()
+        .execute(
+            "UPDATE scan_meta SET value = '4.0' WHERE key = 'index_version'",
+            [],
+        )
+        .unwrap();
+    (older, newer)
+}
+
+/// `scans` counts the saved scans of an older index version, which it
+/// cannot read, with the hint to scan again, and `scans --prune` removes
+/// them whatever their age; a saved scan of a newer major stays, as does
+/// the scan this duscope saved.
+#[test]
+fn p5_walk_14_scans_counts_older_scans_and_prune_removes_them() {
+    let env = TestEnv::new();
+    let home = home(&env);
+    let saving = ok(&run(
+        &env,
+        &["scan", home.to_str().unwrap(), "--save", "--json"],
+    ));
+    let id = saving["scan"]["id"].as_str().unwrap().to_owned();
+    let (older, newer) = other_majors(&env, &id);
+    let listed = run(&env, &["scans", "--json"]);
+    let envelope = ok(&listed);
+    let ids: Vec<&str> = envelope["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [id.as_str()]);
+    let stderr = String::from_utf8_lossy(&listed.stderr);
+    let dir = env.index_dir().display().to_string();
+    assert!(
+        stderr.contains(&format!(
+            "2 saved scans in {dir} are of an older index version, which this duscope cannot \
+             read: run duscope scan --save on a tree to scan it again, and duscope scans \
+             --prune removes them"
+        )),
+        "{stderr}"
+    );
+    let table = run(&env, &["scans", "--format", "table"]);
+    let shown = String::from_utf8_lossy(&table.stdout);
+    assert!(
+        shown.contains("1 saved scans · ")
+            && shown.contains(" · 2 of an older index version not read"),
+        "{shown}"
+    );
+    let pruned = ok(&run(&env, &["scans", "--prune", "--json"]));
+    let mut removed: Vec<(&str, &str, &str)> = pruned["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["path"].as_str().unwrap(),
+                e["kind"].as_str().unwrap(),
+                e["id"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    removed.sort_unstable();
+    let older: Vec<String> = older
+        .iter()
+        .map(|p| p.to_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        removed,
+        [
+            (older[0].as_str(), "index", "f17ed0000200"),
+            (older[1].as_str(), "index", "f17ed0000210")
+        ]
+    );
+    // `saved` lists the names sorted, and the new scan's id is random, so it
+    // may sort on either side of the kept one.
+    let mut kept = vec![format!("{id}.db"), "f17ed0000400.db".to_owned()];
+    kept.sort();
+    assert_eq!(saved(&env), kept);
+    assert!(newer.exists());
+    let again = run(&env, &["scans", "--json"]);
+    ok(&again);
+    let stderr = String::from_utf8_lossy(&again.stderr);
+    assert!(!stderr.contains("older index version"), "{stderr}");
+    assert!(
+        stderr.contains("is version 4.0, which this duscope cannot read"),
+        "{stderr}"
+    );
+}
+
+/// A lookup of the latest scan passes over the saved scans of an older
+/// index version, and where it then finds none, `--no-scan`'s refusal,
+/// `rescan`'s and `scans --check latest`'s say how many it skipped:
+/// `scan_not_found`, exit 3, as before. A scan of a newer major is not
+/// counted, and with none of an older one the message is as it was.
+#[test]
+fn p5_walk_14_a_lookup_that_skipped_older_scans_says_so() {
+    let env = TestEnv::new();
+    let home = home(&env);
+    let path = home.to_str().unwrap();
+    let saving = ok(&run(&env, &["scan", path, "--save", "--json"]));
+    let id = saving["scan"]["id"].as_str().unwrap().to_owned();
+    let (older, _) = other_majors(&env, &id);
+    fs::remove_file(env.index_dir().join("scans").join(format!("{id}.db"))).unwrap();
+    let refused = |args: &[&str], cwd: Option<&Path>| -> String {
+        let mut cmd = env.cmd();
+        if let Some(cwd) = cwd {
+            cmd.current_dir(cwd);
+        }
+        let out = cmd.args(args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let envelope = envelope(&out);
+        assert_eq!(envelope["error"]["code"], "scan_not_found", "{envelope}");
+        envelope["error"]["message"].as_str().unwrap().to_owned()
+    };
+    let two =
+        " (2 saved scans of an older index version were skipped: this duscope cannot read them)";
+    // `--no-scan`'s message as it says what was not found, then the count.
+    for verb in ["summary", "top"] {
+        let message = refused(&[verb, path, "--no-scan", "--json"], None);
+        assert!(
+            message.starts_with(&format!("no saved scan holds {path}"))
+                && message.ends_with(&format!(", and --no-scan forbids scanning it{two}")),
+            "{verb}: {message}"
+        );
+    }
+    assert_eq!(
+        refused(&["rescan", path, "--json"], None),
+        format!("no saved scan holds {path}{two}")
+    );
+    assert_eq!(
+        refused(&["scans", "--check", "latest", "--json"], Some(&home)),
+        format!("no saved scan holds {path}{two}")
+    );
+    fs::remove_file(&older[0]).unwrap();
+    assert_eq!(
+        refused(&["rescan", path, "--json"], None),
+        format!(
+            "no saved scan holds {path} (1 saved scan of an older index version was skipped: \
+             this duscope cannot read it)"
+        )
+    );
+    fs::remove_file(&older[1]).unwrap();
+    assert_eq!(
+        refused(&["rescan", path, "--json"], None),
+        format!("no saved scan holds {path}")
+    );
 }

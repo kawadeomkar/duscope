@@ -370,3 +370,90 @@ fn p1_core_01_arena_bytes_per_entry_on_the_bench_trees() {
         assert!(tenths <= budget * 10, "{tree}: {shown} bytes per entry");
     }
 }
+
+#[test]
+fn p5_walk_14_one_containers_volumes_keep_its_first_reading() {
+    use std::path::Path;
+
+    use duscope_walk::{MemProvider, Provider as _};
+
+    use crate::query::{VolumeUse, unaccounted};
+
+    // Four volumes as a walk of / reads them, each at its own moment: the
+    // root's at the start, then its Data volume, in the same APFS
+    // container, after 10 bytes were written to it; a volume of another
+    // container of the same size and free space, and a volume of no
+    // container.
+    let tree = MemProvider::new("/");
+    let volume = |at: &str, space: Option<&str>, free: u64| {
+        let mut v = tree.volume(Path::new("/")).unwrap();
+        v.mount_point = PathBuf::from(at);
+        v.fs_type = "apfs".to_owned();
+        (v.total_bytes, v.free_bytes, v.used_bytes) = (200, free, Some(200 - free));
+        v.space = space.map(str::to_owned);
+        v
+    };
+    let read = [
+        volume("/", Some("disk3"), 100),
+        volume("/System/Volumes/Data", Some("disk3"), 90),
+        volume("/Volumes/Other", Some("disk5"), 90),
+        volume("/Volumes/Plain", None, 90),
+    ];
+    let mut arena = Arena::new(Attrs::Basic);
+    for v in &read {
+        arena.push(ScanEvent::Volume(v.clone())).unwrap();
+    }
+    let kept: Vec<(u64, u64, Option<u64>)> = arena
+        .volumes()
+        .iter()
+        .map(|v| (v.total_bytes, v.free_bytes, v.used_bytes))
+        .collect();
+    // The Data volume reports its container as the root's read found it;
+    // the others as they were read.
+    assert_eq!(
+        kept,
+        [
+            (200, 100, Some(100)),
+            (200, 100, Some(100)),
+            (200, 90, Some(110)),
+            (200, 90, Some(110)),
+        ]
+    );
+    // So the bytes found on both are found on the root's volume: 100 used,
+    // 20 found on /, 70 on its Data volume. The other container's 30 are
+    // not on it.
+    let found = [20, 70, 30, 0];
+    let uses: Vec<VolumeUse<'_>> = arena
+        .volumes()
+        .iter()
+        .zip(found)
+        .map(|(v, found)| VolumeUse {
+            mount_point: &v.mount_point,
+            fs_type: &v.fs_type,
+            total: Some(v.total_bytes),
+            free: Some(v.free_bytes),
+            used: v.used_bytes,
+            entered: true,
+            options: &v.options,
+            found,
+        })
+        .collect();
+    assert_eq!(unaccounted(Path::new("/"), &uses), Some(10));
+    // Read as the walk read them, the Data volume's 70 would be none of the
+    // root's: 80 not found where 10 are.
+    let raw: Vec<VolumeUse<'_>> = read
+        .iter()
+        .zip(found)
+        .map(|(v, found)| VolumeUse {
+            mount_point: &v.mount_point,
+            fs_type: &v.fs_type,
+            total: Some(v.total_bytes),
+            free: Some(v.free_bytes),
+            used: v.used_bytes,
+            entered: true,
+            options: &v.options,
+            found,
+        })
+        .collect();
+    assert_eq!(unaccounted(Path::new("/"), &raw), Some(80));
+}

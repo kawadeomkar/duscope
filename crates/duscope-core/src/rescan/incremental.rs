@@ -1297,6 +1297,7 @@ struct SavedVolume {
     mark: Option<FsEventsMark>,
     total_bytes: Option<u64>,
     free_bytes: Option<u64>,
+    used_bytes: Option<u64>,
     options: Vec<String>,
 }
 
@@ -1497,7 +1498,7 @@ fn load_volumes(db: &Connection, mut kept: Kept) -> rusqlite::Result<Vec<SavedVo
     let mut stmt = db.prepare(
         "SELECT dev, mnt_id, mount_point, fs_type, read_only, entered, reason, case_sensitive, \
          normalization, fsevents_uuid, fsevents_event_id, os_build, total_bytes, free_bytes, \
-         options FROM scan_volumes ORDER BY rowid",
+         options, used_bytes FROM scan_volumes ORDER BY rowid",
     )?;
     let rows = stmt.query_map([], |row| {
         let uuid: Option<String> = row.get(9)?;
@@ -1540,6 +1541,7 @@ fn load_volumes(db: &Connection, mut kept: Kept) -> rusqlite::Result<Vec<SavedVo
             mark,
             total_bytes: row.get::<_, Option<i64>>(12)?.map(unsigned),
             free_bytes: row.get::<_, Option<i64>>(13)?.map(unsigned),
+            used_bytes: row.get::<_, Option<i64>>(15)?.map(unsigned),
             options: options
                 .filter(|o| !o.is_empty())
                 .map(|o| o.split(',').map(str::to_owned).collect())
@@ -2413,6 +2415,8 @@ impl<'a, 's> Grafting<'a, 's> {
             options: saved.options.clone(),
             total_bytes: saved.total_bytes.unwrap_or(0),
             free_bytes: saved.free_bytes.unwrap_or(0),
+            used_bytes: saved.used_bytes,
+            space: None,
             reason: None,
             fsevents: None,
         });

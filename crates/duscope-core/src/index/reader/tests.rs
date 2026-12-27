@@ -231,16 +231,16 @@ fn p2_idx_03_a_subtree_reads_as_a_scan_of_that_directory() {
 fn p2_idx_03_another_major_version_is_refused() {
     let env = TestEnv::new();
     let dir = env.tmp_dir();
-    let file = &dir.join("v3.db");
+    let file = &dir.join("v4.db");
     let db = Connection::open(file).unwrap();
     db.execute_batch(
         "CREATE TABLE scan_meta (key TEXT PRIMARY KEY, value); \
-         INSERT INTO scan_meta VALUES ('index_version', '3.0');",
+         INSERT INTO scan_meta VALUES ('index_version', '4.0');",
     )
     .unwrap();
     drop(db);
     match Index::open(file) {
-        Err(CoreError::IndexVersion { found, .. }) => assert_eq!(found, "3.0"),
+        Err(CoreError::IndexVersion { found, .. }) => assert_eq!(found, "4.0"),
         other => panic!("{other:?}"),
     }
 }
@@ -4739,5 +4739,98 @@ fn p5_core_18_names_and_the_root_name_the_entries_their_rows_describe() {
         assert_eq!(index.meta().root, read.as_bytes(), "{case}");
         assert_eq!(index.root_path(), Path::new(read), "{case}");
         assert_eq!(index.failure(), None, "{case}");
+    }
+}
+
+/// `scan_volumes.used_bytes` keeps what each volume's filesystem counts as
+/// used, and a file without the column is refused, as one without any other
+/// column of the writer's is.
+#[test]
+fn p5_walk_14_a_volumes_used_bytes_are_kept() {
+    let env = TestEnv::new();
+    let dir = env.tmp_dir();
+    let mut tree = MemProvider::new("/t");
+    tree.file("a/x", 10).file("b/y", 20);
+    let mut arena = Arena::new(Attrs::Basic);
+    walk_with(&tree, tree.root_path(), &WalkOptions::default(), |e| {
+        let e = match e {
+            ScanEvent::Volume(mut v) => {
+                v.used_bytes = Some(3 << 30);
+                ScanEvent::Volume(v)
+            }
+            e => e,
+        };
+        arena.push(e).unwrap();
+    })
+    .unwrap();
+    let rollup = roll_up(&mut arena);
+    let id = ScanId::parse("abcdef012345").unwrap();
+    IndexWriter::write(
+        &arena,
+        &rollup,
+        &meta(id.clone(), tree.root_path(), 1),
+        &dir,
+    )
+    .unwrap();
+    let file = index_path(&dir, &id);
+    let index = Index::open(&file).unwrap();
+    let volumes = index.volumes();
+    assert_eq!(
+        volumes.iter().map(|v| v.used_bytes).collect::<Vec<_>>(),
+        [Some(3 << 30)]
+    );
+    assert_eq!(volumes[0].total_bytes, Some(1 << 40));
+    let missing = hostile(
+        &dir,
+        "no-used",
+        "ALTER TABLE scan_volumes DROP COLUMN used_bytes;",
+    );
+    assert_eq!(refused(&missing), "scan_volumes has no column used_bytes");
+}
+
+/// A file of index 2 is another major: the files releases wrote, 2.0 and
+/// 2.1, and a 2.2 file a build of `main` before 3.0 wrote, each refused
+/// before a table of it is read, whose `unaccounted_bytes` counted the
+/// blocks held back for root as used on Linux: an older major
+/// ([`crate::index::older_major`]).
+#[test]
+fn p5_walk_14_an_index_of_major_2_is_refused() {
+    let env = TestEnv::new();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/index");
+    let mut files = vec![
+        ("2.0", fixtures.join("v2.0.db")),
+        ("2.1", fixtures.join("v2.1.db")),
+    ];
+    let marked = hostile(
+        &env.tmp_dir(),
+        "marked",
+        "UPDATE scan_meta SET value = '2.2' WHERE key = 'index_version';",
+    );
+    files.push(("2.2", marked));
+    for (version, file) in files {
+        match Index::open(&file) {
+            Err(CoreError::IndexVersion { found, .. }) => {
+                assert_eq!(found, version);
+                assert!(crate::index::older_major(&found), "{found}");
+            }
+            other => panic!("{version}: {other:?}"),
+        }
+    }
+    // What `scans` counts and `scans --prune` removes: an older major
+    // alone, not this one, a newer one, or a version that is not
+    // `major.minor`.
+    for (version, older) in [
+        ("1.0", true),
+        ("2.9", true),
+        ("3.0", false),
+        ("3.7", false),
+        ("4.0", false),
+        ("10.2", false),
+        ("2", false),
+        ("2.x", false),
+        ("two", false),
+        ("", false),
+    ] {
+        assert_eq!(crate::index::older_major(version), older, "{version:?}");
     }
 }

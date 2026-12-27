@@ -389,6 +389,10 @@ pub struct VolumeEntry {
     pub total_bytes: u64,
     /// Bytes an unprivileged user can still write.
     pub free_bytes: u64,
+    /// The bytes its filesystem counts as used, the blocks held back for
+    /// root counted free; `None` where the scan did not record it.
+    #[serde(skip)]
+    pub used_bytes: Option<u64>,
     /// Its device, which places the scan's directories on it.
     #[serde(skip)]
     pub dev: u64,
@@ -1123,7 +1127,9 @@ pub struct Summary {
     /// `du -s` of the directory alone counts it.
     pub du_compatible_bytes: u64,
     /// Where the path is a mount point, what the volume uses that the scan
-    /// did not find (its total less its free space, less its bytes found);
+    /// did not find: the bytes its filesystem counts as used (the blocks
+    /// held back for root counted free; on macOS, its APFS container's),
+    /// less the bytes found on it and on the volumes that share its space;
     /// null elsewhere.
     pub unaccounted_bytes: Option<u64>,
     /// The logical size of the dataless files (iCloud and other

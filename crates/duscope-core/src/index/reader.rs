@@ -97,12 +97,7 @@ use crate::CoreError;
 use crate::query::{Dataless, Node, TreeView, abs_path};
 
 /// The major version of the index this build reads.
-const MAJOR: u32 = 2;
-
-/// The first minor of [`MAJOR`] that records that a directory the excludes
-/// kept the scan out of counts nothing in its totals: 2.2. A 2.0 or 2.1
-/// file does not say which it holds.
-const EXCLUDED_COUNT_NOTHING: u32 = 2;
+const MAJOR: u32 = 3;
 
 /// The longest statement the connection parses, the schema's included: an
 /// index's longest, `dirs`' `CREATE TABLE`, is under 1 KiB, and the
@@ -389,6 +384,9 @@ pub struct IndexVolume {
     pub total_bytes: Option<u64>,
     /// The bytes free on it, where recorded.
     pub free_bytes: Option<u64>,
+    /// The bytes its filesystem counts as used, the blocks held back for
+    /// root counted free, where recorded.
+    pub used_bytes: Option<u64>,
     /// Its mount options.
     pub options: Vec<String>,
 }
@@ -705,14 +703,6 @@ impl Index {
         &self.version
     }
 
-    /// Whether the file records that a directory the excludes kept the scan
-    /// out of counts nothing in its totals, its own and every total above
-    /// it: `index_version` 2.2 or later. A 2.0 or 2.1 file does not say:
-    /// a release that writes one counts its own size there.
-    pub(crate) fn excluded_count_nothing(&self) -> bool {
-        minor(&self.version).is_some_and(|minor| minor >= EXCLUDED_COUNT_NOTHING)
-    }
-
     /// The attributes the scan collected.
     pub fn attrs(&self) -> Attrs {
         self.attrs
@@ -740,7 +730,7 @@ impl Index {
             let mut kept = self.kept("scan_volumes");
             let mut stmt = self.db.prepare(
                 "SELECT mount_point, fs_type, read_only, entered, reason, total_bytes, \
-                 free_bytes, options, dev FROM scan_volumes ORDER BY rowid",
+                 free_bytes, options, dev, used_bytes FROM scan_volumes ORDER BY rowid",
             )?;
             let rows = stmt.query_map([], |row| {
                 let mount_point: Vec<u8> = row.get(0)?;
@@ -762,6 +752,7 @@ impl Index {
                     reason,
                     total_bytes: row.get::<_, Option<i64>>(5)?.map(unsigned),
                     free_bytes: row.get::<_, Option<i64>>(6)?.map(unsigned),
+                    used_bytes: row.get::<_, Option<i64>>(9)?.map(unsigned),
                     options: options
                         .filter(|o| !o.is_empty())
                         .map(|o| o.split(',').map(str::to_owned).collect())
@@ -3919,16 +3910,19 @@ fn is_version(text: &str) -> bool {
             .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Whether `version`, a file's `index_version`, is of an older major than
+/// the one this build reads: a file an earlier release wrote, which no
+/// lookup reads and `scans --prune` removes. A newer major, or a version
+/// that is not `major.minor`, is not older.
+pub fn older_major(version: &str) -> bool {
+    major(version).is_some_and(|major| major < MAJOR)
+}
+
 /// The major of a `major.minor` version.
 fn major(version: &str) -> Option<u32> {
     let (major, minor) = version.split_once('.')?;
     minor.parse::<u32>().ok()?;
     major.parse().ok()
-}
-
-/// The minor of a `major.minor` version.
-fn minor(version: &str) -> Option<u32> {
-    version.split_once('.')?.1.parse().ok()
 }
 
 /// An unsigned value from the index's signed integer with the same bits.

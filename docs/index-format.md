@@ -6,8 +6,8 @@ directory, mode 0600. The index directory is the one `--index-dir`,
 `$XDG_CACHE_HOME/duscope` (an absolute `XDG_CACHE_HOME`), else
 `~/Library/Caches/duscope` on macOS and `~/.cache/duscope` on Linux. duscope writes the file once,
 after the scan, and never changes it: a rescan writes a new file. This page
-describes `index_version` 2.2, whose DDL is
-[schemas/index/v2.sql](../schemas/index/v2.sql).
+describes `index_version` 3.0, whose DDL is
+[schemas/index/v3.sql](../schemas/index/v3.sql).
 
 ## Reading the file
 
@@ -142,9 +142,10 @@ disks.
 | `fsevents_uuid` | TEXT | yes | macOS: the UUID of the volume's FSEvents database, upper-case and hyphenated, for incremental rescans; NULL on Linux, for a volume the scan did not enter, and where macOS keeps no history of the volume (logging turned off with `.fseventsd/no_log`, a disk image attached with `-nobrowse`) |
 | `fsevents_event_id` | INTEGER | yes | macOS: the system's latest FSEvents event id, read before the scan read anything, so every later change has a larger id; NULL where `fsevents_uuid` is |
 | `os_build` | TEXT | yes | macOS: the build of the system the event id was read under (`kern.osversion`), since an upgrade can discard the history; NULL where `fsevents_uuid` is |
-| `total_bytes` | INTEGER | yes | the volume's size when the scan met it |
-| `free_bytes` | INTEGER | yes | the bytes free on it for an unprivileged user |
+| `total_bytes` | INTEGER | yes | the volume's size when the scan met it; on macOS, the size of its APFS container, which each volume of the container reports, as the scan read it when it first met one of them |
+| `free_bytes` | INTEGER | yes | the bytes free on it for an unprivileged user, read as `total_bytes` is |
 | `options` | TEXT | yes | its mount options, comma-separated (`rw,noatime`), which tell whether access times are kept |
+| `used_bytes` | INTEGER | yes | the bytes its filesystem counts as used, read as `total_bytes` is: its blocks less all its free blocks (`f_blocks − f_bfree`, `df`'s used column), so that the blocks held back for root (ext4's 5 % by default) count free, where `free_bytes` leaves them out; on macOS, for an APFS volume, its container's, the container's size less its free space; NULL where the scan read no sizes for it |
 
 ### `dirs`
 
@@ -359,7 +360,7 @@ stays 0; bits 7 to 11, 13 and 14 are set on directories only, and bit 12 on file
 
 | Key | Value | Meaning |
 | --- | --- | --- |
-| `index_version` | TEXT | this file's version, `major.minor`: `2.2` (`2.1` from v0.3.0, `2.0` before it) |
+| `index_version` | TEXT | this file's version, `major.minor`: `3.0` (`2.1` from v0.3.0, `2.0` before it) |
 | `scan_id` | TEXT | the scan's id: the first 12 lowercase hex digits of SHA-256(root ‖ `started_at` ‖ 8 random bytes), and the file's name |
 | `root` | BLOB | the scanned root, symbolic links resolved |
 | `root_as_given` | BLOB | the root as it was typed |
@@ -373,7 +374,7 @@ stays 0; bits 7 to 11, 13 and 14 are set on directories only, and bit 12 on file
 | `size_kind` | TEXT | the size output shows by default, `allocated` or `apparent`; both are stored |
 | `volume_total` | INTEGER | the size of the root's volume |
 | `volume_free` | INTEGER | the bytes free on it for an unprivileged user |
-| `unaccounted_bytes` | INTEGER | for a root that is a mount point, the volume's used bytes the scan did not find; NULL for any other root |
+| `unaccounted_bytes` | INTEGER | for a root that is a mount point, the volume's used bytes (its `used_bytes`) the scan did not find on it and on the volumes it shares them with (on macOS, the other volumes of its APFS container); NULL for any other root |
 | `error_count` | INTEGER | directories and entries the scan could not read |
 | `vanished_count` | INTEGER | entries that disappeared during the scan |
 | `excluded_count` | INTEGER | files left out and directories not entered because an exclude or cache rule matched them, or `--skip-containers` left them out |
@@ -404,12 +405,12 @@ through masks of the bits it knows. A minor version only adds plain nullable
 columns (without a default, not generated, in no key), tables, keys or flag
 bits, and each addition takes one; adding or dropping a
 secondary index changes no version. A change to what an existing column means
-is a new major version, but for 2.2's: it changed what an excluded
-directory's totals count, which duscope prices alike either way, and its
-minor tells the two apart ([2.2](#22)). A reader refuses a file of any other
-major, older or newer, and an `index_version` that is not `major.minor`,
-before it reads the other tables: `index_version_mismatch`, exit 5, with a
-hint to scan again.
+is a new major version (2.2, which only builds of `main` wrote, changed
+what an excluded directory's totals count as a minor; [2.2](#22)). A reader
+refuses a file of any other major, older or newer, and an `index_version`
+that is not `major.minor`, before it reads the other tables:
+`index_version_mismatch`, exit 5, with a hint to scan again. `scans` counts
+the files of an older major it finds, and `scans --prune` removes them.
 
 A reader relies on no secondary index. duscope names `files_allocated`
 (`INDEXED BY`, for `top --files`, `stale` and `by-type`'s examples) only when
@@ -554,18 +555,11 @@ duscope opens every index file the same way, trusted or not ([SECURITY.md](../SE
   from the scan to that directory's rows, and those rows to the same rules.
   A directory the excludes kept the
   scan out of counts nothing in those totals ([Excluded
-  directories](#accounting)): in a file of `index_version` 2.2 or later,
-  which records it, one that counts its own size is refused, from the
-  first such row. A 2.0 or 2.1 file does not say which it holds (a release
-  that writes one counts its own size, and builds of `main` before 2.2 may
-  have counted nothing), so each check holds the rows it reads of such a
-  file to one of the two throughout: the first such directory whose totals
-  differ under the two settles which, by what it stores, and one that
-  counts the other way is refused. Either prices a plan alike. The rule is
-  the one the file's `index_version` names, a row like any other: a 2.2
-  file whose excluded directory was edited to count its own size is
-  refused, but one whose `index_version` was edited to 2.1 as well is held
-  as a 2.1 file, and prices a plan alike.
+  directories](#accounting)), as every file duscope opens records
+  (`index_version` 2.2 and later): one that counts its own size is
+  refused, from the first such row. A 2.0 or 2.1 file, which may count it
+  either way, is of another major and refused before a row of it is read
+  ([Compatibility](#compatibility)), its `index_version` edited or not.
 
 A scan whose `started_at` or `finished_at` lies more than an hour after now
 is never taken as the latest scan of a path, and `scans --prune` removes it.
@@ -573,6 +567,32 @@ is never taken as the latest scan of a path, and `scans --prune` removes it.
 A program that writes index files for duscope to read keeps within these.
 
 ## Changelog
+
+### 3.0
+
+What `unaccounted_bytes` stores changed on Linux, so the major changed: it
+is the volume's used bytes the scan did not find, as the key says, where
+2.x counted the volume's size less its free space as used, and so the
+blocks a filesystem holds back for root (5 % of an ext4 volume by
+default) among the bytes not found. A 2.x file's figure on a fresh 1 GiB
+ext4 volume is 67 MiB where a 3.0 file's is one block.
+
+`scan_volumes` has a column more, `used_bytes`, the figure that one comes
+from: what each volume's filesystem counts as used, its blocks held back
+for root counted free. On macOS a 3.0 file gives the volumes of one APFS
+container the container's size, free space and used bytes as the scan
+first read them; in a 2.x file each was read when the scan met it, and
+where they differ `unaccounted_bytes` counts the bytes found on the later
+ones (the Data volume of a scan of `/`) as not found.
+
+A reader of 2.x (v0.4.1 and the releases before it) refuses a 3.0 file,
+and duscope refuses a 2.x file named by `--scan`, each with the hint to
+scan again (`index_version_mismatch`, exit 5): the releases before 3.0
+cannot read what this one saves, and the scans they saved are scanned
+again. `latest` passes over a 2.x file; `scans` counts them, and `scans
+--prune` removes them. Builds of `main` before 3.0 wrote `used_bytes` and
+the new figure in files marked 2.2, which duscope refuses with the rest of
+2.x.
 
 ### 2.2
 

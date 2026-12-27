@@ -476,7 +476,7 @@ impl Arena {
                 }
             }
             ScanEvent::Vanished { .. } => self.vanished += 1,
-            ScanEvent::Volume(volume) => self.volumes.push(volume),
+            ScanEvent::Volume(volume) => self.push_volume(volume),
             ScanEvent::Error(error) => self.errors.push(error),
             ScanEvent::Skipped {
                 dir,
@@ -496,6 +496,40 @@ impl Arena {
             }
         }
         Ok(())
+    }
+
+    /// Keeps `volume`, with the sizes of its space as the scan first read
+    /// them where it shares one with a volume already kept
+    /// ([`VolumeInfo::space`]: the volumes of one APFS container report its
+    /// size and free space, each read when the walk met it): the space's
+    /// figures are read once, by the first of its volumes met, the root's at
+    /// the start of the scan, so that its volumes report them alike however
+    /// the space changed while the walk went on.
+    fn push_volume(&mut self, mut volume: VolumeInfo) {
+        let first = volume.space.as_ref().and_then(|space| {
+            self.volumes
+                .iter()
+                .find(|v| v.space.as_ref() == Some(space) && v.total_bytes > 0)
+        });
+        if let Some(first) = first {
+            log::debug!(
+                "{} shares {} with {}: keeps its reading of size {}, free {}, used {:?} \
+                 (read now: size {}, free {}, used {:?})",
+                volume.mount_point.display(),
+                volume.space.as_deref().unwrap_or_default(),
+                first.mount_point.display(),
+                first.total_bytes,
+                first.free_bytes,
+                first.used_bytes,
+                volume.total_bytes,
+                volume.free_bytes,
+                volume.used_bytes,
+            );
+            volume.total_bytes = first.total_bytes;
+            volume.free_bytes = first.free_bytes;
+            volume.used_bytes = first.used_bytes;
+        }
+        self.volumes.push(volume);
     }
 
     fn push_entry(&mut self, entry: &Entry) -> Result<(), CoreError> {

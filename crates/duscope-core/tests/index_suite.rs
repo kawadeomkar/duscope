@@ -294,30 +294,23 @@ fn p2_idx_06_a_file_holding_the_two_dropped_indexes_answers_alike() {
     assert!(with_eight.failure().is_none(), "{:?}", with_eight.failure());
 }
 
+/// A save is the current version, 3.0, the first minor of its major; the
+/// same file marked 2.0 is of another major, and refused.
 #[test]
-fn p2_idx_01_a_save_is_the_current_minor_and_reads_as_its_2_0_copy() {
+fn p2_idx_01_a_save_is_the_current_minor_and_its_2_0_copy_another_major() {
     let env = TestEnv::new();
     let file = write(&env.tmp_dir(), 1_700_000_000_000_000_000);
     let current = Index::open(&file).unwrap();
-    assert_eq!(current.version(), "2.2");
-    // An earlier minor of the same file: what 2.1 added reads alike, since
-    // a reader reads flags through the masks of the bits it knows.
+    assert_eq!(current.version(), "3.0");
     let earlier = changed(
         &file,
         "earlier.db",
         "UPDATE scan_meta SET value = '2.0' WHERE key = 'index_version';",
     );
-    let earlier = Index::open(&earlier).unwrap();
-    assert_eq!(earlier.version(), "2.0");
-    let top = |index: &Index| {
-        query::top(index, &TopQuery::default())
-            .entries
-            .iter()
-            .map(|row| (row.path.clone(), row.allocated_bytes))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(top(&earlier), top(&current));
-    assert!(earlier.failure().is_none(), "{:?}", earlier.failure());
+    match Index::open(&earlier) {
+        Err(CoreError::IndexVersion { found, .. }) => assert_eq!(found, "2.0"),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
@@ -331,18 +324,18 @@ fn p2_test_01_a_newer_minor_opens_and_another_major_is_refused() {
     let newer = changed(
         &file,
         "newer.db",
-        "UPDATE scan_meta SET value = '2.9' WHERE key = 'index_version'; \
+        "UPDATE scan_meta SET value = '3.9' WHERE key = 'index_version'; \
          INSERT INTO scan_meta VALUES ('later_key', 'x'); \
          ALTER TABLE dirs ADD COLUMN later_column INTEGER; \
          CREATE TABLE later_table (x);",
     );
     let index = Index::open(&newer).unwrap();
-    assert_eq!(index.version(), "2.9");
+    assert_eq!(index.version(), "3.9");
     assert_eq!(top(&index), current);
     assert_eq!(index.rows("later_table").unwrap(), Some(0));
     assert!(index.failure().is_none());
     // Another major, or no major at all.
-    for version in ["1.0", "3.0", "10.2", "2", "two"] {
+    for version in ["1.0", "2.2", "4.0", "10.2", "3", "three"] {
         let other = changed(
             &file,
             &format!("v{version}.db"),

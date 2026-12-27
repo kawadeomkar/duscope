@@ -166,10 +166,10 @@ fn p2_idx_01_index_version_is_present() {
 
 #[test]
 fn p2_idx_01_the_crate_carries_the_published_ddl() {
-    let published = fs::read_to_string(workspace().join("schemas/index/v2.sql")).unwrap();
+    let published = fs::read_to_string(workspace().join("schemas/index/v3.sql")).unwrap();
     assert!(
         published == SCHEMA,
-        "crates/duscope-core/src/index/schema.sql differs from schemas/index/v2.sql; copy the \
+        "crates/duscope-core/src/index/schema.sql differs from schemas/index/v3.sql; copy the \
          published file over it"
     );
 }

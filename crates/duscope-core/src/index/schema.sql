@@ -1,4 +1,4 @@
--- duscope index schema, index_version 2.2: the DDL of the SQLite file each scan writes.
+-- duscope index schema, index_version 3.0: the DDL of the SQLite file each scan writes.
 --
 -- docs/index-format.md describes every column. A new nullable column is a minor
 -- version, which older readers open and ignore; a change of meaning is a major one,
@@ -33,7 +33,8 @@ CREATE TABLE scan_volumes (
     os_build          TEXT,
     total_bytes       INTEGER,
     free_bytes        INTEGER,
-    options           TEXT
+    options           TEXT,
+    used_bytes        INTEGER
 );
 
 -- Directories, with their own sizes and their subtree totals.
@@ -128,7 +129,7 @@ CREATE TABLE type_stats (
     apparent  INTEGER NOT NULL
 );
 
-INSERT INTO scan_meta (key, value) VALUES ('index_version', '2.2');
+INSERT INTO scan_meta (key, value) VALUES ('index_version', '3.0');
 
 -- Indexes, created after the bulk insert.
 CREATE INDEX dirs_parent_name ON dirs (parent_id, name);

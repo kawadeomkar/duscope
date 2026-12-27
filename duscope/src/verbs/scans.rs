@@ -6,8 +6,11 @@
 //!
 //! `--prune` keeps the five newest scans of each root and every scan under
 //! seven days old, a temporary file (`<id>.db.tmp-<pid>`) while its writer
-//! runs and for 24 hours, and a spill file for seven days. A file it cannot
-//! read as an index is left alone, and so is anything in `scans` that is
+//! runs and for 24 hours, and a spill file for seven days. A scan of an
+//! older index version, which an earlier release saved and no lookup reads,
+//! goes whatever its age; `scans` counts them, with the hint to scan again.
+//! Any other file it cannot read as an index is left alone, one of a newer
+//! index version too, and so is anything in `scans` that is
 //! not a regular file named as the index writer names its temporary files,
 //! and anything in `out` that is not a regular file with a spill's name; a
 //! `scans` or `out` that is a symbolic link is refused before anything is
@@ -34,11 +37,12 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use duscope_core::CoreError;
 use duscope_core::check;
 use duscope_core::envelope::{
     CheckedEntry, Listing, ListingQuery, PrunedEntry, SCHEMA_VERSION, SavedScanEntry, Tool,
 };
-use duscope_core::index::{Index, ScanId};
+use duscope_core::index::{Index, ScanId, older_major};
 use duscope_core::query::{
     ScanQuery, ScanSelector, TreeView, clock, index_files, resolve_scan, shortest_prefix,
     timegrammar,
@@ -47,7 +51,7 @@ use duscope_mcp::roots::Visibility;
 use duscope_walk::{Attrs, CheckedDir, RemoveError};
 
 use super::next::{self, Hints};
-use super::source::{core_failure, scanned};
+use super::source::{core_failure, older_skipped, scanned};
 use super::{Exit, Failure};
 use crate::cli::ScansArgs;
 use crate::out::{Output, is_served_spill_name, is_spill_name, iso8601, open_own, thousands};
@@ -124,12 +128,14 @@ pub fn run(args: &ScansArgs, index_dir: Option<&Path>, output: &Output) -> Resul
     }
 }
 
-/// The saved scans among `files` that can be read, newest first, and a
-/// line on stderr for each file that cannot.
-fn saved(files: &[(ScanId, PathBuf)]) -> Vec<Index> {
+/// The saved scans among `files` that can be read, newest first, and those
+/// of an older index version ([`older_major`]), which no lookup reads; a
+/// line on stderr for each file that cannot be read.
+fn saved(files: &[(ScanId, PathBuf)]) -> (Vec<Index>, Vec<(ScanId, PathBuf)>) {
+    let mut older = Vec::new();
     let mut scans: Vec<Index> = files
         .iter()
-        .filter_map(|(_, file)| match Index::open(file) {
+        .filter_map(|(id, file)| match Index::open(file) {
             Ok(index) => {
                 // The root's row gives the listing its totals; a file whose
                 // rows cannot be read is left to --check.
@@ -144,6 +150,11 @@ fn saved(files: &[(ScanId, PathBuf)]) -> Vec<Index> {
             }
             Err(e) => {
                 log::warn!("{e}");
+                if let CoreError::IndexVersion { found, .. } = &e
+                    && older_major(found)
+                {
+                    older.push((id.clone(), file.clone()));
+                }
                 None
             }
         })
@@ -151,7 +162,7 @@ fn saved(files: &[(ScanId, PathBuf)]) -> Vec<Index> {
     scans.sort_by(|a, b| {
         (b.meta().started_at, &b.meta().scan_id).cmp(&(a.meta().started_at, &a.meta().scan_id))
     });
-    scans
+    (scans, older)
 }
 
 /// The listing of saved scans: every one, or with `paths`, those whose
@@ -160,7 +171,7 @@ fn list(dir: &Path, paths: &[PathBuf], output: &Output) -> Result<(), Failure> {
     // People see each id's shortest prefix among every index file, so the
     // prefix they type to --scan names this one.
     let files = index_files(dir).map_err(core_failure)?;
-    let mut scans = saved(&files);
+    let (mut scans, older) = saved(&files);
     if !paths.is_empty() {
         let cwd = std::env::current_dir().map_err(|e| {
             Failure::new(
@@ -211,12 +222,33 @@ fn list(dir: &Path, paths: &[PathBuf], output: &Output) -> Result<(), Failure> {
         })
         .collect();
     let bytes: u64 = entries.iter().map(|e| e.index_bytes).sum();
+    // Saved scans of an older index version are no rows: none can be
+    // read. They are counted, with what to do.
+    let n = thousands(older.len() as u64);
     let footer = format!(
-        "{} saved scans · {} in {}",
+        "{} saved scans · {} in {}{}",
         thousands(entries.len() as u64),
         output.units.size(bytes),
-        dir.display()
+        dir.display(),
+        if older.is_empty() {
+            String::new()
+        } else {
+            format!(" · {n} of an older index version not read")
+        }
     );
+    if !older.is_empty() {
+        let (scans, are, them) = if older.len() == 1 {
+            ("scan", "is", "it")
+        } else {
+            ("scans", "are", "them")
+        };
+        log::warn!(
+            "{n} saved {scans} in {} {are} of an older index version, which this duscope \
+             cannot read: run duscope scan --save on a tree to scan it again, and duscope \
+             scans --prune removes {them}",
+            dir.display()
+        );
+    }
     let mut listed = listing("scans", dir, entries);
     // The newest scan, at the top.
     if let Some(newest) = listed.entries.first()
@@ -257,7 +289,8 @@ fn prune(dir: &Path, now: i64, output: &Output) -> Result<(), Failure> {
         // it goes.
         let mut by_root: BTreeMap<Vec<u8>, Vec<Index>> = BTreeMap::new();
         let mut future = Vec::new();
-        for index in saved(&index_files(dir).map_err(core_failure)?) {
+        let (indexes, older) = saved(&index_files(dir).map_err(core_failure)?);
+        for index in indexes {
             if index.meta().in_the_future(now) {
                 future.push(index);
                 continue;
@@ -280,6 +313,12 @@ fn prune(dir: &Path, now: i64, output: &Output) -> Result<(), Failure> {
         }
         for index in future {
             removed.push(remove_scan(scans, index)?);
+        }
+        // No lookup reads a scan of an older index version, and no rule
+        // of keeping can: its root and times are not read.
+        for (id, file) in older {
+            let found = Found::at(&file).map_err(|e| not_removed(&file, &e))?;
+            removed.push(remove(scans, &found, "index", Some(id.to_string()))?);
         }
         for file in stray_temporaries(dir) {
             removed.push(remove(scans, &file, "temporary", None)?);
@@ -646,7 +685,11 @@ fn check(
         return Err(Failure::new(
             Exit::NotFound,
             "scan_not_found",
-            format!("no saved scan holds {}", cwd.display()),
+            format!(
+                "no saved scan holds {}{}",
+                cwd.display(),
+                older_skipped(Some(dir))
+            ),
         )
         .hint("Run duscope scans to list the saved scans"));
     };

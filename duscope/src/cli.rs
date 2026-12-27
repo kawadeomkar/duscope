@@ -363,6 +363,8 @@ pub struct ScansArgs {
     /// Remove saved scans past keeping, and stray temporary files
     ///
     /// Keeps the five newest scans of each root and any under seven days old
+    ///
+    /// Removes every scan of an older index version, which it cannot read
     #[arg(long, conflicts_with = "check")]
     pub prune: bool,
 

@@ -2696,14 +2696,14 @@ fn p5_core_18_a_plan_holds_a_directorys_stored_totals_to_its_rows() {
     }
 }
 
-/// A saved scan v0.4.0 or an earlier release wrote counts a directory the
-/// excludes kept it out of at its own size in every total above it, where
-/// one this release writes counts nothing of it and the plan adds its
-/// blocks back: a plan prices the folder that holds two of them at the
-/// same figures from either. A file whose two count one each way is
-/// `index_corrupt`.
+/// A saved scan this release writes counts nothing of a directory the
+/// excludes kept it out of, and the plan adds its blocks back: a plan
+/// prices the folder that holds two of them at what the scan read. A saved
+/// scan v0.4.0 or an earlier release wrote, which counts such a directory
+/// at its own size in every total above it, is of another major (2.1), and
+/// opens for no plan.
 #[test]
-fn p5_core_18_a_plan_prices_an_earlier_releases_excluded_directories_alike() {
+fn p5_core_18_a_plan_prices_excluded_directories_and_no_earlier_releases_scan_opens() {
     let env = TestEnv::new();
     let top = fs::canonicalize(env.tmp_dir()).unwrap().join("proj");
     fs::create_dir_all(top.join("app/cache")).unwrap();
@@ -2742,7 +2742,7 @@ fn p5_core_18_a_plan_prices_an_earlier_releases_excluded_directories_alike() {
         if as_before {
             crate::index::writer::totals::marked(&file, "2.1");
         }
-        Index::open(&file).unwrap()
+        Index::open(&file)
     };
     let caches = Caches::vendored();
     let q = query(&caches);
@@ -2758,8 +2758,11 @@ fn p5_core_18_a_plan_prices_an_earlier_releases_excluded_directories_alike() {
             plan.plan.total_frees_bytes,
         )
     };
-    let now = saved("now", false);
-    let before = saved("before", true);
+    let now = saved("now", false).unwrap();
+    match saved("before", true) {
+        Err(CoreError::IndexVersion { found, .. }) => assert_eq!(found, "2.1"),
+        other => panic!("{other:?}"),
+    }
     let excluded = "SELECT cum_apparent FROM dirs WHERE flags & 3072 != 0 ORDER BY id";
     let stored = |index: &Index| -> Vec<i64> {
         let mut stmt = index.db().prepare(excluded).unwrap();
@@ -2769,11 +2772,6 @@ fn p5_core_18_a_plan_prices_an_earlier_releases_excluded_directories_alike() {
             .unwrap()
     };
     assert_eq!(stored(&now), [0, 0]);
-    assert!(
-        stored(&before).iter().all(|&t| t > 0),
-        "{:?}",
-        stored(&before)
-    );
     // What the scan read, the two excluded folders' own blocks included,
     // and what lies in them, which a walk finds.
     let all = ["", "main.rs", "cache", "out", "cache/blob.bin", "out/obj.o"]
@@ -2782,30 +2780,6 @@ fn p5_core_18_a_plan_prices_an_earlier_releases_excluded_directories_alike() {
         .sum::<u64>();
     let want = (0, all, Some(all), Some("upper_bound"), all);
     assert_eq!(figures(&now), want);
-    assert_eq!(figures(&before), want);
-    // `app/out`, the later, counts its own size in its totals and every
-    // total above it, where `app/cache` counts nothing, in a file marked
-    // 2.1, as a build before 2.2 marked one that counts nothing.
-    let now = edited(
-        now,
-        "UPDATE scan_meta SET value = '2.1' WHERE key = 'index_version'",
-    );
-    let mixed = edited(
-        now,
-        "UPDATE dirs SET cum_apparent = cum_apparent + e.apparent, \
-         cum_allocated = cum_allocated + e.allocated, \
-         cum_du_compatible = cum_du_compatible + e.allocated \
-         FROM (SELECT id, apparent, allocated FROM dirs WHERE flags & 3072 != 0 \
-           ORDER BY id DESC LIMIT 1) AS e \
-         WHERE dirs.id <= e.id AND dirs.last_id >= e.id",
-    );
-    match clean_plan(&[signed(&app)], &mixed, &q, Method::Trash) {
-        Err(CoreError::IndexCorrupt { message, .. }) => assert!(
-            message.contains("an excluded directory counts nothing in this file, as dirs row"),
-            "{message}"
-        ),
-        other => panic!("{other:?}"),
-    }
 }
 
 /// `t3` holding `p` (1), which holds `f.txt` (2) and the empty `e` (3), or

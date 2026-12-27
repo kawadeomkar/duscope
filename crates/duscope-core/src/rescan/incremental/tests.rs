@@ -921,6 +921,7 @@ fn saved_on(devs: &[u64], chain: bool) -> Saved {
             mark: Some(scan_mark()),
             total_bytes: None,
             free_bytes: None,
+            used_bytes: None,
             options: Vec::new(),
         })
         .collect();
@@ -2284,3 +2285,34 @@ proptest::proptest! {
 
 mod mounts;
 mod renames;
+
+/// A rescan reads each volume's used bytes from the saved scan.
+#[test]
+fn p5_walk_14_a_rescan_reads_the_used_bytes_a_saved_scan_holds() {
+    let env = TestEnv::new();
+    let mut tree = duscope_walk::MemProvider::new("/t");
+    tree.file("x", 1);
+    let mut arena = Arena::new(Attrs::Basic);
+    walk_with(&tree, tree.root_path(), &WalkOptions::default(), |e| {
+        let e = match e {
+            ScanEvent::Volume(mut v) => {
+                v.used_bytes = Some(4096);
+                ScanEvent::Volume(v)
+            }
+            e => e,
+        };
+        arena.push(e).unwrap();
+    })
+    .unwrap();
+    let dir = env.tmp_dir().join("scans");
+    let index = write(arena, &meta(tree.root_path(), "used", 1, "{}", 0), &dir);
+    let used = |index: &Index| -> Vec<Option<u64>> {
+        Saved::load(index)
+            .unwrap()
+            .volumes
+            .iter()
+            .map(|v| v.used_bytes)
+            .collect()
+    };
+    assert_eq!(used(&index), [Some(4096)]);
+}
