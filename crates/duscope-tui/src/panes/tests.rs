@@ -579,7 +579,7 @@ fn p4_tui_02_the_mockups_tree_renders_with_its_pane_contents() {
             "parent    ████████░░░░░░░░  51.7%",
             "scan      █░░░░░░░░░░░░░░░   3.8%",
             "type      ● data · db, cache, blobs, json",
-            "modified  2026-10-21 23:14",
+            "modified  2026-10-21 23:14Z",
             "mode      —",
         ]
     );
@@ -837,4 +837,35 @@ fn p4_tui_02_the_roots_parent_is_the_folder_it_is_in() {
         .filter_map(|x| canvas.cells.get(x, 1).map(|c| c.ch))
         .collect();
     assert_eq!(row.trim_end(), "/Users");
+}
+
+#[test]
+fn p5_tui_04_the_panes_times_carry_their_zone() {
+    use super::minute;
+    // UTC to the minute, marked so, before 1970 too.
+    assert_eq!(minute(0), "1970-01-01 00:00Z");
+    assert_eq!(minute(1_792_624_800_999_999_999), "2026-10-21 23:20Z");
+    assert_eq!(minute(-1), "1969-12-31 23:59Z");
+    // The selected pane's modification time, in the right column and
+    // folded under the map.
+    let tree = mockup();
+    let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/Users/a/Library"));
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    for (w, h) in [(160, 45), (120, 40), (100, 30), (80, 24)] {
+        let mut app = App::new(
+            &view,
+            opts(&mocha, &classes, ColorBy::Type),
+            Depth::TrueColor,
+            Some(Path::new("/Users/a")),
+            status(&view),
+            None,
+        );
+        let text = screen(&mut app, w, h);
+        assert!(
+            rows(&text)
+                .iter()
+                .any(|row| row.contains("modified  2026-10-21 23:14Z ")),
+            "{w}x{h}\n{text}"
+        );
+    }
 }

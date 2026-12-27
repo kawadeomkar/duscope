@@ -1,7 +1,8 @@
 //! The list view (`2`): the current folder as a table, in the `s` sort,
 //! the in-app `tree`. The folder is the one the cursor is in, the panes'
 //! siblings; a row is a child with its size, its share of the folder, its
-//! files and when its subtree last changed.
+//! files and the newest change in its subtree (`newest`, the envelope's
+//! `max_mtime`).
 
 use duscope_treemap::paint::compact;
 use ratatui_core::layout::Rect;
@@ -17,7 +18,10 @@ const SHARE: u16 = 13;
 /// A column's width beside the name's, separators included.
 const SIZE: u16 = 6;
 const FILES: u16 = 9;
-const MODIFIED: u16 = 16;
+/// The time column's width: `2026-10-21 23:14Z`.
+const NEWEST: u16 = 17;
+/// The name's narrowest beside the time column: narrower, the time goes.
+const NAME_MIN: u16 = 14;
 
 /// The folder the list shows with the cursor on `selected` and the map's
 /// root `root`: the folder the cursor is in, or the root itself where the
@@ -78,7 +82,8 @@ pub fn draw(
     let visible = usize::from(area.height) - 2;
     let start = table::window(kids.len(), at, visible);
     // The name takes what the other columns leave: at most 40 columns, and
-    // the time goes first where there is no room for it.
+    // the time goes first where there is no room for it. A separator of 3
+    // before each column after the name's, the time's included.
     let seps = 3 * 4;
     let fixed = SIZE + SHARE + FILES + seps;
     let mut cols = vec![
@@ -103,11 +108,11 @@ pub fn draw(
             right: true,
         },
     ];
-    let with_time = area.width >= fixed + MODIFIED + 3 + 14;
+    let with_time = area.width >= fixed + NEWEST + NAME_MIN;
     if with_time {
         cols.push(Col {
-            title: "modified",
-            width: MODIFIED,
+            title: "newest",
+            width: NEWEST,
             right: false,
         });
     }

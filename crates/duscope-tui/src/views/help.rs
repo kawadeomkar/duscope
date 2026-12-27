@@ -6,7 +6,7 @@
 
 use ratatui_core::layout::Rect;
 
-use crate::keys::{ALL, Binding};
+use crate::keys::{ALL, Binding, What};
 use crate::layout::inner;
 use crate::widgets::{Canvas, Span};
 
@@ -21,7 +21,7 @@ pub fn rows_per_column() -> usize {
 
 /// A row's two parts: the keys as this terminal writes them and the words.
 #[must_use]
-pub fn row(binding: &Binding, ascii: bool) -> (&'static str, &'static str) {
+pub fn row(binding: &Binding, ascii: bool) -> (&'static str, What) {
     (binding.keys(ascii), binding.what)
 }
 
@@ -40,9 +40,11 @@ pub fn draw(canvas: &mut Canvas<'_>, pane: Rect, ascii: bool) {
         let (keys, what) = row(binding, ascii);
         let column = u16::from(i >= per);
         let row = if i < per { i } else { i - per };
-        let Ok(dy) = u16::try_from(row) else { break };
+        // A column ends at the pane's last row; the next still starts at
+        // its first.
+        let Ok(dy) = u16::try_from(row) else { continue };
         if dy >= area.height {
-            break;
+            continue;
         }
         let x = area.x + column * width;
         let end = (area.x + (column + 1) * width).min(area.right());

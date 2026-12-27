@@ -12,7 +12,7 @@
 │G End       last sibling or row        d           mark or unmark for Trash   │
 │PgUp PgDn   page of siblings or rows   D           mark pane: review, confirm │
 │1 2 3 4     treemap list largest types r           rescan the root, reload    │
-│s           sort: size name date count ?           this help                  │
+│s           size name newest count     ?           this help                  │
 │t           labels on tiles from 8×2   q Ctrl-C    quit                       │
 │                                                                              │
 │                                                                              │
@@ -37,7 +37,7 @@
 11: 1 #f9e2af #1e1e2e | 11 #f9e2af #1e1e2e b | 20 #a6adc8 #1e1e2e | 8 - #1e1e2e | 11 #f9e2af #1e1e2e b | 25 #a6adc8 #1e1e2e | 3 - #1e1e2e | 1 #f9e2af #1e1e2e
 12: 1 #f9e2af #1e1e2e | 11 #f9e2af #1e1e2e b | 25 #a6adc8 #1e1e2e | 3 - #1e1e2e | 11 #f9e2af #1e1e2e b | 27 #a6adc8 #1e1e2e | 1 - #1e1e2e | 1 #f9e2af #1e1e2e
 13: 1 #f9e2af #1e1e2e | 11 #f9e2af #1e1e2e b | 27 #a6adc8 #1e1e2e | 1 - #1e1e2e | 11 #f9e2af #1e1e2e b | 24 #a6adc8 #1e1e2e | 4 - #1e1e2e | 1 #f9e2af #1e1e2e
-14: 1 #f9e2af #1e1e2e | 11 #f9e2af #1e1e2e b | 27 #a6adc8 #1e1e2e | 1 - #1e1e2e | 11 #f9e2af #1e1e2e b | 10 #a6adc8 #1e1e2e | 18 - #1e1e2e | 1 #f9e2af #1e1e2e
+14: 1 #f9e2af #1e1e2e | 11 #f9e2af #1e1e2e b | 23 #a6adc8 #1e1e2e | 5 - #1e1e2e | 11 #f9e2af #1e1e2e b | 10 #a6adc8 #1e1e2e | 18 - #1e1e2e | 1 #f9e2af #1e1e2e
 15: 1 #f9e2af #1e1e2e | 11 #f9e2af #1e1e2e b | 25 #a6adc8 #1e1e2e | 3 - #1e1e2e | 11 #f9e2af #1e1e2e b | 5 #a6adc8 #1e1e2e | 23 - #1e1e2e | 1 #f9e2af #1e1e2e
 16: 1 #f9e2af #1e1e2e | 78 - #1e1e2e | 1 #f9e2af #1e1e2e
 17: 1 #f9e2af #1e1e2e | 78 - #1e1e2e | 1 #f9e2af #1e1e2e

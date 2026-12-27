@@ -387,7 +387,7 @@ fn p4_tui_05_snapshots_of_the_sorts_and_the_siblings_pane_shows_them() {
     let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
     let mut app = viewer(&view, &mocha, &classes);
     let mut terminal = first_frame(&app, 120, 40);
-    for sort in ["name", "modified", "count", "size"] {
+    for sort in ["name", "newest", "count", "size"] {
         assert_eq!(press(&mut app, &mut terminal, &char('s')), Flow::Redraw);
         let buf = terminal.backend().buffer();
         let text = text_of(buf);
@@ -791,7 +791,7 @@ fn p4_tui_05_a_frame_in_a_large_folder_reads_what_it_draws() {
     let (read, _, text) = frame(&key(KeyCode::Tab), "the siblings pane");
     assert!(text.contains("more"), "{text}");
     assert!(read < 2_000, "a focus change read {read} entries");
-    for sort in ["name", "modified", "count", "size"] {
+    for sort in ["name", "newest", "count", "size"] {
         let (read, missed, text) = frame(&char('s'), sort);
         assert!(text.contains(&format!("s sort {sort}")), "{text}");
         assert!(
@@ -3081,4 +3081,157 @@ fn p4_tui_09_the_viewer_opens_on_one_pass_over_t2() {
         frame_nodes <= 10_000,
         "{frame_nodes} entries read for the first frame"
     );
+}
+
+// ------------------------------------------------------------ P5-TUI-04
+
+/// Row `y` of `canvas` as text.
+fn canvas_row(canvas: &Canvas<'_>, y: u16) -> String {
+    (0..canvas.cells.width())
+        .filter_map(|x| canvas.cells.get(x, y).map(|c| c.ch))
+        .filter(|&c| c != '\0')
+        .collect()
+}
+
+#[test]
+fn p5_tui_04_the_list_titles_its_time_column_and_sort_newest() {
+    use crate::panes::minute;
+    let tree = mockup();
+    let view = mockup_view(&tree);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let mut app = viewer(&view, &mocha, &classes);
+    // The list of com.apple.Safari: its time column is the newest change
+    // under each row (the envelope's `max_mtime`), titled so, in UTC with
+    // its zone.
+    let mut terminal = play(&mut app, 120, 40, &[char('2')]);
+    let buf = terminal.backend().buffer();
+    let text = text_of(buf);
+    let (rule_y, _) = (0..40)
+        .map(|y| (y, row(buf, y)))
+        .find(|(_, r)| r.contains("═╪═"))
+        .unwrap_or_else(|| panic!("no rule:\n{text}"));
+    // The map pane's columns, the right column left out.
+    let head: String = row(buf, rule_y - 1).chars().take(84).collect();
+    assert!(head.contains("│ newest "), "{head}");
+    assert!(!head.contains("modified"), "{head}");
+    let webkit = view.node(id_of(&view, "Caches/com.apple.Safari/WebKitCache"));
+    let newest = minute(webkit.max_mtime_ns);
+    assert!(newest.ends_with('Z'), "{newest}");
+    assert!(
+        (0..40)
+            .map(|y| row(buf, y))
+            .any(|r| r.contains("WebKitCache/") && r.contains(&format!("│ {newest}"))),
+        "{text}"
+    );
+    // `s` twice: by newest, in the list's title, the siblings' and the key
+    // line.
+    press(&mut app, &mut terminal, &char('s'));
+    press(&mut app, &mut terminal, &char('s'));
+    let text = text_of(terminal.backend().buffer());
+    assert!(text.contains("· by newest"), "{text}");
+    assert!(text.contains("by newest · in "), "{text}");
+    assert!(text.contains("s sort newest"), "{text}");
+}
+
+#[test]
+fn p5_tui_04_the_list_keeps_its_time_column_while_the_name_has_14_columns() {
+    use crate::mark::{Freed, Marks};
+    use crate::panes::{Context, ranks};
+    use crate::views::{Rows, Sort, Viewing, list};
+    use duscope_treemap::paint::classes_of;
+    use ratatui_core::layout::Rect;
+    let tree = mockup();
+    let view = mockup_view(&tree);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let opts = opts(&mocha, &classes, ColorBy::Type);
+    let class_of = classes_of(&view, &classes);
+    let ranks = ranks(&view, &opts);
+    let dominant = RefCell::default();
+    let ctx = Context {
+        view: &view,
+        opts: &opts,
+        class_of: &class_of,
+        dominant: &dominant,
+        ranks: &ranks,
+        root: "~/Library",
+        root_parent: "~",
+    };
+    let (rows, marks, freed) = (Rows::default(), Marks::default(), Freed::default());
+    let viewing = Viewing {
+        sort: Sort::default(),
+        mask: None,
+        filter: None,
+        rows: &rows,
+        marks: &marks,
+        freed: &freed,
+    };
+    let selected = id_of(&view, "Caches/com.apple.Safari/Cache.db-wal");
+    // The name column takes what the size, share, files and time columns
+    // and their separators leave (57 columns); the time goes where the
+    // name would have fewer than 14.
+    for (inside, time) in [(90, true), (71, true), (70, false), (60, false)] {
+        let w = inside + 2;
+        let mut canvas = Canvas::new(w, 12, &mocha, Glyphs::Unicode);
+        list::draw(
+            &mut canvas,
+            Rect::new(0, 0, w, 12),
+            &ctx,
+            &viewing,
+            selected,
+            0,
+        );
+        let head = canvas_row(&canvas, 1);
+        assert_eq!(head.contains("│ newest"), time, "{inside}: {head}");
+        if time {
+            // The border, the name's column and the space ahead of the
+            // separator's `│`: the name has at least 14 columns.
+            let name = head.chars().skip(1).take_while(|&c| c != '│').count() - 1;
+            assert!(name >= 14, "{inside}: {head}");
+            // The first row, the selection's, ends in its time whole.
+            let first = canvas_row(&canvas, 3);
+            let newest = crate::panes::minute(view.node(selected).max_mtime_ns);
+            assert!(first.ends_with(&format!(" {newest}│")), "{inside}: {first}");
+        }
+    }
+    // At 71 the name has exactly 14.
+    let mut canvas = Canvas::new(73, 12, &mocha, Glyphs::Unicode);
+    list::draw(
+        &mut canvas,
+        Rect::new(0, 0, 73, 12),
+        &ctx,
+        &viewing,
+        selected,
+        0,
+    );
+    let head = canvas_row(&canvas, 1);
+    assert_eq!(head.chars().nth(1 + 14 + 1), Some('│'), "{head}");
+}
+
+#[test]
+fn p5_tui_04_help_draws_its_second_column_in_a_short_pane() {
+    use crate::views::help;
+    use ratatui_core::layout::Rect;
+    let mocha = Pack::named("mocha").unwrap();
+    let per = help::rows_per_column();
+    // A pane whose inside holds 5 rows, fewer than a column's 13: each
+    // column shows its first 5.
+    let (w, h) = (80u16, 7u16);
+    let inside = usize::from(h - 2);
+    assert!(inside < per);
+    let mut canvas = Canvas::new(w, h, &mocha, Glyphs::Unicode);
+    help::draw(&mut canvas, Rect::new(0, 0, w, h), false);
+    let half = usize::from(w / 2);
+    for dy in 0..inside {
+        let line = canvas_row(&canvas, u16::try_from(dy).unwrap() + 1);
+        let left: String = line.chars().skip(1).take(half - 1).collect();
+        let right: String = line.chars().skip(half).take(half - 1).collect();
+        for (cell, binding) in [(left, ALL[dy]), (right, ALL[per + dy])] {
+            let expected = format!("{:<11} {}", binding.keys(false), binding.what);
+            assert_eq!(
+                cell.trim_end().trim_end_matches('│').trim_end(),
+                expected,
+                "row {dy}: {line}"
+            );
+        }
+    }
 }
