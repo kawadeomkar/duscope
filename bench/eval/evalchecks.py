@@ -16,10 +16,11 @@ over. Paths compare after `realpath` (so `/tmp` and `/private/tmp` agree); a
 relative path is under the tree's root, and so is one that starts with `~`,
 since the prompt calls the tree a copy of someone's home directory. Sizes
 compare within the task's `tolerance` (a fraction of the truth), and may be
-written as numbers or with a unit (`12.5 MiB`, `13 MB`); where a unit could
-mean powers of 1,000 or 1,024 (`MB`, `M`), either reading counts. A size
-followed by its byte count in parentheses (`63 MiB (66,246,656 bytes)`) reads
-as that count.
+written as numbers or with a unit (`12.5 MiB`, `13 MB`). Each unit has the
+one reading duscope's own size flags give it (`--min-size`): `KB`, `MB`, `GB`
+and `TB` are powers of 1,000, and `K`, `M`, `G` and `T`, like `KiB` to `TiB`,
+powers of 1,024, so no unit widens the tolerance. A size followed by its byte
+count in parentheses (`63 MiB (66,246,656 bytes)`) reads as that count.
 """
 
 from __future__ import annotations
@@ -207,6 +208,18 @@ def truth_most_own_files(ctx: Context, params: Dict[str, Any]) -> Truth:
     return Truth({"path": counts[0][1], "files": counts[0][0]}, {"runner_up": counts[1]})
 
 
+def truth_oldest_file(ctx: Context, params: Dict[str, Any]) -> Truth:
+    files = sorted((mtime, path, size) for path, size, mtime, _ in ctx.files())
+    (_, path, size), (later, runner_up, _) = files[0], files[1]
+    return Truth({"path": path, "bytes": size}, {"runner_up": (runner_up, later)})
+
+
+def truth_largest_recent_file(ctx: Context, params: Dict[str, Any]) -> Truth:
+    cutoff = ctx.now - params["days"] * DAY
+    files = sorted(((size, path) for path, size, mtime, _ in ctx.files() if mtime > cutoff), reverse=True)
+    return Truth({"path": files[0][1], "bytes": files[0][0]}, {"runner_up": files[1]})
+
+
 TRUTHS: Dict[str, Callable[[Context, Dict[str, Any]], Truth]] = {
     "largest_child_dir": truth_largest_child_dir,
     "largest_files": truth_largest_files,
@@ -218,6 +231,8 @@ TRUTHS: Dict[str, Callable[[Context, Dict[str, Any]], Truth]] = {
     "same_name_large": truth_same_name_large,
     "cleanup": truth_cleanup,
     "most_own_files": truth_most_own_files,
+    "oldest_file": truth_oldest_file,
+    "largest_recent_file": truth_largest_recent_file,
 }
 
 # The truths that run duscope on the tree.
@@ -256,23 +271,25 @@ def extract_answer(text: Optional[str]) -> Tuple[Optional[Dict[str, Any]], Optio
     return value, None
 
 
+# Each unit's one reading, as duscope's size flags read it (`parse_size` in
+# duscope/src/cli.rs): the B-suffixed units decimal, the bare letters binary.
 _UNITS = {
-    "": (1,),
-    "b": (1,),
-    "byte": (1,),
-    "bytes": (1,),
-    "k": (1000, 1024),
-    "kb": (1000, 1024),
-    "kib": (1024,),
-    "m": (1000**2, 1024**2),
-    "mb": (1000**2, 1024**2),
-    "mib": (1024**2,),
-    "g": (1000**3, 1024**3),
-    "gb": (1000**3, 1024**3),
-    "gib": (1024**3,),
-    "t": (1000**4, 1024**4),
-    "tb": (1000**4, 1024**4),
-    "tib": (1024**4,),
+    "": 1,
+    "b": 1,
+    "byte": 1,
+    "bytes": 1,
+    "k": 1024,
+    "kb": 1000,
+    "kib": 1024,
+    "m": 1024**2,
+    "mb": 1000**2,
+    "mib": 1024**2,
+    "g": 1024**3,
+    "gb": 1000**3,
+    "gib": 1024**3,
+    "t": 1024**4,
+    "tb": 1000**4,
+    "tib": 1024**4,
 }
 _SIZE = re.compile(r"^\s*([0-9][0-9,_]*(?:\.[0-9]+)?)\s*([A-Za-z]*)\s*$")
 # A size followed by its byte count in parentheses: `63 MiB (66,246,656 bytes)`.
@@ -281,9 +298,9 @@ _BYTE_UNITS = ("", "b", "byte", "bytes")
 
 
 def size_readings(value: Any) -> List[float]:
-    """The byte counts `value` can mean: one for a number or an exact unit,
-    two where the unit could be decimal or binary, none when unreadable. A
-    size followed by its byte count in parentheses means that count alone."""
+    """The byte count `value` means, as a list: one for a number or a size
+    with a unit, none when unreadable. A size followed by its byte count in
+    parentheses means that count alone."""
     if isinstance(value, bool):
         return []
     if isinstance(value, (int, float)):
@@ -300,10 +317,10 @@ def size_readings(value: Any) -> List[float]:
     if not m:
         return []
     number = float(m.group(1).replace(",", "").replace("_", ""))
-    factors = _UNITS.get(m.group(2).lower())
-    if factors is None:
+    factor = _UNITS.get(m.group(2).lower())
+    if factor is None:
         return []
-    return [number * f for f in factors]
+    return [number * factor]
 
 
 def size_matches(value: Any, truth: int, tolerance: float) -> bool:

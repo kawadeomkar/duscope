@@ -1,4 +1,5 @@
-"""The ten-task agent eval (P3-AGT-03): `bench/eval/run.sh` runs this.
+"""The ten-task agent eval (P3-AGT-03), with its held-out tasks:
+`bench/eval/run.sh` runs this.
 
     run [options]     run every task in every cell through Claude Code
     plan [options]    print the tasks, the cells, the run count and the limits
@@ -13,7 +14,9 @@ stream-json output), and the run records whether the answer was right (the
 task's check against the truth worked out from the tree), the tokens, the
 turns and whether a failed tool call was followed by one that worked. The
 result file (`results/<date>.json`) holds every run, each cell's figures and
-the decisions the criterion gives. `--fake right|wrong` runs a stub in place
+the decisions the criterion gives, with the spread the decision rests on; the
+held-out tasks, which the briefing was not written for, are reported apart
+and read by no decision. `--fake right|wrong` runs a stub in place
 of Claude Code that answers from the truth, or wrongly, so the harness is
 tested with no network and no account. bench/README.md documents the options.
 
@@ -75,6 +78,8 @@ FAKE_ACTS = ("hang", "api-error", "crash", "model", "no-skills", "bare", "notice
 # made again by --resume. This many in a row stop the eval.
 INFRASTRUCTURE = "infrastructure"
 STOP_AFTER_OUTAGES = 3
+# Where `duscope agent --skill --dir HOME` writes the skill Claude Code loads.
+SKILL_DIR = (".claude", "skills", "duscope")
 # Claude Code's user settings in each run's scratch HOME
 # (`.claude/settings.json`): the skills a Claude account syncs from claude.ai
 # are not loaded (Claude Code honours `syncClaudeAiSkills` only as false), so
@@ -205,9 +210,17 @@ def load_tasks(path: str = TASKS) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]
     tasks = data.get("task") or []
     seen = set()
     for t in tasks:
-        for key in ("id", "title", "row", "question", "answer"):
+        held = t.setdefault("held_out", False)
+        if not isinstance(held, bool):
+            raise EvalError("%s: task %s: held_out must be true or false" % (path, t.get("id")))
+        # A held-out task is no row's: it has no row of its own words.
+        if held:
+            t.setdefault("row", None)
+        for key in ("id", "title", "question", "answer") + (() if held else ("row",)):
             if not isinstance(t.get(key), str) or not t[key]:
                 raise EvalError("%s: a task without %s" % (path, key))
+        if held and t["row"] is not None:
+            raise EvalError("%s: task %s: a held-out task has no row" % (path, t["id"]))
         if t["id"] in seen:
             raise EvalError("%s: task %s given twice" % (path, t["id"]))
         seen.add(t["id"])
@@ -488,7 +501,7 @@ def _run_in(work: str, s: Settings, task: Dict[str, Any], cell: Dict[str, Any], 
             stderr=subprocess.PIPE,
             timeout=60,
         )
-        skill_installed = os.path.isfile(os.path.join(layout.home, ".claude", "skills", "duscope", "SKILL.md"))
+        skill_installed = os.path.isfile(os.path.join(layout.home, *SKILL_DIR, "SKILL.md"))
         if proc.returncode != 0 or not skill_installed:
             raise EvalError("duscope agent --skill failed: %s" % proc.stderr.decode("utf-8", "replace").strip())
 
@@ -676,8 +689,18 @@ def stats(every: List[Dict[str, Any]]) -> Dict[str, Any]:
     are counted apart and left out of every figure but the cost."""
     runs = [r for r in every if not outage(r)]
     # Tokens at equal completion: the runs that completed their task alone.
-    tokens = [r["tokens"]["total"] for r in runs if r["completed"] and r["tokens"]["total"] is not None]
+    measured = [r for r in runs if r["completed"] and r["tokens"]["total"] is not None]
+    tokens = [r["tokens"]["total"] for r in measured]
     costs = [r["cost_usd"] for r in every if isinstance(r.get("cost_usd"), (int, float))]
+    # The price Claude Code gives a completed run, beside its tokens.
+    run_costs = [r["cost_usd"] for r in runs if r["completed"] and isinstance(r.get("cost_usd"), (int, float))]
+    # Each task's completed runs and their tokens, so that a reduction can be
+    # read with any one task left out.
+    by_task: Dict[str, List[int]] = {}
+    for r in measured:
+        count = by_task.setdefault(str(r.get("task", "")), [0, 0])
+        count[0] += 1
+        count[1] += r["tokens"]["total"]
     turns = [r["turns"] for r in runs if isinstance(r.get("turns"), int)]
     tiers: Dict[str, int] = {}
     for r in runs:
@@ -692,7 +715,11 @@ def stats(every: List[Dict[str, Any]]) -> Dict[str, Any]:
         "completion": round(done / n, 4) if n else None,
         "tokens_mean": round(statistics.mean(tokens), 1) if tokens else None,
         "tokens_median": statistics.median(tokens) if tokens else None,
+        "tokens_min": min(tokens) if tokens else None,
+        "tokens_max": max(tokens) if tokens else None,
+        "tokens_by_task": by_task,
         "cost_usd": round(sum(costs), 4) if costs else None,
+        "cost_mean_usd": round(statistics.mean(run_costs), 6) if run_costs else None,
         "turns_mean": round(statistics.mean(turns), 2) if turns else None,
         "runs_with_failed_calls": len(with_failures),
         "recovered_runs": sum(1 for r in with_failures if r["recovered"]),
@@ -728,6 +755,53 @@ def _count(values) -> Dict[str, int]:
     return dict(sorted(out.items()))
 
 
+def reduction(treated: Optional[float], baseline: Optional[float]) -> Optional[float]:
+    """How much less `treated` is than `baseline`, as a fraction (negative
+    when it is more); None without both."""
+    if treated is None or baseline is None or baseline == 0:
+        return None
+    return round(1 - treated / baseline, 4)
+
+
+def spread(treated: Dict[str, Any], baseline: Dict[str, Any]) -> Dict[str, Any]:
+    """What a token reduction rests on, beside the mean the criterion reads:
+    each arm's median and range (the tokens of a completed run), the
+    reduction with each task left out in turn, and Claude Code's price of a
+    completed run (`cost_usd`, which weighs cache reads as the account pays
+    for them, where the token sum counts them like fresh input). Each pair
+    is [treated, baseline]; a figure the runs lack is None."""
+
+    def pair(key: str) -> List[Any]:
+        return [treated.get(key), baseline.get(key)]
+
+    mine, theirs = treated.get("tokens_by_task") or {}, baseline.get("tokens_by_task") or {}
+    tasks = list(mine) + [t for t in theirs if t not in mine]
+    left_out: Dict[str, float] = {}
+    if len(tasks) > 1:
+        total = [sum(v[0] for v in mine.values()), sum(v[1] for v in mine.values())]
+        base = [sum(v[0] for v in theirs.values()), sum(v[1] for v in theirs.values())]
+        for task in tasks:
+            a, b = mine.get(task, [0, 0]), theirs.get(task, [0, 0])
+            runs_a, runs_b = total[0] - a[0], base[0] - b[0]
+            if runs_a and runs_b:
+                r = reduction((total[1] - a[1]) / runs_a, (base[1] - b[1]) / runs_b)
+                if r is not None:
+                    left_out[task] = r
+    return {
+        "tokens_mean": pair("tokens_mean"),
+        "reduction_mean": reduction(*pair("tokens_mean")),
+        "tokens_median": pair("tokens_median"),
+        "reduction_median": reduction(*pair("tokens_median")),
+        "tokens_range": [[treated.get("tokens_min"), treated.get("tokens_max")],
+                         [baseline.get("tokens_min"), baseline.get("tokens_max")]],
+        "tasks_compared": len(tasks),
+        "leave_one_task_out": left_out,
+        "cost_mean_usd": pair("cost_mean_usd"),
+        "cost_reduction": reduction(*pair("cost_mean_usd")),
+        "cost_usd": pair("cost_usd"),
+    }
+
+
 def criterion(treated: Dict[str, Any], baseline: Dict[str, Any], min_reduction: float, margin: int) -> Dict[str, Any]:
     """The row's criterion for `treated` against `baseline`: better when it
     completed at least `margin` runs more, not better when as many fewer.
@@ -735,40 +809,47 @@ def criterion(treated: Dict[str, Any], baseline: Dict[str, Any], min_reduction: 
     least `min_reduction` fewer tokens (the mean of a completed run). Arms
     of unequal size (a run left for --resume) compare as rates, the margin
     taken at their mean size. Undecided when either has no runs or neither
-    completed anything."""
+    completed anything. Beside the verdict, `spread` gives what the mean
+    rests on (the median, the range, each task left out, the cost); the
+    verdict reads the mean alone, as the row says."""
+    figures = spread(treated, baseline)
+
+    def verdict(word: str, reason: str) -> Dict[str, Any]:
+        return {"verdict": word, "reason": reason, "spread": figures}
+
     if not treated["runs"] or not baseline["runs"]:
-        return {"verdict": "undecided", "reason": "no runs to compare"}
+        return verdict("undecided", "no runs to compare")
     if not treated["completed"] and not baseline["completed"]:
-        return {"verdict": "undecided", "reason": "no run completed its task"}
+        return verdict("undecided", "no run completed its task")
     n, m = treated["runs"], baseline["runs"]
     ahead = (treated["completed"] / n - baseline["completed"] / m) * (n + m) / 2
     apart = round(abs(ahead), 1)
     runs = "%g run%s" % (apart, "" if apart == 1 else "s")
     if apart > 0 and apart >= margin:
         if ahead > 0:
-            return {"verdict": "better", "reason": "higher completion, %s ahead with a margin of %d" % (runs, margin)}
-        return {"verdict": "not better", "reason": "lower completion, %s behind with a margin of %d" % (runs, margin)}
+            return verdict("better", "higher completion, %s ahead with a margin of %d" % (runs, margin))
+        return verdict("not better", "lower completion, %s behind with a margin of %d" % (runs, margin))
     within = "completion %s apart, within the margin of %d" % (runs, margin)
     a, b = treated["tokens_mean"], baseline["tokens_mean"]
     if a is None or b is None or b == 0:
-        return {"verdict": "undecided", "reason": within + "; no token counts"}
-    reduction = 1 - a / b
-    if reduction >= min_reduction - 1e-12:
-        return {"verdict": "better", "reason": "%s; %.1f%% fewer tokens" % (within, reduction * 100)}
-    if reduction >= 0:
-        why = "%s; only %.1f%% fewer tokens" % (within, reduction * 100)
+        return verdict("undecided", within + "; no token counts")
+    cut = 1 - a / b
+    if cut >= min_reduction - 1e-12:
+        return verdict("better", "%s; %.1f%% fewer tokens" % (within, cut * 100))
+    if cut >= 0:
+        why = "%s; only %.1f%% fewer tokens" % (within, cut * 100)
     else:
-        why = "%s; %.1f%% more tokens" % (within, -reduction * 100)
-    return {"verdict": "not better", "reason": why}
+        why = "%s; %.1f%% more tokens" % (within, -cut * 100)
+    return verdict("not better", why)
 
 
 def decide(runs: List[Dict[str, Any]], config: Dict[str, Any]) -> Dict[str, Any]:
     d = config["decision"]
-    reduction = float(d["min_token_reduction"])
+    least = float(d["min_token_reduction"])
     margin = int(d["completion_margin_runs"])
     with_skill = stats([r for r in runs if r["skill"]])
     without = stats([r for r in runs if not r["skill"]])
-    skill = criterion(with_skill, without, reduction, margin)
+    skill = criterion(with_skill, without, least, margin)
     skill_decision = {
         "better": "recommended",
         "not better": "optional: the skill stays optional and its description is rewritten",
@@ -777,9 +858,19 @@ def decide(runs: List[Dict[str, Any]], config: Dict[str, Any]) -> Dict[str, Any]
 
     json_runs = stats([r for r in runs if r["format"] == "json"])
     plain_runs = stats([r for r in runs if r["format"] == "plain"])
-    fmt = criterion(json_runs, plain_runs, reduction, margin)
+    # D27 is the format duscope gives an agent that asks for none. An agent's
+    # own --json or --plain outranks the cell's, so a run that passed one
+    # measured that format, not the cell's: the decision reads the runs whose
+    # every call took the cell's format (both arms, though the skill, which
+    # says to ask for --json, leaves few).
+    json_default = stats([r for r in runs if r["format"] == "json" and took_default(r)])
+    plain_default = stats([r for r in runs if r["format"] == "plain" and took_default(r)])
+    fmt = criterion(json_default, plain_default, least, margin)
     if not json_runs["runs"] or not plain_runs["runs"]:
         fmt_decision = "not measured: the cells lack json or plain"
+    elif not json_default["runs"] or not plain_default["runs"]:
+        fmt_decision = "undecided: no run of the %s cells passed no format" % (
+            "json" if not json_default["runs"] else "plain")
     elif fmt["verdict"] == "better":
         fmt_decision = "revise: json beat plain (%s)" % fmt["reason"]
     elif fmt["verdict"] == "not better":
@@ -799,7 +890,8 @@ def decide(runs: List[Dict[str, Any]], config: Dict[str, Any]) -> Dict[str, Any]
         "model": config["model"]["id"],
         "margin_runs": margin,
         "skill": {"with": with_skill, "without": without, "criterion": skill, "decision": skill_decision},
-        "format": {"json": json_runs, "plain": plain_runs, "criterion": fmt, "decision": fmt_decision},
+        "format": {"json": json_runs, "plain": plain_runs, "json_default": json_default, "plain_default": plain_default,
+                   "criterion": fmt, "decision": fmt_decision},
         "jq": {"runs": len(runs), "flag_runs": flagged, "pipe_runs": piped, "threshold": threshold, "decision": jq_decision},
     }
 
@@ -809,16 +901,77 @@ def decide(runs: List[Dict[str, Any]], config: Dict[str, Any]) -> Dict[str, Any]
 CEILING = (58, 60)
 
 
-def checklist_lines(decisions: Dict[str, Any]) -> List[str]:
-    """The gate checklist's two decision lines, filled, and the --jq note."""
+def _completion(s: Dict[str, Any]) -> str:
+    if not s["runs"]:
+        return "no runs"
+    return "%d/%d (%.1f%%)" % (s["completed"], s["runs"], 100.0 * s["completed"] / s["runs"])
 
-    def completion(s: Dict[str, Any]) -> str:
-        if not s["runs"]:
-            return "no runs"
-        return "%d/%d (%.1f%%)" % (s["completed"], s["runs"], 100.0 * s["completed"] / s["runs"])
+
+def _tokens(value: Optional[float]) -> str:
+    return "{:,.0f}".format(value) if value is not None else "n/a"
+
+
+def _less(fraction: Optional[float], less: str = "fewer") -> str:
+    """A reduction in words: `29.5% fewer`, or `3.0% more` when negative."""
+    if fraction is None:
+        return "n/a"
+    return "%.1f%% %s" % (abs(fraction) * 100, less if fraction >= 0 else "more")
+
+
+def _cost(figures: Dict[str, Any], totals: bool = True) -> str:
+    """A completed run's price in each arm and the reduction, then (with
+    `totals`) the arms' totals."""
+    a, b = figures["cost_mean_usd"]
+    if a is None or b is None:
+        return "n/a"
+    text = "$%.4f / $%.4f (%s)" % (a, b, _less(figures["cost_reduction"], "less"))
+    total_a, total_b = figures["cost_usd"]
+    if totals and total_a is not None and total_b is not None:
+        text += ", $%.2f / $%.2f in all" % (total_a, total_b)
+    return text
+
+
+def spread_line(skill: Dict[str, Any], model: str) -> str:
+    """The skill recommendation's spread, a line for the checklist: what the
+    mean of the decision rests on."""
+    figures = skill["criterion"].get("spread") or spread(skill["with"], skill["without"])
+    (low_a, high_a), (low_b, high_b) = figures["tokens_range"]
+    left_out = figures["leave_one_task_out"]
+    if left_out:
+        low = min(left_out.items(), key=lambda kv: kv[1])
+        high = max(left_out.items(), key=lambda kv: kv[1])
+        each = "%.1f%% (without %s) to %.1f%% (without %s)" % (low[1] * 100, low[0], high[1] * 100, high[0])
+    else:
+        each = "n/a (one task)" if figures["tasks_compared"] == 1 else "n/a"
+    return (
+        "Skill recommendation, the spread (P3-AGT-03, %s): tokens of a completed run with/without the skill, "
+        "mean %s / %s (%s), median %s / %s (%s), range %s to %s / %s to %s; leaving one task out, %s; "
+        "cost of a completed run %s"
+        % (model, _tokens(figures["tokens_mean"][0]), _tokens(figures["tokens_mean"][1]), _less(figures["reduction_mean"]),
+           _tokens(figures["tokens_median"][0]), _tokens(figures["tokens_median"][1]), _less(figures["reduction_median"]),
+           _tokens(low_a), _tokens(high_a), _tokens(low_b), _tokens(high_b), each, _cost(figures))
+    )
+
+
+def held_out_line(held: Dict[str, Any]) -> str:
+    """The held-out tasks' figures, a line apart from the decisions."""
+    figures = held["spread"]
+    return (
+        "Held out (tasks the briefing was not written for, read by no decision: %s): completion with/without "
+        "%s / %s ; tokens %s / %s (mean per completed run, %s) ; cost of a completed run %s"
+        % (", ".join(held["tasks"]), _completion(held["with"]), _completion(held["without"]),
+           _tokens(held["with"]["tokens_mean"]), _tokens(held["without"]["tokens_mean"]),
+           _less(figures["reduction_mean"]), _cost(figures, totals=False))
+    )
+
+
+def checklist_lines(decisions: Dict[str, Any], held: Optional[Dict[str, Any]] = None) -> List[str]:
+    """The gate checklist's two decision lines, filled, the --jq note, the
+    skill recommendation's spread, and the held-out tasks' line when there
+    are any."""
 
     def tokens(s: Dict[str, Any]) -> str:
-        return "{:,.0f}".format(s["tokens_mean"]) if s["tokens_mean"] is not None else "n/a"
+        return _tokens(s["tokens_mean"])
 
     def no_format(s: Dict[str, Any]) -> str:
         return "%d of %d runs passed no format" % (s.get("default_format_runs", 0), s["runs"])
@@ -831,23 +984,40 @@ def checklist_lines(decisions: Dict[str, Any]) -> List[str]:
     skill_line = (
         "Decision gate **skill recommendation** (P3-AGT-03, %s): completion with/without %s / %s, higher with a "
         "margin of %d runs ; tokens %s / %s (mean per completed run) ; decision: %s (%s)"
-        % (model, completion(sk["with"]), completion(sk["without"]), decisions.get("margin_runs"),
+        % (model, _completion(sk["with"]), _completion(sk["without"]), decisions.get("margin_runs"),
            tokens(sk["with"]), tokens(sk["without"]), sk["decision"], sk["criterion"]["reason"])
     )
     if at_ceiling(sk["with"]) and at_ceiling(sk["without"]):
         skill_line += "; both arms completed %d of %d or more: the eval measured tokens alone" % CEILING
-    return [
-        skill_line,
+    format_line = (
         "Decision gate **non-TTY default `plain`** (D27; P3-AGT-03, %s): confirmed/revised: %s; json %s, %s tokens, "
-        "%s; plain %s, %s tokens, %s" % (model, fm["decision"], completion(fm["json"]), tokens(fm["json"]),
-                                         no_format(fm["json"]), completion(fm["plain"]), tokens(fm["plain"]),
-                                         no_format(fm["plain"])),
+        "%s; plain %s, %s tokens, %s" % (model, fm["decision"], _completion(fm["json"]), tokens(fm["json"]),
+                                         no_format(fm["json"]), _completion(fm["plain"]), tokens(fm["plain"]),
+                                         no_format(fm["plain"]))
+    )
+    if "json_default" in fm:
+        format_line += "; read from the runs that passed no format: json %s, %s tokens; plain %s, %s tokens" % (
+            _completion(fm["json_default"]), tokens(fm["json_default"]),
+            _completion(fm["plain_default"]), tokens(fm["plain_default"]))
+    lines = [
+        skill_line,
+        format_line,
         "`--jq` absent (D36): %s; %d runs piped duscope to jq" % (jq["decision"], jq["pipe_runs"]),
+        spread_line(sk, model),
     ]
+    if held:
+        lines.append(held_out_line(held))
+    return lines
 
 
 def summarize(runs: List[Dict[str, Any]], cells: List[Dict[str, Any]], tasks: List[Dict[str, Any]], config: Dict[str, Any]) -> Dict[str, Any]:
-    by_cell = {c["id"]: stats([r for r in runs if r["cell"] == c["id"]]) for c in cells}
+    """The cells' figures, each task's completion, the decisions and the
+    checklist lines. The decisions and the cells' figures read the row's
+    tasks alone; the held-out tasks' runs are reported apart (`held_out`)."""
+    held_ids = [t["id"] for t in tasks if t.get("held_out")]
+    decided = [r for r in runs if r.get("task") not in held_ids]
+    apart = [r for r in runs if r.get("task") in held_ids]
+    by_cell = {c["id"]: stats([r for r in decided if r["cell"] == c["id"]]) for c in cells}
     by_task = {}
     for t in tasks:
         row = {}
@@ -855,42 +1025,84 @@ def summarize(runs: List[Dict[str, Any]], cells: List[Dict[str, Any]], tasks: Li
             mine = [r for r in runs if r["task"] == t["id"] and r["cell"] == c["id"] and not outage(r)]
             row[c["id"]] = "%d/%d" % (sum(1 for r in mine if r["completed"]), len(mine))
         by_task[t["id"]] = row
-    decisions = decide(runs, config)
-    return {"cells": by_cell, "tasks": by_task, "decisions": decisions, "checklist": checklist_lines(decisions)}
+    decisions = decide(decided, config)
+    held = None
+    if held_ids:
+        with_skill = stats([r for r in apart if r["skill"]])
+        without = stats([r for r in apart if not r["skill"]])
+        held = {
+            "tasks": held_ids,
+            "cells": {c["id"]: stats([r for r in apart if r["cell"] == c["id"]]) for c in cells},
+            "with": with_skill,
+            "without": without,
+            "spread": spread(with_skill, without),
+        }
+    return {"cells": by_cell, "tasks": by_task, "decisions": decisions, "held_out": held,
+            "checklist": checklist_lines(decisions, held)}
 
 
-def format_summary(result: Dict[str, Any]) -> str:
+def identity(result: Dict[str, Any]) -> str:
+    """Which binary and skill a result file measured, as its header says:
+    their SHA-256, or `unidentified` for a file that records none."""
+    binary = result.get("duscope") or {}
+    commit = (result.get("harness") or {}).get("commit") or "unknown"
+    who = "%s at commit %s" % (binary.get("version") or "duscope", commit[:12])
+    if "sha256" not in binary or "skill" not in binary:
+        return "%s: binary and skill unidentified (the file records no SHA-256 of them)" % who
+    skill = binary["skill"] or {}
+    return "%s: binary sha256 %s; SKILL.md sha256 %s" % (who, binary["sha256"], skill.get("SKILL.md") or "none")
+
+
+def format_summary(result: Dict[str, Any], reread: bool = False) -> str:
+    """A result file as `summary` prints it; `reread` notes that its summary
+    was made again from its runs and differs from the file's own."""
     cells = [c["id"] for c in result["cells"]]
     s = result["summary"]
     lines = ["%s, %s, model %s, %d runs%s" % (
         result["date"], result["mode"], result["model"], len(result["runs"]),
         "" if result["complete"] else " (incomplete)")]
+    lines.append(identity(result))
     d = result["config"]["decision"]
     lines.append(
         "criterion: higher completion by %s runs, or within that margin %.0f%% fewer tokens (the mean of a "
         "completed run)" % (d.get("completion_margin_runs", "-"), 100 * float(d["min_token_reduction"]))
     )
+    if reread:
+        lines.append("the decisions are this harness's reading of the runs; the file's own summary differs "
+                     "(an older harness made it)")
     lines.append("")
     head = "%-18s %10s %12s %9s %7s %10s %9s %10s %7s" % (
         "cell", "completed", "tokens", "cost", "turns", "recovered", "skill", "no format", "infra")
-    lines.append(head)
-    for cid in cells:
-        c = s["cells"][cid]
-        lines.append("%-18s %10s %12s %9s %7s %10s %9s %10s %7s" % (
-            cid,
-            "%d/%d" % (c["completed"], c["runs"]),
-            "{:,.0f}".format(c["tokens_mean"]) if c["tokens_mean"] is not None else "-",
-            "$%.2f" % c["cost_usd"] if c["cost_usd"] is not None else "-",
-            c["turns_mean"] if c["turns_mean"] is not None else "-",
-            "%d/%d" % (c["recovered_runs"], c["runs_with_failed_calls"]),
-            c["skill_invoked_runs"],
-            c.get("default_format_runs", "-"),
-            c.get("infrastructure", 0),
-        ))
+
+    def table(figures: Dict[str, Any]) -> None:
+        lines.append(head)
+        for cid in cells:
+            c = figures[cid]
+            lines.append("%-18s %10s %12s %9s %7s %10s %9s %10s %7s" % (
+                cid,
+                "%d/%d" % (c["completed"], c["runs"]),
+                "{:,.0f}".format(c["tokens_mean"]) if c["tokens_mean"] is not None else "-",
+                "$%.2f" % c["cost_usd"] if c["cost_usd"] is not None else "-",
+                c["turns_mean"] if c["turns_mean"] is not None else "-",
+                "%d/%d" % (c["recovered_runs"], c["runs_with_failed_calls"]),
+                c["skill_invoked_runs"],
+                c.get("default_format_runs", "-"),
+                c.get("infrastructure", 0),
+            ))
+
+    table(s["cells"])
+    held = s.get("held_out")
+    held_ids = set(held["tasks"]) if held else set()
+    if held:
+        lines.append("")
+        lines.append("held out, read by no decision: %s" % ", ".join(held["tasks"]))
+        table(held["cells"])
     lines.append("")
-    lines.append("%-16s " % "task" + " ".join("%-14s" % cid for cid in cells))
+    names = {tid: tid + (" (held out)" if tid in held_ids else "") for tid in s["tasks"]}
+    width = max([16] + [len(n) for n in names.values()])
+    lines.append("%-*s " % (width, "task") + " ".join("%-14s" % cid for cid in cells))
     for tid, row in s["tasks"].items():
-        lines.append("%-16s " % tid + " ".join("%-14s" % row[cid] for cid in cells))
+        lines.append("%-*s " % (width, names[tid]) + " ".join("%-14s" % row[cid] for cid in cells))
     lines.append("")
     for line in s["checklist"]:
         lines.append("- " + line)
@@ -903,6 +1115,56 @@ def format_summary(result: Dict[str, Any]) -> str:
 def sha256_file(path: str) -> str:
     with open(path, "rb") as f:
         return hashlib.sha256(f.read()).hexdigest()
+
+
+def skill_hashes(binary: str, home: str) -> Optional[Dict[str, str]]:
+    """The SHA-256 of each file of the skill `binary` writes (`duscope agent
+    --skill`, as each run with the skill writes it), by its path in the
+    skill's folder: SKILL.md and references/sql.md. None when it writes
+    none. `home`, a directory made here, is the HOME it runs with."""
+    os.makedirs(home)
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": home,
+        "XDG_CONFIG_HOME": os.path.join(home, ".config"),
+        "XDG_CACHE_HOME": os.path.join(home, ".cache"),
+        "XDG_DATA_HOME": os.path.join(home, ".local", "share"),
+        "XDG_STATE_HOME": os.path.join(home, ".local", "state"),
+        "TMPDIR": home,
+    }
+    try:
+        proc = subprocess.run(
+            [binary, "agent", "--skill", "--dir", home],
+            cwd=home,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    base = os.path.join(home, *SKILL_DIR)
+    if proc.returncode != 0 or not os.path.isfile(os.path.join(base, "SKILL.md")):
+        return None
+    out: Dict[str, str] = {}
+    for dirpath, dirnames, filenames in os.walk(base):
+        dirnames.sort()
+        for name in sorted(filenames):
+            path = os.path.join(dirpath, name)
+            out[os.path.relpath(path, base).replace(os.sep, "/")] = sha256_file(path)
+    return out
+
+
+def skill_change(old: Optional[Dict[str, str]], new: Optional[Dict[str, str]]) -> str:
+    """How two skills' hashes differ, for --resume's refusal: the first file
+    that differs, with the hash each gives it."""
+    if old is None or new is None:
+        return "%s; this binary writes %s" % ("no skill" if old is None else "a skill", "none" if new is None else "one")
+    for name in sorted(set(old) | set(new)):
+        if old.get(name) != new.get(name):
+            return "%s sha256 %s; this binary writes %s" % (name, old.get(name) or "none", new.get(name) or "none")
+    return "the same files"
 
 
 def git_commit() -> Optional[str]:
@@ -946,7 +1208,7 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     def common(q: argparse.ArgumentParser) -> None:
         q.add_argument("--config", default=CONFIG, help="the configuration (default: bench/eval/config.toml)")
         q.add_argument("--tasks-file", default=TASKS, help="the tasks (default: bench/eval/tasks.toml)")
-        q.add_argument("--tasks", default=None, help="comma-separated task ids (default: all ten)")
+        q.add_argument("--tasks", default=None, help="comma-separated task ids (default: all, the held-out ones too)")
         q.add_argument("--cells", default=None, help="comma-separated cell ids, such as skill-json (default: all)")
         q.add_argument("--runs", type=int, default=None, help="runs per task and cell (default: config.toml's)")
 
@@ -1001,23 +1263,30 @@ def cmd_plan(args) -> int:
     tasks, cells = select(tasks, cells_of(config), args)
     runs = args.runs or config["cells"]["runs"]
     total = runs * len(tasks) * len(cells)
+    held = sum(1 for t in tasks if t["held_out"])
     cc = config["claude_code"]
     print("model %s, Claude Code %s" % (config["model"]["id"], cc["version"]))
-    print("%d tasks x %d cells x %d runs = %d runs" % (len(tasks), len(cells), runs, total))
+    print("%d tasks%s x %d cells x %d runs = %d runs"
+          % (len(tasks), " (%d held out)" % held if held else "", len(cells), runs, total))
     print("cells: " + ", ".join(c["id"] for c in cells))
     print("limits per run: %d turns, %d s, %s tokens" % (cc["max_turns"], cc["timeout_s"], "{:,}".format(cc["max_tokens"])))
     print("at most %.1f hours and %s tokens in all" % (total * cc["timeout_s"] / 3600.0, "{:,}".format(total * cc["max_tokens"])))
     print("")
     for t in tasks:
-        print("%s: %s" % (t["id"], render_prompt(meta, t, "/path/to/" + TREE_NAME).replace("\n", "\n    ")))
+        name = t["id"] + (" (held out)" if t["held_out"] else "")
+        print("%s: %s" % (name, render_prompt(meta, t, "/path/to/" + TREE_NAME).replace("\n", "\n    ")))
         print("")
     return 0
 
 
 def cmd_summary(args) -> int:
+    """Prints a result file, its summary made again from its runs by this
+    harness: a file an older one wrote gets the figures it did not hold."""
     with open(args.file, encoding="utf-8") as f:
         result = json.load(f)
-    print(format_summary(result))
+    fresh = summarize(result["runs"], result["cells"], result["tasks"], result["config"])
+    differs = fresh["checklist"] != (result.get("summary") or {}).get("checklist")
+    print(format_summary(dict(result, summary=fresh), reread=differs))
     return 0
 
 
@@ -1084,83 +1353,108 @@ def cmd_run(args, base_env: Dict[str, str]) -> int:
         raise EvalError("%s exists: --resume %s continues it, --out names another file" % (out, out))
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
 
-    header = {
-        "schema_version": SCHEMA_VERSION,
-        "date": date,
-        "started_at": utc_now(),
-        "finished_at": None,
-        "complete": False,
-        "mode": mode,
-        "model": config["model"]["id"],
-        "host": {
-            "platform": "macos" if sys.platform == "darwin" else "linux" if sys.platform.startswith("linux") else sys.platform,
-            "os": platform_module.platform(),
-            "arch": platform_module.machine(),
-        },
-        "harness": {
-            "commit": git_commit(),
-            "python": platform_module.python_version(),
-            "config_sha256": sha256_file(args.config),
-            "tasks_sha256": sha256_file(args.tasks_file),
-            "scale": args.scale,
-            "jobs": args.jobs,
-            "runs_per_cell": runs,
-        },
-        "claude_code": {
-            "path": shown_path(claude[-1]),
-            "version": claude_version,
-            "auth": [n for n in AUTH_VARS if base_env.get(n)] if mode == "claude" else [],
-        },
-        "duscope": {"path": shown_path(binary), "version": version_of([binary], {"PATH": "/usr/bin:/bin"})},
-        "config": config,
-        "cells": cells,
-        "tasks": [
-            {k: t[k] for k in ("id", "title", "row", "fixture", "truth", "check", "tolerance", "params")}
-            for t in tasks
-        ],
-        "prompts": {t["id"]: render_prompt(meta, t, "{root}", args.scale) for t in tasks},
-        "runs": [],
-    }
-    done: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
-    if args.resume:
-        with open(args.resume, encoding="utf-8") as f:
-            old = json.load(f)
-        for key in ("config_sha256", "tasks_sha256", "scale"):
-            if old["harness"][key] != header["harness"][key]:
-                raise EvalError("%s was run with another %s: start a new file" % (args.resume, key))
-        if old["mode"] != mode or old["claude_code"]["version"] != claude_version:
-            raise EvalError("%s was run with another agent: start a new file" % args.resume)
-        # One file, one binary: the runs it keeps and those it adds must
-        # measure the same duscope.
-        if old["harness"].get("commit") != header["harness"]["commit"]:
-            raise EvalError(
-                "%s was run at another commit (%s; this checkout is at %s): start a new file"
-                % (args.resume, old["harness"].get("commit"), header["harness"]["commit"])
-            )
-        if old["duscope"].get("version") != header["duscope"]["version"]:
-            raise EvalError(
-                "%s was run with another duscope (%s; this one is %s): start a new file"
-                % (args.resume, old["duscope"].get("version"), header["duscope"]["version"])
-            )
-        for r in old["runs"]:
-            if not outage(r):
-                done[(r["task"], r["cell"], r["repeat"])] = r
-        header["started_at"] = old["started_at"]
-        header["date"] = old["date"]
-
-    transcripts = None if args.no_transcripts else (args.transcripts or os.path.join(HERE, ".runs", header["date"] + suffix))
-    if transcripts and not args.resume and os.path.isdir(transcripts) and os.listdir(transcripts):
-        raise EvalError(
-            "%s holds the transcripts of another run: --transcripts names another directory, "
-            "--no-transcripts keeps none" % transcripts
-        )
-
     # One binary for the whole eval, whatever is built meanwhile: a copy, which
-    # each run's directory links to and the harness's own calls run.
+    # each run's directory links to and the harness's own calls run. The
+    # header names it by its SHA-256, and the skill it writes by theirs: the
+    # commit and the version do not tie a binary to the checkout (a build
+    # from before an edit, or from a dirty tree, has both).
     frozen_dir = tempfile.mkdtemp(prefix="duscope-under-test-", dir=args.work_dir)
     try:
         frozen = os.path.join(frozen_dir, "duscope")
         shutil.copy2(binary, frozen)
+        header = {
+            "schema_version": SCHEMA_VERSION,
+            "date": date,
+            "started_at": utc_now(),
+            "finished_at": None,
+            "complete": False,
+            "mode": mode,
+            "model": config["model"]["id"],
+            "host": {
+                "platform": "macos" if sys.platform == "darwin" else "linux" if sys.platform.startswith("linux") else sys.platform,
+                "os": platform_module.platform(),
+                "arch": platform_module.machine(),
+            },
+            "harness": {
+                "commit": git_commit(),
+                "python": platform_module.python_version(),
+                "config_sha256": sha256_file(args.config),
+                "tasks_sha256": sha256_file(args.tasks_file),
+                "scale": args.scale,
+                "jobs": args.jobs,
+                "runs_per_cell": runs,
+            },
+            "claude_code": {
+                "path": shown_path(claude[-1]),
+                "version": claude_version,
+                "auth": [n for n in AUTH_VARS if base_env.get(n)] if mode == "claude" else [],
+            },
+            "duscope": {
+                "path": shown_path(binary),
+                "version": version_of([frozen], {"PATH": "/usr/bin:/bin"}),
+                "sha256": sha256_file(frozen),
+                "skill": skill_hashes(frozen, os.path.join(frozen_dir, "skill-home")),
+            },
+            "config": config,
+            "cells": cells,
+            "tasks": [
+                {k: t[k] for k in ("id", "title", "row", "held_out", "fixture", "truth", "check", "tolerance", "params")}
+                for t in tasks
+            ],
+            "prompts": {t["id"]: render_prompt(meta, t, "{root}", args.scale) for t in tasks},
+            "runs": [],
+        }
+        done: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
+        if args.resume:
+            with open(args.resume, encoding="utf-8") as f:
+                old = json.load(f)
+            for key in ("config_sha256", "tasks_sha256", "scale"):
+                if old["harness"][key] != header["harness"][key]:
+                    raise EvalError("%s was run with another %s: start a new file" % (args.resume, key))
+            if old["mode"] != mode or old["claude_code"]["version"] != claude_version:
+                raise EvalError("%s was run with another agent: start a new file" % args.resume)
+            # One file, one binary: the runs it keeps and those it adds must
+            # measure the same duscope.
+            if old["harness"].get("commit") != header["harness"]["commit"]:
+                raise EvalError(
+                    "%s was run at another commit (%s; this checkout is at %s): start a new file"
+                    % (args.resume, old["harness"].get("commit"), header["harness"]["commit"])
+                )
+            if old["duscope"].get("version") != header["duscope"]["version"]:
+                raise EvalError(
+                    "%s was run with another duscope (%s; this one is %s): start a new file"
+                    % (args.resume, old["duscope"].get("version"), header["duscope"]["version"])
+                )
+            # The same bytes: the binary, and the skill it writes.
+            were = old["duscope"]
+            if "sha256" not in were or "skill" not in were:
+                raise EvalError(
+                    "%s does not identify the duscope binary and skill it measured (it records no SHA-256 of "
+                    "them): start a new file" % args.resume
+                )
+            if were["sha256"] != header["duscope"]["sha256"]:
+                raise EvalError(
+                    "%s was run with another duscope binary (sha256 %s; this one is %s): start a new file"
+                    % (args.resume, were["sha256"], header["duscope"]["sha256"])
+                )
+            if were["skill"] != header["duscope"]["skill"]:
+                raise EvalError(
+                    "%s was run with another skill (%s): start a new file"
+                    % (args.resume, skill_change(were["skill"], header["duscope"]["skill"]))
+                )
+            for r in old["runs"]:
+                if not outage(r):
+                    done[(r["task"], r["cell"], r["repeat"])] = r
+            header["started_at"] = old["started_at"]
+            header["date"] = old["date"]
+
+        transcripts = None if args.no_transcripts else (args.transcripts or os.path.join(HERE, ".runs", header["date"] + suffix))
+        if transcripts and not args.resume and os.path.isdir(transcripts) and os.listdir(transcripts):
+            raise EvalError(
+                "%s holds the transcripts of another run: --transcripts names another directory, "
+                "--no-transcripts keeps none" % transcripts
+            )
+
         extra_dirs = tool_dirs(["claude", "node", "jq"], base_env) if mode == "claude" else tool_dirs(["jq"], base_env)
         if mode == "claude":
             extra_dirs = [os.path.dirname(claude[0])] + [d for d in extra_dirs if d != os.path.dirname(claude[0])]
