@@ -358,6 +358,17 @@ stays 0; bits 7 to 11, 13 and 14 are set on directories only, and bit 12 on file
 | `tool_version` | TEXT | the duscope version that wrote the file, `major.minor.patch` |
 | `sibling_order` | TEXT | how siblings are ordered: `bytewise` |
 
+Beside the keys the `options` row lists, a scan's options hold
+`exclude_dialect`, `glob`, where an exclude pattern ending in `/` may lie
+among them: one of `excludes` ends in `/`, or `exclude_files` names a file,
+whose lines the options do not hold. The scan read each such pattern as a
+glob whose `/` leaves out directories only. Earlier builds read it as a
+gitignore line and wrote no such key, so a scan whose options may hold such
+a pattern but lack the key read its patterns otherwise: `scan --reuse` and
+the list verbs do not take it for a scan of the same options, and a
+`rescan` of it reads the whole tree. The options of every other scan hold
+no `exclude_dialect`.
+
 ## Compatibility
 
 A reader opens every minor version of its major and ignores the columns,

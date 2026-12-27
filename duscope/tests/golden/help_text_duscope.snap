@@ -79,10 +79,14 @@ Scan:
           Count every clone in full
 
       --exclude-from <FILE>
-          Don't enter directories matching these patterns (read from FILE)
+          Leave out paths matching the patterns in FILE, one a line
+          
+          Each read as --exclude reads its value
+          
+          Blank lines and lines starting with # are skipped
 
       --ignore-from <FILE>
-          Don't enter what these gitignore files ignore
+          Leave out what these gitignore files ignore
 
       --exclude-caches
           Don't enter cache directories (node_modules, target, .venv, …)
@@ -91,7 +95,13 @@ Scan:
           Don't enter ~/Library/Containers or ~/Library/Group Containers
 
       --exclude <GLOB>
-          Don't enter directories matching this glob
+          Leave out paths matching this glob (a directory is listed, not entered)
+          
+          Matched below the root, case-sensitively; a leading / or ./ anchors it there
+          
+          A trailing / leaves out directories only (a symbolic link is not one)
+          
+          docs/rules.md in the source distribution gives the syntax
 
   [PATH]
           The tree to read (default: the current directory)

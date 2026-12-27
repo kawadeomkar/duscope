@@ -30,7 +30,8 @@ ones at the top of the repository.
   patch-release subset, the security-release procedure, the secrets table and
   how to pull a release.
 - [rules.md](rules.md): the schemas of `classes.toml`, `caches.toml` and user
-  theme files, with an example of each.
+  theme files, with an example of each, and what `scan`'s exclude patterns
+  match.
 - [runners.md](runners.md): the two self-hosted machines the nightly benchmarks
   run on, how each is set up and registered, its network and security limits,
   and what to do when one is offline.

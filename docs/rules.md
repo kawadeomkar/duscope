@@ -1,4 +1,4 @@
-# Rule tables and theme files
+# Rule tables, theme files and exclude patterns
 
 duscope reads three kinds of TOML data file:
 - `classes.toml` gives the file classes that `by-type` groups by and the treemap colours with.
@@ -10,6 +10,8 @@ The vendored tables are in `crates/duscope-core/src/rules/` and are the canonica
 - `[classes] extra = "<path>"` and `[caches] extra = "<path>"` in the config file merge tables for every command.
 
 An error in a table names its file and line, as in `rules.toml:3: unknown variant "snakes"`.
+
+`scan`'s exclude patterns, which the command line, pattern files and the config file give, are under [Exclude patterns](#exclude-patterns).
 
 ## classes.toml
 
@@ -73,6 +75,31 @@ regenerable_by = "unknown"
 **At scan time.** `scan --exclude-caches` passes each rule confirmed by `markers` to the scanner as a name and its markers. A rule confirmed by `under` is reported by `caches` but not excluded at scan time: the scanner checks a directory's parent listing, not its ancestors' path. The `CACHEDIR.TAG` rule is the scanner's own check: it reads the first 43 bytes of the tag.
 
 So `caches` and `scan --exclude-caches` can disagree on a nested cache. Take `monorepo/tools/scratch/node_modules` with `package.json` in `monorepo/` and none in `scratch/`: `caches` reports it, because the marker is in an ancestor, but `scan --exclude-caches` enters it, because the marker is not in its parent.
+
+## Exclude patterns
+
+`scan --exclude PATTERN`, each line of an `--exclude-from` file and each string of `[excludes] patterns` in the config file name what a scan leaves out: a directory a pattern matches is listed but not entered, so nothing under it is counted, and a file it matches is left out. (`--ignore-from` takes gitignore files instead, negations included.)
+
+A pattern is matched against each entry's path below the scan's root, `/`-separated (`src/main.rs`), byte for byte, so case-sensitively on every volume:
+- A pattern that starts with `/` or `./` is anchored at the root: `/build` leaves out `build`, not `src/build`. Any other matches at every depth: `*.tmp` leaves out `a/b/c.tmp`, and `src/build` leaves out `x/src/build` too.
+- A pattern that ends in `/` leaves out directories only: `build/` leaves out a directory named `build`, not a file or a symbolic link of that name, and `{build,dist}/` leaves out both directories. Under `--follow-symlinks` a link is matched as what it leads to, so `build/` leaves out a link named `build` to a directory. An entry that could not be read, whose kind is not known, is left out by a pattern that matches it, with the `/` or without, and its error is not reported.
+- No pattern negates: a leading `!` is part of the name, and so is a leading `#` but on a line of an `--exclude-from` file, where it starts a comment.
+- A pattern that names nothing below the root (empty, `/`, `.` or `./`) fails with `usage`.
+
+Each pattern, its trailing `/` aside, is a glob, as the globset crate reads one whose `*` stays within a component:
+
+| Syntax | Matches |
+| --- | --- |
+| `*` | any run of bytes but `/` |
+| `?` | one byte but `/` |
+| `**` | as a whole component (`**/a`, `a/**/b`, `a/**`), any number of components; elsewhere, as `*` |
+| `[ab]`, `[a-z]` | one byte of the class; `[!ab]` or `[^ab]`, one not in it. A `]` first, or a `-` first or last, is a member, and so are a `\`, a `[` and a `:`, so `[[:digit:]]` is a class of `[`, `:` and the letters of `digit`, followed by a `]`, and matches no digit. A range whose end comes before its start (`[c-a]`) fails with `usage` |
+| `{a,b}` | what either glob matches; a `{` never closed, or a `}` with no `{` before it, fails with `usage` |
+| `\` | the next character as itself: `\*` matches `*`, `\{a,b\}` matches `{a,b}`. A `\` at the end fails with `usage` |
+
+`?` and a class match one byte, and a character outside ASCII is two to four: `caf??` matches `café`, and `caf[é]` matches nothing. A line feed or a carriage return given on the command line or in the config file is a byte of a name like any other; a line of an `--exclude-from` file holds none.
+
+An `--exclude-from` file holds one pattern a line, LF or CRLF; blank lines, lines that start with `#`, and the blanks around a pattern are skipped.
 
 ## User theme files
 

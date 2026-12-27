@@ -145,8 +145,13 @@ with the command that rebuilds it
 .I ignore files
 Gitignore\-syntax files for
 .BR \-\-ignore\-from ,
-negations included; and plain pattern files for
-.BR \-\-exclude\-from .
+negations included; and pattern files for
+.BR \-\-exclude\-from ,
+one pattern a line, read as
+.B \-\-exclude
+reads its value, blank lines and lines starting with
+.B #
+skipped.
 .PP
 The formats are in
 .I docs/rules.md

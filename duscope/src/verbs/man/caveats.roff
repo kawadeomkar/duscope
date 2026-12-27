@@ -88,6 +88,22 @@ and HFS+ by default):
 does not leave out
 .IR a.mov .
 .PP
+An exclude pattern ending in
+.B /
+is a glob that leaves out directories only:
+.B \(aq{build,dist}/\(aq
+leaves out both, and a symbolic link is not a directory unless
+.B \-\-follow\-symlinks
+follows it to one.
+An earlier duscope matched such a pattern as a gitignore line, so a scan
+it saved with one, or with
+.BR \-\-exclude\-from ,
+is not reused by
+.B scan \-\-reuse
+or the list verbs, and a
+.B rescan
+of it reads the whole tree.
+.PP
 On macOS
 .B rescan
 reads again only what the volumes' FSEvents history reports changed since

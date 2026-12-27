@@ -439,11 +439,15 @@ pub struct WalkArgs {
     #[arg(long, overrides_with = "clones")]
     pub no_clones: bool,
 
-    /// Don't enter directories matching these patterns (read from FILE)
+    /// Leave out paths matching the patterns in FILE, one a line
+    ///
+    /// Each read as --exclude reads its value
+    ///
+    /// Blank lines and lines starting with # are skipped
     #[arg(long, value_name = "FILE")]
     pub exclude_from: Vec<PathBuf>,
 
-    /// Don't enter what these gitignore files ignore
+    /// Leave out what these gitignore files ignore
     #[arg(long, value_name = "FILE")]
     pub ignore_from: Vec<PathBuf>,
 
@@ -572,7 +576,13 @@ pub struct ScanArgs {
     #[command(flatten)]
     pub walk: WalkArgs,
 
-    /// Don't enter directories matching this glob
+    /// Leave out paths matching this glob (a directory is listed, not entered)
+    ///
+    /// Matched below the root, case-sensitively; a leading / or ./ anchors it there
+    ///
+    /// A trailing / leaves out directories only (a symbolic link is not one)
+    ///
+    /// docs/rules.md in the source distribution gives the syntax
     #[arg(long, value_name = "GLOB", help_heading = "Scan")]
     pub exclude: Vec<String>,
 

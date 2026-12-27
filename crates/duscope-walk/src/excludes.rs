@@ -6,12 +6,16 @@
 //!
 //! Globs and ignore patterns are matched against an entry's path relative to
 //! the root, `/`-separated (`src/main.rs`); a link followed under
-//! `--follow-symlinks` keeps the path it was reached by. A cache directory
-//! is one whose name a [`CacheRule`] matches while its parent's listing
-//! holds one of the rule's markers, or one holding a valid `CACHEDIR.TAG`:
-//! a regular file whose first 43 bytes are the tag's signature. Those 43
-//! bytes are the only file contents the scanner reads, and only in a
-//! directory the walk would otherwise enter (never a mount it skips).
+//! `--follow-symlinks` keeps the path it was reached by. A glob given ending
+//! in `/` leaves out directories only ([`WalkOptions::dirs_only`]): a link
+//! is not one, and a link followed is matched as what it leads to.
+//!
+//! A cache directory is one whose name a [`CacheRule`] matches while its
+//! parent's listing holds one of the rule's markers, or one holding a valid
+//! `CACHEDIR.TAG`: a regular file whose first 43 bytes are the tag's
+//! signature. Those 43 bytes are the only file contents the scanner reads,
+//! and only in a directory the walk would otherwise enter (never a mount it
+//! skips).
 //!
 //! A gitignore-syntax pattern holds at most [`STAR_STARS`] `**`, its line at
 //! most [`LINE_BYTES`] bytes, and no class member `[:` that opens no named
@@ -413,6 +417,9 @@ impl IgnoreRules {
 /// A walk's exclusions, with the cache rules' names compiled once.
 pub(crate) struct Excludes<'a> {
     opts: &'a WalkOptions,
+    /// Whether a glob leaves out directories only
+    /// ([`WalkOptions::dirs_only`]).
+    dirs_only: bool,
     /// Each cache rule's name and markers.
     caches: Vec<(&'a Matcher, Vec<NameRef>)>,
 }
@@ -424,6 +431,7 @@ impl<'a> Excludes<'a> {
             !opts.excludes.is_empty() || !opts.ignore.is_empty() || !opts.exclude_caches.is_empty();
         asked.then(|| Excludes {
             opts,
+            dirs_only: opts.dirs_only.contains(&true),
             caches: opts
                 .exclude_caches
                 .iter()
@@ -457,7 +465,7 @@ impl<'a> Excludes<'a> {
         let ignore = &self.opts.ignore;
         let stopped = || self.opts.cancel.load(Ordering::Relaxed);
         stopped()
-            || self.opts.excludes.is_match(rel)
+            || self.globbed(rel, is_dir, &stopped)
             || match is_dir {
                 Some(is_dir) => ignore.ignores_or_stops(rel, is_dir, &stopped),
                 None => {
@@ -465,6 +473,29 @@ impl<'a> Excludes<'a> {
                         || ignore.ignores_or_stops(rel, true, &stopped)
                 }
             }
+    }
+
+    /// Whether a glob leaves out `rel`, of the kind `is_dir` gives: a glob
+    /// that leaves out directories only (`build/`) leaves out no entry
+    /// known not to be one, and an entry of unknown kind is tried as both,
+    /// so that any glob matching it does. Which globs match is asked only
+    /// of an entry known not to be a directory that some glob matches, and
+    /// only where a glob leaves out directories only; a walk stopped by then
+    /// leaves the entry out unasked, so that a stop waits for one match.
+    fn globbed(&self, rel: &[u8], is_dir: Option<bool>, stopped: &dyn Fn() -> bool) -> bool {
+        let globs = &self.opts.excludes;
+        if !globs.is_match(rel) {
+            return false;
+        }
+        if is_dir != Some(false) || !self.dirs_only {
+            return true;
+        }
+        let marks = &self.opts.dirs_only;
+        stopped()
+            || globs
+                .matching(rel)
+                .into_iter()
+                .any(|number| marks.get(number) != Some(&true))
     }
 
     /// Why `entry`, at `rel` below the root, is left out by what can be
@@ -907,6 +938,95 @@ mod tests {
         assert_eq!(answers(), (true, true, false, false));
         opts.cancel.store(true, Ordering::Relaxed);
         assert_eq!(answers(), (true, true, true, true));
+    }
+
+    /// P5-CLI-06: a glob given ending in `/` leaves out directories only:
+    /// an entry known not to be one is kept unless a glob not so marked
+    /// matches it too, and one of unknown kind is left out, as a directory
+    /// would be. A glob with no mark leaves out every kind. Sets matched by
+    /// a regex and by their globs' extensions answer alike, within a
+    /// shell's limits and a call's; and which globs match is asked of a
+    /// path some glob matches, with the answer of the question that
+    /// first asks whether any does.
+    #[test]
+    fn p5_cli_06_a_glob_ending_in_a_slash_leaves_out_directories_only() {
+        // Each path with its kind (`None`: unknown), and whether it is left
+        // out.
+        type Cases<'c> = &'c [(&'c str, Option<bool>, bool)];
+        let glob = |g: &str| {
+            globset::GlobBuilder::new(g)
+                .literal_separator(true)
+                .build()
+                .unwrap()
+        };
+        let sets: [(&[&str], &[bool], Cases<'_>); 4] = [
+            (
+                &["**/build", "**/*.tmp", "**/b*", "top"],
+                &[true, false, true, true],
+                &[
+                    ("build", Some(true), true),
+                    ("build", Some(false), false),
+                    ("build", None, true),
+                    ("src/build", Some(true), true),
+                    ("src/build", Some(false), false),
+                    ("a.tmp", Some(false), true),
+                    ("a.tmp", Some(true), true),
+                    // A directories-only glob and one of every kind.
+                    ("b.tmp", Some(false), true),
+                    ("bin", Some(false), false),
+                    ("bin", Some(true), true),
+                    ("top", Some(false), false),
+                    ("top", None, true),
+                    ("x/top", Some(true), false),
+                    ("other", Some(true), false),
+                    ("other", None, false),
+                ],
+            ),
+            // Matched by the extensions alone.
+            (
+                &["**/*.d", "**/*.log"],
+                &[true, false],
+                &[
+                    ("a.d", Some(false), false),
+                    ("a.d", Some(true), true),
+                    ("x/a.d", None, true),
+                    ("a.log", Some(false), true),
+                    ("a.log", Some(true), true),
+                    ("a.rs", None, false),
+                ],
+            ),
+            // A glob past the marks leaves out every kind.
+            (
+                &["**/a", "**/b"],
+                &[true],
+                &[("a", Some(false), false), ("b", Some(false), true)],
+            ),
+            (&["**/a"], &[], &[("a", Some(false), true)]),
+        ];
+        for limits in [Limits::Shell, Limits::Call] {
+            for (globs, marks, cases) in sets {
+                let globs: Vec<globset::Glob> = globs.iter().map(|g| glob(g)).collect();
+                let opts = WalkOptions {
+                    excludes: Set::new(&globs, limits).unwrap(),
+                    dirs_only: marks.to_vec(),
+                    ..WalkOptions::default()
+                };
+                let excludes = Excludes::new(&opts).unwrap();
+                for &(path, is_dir, left_out) in cases {
+                    let why = format!("{path} {is_dir:?} {marks:?} {limits:?}");
+                    assert_eq!(excludes.matches(path.as_bytes(), is_dir), left_out, "{why}");
+                    let set = &opts.excludes;
+                    if set.is_match(path) {
+                        assert_eq!(set.matching(path), set.matches(path), "{why}");
+                    }
+                }
+                // A stopped walk leaves out every path, unmatched.
+                opts.cancel.store(true, Ordering::Relaxed);
+                for &(path, is_dir, _) in cases {
+                    assert!(excludes.matches(path.as_bytes(), is_dir), "{path}");
+                }
+            }
+        }
     }
 
     #[test]
