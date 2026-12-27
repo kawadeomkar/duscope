@@ -1242,10 +1242,11 @@ fn p5_walk_14_scans_counts_older_scans_and_prune_removes_them() {
             (older[1].as_str(), "index", "f17ed0000210")
         ]
     );
-    assert_eq!(
-        saved(&env),
-        [format!("{id}.db"), "f17ed0000400.db".to_owned()]
-    );
+    // `saved` lists the names sorted, and the new scan's id is random, so it
+    // may sort on either side of the kept one.
+    let mut kept = vec![format!("{id}.db"), "f17ed0000400.db".to_owned()];
+    kept.sort();
+    assert_eq!(saved(&env), kept);
     assert!(newer.exists());
     let again = run(&env, &["scans", "--json"]);
     ok(&again);
