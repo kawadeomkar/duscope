@@ -13,6 +13,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use duscope_core::query::timegrammar;
@@ -37,8 +38,9 @@ fn run_at(env: &TestEnv, hours: i64, args: &[&OsStr]) -> Output {
 fn ok(out: &Output) -> Value {
     assert!(
         out.status.success(),
-        "exit {:?}: {}",
+        "exit {:?}: {}{}",
         out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
     serde_json::from_slice(&out.stdout).unwrap()
@@ -295,6 +297,17 @@ enum Feed {
     Fd3,
 }
 
+/// Runs `command`, which hands duscope a descriptor to read, while no other
+/// test of this file runs one. On macOS a lookup of `/dev/fd/N` fails now
+/// and then with "Bad file descriptor" while another process looks one up:
+/// `stat -L /dev/fd/0` meets it too, 4 times in 1,200 run 16 at once, and
+/// never when one in eight looks up a descriptor.
+fn one_at_a_time<T>(command: impl FnOnce() -> T) -> T {
+    static DESCRIPTORS: Mutex<()> = Mutex::new(());
+    let _turn = DESCRIPTORS.lock().unwrap_or_else(PoisonError::into_inner);
+    command()
+}
+
 /// `duscope ARGS` at `hours` after the environment's clock, `list` handed
 /// to it as `feed` says.
 fn fed(env: &TestEnv, hours: i64, list: &Path, feed: Feed, args: &[&OsStr]) -> Output {
@@ -318,9 +331,8 @@ fn fed(env: &TestEnv, hours: i64, list: &Path, feed: Feed, args: &[&OsStr]) -> O
         "DUSCOPE_TEST_NOW",
         timegrammar::iso8601(now + hours * 3_600_000_000_000),
     )
-    .args(args)
-    .output()
-    .unwrap()
+    .args(args);
+    one_at_a_time(|| cmd.output().unwrap())
 }
 
 /// The names of the descriptor `feed` hands a command that this system
@@ -414,7 +426,9 @@ fn p5_cli_10_a_descriptor_named_by_two_flags_keeps_its_patterns_in_every_verb() 
                 let mut args: Vec<&OsStr> = verb.iter().map(|word| os(word)).collect();
                 args.extend([os("--exclude-from"), os(name), os(second), os(name)]);
                 args.extend([root.as_os_str(), os("--json")]);
-                ok(&fed(&env, 0, &list, feed, &args))
+                let out = fed(&env, 0, &list, feed, &args);
+                assert!(out.status.success(), "{what} {verb:?}: {out:?}");
+                ok(&out)
             };
             let saved = run(&["scan", "--save"]);
             assert_eq!(saved["scan"]["excluded_count"], 1, "{what}: {saved}");
@@ -468,7 +482,7 @@ fn p5_cli_10_a_descriptor_named_from_its_own_folder_keeps_its_patterns() {
         if verb == "scan" {
             cmd.arg("--save");
         }
-        ok(&cmd.output().unwrap())
+        ok(&one_at_a_time(|| cmd.output().unwrap()))
     };
     let saved = run("scan");
     assert_eq!(saved["scan"]["excluded_count"], 1, "{saved}");
@@ -574,22 +588,26 @@ fn p5_cli_10_a_fifo_of_patterns_is_refused_and_never_reused() {
         ),
         "scan --reuse",
     );
-    // A pipe on standard input, as `cat FILE |` hands one.
-    let mut piped = env
-        .cmd()
-        .args([
-            os("top"),
-            os("--exclude-from"),
-            os("/dev/stdin"),
-            root.as_os_str(),
-        ])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    piped.stdin.take().unwrap().write_all(b"drop/\n").unwrap();
-    refused(&piped.wait_with_output().unwrap(), "a pipe");
+    // A pipe on standard input, as `cat FILE |` hands one. The command
+    // may refuse it, and close it, before the write.
+    let piped = one_at_a_time(|| {
+        let mut piped = env
+            .cmd()
+            .args([
+                os("top"),
+                os("--exclude-from"),
+                os("/dev/stdin"),
+                root.as_os_str(),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = piped.stdin.take().unwrap().write_all(b"drop/\n");
+        piped.wait_with_output().unwrap()
+    });
+    refused(&piped, "a pipe");
     assert_eq!(scans(), 1);
 }
 
