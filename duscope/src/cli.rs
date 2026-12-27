@@ -168,7 +168,7 @@ pub enum Verb {
     Diff(DiffArgs),
     /// Facts about one path: links, clones, what deleting it frees, caches, git
     Explain(ExplainArgs),
-    /// Move paths to the Trash: a plan first, and nothing moves without --yes
+    /// Move paths to the Trash: a plan first; nothing moves until --yes or a typed yes
     Clean(CleanArgs),
     /// One read-only SQL statement over a saved scan's tables
     Query(SqlArgs),
@@ -181,20 +181,45 @@ pub enum Verb {
     /// Scan a saved scan's root again, with the options it was scanned with
     Rescan(RescanArgs),
     /// Write a saved scan for other tools, in the format --format names
+    #[command(
+        after_help = "Every format is data for another tool, its names byte for byte, and none\n\
+                      goes to a terminal (stdout, or -o /dev/tty): -o FILE or a pipe takes it"
+    )]
     Export(ExportArgs),
     /// Save a tree that ncdu, gdu or GrandPerspective wrote as a scan
     Import(ImportArgs),
     /// Draw the treemap as a picture, --format svg or png, at any size
     Render(RenderArgs),
     /// Serve the saved scans to an MCP client over stdin and stdout
+    #[command(
+        after_help = "The log goes to stderr: warnings by default, -q errors alone,\n\
+                      -v what the server does, --debug every message.\n\
+                      It speaks MCP on stdin and stdout: --json, --plain, --format, -o,\n\
+                      --fields, --detail, --header and -0 are refused, the error on stderr"
+    )]
     Mcp(McpArgs),
     /// Print the briefing an AI agent reads before it uses duscope
+    #[command(after_help = concat!(
+        "It prints text of its own, to stdout: --json, --plain, --format, -o,\n",
+        "--max-chars, --fields, --detail, --header and -0 are refused, but --json\n",
+        "with --skill, whose answer (the files written) and errors are then envelopes"
+    ))]
     Agent(AgentArgs),
     /// Print the manual page, in roff, to stdout
+    #[command(after_help = TEXT_OF_ITS_OWN)]
     Man,
     /// Print the completion script for a shell to stdout
+    #[command(after_help = TEXT_OF_ITS_OWN)]
     Completions(CompletionsArgs),
 }
+
+/// What `man` and `completions` say of the output flags, which they
+/// refuse: they print text of their own (`agent` says it with `--skill`'s
+/// exception).
+const TEXT_OF_ITS_OWN: &str = concat!(
+    "It prints text of its own, to stdout: --json, --plain, --format, -o,\n",
+    "--max-chars, --fields, --detail, --header and -0 are refused"
+);
 
 /// `explain`'s arguments.
 #[derive(Debug, Clone, Args)]
@@ -212,8 +237,10 @@ pub struct ExplainArgs {
     /// Opens each file read-only for its extent map, without reading the file
     ///
     /// Where the scan recorded clone ids (APFS), those answer instead
-    #[arg(long, conflicts_with = "errors")]
-    pub clones: bool,
+    ///
+    /// --clones, its former name, works until the next minor release, with a warning
+    #[arg(long, alias = "clones", conflicts_with = "errors")]
+    pub extents: bool,
 
     /// The saved scan to read: latest, an id prefix, or an index file
     ///
@@ -256,7 +283,7 @@ pub struct CleanArgs {
     #[arg(long = "from", value_name = "HANDLE")]
     pub from: Vec<String>,
 
-    /// Move the items to the Trash, or delete them; without it the plan is only shown
+    /// Act on the plan without asking; without it, only a yes typed at a terminal acts
     #[arg(long, help_heading = "Clean")]
     pub yes: bool,
 
@@ -493,7 +520,7 @@ pub struct WalkArgs {
 #[derive(Debug, Clone, Args)]
 #[command(next_help_heading = "Filters")]
 pub struct QueryArgs {
-    /// Rows to show
+    /// Rows to show: 25 by default, at most 100 unless -o FILE (--all for every row)
     #[arg(long, value_name = "N")]
     pub limit: Option<usize>,
 
@@ -560,10 +587,6 @@ pub struct QueryArgs {
     /// Leave out rows whose path matches this glob
     #[arg(long, value_name = "GLOB")]
     pub exclude: Vec<String>,
-
-    /// Where the next page starts: an envelope's next_cursor
-    #[arg(long, value_name = "CURSOR", conflicts_with = "all")]
-    pub cursor: Option<String>,
 
     /// Every row, with no --limit: as ndjson, unless --plain or --format
     #[arg(long, conflicts_with = "limit")]
@@ -699,6 +722,15 @@ pub struct TopArgs {
     /// Don't look through a directory that holds 80% of its parent
     #[arg(long, help_heading = "Top")]
     pub no_cut_through: bool,
+
+    /// Where the next page starts: an envelope's next_cursor
+    #[arg(
+        long,
+        value_name = "CURSOR",
+        conflicts_with = "all",
+        help_heading = "Top"
+    )]
+    pub cursor: Option<String>,
 }
 
 /// `tree`'s flags.
@@ -748,6 +780,15 @@ pub struct StaleArgs {
     /// Also require the access time to be older (needs --attrs full)
     #[arg(long, help_heading = "Stale")]
     pub atime: bool,
+
+    /// Where the next page starts: an envelope's next_cursor
+    #[arg(
+        long,
+        value_name = "CURSOR",
+        conflicts_with = "all",
+        help_heading = "Stale"
+    )]
+    pub cursor: Option<String>,
 }
 
 /// `caches`' flags.
@@ -767,6 +808,15 @@ pub struct CachesArgs {
     /// Also list a cache's name without the marker that confirms it
     #[arg(long, help_heading = "Caches")]
     pub loose: bool,
+
+    /// Where the next page starts: an envelope's next_cursor (not with --by-project)
+    #[arg(
+        long,
+        value_name = "CURSOR",
+        conflicts_with = "all",
+        help_heading = "Caches"
+    )]
+    pub cursor: Option<String>,
 }
 
 /// `diff`'s arguments.
@@ -798,7 +848,9 @@ pub struct DiffArgs {
     #[arg(long, visible_alias = "max-depth", value_name = "N")]
     pub depth: Option<u32>,
 
-    /// Rows to show
+    /// Rows to show: 25 by default, at most 100 unless -o FILE (--all for every row)
+    ///
+    /// diff does not page: past the limit, --all or -o FILE gives the rest
     #[arg(long, value_name = "N")]
     pub limit: Option<usize>,
 
@@ -1092,7 +1144,8 @@ pub struct AgentArgs {
 }
 
 /// `mcp`'s flags. `--index-dir` and `--max-chars`, which every verb takes,
-/// apply to the tools' verbs.
+/// apply to the tools' verbs; `-q`, `-v` and `--debug` set what the server
+/// logs to stderr.
 #[derive(Debug, Clone, Args)]
 pub struct McpArgs {
     /// A directory the client may read; nothing outside the roots is seen (repeatable)
@@ -1104,11 +1157,13 @@ pub struct McpArgs {
     pub allow_delete: bool,
 
     /// What goes to stderr: error, warn, info or debug (default warn)
-    #[arg(long, value_enum, value_name = "LEVEL")]
+    // Deprecated for -q, -v and --debug, which every verb takes: hidden, and
+    // a warning when given, until the next minor release removes it.
+    #[arg(long, hide = true, value_enum, value_name = "LEVEL")]
     pub log_level: Option<LogLevel>,
 }
 
-/// `mcp --log-level`.
+/// `mcp --log-level`, deprecated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum LogLevel {
     /// Errors

@@ -13,5 +13,6 @@ mod output;
 mod pixels;
 mod planted_links;
 mod reveal;
+mod terminal_exports;
 mod view;
 mod views;

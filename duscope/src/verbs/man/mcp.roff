@@ -6,10 +6,15 @@ stdout, in JSON\-RPC, one message a line, in both the 2026\-07\-28 and the
 It answers from the same saved scans, in the same JSON envelope, as the
 command line, in the index directory the command line would use, and opens
 no network socket.
-Nothing but the protocol's messages goes to stdout; the log goes to
-stderr, at the level
-.B \-\-log\-level
-sets.
+Nothing but the protocol's messages goes to stdout, so the output flags
+that name a format, a file or fields are refused; the log goes to stderr:
+warnings by default,
+.B \-q
+errors alone,
+.B \-v
+what the server does, and
+.B \-\-debug
+every message read and written.
 .SS Roots
 .B \-\-roots
 is required and names the directories the client may reach; it can be

@@ -54,10 +54,15 @@ pub struct OutputArgs {
     pub header: bool,
 
     /// The fields of each row, comma-separated, in that order (help lists them)
+    ///
+    /// For a verb that lists rows, under --json, ndjson and --plain (tables keep their columns);
+    /// the verbs that answer one object or text refuse it
     #[arg(long, global = true, value_name = "FIELDS", conflicts_with = "detail")]
     pub fields: Option<String>,
 
     /// Every field of each row
+    ///
+    /// As --fields: for a verb that lists rows, under --json, ndjson and --plain
     #[arg(long, global = true)]
     pub detail: bool,
 
@@ -67,7 +72,10 @@ pub struct OutputArgs {
 
     /// Put a JSON envelope over N characters in a file; print its first rows
     ///
-    /// Kept a week in the index directory's out/; default 24000, 0 never
+    /// The file goes in the index directory's out/, and stays there until scans --prune,
+    /// which removes those over a week old
+    ///
+    /// Default 24000; 0 never
     #[arg(long, global = true, value_name = "N")]
     pub max_chars: Option<usize>,
 

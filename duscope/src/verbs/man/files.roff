@@ -88,9 +88,10 @@ after the scan, the verb and the time, mode 0600, and stdout gets a short
 envelope naming the file, with as many of the first five rows as fit in
 .BR \-\-max\-chars .
 The folder is in the index directory, wherever that is, and is the
-owner's only;
-.B scans \-\-prune
-removes the files after a week.
+owner's only.
+A file from the command line stays until
+.BR "scans \-\-prune" ,
+which removes those over a week old.
 An MCP tool's verb names its file with
 .B mcp\-
 before the verb, and the server keeps the newest 16 of those, within 64 MiB.

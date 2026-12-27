@@ -117,7 +117,7 @@ pub fn scan(args: &ScanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
                 .or_else(|| duscope_core::index::default_dir(|name| std::env::var_os(name)))
                 .map(|dir| duscope_core::index::index_path(&dir, id))
         });
-        envelope.next = next::list(&envelope, file.as_deref(), args.walk.path.as_deref());
+        envelope.next = next::list(&envelope, file.as_deref());
         output.list(&envelope, &footer)?;
         match fresh {
             Source::Fresh { scanned, .. } => *scanned,
@@ -178,7 +178,7 @@ fn top_written(
         return Ok(());
     }
     limit(Some(&args.query), output)?;
-    let (cursor, index) = cursor_of(&args.query, &args.index)?;
+    let (cursor, index) = cursor_of(args.cursor.as_deref(), &args.index)?;
     let source = source::source(&args.walk, &index, index_dir)?;
     let asked = top_asked(
         source,
@@ -491,7 +491,6 @@ fn tree_written(
     if output.fields_first::<TreeEntry>("tree")? {
         return Ok(());
     }
-    no_pages(&args.query, "tree")?;
     limit(Some(&args.query), output)?;
     let source = source::source(&args.walk, &args.index, index_dir)?;
     let prepared = prepare(
@@ -590,7 +589,6 @@ fn by_type_written(
     if output.fields_first::<ByTypeEntry>("by-type")? {
         return Ok(());
     }
-    no_pages(&args.query, "by-type")?;
     limit(Some(&args.query), output)?;
     let source = source::source(&args.walk, &args.index, index_dir)?;
     let prepared = prepare(
@@ -648,7 +646,7 @@ fn stale_written(
     let older_than = timegrammar::parse_age(older)
         .map_err(|e| Failure::new(Exit::Usage, "usage", format!("--older-than {e}")))?;
     limit(Some(&args.query), output)?;
-    let (cursor, index) = cursor_of(&args.query, &args.index)?;
+    let (cursor, index) = cursor_of(args.cursor.as_deref(), &args.index)?;
     let source = source::source(&args.walk, &index, index_dir)?;
     let mut prepared = prepare(
         source,
@@ -751,11 +749,13 @@ fn caches_written(
     if listed {
         return Ok(());
     }
-    if args.by_project {
-        no_pages(&args.query, "caches --by-project")?;
+    if args.by_project && args.cursor.is_some() {
+        return Err(core_failure(CoreError::InvalidCursor(
+            "caches --by-project does not page: --cursor pages top, stale and caches".to_owned(),
+        )));
     }
     limit(Some(&args.query), output)?;
-    let (cursor, index) = cursor_of(&args.query, &args.index)?;
+    let (cursor, index) = cursor_of(args.cursor.as_deref(), &args.index)?;
     let source = source::source(&args.walk, &index, index_dir)?;
     let mut prepared = prepare(
         source,
@@ -835,10 +835,14 @@ fn caches_written(
 }
 
 /// `--cursor`, decoded, and the saved scans to read: the one the cursor
-/// pages, unless `--scan` names one (which must be the same scan).
-fn cursor_of(query: &QueryArgs, index: &IndexArgs) -> Result<(Option<Cursor>, IndexArgs), Failure> {
+/// pages, unless `--scan` names one (which must be the same scan). Only
+/// `top`, `stale` and `caches` take the flag: the other verbs do not page.
+fn cursor_of(
+    cursor: Option<&str>,
+    index: &IndexArgs,
+) -> Result<(Option<Cursor>, IndexArgs), Failure> {
     let mut index = index.clone();
-    let Some(text) = &query.cursor else {
+    let Some(text) = cursor else {
         return Ok((None, index));
     };
     let cursor = Cursor::decode(text).map_err(core_failure)?;
@@ -846,16 +850,6 @@ fn cursor_of(query: &QueryArgs, index: &IndexArgs) -> Result<(Option<Cursor>, In
         index.scan = Some(cursor.scan.clone());
     }
     Ok((Some(cursor), index))
-}
-
-/// Refuses `--cursor` for a verb whose lists do not page.
-fn no_pages(query: &QueryArgs, verb: &str) -> Result<(), Failure> {
-    match query.cursor {
-        Some(_) => Err(core_failure(CoreError::InvalidCursor(format!(
-            "{verb} does not page: --cursor pages top, stale and caches"
-        )))),
-        None => Ok(()),
-    }
 }
 
 /// The hash a cursor carries of the query it pages: the verb, the path,
@@ -1211,11 +1205,7 @@ fn envelope<T: Hinted>(
         warnings,
         next: Vec::new(),
     };
-    envelope.next = next::list(
-        &envelope,
-        source.index_file().as_deref(),
-        walk.path.as_deref(),
-    );
+    envelope.next = next::list(&envelope, source.index_file().as_deref());
     (envelope, footer, source)
 }
 
@@ -1315,6 +1305,27 @@ mod tests {
     use crate::verbs::Failure;
 
     const HOUR: i64 = 3_600_000_000_000;
+
+    #[test]
+    fn p5_cli_09_the_help_states_the_row_limits() {
+        use clap::CommandFactory;
+        let mut command = Cli::command();
+        command.build();
+        let said = format!(
+            "{} by default, at most {} unless -o FILE (--all for every row)",
+            super::DEFAULT_LIMIT,
+            super::MAX_LIMIT
+        );
+        for verb in ["top", "tree", "by-type", "stale", "caches", "diff"] {
+            let limit = command
+                .find_subcommand(verb)
+                .and_then(|v| v.get_arguments().find(|a| a.get_id() == "limit"))
+                .and_then(clap::Arg::get_help)
+                .map(ToString::to_string)
+                .unwrap();
+            assert!(limit.contains(&said), "{verb}: {limit}");
+        }
+    }
 
     /// A tree of 9 directories and 90 files of assorted sizes (one
     /// directory holding most of its parent's bytes, for cut-through),

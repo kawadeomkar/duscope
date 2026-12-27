@@ -23,10 +23,11 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use clap::CommandFactory;
-use duscope_core::envelope::{ERROR_CODES, SCHEMA_VERSION};
+use duscope_core::envelope::{ERROR_CODES, SCHEMA_VERSION, Tool, Warning};
+use serde::Serialize;
 
 use crate::cli::{AgentArgs, Cli, visible_verbs};
-use crate::out::{emit_bytes, printable};
+use crate::out::{Output, emit_bytes, printable};
 use crate::verbs::{Exit, Failure};
 
 /// The briefing, with `{{verbs}}`, `{{exit_codes}}`, `{{error_codes}}` and
@@ -57,7 +58,7 @@ const EXITS: [Exit; 7] = [
 ];
 
 /// Prints the briefing, or writes the skill.
-pub fn run(args: &AgentArgs) -> Result<(), Failure> {
+pub fn run(args: &AgentArgs, output: &Output) -> Result<(), Failure> {
     if !args.skill {
         return emit_bytes(briefing().as_bytes());
     }
@@ -72,6 +73,13 @@ pub fn run(args: &AgentArgs) -> Result<(), Failure> {
         })?,
     };
     let written = write_skill(&base, args.force)?;
+    if output.is_json() {
+        return output.sink(|out| {
+            serde_json::to_writer(&mut *out, &Written::of(&written))
+                .map_err(io::Error::from)
+                .and_then(|()| out.write_all(b"\n"))
+        });
+    }
     // The files written, for people: control characters in the folder's
     // path shown as escapes (`\x1b`), as the tables show them.
     let mut listing = String::new();
@@ -79,6 +87,35 @@ pub fn run(args: &AgentArgs) -> Result<(), Failure> {
         let _ = writeln!(listing, "{}", printable(&path.display().to_string()));
     }
     emit_bytes(listing.as_bytes())
+}
+
+/// `agent --skill`'s answer under JSON: the envelope's shared fields, and
+/// `written`, the paths of the files written, in the order they were
+/// written (a path that is not UTF-8 as `to_string_lossy` gives it).
+#[derive(Serialize)]
+struct Written {
+    ok: bool,
+    schema_version: &'static str,
+    tool: Tool,
+    written: Vec<String>,
+    warnings: Vec<Warning>,
+    next: Vec<String>,
+}
+
+impl Written {
+    fn of(paths: &[PathBuf]) -> Written {
+        Written {
+            ok: true,
+            schema_version: SCHEMA_VERSION,
+            tool: Tool::CURRENT,
+            written: paths
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect(),
+            warnings: Vec::new(),
+            next: Vec::new(),
+        }
+    }
 }
 
 /// The skill's files, by their path in a skill folder: `SKILL.md` and

@@ -130,7 +130,7 @@ pub fn run(args: &ImportArgs, index_dir: Option<&Path>, output: &Output) -> Resu
         top_envelope(fresh, &walk, None, "import", false, true, None, output)?;
     saved_as(&mut envelope, id.to_string());
     let file = index_path(&dir, &id);
-    envelope.next = next::list(&envelope, Some(&file), None);
+    envelope.next = next::list(&envelope, Some(&file));
     let footer = format!(
         "{footer} · imported from {shown} ({})",
         imported.format.as_str()

@@ -101,7 +101,7 @@ say. For the modification time alone, use `top --files --older-than`.
 | `duscope summary` | A scan's totals: per volume, as du counts them, and what it left unfound |
 | `duscope diff` | What changed between two saved scans of one tree |
 | `duscope explain` | Facts about one path: links, clones, what deleting it frees, caches, git |
-| `duscope clean` | Move paths to the Trash: a plan first, and nothing moves without --yes |
+| `duscope clean` | Move paths to the Trash: a plan first; nothing moves until --yes or a typed yes |
 | `duscope query` | One read-only SQL statement over a saved scan's tables |
 | `duscope view` | The treemap in the interactive viewer, on a saved scan or a new one |
 | `duscope schema` | The index's tables and columns, and each verb's envelope schema |

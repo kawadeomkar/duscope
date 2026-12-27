@@ -17,7 +17,7 @@ directories the client may reach, and it can be given several:
 - A path outside the roots is refused with `refused_path`, as is any path
   holding `..`. The refusal names the path as it was sent and says only that
   it is outside the roots: not what it resolves to, nor whether anything is
-  there. At debug level (`--log-level debug`, or `DUSCOPE_LOG` or `RUST_LOG`
+  there. At debug level (`duscope mcp --debug`, or `DUSCOPE_LOG` or `RUST_LOG`
   set to `debug`) the server logs where it led, for the person setting up
   `--roots`.
 - A path is walked from `/` one part at a time, through descriptors, and
@@ -158,9 +158,9 @@ trailing slash, a `..`), refuses the whole call with `usage` before anything is 
 message names the item by its place (`items[1].path`) and the path as sent. A handle whose path is
 not UTF-8, which no argument can spell, is refused with `refused_path`: such an entry is removed
 with `duscope clean` in a terminal, or in `duscope view`. The dry run's text names the items' paths,
-as many of the first ten as fit in its 600 characters, and how many more, and the tool's
-description and that text say what the agent briefing says for `clean`: show the plan to the
-person, and only on their explicit yes call again with `dry_run` set to `false`.
+as many of the first ten as fit in its 600 characters, as the text block writes them, and how many
+more, and the tool's description and that text say what the agent briefing says for `clean`: show
+the plan to the person, and only on their explicit yes call again with `dry_run` set to `false`.
 
 Over MCP, the person who says yes is the client's approval prompt: duscope deletes nothing on its
 own, and asks the client to have a person confirm each call, but cannot tell whether one did. A
@@ -188,9 +188,9 @@ with the command that lists the saved scans; and a few errors say to run `duscop
 once a directory is readable or a volume is unmounted. They send the agent to a shell, where the person's own approval of a shell
 command and the Trash still apply. None names `--permanent`, `--skip-refused` or `--yes`.
 
-A refused item's path is quoted with its escapes, and a path past 160 characters as quoted is
-shown by its start and its end, so that the reason and the hint always fit the text block's 600
-characters.
+A refused item's path is quoted, and a path that takes more than 160 of the text block's characters,
+as it writes them, is shown by its start and its end, so that the reason and the hint always fit
+the text block's 600 characters.
 
 ## Limits
 
@@ -258,6 +258,13 @@ never ran says too. A call that had begun to change something when the panic cam
 `duscope_delete` moving entries, says that some of the change may be done; `duscope_explain`
 shows what is still there. The client starts the server again; the panic's message is in the
 server's log, on stderr.
+
+The log holds warnings by default; `-q` keeps errors alone, `-v` adds what the server does, and
+`--debug` every message read and written; without one of them, `DUSCOPE_LOG` or `RUST_LOG` sets
+it, as for every verb. `--log-level`, which set it before, still works until the next minor
+release, with a `deprecated_flag` warning at start. Nothing but protocol messages goes to stdout,
+so the server refuses the output flags that name a format, a file or fields (`--json`, `--plain`,
+`--format`, `-o`, `--fields`, `--detail`, `--header`, `-0`); `--max-chars` caps its results.
 
 ## Ask before `duscope clean`
 
