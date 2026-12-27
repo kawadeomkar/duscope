@@ -105,7 +105,9 @@ else
 for an item on its filesystem and otherwise the volume's own
 .RI ( .Trash/$uid
 or
-.IR .Trash\-$uid ),
+.IR .Trash\-$uid ,
+reached from the volume's top through the folders on the way to the item and
+used only when it is the user's alone),
 with a
 .I .trashinfo
 file that says where the item was.

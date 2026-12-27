@@ -80,6 +80,55 @@ impl CheckedDir {
     /// [`RemoveError::Io`] when one cannot be opened, or the path is not
     /// absolute or holds `..`.
     pub fn open(path: &Path) -> Result<CheckedDir, RemoveError> {
+        Self::walk(path, |_, _| Ok(()))
+    }
+
+    /// [`CheckedDir::open`], with the top directory of the filesystem the
+    /// directory is on, the XDG Trash specification's `$topdir`: the
+    /// highest directory on the way to it whose device is its own, held
+    /// open from the same walk. The directory and its top are read from one
+    /// chain of directories, none reached through a symbolic link, so a
+    /// directory on the path swapped for a link afterwards changes neither.
+    /// Each directory on the way costs one read of its status more than
+    /// [`CheckedDir::open`].
+    ///
+    /// # Errors
+    ///
+    /// [`CheckedDir::open`]'s, and [`RemoveError::Io`] when a directory on
+    /// the way cannot be read for its device.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_with_top(path: &Path) -> Result<(CheckedDir, CheckedDir), RemoveError> {
+        let mut top: Option<CheckedDir> = None;
+        let dir = Self::walk(path, |fd, reached| {
+            let io = |source| RemoveError::Io {
+                path: reached.to_owned(),
+                source,
+            };
+            let dev = stat_fd(fd).map_err(io)?.dev;
+            if top.as_ref().is_none_or(|top| top.dev != dev) {
+                top = Some(CheckedDir {
+                    fd: fd.try_clone_to_owned().map_err(io)?,
+                    path: reached.to_owned(),
+                    dev,
+                });
+            }
+            Ok(())
+        })?;
+        // `/` is on the way to every directory, so a top was held.
+        let top = top.ok_or_else(|| RemoveError::Io {
+            path: path.to_owned(),
+            source: io::Error::other("no directory on the way"),
+        })?;
+        Ok((dir, top))
+    }
+
+    /// [`CheckedDir::open`], calling `each` with the descriptor and the
+    /// path of every directory it opens on the way, `/` and the directory
+    /// itself included, in order.
+    fn walk(
+        path: &Path,
+        mut each: impl FnMut(BorrowedFd<'_>, &Path) -> Result<(), RemoveError>,
+    ) -> Result<CheckedDir, RemoveError> {
         let invalid = || RemoveError::Io {
             path: path.to_owned(),
             source: io::Error::new(
@@ -100,6 +149,7 @@ impl CheckedDir {
                 path: reached.clone(),
                 source,
             })?;
+        each(fd.as_fd(), &reached)?;
         for component in components {
             let Component::Normal(name) = component else {
                 return Err(invalid());
@@ -107,6 +157,7 @@ impl CheckedDir {
             reached.push(name);
             fd = open_at(fd.as_fd(), name.as_bytes(), &reached, ON_THE_WAY)
                 .map_err(|e| classify(e, &reached))?;
+            each(fd.as_fd(), &reached)?;
         }
         let dev = stat_fd(fd.as_fd())
             .map_err(|source| RemoveError::Io {
@@ -214,6 +265,24 @@ impl CheckedDir {
         Ok(Some(CheckedDir { fd, path, dev }))
     }
 
+    /// The directory `name` in this directory, made with mode 0700 (before
+    /// the umask) where nothing is at the name, then opened as
+    /// [`CheckedDir::open_dir`] opens one: never through a symbolic link.
+    ///
+    /// `None` where it went between the two.
+    ///
+    /// # Errors
+    ///
+    /// [`CheckedDir::open_dir`]'s, and [`RemoveError::Io`] where it cannot
+    /// be made.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn make_dir(&self, name: &OsStr) -> Result<Option<CheckedDir>, RemoveError> {
+        let path = child_path(self, name)?;
+        super::with_c_name(name.as_bytes(), |c_name| mkdir_at(self.fd.as_fd(), c_name))
+            .map_err(|source| RemoveError::Io { path, source })?;
+        self.open_dir(name)
+    }
+
     /// `name` in this directory held open as the root of a walk that must
     /// read it and nothing else
     /// ([`WalkOptions::held_root`](crate::WalkOptions::held_root)): a
@@ -294,8 +363,8 @@ impl CheckedDir {
         Ok((file, meta.len()))
     }
 
-    /// The directory's descriptor, for search alone.
-    #[cfg(target_os = "macos")]
+    /// The directory's descriptor, for search alone (`O_SEARCH`), or on
+    /// Linux as a path only (`O_PATH`): the directory of `*at` calls.
     pub(crate) fn fd(&self) -> BorrowedFd<'_> {
         self.fd.as_fd()
     }
@@ -444,7 +513,7 @@ impl HeldRoot {
 }
 
 /// The object open on `fd`, as [`CheckedDir::stat`] reports an entry.
-fn fd_entry_stat(fd: BorrowedFd<'_>) -> io::Result<crate::EntryStat> {
+pub(crate) fn fd_entry_stat(fd: BorrowedFd<'_>) -> io::Result<crate::EntryStat> {
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     // SAFETY: `fd` is open for the borrow and `stat` is writable for one
     // `struct stat`.
@@ -819,12 +888,21 @@ const PRIVATE_MODE: libc::c_uint = 0o600;
 /// when missing, opened never through a symbolic link.
 #[cfg(target_os = "linux")]
 pub(crate) fn make_dir_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<OwnedFd> {
-    // SAFETY: `dir` is open for the borrow and `name` is NUL-terminated.
-    match super::retry(|| unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) }) {
-        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
-        _ => {}
-    }
+    mkdir_at(dir, name)?;
     super::open_at(Some(dir), name)
+}
+
+/// Makes the directory `name` in the directory open on `dir`, mode 0700
+/// before the umask, where nothing is at the name: what is there already,
+/// whatever it is, is left as it is.
+#[cfg(target_os = "linux")]
+fn mkdir_at(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<()> {
+    // SAFETY: `dir` is open for the borrow and `name` is NUL-terminated;
+    // mkdirat never follows a final symbolic link.
+    match super::retry(|| unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) }) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Creates the file `name` in the directory open on `dir`, to write it:

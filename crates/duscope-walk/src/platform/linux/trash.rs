@@ -3,8 +3,21 @@
 //! `~/.local/share/Trash`) goes there; another goes to its volume's own,
 //! `$topdir/.Trash/$uid` when an administrator made `$topdir/.Trash` (a
 //! directory with the sticky bit, not a link), else `$topdir/.Trash-$uid`.
-//! Beside the item, in `info/`, a `.trashinfo` file names where it was and
-//! when it was moved.
+//! Where the environment names no home Trash, every item goes to its
+//! volume's own. Beside the item, in `info/`, a `.trashinfo` file names
+//! where it was and when it was moved.
+//!
+//! A volume's Trash is reached through descriptors, as the item is: its top
+//! directory is the highest directory on the way to the item's directory
+//! that is on the item's device, held open from the walk that reached that
+//! directory from `/`, and `.Trash`, `$uid`, `.Trash-$uid`, `files` and
+//! `info` are each made and opened relative to the one above, never through
+//! a symbolic link, and checked through their own descriptors. `.Trash`
+//! must have the sticky bit; each directory of the user's must be the
+//! user's, one the user may read, write and search and no one else may
+//! write. A `.Trash/$uid` that fails is passed over for `.Trash-$uid`, as
+//! the specification asks; a `.Trash-$uid` that fails leaves the volume
+//! without a Trash this user can use.
 //!
 //! The item is only ever renamed into the Trash, never copied: a volume
 //! whose Trash cannot be used or made is [`TrashError::Unavailable`], and
@@ -13,20 +26,18 @@
 //! then removing it, so the Trash is in-tree here; macOS calls
 //! `NSFileManager` itself.)
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, ErrorKind, Write as _};
-use std::os::fd::{AsFd as _, OwnedFd};
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{
-    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
-};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
-use crate::TrashError;
 use crate::platform::posix;
 use crate::platform::posix::unlink::{self, CheckedDir, RenameError, not_moved};
+use crate::{RemoveError, TrashError};
 
 /// The sticky bit of a directory's mode.
 const STICKY: u32 = 0o1000;
@@ -41,7 +52,12 @@ pub(in crate::platform) fn trash(
     expect: (u64, u64),
     guarded: bool,
 ) -> Result<(), TrashError> {
-    trash_to(path, expect, guarded, home_trash(guarded))
+    trash_to(
+        path,
+        expect,
+        guarded,
+        home_trash(guarded, |name| std::env::var_os(name)),
+    )
 }
 
 /// [`trash`], with `home` the home Trash (`None` where there is none): a
@@ -58,52 +74,79 @@ fn trash_to(
             path.display()
         )));
     };
-    let parent = CheckedDir::open(dir).map_err(|e| not_moved(path, e))?;
+    let (parent, top) = CheckedDir::open_with_top(dir).map_err(|e| not_moved(path, e))?;
     unlink::check_entry(&parent, name, expect).map_err(|e| not_moved(path, e))?;
     // The Trash is chosen by the device of the item's directory, read
     // through its descriptor: a rename never leaves that directory's mount,
     // and on overlayfs only a directory reports the overlay's device, a
     // file the device of the layer under it (glib reads the parent's for
     // the same reason).
-    let dev = parent.dev();
-    let failed = |e: io::Error| TrashError::Failed(format!("cannot read {}: {e}", path.display()));
-    let home = home.ok_or_else(|| {
-        TrashError::Unavailable(if guarded {
-            "the test environment sets no XDG_DATA_HOME: there is no test Trash".to_owned()
-        } else {
-            "neither XDG_DATA_HOME nor HOME is set: there is no home Trash".to_owned()
-        })
-    })?;
-    let (trash, top) = if nearest_dev(&home).map_err(failed)? == dev {
-        (home, None)
-    } else if guarded {
-        return Err(TrashError::Unavailable(format!(
-            "the test environment moves only items on the filesystem of $XDG_DATA_HOME to \
-             the Trash, and {} is on another",
-            path.display()
-        )));
-    } else {
-        let top = topdir(path, dev);
-        let trash = volume_trash(&top).ok_or_else(|| {
-            TrashError::Unavailable(format!(
-                "the volume of {} has no Trash this user can use, and cannot be given one",
+    let named = home.is_some();
+    if let Some(home) = home {
+        let failed =
+            |e: io::Error| TrashError::Failed(format!("cannot read {}: {e}", path.display()));
+        if nearest_dev(&home).map_err(failed)? == parent.dev() {
+            return move_into(path, &parent, name, expect, &home, None);
+        }
+    }
+    if guarded {
+        return Err(TrashError::Unavailable(if named {
+            format!(
+                "the test environment moves only items on the filesystem of $XDG_DATA_HOME to \
+                 the Trash, and {} is on another",
                 path.display()
-            ))
-        })?;
-        (trash, Some(top))
-    };
-    move_into(path, &parent, name, expect, &trash, top.as_deref())
+            )
+        } else {
+            "the test environment sets no XDG_DATA_HOME: there is no test Trash".to_owned()
+        }));
+    }
+    let uid = posix::system::effective_uid();
+    to_volume(path, &parent, name, expect, &top, uid, named)
 }
 
-/// The home Trash; in a test run (`guarded`) only the one under the test's
-/// `$XDG_DATA_HOME`.
-fn home_trash(guarded: bool) -> Option<PathBuf> {
-    let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
-    let data = set("XDG_DATA_HOME").map(|data| PathBuf::from(data).join("Trash"));
+/// Renames `name`, the entry `expect` in `parent` (at `path`), into the
+/// Trash of its volume, whose top directory is `top`, for the user `uid`
+/// ([`volume_trash`]). `home`: whether the environment names a home Trash,
+/// which the error says where it does not.
+fn to_volume(
+    path: &Path,
+    parent: &CheckedDir,
+    name: &OsStr,
+    expect: (u64, u64),
+    top: &CheckedDir,
+    uid: u32,
+    home: bool,
+) -> Result<(), TrashError> {
+    let dirs = volume_trash(top, uid).map_err(|e| {
+        TrashError::Unavailable(if home {
+            format!(
+                "the volume of {} has no Trash this user can use, and cannot be given one: {e}",
+                path.display()
+            )
+        } else {
+            format!(
+                "neither XDG_DATA_HOME nor HOME names a home Trash, and the volume of {} has no \
+                 Trash this user can use: {e}",
+                path.display()
+            )
+        })
+    })?;
+    move_to(path, parent, name, expect, &dirs, Some(top.path()))
+}
+
+/// The home Trash, `$XDG_DATA_HOME/Trash`, else `$HOME/.local/share/Trash`;
+/// in a test run (`guarded`) only the one under the test's
+/// `$XDG_DATA_HOME`. `env` reads a variable. A value that is not an
+/// absolute path is passed over, as the XDG Base Directory specification
+/// asks of `XDG_DATA_HOME`: a Trash relative to the working directory would
+/// be made wherever the command runs, in the tree being cleaned perhaps.
+fn home_trash(guarded: bool, env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let set = |name: &str| env(name).map(PathBuf::from).filter(|dir| dir.is_absolute());
+    let data = set("XDG_DATA_HOME").map(|data| data.join("Trash"));
     if guarded {
         return data;
     }
-    data.or_else(|| set("HOME").map(|home| PathBuf::from(home).join(".local/share/Trash")))
+    data.or_else(|| set("HOME").map(|home| home.join(".local/share/Trash")))
 }
 
 /// The device of `path`, or of its nearest ancestor that exists: the home
@@ -119,53 +162,97 @@ fn nearest_dev(path: &Path) -> std::io::Result<u64> {
     fs::metadata("/").map(|m| m.dev())
 }
 
-/// The top directory of the filesystem `path` is on (device `dev`): its
-/// highest ancestor on that device.
-fn topdir(path: &Path, dev: u64) -> PathBuf {
-    let mut top = path.parent().unwrap_or(path);
-    while let Some(parent) = top.parent() {
-        if fs::metadata(parent).map(|m| m.dev()).ok() != Some(dev) {
-            break;
-        }
-        top = parent;
-    }
-    top.to_path_buf()
-}
-
-/// The Trash of the volume whose top directory is `top`, made if need be:
-/// `.Trash/$uid` under an administrator's `.Trash`, else `.Trash-$uid`;
-/// `None` when neither can be used or made.
-fn volume_trash(top: &Path) -> Option<PathBuf> {
-    let uid = posix::system::effective_uid();
-    let shared = top.join(".Trash");
-    let admin = fs::symlink_metadata(&shared)
-        .is_ok_and(|m| m.is_dir() && m.permissions().mode() & STICKY != 0);
-    if admin {
-        let own = shared.join(uid.to_string());
-        if usable(&own) {
-            return Some(own);
+/// The Trash of the volume whose top directory is `top`, held from the walk
+/// to the item's directory, for the user `uid`, made if need be:
+/// `.Trash/$uid` under an administrator's `.Trash`, else `.Trash-$uid`,
+/// each made and opened through `top`'s descriptor, never through a
+/// symbolic link, and used only where it, its `files` and its `info` are
+/// the user's alone ([`Dirs::own`]). A `.Trash/$uid` that cannot be made
+/// or used is passed over for `.Trash-$uid`, as the specification asks.
+///
+/// # Errors
+///
+/// Why `.Trash-$uid` cannot be made or used, in words that name no path.
+fn volume_trash(top: &CheckedDir, uid: u32) -> io::Result<Dirs> {
+    if let Some(shared) = admin_trash(top) {
+        let own = OsString::from(uid.to_string());
+        if let Ok(dirs) = made(&shared, &own).and_then(|own| Dirs::own(own.fd(), uid)) {
+            return Ok(dirs);
         }
     }
-    let own = top.join(format!(".Trash-{uid}"));
-    usable(&own).then_some(own)
+    let own = made(top, OsStr::new(&format!(".Trash-{uid}")))?;
+    Dirs::own(own.fd(), uid)
 }
 
-/// Whether `dir` is a directory of this user's that is not a link, made
-/// with mode 0700 when missing, with its `files` and `info` directories.
-fn usable(dir: &Path) -> bool {
-    let mut builder = DirBuilder::new();
-    builder.mode(0o700);
-    match builder.create(dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-        Err(_) => return false,
+/// `$topdir/.Trash`, an administrator's: a directory with the sticky bit,
+/// opened from `top` without following a link and read through its own
+/// descriptor. `None` where there is none such, or it cannot be read.
+fn admin_trash(top: &CheckedDir) -> Option<CheckedDir> {
+    let shared = top.open_dir(OsStr::new(".Trash")).ok().flatten()?;
+    let mode = unlink::fd_entry_stat(shared.fd()).ok()?.mode;
+    (mode & STICKY != 0).then_some(shared)
+}
+
+/// The directory `name` in `dir`, made with mode 0700 where nothing is at
+/// the name and opened without following a link
+/// ([`CheckedDir::make_dir`]).
+///
+/// # Errors
+///
+/// Why it cannot be, in words that name no path.
+fn made(dir: &CheckedDir, name: &OsStr) -> io::Result<CheckedDir> {
+    dir.make_dir(name)
+        .map_err(|e| pathless(&e))?
+        .ok_or_else(|| {
+            io::Error::new(
+                ErrorKind::NotFound,
+                "its volume's Trash went away as it was made",
+            )
+        })
+}
+
+/// `error`, on the way to a volume's Trash, in words that name no path: an
+/// MCP client's roots need not hold the volume's top.
+fn pathless(error: &RemoveError) -> io::Error {
+    match error {
+        RemoveError::Changed { .. } => io::Error::new(
+            ErrorKind::NotADirectory,
+            "its volume's Trash is not a directory: a symbolic link or a file stands at its name",
+        ),
+        RemoveError::Io { source, .. } => match source.raw_os_error() {
+            Some(errno) => io::Error::from_raw_os_error(errno),
+            None => io::Error::new(source.kind(), source.to_string()),
+        },
+        _ => io::Error::other("its volume's Trash cannot be opened"),
     }
-    let own = fs::symlink_metadata(dir)
-        .is_ok_and(|m| m.is_dir() && m.uid() == posix::system::effective_uid());
-    own && ["files", "info"].iter().all(|sub| {
-        let sub = dir.join(sub);
-        (builder.create(&sub).is_ok() || sub.is_dir()) && posix::writable(&sub)
-    })
+}
+
+/// Whether the directory open on `dir`, `what` in a message, may serve as
+/// part of a volume's Trash, read through its descriptor: the user's
+/// (`uid`), one the user may read, write and search, and no one else may
+/// write. Another user who could write it could put entries of theirs in
+/// the user's Trash, or `.trashinfo` files that send an item, when it is
+/// put back, where they say. A group or other write bit refuses one
+/// (an access list that grants write sets the group's).
+///
+/// # Errors
+///
+/// [`ErrorKind::PermissionDenied`] naming what fails; or the read's.
+fn held(dir: BorrowedFd<'_>, uid: u32, what: &str) -> io::Result<()> {
+    let stat = unlink::fd_entry_stat(dir)?;
+    let why = if stat.uid != uid {
+        "is another user's"
+    } else if stat.mode & 0o022 != 0 {
+        "may be written by other users"
+    } else if stat.mode & 0o700 != 0o700 {
+        "is not one this user may read, write and search"
+    } else {
+        return Ok(());
+    };
+    Err(io::Error::new(
+        ErrorKind::PermissionDenied,
+        format!("{what} {why}"),
+    ))
 }
 
 /// A Trash's `files` and `info` directories, open.
@@ -177,43 +264,57 @@ struct Dirs {
 impl Dirs {
     /// Opens the Trash `trash` and its `files` and `info` directories, each
     /// made with mode 0700 if missing and opened through the Trash's
-    /// descriptor, never through a symbolic link. A volume's Trash (`own`)
-    /// is opened without following a link too, and must be this user's;
+    /// descriptor, never through a symbolic link. A volume's Trash named by
+    /// its path (`own`) is reached from `/` one directory at a time without
+    /// following a link, as an item is, and held to [`Dirs::own`]'s checks;
     /// the home Trash is made if need be, and is the directory its path
     /// leads to, since `$XDG_DATA_HOME` may be a link.
     fn open(trash: &Path, own: bool) -> io::Result<Dirs> {
-        let mut flags = libc::O_DIRECTORY;
         if own {
-            flags |= libc::O_NOFOLLOW;
-        } else {
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(trash)?;
+            let dir = CheckedDir::open(trash).map_err(|e| pathless(&e))?;
+            return Dirs::own(dir.fd(), posix::system::effective_uid());
         }
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(trash)?;
         let dir = OpenOptions::new()
             .read(true)
-            .custom_flags(flags)
+            .custom_flags(libc::O_DIRECTORY)
             .open(trash)?;
-        if own && dir.metadata()?.uid() != posix::system::effective_uid() {
-            return Err(io::Error::new(
-                ErrorKind::PermissionDenied,
-                "its volume's Trash is another user's",
-            ));
-        }
         Ok(Dirs {
             files: unlink::make_dir_at(dir.as_fd(), c"files")?,
             info: unlink::make_dir_at(dir.as_fd(), c"info")?,
         })
     }
+
+    /// The `files` and `info` directories of the volume's Trash open on
+    /// `trash`, made with mode 0700 if missing and opened through its
+    /// descriptor, never through a symbolic link: the Trash and each of
+    /// them the user's (`uid`) alone ([`held`]).
+    fn own(trash: BorrowedFd<'_>, uid: u32) -> io::Result<Dirs> {
+        held(trash, uid, "its volume's Trash")?;
+        let files = unlink::make_dir_at(trash, c"files")?;
+        held(
+            files.as_fd(),
+            uid,
+            "the files directory of its volume's Trash",
+        )?;
+        let info = unlink::make_dir_at(trash, c"info")?;
+        held(
+            info.as_fd(),
+            uid,
+            "the info directory of its volume's Trash",
+        )?;
+        Ok(Dirs { files, info })
+    }
 }
 
-/// Renames `name`, the entry `expect` in `parent` (at `path`), into
-/// `trash` under a name of its own, writing its `.trashinfo` first: the
-/// name is taken by creating that file, which only one mover can, and the
-/// rename never replaces an entry already at it in `files`. `top` is the
-/// volume's top directory for a volume's own Trash, whose `Path` is
-/// relative to it.
+/// Renames `name`, the entry `expect` in `parent` (at `path`), into the
+/// Trash `trash`, named by its path: the home Trash, or with `top`, the
+/// path of its volume's top directory, a volume's Trash ([`Dirs::open`]).
+/// `clean` reaches a volume's Trash from the top directory its walk to the
+/// item held instead ([`volume_trash`]).
 fn move_into(
     path: &Path,
     parent: &CheckedDir,
@@ -222,8 +323,26 @@ fn move_into(
     trash: &Path,
     top: Option<&Path>,
 ) -> Result<(), TrashError> {
+    let dirs = Dirs::open(trash, top.is_some())
+        .map_err(|e| TrashError::Failed(format!("cannot move {}: {e}", path.display())))?;
+    move_to(path, parent, name, expect, &dirs, top)
+}
+
+/// Renames `name`, the entry `expect` in `parent` (at `path`), into the
+/// Trash whose directories `dirs` holds, under a name of its own, writing
+/// its `.trashinfo` first: the name is taken by creating that file, which
+/// only one mover can, and the rename never replaces an entry already at it
+/// in `files`. `top` is the volume's top directory for a volume's own
+/// Trash, whose `Path` is relative to it.
+fn move_to(
+    path: &Path,
+    parent: &CheckedDir,
+    name: &OsStr,
+    expect: (u64, u64),
+    dirs: &Dirs,
+    top: Option<&Path>,
+) -> Result<(), TrashError> {
     let failed = |e: io::Error| TrashError::Failed(format!("cannot move {}: {e}", path.display()));
-    let dirs = Dirs::open(trash, top.is_some()).map_err(failed)?;
     let recorded = match top {
         Some(top) => path.strip_prefix(top).unwrap_or(path),
         None => path,
@@ -334,17 +453,17 @@ fn escape(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsStr;
+    use std::ffi::{OsStr, OsString};
     use std::fs;
-    use std::os::unix::fs::{MetadataExt as _, symlink};
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
     use std::path::{Path, PathBuf};
 
     use duscope_testkit::TestEnv;
 
-    use super::{escape, move_into, trash_to};
-    use crate::TrashError;
+    use super::{escape, home_trash, move_into, to_volume, trash_to};
     use crate::platform::posix;
     use crate::platform::posix::unlink::{CheckedDir, hook};
+    use crate::{RemoveError, TrashError};
 
     #[test]
     fn p4_core_01_a_trashinfo_path_is_escaped_as_a_uri() {
@@ -659,4 +778,388 @@ mod tests {
         assert!(names(&elsewhere).is_empty());
         assert_eq!(fs::read(&file).unwrap(), b"planned");
     }
+
+    /// What a case makes at the path of a Trash directory, given a
+    /// directory of the test's a link may lead to.
+    type Make = fn(&Path, &Path);
+
+    /// The user the tests run as, and another, whose Trash directories the
+    /// tests can make, owned by the first, and so never the other's.
+    fn users() -> (u32, u32) {
+        let uid = posix::system::effective_uid();
+        (uid, uid.wrapping_add(1))
+    }
+
+    /// `path`'s permission bits, the sticky bit among them.
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().mode() & 0o7777
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// `top/s/Documents/a.bin` to move, under `top`, a directory of the
+    /// test's standing as the top of the item's volume; and `elsewhere`, a
+    /// directory beside it a link may lead to.
+    fn volume(env: &TestEnv) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = fs::canonicalize(env.tmp_dir()).unwrap();
+        let top = dir.join("top");
+        fs::create_dir_all(top.join("s/Documents")).unwrap();
+        fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        let file = top.join("s/Documents/a.bin");
+        fs::write(&file, b"planned").unwrap();
+        (file, top, dir.join("elsewhere"))
+    }
+
+    /// Moves `file` into the Trash of the volume whose top directory is
+    /// `top`, for the user `uid`, as `clean` does once its walk to `file`
+    /// has held `top`.
+    fn to_top(file: &Path, top: &Path, uid: u32) -> Result<(), TrashError> {
+        let parent = CheckedDir::open(file.parent().unwrap()).unwrap();
+        let top = CheckedDir::open(top).unwrap();
+        let name = file.file_name().unwrap();
+        to_volume(file, &parent, name, ident(file), &top, uid, true)
+    }
+
+    /// The `Path` line of the `.trashinfo` file `info`.
+    fn recorded(info: &Path) -> String {
+        let text = fs::read_to_string(info).unwrap();
+        let line = text.lines().find(|l| l.starts_with("Path=")).unwrap();
+        line["Path=".len()..].to_owned()
+    }
+
+    /// The message of an [`TrashError::Unavailable`], after asserting that
+    /// `file` was left where it was.
+    fn unavailable(result: Result<(), TrashError>, file: &Path) -> String {
+        match result {
+            Err(TrashError::Unavailable(message)) => {
+                assert_eq!(fs::read(file).unwrap(), b"planned", "{message}");
+                message
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn p5_walk_11_linux_a_volumes_trash_is_made_for_this_user_alone_at_its_top() {
+        let env = TestEnv::new();
+        let (file, top, _) = volume(&env);
+        let (uid, _) = users();
+        to_top(&file, &top, uid).unwrap();
+        // No administrator's `.Trash`: `.Trash-$uid`, made with its `files`
+        // and `info` for this user alone, and the item's `Path` relative to
+        // the volume's top.
+        let trash = top.join(format!(".Trash-{uid}"));
+        assert!(!top.join(".Trash").exists());
+        for dir in [&trash, &trash.join("files"), &trash.join("info")] {
+            assert_eq!(mode(dir), 0o700, "{}", dir.display());
+            assert_eq!(fs::symlink_metadata(dir).unwrap().uid(), uid);
+        }
+        assert_eq!(fs::read(trash.join("files/a.bin")).unwrap(), b"planned");
+        assert!(fs::symlink_metadata(&file).is_err());
+        assert_eq!(
+            recorded(&trash.join("info/a.bin.trashinfo")),
+            "s/Documents/a.bin"
+        );
+    }
+
+    #[test]
+    fn p5_walk_11_linux_an_administrators_sticky_trash_holds_the_users_own() {
+        let env = TestEnv::new();
+        let (file, top, _) = volume(&env);
+        let (uid, _) = users();
+        fs::create_dir(top.join(".Trash")).unwrap();
+        chmod(&top.join(".Trash"), 0o1777);
+        to_top(&file, &top, uid).unwrap();
+        let own = top.join(format!(".Trash/{uid}"));
+        assert_eq!(mode(&own), 0o700);
+        assert_eq!(fs::read(own.join("files/a.bin")).unwrap(), b"planned");
+        assert_eq!(
+            recorded(&own.join("info/a.bin.trashinfo")),
+            "s/Documents/a.bin"
+        );
+        assert!(!top.join(format!(".Trash-{uid}")).exists());
+    }
+
+    #[test]
+    fn p5_walk_11_linux_a_shared_trash_that_fails_the_specifications_checks_is_passed_over() {
+        // A `.Trash` without the sticky bit, a link to a sticky directory,
+        // and a file: each passed over for `.Trash-$uid`, and nothing made
+        // in it or where the link leads.
+        let (uid, _) = users();
+        let cases: [(&str, Make); 3] = [
+            ("not sticky", |shared, _| {
+                fs::create_dir(shared).unwrap();
+                chmod(shared, 0o777);
+            }),
+            ("a link", |shared, elsewhere| {
+                chmod(elsewhere, 0o1777);
+                symlink(elsewhere, shared).unwrap();
+            }),
+            ("a file", |shared, _| fs::write(shared, b"").unwrap()),
+        ];
+        for (case, make) in cases {
+            let env = TestEnv::new();
+            let (file, top, elsewhere) = volume(&env);
+            let shared = top.join(".Trash");
+            make(&shared, &elsewhere);
+            to_top(&file, &top, uid).unwrap();
+            let trash = top.join(format!(".Trash-{uid}"));
+            assert_eq!(
+                fs::read(trash.join("files/a.bin")).unwrap(),
+                b"planned",
+                "{case}"
+            );
+            assert!(names(&elsewhere).is_empty(), "{case}");
+            if shared.is_dir() && !shared.is_symlink() {
+                assert!(names(&shared).is_empty(), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn p5_walk_11_linux_a_users_trash_in_the_shared_one_that_fails_is_passed_over() {
+        // In an administrator's `.Trash`, a `$uid` others may write, and one
+        // that is a link: each passed over for `.Trash-$uid`, nothing moved
+        // into it or where the link leads.
+        let (uid, _) = users();
+        let cases: [(&str, Make); 2] = [
+            ("open to others", |own, _| {
+                fs::create_dir(own).unwrap();
+                chmod(own, 0o770);
+            }),
+            ("a link", |own, elsewhere| symlink(elsewhere, own).unwrap()),
+        ];
+        for (case, make) in cases {
+            let env = TestEnv::new();
+            let (file, top, elsewhere) = volume(&env);
+            let shared = top.join(".Trash");
+            fs::create_dir(&shared).unwrap();
+            chmod(&shared, 0o1777);
+            let own = shared.join(uid.to_string());
+            make(&own, &elsewhere);
+            to_top(&file, &top, uid).unwrap();
+            let trash = top.join(format!(".Trash-{uid}"));
+            assert_eq!(
+                fs::read(trash.join("files/a.bin")).unwrap(),
+                b"planned",
+                "{case}"
+            );
+            assert!(names(&elsewhere).is_empty(), "{case}");
+            if !own.is_symlink() {
+                assert!(names(&own).is_empty(), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn p5_walk_11_linux_a_trash_of_another_user_or_open_to_others_is_refused() {
+        let (uid, other) = users();
+        // Another user's `.Trash-$uid`, as the directory this test makes is
+        // to that user: refused, and nothing moved.
+        let env = TestEnv::new();
+        let (file, top, _) = volume(&env);
+        let message = unavailable(to_top(&file, &top, other), &file);
+        assert!(
+            message.ends_with("its volume's Trash is another user's"),
+            "{message}"
+        );
+        // No path in the Trash is named: an MCP client's roots need not
+        // hold it.
+        assert!(!message.contains(".Trash"), "{message}");
+        // In an administrator's `.Trash`, another user's `$uid` is passed
+        // over, and their `.Trash-$uid` is refused.
+        fs::create_dir(top.join(".Trash")).unwrap();
+        chmod(&top.join(".Trash"), 0o1777);
+        let message = unavailable(to_top(&file, &top, other), &file);
+        assert!(message.ends_with("is another user's"), "{message}");
+        assert!(names(&top.join(format!(".Trash/{other}"))).is_empty());
+
+        // The user's own, which others may write, or the user may not, or
+        // whose `files` or `info` others may write: refused, nothing moved.
+        let cases: [(&str, u32, &str); 5] = [
+            (
+                "",
+                0o770,
+                "its volume's Trash may be written by other users",
+            ),
+            (
+                "",
+                0o702,
+                "its volume's Trash may be written by other users",
+            ),
+            (
+                "",
+                0o500,
+                "its volume's Trash is not one this user may read, write and search",
+            ),
+            (
+                "files",
+                0o777,
+                "the files directory of its volume's Trash may be written by other users",
+            ),
+            (
+                "info",
+                0o720,
+                "the info directory of its volume's Trash may be written by other users",
+            ),
+        ];
+        for (sub, bits, said) in cases {
+            let env = TestEnv::new();
+            let (file, top, _) = volume(&env);
+            let trash = top.join(format!(".Trash-{uid}"));
+            fs::create_dir(&trash).unwrap();
+            chmod(&trash, 0o700);
+            if !sub.is_empty() {
+                fs::create_dir(trash.join(sub)).unwrap();
+            }
+            chmod(&trash.join(sub), bits);
+            let message = unavailable(to_top(&file, &top, uid), &file);
+            assert!(message.ends_with(said), "{sub} {bits:o}: {message}");
+            chmod(&trash.join(sub), 0o700);
+            for sub in ["files", "info"] {
+                if trash.join(sub).exists() {
+                    assert!(names(&trash.join(sub)).is_empty(), "{message}");
+                }
+            }
+        }
+        // One that others may read and search, but not write, is used.
+        let env = TestEnv::new();
+        let (file, top, _) = volume(&env);
+        let trash = top.join(format!(".Trash-{uid}"));
+        fs::create_dir(&trash).unwrap();
+        chmod(&trash, 0o755);
+        to_top(&file, &top, uid).unwrap();
+        assert_eq!(fs::read(trash.join("files/a.bin")).unwrap(), b"planned");
+    }
+
+    #[test]
+    fn p5_walk_11_linux_a_volumes_trash_reached_through_links_is_refused_and_moves_nothing() {
+        let (uid, _) = users();
+        // `.Trash-$uid` a link: nothing made where it leads. `files` or
+        // `info` a link: the same.
+        for at in ["", "files", "info"] {
+            let env = TestEnv::new();
+            let (file, top, elsewhere) = volume(&env);
+            let trash = top.join(format!(".Trash-{uid}"));
+            if at.is_empty() {
+                symlink(&elsewhere, &trash).unwrap();
+            } else {
+                fs::create_dir(&trash).unwrap();
+                chmod(&trash, 0o700);
+                symlink(&elsewhere, trash.join(at)).unwrap();
+            }
+            let message = unavailable(to_top(&file, &top, uid), &file);
+            assert!(names(&elsewhere).is_empty(), "{at}: {message}");
+            assert!(!message.contains(".Trash"), "{message}");
+        }
+    }
+
+    #[test]
+    fn p5_walk_11_linux_the_trash_is_made_under_the_top_held_whatever_its_path_leads_to() {
+        // Once the way to the item and the volume's top are held, the top's
+        // path swapped for a link to another directory leads nothing there:
+        // the Trash is made and the item moved under the directory held.
+        let env = TestEnv::new();
+        let (file, top, elsewhere) = volume(&env);
+        let (uid, _) = users();
+        let parent = CheckedDir::open(file.parent().unwrap()).unwrap();
+        let held = CheckedDir::open(&top).unwrap();
+        let expect = ident(&file);
+        let away = top.with_file_name("top.away");
+        fs::rename(&top, &away).unwrap();
+        symlink(&elsewhere, &top).unwrap();
+        to_volume(
+            &file,
+            &parent,
+            OsStr::new("a.bin"),
+            expect,
+            &held,
+            uid,
+            true,
+        )
+        .unwrap();
+        assert!(names(&elsewhere).is_empty());
+        let trash = away.join(format!(".Trash-{uid}"));
+        assert_eq!(fs::read(trash.join("files/a.bin")).unwrap(), b"planned");
+        assert_eq!(
+            recorded(&trash.join("info/a.bin.trashinfo")),
+            "s/Documents/a.bin"
+        );
+    }
+
+    #[test]
+    fn p5_walk_11_linux_the_top_is_the_highest_directory_on_the_way_on_its_device() {
+        let env = TestEnv::new();
+        let (file, _, elsewhere) = volume(&env);
+        let dir = file.parent().unwrap();
+        let (parent, top) = CheckedDir::open_with_top(dir).unwrap();
+        let dev = |path: &Path| fs::metadata(path).unwrap().dev();
+        assert_eq!(parent.path(), dir);
+        assert_eq!(top.dev(), parent.dev());
+        assert_eq!(top.dev(), dev(top.path()));
+        assert!(dir.starts_with(top.path()), "{}", top.path().display());
+        // Every directory from the top down is on its device, and the one
+        // above it, if any, is not.
+        for at in dir.ancestors().take_while(|at| at.starts_with(top.path())) {
+            assert_eq!(dev(at), top.dev(), "{}", at.display());
+        }
+        if let Some(above) = top.path().parent() {
+            assert_ne!(dev(above), top.dev(), "{}", top.path().display());
+        }
+        // A directory on the way swapped for a link as the walk reaches it:
+        // nothing is held.
+        let s = dir.parent().unwrap().to_owned();
+        let (at, away, to) = (s.clone(), s.with_file_name("s.away"), elsewhere);
+        let _hook = hook::on_step(move |path| {
+            if path == at {
+                fs::rename(&at, &away).unwrap();
+                symlink(&to, &at).unwrap();
+            }
+        });
+        let err = CheckedDir::open_with_top(dir).unwrap_err();
+        assert!(
+            matches!(&err, RemoveError::Changed { path } if *path == s),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn p5_walk_11_linux_a_relative_xdg_data_home_or_home_names_no_home_trash() {
+        /// The home Trash where the environment holds `pairs` alone.
+        fn home(guarded: bool, pairs: &[(&str, &str)]) -> Option<PathBuf> {
+            home_trash(guarded, |name| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, v)| OsString::from(v))
+            })
+        }
+        let absolute = &[("XDG_DATA_HOME", "/d"), ("HOME", "/h")];
+        assert_eq!(home(false, absolute), Some(PathBuf::from("/d/Trash")));
+        assert_eq!(home(true, absolute), Some(PathBuf::from("/d/Trash")));
+        // A relative XDG_DATA_HOME is passed over for the Trash under HOME,
+        // as the XDG Base Directory specification asks; a relative HOME
+        // names none either, nor does an empty value.
+        let relative = &[("XDG_DATA_HOME", "data"), ("HOME", "/h")];
+        assert_eq!(
+            home(false, relative),
+            Some(PathBuf::from("/h/.local/share/Trash"))
+        );
+        assert_eq!(home(true, relative), None);
+        for pairs in [
+            &[("XDG_DATA_HOME", "data"), ("HOME", "h")][..],
+            &[("XDG_DATA_HOME", ""), ("HOME", "")],
+            &[("HOME", "./h")],
+            &[],
+        ] {
+            assert_eq!(home(false, pairs), None, "{pairs:?}");
+        }
+    }
+
+    /// The tests that mount a filesystem, as root, in a file of their own:
+    /// they read the platform tests' variable, which no source file of the
+    /// binary but a test file may name (`release_build.rs`).
+    mod mounted;
 }

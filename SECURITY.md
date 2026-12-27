@@ -490,7 +490,11 @@ newest 8 ([The MCP server](#the-mcp-server), Writes).
     link found on the way is `path_changed`, and an entry is moved only when its device and
     inode are still what the plan saw.
   - On Linux the entry is renamed out of that directory through its descriptor, never over an
-    entry already in the trash. What was moved and proves to be another entry is moved back the
+    entry already in the trash. An entry off the home trash's filesystem goes to its volume's own
+    trash, reached through descriptors from the highest directory on that way that is on the
+    entry's volume, and used only when it and its `files` and `info` are the user's and no one
+    else may write them
+    ([limits.md](docs/limits.md#a-volumes-own-trash-linux)). What was moved and proves to be another entry is moved back the
     same way. When it "could not be moved back", the message says to look in the trash, which lists
     it under the item's path. No message about the trash names a path in it, or where its volume
     is mounted: an MCP client's roots need not hold either.

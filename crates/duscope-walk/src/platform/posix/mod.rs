@@ -812,18 +812,6 @@ pub(crate) fn fstatvfs(fd: BorrowedFd<'_>) -> io::Result<libc::statvfs> {
     Ok(unsafe { buf.assume_init() })
 }
 
-/// Whether this process may create entries in the directory `path`
-/// (`access(2)` with `W_OK`): whether the Trash can move an entry out of
-/// it, or make its own directories in it.
-#[cfg(target_os = "linux")]
-pub(crate) fn writable(path: &Path) -> bool {
-    let Ok(c_path) = c_path(path) else {
-        return false;
-    };
-    // SAFETY: `c_path` is NUL-terminated and lives across the call.
-    unsafe { libc::access(c_path.as_ptr(), libc::W_OK) == 0 }
-}
-
 /// Whether the volume holding `path` is mounted read-only.
 pub(crate) fn read_only(path: &Path) -> io::Result<bool> {
     let vfs = statvfs(&c_path(path)?)?;

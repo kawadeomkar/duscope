@@ -701,10 +701,14 @@ provider's folder, or an item duscope cannot tell apart from one, where the
 account's home folder cannot be found, is a symbolic link, or holds no Trash
 folder (`.Trash`)
 ([limits.md](limits.md#items-icloud-keeps-in-sync-stay-where-they-are-macos)); on
-Linux a volume whose `.Trash/<uid>` or `.Trash-<uid>` at its top cannot be used
-or made, or no home Trash when neither `XDG_DATA_HOME` nor `HOME` is set. On
-Linux duscope only ever renames an item into a Trash on its own filesystem,
-never copies it.
+Linux, for an item off the home Trash's filesystem, a volume whose `.Trash/<uid>`
+or `.Trash-<uid>` at its top can be neither used nor made: one that is another
+user's, or that others may write, is not used, and the message says why
+([limits.md](limits.md#a-volumes-own-trash-linux)). Where neither
+`XDG_DATA_HOME` nor `HOME` names a home Trash as an absolute path, every item
+goes to its volume's own Trash, and the message says so when that one cannot be
+used either. On Linux duscope only ever renames an item into a Trash on its own
+filesystem, never copies it.
 On an overlayfs mount, a directory from a lower layer cannot be renamed into
 the overlay's Trash unless the overlay uses `redirect_dir`
 ([limits.md](limits.md#overlayfs-what-the-trash-cannot-take-linux)).
@@ -722,10 +726,16 @@ the home rather than its folder, through which macOS sees no provider's folder:
 move the item to the Trash in Finder, or have the account's record name the
 folder itself. Where it says that the home folder holds no Trash folder, macOS
 names no Trash for any item on the home's volume, without which duscope cannot
-tell a provider's item apart: move the item to the Trash in Finder. Where neither
-`XDG_DATA_HOME` nor `HOME` is set, set `HOME` (or `XDG_DATA_HOME`) and run
-`duscope clean` again. Otherwise `--permanent` deletes the item instead, as the
-hint says; only when you mean it. On an overlayfs mount it deletes a lower
+tell a provider's item apart: move the item to the Trash in Finder. Where it
+says that neither
+`XDG_DATA_HOME` nor `HOME` names a home Trash, set `HOME` (or `XDG_DATA_HOME`)
+to an absolute path and run `duscope clean` again. Where it says that a
+directory of the volume's Trash may be written by other users, or is not one
+you may read, write and search, make `.Trash-<uid>` (or `.Trash/<uid>`) at the
+volume's top, and its `files` and `info`, yours alone (`chmod 700`); where it
+says that the Trash is another user's, its owner or an administrator can remove
+it. Otherwise `--permanent` deletes the item instead, as the hint says; only
+when you mean it. On an overlayfs mount it deletes a lower
 layer's item from the overlay only: the lower layer keeps its bytes. Under
 `duscope mcp`, `duscope_delete` moves to the Trash and nothing else, so its
 hint names no flag: it leaves the entry to the person.
