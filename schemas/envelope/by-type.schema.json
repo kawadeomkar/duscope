@@ -188,7 +188,7 @@
           "type": "string"
         },
         "device_confined": {
-          "description": "Whether the scan stayed on the root's filesystem (`-x`).",
+          "description": "Whether the scan stayed on the root's mount (`-x`).",
           "type": "boolean"
         },
         "dir_count": {

@@ -31,7 +31,8 @@ pub struct VolumeRoot {
     pub allocated: u64,
     /// Apparent bytes.
     pub apparent: u64,
-    /// Bytes on disk as `du` counts them: hard links once, clones each.
+    /// Bytes on disk as `du` counts them: hard links once, at the link the
+    /// scan charges (as in one `du` run over the scan's root), clones each.
     pub du_compatible: u64,
 }
 

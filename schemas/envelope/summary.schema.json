@@ -60,7 +60,7 @@
           "type": "string"
         },
         "device_confined": {
-          "description": "Whether the scan stayed on the root's filesystem (`-x`).",
+          "description": "Whether the scan stayed on the root's mount (`-x`).",
           "type": "boolean"
         },
         "dir_count": {
@@ -301,7 +301,7 @@
           "type": "integer"
         },
         "du_compatible_bytes": {
-          "description": "Bytes on disk as `du` counts them: hard links once, clones each.",
+          "description": "Bytes on disk as `du` counts them: hard links once, clones each. A\nhard-linked file counts at the link the scan charges, as on the\npath's line in one `du` run over the scan's root: a directory\nholding only later links of a file counts nothing for it, where\n`du -s` of the directory alone counts it.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"

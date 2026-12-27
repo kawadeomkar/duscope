@@ -92,6 +92,7 @@ use crate::envelope::{CleanPlan, ErrorObject, Explain, PlanItem, name_fields, pa
 use crate::index::Index;
 use crate::index::writer::{AUTOMOUNT, EXCLUDED, EXCLUDED_CACHE, FIRMLINK};
 use crate::live::{InDir, Unread};
+use crate::query::explain::excluded_bytes;
 use crate::query::{ExplainQuery, TreeView, explain, explain_stat, kind_name};
 
 /// An item to plan: its path, absolute, with every symbolic link above its
@@ -371,6 +372,13 @@ fn planned(
             Some(id) if from_scan => explain(index, id, q)?,
             _ => explain_stat(&item.path, stat, q),
         };
+        // It holds the excluded directories under it, whose own blocks its
+        // total leaves out.
+        if let Some(id) = id.filter(|_| from_scan && stat.kind == Kind::Dir) {
+            let excluded =
+                excluded_bytes(index, id, index.node(id).last_id).map_err(|e| index.corrupt(&e))?;
+            facts.allocated_bytes = facts.allocated_bytes.saturating_add(excluded);
+        }
         if let Some(walk) = &walk
             && matches!(from, Priced::Unscanned | Priced::Changed)
         {
@@ -1204,14 +1212,15 @@ fn refusal(
     None
 }
 
-/// What each item the plan moves frees: its bytes, less those of each link
-/// group or clone group charged under it that has a link or member outside
-/// the plan. `explain` counts a sharer outside the item; the plan counts
-/// only those outside every item it moves, so two links both in the plan
-/// free their bytes once. An upper bound stays one; a group with a sharer
-/// outside the plan makes the figure a lower bound. A refused item, one the
-/// scan does not hold and one whose contents it did not read keep
-/// `explain`'s figures.
+/// What each item the plan moves frees: its bytes, with those of the
+/// directories under it the excludes kept the scan out of
+/// ([`excluded_bytes`]), less those of each link group or clone group
+/// charged under it that has a link or member outside the plan. `explain`
+/// counts a sharer outside the item; the plan counts only those outside
+/// every item it moves, so two links both in the plan free their bytes
+/// once. An upper bound stays one; a group with a sharer outside the plan
+/// makes the figure a lower bound. A refused item, one the scan does not
+/// hold and one whose contents it did not read keep `explain`'s figures.
 ///
 /// The groups of every item are gathered first, and each group's links and
 /// members in the whole scan are then read in one pass over each table
@@ -1219,6 +1228,7 @@ fn refusal(
 /// it meets.
 /// `stopped` is asked before each statement and at each row and group, and
 /// once it says so the plan fails ([`CoreError::PlanStopped`]).
+#[allow(clippy::too_many_lines)] // the groups of every item, then each item's figure
 fn plan_frees(
     index: &Index,
     ids: &[Option<u32>],
@@ -1304,8 +1314,9 @@ fn plan_frees(
             continue;
         }
         let node = index.node(first);
+        let excluded = excluded_bytes(index, first, last).map_err(corrupt)?;
         let total = if node.is_dir() || node.charged {
-            node.allocated
+            node.allocated.saturating_add(excluded)
         } else {
             0
         };

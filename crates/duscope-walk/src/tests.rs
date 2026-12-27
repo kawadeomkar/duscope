@@ -1985,3 +1985,178 @@ fn p5_sec_12_the_walk_opens_an_autofs_mount_and_its_keys_as_automount_points() {
         }
     }
 }
+
+/// The kinds of the entries a walk delivered, by path.
+fn kinds(root: &Path, events: &[ScanEvent]) -> Vec<(PathBuf, Kind)> {
+    let (paths, _) = replay(root, events);
+    let kinds = events.iter().filter_map(|event| match event {
+        ScanEvent::Entry(entry) => Some(entry.kind),
+        _ => None,
+    });
+    paths.into_iter().zip(kinds).collect()
+}
+
+/// `levels` + 1 directories outside the scanned tree, `L0` holding a
+/// file and each `L<i>` two links, `a` and `b`, to `L<i-1>`; the scan root
+/// holds one link, `top`, to the last. Following every link reads `L0`
+/// once per path to it: 2^levels times.
+fn link_ladder(levels: u32) -> MemProvider {
+    let mut tree = MemProvider::new("/t");
+    tree.dir("scan").file("lib/L0/file", 4096);
+    for i in 1..=levels {
+        let below = format!("../L{}", i - 1);
+        tree.link(format!("lib/L{i}/a"), &below)
+            .link(format!("lib/L{i}/b"), &below);
+    }
+    tree.link("scan/top", format!("../lib/L{levels}"));
+    tree
+}
+
+/// P5-CORE-17: under `--follow-symlinks` a tree of links is walked once per
+/// directory it leads to, not once per path: 15 directories, each but the
+/// last holding two links to the next, which once read 32,767 directories
+/// below `top`, read 15. At each level the first link is followed and the
+/// second, to a directory already met, stays a link.
+#[test]
+fn p5_core_17_a_tree_of_links_is_walked_once_per_directory() {
+    let levels = 14;
+    let tree = link_ladder(levels);
+    let root = Path::new("/t/scan");
+    let opts = WalkOptions {
+        follow_symlinks: true,
+        ..WalkOptions::default()
+    };
+    let (result, events) = walk_events(&tree, root, &opts);
+    let summary = result.unwrap();
+    let found = kinds(root, &events);
+    let count = |kind: Kind| found.iter().filter(|(_, k)| *k == kind).count();
+    // The root, `top` and one directory per level below it.
+    assert_eq!(count(Kind::Dir), 2 + levels as usize, "{found:?}");
+    assert_eq!(count(Kind::File), 1, "{found:?}");
+    assert_eq!(count(Kind::Symlink), levels as usize, "{found:?}");
+    assert_eq!(
+        (summary.dirs, summary.entry_errors),
+        (2 + u64::from(levels), 0)
+    );
+    let mut deepest = PathBuf::from("/t/scan/top");
+    for _ in 0..levels {
+        deepest.push("a");
+    }
+    assert!(
+        found.contains(&(deepest.join("file"), Kind::File)),
+        "{found:?}"
+    );
+    // Without --follow-symlinks, `top` is a link and nothing more.
+    let (result, events) = walk_events(&tree, root, &WalkOptions::default());
+    result.unwrap();
+    assert_eq!(
+        kinds(root, &events),
+        [
+            (root.to_owned(), Kind::Dir),
+            (root.join("top"), Kind::Symlink)
+        ]
+    );
+}
+
+/// Two links to one directory outside the tree: it is read once, through
+/// the first, and the second stays a link.
+#[test]
+fn p5_core_17_two_links_to_one_directory_read_it_once() {
+    let mut tree = MemProvider::new("/t");
+    tree.file("lib/d/f", 10)
+        .link("scan/x", "../lib/d")
+        .link("scan/y", "../lib/d");
+    let root = Path::new("/t/scan");
+    let opts = WalkOptions {
+        follow_symlinks: true,
+        ..WalkOptions::default()
+    };
+    let (result, events) = walk_events(&tree, root, &opts);
+    result.unwrap();
+    assert_eq!(
+        kinds(root, &events),
+        [
+            (root.to_owned(), Kind::Dir),
+            (root.join("x"), Kind::Dir),
+            (root.join("y"), Kind::Symlink),
+            (root.join("x/f"), Kind::File),
+        ]
+    );
+}
+
+/// One link to a directory and another to a directory inside it, in either
+/// order, on one thread and on several: the inner directory is read once,
+/// through whichever reaches it first, and left out where the other would
+/// list it.
+#[test]
+fn p5_core_17_a_directory_reached_through_two_links_is_read_once_in_any_order() {
+    for (first, second) in [("x", "y"), ("y", "x")] {
+        let mut tree = MemProvider::new("/t");
+        tree.file("lib/T/own", 10).file("lib/T/sub/f", 10);
+        for name in [first, second] {
+            let target = if name == "x" {
+                "../lib/T"
+            } else {
+                "../lib/T/sub"
+            };
+            tree.link(format!("scan/{name}"), target);
+        }
+        let root = Path::new("/t/scan");
+        for threads in [1, 4] {
+            let opts = WalkOptions {
+                follow_symlinks: true,
+                threads,
+                ..WalkOptions::default()
+            };
+            let (result, events) = walk_events(&tree, root, &opts);
+            result.unwrap();
+            let found = kinds(root, &events);
+            let files: Vec<&PathBuf> = found
+                .iter()
+                .filter(|(_, kind)| *kind == Kind::File)
+                .map(|(path, _)| path)
+                .collect();
+            assert_eq!(
+                files.len(),
+                2,
+                "{first} first, {threads} threads: {found:?}"
+            );
+            assert!(files.contains(&&root.join("x/own")), "{found:?}");
+            let read = [root.join("x/sub/f"), root.join("y/f")];
+            assert_eq!(
+                read.iter().filter(|path| files.contains(path)).count(),
+                1,
+                "{first} first, {threads} threads: {found:?}"
+            );
+        }
+    }
+}
+
+/// A link into the scanned tree still reads what it leads to beside the
+/// tree's own copy, and the tree's own directories are read where they
+/// lie whatever links lead to them.
+#[test]
+fn p5_core_17_a_link_into_the_tree_reads_its_target_beside_the_tree() {
+    let mut tree = MemProvider::new("/t");
+    tree.file("real/sub/f", 10)
+        .link("via", "real")
+        .link("again", "real");
+    let opts = WalkOptions {
+        follow_symlinks: true,
+        ..WalkOptions::default()
+    };
+    let (result, events) = walk_events(&tree, tree.root_path(), &opts);
+    result.unwrap();
+    let found = kinds(tree.root_path(), &events);
+    for (path, kind) in [
+        ("/t/real/sub/f", Kind::File),
+        ("/t/via/sub/f", Kind::File),
+        ("/t/again", Kind::Symlink),
+    ] {
+        assert!(
+            found.contains(&(PathBuf::from(path), kind)),
+            "{path}: {found:?}"
+        );
+    }
+    assert_eq!(found.len(), 8, "{found:?}");
+}

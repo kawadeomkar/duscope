@@ -874,3 +874,59 @@ fn p5_sec_07_clones_report_a_read_stopped_at_a_cut_budget_as_cut() {
     }
     assert_eq!(handed, Vec::<PathBuf>::new());
 }
+
+/// An index of `tree` scanned with `app/cache` excluded, its excluded
+/// directory given 4,096 bytes on disk of its own, as ext4 gives one (the
+/// memory tree's directories hold none), and then changed by `forge`.
+fn excluded_index(env: &TestEnv, tree: &MemProvider, name: &str, forge: &str) -> Index {
+    let opts = WalkOptions {
+        excludes: duscope_walk::glob::Set::new(
+            [&globset::Glob::new("app/cache").unwrap()],
+            duscope_walk::glob::Limits::Shell,
+        )
+        .unwrap(),
+        ..WalkOptions::default()
+    };
+    let mut arena = Arena::new(Attrs::Basic);
+    walk_with(tree, tree.root_path(), &opts, |e| arena.push(e).unwrap()).unwrap();
+    let rollup = roll_up(&mut arena);
+    let mut scan = meta(tree.root_path());
+    scan.excluded_count = 1;
+    let dir = env.tmp_dir().join(name);
+    IndexWriter::write(&arena, &rollup, &scan, &dir).unwrap();
+    let file = index_path(&dir, &scan.scan_id);
+    let db = rusqlite::Connection::open(&file).unwrap();
+    db.execute_batch("UPDATE dirs SET allocated = 4096 WHERE flags & 3072 != 0")
+        .unwrap();
+    db.execute_batch(forge).unwrap();
+    drop(db);
+    Index::open(&file).unwrap()
+}
+
+#[test]
+fn p5_core_17_deleting_a_directory_frees_the_excluded_ones_its_total_leaves_out() {
+    // A directory's total leaves out the blocks of an excluded directory
+    // under it, as `du --exclude` does; deleting it frees them all the same.
+    let env = TestEnv::new();
+    let mut tree = MemProvider::new("/excluded-tree");
+    tree.file("app/main.rs", 100).file("app/cache/blob", 50_000);
+    let caches = Caches::vendored();
+    let q = ExplainQuery {
+        caches: &caches,
+        env: &no_env,
+    };
+    // As this release writes it, and as an earlier one did: the excluded
+    // directory's total its own size, counted in its parents' totals.
+    let earlier = "UPDATE dirs SET cum_allocated = cum_allocated + 4096";
+    for (name, forge, total) in [("now", "", 4096), ("earlier", earlier, 8192)] {
+        let index = excluded_index(&env, &tree, name, forge);
+        for path in ["/excluded-tree", "/excluded-tree/app"] {
+            let id = resolve_in_index(&index, Path::new(path)).unwrap();
+            let facts = explain(&index, id, &q).unwrap();
+            assert_eq!(facts.allocated_bytes, total, "{name} {path}");
+            // main.rs's 4,096 and the excluded directory's, once.
+            assert_eq!(facts.freeable_now_bytes, Some(8192), "{name} {path}");
+            assert_eq!(facts.freeable_kind, Some("exact"), "{name} {path}");
+        }
+    }
+}

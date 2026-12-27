@@ -301,7 +301,7 @@ pub trait Provider: Send + Sync {
 /// is kept alive by it, so a handle that held its path would make a chain
 /// `n` levels deep hold about `n²` bytes; [`path`](DirHandle::path) builds
 /// the path from the names when it is asked for.
-#[allow(clippy::struct_excessive_bools)] // four facts of the directory, each yes or no
+#[allow(clippy::struct_excessive_bools)] // five facts of the directory, each yes or no
 pub struct DirHandle {
     id: DirId,
     /// The name its parent listed it by: under `--follow-symlinks`, a
@@ -338,6 +338,10 @@ pub struct DirHandle {
     /// answer, a directory the walk crossed into its mount's, any other its
     /// parent's.
     on_automounter: bool,
+    /// Whether the walk reached it through a link followed under
+    /// `--follow-symlinks`, or lies below a directory it reached so: each
+    /// directory below such a link is read once ([`LinkedDirs`]).
+    linked: bool,
 }
 
 impl DirHandle {
@@ -355,7 +359,6 @@ impl DirHandle {
         DirHandle {
             id,
             name: entry.name.clone(),
-            base,
             depth: parent.as_ref().map_or(0, |p| p.depth + 1),
             dev: entry.dev,
             ino: entry.ino,
@@ -364,6 +367,9 @@ impl DirHandle {
             automount: false,
             mount_root: entry.flags.contains(Flags::MOUNT_ROOT),
             on_automounter: false,
+            // Below the root, a base is where a followed link led.
+            linked: parent.as_ref().is_some_and(|p| p.linked || base.is_some()),
+            base,
             parent,
             parent_fd: Mutex::new(parent_fd),
             fd: Mutex::new(None),
@@ -447,6 +453,7 @@ impl DirHandle {
             automount: false,
             mount_root: false,
             on_automounter: false,
+            linked: false,
         }
     }
 
@@ -469,6 +476,7 @@ impl DirHandle {
             automount: false,
             mount_root: false,
             on_automounter: false,
+            linked: false,
         }
     }
 
@@ -1385,11 +1393,58 @@ struct Walk<'a, P: ?Sized> {
     /// The identities, `(dev, ino)`, of the containers the walk lists
     /// without entering ([`WalkOptions::skip_containers`]).
     containers: Vec<(u64, u64)>,
+    /// The directories met through links, under `--follow-symlinks`.
+    linked: Option<LinkedDirs>,
     /// What the walk counts: [`WalkOptions::counters`], or nothing when it
     /// asks for listing times alone and the provider cannot tell them apart.
     counters: Counters,
     /// Each worker's figures, when it counts anything.
     slots: Option<Vec<CachePadded<Slot>>>,
+}
+
+/// The directories a walk under `--follow-symlinks` has met through links,
+/// by device and inode, so that it reads each of them once however many
+/// links lead to it, as GNU `du -L` counts each once: a link to one already
+/// met stays a link, and below a followed link a directory already met
+/// through another link is left out. The tree's own directories are not
+/// kept here: the walk reads each where it lies, and a link into the tree
+/// reads what it leads to once more. So every directory is read at most
+/// twice, and a tree of links costs the walk no more than the directories
+/// it leads to, where following each link would read a directory once per
+/// path to it: 2^n times at the bottom of n levels of two links each.
+///
+/// The set is cut into shards by key, each behind its own lock, so the
+/// workers rarely wait on each other: a directory below a followed link
+/// takes one lock, once.
+struct LinkedDirs {
+    shards: Box<[Mutex<HashSet<DevIno>>]>,
+}
+
+/// A directory's device and inode.
+type DevIno = (u64, u64);
+
+impl LinkedDirs {
+    /// The shards: a power of two, several per worker at the most threads
+    /// a walk runs by default (32).
+    const SHARDS: usize = 128;
+
+    fn new() -> LinkedDirs {
+        LinkedDirs {
+            shards: (0..LinkedDirs::SHARDS).map(|_| Mutex::default()).collect(),
+        }
+    }
+
+    /// Whether this is the first time the walk meets the directory `(dev,
+    /// ino)` through a link, which it then remembers.
+    fn first(&self, dev: u64, ino: u64) -> bool {
+        // Fibonacci hashing of the inode number, whose low bits vary most.
+        let mixed = (ino ^ dev.rotate_left(32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let shard = usize::try_from(mixed >> 57).unwrap_or(0) % LinkedDirs::SHARDS;
+        self.shards[shard]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((dev, ino))
+    }
 }
 
 /// What adopting a directory's entries found beside them.
@@ -1553,6 +1608,7 @@ pub fn walk_with<P: Provider + ?Sized>(
         )])),
         excludes: Excludes::new(opts),
         containers: containers(provider, opts),
+        linked: opts.follow_symlinks.then(LinkedDirs::new),
         counters,
         slots: (counters != Counters::Off)
             .then(|| (0..threads).map(|_| CachePadded::default()).collect()),
@@ -2118,13 +2174,24 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
         Some(adopted)
     }
 
+    /// Whether the walk has met the directory `entry` through a link before
+    /// ([`LinkedDirs`]); if not, it has now.
+    fn met_before(&self, entry: &Entry) -> bool {
+        self.linked
+            .as_ref()
+            .is_some_and(|linked| !linked.first(entry.dev, entry.ino))
+    }
+
     /// Replaces each symbolic link among `entries` with the entry it leads
     /// to, under its own name, and returns, for each entry left, the path a
     /// directory reached through a link is read from. A link that loops, one
     /// to a directory on its own path, and one whose target cannot be named
     /// (`ENAMETOOLONG`) or read (`EIO`) become errors of `dir`; one that
     /// leads nowhere stays a link, and so does one the globs or ignore rules
-    /// leave out, which is left out unread.
+    /// leave out, which is left out unread, and one to a directory the walk
+    /// has met through another link already ([`LinkedDirs`]). Below a
+    /// followed link, a directory the walk has met through another link is
+    /// left out.
     fn follow_links(
         &self,
         dir: &DirHandle,
@@ -2137,6 +2204,9 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
         // The directory's path, built at its first link.
         let mut dir_path = None;
         for entry in entries.drain(..) {
+            if entry.kind == Kind::Dir && dir.linked && self.met_before(&entry) {
+                continue;
+            }
             let excluded = entry.kind == Kind::Symlink
                 && match (self.excludes.as_ref(), relative.as_deref_mut()) {
                     (Some(ex), Some(rel)) => ex.matches(rel.child(&entry.name), Some(false)),
@@ -2158,11 +2228,16 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
                             .ancestors()
                             .any(|a| (a.dev, a.ino) == (target.dev, target.ino));
                     if !on_path {
-                        resolved.push(is_dir.then_some(real));
-                        kept.push(Entry {
-                            name: entry.name,
-                            ..target
-                        });
+                        if is_dir && self.met_before(&target) {
+                            kept.push(entry);
+                            resolved.push(None);
+                        } else {
+                            resolved.push(is_dir.then_some(real));
+                            kept.push(Entry {
+                                name: entry.name,
+                                ..target
+                            });
+                        }
                         continue;
                     }
                     libc::ELOOP

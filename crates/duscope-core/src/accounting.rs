@@ -11,7 +11,7 @@
 //!
 //! Every link site is recorded, for `explain`'s `links_outside_subtree`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map};
 use std::mem::size_of;
 
 use duscope_walk::{DirId, Flags, VolumeClass};
@@ -172,8 +172,8 @@ fn groups<'a>(
 /// Sorts `order`, indexes into one of the arena's side lists, by the
 /// group key `item` gives, then each group by pre-order id. The sort reads
 /// one side record per key and no pre-order id; only the groups, a few
-/// entries each, read ids. It allocates nothing: the charging keeps 4
-/// bytes a link at its peak, where cached keys would take 16 to 24 more.
+/// entries each, read ids. It allocates nothing: the sort keeps 4 bytes a
+/// link, where cached keys would take 16 to 24 more.
 fn sort_groups(order: &mut [u32], rollup: &RollUp, item: impl Fn(usize) -> ((u64, u64), EntryIdx)) {
     order.sort_unstable_by_key(|&i| item(i as usize).0);
     let mut rest = &mut order[..];
@@ -198,6 +198,14 @@ fn indexes(len: usize) -> impl Iterator<Item = u32> {
 
 /// Charges hard links and clones once, adjusting the cumulative fields the
 /// roll-up computed with every entry's bytes counted.
+///
+/// Its time is linear in the entries, beside the sorts of the links and of
+/// the clone members: the bytes leaving the totals are summed at each
+/// entry's directory and carried up in one pass over the directories
+/// (`Takeout`), and a mark climbs from an entry only to the first
+/// directory that holds it. Walking from each entry to the root took the
+/// entries times their depth: 268 million steps for 65,536 links of one
+/// inode below 4,096 directories.
 pub fn charge(arena: &mut Arena, rollup: &RollUp) -> Charges {
     let mut charges = Charges {
         uncharged: EntrySet::new(arena.len()),
@@ -225,20 +233,19 @@ pub fn charge(arena: &mut Arena, rollup: &RollUp) -> Charges {
         let link = arena.linked_at(i);
         ((link.dev, link.ino), link.entry)
     });
+    let mut linked_away = Takeout::new(arena);
     let mut previous = None;
     for &i in &links {
         let link = arena.linked_at(i as usize);
         if previous.replace((link.dev, link.ino)) == Some((link.dev, link.ino)) {
             charges.uncharged.insert(link.entry);
             charges.linked_away.insert(link.entry);
-            let view = arena.entry(link.entry);
-            let (apparent, allocated) = (view.apparent, view.allocated);
-            for_each_ancestor(arena, link.entry, |_, rec| {
-                rec.cum_apparent = rec.cum_apparent.saturating_sub(apparent);
-                rec.cum_allocated = rec.cum_allocated.saturating_sub(allocated);
-            });
+            let rec = arena.record(link.entry);
+            let (apparent, allocated) = rec.sizes();
+            linked_away.add(rec.parent(), apparent, allocated);
         }
     }
+    linked_away.apply(arena, rollup);
     charges.links = links;
 
     // A later link of a cloned inode is uncharged already.
@@ -275,43 +282,136 @@ pub fn charge(arena: &mut Arena, rollup: &RollUp) -> Charges {
     }
 
     // The uncharged clones' ancestors keep cum_du_compatible as it is now,
-    // then their bytes leave cum_allocated.
+    // then their bytes leave cum_allocated. A directory kept already has
+    // its ancestors kept, since each climb goes on to the root but where
+    // it meets one.
+    let mut cloned_away = Takeout::new(arena);
     for &entry in &clone_uncharged {
-        for_each_ancestor(arena, entry, |dir, rec| {
-            charges
-                .du_compatible
-                .entry(dir)
-                .or_insert(rec.cum_allocated);
+        climb(arena, entry, |dir, rec| {
+            match charges.du_compatible.entry(dir) {
+                hash_map::Entry::Occupied(_) => false,
+                hash_map::Entry::Vacant(kept) => {
+                    kept.insert(rec.cum_allocated);
+                    true
+                }
+            }
         });
+        let rec = arena.record(entry);
+        cloned_away.add(rec.parent(), 0, rec.sizes().1);
     }
-    for entry in clone_uncharged {
-        let allocated = arena.entry(entry).allocated;
-        for_each_ancestor(arena, entry, |_, rec| {
-            rec.cum_allocated = rec.cum_allocated.saturating_sub(allocated);
-        });
-    }
+    cloned_away.apply(arena, rollup);
     charges
 }
 
-/// Calls `f` on every directory above `entry`, its parent first, up to the
-/// root; on none when the root is not a directory.
-fn for_each_ancestor(arena: &mut Arena, entry: EntryIdx, mut f: impl FnMut(DirId, &mut DirRec)) {
-    if arena.dir_count() == 0 {
-        return;
+/// Bytes to take out of the totals of every directory above some entries,
+/// summed at each entry's directory: 16 bytes a directory from the first
+/// entry added, and a bit an entry while they are taken out.
+struct Takeout {
+    /// The directories there are.
+    dirs: usize,
+    /// Apparent and allocated bytes by directory; empty until one is
+    /// added.
+    sums: Vec<[u64; 2]>,
+}
+
+impl Takeout {
+    fn new(arena: &Arena) -> Takeout {
+        Takeout {
+            dirs: arena.dir_count(),
+            sums: Vec::new(),
+        }
     }
-    let mut dir = arena.entry(entry).parent;
-    loop {
-        f(dir, arena.dir_mut(dir));
-        if dir == DirId::ROOT {
+
+    /// Adds an entry's bytes to those `dir` takes out, `dir` being the
+    /// directory it is in.
+    fn add(&mut self, dir: DirId, apparent: u64, allocated: u64) {
+        if self.sums.is_empty() {
+            self.sums = vec![[0; 2]; self.dirs];
+        }
+        if let Some(sum) = self.sums.get_mut(dir.index()) {
+            sum[0] = sum[0].saturating_add(apparent);
+            sum[1] = sum[1].saturating_add(allocated);
+        }
+    }
+
+    /// Takes each numbered directory's sum, its subdirectories' carried
+    /// into it, out of its totals: the directories in reverse pre-order,
+    /// so that each comes after every directory below it, each adding its
+    /// sum into its parent's. A total that walking from each entry to the
+    /// root would take below zero is 0, as it was: taking bytes out one
+    /// entry at a time at 0 or all at once is the same. An entry outside
+    /// the numbered tree (in a directory whose entry never arrived) was
+    /// counted in no total and is taken out of none.
+    fn apply(self, arena: &mut Arena, rollup: &RollUp) {
+        let mut sums = self.sums;
+        if sums.is_empty() {
             return;
         }
-        dir = arena.entry(EntryIdx::from_raw(arena.dir(dir).entry)).parent;
+        // The directories' pre-order ids, a bit each, read from the
+        // highest down.
+        let mut ids = vec![0u64; rollup.len().div_ceil(64)];
+        for dir in 0..arena.dir_count() {
+            let dir = DirId::new(u32::try_from(dir).unwrap_or(u32::MAX));
+            if !arena.has_dir(dir) {
+                continue;
+            }
+            let id = rollup.id_of(EntryIdx::from_raw(arena.dir(dir).entry)) as usize;
+            if let Some(word) = ids.get_mut(id / 64) {
+                *word |= 1 << (id % 64);
+            }
+        }
+        for (at, &word) in ids.iter().enumerate().rev() {
+            let mut word = word;
+            while word != 0 {
+                let bit = 63 - word.leading_zeros();
+                word &= !(1 << bit);
+                let id = at * 64 + bit as usize;
+                let rec = arena.record(rollup.entry_at(u32::try_from(id).unwrap_or(u32::MAX)));
+                let (Some(dir), parent) = (rec.dir(), rec.parent()) else {
+                    continue;
+                };
+                let sum = sums[dir.index()];
+                if sum == [0; 2] {
+                    continue;
+                }
+                let totals = arena.dir_mut(dir);
+                totals.cum_apparent = totals.cum_apparent.saturating_sub(sum[0]);
+                totals.cum_allocated = totals.cum_allocated.saturating_sub(sum[1]);
+                // The root, id 0, has no parent to carry into.
+                if id > 0 {
+                    let up = &mut sums[parent.index()];
+                    up[0] = up[0].saturating_add(sum[0]);
+                    up[1] = up[1].saturating_add(sum[1]);
+                }
+            }
+        }
     }
 }
 
-/// Marks every directory above `entry` as an upper bound.
+/// Calls `f` on every directory above `entry`, its parent first, up to the
+/// root or until `f` returns false; on none when the root is not a
+/// directory.
+fn climb(arena: &mut Arena, entry: EntryIdx, mut f: impl FnMut(DirId, &mut DirRec) -> bool) {
+    if arena.dir_count() == 0 {
+        return;
+    }
+    let mut dir = arena.record(entry).parent();
+    while f(dir, arena.dir_mut(dir)) && dir != DirId::ROOT {
+        dir = arena
+            .record(EntryIdx::from_raw(arena.dir(dir).entry))
+            .parent();
+    }
+}
+
+/// Marks every directory above `entry` as an upper bound, up to the first
+/// marked already: every directory above that one is, since each mark
+/// goes on to the root but where it meets one.
 fn mark_upper_bound(arena: &mut Arena, entry: EntryIdx) {
-    for_each_ancestor(arena, entry, |_, rec| rec.flags |= DirRec::UPPER_BOUND);
+    climb(arena, entry, |_, rec| {
+        let unmarked = rec.flags & DirRec::UPPER_BOUND == 0;
+        rec.flags |= DirRec::UPPER_BOUND;
+        unmarked
+    });
 }
 
 #[cfg(test)]

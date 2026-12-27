@@ -15,6 +15,52 @@ measures what
 .B du \-x /
 does.
 .PP
+On Linux,
+.B \-x
+keeps a scan on the root's mount, where GNU
+.B du \-x
+keeps to the root's device, so the two differ where a tree holds mounts.
+A mount point the scan does not enter counts its own size (the root of
+what is mounted there), as BSD
+.B du \-x
+counts it, where GNU
+.B du \-x
+leaves it out; a bind mount of a directory on the root's own filesystem
+is a mount, which
+.B \-x
+does not enter and GNU
+.B du \-x
+does; and a btrfs subvolume inside the root's mount is entered, where
+GNU
+.B du \-x
+leaves it out.
+.PP
+A file with several hard links counts once, at the link the scan meets
+first in its own order (names sorted bytewise, a directory's files before
+its subdirectories), and every total above that link holds it.
+A path's figures are its share of the scan of its root, as on the path's
+line in one
+.B du
+run over the root: a directory that holds only later links of a file
+counts nothing for it, where
+.B du \-s
+run on that directory alone counts the file.
+.PP
+Under
+.BR \-\-follow\-symlinks ,
+a directory reached through links is read once however many links lead
+to it, as GNU
+.B du \-L
+counts it once (BSD
+.B du \-L
+follows every link): a second link to it stays a link, and below a followed
+link a directory already reached through another link is left out.
+A link to a directory of the scanned tree still reads what it leads to
+beside the tree's own copy, and a link to a file counts the file at the
+link and where it lies, unless the file has several hard links; GNU
+.B du \-L
+counts each of those once.
+.PP
 On macOS the privacy protections keep folders of the home such as
 .I ~/Library/Mail
 and

@@ -5,10 +5,40 @@ to do where something can be done. Some limits come from the operating systems
 and hold for any disk-usage tool; the others are limits of duscope as it is
 built. The warnings named here are explained in
 [troubleshooting.md](troubleshooting.md). Where duscope differs from what a
-`du` user expects (`-x` inside a macOS volume group, `--exclude-caches`
-markers, patterns and case), see CAVEATS in `duscope man`.
+`du` user expects (`-x` inside a macOS volume group and on Linux, hard links
+charged outside a path, `--follow-symlinks`, `--exclude-caches` markers,
+patterns and case), see CAVEATS in `duscope man`.
 
 ## Shared blocks
+
+### A hard link charged outside the path
+
+A file with several hard links counts once in a scan, at the link the scan
+meets first in its own order: names sorted bytewise, a directory's files before
+its subdirectories. Every total above that link holds the file's bytes, and a
+directory that holds only later links of it holds none of them. So `summary`'s
+`allocated_bytes` and `du_compatible_bytes` for a path are its share of the
+scan of the root, as on the path's line in one `du` run over the root, and not
+what `du -s` counts when run on the path alone:
+
+```
+$ mkdir -p t/a t/b && head -c 1048576 /dev/zero > t/a/f && ln t/a/f t/b/f
+$ du -sk t/b          # alone: the file counts here
+1024    t/b
+$ du -k t             # one run over t: charged to t/a/f
+1024    t/a
+0       t/b
+1024    t
+```
+
+(On APFS, where a directory allocates no blocks of its own; on ext4 each line
+adds 4 for each directory.) `duscope summary t/b` after a scan of `t` gives
+what the second `du` prints for `t/b`. `du` charges a file to the link it meets first in
+the order the directories list their names, which need not be the scan's, so on
+another tree the two may charge different links; the root's total is the same
+either way. A scan of `t/b` itself counts the file there. A file's own
+`summary` counts it in full, and `explain` says what deleting a path frees,
+links that keep the data elsewhere left out.
 
 ### APFS clones written to since they were cloned
 
@@ -256,6 +286,29 @@ writes there; the scan's root never is. The first save into an index directory
 that does not exist yet creates it, which changes its parent: where the scanned
 tree holds that parent, that one scan checks stale.
 
+## Links
+
+### `--follow-symlinks` reads each linked directory once
+
+Under `--follow-symlinks` the scan reads a directory it reaches through links
+once, however many links lead to it, as GNU `du -L` counts it once: a second
+link to a directory already reached through a link stays a link, and below a
+followed link a directory already reached through another link is left out.
+So a tree of links costs no more than the directories it leads to; following
+every link would read a directory once per path to it, 2^n times at the bottom
+of n levels of two links each. BSD `du -L` (macOS) does follow every link: over
+a 60 KiB directory below 14 levels of two links each, `du -skL` prints 983040
+where GNU `du -skL` and duscope count 60 KiB. Which of the links reads a
+directory depends on the order the scan meets them in, which can differ from
+one scan to the next.
+
+Two cases still count twice, where GNU `du -L` counts once:
+
+- A link to a directory of the scanned tree reads what it leads to beside the
+  tree's own copy, which is read where it lies.
+- A link to a file counts the file at the link and the file itself where it
+  lies, unless the file has several hard links, which count once.
+
 ## Size and memory
 
 ### The whole tree is held in memory
@@ -473,6 +526,26 @@ another directory of the same volume, made in the listed one's place between
 the listing and the open and given its id, is read. Linux before 5.8 gives no
 mount id; there such a root is read only under the rule above, on the
 filesystems it names.
+
+### `-x` keeps to the root's mount, not its device (Linux)
+
+`-x` keeps a scan on the root's mount, where GNU `du -x` keeps it on the root's
+device. On a tree with no mount below its root the two count alike; with mounts
+they differ in three ways:
+
+- A mount point the scan does not enter counts its own size, the size of the
+  root of what is mounted there as the listing reads it, as BSD `du -x` counts
+  it; GNU `du -x` leaves the mount point out.
+- A bind mount of a directory on the root's own filesystem is a mount of its
+  own, which `-x` does not enter; GNU `du -x` sees the root's device and enters
+  it.
+- A btrfs subvolume that is only a directory inside the root's mount is
+  entered; it has a device of its own, so GNU `du -x` leaves it out.
+
+To compare a scan with `du -x`, pick a tree with none of these below its root:
+`scan.volumes` names every volume the scan met, and the saved scan's
+`scan_volumes` table and the `mount_root` and `subvolume` flag bits of its rows
+([index-format.md](index-format.md#flags)) tell where.
 
 ### No `--one-subvolume` (Linux)
 

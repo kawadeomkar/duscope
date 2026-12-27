@@ -1,9 +1,12 @@
 //! P1-CORE-03: hard links and clones charged once, `du` parity, and the
-//! same ids charged by every scan of an unchanged tree.
+//! same ids charged by every scan of an unchanged tree. P5-CORE-17: links,
+//! clones and files that may share, deep in a tree, roll up in about the
+//! time of plain files.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use duscope_testkit::TestEnv;
 use duscope_walk::{
@@ -13,6 +16,7 @@ use duscope_walk::{
 
 use proptest::prelude::*;
 
+use super::{CloneGroup, HardlinkGroup};
 use crate::arena::{Arena, DirRec, EntryIdx};
 use crate::rollup::{RollUp, roll_up};
 
@@ -863,4 +867,193 @@ proptest! {
         let shuffled = charged_by_path(&nodes, shared_events(&nodes, seed));
         prop_assert_eq!(sorted, shuffled);
     }
+}
+
+/// P5-CORE-17: a chain of `depth` directories below the root, and at its
+/// bottom `files` files, each made by `file` from a plain file and its
+/// number: the arena rolled up, and how long the roll-up took.
+fn rolled_at_depth(
+    depth: u32,
+    files: u32,
+    file: impl Fn(u32, Entry) -> Entry,
+) -> (Arena, RollUp, Duration) {
+    let mut arena = Arena::new(Attrs::Basic);
+    arena.push(ScanEvent::Entry(dir("root", 0, 0))).unwrap();
+    for level in 1..=depth {
+        arena
+            .push(ScanEvent::Entry(dir("d", level - 1, level)))
+            .unwrap();
+    }
+    for i in 0..files {
+        let name = format!("f{i:06}");
+        let plain = entry(&name, depth, Kind::File);
+        arena.push(ScanEvent::Entry(file(i, plain))).unwrap();
+    }
+    let started = Instant::now();
+    let rollup = roll_up(&mut arena);
+    (arena, rollup, started.elapsed())
+}
+
+/// The depth and the files at the bottom of the chains below: a scan
+/// walking every directory above each file for each one takes 268 million
+/// steps, where its plain files take 69,632 entries' roll-up.
+const DEPTH: u32 = 4096;
+const FILES: u32 = 65_536;
+
+/// P5-CORE-17: one inode linked 65,536 times at the bottom of a chain of
+/// 4,096 directories. Each link after the first leaves every directory's
+/// totals at once, as it did when charging walked from each link to the
+/// root: the roll-up takes about what plain files of the same shape take.
+#[test]
+fn p5_core_17_links_at_depth_roll_up_in_about_the_time_of_plain_files() {
+    let (_, _, plain) = rolled_at_depth(DEPTH, FILES, |_, file| file);
+    let (arena, rollup, linked) = rolled_at_depth(DEPTH, FILES, |_, file| Entry {
+        nlink: FILES,
+        ino: 99,
+        share: Share::Hardlink,
+        ..file
+    });
+    let charges = rollup.charges();
+    let groups: Vec<HardlinkGroup> = charges.hardlinks(&arena).collect();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].sites.len(), FILES as usize);
+    assert!(charges.charged(groups[0].sites[0]));
+    assert!(groups[0].sites[1..].iter().all(|&s| !charges.charged(s)));
+    // Every directory of the chain holds the inode's bytes once, beside
+    // its own 64 bytes and those of the directories below it.
+    for level in 0..=DEPTH {
+        let rec = arena.dir(DirId::new(level));
+        let below = u64::from(DEPTH - level + 1);
+        assert_eq!(
+            (rec.cum_apparent, rec.cum_allocated),
+            (64 * below + 1000, 4096),
+            "level {level}"
+        );
+        assert_eq!(charges.du_compatible(&arena, DirId::new(level)), 4096);
+        assert_eq!(rec.flags & DirRec::UPPER_BOUND, 0, "level {level}");
+    }
+    eprintln!("the links rolled up in {linked:?}, the plain files in {plain:?}");
+    assert!(
+        linked <= 4 * plain + Duration::from_secs(1),
+        "the links took {linked:?}, the plain files {plain:?}"
+    );
+}
+
+/// P5-CORE-17: 65,536 members of one clone group, each sharing every
+/// block, at the bottom of a chain of 4,096 directories: the first carries
+/// the blocks, and the roll-up takes about what plain files take.
+#[test]
+fn p5_core_17_clones_at_depth_roll_up_in_about_the_time_of_plain_files() {
+    let (_, _, plain) = rolled_at_depth(DEPTH, FILES, |_, file| file);
+    let (arena, rollup, cloned) = rolled_at_depth(DEPTH, FILES, |_, file| Entry {
+        share: Share::Clone(5),
+        flags: Flags::MAY_SHARE | Flags::SHARES_ALL,
+        ..file
+    });
+    let charges = rollup.charges();
+    let groups: Vec<CloneGroup> = charges.clones(&arena).collect();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].members.len(), FILES as usize);
+    assert!(charges.charged(groups[0].members[0]));
+    assert!(groups[0].members[1..].iter().all(|&m| !charges.charged(m)));
+    // The group's blocks count once in cum_allocated; `du` counts every
+    // member's, and the apparent sizes count every member.
+    for level in 0..=DEPTH {
+        let rec = arena.dir(DirId::new(level));
+        let below = u64::from(DEPTH - level + 1);
+        assert_eq!(
+            (rec.cum_apparent, rec.cum_allocated),
+            (64 * below + 1000 * u64::from(FILES), 4096),
+            "level {level}"
+        );
+        assert_eq!(
+            charges.du_compatible(&arena, DirId::new(level)),
+            4096 * u64::from(FILES),
+            "level {level}"
+        );
+        assert_eq!(rec.flags & DirRec::UPPER_BOUND, 0, "level {level}");
+    }
+    eprintln!("the clones rolled up in {cloned:?}, the plain files in {plain:?}");
+    assert!(
+        cloned <= 4 * plain + Duration::from_secs(1),
+        "the clones took {cloned:?}, the plain files {plain:?}"
+    );
+}
+
+/// P5-CORE-17: 65,536 files that may share blocks, half of them members
+/// of a clone group that no longer share all theirs, the other half naming
+/// no group, at the bottom of a chain of 4,096 directories: every directory
+/// is an upper bound, and the roll-up takes about what plain files take.
+#[test]
+fn p5_core_17_files_that_may_share_at_depth_roll_up_in_about_the_time_of_plain_files() {
+    let (_, _, plain) = rolled_at_depth(DEPTH, FILES, |_, file| file);
+    let (arena, rollup, shared) = rolled_at_depth(DEPTH, FILES, |i, file| Entry {
+        share: if i % 2 == 0 {
+            Share::Clone(5)
+        } else {
+            Share::MayShare
+        },
+        flags: Flags::MAY_SHARE,
+        ..file
+    });
+    let charges = rollup.charges();
+    let members = arena.cloned_len();
+    assert_eq!(members, FILES as usize / 2);
+    assert!(
+        charges
+            .clones(&arena)
+            .flat_map(|g| g.members)
+            .all(|m| charges.charged(m))
+    );
+    for level in 0..=DEPTH {
+        let rec = arena.dir(DirId::new(level));
+        let below = u64::from(DEPTH - level + 1);
+        assert_eq!(
+            (rec.cum_apparent, rec.cum_allocated),
+            (
+                64 * below + 1000 * u64::from(FILES),
+                4096 * u64::from(FILES)
+            ),
+            "level {level}"
+        );
+        assert_ne!(rec.flags & DirRec::UPPER_BOUND, 0, "level {level}");
+    }
+    eprintln!("the files that may share rolled up in {shared:?}, the plain files in {plain:?}");
+    assert!(
+        shared <= 4 * plain + Duration::from_secs(1),
+        "the files that may share took {shared:?}, the plain files {plain:?}"
+    );
+}
+
+/// P5-CORE-17: a stream cut short leaves a directory whose entry never
+/// arrived, and the entries in it outside the numbered tree. A later link
+/// of an inode there was counted in no total, and comes out of none; the
+/// walk from it to the root stopped at that directory with a panic.
+#[test]
+fn p5_core_17_a_link_in_a_directory_whose_entry_never_arrived_comes_out_of_no_total() {
+    let mut arena = Arena::new(Attrs::Basic);
+    // Directory 2's entry never arrived; directory 3's did.
+    for e in [
+        dir("root", 0, 0),
+        dir("a", 0, 1),
+        dir("c", 0, 3),
+        link("x", 1),
+        link("y", 2),
+    ] {
+        arena.push(ScanEvent::Entry(e)).unwrap();
+    }
+    assert!(!arena.has_dir(DirId::new(2)));
+    let rollup = roll_up(&mut arena);
+    let charges = rollup.charges();
+    let group = charges.hardlinks(&arena).next().unwrap();
+    let names: Vec<&[u8]> = group.sites.iter().map(|&s| arena.entry(s).name).collect();
+    assert_eq!(names, [b"x".as_slice(), b"y"]);
+    assert!(charges.charged(group.sites[0]) && !charges.charged(group.sites[1]));
+    let root = arena.dir(DirId::ROOT);
+    assert_eq!(
+        (root.cum_apparent, root.cum_allocated),
+        (3 * 64 + 1000, 4096)
+    );
+    let a = arena.dir(DirId::new(1));
+    assert_eq!((a.cum_apparent, a.cum_allocated), (64 + 1000, 4096));
 }
