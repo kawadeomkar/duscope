@@ -94,16 +94,19 @@ sandbox.
 Only with
 .BR \-\-allow\-delete :
 move entries under the roots to the Trash, never deleting them.
-Each item names a
+Each item names its
+.BR path ,
+the
 .B handle
-from
 .B duscope_explain
-and the bytes it should free; a figure off by more than 1% refuses it, and
-one refused item stops the call.
+gave for it, and the bytes it should free; a path that is not the handle's,
+byte for byte, refuses the whole call before anything is planned, a figure
+off by more than 1% refuses the item, and one refused item stops the call.
 A call is a dry run unless
 .B dry_run
 is false, and the tool asks the client to have a person confirm each call,
-which a client that honours it does.
+which a client that honours it does: over MCP, that prompt is the person who
+says yes.
 .SS Limits
 One call runs at a time, and the rest wait in order.
 .B duscope_scan

@@ -2617,3 +2617,36 @@ fn p5_core_15_a_plan_given_up_on_once_every_item_is_measured_stops_in_its_pass()
     );
     assert!(matches!(made, Err(CoreError::PlanStopped)), "{made:?}");
 }
+
+#[test]
+fn p5_mcp_03_trash_unavailable_under_a_tool_call_names_no_flag() {
+    // An MCP tool takes no --permanent: under a call, the hint leaves the
+    // entry to the person; from a shell it is the command line's, as ever.
+    let item = "/Volumes/CARD/DCIM";
+    let errors: [fn() -> TrashError; 2] = [
+        || TrashError::Unavailable("no Trash here".to_owned()),
+        || TrashError::ByPathOnly("not moved".to_owned()),
+    ];
+    for error in errors {
+        let shell = trash_error(item, error());
+        let tool = crate::live::checked(|| trash_error(item, error()));
+        assert_eq!(
+            (tool.code, &tool.message, tool.retryable, tool.fixable_by),
+            (
+                shell.code,
+                &shell.message,
+                shell.retryable,
+                shell.fixable_by
+            )
+        );
+        assert!(
+            shell.hint.as_deref().unwrap().contains("--permanent"),
+            "{shell:?}"
+        );
+        let hint = tool.hint.unwrap();
+        assert!(!hint.contains("--"), "{hint}");
+        assert!(!hint.contains("duscope clean"), "{hint}");
+        assert!(hint.contains("no Trash this tool can use"), "{hint}");
+        assert!(hint.contains("the person"), "{hint}");
+    }
+}

@@ -50,24 +50,26 @@ fn checked(arguments: &Value) -> Option<String> {
 
 #[test]
 fn p5_mcp_01_handle_and_expect_bytes_are_mandatory_on_every_item() {
-    let good = json!({"handle": "aA0-_", "expect_bytes": 10});
+    let good = json!({"path": "/x", "handle": "aA0-_", "expect_bytes": 10});
     assert_eq!(checked(&json!({"items": [good]})), None);
     assert_eq!(
         checked(&json!({"items": [good, good], "dry_run": false})),
         None
     );
     // No items, no handle, or no expectation: refused before anything runs.
+    // Each item names its path, so that its one defect is what refuses it.
     assert!(checked(&json!({})).unwrap().contains("items is required"));
     for items in [
         json!([]),
-        json!([{"expect_bytes": 1}]),
-        json!([{"handle": "x"}]),
-        json!([{"handle": "x", "expect_bytes": -1}]),
-        json!([{"handle": "x", "expect_bytes": 1.5}]),
-        json!([{"handle": "not base64!", "expect_bytes": 1}]),
-        json!([{"handle": "", "expect_bytes": 1}]),
-        // Neither a path nor a way to say anything but the Trash.
-        json!([{"handle": "x", "expect_bytes": 1, "permanent": true}]),
+        json!([{"path": "/x", "expect_bytes": 1}]),
+        json!([{"path": "/x", "handle": "x"}]),
+        json!([{"path": "/x", "handle": "x", "expect_bytes": -1}]),
+        json!([{"path": "/x", "handle": "x", "expect_bytes": 1.5}]),
+        json!([{"path": "/x", "handle": "not base64!", "expect_bytes": 1}]),
+        json!([{"path": "/x", "handle": "", "expect_bytes": 1}]),
+        // No way to say anything but the Trash.
+        json!([{"path": "/x", "handle": "x", "expect_bytes": 1, "permanent": true}]),
+        // A path is no handle.
         json!([{"path": "/x", "expect_bytes": 1}]),
         json!(["x"]),
     ] {
@@ -110,8 +112,8 @@ fn p5_mcp_01_each_item_becomes_a_handle_and_its_expected_bytes() {
         command_line("duscope_delete", arguments, &root, &index_dir)
     };
     let items = json!([
-        {"handle": one, "expect_bytes": 4096},
-        {"handle": two, "expect_bytes": 8192},
+        {"path": root.join("one.bin"), "handle": one, "expect_bytes": 4096},
+        {"path": root.join("two.bin"), "handle": two, "expect_bytes": 8192},
     ]);
     let from = |h: &str| format!("--from={h}");
     let expect = |n: u64| format!("--expect-item-bytes={n}");
@@ -142,7 +144,7 @@ fn p5_mcp_01_each_item_becomes_a_handle_and_its_expected_bytes() {
     // A handle is verified before the command line is made, so one that
     // reads like a flag is refused as the handle it is not.
     let refusal = invocation_refusal(
-        &json!({"items": [{"handle": "--permanent", "expect_bytes": 1}]}),
+        &json!({"items": [{"path": "/x", "handle": "--permanent", "expect_bytes": 1}]}),
         &root,
         &index_dir,
     );
@@ -173,7 +175,13 @@ fn p5_mcp_01_a_handle_must_verify_and_its_path_lie_under_the_roots() {
     std::fs::write(root.join("sub/in.bin"), b"x").unwrap();
     std::fs::write(base.join("out.bin"), b"x").unwrap();
     let index_dir = env.index_dir();
-    let call = |handle: &str| json!({"items": [{"handle": handle, "expect_bytes": 1}]});
+    let call = |handle: &str| {
+        // Each item names the path its handle names.
+        let key = Key::open(&index_dir).unwrap();
+        let path = Handle::verify(&key, handle, duscope_core::query::clock::now())
+            .map_or_else(|_| "/".to_owned(), |p| String::from_utf8(p.path).unwrap());
+        json!({"items": [{"path": path, "handle": handle, "expect_bytes": 1}]})
+    };
     let refused = |handle: &str| invocation_refusal(&call(handle), &root, &index_dir);
 
     // A path outside the roots, from a handle this server's key signed.
@@ -361,4 +369,352 @@ fn p5_mcp_01_an_item_without_its_bytes_is_refused_never_taken_as_0() {
         assert_eq!(refusal.code, "usage", "{item}: {refusal}");
         assert!(refusal.message.contains("expect_bytes"), "{refusal}");
     }
+}
+
+// P5-MCP-03: each item names its path, the handle's own, which the dry
+// run's text names back, and which sends the agent to the person.
+
+/// The item of `path` as `duscope_explain` gives it: the path as printed and
+/// its handle, signed with the key in `index_dir`.
+fn named_item(index_dir: &Path, path: &Path) -> Value {
+    json!({
+        "path": path.to_str().unwrap(),
+        "handle": handle_of(index_dir, path),
+        "expect_bytes": 4096,
+    })
+}
+
+#[test]
+fn p5_mcp_03_every_item_names_its_path_of_at_most_4096_characters() {
+    let item = |path: Value| json!({"path": path, "handle": "aA0-_", "expect_bytes": 10});
+    assert_eq!(checked(&json!({"items": [item(json!("/x"))]})), None);
+    // maxLength counts characters: 4,096 of two bytes each pass it, and the
+    // check against the handle's path, byte for byte, is the bound.
+    let wide = format!("/{}", "é".repeat(4_095));
+    assert_eq!(checked(&json!({"items": [item(json!(wide))]})), None);
+    for items in [
+        json!([{"handle": "aA0-_", "expect_bytes": 10}]),
+        json!([item(json!(""))]),
+        json!([item(json!(format!("/{}", "a".repeat(4_096))))]),
+        json!([item(json!(7))]),
+        json!([item(Value::Null)]),
+    ] {
+        assert!(
+            checked(&json!({ "items": items }))
+                .unwrap_or_else(|| panic!("{items}"))
+                .contains("the argument items must be"),
+            "{items}"
+        );
+    }
+}
+
+#[test]
+fn p5_mcp_03_an_item_whose_path_is_not_its_handles_is_refused_by_its_place() {
+    let env = TestEnv::new();
+    let root = env.work_dir().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("dir")).unwrap();
+    std::fs::write(root.join("one.bin"), b"1").unwrap();
+    std::fs::write(root.join("dir/two.bin"), b"2").unwrap();
+    let index_dir = env.index_dir();
+    let one = named_item(&index_dir, &root.join("one.bin"));
+    let dir = named_item(&index_dir, &root.join("dir"));
+    // Each item's own path, byte for byte: the command line it always was.
+    let line = command_line(
+        "duscope_delete",
+        &json!({"items": [one, dir]}),
+        &root,
+        &index_dir,
+    );
+    assert_eq!(line.len(), 6, "{line:?}");
+    assert_eq!(line.last().unwrap(), "--dry-run");
+    let spelled = |text: &str| format!("{}/{text}", root.display());
+    let name = root.file_name().unwrap().to_str().unwrap();
+    for sent in [
+        // Another entry, in the roots and the scan.
+        spelled("dir/two.bin"),
+        spelled("one.bin"),
+        // The same entry, spelled otherwise.
+        spelled("DIR"),
+        spelled("dir/"),
+        spelled("dir/."),
+        format!("{}/../{name}/dir", root.display()),
+        "dir".to_owned(),
+    ] {
+        let mut wrong = dir.clone();
+        wrong["path"] = json!(sent);
+        for dry_run in [true, false] {
+            let refusal = invocation_refusal(
+                &json!({"items": [one, wrong], "dry_run": dry_run}),
+                &root,
+                &index_dir,
+            );
+            assert_eq!(refusal.code, "usage", "{sent}: {refusal}");
+            assert!(
+                refusal.message.starts_with(&format!(
+                    "items[1].path {sent:?} is not the path its handle"
+                )),
+                "{refusal}"
+            );
+            assert!(refusal.hint.contains("duscope_explain"), "{refusal}");
+        }
+    }
+}
+
+#[test]
+fn p5_mcp_03_a_handle_to_a_path_that_is_not_utf8_is_left_to_a_terminal() {
+    use std::os::unix::ffi::OsStrExt;
+    let env = TestEnv::new();
+    let root = env.work_dir().canonicalize().unwrap();
+    let index_dir = env.index_dir();
+    // Named only, as macOS volumes hold no such name: the roots read the
+    // last component as written.
+    let path = root.join(std::ffi::OsStr::from_bytes(b"caf\xe9.bin"));
+    let sent = path.to_string_lossy().into_owned();
+    let item = json!({"path": sent, "handle": handle_of(&index_dir, &path), "expect_bytes": 1});
+    let refusal = invocation_refusal(&json!({ "items": [item] }), &root, &index_dir);
+    assert_eq!(refusal.code, "refused_path", "{refusal}");
+    assert!(
+        refusal
+            .message
+            .starts_with(&format!("items[0].path {sent:?} ")),
+        "{refusal}"
+    );
+    assert!(refusal.message.contains("not UTF-8"), "{refusal}");
+    assert!(
+        refusal.hint.contains("duscope clean") && refusal.hint.contains("duscope view"),
+        "{refusal}"
+    );
+}
+
+/// What a client receives for a `duscope_delete` call of `paths` whose verb
+/// wrote `envelope`, under `--max-chars` `max_chars`: the text block, and
+/// the whole result's length as a client counts it.
+fn delete_result(paths: &[String], envelope: &Value, max_chars: usize) -> (String, usize) {
+    let env = TestEnv::new();
+    let mut registry = Registry::new(max_chars, true);
+    for tool in shipped() {
+        registry.register(tool).unwrap();
+    }
+    let roots = Roots::new([env.work_dir()]).unwrap();
+    let index_dir = env.index_dir();
+    let context = Context {
+        roots: &roots,
+        index_dir: &index_dir,
+    };
+    let items: Vec<Value> = paths
+        .iter()
+        .map(|path| json!({"path": path, "handle": "aA0-_", "expect_bytes": 4096}))
+        .collect();
+    let params = json!({"name": "duscope_delete", "arguments": {"items": items}});
+    let prepared = registry.prepare(params.as_object(), &context).unwrap();
+    let result = prepared
+        .result(Outcome {
+            json: envelope.to_string(),
+            ok: true,
+        })
+        .unwrap();
+    let value = serde_json::to_value(&result).unwrap();
+    let text = value["content"][0]["text"].as_str().unwrap().to_owned();
+    let length = serde_json::to_string(&value)
+        .unwrap()
+        .encode_utf16()
+        .count();
+    (text, length)
+}
+
+/// A dry run's envelope, as `clean --dry-run --json` writes it, for `paths`
+/// of 4 KiB each.
+fn dry_run_envelope(paths: &[String]) -> Value {
+    let items: Vec<Value> = paths
+        .iter()
+        .map(|path| {
+            json!({"path": path, "kind": "file", "allocated_bytes": 4096, "frees_bytes": 4096,
+                   "action": "trash", "reason": null, "outcome": null, "error": null})
+        })
+        .collect();
+    let total = 4096 * paths.len();
+    json!({
+        "ok": true,
+        "query": {"command": "clean", "paths": paths, "handle_count": paths.len(), "yes": false},
+        "result": {
+            "plan": {"items": items, "total_allocated_bytes": total,
+                     "total_frees_bytes": total, "method": "trash",
+                     "confirmation_required": true},
+            "trashed_count": 0, "trashed_bytes": 0,
+        },
+        "warnings": [],
+        "next": [],
+    })
+}
+
+/// The stub a dry run's verb wrote in its envelope's place, past the budget.
+fn spilled_envelope(rows: usize) -> Value {
+    json!({
+        "ok": true,
+        "spilled": {"path": "/index/out/3f9a0c1d2e4b-mcp-clean-20260101T000000Z.json",
+                    "rows": rows, "bytes": 812_345},
+        "preview": [],
+        "preview_truncated": true,
+        "warnings": [],
+    })
+}
+
+/// The words that send the agent to the person, the briefing's for `clean`.
+const TO_THE_PERSON: &str = "Show the plan to the person. Only on their explicit yes";
+
+#[test]
+fn p5_mcp_03_a_dry_runs_text_names_its_paths_and_sends_the_agent_to_the_person() {
+    let paths: Vec<String> = ["/r/a.bin", "/r/node_modules", "/r/thesis \"final\"\n.tex"]
+        .iter()
+        .map(|p| (*p).to_owned())
+        .collect();
+    for envelope in [dry_run_envelope(&paths), spilled_envelope(3)] {
+        let (text, length) = delete_result(&paths, &envelope, 24_000);
+        assert!(
+            text.starts_with("Dry run: 3 items would move to the Trash"),
+            "{text}"
+        );
+        // Each whole and in order, a quote and a line break escaped.
+        let named = [
+            r#""/r/a.bin""#,
+            r#""/r/node_modules""#,
+            r#""/r/thesis \"final\"\n.tex""#,
+        ];
+        let at: Vec<usize> = named
+            .iter()
+            .map(|name| text.find(name).unwrap_or_else(|| panic!("{name}: {text}")))
+            .collect();
+        assert!(at.is_sorted(), "{text}");
+        assert!(!text.contains("more"), "{text}");
+        assert!(text.contains(TO_THE_PERSON), "{text}");
+        assert!(text.contains("dry_run set to false"), "{text}");
+        assert!(text.contains("nothing moved"), "{text}");
+        assert!(length <= 24_000, "{length}");
+    }
+    // The plan's bytes where the envelope has them, the file where it is not.
+    let (text, _) = delete_result(&paths, &dry_run_envelope(&paths), 24_000);
+    assert!(text.contains("12288 bytes on disk"), "{text}");
+    let (text, _) = delete_result(&paths, &spilled_envelope(3), 24_000);
+    assert!(
+        text.contains("/index/out/3f9a0c1d2e4b-mcp-clean-20260101T000000Z.json"),
+        "{text}"
+    );
+    // One item, by its path.
+    let one = vec!["/r/a.bin".to_owned()];
+    let (text, _) = delete_result(&one, &dry_run_envelope(&one), 24_000);
+    assert!(
+        text.starts_with("Dry run: 1 item would move to the Trash"),
+        "{text}"
+    );
+    assert!(text.contains(r#""/r/a.bin""#), "{text}");
+}
+
+#[test]
+fn p5_mcp_03_a_dry_run_of_1000_items_names_the_first_within_the_limit() {
+    let paths: Vec<String> = (0..1_000)
+        .map(|n| format!("/Users/someone/projects/app-{n:04}/node_modules"))
+        .collect();
+    for envelope in [dry_run_envelope(&paths), spilled_envelope(1_000)] {
+        let (text, length) = delete_result(&paths, &envelope, 24_000);
+        assert!(
+            fit::written(&text, Count::Utf16) <= TEXT_CHARS,
+            "{}: {text}",
+            fit::written(&text, Count::Utf16)
+        );
+        assert!(!text.ends_with('…'), "{text}");
+        assert!(text.contains(TO_THE_PERSON), "{text}");
+        // The first, whole and in order, at most ten, then how many more.
+        let shown = paths
+            .iter()
+            .take_while(|path| text.contains(&format!("{path:?}")))
+            .count();
+        assert!((1..=10).contains(&shown), "{shown}: {text}");
+        assert!(
+            !text.contains(&format!("{:?}", paths[shown])),
+            "{shown}: {text}"
+        );
+        assert!(
+            text.contains(&format!(" and {} more", 1_000 - shown)),
+            "{text}"
+        );
+        if envelope.get("spilled").is_some() {
+            assert!(length <= 24_000, "{length}");
+        }
+    }
+    // Paths too long to name in the text are left to the plan, and the
+    // person is still asked.
+    let long: Vec<String> = (0..1_000)
+        .map(|n| format!("/{}/{n}", "d".repeat(4_000)))
+        .collect();
+    let (text, length) = delete_result(&long, &spilled_envelope(1_000), 24_000);
+    assert!(fit::written(&text, Count::Utf16) <= TEXT_CHARS, "{text}");
+    assert!(!text.contains("ddd"), "{text}");
+    assert!(text.contains("too long to name here"), "{text}");
+    assert!(text.contains(TO_THE_PERSON), "{text}");
+    assert!(length <= 24_000, "{length}");
+}
+
+#[test]
+fn p5_mcp_03_the_description_sends_the_agent_to_the_person() {
+    let tool = shipped()
+        .into_iter()
+        .find(|t| t.name() == "duscope_delete")
+        .unwrap();
+    let description = tool.description();
+    assert!(description.contains(TO_THE_PERSON), "{description}");
+    assert!(description.contains("path"), "{description}");
+    assert!(!description.contains("--"), "{description}");
+}
+
+#[test]
+fn p5_mcp_03_a_refusals_reason_and_hint_fit_its_text_whatever_the_path() {
+    use std::os::unix::ffi::OsStrExt;
+    // A path whose quoted form would pass the text block's 600 characters,
+    // or whose escapes take it there, is shown by its start and its end:
+    // the reason and the hint are never cut from what the agent reads.
+    let env = TestEnv::new();
+    let root = env.work_dir().canonicalize().unwrap();
+    std::fs::write(root.join("one.bin"), b"1").unwrap();
+    let index_dir = env.index_dir();
+    let named = handle_of(&index_dir, &root.join("one.bin"));
+    let not_utf8 = handle_of(
+        &index_dir,
+        &root.join(std::ffi::OsStr::from_bytes(b"caf\xe9.bin")),
+    );
+    let fillers = ["a".repeat(4_000), "\u{1}".repeat(1_000), "😀".repeat(1_900)];
+    for filler in &fillers {
+        let sent = format!("{}/{filler}/end.bin", root.display());
+        let quoted = format!("{sent:?}");
+        let start: String = quoted.chars().take(12).collect();
+        for (handle, reason, hint) in [
+            (&named, "is not the path its handle names", "byte for byte"),
+            (&not_utf8, "is not UTF-8", "duscope view"),
+        ] {
+            let item = json!({"path": sent, "handle": handle, "expect_bytes": 1});
+            let refusal = invocation_refusal(&json!({ "items": [item] }), &root, &index_dir);
+            let text = error_text(&json!({
+                "error": {"message": refusal.message, "hint": refusal.hint}
+            }));
+            assert!(fit::written(&text, Count::Utf16) <= TEXT_CHARS, "{text}");
+            assert_eq!(shortened(text.clone(), TEXT_CHARS), text);
+            assert!(
+                text.starts_with(&format!("items[0].path {start}")),
+                "{text}"
+            );
+            assert!(text.contains("end.bin\" "), "{text}");
+            assert!(text.contains(reason), "{text}");
+            assert!(refusal.hint.contains(hint), "{refusal}");
+            assert!(text.ends_with(&refusal.hint), "{text}");
+        }
+    }
+    // A path that fits is quoted whole, as sent.
+    let sent = format!("{}/two.bin", root.display());
+    let item = json!({"path": sent, "handle": named, "expect_bytes": 1});
+    let refusal = invocation_refusal(&json!({ "items": [item] }), &root, &index_dir);
+    assert!(
+        refusal
+            .message
+            .starts_with(&format!("items[0].path {sent:?} is not")),
+        "{refusal}"
+    );
 }

@@ -132,7 +132,8 @@ The server lists them in this order; a test holds this list to its `tools/list`.
 - `duscope_top`: The largest directories, or files, under a path in a saved scan, largest first; narrowed by depth, size, modification time and glob, and paged with cursor.
 
 A result is its verb's `--json` envelope byte for byte, so its hints (a warning's or the
-error's `hint`, and `next`) name the command a person would type. A tool takes each flag it
+error's `hint`, and `next`) name the command a person would type; the errors `duscope_delete`
+meets most are the exception, below. A tool takes each flag it
 exposes as the parameter of the same name in snake case, `--min-size` as `min_size`;
 [`schemas/mcp/MAPPING.md`](../schemas/mcp/MAPPING.md) lists each tool's, and the flags it leaves
 out with the reason. The `--strict` that a `partial_read` warning's hint offers is `strict` in
@@ -140,8 +141,8 @@ out with the reason. The `--strict` that a `partial_read` warning's hint offers 
 
 `duscope mcp` is read-only unless started with `--allow-delete`, which adds one tool,
 `duscope_delete`. It moves entries under `--roots` to the Trash, never deletes them permanently,
-and cannot move a root itself. Each item names a `handle` from `duscope_explain` and
-`expect_bytes`, the bytes the entry should free: its `frees_bytes` from a dry-run plan, or
+and cannot move a root itself. Each item names its `path`, the `handle` `duscope_explain` gave for
+it, and `expect_bytes`, the bytes the entry should free: its `frees_bytes` from a dry-run plan, or
 `freeable_now_bytes`; a figure off by more than 1% refuses the item, and so does a directory no
 saved scan measured whole (made since it, or holding a directory it did not enter) or that could
 not be read whole, whatever its figure. An entry that changed since the saved scan fails the call
@@ -150,19 +151,58 @@ is a dry run unless `dry_run` is `false`, and one refused item stops the whole c
 `_meta["anthropic/requiresUserInteraction"]: true`; a client that honours it asks before every
 call.
 
+A handle is opaque: the `path` beside it is what the person approving the call reads, so it must
+be the path the handle names, byte for byte, as `duscope_explain` printed it (`query.path`). An
+item whose `path` is another entry's, or the same entry's in another spelling (another case, a
+trailing slash, a `..`), refuses the whole call with `usage` before anything is planned; the
+message names the item by its place (`items[1].path`) and the path as sent. A handle whose path is
+not UTF-8, which no argument can spell, is refused with `refused_path`: such an entry is removed
+with `duscope clean` in a terminal, or in `duscope view`. The dry run's text names the items' paths,
+as many of the first ten as fit in its 600 characters, and how many more, and the tool's
+description and that text say what the agent briefing says for `clean`: show the plan to the
+person, and only on their explicit yes call again with `dry_run` set to `false`.
+
+Over MCP, the person who says yes is the client's approval prompt: duscope deletes nothing on its
+own, and asks the client to have a person confirm each call, but cannot tell whether one did. A
+client that does not ask, or that approves the tool by itself (an allow list, a mode that approves
+every tool), removes that check, and the call moves what its items name. Whether a given client
+asks has not been observed in a test environment; the Claude Code smoke test has a leg that
+allows the tool and records what the client does.
+
 A refused item stops the call before anything moves, and the tool takes no `skip_refused` to move
-the others. The `refused_path` error's hint still offers `--skip-refused`: it is `duscope clean`'s
-flag on the command line, which no parameter of the tool sets, and not a command to run in a shell
-in the tool's place. To move the other items, call the tool again without the refused ones; the
-plan gives each its `reason`.
+the others. Under a tool call the `refused_path` error's message names the refused items by their
+place in `items`, with each one's reason (`items[99] (symlink)`, the first ten and how many more),
+since a result past `--max-chars` leaves out the plan's last items, and its hint says to call the
+tool again without them.
+
+Under a tool call, the hints of these errors name tool calls, not `duscope clean`'s flags:
+`refused_path`'s, as above; `trash_unavailable`'s, where an item's volume has no Trash the tool can
+use, says so and leaves the entry to the person, where the command line's names `--permanent`;
+`scan_not_found`'s, where no saved scan holds the first item, names `duscope_scan`, where the
+command line's names `--save` and `--scan`; and `path_changed`'s names `duscope_scan` and
+`duscope_explain`, where the command line's names `duscope rescan` and `--json`. Other hints a
+call can meet still name a command: the plan's warnings `changed_since_scan` and
+`index_untouched` name the command that measures the tree again (`duscope rescan`, or
+`duscope scan --save`); a handle whose saved scan has been removed since is `scan_not_found`
+with the command that lists the saved scans; and a few errors say to run `duscope clean` again
+once a directory is readable or a volume is unmounted. They send the agent to a shell, where the person's own approval of a shell
+command and the Trash still apply. None names `--permanent`, `--skip-refused` or `--yes`.
+
+A refused item's path is quoted with its escapes, and a path past 160 characters as quoted is
+shown by its start and its end, so that the reason and the hint always fit the text block's 600
+characters.
 
 ## Limits
 
 The server runs one call at a time; the rest wait in order. A client that sends requests faster
 than they finish meets these limits:
 
-- A message is at most 1 MiB; a longer line is refused (`-32600`) and skipped. Every tool's largest
-  request fits.
+- A message is at most 1 MiB; a longer line is refused (`-32600`) and skipped, unread. Every
+  tool's largest request fits while JSON writes its strings as they are: a `duscope_delete` of
+  100 items of ASCII paths up to the 4,096 bytes a path may take, with their handles, is about
+  973 KB. Paths whose characters JSON escapes (a quote or a backslash in two bytes, a control
+  character in six) can pass the bound; the request is then refused whole (`-32600`) before
+  anything is planned, and the client should split it into several calls.
 - At most 64 requests, holding 32 MiB between them once parsed, ids included, wait behind the
   running call. A request past either is not queued and never runs: it is answered at once with
   the JSON-RPC error `-31000` ("the server is busy"), whose `data` gives `max_queued_requests` and
