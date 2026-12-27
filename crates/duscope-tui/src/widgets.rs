@@ -780,6 +780,32 @@ mod tests {
     }
 
     #[test]
+    fn p5_cli_13_the_viewers_list_draws_a_cut_names_escapes_once() {
+        let mocha = Pack::named("mocha").unwrap();
+        let code = mocha.class(Class::Code);
+        let mut canvas = Canvas::new(43, 3, &mocha, Glyphs::Unicode);
+        let names = [
+            ("c0-\u{1b}[31mRED-long-name", "■ c0-\\x1b[31mRE…"),
+            ("bs-\\x1b-long-name", "■ bs-\\\\x1b-long…"),
+            ("zw-a\u{200b}b-long-name", "■ zw-a\\x200bb-l…"),
+        ];
+        for (y, (name, shown)) in (0u16..).zip(names) {
+            let list_row = ListRow {
+                current: None,
+                color: code,
+                name,
+                name_color: None,
+                size: "1.8G",
+                share: 0.517,
+            };
+            canvas.list_row(0, y, 43, &list_row, 14, 6);
+            let drawn = row(&canvas, y);
+            assert!(drawn.starts_with(shown), "{name:?}: {drawn}");
+            assert!(drawn.contains(" 1.8G "), "{name:?}: {drawn}");
+        }
+    }
+
+    #[test]
     fn p4_tui_02_without_utf_8_every_glyph_has_an_ascii_stand_in() {
         let mocha = Pack::named("mocha").unwrap();
         let mut canvas = Canvas::new(60, 2, &mocha, Glyphs::Ascii);

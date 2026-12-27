@@ -242,12 +242,12 @@ control characters as escapes. A path holding any character but ASCII
 letters, digits and
 .B /._\-+,:@%
 is shown in single quotes, a quote as
-.B \(aq\e\(aq\(aq
-and a backslash as
-.BR \(aq\e\e\(aq ,
+.BR \(aq\(dq\(aq\(dq\(aq ,
 and so is a path longer than the line: cut from the front, its end shown,
 inside the quotes with the mark of the cut, so that pasted into a shell
 it is one word and runs nothing its names hold.
+A backslash is shown doubled, as in names: pasted, a path holding one,
+or a control character, reads as the text shown, not as the path.
 .TP
 .B d
 Mark the selection for the Trash, or unmark it.

@@ -17,6 +17,7 @@ mod units;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::io::{IsTerminal, Write};
+use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -712,12 +713,9 @@ impl Output {
             ),
             Format::Json | Format::Ndjson => self.sink(|out| format::json(out, envelope)),
             Format::Plain => self.sink(|out| {
-                let end = if self.null { b'\0' } else { b'\n' };
                 for (name, value) in plain {
-                    out.write_all(name.as_bytes())?;
-                    out.write_all(b"\t")?;
-                    out.write_all(value)?;
-                    out.write_all(&[end])?;
+                    let fields = [Cow::Borrowed(name.as_bytes()), Cow::Borrowed(&value[..])];
+                    format::record(out, &fields, self.null)?;
                 }
                 Ok(())
             }),
@@ -1175,13 +1173,8 @@ impl Output {
         rows: impl Iterator<Item = T>,
         chosen: Option<&[&'static str]>,
     ) -> std::io::Result<()> {
-        let names = chosen.unwrap_or(T::FIELDS);
         if self.header {
-            format::record(
-                out,
-                &[Cow::Borrowed(names.join("\t").as_bytes())],
-                self.null,
-            )?;
+            format::heading(out, chosen.unwrap_or(T::FIELDS), self.null)?;
         }
         for row in rows {
             let record = match chosen {
@@ -1273,6 +1266,29 @@ impl Output {
         match &self.file {
             Some(path) => file::write(path, write),
             None => self.stdout(write),
+        }
+    }
+
+    /// Whether what this command writes reaches a terminal: stdout, or the
+    /// `-o` file where it is one (`/dev/tty`; `/dev/stdout` or `/dev/fd/1`
+    /// when stdout is one). A verb an MCP tool runs writes to the server,
+    /// never a terminal.
+    ///
+    /// The `-o` file is one where its name leads to a character device that,
+    /// opened to be written as [`file::write`] opens it (without waiting, and
+    /// never taken as the controlling terminal), is a terminal: `/dev/null`
+    /// is not. Nothing else is opened, so a FIFO's reader never sees a writer
+    /// come and go.
+    pub fn to_terminal(&self) -> bool {
+        if self.capture.is_some() {
+            return false;
+        }
+        match &self.file {
+            Some(path) => {
+                std::fs::metadata(path).is_ok_and(|m| m.file_type().is_char_device())
+                    && duscope_walk::open_to_write_no_wait(path).is_ok_and(|f| f.is_terminal())
+            }
+            None => std::io::stdout().is_terminal(),
         }
     }
 

@@ -1,6 +1,7 @@
 //! P3-MCP-03: the registry: names, schemas and what `tools/call` answers,
 //! with a runner that records what it is asked to run.
 
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use duscope_testkit::TestEnv;
@@ -350,7 +351,7 @@ fn p3_mcp_03_a_call_carries_the_verbs_envelope_byte_for_byte() {
     assert_eq!(
         text,
         format!(
-            r#"{{"content":[{{"type":"text","text":"rows: 7 end"}}],"structuredContent":{envelope},"isError":false}}"#
+            r#"{{"content":[{{"type":"text","text":"rows: 7\\x0aend"}}],"structuredContent":{envelope},"isError":false}}"#
         )
     );
     let ran = runner.ran.lock().unwrap();
@@ -580,4 +581,331 @@ fn p5_sec_08_a_cursor_does_not_hide_an_index_directory_that_is_not_trusted() {
     assert_eq!(paged(&env, "0123456789ab"), (Some("untrusted_index"), 0));
     // One refused unread says nothing of that directory.
     assert_eq!(paged(&env, "0123"), (Some("invalid_cursor"), 0));
+}
+
+#[test]
+fn p5_cli_13_the_text_block_shows_a_names_escapes_and_the_envelope_keeps_it() {
+    let setup = Setup::new();
+    let registry = registry_with(vec![fake("t")]);
+    // A message naming a file whose name holds a CSI, an OSC title, BEL, C1,
+    // DEL, a right-to-left override, a zero-width space, a line separator
+    // and a line break.
+    let envelope = r#"{"ok":false,"error":{"code":"io_error","message":"cannot read /t/a\u001b[31m\u001b]0;T\u0007\u009b\u007f\u202ecod.exe\u200b\u2028\nz","hint":"Check \\ \"it\""}}"#;
+    let runner = Recorder::new(envelope, false);
+    let result = setup
+        .call(
+            &registry,
+            &runner,
+            &json!({"name": "t", "arguments": {"path": setup.root()}}),
+        )
+        .unwrap();
+    assert!(result.is_error());
+    // The envelope, as the verb wrote it: data for the client.
+    assert_eq!(result.structured_content(), envelope);
+    let value = serde_json::to_value(&result).unwrap();
+    assert_eq!(
+        value["content"][0]["text"],
+        "cannot read /t/a\\x1b[31m\\x1b]0;T\\x07\\x9b\\x7f\\x202ecod.exe\\x200b\\x2028\\x0az. Check \\\\ \"it\""
+    );
+}
+
+#[test]
+fn p5_cli_13_the_text_block_escapes_what_the_command_line_escapes() {
+    // A backslash shows doubled, so a name cannot pass for an escape.
+    assert_eq!(printable("plain \\ name"), "plain \\\\ name");
+    assert_eq!(printable("a\\x1b"), "a\\\\x1b");
+    assert_eq!(
+        printable(
+            "\u{1b}\u{7f}\u{80}\u{9f}\u{61c}\u{200b}\u{200d}\u{200e}\u{2029}\u{202a}\u{2060}\u{2066}\u{feff}"
+        ),
+        "\\x1b\\x7f\\x80\\x9f\\x61c\\x200b\\x200d\\x200e\\x2029\\x202a\\x2060\\x2066\\xfeff"
+    );
+    // A line break and a carriage return are escapes, as on the command
+    // line: the text stays one line, and `a<LF>b` does not read as `a b`.
+    assert_eq!(one_line("a\r\n\u{202e}b\n"), "a\\x0d\\x0a\\x202eb\\x0a");
+    assert_eq!(one_line("a b"), "a b");
+}
+
+/// Every word of what sends the agent to the person after a dry run.
+const ASK_WHOLE: &str = "Show the plan to the person. Only on their explicit yes, call \
+                         duscope_delete again with the same items and dry_run set to false";
+
+/// A registry of the shipped tools, `duscope_delete` among them.
+fn shipped_registry() -> Registry {
+    let mut registry = Registry::new(24_000, true);
+    for tool in shipped() {
+        registry.register(tool).unwrap();
+    }
+    registry
+}
+
+/// The text block of a dry run of `paths` whose verb wrote `envelope`.
+fn dry_run_text_of(setup: &Setup, paths: &[String], envelope: &Value) -> String {
+    let registry = shipped_registry();
+    let index_dir = setup.env.index_dir();
+    let context = Context {
+        roots: &setup.roots,
+        index_dir: &index_dir,
+    };
+    let items: Vec<Value> = paths
+        .iter()
+        .map(|path| json!({"path": path, "handle": "aA0-_", "expect_bytes": 4096}))
+        .collect();
+    let params = json!({"name": "duscope_delete", "arguments": {"items": items}});
+    let prepared = registry.prepare(params.as_object(), &context).unwrap();
+    let result = prepared
+        .result(Outcome {
+            json: envelope.to_string(),
+            ok: true,
+        })
+        .unwrap();
+    serde_json::to_value(&result).unwrap()["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn p5_cli_13_a_dry_runs_sentences_stay_whole_whatever_its_names_escape_to() {
+    let setup = Setup::new();
+    let root = setup.root();
+    // Names whose quotes and backslashes the text block shows as two
+    // characters each, then JSON as four: the paths take what fits, the
+    // sentences around them never shorten.
+    let mut cases: Vec<Vec<String>> = Vec::new();
+    for n in (0..=300).step_by(3) {
+        cases.push(vec![format!("{root}/q{}", "\"".repeat(n))]);
+        cases.push(vec![format!("{root}/b{}", "\\".repeat(n))]);
+        cases.push(vec![
+            format!("{root}/a.bin"),
+            format!("{root}/m{}", "\"\\".repeat(n)),
+        ]);
+    }
+    cases.push(
+        (0..10)
+            .map(|n| format!("{root}/{n}{}", "\\\"".repeat(20)))
+            .collect(),
+    );
+    for paths in &cases {
+        let items: Vec<Value> = paths
+            .iter()
+            .map(|path| {
+                json!({"path": path, "kind": "file", "allocated_bytes": 4096,
+                               "frees_bytes": 4096, "action": "trash", "reason": null,
+                               "outcome": null, "error": null})
+            })
+            .collect();
+        let envelopes = [
+            json!({"ok": true, "result": {"plan": {"items": items, "total_allocated_bytes": 4096,
+                    "total_frees_bytes": 4096, "method": "trash", "confirmation_required": true},
+                    "trashed_count": 0, "trashed_bytes": 0}, "warnings": [], "next": []}),
+            json!({"ok": true, "spilled": {"path": "/index/out/3f9a0c1d2e4b-mcp-clean.json",
+                    "rows": paths.len(), "bytes": 812_345}, "preview": [],
+                    "preview_truncated": true, "warnings": []}),
+        ];
+        for envelope in &envelopes {
+            let text = dry_run_text_of(&setup, paths, envelope);
+            assert!(text.contains(ASK_WHOLE), "{paths:?}: {text}");
+            assert!(!text.ends_with('…'), "{paths:?}: {text}");
+            assert!(
+                fit::written(&text, Count::Utf16) <= TEXT_CHARS,
+                "{paths:?}: {text}"
+            );
+            // A path it names, it names whole, as people are shown it.
+            let named = paths
+                .iter()
+                .filter(|path| text.contains(printable(&format!("{path:?}")).as_ref()))
+                .count();
+            assert!(
+                named > 0 || text.contains("too long to name here"),
+                "{paths:?}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn p5_cli_13_a_refusals_reason_and_hint_stay_whole_whatever_its_path_escapes_to() {
+    use std::os::unix::ffi::OsStrExt;
+
+    use duscope_core::handle::{Handle, HandlePayload, Key};
+
+    let setup = Setup::new();
+    let root = PathBuf::from(setup.root());
+    let index_dir = setup.env.index_dir();
+    let handle_of = |path: &Path| {
+        let key = Key::open(&index_dir).unwrap();
+        let payload = HandlePayload {
+            path: path.as_os_str().as_bytes().to_vec(),
+            dev: 0,
+            ino: 0,
+            allocated: 4096,
+            scan_id: "3f9a0c1d2e4b".to_owned(),
+            expires_at: duscope_core::query::clock::now() + duscope_core::handle::LIFETIME_NS,
+        };
+        Handle::issue(&key, &payload)
+    };
+    std::fs::write(root.join("one.bin"), b"1").unwrap();
+    let named = handle_of(&root.join("one.bin"));
+    let not_utf8 = handle_of(&root.join(std::ffi::OsStr::from_bytes(b"caf\xe9.bin")));
+    let registry = shipped_registry();
+    let runner = Recorder::new("{}", true);
+    let sent = [
+        // 160 characters quoted, four times that as the block writes it.
+        "\\".repeat(79),
+        "\\".repeat(400),
+        "\"".repeat(400),
+        format!("{}/{}", root.display(), "\\\"".repeat(300)),
+        format!("{}/{}end.bin", root.display(), "\u{1}\\".repeat(200)),
+    ];
+    for sent in &sent {
+        for (handle, reason) in [
+            (&named, " is not the path its handle names"),
+            (
+                &not_utf8,
+                " cannot name its entry: the path its handle names is not UTF-8",
+            ),
+        ] {
+            let item = json!({"path": sent, "handle": handle, "expect_bytes": 1});
+            let result = setup
+                .call(
+                    &registry,
+                    &runner,
+                    &json!({"name": "duscope_delete", "arguments": {"items": [item]}}),
+                )
+                .unwrap();
+            assert!(result.is_error());
+            let refusal = runner.refused.lock().unwrap().pop().unwrap();
+            let value = serde_json::to_value(&result).unwrap();
+            let text = value["content"][0]["text"].as_str().unwrap();
+            assert!(fit::written(text, Count::Utf16) <= TEXT_CHARS, "{text}");
+            assert!(text.starts_with("items[0].path \""), "{text}");
+            assert!(text.contains(reason), "{text}");
+            assert!(text.ends_with(&refusal.hint), "{text}");
+            // The path takes at most 160 of the block's characters, as the
+            // block writes it.
+            let path = &text["items[0].path ".len()..text.find(reason).unwrap()];
+            assert!(fit::written(path, Count::Utf16) <= 160, "{path}");
+        }
+    }
+}
+
+/// A handle to `path`, signed with the key in `index_dir`, as a scan
+/// issues one.
+fn handle_to(index_dir: &Path, path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+
+    use duscope_core::handle::{Handle, HandlePayload, Key};
+
+    let key = Key::open(index_dir).unwrap();
+    let payload = HandlePayload {
+        path: path.as_os_str().as_bytes().to_vec(),
+        dev: 0,
+        ino: 0,
+        allocated: 4096,
+        scan_id: "3f9a0c1d2e4b".to_owned(),
+        expires_at: duscope_core::query::clock::now() + duscope_core::handle::LIFETIME_NS,
+    };
+    Handle::issue(&key, &payload)
+}
+
+/// The text block of a `duscope_delete` call of `items` (path and handle),
+/// which `runner` answers, and the result's error flag.
+fn delete_text(setup: &Setup, runner: &Recorder, items: &[(&str, &str)]) -> (String, bool) {
+    let items: Vec<Value> = items
+        .iter()
+        .map(|(path, handle)| json!({"path": path, "handle": handle, "expect_bytes": 4096}))
+        .collect();
+    let result = setup
+        .call(
+            &shipped_registry(),
+            runner,
+            &json!({"name": "duscope_delete", "arguments": {"items": items}}),
+        )
+        .unwrap();
+    let value = serde_json::to_value(&result).unwrap();
+    let text = value["content"][0]["text"].as_str().unwrap().to_owned();
+    (text, result.is_error())
+}
+
+#[test]
+fn p5_cli_13_a_handle_outside_the_roots_is_refused_with_its_hint_whatever_its_path() {
+    let setup = Setup::new();
+    let index_dir = setup.env.index_dir();
+    let runner = Recorder::new("{}", true);
+    let outside = "/duscope-not-a-root";
+    for path in [
+        format!("{outside}/{}", "a".repeat(1000)),
+        format!("{outside}/{}", "\u{1f600}".repeat(300)),
+        format!("{outside}/{}", "\\\"".repeat(300)),
+        format!("{outside}/{}", "\u{1b}".repeat(300)),
+    ] {
+        let handle = handle_to(&index_dir, Path::new(&path));
+        // The item names the handle's path, or another: the roots are
+        // checked first, and the refusal names the handle's.
+        for sent in [path.as_str(), "/duscope-not-a-root/other.bin"] {
+            let (text, is_error) = delete_text(&setup, &runner, &[(sent, &handle)]);
+            assert!(is_error, "{text}");
+            let refusal = runner.refused.lock().unwrap().pop().unwrap();
+            assert!(fit::written(&text, Count::Utf16) <= TEXT_CHARS, "{text}");
+            assert!(text.contains(" is outside the roots. "), "{text}");
+            assert!(text.ends_with(&refusal.hint), "{text}");
+            // The path, past the cap, is shown by its start and its end.
+            assert!(text.starts_with(&format!("\"{outside}/")), "{text}");
+            let shown = &text[..text.find(" is outside the roots").unwrap()];
+            assert!(fit::written(shown, Count::Utf16) <= 160, "{shown}");
+            assert!(shown.contains('…'), "{shown}");
+        }
+    }
+    // A path within the cap is named as before.
+    let path = format!("{outside}/short.bin");
+    let handle = handle_to(&index_dir, Path::new(&path));
+    let (text, _) = delete_text(&setup, &runner, &[(&path, &handle)]);
+    assert!(
+        text.starts_with(&format!("{path} is outside the roots. ")),
+        "{text}"
+    );
+}
+
+#[test]
+fn p5_cli_13_a_failure_naming_two_items_keeps_its_reason_and_hint_whatever_their_paths() {
+    let setup = Setup::new();
+    let index_dir = setup.env.index_dir();
+    let root = PathBuf::from(setup.root());
+    // An item inside another, each path past the cap: the failures that name
+    // two items' paths, as clean writes them.
+    let outer = root.join("a".repeat(200)).join("\u{1f600}".repeat(60));
+    let inner = outer.join("c".repeat(200));
+    std::fs::create_dir_all(&inner).unwrap();
+    let (outer, inner) = (outer.display().to_string(), inner.display().to_string());
+    let hint = "Rerun duscope clean naming each item once, and none inside another";
+    let items = [
+        (inner.as_str(), handle_to(&index_dir, Path::new(&inner))),
+        (outer.as_str(), handle_to(&index_dir, Path::new(&outer))),
+    ];
+    let items: Vec<(&str, &str)> = items.iter().map(|(p, h)| (*p, h.as_str())).collect();
+    for (message, reason) in [
+        (
+            format!("{inner} lies inside {outer}, which the plan moves already"),
+            ", which the plan moves already. ",
+        ),
+        (
+            format!("{outer} and {inner} are one directory"),
+            " are one directory. ",
+        ),
+        (format!("{inner} is named twice"), " is named twice. "),
+    ] {
+        let envelope = json!({"ok": false, "error": {"code": "usage", "message": message,
+                              "hint": hint, "fixable_by": "agent"}, "warnings": []});
+        let runner = Recorder::new(Box::leak(envelope.to_string().into_boxed_str()), false);
+        let (text, is_error) = delete_text(&setup, &runner, &items);
+        assert!(is_error, "{text}");
+        assert!(fit::written(&text, Count::Utf16) <= TEXT_CHARS, "{text}");
+        assert!(text.contains(reason), "{text}");
+        assert!(text.ends_with(hint), "{text}");
+        // Each path by its start and its end, the outer never taken for the
+        // start of the inner.
+        assert!(text.starts_with('"'), "{text}");
+        assert!(!text.contains(&outer), "{text}");
+    }
 }

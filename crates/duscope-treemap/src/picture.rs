@@ -544,7 +544,7 @@ impl Walk<'_, '_, '_> {
         let room = usize::try_from(width / cell_w)
             .unwrap_or(0)
             .saturating_sub(3);
-        let mut lines = vec![truncate(&shown(name), room, Glyphs::Unicode)];
+        let mut lines = vec![shown(&truncate(name, room, Glyphs::Unicode))];
         if let Some(size) = size
             && width >= 8 * cell_w
             && height >= 2 * cell_h
@@ -602,7 +602,7 @@ fn under(canvas: &mut dyn Canvas, opts: &PictureOpts<'_>, metrics: Metrics) -> i
     canvas.text(
         cell_w,
         baseline + cell_h,
-        &truncate(&shown(&opts.summary), room, Glyphs::Unicode),
+        &shown(&truncate(&opts.summary, room, Glyphs::Unicode)),
         text,
     )
 }
@@ -678,8 +678,10 @@ fn from_hsb(hue: f64, saturation: f64, brightness: f64) -> Rgb {
     (byte(red), byte(green), byte(blue))
 }
 
-/// `text` as the static map shows it: control characters, separators and
-/// bidirectional controls as escapes (`\x1b`).
+/// `text` as the picture shows it: control characters, separators,
+/// bidirectional controls and zero-width characters as escapes (`\x1b`,
+/// `\x200b`), and a backslash as `\\`, as the command line shows them to
+/// people.
 pub(crate) fn shown(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for glyph in glyphs(text, false) {
@@ -714,6 +716,143 @@ mod tests {
     #[test]
     fn p2_map_01_names_show_control_characters_as_escapes() {
         assert_eq!(shown("a\u{1b}b"), "a\\x1bb");
+    }
+
+    #[test]
+    fn p5_cli_13_names_show_bidi_zero_width_and_separators_as_escapes() {
+        assert_eq!(
+            shown("a\u{9b}\u{7f}\u{202e}b\u{200b}c\u{200d}\u{2060}\u{feff}\u{2028}\u{2066}d"),
+            "a\\x9b\\x7f\\x202eb\\x200bc\\x200d\\x2060\\xfeff\\x2028\\x2066d"
+        );
+        // A zero-width character first, which a mark would have nothing to
+        // ride on.
+        assert_eq!(shown("\u{200b}x"), "\\x200bx");
+        // A combining accent still rides on its letter.
+        assert_eq!(shown("e\u{301}"), "e\u{301}");
+        // A backslash shows doubled, so a name cannot pass for an escape.
+        assert_eq!(shown("a\\x1b\u{1b}"), "a\\\\x1b\\x1b");
+    }
+
+    /// The text of each `<text>` of the SVG of files named `files` (as JSON
+    /// writes a name, each of `size` bytes) under `/t`, the picture
+    /// 1200×600, with `summary` under the map.
+    fn svg_texts(files: &[(&str, u32)], summary: &str) -> Vec<String> {
+        use std::fmt::Write as _;
+        use std::path::PathBuf;
+
+        use duscope_core::interchange::import::{ImportFormat, import};
+        use duscope_core::query::{ArenaView, SizeKind};
+        use duscope_core::rollup::roll_up;
+        use duscope_core::rules::{Class, Classes};
+
+        use super::PictureOpts;
+        use crate::Algorithm;
+        use crate::packs::Pack;
+        use crate::paint::{ColorBy, Glyphs, PaintOpts};
+        use crate::svg::write_svg;
+
+        let mut json = String::from(
+            r#"[1,2,{"progname":"ncdu","timestamp":2114380800},[{"name":"/t","asize":0,"dsize":0}"#,
+        );
+        for (name, size) in files {
+            let _ = write!(
+                json,
+                r#",{{"name":"{name}","asize":{size},"dsize":{size}}}"#
+            );
+        }
+        json.push_str("]]");
+        let mut arena = import(json.as_bytes(), Some(ImportFormat::Ncdu))
+            .unwrap()
+            .arena;
+        let rollup = roll_up(&mut arena);
+        let view = ArenaView::new(&arena, &rollup, PathBuf::from("/t"));
+        let (pack, classes) = (Pack::mocha(), Classes::vendored());
+        let opts = PictureOpts {
+            paint: PaintOpts {
+                pack: &pack,
+                color_by: ColorBy::Type,
+                glyphs: Glyphs::Unicode,
+                depth: None,
+                min_tile: 1,
+                pool_files: false,
+                size: SizeKind::Apparent,
+                now: 0,
+                classes: &classes,
+            },
+            algorithm: Algorithm::Squarify,
+            width: 1200,
+            height: 600,
+            title: "/t".to_owned(),
+            legend: vec![(Class::Other, 100.0)],
+            summary: summary.to_owned(),
+        };
+        let mut svg = Vec::new();
+        write_svg(&view, &opts, &mut svg).unwrap();
+        let svg = String::from_utf8(svg).unwrap();
+        svg.split("<text ")
+            .skip(1)
+            .map(|part| {
+                let text = &part[part.find('>').unwrap() + 1..];
+                text[..text.find("</text>").unwrap()].to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn p5_cli_13_a_cut_label_and_the_summary_show_their_escapes_once() {
+        // Three files whose long names hold ESC, the text `\x1b` and a
+        // zero-width space near their start, as JSON writes them.
+        let tail = "x".repeat(100);
+        let names = [
+            format!(r"c0-\u001b[31mRED-{tail}"),
+            format!(r"bs-\\x1b-{tail}"),
+            format!(r"zw-a\u200bb-{tail}"),
+        ];
+        let files = [
+            (names[0].as_str(), 4_000_000),
+            (names[1].as_str(), 3_500_000),
+            (names[2].as_str(), 3_000_000),
+        ];
+        let summary = format!("sum-\u{1b}-\\x1b-\u{200b}-{}", "y".repeat(400));
+        let texts = svg_texts(&files, &summary).join("\n");
+        for once in [
+            r"c0-\x1b[31mRED-x",
+            r"bs-\\x1b-x",
+            r"zw-a\x200bb-x",
+            r"sum-\x1b-\\x1b-\x200b-y",
+        ] {
+            assert!(texts.contains(once), "no {once:?} in:\n{texts}");
+        }
+        for twice in [r"\\x1b[", r"\\\\x1b", r"\\x200b"] {
+            assert!(!texts.contains(twice), "{twice:?} in:\n{texts}");
+        }
+        // Each cut after its own characters, then an ellipsis.
+        assert!(texts.contains("x…\n"), "{texts}");
+        assert!(texts.ends_with("y…"), "{texts}");
+    }
+
+    #[test]
+    fn p5_cli_13_a_label_and_the_summary_are_cut_by_the_columns_their_escapes_take() {
+        // Two files of one size, so their tiles are as wide: one named with
+        // letters, which shows the label's room, and one with zero-width
+        // spaces, each drawn as the six columns of `\x200b`. The second
+        // shows as many whole escapes as fit in that room, never part of one.
+        let letters = "y".repeat(150);
+        let hidden = r"\u200b".repeat(150);
+        let texts = svg_texts(
+            &[(letters.as_str(), 1_000_000), (hidden.as_str(), 1_000_000)],
+            "",
+        );
+        let room = texts.iter().find(|t| t.starts_with('y')).unwrap();
+        let shown = texts.iter().find(|t| t.starts_with('\\')).unwrap();
+        let fit = room.chars().count() - 1;
+        assert_eq!(*shown, format!("{}…", r"\x200b".repeat(fit / 6)), "{room}");
+        // The summary under the map, the same way.
+        let room = svg_texts(&[(letters.as_str(), 1)], &"y".repeat(400));
+        let shown = svg_texts(&[(letters.as_str(), 1)], &"\u{200b}".repeat(400));
+        let (room, shown) = (room.last().unwrap(), shown.last().unwrap());
+        let fit = room.chars().count() - 1;
+        assert_eq!(*shown, format!("{}…", r"\x200b".repeat(fit / 6)), "{room}");
     }
 }
 

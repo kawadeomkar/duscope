@@ -52,7 +52,7 @@ use duscope_core::rules::{Class, Classes};
 
 use crate::cells::{Cell, CellBuffer, Color, lay_out};
 use crate::packs::Pack;
-use crate::width::{columns, glyphs};
+use crate::width::columns;
 use crate::{Algorithm, Rect, layout};
 
 /// What colours the tiles.
@@ -1106,13 +1106,14 @@ pub fn compact(bytes: u64) -> String {
     format!("{whole}{}", UNITS[unit])
 }
 
-/// `text` cut to `room` columns, the last one `…` (`~` in ASCII) when
-/// cut.
+/// `text` cut to `room` columns as it is drawn, the last one `…` (`~` in
+/// ASCII) when cut. What it returns is still the text's own characters, cut
+/// between two of them, never inside the escape one is drawn as: whatever
+/// draws it shows each escape once.
 #[must_use]
 pub fn truncate(text: &str, room: usize, style: Glyphs) -> String {
     let ascii = style == Glyphs::Ascii;
-    let glyphs = glyphs(text, ascii);
-    if glyphs.iter().map(|g| g.columns()).sum::<usize>() <= room {
+    if columns(text, ascii) <= room {
         return text.to_owned();
     }
     if room == 0 {
@@ -1120,13 +1121,14 @@ pub fn truncate(text: &str, room: usize, style: Glyphs) -> String {
     }
     let mut cut = String::new();
     let mut used = 0;
-    for glyph in glyphs {
-        if used + glyph.columns() > room - 1 {
+    for c in text.chars() {
+        // A combining mark takes none: it rides on the character before.
+        let width = columns(c.encode_utf8(&mut [0; 4]), ascii);
+        if used + width > room - 1 {
             break;
         }
-        used += glyph.columns();
-        cut.push(glyph.ch);
-        cut.extend(glyph.marks.iter().filter(|&&m| m != '\0'));
+        used += width;
+        cut.push(c);
     }
     cut.push(if ascii { '~' } else { '…' });
     cut
@@ -1278,6 +1280,7 @@ mod tests {
     use super::{Glyphs, compact, luminance, readable, truncate};
     use crate::cells::Color;
     use crate::packs::Pack;
+    use crate::width::{columns, glyphs};
 
     #[test]
     fn p1_map_02_labels_read_on_every_fill() {
@@ -1324,6 +1327,34 @@ mod tests {
         assert_eq!(
             truncate("e\u{301}e\u{301}e\u{301}", 3, Glyphs::Unicode),
             "e\u{301}e\u{301}e\u{301}"
+        );
+    }
+
+    #[test]
+    fn p5_cli_13_a_cut_name_is_its_own_characters_so_its_escapes_are_drawn_once() {
+        let drawn = |text: &str, ascii: bool| -> String {
+            glyphs(text, ascii).iter().map(|g| g.ch).collect()
+        };
+        // Cut by the columns each takes as drawn, an escape counted whole.
+        for (name, room, cut, shown) in [
+            ("c0-\u{1b}[31mRED-tail", 10, "c0-\u{1b}[3…", "c0-\\x1b[3…"),
+            ("bs-\\x1b-tail", 9, "bs-\\x1b…", "bs-\\\\x1b…"),
+            ("zw-a\u{200b}b-tail", 12, "zw-a\u{200b}b…", "zw-a\\x200bb…"),
+            // Never inside an escape: one that does not fit whole goes.
+            ("ab\u{200b}cdef", 5, "ab…", "ab…"),
+            ("ab\u{1b}cdef", 5, "ab…", "ab…"),
+            ("ab\\cdef", 3, "ab…", "ab…"),
+        ] {
+            let got = truncate(name, room, Glyphs::Unicode);
+            assert_eq!(got, cut, "{name:?}");
+            assert_eq!(drawn(&got, false), shown, "{name:?}");
+            assert!(columns(&got, false) <= room, "{name:?}");
+        }
+        // Under ASCII glyphs too, where the draw shows `?` for the rest.
+        assert_eq!(truncate("写真フォルダ", 5, Glyphs::Ascii), "写真フォ~");
+        assert_eq!(
+            drawn(&truncate("写真フォルダ", 5, Glyphs::Ascii), true),
+            "????~"
         );
     }
 }

@@ -116,7 +116,9 @@ fn p5_sec_05_quotes_and_backslashes_in_a_message_stay_as_they_are() {
         .unwrap();
     assert!(!out.status.success());
     let text = clean(&out.stderr);
-    assert!(text.contains("it's \"a\" \\name"), "{text}");
+    // Quotes stay as they are; a backslash shows doubled, so that a name
+    // cannot pass for an escape.
+    assert!(text.contains("it's \"a\" \\\\name"), "{text}");
 }
 
 /// A small tree under `env`.
@@ -145,8 +147,11 @@ fn p5_sec_05_a_regex_it_cannot_compile_is_one_sentence_saying_what_is_wrong() {
             .unwrap();
         assert_eq!(out.status.code(), Some(2), "{pattern:?}");
         let text = clean(&out.stderr);
+        // The pattern as the message quotes it, its backslashes shown
+        // doubled as every backslash on stderr is.
+        let quoted = format!("{pattern:?}").replace('\\', "\\\\");
         assert!(
-            text.contains(&format!("--regex {pattern:?}: {mistake}")),
+            text.contains(&format!("--regex {quoted}: {mistake}")),
             "{text}"
         );
         assert!(!text.contains("\\x0a"), "a newline shown raw: {text}");

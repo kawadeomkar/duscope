@@ -10,11 +10,9 @@ mod out;
 mod panic;
 mod verbs;
 
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::ffi::OsString;
-use std::fmt::Write as _;
-use std::io::{self, Write as _};
+use std::io;
 use std::process::ExitCode;
 use std::rc::Rc;
 
@@ -339,12 +337,10 @@ fn refused(error: &clap::Error, args: &[OsString]) -> ExitCode {
         // clap repeats the argument it refused. Built without its `color`
         // feature, it styles nothing and so strips nothing: whatever that
         // argument holds survives `render().to_string()` as it is, so each
-        // line is shown by the rule people's text is ([`for_people`]).
+        // line is written as every line on stderr is, by the rule people's
+        // text is shown by (`out::stderr_line`), once.
         let text = error.render().to_string();
-        let mut err = io::stderr().lock();
-        for line in text.trim_end().lines() {
-            let _ = writeln!(err, "{}", for_people(line));
-        }
+        text.trim_end().lines().for_each(out::stderr_line);
         return ExitCode::from(Exit::Usage.code());
     }
     if shown || !Output::json_requested(&args) {
@@ -353,43 +349,6 @@ fn refused(error: &clap::Error, args: &[OsString]) -> ExitCode {
     let failure = usage_failure(error);
     json_output(None).failure(&failure);
     ExitCode::from(failure.exit.code())
-}
-
-/// `text` as people are shown it: a backslash as `\\`, so that no text
-/// passes for an escape, and as `\x` and its code point in hex (`\x1b`,
-/// `\x202e`) a control character (C0, DEL, C1), which a terminal acts on; a
-/// bidirectional formatting character (U+061C, U+200E-U+200F,
-/// U+202A-U+202E, U+2066-U+2069), which reorders the text after it; a
-/// zero-width space or joiner (U+200B-U+200D, U+2060, U+FEFF), which hides
-/// between two characters; or a line or paragraph separator (U+2028,
-/// U+2029). A line of clap's text holds no newline.
-fn for_people(text: &str) -> Cow<'_, str> {
-    let escaped = |c: char| {
-        c.is_control()
-            || matches!(
-                c,
-                '\u{061c}'
-                    | '\u{200b}'..='\u{200f}'
-                    | '\u{2028}'..='\u{202e}'
-                    | '\u{2060}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{feff}'
-            )
-    };
-    if !text.chars().any(|c| c == '\\' || escaped(c)) {
-        return Cow::Borrowed(text);
-    }
-    let mut out = String::with_capacity(text.len() + 8);
-    for c in text.chars() {
-        if c == '\\' {
-            out.push_str("\\\\");
-        } else if escaped(c) {
-            let _ = write!(out, "\\x{:02x}", u32::from(c));
-        } else {
-            out.push(c);
-        }
-    }
-    Cow::Owned(out)
 }
 
 /// The usage error of a command line clap refused: its first line. A

@@ -17,7 +17,7 @@ use std::io::{self, Write};
 use duscope_core::query::TreeView;
 
 use crate::Rect;
-use crate::picture::{Canvas, Metrics, PictureOpts, Rgb, Within, draw, rgb_of, shade};
+use crate::picture::{Canvas, Metrics, PictureOpts, Rgb, Within, draw, rgb_of, shade, shown};
 
 /// Writes the picture of the scan in `view` as SVG; the number of tiles
 /// painted.
@@ -43,7 +43,10 @@ pub fn write_svg(
         out,
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" font-family="Inter, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="{font}">"#
     )?;
-    writeln!(out, "<title>{}</title>", xml(&opts.title))?;
+    // The title, the tree's path, shown as the labels are: control,
+    // bidirectional, zero-width and separator characters as escapes
+    // (`\x202e`), a backslash as `\\`.
+    writeln!(out, "<title>{}</title>", xml(&shown(&opts.title)))?;
     writeln!(
         out,
         r#"<rect width="{width}" height="{height}" fill="{base}"/>"#

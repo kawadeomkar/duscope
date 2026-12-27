@@ -3,6 +3,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod clean;
+mod escapes;
 mod facts;
 mod failed_read;
 mod marks;

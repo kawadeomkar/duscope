@@ -149,14 +149,17 @@ fn p1_cli_02_an_invalid_utf8_name_yields_name_raw() {
         rows.iter()
             .any(|row| row["name"].as_str().unwrap().is_ascii() && row.get("name_raw").is_none())
     );
-    // --plain writes the path's bytes as they are.
+    // --plain writes each such name as the table shows it, U+FFFD for a
+    // byte that is not UTF-8: the bytes are name_raw's.
     let out = duscope(&env)
         .args(["top", "--files", "--plain"])
         .arg(&tree)
         .output()
         .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
     for raw in &invalid {
-        assert!(out.stdout.windows(raw.len()).any(|w| w == raw.as_slice()));
+        let shown = String::from_utf8_lossy(raw);
+        assert!(text.contains(shown.as_ref()), "{shown:?}: {text}");
     }
 }
 

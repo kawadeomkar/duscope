@@ -191,5 +191,10 @@ in the statement's order, a BLOB as
 .BR {\(dq$bytes\(dq:\ \(dq <base64> \(dq} .
 .B \-\-plain
 writes a line of the column names, then a tab\-separated record for each
-row, a BLOB as its bytes and NULL as nothing.
+row, NULL as nothing; each field is written as a name is shown to people
+(control and invisible characters as
+.B \ex
+and the code point in hex, a backslash doubled, a byte that is not UTF\-8
+as U+FFFD), a BLOB included, so its exact bytes are in
+.BR \-\-json .
 A table is for people.

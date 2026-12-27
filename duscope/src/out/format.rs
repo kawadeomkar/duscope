@@ -2,6 +2,16 @@
 //! compact JSON, `ndjson` lines, `--plain` records, the error envelope, and
 //! stdout itself.
 //!
+//! A `--plain` field is written as people are shown text ([`printable`]),
+//! wherever it goes and whatever chose the format: read as UTF-8, a byte
+//! that is not shown as U+FFFD; a control character (a tab and a newline
+//! among them), a bidirectional formatting character, a zero-width space or
+//! joiner, or a line or paragraph separator as `\x` and its code point in
+//! hex; and a backslash as `\\`. So a field holds no tab or newline, a
+//! record splits on its tabs into its fields, and no field drives a terminal
+//! that shows it. The exact bytes of a name are in `--json` (`name_raw`,
+//! `path_raw`).
+//!
 //! The decision, first match wins: an explicit flag; `DUSCOPE_FORMAT`; an
 //! agent's environment (`CLAUDECODE`, `CODEX_THREAD_ID`/`CODEX_VERSION`,
 //! `GEMINI_CLI`: JSON); `CI` (plain); a terminal (the verb's human format);
@@ -18,6 +28,7 @@ use duscope_core::envelope::{
 use serde::Serialize;
 
 use super::Format;
+use super::table::{printable, quoted};
 use crate::verbs::{Exit, Failure};
 
 /// The environment the decisions read, captured once.
@@ -80,7 +91,8 @@ pub fn decide(
     if let Some(name) = &env.duscope_format {
         return Format::from_name(name).ok_or_else(|| {
             format!(
-                "DUSCOPE_FORMAT={name:?} is not a format: use json, plain, table, treemap or ndjson"
+                "DUSCOPE_FORMAT={} is not a format: use json, plain, table, treemap or ndjson",
+                quoted(name)
             )
         });
     }
@@ -171,7 +183,8 @@ pub fn ndjson_listing<T: Serialize>(out: &mut dyn Write, listing: &Listing<T>) -
 }
 
 /// `--plain`: one record per row, fields tab-separated, each record ended
-/// by a newline or, with `-0`, a NUL.
+/// by a newline or, with `-0`, a NUL; with `header`, the fields' names
+/// first.
 pub fn plain<'a>(
     out: &mut dyn Write,
     fields: &[&str],
@@ -180,7 +193,7 @@ pub fn plain<'a>(
     header: bool,
 ) -> io::Result<()> {
     if header {
-        record(out, &[Cow::Borrowed(fields.join("\t").as_bytes())], null)?;
+        heading(out, fields, null)?;
     }
     for row in rows {
         record(out, &row, null)?;
@@ -188,14 +201,32 @@ pub fn plain<'a>(
     Ok(())
 }
 
-/// One `--plain` record: its fields tab-separated, ended by a newline or,
-/// with `null`, a NUL.
+/// `--header`'s record: the fields' `names`, each written as a field is.
+pub fn heading(out: &mut dyn Write, names: &[&str], null: bool) -> io::Result<()> {
+    let names: Vec<Cow<'_, [u8]>> = names
+        .iter()
+        .map(|name| Cow::Borrowed(name.as_bytes()))
+        .collect();
+    record(out, &names, null)
+}
+
+/// One `--plain` record: its fields tab-separated, each written as people
+/// are shown text (the module's rule), ended by a newline or, with `null`,
+/// a NUL.
 pub fn record(out: &mut dyn Write, fields: &[Cow<'_, [u8]>], null: bool) -> io::Result<()> {
     for (i, field) in fields.iter().enumerate() {
         if i > 0 {
             out.write_all(b"\t")?;
         }
-        out.write_all(field)?;
+        // Numbers, times, kinds and most paths: printable ASCII, as it is.
+        if field
+            .iter()
+            .all(|&b| matches!(b, b' '..=b'~') && b != b'\\')
+        {
+            out.write_all(field)?;
+        } else {
+            out.write_all(printable(&String::from_utf8_lossy(field)).as_bytes())?;
+        }
     }
     out.write_all(if null { b"\0" } else { b"\n" })
 }
@@ -254,11 +285,12 @@ pub fn quiet_on_broken_pipe(result: io::Result<()>) -> Result<(), Failure> {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use std::collections::HashMap;
     use std::ffi::OsString;
     use std::io;
 
-    use super::{EnvVars, Format, decide, error_envelope, quiet_on_broken_pipe};
+    use super::{EnvVars, Format, decide, error_envelope, plain, quiet_on_broken_pipe, record};
     use crate::verbs::{Exit, Failure};
 
     fn env(vars: &[(&str, &str)]) -> EnvVars {
@@ -348,5 +380,89 @@ mod tests {
         .unwrap();
         assert_eq!(json["error"]["hint"], serde_json::Value::Null);
         assert_eq!(json["error"]["fixable_by"], "user");
+    }
+
+    #[test]
+    fn p5_cli_13_every_plain_field_shows_its_escapes() {
+        // A CSI, C1's CSI (UTF-8), DEL, a right-to-left override, a
+        // zero-width space, a line separator, a tab, a newline, NUL, a
+        // backslash before what reads as an escape, and a byte that is not
+        // UTF-8.
+        let name: &[u8] =
+            b"a\x1b[31m\xc2\x9b\x7f\xe2\x80\xae\xe2\x80\x8b\xe2\x80\xa8\t\n\0\\x1b\xffz";
+        let shown = "a\\x1b[31m\\x9b\\x7f\\x202e\\x200b\\x2028\\x09\\x0a\\x00\\\\x1b\u{fffd}z";
+        // Every field, not only the last, and the same with -0.
+        let fields = [
+            Cow::Borrowed(name),
+            Cow::Borrowed(&b"1024"[..]),
+            Cow::Borrowed(name),
+        ];
+        for (null, end) in [(false, "\n"), (true, "\0")] {
+            let mut out = Vec::new();
+            record(&mut out, &fields, null).unwrap();
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                format!("{shown}\t1024\t{shown}{end}")
+            );
+        }
+        // The heading line escapes each name as a value is: query's are the
+        // statement's.
+        let mut out = Vec::new();
+        plain(
+            &mut out,
+            &["path", "a\tb\\"],
+            std::iter::empty(),
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(out, b"path\ta\\x09b\\\\\n");
+        // What needs no escape is written as it is: numbers, times, paths of
+        // printable ASCII, accents, wide characters, an emoji with its
+        // presentation selector, an empty field.
+        for field in [
+            "2036-12-31T22:58:02Z",
+            "/Users/a b/c-d_e.txt",
+            "Beyonce\u{301} résumé 写真 \u{2764}\u{fe0f}",
+            "",
+        ] {
+            let mut out = Vec::new();
+            record(&mut out, &[Cow::Borrowed(field.as_bytes())], false).unwrap();
+            assert_eq!(out, [field.as_bytes(), b"\n"].concat(), "{field:?}");
+        }
+    }
+
+    #[test]
+    fn p5_cli_13_a_refused_duscope_format_is_quoted_as_people_are_shown_text() {
+        // The message names the value between double quotes, as it is: the
+        // line on stderr shows it by the one rule, once, ESC as `\x1b` and
+        // a backslash doubled, never Rust's `\u{1b}`.
+        let vars = env(&[("DUSCOPE_FORMAT", "ya\u{1b}[31m\\ml")]);
+        let refused = decide(None, &vars, true, Format::Table).unwrap_err();
+        assert_eq!(
+            crate::out::table::printable(&refused),
+            "DUSCOPE_FORMAT=\"ya\\x1b[31m\\\\ml\" is not a format: use json, plain, table, \
+             treemap or ndjson"
+        );
+    }
+
+    #[test]
+    fn p5_cli_13_a_printable_field_with_a_backslash_shows_it_doubled() {
+        // Printable ASCII but for nothing else than a backslash: the one
+        // character that keeps such a field from being written as it is.
+        for (field, shown) in [
+            ("a\\b", "a\\\\b"),
+            ("\\", "\\\\"),
+            ("/tmp/x/\\", "/tmp/x/\\\\"),
+            ("\\x1b", "\\\\x1b"),
+        ] {
+            let mut out = Vec::new();
+            record(&mut out, &[Cow::Borrowed(field.as_bytes())], false).unwrap();
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                format!("{shown}\n"),
+                "{field:?}"
+            );
+        }
     }
 }

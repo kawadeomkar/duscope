@@ -574,11 +574,13 @@ fn p5_mcp_03_a_dry_runs_text_names_its_paths_and_sends_the_agent_to_the_person()
             text.starts_with("Dry run: 3 items would move to the Trash"),
             "{text}"
         );
-        // Each whole and in order, a quote and a line break escaped.
+        // Each whole and in order, a quote and a line break escaped, and
+        // the backslashes of those escapes shown doubled, as the text block
+        // shows every backslash.
         let named = [
             r#""/r/a.bin""#,
             r#""/r/node_modules""#,
-            r#""/r/thesis \"final\"\n.tex""#,
+            r#""/r/thesis \\"final\\"\\n.tex""#,
         ];
         let at: Vec<usize> = named
             .iter()

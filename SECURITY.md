@@ -132,10 +132,11 @@ upgrade.
   `open -R` exiting with any failure, such as nothing at the path), nothing else is started: the
   viewer's key line shows the path of the folder holding the entry, to open by hand, each control
   character in it as its escape (`\x1b`), as names are shown. A path holding any character but
-  ASCII letters, digits and `/._-+,:@%`, or longer than the line, is shown in single quotes (`'\''`
-  for a quote, `'\\'` for a backslash), a longer one cut from the front inside them, the cut's mark
-  (`…`, or `~` without UTF-8) inside them too, so that pasted into a shell it is one word and runs
-  nothing a name in it holds.
+  ASCII letters, digits and `/._-+,:@%`, or longer than the line, is shown in single quotes
+  (`'"'"'` for a quote), a longer one cut from the front inside them, the cut's mark (`…`, or `~`
+  without UTF-8) inside them too, so that pasted into a shell it is one word and runs nothing a
+  name in it holds. A backslash is shown doubled (`\\`), as in names: pasted, a path holding one,
+  or a character shown as its escape, reads as the text shown, not as the path.
   Each untrusted input's memory and time are bounded by a fixed limit or by the size of the tree
   or saved scan it asked about, as [Limits on memory and time](#limits-on-memory-and-time) sets
   out.
@@ -899,13 +900,23 @@ virtual tables and crafted pages.
 A tree is anyone's: its names, links and sizes are input, as are the files of other tools that
 `import` reads.
 
-- **Names are bytes.** The index stores them as BLOBs. JSON carries invalid UTF-8 as a lossy
-  `name` and the bytes in base64 (`name_raw`). Output for people (every line of the table
-  format, the line under a table and `clean`'s line for each item that failed among them; the
-  files `agent --skill` lists; the treemap; and messages and logs on stderr) shows control
-  characters as escapes (`\x1b`), so a file name in it cannot drive the terminal.
-  SVG output escapes names as XML. Names reach an agent as they are, in JSON: a client should
-  read them as data, whatever they say.
+- **Names are bytes.** The index stores them as BLOBs. JSON carries invalid UTF-8 as a lossy `name`
+  and the bytes in base64 (`name_raw`). Output for people (every line of the table format, the line
+  under a table, `clean`'s plan and its line for each item that failed; the files `agent --skill`
+  lists; the treemap, in the terminal and in the picture `render` draws, its title included; the
+  text block of an MCP tool's result, on one line; and messages and logs on stderr) shows as escapes
+  (`\x1b`, `\x202e`) the characters that would drive a terminal or change how the text around them
+  reads: control characters (C0, DEL and C1), the bidirectional formatting characters (U+061C,
+  U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069), the zero-width spaces and joiners (U+200B to
+  U+200D, U+2060, U+FEFF), and the line and paragraph separators (U+2028, U+2029); and it shows a
+  backslash as `\\`, so that a name cannot pass for an escape. `--plain` writes every field by the
+  same rule, a byte that is not UTF-8 as U+FFFD, whatever chose the format (the flag, `-o`, `CI`,
+  `DUSCOPE_FORMAT` or the configuration) and wherever it goes, so a record holds no tab or newline
+  but its own and nothing in it drives a terminal. SVG output escapes names as XML. JSON and the
+  formats of `export` carry names as data, not for people, and `export` never writes its formats to
+  a terminal: a program that shows a name it read from them should escape it as it shows it. Names
+  reach an agent as they are, in JSON and in an MCP tool's structured content: a client should read
+  them as data, whatever they say.
 - **Links.** The scanner never follows symbolic links unless `--follow-symlinks` is given. It
   does not cross onto another filesystem with `-x`, and it does not enter network filesystems
   without `--include-network`. On Linux it does not enter an automount point the kernel has not
