@@ -2444,6 +2444,29 @@ pub(super) mod tests {
         assert!(usable(&saved(2, Some(b"keep/\n"))));
     }
 
+    /// P5-CLI-10: the bytes are compared however long before the scan's
+    /// start the file's stamp was taken. On FAT and exFAT the status-change
+    /// time is the modification time, so an edit of the same size with its
+    /// times put back (`touch -r`) leaves the stamp as the scan took it,
+    /// hours later as well as within a tick: each saved scan here started an
+    /// hour after the stamp it holds.
+    #[test]
+    fn p5_cli_10_bytes_are_compared_however_old_the_stamp_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("patterns.txt");
+        std::fs::write(&list, "keep/\n").unwrap();
+        let ctime = duscope_core::rescan::FileStamp::of(&list).unwrap().ctime;
+        let started = ctime + 3_600_000_000_000;
+        let scan = excluding_from(&list);
+        let saved = |n: u8, read: Option<&[u8]>| saved_holding(&scan, dir.path(), n, started, read);
+        let usable = |index: &Index| usable_with(&scan.walk, &scan.exclude, index);
+        // The scan read `drop/`; the file was edited to `keep/` since, as
+        // long, and its times put back.
+        assert!(!usable(&saved(0, Some(b"drop/\n"))));
+        assert!(!usable(&saved(1, None)));
+        assert!(usable(&saved(2, Some(b"keep/\n"))));
+    }
+
     /// P5-CLI-10: a saved scan that holds no digest of a file its options
     /// name answers no verb, and is told so before the file is read: the
     /// verb's scan reads it next. On macOS `/dev/fd/N` opens as descriptor
