@@ -11,19 +11,25 @@
 //! P5-CORE-04: an item that changed since the scan (a directory grown, a
 //! file rewritten in place) is priced from the tree, and one from a handle
 //! fails the plan.
+//!
+//! P5-CORE-15: what the plan frees is read in one pass over each table of
+//! groups, against the statement for each group it replaced, and the pass
+//! stops when the plan is given up on.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write as _};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use duscope_testkit::TestEnv;
 use duscope_walk::{
-    Attrs, Boundary, DirHandle, Entry, Provider, RemoveError, ScanError, TrashError, VolumeInfo,
-    WalkOptions, walk, walk_with,
+    Attrs, Boundary, DirHandle, DirId, Entry, Flags, Kind, NameRef, Provider, RemoveError,
+    ScanError, ScanEvent, Share, TrashError, VolumeInfo, WalkOptions, walk, walk_with,
 };
+use proptest::prelude::*;
 
 #[cfg(target_os = "macos")]
 use super::no_mount_in;
@@ -32,9 +38,10 @@ use super::{
 };
 use crate::CoreError;
 use crate::arena::Arena;
+use crate::envelope::PlanItem;
 use crate::index::{AUTOMOUNT, Index, IndexWriter, ScanId, ScanMeta, index_path};
 use crate::live::tests::{Deep, Limit, bound, counted};
-use crate::query::ExplainQuery;
+use crate::query::{ExplainQuery, TreeView};
 use crate::rollup::roll_up;
 use crate::rules::Caches;
 
@@ -1420,6 +1427,10 @@ thread_local! {
     /// measures them.
     pub(super) static AFTER_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// What a test does once the plan has measured every item, after its
+    /// last check of the stop and before it reads what they free.
+    pub(super) static BEFORE_FREES: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[test]
@@ -2134,4 +2145,475 @@ fn p5_sec_10_macos_the_mount_guard_names_the_item_alone_under_a_tool_call() {
             .as_str()
         )
     );
+}
+
+/// P5-CORE-15: a pnpm project's layout, `k` empty files in `store/`, each
+/// linked once into `proj/node_modules/`, and its saved scan, with how long
+/// making the scan took: walking the tree, rolling it up and writing it.
+fn linked_from_a_store(env: &TestEnv, k: usize) -> (PathBuf, Index, Duration) {
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+    let (store, modules) = (root.join("store"), root.join("proj/node_modules"));
+    fs::create_dir_all(&store).unwrap();
+    fs::create_dir_all(&modules).unwrap();
+    for i in 0..k {
+        let name = format!("f{i:06}");
+        fs::File::create(store.join(&name)).unwrap();
+        fs::hard_link(store.join(&name), modules.join(&name)).unwrap();
+    }
+    let started = Instant::now();
+    let index = scan_of(env, &root);
+    (modules, index, started.elapsed())
+}
+
+#[test]
+fn p5_core_15_a_plan_of_40000_link_groups_takes_about_what_their_scan_takes() {
+    let env = TestEnv::new();
+    let (modules, index, scanned) = linked_from_a_store(&env, 40_000);
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    let started = Instant::now();
+    let plan = clean_plan(&[item(modules.clone())], &index, &q, Method::Trash).unwrap();
+    let planned = started.elapsed();
+    let folder = &plan.plan.items[0];
+    // Every file's other link lies in the store: the folder frees its own
+    // blocks, and at least that.
+    assert_eq!(folder.links_outside_subtree, Some(40_000));
+    assert_eq!(
+        (folder.frees_bytes, folder.frees_kind),
+        (Some(blocks(&modules)), Some("lower_bound"))
+    );
+    // The scan read 80,000 entries and wrote them; the plan reads the
+    // folder's 40,000 rows, walks the folder and reads each group's links
+    // once. A statement for each group read the whole table of links each
+    // time, 40,000 times 40,000 rows: many times the scan.
+    assert!(
+        planned <= 4 * scanned + Duration::from_secs(1),
+        "the plan took {planned:?}, the scan {scanned:?}"
+    );
+}
+
+#[test]
+fn p5_core_15_a_plan_of_40000_clone_groups_takes_about_what_writing_their_scan_takes() {
+    let env = TestEnv::new();
+    // A folder made by cloning a store, as pnpm does where the volume can
+    // clone: 40,000 clone groups, each of a file in d1 and one in d2.
+    let files: Vec<Made> = (0..40_000)
+        .flat_map(|id| {
+            [1, 2].map(|dir| Made {
+                dir,
+                blocks: 1,
+                share: Sharing::Clone(id),
+            })
+        })
+        .collect();
+    let started = Instant::now();
+    let index = made_scan(&env, &[0, 0], &files);
+    let made = started.elapsed();
+    let d1 = index.lookup([b"d1".as_slice()]).unwrap();
+    let mut planned = vec![row("trash", Some(0), Some("exact"))];
+    let started = Instant::now();
+    super::plan_frees(&index, &[Some(d1)], &mut planned, &|| false).unwrap();
+    let took = started.elapsed();
+    assert_eq!(planned[0].frees_kind, Some("lower_bound"));
+    // Writing the scan built 80,000 rows and their indexes; the plan reads
+    // d1's 40,000 rows and the table of members once. A statement for each
+    // group read the whole table of members each time, 40,000 times 80,000
+    // rows: many times the write.
+    assert!(
+        took <= 4 * made + Duration::from_secs(1),
+        "the plan took {took:?}, writing the scan {made:?}"
+    );
+}
+
+/// A file of a made-up saved scan: the directory it lies in (an index into
+/// the directories, the root 0), its blocks, and what it shares.
+#[derive(Debug, Clone, Copy)]
+struct Made {
+    dir: u32,
+    blocks: u64,
+    share: Sharing,
+}
+
+/// What a made-up file shares.
+#[derive(Debug, Clone, Copy)]
+enum Sharing {
+    None,
+    /// A link of inode `ino`, which has `nlink` links in all.
+    Link {
+        ino: u64,
+        nlink: u32,
+    },
+    /// A member of clone group `id`.
+    Clone(u64),
+    /// A link of inode `ino`, which has `nlink` links in all, that is also a
+    /// member of clone group `clone`.
+    Both {
+        ino: u64,
+        nlink: u32,
+        clone: u64,
+    },
+}
+
+/// The saved scan of a made-up tree, written in `env`: directory `i + 1`
+/// lies in directory `parents[i]` (one before it, the root 0), and each of
+/// `files` where it says. The links of one inode must agree on `nlink` and
+/// `blocks`, as a scan reads them.
+fn made_scan(env: &TestEnv, parents: &[u32], files: &[Made]) -> Index {
+    let entry = |name: &str, parent: u32, kind: Kind| Entry {
+        name: NameRef::from(name),
+        parent: DirId::new(parent),
+        dir: None,
+        kind,
+        apparent: 0,
+        allocated: 0,
+        mtime_ns: 0,
+        ctime_ns: 0,
+        nlink: 1,
+        dev: 7,
+        ino: 0,
+        mnt_id: 7,
+        share: Share::None,
+        boundary: Boundary::None,
+        flags: Flags::empty(),
+        full: None,
+    };
+    let mut arena = Arena::new(Attrs::Basic);
+    let mut push = |e: Entry| arena.push(ScanEvent::Entry(e)).unwrap();
+    push(Entry {
+        dir: Some(DirId::ROOT),
+        ..entry("made", 0, Kind::Dir)
+    });
+    for (dir, &parent) in (1..).zip(parents) {
+        assert!(parent < dir, "directory {dir} in {parent}");
+        push(Entry {
+            dir: Some(DirId::new(dir)),
+            ..entry(&format!("d{dir}"), parent, Kind::Dir)
+        });
+    }
+    for (i, file) in (0u64..).zip(files) {
+        let (nlink, ino, share, flags) = match file.share {
+            Sharing::None => (1, 1_000_000 + i, Share::None, Flags::empty()),
+            Sharing::Link { ino, nlink } => (nlink, ino, Share::Hardlink, Flags::empty()),
+            Sharing::Clone(id) => (
+                1,
+                1_000_000 + i,
+                Share::Clone(id),
+                Flags::MAY_SHARE | Flags::SHARES_ALL,
+            ),
+            Sharing::Both { ino, nlink, clone } => (
+                nlink,
+                ino,
+                Share::Clone(clone),
+                Flags::MAY_SHARE | Flags::SHARES_ALL,
+            ),
+        };
+        push(Entry {
+            apparent: file.blocks * 4096,
+            allocated: file.blocks * 4096,
+            nlink,
+            ino,
+            share,
+            flags,
+            ..entry(&format!("f{i}"), file.dir, Kind::File)
+        });
+    }
+    let rollup = roll_up(&mut arena);
+    let meta = meta(&env.tmp_dir().join("made"));
+    let dir = env.tmp_dir().join("index");
+    fs::create_dir_all(&dir).unwrap();
+    IndexWriter::write(&arena, &rollup, &meta, &dir).unwrap();
+    Index::open(&index_path(&dir, &meta.scan_id)).unwrap()
+}
+
+/// A plan's row with the figures [`super::plan_frees`] reads and sets.
+fn row(
+    action: &'static str,
+    frees_bytes: Option<u64>,
+    frees_kind: Option<&'static str>,
+) -> PlanItem {
+    PlanItem {
+        path: String::new(),
+        path_bytes: Vec::new(),
+        name: String::new(),
+        name_raw: None,
+        kind: "file",
+        allocated_bytes: 0,
+        frees_bytes,
+        frees_kind,
+        nlink: None,
+        links_outside_subtree: None,
+        regenerable_by: None,
+        action,
+        reason: None,
+        outcome: None,
+        error: None,
+        path_raw: None,
+    }
+}
+
+/// [`super::plan_frees`] as it was, a statement for each group, each
+/// reading its whole table: what the plan must still free.
+fn frees_group_by_group(
+    index: &Index,
+    ids: &[Option<u32>],
+    planned: &mut [PlanItem],
+) -> Result<(), CoreError> {
+    let corrupt = |e: rusqlite::Error| index.corrupt(&e);
+    let moving: Vec<(usize, u32, u32)> = ids
+        .iter()
+        .zip(planned.iter())
+        .enumerate()
+        .filter_map(|(i, (id, item))| {
+            let id = (*id).filter(|_| item.action != "refused")?;
+            Some((i, id, index.node(id).last_id))
+        })
+        .collect();
+    let db = index.db();
+    let mut members = db
+        .prepare("SELECT link_first, clone_first FROM shared_members WHERE id BETWEEN ?1 AND ?2")
+        .map_err(corrupt)?;
+    let (mut links_in, mut clones_in) = (BTreeMap::<u32, u64>::new(), BTreeMap::<u32, u64>::new());
+    let mut groups: Vec<BTreeSet<u32>> = Vec::with_capacity(moving.len());
+    for &(_, first, last) in &moving {
+        let mut under = BTreeSet::new();
+        let rows = members
+            .query_map([first, last], |row| {
+                Ok((row.get::<_, Option<u32>>(0)?, row.get::<_, Option<u32>>(1)?))
+            })
+            .map_err(corrupt)?;
+        for row in rows {
+            let (link, clone) = row.map_err(corrupt)?;
+            if let Some(g) = link {
+                *links_in.entry(g).or_default() += 1;
+                under.insert(g);
+            }
+            if let Some(g) = clone {
+                *clones_in.entry(g).or_default() += 1;
+                under.insert(g);
+            }
+        }
+        groups.push(under);
+    }
+    let count = |sql: &str, g: u32| -> Result<u64, CoreError> {
+        let n: i64 = db.query_row(sql, [g], |row| row.get(0)).map_err(corrupt)?;
+        Ok(u64::try_from(n).unwrap_or(0))
+    };
+    let mut outside = BTreeSet::new();
+    for (&g, &n) in &links_in {
+        if count(
+            "SELECT COALESCE(MAX(nlink), 0) FROM hardlinks WHERE first_id = ?1",
+            g,
+        )? > n
+        {
+            outside.insert(g);
+        }
+    }
+    for (&g, &n) in &clones_in {
+        if count(
+            "SELECT COUNT(*) FROM shared_members WHERE clone_first = ?1",
+            g,
+        )? > n
+        {
+            outside.insert(g);
+        }
+    }
+    for (&(i, first, last), under) in moving.iter().zip(&groups) {
+        let item = &mut planned[i];
+        if item.frees_bytes.is_none() {
+            continue;
+        }
+        let node = index.node(first);
+        let total = if node.is_dir() || node.charged {
+            node.allocated
+        } else {
+            0
+        };
+        let kept: u64 = under
+            .iter()
+            .filter(|&&g| outside.contains(&g) && (first..=last).contains(&g))
+            .map(|&g| index.node(g).allocated)
+            .sum();
+        item.frees_bytes = Some(total.saturating_sub(kept));
+        item.frees_kind = Some(if item.frees_kind == Some("upper_bound") {
+            "upper_bound"
+        } else if under.iter().any(|g| outside.contains(g)) {
+            "lower_bound"
+        } else {
+            "exact"
+        });
+    }
+    Ok(())
+}
+
+/// A generated file: its directory, what it shares (nothing, a link of one
+/// of six inodes, the last two of which are also members of a clone group,
+/// or a member of one of three clone groups) and its blocks.
+fn made_file() -> impl Strategy<Value = (u8, u8, u8, u8)> {
+    (any::<u8>(), 0u8..4, any::<u8>(), 0u8..4)
+}
+
+/// A generated item: which entry, whether it is refused, its figure and
+/// kind as the plan had them, and whether the scan prices it.
+fn made_item() -> impl Strategy<Value = (u16, bool, Option<u16>, u8, bool)> {
+    (
+        any::<u16>(),
+        prop::bool::weighted(0.2),
+        prop::option::weighted(0.8, any::<u16>()),
+        0u8..4,
+        prop::bool::weighted(0.8),
+    )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn p5_core_15_a_plan_frees_what_a_statement_for_each_group_found(
+        parents in prop::collection::vec(any::<u8>(), 0..6),
+        files in prop::collection::vec(made_file(), 1..40),
+        items in prop::collection::vec(made_item(), 1..6),
+    ) {
+        let env = TestEnv::new();
+        let parents: Vec<u32> = (1..)
+            .zip(&parents)
+            .map(|(dir, &p)| u32::from(p) % dir)
+            .collect();
+        let dirs = u32::try_from(parents.len()).unwrap() + 1;
+        // Each inode's links, and one link outside the scan for odd ones.
+        let mut sites = [0u32; 6];
+        for &(_, share, group, _) in &files {
+            if share == 1 || share == 2 {
+                sites[usize::from(group % 6)] += 1;
+            }
+        }
+        let files: Vec<Made> = files
+            .iter()
+            .map(|&(dir, share, group, blocks)| {
+                let ino = u64::from(group % 6);
+                let nlink = (sites[usize::try_from(ino).unwrap()] + u32::from(ino % 2 == 1)).max(2);
+                let share = match share {
+                    0 => Sharing::None,
+                    3 => Sharing::Clone(500 + u64::from(group % 3)),
+                    // An inode's links are all members of its clone group.
+                    _ if ino >= 4 => Sharing::Both { ino: 100 + ino, nlink, clone: 500 + ino % 3 },
+                    _ => Sharing::Link { ino: 100 + ino, nlink },
+                };
+                let blocks = match share {
+                    Sharing::Link { .. } | Sharing::Both { .. } => ino + 1,
+                    _ => u64::from(blocks),
+                };
+                Made { dir: u32::from(dir) % dirs, blocks, share }
+            })
+            .collect();
+        let index = made_scan(&env, &parents, &files);
+        // Items never overlap: the plan refuses one inside another first.
+        let mut taken: Vec<(u32, u32)> = Vec::new();
+        let (mut ids, mut planned) = (Vec::new(), Vec::new());
+        for &(at, refused, frees, kind, priced) in &items {
+            let id = u32::from(at) % index.len();
+            let last = index.node(id).last_id;
+            if taken.iter().any(|&(first, end)| id <= end && first <= last) {
+                continue;
+            }
+            taken.push((id, last));
+            ids.push(priced.then_some(id));
+            let kind = [None, Some("exact"), Some("lower_bound"), Some("upper_bound")]
+                [usize::from(kind)];
+            planned.push(row(
+                if refused { "refused" } else { "trash" },
+                frees.map(u64::from),
+                kind,
+            ));
+        }
+        let mut by_group = planned.clone();
+        frees_group_by_group(&index, &ids, &mut by_group).unwrap();
+        super::plan_frees(&index, &ids, &mut planned, &|| false).unwrap();
+        prop_assert_eq!(planned, by_group);
+    }
+}
+
+#[test]
+fn p5_core_15_a_plan_stopped_mid_way_stops_at_the_next_row_or_group() {
+    let env = TestEnv::new();
+    // In d1, 2,000 inodes each with its other link outside the scan, and
+    // 500 clone groups of two; in d2, a link of each of 100 inodes of d1.
+    let mut files = Vec::new();
+    for ino in 0..2_000 {
+        files.push(Made {
+            dir: 1,
+            blocks: 1,
+            share: Sharing::Link {
+                ino,
+                nlink: 2 + u32::from(ino < 100),
+            },
+        });
+    }
+    for ino in 0..100 {
+        files.push(Made {
+            dir: 2,
+            blocks: 1,
+            share: Sharing::Link { ino, nlink: 3 },
+        });
+    }
+    for id in 0..1_000 {
+        files.push(Made {
+            dir: 1,
+            blocks: 1,
+            share: Sharing::Clone(id / 2),
+        });
+    }
+    let index = made_scan(&env, &[0, 0], &files);
+    let d1 = index.lookup([b"d1".as_slice()]).unwrap();
+    let ids = [Some(d1)];
+    let fresh = || vec![row("trash", Some(0), Some("exact"))];
+    let asked = std::cell::Cell::new(0usize);
+    let mut planned = fresh();
+    super::plan_frees(&index, &ids, &mut planned, &|| {
+        asked.set(asked.get() + 1);
+        false
+    })
+    .unwrap();
+    assert_eq!(planned[0].frees_kind, Some("lower_bound"));
+    // Asked at each of the item's 3,000 rows of members, at each of the
+    // 2,000 rows of links and 1,000 of clone members its groups' sizes are
+    // read from, and twice at each of its 2,500 groups. Wherever the stop
+    // comes, the plan fails at that very question, reading nothing more.
+    let all = asked.get();
+    assert!(all > 3_000 + 2_000 + 1_000 + 2 * 2_500, "asked {all} times");
+    for at in (1..=all).step_by(all / 97 + 1).chain([all]) {
+        asked.set(0);
+        let made = super::plan_frees(&index, &ids, &mut fresh(), &|| {
+            asked.set(asked.get() + 1);
+            asked.get() >= at
+        });
+        assert!(
+            matches!(made, Err(CoreError::PlanStopped)),
+            "stopped at {at}: {made:?}"
+        );
+        assert_eq!(asked.get(), at, "asked again once stopped at {at}");
+    }
+}
+
+#[test]
+fn p5_core_15_a_plan_given_up_on_once_every_item_is_measured_stops_in_its_pass() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let env = TestEnv::new();
+    let (modules, index, _) = linked_from_a_store(&env, 100);
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    // Given up on after the plan's last check between items, as it starts
+    // on the groups: only the pass's own checks of the caller's flag can
+    // stop it there.
+    let stop = Arc::new(AtomicBool::new(false));
+    let giving_up = Arc::clone(&stop);
+    BEFORE_FREES.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || giving_up.store(true, Ordering::Relaxed)));
+    });
+    let made = super::clean_plan_until(&[item(modules)], &index, &q, Method::Trash, &stop);
+    assert!(
+        stop.load(Ordering::Relaxed),
+        "the plan never reached its pass"
+    );
+    assert!(matches!(made, Err(CoreError::PlanStopped)), "{made:?}");
 }
