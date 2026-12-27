@@ -1178,7 +1178,9 @@ first can read such a call otherwise.
 ### No network
 
 The binary opens no network socket. There is no telemetry and no update check, and `cargo deny`
-bans the HTTP and TLS crates `reqwest`, `hyper` and `openssl` from the dependency tree.
+bans from the dependency tree the HTTP clients and servers, libcurl, the TLS stacks, the socket
+crate and the asynchronous runtime: `reqwest`, `hyper`, `h2`, `ureq`, `minreq`, `isahc`,
+`attohttpc`, `curl`, `curl-sys`, `openssl`, `native-tls`, `rustls`, `socket2` and `tokio`.
 
 The one socket it opens is local: while `view` or `scan -i` runs, the terminal library's event
 reader (crossterm's) opens a pair of Unix-domain sockets connected only to each other, through
