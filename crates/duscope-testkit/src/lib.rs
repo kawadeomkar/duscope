@@ -1565,9 +1565,6 @@ mod tests {
 
     impl Fakes {
         fn new(env: &super::TestEnv, listed: u32, earlier: bool) -> Fakes {
-            use std::fs::{self, Permissions};
-            use std::os::unix::fs::PermissionsExt;
-
             let dir = env.tmp_dir();
             // Not made, so that `lsof` has nothing to look through.
             let mount = dir.join("mnt");
@@ -1635,8 +1632,7 @@ mod tests {
             .join("\n");
             let programs = [dir.join("hdiutil"), dir.join("diskutil")];
             for (program, script) in programs.iter().zip([hdiutil, diskutil]) {
-                fs::write(program, script).unwrap();
-                fs::set_permissions(program, Permissions::from_mode(0o755)).unwrap();
+                super::write_program(program, script.as_bytes()).unwrap();
             }
             let [hdiutil, diskutil] = programs.map(|p| p.to_str().unwrap().to_owned());
             Fakes {
