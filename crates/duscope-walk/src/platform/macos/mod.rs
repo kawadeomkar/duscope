@@ -479,8 +479,8 @@ impl Provider for MacProvider {
         stat::entry_of_path(path, name, opts)
     }
 
-    /// The files the scanning user's processes hold open for writing, from
-    /// libproc ([`open_files`]).
+    /// The files the scanning user's processes hold open for writing, or,
+    /// run as root, every process's, from libproc ([`open_files`]).
     fn open_for_write(&self, under: &Path) -> Vec<PathBuf> {
         open_files::open_for_write(under, crate::effective_uid())
     }

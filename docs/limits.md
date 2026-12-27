@@ -170,8 +170,9 @@ machine's disk, a database, a log, a download) is in none of its reports. So an
 incremental rescan also reads again, whatever the history reports, the
 directory of each entry of a volatile set, which `scan.volatile_count` counts:
 
-- the files a process of the scanning user holds open for writing below the
-  root, which libproc lists with no privilege and without opening them;
+- the files a process of the scanning user, or of any user for a rescan run
+  as root, holds open for writing below the root at a path of at most 4,095
+  bytes, which libproc lists without opening them;
 - the saved scan's entries whose modification or status-change time lies
   within four hours before its start, or after it;
 - the files the saved scan recorded as sparse.

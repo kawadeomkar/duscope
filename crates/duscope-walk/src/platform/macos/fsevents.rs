@@ -271,7 +271,9 @@ pub(in crate::platform) fn replay(
         };
     }
     drop(state);
-    // Stopped, the stream calls back no more.
+    // Stopped, the stream starts no callback; Stop does not wait for one
+    // already running, which may still take the lock after `finish` and
+    // write into sets nobody reads. `Shared` outlives it (`on_events`).
     drop(stream);
     let replay = lock(&shared.state).finish();
     log::debug!(
@@ -648,8 +650,12 @@ extern "C" fn on_events(
         return;
     }
     // SAFETY: `info` is the `Shared` of an `Arc` the stream holds a
-    // reference to (`retain_info`) until it is deallocated, after its last
-    // callback.
+    // reference to (`retain_info`) until it is deallocated (`release_info`).
+    // The replay may stop and release the stream, and drop its own `Arc`,
+    // while this callback runs: Stop does not wait for it. FSEvents holds
+    // the stream while it calls back, so the stream, and its reference to
+    // `Shared`, outlive the callback (`release_info` came after the running
+    // callback returned, measured with a callback held two seconds).
     let shared = unsafe { &*info.cast::<Shared>() };
     // SAFETY: without kFSEventStreamCreateFlagUseCFTypes `paths` is a C
     // array of `count` C strings, and `flags` and `ids` arrays of `count`
@@ -814,9 +820,12 @@ impl Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         // SAFETY: the stream is scheduled on the queue, as Invalidate
-        // requires; it is stopped only if it started, and once Stop returns
-        // its callback is not called again (FSEvents.h). Release drops the
-        // one reference the create call returned.
+        // requires, and stopped only if it started. Once Stop returns no
+        // callback starts (FSEvents.h), but one already running is not
+        // waited for: it runs on, on a `Shared` the stream's own reference
+        // keeps alive (`on_events`), so that reference and the retain and
+        // release callbacks stay. Release drops the one reference the
+        // create call returned.
         unsafe {
             if self.started {
                 FSEventStreamStop(self.raw.as_ptr());

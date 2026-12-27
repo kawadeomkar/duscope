@@ -444,6 +444,9 @@ pub(super) fn os_build() -> Option<String> {
     (!build.is_empty()).then(|| build.to_owned())
 }
 
+/// `PROC_ALL_PIDS` (`<sys/proc_info.h>`): `proc_listpids` lists every
+/// process.
+const PROC_ALL_PIDS: u32 = 1;
 /// `PROC_UID_ONLY` (`<sys/proc_info.h>`): `proc_listpids` lists the
 /// processes of one effective user.
 const PROC_UID_ONLY: u32 = 4;
@@ -472,19 +475,32 @@ pub(super) struct VnodeFdInfoWithPath {
     pvip: libc::vnode_info_path,
 }
 
-/// The processes whose effective user is `uid`, as `proc_listpids` lists
-/// them.
-pub(super) fn pids_of_user(uid: libc::uid_t) -> io::Result<Vec<libc::pid_t>> {
+/// What `proc_listpids` is asked for, its type and that type's argument,
+/// on behalf of the user `uid`: every process for root (0), who may read
+/// each one's descriptors, and otherwise the processes whose effective user
+/// is `uid`.
+pub(super) fn pid_filter(uid: libc::uid_t) -> (u32, u32) {
+    if uid == 0 {
+        (PROC_ALL_PIDS, 0)
+    } else {
+        (PROC_UID_ONLY, uid)
+    }
+}
+
+/// The processes `proc_listpids` lists on behalf of the user `uid`
+/// ([`pid_filter`]).
+pub(super) fn pids_for(uid: libc::uid_t) -> io::Result<Vec<libc::pid_t>> {
+    let (kind, arg) = pid_filter(uid);
     let width = size_of::<libc::pid_t>();
     // SAFETY: with no buffer, proc_listpids writes nothing and returns the
     // bytes the list needs.
-    let need = unsafe { libc::proc_listpids(PROC_UID_ONLY, uid, std::ptr::null_mut(), 0) };
+    let need = unsafe { libc::proc_listpids(kind, arg, std::ptr::null_mut(), 0) };
     let need = usize::try_from(need).map_err(|_| io::Error::last_os_error())?;
     // Room for the processes started since the size was asked.
     let mut pids: Vec<libc::pid_t> = vec![0; need / width + 64];
     let bytes = c_int::try_from(pids.len() * width).unwrap_or(c_int::MAX);
     // SAFETY: `pids` holds `bytes` bytes, the most proc_listpids writes.
-    let got = unsafe { libc::proc_listpids(PROC_UID_ONLY, uid, pids.as_mut_ptr().cast(), bytes) };
+    let got = unsafe { libc::proc_listpids(kind, arg, pids.as_mut_ptr().cast(), bytes) };
     let got = usize::try_from(got).map_err(|_| io::Error::last_os_error())?;
     pids.truncate(got / width);
     pids.retain(|&pid| pid > 0);
@@ -533,7 +549,14 @@ pub(super) struct VnodeFd {
     pub(super) open_flags: u32,
     /// The vnode's type: [`VREG`] for a regular file.
     pub(super) vtype: u32,
-    /// The path the kernel builds for the vnode, firmlinks taken.
+    /// The volume the vnode is on, as [`path_by_id`] takes it.
+    pub(super) fsid: libc::fsid_t,
+    /// The vnode's device and inode numbers: the file, whichever
+    /// descriptor holds it.
+    pub(super) dev: u32,
+    pub(super) ino: u64,
+    /// The path the kernel builds for the vnode, firmlinks taken, at most
+    /// 1,023 bytes: of a longer path, its last names alone.
     pub(super) path: Vec<u8>,
 }
 
@@ -566,9 +589,13 @@ pub(super) fn vnode_fd(pid: libc::pid_t, fd: i32) -> io::Result<VnodeFd> {
         .map(|&c| c.cast_unsigned())
         .take_while(|&b| b != 0)
         .collect();
+    let vnode = &info.pvip.vip_vi;
     Ok(VnodeFd {
         open_flags: info.pfi.fi_openflags,
-        vtype: info.pvip.vip_vi.vi_type.cast_unsigned(),
+        vtype: vnode.vi_type.cast_unsigned(),
+        fsid: vnode.vi_fsid,
+        dev: vnode.vi_stat.vst_dev,
+        ino: vnode.vi_stat.vst_ino,
         path,
     })
 }
