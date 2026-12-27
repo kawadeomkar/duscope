@@ -298,10 +298,10 @@ enum Feed {
 }
 
 /// Runs `command`, which hands duscope a descriptor to read, while no other
-/// test of this file runs one. On macOS a lookup of `/dev/fd/N` fails now
-/// and then with "Bad file descriptor" while another process looks one up:
-/// `stat -L /dev/fd/0` meets it too, 4 times in 1,200 run 16 at once, and
-/// never when one in eight looks up a descriptor.
+/// test of this file runs one. On macOS a read of `/dev/fd/N` or `/dev/stdin`
+/// fails now and then with "Bad file descriptor" while other processes read
+/// descriptors: 0.3 to 0.7% of duscope runs, 16 at a time, each reading
+/// `/dev/stdin`. Without the turns, one run of this file's tests in 25 failed.
 fn one_at_a_time<T>(command: impl FnOnce() -> T) -> T {
     static DESCRIPTORS: Mutex<()> = Mutex::new(());
     let _turn = DESCRIPTORS.lock().unwrap_or_else(PoisonError::into_inner);
