@@ -3,19 +3,20 @@
 //! removal must never touch; the races are made to happen at a chosen step
 //! through [`hook::on_step`].
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use duscope_testkit::TestEnv;
 
-#[cfg(target_os = "linux")]
-use std::os::fd::AsFd;
-
 use super::{CheckedDir, create_checked, hook, remove_dir_checked, sync_checked, unlink_checked};
 use crate::RemoveError;
+use crate::platform::posix;
 
 /// `path`'s device and inode, as a plan records them.
 fn ident(path: &Path) -> (u64, u64) {
@@ -444,6 +445,277 @@ fn p5_sec_11_a_directory_is_synced_through_its_descriptor_not_what_its_path_hold
     // Nothing is at its path: an open of that would fail.
     fs::rename(&item, root.join("item.away")).unwrap();
     sync_checked(&dir).unwrap();
+}
+
+#[test]
+fn p5_walk_09_the_hook_and_two_errors_two_levels_down_name_the_whole_path() {
+    // A removal names an entry by the names of the directories it went down
+    // through: the test hook at every step, and two errors two levels under
+    // the item, a directory replaced before it is opened and one that
+    // cannot be removed once emptied. Its other errors build their paths
+    // the same way, from the same function.
+    let env = TestEnv::new();
+    let base = fs::canonicalize(env.tmp_dir()).unwrap();
+
+    // The directory itself, then everything under it, each once.
+    let root = tree_in(&base.join("steps"));
+    let item = root.join("item");
+    let mut expected = vec![item.clone()];
+    let mut dirs = vec![item.clone()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                dirs.push(entry.path());
+            }
+            expected.push(entry.path());
+        }
+    }
+    expected.sort();
+    let freeable = freeable(&item);
+    let parent = CheckedDir::open(&root).unwrap();
+    let steps = Rc::new(RefCell::new(Vec::new()));
+    let hook = {
+        let steps = Rc::clone(&steps);
+        hook::on_step(move |at| steps.borrow_mut().push(at.to_owned()))
+    };
+    let mut freed = 0;
+    remove_dir_checked(&parent, OsStr::new("item"), ident(&item), &mut freed).unwrap();
+    drop(hook);
+    let mut steps = steps.take();
+    steps.sort();
+    assert_eq!(steps, expected);
+    assert_eq!(freed, freeable);
+    outside_intact(&root);
+
+    // A directory two levels down swapped for a link after it was read,
+    // before it is opened.
+    let root = tree_in(&base.join("swapped"));
+    let item = root.join("item");
+    let deep = item.join("sub/deep");
+    let (at_deep, away, to) = (deep.clone(), root.join("deep.away"), root.join("outside"));
+    let hook = hook::on_step(move |at| {
+        if at == at_deep {
+            swap_for_link(&at_deep, &away, &to);
+        }
+    });
+    let parent = CheckedDir::open(&root).unwrap();
+    let err = remove_dir_checked(&parent, OsStr::new("item"), ident(&item), &mut 0).unwrap_err();
+    drop(hook);
+    assert!(
+        matches!(&err, RemoveError::Changed { path } if *path == deep),
+        "{err:?}"
+    );
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "{} is not what the plan saw: it has gone or been replaced",
+            deep.display()
+        )
+    );
+    assert!(root.join("deep.away/c.bin").exists());
+    outside_intact(&root);
+
+    // A file put in a directory two levels down after it was listed: the
+    // directory cannot be removed once emptied.
+    let root = tree_in(&base.join("late"));
+    let item = root.join("item");
+    let (file, late) = (item.join("sub/deep/c.bin"), item.join("sub/deep/late.bin"));
+    let at_late = late.clone();
+    let hook = hook::on_step(move |at| {
+        if at == file {
+            fs::write(&at_late, b"late").unwrap();
+        }
+    });
+    let parent = CheckedDir::open(&root).unwrap();
+    let err = remove_dir_checked(&parent, OsStr::new("item"), ident(&item), &mut 0).unwrap_err();
+    drop(hook);
+    let deep = item.join("sub/deep");
+    assert!(
+        matches!(&err, RemoveError::Io { path, .. } if *path == deep),
+        "{err:?}"
+    );
+    assert!(
+        err.to_string()
+            .starts_with(&format!("cannot remove {}: ", deep.display())),
+        "{err}"
+    );
+    assert!(late.exists());
+    outside_intact(&root);
+}
+
+/// How deep [`Chain`] goes below its `item`.
+const CHAIN_DEPTH: usize = 3_000;
+
+/// The name of each directory of [`Chain`] below its `item`.
+const CHAIN_NAME: [u8; 100] = [b'n'; 100];
+
+/// A chain of directories in `root`: `item`, and [`CHAIN_DEPTH`] levels of
+/// [`CHAIN_NAME`] below it, each made relative to the one above, since no
+/// path to its bottom fits `PATH_MAX`. Dropped, it removes what is left of
+/// the chain the same way, a descriptor a level, where a removal by path
+/// (`rm -rf`, the test environment's own) would fail and leave it.
+struct Chain {
+    root: PathBuf,
+}
+
+impl Chain {
+    fn make(root: &Path) -> Chain {
+        // Made first, so that a failure part-way removes what was made.
+        let chain = Chain {
+            root: root.to_owned(),
+        };
+        fs::create_dir(root.join("item")).unwrap();
+        let mut dir = posix::open_dir(&root.join("item")).unwrap();
+        for _ in 0..CHAIN_DEPTH {
+            dir = posix::with_c_name(&CHAIN_NAME, |name| {
+                // SAFETY: `dir` is open for the call and `name` is
+                // NUL-terminated.
+                posix::retry(|| unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o755) })?;
+                posix::open_with(Some(dir.as_fd()), name, posix::OPEN_DIR)
+            })
+            .unwrap();
+        }
+        chain
+    }
+}
+
+impl Drop for Chain {
+    fn drop(&mut self) {
+        // The name of the directory `levels` down from `root`.
+        let name = |levels: usize| {
+            if levels == 1 {
+                &b"item"[..]
+            } else {
+                &CHAIN_NAME[..]
+            }
+        };
+        // Down as far as the chain goes, then back up it, removing each
+        // level from the one above once it is closed.
+        posix::raise_nofile_limit();
+        let Ok(root) = posix::open_dir(&self.root) else {
+            return;
+        };
+        let mut levels = vec![root];
+        while let Some(up) = levels.last() {
+            let Ok(fd) = posix::with_c_name(name(levels.len()), |c_name| {
+                posix::open_with(Some(up.as_fd()), c_name, posix::OPEN_DIR)
+            }) else {
+                break;
+            };
+            levels.push(fd);
+        }
+        while levels.len() > 1 {
+            levels.pop();
+            if let Some(up) = levels.last() {
+                let _ = posix::with_c_name(name(levels.len()), |c_name| {
+                    super::remove_at(up.as_fd(), c_name, libc::AT_REMOVEDIR)
+                });
+            }
+        }
+    }
+}
+
+/// This process's own peak resident memory, in bytes: the high-water mark
+/// of its memory (`VmHWM`), which starts afresh at `exec`. `getrusage`'s
+/// peak would not do on Linux: it keeps, through `exec`, the peak of the
+/// process this one was started from.
+#[cfg(target_os = "linux")]
+fn peak_rss() -> u64 {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let kib = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|value| value.trim().strip_suffix("kB"))
+        .unwrap();
+    kib.trim().parse::<u64>().unwrap() * 1024
+}
+
+/// This process's own peak resident memory, in bytes: `getrusage`'s, which
+/// macOS gives in bytes and starts afresh at `exec`.
+#[cfg(target_os = "macos")]
+fn peak_rss() -> u64 {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: `usage` is writable for one rusage, which getrusage fills.
+    assert_eq!(
+        unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) },
+        0
+    );
+    // SAFETY: getrusage succeeded, so it filled the struct.
+    u64::try_from(unsafe { usage.assume_init() }.ru_maxrss).unwrap()
+}
+
+/// Names the chain to the copy of this test binary that removes it.
+const CHAIN_ROOT: &str = "DUSCOPE_TEST_REMOVE_DIR";
+
+#[test]
+fn p5_walk_09_a_deep_removal_holds_a_name_a_level_not_a_path() {
+    // Down a chain of 3,000 directories of 100-byte names, the paths of
+    // every level would take about 430 MiB at the bottom; their names take
+    // 300 kB. The removal runs in a copy of this test binary of its own,
+    // whose peak no other test's memory reaches, and reads that copy's own
+    // peak (see `peak_rss`).
+    let env = TestEnv::new();
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("root");
+    fs::create_dir(&root).unwrap();
+    let chain = Chain::make(&root);
+    let child = "platform::posix::unlink::tests::p5_walk_09_deep_removal_child_process";
+    let out = env
+        .command(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            child,
+            "--ignored",
+            "--test-threads",
+            "1",
+            "--nocapture",
+        ])
+        .env(CHAIN_ROOT, &root)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stdout}{stderr}");
+    assert!(
+        stdout.contains("1 passed"),
+        "the child did not run: {stdout}"
+    );
+    eprint!("{stderr}");
+    assert!(fs::symlink_metadata(root.join("item")).is_err());
+    drop(chain);
+}
+
+#[test]
+#[ignore = "run in a child process by p5_walk_09_a_deep_removal_holds_a_name_a_level_not_a_path"]
+fn p5_walk_09_deep_removal_child_process() {
+    let Some(root) = std::env::var_os(CHAIN_ROOT).map(PathBuf::from) else {
+        return;
+    };
+    let item = root.join("item");
+    let expect = ident(&item);
+    let parent = CheckedDir::open(&root).unwrap();
+    let before = peak_rss();
+    // A test binary's own peak is a few MiB here. One far above it is
+    // another process's, which would hide the removal's growth.
+    assert!(
+        before < 64 << 20,
+        "the peak before the removal, {before} bytes, is not this process's own"
+    );
+    let mut freed = 0;
+    remove_dir_checked(&parent, OsStr::new("item"), expect, &mut freed).unwrap();
+    let after = peak_rss();
+    let grew = after.saturating_sub(before);
+    eprintln!(
+        "a removal of {CHAIN_DEPTH} levels of {}-byte names: the peak grew by {grew} bytes \
+         ({} KiB), to {} KiB",
+        CHAIN_NAME.len(),
+        grew >> 10,
+        after >> 10
+    );
+    assert!(grew < 50 << 20, "the peak grew by {grew} bytes");
+    assert!(fs::symlink_metadata(&item).is_err());
 }
 
 #[cfg(target_os = "linux")]

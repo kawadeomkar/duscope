@@ -196,6 +196,14 @@ applies:
   Past the descriptors it keeps, each open looks up every name below the nearest directory it
   holds: a comb of 2,600 levels with two more directories beside each (7,801 in all) took 8.4 s
   on one thread, which reaches past them, and 3.6 s on 16 (arm64 macOS).
+- **A removal** (`clean --permanent`) takes memory in proportion to the depth, and to the
+  entries of the directories it is in: for each directory on its way down it holds a
+  descriptor, the directory's name and the names in it left to remove, never a path, and it
+  builds a path from the names only to report one, or on Linux to look one up in the mount table
+  where nothing else tells a mount point. A chain of 3,000 directories of 100-byte names raised
+  its peak by 1.1 MiB (a release build, arm64 macOS). The descriptors, one a level, bound the depth
+  it can remove: the limit is raised as for a scan, and past it the removal stops with
+  `io_error`, what it removed before staying removed.
 - **A query or a verb on a saved scan** takes time and memory that grow with the scan. No single
   read of the file runs past its step budget ([Index files](#3-index-files)), and once one read
   has met it every later read of the file fails at once, but a crafted file can stop each read
