@@ -62,6 +62,9 @@ pub fn run(
     let warnings = source.warnings(&args.walk);
     let indexed = source.indexed("export", &args.walk, &[])?;
     let (index, base) = (&*indexed.index, indexed.base);
+    // Before any output, and before the entry is read as a directory: the
+    // rows the export reads, held to the layout.
+    duscope_core::interchange::held(index, base).map_err(core_failure)?;
     // ncdu, GrandPerspective and QDirStat open a directory's tree.
     let tree = matches!(
         format,

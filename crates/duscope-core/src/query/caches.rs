@@ -40,7 +40,7 @@ use super::{
     remain, timegrammar::iso8601,
 };
 use crate::envelope::{CacheEntry, ProjectEntry, name_fields, path_fields};
-use crate::index::reader::{DirRow, FileRow, Paged};
+use crate::index::reader::{DirRow, FileRow, Nesting, Paged, Placed};
 use crate::rules::{Caches, Confirm};
 
 /// `caches`' default `--min-size`: 10 MiB.
@@ -495,6 +495,11 @@ fn find(view: &(impl TreeView + ?Sized), q: &CachesQuery<'_>) -> Vec<Found> {
     let mut open: Vec<Open> = Vec::new();
     let mut entries = Entries::new(view, last, &wanted);
     let mut next = entries.next();
+    // Each entry read held to where those before it place it, in the
+    // scan's ids: a directory whose `last_id` takes in a later sibling
+    // fails at the sibling, which would be read as under it.
+    let base = view.as_index().map_or(0, |(_, base)| base);
+    let mut nesting = Nesting::new(base);
     // The first id not passed: the entries before it are read, or inside a
     // cache passed over.
     let mut passed = 0;
@@ -543,6 +548,12 @@ fn find(view: &(impl TreeView + ?Sized), q: &CachesQuery<'_>) -> Vec<Found> {
         let Some(entry) = next.take() else {
             break;
         };
+        if let Err(e) = nesting.hold(&entry.placed(base)) {
+            if let Some((index, _)) = view.as_index() {
+                index.fail(&e);
+            }
+            break;
+        }
         if entry.id < id {
             // Inside a cache confirmed: read on from past it.
             entries.skip_to(id);
@@ -566,11 +577,26 @@ fn find(view: &(impl TreeView + ?Sized), q: &CachesQuery<'_>) -> Vec<Found> {
 }
 
 /// An entry the pass reads: a directory, with the last ids of its own files
-/// and of its subtree, or a file it looks for.
+/// and of its subtree, or a file it looks for; and its parent's id.
 struct Item<'v> {
     id: u32,
+    parent: u32,
     dir: Option<(u32, u32)>,
     name: Cow<'v, [u8]>,
+}
+
+impl Item<'_> {
+    /// Where it lies, in the scan's ids, for a view whose id 0 is the
+    /// scan's `base`.
+    fn placed(&self, base: u32) -> Placed {
+        Placed {
+            id: self.id.saturating_add(base),
+            parent: Some(self.parent.saturating_add(base)),
+            dir: self
+                .dir
+                .map(|(end, last)| (end.saturating_add(base), last.saturating_add(base))),
+        }
+    }
 }
 
 /// The entries the pass reads, in id order: every directory, and the files
@@ -611,6 +637,17 @@ impl<'v, V: TreeView + ?Sized> Entries<'v, V> {
     fn new(view: &'v V, last: u32, wanted: &'v [&'v [u8]]) -> Entries<'v, V> {
         if let Some((index, base)) = view.as_index() {
             let end = base.saturating_add(last);
+            // One range of ids: held to the layout first. Past a failed
+            // read, the walk reads nothing.
+            index.hold_subtree(base);
+            if index.failed() {
+                return Entries::Every {
+                    view,
+                    next: None,
+                    last,
+                    wanted,
+                };
+            }
             if let Some(files) = index.files_named(base, end, wanted) {
                 let mut dirs = index.dirs_in(base, end);
                 return Entries::Saved(Box::new(Saved {
@@ -646,13 +683,24 @@ impl<'v, V: TreeView + ?Sized> Entries<'v, V> {
                     *next = id.checked_add(1);
                     let node = view.node(id);
                     let name = view.name(id);
+                    let parent = node.parent;
                     if node.is_dir() {
                         let dir = Some((node.files_end, node.last_id));
-                        return Some(Item { id, dir, name });
+                        return Some(Item {
+                            id,
+                            parent,
+                            dir,
+                            name,
+                        });
                     }
                     if wanted.contains(&&*name) {
                         let dir = None;
-                        return Some(Item { id, dir, name });
+                        return Some(Item {
+                            id,
+                            parent,
+                            dir,
+                            name,
+                        });
                     }
                 }
                 *next = None;
@@ -694,6 +742,7 @@ impl<'v> Saved<'v> {
             let ids = (row.files_end, row.last_id);
             Some(Item {
                 id: row.id.saturating_sub(base),
+                parent: row.parent.saturating_sub(base),
                 dir: Some((ids.0.saturating_sub(base), ids.1.saturating_sub(base))),
                 name: Cow::Owned(row.name),
             })
@@ -701,6 +750,7 @@ impl<'v> Saved<'v> {
             let row = self.file.take()?;
             Some(Item {
                 id: row.id.saturating_sub(base),
+                parent: row.parent.saturating_sub(base),
                 dir: None,
                 name: Cow::Owned(row.name),
             })

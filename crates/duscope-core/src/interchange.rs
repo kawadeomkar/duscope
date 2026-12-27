@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::os::unix::ffi::OsStringExt;
 
 use crate::CoreError;
-use crate::index::reader::name_of;
+use crate::index::reader::{Nesting, Placed, name_of};
 use crate::index::{AUTOMOUNT, EXCLUDED, EXCLUDED_CACHE, Index, LATER_LINK};
 use crate::query::TreeView;
 
@@ -102,7 +102,34 @@ pub struct Row {
     pub dir: Option<DirFacts>,
 }
 
-/// Calls `each` with every entry from `base` down, in pre-order.
+/// Holds the rows an export of entry `base` reads to the layout, before it
+/// writes anything: those of a directory's subtree below the root, as a
+/// verb asked about the directory holds them. The root's, the whole scan's,
+/// are held one by one as [`walk`] reads them.
+///
+/// # Errors
+///
+/// [`CoreError::IndexCorrupt`] when a row breaks the layout, or when a read
+/// of the index failed before.
+pub fn held(index: &Index, base: u32) -> Result<(), CoreError> {
+    index.held_subtree(base)?;
+    sound(index)
+}
+
+/// The index's failed read, if one failed, as [`CoreError::IndexCorrupt`].
+fn sound(index: &Index) -> Result<(), CoreError> {
+    match index.failure() {
+        Some(message) => Err(CoreError::IndexCorrupt {
+            file: index.file().display().to_string(),
+            message,
+            budget_cut: index.budget_cut(),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Calls `each` with every entry from `base` down, in pre-order, its rows
+/// held to the layout first ([`held`]).
 ///
 /// # Errors
 ///
@@ -113,6 +140,7 @@ pub fn walk(
     base: u32,
     mut each: impl FnMut(&Row) -> Result<(), CoreError>,
 ) -> Result<(), CoreError> {
+    held(index, base)?;
     let corrupt = |e: rusqlite::Error| index.corrupt(&e);
     let last = index.node(base).last_id;
     let facts = Facts {
@@ -126,36 +154,59 @@ pub fn walk(
     let mut dirs = db
         .prepare(
             "SELECT id, last_id, name, apparent, allocated, cum_apparent, cum_allocated, \
-             mtime, atime, btime, mode, uid, gid, flags, errors IS NOT NULL, dev, depth \
-             FROM dirs WHERE id BETWEEN ?1 AND ?2 ORDER BY id",
+             mtime, atime, btime, mode, uid, gid, flags, errors IS NOT NULL, dev, depth, \
+             parent_id, files_end FROM dirs WHERE id BETWEEN ?1 AND ?2 ORDER BY id",
         )
         .map_err(corrupt)?;
     let mut files = db
         .prepare(
             "SELECT f.id, f.name, f.apparent, f.allocated, f.charged, f.mtime, f.atime, \
-             f.btime, f.mode, f.uid, f.gid, f.nlink, f.kind, f.flags, d.depth + 1 \
+             f.btime, f.mode, f.uid, f.gid, f.nlink, f.kind, f.flags, d.depth + 1, f.parent_id \
              FROM files AS f JOIN dirs AS d ON d.id = f.parent_id \
              WHERE f.id BETWEEN ?1 AND ?2 ORDER BY f.id",
         )
         .map_err(corrupt)?;
     let mut dir_rows = dirs.query([base, last]).map_err(corrupt)?;
     let mut file_rows = files.query([base, last]).map_err(corrupt)?;
-    let mut next_dir =
-        || -> rusqlite::Result<Option<Row>> { dir_rows.next()?.map(|r| facts.dir(r)).transpose() };
-    let mut next_file = || -> rusqlite::Result<Option<Row>> {
-        file_rows.next()?.map(|r| facts.file(r)).transpose()
+    // Each row with where it lies, which is held before it is written: at
+    // the root, whose rows no hold took first, a directory whose `last_id`
+    // takes in a later sibling fails at the sibling.
+    let mut next_dir = || -> rusqlite::Result<Option<(Row, Placed)>> {
+        let Some(r) = dir_rows.next()? else {
+            return Ok(None);
+        };
+        let placed = Placed {
+            id: r.get(0)?,
+            parent: r.get(17)?,
+            dir: Some((r.get(18)?, r.get(1)?)),
+        };
+        Ok(Some((facts.dir(r)?, placed)))
     };
+    let mut next_file = || -> rusqlite::Result<Option<(Row, Placed)>> {
+        let Some(r) = file_rows.next()? else {
+            return Ok(None);
+        };
+        let placed = Placed {
+            id: r.get(0)?,
+            parent: r.get(15)?,
+            dir: None,
+        };
+        Ok(Some((facts.file(r)?, placed)))
+    };
+    let mut nesting = Nesting::new(base);
     let mut dir = next_dir().map_err(corrupt)?;
     let mut file = next_file().map_err(corrupt)?;
     // The two tables share one id sequence: the smaller id comes first.
     loop {
         match (dir.take(), file.take()) {
-            (Some(d), f) if f.as_ref().is_none_or(|f| d.id < f.id) => {
+            (Some((d, at)), f) if f.as_ref().is_none_or(|(f, _)| d.id < f.id) => {
+                nesting.hold(&at).map_err(corrupt)?;
                 each(&d)?;
                 dir = next_dir().map_err(corrupt)?;
                 file = f;
             }
-            (d, Some(f)) => {
+            (d, Some((f, at))) => {
+                nesting.hold(&at).map_err(corrupt)?;
                 each(&f)?;
                 file = next_file().map_err(corrupt)?;
                 dir = d;
@@ -163,14 +214,7 @@ pub fn walk(
             _ => break,
         }
     }
-    if let Some(message) = index.failure() {
-        return Err(CoreError::IndexCorrupt {
-            file: index.file().display().to_string(),
-            message,
-            budget_cut: index.budget_cut(),
-        });
-    }
-    Ok(())
+    sound(index)
 }
 
 /// What turns the index's rows into [`Row`] values.
@@ -273,9 +317,11 @@ impl Facts<'_> {
     }
 }
 
-/// A size or count the index stores as an integer, which is never negative.
+/// A size, count or device the index stores as the signed 64-bit integer
+/// with the same bits (`docs/index-format.md`): a total past 2^63 - 1 reads
+/// back as itself, not as 0.
 fn unsigned(n: i64) -> u64 {
-    u64::try_from(n).unwrap_or(0)
+    n.cast_unsigned()
 }
 
 /// Each hard-linked file's device and inode between `first` and `last`.

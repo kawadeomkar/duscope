@@ -35,6 +35,12 @@
 //! so a damaged row it never reaches goes unreported; here it does not, and
 //! the verb fails `index_corrupt` with nothing read from the tree.
 //!
+//! `scans --check` holds the rows to more than their layout first
+//! ([`checked`]): every directory's stored totals, counts and newest time
+//! against its subtree's rows, `type_stats` against the files, each file's
+//! kind and extension, every name below the root, and the link and clone
+//! groups' first ids (`rows::rows_keep_their_promises`).
+//!
 //! The answer is only ever reported: nothing reads it to skip work.
 
 use std::ffi::OsStr;
@@ -45,8 +51,15 @@ use std::time::Instant;
 use crate::CoreError;
 use crate::ancestry::Ancestry;
 use crate::index::Index;
-use crate::index::reader::{dir_ids, file_ids, layout_error, misplaced, missing, name_of};
+use crate::index::reader::{
+    Nesting, Placed, dir_ids, file_ids, layout_error, missing, name_length, not_a_name,
+    unentered_ids,
+};
+
+mod rows;
+
 use crate::query::TreeView;
+pub(crate) use rows::hold_totals;
 
 /// Directories read per call to [`duscope_walk::stamp_dirs`]: the paths of
 /// a chunk are held at once, never a whole scan's.
@@ -140,10 +153,11 @@ impl Chunk {
 }
 
 /// Whether a directory listing can return `name`: not empty, `.` or `..`,
-/// and without a slash. A name it cannot comes from a file no scan wrote,
-/// and would lead the sweep outside the root.
+/// and without a slash, as a verb that reads it holds it ([`not_a_name`]).
+/// A name it cannot comes from a file no scan wrote, and would lead the
+/// sweep outside the root.
 fn listable(name: &[u8]) -> bool {
-    !name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/')
+    not_a_name(name).is_none()
 }
 
 /// Sweeps every directory `index` holds, but those strictly under its root
@@ -161,6 +175,26 @@ pub fn sweep(index: &Index, leave_out: &[PathBuf]) -> Result<Sweep, CoreError> {
     swept(index, leave_out).map(|(found, _)| found)
 }
 
+/// [`sweep`], after every row of `index` is held to what the format
+/// promises of it beyond its layout: each directory's `cum_apparent`,
+/// `cum_allocated`, `cum_du_compatible`, `n_files`, `n_dirs`, `max_mtime`
+/// and `depth` to what the rows of its subtree make, `type_stats` to the
+/// files, each file's `kind` to those a row of `files` holds and its `ext`
+/// to its name's, every name below the root to a name a directory lists,
+/// and each link and clone group's `first_id` to its lowest member. What
+/// `scans --check` runs.
+///
+/// # Errors
+///
+/// As [`sweep`]'s, and [`CoreError::IndexCorrupt`] for the first row that
+/// breaks one of those promises.
+pub fn checked(index: &Index, leave_out: &[PathBuf]) -> Result<Sweep, CoreError> {
+    let corrupt = |e: rusqlite::Error| index.corrupt(&e);
+    rows_keep_the_layout(index).map_err(corrupt)?;
+    rows::rows_keep_their_promises(index).map_err(corrupt)?;
+    swept_from(index, leave_out).map(|(found, _)| found)
+}
+
 /// [`sweep`], and the most bytes of paths it held at once: the path it is
 /// at, what puts that path back on the way up, and the chunk waiting to be
 /// read, as allocated. They are the depth times a name, and a chunk of
@@ -170,9 +204,14 @@ pub fn sweep(index: &Index, leave_out: &[PathBuf]) -> Result<Sweep, CoreError> {
 /// square of a chain's depth: `stamp_dirs` reads a path, and each must be
 /// whole when it does. What is held at once stays the chunk's.
 fn swept(index: &Index, leave_out: &[PathBuf]) -> Result<(Sweep, usize), CoreError> {
+    rows_keep_the_layout(index).map_err(|e| index.corrupt(&e))?;
+    swept_from(index, leave_out)
+}
+
+/// [`swept`], on an index whose layout holds.
+fn swept_from(index: &Index, leave_out: &[PathBuf]) -> Result<(Sweep, usize), CoreError> {
     let started = Instant::now();
     let corrupt = |e: rusqlite::Error| index.corrupt(&e);
-    rows_keep_the_layout(index).map_err(corrupt)?;
     let (options, _) = crate::rescan::options(index)?;
     let meta = index.meta();
     // Touched while the scan ran, with the margin on either side.
@@ -219,7 +258,8 @@ fn swept(index: &Index, leave_out: &[PathBuf]) -> Result<(Sweep, usize), CoreErr
         if below {
             // An id that does not fit is refused by the layout's check.
             let entry = u32::try_from(id).unwrap_or(u32::MAX);
-            let name = name_of("dirs", entry, row.get(2).map_err(corrupt)?).map_err(corrupt)?;
+            let name: Vec<u8> = row.get(2).map_err(corrupt)?;
+            name_length("dirs", entry, &name).map_err(corrupt)?;
             if unread_to.is_none() && !listable(&name) {
                 unread_to = Some(last_id);
             }
@@ -272,20 +312,23 @@ fn swept(index: &Index, leave_out: &[PathBuf]) -> Result<(Sweep, usize), CoreErr
 /// tables, and each entry below the root must lie where its parent's ids
 /// place it (a file up to the parent's `files_end`, a directory after it
 /// with its subtree inside the parent's), so that a walk over the ids or
-/// down the tree meets nothing the reader would refuse.
+/// down the tree meets nothing the reader would refuse. A directory the
+/// scan listed without entering holds no rows ([`unentered_ids`]).
 pub(crate) fn rows_keep_the_layout(index: &Index) -> rusqlite::Result<()> {
     let db = index.db();
     let len = index.len();
-    let mut dir_rows =
-        db.prepare("SELECT id, parent_id, files_end, last_id FROM dirs NOT INDEXED ORDER BY id")?;
+    let mut dir_rows = db.prepare(
+        "SELECT id, parent_id, files_end, last_id, flags FROM dirs NOT INDEXED ORDER BY id",
+    )?;
     let mut dirs = dir_rows.query([])?;
-    let mut next_dir = || -> rusqlite::Result<Option<Row>> {
+    let mut next_dir = || -> rusqlite::Result<Option<Placed>> {
         let Some(row) = dirs.next()? else {
             return Ok(None);
         };
         let (id, parent, files_end, last) = (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
         dir_ids(id, parent, files_end, last, len)?;
-        Ok(Some(Row {
+        unentered_ids(id, row.get(4)?, files_end, last)?;
+        Ok(Some(Placed {
             id,
             parent,
             dir: Some((files_end, last)),
@@ -293,22 +336,21 @@ pub(crate) fn rows_keep_the_layout(index: &Index) -> rusqlite::Result<()> {
     };
     let mut file_rows = db.prepare("SELECT id, parent_id FROM files NOT INDEXED ORDER BY id")?;
     let mut files = file_rows.query([])?;
-    let mut next_file = || -> rusqlite::Result<Option<Row>> {
+    let mut next_file = || -> rusqlite::Result<Option<Placed>> {
         let Some(row) = files.next()? else {
             return Ok(None);
         };
         let (id, parent) = (row.get(0)?, row.get(1)?);
         file_ids(id, parent)?;
-        Ok(Some(Row {
+        Ok(Some(Placed {
             id,
             parent: Some(parent),
             dir: None,
         }))
     };
     let (mut dir, mut file) = (next_dir()?, next_file()?);
-    // The directories whose subtrees hold the id reached, the innermost
-    // last: each one's id, `files_end` and `last_id`.
-    let mut open: Vec<(u32, u32, u32)> = Vec::new();
+    // The directories whose subtrees hold the id reached.
+    let mut nesting = Nesting::new(0);
     // The id the rows have reached.
     let mut expected = 0u32;
     loop {
@@ -334,7 +376,7 @@ pub(crate) fn rows_keep_the_layout(index: &Index) -> rusqlite::Result<()> {
                 row.id
             )));
         }
-        nests(&row, &mut open)?;
+        nesting.hold(&row)?;
         if row.dir.is_some() {
             dir = next_dir()?;
         } else {
@@ -344,52 +386,6 @@ pub(crate) fn rows_keep_the_layout(index: &Index) -> rusqlite::Result<()> {
     }
     if expected < len {
         return Err(missing(expected, len));
-    }
-    Ok(())
-}
-
-/// A row of `dirs` or `files` as the check reads it: its id, its parent,
-/// and a directory's `files_end` and `last_id`.
-struct Row {
-    id: u32,
-    parent: Option<u32>,
-    dir: Option<(u32, u32)>,
-}
-
-/// Holds `row`, the next in id order, to where the directories `open`
-/// (each one's id, `files_end` and `last_id`, the innermost last) place
-/// it, and opens it when it is a directory.
-fn nests(row: &Row, open: &mut Vec<(u32, u32, u32)>) -> rusqlite::Result<()> {
-    let id = row.id;
-    let table = if row.dir.is_some() { "dirs" } else { "files" };
-    while open.last().is_some_and(|&(_, _, last)| last < id) {
-        open.pop();
-    }
-    let what = match (open.last(), row.dir) {
-        // The root.
-        (None, _) if id == 0 => None,
-        (None, _) => Some("it lies past the root's last_id".to_owned()),
-        (Some(&(parent, ..)), _) if row.parent != Some(parent) => Some(format!(
-            "its parent_id {} is not {parent}, the directory whose subtree its id lies in",
-            row.parent
-                .map_or_else(|| "NULL".to_owned(), |p| p.to_string())
-        )),
-        (Some(&(_, files_end, _)), None) if id > files_end => Some(format!(
-            "it is a file past its parent's files_end, {files_end}"
-        )),
-        (Some(&(_, files_end, _)), Some(_)) if id <= files_end => Some(format!(
-            "it is a directory that its parent's files_end, {files_end}, takes in as a file"
-        )),
-        (Some(&(.., end)), Some((_, last))) if last > end => {
-            Some(format!("its last_id {last} is past its parent's, {end}"))
-        }
-        _ => None,
-    };
-    if let Some(what) = what {
-        return Err(misplaced(table, id, &what));
-    }
-    if let Some((files_end, last)) = row.dir {
-        open.push((id, files_end, last));
     }
     Ok(())
 }

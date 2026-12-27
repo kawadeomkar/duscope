@@ -99,6 +99,11 @@ use crate::query::{Dataless, Node, TreeView, abs_path};
 /// The major version of the index this build reads.
 const MAJOR: u32 = 2;
 
+/// The first minor of [`MAJOR`] that records that a directory the excludes
+/// kept the scan out of counts nothing in its totals: 2.2. A 2.0 or 2.1
+/// file does not say which it holds.
+const EXCLUDED_COUNT_NOTHING: u32 = 2;
+
 /// The longest statement the connection parses, the schema's included: an
 /// index's longest, `dirs`' `CREATE TABLE`, is under 1 KiB, and the
 /// reader's own are under 2 KiB. The parser stops at this many bytes, so
@@ -426,6 +431,9 @@ pub struct Index {
     last_miss: std::cell::Cell<Option<u32>>,
     /// The first read that failed after the file opened.
     failed: RefCell<Option<String>>,
+    /// The directories whose subtrees' rows have been held to the layout
+    /// ([`Index::hold_subtree`]).
+    held_subtrees: RefCell<Vec<u32>>,
     /// The steps each statement may take.
     budget: Arc<Budget>,
     /// How a second connection to the scan is opened ([`Index::again`],
@@ -567,7 +575,7 @@ impl Index {
             _ => Attrs::Basic,
         };
         let len = entry_count(&db, meta.int("n_entries")).map_err(corrupt)?;
-        let root_bytes = meta.bytes("root");
+        let root_bytes = held_root(meta.bytes("root")).map_err(corrupt)?;
         let read = ScanMeta {
             scan_id,
             root: root_bytes.clone(),
@@ -613,6 +621,7 @@ impl Index {
             misses: RefCell::new(HashMap::new()),
             last_miss: std::cell::Cell::new(None),
             failed: RefCell::new(None),
+            held_subtrees: RefCell::new(Vec::new()),
             budget,
             reopen: Reopen {
                 deadline: opening.deadline,
@@ -694,6 +703,14 @@ impl Index {
     /// The index version the file records.
     pub fn version(&self) -> &str {
         &self.version
+    }
+
+    /// Whether the file records that a directory the excludes kept the scan
+    /// out of counts nothing in its totals, its own and every total above
+    /// it: `index_version` 2.2 or later. A 2.0 or 2.1 file does not say:
+    /// a release that writes one counts its own size there.
+    pub(crate) fn excluded_count_nothing(&self) -> bool {
+        minor(&self.version).is_some_and(|minor| minor >= EXCLUDED_COUNT_NOTHING)
     }
 
     /// The attributes the scan collected.
@@ -841,8 +858,9 @@ impl Index {
     /// What the scan could not read: each unreadable directory (its id, no
     /// name, and the error number), and each entry a directory listed but
     /// could not examine (the directory's id, the entry's name, the error
-    /// number). Together they hold no more than the file does (`Kept`), each
-    /// name no more than `NAME_BYTES`.
+    /// number), each such directory a row of `dirs`.
+    /// Together they hold no more than the file does (`Kept`), each name no
+    /// more than `NAME_BYTES`.
     pub fn scan_errors(&self) -> Result<Vec<ScanErrorRow>, CoreError> {
         let read = || -> rusqlite::Result<Vec<ScanErrorRow>> {
             let mut kept = self.kept("dirs and scan_errors");
@@ -854,11 +872,13 @@ impl Index {
                     Ok((row.get(0)?, None, row.get(1)?))
                 })?
                 .collect::<rusqlite::Result<_>>()?;
-            let mut stmt = self
-                .db
-                .prepare("SELECT dir_id, name, errno FROM scan_errors")?;
+            let mut stmt = self.db.prepare(
+                "SELECT e.dir_id, e.name, e.errno, d.id IS NOT NULL FROM scan_errors AS e \
+                 LEFT JOIN dirs AS d ON d.id = e.dir_id",
+            )?;
             let entries = stmt.query_map([], |row| {
                 let dir: u32 = row.get(0)?;
+                error_dir(dir, row.get(3)?)?;
                 let name = error_name(dir, row.get(1)?)?;
                 kept.row(name.len())?;
                 Ok((dir, Some(name), row.get(2)?))
@@ -1187,8 +1207,160 @@ impl Index {
         self.fail(&misplaced(table, id, what));
     }
 
+    /// Holds the rows of `dirs` in the subtree of directory `base`, below
+    /// the root, to the layout, once for each `base`: each one's parent in
+    /// the subtree and its own subtree inside it, each after its parent's
+    /// files, and the subtrees of each directory's subdirectories filling
+    /// its ids after its files, in order; and none, the directory itself
+    /// included, that the scan listed without entering holding rows
+    /// ([`unentered_ids`]). A verb asked about the directory reads its ids
+    /// as one range, by SQL, and builds its entries' paths from their
+    /// parents: a row of the range that lies outside it (a directory whose
+    /// `last_id` takes in its later siblings) would have the verb count
+    /// those siblings' files as the directory's, under paths that name no
+    /// entry. The first row that does not hold is the failed read
+    /// ([`Index::failure`]), worded as a walk of the tree words it. One
+    /// pass over the subtree's rows of `dirs`, in id order; what it holds
+    /// at once is the subtree's depth.
+    pub(crate) fn hold_subtree(&self, base: u32) {
+        if base == 0 || self.failed() || self.held_subtrees.borrow().contains(&base) {
+            return;
+        }
+        let node = self.node(base);
+        if !node.is_dir() || self.failed() {
+            return;
+        }
+        match self.subtree_rows(base, node.files_end, node.last_id) {
+            Ok(()) => self.held_subtrees.borrow_mut().push(base),
+            Err(e) => self.fail(&e),
+        }
+    }
+
+    /// [`Index::hold_subtree`], for a reader that fails where it does: the
+    /// rows' failure as [`CoreError::IndexCorrupt`]. A read that failed
+    /// before is left to the reader that made it.
+    pub(crate) fn held_subtree(&self, base: u32) -> Result<(), CoreError> {
+        if self.failed() {
+            return Ok(());
+        }
+        self.hold_subtree(base);
+        match self.failure() {
+            Some(message) => Err(CoreError::IndexCorrupt {
+                file: self.path.display().to_string(),
+                message,
+                budget_cut: self.budget_cut(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Index::hold_subtree`]'s pass over the subtree of directory `base`,
+    /// whose own files end at `files_end` and subtree at `last`.
+    fn subtree_rows(&self, base: u32, files_end: u32, last: u32) -> rusqlite::Result<()> {
+        /// A directory the pass is inside: its id, `files_end` and
+        /// `last_id`, and the id its next subdirectory must start at.
+        struct Open {
+            id: u32,
+            files_end: u32,
+            last: u32,
+            next: u64,
+        }
+        let unfilled = |o: &Open| {
+            misplaced(
+                "dirs",
+                o.id,
+                &format!(
+                    "the subtrees of its subdirectories do not fill its ids from files_end + 1 \
+                     to last_id (files_end {}, last_id {})",
+                    o.files_end, o.last
+                ),
+            )
+        };
+        let close = |o: Open| {
+            if o.next == u64::from(o.last) + 1 {
+                Ok(())
+            } else {
+                Err(unfilled(&o))
+            }
+        };
+        let mut open = vec![Open {
+            id: base,
+            files_end,
+            last,
+            next: u64::from(files_end) + 1,
+        }];
+        let mut stmt = self.db.prepare(
+            "SELECT id, parent_id, files_end, last_id, flags FROM dirs \
+             WHERE id BETWEEN ?1 AND ?2 ORDER BY id",
+        )?;
+        let mut rows = stmt.query([base, last])?;
+        while let Some(row) = rows.next()? {
+            let (id, parent, end, sub_last): (u32, Option<u32>, u32, u32) =
+                (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
+            unentered_ids(id, row.get(4)?, end, sub_last)?;
+            if id == base {
+                continue;
+            }
+            dir_ids(id, parent, end, sub_last, self.len)?;
+            // `dir_ids` holds the parent of every row but the root's.
+            let parent = parent.unwrap_or(0);
+            while open.len() > 1 && open.last().is_some_and(|o| o.last < id) {
+                if let Some(o) = open.pop() {
+                    close(o)?;
+                }
+            }
+            let Some(top) = open.last_mut() else { break };
+            if parent < base || sub_last > last {
+                return Err(misplaced(
+                    "dirs",
+                    id,
+                    &format!(
+                        "its parent_id {parent} and last_id {sub_last} put it outside the \
+                         subtree of the entry {base}, which ends at {last}"
+                    ),
+                ));
+            }
+            if parent != top.id {
+                return Err(misplaced(
+                    "dirs",
+                    top.id,
+                    &format!(
+                        "its last_id takes in id {id} as a directory, which is not a directory \
+                         whose parent_id is {}",
+                        top.id
+                    ),
+                ));
+            }
+            if id <= top.files_end {
+                return Err(misplaced(
+                    "dirs",
+                    top.id,
+                    &format!(
+                        "its files_end takes in id {id} as a file, which is not a file whose \
+                         parent_id is {}",
+                        top.id
+                    ),
+                ));
+            }
+            if u64::from(id) != top.next || sub_last > top.last {
+                return Err(unfilled(top));
+            }
+            top.next = u64::from(sub_last) + 1;
+            open.push(Open {
+                id,
+                files_end: end,
+                last: sub_last,
+                next: u64::from(end) + 1,
+            });
+        }
+        while let Some(o) = open.pop() {
+            close(o)?;
+        }
+        Ok(())
+    }
+
     /// Keeps the first failed read.
-    fn fail(&self, e: &rusqlite::Error) {
+    pub(crate) fn fail(&self, e: &rusqlite::Error) {
         let mut failed = self.failed.borrow_mut();
         if failed.is_none() {
             *failed = Some(self.budget.explain(read_error(e)));
@@ -1525,6 +1697,7 @@ impl TreeView for Index {
     /// From `dirs.dev`: a directory on another device than its parent's.
     /// A file is its own one root, on its directory's device.
     fn volume_roots(&self, dir: u32) -> Vec<crate::query::VolumeRoot> {
+        self.hold_subtree(dir);
         let node = self.node(dir);
         if !node.is_dir() {
             return crate::query::file_root(&node, self.dir_dev(node.parent))
@@ -1561,6 +1734,7 @@ impl TreeView for Index {
     /// From `dirs.flags`: the directories flagged `subvolume` (bit 7).
     fn subvolume_roots(&self, dir: u32) -> Vec<crate::query::VolumeRoot> {
         const _: () = assert!(Flags::SUBVOLUME.bits() == 128);
+        self.hold_subtree(dir);
         let last = self.node(dir).last_id;
         let read = || -> rusqlite::Result<Vec<crate::query::VolumeRoot>> {
             let mut kept = self.kept("dirs");
@@ -1591,6 +1765,7 @@ impl TreeView for Index {
     /// spells as it is.
     fn automount_points(&self, dir: u32) -> u64 {
         const _: () = assert!(AUTOMOUNT == 16384);
+        self.hold_subtree(dir);
         let last = self.node(dir).last_id;
         self.db
             .query_row(
@@ -1611,6 +1786,7 @@ impl TreeView for Index {
     /// spells as it is; a later link of a dataless file counts once.
     fn dataless(&self, dir: u32) -> Dataless {
         const _: () = assert!(Flags::DATALESS.bits() == 4);
+        self.hold_subtree(dir);
         let last = self.node(dir).last_id;
         self.db
             .query_row(
@@ -1660,6 +1836,8 @@ const NAMES: usize = 256;
 pub(crate) struct DirRow {
     /// Its id.
     pub id: u32,
+    /// Its parent's id; 0 for the root.
+    pub parent: u32,
     /// The id of its last own file; its own id when it has none.
     pub files_end: u32,
     /// The last id of its subtree.
@@ -1668,11 +1846,14 @@ pub(crate) struct DirRow {
     pub name: Vec<u8>,
 }
 
-/// A non-directory's row as such a pass reads it: its id and its name.
+/// A non-directory's row as such a pass reads it: its id, its parent's and
+/// its name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FileRow {
     /// Its id.
     pub id: u32,
+    /// Its parent's id.
+    pub parent: u32,
     /// Its name.
     pub name: Vec<u8>,
 }
@@ -1712,6 +1893,7 @@ impl PagedRow for DirRow {
         }
         Ok(DirRow {
             id,
+            parent,
             files_end,
             last_id,
             name: name_of("dirs", id, row.get(4)?)?,
@@ -1738,6 +1920,7 @@ impl PagedRow for FileRow {
         }
         Ok(FileRow {
             id,
+            parent,
             name: name_of("files", id, row.get(2)?)?,
         })
     }
@@ -2006,13 +2189,22 @@ fn dir_from_row(id: u32, row: &Row<'_>, len: u32) -> rusqlite::Result<Node> {
 
 /// A non-directory's node from its `files` row and its parent's depth, as
 /// [`Index::read_block`] selects them (`id` first); a row whose parent is
-/// not before it fails, as a directory's does ([`dir_ids`]).
+/// not before it fails, as a directory's does ([`dir_ids`]), and so does a
+/// row of kind `dir`: `files` holds no directory, and a node read as one
+/// would be listed, sized and walked as a directory with no row of `dirs`.
 fn file_from_row(id: u32, row: &Row<'_>) -> rusqlite::Result<Node> {
     let flags: u32 = row.get(12)?;
     let kind: String = row.get(11)?;
     let parent_depth: Option<u32> = row.get(13)?;
     let parent: u32 = row.get(1)?;
     file_ids(id, parent)?;
+    if kind == "dir" {
+        return Err(misplaced(
+            "files",
+            id,
+            "its kind is dir, and files holds no directory",
+        ));
+    }
     Ok(Node {
         id,
         parent,
@@ -2025,7 +2217,6 @@ fn file_from_row(id: u32, row: &Row<'_>) -> rusqlite::Result<Node> {
         },
         kind: match kind.as_str() {
             "file" => Kind::File,
-            "dir" => Kind::Dir,
             "symlink" => Kind::Symlink,
             _ => Kind::Unknown,
         },
@@ -2088,6 +2279,123 @@ pub(crate) fn dir_ids(
     Ok(())
 }
 
+/// The flags of a directory the scan listed without entering: an exclude
+/// kept the walk out of it (bits 10 and 11; bit 13 goes with bit 10), or it
+/// is an automount point the kernel had not mounted (bit 14). Every writer
+/// sets them on a directory the walk skipped alone, which it never reads,
+/// and the importer on one with nothing under it.
+const UNENTERED: u32 = EXCLUDED | EXCLUDED_CACHE | AUTOMOUNT;
+
+/// Refuses the row of directory `id`, whose flags are `flags`, when they
+/// say the scan listed it without entering it ([`UNENTERED`]) and its
+/// `files_end` or `last_id` puts rows under it: rows no scan wrote, which
+/// a verb would count in the totals above it, and which `clean`'s walk,
+/// leaving such a directory out of what it compares with the rows, would
+/// never compare with the tree.
+pub(crate) fn unentered_ids(
+    id: u32,
+    flags: u32,
+    files_end: u32,
+    last_id: u32,
+) -> rusqlite::Result<()> {
+    if flags & UNENTERED != 0 && (files_end != id || last_id != id) {
+        return Err(misplaced(
+            "dirs",
+            id,
+            &format!(
+                "the scan listed it without entering it, yet its files_end {files_end} and \
+                 last_id {last_id} put rows under it"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// A row of `dirs` or `files` as a pass in id order holds it to where the
+/// rows before it place it ([`Nesting`]): its id, its parent, and a
+/// directory's `files_end` and `last_id`.
+pub(crate) struct Placed {
+    pub(crate) id: u32,
+    pub(crate) parent: Option<u32>,
+    pub(crate) dir: Option<(u32, u32)>,
+}
+
+/// The directories whose subtrees hold the id a pass over the rows in id
+/// order has reached, from the pass's first row, the innermost last: each
+/// row the pass reads must lie where they place it, its parent the
+/// innermost, a file up to that one's `files_end`, a directory after it
+/// with its subtree inside that one's. A pass may read every row (`scans
+/// --check`) or some of them (the directories alone, held to no
+/// `files_end`, or those and the files of some names), and holds each it
+/// reads: a directory whose `last_id` takes in a later sibling fails at the
+/// first row of the sibling's that the pass reads, whose parent it is not.
+pub(crate) struct Nesting {
+    /// The id of the pass's first row, which nothing before it places.
+    first: u32,
+    /// Each open directory's id, `files_end` and `last_id`.
+    open: Vec<(u32, u32, u32)>,
+    /// Whether a row is held to its parent's `files_end`: not by a pass
+    /// over the directories alone, which reads no file by it.
+    files: bool,
+}
+
+impl Nesting {
+    /// A pass whose first row is `first`'s.
+    pub(crate) fn new(first: u32) -> Nesting {
+        Nesting {
+            first,
+            open: Vec::new(),
+            files: true,
+        }
+    }
+
+    /// A pass over the directories alone, whose first row is `first`'s:
+    /// each held to its parent and to its parent's `last_id`.
+    pub(crate) fn dirs_only(first: u32) -> Nesting {
+        Nesting {
+            files: false,
+            ..Nesting::new(first)
+        }
+    }
+
+    /// Holds `row`, the next the pass reads, to where the open directories
+    /// place it, and opens it when it is a directory.
+    pub(crate) fn hold(&mut self, row: &Placed) -> rusqlite::Result<()> {
+        let id = row.id;
+        let table = if row.dir.is_some() { "dirs" } else { "files" };
+        while self.open.last().is_some_and(|&(_, _, last)| last < id) {
+            self.open.pop();
+        }
+        let what = match (self.open.last(), row.dir) {
+            (None, _) if id == self.first => None,
+            (None, _) if self.first == 0 => Some("it lies past the root's last_id".to_owned()),
+            (None, _) => Some(format!("it lies past the last_id of entry {}", self.first)),
+            (Some(&(parent, ..)), _) if row.parent != Some(parent) => Some(format!(
+                "its parent_id {} is not {parent}, the directory whose subtree its id lies in",
+                row.parent
+                    .map_or_else(|| "NULL".to_owned(), |p| p.to_string())
+            )),
+            (Some(&(_, files_end, _)), None) if self.files && id > files_end => Some(format!(
+                "it is a file past its parent's files_end, {files_end}"
+            )),
+            (Some(&(_, files_end, _)), Some(_)) if self.files && id <= files_end => Some(format!(
+                "it is a directory that its parent's files_end, {files_end}, takes in as a file"
+            )),
+            (Some(&(.., end)), Some((_, last))) if last > end => {
+                Some(format!("its last_id {last} is past its parent's, {end}"))
+            }
+            _ => None,
+        };
+        if let Some(what) = what {
+            return Err(misplaced(table, id, &what));
+        }
+        if let Some((files_end, last)) = row.dir {
+            self.open.push((id, files_end, last));
+        }
+        Ok(())
+    }
+}
+
 /// Refuses the row of file `id` unless its parent comes before it, as a
 /// directory's must ([`dir_ids`]). A scan of a single file stores the file
 /// as the root, whose `parent_id` is not checked.
@@ -2109,16 +2417,28 @@ pub(crate) fn misplaced(table: &str, id: u32, what: &str) -> rusqlite::Error {
 }
 
 /// `name`, entry `id`'s in `table` (`dirs` or `files`), refused past
-/// [`NAME_BYTES`]; the root's row (id 0) holds the root's whole path, held
-/// by [`NAME_LENGTH`] alone.
+/// [`NAME_BYTES`] or when it is no name a directory lists ([`not_a_name`]);
+/// the root's row (id 0) holds the root's whole path, held by
+/// [`NAME_LENGTH`] alone and, when the index is opened, by `Index::open`.
 pub(crate) fn name_of(table: &str, id: u32, name: Vec<u8>) -> rusqlite::Result<Vec<u8>> {
     name_fits(table, id, &name)?;
     Ok(name)
 }
 
-/// Whether `name`, entry `id`'s in `table`, fits [`NAME_BYTES`], as
-/// [`name_of`] holds it, for a read that borrows it.
+/// Whether `name`, entry `id`'s in `table`, is one, as [`name_of`] holds
+/// it, for a read that borrows it.
 pub(crate) fn name_fits(table: &str, id: u32, name: &[u8]) -> rusqlite::Result<()> {
+    name_length(table, id, name)?;
+    match not_a_name(name) {
+        Some(why) if id != 0 => Err(misplaced(table, id, &format!("its name {why}"))),
+        _ => Ok(()),
+    }
+}
+
+/// Whether `name`, entry `id`'s in `table`, fits [`NAME_BYTES`], and no
+/// more: for the staleness sweep alone, which reads a name no directory
+/// lists to count its subtree changed ([`crate::check::sweep`]).
+pub(crate) fn name_length(table: &str, id: u32, name: &[u8]) -> rusqlite::Result<()> {
     if id != 0 && name.len() > NAME_BYTES {
         return Err(misplaced(
             table,
@@ -2132,13 +2452,97 @@ pub(crate) fn name_fits(table: &str, id: u32, name: &[u8]) -> rusqlite::Result<(
     Ok(())
 }
 
+/// Why `name` is no name a directory listing returns, which no scan writes
+/// and the importer refuses (SECURITY.md): empty, `.` or `..`, or holding
+/// a `/`. Joined to a path, such a name would name another entry than the
+/// row describes: the directory itself, its parent, or one further down.
+/// `None` for a name. A NUL, which no listing returns either, names no
+/// entry a system call reaches; `scans --check` refuses it
+/// ([`crate::check::checked`]).
+pub(crate) fn not_a_name(name: &[u8]) -> Option<&'static str> {
+    if name.is_empty() {
+        Some("is empty")
+    } else if name == b"." || name == b".." {
+        Some("is . or ..")
+    } else if name.contains(&b'/') {
+        Some("holds a /")
+    } else {
+        None
+    }
+}
+
+/// `root`, a scan's root as `scan_meta` holds it, refused when it is no
+/// root a scan saves ([`not_a_root`]), and read without its `.`
+/// components: v0.4.0 saved the root of an import as the file gave it
+/// (`/srv/./data`, or `.` made absolute as `/cwd/.`), and it names the
+/// directory it does without them.
+fn held_root(root: Vec<u8>) -> Result<Vec<u8>, String> {
+    match not_a_root(&root) {
+        Some(why) => Err(format!(
+            "scan_meta.root {:?} {why}",
+            String::from_utf8_lossy(&root)
+        )),
+        None if root.split(|&b| b == b'/').any(|part| part == b".") => {
+            let mut held = Vec::with_capacity(root.len());
+            for part in root
+                .split(|&b| b == b'/')
+                .filter(|part| !part.is_empty() && *part != b".")
+            {
+                held.push(b'/');
+                held.extend_from_slice(part);
+            }
+            if held.is_empty() {
+                held.push(b'/');
+            }
+            Ok(held)
+        }
+        None => Ok(root),
+    }
+}
+
+/// Why `root`, a scan's root as `scan_meta` holds it, is no root a scan
+/// saves: not absolute, or holding a NUL or a `..` component. A scan saves
+/// its root resolved, and an import makes its root absolute and normal;
+/// every path a verb gives is the root joined to names, which would
+/// otherwise name another directory than the scan's. `None` for a root.
+pub(crate) fn not_a_root(root: &[u8]) -> Option<&'static str> {
+    if root.first() != Some(&b'/') {
+        Some("is not absolute")
+    } else if root.contains(&0) {
+        Some("holds a NUL byte")
+    } else if root.split(|&b| b == b'/').any(|part| part == b"..") {
+        Some("holds a .. component")
+    } else {
+        None
+    }
+}
+
+/// Refuses a row of `scan_errors` whose `dir_id`, `dir`, names no row of
+/// `dirs` (`is_dir`): the entry would be named under a file, or under the
+/// root for an id no row holds.
+pub(crate) fn error_dir(dir: u32, is_dir: bool) -> rusqlite::Result<()> {
+    if is_dir {
+        Ok(())
+    } else {
+        Err(layout_error(format!(
+            "scan_errors: its row for dir_id {dir} names no directory"
+        )))
+    }
+}
+
 /// `name`, in `scan_errors`, of an entry directory `dir` listed but could
-/// not examine: refused past [`NAME_BYTES`], as every name below the root.
+/// not examine: refused past [`NAME_BYTES`], or when it is no name
+/// ([`not_a_name`]), as every name below the root.
 pub(crate) fn error_name(dir: u32, name: Vec<u8>) -> rusqlite::Result<Vec<u8>> {
     if name.len() > NAME_BYTES {
         return Err(layout_error(format!(
             "scan_errors: a name directory {dir} listed takes {} bytes, more than {NAME_BYTES}",
             name.len()
+        )));
+    }
+    if let Some(why) = not_a_name(&name) {
+        return Err(layout_error(format!(
+            "scan_errors: a name directory {dir} listed {why}"
         )));
     }
     Ok(name)
@@ -3520,6 +3924,11 @@ fn major(version: &str) -> Option<u32> {
     let (major, minor) = version.split_once('.')?;
     minor.parse::<u32>().ok()?;
     major.parse().ok()
+}
+
+/// The minor of a `major.minor` version.
+fn minor(version: &str) -> Option<u32> {
+    version.split_once('.')?.1.parse().ok()
 }
 
 /// An unsigned value from the index's signed integer with the same bits.

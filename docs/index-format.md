@@ -6,7 +6,7 @@ directory, mode 0600. The index directory is the one `--index-dir`,
 `$XDG_CACHE_HOME/duscope` (an absolute `XDG_CACHE_HOME`), else
 `~/Library/Caches/duscope` on macOS and `~/.cache/duscope` on Linux. duscope writes the file once,
 after the scan, and never changes it: a rescan writes a new file. This page
-describes `index_version` 2.1, whose DDL is
+describes `index_version` 2.2, whose DDL is
 [schemas/index/v2.sql](../schemas/index/v2.sql).
 
 ## Reading the file
@@ -93,11 +93,19 @@ duscope query ~ --sql "SELECT path(id), human_size(allocated) FROM files
 - **Sizes** are bytes. `apparent` is the length of the data (`st_size`);
   `allocated` the space the filesystem allocated for it (`st_blocks × 512` on
   Linux, every fork's allocation on macOS, which is what `du` adds up).
+  Sizes, totals and counts are unsigned 64-bit values. A sum of sizes (a
+  directory's `cum_*`, a `type_stats` row) that would pass 2⁶⁴ − 1, which only
+  sparse files that large make, stays at 2⁶⁴ − 1, and the bytes the
+  [accounting](#accounting) takes off for later links and clones come off
+  that; no warning says so. One file's `apparent`, a signed `st_size`, stays
+  below 2⁶³.
 - **Times** are signed nanoseconds since the Unix epoch, UTC.
 - **Names and paths** are the bytes the filesystem returned, stored as BLOBs:
   Linux names need not be UTF-8.
-- **Unsigned 64-bit values** (`dev`, `ino`, `clone_id`) are stored as the signed
-  64-bit integer with the same bits, so a value above 2⁶³ − 1 reads as negative.
+- **Unsigned 64-bit values** (`dev`, `ino`, `clone_id`, and the sizes, totals
+  and counts above) are stored as the signed 64-bit integer with the same bits,
+  so a value above 2⁶³ − 1 reads as negative: SQL sorts it before 0, and its
+  `SUM` stops with `integer overflow`.
 - **Booleans** are integers, 0 or 1.
 - **Platform columns.** A column marked macOS or Linux is NULL, or a flag bit
   stays 0, on the other platform.
@@ -190,7 +198,7 @@ sockets, FIFOs and devices.
 | `uid` | INTEGER | yes | owner's user id; NULL unless `--attrs full` |
 | `gid` | INTEGER | yes | owner's group id; NULL unless `--attrs full` |
 | `nlink` | INTEGER | no | hard links to the inode |
-| `kind` | TEXT | no | `file`, `symlink`, `socket`, `fifo`, `char`, `block` or `unknown` |
+| `kind` | TEXT | no | `file`, `symlink` or `other` (a socket, a pipe, a device, or a kind the system does not name) |
 | `flags` | INTEGER | no | [flag bits](#flags) |
 | `ext` | TEXT | no | the extension by-type classifies by: the last suffix of the name, lower-cased, at most 16 bytes of letters, digits, `+`, `~` and `-`, with `tar.gz`, `tar.bz2`, `tar.xz`, `tar.zst` and `tar.lz4` kept whole; empty for a dotfile, an undotted name and a trailing dot |
 
@@ -203,7 +211,7 @@ WITHOUT ROWID.
 | --- | --- | --- | --- |
 | `dev` | INTEGER | no | device id |
 | `ino` | INTEGER | no | inode number |
-| `first_id` | INTEGER | no | the lowest id among its links: the one charged with its bytes |
+| `first_id` | INTEGER | no | the lowest id among its links: the one charged with its bytes, unless the inode is also a clone member (its row in `shared_members` has a `clone_first`), which is charged at its clone group's `first_id` instead |
 | `nlink` | INTEGER | no | links to the inode |
 | `seen` | INTEGER | no | links the scan met; fewer than `nlink` when some lie outside the scan |
 
@@ -216,7 +224,7 @@ macOS scans with `--clones` (the default) only. WITHOUT ROWID.
 | --- | --- | --- | --- |
 | `dev` | INTEGER | no | device id |
 | `clone_id` | INTEGER | no | the clone id APFS reports for the group |
-| `first_id` | INTEGER | no | the lowest id in the group: the member charged with its bytes |
+| `first_id` | INTEGER | no | the lowest id in the group: the member charged with its bytes, for every member, hard-linked ones included |
 
 ### `shared_members`
 
@@ -228,7 +236,7 @@ inside a subtree from those outside it.
 | --- | --- | --- | --- |
 | `id` | INTEGER | no | the file's id |
 | `link_first` | INTEGER | yes | `hardlinks.first_id` of its inode; NULL when it has one link |
-| `clone_first` | INTEGER | yes | `clones.first_id` of its clone group; NULL when it is not a clone |
+| `clone_first` | INTEGER | yes | `clones.first_id` of its clone group; NULL when it is not a clone, and for every link of a cloned inode but its lowest, whose bytes count once, at the group |
 
 ### `scan_errors`
 
@@ -320,7 +328,10 @@ stays 0; bits 7 to 11, 13 and 14 are set on directories only, and bit 12 on file
   lowest id, so two scans of an unchanged tree charge the same directory. Every
   link's row keeps the inode's own `allocated`; `charged` says which one counts
   in the totals. `SUM(allocated)` over a subtree is the per-path view,
-  `SUM(allocated * charged)` the deduplicated one.
+  `SUM(allocated * charged)` the deduplicated one. An inode that is also a
+  member of a clone group is charged at the clone group's `first_id`, as a
+  clone, and none of its links is: `shared_members` tells which applies (its
+  lowest link's row names both groups), and `charged` is right either way.
 - **Clones.** A clone group is charged to its member with the lowest id; the
   others have `charged = 0`. A file flagged `may_share` without a clone id
   makes its directories' totals an upper bound.
@@ -337,17 +348,18 @@ stays 0; bits 7 to 11, 13 and 14 are set on directories only, and bit 12 on file
   columns are 0, and its parent's leave it out. Deleting the directory
   that holds it frees those blocks all the same, so `explain`'s
   `freeable_now_bytes` and `clean`'s plan add them back (`allocated` less
-  `cum_allocated` of each such row under it). A file v0.4.0 or an earlier
-  release wrote counts its own size in its totals. A directory listed and
-  not entered for any other reason (a mount under `-x`, a network or kernel
-  filesystem, an automount point) counts its own size, as BSD `du -x` counts
-  a mount point.
+  `cum_allocated` of each such row under it). That is the rule of
+  `index_version` 2.2 and later; a 2.0 or 2.1 file that a release wrote
+  counts the directory's own size in its totals ([2.2](#22)). A directory
+  listed and not entered for any other reason (a mount under `-x`, a
+  network or kernel filesystem, an automount point) counts its own size, as
+  BSD `du -x` counts a mount point.
 
 ## `scan_meta` keys
 
 | Key | Value | Meaning |
 | --- | --- | --- |
-| `index_version` | TEXT | this file's version, `major.minor`: `2.1` (`2.0` before v0.3.0) |
+| `index_version` | TEXT | this file's version, `major.minor`: `2.2` (`2.1` from v0.3.0, `2.0` before it) |
 | `scan_id` | TEXT | the scan's id: the first 12 lowercase hex digits of SHA-256(root ‖ `started_at` ‖ 8 random bytes), and the file's name |
 | `root` | BLOB | the scanned root, symbolic links resolved |
 | `root_as_given` | BLOB | the root as it was typed |
@@ -392,9 +404,12 @@ through masks of the bits it knows. A minor version only adds plain nullable
 columns (without a default, not generated, in no key), tables, keys or flag
 bits, and each addition takes one; adding or dropping a
 secondary index changes no version. A change to what an existing column means
-is a new major version. A reader refuses a file of any other major, older or
-newer, and an `index_version` that is not `major.minor`, before it reads the
-other tables: `index_version_mismatch`, exit 5, with a hint to scan again.
+is a new major version, but for 2.2's: it changed what an excluded
+directory's totals count, which duscope prices alike either way, and its
+minor tells the two apart ([2.2](#22)). A reader refuses a file of any other
+major, older or newer, and an `index_version` that is not `major.minor`,
+before it reads the other tables: `index_version_mismatch`, exit 5, with a
+hint to scan again.
 
 A reader relies on no secondary index. duscope names `files_allocated`
 (`INDEXED BY`, for `top --files`, `stale` and `by-type`'s examples) only when
@@ -505,8 +520,52 @@ duscope opens every index file the same way, trusted or not ([SECURITY.md](../SE
   row that breaks the rest never makes a verb read for ever, and a walk down
   the tree reads each entry once. A verb that reads such a row, or meets an id
   that no row holds, fails `index_corrupt`, exit 5; a verb that does not may
-  answer from the rows it read, with no warning. `scans --check` reads every
-  row.
+  answer from the rows it read, with no warning. A verb that reads the ids
+  of a directory below the root as one range holds every row of `dirs` in
+  them to this layout first: a directory whose `last_id` took in its later
+  siblings would lend it their files. A directory the scan listed without
+  entering (flag bits 10, 11 and 14) holds no rows. A verb that reads every
+  row from the root as one range (`by-type`, `caches`, `export`) holds each
+  row it reads to where the rows before it place it. A walk holds each
+  directory's children as it lists them. Each entry whose path a verb builds, and each directory on the way
+  up, must lie where its parent's ids place it (each step against its
+  parent's row alone). A `files` row of kind `dir` is refused. `scans --check` reads every row.
+- **Names and the root.** A name below the root that would name another
+  entry joined to a path (empty, `.` or `..`, or holding a `/`) is refused
+  where a verb reads it, as `import` refuses it; `scan_errors` names too. A
+  name holding a NUL, which no listing returns either, is read as stored and
+  makes a path no system call takes whole; `scans --check` refuses it.
+  `scan_meta.root` must be absolute, with no NUL and no `..` component, or
+  the file is refused when it opens; a `.` component, which v0.4.0 kept in
+  an imported root as the file gave it, is read as the directory it names.
+- **What the rows add up to.** `scans --check` also holds each directory's
+  `cum_apparent`, `cum_allocated`, `cum_du_compatible`, `n_files`, `n_dirs`,
+  `max_mtime` and `depth` to the rows of its subtree, by the
+  [accounting](#accounting) above (and the sizes' rule past 2⁶⁴ − 1),
+  `type_stats` to the files, each file's `kind` to those listed under
+  [`files`](#files), and its `ext` to its name's, every name
+  below the root to one without a NUL, each
+  `hardlinks` and `clones` row's `first_id` to the lowest of its members in
+  `shared_members` (and `seen` to their count), each file a later link
+  (flag bit 12) or charged none of its bytes to a later member of a group
+  whose first member comes before it, each size to one not negative, and
+  each `scan_errors` row to a directory and a name without a NUL. Another verb trusts them as
+  stored, but for `clean`, which holds the totals of a directory it prices
+  from the scan to that directory's rows, and those rows to the same rules.
+  A directory the excludes kept the
+  scan out of counts nothing in those totals ([Excluded
+  directories](#accounting)): in a file of `index_version` 2.2 or later,
+  which records it, one that counts its own size is refused, from the
+  first such row. A 2.0 or 2.1 file does not say which it holds (a release
+  that writes one counts its own size, and builds of `main` before 2.2 may
+  have counted nothing), so each check holds the rows it reads of such a
+  file to one of the two throughout: the first such directory whose totals
+  differ under the two settles which, by what it stores, and one that
+  counts the other way is refused. Either prices a plan alike. The rule is
+  the one the file's `index_version` names, a row like any other: a 2.2
+  file whose excluded directory was edited to count its own size is
+  refused, but one whose `index_version` was edited to 2.1 as well is held
+  as a 2.1 file, and prices a plan alike.
 
 A scan whose `started_at` or `finished_at` lies more than an hour after now
 is never taken as the latest scan of a path, and `scans --prune` removes it.
@@ -514,6 +573,37 @@ is never taken as the latest scan of a path, and `scans --prune` removes it.
 A program that writes index files for duscope to read keeps within these.
 
 ## Changelog
+
+### 2.2
+
+A directory the excludes kept the scan out of (flag bit 10, 11 or 13)
+counts nothing in its totals: its `cum_apparent`,
+`cum_allocated` and `cum_du_compatible` are 0, and its parents' leave it
+out, as `du --exclude` leaves it out whole. Its row keeps its own
+`apparent` and `allocated`.
+
+In a 2.0 or 2.1 file that a release wrote, such a directory counts its
+own size in those totals. Builds of `main` before 2.2 may have written
+2.1 files that count nothing, so a 2.0 or 2.1 file does not say which it
+holds. duscope holds a 2.2 file to counting nothing from
+its first row, and a 2.0 or 2.1 file to one of the two throughout,
+settled by the first excluded directory whose totals differ under the two
+([What duscope opens](#what-duscope-opens)). `explain`'s
+`freeable_now_bytes` and `clean`'s plan add an excluded directory's own
+blocks back where a total leaves them out, so either prices alike.
+
+Four keys of `options` are new, each written where it applies
+([`scan_meta` keys](#scan_meta-keys)): `exclude_dialect`, how the scan read
+an exclude pattern ending in `/`, and `full_read_started_at`,
+`option_files` and `path_ctimes`, what the next incremental rescan checks
+the scan against.
+
+A reader of 2.0 or 2.1 opens a 2.2 file and reads its totals as stored:
+each excluded directory's own size is left out of them. The four keys are
+options it does not know, so v0.4.0's `scan --reuse` and list verbs take a
+scan that holds one for a scan of other options. Builds of `main` before
+2.2 may have written the keys in files marked 2.1, where duscope reads them
+as in a 2.2 file.
 
 ### 2.1
 

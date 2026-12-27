@@ -175,15 +175,38 @@ pub trait TreeView {
     fn name(&self, id: u32) -> Cow<'_, [u8]>;
 
     /// The path of `id` relative to the root, `/`-separated; empty for the
-    /// root.
+    /// root. On a saved scan each entry on the way, `id`'s own included, is
+    /// held to lie where its parent's ids place it, as a walk down the tree
+    /// holds it (`own_child`): one that does not is the index's failed
+    /// read, and the path would name another entry than its row describes.
     fn path(&self, id: u32) -> Vec<u8> {
+        let saved = self.as_index().is_some();
         let mut names = Vec::new();
         let mut at = id;
+        let mut node = (saved && at != 0).then(|| self.node(at));
         while at != 0 {
             names.push(self.name(at));
             #[cfg(test)]
             tests::PATH_NAMES.set(tests::PATH_NAMES.get() + 1);
-            at = self.node(at).parent;
+            let Some(child) = node.take() else {
+                at = self.node(at).parent;
+                continue;
+            };
+            let parent = self.node(child.parent);
+            if !places(&parent, &child) {
+                let table = if child.is_dir() { "dirs" } else { "files" };
+                out_of_layout(self, table, at, |base| {
+                    format!(
+                        "its parent_id {} does not place it: that directory's own files end at \
+                         {} and its subtree at {}",
+                        child.parent.saturating_add(base),
+                        parent.files_end.saturating_add(base),
+                        parent.last_id.saturating_add(base)
+                    )
+                });
+            }
+            at = child.parent;
+            node = Some(parent);
         }
         let mut path = Vec::new();
         for name in names.iter().rev() {
@@ -527,15 +550,22 @@ impl TreeView for ArenaView<'_> {
 /// that directory is id 0 at depth 0 and its path is the root path, so a
 /// query reads it as a scan of that directory alone. A verb asked about a
 /// path inside a saved scan's root reads the scan this way.
+///
+/// The queries read a saved scan's subtree as one range of ids, by SQL, and
+/// build each entry's path from its parents. Each read of a range holds the
+/// rows of `dirs` in it to the layout first, once for each directory
+/// (`Index::hold_subtree`): a directory whose `last_id` took in its later
+/// siblings would otherwise have the verb count their files as its own,
+/// under paths that name no entry. A walk of the view holds each
+/// directory's children as it lists them, and a path climbs through
+/// [`Subtree::node`], which holds each entry on the way to lie inside the
+/// subtree.
 #[derive(Debug)]
 pub struct Subtree<'v, V: TreeView + ?Sized> {
     view: &'v V,
     base: u32,
     last: u32,
     depth: u32,
-    /// The length of the base's path relative to the view's root, and its
-    /// `/`: what the base's descendants' paths start with.
-    prefix: usize,
     root: PathBuf,
 }
 
@@ -553,7 +583,6 @@ impl<'v, V: TreeView + ?Sized> Subtree<'v, V> {
             base,
             last: node.last_id,
             depth: node.depth,
-            prefix: if rel.is_empty() { 0 } else { rel.len() + 1 },
             root,
         }
     }
@@ -614,15 +643,6 @@ impl<V: TreeView + ?Sized> TreeView for Subtree<'_, V> {
 
     fn name(&self, id: u32) -> Cow<'_, [u8]> {
         self.view.name(id + self.base)
-    }
-
-    fn path(&self, id: u32) -> Vec<u8> {
-        if id == 0 {
-            return Vec::new();
-        }
-        let mut path = self.view.path(id + self.base);
-        path.drain(..self.prefix.min(path.len()));
-        path
     }
 
     fn child_dirs(&self, dir: u32) -> Vec<(u32, u32)> {
@@ -686,6 +706,11 @@ pub fn ranked_files(
     cut: Option<Cut>,
 ) -> Option<Ranked> {
     let (index, base) = view.as_index()?;
+    // One range of ids: held to the layout first.
+    index.hold_subtree(dir + base);
+    if index.failed() {
+        return None;
+    }
     match index.largest_files(dir + base, limit, cut, None) {
         Ok(ranked) => Some(Ranked {
             ids: ranked
@@ -802,6 +827,18 @@ pub(crate) fn unfilled(view: &(impl TreeView + ?Sized), dir: u32, files_end: u32
             last.saturating_add(base)
         )
     });
+}
+
+/// Whether directory `parent`'s ids place `child`, whose parent it is: a
+/// file among its own files, a directory after them with its subtree
+/// inside its parent's.
+fn places(parent: &Node, child: &Node) -> bool {
+    parent.is_dir()
+        && if child.is_dir() {
+            parent.files_end < child.id && child.last_id <= parent.last_id
+        } else {
+            parent.id < child.id && child.id <= parent.files_end
+        }
 }
 
 /// Whether the subtrees `dirs` (each one's first and last id) fill the ids

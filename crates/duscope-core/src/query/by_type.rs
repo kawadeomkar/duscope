@@ -21,7 +21,7 @@ use std::path::Path;
 
 use crate::CoreError;
 use crate::envelope::{ByTypeEntry, Example, name_fields, path_fields};
-use crate::index::reader::name_fits;
+use crate::index::reader::{Nesting, Placed, dir_ids, name_fits};
 use crate::index::writer::LATER_LINK;
 use crate::rules::{Class, Classes, ext};
 
@@ -299,8 +299,14 @@ fn tally(view: &(impl TreeView + ?Sized), q: &ByTypeQuery<'_>) -> Vec<Tally> {
         }
         let id = node.id;
         let tally = &mut tallies[index(class)];
-        tally.allocated += node.counted(SizeKind::Allocated);
-        tally.apparent += node.counted(SizeKind::Apparent);
+        // Summed as the roll-up sums a directory's sizes: past 2^64 - 1 a
+        // sum stays there.
+        tally.allocated = tally
+            .allocated
+            .saturating_add(node.counted(SizeKind::Allocated));
+        tally.apparent = tally
+            .apparent
+            .saturating_add(node.counted(SizeKind::Apparent));
         tally.newest_mtime_ns = if tally.files == 0 {
             node.mtime_ns
         } else {
@@ -365,10 +371,19 @@ fn largest_first(kept: Kept) -> Vec<(u64, u32)> {
 /// one pass over that range of `files` ([`subtree_tallies`]). A scan's
 /// `attrs` says whether its rows hold modes: a basic scan's are NULL.
 /// `None` where the walk is needed: a filter, `--sort mtime` (the newest
-/// file is not in the tables), apparent sizes, or, for the whole scan, a
-/// class whose examples would include a file that counts no bytes.
+/// file is not in the tables), apparent sizes, for the whole scan a class
+/// whose examples would include a file that counts no bytes, or sizes
+/// whose sums pass 2^63 - 1 (an SQL sum stops there, and the tables'
+/// columns read negative past it), which the walk adds up as the roll-up
+/// does.
 fn from_index(view: &(impl TreeView + ?Sized), q: &ByTypeQuery<'_>) -> Option<Vec<Tally>> {
     let (saved, base) = view.as_index()?;
+    // Its ranges of ids, and the walk's, held to the layout first: past a
+    // failed read, no file is counted.
+    saved.hold_subtree(base);
+    if saved.failed() {
+        return Some(vec![Tally::default(); Class::ALL.len()]);
+    }
     if !q.filters.is_empty() || q.sort == SortKey::Mtime || q.size != SizeKind::Allocated {
         return None;
     }
@@ -383,6 +398,21 @@ fn from_index(view: &(impl TreeView + ?Sized), q: &ByTypeQuery<'_>) -> Option<Ve
             return subtree_tallies(saved, base, last, &ranges, q, class_of).map(Some);
         }
         let (_, above) = root_dirs(q.classes, view.root_path());
+        // Every sum below adds the sizes of files that `type_stats` counts:
+        // when its columns add up within 2^63 - 1, none of them can pass it.
+        let mut stmt = db.prepare("SELECT ext, n, allocated, apparent FROM type_stats")?;
+        let stats: Vec<(String, i64, i64, i64)> = stmt
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let within = |column: fn(&(String, i64, i64, i64)) -> i64| {
+            let sum: i128 = stats.iter().map(|row| i128::from(column(row))).sum();
+            stats.iter().all(|row| column(row) >= 0) && sum <= i128::from(i64::MAX)
+        };
+        if !within(|row| row.2) || !within(|row| row.3) {
+            return Ok(None);
+        }
         let mut tallies: Vec<Tally> = vec![Tally::default(); Class::ALL.len()];
         let mut add = |class: Class, files: i64, allocated: i64, apparent: i64, sign: i64| {
             let tally = &mut tallies[index(class)];
@@ -401,17 +431,8 @@ fn from_index(view: &(impl TreeView + ?Sized), q: &ByTypeQuery<'_>) -> Option<Ve
              SUM(CASE WHEN flags & {LATER_LINK} = 0 THEN apparent ELSE 0 END)"
         );
         if above.is_none() {
-            let mut stmt = db.prepare("SELECT ext, n, allocated, apparent FROM type_stats")?;
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let suffix: String = row.get(0)?;
-                add(
-                    class_of(&suffix, false),
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    1,
-                );
+            for (suffix, files, allocated, apparent) in &stats {
+                add(class_of(suffix, false), *files, *allocated, *apparent, 1);
             }
             // `type_stats` is keyed by extension alone, so it counts a
             // file without one as `other`, though an execute bit makes it
@@ -598,7 +619,12 @@ fn largest_by_class(
         return Ok(false);
     }
     for (tally, uncharged) in tallies.iter_mut().zip(uncharged) {
-        if tally.largest.len() >= examples || uncharged.is_empty() {
+        // A class the pass filled with files that count bytes has no room
+        // left for an uncharged one; one it left short, or filled partly
+        // with empty files, ranks the uncharged among those, by id.
+        let full =
+            tally.largest.len() >= examples && tally.largest.iter().all(|&(size, _)| size > 0);
+        if full || uncharged.is_empty() {
             continue;
         }
         // The empty files the pass kept, and the uncharged ones, by id.
@@ -622,7 +648,8 @@ fn largest_by_class(
 /// The outermost directories under the root of a saved scan's view that a
 /// directory rule matches, as (first id, last id, class) in the view's ids,
 /// in id order, read from the view's range of `dirs` in pre-order as
-/// [`classify`] reads the tree; a rule matching a directory above the root
+/// [`classify`] reads the tree, each row held to where the rows before it
+/// place it ([`Nesting`]); a rule matching a directory above the root
 /// covers everything.
 fn rule_ranges(
     view: &(impl TreeView + ?Sized),
@@ -642,15 +669,27 @@ fn rule_ranges(
     // are the path; the buffers past them are kept for the next names.
     let mut components: Vec<Vec<u8>> = above_root.iter().map(|c| c.to_vec()).collect();
     let mut open: Vec<u32> = Vec::new();
-    let mut stmt = saved
-        .db()
-        .prepare("SELECT id, last_id, name FROM dirs WHERE id BETWEEN ?1 AND ?2 ORDER BY id")?;
+    let mut stmt = saved.db().prepare(
+        "SELECT id, last_id, name, parent_id, files_end FROM dirs \
+         WHERE id BETWEEN ?1 AND ?2 ORDER BY id",
+    )?;
     let mut rows = stmt.query([base, base.saturating_add(view_last)])?;
     let mut inside: Option<u32> = None;
+    // Each row held to its parent: one that a directory's `last_id` takes
+    // in but that is not under it would make its files the directory's.
+    let mut nesting = Nesting::dirs_only(base);
     while let Some(row) = rows.next()? {
         let row_id = row.get::<_, u32>(0)?;
+        let row_last = row.get::<_, u32>(1)?;
+        let (parent, files_end) = (row.get(3)?, row.get(4)?);
+        dir_ids(row_id, parent, files_end, row_last, saved.len())?;
+        nesting.hold(&Placed {
+            id: row_id,
+            parent,
+            dir: Some((files_end, row_last)),
+        })?;
         let id = row_id.saturating_sub(base);
-        let last = row.get::<_, u32>(1)?.saturating_sub(base);
+        let last = row_last.saturating_sub(base);
         while open.last().is_some_and(|&l| id > l) {
             open.pop();
         }
@@ -683,9 +722,10 @@ fn rule_ranges(
     Ok(ranges)
 }
 
-/// A count or size read from a signed column.
+/// A count or size read from a signed column, which holds an unsigned
+/// value past 2^63 - 1 as the signed one with the same bits.
 fn unsigned(n: i64) -> u64 {
-    u64::try_from(n).unwrap_or(0)
+    n.cast_unsigned()
 }
 
 /// A class's place in [`Class::ALL`].

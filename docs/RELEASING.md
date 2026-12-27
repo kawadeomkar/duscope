@@ -25,7 +25,22 @@ patch release (`v0.2.1`) carries `Fixed` and `Security` entries only, never feat
 2. **The release commit.** On a branch `rel-vX.Y.Z` from `main`, assemble the changelog and bump
    every crate's version in one commit, then merge it through a pull request as usual. The pull
    request adds no fragment (it assembles them), so it carries the `no-changelog` label, which
-   the required `changelog` check accepts:
+   the required `changelog` check accepts.
+
+   A release that first writes a new `index_version` names itself in the same commit. When
+   `INDEX_VERSION` differs from the previous release's, add "Written from vX.Y.Z." as the
+   first line of that version's entry in the Changelog of
+   [index-format.md](index-format.md#changelog), as the 2.1 entry has, and name the release
+   beside the version in its `scan_meta` table's `index_version` row, before the commit below.
+   The spec's compatibility row takes the same release with step 7's spec edits. The two lines
+   compare the constant wherever it is defined in the crate:
+
+   ```sh
+   git grep -h 'const INDEX_VERSION' vPREVIOUS -- crates/duscope-core/src
+   git grep -h 'const INDEX_VERSION' -- crates/duscope-core/src
+   ```
+
+   Then assemble the changelog, bump the versions and commit:
 
    ```sh
    scripts/changelog.py assemble X.Y.Z          # dates the section, deletes the fragments

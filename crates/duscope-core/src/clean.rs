@@ -151,7 +151,8 @@ enum Priced {
     /// read all of it.
     Partly,
     /// The tree, the scan having no figures for it: an item made since the
-    /// scan, or a directory it listed without entering.
+    /// scan, a directory it listed without entering, or one that holds rows
+    /// under such a directory, which no walk compares with the tree.
     Unscanned,
     /// The tree, the item having changed since the scan: it differs from
     /// its rows.
@@ -718,12 +719,25 @@ fn compared(
             Some(measured(item, found, &HashSet::new(), stop)?),
         ));
     }
+    // Its rows are read as one range: held to the layout first.
+    index.held_subtree(id)?;
     let skipped = unentered(index, id, node.last_id)?;
     let below: HashSet<Vec<u8>> = skipped.iter().map(|dir| dir.below.clone()).collect();
     let walk = measured(item, found, &below, stop)?;
     if walk.tally != rows(index, id, node.last_id, &skipped)? {
-        Ok((Priced::Changed, Some(walk)))
-    } else if walk.failed || walk.unentered > 0 {
+        return Ok((Priced::Changed, Some(walk)));
+    }
+    // Rows under a directory the walk left out (one whose read failed part
+    // way holds what it read before) were compared with nothing: the stored
+    // totals that count them do not price the directory, the walk does.
+    if skipped.iter().any(|dir| dir.last > dir.id) {
+        return Ok((Priced::Unscanned, Some(walk)));
+    }
+    // Priced from the scan, at the directory's stored totals: held to the
+    // rows the walk was just compared with, so that a file whose rows match
+    // the tree cannot price it at another figure.
+    crate::check::hold_totals(index, id).map_err(|e| index.corrupt(&e))?;
+    if walk.failed || walk.unentered > 0 {
         Ok((Priced::Partly, Some(walk)))
     } else {
         // Priced from the scan: the walk is kept for the mounts it met.

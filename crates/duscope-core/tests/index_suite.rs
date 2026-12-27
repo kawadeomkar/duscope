@@ -295,11 +295,11 @@ fn p2_idx_06_a_file_holding_the_two_dropped_indexes_answers_alike() {
 }
 
 #[test]
-fn p2_idx_01_a_save_is_2_1_and_reads_as_its_2_0_copy() {
+fn p2_idx_01_a_save_is_the_current_minor_and_reads_as_its_2_0_copy() {
     let env = TestEnv::new();
     let file = write(&env.tmp_dir(), 1_700_000_000_000_000_000);
     let current = Index::open(&file).unwrap();
-    assert_eq!(current.version(), "2.1");
+    assert_eq!(current.version(), "2.2");
     // An earlier minor of the same file: what 2.1 added reads alike, since
     // a reader reads flags through the masks of the bits it knows.
     let earlier = changed(

@@ -56,6 +56,7 @@ const REQUIRED_CHECKS: &[&str] = &[
     "bench-regression (ubuntu-24.04-arm)",
     "msrv (pinned)",
     "msrv (stable)",
+    "sqlite-crates-io",
     "deny",
     "fuzz-smoke (sql)",
     "fuzz-smoke (ncdu)",
