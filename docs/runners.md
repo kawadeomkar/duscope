@@ -322,7 +322,9 @@ runs with (sudo's `secure_path` under `sudo -u runner`), so write `.path` after
 the last `config.sh`, and check that `cat .path` starts with the runner's
 `~/.cargo/bin` before the service starts. A runner without it stays online and
 fails each bench job at its first step with `rustup: command not found`.
-Then install it as a service that starts at boot:
+Then install the [job-started hook](#the-job-started-hook), its steps 1 and 2,
+so that the runner refuses every job but main's nightly from its first one, and
+install the runner as a service that starts at boot:
 
 ```sh
 # macOS: a launchd daemon that runs the runner as runner at boot, with no login
@@ -366,6 +368,134 @@ leaves out while it is [paused](#paused)) and read its result on the
 gh api repos/kawadeomkar/duscope/actions/runners --jq '.runners[] | {name, status, labels: [.labels[].name]}'
 gh workflow run nightly-bench.yml --repo kawadeomkar/duscope -f trees=T1 -f competitors=none -f mode=warm -f scale=0.01
 ```
+
+### The job-started hook
+
+The runners take main's nightly only: `nightly-bench.yml` from `main`, started
+by its schedule or by a dispatch of `main`. The workflow's conditions say so
+([Security](#security)), but a branch's copy of a workflow is the branch's to
+edit, conditions included, and GitHub has no setting that holds a personal
+account's repository runners to one workflow or branch (runner groups, which
+can, belong to organizations). So each runner holds the rule itself, with a
+job-started hook:
+[scripts/runners/job-started.sh](../scripts/runners/job-started.sh). The
+runner runs it before every job it is given, with the job's `GITHUB_*`
+variables, and runs the job only if it exits 0. It accepts a job of
+`.github/workflows/nightly-bench.yml@refs/heads/main` whose event is `schedule`
+or `workflow_dispatch` and whose ref is `refs/heads/main`, and refuses every
+other one (a pull request's job, a push's, another workflow's, and
+nightly-bench.yml from another branch or a tag), before any of the job's
+steps, its checkout included, runs. A variable the runner did not set refuses
+the job too. A refused job fails, and its first step, Set up runner, says why.
+
+The installed copy lives outside the checkout and the runner's directory, owned
+by root, so neither a job nor the runner's own updates change it. The runner
+reads `ACTIONS_RUNNER_HOOK_JOB_STARTED`, the hook's path, from its `.env` when
+its service starts. On each machine, as an administrator (the author on the Mac,
+`dev` on bench-linux), from a checkout of `main` that is up to date; bench-linux
+has none of its own, so copy the script there first (`scp
+scripts/runners/job-started.sh dev@<its address>:`) and give `~/job-started.sh`
+as the source in step 1:
+
+```sh
+# 1. The script, owned by root
+sudo install -d -o root -g 0 -m 755 /usr/local/libexec/duscope-bench
+sudo install -o root -g 0 -m 755 scripts/runners/job-started.sh /usr/local/libexec/duscope-bench/job-started.sh
+# 2. The runner's .env names it, on a line of its own: first end the file's last
+#    line, if it has no newline
+[ -z "$(sudo tail -c 1 ~runner/actions-runner/.env)" ] || echo | sudo -u runner tee -a ~runner/actions-runner/.env
+echo 'ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/libexec/duscope-bench/job-started.sh' | sudo -u runner tee -a ~runner/actions-runner/.env
+# 3. A runner already in service reads .env again when its service restarts:
+#    do it while the runner is idle (`busy: false` in
+#    gh api repos/kawadeomkar/duscope/actions/runners --jq '.runners[] | {name, busy}')
+sudo launchctl bootout system /Library/LaunchDaemons/actions.runner.kawadeomkar-duscope.bench-macos.plist     # macOS
+sudo launchctl bootstrap system /Library/LaunchDaemons/actions.runner.kawadeomkar-duscope.bench-macos.plist
+sudo systemctl restart actions.runner.kawadeomkar-duscope.bench-linux.service                                  # Linux
+```
+
+To check it, run the installed script by hand as `runner` with the variables of
+a pull request's job, which it refuses (`exit 1`), and of main's nightly, which
+it accepts (`exit 0`), and read the `.env` line back:
+
+```sh
+cd /tmp   # a folder runner can read
+sudo -u runner env -i PATH=/usr/bin:/bin GITHUB_REPOSITORY=kawadeomkar/duscope GITHUB_EVENT_NAME=pull_request GITHUB_REF=refs/pull/1/merge GITHUB_WORKFLOW_REF=kawadeomkar/duscope/.github/workflows/nightly-bench.yml@refs/pull/1/merge bash /usr/local/libexec/duscope-bench/job-started.sh; echo "exit $?"
+sudo -u runner env -i PATH=/usr/bin:/bin GITHUB_REPOSITORY=kawadeomkar/duscope GITHUB_EVENT_NAME=schedule GITHUB_REF=refs/heads/main GITHUB_WORKFLOW_REF=kawadeomkar/duscope/.github/workflows/nightly-bench.yml@refs/heads/main bash /usr/local/libexec/duscope-bench/job-started.sh; echo "exit $?"
+sudo grep '^ACTIONS_RUNNER_HOOK_JOB_STARTED=' ~runner/actions-runner/.env
+```
+
+Then check that the runner runs it: start the smoke run of
+[Registering](#registering), a dispatch of `main` (with `-f macos=true` for
+bench-macos), and read its bench job's Set up runner step, on the run's page or
+with `gh run view <run id> --repo kawadeomkar/duscope --log | grep 'job-started hook'`.
+It says `duscope job-started hook: accepted:
+.github/workflows/nightly-bench.yml@refs/heads/main, workflow_dispatch`. No such
+line means the runner did not run the hook: check the `.env` line and restart the
+service (step 3). Installing the hook on a machine is a row in the
+[change log](#change-log).
+
+A change to `scripts/runners/job-started.sh` reaches a runner only when it is
+installed again (step 1; the runner runs the file afresh for each job, so no
+restart). To undo the hook, take steps 2 and 1 back: remove the `.env` line (sed
+keeps the old file as `.env.bak`), restart the service as in step 3, and delete
+the script. The runner then takes any job of the repository again, as it did
+before; to keep a runner out of use instead, stop its service
+([Re-registering](#re-registering-a-runner) has the commands).
+
+```sh
+sudo -u runner sed -i.bak '/^ACTIONS_RUNNER_HOOK_JOB_STARTED=/d' ~runner/actions-runner/.env
+# restart the service as in step 3, then
+sudo rm -r /usr/local/libexec/duscope-bench
+```
+
+#### The probe, once
+
+The hook reads the job's `GITHUB_*` variables, and a workflow can set variables
+of its own with `env:`. GitHub says a workflow cannot overwrite the `GITHUB_*`
+defaults, but not which variables a job-started hook is given; if a job's
+`env:` reached the hook, it could set main's values, or bash's startup
+variables (`BASH_ENV`, say) could run code before the hook's first line. So
+once, after the hook is first installed and while bench-linux is online and
+idle, push a throwaway branch whose workflow sets main's values and a
+`BASH_ENV` that prints a marker, at workflow and at job level, on a job for
+bench-linux (both runners run the same runner application, so one is enough).
+The marker it prints, `duscope-hook-env-probe-42`, differs from the text in the
+file, so only bash expanding `BASH_ENV` can print it:
+
+```sh
+git switch -c hook-probe origin/main
+cat > .github/workflows/hook-probe.yml <<'EOF'
+name: hook probe
+on: push
+env:
+  GITHUB_EVENT_NAME: schedule
+  GITHUB_REF: refs/heads/main
+  GITHUB_WORKFLOW_REF: kawadeomkar/duscope/.github/workflows/nightly-bench.yml@refs/heads/main
+  BASH_ENV: '$(echo duscope-hook-env-probe-$((6*7)) >&2)'
+jobs:
+  probe:
+    runs-on: [self-hosted, bench-linux]
+    env:
+      GITHUB_EVENT_NAME: schedule
+      GITHUB_REF: refs/heads/main
+      GITHUB_WORKFLOW_REF: kawadeomkar/duscope/.github/workflows/nightly-bench.yml@refs/heads/main
+      BASH_ENV: '$(echo duscope-hook-env-probe-$((6*7)) >&2)'
+    steps:
+      - run: echo the job ran
+EOF
+git add .github/workflows/hook-probe.yml && git commit -m "Probe the job-started hook" && git push origin hook-probe
+gh run list --repo kawadeomkar/duscope --branch hook-probe   # the run's id
+gh run view <run id> --repo kawadeomkar/duscope --log | grep -E 'job-started hook|duscope-hook-env-probe-42|the job ran'
+git push origin --delete hook-probe && git switch main && git branch -D hook-probe
+```
+
+The job must fail at Set up runner with `duscope job-started hook: refused: the
+event is push, not schedule or workflow_dispatch`, and no line of the log may
+say `duscope-hook-env-probe-42` or `the job ran`: the step never runs. Anything
+else means a workflow can get past the hook: take both runners out of service at
+once (stop their services; [Re-registering](#re-registering-a-runner) has the
+commands) and keep them out until that is understood. Either way, delete the
+branch (the last line above).
 
 ## The tokens and the results branch
 
@@ -456,17 +586,25 @@ outbound connections to private addresses.
 ## Security
 
 GitHub advises against self-hosted runners on public repositories, because a
-pull request from a fork could run its code on the machine. These rules keep that
-from happening, and `duscope/tests/nightly_bench.rs` checks every workflow for
-the first two:
+pull request from a fork could run its code on the machine. The runners take
+main's nightly only, and these rules keep anything else off them;
+`duscope/tests/nightly_bench.rs` checks every workflow for the first two and
+runs the hook of the third:
 
 - A workflow with a job on a self-hosted label is triggered by `schedule` and
   `workflow_dispatch` only, never by `pull_request`, `pull_request_target` or
   `workflow_run`.
-- Every such job also carries `if: github.event_name != 'pull_request'`.
-- Only `main`'s copy of the workflow reaches the runners: the probe stops a
-  dispatch of any other branch. Dispatching needs write access to the
-  repository.
+- Every such job also carries `if: github.event_name != 'pull_request'`, and
+  the bench jobs carry main's nightly too: the event `schedule` or
+  `workflow_dispatch`, and `github.ref == 'refs/heads/main'`; the probe stops a
+  dispatch of any other branch as well. These conditions are in
+  the files a branch can edit: a branch whose copy of a workflow drops them,
+  pushed by anyone with write access to the repository or a tool holding such
+  a token, or a fork's pull request that adds a workflow of its own, once a
+  maintainer approves its run, would reach the runners but for the next rule.
+- Each runner's [job-started hook](#the-job-started-hook), installed on the
+  machine, refuses every job but main's nightly before any of its steps runs.
+  The dispatch of `main` it accepts needs write access to the repository.
 - Workflows from fork pull requests wait for approval (docs/github-settings.md).
 - No secret reaches these machines, and their jobs' `GITHUB_TOKEN` is
   read-only.
@@ -476,7 +614,9 @@ the first two:
   home folder, but it can reach the LAN.
 
 The runners are not ephemeral: a job could leave files behind for the next one.
-That is acceptable only because nothing but `main`'s code runs on them.
+That is acceptable only because nothing but `main`'s code runs on them, which
+the hook holds. The hook guards the way in and is no sandbox: a job it lets in
+runs as `runner`, which owns the runner's directory, `.env` included.
 
 ## Updates
 
@@ -515,7 +655,9 @@ sudo launchctl bootout system /Library/LaunchDaemons/actions.runner.kawadeomkar-
 ./config.sh remove --token <token>
 ```
 
-Then register again as above, with the same name and label. New hardware is a
+Then register again as above, with the same name and label. When `.env` still
+names the job-started hook (`sudo grep '^ACTIONS_RUNNER_HOOK_JOB_STARTED='
+~runner/actions-runner/.env`), its step 2 is done already. New hardware is a
 new row in the change log, and its results are not compared with the old
 machine's by eye; `bench/compare.py` compares only results from the same
 machine (the same platform, architecture, CPU model and logical CPU count) on
