@@ -1,6 +1,7 @@
 //! Mounts: `/proc/self/mountinfo`, the platform matrix's class of each
 //! filesystem type, and the volume holding a path.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -173,45 +174,99 @@ fn option<'m>(mount: &'m Mount, key: &str) -> Option<&'m str> {
 /// The mount table one provider reads from `/proc/self/mountinfo`, for one
 /// walk: read when first needed, and read again when a lookup misses or
 /// finds a mount at another place than asked, since a freed mount id is
-/// handed to the next mount at once.
+/// handed to the next mount at once, and when a lookup by path finds a
+/// mount of another device than the file's: one mounted since the table
+/// was read ([`Table::mount_of`]).
 #[derive(Debug, Default)]
 pub(in crate::platform) struct Mounts {
-    table: Mutex<Vec<Mount>>,
+    table: Mutex<Table>,
     /// The walk root as given and its real path, for matching paths
     /// against mount points.
     root: Mutex<Option<(PathBuf, PathBuf)>>,
 }
 
-impl Mounts {
-    /// The mount holding `path`: by `mnt_id` (the reusable id, as
+/// The mount table as last read, and the devices lookups by path met that
+/// it does not give.
+#[derive(Debug, Default)]
+struct Table {
+    mounts: Vec<Mount>,
+    /// The devices a lookup by path met, each with the id of the mount it
+    /// found, where that mount is of another device in the table read again
+    /// too: a btrfs subvolume's (its device is not its filesystem's, which
+    /// the table lists), an overlay's file's from a layer. The table is not
+    /// read again for them.
+    unlisted: HashSet<(u64, u64)>,
+}
+
+impl Table {
+    /// The mount holding `real`: by `mnt_id` (the reusable id, as
     /// `STATX_MNT_ID` gives it) when there is one, else by the longest
     /// mount point the real path `real` starts with. With `at_point`, the
-    /// mount must be mounted at `real`.
-    fn lookup(&self, real: &Path, mnt_id: Option<u64>, at_point: bool) -> io::Result<Mount> {
-        let find = |table: &[Mount]| -> Option<Mount> {
+    /// mount must be mounted at `real`. `read_table` reads the table again
+    /// where the one held finds no mount, and where a lookup by path finds
+    /// a mount of another device than `dev`, the device of the file at
+    /// `real` where the caller knows it: such a lookup cannot miss, since
+    /// `/` starts every path, so a filesystem mounted since the table was
+    /// read would take the mount around it. A device the table read again
+    /// still does not give there is not read again for there.
+    fn mount_of(
+        &mut self,
+        real: &Path,
+        mnt_id: Option<u64>,
+        at_point: bool,
+        dev: Option<u64>,
+        read_table: impl FnOnce() -> io::Result<Vec<Mount>>,
+    ) -> io::Result<Mount> {
+        let find = |mounts: &[Mount]| -> Option<Mount> {
             let found = match mnt_id {
-                Some(id) => table.iter().find(|m| m.id == id),
-                None => table
+                Some(id) => mounts.iter().find(|m| m.id == id),
+                None => mounts
                     .iter()
                     .filter(|m| real.starts_with(&m.path))
                     .max_by_key(|m| m.path.as_os_str().len()),
             };
             found.filter(|m| !at_point || m.path == real).cloned()
         };
-        let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
-        if !table.is_empty()
-            && let Some(found) = find(&table)
+        // The file's device, where a lookup by path found a mount of another.
+        let other_device =
+            |found: &Mount| dev.filter(|&dev| mnt_id.is_none() && dev != found.fs_dev);
+        if let Some(found) = find(&self.mounts)
+            && other_device(&found).is_none_or(|dev| self.unlisted.contains(&(dev, found.id)))
         {
             return Ok(found);
         }
-        *table = parse_mountinfo(&fs::read("/proc/self/mountinfo")?);
-        find(&table)
+        self.mounts = read_table()?;
+        let found = find(&self.mounts)
             .or_else(|| {
                 (at_point && mnt_id.is_some())
-                    .then(|| table.iter().find(|m| Some(m.id) == mnt_id).cloned())
+                    .then(|| self.mounts.iter().find(|m| Some(m.id) == mnt_id).cloned())
                     .flatten()
             })
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no mount holds the path"))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no mount holds the path"))?;
+        if let Some(dev) = other_device(&found) {
+            self.unlisted.insert((dev, found.id));
+        }
+        Ok(found)
+    }
+}
+
+impl Mounts {
+    /// The mount holding `real` ([`Table::mount_of`]), from the table this
+    /// provider read, read again from `/proc/self/mountinfo` where it does
+    /// not answer.
+    fn lookup(
+        &self,
+        real: &Path,
+        mnt_id: Option<u64>,
+        at_point: bool,
+        dev: Option<u64>,
+    ) -> io::Result<Mount> {
+        self.table
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mount_of(real, mnt_id, at_point, dev, || {
+                Ok(parse_mountinfo(&fs::read("/proc/self/mountinfo")?))
+            })
     }
 
     /// The real path of `name` in `dir`, open on `fd`: the walk root's real
@@ -263,8 +318,8 @@ impl Mounts {
             return false;
         };
         match (
-            self.lookup(outer, None, false),
-            self.lookup(&inner, None, true),
+            self.lookup(outer, None, false, None),
+            self.lookup(&inner, None, true, None),
         ) {
             (Ok(outer), Ok(inner)) => outer.id != inner.id && subvolume_of(&outer, &inner),
             _ => false,
@@ -273,18 +328,29 @@ impl Mounts {
 
     /// The mount id of the mount holding `path`, by path, for kernels whose
     /// `statx` reports none (before 5.8) and for the fallback provider: a
-    /// provider's root, read by path; a held root's comes from its
-    /// descriptor. 0 when it cannot be found.
+    /// provider's root, read by path, and the target of a link the walk
+    /// follows; a held root's comes from its descriptor. The mount found is
+    /// checked against the device of the real path itself (a link's
+    /// target's, where `path` is a link), read without triggering an
+    /// automount ([`Table::mount_of`]). 0 when it cannot be found.
     pub(in crate::platform) fn mnt_id_of(&self, path: &Path) -> u64 {
         fs::canonicalize(path)
-            .and_then(|real| self.lookup(&real, None, false))
+            .and_then(|real| {
+                let dev = posix::c_path(&real)
+                    .and_then(|c_real| statx::statx(None, &c_real, libc::STATX_TYPE))
+                    .ok()
+                    .map(|stx| libc::makedev(stx.stx_dev_major, stx.stx_dev_minor));
+                self.lookup(&real, None, false, dev)
+            })
             .map_or(0, |m| m.id)
     }
 
     /// Gives an entry of `dir`, open on `fd`, whose mount id `statx` did
     /// not report (before Linux 5.8, or read by `stat`) its mount's id. A
     /// directory is looked up by path ([`Mounts::real`]), so a bind mount on
-    /// the same device is still a mount of its own; any other entry on its
+    /// the same device is still a mount of its own, and checked against its
+    /// own device, so a filesystem mounted on it since the table was read is
+    /// the mount it is ([`Table::mount_of`]); any other entry on its
     /// directory's device takes its directory's.
     pub(in crate::platform) fn fill_mnt_id(
         &self,
@@ -299,7 +365,7 @@ impl Mounts {
             dir.mnt_id()
         } else {
             self.real(dir, fd, entry.name.as_bytes())
-                .and_then(|real| self.lookup(&real, None, false))
+                .and_then(|real| self.lookup(&real, None, false, Some(entry.dev)))
                 .map_or(dir.mnt_id(), |m| m.id)
         };
     }
@@ -317,7 +383,7 @@ impl Mounts {
         let c_path = posix::c_path(path)?;
         let stx = statx::statx(None, &c_path, libc::STATX_MNT_ID | libc::STATX_INO)?;
         let mnt_id = (stx.stx_mask & libc::STATX_MNT_ID != 0).then_some(stx.stx_mnt_id);
-        let mount = self.lookup(path, mnt_id, true)?;
+        let mount = self.lookup(path, mnt_id, true, None)?;
         // Sizes as macOS's mount table has them: read where that cannot
         // wait on a server or describe a kernel table, else 0.
         let quiet = !matches!(
@@ -347,7 +413,7 @@ impl Mounts {
         let entry: Entry = statx::entry(NameRef::new(b""), &stx, crate::Attrs::Basic);
         let mnt_id = (stx.stx_mask & libc::STATX_MNT_ID != 0).then_some(stx.stx_mnt_id);
         let real = fs::canonicalize(path)?;
-        let mount = self.lookup(&real, mnt_id, false)?;
+        let mount = self.lookup(&real, mnt_id, false, None)?;
         let (total, free) = sizes(&c_path)?;
         Ok(describe(entry.dev, mount, total, free))
     }
@@ -366,7 +432,7 @@ pub(in crate::platform) fn volume_of_fd(fd: BorrowedFd<'_>) -> io::Result<Volume
         Some(_) => PathBuf::new(),
         None => fd_path(fd)?,
     };
-    let mount = Mounts::default().lookup(&real, mnt_id, false)?;
+    let mount = Mounts::default().lookup(&real, mnt_id, false, None)?;
     let (total, free) = fd_sizes(fd)?;
     Ok(describe(
         libc::makedev(stx.stx_dev_major, stx.stx_dev_minor),
@@ -387,7 +453,9 @@ pub(in crate::platform) fn options_of_fd(fd: BorrowedFd<'_>) -> io::Result<Vec<S
         Some(_) => PathBuf::new(),
         None => fd_path(fd)?,
     };
-    Ok(Mounts::default().lookup(&real, mnt_id, false)?.options)
+    Ok(Mounts::default()
+        .lookup(&real, mnt_id, false, None)?
+        .options)
 }
 
 /// The volume mounted at `name` in the directory open on `parent`, as
@@ -405,7 +473,7 @@ pub(in crate::platform) fn mount_info_at(
         Some(_) => PathBuf::new(),
         None => fd_path(parent)?.join(OsStr::from_bytes(name.as_bytes())),
     };
-    let mount = Mounts::default().lookup(&real, mnt_id, mnt_id.is_none())?;
+    let mount = Mounts::default().lookup(&real, mnt_id, mnt_id.is_none(), None)?;
     let quiet = !matches!(
         class(&mount.fs_type.to_lowercase()),
         VolumeClass::Network | VolumeClass::Kernel
@@ -574,7 +642,8 @@ mod tests {
     use duscope_testkit::TestEnv;
 
     use super::{
-        Mount, Mounts, case_sensitive, is_mount_point, nearest_under, parse_mountinfo, subvolume_of,
+        Mount, Mounts, Table, case_sensitive, is_mount_point, nearest_under, parse_mountinfo,
+        subvolume_of,
     };
     use crate::DirHandle;
 
@@ -705,6 +774,78 @@ mod tests {
             .filter(|m| m.path == Path::new("/data"))
             .collect();
         assert!(nearest_under(&data_only, Path::new("/home/u")).is_err());
+    }
+
+    #[test]
+    fn p5_walk_13_linux_a_lookup_by_path_reads_the_table_again_for_a_device_it_does_not_give() {
+        // The table as a walk first reads it, then with a tmpfs mounted on
+        // /data/new since: a lookup by path finds /data for it, whose device
+        // is not the tmpfs's.
+        let before = parse_mountinfo(TABLE);
+        let mut after = before.clone();
+        after.extend(parse_mountinfo(
+            b"60 50 0:70 / /data/new rw,relatime shared:40 - tmpfs tmpfs rw\n",
+        ));
+        let reads = std::cell::Cell::new(0);
+        let lookup = |table: &mut Table, path: &str, dev: Option<u64>, now: &[Mount]| {
+            let read = || {
+                reads.set(reads.get() + 1);
+                Ok(now.to_vec())
+            };
+            table
+                .mount_of(Path::new(path), None, false, dev, read)
+                .unwrap()
+                .id
+        };
+        let (data, tmpfs, subvolume) = (
+            libc::makedev(0, 42),
+            libc::makedev(0, 70),
+            libc::makedev(0, 99),
+        );
+        let mut table = Table::default();
+        assert_eq!(lookup(&mut table, "/data/dir", Some(data), &before), 50);
+        assert_eq!(reads.get(), 1);
+        // Mounted since the table was read: read again, and found.
+        assert_eq!(lookup(&mut table, "/data/new", Some(tmpfs), &after), 60);
+        assert_eq!(reads.get(), 2);
+        assert_eq!(lookup(&mut table, "/data/new/dir", Some(tmpfs), &after), 60);
+        assert_eq!(reads.get(), 2);
+        // A device the table read again still does not give at the mount
+        // found (a btrfs subvolume's, not its filesystem's): read again once
+        // for it at that mount, and at another mount once more.
+        for path in ["/data/sub", "/data/sub/dir", "/data/sub/dir/deeper"] {
+            assert_eq!(lookup(&mut table, path, Some(subvolume), &after), 50);
+        }
+        assert_eq!(reads.get(), 3);
+        assert_eq!(
+            lookup(&mut table, "/data/new/sub", Some(subvolume), &after),
+            60
+        );
+        assert_eq!(
+            lookup(&mut table, "/data/new/sub/dir", Some(subvolume), &after),
+            60
+        );
+        assert_eq!(reads.get(), 4);
+        // Where the first read finds another device, it is not read twice.
+        let mut first = Table::default();
+        assert_eq!(lookup(&mut first, "/data/sub", Some(subvolume), &after), 50);
+        assert_eq!(
+            lookup(&mut first, "/data/sub/dir", Some(subvolume), &after),
+            50
+        );
+        assert_eq!(reads.get(), 5);
+        // Without a device, or by mount id, a table that answers is kept.
+        let mut kept = Table::default();
+        assert_eq!(lookup(&mut kept, "/data/dir", None, &before), 50);
+        assert_eq!(lookup(&mut kept, "/data/new", None, &after), 50);
+        let by_id = kept
+            .mount_of(Path::new("/data/new"), Some(50), false, Some(tmpfs), || {
+                reads.set(reads.get() + 1);
+                Ok(after.clone())
+            })
+            .unwrap();
+        assert_eq!(by_id.id, 50);
+        assert_eq!(reads.get(), 6);
     }
 
     #[test]

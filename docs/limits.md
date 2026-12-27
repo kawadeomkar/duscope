@@ -299,6 +299,27 @@ accepted line, about 2 s on arm64 macOS and 8 s on Linux x86_64.
 
 ## Filesystems
 
+### Linux 5.4 and later
+
+duscope runs on Linux 5.4 and later; it checks no version. Linux 5.4 to 5.7
+have `statx`, but not the two answers it gives from 5.8 that a scan reads
+mounts by: each entry's mount id, and the mark on a mount's root. There a
+scan finds each folder's mount in the mount table (`/proc/self/mountinfo`)
+by the folder's path, the longest mount point that path starts with. It
+reads the table as it starts, and again wherever that mount's device is not
+the folder's own, so a filesystem mounted during the scan below a folder it
+has not listed yet is still met as a mount: left out under `-x`, entered or
+not by its class, with its row in `scan.volumes`. A bind mount of a folder
+of the same filesystem, made during the scan, has the device of the mount
+around it, and is read as part of that mount; from 5.8 its mount id tells
+it apart. A folder whose device the table never gives (a btrfs subvolume
+that is only a folder) has the table read once more for it, once for each
+such device under each mount. What else those kernels lack is said where it
+matters: [Automount points (Linux)](#automount-points-linux), [Filesystems
+whose inode numbers are not stable](#filesystems-whose-inode-numbers-are-not-stable)
+and [What a tool reads of the tree, it reads through
+descriptors](#what-a-tool-reads-of-the-tree-it-reads-through-descriptors).
+
 ### Automount points (Linux)
 
 An automount point the kernel has not mounted yet (an NFS submount, debugfs's

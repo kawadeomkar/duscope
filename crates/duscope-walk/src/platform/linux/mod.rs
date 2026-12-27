@@ -13,7 +13,7 @@ mod statx;
 pub(in crate::platform) mod trash;
 
 pub(super) use mounts::{Mounts, checked_mount_point, fd_path, mount_point, mount_point_under};
-pub(super) use statx::from_stat;
+pub(super) use statx::{automount_point, from_stat, untriggered_automount};
 #[cfg(test)]
 mod tests;
 
@@ -96,6 +96,10 @@ pub(crate) struct LinuxProvider {
     /// Of those, reads of a listed directory's own subvolume.
     #[cfg(test)]
     subvol_reads: std::sync::atomic::AtomicUsize,
+    /// Whether its `statx` answers as Linux 5.4 to 5.7 does
+    /// ([`statx::as_before_5_8`]), for the tests of those kernels' walk.
+    #[cfg(test)]
+    before_5_8: bool,
 }
 
 impl LinuxProvider {
@@ -106,6 +110,16 @@ impl LinuxProvider {
         super::setup();
         ident::new_scan();
         LinuxProvider::default()
+    }
+
+    /// The provider, its `statx` answering as Linux 5.4 to 5.7 does: no
+    /// mount ids, no mark of a mount's root.
+    #[cfg(test)]
+    pub(super) fn before_5_8() -> LinuxProvider {
+        LinuxProvider {
+            before_5_8: true,
+            ..LinuxProvider::new()
+        }
     }
 
     /// Reads `names` in the directory open on `fd`: an entry or an error
@@ -130,6 +144,8 @@ impl LinuxProvider {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             match statx::statx_at(fd, &name, mask) {
                 Ok(stx) => {
+                    #[cfg(test)]
+                    let stx = self.answer(stx);
                     let mut entry = statx::entry(name, &stx, opts.attrs);
                     self.mounts.fill_mnt_id(&mut entry, dir, fd);
                     if entry.kind == Kind::Dir && self.subvolume(fd, dir, &entry, &stx, &dir_subvol)
@@ -145,6 +161,17 @@ impl LinuxProvider {
                     errno: e.raw_os_error().unwrap_or(crate::EIO),
                 }),
             }
+        }
+    }
+
+    /// `stx` as the kernel gave it, or as Linux 5.4 to 5.7 would where the
+    /// test asked for that ([`LinuxProvider::before_5_8`]).
+    #[cfg(test)]
+    fn answer(&self, stx: libc::statx) -> libc::statx {
+        if self.before_5_8 {
+            statx::as_before_5_8(stx)
+        } else {
+            stx
         }
     }
 
@@ -307,6 +334,8 @@ impl Provider for LinuxProvider {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // The root is read through an automount, as opening it will be.
         let stx = statx::statx_through(&posix::c_path(path)?, statx::mask(opts))?;
+        #[cfg(test)]
+        let stx = self.answer(stx);
         let mut entry = statx::entry(name, &stx, opts.attrs);
         if entry.mnt_id == 0 {
             entry.mnt_id = self.mounts.mnt_id_of(path);
