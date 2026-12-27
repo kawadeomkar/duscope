@@ -300,7 +300,8 @@ fn fields_help(output: &Output, verb: &str, names: &'static [&'static str]) -> R
             next: Vec::new(),
         };
         output.sink(|out| {
-            serde_json::to_writer(&mut *out, &listed).map_err(std::io::Error::from)?;
+            duscope_core::envelope::json::to_writer(&mut *out, &listed)
+                .map_err(std::io::Error::from)?;
             out.write_all(b"\n")
         })
     } else {

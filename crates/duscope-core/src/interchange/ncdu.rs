@@ -10,9 +10,9 @@
 //!   not identify a file) has none of the three, so ncdu counts each link,
 //!   as duscope does.
 //! - **Names** are written as the filesystem gave them, as ncdu writes
-//!   them: quotes, backslashes and control characters escaped, other bytes
-//!   as they are, so a name that is not UTF-8 survives the round trip
-//!   (strict JSON readers need UTF-8 names).
+//!   them: quotes, backslashes and control characters (C0, DEL and C1)
+//!   escaped, other bytes as they are, so a name that is not UTF-8 survives
+//!   the round trip (strict JSON readers need UTF-8 names).
 //! - **A directory the scan did not enter** is an info object with
 //!   `excluded`: `pattern`, `otherfs` (an automount point it did not mount
 //!   too), `kernfs`, or `frmlink` for the volume a macOS scan reaches
@@ -26,6 +26,7 @@ use std::io::Write;
 
 use super::{Row, RowKind, seconds, walk};
 use crate::CoreError;
+use crate::envelope::json;
 use crate::index::Index;
 
 /// What the metadata object says.
@@ -137,22 +138,31 @@ fn info(row: &Row, parent_dev: Option<u64>) -> Vec<u8> {
     out
 }
 
-/// `bytes` as a JSON string, as ncdu writes one: `"` and `\` escaped,
-/// control characters as `\u00XX`, every other byte as it is.
+/// `bytes` as a JSON string, as ncdu writes one: `"` and `\` escaped, C0
+/// control characters as `\u00XX` (`\n` and `\t` as those), DEL and C1 as
+/// duscope's JSON writes them ([`json::write_fragment`]), every other byte
+/// as it is.
 fn string(out: &mut Vec<u8>, bytes: &[u8]) {
     out.push(b'"');
-    for &b in bytes {
+    let mut start = 0;
+    for (at, &b) in bytes.iter().enumerate() {
+        if !matches!(b, b'"' | b'\\' | 0..0x20) {
+            continue;
+        }
+        // Writing to a Vec never fails.
+        let _ = json::write_fragment(out, &bytes[start..at]);
         match b {
             b'"' => out.extend_from_slice(b"\\\""),
             b'\\' => out.extend_from_slice(b"\\\\"),
             b'\n' => out.extend_from_slice(b"\\n"),
             b'\t' => out.extend_from_slice(b"\\t"),
-            0..0x20 | 0x7f => {
+            _ => {
                 let _ = std::io::Write::write_fmt(out, format_args!("\\u{b:04x}"));
             }
-            _ => out.push(b),
         }
+        start = at + 1;
     }
+    let _ = json::write_fragment(out, &bytes[start..]);
     out.push(b'"');
 }
 
@@ -165,5 +175,21 @@ mod tests {
         let mut out = Vec::new();
         string(&mut out, b"a\"b\\c\nd\x01\xffe");
         assert_eq!(out, b"\"a\\\"b\\\\c\\nd\\u0001\xffe\"");
+    }
+
+    /// DEL and C1 are `\u00XX`, beside ncdu's own escapes and in a name
+    /// that is not UTF-8, as a byte after one that starts no character;
+    /// U+00A0 (`C2 A0`) and a `C2` that starts no C1 character stay bytes.
+    #[test]
+    fn p5_core_29_ncdu_names_write_del_and_c1_as_u_escapes() {
+        let mut out = Vec::new();
+        string(
+            &mut out,
+            b"\x7f\"\xc2\x9b\n\xc2\x80\x01\xc2\x9f\\\x7f\xff\xc2\x85\xc2\xa0\xc2",
+        );
+        assert_eq!(
+            out,
+            b"\"\\u007f\\\"\\u009b\\n\\u0080\\u0001\\u009f\\\\\\u007f\xff\\u0085\xc2\xa0\xc2\""
+        );
     }
 }

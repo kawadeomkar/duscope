@@ -11,6 +11,7 @@
 //! under `schemas/`.
 
 pub mod fit;
+pub mod json;
 
 /// The version of the envelope's shape, frozen at 0.2 (P2-CLI-01) until the
 /// 1.0.0 release makes it 1.0. Until then the envelope changes additively

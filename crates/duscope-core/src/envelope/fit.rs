@@ -1,12 +1,15 @@
 //! How long a value is as compact JSON, counted the way its reader counts,
 //! and cutting its strings until it is shorter: what makes a spilled
 //! envelope's preview fit `--max-chars`, and an MCP tool's result fit the
-//! size it declares.
+//! size it declares. What is counted is the JSON duscope writes
+//! ([`json`]).
 
 use std::io;
 
 use serde::Serialize;
 use serde_json::Value;
+
+use super::json;
 
 /// How characters are counted: as Unicode scalar values, which
 /// `--max-chars` counts on the command line, or as UTF-16 code units, which
@@ -43,17 +46,18 @@ impl Count {
         };
         // The count takes every byte, so only a value serde cannot write
         // fails, and the envelope has none.
-        let _ = serde_json::to_writer(&mut counted, value);
+        let _ = json::to_writer(&mut counted, value);
         counted.chars
     }
 
     /// The characters `c` takes inside a JSON string: two for a quote, a
     /// backslash and the control characters JSON names (`\n`), six for
-    /// another control character (`\u0001`).
+    /// another control character (`\u0001`), DEL and C1 among them
+    /// (`\u007f`, `\u009b`).
     fn escaped(self, c: char) -> usize {
         match c {
             '"' | '\\' | '\u{8}' | '\t' | '\n' | '\u{c}' | '\r' => 2,
-            c if c < ' ' => 6,
+            c if c < ' ' || ('\u{7f}'..='\u{9f}').contains(&c) => 6,
             c if self == Count::Utf16 => c.len_utf16(),
             _ => 1,
         }
@@ -230,5 +234,40 @@ mod tests {
         let mut value = json!({"a": "xy", "n": 123_456});
         assert!(!cut(&mut value, 10, Count::Chars));
         assert_eq!(value, json!({"a": "", "n": 123_456}));
+    }
+
+    /// DEL and C1 count as the six characters duscope writes them in
+    /// (`\u009b`), and a cut takes them by six: the value comes out as much
+    /// shorter as asked, at most an escape's five characters more.
+    #[test]
+    fn p5_core_29_a_cut_takes_del_and_c1_as_written() {
+        let written_as = |value: &Value, count: Count| {
+            let text = crate::envelope::json::to_string(value).unwrap();
+            match count {
+                Count::Chars => text.chars().count(),
+                Count::Utf16 => text.encode_utf16().count(),
+            }
+        };
+        for count in [Count::Chars, Count::Utf16] {
+            assert_eq!(written("\u{7f}\u{80}\u{9b}\u{9f}", count), 24);
+            assert_eq!(written("~\u{a0}", count), 2);
+            let mut value = json!(["\u{9b}".repeat(10)]);
+            assert_eq!(count.json(&value), 64);
+            assert!(cut(&mut value, 7, count));
+            assert_eq!(value[0], "\u{9b}".repeat(8));
+            let mut value = json!({"path": "a\u{7f}\u{85}b".repeat(20), "n": 1});
+            let before = written_as(&value, count);
+            assert_eq!(count.json(&value), before);
+            for excess in [1, 5, 6, 7, 13, 100] {
+                let mut cut_value = value.clone();
+                assert!(cut(&mut cut_value, excess, count));
+                let after = written_as(&cut_value, count);
+                assert_eq!(count.json(&cut_value), after);
+                assert!(after <= before - excess, "{excess}: {after}");
+                assert!(after + 5 >= before - excess, "{excess}: {after}");
+            }
+            assert!(cut(&mut value, before - 20, count));
+            assert!(written_as(&value, count) <= 20);
+        }
     }
 }
