@@ -867,6 +867,7 @@ impl PatternFiles {
         if let Some(read) = self.read.borrow().get(&at) {
             return Rc::clone(read);
         }
+        log::debug!("read the file of patterns {}", file.display());
         let bytes = Rc::new(read());
         self.read.borrow_mut().insert(at, Rc::clone(&bytes));
         bytes

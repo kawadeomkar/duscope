@@ -462,6 +462,70 @@ fn p5_cli_10_a_descriptor_named_by_two_flags_keeps_its_patterns_in_every_verb() 
     }
 }
 
+/// One command reads a file of patterns once, however many flags name it
+/// and however many saved scans it checks: `top` beside saved scans of two
+/// other roots taken with the same flags (each checked against the file's
+/// bytes) and then the scan it runs; `tree` and `scan --reuse` on one of
+/// those roots, which take its saved scan; and a rescan of it, whose walk
+/// and the full read it may fall back to share the read. Counted in the
+/// debug log's line for each read.
+#[test]
+fn p5_cli_10_a_command_reads_each_file_of_patterns_once() {
+    let env = TestEnv::new();
+    let base = fs::canonicalize(env.tmp_dir()).unwrap();
+    let [a, b, c] = ["a", "b", "c"].map(|name| tree(&base.join(name)));
+    let list = base.join("patterns.txt");
+    fs::write(&list, "drop/\n").unwrap();
+    // The envelope, and the reads of the file the debug log counts.
+    let logged = |hours: i64, args: &[&OsStr]| {
+        let now = timegrammar::parse_date(env.test_now()).unwrap().ns;
+        let out = env
+            .cmd()
+            .env("DUSCOPE_LOG", "duscope::verbs::scan=debug")
+            .env(
+                "DUSCOPE_TEST_NOW",
+                timegrammar::iso8601(now + hours * 3_600_000_000_000),
+            )
+            .args(args)
+            .output()
+            .unwrap();
+        let read = format!("read the file of patterns {}", list.display());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        (
+            ok(&out),
+            stderr.lines().filter(|line| line.contains(&read)).count(),
+        )
+    };
+    let run = |verb: &[&str], root: &Path| {
+        let mut args: Vec<&OsStr> = verb.iter().map(|word| os(word)).collect();
+        args.extend([os("--exclude-from"), list.as_os_str()]);
+        args.extend([os("--ignore-from"), list.as_os_str()]);
+        args.extend([root.as_os_str(), os("--json")]);
+        logged(0, &args)
+    };
+    for root in [&b, &c] {
+        let (saved, reads) = run(&["scan", "--save"], root);
+        assert_eq!(saved["scan"]["excluded_count"], 1, "{saved}");
+        assert_eq!(reads, 1, "scan --save {}", root.display());
+    }
+    let (top, reads) = run(&["top"], &a);
+    assert_eq!(top["scan"]["excluded_count"], 1, "{top}");
+    assert_eq!(reads, 1, "top beside two saved scans of other roots: {top}");
+    let (taken, reads) = run(&["tree"], &b);
+    assert_eq!(taken["scan"]["excluded_count"], 1, "{taken}");
+    assert_eq!(reads, 1, "tree taking its saved scan: {taken}");
+    let (reused, reads) = run(&["scan", "--reuse", "1d"], &b);
+    assert_eq!(reused["scan"]["excluded_count"], 1, "{reused}");
+    assert_eq!(reads, 1, "scan --reuse taking its saved scan: {reused}");
+    for mode in [None, Some("--full")] {
+        let mut args = vec![os("rescan"), b.as_os_str(), os("--json")];
+        args.extend(mode.map(os));
+        let (rescanned, reads) = logged(1, &args);
+        assert_eq!(rescanned["scan"]["excluded_count"], 1, "{rescanned}");
+        assert_eq!(reads, 1, "rescan {mode:?}: {rescanned}");
+    }
+}
+
 /// A descriptor named from its own folder (`--exclude-from stdin` run in
 /// `/dev`) is one too: the saved scan holds no digest of it, and `top`
 /// handed the same file scans afresh and leaves out the same.
