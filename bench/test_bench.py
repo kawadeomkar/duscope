@@ -494,5 +494,74 @@ class Sweep(unittest.TestCase):
             self.assertIsNotNone(result["trees"][0]["cold_filesystem"])
 
 
+
+class Gate5Sweep(unittest.TestCase):
+    """P5-BENCH-09a: macOS's fixed count by Gate 5's rule (16 stays unless it
+    is more than 5% slower than the best count on warm T1 or warm T2; then
+    the smallest count within 5% of the best on both), and the counts timed
+    in rounds, every count once a round, so that a drift over the sweep
+    reaches each count alike."""
+
+    @staticmethod
+    def rows(p50s, tree="T1", mode="warm"):
+        return [{"tree": tree, "mode": mode, "threads": n, "p50_s": p50} for n, p50 in p50s.items()]
+
+    def test_p5_bench_09_16_stays_within_5_percent_of_the_best_on_t1_and_t2(self):
+        t1 = {4: 1.3, 8: 1.06, 16: 1.04, 20: 1.0, 32: 1.02}
+        t2 = {4: 1.5, 8: 1.2, 16: 1.03, 20: 1.0, 32: 1.01}
+        rows = self.rows(t1) + self.rows(t2, tree="T2")
+        self.assertEqual(sweep.gate5_default(rows), 16)
+        # 16 at +5.5% on T2: the smallest count within 5% on both trees.
+        t2[16] = 1.055
+        self.assertEqual(sweep.gate5_default(self.rows(t1) + self.rows(t2, tree="T2")), 20)
+        # 8 within 5% on T1 but not on T2: the rule takes neither tree alone.
+        t1[16], t1[8] = 1.06, 1.01
+        self.assertEqual(sweep.gate5_default(self.rows(t1) + self.rows(t2, tree="T2")), 20)
+        # Without warm T2 the rule has no answer; P1's rule still reads T1 alone.
+        self.assertIsNone(sweep.gate5_default(self.rows(t1)))
+        self.assertEqual(sweep.default_threads(self.rows(t1)), 8)
+
+    def test_p5_bench_09_the_committed_macos_sweep_answers_20_by_gate_5(self):
+        with open(os.path.join(HERE, "results", "thread-sweep-macos-arm64.json"), encoding="utf-8") as f:
+            committed = json.load(f)
+        self.assertEqual(sweep.gate5_default(committed["results"]), 20)
+        lines = sweep.margins(committed["results"])
+        self.assertIn("16 threads: +5.8% on T1, +4.0% on T2", lines)
+        self.assertIn("20 threads: +1.3% on T1, +2.4% on T2", lines)
+
+    def test_p5_bench_09_the_sweep_runs_every_count_once_a_round(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            duscope = os.path.join(scratch, "duscope")
+            with open(duscope, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\necho 'duscope 0.0.1'\n")
+            os.chmod(duscope, 0o755)
+            results = os.path.join(scratch, "results")
+            argv = [
+                "sweep", "--duscope", duscope, "--trees", "T1,T2", "--scale", "0.0005", "--jobs", "1",
+                "--threads", "1,2,4", "--trees-dir", os.path.join(scratch, "trees"), "--mode", "warm",
+                "--runs", "3", "--warmup", "1",
+                "--hyperfine", f"{shlex.quote(sys.executable)} {shlex.quote(STUB)}", "--results-dir", results,
+            ]
+            orders = []
+            invoke = measure.Session._invoke
+
+            def record(session, tools_, label, warmup):
+                orders.append(([t.tool.name for t in tools_], warmup))
+                return invoke(session, tools_, label, warmup)
+
+            with mock.patch.object(measure.Session, "_invoke", record), \
+                    mock.patch.object(tools, "platform_key", lambda: "macos-arm64"), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(harness.main(argv), 0)
+            counts = ["duscope-t1", "duscope-t2", "duscope-t4"]
+            self.assertEqual(orders, [(counts, 1), (counts[::-1], 0), (counts, 0)] * 2)
+            [name] = os.listdir(results)
+            with open(os.path.join(results, name), encoding="utf-8") as f:
+                result = json.load(f)
+            self.assertEqual({r["run_count"] for r in result["results"]}, {3})
+            self.assertEqual(result["rule"]["name"], "gate 5")
+            self.assertEqual(result["rule"]["trees"], ["T1", "T2"])
+            self.assertIn("order", result["harness"])
+
 if __name__ == "__main__":
     unittest.main()

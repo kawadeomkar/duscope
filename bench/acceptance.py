@@ -15,13 +15,26 @@ writes one file, `<out-dir>/<platform>.json`:
 - `diskus`: the harness again, duscope paired with diskus at `-j` = the
   logical CPUs and twice them, in each mode a diskus target binds this
   platform in, so that the judge holds duscope to diskus at its best of those
-  two and its default, three threads a CPU (P5-BENCH-04, DEV-213).
+  two and its default, three threads a CPU (P5-BENCH-04, DEV-213);
+- `pick`: the candidates of each target that names more than one, timed
+  alone in rounds of their own (diskus at its three counts; pdu and fdu),
+  which choose the one the target is judged against. The choice is made on
+  other rounds than the ratio it reads, since the largest of several noisy
+  ratios is biased high.
 
 `judge` reads the result files (by default `linux.json` and `macos.json` in
 `bench/results/1.0/`), prints each goal-1 and goal-2 target with the number
 and `met` or `MISSED`, and with `--summary` writes the summary the README links
-to, generated from the same files. It exits 0 when every target is met, 1 when
-one is missed or not measured, and 2 when a file cannot be read.
+to, generated from the same files. A target is met only on everything it
+names: both of pdu and fdu, diskus at its default and its other two counts. A
+file whose run failed somewhere (`failures`) or was not measured as the
+targets name it (a scaled run, another filesystem, a Mac off Apple silicon)
+meets none. With a directory of Linux nightlies (`nightlies/` beside the
+files: a checkout of the `bench-results` branch or a copy of its files), Linux's
+goal-1 targets are judged on the median of the quiet nightlies of the 14 days
+before the acceptance run (plan/SPEC.md, Gate 5 -> 1.0), the range, the nights
+over the limit and the run's own figure beside it. It exits 0 when every target
+is met, 1 when one is missed or not measured, and 2 when a file cannot be read.
 
 Standard library only; runs on Python 3.9 and later.
 """
@@ -29,20 +42,25 @@ Standard library only; runs on Python 3.9 and later.
 from __future__ import annotations
 
 import contextlib
+import datetime
 import json
 import os
 import platform as platform_module
 import shlex
 import shutil
+import statistics
+import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Sequence, Tuple
 
+import compare
 import indexbench
 import measure
 import rescanbench
+import sweep
 import tools
 import trees
 
@@ -106,6 +124,26 @@ def diskus_name(threads: int) -> str:
     return f"{DISKUS}-j{threads}"
 
 
+def _at(name: str) -> str:
+    """How a line names a diskus candidate: `its default` or `-j 20`."""
+    return "its default" if name == DISKUS else f"-j {name[len(DISKUS) + 2:]}"
+
+
+# Gate 5 judges Linux's goal 1 on the nightlies (plan/SPEC.md, Gate 5 -> 1.0):
+# the median of the quiet ones among those of the NIGHTLY_DAYS days before
+# the acceptance run, fewer than MIN_QUIET judging nothing. A night is quiet
+# when each competitor no Linux target names (du, dua, dust, gdu, ncdu) ran its
+# warm scan of every tree within QUIET_WITHIN of its second-fastest night in
+# the window (the second, so that one night faster than the rest moves no
+# bound): a rule that reads neither duscope nor the tools the targets hold it
+# to. In every 14-day window of bench-linux's nights from 2026-11-17 to 12-22,
+# no night's slowest such scan fell between 13.2% and 20.9% over that bound.
+NIGHTLIES = "nightlies"
+NIGHTLY_DAYS = 14
+QUIET_WITHIN = 0.15
+MIN_QUIET = 3
+
+
 def ascii(text: str) -> str:
     """`text` for a terminal that may not take UTF-8."""
     for wide, narrow in (("≤", "<="), ("×", "x"), ("µ", "u"), ("→", "->")):
@@ -118,7 +156,7 @@ class Verdict:
     target: Target
     tree: str
     value: Optional[float]
-    status: str  # met | MISSED | not measured
+    status: str  # met | MISSED | not measured | VOID
     note: str = ""
 
 
@@ -183,7 +221,59 @@ def diskus_ratios(doc: dict, tree: str, mode: str) -> Tuple[Dict[str, float], Op
     return found, f"diskus at {_listed([f'-j {n}' for n in threads] or ['no other -j'])} was not paired with duscope on {tree} {mode}"
 
 
-def judge_one(target: Target, tree: str, doc: Optional[dict]) -> Verdict:
+def candidates(target: Target, doc: dict) -> Tuple[str, ...]:
+    """What a target chooses among: diskus at its default and its other
+    counts, or the competitors it names."""
+    if target.against != (DISKUS,):
+        return target.against
+    part = doc.get("pick") if isinstance(doc.get("pick"), dict) else doc.get("diskus")
+    threads = (part or {}).get("threads") or []
+    return (DISKUS, *(diskus_name(int(n)) for n in threads))
+
+
+def _choose(target: Target, tree: str, doc: dict) -> Tuple[Optional[str], str]:
+    """The competitor `target` holds duscope to on `tree`, and the line's
+    note; None and why when nothing can be chosen. A target of one
+    competitor needs no choice; the others take the candidate the pick part
+    timed fastest, which needs every candidate timed there."""
+    names = candidates(target, doc)
+    if len(names) == 1 and target.against != (DISKUS,):
+        return names[0], ""
+    if target.against == (DISKUS,) and len(names) == 1:
+        return None, "the file measured diskus at no other -j than its default, and the target takes it at its best"
+    part = doc.get("pick")
+    if not isinstance(part, dict) or not part.get("results"):
+        why = part.get("reason") if isinstance(part, dict) else None
+        return None, f"no pick part to choose {_listed(list(names))} by: {why or 'the file has none'}"
+    timed: Dict[str, float] = {}
+    for r in part["results"]:
+        value = r.get("p50_s")
+        if (r.get("tree"), r.get("mode")) == (tree, target.mode) and r.get("tool") in names \
+                and isinstance(value, (int, float)) and value > 0:
+            timed[r["tool"]] = float(value)
+    missing = [n for n in names if n not in timed]
+    if missing:
+        shown = f"diskus at {_listed([_at(n) for n in missing])}" if target.against == (DISKUS,) else _listed(missing)
+        return None, f"the pick part did not time {shown} on {tree} {target.mode}"
+    chosen = min(names, key=lambda n: (timed[n], names.index(n)))
+    if target.against == (DISKUS,):
+        return chosen, f"diskus at {_at(chosen)}, the fastest of {_listed([_at(n) for n in names])}"
+    return chosen, f"against {chosen}, the faster"
+
+
+def _ratio_of(doc: dict, tree: str, mode: str, name: str) -> Tuple[Optional[float], str]:
+    """duscope's ratio to `name` on `tree` in `mode`: from the harness part,
+    or for diskus at another count from the diskus part; and why not."""
+    run = doc.get("run") or {}
+    if name.startswith(DISKUS + "-j"):
+        others, why = diskus_ratios(doc, tree, mode)
+        value = others.get(f"{DISKUS} {_at(name)}")
+        return value, "" if value is not None else (why or f"diskus at {_at(name)} was not paired with duscope on {tree} {mode}")
+    value = _ratio(run, tree, mode, name)
+    return value, "" if value is not None else _why_not(run, name, tree, mode)
+
+
+def judge_one(target: Target, tree: str, doc: Optional[dict], nightlies: Optional["Nightlies"] = None) -> Verdict:
     if doc is None:
         return Verdict(target, tree, None, "not measured", f"no {target.platform} result file")
     if not target.against:
@@ -198,34 +288,205 @@ def judge_one(target: Target, tree: str, doc: Optional[dict]) -> Verdict:
         return Verdict(target, tree, None, "not measured", "the harness part did not run")
     if run.get("subject") != "duscope":
         return Verdict(target, tree, None, "not measured", f"the subject is {run.get('subject')}, not duscope")
-    found = {c: _ratio(run, tree, target.mode, c) for c in target.against}
-    present = {c: v for c, v in found.items() if v is not None}
-    missing = [_why_not(run, c, tree, target.mode) for c, v in found.items() if v is None]
-    notes: List[str] = []
-    if target.against == (DISKUS,):
-        # diskus at its best: its default, -j the CPUs and -j twice them.
-        others, why = diskus_ratios(doc, tree, target.mode)
-        if others:
-            counted = (["its default"] if DISKUS in present else []) + [label[len(DISKUS) + 1:] for label in others]
-            present.update(others)
-            fastest = max(present.items(), key=lambda kv: kv[1])[0]
-            at = "its default" if fastest == DISKUS else fastest[len(DISKUS) + 1:]
-            notes.append(f"diskus at {at}, the fastest of {_listed(counted)}")
-        if why:
-            notes.append(f"diskus at its default alone: {why}" if present else why)
-    if not present:
-        return Verdict(target, tree, None, "not measured", "; ".join(missing + notes))
-    against, value = max(present.items(), key=lambda kv: kv[1])
-    if len(target.against) > 1:
-        notes.insert(0, f"against {against}, the faster")
-    notes += missing
-    return Verdict(target, tree, value, "met" if value <= target.limit else "MISSED", "; ".join(notes))
+    # Every competitor the target names, measured: a target over two is not
+    # met against the one that was.
+    missing = [_why_not(run, c, tree, target.mode) for c in target.against if _ratio(run, tree, target.mode, c) is None]
+    if missing and target.against == (DISKUS,):
+        missing = [f"diskus at its default: {why}" for why in missing]
+    if missing:
+        return Verdict(target, tree, None, "not measured", "; ".join(missing))
+    chosen, note = _choose(target, tree, doc)
+    if chosen is None:
+        return Verdict(target, tree, None, "not measured", note)
+    value, why = _ratio_of(doc, tree, target.mode, chosen)
+    if value is None:
+        return Verdict(target, tree, None, "not measured", "; ".join(n for n in (note, why) if n))
+    if nightlies is not None and target.platform == "linux" and target.goal == 1:
+        return _nightly(target, tree, chosen, note, value, nightlies)
+    return Verdict(target, tree, value, "met" if value <= target.limit else "MISSED", note)
 
 
-def verdicts(docs: Dict[str, Optional[dict]]) -> List[Verdict]:
+def _nightly(target: Target, tree: str, chosen: str, note: str, run_value: float, nightlies: "Nightlies") -> Verdict:
+    """The target on the median of the quiet nightlies, against `chosen`, with
+    the range, the nights over the limit and the run's own `run_value`."""
+    beside = f"this run {run_value:.3f}" + (f"; {note}" if note else "")
+    if chosen.startswith(DISKUS + "-j"):
+        return Verdict(target, tree, None, "not measured",
+                       f"the nightlies time diskus at its default alone, and the pick part chose {_at(chosen)}; {beside}")
+    got = []
+    for name, night in nightlies.quiet:
+        value = _ratio(night, tree, target.mode, chosen)
+        if value is not None:
+            got.append((night_day(name, night), value))
+    if len(got) < MIN_QUIET:
+        return Verdict(target, tree, None, "not measured",
+                       f"{len(got)} quiet nightlies with {chosen} on {tree} {target.mode}, fewer than {MIN_QUIET}; {beside}")
+    values = [v for _, v in got]
+    median = statistics.median(values)
+    over = [day for day, v in got if v > target.limit]
+    days = sorted(day for day, _ in got)
+    text = (f"median of {len(got)} quiet nightlies {days[0]} to {days[-1]}, range {min(values):.3f}-{max(values):.3f}"
+            + (f", over the limit on {_listed(over)}" if over else "") + f"; {beside}")
+    return Verdict(target, tree, round(median, 9), "met" if median <= target.limit else "MISSED", text)
+
+
+# The status of a figure from a file that is not the acceptance run (`void`):
+# shown, neither met nor missed.
+VOID = "not the acceptance run"
+
+
+def verdicts(docs: Dict[str, Optional[dict]], nightlies: Optional["Nightlies"] = None) -> List[Verdict]:
     """Every target on every tree it names, from each platform's file (None
-    when there is none)."""
-    return [judge_one(t, tree, docs.get(t.platform)) for t in TARGETS for tree in t.trees]
+    when there is none), Linux's goal 1 on the nightlies when given; a figure
+    from a void file is VOID."""
+    found = []
+    for t in TARGETS:
+        voided = bool(void(docs.get(t.platform)))
+        for tree in t.trees:
+            v = judge_one(t, tree, docs.get(t.platform), nightlies)
+            found.append(replace(v, status=VOID) if voided and v.status in ("met", "MISSED") else v)
+    return found
+
+
+def alone(docs: Dict[str, Optional[dict]], nightlies: Optional["Nightlies"]) -> Optional[str]:
+    """What the judge says when Linux's goal 1 is judged on the run alone."""
+    if docs.get("linux") is None or nightlies is not None or void(docs.get("linux")):
+        return None
+    return (f"goal 1 judged on this run alone: no {NIGHTLIES}/ beside the files, and Gate 5 judges it on "
+            f"the median of the quiet Linux nightlies (bench/README.md, \"Judging it\")")
+
+
+def void(doc: Optional[dict]) -> List[str]:
+    """Why no target is met from this file: what its conditions say of the
+    targets', and the parts its run failed to measure."""
+    if doc is None:
+        return []
+    failures = [str(f) for f in doc.get("failures") or []]
+    return conditions(doc) + ([f"its run failed: {'; '.join(failures)}"] if failures else [])
+
+
+# --- The nightlies ------------------------------------------------------------------
+
+
+@dataclass
+class Nightlies:
+    """The Linux nightlies Gate 5 reads beside an acceptance file."""
+
+    directory: str
+    commit: Optional[str]  # of the bench-results checkout, when it is one
+    since: str  # the window's first day
+    until: str  # the acceptance run's day
+    nights: List[Tuple[str, dict]] = field(default_factory=list)  # in the window, this machine, full trees
+    quiet: List[Tuple[str, dict]] = field(default_factory=list)
+    rule_tools: Tuple[str, ...] = ()
+    other: int = 0  # result files in the window of another machine or other trees
+
+
+def night_day(name: str, night: dict) -> str:
+    return str(night.get("started_at") or name)[:10]
+
+
+def _started(doc: dict) -> Optional[datetime.datetime]:
+    try:
+        return compare.started(doc)
+    except compare.InputError:
+        return None
+
+
+def checkout_commit(directory: str) -> Optional[str]:
+    """The commit `directory` has checked out when it is the top of a git
+    work tree (a checkout of bench-results), else None."""
+    try:
+        top = subprocess.run(["git", "-C", directory, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+        if top.returncode != 0 or os.path.realpath(top.stdout.strip()) != os.path.realpath(directory):
+            return None
+        head = subprocess.run(["git", "-C", directory, "rev-parse", "HEAD"], capture_output=True, text=True)
+    except OSError:
+        return None
+    return head.stdout.strip() or None if head.returncode == 0 else None
+
+
+def read_nightlies(doc: dict, directory: str) -> Nightlies:
+    """The Linux nightlies in `directory` of the NIGHTLY_DAYS days before the
+    acceptance file `doc` started, of its machine and its trees, at full
+    scale, and the quiet ones among them by the fixed rule."""
+    run = doc.get("run") or {}
+    start = _started(doc) or _started(run)
+    if start is None:
+        raise InputError("the acceptance file has no started_at to count the nightlies' days from")
+    since = start - datetime.timedelta(days=NIGHTLY_DAYS)
+    found = Nightlies(directory, checkout_commit(directory), since.strftime("%Y-%m-%d"), start.strftime("%Y-%m-%d"))
+    for path in compare.result_files([directory]):
+        try:
+            night = compare.load(path)
+        except compare.InputError:
+            continue  # not a result file of this schema
+        when = _started(night)
+        if night.get("kind") is not None or night.get("platform") != "linux" or night.get("subject") != "duscope" \
+                or when is None or not since <= when < start:
+            continue
+        same = run and compare.machine(night) == compare.machine(run) and all(
+            float(t.get("scale", 1)) == 1.0 and compare.digest(night, t.get("name")) == compare.digest(run, t.get("name"))
+            for t in night["trees"]
+        ) and {t.get("name") for t in night["trees"]} == set(TREES)
+        if not same:
+            found.other += 1
+            continue
+        found.nights.append((os.path.basename(path), night))
+    found.nights.sort(key=lambda n: (n[1].get("started_at"), n[0]))
+    found.quiet, found.rule_tools = quiet_nights(found.nights)
+    return found
+
+
+def quiet_nights(nights: List[Tuple[str, dict]]) -> Tuple[List[Tuple[str, dict]], Tuple[str, ...]]:
+    """The quiet nights among `nights` by the fixed rule, and the tools it
+    read them by."""
+    named = {c for t in TARGETS if t.platform == "linux" for c in t.against}
+    rule_tools = None
+    for _, night in nights:
+        measured = {r.get("tool") for r in night["results"] if r.get("mode") == "warm" and r.get("paired_with")}
+        rule_tools = measured if rule_tools is None else rule_tools & measured
+    tools_ = tuple(sorted((rule_tools or set()) - named - {"duscope"}))
+    if not tools_:
+        return [], ()
+    times: Dict[Tuple[str, str], List[float]] = {}
+    for _, night in nights:
+        for tree in TREES:
+            for tool in tools_:
+                value = compare.p50(night, tree, "warm", tool)
+                if isinstance(value, (int, float)) and value > 0:
+                    times.setdefault((tree, tool), []).append(float(value))
+    # Each tool's second-fastest night on each tree (its fastest when it has one).
+    second = {k: sorted(v)[min(1, len(v) - 1)] for k, v in times.items()}
+    quiet = []
+    for name, night in nights:
+        ok = True
+        for (tree, tool), best in second.items():
+            value = compare.p50(night, tree, "warm", tool)
+            if not isinstance(value, (int, float)) or value > best * (1 + QUIET_WITHIN):
+                ok = False
+        if ok:
+            quiet.append((name, night))
+    return quiet, tools_
+
+
+def nightly_lines(nightlies: Nightlies) -> List[str]:
+    """What the judge says of the nightlies it read: where from, which, and
+    the rule; the file names are what a gate line cites, with the commit."""
+    where = f"bench-results at {nightlies.commit}" if nightlies.commit else \
+        "not a git checkout: cite the bench-results commit the files came from"
+    lines = [
+        f"linux nightlies: {nightlies.directory} ({where}): {len(nightlies.nights)} of this machine and these trees "
+        f"from {nightlies.since} to the acceptance run's {nightlies.until}"
+        + (f", {nightlies.other} of another machine or other trees left out" if nightlies.other else "")
+        + f"; {len(nightlies.quiet)} quiet, with {_listed(list(nightlies.rule_tools) or ['no competitor'])} each "
+        f"within {QUIET_WITHIN:.0%} of its second-fastest night on every tree, warm",
+    ]
+    for name, night in nightlies.nights:
+        run_id = (night.get("github_run") or {}).get("id")
+        quiet = any(name == q for q, _ in nightlies.quiet)
+        lines.append(f"  {'quiet' if quiet else 'noisy'}: {name}" + (f" (run {run_id})" if run_id is not None else ""))
+    return lines
 
 
 def conditions(doc: dict) -> List[str]:
@@ -261,7 +522,8 @@ def _shown(value: Optional[float]) -> str:
 
 
 def report(
-    docs: Dict[str, Optional[dict]], names: Dict[str, str], platforms: Sequence[str] = PLATFORMS
+    docs: Dict[str, Optional[dict]], names: Dict[str, str], platforms: Sequence[str] = PLATFORMS,
+    nightlies: Optional[Nightlies] = None,
 ) -> Tuple[List[str], bool]:
     """The judge's lines for the targets of `platforms`, and whether each of
     them is met."""
@@ -272,8 +534,12 @@ def report(
             lines.append(f"{plat}: no result file")
             continue
         lines.append(header(names[plat], doc))
-        lines += [f"  note: {n}" for n in conditions(doc)]
-    found = [v for v in verdicts(docs) if v.target.platform in platforms]
+        lines += [f"  note: {n}" for n in void(doc)]
+        if plat == "linux" and nightlies is not None:
+            lines += nightly_lines(nightlies)
+        if plat == "linux" and alone(docs, nightlies):
+            lines.append(f"  note: {alone(docs, nightlies)}")
+    found = [v for v in verdicts(docs, nightlies) if v.target.platform in platforms]
     current = None
     for v in found:
         if v.target is not current:
@@ -287,9 +553,16 @@ def report(
     share = _cold_share(docs.get("linux")) if "linux" in platforms else None
     if share is not None:
         lines.append(f"goal 2: the write's share of a cold T2 scan on Linux, recorded and no target (DEV-108): {share:.3f}")
+    voided = {plat: void(docs.get(plat)) for plat in platforms}
     met = sum(v.status == "met" for v in found)
     missed = sum(v.status == "MISSED" for v in found)
-    lines.append(f"{met} of {len(found)} targets met, {missed} missed, {len(found) - met - missed} not measured")
+    unmeasured = sum(v.status == "not measured" for v in found)
+    off = sum(v.status == VOID for v in found)
+    last = f"{met} of {len(found)} targets met, {missed} missed, {unmeasured} not measured" + (f", {off} {VOID}" if off else "")
+    for plat, why in voided.items():
+        if why:
+            last += f"; {plat}: not the acceptance run, so none of its targets is met ({'; '.join(why)})"
+    lines.append(last)
     return [ascii(line) for line in lines], met == len(found)
 
 
@@ -310,7 +583,7 @@ def _cell(v: Verdict) -> str:
     if v.value is None:
         return "not measured"
     unit = " µs" if not v.target.against else "×"
-    return f"{v.value:.2f}{unit} {'met' if v.status == 'met' else '**missed**'}"
+    return f"{v.value:.2f}{unit} {'met' if v.status == 'met' else VOID if v.status == VOID else '**missed**'}"
 
 
 def _md(text: object) -> str:
@@ -318,9 +591,9 @@ def _md(text: object) -> str:
     return str(text).replace("|", "\\|")
 
 
-def summary(docs: Dict[str, Optional[dict]], names: Dict[str, str]) -> str:
+def summary(docs: Dict[str, Optional[dict]], names: Dict[str, str], nightlies: Optional[Nightlies] = None) -> str:
     """The Markdown summary of the files, every figure from them."""
-    found = verdicts(docs)
+    found = verdicts(docs, nightlies)
     out = [
         "# The 1.0 acceptance run",
         "",
@@ -340,9 +613,12 @@ def summary(docs: Dict[str, Optional[dict]], names: Dict[str, str]) -> str:
         commit = ((doc.get("harness") or {}).get("commit") or "unknown")[:12]
         version = (doc.get("duscope") or {}).get("version")
         out.append(f"| {plat} | `{names[plat]}` | {doc.get('date')} | {_md(machine)} | {version} at `{commit}` |")
-    notes = [f"{plat}: {n}" for plat in PLATFORMS if docs.get(plat) for n in conditions(docs[plat])]  # type: ignore[arg-type]
+    notes = [f"{plat}: {n}" for plat in PLATFORMS for n in void(docs.get(plat))]
+    notes += [f"linux: {alone(docs, nightlies)}"] if alone(docs, nightlies) else []
     if notes:
         out += ["", *[f"- {n}" for n in notes]]
+    if nightlies is not None and docs.get("linux") is not None:
+        out += ["", *[f"- {_md(line.strip())}" for line in nightly_lines(nightlies)]]
     for goal, title in ((1, "Goal 1: scan speed"), (2, "Goal 2: the index write")):
         out += ["", f"## {title}", "", "| Target | " + " | ".join(TREES) + " | Source |", "| --- |" + " --- |" * (len(TREES) + 1)]
         notes = []
@@ -409,15 +685,24 @@ def cmd_judge(args, harness) -> int:
                 raise harness.UsageError(f"two {doc['platform']} files: {names[doc['platform']]} and {path}")
             docs[doc["platform"]] = doc
             names[doc["platform"]] = os.path.basename(path)
+        # The nightlies Gate 5 reads beside the files (bench/README.md, "Judging it").
+        given = getattr(args, "nightlies", None)
+        beside = os.path.dirname(os.path.abspath(paths[0])) if args.files else args.dir
+        directory = given or os.path.join(beside, NIGHTLIES)
+        nightlies = None
+        if given and not os.path.isdir(given):
+            raise InputError(f"{given}: no directory of nightlies")
+        if docs["linux"] is not None and os.path.isdir(directory):
+            nightlies = read_nightlies(docs["linux"], directory)
     except InputError as e:
         print(f"bench: {e}", file=sys.stderr)
         return 2
-    lines, all_met = report(docs, names)
+    lines, all_met = report(docs, names, PLATFORMS, nightlies)
     for line in lines:
         print(line)
     if args.summary:
         with open(args.summary + ".tmp", "w", encoding="utf-8") as f:
-            f.write(summary(docs, names))
+            f.write(summary(docs, names, nightlies))
         os.replace(args.summary + ".tmp", args.summary)
         harness.log(f"wrote {args.summary}")
     return 0 if all_met else 1
@@ -489,6 +774,81 @@ def _diskus_part(args, harness, plat: str, key: str, duscope: str, overrides: Di
     return part
 
 
+def pick_candidates(plat: str, mode: str, competitors: Sequence[str], cores: int) -> List[str]:
+    """What the pick part times on `plat` in `mode`: the candidates of each
+    target there that chooses among more than one, of the competitors the
+    run measures."""
+    out: List[str] = []
+    for t in TARGETS:
+        if t.platform != plat or t.mode != mode or not (t.against == (DISKUS,) or len(t.against) > 1):
+            continue
+        names = [DISKUS, *(diskus_name(k * cores) for k in DISKUS_THREADS)] if t.against == (DISKUS,) else list(t.against)
+        out += [n for n in names if n not in out and (n.split("-j")[0] if n.startswith(DISKUS) else n) in competitors]
+    return out
+
+
+def _pick_part(args, harness, plat: str, key: str, overrides: Dict[str, str], competitors: Sequence[str],
+               failures: List[str]) -> dict:
+    """The candidates of each target that chooses among more than one, timed
+    alone on each tree in rounds of their own (bench/sweep.py's), whose p50s
+    choose the competitor the judge holds duscope to: so that the choice is
+    made on other rounds than the ratio judged. The part's object."""
+    cores = os.cpu_count() or 1
+    requested = ["warm", "cold"] if args.mode == "both" else [args.mode]
+    cold_competitors = competitors if args.cold_competitors is None else harness._names(
+        args.cold_competitors, tools.COMPETITORS + ("du",), "competitor", allow_none=True)
+    plan = {m: pick_candidates(plat, m, competitors if m == "warm" else cold_competitors, cores) for m in requested}
+    modes = [m for m in requested if plan[m]]
+    part: dict = {"threads": [k * cores for k in DISKUS_THREADS], "modes": modes, "runs": args.runs,
+                  "tools": [], "results": [], "reason": None}
+    if not modes:
+        part["reason"] = f"no target on {plat} chooses among competitors this run measures"
+        return part
+    resolved: Dict[str, tools.Resolved] = {}
+    for name in dict.fromkeys(n for m in modes for n in plan[m]):
+        pinned = name.split("-j")[0] if name.startswith(DISKUS) else name
+        if pinned not in resolved:
+            resolved[pinned] = tools.resolve(tools.PINS[pinned], key, args.tools_dir, True, overrides.get(pinned), harness.log)
+        found = resolved[pinned]
+        part["tools"].append({"name": name, "status": found.status, "version": found.version, "reason": found.reason})
+    ready = {e["name"] for e in part["tools"] if e["status"] == "ready"}
+
+    def tool(name: str) -> tools.Resolved:
+        if not name.startswith(DISKUS + "-j"):
+            return resolved[name]
+        path = resolved[DISKUS].path or DISKUS
+        # The tree first: diskus takes its options after the path as well.
+        return tools.ad_hoc(name, f"{shlex.quote(path)} {{tree}} -j {name[len(DISKUS) + 2:]}")
+
+    tree_list = harness._trees(args)
+    tree_dirs = {"warm": args.trees_dir, "cold": args.cold_trees_dir or args.trees_dir}
+    raw_dir = tempfile.mkdtemp(prefix="duscope-pick-")
+    try:
+        for d in dict.fromkeys(tree_dirs[m] for m in modes):
+            for t in tree_list:
+                trees.build(t, d, args.jobs, log=harness.log)
+        for t in tree_list:
+            for mode in modes:
+                chosen = [tool(n) for n in plan[mode] if n in ready]
+                if not chosen:
+                    continue
+                path = trees.tree_root(t, tree_dirs[mode])
+                for c in chosen:
+                    measure.smoke(c, path)
+                session = measure.Session(shlex.split(args.hyperfine), t.name, path, mode, args.runs, args.warmup,
+                                          args.cold_cmd, raw_dir, harness.log)
+                harness.log(f"the pick part, {t.name} {mode}: " + ", ".join(c.tool.name for c in chosen))
+                runs = sweep.interleaved(session, chosen)
+                part["results"] += [measure.row(t.name, mode, c.tool.name, c.command(), runs[c.tool.name]) for c in chosen]
+    except (measure.MeasureError, tools.ToolError, trees.TreeError, OSError) as e:
+        failures.append(f"pick: {e}")
+        harness.log(f"pick: not measured: {e}")
+        part["reason"] = f"the candidates could not be timed: {e}"
+    finally:
+        shutil.rmtree(raw_dir, ignore_errors=True)
+    return part
+
+
 def cmd_acceptance(args, harness) -> int:
     key = tools.platform_key()
     plat = key.split("-")[0]
@@ -543,6 +903,7 @@ def cmd_acceptance(args, harness) -> int:
         diskus_doc = None
         if DISKUS in competitors:
             diskus_doc = _diskus_part(args, harness, plat, key, duscope.path, overrides, common, work, failures)
+        pick_doc = _pick_part(args, harness, plat, key, overrides, competitors, failures)
 
         index_doc = None
         if any(t.name == "T2" for t in tree_list):
@@ -581,6 +942,7 @@ def cmd_acceptance(args, harness) -> int:
         "index": index_doc,
         "rescan": rescan_doc,
         "diskus": diskus_doc,
+        "pick": pick_doc,
         "failures": failures,
     }
     harness.write_result(doc, out)

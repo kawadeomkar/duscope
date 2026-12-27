@@ -129,7 +129,7 @@ fn judge(env: &TestEnv, file: &Value) -> (Output, Value) {
 fn p5_bench_07_the_gate_answers_by_its_rule() {
     let env = TestEnv::new();
     // More than one GETATTR per ten entries where du issues none: changed.
-    let (out, decision) = judge(&env, &result(12_501, 4, "changed"));
+    let (out, decision) = judge(&env, &result(12_501, 0, "changed"));
     assert!(
         out.status.success(),
         "{}",
@@ -137,10 +137,11 @@ fn p5_bench_07_the_gate_answers_by_its_rule() {
     );
     assert_eq!(decision["answer"], "changed");
     // One per ten exactly is not more than one per ten.
-    let (_, decision) = judge(&env, &result(12_500, 4, "kept"));
+    let (_, decision) = judge(&env, &result(12_500, 0, "kept"));
     assert_eq!(decision["answer"], "kept");
-    // du's own GETATTRs above one per thousand entries are not "none".
-    let (_, decision) = judge(&env, &result(60_000, 126, "kept"));
+    // du's own GETATTRs count against the scan's (P5-BENCH-09a): 0.48 per
+    // entry where du issues 0.381 is less than one per ten more.
+    let (_, decision) = judge(&env, &result(60_000, 47_600, "kept"));
     assert_eq!(decision["answer"], "kept");
     assert_eq!(decision["getattr_per_entry"]["duscope"], 0.48);
     // A file whose recorded answer its own counts contradict fails.
@@ -175,5 +176,40 @@ fn p5_bench_07_the_committed_result_follows_the_rule() {
         "{}: {}",
         file.display(),
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// P5-BENCH-09a: the gate holds the scan's GETATTRs to du's: `du` stats every
+/// entry, so on a mount whose listings carry the attributes it too issues
+/// some (0.22 per entry in the committed run), and a rule that needs du at
+/// none could never answer "changed".
+#[test]
+fn p5_bench_09_the_nfs_gate_holds_the_scan_to_du() {
+    let env = TestEnv::new();
+    // The committed run's counts: the scan issues fewer than du.
+    let (out, decision) = judge(&env, &result(25_001, 27_566, "kept"));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(decision["answer"], "kept");
+    // A scan at 0.48 per entry where du is at 0.001: changed, which the
+    // old rule answered "kept" because du was above one per thousand.
+    let (_, decision) = judge(&env, &result(60_000, 126, "changed"));
+    assert_eq!(decision["answer"], "changed");
+    // More than one per ten entries above du's own: changed; exactly one per
+    // ten above it: kept.
+    let (_, decision) = judge(&env, &result(40_067, 27_566, "changed"));
+    assert_eq!(decision["answer"], "changed");
+    let (_, decision) = judge(&env, &result(40_066, 27_566, "kept"));
+    assert_eq!(decision["answer"], "kept");
+    assert_eq!(decision["scan_above_du_by"], 0.1);
+    assert!(
+        decision["rule"]
+            .as_str()
+            .unwrap()
+            .contains("more than du does"),
+        "{decision}"
     );
 }

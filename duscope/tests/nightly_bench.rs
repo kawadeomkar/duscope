@@ -8,8 +8,8 @@
 //! stand-in for `gh` that answers from files, the last against a throwaway
 //! origin repository; the fixture-budget step, against stand-ins for cargo,
 //! rustup and caffeinate. They need bash, jq and git on PATH, as the runners
-//! have them. The unit tests of bench/compare.py run under the Python that
-//! `bench/run.sh` picks. These tests never run the duscope binary.
+//! have them, and the publish step the Python that `bench/run.sh` picks, under
+//! which the unit tests of bench/compare.py run too. These tests never run the duscope binary.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
@@ -18,6 +18,8 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+use serde_json::{Value, json};
 
 const NIGHTLY: &str = ".github/workflows/nightly-bench.yml";
 const RUNNERS_DOC: &str = "docs/runners.md";
@@ -1066,6 +1068,13 @@ impl Origin {
         let work = step.dir.join("work");
         git(&step, &step.dir, &["init", "-q", work.to_str().unwrap()]);
         fs::write(work.join("README.md"), "main\n").unwrap();
+        // The step compares each result with bench/compare.py from main.
+        fs::create_dir_all(work.join("bench")).unwrap();
+        fs::copy(
+            root().join("bench/compare.py"),
+            work.join("bench/compare.py"),
+        )
+        .unwrap();
         git(&step, &work, &["add", "-A"]);
         git(&step, &work, &["commit", "-q", "-m", "main"]);
         git(&step, &work, &["push", "-q", &url, "main"]);
@@ -1083,6 +1092,11 @@ impl Origin {
     /// Runs the step with these result files downloaded, in a fresh checkout of
     /// main as actions/checkout leaves it; returns its stdout.
     fn publish(&self, files: &[(&str, &str)]) -> String {
+        self.publish_run("100", files)
+    }
+
+    /// `publish` as the workflow run `run`.
+    fn publish_run(&self, run: &str, files: &[(&str, &str)]) -> String {
         let dir = &self.step.dir;
         let results = dir.join("runner-temp/results");
         let _ = fs::remove_dir_all(&results);
@@ -1110,7 +1124,9 @@ impl Origin {
             .env("RUNNER_TEMP", dir.join("runner-temp"))
             .env("GITHUB_SERVER_URL", "https://github.com")
             .env("GITHUB_REPOSITORY", "kawadeomkar/duscope")
-            .env("GITHUB_RUN_ID", "100")
+            .env("GITHUB_RUN_ID", run)
+            .env("GITHUB_ACTIONS", "true")
+            .env("PYTHON", python())
             .output()
             .unwrap();
         succeeded(&out, "the publish step")
@@ -1121,50 +1137,59 @@ impl Origin {
 fn p0_bench_02_publish_commits_the_result_files_to_bench_results() {
     let origin = Origin::new();
     let main_before = origin.query(&["rev-parse", "main"]);
+    // A published file is the file as measured, with the run the publish
+    // step adds to it.
+    let shown = |name: &str| -> Value {
+        let mut file: Value =
+            serde_json::from_str(&origin.query(&["show", &format!("bench-results:{name}")]))
+                .unwrap();
+        assert!(file["github_run"]["id"].is_u64(), "{file}");
+        file.as_object_mut().unwrap().remove("github_run");
+        file
+    };
 
-    // The first run creates the branch with its README and both files.
+    // The first run creates the branch with its README and both files, each
+    // named by its date and its run (P5-BENCH-09a).
     origin.publish(&[
         ("2026-10-25-macos.json", "{\"m\": 1}\n"),
         ("2026-10-25-linux.json", "{\"l\": 1}\n"),
     ]);
     assert_eq!(
         origin.query(&["ls-tree", "--name-only", "bench-results"]),
-        "2026-10-25-linux.json\n2026-10-25-macos.json\nREADME.md\n"
+        "2026-10-25-linux-100.json\n2026-10-25-macos-100.json\nREADME.md\n"
     );
     assert_eq!(
         origin.query(&["rev-list", "--count", "bench-results"]),
         "1\n",
         "a branch of its own history"
     );
-    assert_eq!(
-        origin.query(&["show", "bench-results:2026-10-25-macos.json"]),
-        "{\"m\": 1}\n"
-    );
+    assert_eq!(shown("2026-10-25-macos-100.json"), json!({"m": 1}));
+    assert_eq!(shown("2026-10-25-linux-100.json"), json!({"l": 1}));
     let message = origin.query(&["log", "-1", "--format=%B", "bench-results"]);
-    assert!(message.contains("2026-10-25-macos.json"), "{message}");
+    assert!(message.contains("2026-10-25-macos-100.json"), "{message}");
     assert!(
         message.contains("https://github.com/kawadeomkar/duscope/actions/runs/100"),
         "{message}"
     );
 
-    // The next night adds its file on top; a same-day rerun replaces one.
-    origin.publish(&[("2026-10-26-macos.json", "{\"m\": 2}\n")]);
-    origin.publish(&[("2026-10-26-macos.json", "{\"m\": 3}\n")]);
+    // The next night adds its file on top; a second run on that date adds
+    // its own beside it.
+    origin.publish_run("101", &[("2026-10-26-macos.json", "{\"m\": 2}\n")]);
+    origin.publish_run("102", &[("2026-10-26-macos.json", "{\"m\": 3}\n")]);
     assert_eq!(
         origin.query(&["ls-tree", "--name-only", "bench-results"]),
-        "2026-10-25-linux.json\n2026-10-25-macos.json\n2026-10-26-macos.json\nREADME.md\n"
+        "2026-10-25-linux-100.json\n2026-10-25-macos-100.json\n\
+         2026-10-26-macos-101.json\n2026-10-26-macos-102.json\nREADME.md\n"
     );
     assert_eq!(
         origin.query(&["rev-list", "--count", "bench-results"]),
         "3\n"
     );
-    assert_eq!(
-        origin.query(&["show", "bench-results:2026-10-26-macos.json"]),
-        "{\"m\": 3}\n"
-    );
+    assert_eq!(shown("2026-10-26-macos-101.json"), json!({"m": 2}));
+    assert_eq!(shown("2026-10-26-macos-102.json"), json!({"m": 3}));
 
     // Publishing what is there already, or nothing, commits nothing.
-    let stdout = origin.publish(&[("2026-10-26-macos.json", "{\"m\": 3}\n")]);
+    let stdout = origin.publish_run("102", &[("2026-10-26-macos.json", "{\"m\": 3}\n")]);
     assert!(stdout.contains("already on bench-results"), "{stdout}");
     let stdout = origin.publish(&[]);
     assert!(stdout.contains("no result file to publish"), "{stdout}");
@@ -1179,9 +1204,10 @@ fn p0_bench_02_publish_commits_the_result_files_to_bench_results() {
     );
 }
 
-#[test]
-fn p0_bench_02_compare_unit_tests() {
-    let python: OsString = std::env::var_os("PYTHON")
+/// The interpreter `bench/run.sh` picks: `$PYTHON`, else `/usr/bin/python3`,
+/// else `python3`.
+fn python() -> OsString {
+    std::env::var_os("PYTHON")
         .filter(|p| !p.is_empty())
         .unwrap_or_else(|| {
             if Path::new("/usr/bin/python3").is_file() {
@@ -1189,8 +1215,126 @@ fn p0_bench_02_compare_unit_tests() {
             } else {
                 "python3".into()
             }
-        });
-    let out = Command::new(python)
+        })
+}
+
+/// A Linux harness result of duscope started on `day`, at `p50` seconds on
+/// warm T1, trimmed to what bench/compare.py reads.
+fn harness_result(day: &str, p50: f64) -> String {
+    json!({
+        "schema_version": 1,
+        "started_at": format!("{day}T16:00:00Z"),
+        "platform": "linux",
+        "subject": "duscope",
+        "host": {"arch": "x86_64", "cpu": "a CPU", "logical_cpus": 10},
+        "trees": [{"name": "T1", "digest": "d1"}],
+        "results": [{"tree": "T1", "mode": "warm", "tool": "duscope", "paired_with": null, "p50_s": p50}],
+    })
+    .to_string()
+}
+
+/// P5-BENCH-09a: each published file is named by its date and its workflow
+/// run, so that a second run on the same date adds its own beside the
+/// first's, and records the run it came from; the step names the commit of
+/// bench-results that holds them, which a gate line cites.
+#[test]
+fn p5_bench_09_publish_names_each_file_by_its_run_and_records_the_run() {
+    let origin = Origin::new();
+    origin.publish_run("100", &[("2026-10-26-macos.json", "{\"m\": 2}\n")]);
+    let stdout = origin.publish_run(
+        "101",
+        &[
+            ("2026-10-26-macos.json", "{\"m\": 3}\n"),
+            ("2026-10-26-macos-index.json", "{\"i\": 1}\n"),
+        ],
+    );
+    assert_eq!(
+        origin.query(&["ls-tree", "--name-only", "bench-results"]),
+        "2026-10-26-macos-100.json\n2026-10-26-macos-101.json\n\
+         2026-10-26-macos-index-101.json\nREADME.md\n"
+    );
+    for (name, key, value, run) in [
+        ("2026-10-26-macos-100.json", "m", 2, 100),
+        ("2026-10-26-macos-101.json", "m", 3, 101),
+        ("2026-10-26-macos-index-101.json", "i", 1, 101),
+    ] {
+        let file: Value =
+            serde_json::from_str(&origin.query(&["show", &format!("bench-results:{name}")]))
+                .unwrap();
+        assert_eq!(file[key], value, "{name}: {file}");
+        assert_eq!(file["github_run"]["id"], run, "{name}: {file}");
+        assert_eq!(
+            file["github_run"]["url"],
+            format!("https://github.com/kawadeomkar/duscope/actions/runs/{run}"),
+            "{name}: {file}"
+        );
+    }
+    let head = origin.query(&["rev-parse", "bench-results"]);
+    assert!(
+        stdout.contains(&format!("bench-results at {}", head.trim())),
+        "{stdout}"
+    );
+    // The same run publishing again commits nothing.
+    let stdout = origin.publish_run("101", &[("2026-10-26-macos.json", "{\"m\": 3}\n")]);
+    assert!(stdout.contains("already on bench-results"), "{stdout}");
+}
+
+/// P5-BENCH-09a: the publish step compares each harness result with the
+/// results on bench-results (bench/compare.py) and turns a regression, and
+/// each gate line of the index and redraw files that fails, into a warning
+/// on the run; neither fails the job.
+#[test]
+fn p5_bench_09_publish_compares_each_result_and_warns_of_failing_gates() {
+    let origin = Origin::new();
+    for (i, day) in [
+        "2026-11-01",
+        "2026-11-02",
+        "2026-11-03",
+        "2026-11-04",
+        "2026-11-05",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let stdout = origin.publish_run(
+            &format!("{}", 200 + i),
+            &[(&format!("{day}-linux.json"), &harness_result(day, 1.0))],
+        );
+        assert!(!stdout.contains("::warning"), "{stdout}");
+    }
+    let index = json!({
+        "schema_version": 1, "kind": "index", "platform": "linux",
+        "gates": [
+            {"name": "top_p50_ms", "op": "<=", "limit": 50.0, "value": 3.4, "holds": true},
+            {"name": "by_type_p50_ms", "op": "<=", "limit": 50.0, "value": 67.464, "holds": false},
+        ],
+    })
+    .to_string();
+    let stdout = origin.publish_run(
+        "300",
+        &[
+            ("2026-11-06-linux.json", &harness_result("2026-11-06", 2.0)),
+            ("2026-11-06-linux-index.json", &index),
+        ],
+    );
+    assert!(
+        stdout.contains("::warning title=bench-regression::T1 warm duscope: p50 2.000 s"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "::warning title=nightly-bench::2026-11-06-linux-index-300.json: \
+             gate by_type_p50_ms <= 50.0: 67.464 FAILS"
+        ),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("top_p50_ms"), "{stdout}");
+    assert!(!stdout.contains("::error"), "{stdout}");
+}
+
+#[test]
+fn p0_bench_02_compare_unit_tests() {
+    let out = Command::new(python())
         .args([
             "-B",
             "-E",
