@@ -838,7 +838,12 @@ mod tests {
     /// Whether the saved options leave a folder to be scanned alone, for
     /// `root` and `folder` that need not exist.
     fn alone_under(options: &ScanOptions, root: &str, folder: &str) -> bool {
-        same_in_a_folder(options, Path::new(root), Path::new(folder))
+        same_in_a_folder(
+            options,
+            Path::new(root),
+            Path::new(folder),
+            &crate::verbs::scan::PatternFiles::default(),
+        )
     }
 
     #[test]
