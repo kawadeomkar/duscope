@@ -2,12 +2,19 @@ Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: duscope
 Upstream-Contact: https://github.com/kawadeomkar/duscope/issues
 Source: https://github.com/kawadeomkar/duscope
-Comment: The binary is statically linked. It includes the Rust crates listed in
- DEPENDENCIES.md, under the licences deny.toml allows (MIT, MIT-0, Apache-2.0,
- BSD-3-Clause, ISC, Unicode-3.0, Unicode-DFS-2016, Zlib), musl libc (MIT),
- the mimalloc allocator (MIT, Copyright 2018-2025 Microsoft Corporation and
- Daan Leijen), which the libmimalloc-sys crate compiles into the musl builds,
- and a subset of the Inter font (OFL-1.1), below.
+Comment: The binary is statically linked. It includes third-party Rust
+ crates, under the licences deny.toml allows (MIT, MIT-0, Apache-2.0,
+ BSD-3-Clause, ISC, Unicode-3.0, Unicode-DFS-2016, Zlib):
+ /usr/share/doc/duscope/THIRD-PARTY-NOTICES lists the crates of every
+ target's build, each with its licence expression and the licence texts
+ its package carries (scripts/notices.py writes it, THIRD-PARTY-NOTICES in
+ the source, from the crates' packages). It also includes musl libc (MIT,
+ Copyright 2005-2020 Rich Felker, et al.), the C library the Rust
+ toolchain links into the musl builds, and the mimalloc allocator's C code
+ (MIT, Copyright 2018-2025 Microsoft Corporation, Daan Leijen), which the
+ libmimalloc-sys crate compiles into the musl builds; THIRD-PARTY-NOTICES
+ holds both texts. And it includes a subset of the Inter font (OFL-1.1),
+ below.
 
 Files: *
 Copyright: 2026 Omkar Kawade
