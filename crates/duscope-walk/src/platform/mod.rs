@@ -366,8 +366,8 @@ pub(crate) fn process_alive(_pid: u32) -> bool {
 
 /// The command lines that show `path` in the file manager, to be tried in
 /// order: Finder's reveal on macOS; elsewhere the freedesktop file manager
-/// interface, then `xdg-open` on the folder holding it ([`reveal`]). Both
-/// are compiled on every platform; `cfg!` picks this one's.
+/// interface, alone ([`reveal`]). Both are compiled on every platform;
+/// `cfg!` picks this one's.
 pub(crate) fn reveal_commands(path: &std::path::Path) -> Vec<Vec<std::ffi::OsString>> {
     if cfg!(target_os = "macos") {
         reveal::finder(path)

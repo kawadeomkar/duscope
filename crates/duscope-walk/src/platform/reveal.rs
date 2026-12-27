@@ -4,13 +4,14 @@
 //! handler, so an application, a script or an installer would run; these
 //! reveal it instead, a folder as much as a file.
 //!
-//! - macOS: Finder's reveal, `open -R`.
+//! - macOS: Finder's reveal, `open -R`, alone: it reveals what is at the
+//!   path, or fails, whatever the folder holding it has become.
 //! - Elsewhere: the freedesktop file manager interface's `ShowItems`
 //!   (`org.freedesktop.FileManager1`, which Nautilus, Dolphin, Nemo and
-//!   Thunar own), called through `dbus-send`; then, when that cannot
-//!   start or the call fails (no session bus, or no file manager owns or can
-//!   start the name), `xdg-open` on the folder that holds the entry, which
-//!   opens that folder, never the entry.
+//!   Thunar own), called through `dbus-send`, alone. Where no file manager
+//!   answers (no session bus, no owner of the name, an error reply), or
+//!   `dbus-send` cannot start, nothing else is started: the viewer shows
+//!   the path of the folder that holds the entry instead.
 //!
 //! Both are built on every platform, and `super::reveal_commands` picks one
 //! with `cfg!`, so the command lines of either are built and tested on the
@@ -18,9 +19,8 @@
 //!
 //! A path that is not absolute gets no command line: the path comes from a
 //! scan's root, which a saved scan names for itself and any file may claim,
-//! and `open` would read `-a/X.app` as its `-a` option, `xdg-open` a
-//! `https://` path as a URL, and a relative one names whatever the working
-//! directory holds.
+//! and `open` would read `-a/X.app` as its `-a` option, and a relative one
+//! names whatever the working directory holds.
 
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
@@ -36,34 +36,26 @@ pub(super) fn finder(path: &Path) -> Vec<Vec<OsString>> {
 }
 
 /// The freedesktop file manager interface's `ShowItems`, through
-/// `dbus-send`, then `xdg-open` on the folder holding `path` (`path` itself
-/// when nothing holds it: the root); none for a path that is not absolute.
+/// `dbus-send`, alone; none for a path that is not absolute.
 ///
 /// `--print-reply` makes `dbus-send` wait for the answer, so a call that
-/// fails exits with a failure and the folder is opened instead. The startup
-/// id is empty: a terminal program has none to pass on.
+/// fails exits with a failure, which the viewer answers with the folder's
+/// path. The startup id is empty: a terminal program has none to pass on.
 pub(super) fn freedesktop(path: &Path) -> Vec<Vec<OsString>> {
     if !path.is_absolute() {
         return Vec::new();
     }
-    let folder = path
-        .parent()
-        .filter(|folder| !folder.as_os_str().is_empty())
-        .unwrap_or(path);
-    vec![
-        vec![
-            "dbus-send".into(),
-            "--session".into(),
-            "--print-reply".into(),
-            "--type=method_call".into(),
-            "--dest=org.freedesktop.FileManager1".into(),
-            "/org/freedesktop/FileManager1".into(),
-            "org.freedesktop.FileManager1.ShowItems".into(),
-            format!("array:string:{}", file_uri(path)).into(),
-            "string:".into(),
-        ],
-        vec!["xdg-open".into(), folder.into()],
-    ]
+    vec![vec![
+        "dbus-send".into(),
+        "--session".into(),
+        "--print-reply".into(),
+        "--type=method_call".into(),
+        "--dest=org.freedesktop.FileManager1".into(),
+        "/org/freedesktop/FileManager1".into(),
+        "org.freedesktop.FileManager1.ShowItems".into(),
+        format!("array:string:{}", file_uri(path)).into(),
+        "string:".into(),
+    ]]
 }
 
 /// `path` as a `file://` URI, every byte but `/` and RFC 3986's unreserved
@@ -90,8 +82,12 @@ mod tests {
     //! platforms' command lines, each built here whatever the platform.
 
     use std::ffi::{OsStr, OsString};
+    use std::fs;
     use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+
+    use duscope_testkit::TestEnv;
 
     use super::{file_uri, finder, freedesktop};
 
@@ -124,6 +120,20 @@ mod tests {
         .to_vec()
     }
 
+    /// `rel`, made as folders under the test environment's temporary
+    /// directory.
+    fn folders(env: &TestEnv, rel: &str) -> PathBuf {
+        let dir = env.tmp_dir().join(rel);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The command lines for `path`: the file manager asked to show it, and
+    /// nothing after.
+    fn shown_only(path: &Path) -> Vec<Vec<String>> {
+        vec![show_items(&file_uri(path))]
+    }
+
     #[test]
     fn p4_tui_05_macos_reveals_the_selection_with_open_r() {
         for path in [
@@ -139,33 +149,20 @@ mod tests {
     }
 
     #[test]
-    fn p4_tui_05_linux_shows_the_item_then_falls_back_to_its_folder() {
-        // A file: selected in its folder, else the folder opened.
-        assert_eq!(
-            lines(&freedesktop(Path::new("/home/alex/Downloads/setup.sh"))),
-            [
-                show_items("file:///home/alex/Downloads/setup.sh"),
-                ["xdg-open", "/home/alex/Downloads"]
-                    .map(String::from)
-                    .to_vec(),
-            ]
-        );
-        // A folder is revealed the same way, in the folder holding it.
-        assert_eq!(
-            lines(&freedesktop(Path::new("/home/alex/Downloads"))),
-            [
-                show_items("file:///home/alex/Downloads"),
-                ["xdg-open", "/home/alex"].map(String::from).to_vec(),
-            ]
-        );
-        // The root has no folder above it: the root itself.
-        assert_eq!(
-            lines(&freedesktop(Path::new("/"))),
-            [
-                show_items("file:///"),
-                ["xdg-open", "/"].map(String::from).to_vec(),
-            ]
-        );
+    fn p4_tui_05_linux_shows_the_item_in_its_folder() {
+        // A file, and a folder, selected in the folder holding it; the root,
+        // which nothing holds, itself. Nothing follows: where no file
+        // manager answers, nothing is opened (P5-WALK-10).
+        for (path, uri) in [
+            (
+                "/home/alex/Downloads/setup.sh",
+                "file:///home/alex/Downloads/setup.sh",
+            ),
+            ("/home/alex/Downloads", "file:///home/alex/Downloads"),
+            ("/", "file:///"),
+        ] {
+            assert_eq!(lines(&freedesktop(Path::new(path))), [show_items(uri)]);
+        }
     }
 
     #[test]
@@ -204,6 +201,63 @@ mod tests {
             assert_eq!(finder(path), Vec::<Vec<OsString>>::new(), "{path:?}");
             assert_eq!(freedesktop(path), Vec::<Vec<OsString>>::new(), "{path:?}");
             assert!(crate::reveal_commands(path).is_empty(), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn p5_walk_10_the_file_manager_is_asked_alone_whatever_the_folder_is() {
+        // Nothing follows `ShowItems`: an opener would open the folder with
+        // the default handler of folders, and the folder is the scan's, a
+        // file by now perhaps, or spelled so that a program reads another
+        // path. A directory, a link to one, a file, a folder gone, one named
+        // through `..`, one spelled with a newline and `file:`, one with a
+        // backslash: the one line each, as for the root.
+        let env = TestEnv::new();
+        let downloads = folders(&env, "Downloads");
+        let jar = downloads.join("report.jar");
+        fs::write(&jar, b"PK\x03\x04").unwrap();
+        let link = env.tmp_dir().join("dl");
+        symlink(&downloads, &link).unwrap();
+        for folder in [
+            downloads.clone(),
+            link,
+            jar,
+            env.tmp_dir().join("gone"),
+            downloads.join("../Downloads"),
+            folders(&env, "att/q\nfile:/payload%2Ejar"),
+            folders(&env, "att/payload.jar\\cZ"),
+        ] {
+            let path = folder.join("setup.sh");
+            assert_eq!(lines(&freedesktop(&path)), shown_only(&path), "{path:?}");
+        }
+        for path in [Path::new("/"), &downloads] {
+            assert_eq!(lines(&freedesktop(path)), shown_only(path), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn p5_walk_10_finder_reveals_whatever_the_folder_is() {
+        // macOS has no fallback that opens: `open -R` reveals its argument
+        // and never opens it, so its line is the same whatever the folder
+        // is now.
+        let env = TestEnv::new();
+        let tmp = env.tmp_dir();
+        let jar = tmp.join("report.jar");
+        fs::write(&jar, b"PK\x03\x04").unwrap();
+        for path in [
+            jar.join("x"),
+            tmp.join("gone/x"),
+            tmp.join("dir/../report.jar/x"),
+        ] {
+            assert_eq!(
+                lines(&finder(&path)),
+                [vec![
+                    "open".to_owned(),
+                    "-R".to_owned(),
+                    path.to_str().unwrap().to_owned(),
+                ]],
+                "{path:?}"
+            );
         }
     }
 

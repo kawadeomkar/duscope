@@ -219,11 +219,12 @@ start_next: Command::new
   The viewer's o, pressed by a person at the terminal: the program of each
   command line duscope_walk::reveal_commands gives for the entry under the
   cursor, tried in order and found through PATH (open -R on macOS; dbus-send,
-  then xdg-open on the folder holding it, elsewhere). The entry's absolute
-  path, from the scan, is an argument, never read by a shell and never as an
-  option (a path that is not absolute gets no command); started detached,
-  with stdin, stdout and stderr null, in a process group of its own. Under
-  DUSCOPE_TEST_OPENER (debug builds) nothing is started.
+  alone, elsewhere: nothing follows it where it fails). The entry's absolute
+  path from the scan (in a file:// URI for dbus-send) is an argument, never
+  read by a shell and never as an option (a path that is not absolute gets no
+  command); started detached, with stdin, stdout and stderr null, in a
+  process group of its own. Under DUSCOPE_TEST_OPENER (debug builds) nothing
+  is started.
 
 ## crates/duscope-walk/src/lib.rs
 

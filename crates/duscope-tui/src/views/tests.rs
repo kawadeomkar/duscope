@@ -23,7 +23,7 @@ use ratatui_core::buffer::Buffer;
 use ratatui_core::style::Color as Shown;
 use ratatui_core::terminal::Terminal;
 
-use crate::app::{clipboard_allowed, osc52};
+use crate::app::{clipboard_allowed, folder_line, osc52};
 use crate::cursor::tests::{char, first_frame, key, press};
 use crate::cursor::{Dir, Nav};
 use crate::keys::{ALL, Action};
@@ -31,7 +31,7 @@ use crate::panes::tests::{classes, mockup, opts, status};
 use crate::views::Tab;
 use crate::widgets::Canvas;
 use crate::zoom::Map;
-use crate::{App, Effects, Flow, snapshot};
+use crate::{App, Effects, Flow, Input, snapshot};
 
 fn id_of(view: &dyn TreeView, path: &str) -> u32 {
     (0..view.len())
@@ -1587,6 +1587,406 @@ fn p4_tui_05_o_shows_the_selection_through_the_effect_it_was_given() {
     assert!(row(terminal.backend().buffer(), 39).contains("could not show it: no file manager"));
     assert_eq!(press(&mut app, &mut terminal, &char('x')), Flow::Redraw);
     assert!(!row(terminal.backend().buffer(), 39).contains("could not show"));
+}
+
+#[test]
+fn p5_walk_10_where_no_file_manager_answered_the_key_line_shows_the_folder() {
+    // The binary says `o`'s command lines are done and none succeeded: the
+    // folder holding the path, to copy, in place of the keys until the next
+    // key; the root, which nothing holds, itself. Spelled as names are: a
+    // control character as its escape. Longer than the row: cut from the
+    // front, its end shown.
+    let tree = mockup();
+    let view = mockup_view(&tree);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let mut app = viewer(&view, &mocha, &classes);
+    let mut terminal = first_frame(&app, 120, 40);
+    // Past the row: the escapes' columns count, and the 97 after `'…` (120
+    // columns, less the first, the words, the quotes and `…`) are the
+    // spelled end. A control character, like `;`, has the path quoted.
+    let long = format!("/{}", "a-long-folder-name/".repeat(6));
+    let spelled = format!("{long}odd\\x1b]0;PWNED\\x07name");
+    for (path, shown) in [
+        (
+            "/Users/alex/Library/Caches/com.apple.Safari/Cache.db-wal".to_owned(),
+            " not shown · folder /Users/alex/Library/Caches/com.apple.Safari".to_owned(),
+        ),
+        ("/".to_owned(), " not shown · folder /".to_owned()),
+        (
+            "/Users/alex/odd\x1b]0;PWNED\x07name/x".to_owned(),
+            " not shown · folder '/Users/alex/odd\\x1b]0;PWNED\\x07name'".to_owned(),
+        ),
+        (
+            format!("{long}odd\x1b]0;PWNED\x07name/x"),
+            format!(" not shown · folder '…{}'", &spelled[spelled.len() - 97..]),
+        ),
+    ] {
+        let flow = app.input(Input::NotShown(PathBuf::from(&path)));
+        assert_eq!(flow, Flow::Redraw, "{path:?}");
+        terminal
+            .draw(|f| app.draw(f.area(), f.buffer_mut()))
+            .unwrap();
+        let key_row = row(terminal.backend().buffer(), 39);
+        assert_eq!(key_row.trim_end(), shown, "{path:?}");
+    }
+    // A byte that is not UTF-8 shows as U+FFFD, as in names on the map;
+    // outside ASCII, it has the path quoted.
+    let path = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"/tmp/a\xff/x");
+    app.input(Input::NotShown(PathBuf::from(path)));
+    terminal
+        .draw(|f| app.draw(f.area(), f.buffer_mut()))
+        .unwrap();
+    let key_row = row(terminal.backend().buffer(), 39);
+    assert_eq!(key_row.trim_end(), " not shown · folder '/tmp/a\u{FFFD}'");
+    assert_eq!(press(&mut app, &mut terminal, &char('x')), Flow::Redraw);
+    assert!(row(terminal.backend().buffer(), 39).contains("q quit"));
+}
+
+/// The shells a test pastes into, where they are installed: `sh` always.
+const SHELLS: [&str; 5] = ["/bin/sh", "/bin/bash", "/bin/dash", "/bin/zsh", "/bin/ksh"];
+
+/// What `shell` gives for `line` pasted after `printf '[%s]'`, run in
+/// `env`'s work folder: each word it reads in brackets, and anything else
+/// it wrote (on stderr).
+fn pasted(env: &duscope_testkit::TestEnv, shell: &str, line: &str) -> (String, String) {
+    let out = std::process::Command::new(shell)
+        .arg("-c")
+        .arg(format!("printf '[%s]' {line}"))
+        .env_clear()
+        .envs(env.vars())
+        .env("PATH", "/usr/bin:/bin")
+        .current_dir(env.work_dir())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    (
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn p5_walk_10_the_folder_line_is_shell_quoted_where_the_path_holds_a_metacharacter() {
+    // The folder line is there to be pasted into a shell. A path with any
+    // character but ASCII letters, digits and `/._-+,:@%` is shown in single
+    // quotes, a quote as `'\''` and a backslash as `'\\'`; a plain one as it
+    // is. Pasted, each is one word, the folder's own spelling, and runs
+    // nothing its names hold.
+    let env = duscope_testkit::TestEnv::new();
+    let tree = mockup();
+    let view = mockup_view(&tree);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let mut app = viewer(&view, &mocha, &classes);
+    let mut terminal = first_frame(&app, 120, 40);
+    let shells: Vec<&str> = SHELLS
+        .into_iter()
+        .filter(|shell| Path::new(shell).exists())
+        .collect();
+    assert!(shells.contains(&"/bin/sh"), "{shells:?}");
+    let b = |n: usize| "b".repeat(n);
+    let a = "a".repeat(120);
+    let long = format!("/{}pkg$(echo PWNED >&2)", "a-long-folder-name/".repeat(6));
+    let same = |path: &str| (path.to_owned(), path.to_owned(), path.to_owned());
+    // The folder, its line, and what a shell reads from that line.
+    let cases: Vec<(String, String, String)> = vec![
+        same("/Users/alex/Library/Caches/com.apple.Safari"),
+        same("/srv/a-b_c.d+e,f:g@h%i"),
+        (
+            "/tmp/pkg$(echo PWNED >&2)".into(),
+            "'/tmp/pkg$(echo PWNED >&2)'".into(),
+            "/tmp/pkg$(echo PWNED >&2)".into(),
+        ),
+        (
+            "/tmp/a`echo PWNED >&2`b".into(),
+            "'/tmp/a`echo PWNED >&2`b'".into(),
+            "/tmp/a`echo PWNED >&2`b".into(),
+        ),
+        (
+            "/tmp/a;echo PWNED >&2".into(),
+            "'/tmp/a;echo PWNED >&2'".into(),
+            "/tmp/a;echo PWNED >&2".into(),
+        ),
+        (
+            "/tmp/my folder".into(),
+            "'/tmp/my folder'".into(),
+            "/tmp/my folder".into(),
+        ),
+        (
+            "/tmp/it's".into(),
+            r"'/tmp/it'\''s'".into(),
+            "/tmp/it's".into(),
+        ),
+        (
+            "/tmp/x';echo PWNED >&2;'".into(),
+            r"'/tmp/x'\'';echo PWNED >&2;'\'''".into(),
+            "/tmp/x';echo PWNED >&2;'".into(),
+        ),
+        (
+            r"/tmp/a\';echo PWNED >&2;'b".into(),
+            r"'/tmp/a'\\''\'';echo PWNED >&2;'\''b'".into(),
+            r"/tmp/a\';echo PWNED >&2;'b".into(),
+        ),
+        ("/tmp/*".into(), "'/tmp/*'".into(), "/tmp/*".into()),
+        ("/tmp/café".into(), "'/tmp/café'".into(), "/tmp/café".into()),
+        (
+            "/tmp/a\nb".into(),
+            r"'/tmp/a\x0ab'".into(),
+            r"/tmp/a\x0ab".into(),
+        ),
+        // Cut: the end inside the quotes, `…` where the cut is; a quote's
+        // spelling whole or gone, wherever the cut falls (97 columns).
+        (
+            long.clone(),
+            format!("'…{}'", &long[long.len() - 97..]),
+            format!("…{}", &long[long.len() - 97..]),
+        ),
+        (
+            format!("/d/{a}'{}", b(93)),
+            format!(r"'…'\''{}'", b(93)),
+            format!("…'{}", b(93)),
+        ),
+        (
+            format!("/d/{a}'{}", b(94)),
+            format!("'…{}'", b(94)),
+            format!("…{}", b(94)),
+        ),
+        (
+            format!("/d/{a}'{}", b(95)),
+            format!("'…{}'", b(95)),
+            format!("…{}", b(95)),
+        ),
+        (
+            format!("/d/{a}'{}", b(96)),
+            format!("'…{}'", b(96)),
+            format!("…{}", b(96)),
+        ),
+    ];
+    for (folder, line, read) in &cases {
+        app.input(Input::NotShown(Path::new(folder).join("x")));
+        terminal
+            .draw(|f| app.draw(f.area(), f.buffer_mut()))
+            .unwrap();
+        let key_row = row(terminal.backend().buffer(), 39);
+        assert_eq!(
+            key_row.trim_end(),
+            format!(" not shown · folder {line}"),
+            "{folder:?}"
+        );
+        for shell in &shells {
+            assert_eq!(
+                pasted(&env, shell, line),
+                (format!("[{read}]"), String::new()),
+                "{shell}: {line}"
+            );
+        }
+    }
+    // Without UTF-8 the cut is `~`, inside the quotes too: no home folder.
+    let opts_ascii = duscope_treemap::paint::PaintOpts {
+        glyphs: Glyphs::Ascii,
+        ..opts(&mocha, &classes, ColorBy::Type)
+    };
+    let mut app = App::new(
+        &view,
+        opts_ascii,
+        Depth::TrueColor,
+        Some(Path::new("/Users/alex")),
+        status(&view),
+        None,
+    );
+    let mut terminal = first_frame(&app, 120, 40);
+    app.input(Input::NotShown(PathBuf::from(format!(
+        "/d/{a}'{}/x",
+        b(96)
+    ))));
+    terminal
+        .draw(|f| app.draw(f.area(), f.buffer_mut()))
+        .unwrap();
+    let key_row = row(terminal.backend().buffer(), 39);
+    let line = format!("'~{}'", b(96));
+    assert_eq!(key_row.trim_end(), format!(" not shown - folder {line}"));
+    for shell in &shells {
+        assert_eq!(
+            pasted(&env, shell, &line),
+            (format!("[~{}]", b(96)), String::new()),
+            "{shell}"
+        );
+    }
+}
+
+#[test]
+fn p5_walk_10_each_character_outside_the_plain_set_has_the_folder_line_quoted() {
+    // The folder line shows a path as it is only where every character is
+    // an ASCII letter or digit or one of `/._-+,:@%`, which no shell reads
+    // as anything but itself inside a word; any other character has it
+    // quoted. Among them `!`, which an interactive bash or zsh expands from
+    // its history in a pasted line too (`cd /x/a!!` runs the command line
+    // before it again), `~`, `=`, `#` and `^` (zsh), `{` and `}` (brace
+    // expansion), a tab, the rest of ASCII's punctuation, its control
+    // characters, DEL, and anything outside ASCII. Each character of ASCII
+    // in turn, and six beyond it, in a name between two letters.
+    let env = duscope_testkit::TestEnv::new();
+    let tree = mockup();
+    let view = mockup_view(&tree);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let mut app = viewer(&view, &mocha, &classes);
+    let mut terminal = first_frame(&app, 120, 40);
+    let shells: Vec<&str> = SHELLS
+        .into_iter()
+        .filter(|shell| Path::new(shell).exists())
+        .collect();
+    let plain = |c: char| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '/' | '.' | '_' | '-' | '+' | ',' | ':' | '@' | '%')
+    };
+    for c in "!~=#^{}\t \"'\\$`;|&<>()*?[]\x7f".chars() {
+        assert!(!plain(c), "{c:?}");
+    }
+    // As drawn: a control character, or a bidi one, as its escape.
+    let drawn = |c: char| {
+        if c.is_control() || c == '\u{202e}' {
+            format!("\\x{:02x}", u32::from(c))
+        } else {
+            c.to_string()
+        }
+    };
+    let beyond = [
+        '\u{e9}', '\u{a0}', '\u{430}', '\u{fffd}', '\u{85}', '\u{202e}',
+    ];
+    let mut quoted = 0;
+    for c in (0..=0x7f_u8).map(char::from).chain(beyond) {
+        let folder = format!("/t/a{c}b");
+        let read = format!("/t/a{}b", drawn(c));
+        let line = if plain(c) {
+            read.clone()
+        } else {
+            quoted += 1;
+            let spelled = match c {
+                '\'' => r"'\''".to_owned(),
+                '\\' => r"'\\'".to_owned(),
+                c => drawn(c),
+            };
+            format!("'/t/a{spelled}b'")
+        };
+        app.input(Input::NotShown(Path::new(&folder).join("x")));
+        terminal
+            .draw(|f| app.draw(f.area(), f.buffer_mut()))
+            .unwrap();
+        let key_row = row(terminal.backend().buffer(), 39);
+        assert_eq!(
+            key_row.trim_end(),
+            format!(" not shown · folder {line}"),
+            "{c:?}"
+        );
+        for shell in &shells {
+            assert_eq!(
+                pasted(&env, shell, &line),
+                (format!("[{read}]"), String::new()),
+                "{shell}: {c:?}"
+            );
+        }
+    }
+    // ASCII's 128 less its 62 letters and digits and the 9 above, and the
+    // six beyond it.
+    assert_eq!(quoted, 128 - 62 - 9 + beyond.len());
+}
+
+/// The folder line of a path cut to fit, in `glyphs` (whose mark of the
+/// cut is `mark`): at 40 columns, and on the key row of the smallest
+/// terminal the viewer draws (80 columns, 60 of them for the path). In
+/// single quotes, the mark inside them, plain path or not; pasted, one
+/// word, the mark as it is.
+fn cut_folder_lines(glyphs: Glyphs, mark: &str) {
+    let env = duscope_testkit::TestEnv::new();
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let shells: Vec<&str> = SHELLS
+        .into_iter()
+        .filter(|shell| Path::new(shell).exists())
+        .collect();
+    // Plain paths, each cut where a `/` follows the mark: `~/` is the home
+    // folder to every shell.
+    let plain_40 = "/Volumes/Backup/Users/alex/x/projects/duscope/target/debug/build1";
+    let plain_60 = "/mnt/x/Volumes/Backup/Users/alex/projects/duscope/target/debug1";
+    let quoted = "/Volumes/Backup/Users/alex/x/projects/it's a $(dir)/duscope/target/debug/build";
+    // The folder, its line, and what a shell reads from that line.
+    let at_40 = [
+        (
+            plain_40,
+            format!("'{mark}/projects/duscope/target/debug/build1'"),
+            format!("{mark}/projects/duscope/target/debug/build1"),
+        ),
+        (
+            quoted,
+            format!("'{mark}s a $(dir)/duscope/target/debug/build'"),
+            format!("{mark}s a $(dir)/duscope/target/debug/build"),
+        ),
+    ];
+    let at_60 = [
+        (
+            plain_60,
+            format!("'{mark}/Volumes/Backup/Users/alex/projects/duscope/target/debug1'"),
+            format!("{mark}/Volumes/Backup/Users/alex/projects/duscope/target/debug1"),
+        ),
+        (
+            quoted,
+            format!(r"'{mark}ex/x/projects/it'\''s a $(dir)/duscope/target/debug/build'"),
+            format!("{mark}ex/x/projects/it's a $(dir)/duscope/target/debug/build"),
+        ),
+    ];
+    let canvas = Canvas::new(40, 1, &mocha, glyphs);
+    for (folder, line, _) in &at_40 {
+        assert_eq!(folder_line(&canvas, folder, 40), *line, "{folder}");
+    }
+    let tree = mockup();
+    let view = mockup_view(&tree);
+    let mut app = App::new(
+        &view,
+        duscope_treemap::paint::PaintOpts {
+            glyphs,
+            ..opts(&mocha, &classes, ColorBy::Type)
+        },
+        Depth::TrueColor,
+        Some(Path::new("/Users/alex")),
+        status(&view),
+        None,
+    );
+    let mut terminal = first_frame(&app, 80, 24);
+    let word = if glyphs == Glyphs::Ascii {
+        " not shown - folder "
+    } else {
+        " not shown · folder "
+    };
+    for (folder, line, _) in &at_60 {
+        app.input(Input::NotShown(Path::new(folder).join("x")));
+        terminal
+            .draw(|f| app.draw(f.area(), f.buffer_mut()))
+            .unwrap();
+        let key_row = row(terminal.backend().buffer(), 23);
+        assert_eq!(key_row.trim_end(), format!("{word}{line}"), "{folder}");
+    }
+    for (_, line, read) in at_40.iter().chain(&at_60) {
+        for shell in &shells {
+            assert_eq!(
+                pasted(&env, shell, line),
+                (format!("[{read}]"), String::new()),
+                "{shell}: {line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn p5_walk_10_without_utf_8_a_cut_folder_line_keeps_its_mark_inside_the_quotes() {
+    // Without UTF-8 the cut's mark is `~`, which a shell reads at a word's
+    // start as a home folder (`~/` the user's, `~+/` the working folder,
+    // `~-/` the one before): a cut line is quoted, a plain path's too.
+    cut_folder_lines(Glyphs::Ascii, "~");
+}
+
+#[test]
+fn p5_walk_10_a_cut_folder_line_keeps_its_mark_inside_the_quotes() {
+    // With UTF-8 the mark is `…`, which no shell reads; a cut line is
+    // quoted all the same, one rule in both glyphs.
+    cut_folder_lines(Glyphs::Unicode, "…");
 }
 
 #[test]

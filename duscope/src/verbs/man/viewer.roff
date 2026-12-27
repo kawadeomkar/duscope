@@ -232,9 +232,22 @@ shows the path either way.
 .TP
 .B o
 Show the selection in the file manager, selected in its folder and never
-opened: Finder on macOS; elsewhere the freedesktop file manager, else
-.B xdg\-open
-on its folder.
+opened: Finder on macOS; elsewhere the freedesktop file manager, over
+D\-Bus. Where none answers, or the program that asks it cannot start
+(no
+.B dbus\-send
+installed), nothing else is started, and the key line shows the path of
+the folder holding the selection, to open by hand, until the next key:
+control characters as escapes. A path holding any character but ASCII
+letters, digits and
+.B /._\-+,:@%
+is shown in single quotes, a quote as
+.B \(aq\e\(aq\(aq
+and a backslash as
+.BR \(aq\e\e\(aq ,
+and so is a path longer than the line: cut from the front, its end shown,
+inside the quotes with the mark of the cut, so that pasted into a shell
+it is one word and runs nothing its names hold.
 .TP
 .B d
 Mark the selection for the Trash, or unmark it.
