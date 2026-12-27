@@ -374,7 +374,9 @@ newest 8 ([The MCP server](#the-mcp-server), Writes).
 - **Handles.** `explain --json` and the `duscope_explain` tool return a handle: an HMAC-SHA256
   tag over the path, its device and inode, its size on disk, the scan, and an expiry fifteen
   minutes on.
-  - **The key** is 32 random bytes in `handle.key` in the index directory, mode 0600.
+  - **The key** is 32 random bytes in `handle.key` in the index directory, mode 0600: the one
+    `--index-dir`, `DUSCOPE_INDEX_DIR` or the configuration names, if any, so a handle holds
+    only for a `clean` that uses the index directory of the `explain` that made it.
   - **A key that cannot be trusted** issues no handle: a symbolic link in its place, another
     user's key, or one others may read. A warning says why.
   - **Checking a handle:** the tag is compared in constant time before anything in the
@@ -1017,6 +1019,14 @@ A tree is anyone's: its names, links and sizes are input, as are the files of ot
   process's descriptors, as root may, so that a file any user's process holds open for
   writing is read again.
 
+  When macOS's privacy protections refuse a scan the folders they guard, the
+  `full_disk_access_missing` warning names the app the grant belongs to. To find it, duscope
+  asks libproc for its parent process's executable path (`proc_pidpath`), then for each
+  ancestor's in turn (its parent's id by `PROC_PIDT_SHORTBSDINFO`, at most 64 levels up), until
+  one runs from an app bundle. These questions go to another user's process too where one is on
+  the way (`login`, between a terminal and its shell, is root's), and need no privilege. Of the
+  answers, a parent's id and an executable's path, only the app's name is kept, in the warning.
+
   `explain`, and so the `duscope_explain` tool, is not the scanner: for its git facts it reads
   what git reads (`.git` and what it names, `.gitignore`, `info/exclude`, the configuration and
   the file its `core.excludesFile` names, and the repository's index). It parses them and runs
@@ -1203,6 +1213,17 @@ The binary opens no network socket. There is no telemetry and no update check, a
 bans from the dependency tree the HTTP clients and servers, libcurl, the TLS stacks, the socket
 crate and the asynchronous runtime: `reqwest`, `hyper`, `h2`, `ureq`, `minreq`, `isahc`,
 `attohttpc`, `curl`, `curl-sys`, `openssl`, `native-tls`, `rustls`, `socket2` and `tokio`.
+
+A test checks the binary too (`duscope/tests/symbols.rs`): the duscope binary CI builds imports
+no C library call that opens a socket other than a local pair, gives one an address or takes
+connections on one, and none that resolves a name. CI checks the debug binary in its test jobs,
+the release binary in its platform job and the `pixels` build in its own, on macOS and Linux.
+The test cannot see a system call made without the C library, a call looked up by name while
+the binary runs, or a program the binary starts. The Linux release archives' binaries link the
+C library statically (musl) and import none of its calls by name, so the test, which refuses
+such a binary rather than pass it, checks the same code linked against glibc. A socket the
+process is given, inherited from its parent or received over a Unix-domain socket, is outside it
+too: the calls that move data on a socket stay allowed, as the pair below needs them.
 
 The one socket it opens is local: while `view` or `scan -i` runs, the terminal library's event
 reader (crossterm's) opens a pair of Unix-domain sockets connected only to each other, through

@@ -12,9 +12,13 @@
 //! ```
 //!
 //! big-endian. The key is 32 random bytes in `handle.key` in the index
-//! directory (`$XDG_CACHE_HOME/duscope`), created on first use with mode
-//! 0600; deleting it invalidates every outstanding handle, and one that
-//! others can read is refused, since whoever reads it can forge handles.
+//! directory, the one `--index-dir`, `DUSCOPE_INDEX_DIR` or the
+//! configuration names, else the default ([`crate::index::default_dir`]),
+//! created on first use with mode 0600. A handle holds only where its
+//! directory's key reads it: a `clean` that uses another index directory
+//! refuses it. Deleting the key invalidates every outstanding handle, and
+//! one that others can read is refused, since whoever reads it can forge
+//! handles.
 //! [`Handle::verify`] checks the MAC, in constant time, before it reads
 //! the payload, then the expiry: [`CoreError::HandleInvalid`],
 //! [`CoreError::HandleExpired`].

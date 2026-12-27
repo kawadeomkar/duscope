@@ -491,10 +491,18 @@ stat_at: libc::fstatat
 ## crates/duscope-walk/src/platform/posix/mod.rs
 
 cachedir_tag: .metadata(), OpenOptions::new, fs::symlink_metadata
-  CACHEDIR.TAG in a directory of the tree, under --exclude-caches: an lstat (a
-  regular file of 43 bytes or more), opened O_NOFOLLOW|O_NONBLOCK and checked
-  again through the descriptor, then 43 bytes read: the scanner's one read of
-  contents.
+  CACHEDIR.TAG in a directory: of the tree the walk reads, under
+  --exclude-caches (through its provider); of each directory explain
+  explains; and of each directory caches judges that a saved scan lists a
+  CACHEDIR.TAG in, at its path now. explain and caches ask through
+  crate::live::cachedir_tag: by path from a shell, through descriptors in an
+  MCP tool call (CheckedDir::cachedir_tag, unlink.rs open_regular). An lstat
+  (a regular file of 43 bytes or more), opened O_NOFOLLOW|O_NONBLOCK and
+  checked again through the descriptor, then 43 bytes read: the scanner's one
+  read of contents. cachedir_tag's callers:
+  crates/duscope-core/src/query/caches.rs judge,
+  crates/duscope-core/src/query/explain.rs cache_facts,
+  crates/duscope-walk/src/lib.rs tagged.
 lstat: libc::lstat
   lstat(2) of a path: the walk's root for the fallback provider, the volume
   holding a path and an entry read by path on macOS, and scans --check's
@@ -521,28 +529,56 @@ open_with: libc::openat
   entry's that was listed; the staleness sweep of a scan that
   followed links opens the pieces of a long path without O_NOFOLLOW, as that
   scan read them. unlink.rs CheckedDir::open's way from `/`, O_NOFOLLOW each
-  component, to the directory clean removes from, to the index directory's
-  `scans` and `out` scans --prune removes from, to the `out` a spill is
-  written into, and to the `scans` a save writes into, opened again as `.` from
-  its own descriptor to be synced (sync_checked); and the `out` a spill gives
-  its mode, by its path (duscope_walk::open_directory); for an MCP tool call,
-  CheckedDir::open_dir's each directory on the way to a bound path
-  (crate::live), CheckedDir::hold's of the root a scan or a plan's walk reads,
-  and the regular files CheckedDir::read reads (git's files, CACHEDIR.TAG),
-  O_NOFOLLOW|O_NONBLOCK; open_child's of a volume a checked walk enters,
-  through its parent's descriptor; for clean's move to a Linux volume's Trash,
-  CheckedDir::open_with_top's way to the item's directory, holding the top of
-  its volume, and CheckedDir::open_dir's of `.Trash`, `.Trash/$uid` and
-  `.Trash-$uid` below that top (linux/trash.rs volume_trash).
+  component: to the directory clean removes an item from, or moves it to the
+  Trash from on macOS, and the one clean looks in for a volume mounted in an
+  item before a move; to the index directory's `scans` and `out` scans
+  --prune removes from, to the `out` and `mcp` a spill and the mark of a
+  scan an MCP tool saved are written into, and to the `scans` a save writes
+  into, opened again as `.` from its own descriptor to be synced
+  (sync_checked); to a Linux volume's Trash named by its path; to the
+  directory above a path, for its mount root on Linux; and, for an MCP tool
+  call, to `/` and the working directory its roots are resolved from, and to
+  `/` where a bound path's read has no nearer directory open (crate::live).
+  The `out` a spill gives its mode, by its path
+  (duscope_walk::open_directory); for an MCP tool call, CheckedDir::open_dir's
+  each directory on the way to a bound path (crate::live), CheckedDir::hold's
+  of the root a scan or a plan's walk reads, and the regular files
+  CheckedDir::read reads (git's files, the configuration file and the files
+  its [caches] extra and [classes] extra name) and CheckedDir::cachedir_tag's
+  CACHEDIR.TAG, O_NOFOLLOW|O_NONBLOCK; open_child's of a volume a checked walk
+  enters, through its parent's descriptor; for clean's move to a Linux
+  volume's Trash, CheckedDir::open_with_top's way to the item's directory,
+  holding the top of its volume, and CheckedDir::open_dir's of `.Trash`,
+  `.Trash/$uid` and `.Trash-$uid` below that top (linux/trash.rs
+  volume_trash). CheckedDir::open's callers:
+  crates/duscope-core/src/clean.rs delete,
+  crates/duscope-core/src/clean.rs no_mount_in,
+  crates/duscope-core/src/index/writer.rs write_between,
+  crates/duscope-core/src/live.rs open, crates/duscope-mcp/src/roots.rs new,
+  crates/duscope-mcp/src/roots.rs top,
+  crates/duscope-walk/src/platform/linux/mounts.rs mount_point,
+  crates/duscope-walk/src/platform/linux/trash.rs open,
+  crates/duscope-walk/src/platform/macos/trash.rs trash,
+  duscope/src/out/spill.rs open_own, duscope/src/verbs/scans.rs folder.
 read_regular: .metadata(), OpenOptions::new, fs::metadata, fs::symlink_metadata
   explain's reads of git's files (DEV-154), and the files a scan's options name
   (--exclude-from, --ignore-from, [caches] extra: a person's, or on rescan the
-  saved scan's, which --trust may name from anyone; duscope/src/verbs/scan.rs
-  read_flag_file and cache_rules, rescan.rs same_in_a_folder, 1 MiB each): a
-  stat, an lstat unless following, refused unless a regular file within its
-  cap; opened O_NONBLOCK|O_NOCTTY, O_NOFOLLOW unless following; checked again
+  saved scan's, which --trust may name from anyone; 1 MiB each): a stat, an
+  lstat unless following, refused unless a regular file within its cap;
+  opened O_NONBLOCK|O_NOCTTY, O_NOFOLLOW unless following; checked again
   through the descriptor; read to the cap and no further. A FIFO or a device
-  is refused unopened.
+  is refused unopened. git's files and [caches] extra are read through
+  crate::live::read_regular, which in an MCP tool call reads through
+  descriptors instead (CheckedDir::read), as it reads the configuration file
+  and the file [classes] extra names, only then. read_regular's callers:
+  crates/duscope-core/src/config.rs load_checked,
+  crates/duscope-core/src/git.rs read_ignore,
+  crates/duscope-core/src/git.rs read_text,
+  crates/duscope-core/src/git.rs tracked_inside,
+  duscope/src/verbs/query.rs classes,
+  duscope/src/verbs/rescan.rs same_in_a_folder,
+  duscope/src/verbs/scan.rs cache_rules,
+  duscope/src/verbs/scan.rs read_flag_file.
 statvfs: libc::statvfs
   statvfs(3) of a path: on Linux each volume the walk meets, for its size and
   free bytes, and duscope_walk::read_only_volume's, which no verb calls.
@@ -581,10 +617,12 @@ create_in: libc::openat
   the name, a link included, is opened: the .trashinfo file of a move to a
   Linux Trash, in its `info` directory (create_at); and through
   duscope_walk::create_checked, mode 0600, to read and write, each scan being
-  saved (crates/duscope-core/src/index/writer.rs create_empty) in the index
-  directory's `scans`, and each spill (duscope/src/out/spill.rs write_in) in its
-  `out`, both opened from `/` without following a link (CheckedDir::open), the
-  name checked to be one name there.
+  saved in the index directory's `scans`, each spill in its `out`, and the
+  mark of a scan an MCP tool saved in its `mcp`, each directory opened from
+  `/` without following a link (CheckedDir::open), the name checked to be one
+  name there. create_checked's callers:
+  crates/duscope-core/src/index/writer.rs create_empty,
+  duscope/src/out/spill.rs create_in, duscope/src/verbs/scans.rs mark_served.
 mkdir_at: libc::mkdirat
   The Linux Trash's directories, each made 0700 where nothing is at its name,
   through the descriptor of the directory above, then opened O_NOFOLLOW: a
@@ -601,10 +639,15 @@ mount_id_at: libc::SYS_name_to_handle_at
 remove_at: libc::unlinkat
   clean --permanent: each entry removed through its directory's descriptor,
   reached from `/` without following a link, once its (dev, ino) matches the
-  plan's (P5-CORE-03); unlinkat never follows a final link. scans --prune
-  (duscope/src/verbs/scans.rs remove): each index file, temporary file and
-  spill the same way, through `scans` or `out` opened once, while its (dev,
-  ino) is the listing's.
+  plan's (P5-CORE-03); unlinkat never follows a final link. scans --prune:
+  each index file, temporary file and spill the same way, through `scans` or
+  `out` opened once, while its (dev, ino) is the listing's. A save's
+  temporary file after a failed write, through the `scans` it was created
+  in, and a spill a failed write left, through its `out`, each while its
+  (dev, ino) is the file's duscope made. unlink_checked's callers:
+  crates/duscope-core/src/clean.rs delete,
+  crates/duscope-core/src/index/writer.rs remove_own,
+  duscope/src/out/spill.rs remove, duscope/src/verbs/scans.rs remove.
 renameat: libc::renameat
   The Linux Trash's move where RENAME_NOREPLACE is refused: through
   descriptors, after an lstat finds nothing at the new name (DEV-181).
@@ -620,9 +663,10 @@ entry_stat_at: libc::SYS_statx
 open_regular: .metadata()
   An fstat of the file CheckedDir::read and CheckedDir::cachedir_tag opened
   from the directory's descriptor with O_NOFOLLOW|O_NONBLOCK, refusing all but
-  a regular file, and one longer than the read's cap, before reading: git's
-  files and a CACHEDIR.TAG at an MCP tool call's path, under the caps
-  read_regular has (P5-SEC-07). The 43-byte tag check reads nothing more.
+  a regular file, and one longer than the read's cap, before reading, in an
+  MCP tool call: git's files, the configuration file and the files its
+  [caches] extra and [classes] extra name, each under its read's cap, and a
+  CACHEDIR.TAG at the call's path. The 43-byte tag check reads nothing more.
 statx: libc::SYS_statx
   Linux: clean's check of each entry it moves or deletes, by name in its
   directory's descriptor (or the descriptor itself), not following a final

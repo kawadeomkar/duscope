@@ -104,7 +104,8 @@ check-full: check
 # job) only when it is listed. They mount filesystems, attach images and scan /, need root
 # and skip without it; CI runs each test binary under `sudo -E`. Built in release for the
 # scan of /, and for the test that a release build ignores the test variables (P5-SEC-06),
-# and for the one that `query --sql` keeps its deadline (P5-CORE-14), but for the five FSEvents
+# for the one that `query --sql` keeps its deadline (P5-CORE-14), and for the one that the
+# release binary imports no network socket or resolver call, but for the five FSEvents
 # equality tests, built in debug: there the test clock dates every scan, as a release build does
 # not, so the tree a test has just made lies years before its scan and outside the incremental
 # rescan's volatile window (DEV-227).
@@ -189,6 +190,7 @@ platform-tests:
       p5_mcp_03_linux_trash_unavailable_through_the_tool_names_no_flag
       platform::posix::unlink::tests::p5_core_10_linux_a_bound_file_is_a_mount_point_and_an_overlays_file_is_not
       p5_sec_06_a_release_build_ignores_the_test_variables
+      p5_sec_22b_the_release_binary_imports_no_network_socket_or_resolver_call
       p5_core_14_timeout_1_holds_for_a_row_that_takes_long_in_a_release_build
       p5_test_01_macos_fat_and_hfs_images_are_foreign_with_their_own_case_and_links
       p5_test_01_macos_iso_9660_and_udf_images_are_read_only
@@ -214,12 +216,12 @@ platform-tests:
     )
     cargo_test() { DUSCOPE_TEST_PLATFORM=1 cargo test --release --workspace --locked "$@"; }
     debug_test() { DUSCOPE_TEST_PLATFORM=1 cargo test -p duscope --test incremental --locked "$@"; }
-    # Each platform builds its own share of the lists: fifty in release and five in debug on
-    # macOS, forty-two in release on Linux. A renamed test must not drop out unnoticed. A
+    # Each platform builds its own share of the lists: fifty-one in release and five in debug
+    # on macOS, forty-three in release on Linux. A renamed test must not drop out unnoticed. A
     # build that fails says so (cargo's errors are above), not that the tests were not found.
     case "$(uname -s)" in
-      Darwin) expected=50 debug_expected=5 ;;
-      *) expected=42 debug_expected=0 ;;
+      Darwin) expected=51 debug_expected=5 ;;
+      *) expected=43 debug_expected=0 ;;
     esac
     listed=$(cargo_test --quiet -- --ignored --exact --list "${tests[@]}") \
       || { echo "platform-tests: the tests did not build" >&2; exit 1; }
@@ -235,6 +237,43 @@ platform-tests:
     if [[ $debug_expected -gt 0 ]]; then
       debug_test -- --ignored --exact "${debug_tests[@]}"
     fi
+
+# The ignored tests that race a change of the tree, an entry swapped for a symbolic link or
+# exchanged with one, against a clean plan, an MCP tool call, a write, a move to the Trash or
+# a walk, thousands of times each, and fail on any answer the change led astray. The
+# deterministic tests stage one interleaving each; these look for the rest, so they run in
+# release, at the speed the races are meant for. A race loop joins them only when it is
+# listed; the two macOS loops attach a disk image and take the platform flag, the walk's
+# takes its own. None needs root.
+# The race loops, in release (nightly-fuzz.yml's stress job)
+stress:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tests=(
+      clean::tests::p5_sec_07_stress_no_plan_differs_with_where_its_path_leads
+      p5_sec_07_stress_no_reply_names_or_measures_the_tree_outside_the_roots
+      p5_sec_09_a_link_swapped_between_a_fifo_and_a_file_is_never_written_through
+      platform::macos::trash::tests::p5_sec_10_stress_no_move_is_led_elsewhere
+      platform::macos::trash::tests::p5_sec_10_stress_a_folder_above_exchanged_is_no_volume_without_ids
+      p5_sec_12_a_wide_walk_past_its_kept_descriptors_reads_only_what_it_listed
+    )
+    # Every loop runs when one fails (--no-fail-fast), so a night's log holds each one's answer.
+    stress() {
+      DUSCOPE_TEST_PLATFORM=1 DUSCOPE_TEST_STRESS=1 cargo test --release --locked --no-fail-fast \
+        -p duscope-core -p duscope-walk -p duscope \
+        --lib --test roots_race --test planted_links --test stress "$@"
+    }
+    # Six on macOS, four on Linux, which builds no macOS loop. A renamed loop must not drop
+    # out unnoticed.
+    case "$(uname -s)" in
+      Darwin) expected=6 ;;
+      *) expected=4 ;;
+    esac
+    listed=$(stress --quiet -- --ignored --exact --list "${tests[@]}") \
+      || { echo "stress: the tests did not build" >&2; exit 1; }
+    found=$(grep -c ': test$' <<<"$listed" || true)
+    [[ $found -eq $expected ]] || { echo "stress: $found of this platform's $expected race loops found; update the list" >&2; exit 1; }
+    stress -- --ignored --exact --nocapture "${tests[@]}"
 
 fmt:
     cargo fmt --all --check
@@ -273,13 +312,14 @@ test-locale:
     cargo test --workspace -- --skip p0_test_01_tree_builds_and_reports_its_time --skip p0_test_01_rebuild_lists_identically
 
 # The `pixels` feature on its toolchain (CI's `pixels` job): clippy over duscope-treemap, the
-# one crate with code behind the feature; the binary built with it; and the feature's tests,
-# which run the probe against mocked terminals (Kitty graphics, Sixel, iTerm2, none, silent)
+# one crate with code behind the feature; the binary built with it; the feature's tests,
+# which run the probe against mocked terminals (Kitty graphics, Sixel, iTerm2, none, silent);
+# and the symbol test, on the binary the feature's code is built into
 pixels:
     cargo +{{pixels_toolchain}} clippy --locked -p duscope-treemap --features pixels --all-targets --no-deps -- -D clippy::all
     cargo +{{pixels_toolchain}} build --locked -p duscope --features pixels
     cargo +{{pixels_toolchain}} test --locked -p duscope-treemap --features pixels -- p4_tui_07_
-    cargo +{{pixels_toolchain}} test --locked -p duscope --features pixels --test pixels --test pty -- p4_tui_07_ p4_tui_03_
+    cargo +{{pixels_toolchain}} test --locked -p duscope --features pixels --test pixels --test pty --test symbols -- p4_tui_07_ p4_tui_03_ p5_sec_22a_the_binary_imports_
 
 # The tests of one package: `just test-pkg P2-QRY-06` runs the tests named p2_qry_06_*
 test-pkg id:

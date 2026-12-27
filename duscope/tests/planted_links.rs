@@ -944,6 +944,7 @@ fn p5_sec_09_a_link_swapped_between_a_fifo_and_a_file_is_never_written_through()
         &["top", path, "--json"],
         &["export", path, "--format", "ncdu"],
     ];
+    let mut refused = 0;
     for run in 0..RUNS {
         let args = verbs[run % 2];
         let out = to_file(&env, args, &file);
@@ -955,8 +956,23 @@ fn p5_sec_09_a_link_swapped_between_a_fifo_and_a_file_is_never_written_through()
             (before.ino(), 1, before.modified().unwrap()),
             "{what}"
         );
+        // Linux's open can fail EISDIR for a link renamed while the kernel
+        // looks it up, no directory being there: the open's own failure is
+        // the answer, and nothing is written.
+        let said = [&out.stdout, &out.stderr].map(|b| String::from_utf8_lossy(b).into_owned());
+        if cfg!(target_os = "linux")
+            && out.status.code() == Some(1)
+            && said
+                .iter()
+                .any(|s| s.contains("Is a directory (os error 21)"))
+        {
+            refused += 1;
+            continue;
+        }
         succeeded(&out, &what);
     }
+    eprintln!("{refused} of {RUNS} runs refused with the open's EISDIR");
+    assert!(refused < RUNS / 10, "{refused} of {RUNS} runs refused");
     drop(stop);
     let (swaps, replaced) = swap.join().unwrap();
     // The drain waits in its read: a byte through the FIFO wakes it.
