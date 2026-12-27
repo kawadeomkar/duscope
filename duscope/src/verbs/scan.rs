@@ -2,12 +2,13 @@
 //! arena, then the roll-up; and the parts of the envelope that describe
 //! the scan (the scan block, its warnings, the footer for people).
 
-use std::collections::hash_map::Entry;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -808,13 +809,75 @@ pub fn now(walk_args: &WalkArgs) -> Result<i64, Failure> {
     }
 }
 
-/// Scans the tree `walk_args` names.
+/// Scans the tree `walk_args` names, for a command that reads its files of
+/// patterns nowhere else ([`PatternFiles`]).
 pub fn scan(walk_args: &WalkArgs, excludes: &[String]) -> Result<Scanned, Failure> {
+    scan_reading(walk_args, excludes, &PatternFiles::default())
+}
+
+/// [`scan`], taking the bytes of its files of patterns from `files`, the
+/// command's.
+pub fn scan_reading(
+    walk_args: &WalkArgs,
+    excludes: &[String],
+    files: &PatternFiles,
+) -> Result<Scanned, Failure> {
     let walked = |root: &Path, opts: &WalkOptions, sink: &mut dyn FnMut(ScanEvent)| {
         Ok::<_, Infallible>(walk(root, opts, sink))
     };
-    let Ok(scanned) = scan_by(walk_args, excludes, walked)?;
+    let Ok(scanned) = scan_by(walk_args, excludes, files, walked)?;
     Ok(scanned)
+}
+
+/// The files of patterns one command's options name (`--exclude-from`,
+/// `--ignore-from`, the configuration's `[caches] extra`), each read at
+/// most once, by the path the options name it by: the argument as given,
+/// joined to the working directory, which a command does not change, so a
+/// file named by two flags, or by one twice, is read once. Every reader of
+/// their bytes in the command takes them from here: each saved scan's check
+/// of its digests ([`option_file_sha256`]), the scan run
+/// ([`scan_reading`]), a rescan and the full scan it falls back to, and the
+/// viewer's question of whether a folder may be scanned alone. On macOS
+/// `/dev/stdin` and `/dev/fd/N` open as the descriptor itself, whose offset
+/// a read moves: a second read would find the file empty. Made for one
+/// command, never kept for the process: the viewer's `r` and each MCP tool
+/// call read the files again.
+#[derive(Default)]
+pub struct PatternFiles {
+    /// Each file read, by its absolute path: its bytes, or the read's
+    /// refusal, as the first reader named the file's flag.
+    read: RefCell<HashMap<PathBuf, Read>>,
+}
+
+/// One file's read, as [`PatternFiles`] keeps it for the command.
+type Read = Rc<Result<Vec<u8>, Failure>>;
+
+impl PatternFiles {
+    /// The bytes of `file`, or why they could not be read: read with `read`
+    /// the first time the command asks for them (a regular file of at most
+    /// [`OPTION_FILE_CAP`] bytes, links followed, whoever reads it). A
+    /// failed read is kept too: the part of a file past its cap that it
+    /// took from a descriptor is gone.
+    pub(super) fn bytes(
+        &self,
+        file: &Path,
+        read: impl FnOnce() -> Result<Vec<u8>, Failure>,
+    ) -> Read {
+        let at = std::env::current_dir().unwrap_or_default().join(file);
+        if let Some(read) = self.read.borrow().get(&at) {
+            return Rc::clone(read);
+        }
+        let bytes = Rc::new(read());
+        self.read.borrow_mut().insert(at, Rc::clone(&bytes));
+        bytes
+    }
+
+    /// The bytes of `file`, where the command read them; nothing is read.
+    fn read_already(&self, file: &Path) -> Option<Vec<u8>> {
+        let at = std::env::current_dir().unwrap_or_default().join(file);
+        let read = self.read.borrow();
+        read.get(&at)?.as_ref().as_ref().ok().cloned()
+    }
 }
 
 /// What a scan's tree is read by: given the root, the walk's options and
@@ -834,11 +897,12 @@ impl<E, F> ReadTree<E> for F where
 {
 }
 
-/// Scans the tree `walk_args` names as [`scan`] does, reading it with
-/// `read`; `Err` inside when `read` gave up.
+/// Scans the tree `walk_args` names as [`scan_reading`] does, reading it
+/// with `read`; `Err` inside when `read` gave up.
 pub(super) fn scan_by<E>(
     walk_args: &WalkArgs,
     excludes: &[String],
+    files: &PatternFiles,
     read: impl ReadTree<E>,
 ) -> Result<Result<Scanned, E>, Failure> {
     let given = match &walk_args.path {
@@ -857,13 +921,21 @@ pub(super) fn scan_by<E>(
     // Before the option files are read and before the walk samples the
     // history's event id: a file changed, or a directory on the path
     // renamed, after this, is one the next rescan sees. Each file's bytes
-    // after its stamp, read once, the patterns built from them: one written
-    // again in the stamp's tick keeps it.
+    // after its stamp, read once in the command, the patterns built from
+    // them: one written again in the stamp's tick keeps it. Bytes a saved
+    // scan's check read before the stamp were read after the stamp that
+    // scan recorded, which matched the file's as stamped now.
     let named = scan_options(walk_args, excludes);
     let path_ctimes = duscope_walk::fsevents::path_ctimes(&root);
     let option_files = rescan::option_files(&named);
-    let (mut opts, option_file_sha256) =
-        options(walk_args, excludes, home.as_deref(), &named, read_flag_file)?;
+    let (mut opts, option_file_sha256) = options(
+        walk_args,
+        excludes,
+        home.as_deref(),
+        &named,
+        files,
+        read_flag_file,
+    )?;
     let baseline = Baseline {
         // A scan reads the whole tree: --max-age counts from its own start.
         full_read_started_at: None,
@@ -1172,25 +1244,20 @@ fn excludes_budget(args: &WalkArgs, checked: bool) -> Result<(), Failure> {
 ///
 /// Beside them, the SHA-256 of each file `named` (these flags'
 /// [`scan_options`]) names, of the bytes its patterns were built from:
-/// `read` (a scan's is [`read_flag_file`]) reads each file once, however
-/// many flags name it, so that the saved scan is held to the bytes it left
-/// out by. On macOS `/dev/stdin` and `/dev/fd/N` open as the descriptor
-/// itself, whose offset a read moves: a second read finds the file empty.
+/// each file's bytes come from `files`, the command's, which `read` (a
+/// scan's is [`read_flag_file`]) fills where nothing in the command read
+/// the file yet, so that the saved scan is held to the bytes it left out
+/// by, however many flags name the file.
 fn options(
     args: &WalkArgs,
     excludes: &[String],
     home: Option<&std::ffi::OsStr>,
     named: &ScanOptions,
+    files: &PatternFiles,
     mut read: impl FnMut(&Path, &str) -> Result<Vec<u8>, Failure>,
 ) -> Result<(WalkOptions, BTreeMap<String, String>), Failure> {
-    // By the path `named` spells: the working directory joined to each.
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let mut bytes: HashMap<PathBuf, Vec<u8>> = HashMap::new();
     let mut read_once = |file: &Path, flag: &str| -> Result<Vec<u8>, Failure> {
-        match bytes.entry(cwd.join(file)) {
-            Entry::Occupied(read) => Ok(read.get().clone()),
-            Entry::Vacant(unread) => Ok(unread.insert(read(file, flag)?).clone()),
-        }
+        files.bytes(file, || read(file, flag)).as_ref().clone()
     };
     let checked = duscope_core::live::is_checked();
     excludes_budget(args, checked)?;
@@ -1258,7 +1325,7 @@ fn options(
     } else {
         None
     };
-    let option_file_sha256 = rescan::option_file_sha256(named, |path| bytes.get(path));
+    let option_file_sha256 = rescan::option_file_sha256(named, |path| files.read_already(path));
     let opts = WalkOptions {
         // Each worker keeps the excludes' lazy DFA of its own.
         threads: args
@@ -1385,31 +1452,56 @@ fn exclude_pattern(pattern: &str, flag: &str) -> Result<(Glob, bool), Failure> {
         .map_err(|e| Failure::new(Exit::Usage, "usage", format!("{flag} {pattern:?}: {e}")))
 }
 
-/// The SHA-256 of each file `options` name, read as a scan reads a file of
-/// patterns ([`read_flag_file`]); one that cannot be read is left out. A
-/// scan records those of the bytes it built its patterns from
+/// The SHA-256 of each file `options` name, of the bytes `files` holds,
+/// the command's, read as a scan reads a file of patterns
+/// ([`read_flag_file`]) where nothing in the command read it yet; one that
+/// cannot be read, or names a descriptor, is left out. A scan records those
+/// of the bytes it built its patterns from
 /// ([`Baseline::option_file_sha256`]), and a saved scan answers for a verb
 /// only while each file still holds them: no MCP tool names such a file,
 /// so this never reads for one.
-pub(super) fn option_file_sha256(options: &ScanOptions) -> BTreeMap<String, String> {
-    rescan::option_file_sha256(options, |file| read_flag_file(file, "").ok())
+pub(super) fn option_file_sha256(
+    options: &ScanOptions,
+    files: &PatternFiles,
+) -> BTreeMap<String, String> {
+    // Named by its flag, should the scan run in the saved scan's place meet
+    // a read that failed here.
+    let flag = |file: &Path| {
+        if options.exclude_paths().iter().any(|named| named == file) {
+            "--exclude-from"
+        } else if options.ignore_paths().iter().any(|named| named == file) {
+            "--ignore-from"
+        } else {
+            "[caches] extra"
+        }
+    };
+    rescan::option_file_sha256(options, |file| {
+        let read = files.bytes(file, || read_flag_file(file, flag(file)));
+        read.as_ref().as_ref().ok().cloned()
+    })
 }
 
 /// The contents of a file a flag names, a regular file of at most
-/// [`OPTION_FILE_CAP`] bytes, links followed; a file that cannot be read,
+/// [`OPTION_FILE_CAP`] bytes, links followed: a file that cannot be read,
 /// or is refused (a FIFO, a device, a directory, a longer file), is a usage
-/// error. A scan reads its `[caches] extra` table here too, so it is read
-/// as [`cache_rules`] reads it: in an MCP tool call through descriptors
-/// (though no tool call names a file a scan's options read); from a shell
-/// by path.
+/// error to the scan. A scan reads its `[caches] extra` table here too, so
+/// it is read as [`cache_rules`] reads it: in an MCP tool call through
+/// descriptors (though no tool call names a file a scan's options read);
+/// from a shell by path. What fills a command's [`PatternFiles`] for its
+/// scans and their checks.
 fn read_flag_file(file: &Path, flag: &str) -> Result<Vec<u8>, Failure> {
-    duscope_core::live::read_regular(file, OPTION_FILE_CAP, true).map_err(|e| {
-        Failure::new(
-            Exit::Usage,
-            "usage",
-            format!("{flag} {}: {e}", file.display()),
-        )
-    })
+    duscope_core::live::read_regular(file, OPTION_FILE_CAP, true)
+        .map_err(|e| flag_file_refused(file, flag, &e))
+}
+
+/// The usage error of `file`, which `flag` names, refused by its read
+/// (`e`).
+pub(super) fn flag_file_refused(file: &Path, flag: &str, e: &io::Error) -> Failure {
+    Failure::new(
+        Exit::Usage,
+        "usage",
+        format!("{flag} {}: {e}", file.display()),
+    )
 }
 
 /// The failure a walk error is: a missing root is exit 3, an unreadable
@@ -2404,16 +2496,22 @@ pub(super) mod tests {
         started_ns: i64,
         read: Option<&[u8]>,
     ) -> Index {
-        use duscope_core::rescan::{self, Baseline};
+        use duscope_core::rescan::{self, Baseline, ScanOptions};
         let options = super::scan_options(&scan.walk, &scan.exclude);
         let mut scanned = scanned(true);
         scanned.started_ns = started_ns;
         scanned.finished_ns = started_ns;
+        // The digest of `read` under each name, a descriptor's too, as an
+        // earlier build recorded it.
+        let mut one: ScanOptions = serde_json::from_str("{}").unwrap();
+        one.exclude_files = vec!["/nowhere".to_owned()];
+        let digest =
+            read.map(|read| rescan::option_file_sha256(&one, |_| Some(read))["/nowhere"].clone());
         scanned.baseline = Baseline {
             option_files: rescan::option_files(&options),
-            option_file_sha256: read.map_or_else(Default::default, |read| {
-                rescan::option_file_sha256(&options, |_| Some(read))
-            }),
+            option_file_sha256: (options.files())
+                .filter_map(|(text, _)| Some((text.clone(), digest.clone()?)))
+                .collect(),
             ..Baseline::default()
         };
         assert_eq!(scanned.baseline.option_files.len(), 1);
@@ -2434,7 +2532,15 @@ pub(super) mod tests {
         std::fs::write(&list, "keep/\n").unwrap();
         let scan = excluding_from(&list);
         let saved = |n: u8, read: Option<&[u8]>| saved_holding(&scan, dir.path(), n, 0, read);
-        let usable = |index: &Index| usable_with(&scan.walk, &scan.exclude, index);
+        // Each check a command of its own.
+        let usable = |index: &Index| {
+            usable_with(
+                &scan.walk,
+                &scan.exclude,
+                index,
+                &super::PatternFiles::default(),
+            )
+        };
         // The scan read `drop/`, then the file was written again in the same
         // tick: its stamp is the one the scan took, its bytes are not.
         assert!(!usable(&saved(0, Some(b"drop/\n"))));
@@ -2459,7 +2565,15 @@ pub(super) mod tests {
         let started = ctime + 3_600_000_000_000;
         let scan = excluding_from(&list);
         let saved = |n: u8, read: Option<&[u8]>| saved_holding(&scan, dir.path(), n, started, read);
-        let usable = |index: &Index| usable_with(&scan.walk, &scan.exclude, index);
+        // Each check a command of its own.
+        let usable = |index: &Index| {
+            usable_with(
+                &scan.walk,
+                &scan.exclude,
+                index,
+                &super::PatternFiles::default(),
+            )
+        };
         // The scan read `drop/`; the file was edited to `keep/` since, as
         // long, and its times put back.
         assert!(!usable(&saved(0, Some(b"drop/\n"))));
@@ -2469,9 +2583,11 @@ pub(super) mod tests {
 
     /// P5-CLI-10: a saved scan that holds no digest of a file its options
     /// name answers no verb, and is told so before the file is read: the
-    /// verb's scan reads it next. On macOS `/dev/fd/N` opens as descriptor
-    /// N itself, whose offset a read moves, so a read here would leave this
-    /// test's own read of it empty (on Linux it opens the file again).
+    /// verb's scan reads it next. So does one that names a descriptor,
+    /// whatever digest it holds (an earlier build's recorded one). On macOS
+    /// `/dev/fd/N` opens as descriptor N itself, whose offset a read moves,
+    /// so a read here would leave this test's own read of it empty (on
+    /// Linux it opens the file again).
     #[test]
     fn p5_cli_10_a_saved_scan_without_digests_is_refused_before_a_read() {
         use std::io::Read as _;
@@ -2482,11 +2598,60 @@ pub(super) mod tests {
         let mut held = std::fs::File::open(&list).unwrap();
         let named = PathBuf::from(format!("/dev/fd/{}", held.as_raw_fd()));
         let scan = excluding_from(&named);
+        let files = super::PatternFiles::default();
         let unhashed = saved_holding(&scan, dir.path(), 0, 0, None);
-        assert!(!usable_with(&scan.walk, &scan.exclude, &unhashed));
+        assert!(!usable_with(&scan.walk, &scan.exclude, &unhashed, &files));
+        let hashed = saved_holding(&scan, dir.path(), 1, 0, Some(b"keep/\n"));
+        assert!(!usable_with(&scan.walk, &scan.exclude, &hashed, &files));
         let mut text = String::new();
         held.read_to_string(&mut text).unwrap();
         assert_eq!(text, "keep/\n", "the check read {}", named.display());
+    }
+
+    /// P5-CLI-10: a saved scan's check and the scan run in its place take
+    /// a file's bytes from one read: the scan builds its patterns from
+    /// what the check read, and records their digest, though the file holds
+    /// others by then.
+    #[test]
+    fn p5_cli_10_a_check_and_the_scan_after_it_read_a_file_once() {
+        use duscope_core::rescan;
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("patterns.txt");
+        std::fs::write(&list, "drop/\n").unwrap();
+        let scan = excluding_from(&list);
+        let named = super::scan_options(&scan.walk, &scan.exclude);
+        let files = super::PatternFiles::default();
+        let checked = super::option_file_sha256(&named, &files);
+        std::fs::write(&list, "keep/\n").unwrap();
+        let mut reads = 0;
+        let (opts, digests) = super::options(
+            &scan.walk,
+            &scan.exclude,
+            None,
+            &named,
+            &files,
+            |file, flag| {
+                reads += 1;
+                super::read_flag_file(file, flag)
+            },
+        )
+        .unwrap();
+        assert_eq!(reads, 0, "the scan read the file again");
+        assert_eq!(digests, checked);
+        assert_eq!(
+            digests,
+            rescan::option_file_sha256(&named, |_| Some(b"drop/\n"))
+        );
+        let mut tree = MemProvider::new("/t");
+        tree.file("drop/f", 10).file("keep/f", 10);
+        let mut arena = Arena::new(Attrs::Basic);
+        walk_with(&tree, Path::new("/t"), &opts, |event| {
+            arena.push(event).unwrap();
+        })
+        .unwrap();
+        let (left_out, _) = excluded(&arena, Path::new("/t"), None);
+        let left_out: Vec<String> = left_out.into_iter().map(|entry| entry.path).collect();
+        assert_eq!(left_out, ["/t/drop"]);
     }
 
     /// P5-CLI-10: a scan reads each file its options name once, however
@@ -2527,17 +2692,25 @@ pub(super) mod tests {
         scan.walk.caches_extra = Some(rules.clone());
         let named = super::scan_options(&scan.walk, &scan.exclude);
         let mut reads: HashMap<PathBuf, usize> = HashMap::new();
-        let (opts, digests) = super::options(&scan.walk, &scan.exclude, None, &named, |file, _| {
-            let count = reads.entry(file.to_owned()).or_default();
-            *count += 1;
-            Ok(if *count == 1 {
-                first[file].to_vec()
-            } else if file == rules {
-                b"[[rule".to_vec()
-            } else {
-                b"keep/\n".to_vec()
-            })
-        })
+        let files = super::PatternFiles::default();
+        let (opts, digests) = super::options(
+            &scan.walk,
+            &scan.exclude,
+            None,
+            &named,
+            &files,
+            |file, _| {
+                let count = reads.entry(file.to_owned()).or_default();
+                *count += 1;
+                Ok(if *count == 1 {
+                    first[file].to_vec()
+                } else if file == rules {
+                    b"[[rule".to_vec()
+                } else {
+                    b"keep/\n".to_vec()
+                })
+            },
+        )
         .unwrap();
         assert_eq!(
             reads,

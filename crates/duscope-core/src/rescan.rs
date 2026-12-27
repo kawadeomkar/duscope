@@ -248,7 +248,8 @@ pub struct Baseline {
     /// `option_files`: of the bytes the scan built its patterns from, read
     /// once, after the stamp. A file written again within the tick of its
     /// status-change time keeps its stamp, not its bytes
-    /// ([`option_file_sha256`]).
+    /// ([`option_file_sha256`]). A name of a descriptor
+    /// ([`names_a_descriptor`]) has none: no later run reads its bytes.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub option_file_sha256: BTreeMap<String, String>,
 }
@@ -293,16 +294,18 @@ pub fn option_files(options: &ScanOptions) -> BTreeMap<String, FileStamp> {
 
 /// The SHA-256 of each file `options` name that `read` has bytes of,
 /// lowercase hex, by path as the options spell it; one it has none of is
-/// left out. What a scan records of the bytes it read the file's patterns
-/// from ([`Baseline::option_file_sha256`]), and what a verb that would take
-/// a saved scan for its own compares with them, of the file as it reads
-/// now.
+/// left out, and so is a name of a descriptor ([`names_a_descriptor`]),
+/// which `read` is not asked for. What a scan records of the bytes it read
+/// the file's patterns from ([`Baseline::option_file_sha256`]), and what a
+/// verb that would take a saved scan for its own compares with them, of
+/// the file as it reads now.
 pub fn option_file_sha256<B: AsRef<[u8]>>(
     options: &ScanOptions,
     mut read: impl FnMut(&Path) -> Option<B>,
 ) -> BTreeMap<String, String> {
     options
         .files()
+        .filter(|(_, path)| !names_a_descriptor(path))
         .filter_map(|(text, path)| {
             let digest = Sha256::digest(read(&path)?);
             let hex = digest.iter().fold(String::new(), |mut hex, b| {
@@ -335,14 +338,57 @@ pub fn changed_file<'a>(options: &'a ScanOptions, baseline: &Baseline) -> Option
 }
 
 /// The first file `options` name whose bytes `baseline` holds no digest
-/// of ([`option_file_sha256`]): the saved scan, an earlier build's, cannot
-/// be held to them. Told without reading the file, which the scan that
-/// follows reads.
+/// of ([`option_file_sha256`]), or that names a descriptor
+/// ([`names_a_descriptor`]), whose digest no scan takes: the saved scan
+/// cannot be held to its bytes, an earlier build's because it recorded
+/// none, any for a descriptor because another run's holds other bytes, or
+/// on macOS gives them only once. Told without reading the file, which the
+/// scan that follows reads.
 pub fn unhashed_file<'a>(options: &'a ScanOptions, baseline: &Baseline) -> Option<&'a String> {
     options
         .files()
+        .find(|(text, path)| {
+            !baseline.option_file_sha256.contains_key(*text) || names_a_descriptor(path)
+        })
         .map(|(text, _)| text)
-        .find(|text| !baseline.option_file_sha256.contains_key(*text))
+}
+
+/// Whether `path` names one of the reading process's own descriptors, not
+/// a file of its own: `/dev/stdin`, `/dev/stdout` or `/dev/stderr`, or a
+/// name in `/dev/fd` or in a process's `fd` folder under `/proc`
+/// (`/proc/self/fd/3`). Told by where the path leads, one link at a time:
+/// the folder it lies in resolved, then its last name, where that is a
+/// link, read and followed, so that a link elsewhere to one names it too,
+/// and so does any spelling of the folder (`/dev/../dev/fd`). Linux's
+/// `/dev/fd` is a link to `/proc/self/fd`, whose names are links to the
+/// files the descriptors hold, which a path resolved whole would reach in
+/// their place. Each run names other bytes so, and on macOS a read takes
+/// them from the descriptor itself, whose offset it moves: a second read
+/// finds none. Reads no contents and opens nothing.
+pub fn names_a_descriptor(path: &Path) -> bool {
+    /// The links followed, as many as the system follows in one path.
+    const LINKS: usize = 40;
+    let mut at = path.to_owned();
+    for _ in 0..=LINKS {
+        let (Some(folder), Some(name)) = (at.parent(), at.file_name()) else {
+            return false;
+        };
+        let Ok(folder) = std::fs::canonicalize(folder) else {
+            return false;
+        };
+        let standard = folder == Path::new("/dev")
+            && matches!(name.as_bytes(), b"stdin" | b"stdout" | b"stderr");
+        let descriptors = folder == Path::new("/dev/fd")
+            || (folder.starts_with("/proc") && folder.file_name() == Some("fd".as_ref()));
+        if standard || descriptors {
+            return true;
+        }
+        let Ok(target) = std::fs::read_link(folder.join(name)) else {
+            return false;
+        };
+        at = folder.join(target);
+    }
+    false
 }
 
 /// What `index`'s scan recorded for the next rescan's checks: nothing a
@@ -496,5 +542,84 @@ mod tests {
             Some(&"/lists/plain.txt".to_owned())
         );
         assert_eq!(super::unhashed_file(&utf8, &baseline), None);
+    }
+
+    /// P5-CLI-10: a name of the reading process's own descriptors, told by
+    /// where it leads, one link at a time: no digest of it is taken, and a
+    /// saved scan whose options name it answers for no run, whatever digest
+    /// it holds.
+    #[test]
+    fn p5_cli_10_a_name_of_a_descriptor_is_told_by_where_it_leads() {
+        use std::path::{Path, PathBuf};
+
+        use super::{Baseline, names_a_descriptor};
+
+        let env = duscope_testkit::TestEnv::new();
+        let dir = std::fs::canonicalize(env.tmp_dir()).unwrap();
+        let file = dir.join("patterns.txt");
+        std::fs::write(&file, "drop/\n").unwrap();
+        let link = |name: &str, to: &Path| {
+            let link = dir.join(name);
+            std::os::unix::fs::symlink(to, &link).unwrap();
+            link
+        };
+        let to_stdin = link("to-stdin", Path::new("/dev/stdin"));
+        let to_link = link("to-link", &to_stdin);
+        // A link to the folder, and one whose target is relative to the
+        // link's own folder.
+        let dev = link("dev", Path::new("/dev"));
+        let relative = link("relative", Path::new("dev/stdin"));
+        let mut descriptors = vec![
+            PathBuf::from("/dev/stdin"),
+            PathBuf::from("/dev/stdout"),
+            PathBuf::from("/dev/stderr"),
+            PathBuf::from("/dev/fd/0"),
+            PathBuf::from("/dev/../dev/fd/0"),
+            PathBuf::from("/dev/./fd/7"),
+            link("to-fd", Path::new("/dev/fd/0")),
+            to_stdin,
+            to_link,
+            dev.join("fd/0"),
+            dev.join("stdin"),
+            relative,
+        ];
+        if Path::new("/proc/self/fd").is_dir() {
+            descriptors.extend(["/proc/self/fd/0", "/proc/thread-self/fd/0"].map(PathBuf::from));
+            descriptors.push(PathBuf::from(format!("/proc/{}/fd/0", std::process::id())));
+        }
+        for path in &descriptors {
+            assert!(names_a_descriptor(path), "{}", path.display());
+        }
+        let to_file = link("to-file", &file);
+        let looped = link("loop", &dir.join("loop"));
+        for path in [
+            file.clone(),
+            to_file,
+            looped,
+            dir.join("missing"),
+            PathBuf::from("/dev/null"),
+            PathBuf::from("/dev/fd"),
+            PathBuf::from("/dev"),
+        ] {
+            assert!(!names_a_descriptor(&path), "{}", path.display());
+        }
+        let mut options: ScanOptions = serde_json::from_str("{}").unwrap();
+        options.exclude_files = vec![file.to_str().unwrap().to_owned(), "/dev/stdin".to_owned()];
+        let digests = super::option_file_sha256(&options, |path| {
+            assert_ne!(path, Path::new("/dev/stdin"), "the descriptor was read");
+            Some(b"abc".to_vec())
+        });
+        let file_text = file.to_str().unwrap().to_owned();
+        assert_eq!(digests.keys().collect::<Vec<_>>(), [&file_text]);
+        let mut held = digests;
+        held.insert("/dev/stdin".to_owned(), "0".repeat(64));
+        let baseline = Baseline {
+            option_file_sha256: held,
+            ..Baseline::default()
+        };
+        assert_eq!(
+            super::unhashed_file(&options, &baseline),
+            Some(&"/dev/stdin".to_owned())
+        );
     }
 }

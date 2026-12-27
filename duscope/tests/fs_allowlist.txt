@@ -255,6 +255,14 @@ of: fs::metadata
   still the files the scan read. A stat reads no contents, but follows links,
   and opens nothing, so a FIFO cannot block it. The read that follows refuses
   anything but a regular file within its cap (duscope_walk::read_regular).
+names_a_descriptor: fs::canonicalize, fs::read_link
+  The same files (a person's flags and configuration, or on rescan the saved
+  scan's, which --trust may name from anyone): the folder each lies in
+  resolved, and its last name read where it is a symbolic link and followed,
+  one link at a time and at most 40, to tell a name of the reading process's
+  own descriptors (/dev/stdin, /dev/fd/N, /proc/<pid>/fd/N), whose bytes no
+  saved scan is held to, from a file. Reads no contents and opens nothing, so
+  a FIFO cannot block it.
 
 ## crates/duscope-core/src/resolve.rs
 

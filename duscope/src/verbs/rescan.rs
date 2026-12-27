@@ -40,13 +40,17 @@ use crate::cli::{AttrsArg, RescanArgs, SizeKind, WalkArgs};
 use crate::out::{Output, thousands};
 
 /// The saved scan a rescan renews: its id, root and options, and its
-/// index, which an incremental rescan reads.
+/// index, which an incremental rescan reads. One command renews one, and
+/// reads the files of patterns its options name once, into `files`,
+/// whatever asks for their bytes first: the viewer's question of a folder,
+/// an incremental rescan's walk, or the full scan it falls back to.
 struct Parent {
     id: ScanId,
     root: PathBuf,
     options: rescan::ScanOptions,
     attrs: duscope_walk::Attrs,
     index: Index,
+    files: scan::PatternFiles,
 }
 
 /// What the rescan was asked to read.
@@ -158,7 +162,9 @@ impl From<Stopped> for Failure {
 /// Reads the tree of `parent` again as `mode` asks, the `parent` and
 /// fallback recorded on the scan: its new scan, the fallback it took and how
 /// long the checks, the replays and the roll-up took (the footer's
-/// incremental rescan).
+/// incremental rescan). The files of patterns come from `parent`'s
+/// table: the full scan an incremental one falls back to after its walk
+/// read them takes the same bytes, and reads none again.
 fn read_again(
     parent: &Parent,
     walk: &WalkArgs,
@@ -167,15 +173,16 @@ fn read_again(
     max_age_ns: i64,
 ) -> Result<(Scanned, Option<Fallback>, Duration), Stopped> {
     let began = Instant::now();
+    let files = &parent.files;
     let (mut scanned, fallback) = match mode {
-        Mode::Full => (scan::scan(walk, excludes)?, None),
+        Mode::Full => (scan::scan_reading(walk, excludes, files)?, None),
         Mode::Auto | Mode::Incremental => {
             match incremental(parent, walk, excludes, mode, max_age_ns)? {
                 Ok(scanned) => (scanned, None),
                 Err(Stop::Index(e)) => return Err(Stopped::Read(e)),
                 Err(stop) => {
                     let fallback = refused(mode, stop, parent)?;
-                    (scan::scan(walk, excludes)?, fallback)
+                    (scan::scan_reading(walk, excludes, files)?, fallback)
                 }
             }
         }
@@ -218,7 +225,7 @@ pub fn in_viewer(file: &Path, dir: &Path, shown: &Path) -> Result<PathBuf, Stopp
     let scanned = match alone {
         Some(folder) => {
             walk.path = Some(folder);
-            scan::scan(&walk, &excludes)?
+            scan::scan_reading(&walk, &excludes, &parent.files)?
         }
         None => read_again(&parent, &walk, &excludes, Mode::Auto, rescan::MAX_AGE_NS)?.0,
     };
@@ -242,7 +249,7 @@ pub fn in_viewer(file: &Path, dir: &Path, shown: &Path) -> Result<PathBuf, Stopp
 /// leads to (`/mnt/x` bound to `/`, which a scan of `/` stops at, is all of
 /// `/` again to a walk of `/mnt`). The saved scan does not record which
 /// folder a mount binds, so any such mount at or below `shown` sends it to
-/// the saved scan.
+/// the saved scan. The files of patterns are read into `parent`'s table.
 fn folder_alone(parent: &Parent, shown: &Path) -> Option<PathBuf> {
     let index = &parent.index;
     let below = index.below_root(shown)?;
@@ -252,7 +259,7 @@ fn folder_alone(parent: &Parent, shown: &Path) -> Option<PathBuf> {
     let id = index.lookup(below)?;
     if !index.node(id).is_dir()
         || !index.entered(id)
-        || !same_in_a_folder(&parent.options, &parent.root, shown)
+        || !same_in_a_folder(&parent.options, &parent.root, shown, &parent.files)
         || bind_cycle_below(index, shown)
     {
         return None;
@@ -281,26 +288,36 @@ fn bind_cycle_below(index: &Index, folder: &Path) -> bool {
 /// else; one name at any depth (`node_modules`, `*.tmp`) leaves out the
 /// same. A file of patterns that cannot be read, or that the walk refuses
 /// (not a regular file, or past [`scan::OPTION_FILE_CAP`]), is no such
-/// file: the walk reports it. The walk's rule for macOS's Data volume rests on where it
+/// file: the walk reports it. Each file's bytes come from `files`, the
+/// command's, which the scan that follows takes them from too. The walk's
+/// rule for macOS's Data volume rests on where it
 /// starts ([`duscope_walk::walk_differs_below`]), the same rule then
 /// reading another tree in the folder; so does a bind cycle, which
 /// [`folder_alone`] asks of the saved scan's volumes.
-fn same_in_a_folder(options: &ScanOptions, root: &Path, folder: &Path) -> bool {
+fn same_in_a_folder(
+    options: &ScanOptions,
+    root: &Path,
+    folder: &Path,
+    files: &scan::PatternFiles,
+) -> bool {
     let walk = WalkOptions {
         one_file_system: options.one_file_system,
         follow_symlinks: options.follow_symlinks,
         ..WalkOptions::default()
     };
+    let lines_one_name_in = |file: &PathBuf, flag: &str| {
+        let read = files.bytes(file, || {
+            duscope_walk::read_regular(file, scan::OPTION_FILE_CAP, true)
+                .map_err(|e| scan::flag_file_refused(file, flag, &e))
+        });
+        read.as_ref()
+            .as_ref()
+            .is_ok_and(|text| lines_one_name(text))
+    };
     !duscope_walk::walk_differs_below(root, folder, &walk)
         && options.excludes.iter().all(|p| one_name(p))
-        && options
-            .exclude_paths()
-            .iter()
-            .chain(&options.ignore_paths())
-            .all(|file| {
-                duscope_walk::read_regular(file, scan::OPTION_FILE_CAP, true)
-                    .is_ok_and(|text| lines_one_name(&text))
-            })
+        && (options.exclude_paths().iter()).all(|file| lines_one_name_in(file, "--exclude-from"))
+        && (options.ignore_paths().iter()).all(|file| lines_one_name_in(file, "--ignore-from"))
 }
 
 /// Whether every pattern of a pattern file, its lines read as the walk reads
@@ -421,11 +438,10 @@ fn incremental(
             ),
         )));
     }
-    // A saved scan that holds no digest of a file its options name, an
-    // earlier build's, cannot be held to its bytes: told before the walk
-    // reads the file, so that the read of the whole tree that follows reads
-    // it once (on macOS a file named as a descriptor, `/dev/stdin`, reads
-    // once).
+    // A saved scan that holds no digest of a file its options name (an
+    // earlier build's), or names a descriptor (`/dev/stdin`), cannot be held
+    // to the file's bytes, so none of its tree is taken on trust: told
+    // before the walk reads anything.
     if history.now().is_some()
         && let Some(file) = rescan::unhashed_file(&parent.options, &rescan::baseline(&parent.index))
     {
@@ -472,7 +488,7 @@ fn incremental(
             Err(Stop::Walk(e)) => Ok(Err(e)),
             Err(stop) => Err(stop),
         };
-    let mut scanned = match scan::scan_by(walk, excludes, read)? {
+    let mut scanned = match scan::scan_by(walk, excludes, &parent.files, read)? {
         Ok(scanned) => scanned,
         Err(stop) => return Ok(Err(stop)),
     };
@@ -639,6 +655,7 @@ impl Parent {
             options,
             attrs,
             index,
+            files: scan::PatternFiles::default(),
         })
     }
 }
@@ -917,6 +934,32 @@ mod tests {
         // The same names within it.
         std::fs::write(&long, line.repeat(lines - 1)).unwrap();
         assert!(alone_under(&excluded, "/tree", "/tree/proj"));
+    }
+
+    /// P5-CLI-10: the viewer's question of whether a folder may be scanned
+    /// alone takes each file's bytes from the command's table, which the
+    /// scan after it takes them from too: here the table holds one name a
+    /// line, though the file holds an anchored pattern by then.
+    #[test]
+    fn p5_cli_10_the_folder_question_reads_the_files_once_with_the_scan() {
+        let env = TestEnv::new();
+        let list = env.tmp_dir().join("patterns.txt");
+        std::fs::write(&list, "node_modules\n").unwrap();
+        let mut excluded: ScanOptions = serde_json::from_str("{}").unwrap();
+        excluded.exclude_files = vec![list.to_str().unwrap().to_owned()];
+        let files = crate::verbs::scan::PatternFiles::default();
+        let alone = |files| {
+            same_in_a_folder(
+                &excluded,
+                Path::new("/tree"),
+                Path::new("/tree/proj"),
+                files,
+            )
+        };
+        assert!(alone(&files));
+        std::fs::write(&list, "/node_modules\n").unwrap();
+        assert!(alone(&files), "read again");
+        assert!(!alone(&crate::verbs::scan::PatternFiles::default()));
     }
 
     /// P5-CLI-10: an incremental rescan keeps what its walk read only while
