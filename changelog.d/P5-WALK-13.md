@@ -4,4 +4,4 @@
 
 ### Added
 
-- `docs/limits.md` names the oldest Linux duscope runs on, 5.4, and what 5.4 to 5.7 lack.
+- `docs/limits.md` names the oldest Linux duscope supports, 5.10, and what 5.4 to 5.7 lack.

@@ -1956,13 +1956,15 @@ fn walk_full(root: &Path) -> Seen {
     walk_root(root, &opts)
 }
 
-/// The creation time std reads (with `statx`), for comparing the walk's:
-/// `None` where the filesystem reports none.
+/// The creation time `statx` reads, for comparing the walk's: `None` where
+/// the filesystem reports none. Read by `CheckedDir::stat`, whose `statx` is
+/// not the walk's; std's `created` reads none in a musl build, whose std
+/// does not call `statx`.
 #[cfg(target_os = "linux")]
 fn created(path: &Path) -> Option<i64> {
-    let time = fs::symlink_metadata(path).unwrap().created().ok()?;
-    let since = time.duration_since(std::time::UNIX_EPOCH).unwrap();
-    Some(i64::try_from(since.as_nanos()).unwrap())
+    let parent = fs::canonicalize(path.parent().unwrap()).unwrap();
+    let dir = duscope_walk::CheckedDir::open(&parent).unwrap();
+    dir.stat(path.file_name().unwrap()).unwrap().btime_ns
 }
 
 /// On the exFAT or FAT volume mounted at `point`: a file cannot be linked
@@ -2683,10 +2685,12 @@ fn p5_test_01_linux_iso_9660_and_erofs_images_are_read_only() {
     };
     // The type and the command that makes an image of `source`, its options
     // before the image and the source. Rock Ridge names keep the source's:
-    // ISO 9660's own are 8.3 and upper case.
+    // ISO 9660's own are 8.3 and upper case. mkfs.erofs is given no
+    // `--quiet`, which an older erofs-utils (Debian 11's 1.2.1) refuses;
+    // `attempt` keeps what it prints.
     let cases = [
         ("iso9660", &["genisoimage", "-quiet", "-R", "-o"][..]),
-        ("erofs", &["mkfs.erofs", "--quiet"][..]),
+        ("erofs", &["mkfs.erofs"][..]),
     ];
     let mut met = Vec::new();
     for (fs_type, make) in cases {

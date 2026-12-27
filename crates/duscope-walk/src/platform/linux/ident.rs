@@ -112,7 +112,7 @@ static OPTIONS: Mutex<Vec<(OptionsOf, bool)>> = Mutex::new(Vec::new());
 type OptionsOf = (u32, MountKey, u64);
 
 /// A mount by its id, or before Linux 5.8 by the scan ([`SCAN`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MountKey {
     Id(u64),
     Scan(u64),
@@ -134,14 +134,9 @@ pub(in crate::platform) fn new_scan() {
 /// whose filesystem is `magic`, kept in [`OPTIONS`].
 fn unstable_mount(fd: BorrowedFd<'_>, magic: u32) -> bool {
     let read = || unstable_by_options(magic, &mounts::options_of_fd(fd).unwrap_or_default());
-    let mount = match mount_of(fd) {
-        Ok((_, Some(id))) => MountKey::Id(id),
-        _ => MountKey::Scan(SCAN.load(Ordering::Relaxed)),
-    };
-    let Ok((dev, _)) = crate::platform::posix::unlink::fd_ident(fd) else {
+    let Some(key) = options_key(fd, magic) else {
         return read();
     };
-    let key = (magic, mount, dev);
     let mut kept = OPTIONS.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(&(_, found)) = kept.iter().find(|(k, _)| *k == key) {
         return found;
@@ -152,6 +147,19 @@ fn unstable_mount(fd: BorrowedFd<'_>, magic: u32) -> bool {
     }
     kept.push((key, found));
     found
+}
+
+/// What [`OPTIONS`] keeps the answer for the directory open on `fd`, on a
+/// filesystem of `magic`, under: its mount by the id [`mount_of`] gives, or
+/// by the scan where the kernel gives none, and its device. `None` where
+/// its device cannot be read.
+fn options_key(fd: BorrowedFd<'_>, magic: u32) -> Option<OptionsOf> {
+    let mount = match mount_of(fd) {
+        Ok((_, Some(id))) => MountKey::Id(id),
+        _ => MountKey::Scan(SCAN.load(Ordering::Relaxed)),
+    };
+    let (dev, _) = crate::platform::posix::unlink::fd_ident(fd).ok()?;
+    Some((magic, mount, dev))
 }
 
 /// `fstatfs`'s magic numbers of the filesystems that mount another on a
@@ -205,7 +213,86 @@ pub(crate) fn automounts_below(dir: &crate::DirHandle) -> Option<crate::VolumeCl
 
 #[cfg(test)]
 mod tests {
-    use super::{magic, unstable_by_options};
+    use std::fs::File;
+    use std::os::fd::AsFd as _;
+
+    use duscope_testkit::TestEnv;
+
+    use super::super::mounts;
+    use super::super::statx::{Kernel, answer_as};
+    use super::{
+        MountKey, magic, mount_of, new_scan, options_key, table_mount_id, unstable_by_options,
+        unstable_mount,
+    };
+
+    #[test]
+    fn p5_test_06_each_kernel_band_gives_the_mount_ids_it_has() {
+        // A directory of the test's own, and /proc, a mount's root.
+        let env = TestEnv::new();
+        let (own, proc) = (
+            File::open(env.tmp_dir()).unwrap(),
+            File::open("/proc").unwrap(),
+        );
+        for (what, file) in [("own", &own), ("/proc", &proc)] {
+            let fd = file.as_fd();
+            // As the running kernel answers: the mark of a mount's root, and
+            // the id the table lists, which is the one a listing reads to
+            // 6.7, and the unique one from 6.8.
+            let (root, id) = mount_of(fd).unwrap();
+            let listed = table_mount_id(fd).unwrap();
+            for kernel in Kernel::ALL {
+                let _band = answer_as(kernel);
+                let want = match kernel {
+                    Kernel::Running | Kernel::Before6_10 => ((root, id), listed),
+                    Kernel::Before6_8 => ((root, listed), listed),
+                };
+                let got = (mount_of(fd).unwrap(), table_mount_id(fd).unwrap());
+                assert_eq!(got, want, "{what}, {kernel:?}");
+            }
+            // /proc is a mount's root and the test's directory is not, each
+            // on a mount the table lists.
+            assert_eq!(root, Some(what == "/proc"), "{what}");
+            assert!(id.is_some() && listed.is_some(), "{what}");
+        }
+    }
+
+    #[test]
+    fn p5_test_06_each_kernel_band_keeps_a_mounts_options_by_its_id() {
+        // An overlay's or a CIFS mount's directory: the answer of its
+        // options is kept by its mount's id, to 6.7 the one the table lists,
+        // from 6.8 the one no other mount is given, so the next scan has it
+        // without reading the table again; the options are the table's line
+        // of that mount.
+        let env = TestEnv::new();
+        let dir = File::open(env.tmp_dir()).unwrap();
+        let fd = dir.as_fd();
+        let options = mounts::options_of_fd(fd).unwrap();
+        let (_, id) = mount_of(fd).unwrap();
+        let listed = table_mount_id(fd).unwrap();
+        for (kernel, id) in [
+            (Kernel::Running, id),
+            (Kernel::Before6_10, id),
+            (Kernel::Before6_8, listed),
+        ] {
+            let _band = answer_as(kernel);
+            assert_eq!(mounts::options_of_fd(fd).unwrap(), options, "{kernel:?}");
+            let first = options_key(fd, magic::OVERLAY).unwrap();
+            assert_eq!(first.1, MountKey::Id(id.unwrap()), "{kernel:?}");
+            new_scan();
+            assert_eq!(
+                options_key(fd, magic::OVERLAY).unwrap(),
+                first,
+                "{kernel:?}"
+            );
+            for magic in [magic::OVERLAY, magic::CIFS] {
+                assert_eq!(
+                    unstable_mount(fd, magic),
+                    unstable_by_options(magic, &options),
+                    "{kernel:?}, {magic:#x}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn p5_sec_12_a_cifs_mount_is_unstable_without_the_servers_numbers() {
