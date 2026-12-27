@@ -85,11 +85,23 @@ JSON envelopes longer than
 .B \-\-max\-chars
 (24,000 characters by default): each goes to a file of its own here, named
 after the scan, the verb and the time, mode 0600, and stdout gets a short
-envelope naming the file, with the first five rows.
+envelope naming the file, with as many of the first five rows as fit in
+.BR \-\-max\-chars .
 The folder is in the index directory, wherever that is, and is the
 owner's only;
 .B scans \-\-prune
 removes the files after a week.
+An MCP tool's verb names its file with
+.B mcp\-
+before the verb, and the server keeps the newest 16 of those, within 64 MiB.
+.TP
+.I $XDG_CACHE_HOME/duscope/mcp/
+An empty file, mode 0600, named for the id of each scan an MCP tool saved:
+the server keeps the newest 8 of those scans and removes the others, with
+their files here.
+A scan without one, as every scan saved from a shell is, is never removed
+by the server.
+The folder is in the index directory and is the owner's only.
 .TP
 .I theme.toml
 A theme for

@@ -717,15 +717,22 @@ owners_alone: .metadata()
   a link or waiting on a FIFO), its (dev, ino) compared with the lstat's, and
   given 0700 through the descriptor (fchmod), so a link swapped in is never
   followed to change what it leads to. Nothing read.
-open_out: DirBuilder::new, fs::canonicalize, fs::symlink_metadata
-  The index directory's `out`, and the index directory when a spill makes it:
-  made 0700; an lstat refuses an `out` that is a symbolic link, before
-  anything is written or changed; then the index directory resolved, and
-  `out` opened from `/` a component at a time without following a link
-  (duscope-walk's CheckedDir::open). Each envelope is written to a new file
-  made through that descriptor (duscope_walk::create_checked: O_CREAT|O_EXCL,
-  mode 0600), named by the scan, the verb and the time, so an `out` swapped for
-  a link later never gets one.
+open: .metadata()
+  The spill file just made through `out`'s descriptor (create_checked), by its
+  own descriptor (fstat): its (dev, ino), so that a write that fails removes
+  it with duscope_walk::unlink_checked, by name, only while the name is that
+  file. No path is followed.
+open_own: DirBuilder::new, fs::canonicalize, fs::symlink_metadata
+  The index directory's `out`, and its `mcp` when an MCP tool saves a scan
+  (verbs/scans.rs mark_served), and the index directory when either makes it:
+  made 0700; an lstat refuses a folder that is a symbolic link, before
+  anything is written or changed; then the index directory resolved, and the
+  folder opened from `/` a component at a time without following a link
+  (duscope-walk's CheckedDir::open). Each envelope, and each mark, is written
+  to a new file made through that descriptor (duscope_walk::create_checked:
+  O_CREAT|O_EXCL, mode 0600), an envelope's named by the scan, the verb and
+  the time, a mark by the scan's id, so a folder swapped for a link later
+  never gets one.
 
 ## duscope/src/verbs/explain.rs
 
@@ -786,8 +793,9 @@ at: fs::symlink_metadata
 check: fs::canonicalize
   The index directory, resolved to leave it out of scans --check's sweep.
 folder: fs::canonicalize, fs::symlink_metadata
-  scans --prune (a person's; no MCP tool prunes): the index directory's `scans`
-  and `out`, each refused when an lstat shows a symbolic link, before anything
+  scans --prune (a person's), and an MCP server's trim of what its tools left
+  (trim_served; no tool names a file): the index directory's `scans`, `out`
+  and `mcp`, each refused when an lstat shows a symbolic link, before anything
   is removed; else the index directory resolved, and the folder opened from
   `/` a component at a time without following a link (duscope-walk's
   CheckedDir::open). Every file --prune removes goes through that descriptor
@@ -795,13 +803,26 @@ folder: fs::canonicalize, fs::symlink_metadata
   listed), so a folder swapped for a link later leads no removal elsewhere.
 list: fs::metadata
   Each index file's size, for the listing.
+newest_first: fs::read_dir
+  An MCP server's trim (trim_served, as it starts and after each call; no
+  agent names anything it reads): the index directory's `out`, for spills
+  named as a tool's verb names them (out/spill.rs is_served_spill_name), and
+  its `mcp`, for marks named by a scan id; every other file there stays.
+  Listed by path, each entry's own lstat (regular, so no link), and removed
+  as old_spills' are, through the folder opened by `folder`, only while the
+  name is the (dev, ino) listed.
 old_spills: fs::read_dir
   The index directory's `out`: regular files with a spill's name
   (out/spill.rs is_spill_name) older than a week, for --prune; nothing else
   there is removed. Listed by path: what a link swapped in leads to may be
   listed, but its (dev, ino) is not the folder's entry, so it is not removed.
+saved_index: fs::symlink_metadata
+  An MCP server's trim: `scans`/<id>.db for the id a mark names (a scan id,
+  ScanId::parse), an lstat: only a regular file is the scan, removed as --prune
+  removes one, through `scans`' descriptor while the name is the (dev, ino)
+  the lstat read; a link or a directory at the name is left.
 regular: .metadata()
-  An entry of `scans` or `out` that --prune lists: an lstat (DirEntry's
+  An entry of `scans`, `out` or `mcp` that --prune or a server's trim lists: an lstat (DirEntry's
   metadata never follows a link), for its type, (dev, ino), size and
   modification time.
 stray_temporaries: fs::read_dir

@@ -118,9 +118,14 @@
       "type": "boolean"
     },
     "preview": {
-      "description": "The envelope's first rows, at most five.",
+      "description": "The envelope's first rows, at most five, as many as fit in\n`--max-chars` characters.",
       "items": true,
       "type": "array"
+    },
+    "preview_truncated": {
+      "description": "Whether a value of the preview's first row is cut short, or the row\nleft out, because the row alone does not fit.",
+      "type": "boolean",
+      "x-since": "0.4"
     },
     "schema_version": {
       "description": "The version of the envelope's shape.",
@@ -148,6 +153,7 @@
     "tool",
     "spilled",
     "preview",
+    "preview_truncated",
     "warnings"
   ],
   "title": "SpilledEnvelope",

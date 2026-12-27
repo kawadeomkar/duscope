@@ -183,6 +183,31 @@ than they finish meets these limits:
   to end before it runs, within its own deadline. A call still waiting at its deadline, even a
   scan, is answered `deadline_exceeded`, saying it did not run. A waiting call is cancelled as a
   running one is; the end of the input leaves it waiting, as it leaves a running call running.
+- `duscope_query`'s answer, its rows, column names and the statement it repeats, takes at most
+  16 MiB as JSON writes it, escaped text and base64 counted as written (a control character in
+  six bytes, a BLOB's three bytes in four, a quote in two). Past that the statement is refused
+  with `sql_denied`, as on the command line.
+- A tool's result stays within the `maxResultSizeChars` every tool declares, the server's
+  `--max-chars` (24,000 by default), counted as a client counts it: in UTF-16 code units of the
+  result's JSON. An envelope longer than `--max-chars` less 1,000, the share the result's text
+  and wrapping keep, goes to a file in the index directory's `out/`, for every tool, those that
+  answer with one object included (`duscope_summary`, `duscope_explain`, `duscope_schema`). The
+  result then holds the spilled envelope: the file's path, rows and bytes, and a `preview` of the
+  first rows that fit, at most five. When the first row alone does not fit, its longest values
+  are cut short, or the row is left out, and `preview_truncated` says so. An error is never
+  spilled: a failed `duscope_delete` leaves out its plan's last items until it fits, keeping the
+  first whole, and the text block says how many; an error's message and hint are cut to fit. The
+  text block is at most 600 characters. Under `--max-chars 0` nothing spills and no size is
+  declared. A `--max-chars` under about 2,000 cannot hold the short envelope itself, which names
+  the file twice, and its result passes the size declared.
+- The server bounds what its tools leave in the index directory, as it starts and after each
+  call. Of its spill files, named `<scan>-mcp-<verb>-<time>.json`, it keeps the newest 16, within
+  64 MiB together; the newest always stays, whatever its size (`duscope_query`'s holds 16 MiB of
+  answer at most, another tool's the paths it lists). Of the scans `duscope_scan` saved, each
+  marked by an empty file named for its id in the index directory's `mcp/`, it keeps the newest
+  8, and removes the others with their marks. A scan saved from a shell has no mark and a spill
+  made from a shell no `mcp-`: the server never removes either; `scans --prune` does, as before.
+  Servers that share an index directory share these bounds.
 
 ## If the server stops
 

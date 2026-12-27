@@ -253,9 +253,14 @@ lists every one under the path.
 The JSON envelope was longer than `--max-chars` (24,000 characters by default,
 about what an agent's tool reads inline), so it went to a file under the index
 directory's `out/`, mode 0600, and stdout got a short envelope instead:
-`spilled` names the file with its rows and bytes, and `preview` holds the first
-five rows. `count` is the number of rows. `scans --prune` removes such files
-after seven days.
+`spilled` names the file with its rows and bytes, and `preview` holds as many
+of the first five rows as fit in `--max-chars`. When the first row alone does
+not fit, its longest values are cut short, or the row is left out, and
+`preview_truncated` is `true`. `count` is the number of rows. `scans --prune`
+removes such files after seven days. Through the MCP server the envelope
+spills past `--max-chars` less 1,000, the whole short envelope fits in that,
+and the server keeps only the newest 16 of its tools' files, within 64 MiB
+([mcp.md](mcp.md#limits)).
 
 What to do: read the file; or ask for less (`--fields`, a smaller `--limit`);
 or write the whole envelope where you choose with `-o FILE`, which no limit

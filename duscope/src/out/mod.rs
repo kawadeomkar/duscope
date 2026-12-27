@@ -30,7 +30,7 @@ use serde::Serialize;
 pub use args::{ColorWhen, FormatArg, OutputArgs};
 pub use fields::Fields;
 pub(crate) use file::hold_descriptor;
-pub use spill::{DEFAULT_MAX_CHARS, is_spill_name};
+pub use spill::{DEFAULT_MAX_CHARS, is_served_spill_name, is_spill_name, open_own};
 
 /// A floating-point value as the JSON writes it (`3.0`, `1e300`); empty
 /// for one the JSON writes as null.
@@ -701,6 +701,15 @@ impl Output {
         people: &[(String, String)],
     ) -> Result<(), Failure> {
         let written = match self.format {
+            // A verb an MCP tool runs spills it as a list's, past the budget.
+            Format::Json if self.capture.is_some() => self.spillable::<()>(
+                envelope.ok,
+                &[],
+                &envelope.warnings,
+                envelope.scan.as_ref().and_then(|scan| scan.id.as_deref()),
+                envelope.query.command,
+                |out| serde_json::to_writer(out, envelope).map_err(std::io::Error::from),
+            ),
             Format::Json | Format::Ndjson => self.sink(|out| format::json(out, envelope)),
             Format::Plain => self.sink(|out| {
                 let end = if self.null { b'\0' } else { b'\n' };
@@ -743,6 +752,15 @@ impl Output {
     ) -> Result<(), Failure> {
         let items = &envelope.result.plan.items;
         let written = match self.format {
+            // A verb an MCP tool runs spills it as a list's, past the budget.
+            Format::Json if self.capture.is_some() => self.spillable(
+                envelope.ok,
+                items,
+                &envelope.warnings,
+                envelope.scan.as_ref().and_then(|scan| scan.id.as_deref()),
+                "clean",
+                |out| serde_json::to_writer(out, envelope).map_err(std::io::Error::from),
+            ),
             Format::Json | Format::Ndjson => self.sink(|out| format::json(out, envelope)),
             Format::Plain => self.sink(|out| {
                 let rows = items.iter().map(|item| {
@@ -826,6 +844,7 @@ impl Output {
         let result = &envelope.result;
         let written = match self.format {
             Format::Json | Format::Ndjson => self.json(
+                envelope.ok,
                 envelope,
                 &result.rows,
                 &envelope.warnings,
@@ -900,6 +919,7 @@ impl Output {
             (Format::Json, Some(chosen)) => {
                 let selected = fields::select_listing(listing, chosen);
                 self.json(
+                    listing.ok,
                     &selected,
                     &selected.entries,
                     &listing.warnings,
@@ -908,6 +928,7 @@ impl Output {
                 )
             }
             (Format::Json, None) => self.json(
+                listing.ok,
                 listing,
                 &listing.entries,
                 &listing.warnings,
@@ -968,6 +989,7 @@ impl Output {
                 let selected = fields::select(envelope, chosen);
                 match totals {
                     Some(diff) => self.json(
+                        envelope.ok,
                         &DiffEnvelope {
                             envelope: &selected,
                             diff,
@@ -977,18 +999,33 @@ impl Output {
                         scan,
                         verb,
                     ),
-                    None => self.json(&selected, &selected.entries, &envelope.warnings, scan, verb),
+                    None => self.json(
+                        envelope.ok,
+                        &selected,
+                        &selected.entries,
+                        &envelope.warnings,
+                        scan,
+                        verb,
+                    ),
                 }
             }
             (Format::Json, None) => match totals {
                 Some(diff) => self.json(
+                    envelope.ok,
                     &DiffEnvelope { envelope, diff },
                     &envelope.entries,
                     &envelope.warnings,
                     scan,
                     verb,
                 ),
-                None => self.json(envelope, &envelope.entries, &envelope.warnings, scan, verb),
+                None => self.json(
+                    envelope.ok,
+                    envelope,
+                    &envelope.entries,
+                    &envelope.warnings,
+                    scan,
+                    verb,
+                ),
             },
             (Format::Ndjson, Some(chosen)) => {
                 self.sink(|out| format::ndjson(out, &fields::select(envelope, chosen)))
@@ -1156,47 +1193,74 @@ impl Output {
         Ok(())
     }
 
-    /// Writes `value`, an envelope of `rows` with `warnings`, as JSON:
-    /// whole, or past `--max-chars` (without `-o`) to a file, and on stdout
-    /// the stub that names it with the first rows. `scan` and `verb` name
-    /// the file.
+    /// Writes `value`, an envelope of `rows` with `warnings` whose `ok` is
+    /// `ok`, as JSON: whole, or past `--max-chars` (without `-o`) to a file
+    /// as it is written, and on stdout the stub that names it with the first
+    /// rows. `scan` and `verb` name the file.
     fn json<V: Serialize, T: Serialize>(
         &self,
+        ok: bool,
         value: &V,
         rows: &[T],
         warnings: &[Warning],
         scan: Option<&str>,
         verb: &str,
     ) -> Result<(), Failure> {
-        let text = serde_json::to_string(value).map_err(|e| {
-            Failure::new(
-                Exit::Runtime,
-                "io_error",
-                format!("cannot write the output: {e}"),
-            )
-        })?;
-        let chars = text.chars().count();
+        self.spillable(ok, rows, warnings, scan, verb, |out| {
+            serde_json::to_writer(out, value).map_err(std::io::Error::from)
+        })
+    }
+
+    /// Writes the JSON envelope `write` writes, without its newline, of
+    /// `rows` with `warnings`: to the `-o` file or stdout whole, never held,
+    /// where nothing spills (`-o`, `--max-chars 0`, or an envelope that is
+    /// not `ok`, whose error and outcome the stub would not hold); else
+    /// whole while it fits the budget ([`spill::Budget`]), held as it is
+    /// written, and past it to a spill file from that write on
+    /// ([`spill::stream`]), with the stub on stdout in its place. `scan` and
+    /// `verb` name the file. A failed envelope a verb an MCP tool runs
+    /// writes, the server cuts to fit (`duscope_mcp::tools`).
+    fn spillable<T: Serialize>(
+        &self,
+        ok: bool,
+        rows: &[T],
+        warnings: &[Warning],
+        scan: Option<&str>,
+        verb: &str,
+        write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+    ) -> Result<(), Failure> {
         let spill_dir = self
             .spill_dir
             .as_deref()
-            .filter(|_| self.file.is_none() && self.max_chars > 0 && chars > self.max_chars);
+            .filter(|_| ok && self.file.is_none() && self.max_chars > 0);
         let Some(dir) = spill_dir else {
             return self.sink(|out| {
-                out.write_all(text.as_bytes())?;
+                write(out)?;
                 out.write_all(b"\n")
             });
         };
-        let path = spill::write(dir, scan, verb, text.as_bytes())?;
-        let stub = spill::stub(
-            rows.iter().collect(),
-            warnings,
-            &path,
-            rows.len() as u64,
-            text.len() as u64 + 1,
-            chars,
-            self.max_chars,
-        );
-        self.sink(|out| format::json(out, &stub))
+        let budget = spill::Budget::new(self.max_chars, self.capture.is_some());
+        match spill::stream(dir, scan, verb, budget, write)? {
+            spill::Streamed::Whole(text) => self.sink(|out| out.write_all(&text)),
+            spill::Streamed::Spilled { path, chars, bytes } => {
+                let stub = spill::stub(rows, warnings, &path, bytes, chars, budget);
+                self.sink(|out| format::json(out, &stub))
+            }
+        }
+    }
+
+    /// Writes `text`, a JSON document that is not an envelope (`schema
+    /// --envelope`'s schema), with its newline: as it is from a shell; for a
+    /// verb an MCP tool runs, past the budget to a spill file named after
+    /// `verb`, as an envelope is ([`Output::spillable`]).
+    pub fn json_text(&self, text: &str, verb: &str) -> Result<(), Failure> {
+        if self.capture.is_none() {
+            return self.bytes(text.as_bytes());
+        }
+        let text = text.trim_end_matches('\n');
+        self.spillable::<()>(true, &[], &[], None, verb, |out| {
+            out.write_all(text.as_bytes())
+        })
     }
 
     /// Writes to the `-o` file, whole or not at all and never through a

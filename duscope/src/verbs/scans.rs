@@ -18,8 +18,17 @@
 //! scan `structurally_stale`, exiting 1 (`index_stale`) with the row
 //! printed. The index directory, which the save itself wrote to, is left
 //! out of the sweep with everything under it, but never the scan's root.
+//!
+//! What an MCP server's tools leave in the index directory is bounded by the
+//! server itself, as it starts and after each call ([`trim_served`]): its
+//! spill files (named `mcp-` before the verb) to the newest 16 and 64 MiB,
+//! and the scans its tools saved, each marked so by an empty file named for
+//! its id in the index directory's `mcp` ([`mark_served`]), to the newest 8.
+//! A scan without a mark, as every scan saved from a shell is, and a spill
+//! without the `mcp-`, are a person's, and the server never removes them.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -41,7 +50,7 @@ use super::next::{self, Hints};
 use super::source::{core_failure, scanned};
 use super::{Exit, Failure};
 use crate::cli::ScansArgs;
-use crate::out::{Output, is_spill_name, iso8601, thousands};
+use crate::out::{Output, is_served_spill_name, is_spill_name, iso8601, open_own, thousands};
 
 /// Scans of one root `--prune` keeps whatever their age.
 const KEEP_NEWEST: usize = 5;
@@ -53,6 +62,26 @@ const KEEP_DAYS: u64 = 7;
 const TEMP_HOURS: u64 = 24;
 
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
+
+/// The spill files of MCP tools' verbs a server keeps, the newest: past
+/// this many, or past [`SERVED_SPILL_BYTES`] together, the oldest go, and
+/// the newest always stays. `query`'s spill holds 16 MiB of answer at most;
+/// another verb's is bounded by what it lists, the paths of a tree whose
+/// depth nothing caps, so one spill alone can pass the bytes.
+const SERVED_SPILLS: usize = 16;
+
+/// The bytes of the spill files of MCP tools' verbs a server keeps.
+const SERVED_SPILL_BYTES: u64 = 64 << 20;
+
+/// The scans MCP tools saved that a server keeps, the newest.
+const SERVED_SCANS: usize = 8;
+
+/// The index directory's folder of marks, an empty file named for the id of
+/// each scan an MCP tool saved ([`mark_served`]).
+const SERVED_MARKS: &str = "mcp";
+
+/// What the folder of marks holds, as a failure names it.
+const MARKS: &str = "marks of the scans MCP tools saved";
 
 /// `scans`, `scans --prune` or `scans --check`.
 pub fn run(args: &ScansArgs, index_dir: Option<&Path>, output: &Output) -> Result<(), Failure> {
@@ -450,6 +479,145 @@ fn old_spills(dir: &Path) -> Vec<Found> {
     files
 }
 
+/// Marks the scan `id`, just saved in the index directory `dir` by a verb an
+/// MCP tool runs, as the server's own: an empty file named `id` in the index
+/// directory's `mcp`, made, as `out` is, the owner's alone where it is
+/// missing, and opened once without following a link; the mark is made
+/// through it, only where nothing is at the name. A scan without a mark is a
+/// person's, which a server never removes ([`trim_served`]); one that cannot
+/// be marked stays so, and the reason is logged.
+pub fn mark_served(dir: &Path, id: &ScanId) {
+    let name = id.to_string();
+    let marks = dir.join(SERVED_MARKS);
+    let failed = |e: std::io::Error| {
+        Failure::new(
+            Exit::Runtime,
+            "io_error",
+            format!("cannot mark {}: {e}", marks.join(&name).display()),
+        )
+    };
+    let marked = open_own(&marks, MARKS, "Remove the link", failed).and_then(|folder| {
+        duscope_walk::create_checked(&folder, OsStr::new(&name))
+            .map(drop)
+            .map_err(failed)
+    });
+    if let Err(failure) = marked {
+        log::warn!(
+            "the scan {id} is left to scans --prune, as a person's: {}",
+            failure.message
+        );
+    }
+}
+
+/// What an MCP server keeps of what its tools left in the index directory
+/// `dir`, run as it starts and after each call: of its spills (named `mcp-`
+/// before the verb, [`is_served_spill_name`]) the newest, at most
+/// [`SERVED_SPILLS`] and [`SERVED_SPILL_BYTES`] together, the newest always;
+/// of the scans its tools saved (marked, [`mark_served`]) the newest
+/// [`SERVED_SCANS`]. The rest go, the oldest by modification time first,
+/// each scan with its mark, and so does a mark whose scan is gone. Every
+/// other file stays: a person's scans and spills, whatever their age, are
+/// `scans --prune`'s. Each file is removed as `--prune` removes one, through
+/// its folder opened once and only while it is the file listed; what cannot
+/// be removed, a folder that is a symbolic link included, is logged, and
+/// fails no call.
+pub fn trim_served(dir: &Path) {
+    let mut removed: Vec<PrunedEntry> = Vec::new();
+    let fail = |failure: Failure| {
+        log::warn!(
+            "cannot trim what MCP tools left in {}: {}",
+            dir.display(),
+            failure.message
+        );
+    };
+    match folder(dir, "out", "spills", "") {
+        Ok(Some(out)) => {
+            let mut bytes = 0;
+            for (n, file) in newest_first(dir, "out", is_served_spill_name)
+                .iter()
+                .enumerate()
+            {
+                bytes += file.bytes;
+                if n == 0 || (n < SERVED_SPILLS && bytes <= SERVED_SPILL_BYTES) {
+                    continue;
+                }
+                match remove(&out, file, "spill", None) {
+                    Ok(row) => removed.push(row),
+                    Err(failure) => fail(failure),
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(failure) => fail(failure),
+    }
+    let folders = folder(dir, SERVED_MARKS, MARKS, "")
+        .and_then(|marks| Ok((marks, folder(dir, "scans", "saved scans", "")?)));
+    match folders {
+        Ok((Some(marks), scans)) => {
+            let mut kept = 0;
+            for mark in newest_first(dir, SERVED_MARKS, |name| ScanId::parse(name).is_some()) {
+                let id = mark.path.file_name().and_then(OsStr::to_str);
+                let id = id.unwrap_or_default().to_owned();
+                // A scan kept keeps its mark; a mark without its scan goes.
+                if let Some(index) = saved_index(dir, &id) {
+                    if kept < SERVED_SCANS {
+                        kept += 1;
+                        continue;
+                    }
+                    let Some(scans) = &scans else { continue };
+                    match remove(scans, &index, "index", Some(id.clone())) {
+                        Ok(row) => removed.push(row),
+                        Err(failure) => {
+                            fail(failure);
+                            continue;
+                        }
+                    }
+                }
+                if let Err(failure) = remove(&marks, &mark, "mark", Some(id)) {
+                    fail(failure);
+                }
+            }
+        }
+        Ok((None, _)) => {}
+        Err(failure) => fail(failure),
+    }
+    for row in &removed {
+        log::info!(
+            "removed {} ({} bytes), past what the MCP server keeps",
+            row.path,
+            row.size_bytes
+        );
+    }
+}
+
+/// The saved scan `id` in the index directory `dir`, a regular file.
+fn saved_index(dir: &Path, id: &str) -> Option<Found> {
+    let path = dir.join("scans").join(format!("{id}.db"));
+    let meta = fs::symlink_metadata(&path).ok()?;
+    meta.is_file().then(|| Found::of(path, &meta))
+}
+
+/// The regular files of the index directory `dir`'s folder `name` whose
+/// names `pick` picks, the newest first by modification time, then by name;
+/// one dated in the future counts as the newest.
+fn newest_first(dir: &Path, name: &str, pick: impl Fn(&str) -> bool) -> Vec<Found> {
+    let Ok(entries) = fs::read_dir(dir.join(name)) else {
+        return Vec::new();
+    };
+    let mut files: Vec<Found> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_str().is_some_and(&pick))
+        .filter_map(|entry| Found::regular(&entry))
+        .collect();
+    files.sort_by(|a, b| {
+        a.age
+            .unwrap_or_default()
+            .cmp(&b.age.unwrap_or_default())
+            .then_with(|| b.path.cmp(&a.path))
+    });
+    files
+}
+
 /// `--check`.
 fn check(
     dir: &Path,
@@ -586,7 +754,7 @@ mod tests {
 
     use duscope_testkit::TestEnv;
 
-    use super::{folder, old_spills, remove};
+    use super::{folder, old_spills, remove, trim_served};
 
     /// Writes a spill at `path`, last modified eight days ago.
     fn old_spill(path: &Path) {
@@ -637,5 +805,137 @@ mod tests {
         assert_eq!(row.path, out.join(name).to_str().unwrap());
         assert!(!aside.join(name).exists());
         assert!(elsewhere.join(name).exists());
+    }
+
+    /// Makes a file of `bytes` at `path`, sparse, last modified `ago` seconds
+    /// ago (in the future when negative).
+    fn aged(path: &Path, bytes: u64, ago: i64) {
+        let file = File::create(path).unwrap();
+        file.set_len(bytes).unwrap();
+        let now = SystemTime::now();
+        let at = if ago >= 0 {
+            now - Duration::from_secs(ago.unsigned_abs())
+        } else {
+            now + Duration::from_secs(ago.unsigned_abs())
+        };
+        file.set_modified(at).unwrap();
+    }
+
+    /// The names in the index directory's folder `name`, sorted.
+    fn names(dir: &Path, name: &str) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir.join(name))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// P5-MCP-02: a server keeps of its spills the newest within 64 MiB
+    /// together, and the newest always, however long; one dated in the
+    /// future counts as the newest; a person's spills and every other file,
+    /// old or large, stay.
+    #[test]
+    fn p5_mcp_02_trim_keeps_the_newest_served_spills_within_64_mib() {
+        let env = TestEnv::new();
+        let dir = env.index_dir();
+        let out = dir.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let spill = |n: u32| format!("fresh-mcp-query-20261001T0000{n:02}Z.json");
+        // Five of 20 MiB, a minute apart, the fifth dated an hour ahead.
+        for n in 0..4 {
+            aged(&out.join(spill(n)), 20 << 20, 600 - 60 * i64::from(n));
+        }
+        aged(&out.join(spill(4)), 20 << 20, -3_600);
+        aged(
+            &out.join("fresh-query-20200101T000000Z.json"),
+            900 << 20,
+            86_400,
+        );
+        aged(&out.join("notes.txt"), 1, 86_400);
+        trim_served(&dir);
+        assert_eq!(
+            names(&dir, "out"),
+            [
+                "fresh-mcp-query-20261001T000002Z.json".to_owned(),
+                "fresh-mcp-query-20261001T000003Z.json".to_owned(),
+                "fresh-mcp-query-20261001T000004Z.json".to_owned(),
+                "fresh-query-20200101T000000Z.json".to_owned(),
+                "notes.txt".to_owned(),
+            ]
+        );
+        // One spill past the bytes alone: the newest stays.
+        aged(&out.join(spill(5)), 100 << 20, -7_200);
+        trim_served(&dir);
+        let served: Vec<String> = names(&dir, "out")
+            .into_iter()
+            .filter(|name| name.contains("-mcp-"))
+            .collect();
+        assert_eq!(served, [spill(5)]);
+    }
+
+    /// P5-MCP-02: a server keeps the newest 8 of the scans its tools saved,
+    /// each with its mark, removes the rest with theirs and a mark whose
+    /// scan is gone, and never a scan without a mark, a person's.
+    #[test]
+    fn p5_mcp_02_trim_keeps_the_newest_8_marked_scans_and_every_unmarked_one() {
+        let env = TestEnv::new();
+        let dir = env.index_dir();
+        let (scans, marks) = (dir.join("scans"), dir.join("mcp"));
+        fs::create_dir_all(&scans).unwrap();
+        fs::create_dir_all(&marks).unwrap();
+        let id = |n: u32| format!("{n:012x}");
+        for n in 0..10 {
+            let ago = 1_000 - 10 * i64::from(n);
+            aged(&scans.join(format!("{}.db", id(n))), 4096, ago);
+            aged(&marks.join(id(n)), 0, ago);
+        }
+        // A person's scans, the oldest of all and the newest.
+        aged(&scans.join("aaaaaaaaaaaa.db"), 4096, 86_400);
+        aged(&scans.join("bbbbbbbbbbbb.db"), 4096, 0);
+        // A mark alone, the newest; a mark of a scan that is no regular file;
+        // a file that is no mark.
+        aged(&marks.join("cccccccccccc"), 0, 0);
+        fs::create_dir(scans.join("dddddddddddd.db")).unwrap();
+        aged(&marks.join("dddddddddddd"), 0, 0);
+        aged(&marks.join("notes.txt"), 0, 86_400);
+        trim_served(&dir);
+        let mut kept = vec![
+            "aaaaaaaaaaaa.db".to_owned(),
+            "bbbbbbbbbbbb.db".to_owned(),
+            "dddddddddddd.db".to_owned(),
+        ];
+        kept.extend((2..10).map(|n| format!("{}.db", id(n))));
+        kept.sort();
+        assert_eq!(names(&dir, "scans"), kept);
+        let mut marked: Vec<String> = (2..10).map(id).collect();
+        marked.push("notes.txt".to_owned());
+        assert_eq!(names(&dir, "mcp"), marked);
+        // Nothing to do the second time.
+        trim_served(&dir);
+        assert_eq!(names(&dir, "scans"), kept);
+        assert_eq!(names(&dir, "mcp"), marked);
+    }
+
+    /// P5-MCP-02: an index directory without `out`, `scans` or `mcp`, or
+    /// with one a symbolic link, is left as it is, and the trim fails nothing.
+    #[test]
+    fn p5_mcp_02_trim_follows_no_link_and_needs_no_folder() {
+        let env = TestEnv::new();
+        let dir = env.index_dir();
+        fs::create_dir_all(&dir).unwrap();
+        trim_served(&dir);
+        let elsewhere = env.tmp_dir().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        for n in 0..20 {
+            aged(
+                &elsewhere.join(format!("fresh-mcp-query-20261001T0000{n:02}Z.json")),
+                1,
+                i64::from(n),
+            );
+        }
+        std::os::unix::fs::symlink(&elsewhere, dir.join("out")).unwrap();
+        trim_served(&dir);
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 20);
     }
 }
