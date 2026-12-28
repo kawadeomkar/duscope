@@ -14,7 +14,11 @@
 #   DUSCOPE_TEST_NOW. It lies in the future on purpose: ctime (and btime) can
 #   never be set, so they are the real build time, and only a "now" later than
 #   any build lets `stale`'s `ctime < cutoff` hold. It is before 2038 so
-#   filesystems with 32-bit timestamps hold every value.
+#   filesystems with 32-bit timestamps hold every value. So a tree built after
+#   2036-07-05 (the instant less `stale`'s default 180 days) fails the stale
+#   goldens, and only a debug build of duscope reads DUSCOPE_TEST_NOW: a
+#   release-mode test run reads the real clock, and most of the tree's mtimes
+#   lie in its future.
 # - `[[case]]`: named cases with explicit entries under `root`. Kinds: `dir`,
 #   `file = <size>` (generated content), `text = "<content>"`, `sparse =
 #   <apparent size>` with `data = ["<offset>+<length>", ...]`, `compressed =

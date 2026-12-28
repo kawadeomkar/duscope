@@ -1359,6 +1359,68 @@ fn p5_test_01_coverage_runs_nightly_on_hosted_runners_and_is_no_check() {
     );
 }
 
+/// P5-TEST-07: one CI job runs the workspace's tests with cargo's target
+/// directory outside the checkout, as a contributor's `CARGO_TARGET_DIR` may
+/// put it: the nightly coverage job, no check, before its tests and its
+/// report.
+#[test]
+fn p5_test_07_coverage_runs_the_tests_with_the_target_directory_outside_the_checkout() {
+    let workflow = read(NIGHTLY_BENCH_WORKFLOW);
+    let all = jobs(&workflow);
+    let coverage = all
+        .iter()
+        .find(|job| job.id == "coverage")
+        .expect("nightly-bench.yml has no `coverage` job");
+    let names: Vec<String> = steps(coverage)
+        .iter()
+        .filter_map(|step| {
+            step[0]
+                .trim_start()
+                .strip_prefix("- name: ")
+                .map(str::to_owned)
+        })
+        .collect();
+    let outside = "Put cargo's target directory outside the checkout";
+    let at = |name: &str| {
+        names
+            .iter()
+            .position(|n| n == name)
+            .unwrap_or_else(|| panic!("coverage has no step `{name}`: {names:?}"))
+    };
+    assert!(at(outside) < at("The workspace's tests under cargo llvm-cov"));
+    assert!(at(outside) < at("Write the report"));
+    let text = step(coverage, outside).join("\n");
+    assert!(
+        text.contains(
+            r#"run: echo "CARGO_TARGET_DIR=$(dirname "$GITHUB_WORKSPACE")/target" >> "$GITHUB_ENV""#
+        ),
+        "{text}"
+    );
+    // rust-cache, before it, restores and saves that directory, beside the
+    // checkout, and not the checkout's own `target/`.
+    let all_steps = steps(coverage);
+    let index = |start: &str| {
+        all_steps
+            .iter()
+            .position(|step| step[0].trim_start().starts_with(start))
+            .unwrap_or_else(|| panic!("coverage has no step `{start}`"))
+    };
+    let cache = index("- uses: Swatinem/rust-cache@");
+    assert!(cache < index(&format!("- name: {outside}")));
+    let cache = all_steps[cache].join("\n");
+    assert!(cache.contains(r#"workspaces: ". -> ../target""#), "{cache}");
+    // No other step names a target directory of its own.
+    let code: Vec<&str> = coverage
+        .lines
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| !line.starts_with('#'))
+        .collect();
+    let code = code.join("\n");
+    assert_eq!(code.matches("CARGO_TARGET_DIR").count(), 1, "{code}");
+    assert!(!code.contains("--target-dir"), "{code}");
+}
+
 /// The runner `job` starts on `event`, one for each matrix combination.
 fn runners_on(job: &Job, event: &str) -> Vec<String> {
     let runs_on =

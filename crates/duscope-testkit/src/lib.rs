@@ -4,7 +4,11 @@
 //! index directory and `TMPDIR`, and pins what output may depend on:
 //! `TZ=UTC`, `LC_ALL=C.UTF-8`, an 80x24 terminal (`COLUMNS`, `LINES`) and
 //! `DUSCOPE_TEST_NOW`, the fixture manifest's instant; `DUSCOPE_TEST_TRASH`
-//! keeps `clean`'s Trash to what the test owns. Every other variable
+//! keeps `clean`'s Trash to what the test owns, in a debug build of
+//! duscope. A build without debug assertions ignores both; there, on
+//! macOS, the tests run duscope through a guard that refuses each command
+//! that could move an item of the startup volume to the account's own
+//! Trash (`src/guard.rs`). Every other variable
 //! is cleared (so `NO_COLOR`, `TERM`, `COLORTERM`, `CLICOLOR_FORCE`,
 //! `FORCE_COLOR`, `LS_COLORS`, `CI`, `CLAUDECODE` and the rest of the
 //! caller's environment never leak into output); `PATH` is kept, and the
@@ -44,16 +48,17 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, Permissions};
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 pub use mktree::{CaseRecord, Plan, Record, Status};
 use mktree::{Manifest, OutDir};
 
 mod base;
+mod guard;
 mod remove;
 
 /// Variables passed through from the caller when set: coverage profiles
@@ -154,10 +159,20 @@ fn skip_fs_when(ci: bool, missing: Option<&str>, fs_type: &str, why: &str) {
 /// duscope-core`) finds an older build there, or none: [`TestEnv::cmd`]
 /// fails on a missing binary, and such a test is run with the workspace.
 ///
+/// On macOS, in a build without debug assertions, it is the guard in front
+/// of that binary, which runs it but for a command that could move an item
+/// of the startup volume to the account's own Trash (`src/guard.rs`).
+///
 /// # Panics
 ///
-/// When the path of the running executable is unknown.
+/// When the path of the running executable is unknown, or the guard cannot
+/// be written.
 pub fn duscope_bin() -> PathBuf {
+    guard::bin(built_bin())
+}
+
+/// The duscope binary of the current build itself (see [`duscope_bin`]).
+fn built_bin() -> PathBuf {
     let exe =
         std::env::current_exe().unwrap_or_else(|e| panic!("duscope-testkit: current_exe: {e}"));
     bin_beside(&exe)
@@ -180,6 +195,62 @@ fn bin_beside(exe: &Path) -> PathBuf {
     profile
         .unwrap_or(dir)
         .join(format!("duscope{}", std::env::consts::EXE_SUFFIX))
+}
+
+/// Held for writing while the testkit writes a program that a test then
+/// runs (the guard, and the stand-ins and fakes of the testkit's own tests),
+/// from its creation until it is closed; and for reading while the testkit
+/// starts a process, until the child runs its program. A child started from
+/// another thread holds the program open for writing until its own `exec`,
+/// and on Linux an `exec` of a file open for writing fails with "Text file
+/// busy" (ETXTBSY).
+static PROGRAMS: RwLock<()> = RwLock::new(());
+
+/// Writes `text` to `path` as a program, mode 0755, while no process starts
+/// from this one ([`PROGRAMS`]).
+pub(crate) fn write_program(path: &Path, text: &[u8]) -> std::io::Result<()> {
+    let _writing = PROGRAMS.write().unwrap_or_else(PoisonError::into_inner);
+    fs::write(path, text)?;
+    fs::set_permissions(path, Permissions::from_mode(0o755))
+}
+
+/// Starts `cmd` while the testkit writes no program ([`PROGRAMS`]). A
+/// program still open for writing is tried again a few times, a moment
+/// apart, with a line on stderr: one written by code that does not take the
+/// lock.
+pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<Child> {
+    let mut waits = [1, 2, 5, 10, 20, 50, 100].into_iter();
+    loop {
+        let started = {
+            let _starting = PROGRAMS.read().unwrap_or_else(PoisonError::into_inner);
+            cmd.spawn()
+        };
+        match (started, waits.next()) {
+            (Err(e), Some(ms)) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                // To the process's stderr itself, which the test harness
+                // does not keep back.
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "duscope-testkit: {} is open for writing in another process ({e}); \
+                     trying again in {ms} ms",
+                    Path::new(cmd.get_program()).display()
+                );
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            (started, _) => return started,
+        }
+    }
+}
+
+/// What `cmd` prints and how it ends, as [`Command::output`] gives it (stdin
+/// closed, stdout and stderr read), the process started by [`spawn`].
+pub(crate) fn output(cmd: &mut Command) -> std::io::Result<Output> {
+    spawn(
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?
+    .wait_with_output()
 }
 
 /// Builds a copy of the reference fixture tree of its own in `dir`, for a
@@ -294,29 +365,15 @@ pub fn normalize(text: &str, root: &Path) -> String {
     let mut from = 0;
     while let Some(at) = text[from..].find(key) {
         let start = from + at + key.len() - 1;
-        let mut depth = 0;
-        let mut end = text.len();
-        for (i, c) in text[start..].char_indices() {
-            match c {
-                '[' | '{' => depth += 1,
-                ']' | '}' => depth -= 1,
-                _ => {}
-            }
-            if depth == 0 {
-                end = start + i + 1;
-                break;
-            }
-        }
+        let end = json_value_end(&text, start);
         text.replace_range(start..end, "[\"<volumes>\"]");
         from = start;
     }
-    // A table's footer: `220.6 MiB allocated · … · 0.21 s, 4 threads`, with
+    // A table's footer: `220.6 MiB allocated · … · 0.2 s, 4 threads`, with
     // `, saved as 3f9a` after a scan a query saved, or `… · saved scan 3f9a
     // from 2026-10-31 21:16` when it read one.
-    if let Some(at) = text.find(" s, ")
-        && let Some(dot) = text[..at].rfind(" · ")
-    {
-        text.replace_range(dot + " · ".len()..at, "<secs>");
+    if let Some(secs) = footer_secs(&text) {
+        text.replace_range(secs, "<secs>");
     }
     for (marker, placeholder) in [
         (", saved as ", ", saved as <id>"),
@@ -330,6 +387,74 @@ pub fn normalize(text: &str, root: &Path) -> String {
         }
     }
     text
+}
+
+/// The end of the JSON array or object that starts at `start` in `text`
+/// (the byte after its closing bracket), its strings read as strings: a
+/// bracket in a mount point or a label is no bracket of the array. The end
+/// of `text` when it does not close.
+fn json_value_end(text: &str, start: usize) -> usize {
+    let mut depth = 0_usize;
+    let mut string = false;
+    let mut escaped = false;
+    for (i, c) in text[start..].char_indices() {
+        if string {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => string = true,
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 {
+            return start + i + c.len_utf8();
+        }
+    }
+    text.len()
+}
+
+/// Where the scan's duration lies in a table's footer, `… · 0.2 s, 4
+/// threads`: in the last line of that shape, the number between its last
+/// ` · ` and the ` s, ` after it. A row before the footer whose name holds
+/// ` s, ` or ` · ` is no footer.
+fn footer_secs(text: &str) -> Option<std::ops::Range<usize>> {
+    let mut line_end = text.len();
+    loop {
+        let line_start = text[..line_end].rfind('\n').map_or(0, |n| n + 1);
+        let line = &text[line_start..line_end];
+        let mut before = line.len();
+        while let Some(at) = line[..before].rfind(" s, ") {
+            if let Some(dot) = line[..at].rfind(" · ") {
+                let from = dot + " · ".len();
+                if decimal(&line[from..at]) {
+                    return Some(line_start + from..line_start + at);
+                }
+            }
+            before = at;
+        }
+        if line_start == 0 {
+            return None;
+        }
+        line_end = line_start - 1;
+    }
+}
+
+/// Whether `text` is a decimal number, `12` or `0.21`.
+fn decimal(text: &str) -> bool {
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, "0"));
+    !whole.is_empty()
+        && !fraction.is_empty()
+        && whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
 }
 
 /// Replaces with `placeholder` the value after each `key` in `text`, up to
@@ -417,12 +542,12 @@ const DISK_WORKERS: [&str; 6] = [
 /// killed after that, and its output given up. The error says why there is
 /// no output.
 fn output_within(mut cmd: Command, limit: Duration) -> Result<String, String> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("could not run: {e}"))?;
+    let mut child = spawn(
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .map_err(|e| format!("could not run: {e}"))?;
     // Read on threads of their own, so a full pipe cannot stop the program,
     // and left behind if it is killed: a child of its own may keep a pipe open.
     let readers = [
@@ -662,9 +787,11 @@ impl TestEnv {
     /// answers "No such file or directory". So a `detach` looks up the image
     /// its target (the mount point or `/dev` node, its last argument) belongs
     /// to. A try that fails is done once `hdiutil info` no longer lists that
-    /// image at its whole disk, or when nothing was attached there to begin
-    /// with; otherwise the next try names the image's whole disk, which stays
-    /// valid, and an image still attached after the last try fails as before.
+    /// image at its whole disk, or, when nothing was listed there to begin
+    /// with, once nothing is there after the try: no image listed at the
+    /// target, and the target no mount point and no `/dev` node. Otherwise the
+    /// next try names the image's whole disk, which stays valid, or the target
+    /// again, and an image still attached after the last try fails as before.
     ///
     /// A disk can stay busy for longer than two tries' wait: on a runner every
     /// try of a `detach -force` over four seconds has met "couldn't eject ... -
@@ -745,19 +872,21 @@ impl TestEnv {
         // For a `detach`: the image its target belongs to and that image's
         // `/dev` nodes and mount points, its whole disk first, `Some(None)`
         // when nothing is attached there, `None` when that cannot be told.
-        let detaching = match (shown.first().map(String::as_str), args.last()) {
+        let target = match (shown.first().map(String::as_str), args.last()) {
             (Some("detach"), Some(target)) => {
                 let target = Path::new(target.as_ref());
-                let target = fs::canonicalize(target).unwrap_or_else(|_| target.to_owned());
-                Some(self.images(tools).map(|images| {
-                    images
-                        .into_iter()
-                        .find(|(_, places)| places.contains(&target))
-                        .filter(|(_, places)| !places.is_empty())
-                }))
+                Some(fs::canonicalize(target).unwrap_or_else(|_| target.to_owned()))
             }
             _ => None,
         };
+        let detaching = target.as_ref().map(|target| {
+            self.images(tools).map(|images| {
+                images
+                    .into_iter()
+                    .find(|(_, places)| places.contains(target))
+                    .filter(|(_, places)| !places.is_empty())
+            })
+        });
         let waits: &[u32] = if detaching.is_some() {
             &DETACH_WAITS
         } else {
@@ -767,10 +896,7 @@ impl TestEnv {
         let mut tried: Vec<&dyn AsRef<OsStr>> = args.to_vec();
         let mut failures = Vec::new();
         for tries in 1..=waits.len() + 1 {
-            let out = self
-                .command(program)
-                .args(&tried)
-                .output()
+            let out = output(self.command(program).args(&tried))
                 .unwrap_or_else(|e| panic!("duscope-testkit: run {program}: {e}"));
             if out.status.success() {
                 return None;
@@ -784,9 +910,13 @@ impl TestEnv {
                 String::from_utf8_lossy(&out.stdout).trim_end(),
                 String::from_utf8_lossy(&out.stderr).trim_end()
             ));
-            match &detaching {
-                Some(Some(None)) => return None,
-                Some(Some(Some((image, places)))) => {
+            match (&detaching, &target) {
+                (Some(Some(None)), Some(target)) => {
+                    if self.unattached(tools, target) {
+                        return None;
+                    }
+                }
+                (Some(Some(Some((image, places)))), _) => {
                     if let Some(disk) = places.first() {
                         if self.detached(tools, image, disk) {
                             return None;
@@ -949,6 +1079,32 @@ impl TestEnv {
         state.concat()
     }
 
+    /// Whether nothing is attached at `target`, the mount point or `/dev`
+    /// node of a `detach` whose try failed, where `hdiutil info` (that of
+    /// `tools`) listed nothing before the first try: it lists no image
+    /// there now, and `target` is gone, or is a directory on the device of
+    /// the one above it, no mount point. A try finished by an earlier one
+    /// that reported an error meets that; a target spelled otherwise than
+    /// `hdiutil info` lists the image's places, or a listing read amiss,
+    /// does not, and fails as an image left attached does.
+    fn unattached(&self, tools: &Tools, target: &Path) -> bool {
+        let listed = self.images(tools).is_none_or(|images| {
+            images
+                .iter()
+                .any(|(_, places)| places.iter().any(|place| place == target))
+        });
+        if listed {
+            return false;
+        }
+        let Ok(meta) = fs::metadata(target) else {
+            return true;
+        };
+        let above = target.parent().and_then(|dir| fs::metadata(dir).ok());
+        !target.starts_with("/dev/")
+            && meta.is_dir()
+            && above.is_some_and(|a| a.dev() == meta.dev())
+    }
+
     /// Whether `hdiutil info` (that of `tools`) lists `image` attached at the
     /// whole disk `disk` no more; not when it cannot be read. Not whether it
     /// lists `image` at all: an image file can be attached twice, and an
@@ -966,7 +1122,7 @@ impl TestEnv {
     /// whole disk first; `None` when it cannot be read. An image attached
     /// twice is listed twice.
     fn images(&self, tools: &Tools) -> Option<Vec<(String, Vec<PathBuf>)>> {
-        let out = self.command(tools.hdiutil).arg("info").output().ok()?;
+        let out = output(self.command(tools.hdiutil).arg("info")).ok()?;
         if !out.status.success() {
             return None;
         }
@@ -990,20 +1146,21 @@ impl TestEnv {
         Some(images)
     }
 
-    /// A command for the duscope binary under this environment.
+    /// A command for the duscope binary under this environment: the
+    /// program [`duscope_bin`] names.
     ///
     /// # Panics
     ///
     /// When the binary has not been built (see [`duscope_bin`]).
     pub fn cmd(&self) -> Command {
-        let bin = duscope_bin();
+        let bin = built_bin();
         assert!(
             bin.is_file(),
             "duscope-testkit: no duscope binary at {}: cargo builds it only when the run \
              includes the duscope package's tests, so run this test with --workspace",
             bin.display()
         );
-        self.command(bin)
+        self.command(guard::bin(bin))
     }
 
     /// The reference fixture tree, built first if it is missing or stale.
@@ -1173,8 +1330,69 @@ impl Fixtures {
 
 #[cfg(test)]
 mod tests {
-    use super::{bin_beside, ci_says, skip_fs_when, skip_when};
+    use super::{bin_beside, ci_says, normalize, skip_fs_when, skip_when};
     use std::path::Path;
+
+    /// The footer's duration is masked in the footer, the last line of its
+    /// shape, wherever an earlier row holds ` s, ` or ` · `.
+    #[test]
+    fn p5_test_07_the_footer_duration_is_masked_in_the_footer_alone() {
+        let root = Path::new("/r");
+        let table = "SIZE  NAME\n\
+                     1 KiB  Ann s, notes\n\
+                     2 KiB  a · 3 s, b\n\
+                     3 KiB  x · 1.5 s, y z\n\
+                     220.6 MiB allocated · 43,137 files · 8,129 dirs · 0.21 s, 4 threads\n";
+        let masked = normalize(table, root);
+        assert_eq!(
+            masked,
+            "SIZE  NAME\n\
+             1 KiB  Ann s, notes\n\
+             2 KiB  a · 3 s, b\n\
+             3 KiB  x · 1.5 s, y z\n\
+             220.6 MiB allocated · 43,137 files · 8,129 dirs · <secs> s, 4 threads\n"
+        );
+        // Saved, and with no newline at the end.
+        assert_eq!(
+            normalize(
+                "1 B apparent · 1 files · 1 dirs · 12.0 s, 2 threads, saved as 3f9a",
+                root
+            ),
+            "1 B apparent · 1 files · 1 dirs · <secs> s, 2 threads, saved as <id>"
+        );
+        for text in [
+            "",
+            "\n",
+            "no footer · here",
+            "· 1 s, ",
+            "a ·  s, b",
+            "a · 1. s, b",
+        ] {
+            assert_eq!(normalize(text, root), text);
+        }
+    }
+
+    /// A bracket or a quote in a string of a `volumes` item, a mount point or
+    /// a label, neither ends the array early nor keeps it open.
+    #[test]
+    fn p5_test_07_volumes_are_masked_whole_whatever_their_strings_hold() {
+        let root = Path::new("/r");
+        let json = r#"{"volumes":[{"mount_point":"/Volumes/a]}","label":"b\"[{","free":1},{"mount_point":"/c\\","label":"}"}],"after":["kept]"]}"#;
+        assert_eq!(
+            normalize(json, root),
+            r#"{"volumes":["<volumes>"],"after":["kept]"]}"#
+        );
+        let two = r#"{"a":{"volumes":[]},"b":{"volumes":[{"label":"x"}]}}"#;
+        assert_eq!(
+            normalize(two, root),
+            r#"{"a":{"volumes":["<volumes>"]},"b":{"volumes":["<volumes>"]}}"#
+        );
+        // An array that does not close is masked to the end.
+        assert_eq!(
+            normalize(r#"{"volumes":[{"label":"]"#, root),
+            r#"{"volumes":["<volumes>"]"#
+        );
+    }
 
     #[test]
     fn p0_test_04_the_binary_is_found_from_either_cargo_layout() {
@@ -1347,9 +1565,6 @@ mod tests {
 
     impl Fakes {
         fn new(env: &super::TestEnv, listed: u32, earlier: bool) -> Fakes {
-            use std::fs::{self, Permissions};
-            use std::os::unix::fs::PermissionsExt;
-
             let dir = env.tmp_dir();
             // Not made, so that `lsof` has nothing to look through.
             let mount = dir.join("mnt");
@@ -1417,8 +1632,7 @@ mod tests {
             .join("\n");
             let programs = [dir.join("hdiutil"), dir.join("diskutil")];
             for (program, script) in programs.iter().zip([hdiutil, diskutil]) {
-                fs::write(program, script).unwrap();
-                fs::set_permissions(program, Permissions::from_mode(0o755)).unwrap();
+                super::write_program(program, script.as_bytes()).unwrap();
             }
             let [hdiutil, diskutil] = programs.map(|p| p.to_str().unwrap().to_owned());
             Fakes {
@@ -1517,6 +1731,96 @@ mod tests {
             assert!(message.contains(each), "{each:?} not in: {message}");
         }
         assert_eq!(fakes.ejects().len(), 5, "four ejects and the report's");
+    }
+
+    /// A fake `hdiutil` whose every `detach` fails as one after a detach
+    /// that finished does, "No such file or directory", counting its tries
+    /// in `tries`, and whose `info` lists one image, mounted at `mounted`:
+    /// the `detach` of `target` by it, none waiting, and the tries it made.
+    fn detach_unlisted(target: &Path, mounted: &Path) -> (Result<Option<String>, String>, u32) {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let env = super::TestEnv::new();
+        let dir = env.tmp_dir();
+        let tries = dir.join("tries");
+        let hdiutil = dir.join("hdiutil");
+        super::write_program(
+            &hdiutil,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" != info ]; then\n\
+                 \x20 echo x >> '{}'\n\
+                 \x20 echo \"hdiutil: detach failed - No such file or directory\" >&2\n\
+                 \x20 exit 1\n\
+                 fi\n\
+                 echo 'image-path      : /nowhere/image.dmg'\n\
+                 printf '/dev/disk909\\tGUID_partition_scheme\\t\\n'\n\
+                 printf '/dev/disk909s1\\t41504653-0000-11AA-AA11-00306543ECAC\\t%s\\n' '{}'\n",
+                tries.display(),
+                mounted.display()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let hdiutil = hdiutil.to_str().unwrap();
+        let tools = super::Tools {
+            tries: hdiutil,
+            hdiutil,
+            diskutil: "false",
+            second: std::time::Duration::ZERO,
+        };
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            env.run_hdiutil(&tools, &[&"detach", &"-force", &target])
+        }))
+        .map_err(|panic| *panic.downcast::<String>().unwrap());
+        let made = std::fs::read_to_string(&tries)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        (outcome, u32::try_from(made).unwrap())
+    }
+
+    /// A `detach` of a directory that `hdiutil info` lists no image at, and
+    /// that is no mount point, is done at its first failed try: an earlier
+    /// try detached it while reporting an error.
+    #[test]
+    fn p5_test_07_a_detach_of_what_is_no_mount_point_is_done() {
+        let env = super::TestEnv::new();
+        let plain = std::fs::canonicalize(env.tmp_dir()).unwrap();
+        assert_eq!(
+            detach_unlisted(&plain, Path::new("/nowhere/mnt")),
+            (Ok(None), 1)
+        );
+        assert_eq!(
+            detach_unlisted(&plain.join("gone"), Path::new("/nowhere/mnt")),
+            (Ok(None), 1)
+        );
+    }
+
+    /// A `detach` whose failed try leaves its target a mount point, which
+    /// `hdiutil info` lists under another spelling or not at all, is not
+    /// done: every try runs, and the detach fails with their output.
+    #[test]
+    fn p5_test_07_a_detach_that_leaves_a_mount_point_is_not_done() {
+        use std::os::unix::fs::MetadataExt;
+
+        // `/dev` is a mount point on macOS and Linux alike; the fake acts
+        // on nothing.
+        let mount = Path::new("/dev");
+        assert_ne!(
+            std::fs::metadata(mount).unwrap().dev(),
+            std::fs::metadata("/").unwrap().dev()
+        );
+        let (outcome, tries) = detach_unlisted(mount, Path::new("/nowhere/mnt"));
+        let message = outcome.expect_err("a detach that left a mount point passed");
+        assert_eq!(tries, 6);
+        assert!(message.contains(" failed 6 times:\n"), "{message}");
+        assert!(message.contains("No such file or directory"), "{message}");
+        // So is a `/dev` node `hdiutil info` lists no image at.
+        let node = Path::new("/dev/null");
+        let (outcome, tries) = detach_unlisted(node, Path::new("/nowhere/mnt"));
+        assert!(outcome.is_err());
+        assert_eq!(tries, 6);
     }
 
     /// An image left attached in a test's directory, as a failed `hdiutil

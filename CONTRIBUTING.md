@@ -121,6 +121,22 @@ from one of the templates.
   filesystems and need root on Linux; CI's `platform` job runs them under `sudo`.
 - Tests never touch the network, your home directory or your index directory: the
   `duscope-testkit` crate gives every test its own environment.
+- A build without debug assertions (`cargo test --release`, the platform tests) ignores the
+  test variables, `DUSCOPE_TEST_TRASH` among them, so on macOS the tests run duscope there
+  through a guard (`crates/duscope-testkit/src/guard.rs`). It refuses, with exit status 86 and a
+  line on stderr, each command that could move an item of the startup volume to your own Trash:
+  one told to (`--yes`, `--allow-delete`), a `clean` at a terminal, and the interactive viewer
+  however it is opened (`view`, `-i`, `--interactive`). It reads the arguments as clap does, by
+  the options the binary itself prints (`duscope completions fish` and each verb's `--help`),
+  and refuses such a command unless every path it may act on lies elsewhere: the paths it names,
+  the working directory for a viewer that names none, and each root of the server. An option
+  those leave out (a hidden one) makes such a command refused too, and before the verb, where
+  clap may take the next word as its value, any command with a word that may open such a way. A
+  test of such a command runs in a debug build, or on a disk image it attaches
+  (`DUSCOPE_TEST_PLATFORM=1`).
+- Cargo's target directory may lie anywhere (`CARGO_TARGET_DIR`): the fixture tree is built in
+  it, and the tests find the binary beside themselves. The nightly coverage job runs the tests
+  with it outside the checkout.
 
 ## Fuzzing
 
