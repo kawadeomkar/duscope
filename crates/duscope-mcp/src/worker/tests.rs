@@ -2198,11 +2198,130 @@ fn p5_sec_05_a_request_the_worker_takes_at_once_is_never_busy() {
     assert!(client.close().is_empty());
 }
 
+/// An output that notes, as each answer is written, what the running
+/// call's params still hold: the members of each, its id beside them.
+struct Observing {
+    shared: Arc<Shared>,
+    seen: Arc<Mutex<Vec<(Id, usize)>>>,
+}
+
+impl Write for Observing {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let running = self.shared.state().running.clone();
+        if let Some(call) = running {
+            let members = call.read_params().map_or(0, |params| params.len());
+            self.seen.lock().unwrap().push((call.id.clone(), members));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// P5-MCP-04: a finished call's params are freed before its answer is
+/// written, so that a client which sends its next request once it reads
+/// the answer never has the server hold both: for a call that ran, and for
+/// one refused before it ran. (A call answered at its deadline is answered
+/// first, and its params freed once its verb returns.)
+#[test]
+fn p5_mcp_04_a_call_s_params_are_freed_before_its_answer_is_written() {
+    let env = TestEnv::new();
+    let runner = TestRunner::new();
+    let worker = Worker::start(
+        Arc::new(fake_tools(&env, &runner)),
+        ServerConfig::new(PLACEHOLDER_INSTRUCTIONS),
+        quick(),
+    )
+    .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let outbox = Outbox::new(Observing {
+        shared: Arc::clone(&worker.shared),
+        seen: Arc::clone(&seen),
+    });
+    worker.call(
+        tool_request(1, "test_echo", "first"),
+        Revision::PerRequest,
+        Responder::new(id(1), outbox.clone()),
+    );
+    worker.call(
+        tool_request(2, "test_no_such_tool", "second"),
+        Revision::PerRequest,
+        Responder::new(id(2), outbox),
+    );
+    let start = Instant::now();
+    while [1, 2].iter().any(|&n| {
+        !seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, _)| *id == super::tests::id(n))
+    }) {
+        assert!(start.elapsed() < PATIENCE, "{:?}", seen.lock().unwrap());
+        thread::sleep(Duration::from_millis(5));
+    }
+    for (id, members) in seen.lock().unwrap().iter() {
+        assert_eq!(
+            *members, 0,
+            "request {id}'s params, as its answer was written"
+        );
+    }
+}
+
+/// The values and the objects `value` holds, for the shapes test.
+fn values_and_objects(value: &Value) -> (usize, usize) {
+    let inner: Vec<_> = match value {
+        Value::Array(items) => items.iter().map(values_and_objects).collect(),
+        Value::Object(members) => members.values().map(values_and_objects).collect(),
+        _ => Vec::new(),
+    };
+    inner.iter().fold(
+        (1, usize::from(value.is_object())),
+        |(values, objects), (more, more_objects)| (values + more, objects + more_objects),
+    )
+}
+
+/// `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x",
+/// "arguments":{"a":[<units>]}}}`, as many units as the limits take.
+fn filled_line(unit: &str) -> String {
+    let line = |units: usize| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"x","arguments":{{"a":[{}]}}}}}}"#,
+            vec![unit; units].join(",")
+        )
+    };
+    let (values, objects) = values_and_objects(&serde_json::from_str(unit).unwrap());
+    let (outer_values, outer_objects) =
+        values_and_objects(&serde_json::from_str(&line(0)).unwrap());
+    let units = [
+        (jsonrpc::MAX_MESSAGE_VALUES - outer_values) / values,
+        (jsonrpc::MAX_MESSAGE_OBJECTS - outer_objects)
+            .checked_div(objects)
+            .unwrap_or(usize::MAX),
+        (crate::transport::MAX_MESSAGE_BYTES - line(0).len()) / (unit.len() + 1),
+    ]
+    .into_iter()
+    .min()
+    .unwrap();
+    line(units)
+}
+
+/// What `line`'s params hold by the queue's measure.
+fn held_by_line(line: &str) -> usize {
+    assert!(line.len() <= crate::transport::MAX_MESSAGE_BYTES);
+    match jsonrpc::parse(line.as_bytes()) {
+        Ok(jsonrpc::Incoming::Request(request)) => held_by_fields(request.params.as_ref().unwrap()),
+        other => panic!("{} bytes refused: {other:?}", line.len()),
+    }
+}
+
 /// P5-MCP-04: no shape of message holds more than 44 MiB by the queue's
 /// measure: the most is an array of objects of one member each, a short
-/// string (`{"":"a"}`), as long as a message's limits take, about 43.5 MiB.
-/// Neither objects of one member nested in one another, which held nearly
-/// twice as much before objects had a limit of their own, nor those
+/// string (`{"":"a"}`), as long as a message's limits take, about 43.5 MiB,
+/// and 43.94 MiB with one of its strings taking the rest of the line's
+/// 1 MiB. Neither objects of one member nested in one another, which held
+/// nearly twice as much before objects had a limit of their own, nor those
 /// nested in arrays of one value, nor wide objects, long keys, strings,
 /// zeros or nested arrays hold more. Each shape fills a line, an array of
 /// one unit repeated, until the next unit would pass the values, the
@@ -2210,48 +2329,7 @@ fn p5_sec_05_a_request_the_worker_takes_at_once_is_never_busy() {
 #[test]
 fn p5_mcp_04_no_shape_of_message_holds_more_than_44_mib() {
     const MOST: usize = 44 << 20;
-    /// The values and the objects `value` holds.
-    fn count(value: &Value) -> (usize, usize) {
-        let inner: Vec<_> = match value {
-            Value::Array(items) => items.iter().map(count).collect(),
-            Value::Object(members) => members.values().map(count).collect(),
-            _ => Vec::new(),
-        };
-        inner.iter().fold(
-            (1, usize::from(value.is_object())),
-            |(values, objects), (more, more_objects)| (values + more, objects + more_objects),
-        )
-    }
-    /// `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x",
-    /// "arguments":{"a":[<units>]}}}`, as many units as the limits take,
-    /// and what its params hold by the queue's measure.
-    fn held(unit: &str) -> usize {
-        let line = |units: usize| {
-            format!(
-                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"x","arguments":{{"a":[{}]}}}}}}"#,
-                vec![unit; units].join(",")
-            )
-        };
-        let (values, objects) = count(&serde_json::from_str(unit).unwrap());
-        let (outer_values, outer_objects) = count(&serde_json::from_str(&line(0)).unwrap());
-        let units = [
-            (jsonrpc::MAX_MESSAGE_VALUES - outer_values) / values,
-            (jsonrpc::MAX_MESSAGE_OBJECTS - outer_objects)
-                .checked_div(objects)
-                .unwrap_or(usize::MAX),
-            (crate::transport::MAX_MESSAGE_BYTES - line(0).len()) / (unit.len() + 1),
-        ]
-        .into_iter()
-        .min()
-        .unwrap();
-        let line = line(units);
-        match jsonrpc::parse(line.as_bytes()) {
-            Ok(jsonrpc::Incoming::Request(request)) => {
-                held_by_fields(request.params.as_ref().unwrap())
-            }
-            other => panic!("{unit}: {units} units refused: {other:?}"),
-        }
-    }
+    let held = |unit: &str| held_by_line(&filled_line(unit));
     let nested = |open: &str, close: &str, depth: usize| {
         format!("{}0{}", open.repeat(depth), close.repeat(depth))
     };
@@ -2295,7 +2373,17 @@ fn p5_mcp_04_no_shape_of_message_holds_more_than_44_mib() {
             held(&nested(r#"{"":"#, "}", depth)),
         ));
     }
-    eprintln!("{{\"\":\"a\"}}: {costliest} bytes");
+    // The costliest, with its first string taking the rest of the line.
+    let line = filled_line(r#"{"":"a"}"#);
+    let spare = crate::transport::MAX_MESSAGE_BYTES - line.len();
+    let padded = line.replacen(
+        r#"{"":"a"}"#,
+        &format!(r#"{{"":"a{}"}}"#, "a".repeat(spare)),
+        1,
+    );
+    assert_eq!(padded.len(), crate::transport::MAX_MESSAGE_BYTES);
+    let padded = held_by_line(&padded);
+    eprintln!("{{\"\":\"a\"}}: {costliest} bytes; padded to 1 MiB: {padded} bytes");
     for (shape, held) in &shapes {
         eprintln!("{shape}: {held} bytes");
         assert!(
@@ -2305,7 +2393,8 @@ fn p5_mcp_04_no_shape_of_message_holds_more_than_44_mib() {
     }
     // Within 44 MiB, and close to it: the figure SECURITY.md and the
     // limit's documentation state.
-    assert!((43 << 20..MOST).contains(&costliest), "{costliest} bytes");
+    assert!(costliest < padded, "{costliest} bytes, padded {padded}");
+    assert!((43 << 20..MOST).contains(&padded), "{padded} bytes");
 }
 
 /// A tool whose argument checks wait for a latch, as binding a path to the

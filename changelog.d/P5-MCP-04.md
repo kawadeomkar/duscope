@@ -7,7 +7,7 @@
 
 ### Fixed
 
-- A client sending one large MCP message after another, each a flat array of half a million numbers, left the server holding about 1 GB on macOS, which its allocator kept once the messages were freed; 64 messages at the limits now peak at about 73 MiB on arm64 macOS.
+- A client sending one large MCP message after another, each a flat array of half a million numbers, left the server holding about 1 GB on macOS, which its allocator kept once the messages were freed; a message is now freed before the answer to its finished call is written, and 64 at the limits peak at about 59 MiB on arm64 macOS.
 - A tool call whose verb returned before its deadline was answered `deadline_exceeded` when the server, at the deadline, was still busy sending the call's progress to a client slow to read it; it is answered with its result.
 - A scan saved by a tool call cancelled, or past its deadline, after the saved scan had taken its name was reported as not saved, or the call went unanswered, though the scan was there.
 - Shortening a tool's result to fit `--max-chars` could panic on a string holding non-ASCII text under a key ending in `_raw` or named `$bytes`; such a string is cut at a character boundary unless it is base64.

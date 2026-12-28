@@ -123,9 +123,12 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
+use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
+use std::sync::{
+    Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, TryLockError, Weak,
+};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -487,7 +490,10 @@ impl Job {
 /// shares with the worker.
 struct Call {
     id: Id,
-    params: Option<Map<String, Value>>,
+    /// The request's params, read while the call runs and freed once its
+    /// verb returns ([`Call::free_params`]): before a finished call's answer
+    /// is written, after the answer of one answered at its deadline.
+    params: Option<RwLock<Map<String, Value>>>,
     /// Roughly what `params` holds in memory ([`held_bytes`]) and the two
     /// copies of the id, this one and the one in the responder.
     bytes: usize,
@@ -546,13 +552,45 @@ impl Call {
         self.verb.load(Ordering::Acquire) == BEGUN
     }
 
-    /// The tool the request names.
-    fn tool(&self) -> &str {
+    /// The tool the request names, for the panic hook: "the tool" while
+    /// the params are being freed, which it does not wait for.
+    fn tool(&self) -> String {
+        let named = |params: &Map<String, Value>| {
+            params
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        let name = self
+            .params
+            .as_ref()
+            .and_then(|params| match params.try_read() {
+                Ok(params) => named(&params),
+                Err(TryLockError::Poisoned(params)) => named(&params.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
+            });
+        name.unwrap_or_else(|| "the tool".to_owned())
+    }
+
+    /// The request's params, to read while the call runs.
+    fn read_params(&self) -> Option<RwLockReadGuard<'_, Map<String, Value>>> {
         self.params
             .as_ref()
-            .and_then(|params| params.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or("the tool")
+            .map(|params| params.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Frees the request's params once its verb has returned, before the
+    /// answer of a call that finished is written: a client that sends its
+    /// next request once it reads that answer would otherwise have it read
+    /// while these are still being freed, and the server hold both at once.
+    /// A call answered `deadline_exceeded` is answered first, by `watch`,
+    /// while its verb still reads them; they are freed once it returns.
+    fn free_params(&self) {
+        if let Some(params) = &self.params {
+            // Taken under the lock, freed past it.
+            let held = mem::take(&mut *params.write().unwrap_or_else(PoisonError::into_inner));
+            drop(held);
+        }
     }
 
     /// For the panic hook: the response, if the call still owes one, taken
@@ -903,7 +941,7 @@ impl Worker {
         }
         let call = Arc::new(Call {
             id: request.id,
-            params: request.params,
+            params: request.params.map(RwLock::new),
             bytes,
             revision,
             responder: Mutex::new(Some(responder)),
@@ -1089,19 +1127,38 @@ fn work(shared: &Shared, setup: &Setup) {
 
 impl Setup {
     /// Runs `call`'s verb on a thread of its own, watches it, and answers
-    /// the call, unless it was cancelled.
+    /// the call, unless it was cancelled. Its params are freed once the
+    /// verb returns: before a finished call's answer, and after the answer
+    /// of a call answered at its deadline, which `watch` writes.
     fn run(&self, call: &Call) {
         if !call.is_open() {
             debug!("request {} was cancelled before it ran", call.id);
             return;
         }
+        let params = call.read_params();
+        let result = self.result(call, params.as_deref());
+        drop(params);
+        call.free_params();
+        if let Some(result) = result {
+            self.answer(call, result);
+        }
+    }
+
+    /// Runs `call`'s verb, `params` its request's params, and watches it:
+    /// the result to answer the call with; `None` once it is answered, or
+    /// owes no answer.
+    fn result(
+        &self,
+        call: &Call,
+        params: Option<&Map<String, Value>>,
+    ) -> Option<Result<CallResult, RpcError>> {
         let context = Context {
             roots: &self.tools.roots,
             index_dir: &self.tools.index_dir,
         };
-        let prepared = match self.tools.registry.prepare(call.params.as_ref(), &context) {
+        let prepared = match self.tools.registry.prepare(params, &context) {
             Ok(prepared) => prepared,
-            Err(error) => return self.answer(call, Err(error)),
+            Err(error) => return Some(Err(error)),
         };
         let deadline = self
             .timing
@@ -1138,14 +1195,14 @@ impl Setup {
                 Ok(verb) => verb,
                 Err(e) => {
                     let error = RpcError::internal(format!("cannot start the call's thread: {e}"));
-                    return self.answer(call, Err(error));
+                    return Some(Err(error));
                 }
             };
-            self.watch(call, prepared, deadline, due, started, &verb_done);
+            self.watch(call, params, prepared, deadline, due, started, &verb_done);
             let outcome = verb.join();
             if !call.is_open() {
                 debug!("request {} ended: its answer was sent or not owed", call.id);
-                return;
+                return None;
             }
             // A call past its point of no return is answered with what its
             // verb did, however long it took, and so is one whose verb
@@ -1165,16 +1222,18 @@ impl Setup {
                     ))),
                 }
             };
-            self.answer(call, result);
-        });
+            Some(result)
+        })
     }
 
     /// Waits for the call's verb to return, sending the call's progress
     /// meanwhile, and answers the call `deadline_exceeded` at `due` unless
     /// its verb is past its point of no return by then.
+    #[allow(clippy::too_many_arguments)]
     fn watch(
         &self,
         call: &Call,
+        params: Option<&Map<String, Value>>,
         prepared: &Prepared<'_>,
         deadline: Duration,
         mut due: Option<Instant>,
@@ -1182,7 +1241,7 @@ impl Setup {
         verb_done: &mpsc::Receiver<()>,
     ) {
         let every = self.timing.progress_every.max(MIN_PROGRESS_EVERY);
-        let mut reporter = progress::token(call.params.as_ref())
+        let mut reporter = progress::token(params)
             .map(|token| Reporter::new(token, Arc::clone(&call.signals.entries)));
         let mut tick = started + every;
         loop {
