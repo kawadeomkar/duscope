@@ -15,13 +15,14 @@
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use crate::CoreError;
 use crate::envelope::{ByTypeEntry, Example, name_fields, path_fields};
-use crate::index::reader::{Nesting, Placed, dir_ids, name_fits};
+use crate::index::reader::range::{Ids, each_file, sum};
+use crate::index::reader::{Placed, dir_ids, name_fits};
 use crate::index::writer::LATER_LINK;
 use crate::rules::{Class, Classes, ext};
 
@@ -450,17 +451,11 @@ fn from_index(view: &(impl TreeView + ?Sized), q: &ByTypeQuery<'_>) -> Option<Ve
                 add(Class::Binaries, files, allocated, apparent, 1);
             }
         }
-        let mut stmt = db.prepare(&format!(
-            "SELECT ext, ext = '' AND mode & {EXECUTE} != 0, {counts} \
-             FROM files WHERE id BETWEEN ?1 AND ?2 GROUP BY 1, 2"
-        ))?;
         for &(first, last, class) in &ranges {
-            let mut rows = stmt.query([first, last])?;
-            while let Some(row) = rows.next()? {
-                let suffix: String = row.get(0)?;
-                let from = class_of(&suffix, row.get::<_, Option<bool>>(1)?.unwrap_or(false));
-                let (files, allocated, apparent): (i64, i64, i64) =
-                    (row.get(2)?, row.get(3)?, row.get(4)?);
+            for (suffix, executable, [files, allocated, apparent]) in
+                range_counts(saved, first, last)?
+            {
+                let from = class_of(&suffix, executable);
                 if above.is_none() {
                     add(from, files, allocated, apparent, -1);
                 }
@@ -486,12 +481,61 @@ fn from_index(view: &(impl TreeView + ?Sized), q: &ByTypeQuery<'_>) -> Option<Ve
     })
 }
 
+/// The files of the rule range `first..=last` of a whole scan's ids, as
+/// (extension, whether one without an extension has an execute bit, and
+/// its files, allocated and apparent bytes), each counted as `type_stats`
+/// counts it: a later link not at all, a clone's bytes on disk at the
+/// member charged with them. A sum past 2^63 - 1 fails, as an SQL sum
+/// does. One pass over the range's rows in both tables, every id held
+/// ([`each_file`]): a read that a damaged page ends early fails, and never
+/// counts part of the range.
+fn range_counts(
+    saved: &crate::index::Index,
+    first: u32,
+    last: u32,
+) -> rusqlite::Result<Vec<(String, bool, [i64; 3])>> {
+    // By execute bit, then extension.
+    let mut groups: [BTreeMap<String, [i64; 3]>; 2] = [BTreeMap::new(), BTreeMap::new()];
+    let files = format!(
+        "SELECT id, parent_id, ext, ext = '' AND mode & {EXECUTE} != 0, \
+         flags & {LATER_LINK} = 0, charged, allocated, apparent FROM files \
+         WHERE id BETWEEN ?1 AND ?2 ORDER BY id"
+    );
+    each_file(saved, first, last, &files, [first, last], |row| {
+        let executable = row.get::<_, Option<bool>>(3)?.unwrap_or(false);
+        let suffix = row.get_ref(2)?.as_str()?;
+        let group = &mut groups[usize::from(executable)];
+        let sums = match group.get_mut(suffix) {
+            Some(sums) => sums,
+            None => group.entry(suffix.to_owned()).or_default(),
+        };
+        if row.get(4)? {
+            let allocated = if row.get(5)? { row.get(6)? } else { 0 };
+            for (total, n) in sums.iter_mut().zip([1, allocated, row.get(7)?]) {
+                *total = sum(*total, n)?;
+            }
+        }
+        Ok(())
+    })?;
+    let [plain, executable] = groups;
+    Ok(plain
+        .into_iter()
+        .map(|(suffix, sums)| (suffix, false, sums))
+        .chain(
+            executable
+                .into_iter()
+                .map(|(suffix, sums)| (suffix, true, sums)),
+        )
+        .collect())
+}
+
 /// The tallies of the subtree at id `base` of a saved scan, `last` ids
 /// long, from one pass over its files in id order: each one's class that
 /// of the rule range (in the subtree's ids) holding it, else `class_of` its
 /// extension and execute bit, counted as the walk counts it (a later link
 /// not at all, allocated bytes only where charged) and ranked among its
-/// class's largest as the walk ranks it.
+/// class's largest as the walk ranks it. The pass holds every id of the
+/// subtree ([`each_file`]): a read that a damaged page ends early fails.
 fn subtree_tallies(
     saved: &crate::index::Index,
     base: u32,
@@ -506,31 +550,32 @@ fn subtree_tallies(
     // are NULL: only a scan with modes selects them.
     let modes = saved.full_attrs();
     let mode = if modes { ", mode" } else { "" };
-    let mut stmt = saved.db().prepare(&format!(
-        "SELECT id, ext, flags & {LATER_LINK}, charged, allocated, apparent{mode} FROM files \
-         WHERE id BETWEEN ?1 AND ?2 ORDER BY id"
-    ))?;
-    let mut rows = stmt.query([base, base.saturating_add(last)])?;
-    while let Some(row) = rows.next()? {
-        if row.get::<_, i64>(2)? != 0 {
-            continue;
+    let files = format!(
+        "SELECT id, parent_id, ext, flags & {LATER_LINK}, charged, allocated, apparent{mode} \
+         FROM files WHERE id BETWEEN ?1 AND ?2 ORDER BY id"
+    );
+    let end = base.saturating_add(last);
+    each_file(saved, base, end, &files, [base, end], |row| {
+        if row.get::<_, i64>(3)? != 0 {
+            return Ok(());
         }
         let id = row.get::<_, u32>(0)?.saturating_sub(base);
         let class = match rule_class(ranges, id) {
             Some(class) => class,
-            None => class_of(row.get_ref(1)?.as_str()?, modes && executable(row.get(6)?)),
+            None => class_of(row.get_ref(2)?.as_str()?, modes && executable(row.get(7)?)),
         };
-        let allocated = if row.get::<_, bool>(3)? {
-            unsigned(row.get(4)?)
+        let allocated = if row.get::<_, bool>(4)? {
+            unsigned(row.get(5)?)
         } else {
             0
         };
         let tally = &mut tallies[index(class)];
         tally.files += 1;
         tally.allocated = tally.allocated.saturating_add(allocated);
-        tally.apparent = tally.apparent.saturating_add(unsigned(row.get(5)?));
+        tally.apparent = tally.apparent.saturating_add(unsigned(row.get(6)?));
         keep_largest(&mut kept[index(class)], q.examples, allocated, id);
-    }
+        Ok(())
+    })?;
     for (tally, kept) in tallies.iter_mut().zip(kept) {
         tally.largest = largest_first(kept);
     }
@@ -649,8 +694,9 @@ fn largest_by_class(
 /// directory rule matches, as (first id, last id, class) in the view's ids,
 /// in id order, read from the view's range of `dirs` in pre-order as
 /// [`classify`] reads the tree, each row held to where the rows before it
-/// place it ([`Nesting`]); a rule matching a directory above the root
-/// covers everything.
+/// place it and every directory's id held where the one before puts it
+/// ([`Ids::dirs_only`]), so that a read a damaged page ends early fails; a
+/// rule matching a directory above the root covers everything.
 fn rule_ranges(
     view: &(impl TreeView + ?Sized),
     classes: &Classes,
@@ -677,17 +723,24 @@ fn rule_ranges(
     let mut inside: Option<u32> = None;
     // Each row held to its parent: one that a directory's `last_id` takes
     // in but that is not under it would make its files the directory's.
-    let mut nesting = Nesting::dirs_only(base);
+    // The view of a file has no directory to hold.
+    let mut ids = if view.node(0).is_dir() {
+        Some(Ids::dirs_only(saved, base, base.saturating_add(view_last))?)
+    } else {
+        None
+    };
     while let Some(row) = rows.next()? {
         let row_id = row.get::<_, u32>(0)?;
         let row_last = row.get::<_, u32>(1)?;
         let (parent, files_end) = (row.get(3)?, row.get(4)?);
         dir_ids(row_id, parent, files_end, row_last, saved.len())?;
-        nesting.hold(&Placed {
-            id: row_id,
-            parent,
-            dir: Some((files_end, row_last)),
-        })?;
+        if let Some(ids) = ids.as_mut() {
+            ids.hold(&Placed {
+                id: row_id,
+                parent,
+                dir: Some((files_end, row_last)),
+            })?;
+        }
         let id = row_id.saturating_sub(base);
         let last = row_last.saturating_sub(base);
         while open.last().is_some_and(|&l| id > l) {
@@ -718,6 +771,9 @@ fn rule_ranges(
             ranges.push((id, last, class));
             inside = Some(last);
         }
+    }
+    if let Some(ids) = ids {
+        ids.done()?;
     }
     Ok(ranges)
 }

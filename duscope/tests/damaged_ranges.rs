@@ -1,0 +1,453 @@
+//! P5-CORE-31: a verb that reads a saved scan's rows by a range of ids
+//! fails `index_corrupt` (exit 5) where a damaged page or key ends the read
+//! early, before it answers from the rows before it: `by-type` of a
+//! directory (and the MCP server's `duscope_by_type`), `top --files` with a
+//! kind, `export` of a directory's hard links, and `clean`'s plan. The
+//! damage is done to a real save, at a leaf of the table the test finds in
+//! it. The same scan, whole, answers: a directory of many files, one of a
+//! single file, an empty one, one file, and a scan of a single file.
+
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+
+use duscope_testkit::TestEnv;
+use rusqlite::{Connection, OpenFlags};
+use serde_json::{Value, json};
+
+/// A saved scan of a tree on disk: `big/`, 600 files with long names,
+/// whose rows take many pages of `files`; `linked/a/`, 700 files, and
+/// `linked/b/`, a second link of each, whose rows take many pages of
+/// `shared_members`; `one/`, a directory of one file; and the empty
+/// `empty/`. The tree's root, the scan's id and its file.
+fn saved(env: &TestEnv) -> (PathBuf, String, PathBuf) {
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+    for dir in ["big", "linked/a", "linked/b", "one", "empty"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for f in 0..600 {
+        let name = format!("a-file-with-a-long-name-{f:04}.txt");
+        fs::write(root.join("big").join(name), vec![b'x'; f % 7 + 1]).unwrap();
+    }
+    for f in 0..700 {
+        let name = format!("f{f:04}.bin");
+        fs::write(root.join("linked/a").join(&name), b"x").unwrap();
+        fs::hard_link(
+            root.join("linked/a").join(&name),
+            root.join("linked/b").join(&name),
+        )
+        .unwrap();
+    }
+    fs::write(root.join("one/x.rs"), b"fn main() {}").unwrap();
+    let id = save(env, &root);
+    let file = env.index_dir().join("scans").join(format!("{id}.db"));
+    assert!(file.is_file(), "{}", file.display());
+    (root, id, file)
+}
+
+/// Saves a scan of `path`; its id.
+fn save(env: &TestEnv, path: &Path) -> String {
+    let out = env
+        .cmd()
+        .args(["scan", path.to_str().unwrap(), "--save", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let scan: Value = serde_json::from_slice(&out.stdout).unwrap();
+    scan["scan"]["id"].as_str().unwrap().to_owned()
+}
+
+/// The id and `last_id` of the directory of the saved scan `file` at
+/// `rel`, a path of names below its root.
+fn ids_of(file: &Path, rel: &str) -> (u32, u32) {
+    let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let mut at: (u32, u32) = db
+        .query_row("SELECT id, last_id FROM dirs WHERE id = 0", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    for name in rel.split('/') {
+        at = db
+            .query_row(
+                "SELECT id, last_id FROM dirs WHERE parent_id = ?1 AND name = ?2",
+                rusqlite::params![at.0, name.as_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+    }
+    at
+}
+
+/// A varint of the file format at the start of `at`: its value and its
+/// length.
+fn varint(at: &[u8]) -> (i64, usize) {
+    let mut value: u64 = 0;
+    for (i, &byte) in at.iter().take(8).enumerate() {
+        value = (value << 7) | u64::from(byte & 0x7f);
+        if byte & 0x80 == 0 {
+            return (value.cast_signed(), i + 1);
+        }
+    }
+    ((value << 8 | u64::from(at[8])).cast_signed(), 9)
+}
+
+/// The leaves of the rowid table `table` in the saved scan `file`, in key
+/// order, each with the key of its first row, and the file's page size:
+/// read from the table's root page down as `SQLite`'s file format lays the
+/// pages out (an interior page: its type 0x05, its cells' count at 3, its
+/// rightmost child at 8, its cells' offsets from 12, each cell a child's
+/// page number first; a leaf: its type 0x0d, its cells' offsets from 8,
+/// each cell its payload's size and then its key, two varints).
+fn leaves(file: &Path, table: &str) -> (Vec<(usize, i64)>, usize) {
+    let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let size: i64 = db
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .unwrap();
+    let root: i64 = db
+        .query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+            [table],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(db);
+    let bytes = fs::read(file).unwrap();
+    let size = usize::try_from(size).unwrap();
+    let number = |at: &[u8]| usize::try_from(u32::from_be_bytes(at[..4].try_into().unwrap()));
+    let offset = |head: &[u8], at: usize| usize::from(u16::from_be_bytes([head[at], head[at + 1]]));
+    let mut found = Vec::new();
+    let mut todo = vec![usize::try_from(root).unwrap()];
+    while let Some(page) = todo.pop() {
+        let at = (page - 1) * size;
+        let head = &bytes[at + usize::from(page == 1) * 100..at + size];
+        match head[0] {
+            0x0d => {
+                let cell = &bytes[at + offset(head, 8)..];
+                let (_, payload) = varint(cell);
+                found.push((page, varint(&cell[payload..]).0));
+            }
+            0x05 => {
+                // Children in key order, pushed last first.
+                todo.push(number(&head[8..]).unwrap());
+                for cell in (0..offset(head, 3)).rev() {
+                    todo.push(number(&bytes[at + offset(head, 12 + 2 * cell)..]).unwrap());
+                }
+            }
+            kind => panic!("page {page} of {table} is of type {kind:#x}"),
+        }
+    }
+    (found, size)
+}
+
+/// How a leaf is damaged: 0xa5 over its cells, its header and its cells'
+/// offsets left whole, so that its first row's key reads as a huge id; or
+/// that key alone rewritten to the largest its bytes hold, the row whole,
+/// which a read of the whole table still reads.
+#[derive(Debug, Clone, Copy)]
+enum Damage {
+    Cells,
+    Key,
+}
+
+/// Damages the saved scan `file` so that a read of `table`'s rows by a
+/// range of ids from at or before `after` ends early, at an id no greater
+/// than `before`, without an error: `damage` done to the first leaf whose
+/// first key lies in `after + 2..=before`, so that the read starts in a
+/// leaf before it. Returns that leaf's first key, the first id the read
+/// leaves out.
+fn cut(file: &Path, table: &str, (after, before): (u32, u32), damage: Damage) -> u32 {
+    let (leaves, size) = leaves(file, table);
+    let (after, before) = (i64::from(after), i64::from(before));
+    let Some(&(page, first)) = leaves
+        .iter()
+        .skip(1)
+        .find(|&&(_, first)| first > after + 1 && first <= before)
+    else {
+        panic!("no leaf of {table} starts in {after} + 2..={before}")
+    };
+    let mut bytes = fs::read(file).unwrap();
+    let at = (page - 1) * size;
+    match damage {
+        Damage::Cells => {
+            let content = usize::from(u16::from_be_bytes([bytes[at + 5], bytes[at + 6]]));
+            bytes[at + content..at + size].fill(0xa5);
+        }
+        Damage::Key => {
+            let cell = at + usize::from(u16::from_be_bytes([bytes[at + 8], bytes[at + 9]]));
+            let (_, payload) = varint(&bytes[cell..]);
+            let (_, length) = varint(&bytes[cell + payload..]);
+            let key = cell + payload;
+            bytes[key..key + length - 1].fill(0xff);
+            bytes[key + length - 1] = 0x7f;
+            assert!(varint(&bytes[key..]).0 > before);
+        }
+    }
+    fs::write(file, bytes).unwrap();
+    u32::try_from(first).unwrap()
+}
+
+/// `duscope ARGS --json` against the scan `id`.
+fn run(env: &TestEnv, id: &str, args: &[&str]) -> Output {
+    env.cmd()
+        .args(args)
+        .args(["--scan", id, "--json"])
+        .output()
+        .unwrap()
+}
+
+/// The envelope `out` wrote.
+fn envelope(out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "{e}: {}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    })
+}
+
+/// `out` failed as a damaged index does: exit 5, `index_corrupt`, its
+/// message naming `what`.
+fn corrupt(out: &Output, what: &str) {
+    let value = envelope(out);
+    assert_eq!(out.status.code(), Some(5), "{value}");
+    assert_eq!(value["error"]["code"], "index_corrupt", "{value}");
+    let message = value["error"]["message"].as_str().unwrap();
+    assert!(message.contains(what), "{what}: {message}");
+}
+
+/// `out` answered, exit `exit`: its envelope.
+fn answered(out: &Output, exit: i32) -> Value {
+    let value = envelope(out);
+    assert_eq!(out.status.code(), Some(exit), "{value}");
+    value
+}
+
+/// Each class's file count in a `by-type` envelope, by class.
+fn classes(value: &Value) -> Vec<(String, u64)> {
+    value["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["class"].as_str().unwrap().to_owned(),
+                e["file_count"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// `by-type` of a directory and `top --files --type file` of it, whose
+/// reads of `files` a damaged page ends early, fail `index_corrupt` where
+/// they answered from the files before it; whole, they count every file,
+/// as they do under a directory of one file, an empty one, and one file.
+#[test]
+fn p5_core_31_by_type_and_a_count_of_a_directory_cut_short_fail() {
+    let env = TestEnv::new();
+    let (root, id, file) = saved(&env);
+    let big = root.join("big");
+    let at = |rel: &str| root.join(rel).to_str().unwrap().to_owned();
+    for (rel, files) in [("big", 600), ("one", 1), ("empty", 0), ("one/x.rs", 1)] {
+        let by_type = answered(&run(&env, &id, &["by-type", &at(rel)]), 0);
+        let counted: u64 = classes(&by_type).iter().map(|(_, n)| n).sum();
+        assert_eq!(counted, files, "{rel}: {by_type}");
+        let top = answered(
+            &run(&env, &id, &["top", "--files", "--type", "file", &at(rel)]),
+            0,
+        );
+        assert_eq!(top["total_count"], files, "{rel}: {top}");
+    }
+    let (first, last) = ids_of(&file, "big");
+    let left_out = cut(&file, "files", (first + 300, last - 1), Damage::Cells);
+    let reported = format!("no row of dirs or files has id {left_out},");
+    let big = big.to_str().unwrap();
+    corrupt(&run(&env, &id, &["by-type", big]), &reported);
+    corrupt(
+        &run(&env, &id, &["top", "--files", "--type", "file", big]),
+        &reported,
+    );
+}
+
+/// The MCP server's `duscope_by_type` runs the same read: of the damaged
+/// directory, it fails `index_corrupt`.
+#[test]
+fn p5_core_31_the_by_type_tool_of_a_directory_cut_short_fails() {
+    let env = TestEnv::new();
+    let (root, id, file) = saved(&env);
+    let (first, last) = ids_of(&file, "big");
+    let left_out = cut(&file, "files", (first + 300, last - 1), Damage::Cells);
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            },
+            "name": "duscope_by_type",
+            "arguments": {"scan_id": id, "path": root.join("big")},
+        },
+    });
+    let mut child = env
+        .cmd()
+        .args(["mcp", "--roots", root.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "{request}").unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let response: Value = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|message| message["id"] == 1)
+        .unwrap_or_else(|| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+    let result = &response["result"];
+    assert_eq!(result["isError"], true, "{response}");
+    let error = &result["structuredContent"]["error"];
+    assert_eq!(error["code"], "index_corrupt", "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("no row of dirs or files has id {left_out},")),
+        "{error}"
+    );
+}
+
+/// An export of a directory whose read of `shared_members` a damaged key
+/// ends early fails `index_corrupt`, where ncdu's wrote the files after it
+/// without their inode and link count; whole, it writes every file's.
+#[test]
+fn p5_core_31_an_export_whose_links_are_cut_short_fails() {
+    let env = TestEnv::new();
+    let (root, id, file) = saved(&env);
+    let linked = root.join("linked");
+    let linked = linked.to_str().unwrap();
+    let export = |env: &TestEnv| {
+        env.cmd()
+            .args(["export", linked, "--scan", &id, "--format", "ncdu"])
+            .output()
+            .unwrap()
+    };
+    let out = export(&env);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ncdu = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(ncdu.matches("\"hlnkc\":true").count(), 1_400);
+    let (first, last) = ids_of(&file, "linked");
+    cut(
+        &file,
+        "shared_members",
+        (first + 300, last - 10),
+        Damage::Key,
+    );
+    let out = export(&env);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(5), "{stderr}");
+    assert!(
+        stderr.contains("but shared_members and hardlinks give it no inode"),
+        "{stderr}"
+    );
+}
+
+/// `clean`'s plan of a directory whose rows' tally a damaged page ends
+/// early, and of one whose read of its members a damaged key ends early,
+/// fails `index_corrupt`; whole, each is a dry run's plan.
+#[test]
+fn p5_core_31_a_clean_plan_cut_short_fails() {
+    let env = TestEnv::new();
+    let (root, id, file) = saved(&env);
+    let (big, a) = (root.join("big"), root.join("linked/a"));
+    let (big, a) = (big.to_str().unwrap(), a.to_str().unwrap());
+    for item in [big, a] {
+        let plan = answered(&run(&env, &id, &["clean", item]), 1);
+        assert_eq!(plan["error"]["code"], "confirmation_required", "{plan}");
+    }
+    let copy = env.tmp_dir().join("whole.db");
+    fs::copy(&file, &copy).unwrap();
+    let (first, last) = ids_of(&file, "big");
+    let left_out = cut(&file, "files", (first + 300, last - 1), Damage::Cells);
+    corrupt(
+        &run(&env, &id, &["clean", big]),
+        &format!("no row of dirs or files has id {left_out},"),
+    );
+    fs::copy(&copy, &file).unwrap();
+    let (first, last) = ids_of(&file, "linked/a");
+    cut(&file, "shared_members", (first, last - 10), Damage::Key);
+    corrupt(&run(&env, &id, &["clean", a]), "shared_members");
+}
+
+/// A scan of a single file, stored as its root with no directory row,
+/// answers `by-type` and `top --files --type file` with its one file.
+#[test]
+fn p5_core_31_a_scan_of_a_single_file_counts_it() {
+    let env = TestEnv::new();
+    let one = fs::canonicalize(env.tmp_dir()).unwrap().join("one.txt");
+    fs::write(&one, b"twelve bytes").unwrap();
+    let id = save(&env, &one);
+    let one = one.to_str().unwrap();
+    let by_type = answered(&run(&env, &id, &["by-type", one]), 0);
+    assert_eq!(classes(&by_type), [("docs".to_owned(), 1)], "{by_type}");
+    let top = answered(
+        &run(&env, &id, &["top", "--files", "--type", "file", one]),
+        0,
+    );
+    assert_eq!(top["total_count"], 1, "{top}");
+}
+
+/// `by-type`, `top --files --type file` and `clean`'s plan of a directory
+/// whose `last_id` a damaged row ends before its last subdirectory fail
+/// `index_corrupt` at the row after it, which lies in the directory, where
+/// each answered from the subtree's rows before it.
+#[test]
+fn p5_core_31_a_directory_whose_last_id_ends_early_fails() {
+    let env = TestEnv::new();
+    let (root, id, file) = saved(&env);
+    let linked = root.join("linked");
+    let linked = linked.to_str().unwrap();
+    let verbs: [&[&str]; 3] = [
+        &["by-type", linked],
+        &["top", "--files", "--type", "file", linked],
+        &["clean", linked],
+    ];
+    for (args, exit) in verbs.iter().zip([0, 0, 1]) {
+        answered(&run(&env, &id, args), exit);
+    }
+    let (first, _) = ids_of(&file, "linked");
+    let (_, a_last) = ids_of(&file, "linked/a");
+    let (b, _) = ids_of(&file, "linked/b");
+    assert_eq!(b, a_last + 1);
+    let db = Connection::open(&file).unwrap();
+    let changed = db
+        .execute(
+            "UPDATE dirs SET last_id = ?1 WHERE id = ?2",
+            rusqlite::params![a_last, first],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    drop(db);
+    let reported = format!(
+        "dirs row {b}: it follows the last_id {a_last} of entry {first}, but its parent_id \
+         {first} is no directory above that entry"
+    );
+    for args in verbs {
+        corrupt(&run(&env, &id, args), &reported);
+    }
+}

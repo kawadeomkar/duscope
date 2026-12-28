@@ -102,6 +102,8 @@ use duscope_walk::{
 use crate::CoreError;
 use crate::envelope::{CleanPlan, ErrorObject, Explain, PlanItem, name_fields, path_fields};
 use crate::index::Index;
+use crate::index::reader::range::{Ascending, Held, Pass, dir_at, file_at, sum};
+use crate::index::reader::{Placed, layout_error, misplaced};
 use crate::index::writer::{AUTOMOUNT, EXCLUDED, EXCLUDED_CACHE, FIRMLINK};
 use crate::live::{InDir, Unread};
 use crate::query::explain::excluded_bytes;
@@ -1047,7 +1049,10 @@ const NANOS: i64 = 1_000_000_000;
 /// everything the scan recorded under it, but for what lies under each of
 /// the directories in `skipped` (in id order): a directory whose reading
 /// failed part way holds what was read before, which a walk leaves out
-/// with the rest.
+/// with the rest. The rows are read in one pass over both tables, every
+/// id from `id` to `last` held ([`Pass`]), so that a read a damaged page
+/// ends early fails, never tallies part of them; each range's sums are
+/// those its SQL aggregates made, a sum past 2^63 - 1 failing as SQL's.
 fn rows(index: &Index, id: u32, last: u32, skipped: &[Unentered]) -> Result<Tally, CoreError> {
     let corrupt = |e: rusqlite::Error| index.corrupt(&e);
     // The ranges of ids to count: `id..=last` without each skipped
@@ -1063,40 +1068,62 @@ fn rows(index: &Index, id: u32, last: u32, skipped: &[Unentered]) -> Result<Tall
     if from <= last {
         ranges.push((from, last));
     }
+    // Each range's sums in each table, files first, from one pass.
+    let mut sums = vec![[Sums::default(); 2]; ranges.len()];
+    let db = index.db();
+    let read = |columns: &str, table: &str| {
+        db.prepare(&format!(
+            "SELECT {columns}, apparent, allocated, mtime, ctime FROM {table} \
+             WHERE id BETWEEN ?1 AND ?2 ORDER BY id"
+        ))
+    };
+    let mut dirs = read("id, parent_id, files_end, last_id", "dirs").map_err(corrupt)?;
+    let mut files = read("id, parent_id", "files").map_err(corrupt)?;
+    // Each row's id and figures, the columns after where it lies.
+    let row_of = |at: Placed, row: &rusqlite::Row<'_>, from: usize| {
+        let figures: Row = (
+            row.get(from)?,
+            row.get(from + 1)?,
+            row.get(from + 2)?,
+            row.get(from + 3)?,
+        );
+        let id = at.id;
+        Ok((at, (id, figures)))
+    };
+    let dirs = dirs
+        .query_map([id, last], |row| row_of(dir_at(row)?, row, 4))
+        .map_err(corrupt)?;
+    let files = files
+        .query_map([id, last], |row| row_of(file_at(row)?, row, 2))
+        .map_err(corrupt)?;
+    let mut at = 0;
+    for row in Pass::new(index, id, last, dirs, files).map_err(corrupt)? {
+        let (table, (row_id, row)) = match row.map_err(corrupt)? {
+            Held::Dir(row) => (1, row),
+            Held::File(row) => (0, row),
+        };
+        while ranges.get(at).is_some_and(|&(_, end)| end < row_id) {
+            at += 1;
+        }
+        if let Some(&(first, _)) = ranges.get(at)
+            && first <= row_id
+        {
+            sums[at][table].add(row).map_err(corrupt)?;
+        }
+    }
     let mut tally = Tally::new();
-    for table in ["files", "dirs"] {
-        let mut stmt = index
-            .db()
-            .prepare(&format!(
-                "SELECT COUNT(*), COALESCE(SUM(apparent), 0), COALESCE(SUM(allocated), 0), \
-                 MAX(mtime), MAX(ctime), COALESCE(SUM(ctime / {NANOS}), 0), \
-                 COALESCE(SUM(ctime % {NANOS}), 0) FROM {table} WHERE id BETWEEN ?1 AND ?2"
-            ))
-            .map_err(corrupt)?;
-        for &(first, end) in &ranges {
-            let (n, apparent, allocated, newest, changed, secs, nanos): (
-                i64,
-                i64,
-                i64,
-                Option<i64>,
-                Option<i64>,
-                i64,
-                i64,
-            ) = stmt
-                .query_row([first, end], |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                    ))
-                })
-                .map_err(corrupt)?;
-            let n = u64::try_from(n).unwrap_or(0);
-            if table == "files" {
+    for table in 0..2 {
+        for range in &sums {
+            let Sums {
+                n,
+                apparent,
+                allocated,
+                newest,
+                changed,
+                secs,
+                nanos,
+            } = range[table];
+            if table == 0 {
                 tally.files += n;
             } else {
                 tally.dirs += n;
@@ -1114,6 +1141,40 @@ fn rows(index: &Index, id: u32, last: u32, skipped: &[Unentered]) -> Result<Tall
         }
     }
     Ok(tally)
+}
+
+/// A row's apparent and allocated bytes, modification and change times.
+type Row = (i64, i64, Option<i64>, Option<i64>);
+
+/// The sums [`rows`] makes of a range of one table's rows, as SQL's
+/// aggregates made them: their count, their apparent and allocated bytes,
+/// their newest modification and change times, and their change times'
+/// whole seconds and nanoseconds past them.
+#[derive(Debug, Clone, Copy, Default)]
+struct Sums {
+    n: u64,
+    apparent: i64,
+    allocated: i64,
+    newest: Option<i64>,
+    changed: Option<i64>,
+    secs: i64,
+    nanos: i64,
+}
+
+impl Sums {
+    /// Adds a row.
+    fn add(&mut self, (apparent, allocated, mtime, ctime): Row) -> rusqlite::Result<()> {
+        self.n += 1;
+        self.apparent = sum(self.apparent, apparent)?;
+        self.allocated = sum(self.allocated, allocated)?;
+        self.newest = self.newest.max(mtime);
+        self.changed = self.changed.max(ctime);
+        if let Some(ctime) = ctime {
+            self.secs = sum(self.secs, ctime / NANOS)?;
+            self.nanos = sum(self.nanos, ctime % NANOS)?;
+        }
+        Ok(())
+    }
 }
 
 /// A directory under a planned one that the scan listed without entering.
@@ -1721,10 +1782,15 @@ fn refusal(
 /// makes the figure a lower bound. A refused item, one the scan does not
 /// hold and one whose contents it did not read keep `explain`'s figures.
 ///
-/// The groups of every item are gathered first, and each group's links and
-/// members in the whole scan are then read in one pass over each table
-/// ([`group_sizes`]): the plan reads each table once, however many groups
-/// it meets.
+/// The groups of every item are gathered first, from its range of ids in
+/// `shared_members`, and each group's links and members in the whole scan
+/// are then read in one pass over each table ([`members_whole`],
+/// [`link_sizes`]): the plan reads each table whole once, however many
+/// groups it meets. A range read that a damaged key ends early would leave
+/// an item's later groups out, and price its bytes as freed though a link
+/// lies outside the plan: the pass over `shared_members` counts each
+/// item's rows again, and a count that is not the range read's fails
+/// `index_corrupt`.
 /// `stopped` is asked before each statement and at each row and group, and
 /// once it says so the plan fails ([`CoreError::PlanStopped`]).
 #[allow(clippy::too_many_lines)] // the groups of every item, then each item's figure
@@ -1759,9 +1825,11 @@ fn plan_frees(
     // the sum of its links in each.
     let (mut links_in, mut clones_in) = (BTreeMap::<u32, u64>::new(), BTreeMap::<u32, u64>::new());
     let mut groups: Vec<BTreeSet<u32>> = Vec::with_capacity(moving.len());
+    let mut read = Vec::with_capacity(moving.len());
     for &(_, first, last) in &moving {
         go_on()?;
         let mut under = BTreeSet::new();
+        let mut rows_read = 0u64;
         let rows = members
             .query_map([first, last], |row| {
                 Ok((row.get::<_, Option<u32>>(0)?, row.get::<_, Option<u32>>(1)?))
@@ -1770,6 +1838,7 @@ fn plan_frees(
         for row in rows {
             go_on()?;
             let (link, clone) = row.map_err(corrupt)?;
+            rows_read += 1;
             if let Some(g) = link {
                 *links_in.entry(g).or_default() += 1;
                 under.insert(g);
@@ -1780,23 +1849,24 @@ fn plan_frees(
             }
         }
         groups.push(under);
+        read.push(rows_read);
     }
     // A link group has as many links as its inode, and a clone group as
     // many members as it has rows.
-    let links = group_sizes(
-        index,
-        "SELECT first_id, nlink FROM hardlinks WHERE first_id BETWEEN ?1 AND ?2",
-        &links_in,
-        u64::max,
-        &go_on,
-    )?;
-    let clones = group_sizes(
-        index,
-        "SELECT clone_first, 1 FROM shared_members WHERE clone_first BETWEEN ?1 AND ?2",
-        &clones_in,
-        u64::saturating_add,
-        &go_on,
-    )?;
+    let ranges: Vec<(u32, u32)> = moving
+        .iter()
+        .map(|&(_, first, last)| (first, last))
+        .collect();
+    let (whole, clones) = members_whole(index, &ranges, &clones_in, &go_on)?;
+    for ((&(first, last), &n), &m) in ranges.iter().zip(&read).zip(&whole) {
+        if n != m {
+            return Err(corrupt(layout_error(format!(
+                "shared_members: a read of the ids {first} to {last} gave {n} rows, a read of \
+                 the whole table {m}"
+            ))));
+        }
+    }
+    let links = link_sizes(index, &links_in, &go_on)?;
     let mut outside = BTreeSet::new();
     for (within, sizes) in [(&links_in, &links), (&clones_in, &clones)] {
         for (&g, &n) in within {
@@ -1841,43 +1911,108 @@ fn plan_frees(
     Ok(())
 }
 
-/// The size of each group of `groups`, by its first id: `fold` (the
-/// greatest, or the sum) over the values of the rows `sql` selects for it,
-/// and 0 for a group no row names, a NULL value counting as none. `sql`
-/// selects a group's first id and a value from the rows of one table whose
-/// first id lies between `?1` and `?2`, which are the lowest and the
-/// highest of `groups`. Neither table is indexed by group (the format
-/// promises no secondary index), so a statement for each group would read
-/// the whole table again for each: this one reads it once, picking out the
-/// plan's groups as the rows come, without sorting them. `go_on` is asked
-/// before the statement and at each row.
-fn group_sizes(
+/// The rows of `shared_members` in each range of `ranges` (which never
+/// overlap), counted, and the size of each clone group of `clones_in`, by
+/// its first id: the rows that name it. One read of the whole table, which
+/// no damaged key ends, each id held above the one before and below the
+/// scan's count ([`Ascending`]): a page read twice in place of another
+/// fails. The table has no index by group (the format promises no
+/// secondary index), so a statement for each group would read it whole
+/// again for each. `go_on` is asked before the statement and at each row.
+fn members_whole(
     index: &Index,
-    sql: &str,
-    groups: &BTreeMap<u32, u64>,
-    fold: fn(u64, u64) -> u64,
+    ranges: &[(u32, u32)],
+    clones_in: &BTreeMap<u32, u64>,
+    go_on: &dyn Fn() -> Result<(), CoreError>,
+) -> Result<(Vec<u64>, BTreeMap<u32, u64>), CoreError> {
+    let mut counts = vec![0u64; ranges.len()];
+    let mut sizes = BTreeMap::new();
+    if ranges.is_empty() {
+        return Ok((counts, sizes));
+    }
+    go_on()?;
+    let corrupt = |e: rusqlite::Error| index.corrupt(&e);
+    // The ranges in id order, with where each lies in `ranges`.
+    let mut sorted: Vec<(u32, u32, usize)> = (0..)
+        .zip(ranges)
+        .map(|(k, &(first, last))| (first, last, k))
+        .collect();
+    sorted.sort_unstable();
+    let mut stmt = index
+        .db()
+        .prepare("SELECT id, clone_first FROM shared_members")
+        .map_err(corrupt)?;
+    let mut rows = stmt.query([]).map_err(corrupt)?;
+    let mut ids = Ascending::new("shared_members");
+    let mut at = 0;
+    while let Some(row) = rows.next().map_err(corrupt)? {
+        go_on()?;
+        let id: u32 = row.get(0).map_err(corrupt)?;
+        ids.hold(id).map_err(corrupt)?;
+        if id >= index.len() {
+            return Err(corrupt(misplaced(
+                "shared_members",
+                id,
+                &format!("its id is not below n_entries {}", index.len()),
+            )));
+        }
+        while sorted.get(at).is_some_and(|&(_, last, _)| last < id) {
+            at += 1;
+        }
+        if let Some(&(first, _, k)) = sorted.get(at)
+            && first <= id
+        {
+            counts[k] += 1;
+        }
+        if let Some(group) = row.get::<_, Option<u32>>(1).map_err(corrupt)?
+            && clones_in.contains_key(&group)
+        {
+            let size = sizes.entry(group).or_insert(0u64);
+            *size = size.saturating_add(1);
+        }
+    }
+    Ok((counts, sizes))
+}
+
+/// The links of each group of `links_in`, by its first id: its inode's
+/// count, from one read of the whole of `hardlinks`, which no damaged key
+/// ends, each key held above the one before ([`Ascending`]). Every group
+/// `shared_members` names has its row: one the read did not give fails.
+/// `go_on` is asked before the statement and at each row.
+fn link_sizes(
+    index: &Index,
+    links_in: &BTreeMap<u32, u64>,
     go_on: &dyn Fn() -> Result<(), CoreError>,
 ) -> Result<BTreeMap<u32, u64>, CoreError> {
     let mut sizes = BTreeMap::new();
-    let (Some((&lowest, _)), Some((&highest, _))) =
-        (groups.first_key_value(), groups.last_key_value())
-    else {
+    if links_in.is_empty() {
         return Ok(sizes);
-    };
+    }
     go_on()?;
     let corrupt = |e: rusqlite::Error| index.corrupt(&e);
-    let mut stmt = index.db().prepare(sql).map_err(corrupt)?;
-    let mut rows = stmt.query([lowest, highest]).map_err(corrupt)?;
+    let mut stmt = index
+        .db()
+        .prepare("SELECT dev, ino, first_id, nlink FROM hardlinks")
+        .map_err(corrupt)?;
+    let mut rows = stmt.query([]).map_err(corrupt)?;
+    let mut keys = Ascending::new("hardlinks");
     while let Some(row) = rows.next().map_err(corrupt)? {
         go_on()?;
-        let group: u32 = row.get(0).map_err(corrupt)?;
-        if !groups.contains_key(&group) {
+        let key: (i64, i64) = (row.get(0).map_err(corrupt)?, row.get(1).map_err(corrupt)?);
+        keys.hold(key).map_err(corrupt)?;
+        let group: u32 = row.get(2).map_err(corrupt)?;
+        if !links_in.contains_key(&group) {
             continue;
         }
-        if let Some(value) = row.get::<_, Option<i64>>(1).map_err(corrupt)? {
-            let size = sizes.entry(group).or_insert(0);
-            *size = fold(*size, u64::try_from(value).unwrap_or(0));
+        let size = sizes.entry(group).or_insert(0);
+        if let Some(nlink) = row.get::<_, Option<i64>>(3).map_err(corrupt)? {
+            *size = u64::max(*size, u64::try_from(nlink).unwrap_or(0));
         }
+    }
+    if let Some(group) = links_in.keys().find(|group| !sizes.contains_key(group)) {
+        return Err(corrupt(layout_error(format!(
+            "shared_members names the link group {group}, which no row of hardlinks holds"
+        ))));
     }
     Ok(sizes)
 }

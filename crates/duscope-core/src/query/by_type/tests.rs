@@ -1,6 +1,7 @@
 //! P2-QRY-02: `by-type` from the index's own tables answers as the walk;
 //! P2-QRY-09: so does a subtree's; P2-QRY-12: so does a scan with modes;
-//! P5-CORE-18: so do the empty files among a class's examples.
+//! P5-CORE-18: so do the empty files among a class's examples; P5-CORE-31:
+//! a read that a damaged page ends early fails.
 
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -12,6 +13,8 @@ use proptest::prelude::*;
 
 use super::{ByTypeQuery, Kept, from_index, index, keep_largest, largest_first, tally};
 use crate::arena::Arena;
+use crate::index::reader::range::tests::{ROOT, cut, dir_of, single};
+use crate::index::reader::tests::small_index;
 use crate::index::writer::totals::{tree, written};
 use crate::index::{Index, IndexWriter, ScanId, ScanMeta, index_path};
 use crate::query::{ArenaView, Filters, SizeKind, SortKey, Subtree, TreeView};
@@ -671,4 +674,110 @@ proptest! {
         }
         prop_assert_eq!(largest_first(kept), kept_in_a_sorted_list(&files, examples));
     }
+}
+
+/// P5-CORE-31: a saved scan under `dir` whose ids take many pages: [`ROOT`]
+/// holds `top.png`, then `app/node_modules`, 600 files with long names of
+/// three extensions, then `big`, 600 more.
+fn many_pages(dir: &Path) -> PathBuf {
+    let mut tree = MemProvider::new(ROOT);
+    tree.file("top.png", 7_000);
+    for under in ["app/node_modules", "big"] {
+        for f in 0..600_u64 {
+            let ext = ["png", "rs", "txt"][usize::try_from(f % 3).unwrap()];
+            tree.file(
+                format!("{under}/a-file-with-a-long-name-{f:04}.{ext}"),
+                1_000 + f,
+            );
+        }
+    }
+    small_index(dir, &tree, "abcdef012345", 1)
+}
+
+/// by-type of a directory whose read of `files` a damaged page ends early
+/// fails `IndexCorrupt` at the first id the read did not reach, where it
+/// answered from the files before it.
+#[test]
+fn p5_core_31_by_type_of_a_directory_cut_short_fails() {
+    let env = TestEnv::new();
+    let file = many_pages(&env.tmp_dir().join("saved"));
+    let index = Index::open(&file).unwrap();
+    let (big, last) = dir_of(&index, "big");
+    drop(index);
+    // Past the block of ids the view's root is read from.
+    let first = cut(&file, "files", big + 300, last - 1);
+    let classes = Classes::vendored();
+    for examples in [0, 2] {
+        let index = Index::open(&file).unwrap();
+        assert_eq!(
+            from_index(&Subtree::new(&index, big), &query(&classes, examples)),
+            None
+        );
+        let failure = index.failure().expect("the read failed");
+        assert!(failure.contains(&format!("has id {first},")), "{failure}");
+    }
+}
+
+/// by-type of the whole scan whose read of a rule's directory's files a
+/// damaged page ends early fails, where it moved part of them to the
+/// rule's class.
+#[test]
+fn p5_core_31_by_type_of_the_scan_with_a_rule_range_cut_short_fails() {
+    let env = TestEnv::new();
+    let file = many_pages(&env.tmp_dir().join("saved"));
+    let index = Index::open(&file).unwrap();
+    let (modules, last) = dir_of(&index, "node_modules");
+    drop(index);
+    let first = cut(&file, "files", modules + 300, last - 1);
+    let index = Index::open(&file).unwrap();
+    assert_eq!(from_index(&index, &query(&Classes::vendored(), 0)), None);
+    let failure = index.failure().expect("the read failed");
+    assert!(failure.contains(&format!("has id {first},")), "{failure}");
+}
+
+/// by-type of the whole scan whose read of `dirs` a damaged page ends
+/// early, before a directory a rule matches, fails, where it left the
+/// rule's files in the classes of their extensions.
+#[test]
+fn p5_core_31_by_type_of_the_scan_with_its_directories_cut_short_fails() {
+    let env = TestEnv::new();
+    let mut tree = MemProvider::new(ROOT);
+    for d in 0..300 {
+        tree.file(format!("d{d:03}/x.png"), 1_000);
+    }
+    tree.file("d299/node_modules/y.png", 5_000);
+    let file = small_index(&env.tmp_dir().join("saved"), &tree, "abcdef012345", 1);
+    let first = cut(&file, "dirs", 300, 500);
+    let index = Index::open(&file).unwrap();
+    assert_eq!(from_index(&index, &query(&Classes::vendored(), 0)), None);
+    let failure = index.failure().expect("the read failed");
+    assert!(failure.contains(&format!("has id {first},")), "{failure}");
+}
+
+/// The scans the damage tests take, whole, answer as the walk: the scan,
+/// each directory, a directory of one file, an empty one, a view of one
+/// file, and a scan of a single file.
+#[test]
+fn p5_core_31_by_type_of_an_honest_scan_answers_as_the_walk() {
+    let env = TestEnv::new();
+    let mut tree = MemProvider::new(ROOT);
+    tree.file("one/x.rs", 10).dir("none");
+    let mut index = Index::open(&many_pages(&env.tmp_dir().join("saved"))).unwrap();
+    let small = small_index(&env.tmp_dir().join("small"), &tree, "abcdef012345", 1);
+    let single = single(&env.tmp_dir().join("single"));
+    let classes = Classes::vendored();
+    for file in [small, single] {
+        assert_eq!(every_subtree_answers_as_the_walk(&index, &[0, 2]), Ok(()));
+        for id in 0..index.len() {
+            let sub = Subtree::new(&index, id);
+            let q = query(&classes, 1);
+            assert_eq!(from_index(&sub, &q), Some(walked(&sub, &q)), "{id}");
+        }
+        assert_eq!(index.failure(), None);
+        index = Index::open(&file).unwrap();
+    }
+    assert_eq!(index.len(), 1);
+    let q = query(&classes, 1);
+    assert_eq!(from_index(&index, &q), Some(walked(&index, &q)));
+    assert_eq!(index.failure(), None);
 }

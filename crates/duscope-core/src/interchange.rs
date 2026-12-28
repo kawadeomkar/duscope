@@ -213,6 +213,7 @@ pub fn walk(
     }
     sound(index)
 }
+
 /// What turns the index's rows into [`Row`] values.
 struct Facts<'a> {
     index: &'a Index,
@@ -292,6 +293,21 @@ impl Facts<'_> {
                 ));
             }
         };
+        // A file of more than one link, or of a count the scan did not
+        // know, is in its inode's group of links, which `shared_members`
+        // and `hardlinks` hold ([`inodes`]): where they give it none, their
+        // read left its row out.
+        let nlink = row.get::<_, Option<i64>>(11)?;
+        if !self.inodes.contains_key(&id) && nlink.is_none_or(|n| n > 1) {
+            return Err(misplaced(
+                "files",
+                id,
+                &format!(
+                    "it has {} links, but shared_members and hardlinks give it no inode",
+                    nlink.map_or_else(|| "an unknown count of".to_owned(), |n| n.to_string())
+                ),
+            ));
+        }
         Ok(Row {
             id,
             depth: depth.saturating_sub(self.base_depth),
@@ -338,7 +354,9 @@ fn unsigned(n: i64) -> u64 {
     n.cast_unsigned()
 }
 
-/// Each hard-linked file's device and inode between `first` and `last`.
+/// Each hard-linked file's device and inode between `first` and `last`. A
+/// read that a damaged page ends early leaves files out, which the export
+/// holds each file of more than one link to ([`Facts::file`]).
 fn inodes(index: &Index, first: u32, last: u32) -> rusqlite::Result<HashMap<u32, (u64, u64)>> {
     let mut stmt = index.db().prepare(
         "SELECT s.id, h.dev, h.ino FROM shared_members AS s \

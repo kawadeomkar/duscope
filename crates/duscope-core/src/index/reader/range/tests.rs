@@ -81,6 +81,21 @@ pub(crate) fn leaves(file: &Path, table: &str) -> (Vec<(usize, i64)>, usize) {
     (found, size)
 }
 
+/// The first leaf of `table` in the saved scan `file` whose first key lies
+/// in `after + 1..=before` and whose leaf before it starts past `after`:
+/// its page, its first key, and the file's page size.
+fn leaf_after(file: &Path, table: &str, after: u32, before: u32) -> (usize, i64, usize) {
+    let (leaves, size) = leaves(file, table);
+    let (after, before) = (i64::from(after), i64::from(before));
+    let Some(&[_, (page, first)]) = leaves
+        .windows(2)
+        .find(|pair| pair[0].1 > after && pair[1].1 <= before)
+    else {
+        panic!("no leaf of {table} starts in {after}..={before} after one past {after}")
+    };
+    (page, first, size)
+}
+
 /// Damages the saved scan `file` so that a read of `table`'s rows by a
 /// range of ids that starts at or before `after` ends early, at an id no
 /// greater than `before`, without an error: 0xa5 over the cells of the first
@@ -91,15 +106,7 @@ pub(crate) fn leaves(file: &Path, table: &str) -> (Vec<(usize, i64)>, usize) {
 /// range; the leaf before it, where the range starts or has passed, is
 /// whole. Returns that leaf's first key: the first id the read leaves out.
 pub(crate) fn cut(file: &Path, table: &str, after: u32, before: u32) -> u32 {
-    let (leaves, size) = leaves(file, table);
-    let (after, before) = (i64::from(after), i64::from(before));
-    let (page, first) = leaves
-        .windows(2)
-        .find(|pair| pair[0].1 > after && pair[1].1 <= before)
-        .map(|pair| pair[1])
-        .unwrap_or_else(|| {
-            panic!("no leaf of {table} starts in {after}..={before} after one past {after}")
-        });
+    let (page, first, size) = leaf_after(file, table, after, before);
     let mut bytes = std::fs::read(file).unwrap();
     let at = (page - 1) * size;
     let content = usize::from(u16::from_be_bytes([bytes[at + 5], bytes[at + 6]]));
@@ -108,11 +115,40 @@ pub(crate) fn cut(file: &Path, table: &str, after: u32, before: u32) -> u32 {
     u32::try_from(first).unwrap()
 }
 
+/// Damages the saved scan `file` as [`cut`] does, at the same leaf, but in
+/// one key alone: the key of the leaf's first row is rewritten to the
+/// largest that its bytes can hold, past the range's end, its row whole.
+/// A read of the whole table still reads every row, the one rekeyed
+/// included; a read by a range of ids ends there. Returns the key the row
+/// had: the first id the range read leaves out.
+pub(crate) fn rekey(file: &Path, table: &str, after: u32, before: u32) -> u32 {
+    let (page, first, size) = leaf_after(file, table, after, before);
+    let mut bytes = std::fs::read(file).unwrap();
+    let at = (page - 1) * size;
+    let cell = at + usize::from(u16::from_be_bytes([bytes[at + 8], bytes[at + 9]]));
+    let (_, payload) = varint(&bytes[cell..]);
+    let (key, length) = varint(&bytes[cell + payload..]);
+    assert_eq!(key, first);
+    assert!(length < 9, "a key of {length} bytes");
+    for byte in &mut bytes[cell + payload..cell + payload + length - 1] {
+        *byte = 0xff;
+    }
+    bytes[cell + payload + length - 1] = 0x7f;
+    let (rekeyed, _) = varint(&bytes[cell + payload..]);
+    assert!(
+        rekeyed > i64::from(before),
+        "{rekeyed} is not past {before}"
+    );
+    std::fs::write(file, bytes).unwrap();
+    u32::try_from(first).unwrap()
+}
+
+/// The root of the tests' saved scans.
+pub(crate) const ROOT: &str = "/r";
+
 /// A saved scan under `dir`: [`ROOT`] holds `big`, whose 400 files with
 /// long names take many pages of `files`, then `small`, of one file, and
 /// the empty `none`.
-pub(crate) const ROOT: &str = "/r";
-
 pub(crate) fn wide(dir: &Path) -> std::path::PathBuf {
     let mut tree = MemProvider::new(ROOT);
     for f in 0..400 {
@@ -129,13 +165,18 @@ pub(crate) fn single(dir: &Path) -> std::path::PathBuf {
     std::fs::create_dir_all(dir).unwrap();
     let one = std::fs::canonicalize(dir).unwrap().join("one.txt");
     std::fs::write(&one, b"twelve bytes").unwrap();
+    scanned(&one, &dir.join("index"))
+}
+
+/// A saved scan of `root` on disk under `dir`: its file.
+pub(crate) fn scanned(root: &Path, dir: &Path) -> std::path::PathBuf {
     let mut arena = Arena::new(Attrs::Basic);
-    duscope_walk::walk(&one, &WalkOptions::default(), |e| arena.push(e).unwrap()).unwrap();
+    duscope_walk::walk(root, &WalkOptions::default(), |e| arena.push(e).unwrap()).unwrap();
     let rollup = roll_up(&mut arena);
     let meta = ScanMeta {
-        scan_id: ScanId::new(b"single", 1, [0; 8]),
-        root: one.as_os_str().as_encoded_bytes().to_vec(),
-        root_as_given: one.as_os_str().as_encoded_bytes().to_vec(),
+        scan_id: ScanId::new(b"scanned", 1, [0; 8]),
+        root: root.as_os_str().as_encoded_bytes().to_vec(),
+        root_as_given: root.as_os_str().as_encoded_bytes().to_vec(),
         started_at: 1,
         finished_at: 2,
         options: "{}".to_owned(),
@@ -155,9 +196,8 @@ pub(crate) fn single(dir: &Path) -> std::path::PathBuf {
         source: "scan".to_owned(),
         tool_version: "0.0.0".to_owned(),
     };
-    let index = dir.join("index");
-    IndexWriter::write(&arena, &rollup, &meta, &index).unwrap();
-    index_path(&index, &meta.scan_id)
+    IndexWriter::write(&arena, &rollup, &meta, dir).unwrap();
+    index_path(dir, &meta.scan_id)
 }
 
 /// The ids of the directory named `name`: its own and its `last_id`.

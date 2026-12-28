@@ -1,9 +1,11 @@
 //! The exports' paths: what the formats that write each row's path hold
 //! for it as the depth grows, and the paths they write for a name that is
-//! not UTF-8 and for a scan of the root.
+//! not UTF-8 and for a scan of the root. P5-CORE-31: an export whose read
+//! of the hard links a damaged key ends early fails.
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
+use std::fs;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -16,6 +18,7 @@ use super::flat::{self, Flat};
 use super::{Paths, gpscan, ncdu, qdirstat};
 use crate::CoreError;
 use crate::index::Index;
+use crate::index::reader::range::tests::{rekey, scanned};
 use crate::index::reader::tests::small_index;
 use crate::query::TreeView;
 
@@ -709,4 +712,59 @@ fn p5_cli_14_a_file_whose_parent_row_is_not_found_fails() {
         panic!("no IndexCorrupt");
     };
     assert!(message.contains("is the id of no directory"), "{message}");
+}
+
+/// P5-CORE-31: a saved scan under `dir` of a tree on disk whose hard links
+/// take many pages of `shared_members`: `a/` holds 700 files, and `b/` a
+/// second link of each.
+fn linked(dir: &Path) -> PathBuf {
+    let root = fs::canonicalize(dir.parent().unwrap())
+        .unwrap()
+        .join("linked");
+    for side in ["a", "b"] {
+        fs::create_dir_all(root.join(side)).unwrap();
+    }
+    for f in 0..700 {
+        let name = format!("f{f:04}");
+        fs::write(root.join("a").join(&name), b"x").unwrap();
+        fs::hard_link(root.join("a").join(&name), root.join("b").join(&name)).unwrap();
+    }
+    scanned(&root, dir)
+}
+
+/// An export of a scan whose read of `shared_members` a damaged key ends
+/// early fails `IndexCorrupt` at the first file of two links it read no
+/// inode for, in every format, where ncdu's wrote those files without
+/// their inode and link count; the honest scan writes each file's.
+#[test]
+fn p5_core_31_an_export_whose_read_of_the_links_is_cut_short_fails() {
+    let env = TestEnv::new();
+    let file = linked(&env.tmp_dir().join("saved"));
+    let index = Index::open(&file).unwrap();
+    let ncdu = String::from_utf8(written_or(&index, 0, "ncdu").unwrap()).unwrap();
+    assert_eq!(ncdu.matches("\"hlnkc\":true").count(), 1_400, "{ncdu}");
+    drop(index);
+    let first = rekey(&file, "shared_members", 300, 1_300);
+    // The owners a `qdirstat` export needs.
+    let db = rusqlite::Connection::open(&file).unwrap();
+    db.execute(
+        "UPDATE scan_meta SET value = 'full' WHERE key = 'attrs'",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    let index = Index::open(&file).unwrap();
+    for format in ["ncdu", "gpscan", "qdirstat", "csv", "ndjson"] {
+        match written_or(&index, 0, format) {
+            Err(CoreError::IndexCorrupt { message, .. }) => assert!(
+                message.contains(&format!(
+                    "files row {first}: it has 2 links, but shared_members and hardlinks \
+                     give it no inode"
+                )),
+                "{format}: {message}"
+            ),
+            Err(e) => panic!("{format}: {e}"),
+            Ok(_) => panic!("{format}: written"),
+        }
+    }
 }

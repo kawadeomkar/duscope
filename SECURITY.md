@@ -957,6 +957,16 @@ virtual tables and crafted pages.
       innermost directory whose ids take it in, a file within that directory's files, a
       directory with its ids inside its parent's. `export DIR` holds the directory's rows
       first, as the verbs above do, and writes nothing of a file that fails.
+    - A range read that sums or lists the rows of a range of ids reads `dirs` and `files`
+      together in id order, and holds that each id is the next and the last is the range's:
+      `by-type`, the count of `top --files` with a filter (its `total_count`), `export`,
+      `clean`'s tally of each directory it compares with the tree, and the directories
+      `rescan --incremental` keeps from the saved scan and grafts into the new one. A page that
+      SQLite reads as the end of the rows fails the read at the first id it did not reach,
+      where the verb answered from the rows before it. The rows of `shared_members` and
+      `hardlinks` are not one for each id: `export` holds each file of more than one link, or
+      of a count the scan did not know, to its group there, and `clean` counts each item's rows
+      again in its whole read of `shared_members` and fails where the two counts differ.
     - Each entry it lists by path, and each directory that path climbs through: each lies where
       its parent's ids place it, and its name is at most 1 KiB and would name no other entry
       joined to a path (not empty, `.` or `..`, without a `/`), so a path names the entry its

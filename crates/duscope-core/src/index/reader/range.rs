@@ -307,6 +307,76 @@ where
     }
 }
 
+/// A read of a subtree's directories that a [`Pass`] holds and that needs
+/// nothing else of them: each row's place, as [`dir_at`] reads it.
+pub(crate) const DIRS: &str = "SELECT id, parent_id, files_end, last_id FROM dirs \
+     WHERE id BETWEEN ?1 AND ?2 ORDER BY id";
+
+/// Where a `dirs` row lies, from its first four columns: `id, parent_id,
+/// files_end, last_id`.
+pub(crate) fn dir_at(row: &rusqlite::Row<'_>) -> rusqlite::Result<Placed> {
+    Ok(Placed {
+        id: row.get(0)?,
+        parent: row.get(1)?,
+        dir: Some((row.get(2)?, row.get(3)?)),
+    })
+}
+
+/// Where a `files` row lies, from its first two columns: `id, parent_id`.
+pub(crate) fn file_at(row: &rusqlite::Row<'_>) -> rusqlite::Result<Placed> {
+    Ok(Placed {
+        id: row.get(0)?,
+        parent: row.get(1)?,
+        dir: None,
+    })
+}
+
+/// Gives `each` every file of the subtree of `base`, which ends at `last`,
+/// in id order as `files` reads them, in one [`Pass`] with the subtree's
+/// directories ([`DIRS`]): every id of the subtree held, so that a read a
+/// damaged page ends early fails. `files` selects the rows `… WHERE id
+/// BETWEEN ?1 AND ?2 ORDER BY id`, `id` and `parent_id` first, with
+/// `params` (the two ids first). `each` is given each row as it is read,
+/// before the pass holds it: for a caller that adds up what it is given,
+/// which throws the sums away when the pass fails.
+///
+/// # Errors
+///
+/// A read's error, `each`'s, and the layout's ([`Ids`]).
+pub(crate) fn each_file(
+    index: &Index,
+    base: u32,
+    last: u32,
+    files: &str,
+    params: impl rusqlite::Params,
+    mut each: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<()>,
+) -> rusqlite::Result<()> {
+    let db = index.db();
+    let mut dirs = db.prepare(DIRS)?;
+    let mut files = db.prepare(files)?;
+    let dirs = dirs.query_map([base, last], |row| Ok((dir_at(row)?, ())))?;
+    let files = files.query_map(params, |row| Ok((file_at(row)?, each(row)?)))?;
+    for row in Pass::new(index, base, last, dirs, files)? {
+        row?;
+    }
+    Ok(())
+}
+
+/// `a + b`, failing past the range of a 64-bit integer as an SQL sum
+/// does.
+///
+/// # Errors
+///
+/// `SQLite`'s error for a sum that overflows.
+pub(crate) fn sum(a: i64, b: i64) -> rusqlite::Result<i64> {
+    a.checked_add(b).ok_or_else(|| {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_ERROR),
+            Some("integer overflow".to_owned()),
+        )
+    })
+}
+
 /// The keys of a whole read of a table in its key's order, each above the
 /// one before: a table whose ids leave gaps has no count of its rows to
 /// hold a range read to, and is read whole instead, which no key ends; a

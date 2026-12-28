@@ -1,6 +1,7 @@
 //! P2-QRY-01: the plans against the arena, path resolution with folding,
 //! and `--under`. P2-QRY-10: every plan, with the filters that read no
-//! path, against the arena.
+//! path, against the arena. P5-CORE-31: a count that a damaged page ends
+//! early fails.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -19,6 +20,8 @@ use super::{Cut, Plan, walks};
 use crate::CoreError;
 use crate::arena::Arena;
 use crate::envelope::{StaleEntry, TopEntry};
+use crate::index::reader::range::tests::{ROOT, cut, dir_of, single};
+use crate::index::reader::tests::small_index;
 use crate::index::{Index, IndexWriter, ScanId, ScanMeta, index_path};
 use crate::query::{
     self, After, ArenaView, Filters, Page, SizeKind, StaleQuery, Subtree, TimeField, TopQuery,
@@ -1484,4 +1487,76 @@ fn p2_qry_10_timings() {
             eprintln!("{line}");
         }
     }
+}
+
+/// P5-CORE-31: a saved scan under `dir` whose `files` rows take many
+/// pages: [`ROOT`] holds `big`, 600 files with long names and 60 symbolic
+/// links, `one`, a directory of one file, and the empty `none`.
+fn many_pages(dir: &Path) -> PathBuf {
+    let mut tree = MemProvider::new(ROOT);
+    for f in 0..600 {
+        tree.file(format!("big/a-file-with-a-long-name-{f:04}.bin"), 100 + f);
+        if f % 10 == 0 {
+            tree.symlink(format!("big/a-link-with-a-long-name-{f:04}"), 20);
+        }
+    }
+    tree.file("one/x", 5).dir("none");
+    small_index(dir, &tree, "abcdef012345", 1)
+}
+
+/// The files of kind `file` that `top --files --type file` counts under
+/// entry `at` of `index`: its `total_count`, or its error.
+fn files_counted(index: &Index, at: u32) -> Result<u64, CoreError> {
+    let cut = Cut {
+        kinds: vec!["file"],
+        ..Cut::default()
+    };
+    index
+        .largest_files(at, 3, Some(cut), None)
+        .map(|ranked| ranked.total_count)
+}
+
+/// A count of a directory's files of a kind, whose read of `files` a
+/// damaged page ends early, fails `IndexCorrupt` at the first id the read
+/// did not reach, where it counted the files before it.
+#[test]
+fn p5_core_31_a_count_of_a_directory_cut_short_fails() {
+    let env = TestEnv::new();
+    let file = many_pages(&env.tmp_dir().join("saved"));
+    let index = Index::open(&file).unwrap();
+    let (big, last) = dir_of(&index, "big");
+    drop(index);
+    let first = cut(&file, "files", big + 300, last - 1);
+    for at in [big, 0] {
+        let index = Index::open(&file).unwrap();
+        match files_counted(&index, at) {
+            Err(CoreError::IndexCorrupt { message, .. }) => {
+                assert!(message.contains(&format!("has id {first},")), "{message}");
+            }
+            other => panic!("{at}: {other:?}"),
+        }
+    }
+}
+
+/// The counts of an honest scan are its files of the kind: under a
+/// directory of many, one of one file, an empty one, one file, and the
+/// root of a scan of a single file.
+#[test]
+fn p5_core_31_a_count_of_an_honest_scan_is_its_files_of_the_kind() {
+    let env = TestEnv::new();
+    let index = Index::open(&many_pages(&env.tmp_dir().join("saved"))).unwrap();
+    let file = index.lookup([b"one".as_slice(), b"x"]).unwrap();
+    for (at, n) in [
+        (0, 601),
+        (dir_of(&index, "big").0, 600),
+        (dir_of(&index, "one").0, 1),
+        (dir_of(&index, "none").0, 0),
+        (file, 1),
+    ] {
+        assert_eq!(files_counted(&index, at).unwrap(), n, "{at}");
+    }
+    let single = Index::open(&single(&env.tmp_dir().join("single"))).unwrap();
+    assert_eq!(files_counted(&single, 0).unwrap(), 1);
+    assert_eq!(index.failure(), None);
+    assert_eq!(single.failure(), None);
 }

@@ -878,6 +878,16 @@ exit status is the only sign. The JSON of `ncdu` and the XML of `gpscan` (in a
 whole gzip stream) end part-way and do not parse. An `-o` file is written whole
 or not at all.
 
+The other verbs that read a directory's rows as one range of ids hold the same:
+`by-type`, the count of `top --files` with a filter (`total_count`), `clean`'s
+plan, and `rescan --incremental` where it keeps a directory's rows from the
+saved scan. A read that ends before the directory's last id fails with
+`index_corrupt`, exit 5, before any row is written, and never answers from the
+rows before the damage. The counts `explain` and `summary` show of a
+directory's read errors, excluded entries, volumes and dataless files come from
+tables that hold rows for some ids only, so no such hold applies to them: a
+damaged page there may leave rows out of those counts, with no warning.
+
 ### `scan.volumes` and a firmlink below the path (macOS)
 
 A result read at a path names the volumes within it (`scan.volumes`): the one
