@@ -63,15 +63,14 @@ pub const SCHEMA: &str = include_str!("index/schema.sql");
 const INDEXES_FOLLOW: &str = "-- Indexes, created after the bulk insert.\n";
 
 /// The index directory when `--index-dir`, `DUSCOPE_INDEX_DIR` and the
-/// configuration name none: `$XDG_CACHE_HOME/duscope` when that is set and
-/// absolute, else `duscope` in the platform's cache directory under `HOME`
-/// (`~/Library/Caches` on macOS, `~/.cache` elsewhere). `env` reads a
-/// variable; `None` when neither is set.
+/// configuration name none: `$XDG_CACHE_HOME/duscope`, else `duscope` in the
+/// platform's cache directory under `HOME` (`~/Library/Caches` on macOS,
+/// `~/.cache` elsewhere), each a [`crate::config::base_dir`]. `env` reads a
+/// variable; `None` when neither is one.
 pub fn default_dir(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let set = |name: &str| env(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let cache = set("XDG_CACHE_HOME")
-        .filter(|p| p.is_absolute())
-        .or_else(|| set("HOME").map(|home| duscope_walk::cache_dir(&home)))?;
+    let base = |name: &str| crate::config::base_dir(&env, name);
+    let cache = base("XDG_CACHE_HOME")
+        .or_else(|| base("HOME").map(|home| duscope_walk::cache_dir(&home)))?;
     Some(cache.join("duscope"))
 }
 
