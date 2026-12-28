@@ -62,6 +62,7 @@ use duscope_core::index::ScanId;
 use duscope_core::query::Regex;
 use duscope_core::query::cursor::Cursor;
 use duscope_core::query::sql;
+use duscope_walk::Attrs;
 use serde::Serialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
@@ -1487,9 +1488,10 @@ impl<'a> CommandLine<'a> {
 }
 
 /// The command line of a read-only tool: `--no-scan`, so the verb never
-/// scans or saves; `--scan` and the saved scan the call names; the flags
-/// `flags` adds from the call's arguments; and last the path, bound to the
-/// roots.
+/// scans or saves; `--scan` and the saved scan the call names, the one its
+/// cursor pages, or else the one every tool reads with no `scan_id`
+/// ([`chosen`]); the flags `flags` adds from the call's arguments; and last
+/// the path, bound to the roots.
 fn read_only(
     verb: &'static str,
     arguments: &Map<String, Value>,
@@ -1504,12 +1506,44 @@ fn read_only(
     let path = path_argument(arguments, "path", scan.as_ref(), context.roots)?;
     let mut line = CommandLine::new(arguments);
     line.push("--no-scan");
-    if let Some(selector) = scan.map(|scan| scan.selector).or(paged) {
+    // Access times are in a scan taken with --attrs full alone.
+    let needs = if arguments.get("atime").and_then(Value::as_bool) == Some(true) {
+        Attrs::Full
+    } else {
+        Attrs::Basic
+    };
+    let selector = match (scan, paged) {
+        (_, Some(paged)) => Some(paged),
+        (scan, None) => chosen(scan, &path, context, needs),
+    };
+    if let Some(selector) = selector {
         line.push("--scan").push(selector);
     }
     flags(&mut line);
     line.push(path);
     Ok(line.invocation(verb))
+}
+
+/// The `--scan` a tool that reads the saved scan at `path` passes for
+/// `scan`, what the call's `scan_id` names: the scan's id; with none, or
+/// `latest`, the id of the one every tool reads then
+/// ([`query::latest_scan`]), so that each reads the same scan whatever its
+/// verb's options, of those that hold what the call `needs`. Where none is
+/// found, or the saved scans cannot be listed, what the call named, or
+/// nothing: the verb then answers as it does with no scan to read.
+pub(super) fn chosen(
+    scan: Option<ScanArgument>,
+    path: &Path,
+    context: &Context<'_>,
+    needs: Attrs,
+) -> Option<String> {
+    match scan {
+        Some(scan) if scan.selector != "latest" => Some(scan.selector),
+        named => query::latest_scan(context, path, false, needs)
+            .ok()
+            .flatten()
+            .or(named.map(|scan| scan.selector)),
+    }
 }
 
 /// The id of the saved scan the call's `cursor` pages, for a call that

@@ -235,15 +235,15 @@ fn p5_sec_07_top_reads_the_bound_path_not_what_a_link_put_there_leads_to() {
         .filter_map(|row| row["name"].as_str())
         .collect();
     assert!(names.contains(&"diary.txt"), "{names:?}");
-    // The same command line run as from a shell resolves the path again,
-    // reaches the outside tree and takes its newer scan: what the swap is
-    // made to show.
+    // The same command line run as from a shell resolves the path again
+    // and reaches the outside tree, which the scan the tool named does not
+    // hold: what the swap is made to show.
     let invocation = bind(&env, &tree.roots(), "duscope_top", &arguments);
     tree.swap();
     let shell = runner(&env).run(&invocation);
     tree.unswap();
     assert!(shell.json.contains("private-outside"), "{}", shell.json);
-    assert!(shell.json.contains(&saved.hidden), "{}", shell.json);
+    assert!(!shell.json.contains(&saved.hidden), "{}", shell.json);
 }
 
 #[test]
@@ -678,15 +678,20 @@ fn p5_sec_07_a_path_below_a_directory_gone_since_the_scan_answers_from_the_scan(
     assert!(reply["result"]["handle"].is_null(), "{reply:#}");
     // schema: nothing there, as before.
     let below = tree.flip.join("deeper/below");
-    let invocation = bind(
-        &env,
-        &roots,
-        "duscope_schema",
-        &json!({"path": below.to_str().unwrap()}),
-    );
-    let (ok, reply) = run_bound(&env, &roots, &invocation);
-    assert!(!ok, "{reply:#}");
-    assert_eq!(reply["error"]["code"], "scan_not_found", "{reply:#}");
+    let index_dir = env.index_dir();
+    let context = Context {
+        roots: &roots,
+        index_dir: &index_dir,
+    };
+    let refusal = tool("duscope_schema")
+        .invocation(
+            json!({"path": below.to_str().unwrap()})
+                .as_object()
+                .unwrap(),
+            &context,
+        )
+        .unwrap_err();
+    assert_eq!(refusal.code, "scan_not_found", "{refusal:?}");
     // A file in a directory's place is still changed.
     std::fs::write(tree.flip.join("deeper"), b"a file").unwrap();
     let invocation = bind(

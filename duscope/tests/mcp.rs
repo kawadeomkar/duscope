@@ -3528,3 +3528,141 @@ fn p5_mcp_06_a_max_chars_past_what_claude_code_takes_is_declared_as_that() {
         served.stderr
     );
 }
+
+// P5-MCP-05: with no `scan_id`, or `latest`, every tool reads the same saved
+// scan: the newest the roots show that holds the path, whatever options it
+// was taken with (an import aside), and not one that listed the path and
+// left it out.
+
+/// A root of its own, canonical, holding `keep/file` and `big/file`, saved
+/// twice: first as a scan would take it by default, then, newer, with
+/// `--exclude big`, which lists `big` and does not enter it. The root and
+/// the two ids, older first.
+fn two_scans(env: &TestEnv) -> (PathBuf, String, String) {
+    let root = env.work_dir().canonicalize().unwrap().join("two");
+    for dir in ["keep", "big"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+        std::fs::write(root.join(dir).join("file"), vec![0u8; 20_000]).unwrap();
+    }
+    let older = save_with(env, &root, &["--test-now", "2036-12-30T00:00:00Z"]);
+    let newer = save_with(
+        env,
+        &root,
+        &["--exclude", "big", "--test-now", "2036-12-31T00:00:00Z"],
+    );
+    (root, older, newer)
+}
+
+/// What `tool`, given `arguments` and a `path`, reads with no `scan_id` and
+/// with `latest`: at the root, which both scans hold, the newer, taken with
+/// other options than the tool's verb would scan with; at `big`, which the
+/// newer one listed and left out, the older.
+fn every_tool_reads_the_same_scan(tool: &str, arguments: &Value) {
+    let env = TestEnv::new();
+    let (root, older, newer) = two_scans(&env);
+    let with = |path: &Path, latest: bool| {
+        let mut arguments = arguments.clone();
+        arguments["path"] = json!(path);
+        if latest {
+            arguments["scan_id"] = json!("latest");
+        }
+        arguments
+    };
+    let big = root.join("big");
+    let served = serve(
+        &env,
+        &roots(&[&root]),
+        &[
+            call(1, tool, &with(&root, false)),
+            call(2, tool, &with(&root, true)),
+            call(3, tool, &with(&big, false)),
+            call(4, tool, &with(&big, true)),
+        ],
+    );
+    for (id, expected) in [(1, &newer), (2, &newer), (3, &older), (4, &older)] {
+        let result = served.result(id);
+        assert_eq!(result["isError"], false, "{tool} {id}: {result}");
+        assert_eq!(
+            result["structuredContent"]["scan"]["id"],
+            expected.as_str(),
+            "{tool} {id}: {result}"
+        );
+    }
+}
+
+#[test]
+fn p5_mcp_05_duscope_summary_reads_the_scan_every_tool_reads() {
+    every_tool_reads_the_same_scan("duscope_summary", &json!({}));
+}
+
+#[test]
+fn p5_mcp_05_duscope_top_reads_the_scan_every_tool_reads() {
+    every_tool_reads_the_same_scan("duscope_top", &json!({"files": true}));
+}
+
+#[test]
+fn p5_mcp_05_duscope_by_type_reads_the_scan_every_tool_reads() {
+    every_tool_reads_the_same_scan("duscope_by_type", &json!({}));
+}
+
+#[test]
+fn p5_mcp_05_duscope_caches_reads_the_scan_every_tool_reads() {
+    every_tool_reads_the_same_scan("duscope_caches", &json!({}));
+}
+
+#[test]
+fn p5_mcp_05_duscope_stale_reads_the_scan_every_tool_reads() {
+    every_tool_reads_the_same_scan("duscope_stale", &json!({}));
+}
+
+#[test]
+fn p5_mcp_05_duscope_explain_reads_the_scan_every_tool_reads() {
+    every_tool_reads_the_same_scan("duscope_explain", &json!({}));
+}
+
+#[test]
+fn p5_mcp_05_duscope_query_reads_the_scan_every_tool_reads() {
+    every_tool_reads_the_same_scan("duscope_query", &json!({"sql": "SELECT 1 AS one"}));
+}
+
+#[test]
+fn p5_mcp_05_duscope_schema_reads_the_scan_every_tool_reads() {
+    every_tool_reads_the_same_scan("duscope_schema", &json!({}));
+}
+
+/// A call that asks for access times reads the newest scan that holds them,
+/// one taken with `--attrs full`, though a newer scan of the root was taken
+/// without: the one scan every tool reads otherwise holds none.
+#[test]
+fn p5_mcp_05_duscope_stale_with_atime_reads_the_newest_scan_with_access_times() {
+    let env = TestEnv::new();
+    let base = small_tree(&env);
+    let root = base.join("root");
+    let full = save_with(
+        &env,
+        &root,
+        &["--attrs", "full", "--test-now", "2036-12-30T00:00:00Z"],
+    );
+    let basic = save_with(&env, &root, &["--test-now", "2036-12-31T00:00:00Z"]);
+    let atime = json!({"path": root, "atime": true, "older_than": "1h", "min_size": "1"});
+    let mut latest = atime.clone();
+    latest["scan_id"] = json!("latest");
+    let served = serve(
+        &env,
+        &roots(&[&root]),
+        &[
+            call(1, "duscope_stale", &atime),
+            call(2, "duscope_stale", &latest),
+            call(3, "duscope_stale", &json!({"path": root})),
+        ],
+    );
+    for (id, expected) in [(1, &full), (2, &full), (3, &basic)] {
+        let result = served.result(id);
+        assert_eq!(result["isError"], false, "{id}: {result}");
+        assert_eq!(
+            result["structuredContent"]["scan"]["id"],
+            expected.as_str(),
+            "{id}: {result}"
+        );
+    }
+}

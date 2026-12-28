@@ -5,12 +5,14 @@
 //! reads only a scan whose root is a root or lies under one: one whose root
 //! lies above a root holds what is outside the roots, and is not found, as
 //! one the roots hide. With no `scan_id` (or `latest`) it reads the newest
-//! such scan that holds the path, and names it to the verb by its id.
+//! such scan that holds the path, as every tool chooses ([`latest_scan`]),
+//! and names it to the verb by its id.
 
 use std::path::{Path, PathBuf};
 
 use duscope_core::index::Index;
-use duscope_core::query::{TreeView, clock, index_files};
+use duscope_core::query::{ScanQuery, ScanSelector, clock, resolve_scan};
+use duscope_walk::Attrs;
 use serde_json::{Map, Value};
 
 use super::{
@@ -107,7 +109,7 @@ pub(super) fn whole_scan(
         return Ok((scan.selector, path));
     }
     let path = path_argument(arguments, "path", None, context.roots)?;
-    let id = newest_inside(context, &path)?.ok_or_else(|| Refusal {
+    let id = latest_scan(context, &path, true, Attrs::Basic)?.ok_or_else(|| Refusal {
         code: "scan_not_found",
         message: format!(
             "no saved scan of a directory under the roots holds {}",
@@ -118,27 +120,45 @@ pub(super) fn whole_scan(
     Ok((id, path))
 }
 
-/// The id of the newest saved scan, an import aside, whose root is a root
-/// or lies under one and holds `path`, of those not dated in the future
-/// (`ScanMeta::in_the_future`) and that the roots show
-/// ([`Roots::scan_visibility`](crate::roots::Roots::scan_visibility): not
-/// one that followed symbolic links, where anything lies outside the
-/// roots); refused where the saved scans cannot be listed
-/// ([`Refusal::unlisted`]).
-fn newest_inside(context: &Context<'_>, path: &Path) -> Result<Option<String>, Refusal> {
-    let files = index_files(context.index_dir).map_err(|e| Refusal::unlisted(&e))?;
-    let now = clock::now();
-    Ok(files
-        .into_iter()
-        .filter_map(|(id, file)| {
-            let index = Index::open(&file).ok()?;
-            let root = index.root_path();
-            let wanted = index.meta().source == "scan"
-                && !index.meta().in_the_future(now)
-                && path.starts_with(root)
-                && context.roots.scan_visibility(&index) == Visibility::Inside;
-            wanted.then(|| (index.meta().started_at, id.to_string()))
-        })
-        .max()
-        .map(|(_, id)| id))
+/// The id of the saved scan a tool reads at `path` when the call names none,
+/// or names `latest`: every tool chooses it alike, so that with no
+/// `scan_id` each reads the same scan. It is the newest saved scan that the
+/// roots show and that holds the path, whatever options it was taken with,
+/// an import aside, chosen in `latest`'s order and by its rules
+/// (`duscope_core::query::resolve_scan`): none dated in the future, and the
+/// path an entry the scan entered, not a directory it listed and left out.
+/// The roots show a scan of a root or of a directory under one, and, for a
+/// tool that reads the subtree at the path rather than the `whole` scan, one
+/// of a directory above a root ([`Roots::scan_visibility`]: never one that
+/// followed symbolic links, where anything lies outside the roots). A call
+/// that asks for what only a scan taken with `--attrs full` holds (`needs`
+/// [`Attrs::Full`]: `duscope_stale`'s `atime`) takes the newest of those, as
+/// its verb's `latest` would. `None` where none does; refused where the
+/// saved scans cannot be listed ([`Refusal::unlisted`]).
+///
+/// [`Roots::scan_visibility`]: crate::roots::Roots::scan_visibility
+pub(super) fn latest_scan(
+    context: &Context<'_>,
+    path: &Path,
+    whole: bool,
+    needs: Attrs,
+) -> Result<Option<String>, Refusal> {
+    let q = ScanQuery {
+        index_dir: context.index_dir,
+        path: Some(path),
+        cwd: path,
+        max_age_ns: i64::MAX,
+        now: clock::now(),
+        trust: &[],
+    };
+    let shown = |index: &Index| match context.roots.scan_visibility(index) {
+        Visibility::Inside => true,
+        Visibility::Above(_) => !whole,
+        Visibility::Hidden => false,
+    };
+    let holds = |index: &Index| needs == Attrs::Basic || index.attrs() == Attrs::Full;
+    let scanned = |index: &Index| index.meta().source == "scan" && holds(index) && shown(index);
+    resolve_scan(&ScanSelector::Latest, &q, scanned)
+        .map(|resolved| resolved.map(|r| r.index.meta().scan_id.to_string()))
+        .map_err(|e| Refusal::unlisted(&e))
 }
