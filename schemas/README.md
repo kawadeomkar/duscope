@@ -8,7 +8,7 @@ against, and the DDL of the index.
 | `envelope/<verb>.schema.json` | the `--json` envelope of each verb; `error.schema.json` for a failure, `spilled.schema.json` for the stub `--max-chars` prints | P2-CLI-01 |
 | `envelope/ndjson.schema.json` | a line of `--format ndjson`, whichever verb wrote it | P5-CLI-08 |
 | `envelope/history/<schema_version>/` | the envelope as the release that published that `schema_version` printed it, for the compatibility tests: `0.2/` alone until 1.0 | P2-CLI-01 |
-| `mcp/<tool>.input.json`, `mcp/<tool>.output.json` | the input and output schema of each MCP tool | P3-MCP-04, P3-MCP-07 |
+| `mcp/<tool>.input.json` | the input schema of each MCP tool; a tool declares no output schema, since its `structuredContent` is its verb's envelope, byte for byte | P3-MCP-04, P3-MCP-07 |
 | `mcp/MAPPING.md` | per tool: the verb flags exposed, renamed and excluded | P3-MCP-04, P3-MCP-07 |
 | `index/v3.sql` | the DDL of the index, `index_version` 3 (`v2.sql` until 3.0) | P2-IDX-01, P5-WALK-14 |
 
@@ -114,12 +114,9 @@ line's.
 - `duscope/tests/schemas.rs` applies the rules above to every file.
 - `crates/duscope-core/src/schema_drift.rs` is the drift test. Each
   `envelope/*.schema.json` file must equal the schema `schemars` derives from
-  its Rust type, with `x-*` keywords stripped from both. Each
-  `mcp/duscope_<tool>.output.json` must equal its verb's envelope schema apart
-  from `$id`, because a tool's `structuredContent` is byte-identical to
-  `duscope <verb> --json`; the verb is the tool name with `-` for `_`
-  (`duscope_by_type` is `by-type`). It is a unit test because the types derive
-  `JsonSchema` only under `cfg(test)`, which keeps `schemars` out of the binary.
+  its Rust type, with `x-*` keywords stripped from both. It is a unit test
+  because the types derive `JsonSchema` only under `cfg(test)`, which keeps
+  `schemars` out of the binary.
 - `crates/duscope-core/tests/schema_drift.rs` checks that `schemars` and
   `jsonschema` stay dev-dependencies, and that every schema under `history/`
   is a subset of its verb's schema now: nothing a published `schema_version`
@@ -138,5 +135,4 @@ The files are maintained by hand. When a type changes, the drift test fails and
 prints the schema derived from it. Copy the change into the file, keep the
 file's `x-*` keywords, mark what the change adds with `x-since` (above), and
 review the diff. A new envelope file also gets an entry in `derived_schemas()`
-in `schema_drift.rs`; a new MCP output file needs none, since the test finds it
-and checks it against its verb's envelope.
+in `schema_drift.rs`.

@@ -237,8 +237,14 @@ fn p5_sec_08_a_tool_refuses_an_outside_path_as_sent_whatever_is_there() {
         assert_refused_as_sent(&mut server, path);
     }
     // A link inside the root that leads out: one reply, whether or not what
-    // it leads to exists.
+    // it leads to exists. duscope_explain alone takes the link itself, as
+    // the command line does: it describes the link from its own lstat and
+    // names nothing where the link leads: its answer is the same whatever
+    // the link leads to, apart from what the link's own lstat gives (its
+    // size, the length of the target's text; its times and inode, in its
+    // handle).
     let probe = root.join("probe");
+    let mut explained = Vec::new();
     for target in [
         base.join("elsewhere/secret"),
         base.join("elsewhere/gone"),
@@ -247,9 +253,43 @@ fn p5_sec_08_a_tool_refuses_an_outside_path_as_sent_whatever_is_there() {
     ] {
         let _ = fs::remove_file(&probe);
         symlink(&target, &probe).unwrap();
-        assert_refused_as_sent(&mut server, &probe);
+        let sent = probe.to_str().unwrap();
+        for (tool, name, arguments) in path_tools() {
+            let reply = server.call(tool, &with(&arguments, name, sent));
+            if tool != "duscope_explain" {
+                assert_eq!(reply, outside(sent), "{tool}");
+                continue;
+            }
+            assert_eq!(reply["isError"], false, "{reply}");
+            let result = &reply["structuredContent"]["result"];
+            assert_eq!(result["kind"], "symlink", "{reply}");
+            let link = fs::symlink_metadata(&probe).unwrap();
+            assert_eq!(result["apparent_bytes"], link.len(), "{reply}");
+            let text = reply.to_string();
+            for mark in ["elsewhere", "secret", "gone"] {
+                assert!(!text.contains(mark), "{mark}: {reply}");
+            }
+            let mut answer = reply["structuredContent"].clone();
+            for own in [
+                "apparent_bytes",
+                "allocated_bytes",
+                "freeable_now_bytes",
+                "handle",
+                "atime",
+                "btime",
+                "ctime",
+                "mtime",
+            ] {
+                answer["result"].as_object_mut().unwrap().remove(own);
+            }
+            explained.push(answer);
+        }
         assert_refused_as_sent(&mut server, &probe.join("x"));
     }
+    assert!(
+        explained.windows(2).all(|pair| pair[0] == pair[1]),
+        "{explained:#?}"
+    );
     server.stop();
 }
 

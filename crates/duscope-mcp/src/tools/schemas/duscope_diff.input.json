@@ -24,6 +24,7 @@
     "depth": {
       "type": "integer",
       "minimum": 0,
+      "maximum": 4294967295,
       "description": "Compare the directories at this depth below the path whole"
     },
     "size": {

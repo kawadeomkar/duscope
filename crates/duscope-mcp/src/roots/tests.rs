@@ -1452,3 +1452,159 @@ fn p5_sec_08_r2_a_path_below_a_file_or_an_empty_link_is_read_as_written() {
     assert_eq!(made, cfg!(target_os = "macos"));
     assert_eq!(roots.bound_path(&empty, None), Ok(empty));
 }
+
+#[test]
+fn p5_mcp_06_a_root_under_another_is_dropped_and_still_never_removed() {
+    let tree = Tree::new();
+    let root = tree.path("root");
+    let inside = tree.path("root/inside");
+    // Given either way round, and through a link to it.
+    for given in [
+        vec![inside.clone(), root.clone()],
+        vec![root.clone(), inside.clone()],
+        vec![root.clone(), tree.path("root/inside_link")],
+    ] {
+        let roots = Roots::new(&given).unwrap();
+        assert_eq!(roots.paths(), std::slice::from_ref(&root), "{given:?}");
+        // A call without a path reads the outer root.
+        assert_eq!(roots.default_path(), Some(root.as_path()), "{given:?}");
+        // A scan above both is read at the outer root alone.
+        assert_eq!(
+            roots.visibility(&tree.base),
+            Visibility::Above(vec![root.clone()]),
+            "{given:?}"
+        );
+        // What either holds passes, as it did.
+        assert_eq!(
+            roots.bound_path(&tree.path("root/inside/file"), None),
+            Ok(tree.path("root/inside/file"))
+        );
+        // A root as given is never one a client may remove.
+        let refusal = roots.bound_item(&inside).unwrap_err();
+        assert!(refusal.message.contains("one of the roots"), "{refusal}");
+        roots.bound_item(&tree.path("root/inside/file")).unwrap();
+    }
+    // Roots side by side are both kept, and a call names one.
+    let both = Roots::new([tree.path("root"), tree.path("elsewhere")]).unwrap();
+    assert_eq!(both.paths().len(), 2);
+    assert_eq!(both.default_path(), None);
+}
+
+#[test]
+fn p5_mcp_06_a_link_in_a_root_binds_as_the_entry_and_is_never_read() {
+    let tree = Tree::new();
+    let roots = tree.roots();
+    let root = tree.path("root");
+    let link = tree.path("root/outside_link");
+    let elsewhere = ident(&tree.path("elsewhere"));
+    // The link itself, where it lies: one look, at its name in the root,
+    // and none at where it leads.
+    let mut bound = None;
+    let seen = looks(|| bound = Some(roots.bound_entry(&link, None)));
+    assert_eq!(bound, Some(Ok(link.clone())));
+    let names: Vec<&std::ffi::OsStr> = seen
+        .iter()
+        .filter(|(_, dir, _)| dir.as_path() == root)
+        .map(|(_, _, name)| name.as_os_str())
+        .collect();
+    assert_eq!(names, ["outside_link"], "{seen:?}");
+    assert!(seen.iter().all(|(dir, ..)| *dir != elsewhere), "{seen:?}");
+    assert!(
+        seen.iter()
+            .all(|(_, dir, _)| dir.starts_with(&root) || root.starts_with(dir))
+    );
+    // As bound_path, which follows it, refuses it.
+    refused(roots.bound_path(&link, None));
+    // So is a link out that leads nowhere, or back in.
+    let probe = tree.path("root/probe");
+    for target in [
+        tree.path("elsewhere/gone"),
+        PathBuf::from("../elsewhere/secret"),
+        tree.path("root/inside/file"),
+        PathBuf::from("probe"),
+    ] {
+        let _ = fs::remove_file(&probe);
+        symlink(&target, &probe).unwrap();
+        let seen = looks(|| bound = Some(roots.bound_entry(&probe, None)));
+        assert_eq!(bound, Some(Ok(probe.clone())), "{}", target.display());
+        let at_probe = seen
+            .iter()
+            .filter(|(_, dir, name)| dir.as_path() == root && name == "probe")
+            .count();
+        assert_eq!(at_probe, 1, "{seen:?}");
+        assert!(seen.iter().all(|(dir, ..)| *dir != elsewhere), "{seen:?}");
+    }
+    // Relative to a scan's root, and in a directory under the root.
+    assert_eq!(
+        roots.bound_entry(Path::new("outside_link"), Some(&root)),
+        Ok(link.clone())
+    );
+    symlink(tree.path("elsewhere/secret"), tree.path("root/inside/out")).unwrap();
+    assert_eq!(
+        roots.bound_entry(&tree.path("root/inside/out"), None),
+        Ok(tree.path("root/inside/out"))
+    );
+    // A link before the last part is followed, and refused where it leads
+    // out, with the same refusal as bound_path's.
+    for below in ["root/outside_link/secret", "root/outside_link/gone"] {
+        let path = tree.path(below);
+        assert_eq!(
+            roots.bound_entry(&path, None),
+            roots.bound_path(&path, None)
+        );
+        refused(roots.bound_entry(&path, None));
+    }
+    // What is not a link binds as bound_path binds it.
+    for path in [
+        "root",
+        "root/inside",
+        "root/inside/file",
+        "root/inside/gone",
+    ] {
+        let path = tree.path(path);
+        assert_eq!(
+            roots.bound_entry(&path, None),
+            roots.bound_path(&path, None)
+        );
+    }
+    refused(roots.bound_entry(&tree.path("elsewhere/secret"), None));
+    refused(roots.bound_entry(&tree.path("root/inside/../../elsewhere"), None));
+}
+
+#[test]
+fn p5_mcp_06_a_link_outside_every_root_is_followed_as_before() {
+    let tree = Tree::new();
+    let base = &tree.base;
+    // A link directly in a directory above a root, and one on the way to a
+    // root as given, lie under no root: each is followed, as bound_path
+    // follows it, to the root or into it.
+    symlink(tree.path("root/inside"), base.join("in")).unwrap();
+    fs::create_dir_all(base.join("home")).unwrap();
+    symlink(tree.path("root"), base.join("home/proj")).unwrap();
+    let roots = Roots::new([tree.path("root"), base.join("home/proj")]).unwrap();
+    assert_eq!(
+        roots.bound_entry(&base.join("in"), None),
+        Ok(tree.path("root/inside"))
+    );
+    assert_eq!(
+        roots.bound_entry(&base.join("home/proj"), None),
+        Ok(tree.path("root"))
+    );
+    // A link outside the roots that leads in is refused.
+    symlink(tree.path("root/inside"), tree.path("elsewhere/in")).unwrap();
+    refused(roots.bound_entry(&tree.path("elsewhere/in"), None));
+}
+
+#[test]
+fn p5_mcp_06_a_link_named_in_another_case_binds_in_the_stored_spelling() {
+    let tree = Tree::new();
+    if !folds_case(&tree.base) {
+        eprintln!("skipped: this volume compares names with their case");
+        return;
+    }
+    let roots = tree.roots();
+    assert_eq!(
+        roots.bound_entry(&tree.path("root/OUTSIDE_LINK"), None),
+        Ok(tree.path("root/outside_link"))
+    );
+}

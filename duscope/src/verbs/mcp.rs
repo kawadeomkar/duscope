@@ -6,8 +6,10 @@
 //! runs from a shell ([`crate::run_captured`]): the same flags, the same
 //! configuration file, the same index directory and `--max-chars`, so the
 //! result's `structuredContent` is the envelope that command prints, byte
-//! for byte. The server reads the configuration file as every verb does,
-//! and stops at start on one it cannot use; its index directory is
+//! for byte; past [`MAX_RESULT_CHARS`], the most a client takes, the server
+//! applies and declares that figure in place of `--max-chars`
+//! ([`served_max_chars`]). The server reads the configuration file as every
+//! verb does, and stops at start on one it cannot use; its index directory is
 //! `--index-dir` or `DUSCOPE_INDEX_DIR`, then the file's `index_dir`, then
 //! the default (P3-MCP-09). Nothing but protocol messages reaches stdout,
 //! and the output flags that name a format, a file or fields are refused
@@ -37,7 +39,7 @@ use duscope_core::{index, live};
 use duscope_mcp::discover::ServerConfig;
 use duscope_mcp::roots::{Refusal, Roots};
 use duscope_mcp::server::{Server, Tools};
-use duscope_mcp::tools::{Invocation, Outcome, Registry, Runner};
+use duscope_mcp::tools::{Invocation, MAX_RESULT_CHARS, Outcome, Registry, Runner};
 use duscope_mcp::transport::Transport;
 use duscope_mcp::worker::{CallSignals, Timing};
 
@@ -73,9 +75,9 @@ pub fn serve(args: &McpArgs, global: &GlobalArgs, output: &OutputArgs) -> Result
     let index_dir = index_dir(global.index_dir.clone(), &config, |name| {
         std::env::var_os(name)
     })?;
-    let max_chars = output.max_chars.unwrap_or(DEFAULT_MAX_CHARS);
+    let max_chars = served_max_chars(output.max_chars);
     super::scans::trim_served(&index_dir);
-    let mut registry = Registry::new(max_chars, args.allow_delete);
+    let mut registry = Registry::new(max_chars.unwrap_or(DEFAULT_MAX_CHARS), args.allow_delete);
     for tool in tools() {
         registry.register(tool).map_err(|e| {
             Failure::new(
@@ -87,7 +89,7 @@ pub fn serve(args: &McpArgs, global: &GlobalArgs, output: &OutputArgs) -> Result
     }
     let runner: Box<dyn Runner> = Box::new(VerbRunner {
         index_dir: index_dir.clone(),
-        max_chars: output.max_chars,
+        max_chars,
         config: global.config.clone(),
     });
     #[cfg(debug_assertions)]
@@ -114,6 +116,24 @@ pub fn serve(args: &McpArgs, global: &GlobalArgs, output: &OutputArgs) -> Result
     Transport::start(std::io::stdin(), std::io::stdout(), server)
         .and_then(Transport::wait)
         .map_err(failed)
+}
+
+/// The `--max-chars` the server applies, `given`: what its tools declare as
+/// `maxResultSizeChars` and its verbs spill past. Past
+/// [`MAX_RESULT_CHARS`], which is the most Claude Code takes, that figure,
+/// with a warning in the log, so that no tool declares more than a client
+/// takes nor returns more than it declares. `0`, which never spills, and
+/// none, the verbs' default, as given.
+fn served_max_chars(given: Option<usize>) -> Option<usize> {
+    given.map(|chars| {
+        if chars > MAX_RESULT_CHARS {
+            log::warn!(
+                "--max-chars {chars} is past the {MAX_RESULT_CHARS} characters Claude Code \
+                 takes: the tools spill past, and declare, {MAX_RESULT_CHARS}"
+            );
+        }
+        chars.min(MAX_RESULT_CHARS)
+    })
 }
 
 /// The index directory the server reads and saves into, as every verb

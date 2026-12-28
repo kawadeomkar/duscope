@@ -25,17 +25,21 @@ directories the client may reach, and it can be given several:
   place. Every part that is not a link must lie under a root, above one, or
   on the way to one as it was given: the path is refused at the first that
   does not, before anything below it is looked at. So a link inside a root
-  that leads out of it is refused, whether or not what it leads to exists, by
-  `duscope_explain` too, which on the command line explains such a link
-  itself; and a path that leads into a root may still be refused for what it
-  passes: a link outside the roots that leads to a root or into one (unless it
-  lies directly in a directory above a root or on the way to one as given), a
-  link in a root that goes out and comes back in, as `npm link` makes.
-  To read such a path, give the root in that spelling too, `--roots ~/proj`
-  beside or in place of the directory it leads to: each spelling's way is
-  recorded, and the root is kept once. A link to a directory below a root,
-  given too, is a second root of its own, and a tool called without a path
-  then answers `usage`. `--roots .` also records the way `$PWD` names the
+  that leads out of it is refused, whether or not what it leads to exists,
+  and so is every path below it. `duscope_explain` alone takes a link in a
+  root, wherever it leads, as the last part of its path, and explains the link itself, as on the command
+  line, from its own `lstat`: what it leads to is never read, and the reply
+  names only the link. A path that leads into a root may still be refused for
+  what it passes: a link outside the roots that leads to a root or into one
+  (unless it lies directly in a directory above a root or on the way to one
+  as given), a link in a root that goes out and comes back in, as `npm link`
+  makes. To read such a path, give the root in that spelling too,
+  `--roots ~/proj` beside or in place of the directory it leads to: each
+  spelling's way is recorded, and the root is kept once. A root that lies
+  under another, given beside it or reached through such a spelling, is
+  dropped as the server starts: the outer root holds all it holds, a tool
+  called without a path reads the outer root, and `duscope_delete` still
+  refuses to move either. `--roots .` also records the way `$PWD` names the
   working directory by, where the shell reached it through a link.
 - A part that is not there, a link that leads nowhere, in a loop or past the
   links the system follows in one path (32 on macOS, 40 on Linux), and a link
@@ -245,8 +249,10 @@ than they finish meets these limits:
   spilled: a failed `duscope_delete` leaves out its plan's last items until it fits, keeping the
   first whole, and the text block says how many; an error's message and hint are cut to fit. The
   text block is at most 600 characters. Under `--max-chars 0` nothing spills and no size is
-  declared. A `--max-chars` under about 2,000 cannot hold the short envelope itself, which names
-  the file twice, and its result passes the size declared.
+  declared. Claude Code takes at most 500,000 characters: a larger `--max-chars` is applied and
+  declared as 500,000, and the server says so in its log as it starts. A `--max-chars` under
+  about 2,000 cannot hold the short envelope itself, which names the file twice, and its result
+  passes the size declared.
 - The server bounds what its tools leave in the index directory, as it starts and after each
   call. Of its spill files, named `<scan>-mcp-<verb>-<time>.json`, it keeps the newest 16, within
   64 MiB together; the newest always stays, whatever its size (`duscope_query`'s holds 16 MiB of

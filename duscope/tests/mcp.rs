@@ -3495,3 +3495,30 @@ fn p5_mcp_02_a_server_bounds_what_its_calls_leave() {
         .mode();
     assert_eq!(mode & 0o7777, 0o700);
 }
+
+#[test]
+fn p5_mcp_06_a_max_chars_past_what_claude_code_takes_is_declared_as_that() {
+    let env = TestEnv::new();
+    let base = small_tree(&env);
+    let served = serve(
+        &env,
+        &[
+            roots(&[&base.join("root")]),
+            vec!["--max-chars".into(), "1000000".into()],
+        ]
+        .concat(),
+        &[request(1, "tools/list", &json!({}))],
+    );
+    for tool in served.result(1)["tools"].as_array().unwrap() {
+        assert_eq!(
+            tool["_meta"]["anthropic/maxResultSizeChars"], 500_000,
+            "{tool}"
+        );
+    }
+    // The person who started the server is told.
+    assert!(
+        served.stderr.contains("--max-chars 1000000") && served.stderr.contains("500000"),
+        "{}",
+        served.stderr
+    );
+}

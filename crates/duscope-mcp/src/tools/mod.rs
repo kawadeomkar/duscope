@@ -15,9 +15,12 @@
 //! carries names as they are, which a client reads as data.
 //!
 //! `tools/list` is the same in every answer: the tools sorted by name, each
-//! with its annotations (`openWorldHint` always false) and
+//! with its input schema, its annotations (`openWorldHint` always false) and
 //! `_meta["anthropic/maxResultSizeChars"]` equal to `--max-chars` (none
-//! under `--max-chars 0`, which never spills). A result stays within it,
+//! under `--max-chars 0`, which never spills; past [`MAX_RESULT_CHARS`],
+//! the most Claude Code takes, the server spills and declares at that). No
+//! tool declares an output schema: its result is its verb's envelope, or the
+//! error envelope, or the spill stub. A result stays within it,
 //! counted in UTF-16 code units as a client counts: the verb puts an
 //! envelope past `--max-chars` less [`RESERVED_CHARS`] in a file and
 //! returns the stub, which fits that too; the text block takes at most
@@ -34,10 +37,17 @@
 //! reports ([`Runner::run_call`]).
 //!
 //! The input schemas are a subset of JSON Schema that `validate` checks in
-//! full: an object of named properties, each a string, integer, number,
-//! boolean or array of those or of objects of those, with `enum`, bounds,
-//! lengths, item counts and `pattern`. Registering a schema that uses any
-//! other keyword fails, so no part of a schema goes unchecked.
+//! full, as JSON Schema 2020-12 reads it: an object of named properties,
+//! each a string, integer, number, boolean or array of those or of objects
+//! of those, with `enum`, bounds, a string's length, an array's item count
+//! and `pattern`. Registering a schema that uses any other keyword fails, so
+//! no part of a schema goes unchecked; so does a length on what is not a
+//! string, which JSON Schema would not check. An integer is any number with
+//! no fraction, `5.0` and `1e2` among them, and its verb is given it in
+//! digits (`Schema::integers`). Every integer a shipped tool takes has a
+//! `minimum` and a `maximum` its verb takes, each within 2^53 of zero, where
+//! a JSON number holds every integer exactly, so the checks compare exactly
+//! and the verb takes every value they let through.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -148,11 +158,6 @@ pub trait Tool: Send + Sync {
     /// The input schema, as JSON text.
     fn input_schema(&self) -> &'static str;
 
-    /// The output schema, as JSON text, when the tool declares one.
-    fn output_schema(&self) -> Option<&'static str> {
-        None
-    }
-
     /// The verb its calls run, known before its arguments are checked: what
     /// a call past its deadline tells the client to run in a terminal. `None`,
     /// the default, names the binary alone.
@@ -257,12 +262,11 @@ impl fmt::Display for RegistryError {
 
 impl std::error::Error for RegistryError {}
 
-/// A registered tool, its schemas read once.
+/// A registered tool, its input schema read once.
 struct Entry {
     tool: Box<dyn Tool>,
     input: Box<RawValue>,
     schema: Schema,
-    output: Option<Box<RawValue>>,
 }
 
 /// The characters of `--max-chars` a tool's result keeps for its text block
@@ -273,6 +277,11 @@ pub const RESERVED_CHARS: usize = 1_000;
 /// The most characters a result's text block takes, as JSON writes it: a
 /// longer one is cut, and ends with an ellipsis.
 pub const TEXT_CHARS: usize = 600;
+
+/// The most `_meta["anthropic/maxResultSizeChars"]` a tool may declare:
+/// Claude Code takes no larger figure. A server given a larger
+/// `--max-chars` keeps its results within this, and declares it.
+pub const MAX_RESULT_CHARS: usize = 500_000;
 
 /// The tools a server offers.
 pub struct Registry {
@@ -292,17 +301,18 @@ impl fmt::Debug for Registry {
 }
 
 impl Registry {
-    /// An empty registry whose tools declare `max_chars`, listing the tools
-    /// that delete only when `allow_delete`.
+    /// An empty registry whose tools declare `max_chars`, at most
+    /// [`MAX_RESULT_CHARS`], and whose results stay within that; listing the
+    /// tools that delete only when `allow_delete`.
     pub fn new(max_chars: usize, allow_delete: bool) -> Registry {
         Registry {
             tools: BTreeMap::new(),
-            max_chars,
+            max_chars: max_chars.min(MAX_RESULT_CHARS),
             allow_delete,
         }
     }
 
-    /// Adds `tool`, once its name and schemas pass. A destructive tool is
+    /// Adds `tool`, once its name and input schema pass. A destructive tool is
     /// left out without `--allow-delete`, and is not an error.
     pub fn register(&mut self, tool: Box<dyn Tool>) -> Result<(), RegistryError> {
         let name = tool.name();
@@ -326,32 +336,24 @@ impl Registry {
         if tool.annotations().destructive && !self.allow_delete {
             return Ok(());
         }
-        // A schema goes out as written, its keys in the author's order, on
+        // The schema goes out as written, its keys in the author's order, on
         // one line.
-        let read = |text: &str, which: &str| -> Result<(Value, Box<RawValue>), RegistryError> {
-            let parsed: Value = serde_json::from_str(text)
-                .map_err(|e| failed(format!("the {which} schema is not JSON: {e}")))?;
-            if !parsed.is_object() {
-                return Err(failed(format!("the {which} schema is not an object")));
-            }
-            let raw = RawValue::from_string(minify(text))
-                .map_err(|e| failed(format!("the {which} schema: {e}")))?;
-            Ok((parsed, raw))
-        };
-        let (parsed, input) = read(tool.input_schema(), "input")?;
+        let text = tool.input_schema();
+        let parsed: Value = serde_json::from_str(text)
+            .map_err(|e| failed(format!("the input schema is not JSON: {e}")))?;
+        if !parsed.is_object() {
+            return Err(failed("the input schema is not an object".to_owned()));
+        }
+        let input = RawValue::from_string(minify(text))
+            .map_err(|e| failed(format!("the input schema: {e}")))?;
         let schema =
             Schema::read(&parsed).map_err(|message| failed(format!("input schema: {message}")))?;
-        let output = tool
-            .output_schema()
-            .map(|text| read(text, "output").map(|(_, raw)| raw))
-            .transpose()?;
         self.tools.insert(
             name,
             Entry {
                 tool,
                 input,
                 schema,
-                output,
             },
         );
         Ok(())
@@ -383,7 +385,6 @@ impl Registry {
                     name: entry.tool.name(),
                     description: entry.tool.description(),
                     input_schema: &entry.input,
-                    output_schema: entry.output.as_deref(),
                     annotations: ListedAnnotations {
                         read_only_hint: annotations.read_only,
                         destructive_hint: annotations.destructive,
@@ -502,13 +503,14 @@ impl Prepared<'_> {
         }
     }
 
-    /// The command line the arguments make, or why they are refused.
+    /// The command line the arguments make, or why they are refused: once
+    /// they pass the schema, the tool reads each integer in digits.
     fn check(&self) -> Result<Invocation, Refusal> {
         let none = Map::new();
         let arguments = self.arguments.unwrap_or(&none);
-        self.schema
-            .check(self.tool.name(), arguments)
-            .and_then(|()| self.tool.invocation(arguments, &self.context))
+        self.schema.check(self.tool.name(), arguments)?;
+        let arguments = self.schema.integers(arguments);
+        self.tool.invocation(&arguments, &self.context)
     }
 
     /// The call's result, from what its verb wrote.
@@ -526,8 +528,6 @@ pub struct ListedTool<'a> {
     name: &'static str,
     description: &'static str,
     input_schema: &'a RawValue,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    output_schema: Option<&'a RawValue>,
     annotations: ListedAnnotations,
     #[serde(rename = "_meta")]
     meta: Map<String, Value>,
@@ -1013,6 +1013,13 @@ impl Property {
         {
             return Err("minItems and maxItems are for arrays".to_owned());
         }
+        // JSON Schema counts a length on a string alone: on anything else
+        // the keyword checks nothing, which the server would not say.
+        if kind != Kind::String
+            && (object.contains_key("minLength") || object.contains_key("maxLength"))
+        {
+            return Err("minLength and maxLength are for strings".to_owned());
+        }
         let pattern = object
             .get("pattern")
             .map(|p| {
@@ -1084,14 +1091,11 @@ impl Property {
         }
     }
 
-    /// The bounds of the property's length: its characters, or an array's
-    /// items.
+    /// The bounds of the property's length: a string's characters, or an
+    /// array's items.
     fn length_bounds(&self) -> (Option<u64>, Option<u64>) {
         if self.kind == Kind::Array {
-            (
-                self.min_items.or(self.min_length),
-                self.max_items.or(self.max_length),
-            )
+            (self.min_items, self.max_items)
         } else {
             (self.min_length, self.max_length)
         }
@@ -1122,7 +1126,7 @@ impl Property {
     fn accepts(&self, value: &Value) -> bool {
         let typed = match self.kind {
             Kind::String => value.is_string(),
-            Kind::Integer => value.is_i64() || value.is_u64(),
+            Kind::Integer => integral(value).is_some(),
             Kind::Number => value.is_number(),
             Kind::Boolean => value.is_boolean(),
             Kind::Array => value.is_array(),
@@ -1134,7 +1138,11 @@ impl Property {
         if let (Value::Object(fields), Some(shape)) = (value, &self.object) {
             return validate(shape, fields).is_ok();
         }
-        if self.choices.as_ref().is_some_and(|c| !c.contains(value)) {
+        if self
+            .choices
+            .as_ref()
+            .is_some_and(|c| !c.iter().any(|choice| same(choice, value)))
+        {
             return false;
         }
         if let Some(x) = value.as_f64()
@@ -1201,6 +1209,90 @@ fn validate(schema: &Schema, arguments: &Map<String, Value>) -> Result<(), Strin
     Ok(())
 }
 
+/// Whether `a` and `b` are the same value as JSON Schema's `enum` compares
+/// them: numbers by what they are worth, `5` and `5.0` alike.
+fn same(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(_), Value::Number(_)) => match (integral(a), integral(b)) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => a.as_f64() == b.as_f64(),
+            _ => false,
+        },
+        _ => a == b,
+    }
+}
+
+/// `value` as an integer, when it is a number with no fraction, as JSON
+/// Schema counts an integer: `5`, and `5.0` and `5e0` too. One too large for
+/// 64 bits, which no shipped schema's bounds let through, stays as it was
+/// written.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn integral(value: &Value) -> Option<Value> {
+    // 2^63 and 2^64: an `f64` below either converts exactly.
+    const I64_END: f64 = 9_223_372_036_854_775_808.0;
+    const U64_END: f64 = 18_446_744_073_709_551_616.0;
+    if value.is_i64() || value.is_u64() {
+        return Some(value.clone());
+    }
+    let x = value.as_f64().filter(|x| x.fract() == 0.0)?;
+    Some(if (-I64_END..I64_END).contains(&x) {
+        Value::from(x as i64)
+    } else if (0.0..U64_END).contains(&x) {
+        Value::from(x as u64)
+    } else {
+        value.clone()
+    })
+}
+
+impl Schema {
+    /// `arguments`, which passed [`Schema::check`], with each integer in
+    /// digits: `5.0` as `5`, as a verb's flag takes it. Borrowed when every
+    /// integer is written so already.
+    fn integers<'a>(&self, arguments: &'a Map<String, Value>) -> Cow<'a, Map<String, Value>> {
+        let mut out: Cow<'a, Map<String, Value>> = Cow::Borrowed(arguments);
+        for (name, value) in arguments {
+            let Some(property) = self.properties.get(name) else {
+                continue;
+            };
+            if let Some(written) = property.integers(value) {
+                out.to_mut().insert(name.clone(), written);
+            }
+        }
+        out
+    }
+}
+
+impl Property {
+    /// `value` with each integer in it in digits, when one is not.
+    fn integers(&self, value: &Value) -> Option<Value> {
+        match (self.kind, value) {
+            (Kind::Integer, Value::Number(n)) if n.is_f64() => integral(value),
+            (Kind::Array, Value::Array(values)) => {
+                let items = self.items.as_deref()?;
+                let written: Vec<Option<Value>> =
+                    values.iter().map(|v| items.integers(v)).collect();
+                written.iter().any(Option::is_some).then(|| {
+                    Value::Array(
+                        values
+                            .iter()
+                            .zip(written)
+                            .map(|(v, w)| w.unwrap_or_else(|| v.clone()))
+                            .collect(),
+                    )
+                })
+            }
+            (Kind::Object, Value::Object(fields)) => {
+                let shape = self.object.as_deref()?;
+                match shape.integers(fields) {
+                    Cow::Owned(fields) => Some(Value::Object(fields)),
+                    Cow::Borrowed(_) => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
 /// The saved scan a call names, as the roots let the client see it: what
 /// the tool passes as `--scan`, and where the call's paths are read from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1260,9 +1352,32 @@ pub fn path_argument(
     scan: Option<&ScanArgument>,
     roots: &Roots,
 ) -> Result<PathBuf, Refusal> {
+    bound_argument(arguments, name, scan, roots, Roots::bound_path)
+}
+
+/// [`path_argument`], for a tool that speaks of the entry the path names:
+/// a symbolic link under a root that is its last part is that entry, never
+/// followed ([`Roots::bound_entry`]).
+pub fn entry_argument(
+    arguments: &Map<String, Value>,
+    name: &str,
+    scan: Option<&ScanArgument>,
+    roots: &Roots,
+) -> Result<PathBuf, Refusal> {
+    bound_argument(arguments, name, scan, roots, Roots::bound_entry)
+}
+
+/// [`path_argument`], a path the call names bound by `bind`.
+fn bound_argument(
+    arguments: &Map<String, Value>,
+    name: &str,
+    scan: Option<&ScanArgument>,
+    roots: &Roots,
+    bind: fn(&Roots, &Path, Option<&Path>) -> Result<PathBuf, Refusal>,
+) -> Result<PathBuf, Refusal> {
     if let Some(path) = arguments.get(name).and_then(Value::as_str) {
         let base = scan.and_then(|scan| scan.root.as_deref());
-        return roots.bound_path(Path::new(path), base);
+        return bind(roots, Path::new(path), base);
     }
     scan.and_then(|scan| scan.default_path.clone())
         .or_else(|| roots.default_path().map(Path::to_owned))

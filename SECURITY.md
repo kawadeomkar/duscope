@@ -403,13 +403,16 @@ newest 8 ([The MCP server](#the-mcp-server), Writes).
     root. On macOS each part is read in the spelling the volume stores, so a directory above a
     root may be named in another case or Unicode form where the volume compares names without
     them; on Linux a name is taken as given, and such a directory in another case is refused.
-  - So a link inside a root that leads out of it is refused, and a path may lead into a root
-    and still be refused for what it passes: a link outside the roots that leads to a root or
+  - So a link inside a root that leads out of it is refused, and so is every path below it;
+    `duscope_explain` alone takes a link in a root, wherever it leads, as its path's last
+    part, and describes the link itself from its own lstat, reading nothing it leads to. A
+    path may lead into a root and still be refused for what it passes: a link outside the roots that leads to a root or
     into one, unless it lies directly in a directory above a root or on the way to one as
     given; a link in a root that goes out and comes back in (an `npm link`). Giving the root in
     that spelling as well makes such a path readable: a root given twice is kept once, and each
     spelling adds its way. A link to a directory below a root is no spelling of the root: given
-    too, it is a second root, and a tool called without a path then asks for one.
+    too, it lies under the root and is dropped as the server starts, so a tool called without a
+    path reads the outer root, and `duscope_delete` refuses to move either.
   - A part that does not exist (a file deleted since the scan), a symbolic link the system
     would not follow (to nothing, in a loop, or past the links the system follows in one path,
     32 on macOS and 40 on Linux), and a file where the path goes on below it, end what is looked

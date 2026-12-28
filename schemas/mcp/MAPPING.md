@@ -2,10 +2,11 @@
 
 How each MCP tool maps onto its verb: the verb's flags the tool exposes, the ones
 it renames, and the ones it excludes, with the reason. `<tool>.input.json` beside
-this file is the tool's hand-written input schema and `<tool>.output.json` its
-output schema. A test compares each input schema with the clap definition of its
-verb through this file, and fails on a flag that is neither exposed nor listed as
-excluded.
+this file is the tool's hand-written input schema. A tool declares no output
+schema: its `structuredContent` is byte for byte the `--json` envelope of its
+verb, which `../envelope/<verb>.schema.json` describes. A test compares each
+input schema with the clap definition of its verb through this file, and fails
+on a flag that is neither exposed nor listed as excluded.
 
 Each tool has a section headed `` ### `<tool>` (`<verb>`) `` with one table, and
 the global flags have one table for every tool. A row names a flag (`--long`, or

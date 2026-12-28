@@ -1,7 +1,10 @@
 //! `--roots`: the directories an MCP client may reach, and the checks every
 //! tool's paths and saved scans go through.
 //!
-//! The roots are canonicalised once, at startup. A path a client sends is
+//! The roots are canonicalised once, at startup, and a root that lies under
+//! another is dropped: the outer one holds all it does, and a tool called
+//! without a path reads the one root left. A root as given stays a root a
+//! client may not remove ([`Roots::bound_item`]). A path a client sends is
 //! refused (`refused_path`) when it holds a `..`, which could climb out of a
 //! root. Otherwise it is walked from `/` one part at a time, through
 //! descriptors (`Roots::walk`): each directory opened relative to the one
@@ -17,7 +20,10 @@
 //! So each look is at a name directly in such a directory, and a path that
 //! leads outside is refused alike whatever lies there, even one that would
 //! lead back into a root (P5-SEC-08). A path is read when it ends under a
-//! root.
+//! root. A tool that speaks of the entry a path names, not of what it leads
+//! to (`duscope_explain`), binds it with [`Roots::bound_entry`]: there a
+//! symbolic link that is the path's last part, in a directory under a root,
+//! is the entry, read where it lies, and its target is never read.
 //!
 //! The path read is the one the walk reached, each part as `realpath` spells
 //! it ([`CheckedDir::lookup`]), as the saved scans do: on macOS in the
@@ -116,7 +122,8 @@ impl Refusal {
     /// is there. A path through a link outside the roots, or through a root
     /// in a spelling it was not given in, is refused too; the hint says what
     /// makes it readable, the root given in that spelling as well. A link to
-    /// a directory below a root, so given, is a root of its own.
+    /// a directory below a root, so given, makes it readable too: its way is
+    /// recorded, though the root it names, under another, is dropped.
     fn outside(sent: &Path) -> Refusal {
         Refusal {
             code: "refused_path",
@@ -198,7 +205,11 @@ pub struct SavedScan {
 /// the ways to them as given.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Roots {
-    roots: Vec<PathBuf>,
+    /// The roots that lie under no other.
+    outer: Vec<PathBuf>,
+    /// Every root as given, canonical, sorted, without duplicates: those
+    /// under another included, which a client may not remove either.
+    named: Vec<PathBuf>,
     /// The directories on the way to a root as the person gave it that lie
     /// neither under nor above one, each in the volume's spelling, sorted:
     /// where a client may name a root in the spelling it was given in.
@@ -208,7 +219,8 @@ pub struct Roots {
 impl Roots {
     /// The roots `paths` name, each canonicalised: every one must be a
     /// directory there is. A root given twice, or through a link to another,
-    /// is kept once. The directories each spelling passes on its way to its
+    /// is kept once, and one under another is dropped: what it holds, the
+    /// outer one holds. The directories each spelling passes on its way to its
     /// root are recorded (`Roots::way`); a relative one's from the working
     /// directory, and from `$PWD` too where it names the working directory,
     /// as a shell that reached it through a link sets it.
@@ -234,8 +246,17 @@ impl Roots {
             }
         }
         roots.sort();
+        let named = roots.clone();
+        // Sorted, a root's ancestors among them come before it.
+        let mut outer: Vec<PathBuf> = Vec::new();
+        for root in roots {
+            if !outer.iter().any(|kept| root.starts_with(kept)) {
+                outer.push(root);
+            }
+        }
         let mut roots = Roots {
-            roots,
+            outer,
+            named,
             ways: Vec::new(),
         };
         let mut bases: Vec<PathBuf> = Vec::new();
@@ -264,7 +285,7 @@ impl Roots {
             }
         }
         ways.retain(|way| {
-            roots.root_of(way).is_none() && !roots.roots.iter().any(|root| root.starts_with(way))
+            roots.root_of(way).is_none() && !roots.outer.iter().any(|root| root.starts_with(way))
         });
         ways.sort();
         ways.dedup();
@@ -272,15 +293,15 @@ impl Roots {
         Ok(roots)
     }
 
-    /// The roots, canonical and sorted.
+    /// The roots, canonical and sorted, none under another.
     pub fn paths(&self) -> &[PathBuf] {
-        &self.roots
+        &self.outer
     }
 
     /// The root a tool reads when the client names no path: the one root,
     /// or `None` when there are several.
     pub fn default_path(&self) -> Option<&Path> {
-        match self.roots.as_slice() {
+        match self.outer.as_slice() {
             [root] => Some(root),
             _ => None,
         }
@@ -288,7 +309,7 @@ impl Roots {
 
     /// The root that holds `path`, which must be canonical.
     pub fn root_of(&self, path: &Path) -> Option<&Path> {
-        self.roots
+        self.outer
             .iter()
             .filter(|root| path.starts_with(root))
             .max_by_key(|root| root.components().count())
@@ -300,7 +321,24 @@ impl Roots {
     /// a `..`, is relative with no base, passes a part outside the roots, or
     /// does not end under a root.
     pub fn bound_path(&self, path: &Path, base: Option<&Path>) -> Result<PathBuf, Refusal> {
-        self.bind(path, base).map_err(|(refusal, leads)| {
+        self.bind(path, base, false).map_err(|(refusal, leads)| {
+            if let Some(leads) = leads {
+                log_outside(path, &leads);
+            }
+            refusal
+        })
+    }
+
+    /// [`Roots::bound_path`], for a tool that speaks of the entry `path`
+    /// names, not of what it leads to: a symbolic link that is the path's
+    /// last part, in a directory under a root, is that entry. The walk
+    /// stands on it where it lies, in the volume's spelling, and never reads
+    /// it, so where it leads, inside the roots or out, is neither read nor
+    /// named. A link that is the last part anywhere else (in a directory
+    /// above a root, or on the way to a root as given) is followed, as
+    /// `bound_path` follows it; a link before the last part, too.
+    pub fn bound_entry(&self, path: &Path, base: Option<&Path>) -> Result<PathBuf, Refusal> {
+        self.bind(path, base, true).map_err(|(refusal, leads)| {
             if let Some(leads) = leads {
                 log_outside(path, &leads);
             }
@@ -315,16 +353,18 @@ impl Roots {
     /// binds to that name, so it binds to `to` only where the name is `to`.
     /// Nothing is logged: the path is not a client's.
     pub fn binds_to(&self, path: &Path, to: &Path) -> bool {
-        self.bind(path, None)
+        self.bind(path, None, false)
             .is_ok_and(|resolved| resolved.as_path() == to)
     }
 
-    /// [`Roots::bound_path`], each refusal with where the path led when it
-    /// passed outside the roots, for the log.
+    /// [`Roots::bound_path`], or with `entry` [`Roots::bound_entry`], each
+    /// refusal with where the path led when it passed outside the roots, for
+    /// the log.
     fn bind(
         &self,
         path: &Path,
         base: Option<&Path>,
+        entry: bool,
     ) -> Result<PathBuf, (Refusal, Option<PathBuf>)> {
         let unlogged = |refusal: Refusal| -> (Refusal, Option<PathBuf>) { (refusal, None) };
         check_length(path.as_os_str().len()).map_err(unlogged)?;
@@ -344,7 +384,7 @@ impl Roots {
             ))));
         };
         check_length(joined.as_os_str().len()).map_err(unlogged)?;
-        let resolved = match self.walk(&joined) {
+        let resolved = match self.walk(&joined, entry) {
             Ok(resolved) if self.root_of(&resolved).is_some() => resolved,
             Ok(leads) | Err(leads) => return Err((Refusal::outside(path), Some(leads))),
         };
@@ -366,8 +406,8 @@ impl Roots {
     /// be absolute and free of `..`, and lie under a root, its parent walked
     /// as [`Roots::bound_path`] walks a path and its last component taken as
     /// written, so a symbolic link is checked where it lies, never where it
-    /// leads. A root itself is refused: a client may remove what lies under
-    /// a root, not the root.
+    /// leads. A root itself is refused, one under another root included: a
+    /// client may remove what lies under a root, not a root it was given.
     pub fn bound_item(&self, path: &Path) -> Result<(), Refusal> {
         check_length(path.as_os_str().len())?;
         let shown = path.display();
@@ -379,14 +419,14 @@ impl Roots {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return Err(Refusal::path(format!("{shown} is not an entry")));
         };
-        let resolved = match self.walk(parent) {
+        let resolved = match self.walk(parent, false) {
             Ok(parent) => parent.join(name),
             Err(leads) => {
                 log_outside(path, &leads.join(name));
                 return Err(Refusal::outside(path));
             }
         };
-        if self.roots.contains(&resolved) {
+        if self.named.contains(&resolved) {
             return Err(Refusal::path(format!(
                 "{shown} is one of the roots: a client may remove only what lies under them"
             )));
@@ -410,7 +450,11 @@ impl Roots {
     /// the deepest of `path`'s own parts it resolved, with the rest of them
     /// as written; the parts left, of `path` and of the links' targets, are
     /// still held to the roots, by name.
-    fn walk(&self, path: &Path) -> Result<PathBuf, PathBuf> {
+    ///
+    /// With `entry`, a symbolic link that is `path`'s last part, in a
+    /// directory under a root, is not followed: the walk stands on it
+    /// ([`Roots::bound_entry`]).
+    fn walk(&self, path: &Path, entry: bool) -> Result<PathBuf, PathBuf> {
         if !path.is_absolute() {
             return Err(path.to_owned());
         }
@@ -431,6 +475,8 @@ impl Roots {
                 (part, index)
             })
             .collect();
+        // `path`'s last part, which `entry` keeps where it lies.
+        let last = names.len().checked_sub(1).filter(|_| entry);
         let mut walk = Walk::new(self, true);
         // While the walk follows a link that is one of `path`'s own parts:
         // where it stood when it met the link, and the part's index.
@@ -443,7 +489,8 @@ impl Roots {
                 following = None;
             }
             let more = !queue.is_empty();
-            let mut step = walk.step(&part, more);
+            let follow = index.is_none() || index != last;
+            let mut step = walk.step(&part, more, follow);
             if let Step::Stuck = step {
                 written = written.or_else(|| {
                     following
@@ -451,7 +498,7 @@ impl Roots {
                         .or_else(|| index.map(|index| (walk.at.clone(), index)))
                 });
                 walk.stop();
-                step = walk.step(&part, more);
+                step = walk.step(&part, more, follow);
             }
             match step {
                 // By name, nothing is stuck.
@@ -504,7 +551,7 @@ impl Roots {
         let mut passed = Vec::new();
         let mut queue: VecDeque<Part> = parts(path).collect();
         while let Some(part) = queue.pop_front() {
-            match walk.step(&part, !queue.is_empty()) {
+            match walk.step(&part, !queue.is_empty(), true) {
                 Step::On => passed.push(walk.at.clone()),
                 Step::Link(target) => {
                     for part in parts(&target).rev() {
@@ -567,7 +614,7 @@ impl Roots {
     /// `/`. A tool call's verb, confined to them, judges it alike
     /// ([`duscope_core::live::anything_outside`]).
     pub fn anything_outside(&self) -> bool {
-        !self.roots.iter().any(|root| root.parent().is_none())
+        !self.outer.iter().any(|root| root.parent().is_none())
     }
 
     /// How a client sees a saved scan whose root is `scan_root`, by its root
@@ -590,7 +637,7 @@ impl Roots {
             return Visibility::Inside;
         }
         let below: Vec<PathBuf> = self
-            .roots
+            .outer
             .iter()
             .filter(|root| root.starts_with(scan_root))
             .cloned()
@@ -741,12 +788,13 @@ impl<'r> Walk<'r> {
         self.dir = None;
     }
 
-    /// One step, by `part`; `more` when parts follow it.
-    fn step(&mut self, part: &Part, more: bool) -> Step {
+    /// One step, by `part`; `more` when parts follow it; `follow` unless a
+    /// symbolic link there, under a root, is to be stood on, not followed.
+    fn step(&mut self, part: &Part, more: bool, follow: bool) -> Step {
         match part {
             Part::Top => self.top(),
             Part::Up => self.up(),
-            Part::Name(name) => self.name(name, more),
+            Part::Name(name) => self.name(name, more, follow),
         }
     }
 
@@ -761,7 +809,7 @@ impl<'r> Walk<'r> {
         self.at = PathBuf::from("/");
         self.depth = 0;
         self.above.clear();
-        self.inside = self.roots.roots.binary_search(&self.at).ok().map(|_| 0);
+        self.inside = self.roots.outer.binary_search(&self.at).ok().map(|_| 0);
         Step::On
     }
 
@@ -794,10 +842,11 @@ impl<'r> Walk<'r> {
     }
 
     /// `name`, in the directory the walk stands in: a link is read and
-    /// followed; anything else must lie where the roots admit it, and then
-    /// the walk stands on it, inside it when it is a directory and parts
-    /// follow.
-    fn name(&mut self, name: &OsStr, more: bool) -> Step {
+    /// followed, unless `follow` is false and the walk stands under a root,
+    /// where it stands on the link, unread; anything else must lie where the
+    /// roots admit it, and then the walk stands on it, inside it when it is
+    /// a directory and parts follow.
+    fn name(&mut self, name: &OsStr, more: bool, follow: bool) -> Step {
         let Some(dir) = self.dir.as_ref().filter(|_| self.looking) else {
             if !self.admits(name) {
                 return Step::Out(name.to_owned());
@@ -809,6 +858,10 @@ impl<'r> Walk<'r> {
         let Ok((kind, stored)) = dir.lookup(name) else {
             return Step::Stuck;
         };
+        if kind == Kind::Symlink && !follow && self.inside.is_some() {
+            self.push(&stored);
+            return Step::On;
+        }
         if kind == Kind::Symlink {
             if self.links == CheckedDir::LINK_LIMIT {
                 return Step::Stuck;
@@ -854,7 +907,7 @@ impl<'r> Walk<'r> {
         }
         let path = self.at.join(name);
         self.roots.root_of(&path).is_some()
-            || self.roots.roots.iter().any(|root| root.starts_with(&path))
+            || self.roots.outer.iter().any(|root| root.starts_with(&path))
             || self.roots.ways.binary_search(&path).is_ok()
     }
 
@@ -862,7 +915,7 @@ impl<'r> Walk<'r> {
     fn push(&mut self, name: &OsStr) {
         self.at.push(name);
         self.depth += 1;
-        if self.inside.is_none() && self.roots.roots.binary_search(&self.at).is_ok() {
+        if self.inside.is_none() && self.roots.outer.binary_search(&self.at).is_ok() {
             self.inside = Some(self.depth);
         }
     }
