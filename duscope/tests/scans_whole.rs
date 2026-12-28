@@ -193,6 +193,49 @@ fn served_scans(env: &TestEnv, root: &Path) -> Value {
     result["structuredContent"].clone()
 }
 
+/// 2,000 saved scans of the two directories under `tree`, 1,000 of each,
+/// made from one scan of each by copying its file: the ids, newest first.
+fn two_thousand_scans(env: &TestEnv, tree: &Path) -> Vec<String> {
+    let roots = [tree.join("a"), tree.join("b")];
+    for root in &roots {
+        fs::create_dir_all(root).unwrap();
+        fs::write(root.join("file"), b"saved scans").unwrap();
+    }
+    let templates = roots.each_ref().map(|root| save(env, root));
+    // Root a's copies a minute apart, root b's half a minute after each;
+    // the newest first: b's 999th, a's 999th, b's 998th, ...
+    let mut made: Vec<(i64, String)> = Vec::new();
+    for n in 0..1_000u32 {
+        for (side, template) in (0u8..).zip(&templates) {
+            let id = spread_id(u64::from(n) * 2 + u64::from(side));
+            let at = T0_NS + i64::from(n) * MINUTE_NS + i64::from(side) * MINUTE_NS / 2;
+            copy_as(template, &id, at);
+            made.push((at, id));
+        }
+    }
+    for template in &templates {
+        fs::remove_file(template).unwrap();
+    }
+    let unique: HashSet<&String> = made.iter().map(|(_, id)| id).collect();
+    assert_eq!(unique.len(), 2_000);
+    made.sort_by(|a, b| b.cmp(a));
+    made.into_iter().map(|(_, id)| id).collect()
+}
+
+/// What MCP's `duscope_scans` lists on a server whose root is `root`: the
+/// envelope whole, read from its spill where the tool's result could not
+/// hold it, which then carries the `spilled` warning alone.
+fn served_whole(env: &TestEnv, root: &Path) -> Value {
+    let served = served_scans(env, root);
+    let Some(path) = served["spilled"]["path"].as_str() else {
+        return served;
+    };
+    assert_eq!(served["spilled"]["rows"], 2_000, "{served}");
+    let codes: Vec<String> = warnings(&served).into_iter().map(|w| w.0).collect();
+    assert_eq!(codes, ["spilled"], "{served}");
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
 /// 2,000 saved scans, 1,000 of each of two roots, list whole with their
 /// total under the default descriptor limit, on the command line and
 /// through MCP's `duscope_scans`, which runs the same listing; `--prune`,
@@ -203,30 +246,7 @@ fn p5_cli_11_two_thousand_saved_scans_list_whole_and_prune_at_the_default_limit(
     let env = TestEnv::new();
     let started = Instant::now();
     let tree = env.work_dir().canonicalize().unwrap().join("tree");
-    let roots = [tree.join("a"), tree.join("b")];
-    for root in &roots {
-        fs::create_dir_all(root).unwrap();
-        fs::write(root.join("file"), b"saved scans").unwrap();
-    }
-    let templates = roots.each_ref().map(|root| save(&env, root));
-    // Root a's copies a minute apart, root b's half a minute after each;
-    // the newest first: b's 999th, a's 999th, b's 998th, ...
-    let mut expected: Vec<(i64, String)> = Vec::new();
-    for n in 0..1_000u32 {
-        for (side, template) in templates.iter().enumerate() {
-            let id = spread_id(u64::from(n) * 2 + side as u64);
-            let at = T0_NS + i64::from(n) * MINUTE_NS + side as i64 * MINUTE_NS / 2;
-            copy_as(template, &id, at);
-            expected.push((at, id));
-        }
-    }
-    for template in &templates {
-        fs::remove_file(template).unwrap();
-    }
-    let unique: HashSet<&String> = expected.iter().map(|(_, id)| id).collect();
-    assert_eq!(unique.len(), 2_000);
-    expected.sort_by(|a, b| b.cmp(a));
-    let newest_first: Vec<String> = expected.iter().map(|(_, id)| id.clone()).collect();
+    let newest_first = two_thousand_scans(&env, &tree);
     let made = started.elapsed();
 
     let out = limited(&env, &["scans", "--json", "--max-chars", "0"])
@@ -238,6 +258,11 @@ fn p5_cli_11_two_thousand_saved_scans_list_whole_and_prune_at_the_default_limit(
     assert_eq!(listed["returned_count"], 2_000);
     assert_eq!(listed["truncated"], false);
     assert_eq!(listed["warnings"], json!([]), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("2,000 saved scans · "),
+        "{}",
+        stderr(&out)
+    );
     let bytes: u64 = listed["entries"]
         .as_array()
         .unwrap()
@@ -253,7 +278,7 @@ fn p5_cli_11_two_thousand_saved_scans_list_whole_and_prune_at_the_default_limit(
         })
         .sum();
     assert_eq!(bytes, on_disk);
-    // Into a file, which needs one descriptor more, and with the footer.
+    // Into a file, which needs one descriptor more.
     let file = env.tmp_dir().join("scans.json");
     let out = limited(&env, &["scans", "--json", "-o", file.to_str().unwrap()])
         .output()
@@ -261,40 +286,19 @@ fn p5_cli_11_two_thousand_saved_scans_list_whole_and_prune_at_the_default_limit(
     assert!(out.status.success(), "{}", stderr(&out));
     let written: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     assert_eq!(ids(&written), newest_first);
-    let out = limited(&env, &["scans", "--format", "table"])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{}", stderr(&out));
-    let shown = String::from_utf8_lossy(&out.stdout);
-    assert!(shown.contains("2,000 saved scans · "), "{shown}");
     // The scans of one root.
+    let b = tree.join("b");
     let out = limited(
         &env,
-        &[
-            "scans",
-            roots[1].to_str().unwrap(),
-            "--json",
-            "--max-chars",
-            "0",
-        ],
+        &["scans", b.to_str().unwrap(), "--json", "--max-chars", "0"],
     )
     .output()
     .unwrap();
     assert_eq!(ok(&out)["total_count"], 1_000);
     let listed_at = started.elapsed();
 
-    // MCP's duscope_scans: the same listing, spilled past what a tool's
-    // result holds.
-    let served = served_scans(&env, &tree);
-    let whole = match served["spilled"]["path"].as_str() {
-        Some(path) => {
-            assert_eq!(served["spilled"]["rows"], 2_000, "{served}");
-            let codes: Vec<String> = warnings(&served).into_iter().map(|w| w.0).collect();
-            assert_eq!(codes, ["spilled"], "{served}");
-            serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
-        }
-        None => served,
-    };
+    // MCP's duscope_scans: the same listing.
+    let whole = served_whole(&env, &tree);
     assert_eq!(ids(&whole), newest_first);
     assert_eq!(whole["total_count"], 2_000);
     assert_eq!(whole["warnings"], json!([]));
@@ -322,11 +326,10 @@ fn p5_cli_11_two_thousand_saved_scans_list_whole_and_prune_at_the_default_limit(
     gone.sort();
     assert_eq!(removed, gone);
     assert_eq!(pruned["warnings"], json!([]));
+    let text = stderr(&out);
     assert!(
-        stderr(&out).contains("removed 1,990 files, ")
-            && stderr(&out).contains("kept 10 saved scans"),
-        "{}",
-        stderr(&out)
+        text.contains("removed 1,990 files, ") && text.contains("kept 10 saved scans"),
+        "{text}"
     );
     let mut kept: Vec<String> = newest_first[..10]
         .iter()
@@ -335,8 +338,8 @@ fn p5_cli_11_two_thousand_saved_scans_list_whole_and_prune_at_the_default_limit(
     kept.sort();
     assert_eq!(index_files(&env), kept);
     eprintln!(
-        "p5_cli_11: 2,000 scans made in {:.1} s; listed four times by {:.1} s, served by {:.1} s, \
-         pruned by {:.1} s",
+        "p5_cli_11: 2,000 scans made in {:.1} s; listed three times by {:.1} s, served by {:.1} \
+         s, pruned by {:.1} s",
         made.as_secs_f64(),
         listed_at.as_secs_f64(),
         served_at.as_secs_f64(),
@@ -373,27 +376,31 @@ fn left_out_files(env: &TestEnv, real: &Path) -> ([PathBuf; 2], PathBuf, PathBuf
     (older, junk, newer)
 }
 
+/// The reason the junk file of [`left_out_files`] cannot be read.
+fn junk_unread(junk: &Path) -> String {
+    format!(
+        "cannot read the index {}: file is not a database",
+        junk.display()
+    )
+}
+
 /// A file the listing leaves out is a `partial_read` warning in the
 /// envelope: those of an older index version with the hint to prune them,
-/// those that cannot be read with the first one's reason. `--prune` removes
-/// the older ones and warns of what it left alone; after it, the older
-/// ones' warning is gone, and the others' stays.
+/// those that cannot be read with the first one's reason. On stderr each
+/// unreadable file has its line, and each warning shows once.
 #[test]
 fn p5_cli_11_a_file_left_out_of_the_list_is_a_warning() {
     let env = TestEnv::new();
     let root = env.work_dir().canonicalize().unwrap().join("tree");
     fs::create_dir_all(&root).unwrap();
     let real = save(&env, &root);
-    let (older, junk, newer) = left_out_files(&env, &real);
+    let (_, junk, newer) = left_out_files(&env, &real);
     let dir = env.index_dir();
     let scans = dir.join("scans");
     let out = run(&env, &["scans", "--json"]);
     let listed = ok(&out);
     assert_eq!(listed["total_count"], 1);
-    let first_unread = format!(
-        "cannot read the index {}: file is not a database",
-        junk.display()
-    );
+    let first_unread = junk_unread(&junk);
     assert_eq!(
         warnings(&listed),
         [
@@ -446,7 +453,20 @@ fn p5_cli_11_a_file_left_out_of_the_list_is_a_warning() {
         1,
         "{text}"
     );
+}
 
+/// `--prune` removes the saved scans of an older index version and warns
+/// of the files it left alone; after it, the older ones' warning is gone,
+/// and the others' stays, with its own reason once one file is left.
+#[test]
+fn p5_cli_11_prune_takes_the_older_scans_and_their_warning_goes() {
+    let env = TestEnv::new();
+    let root = env.work_dir().canonicalize().unwrap().join("tree");
+    fs::create_dir_all(&root).unwrap();
+    let real = save(&env, &root);
+    let (older, junk, newer) = left_out_files(&env, &real);
+    let scans = env.index_dir().join("scans");
+    let first_unread = junk_unread(&junk);
     let out = run(&env, &["scans", "--prune", "--json"]);
     let pruned = ok(&out);
     let mut removed: Vec<&str> = pruned["entries"]
