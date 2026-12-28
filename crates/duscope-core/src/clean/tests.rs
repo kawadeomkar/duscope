@@ -3439,6 +3439,238 @@ fn p5_core_35_a_plan_in_a_child_process() {
     assert!(grew < 12 << 20, "the plan raised the peak by {grew} bytes");
 }
 
+/// P5-CORE-35: under the scan's excludes (`--exclude '*.log'`, and an
+/// ignore file's `*.log`), what a plan's walk does for each entry of a
+/// chain, the matching of its files included, takes a time that grows with
+/// the depth, not with its square: eight times as deep, 1,600 levels of
+/// 200-byte names against 200, each level holding nine files and a log,
+/// takes less than 16 times as long, where building each entry's path from
+/// its parent's whole path takes 64 times as long. The entries are given
+/// as the walk delivers them, without the walk, whose own time on macOS
+/// grows with the square of a chain's depth (in the kernel). The least of
+/// up to ten runs each, taken in turns, as in
+/// [`p5_sec_19_a_plans_time_grows_less_than_the_square_of_the_depth`].
+#[test]
+fn p5_core_35_a_plans_matching_under_the_scans_excludes_grows_less_than_the_square_of_the_depth() {
+    const SHALLOW: u32 = 200;
+    const DEEP: u32 = 1_600;
+    let env = TestEnv::new();
+    let base = fs::canonicalize(env.tmp_dir()).unwrap();
+    fs::create_dir_all(base.join("tree/item")).unwrap();
+    let long = vec![b'd'; 200];
+    let mut each: Vec<Vec<u8>> = (0..9).map(|i| format!("f{i}.txt").into_bytes()).collect();
+    each.push(b"x.log".to_vec());
+    for (n, options) in log_rules(&base.join("ignore")).iter().enumerate() {
+        let index = logs_left_out(&base.join("tree"), &base.join(format!("i{n}")), options);
+        let rules = super::LeftOut::of(&index).unwrap();
+        let timed = |levels: u32| {
+            let start = Instant::now();
+            let mut rels = super::Rels::new(b"item");
+            let mut left_out = 0;
+            let mut met = |rels: &mut super::Rels<'_>, entry: &Entry| {
+                if rels.left_out(entry, |rel| rules.file(rel, &|| false)) {
+                    left_out += 1;
+                }
+            };
+            met(&mut rels, &entry_of(dir_entry(b"item", 0, 0)));
+            for level in 0..levels {
+                met(&mut rels, &entry_of(dir_entry(&long, level, level + 1)));
+                for name in &each {
+                    met(&mut rels, &file_entry(name, level));
+                }
+                rels.closed(DirId::new(level));
+            }
+            rels.closed(DirId::new(levels));
+            assert_eq!(left_out, levels, "{options}");
+            assert_eq!(rels.len(), 0);
+            start.elapsed()
+        };
+        timed(SHALLOW);
+        let (mut shallow, mut deep) = (Duration::MAX, Duration::MAX);
+        for _ in 0..10 {
+            shallow = shallow.min(timed(SHALLOW));
+            deep = deep.min(timed(DEEP));
+            // Within the bound, or so far past it that no load explains it.
+            if deep < shallow * 16 || deep > shallow * 64 {
+                break;
+            }
+        }
+        eprintln!("{options}: {shallow:?} at {SHALLOW} levels, {deep:?} at {DEEP}");
+        assert!(
+            deep < shallow * 16,
+            "{options}: {shallow:?} at {SHALLOW} levels, {deep:?} at {DEEP}"
+        );
+    }
+}
+
+/// The entry of a made-up scan's stream that `event` holds.
+fn entry_of(event: ScanEvent) -> Entry {
+    match event {
+        ScanEvent::Entry(entry) => entry,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A file entry of a made-up scan's stream, every figure 0.
+fn file_entry(name: &[u8], parent: u32) -> Entry {
+    Entry {
+        kind: Kind::File,
+        dir: None,
+        ..entry_of(dir_entry(name, parent, parent))
+    }
+}
+
+/// P5-CORE-35: under the scan's excludes, what a plan's walk keeps for each
+/// directory it has listed and not yet read is a name and a parent, not a
+/// path: 1,000 directories listed at the bottom of a chain of 400 levels of
+/// 200-byte names (paths of 80 KB), each level closed once it is listed,
+/// hold no more than at the top of the chain but for the chain itself, a
+/// name a level, and the one path built to match a file; a path for each
+/// would take 80 MB.
+#[test]
+fn p5_core_35_a_plan_keeps_a_name_and_a_parent_for_each_directory_it_has_yet_to_read() {
+    const LEVELS: u32 = 400;
+    const LISTED: u32 = 1_000;
+    let long = vec![b'd'; 200];
+    let held = |levels: u32| {
+        let mut rels = super::Rels::new(b"item");
+        assert!(!rels.left_out(&entry_of(dir_entry(b"item", 0, 0)), |_| true));
+        for level in 1..=levels {
+            let entry = entry_of(dir_entry(&long, level - 1, level));
+            assert!(!rels.left_out(&entry, |_| true));
+            rels.closed(DirId::new(level - 1));
+        }
+        let mut matched = Vec::new();
+        let file = file_entry(b"a.log", levels);
+        assert!(rels.left_out(&file, |path| {
+            matched = path.to_vec();
+            true
+        }));
+        for i in 0..LISTED {
+            let name = format!("u{i}");
+            let entry = entry_of(dir_entry(name.as_bytes(), levels, levels + 1 + i));
+            assert!(!rels.left_out(&entry, |_| true));
+        }
+        assert_eq!(rels.len(), usize::try_from(levels + 1 + LISTED).unwrap());
+        (rels.held(), matched)
+    };
+    let (top, matched) = held(0);
+    assert_eq!(matched, b"item/a.log");
+    let (bottom, matched) = held(LEVELS);
+    let mut path = b"item".to_vec();
+    for _ in 0..LEVELS {
+        path.push(b'/');
+        path.extend_from_slice(&long);
+    }
+    path.extend_from_slice(b"/a.log");
+    assert_eq!(matched, path);
+    eprintln!("{top} bytes at the top of the chain, {bottom} at the bottom");
+    // A level of the chain takes its name and a slot, a few hundred bytes,
+    // and the path its one path's buffer.
+    assert!(
+        bottom < top + usize::try_from(LEVELS).unwrap() * 1024,
+        "{top} bytes at the top of the chain, {bottom} at the bottom"
+    );
+}
+
+proptest! {
+    /// P5-CORE-35: in whatever order a walk delivers a tree's entries (a
+    /// directory's in batches between other directories', a directory read
+    /// after the one that listed it has closed), a plan's walk under the
+    /// scan's excludes matches each file by its path below the scan's root,
+    /// and keeps each directory the walk has yet to close and each one
+    /// above such a directory, no other.
+    #[test]
+    fn p5_core_35_each_file_is_matched_by_its_path_in_any_order_of_the_walk(
+        shape in prop::collection::vec((any::<u16>(), any::<bool>(), 0usize..4), 1..48),
+        order in prop::collection::vec(any::<u16>(), 0..160),
+        root in prop::sample::select(vec!["", "proj", "a/b"]),
+    ) {
+        // Node 0 is the walk's root; each other is a directory or a file in
+        // one made before it.
+        let long = "d".repeat(200);
+        let names = ["a", "b.log", "é", long.as_str()];
+        let mut parent = vec![0usize];
+        let mut is_dir = vec![true];
+        let mut name: Vec<Vec<u8>> = vec![Vec::new()];
+        let mut children: Vec<Vec<usize>> = vec![Vec::new()];
+        for (n, &(up, dir, pick)) in shape.iter().enumerate() {
+            let dirs: Vec<usize> = (0..parent.len()).filter(|&i| is_dir[i]).collect();
+            let up = dirs[usize::from(up) % dirs.len()];
+            parent.push(up);
+            is_dir.push(dir);
+            name.push(format!("{}{n}", names[pick]).into_bytes());
+            children.push(Vec::new());
+            children[up].push(n + 1);
+        }
+        let path_of = |mut node: usize| {
+            let mut names = Vec::new();
+            while node != 0 {
+                names.push(&name[node][..]);
+                node = parent[node];
+            }
+            let mut path = root.as_bytes().to_vec();
+            for name in names.iter().rev() {
+                if !path.is_empty() {
+                    path.push(b'/');
+                }
+                path.extend_from_slice(name);
+            }
+            path
+        };
+        let id = |node: usize| u32::try_from(node).unwrap();
+        let mut rels = super::Rels::new(root.as_bytes());
+        prop_assert!(!rels.left_out(&entry_of(dir_entry(b"root", 0, 0)), |_| true));
+        // The directories met and not yet closed, each with the next of its
+        // entries to deliver.
+        let mut open: Vec<(usize, usize)> = vec![(0, 0)];
+        let mut turns = order.iter().copied().chain(std::iter::repeat(0));
+        let mut files = 0;
+        while !open.is_empty() {
+            let turn = turns.next().unwrap();
+            let at = usize::from(turn) % open.len();
+            let (dir, next) = open[at];
+            let batch = usize::from(turn >> 8) % 3 + 1;
+            let end = children[dir].len().min(next + batch);
+            for &node in &children[dir][next..end] {
+                if is_dir[node] {
+                    let entry = entry_of(dir_entry(&name[node], id(dir), id(node)));
+                    prop_assert!(!rels.left_out(&entry, |_| true));
+                    open.push((node, 0));
+                } else {
+                    let entry = file_entry(&name[node], id(dir));
+                    let mut seen = Vec::new();
+                    let left_out = rels.left_out(&entry, |path| {
+                        seen = path.to_vec();
+                        path.ends_with(b".log")
+                    });
+                    prop_assert_eq!(&seen, &path_of(node));
+                    prop_assert_eq!(left_out, seen.ends_with(b".log"));
+                    files += 1;
+                }
+            }
+            let place = open.iter().position(|&(d, _)| d == dir).unwrap();
+            if end == children[dir].len() {
+                open.remove(place);
+                rels.closed(DirId::new(id(dir)));
+            } else {
+                open[place].1 = end;
+            }
+            // Kept: each directory not yet closed and each above one.
+            let mut kept = BTreeSet::new();
+            for &(mut node, _) in &open {
+                while kept.insert(node) && node != 0 {
+                    node = parent[node];
+                }
+            }
+            let held: BTreeSet<usize> = rels.dirs.keys().map(|dir| dir.index()).collect();
+            prop_assert_eq!(held, kept);
+        }
+        prop_assert_eq!(files, is_dir.iter().filter(|&&dir| !dir).count());
+        prop_assert_eq!(rels.len(), 0);
+    }
+}
+
 /// The walk of [`super::walked_by`], told the directories the scan did not
 /// enter by their paths below `path`, as a test names them: each directory
 /// on the way to one numbered as a scan numbers its directories, the

@@ -1308,36 +1308,223 @@ fn measured(
     })
 }
 
-/// Whether `entry`, met by a walk of the directory at `at` below the scan's
-/// root, is a file the scan's `rules` left out. `rels` holds the path below
-/// the scan's root of each directory being read; a directory that is not
-/// left out is added to it.
+/// The directories a walk of [`walked_by`] has met under the scan's rules,
+/// as the walk itself holds them: each by its parent's id and its name,
+/// kept while the walk has yet to close it or it holds a directory kept,
+/// since the walk may read a subdirectory after it closes the directory
+/// that listed it. A file's path below the scan's root is built only to
+/// match it, in one buffer, which holds the path of the directory whose
+/// file was matched last and moves to the next by the steps between the
+/// two: a walk down a chain builds each level's path from the one above,
+/// and a directory of many files its own once, not once a file.
+struct Rels<'a> {
+    /// The walk root's path below the scan's root.
+    root: &'a [u8],
+    /// The walk root's id, once its entry is met.
+    top: Option<DirId>,
+    dirs: HashMap<DirId, Rel>,
+    /// The path below the scan's root of `at`, `/`-separated.
+    path: Vec<u8>,
+    /// The directory whose path `path` holds, one kept; `None` before a
+    /// file is matched, and once the directories on its way are not kept.
+    at: Option<DirId>,
+    /// The directories `path` goes down through on its way to the next,
+    /// deepest first: a buffer kept from one move to the next.
+    steps: Vec<DirId>,
+}
+
+/// A directory [`Rels`] keeps.
+struct Rel {
+    parent: DirId,
+    name: duscope_walk::NameRef,
+    /// Its depth below the walk's root.
+    depth: u32,
+    /// How many of the directories kept it holds.
+    below: u32,
+    /// Whether the walk has yet to close it.
+    open: bool,
+}
+
+impl<'a> Rels<'a> {
+    /// No directory met yet, under a walk whose root is at `root` below
+    /// the scan's root.
+    fn new(root: &'a [u8]) -> Rels<'a> {
+        Rels {
+            root,
+            top: None,
+            dirs: HashMap::new(),
+            path: Vec::new(),
+            at: None,
+            steps: Vec::new(),
+        }
+    }
+
+    /// Whether `entry` is a file that `matches`, asked of its path below
+    /// the scan's root, says the scan left out. A directory in one kept is
+    /// kept; an entry in no directory kept is not left out.
+    fn left_out(&mut self, entry: &Entry, matches: impl FnOnce(&[u8]) -> bool) -> bool {
+        // The walk's root is its own parent.
+        if entry.dir == Some(entry.parent) {
+            self.top = Some(entry.parent);
+            let root = Rel {
+                parent: entry.parent,
+                name: duscope_walk::NameRef::new(b""),
+                depth: 0,
+                below: 0,
+                open: true,
+            };
+            self.dirs.insert(entry.parent, root);
+            return false;
+        }
+        let Some(up) = self.dirs.get_mut(&entry.parent) else {
+            return false;
+        };
+        if entry.kind == Kind::Dir {
+            if let Some(dir) = entry.dir {
+                up.below = up.below.saturating_add(1);
+                let rel = Rel {
+                    parent: entry.parent,
+                    name: entry.name.clone(),
+                    depth: up.depth.saturating_add(1),
+                    below: 0,
+                    open: true,
+                };
+                self.dirs.insert(dir, rel);
+            }
+            return false;
+        }
+        if !self.reach(entry.parent) {
+            return false;
+        }
+        let len = self.path.len();
+        joined(&mut self.path, entry.name.as_bytes());
+        let left_out = matches(&self.path);
+        self.path.truncate(len);
+        left_out
+    }
+
+    /// Moves `path` to the path of `to`, a directory kept: up from `at` to
+    /// the directory the two share, then down. `false` where a directory on
+    /// the way is not kept, which a walk's order of events never leaves.
+    fn reach(&mut self, to: DirId) -> bool {
+        if self.at == Some(to) {
+            return true;
+        }
+        let Some(mut from) = self.at.or(self.top) else {
+            return false;
+        };
+        if self.at.is_none() {
+            self.path.clear();
+            self.path.extend_from_slice(self.root);
+        }
+        self.at = None;
+        self.steps.clear();
+        let mut down = to;
+        while from != down {
+            let (Some(f), Some(d)) = (self.dirs.get(&from), self.dirs.get(&down)) else {
+                return false;
+            };
+            if f.depth >= d.depth {
+                if f.depth == 0 {
+                    return false;
+                }
+                cut(&mut self.path, f.name.as_bytes());
+                from = f.parent;
+            } else {
+                self.steps.push(down);
+                down = d.parent;
+            }
+        }
+        for dir in self.steps.iter().rev() {
+            let Some(rel) = self.dirs.get(dir) else {
+                return false;
+            };
+            joined(&mut self.path, rel.name.as_bytes());
+        }
+        self.at = Some(to);
+        true
+    }
+
+    /// Notes that the walk closed `dir`, and lets go of it once it holds no
+    /// directory kept, and so of each directory above it that the walk has
+    /// closed and that holds no other.
+    fn closed(&mut self, dir: DirId) {
+        let Some(rel) = self.dirs.get_mut(&dir) else {
+            return;
+        };
+        rel.open = false;
+        let mut next = Some(dir);
+        while let Some(dir) = next {
+            if !self
+                .dirs
+                .get(&dir)
+                .is_some_and(|rel| !rel.open && rel.below == 0)
+            {
+                return;
+            }
+            let Some(rel) = self.dirs.remove(&dir) else {
+                return;
+            };
+            next = (rel.depth > 0).then_some(rel.parent);
+            if self.at == Some(dir) {
+                // `path` goes up with it, to its parent's.
+                cut(&mut self.path, rel.name.as_bytes());
+                self.at = next;
+            }
+            if let Some(up) = next.and_then(|up| self.dirs.get_mut(&up)) {
+                up.below = up.below.saturating_sub(1);
+            }
+        }
+    }
+
+    /// The directories it keeps.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.dirs.len()
+    }
+
+    /// The bytes it holds: its table's slots, the names of the directories
+    /// in it (counted even when held in place), and its two buffers.
+    #[cfg(test)]
+    fn held(&self) -> usize {
+        self.dirs.capacity() * (size_of::<(DirId, Rel)>() + 1)
+            + self
+                .dirs
+                .values()
+                .map(|rel| rel.name.as_bytes().len())
+                .sum::<usize>()
+            + self.path.capacity()
+            + self.steps.capacity() * size_of::<DirId>()
+    }
+}
+
+/// Whether `entry`, met by a walk of [`walked_by`], is a file the scan's
+/// rules left out, matched by its path below the scan's root, which `rels`
+/// builds; the walk is stopped when `stop` is set.
 fn left_out_by(
-    (rules, at): &(Arc<LeftOut>, Vec<u8>),
+    rels: &mut Option<(&Arc<LeftOut>, Rels<'_>)>,
     entry: &Entry,
-    rels: &mut HashMap<DirId, Vec<u8>>,
     stop: &AtomicBool,
 ) -> bool {
-    // The walk's root is its own parent.
-    let rel = if entry.dir == Some(entry.parent) {
-        at.clone()
-    } else if let Some(up) = rels.get(&entry.parent) {
-        let mut rel = up.clone();
-        if !rel.is_empty() {
-            rel.push(b'/');
-        }
-        rel.extend_from_slice(entry.name.as_bytes());
-        rel
-    } else {
-        return false;
-    };
-    if entry.kind != Kind::Dir {
-        return rules.file(&rel, &|| stop.load(Ordering::Relaxed));
+    rels.as_mut().is_some_and(|(rules, rels)| {
+        rels.left_out(entry, |rel| {
+            rules.file(rel, &|| stop.load(Ordering::Relaxed))
+        })
+    })
+}
+
+/// `path` with `name` after it, below it when it is not empty.
+fn joined(path: &mut Vec<u8>, name: &[u8]) {
+    if !path.is_empty() {
+        path.push(b'/');
     }
-    if let Some(dir) = entry.dir {
-        rels.insert(dir, rel);
-    }
-    false
+    path.extend_from_slice(name);
+}
+
+/// `path` without `name`, the last of it, which [`joined`] put there.
+fn cut(path: &mut Vec<u8>, name: &[u8]) {
+    let len = path.len().saturating_sub(name.len());
+    path.truncate(len.saturating_sub(usize::from(len > 0)));
 }
 
 /// Walks the directory `path` and what is under it on its volume. The
@@ -1351,8 +1538,9 @@ fn left_out_by(
 /// The tally leaves out as well each file under `path` that `rules` say the
 /// saved scan's excludes left out, its bytes counted with those under the
 /// unentered directories. The rules hold `path`'s own path below the scan's
-/// root, which every file's is matched below: the walk keeps the path of
-/// each directory while it is read.
+/// root, which every file's is matched below: the walk keeps a name and a
+/// parent of each directory it has met and not yet closed, and of each
+/// above one, and builds a file's path only to match it ([`Rels`]).
 fn walked_by(
     path: &Path,
     ways: Option<&Ways<'_>>,
@@ -1373,9 +1561,9 @@ fn walked_by(
     // closes it.
     let mut leading: HashMap<DirId, Next> = HashMap::new();
     let mut left_out: HashSet<DirId> = HashSet::new();
-    // The path below the scan's root of each directory being read, where
-    // there are `rules`.
-    let mut rels: HashMap<DirId, Vec<u8>> = HashMap::new();
+    // Where there are `rules`, the directories met that are being read or
+    // hold one that is, by their names and parents.
+    let mut rels = rules.map(|(rules, at)| (rules, Rels::new(at)));
     #[cfg(test)]
     let mut kept_peak = 0;
     let walk = duscope_walk::walk(path, &opts, |event| {
@@ -1385,7 +1573,9 @@ fn walked_by(
                 failed |= errno.is_some();
                 leading.remove(&dir);
                 left_out.remove(&dir);
-                rels.remove(&dir);
+                if let Some((_, rels)) = &mut rels {
+                    rels.closed(dir);
+                }
                 return;
             }
             ScanEvent::Error(_) => {
@@ -1410,7 +1600,7 @@ fn walked_by(
         }
         // Under an unentered directory, or a file the scan's rules left out.
         let under = left_out.contains(&entry.parent);
-        if under || rules.is_some_and(|rules| left_out_by(rules, &entry, &mut rels, stop)) {
+        if under || left_out_by(&mut rels, &entry, stop) {
             if counted {
                 under_unentered = under_unentered.saturating_add(entry.allocated);
             }
@@ -1454,7 +1644,8 @@ fn walked_by(
         }
         #[cfg(test)]
         {
-            kept_peak = std::cmp::max(kept_peak, leading.len() + left_out.len() + rels.len());
+            let rels = rels.as_ref().map_or(0, |(_, rels)| rels.len());
+            kept_peak = std::cmp::max(kept_peak, leading.len() + left_out.len() + rels);
         }
     });
     Walked {
