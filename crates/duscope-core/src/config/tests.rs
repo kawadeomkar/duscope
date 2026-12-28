@@ -171,3 +171,49 @@ fn p2_core_02_an_unknown_key_or_a_wrong_type_names_its_line() {
         "{wrong:?}"
     );
 }
+
+#[test]
+fn p5_cli_12a_a_relative_home_is_no_base_directory() {
+    // The configuration file: an XDG_CONFIG_HOME or a HOME that is not an
+    // absolute path is passed over, as an empty one is.
+    let home = PathBuf::from("/home/me/.config/duscope/config.toml");
+    for (set, expected) in [
+        (&[("HOME", "relative/dir")][..], ConfigSource::None),
+        (&[("HOME", "")], ConfigSource::None),
+        (
+            &[("HOME", "relative"), ("XDG_CONFIG_HOME", "/xdg")],
+            ConfigSource::Default(PathBuf::from("/xdg/duscope/config.toml")),
+        ),
+        (
+            &[("HOME", "/home/me"), ("XDG_CONFIG_HOME", "relative")],
+            ConfigSource::Default(home.clone()),
+        ),
+        (
+            &[("HOME", "relative"), ("XDG_CONFIG_HOME", "relative")],
+            ConfigSource::None,
+        ),
+    ] {
+        assert_eq!(ConfigSource::locate(None, vars(set)), expected, "{set:?}");
+    }
+    // The index directory, by the same rule.
+    let cache = duscope_walk::cache_dir(Path::new("/home/me")).join("duscope");
+    for (set, expected) in [
+        (&[("HOME", "relative/dir")][..], None),
+        (&[("HOME", "")], None),
+        (&[("HOME", "/home/me")], Some(cache.clone())),
+        (
+            &[("HOME", "relative"), ("XDG_CACHE_HOME", "/cache")],
+            Some(PathBuf::from("/cache/duscope")),
+        ),
+        (
+            &[("HOME", "/home/me"), ("XDG_CACHE_HOME", "relative")],
+            Some(cache),
+        ),
+        (
+            &[("HOME", "relative"), ("XDG_CACHE_HOME", "relative")],
+            None,
+        ),
+    ] {
+        assert_eq!(crate::index::default_dir(vars(set)), expected, "{set:?}");
+    }
+}
