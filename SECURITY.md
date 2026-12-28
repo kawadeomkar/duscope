@@ -772,12 +772,29 @@ virtual tables and crafted pages.
     holds those directories' ids and, for each directory its walk has open, the names of its
     subdirectories that lead to them; as before, it also builds, one at a time, the absolute
     path of each directory under the item that the scan flags as a mount root or a firmlink, to
-    compare it with the mount points of the volumes the scan did not enter. Measured on Linux
-    x86_64 (8 vCPUs, kernel 6.8) on 2026-12-26, alone on the machine, with release builds of
-    duscope from before these verbs held only the paths they list and from after, three runs
-    each, the two alternating, peak resident set and wall time: over saved scans of chains of
-    200-byte names, `top --files --sort path --limit 5` at 2,000 levels, each holding an empty
-    file, a scan of 1.2 MB, peaked at 18.8 to 18.9 MiB where it had taken 399.1 to 399.2 MiB,
+    compare it with the mount points of the volumes the scan did not enter. Where the scan's
+    excludes left files out (`--exclude`, `--exclude-from`, `--ignore-from`, the configuration's
+    `[excludes]`), `clean`'s plan, the viewer's clean and `duscope_delete` also hold, as the walk
+    itself does, the name and the parent's id of each directory their walk has listed and not yet
+    closed and of each directory above one, and build a file's path below the scan's root only to
+    match it, in one buffer that goes from the directory of the file matched before to the next
+    one's by the steps between the two. A match reads the whole path, as in the scan's own walk,
+    but where every pattern is one extension (`*.log`), which reads it from its end back to its
+    last `.`. The plan's figures under an exclude, `*.log`, were measured with debug builds from
+    before and after on 2026-12-28, over 2,000 empty directories at the bottom of a chain of
+    200-byte names: on arm64 macOS, a plan in a process of its own (the crate's test) raised the
+    peak by 2.6 to 2.8 MB at 100 levels, under the pattern or under an `--ignore-from` file's line,
+    where it had raised it by 68.4 to 68.7 MB under the pattern (five runs each), and by 5.2 MB at
+    1,600 levels (three runs); on Linux x86_64, at 1,600 levels (14.8 MB to free), a dry run of
+    `clean` after `scan --exclude '*.log'` peaked at 26.8 to 27.3 MiB and took 0.11 to 0.12 s,
+    where it had peaked at 612.2 to 630.0 MiB and taken 0.38 to 0.42 s, against 26.7 to 27.1 MiB
+    after a scan with no exclude (three runs each). The figures that follow, for `top`, `diff`,
+    `caches`, `summary`, `tree` and the plan of `clean` over directories the scan did not enter,
+    were measured on Linux x86_64 (8 vCPUs, kernel 6.8) on 2026-12-26, alone on the machine, with
+    release builds of duscope from before these verbs held only the paths they list and from after,
+    three runs each, the two alternating, peak resident set and wall time: over saved scans of
+    chains of 200-byte names, `top --files --sort path --limit 5` at 2,000 levels, each holding an
+    empty file, a scan of 1.2 MB, peaked at 18.8 to 18.9 MiB where it had taken 399.1 to 399.2 MiB,
     `diff --limit 5` of two such scans at 21.3 to 21.5 MiB where 398.9 to 399.3 MiB, and `caches
     --min-size 0 --limit 5` at 1,414 levels, each holding a project and its cache, at 21.5 to
     21.9 MiB where 595.4 to 595.5 MiB; a `summary` of the 2,000-level scan, which builds no
