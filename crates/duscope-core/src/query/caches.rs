@@ -504,10 +504,11 @@ pub fn project_rows(view: &(impl TreeView + ?Sized), q: &CachesQuery<'_>) -> Pro
     let paths_reversed = q.reverse && q.sort == SortKey::Path;
     let mut best = Best::new(q.limit.unwrap_or(usize::MAX), paths_reversed);
     for (project, mut group) in groups {
-        // The project's newest time is recursive over the project where
-        // the view holds it, else over its caches.
-        if let Some(Project::Inside(id)) = project {
-            group.newest_ns = group.newest_ns.max(view.node(id).max_mtime_ns);
+        // A project's newest time is recursive over the part of it the view
+        // holds: its directory, or the root for one above the root. The
+        // caches no marker confirms are no project: theirs alone.
+        if project.is_some() {
+            group.newest_ns = i64::max(group.newest_ns, view.node(holding(project)).max_mtime_ns);
         }
         if size(&group) < q.min_size {
             continue;
