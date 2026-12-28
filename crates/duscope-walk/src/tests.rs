@@ -712,6 +712,10 @@ struct Mounted<'a> {
     /// as reached through them.
     firmlinks: Vec<&'static str>,
     firmlinked: Option<&'static str>,
+    /// The mount `-x` keeps the walk on beside the root's, and the roots
+    /// it was asked for.
+    joined: Option<u64>,
+    joined_calls: Mutex<Vec<PathBuf>>,
     /// Paths `volume` and `mount_info` were asked about.
     volume_calls: Mutex<Vec<PathBuf>>,
     mount_info_calls: Mutex<Vec<PathBuf>>,
@@ -728,6 +732,8 @@ impl<'a> Mounted<'a> {
             bind_of: None,
             firmlinks: Vec::new(),
             firmlinked: None,
+            joined: None,
+            joined_calls: Mutex::new(Vec::new()),
             volume_calls: Mutex::new(Vec::new()),
             mount_info_calls: Mutex::new(Vec::new()),
             reads: Mutex::new(Vec::new()),
@@ -797,6 +803,11 @@ impl Provider for Mounted<'_> {
                 .mount_of(Path::new(firmlinked))
                 .is_some_and(|m| m.mnt_id == entry.mnt_id))
         .then_some(Skip::Firmlinked)
+    }
+
+    fn joined_volume(&self, root: &Path) -> Option<u64> {
+        self.joined_calls.lock().unwrap().push(root.to_owned());
+        self.joined
     }
 
     fn volume(&self, path: &Path) -> io::Result<VolumeInfo> {
@@ -973,6 +984,71 @@ fn p1_walk_06_one_file_system_stays_on_the_root_mount() {
     assert!(skips.contains(&(PathBuf::from("/mem/disk"), Skip::OneFileSystem)));
     assert!(skips.contains(&(PathBuf::from("/mem/tmp"), Skip::OneFileSystem)));
     assert_eq!(summary.mounts_excluded, 4);
+}
+
+#[test]
+fn p5_walk_17_x_enters_the_mount_the_provider_joins_to_the_root_and_no_other() {
+    // macOS's / in small: the root's volume (1), the Data volume (2) at
+    // /mem/sys/data, which the provider joins to the root, and another
+    // volume (3) beside it.
+    let mut tree = MemProvider::new("/mem");
+    tree.file("bin/ls", 1)
+        .file("sys/data/sw/b", 1)
+        .file("sys/data/disk/c", 1)
+        .file("other/d", 1);
+    let mut provider = Mounted::new(
+        &tree,
+        vec![
+            row("/mem", 1, VolumeClass::Local),
+            row("/mem/sys/data", 2, VolumeClass::Local),
+            row("/mem/sys/data/disk", 3, VolumeClass::Local),
+            row("/mem/other", 3, VolumeClass::Local),
+        ],
+    );
+    provider.joined = Some(2);
+    let x = WalkOptions {
+        one_file_system: true,
+        ..WalkOptions::default()
+    };
+    let (result, events) = walk_events(&provider, tree.root_path(), &x);
+    let summary = result.unwrap();
+    let (paths, dirs) = replay(tree.root_path(), &events);
+    assert!(paths.contains(&PathBuf::from("/mem/sys/data/sw/b")));
+    for other in ["/mem/sys/data/disk/c", "/mem/other/d"] {
+        assert!(!paths.contains(&PathBuf::from(other)), "{other}");
+    }
+    let skipped: Vec<(PathBuf, Skip)> = events
+        .iter()
+        .filter_map(|e| match e {
+            ScanEvent::Skipped { dir, reason, .. } => Some((dirs[dir].clone(), *reason)),
+            _ => None,
+        })
+        .collect();
+    assert!(skipped.contains(&(PathBuf::from("/mem/sys/data/disk"), Skip::OneFileSystem)));
+    assert!(skipped.contains(&(PathBuf::from("/mem/other"), Skip::OneFileSystem)));
+    assert!(
+        !skipped
+            .iter()
+            .any(|(path, _)| path == Path::new("/mem/sys/data"))
+    );
+    // The joined volume is reported once, entered; volume 3 not entered,
+    // whichever of its two mount points the workers met first.
+    let mut entered: Vec<(u64, bool)> = events
+        .iter()
+        .filter_map(|e| match e {
+            ScanEvent::Volume(v) => Some((v.mnt_id, v.entered())),
+            _ => None,
+        })
+        .collect();
+    entered.sort_unstable();
+    assert_eq!(entered, [(1, true), (2, true), (3, false)]);
+    assert_eq!(summary.mounts_excluded, 1);
+    // Asked once, of the root as given; without -x, never asked.
+    assert_eq!(*provider.joined_calls.lock().unwrap(), [tree.root_path()]);
+    provider.joined_calls.lock().unwrap().clear();
+    let (result, _) = walk_events(&provider, tree.root_path(), &WalkOptions::default());
+    result.unwrap();
+    assert!(provider.joined_calls.lock().unwrap().is_empty());
 }
 
 #[test]

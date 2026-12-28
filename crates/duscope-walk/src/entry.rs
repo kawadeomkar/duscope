@@ -579,8 +579,11 @@ pub enum ScanEvent {
 /// Why the walk listed a directory without entering it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Skip {
-    /// macOS: the Data volume's mount point, in a scan that reaches the
-    /// volume through its firmlinks.
+    /// macOS: a way into a directory of the Data volume that the scan
+    /// reaches the other way. A scan of `/` lists the directories the
+    /// firmlinks lead to below the volume's mount point and reads them
+    /// through the firmlinks; a scan that enters the mount point and holds
+    /// some firmlinks but not all (`/System`) lists those firmlinks.
     Firmlinked,
     /// The mount of a kernel pseudo-filesystem.
     Kernel,

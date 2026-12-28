@@ -167,6 +167,17 @@ pub trait Provider: Send + Sync {
         None
     }
 
+    /// The mount id of a volume that `-x` keeps a walk of `root` on beside
+    /// the root's own, asked once as the walk starts: on macOS the Data
+    /// volume, for a root that holds every firmlink of the System volume
+    /// (`/`), where the volume group shows its two volumes as one tree.
+    /// `None` for any other root, and on other platforms. The default
+    /// answers from the system's own layout, as a provider that wraps
+    /// another would by forwarding it.
+    fn joined_volume(&self, root: &Path) -> Option<u64> {
+        platform::joined_volume(root)
+    }
+
     /// Whether `entry`, a directory just read, is an automount point not yet
     /// triggered: it still carries its parent's mount, and opening it would
     /// mount another filesystem on it. The walk enters one only under
@@ -1533,7 +1544,10 @@ pub fn full_disk_access_missing(home: &Path) -> bool {
 /// one through the firmlinks (`/Users/a`) and one under the volume's own
 /// mount point (`/System/Volumes/Data/Users/a`); resolving a path keeps the
 /// one given, and the walk reaches the directory by either, as its rule for
-/// the Data volume enters one or the other. Elsewhere a directory has one.
+/// the Data volume enters one or the other: the firmlink, from a root that
+/// holds it, and the path under the mount point from a root that holds that
+/// path, where the walk enters the mount point (`-x` keeps it out, but for
+/// a root that holds every firmlink). Elsewhere a directory has one.
 pub fn reaches(root: &Path, path: &Path, opts: &WalkOptions) -> bool {
     platform::reaches(root, path, opts)
 }
@@ -1541,10 +1555,12 @@ pub fn reaches(root: &Path, path: &Path, opts: &WalkOptions) -> bool {
 /// Whether a walk rooted at `folder`, a directory below `root`, both
 /// absolute and resolved, would go differently under `folder` than a walk
 /// of `root` goes there by the rule for macOS's Data volume, which rests on
-/// where the walk starts. The Data volume has two ways in, its mount point
-/// (`/System/Volumes/Data`) and the firmlinks, and the root decides which
-/// one a walk takes: `/System` differs from `/`, and `/System/Library` from
-/// `/System`. Elsewhere there is no such rule, and the answer is false.
+/// where the walk starts. A directory a firmlink leads to has two ways in,
+/// the firmlink and its path under the Data volume's mount point
+/// (`/System/Volumes/Data`), and the root decides which one a walk takes, as
+/// it decides whether `-x` enters the mount point: `/System` differs from
+/// `/`, and `/System/Library` from `/System`. Elsewhere there is no such
+/// rule, and the answer is false.
 ///
 /// It is not the only thing that rests on where a walk starts, and it reads
 /// only the system's firmlink table: a bind mount of a folder already on
@@ -1716,6 +1732,9 @@ struct Walk<'a, P: ?Sized> {
     deep: Arc<DeepDirs>,
     /// The root's mount id, which `-x` confines the walk to.
     root_mnt_id: u64,
+    /// The mount id `-x` keeps the walk on beside the root's
+    /// ([`Provider::joined_volume`]); `None` without `-x`.
+    joined: Option<u64>,
     /// Each mount id met so far: its class (`None` when it could not be
     /// read), and whether its volume has been reported.
     mounts: Mutex<HashMap<u64, Met>>,
@@ -1931,6 +1950,11 @@ pub fn walk_with<P: Provider + ?Sized>(
         out_of_ids: AtomicBool::new(false),
         deep: Arc::new(DeepDirs::new()),
         root_mnt_id,
+        joined: if opts.one_file_system {
+            provider.joined_volume(root)
+        } else {
+            None
+        },
         mounts: Mutex::new(HashMap::from([(
             root_mnt_id,
             Met {
@@ -2594,9 +2618,11 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
     /// the path (a bind mount of an ancestor, or one the kernel did not
     /// report as a mount); at a mount crossing, never a kernel
     /// pseudo-filesystem, a network one only under `--include-network`, and
-    /// under `-x` no mount other than the root's (a firmlink leads into the
-    /// volume the root's own is paired with, so it is no crossing for
-    /// `-x`); then whatever the provider skips. An automount point not yet
+    /// under `-x` no mount other than the root's and the one the provider
+    /// joins to it ([`Provider::joined_volume`]: the Data volume, in a scan
+    /// of macOS's `/`) (a firmlink leads into the volume the root's own is
+    /// paired with, so it is no crossing for `-x`); then whatever the
+    /// provider skips. An automount point not yet
     /// triggered, which opening would mount, is entered only where a network
     /// mount would be and never under `-x`; it has no volume of its own
     /// until it is mounted, and the mount it still carries is its parent's,
@@ -2643,14 +2669,16 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
             Some(VolumeClass::Network) if !self.opts.include_network => Some(Skip::Network),
             _ if self.opts.one_file_system
                 && entry.boundary != Boundary::Firmlink
-                && entry.mnt_id != self.root_mnt_id =>
+                && entry.mnt_id != self.root_mnt_id
+                && Some(entry.mnt_id) != self.joined =>
             {
                 Some(Skip::OneFileSystem)
             }
             _ => self.provider.skip(dir, entry, self.opts),
         };
-        // A directory the provider skips is reached another way (the Data
-        // volume through its firmlinks), so it reports no volume of its own.
+        // A directory the provider skips is reached another way (a
+        // directory of the Data volume through its firmlink, or the other
+        // way round), so it reports no volume of its own.
         let provider_skip = skip.is_some_and(|s| s == Skip::Firmlinked);
         if !provider_skip && self.claim(entry.mnt_id) {
             let on_automounter = met.as_ref().is_some_and(platform::automounter);
