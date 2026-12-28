@@ -39,6 +39,17 @@ and one a walk could not read whole has no figure.
 An item named twice, or inside another item, is a usage error (exit 2):
 an overlap fails the whole list, before anything moves.
 .PP
+A file the scan's excludes left out of its rows
+.RB ( \-\-exclude ,
+.BR \-\-exclude\-from ,
+.BR \-\-ignore\-from ,
+the configuration's
+.BR [excludes] )
+is no change: the walk that measures a directory leaves out what those
+rules match, below the scan's root as the scan matched them, and counts it
+on top of the scan's figures, as an upper bound.
+A file of patterns changed since the scan leaves nothing out.
+.PP
 When stdin and stderr are a terminal and the output is for people,
 .B clean
 shows the plan and asks once, unless
@@ -55,6 +66,28 @@ acts only when the plan frees within 1% of
 bytes, and never when an item has no figure; otherwise nothing is touched
 .RB ( expectation_mismatch ,
 exit 1).
+.PP
+The question may wait a long time for its answer, and what is written into
+a directory meanwhile would go with it.
+So after
+.BR yes ,
+and before anything moves, the handles are checked again and the plan is
+made again: each item whose path still holds what the plan saw is measured
+again, and what the items free now must lie within 1% of what the plan
+showed, or with
+.B \-\-expect\-bytes
+within 1% of
+.IR N .
+Otherwise nothing moves
+.RB ( expectation_mismatch ,
+exit 1), and the message names the items whose figures changed.
+An item gone or replaced since, or refused now, is not moved, and the
+others go.
+.B \-\-yes
+asks nothing, and its plan is acted on as soon as it is made.
+The viewer's mark pane makes its plan again after
+.B yes
+the same way.
 .SS Refusals
 A refused item stops the whole run before anything moves, with
 .B refused_path
@@ -152,6 +185,18 @@ what went
 until
 .B duscope rescan
 measures the tree again.
+.PP
+Ctrl-C while
+.B clean
+moves or deletes stops it between two items: the item under way goes on to
+its end (a directory
+.B \-\-permanent
+is deleting is deleted whole), and a second Ctrl-C ends the run at once.
+The plan then says what went and what was not reached, each item not
+reached left where it is, and
+.B clean
+exits 130
+.RB ( interrupted ).
 .SS Handles
 .B \-\-from
 .I HANDLE
@@ -175,3 +220,9 @@ for one whose path no longer holds what
 examined, or holds it changed since the saved scan.
 Handles of different saved scans are a usage error: a plan is made against
 one.
+So is a handle beside a
+.B \-\-scan
+or a path that leads the plan to another saved scan than the handle's own:
+its item is held to the rows of the scan
+.B explain
+read it from.

@@ -18,6 +18,19 @@
 # by id only; "the tree" is the scanned tree, anyone's; "a saved scan" is an
 # index file, which may come from anyone when --trust names it.
 
+## crates/duscope-core/src/clean/left_out.rs
+
+unchanged: fs::metadata
+  The files of patterns the saved scan's options name (--exclude-from,
+  --ignore-from), stat'ed when clean plans, to tell whether they changed since
+  the scan; one that did is not read, and its patterns leave nothing out. The
+  names come from the saved scan, which --trust may name from anyone: a stat
+  reads no contents, but follows links, and opens nothing, so a FIFO cannot
+  block it, as rescan/incremental.rs options_unchanged. The read that follows
+  refuses anything but a regular file within 1 MiB (live.rs read_regular, no
+  link followed for an MCP tool call), and the patterns read only decide which
+  files clean's comparison leaves out.
+
 ## crates/duscope-core/src/config.rs
 
 load: fs::read_to_string
@@ -613,15 +626,16 @@ open_with: libc::openat
   duscope/src/out/spill.rs open_own, duscope/src/verbs/scans.rs folder.
 read_regular: .metadata(), OpenOptions::new, fs::metadata, fs::symlink_metadata
   explain's reads of git's files (DEV-154), and the files a scan's options name
-  (--exclude-from, --ignore-from, [caches] extra: a person's, or on rescan the
-  saved scan's, which --trust may name from anyone; 1 MiB each): a stat, an
-  lstat unless following, refused unless a regular file within its cap;
-  opened O_NONBLOCK|O_NOCTTY, O_NOFOLLOW unless following; checked again
+  (--exclude-from, --ignore-from, [caches] extra: a person's, or on rescan and
+  clean the saved scan's, which --trust may name from anyone; 1 MiB each): a
+  stat, an lstat unless following, refused unless a regular file within its
+  cap; opened O_NONBLOCK|O_NOCTTY, O_NOFOLLOW unless following; checked again
   through the descriptor; read to the cap and no further. A FIFO or a device
   is refused unopened. git's files and [caches] extra are read through
   crate::live::read_regular, which in an MCP tool call reads through
   descriptors instead (CheckedDir::read), as it reads the configuration file
   and the file [classes] extra names, only then. read_regular's callers:
+  crates/duscope-core/src/clean/left_out.rs unchanged,
   crates/duscope-core/src/config.rs load_checked,
   crates/duscope-core/src/git.rs read_ignore,
   crates/duscope-core/src/git.rs read_text,

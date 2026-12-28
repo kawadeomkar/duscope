@@ -9,10 +9,10 @@
 //! mocked; and `mcp` offers no fixture tool, keeps no shortened deadline and
 //! sends no early progress. `DUSCOPE_TEST_PANIC`, `DUSCOPE_TEST_OPENER` and
 //! `DUSCOPE_TEST_PLAN_GATE` act in the viewer or after a panic,
-//! `DUSCOPE_TEST_TRASH` on a real removal, and `DUSCOPE_TEST_QOS` on the
-//! walk workers' scheduling: they are set, not observed. The
-//! knobs are held to the names the binary's sources hold, so a new one
-//! cannot be left out.
+//! `DUSCOPE_TEST_TRASH` and `DUSCOPE_TEST_SLOW_CLEAN_MS` on a real removal,
+//! and `DUSCOPE_TEST_QOS` on the walk workers' scheduling: they are set, not
+//! observed. The knobs are held to the names the binary's sources hold, so a
+//! new one cannot be left out.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
@@ -72,6 +72,8 @@ fn knobs(env: &TestEnv) -> Vec<(&'static str, String)> {
         ("DUSCOPE_TEST_TCC", "denied".to_owned()),
         // `clean`'s Trash takes only what a Trash of the test's own can.
         ("DUSCOPE_TEST_TRASH", "guard".to_owned()),
+        // `clean` waits after each item it moves or deletes.
+        ("DUSCOPE_TEST_SLOW_CLEAN_MS", "60000".to_owned()),
         // `mcp` adds its fixture tools, `test_panic` among them.
         ("DUSCOPE_TEST_MCP_TOOLS", "panic".to_owned()),
         // `mcp` reports progress every millisecond, and ends every call at

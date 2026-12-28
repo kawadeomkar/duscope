@@ -3274,5 +3274,11 @@ pub(super) fn walked(
                 .unwrap_or_default()
         }),
     };
-    super::walked_by(path, (!unentered.is_empty()).then_some(&ways), stop, held)
+    super::walked_by(
+        path,
+        (!unentered.is_empty()).then_some(&ways),
+        None,
+        stop,
+        held,
+    )
 }

@@ -5,9 +5,12 @@
 //! has become a link leads, the question asked once, a paste that is not
 //! keys. P5-CORE-04: what the pane says of an item that changed since the
 //! scan, and the pane measuring beside the viewer, each plan run here when
-//! the test says. Nothing here moves a file:
-//! `clean_execute` only runs through the binary, in `duscope/tests/pty`,
-//! where the test environment guards the real Trash.
+//! the test says. Nothing here moves a file. The plan made again after
+//! `yes` moves what it holds as it lands ([`Pane::land`]), but in these
+//! tests that move fails the test instead (`mark::trash`): a test process
+//! keeps the caller's own environment, and with it the real Trash. Moves
+//! are tested through the binary, in `duscope/tests/pty`, where the test
+//! environment keeps the Trash to the test's own.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
@@ -2049,4 +2052,199 @@ fn p5_sec_20_a_plan_given_up_on_after_its_read_failed_keeps_that_read() {
         matches!(failed, Some(CoreError::IndexCorrupt { .. })),
         "{failed:?}"
     );
+}
+
+#[test]
+fn p5_core_19_yes_makes_the_plan_again_and_a_mark_grown_meanwhile_moves_nothing() {
+    let env = TestEnv::new();
+    let (root, index) = on_disk(&env);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let (mut app, jobs, mut terminal) = marked(&index, &mocha, &classes);
+    press(&mut app, &mut terminal, &char('D'));
+    land(&mut app, &mut terminal, &jobs);
+    let text = text_of(terminal.backend().buffer());
+    assert!(
+        text.contains("Type yes to move them to the Trash"),
+        "{text}"
+    );
+    // A megabyte arrives while the question waits.
+    let big = root.join("big.bin");
+    let mut grown = fs::read(&big).unwrap();
+    grown.extend(vec![6u8; 1024 * 1024]);
+    fs::write(&big, &grown).unwrap();
+    for c in ['y', 'e', 's'] {
+        press(&mut app, &mut terminal, &char(c));
+    }
+    // `yes` measures again beside the viewer before anything moves.
+    assert_eq!(
+        press(&mut app, &mut terminal, &key(KeyCode::Enter)),
+        Flow::Redraw
+    );
+    assert!(app.pane_open());
+    assert_eq!(jobs.borrow().len(), 1);
+    let text = text_of(terminal.backend().buffer());
+    assert!(
+        text.contains("measuring 1 item again before the move…"),
+        "{text}"
+    );
+    assert!(text.contains("Esc gives up, moving nothing"), "{text}");
+    assert!(!text.contains("Type yes"), "{text}");
+    land(&mut app, &mut terminal, &jobs);
+    let text = text_of(terminal.backend().buffer());
+    assert!(
+        text.contains("while the question waited, what the plan frees went from "),
+        "{text}"
+    );
+    assert!(!text.contains("Type yes"), "{text}");
+    assert!(app.pane_open());
+    assert_eq!(app.marked_ids(), [id_of(&index, "big.bin")]);
+    assert_eq!(fs::read(&big).unwrap().len(), grown.len());
+    // Nothing typed or `⏎` acts on it.
+    for c in ['y', 'e', 's'] {
+        assert_eq!(press(&mut app, &mut terminal, &char(c)), Flow::Wait);
+    }
+    press(&mut app, &mut terminal, &key(KeyCode::Enter));
+    assert!(jobs.borrow().is_empty());
+    assert_eq!(fs::read(&big).unwrap().len(), grown.len());
+}
+
+#[test]
+fn p5_core_19_a_yes_that_cannot_measure_again_moves_nothing() {
+    let env = TestEnv::new();
+    let (root, index) = on_disk(&env);
+    let mut marks = Marks::default();
+    marks.toggle(&index, id_of(&index, "big.bin"));
+    let mut pane = planned_pane(&marks, &index);
+    assert!("yes".chars().all(|c| pane.typed(c)));
+    assert_eq!(pane.answer(&iec), Answer::Confirmed);
+    // No planner to make the plan again: the pane says so, and asks no
+    // more.
+    pane.check(None);
+    let State::Unplanned(why) = &pane.state else {
+        panic!("not unplanned: {:?}", pane.state);
+    };
+    assert_eq!(
+        why,
+        "the plan could not be made again before the move: the plan cannot be made here"
+    );
+    assert!(!pane.asks());
+    assert_eq!(pane.moved(&iec), None);
+    assert!(root.join("big.bin").exists());
+}
+
+#[test]
+fn p5_core_19_a_plan_refusing_one_mark_takes_no_yes_and_starts_nothing() {
+    let env = TestEnv::new();
+    let (root, index) = on_disk(&env);
+    let mut marks = Marks::default();
+    marks.toggle(&index, id_of(&index, "big.bin"));
+    marks.toggle(&index, id_of(&index, "small.bin"));
+    let mut pane = planned_pane(&marks, &index);
+    // One of the two refused, the other one the plan would move.
+    let State::Planned(plan) = &mut pane.state else {
+        panic!("no plan: {:?}", pane.state);
+    };
+    plan.plan.items[0].action = "refused";
+    plan.plan.items[0].reason = Some("mount_point");
+    assert_eq!(plan.acting_count(), 1);
+    let roles = Pack::named("mocha").unwrap().roles;
+    let body = Body::planned(&plan.plan, 2, "", &iec, &roles);
+    assert_eq!(body.answer, None);
+    // Nothing typed counts, `yes⏎` is no answer, and nothing is measured
+    // again or moved.
+    for c in "yes".chars() {
+        assert!(!pane.typed(c));
+    }
+    assert_eq!(pane.answer(&iec), Answer::Unasked);
+    let started = Rc::new(Cell::new(0));
+    let counted = Rc::clone(&started);
+    let mut start: Planner<'_> = Box::new(move |_| {
+        counted.set(counted.get() + 1);
+        Ok(())
+    });
+    pane.check(Some(&mut start));
+    assert_eq!(started.get(), 0);
+    assert!(matches!(pane.state, State::Planned(_)), "{:?}", pane.state);
+    assert_eq!(pane.moved(&iec), None);
+    assert!(root.join("big.bin").exists() && root.join("small.bin").exists());
+}
+
+#[test]
+fn p5_core_19_a_plan_made_again_given_up_on_after_its_read_failed_keeps_that_read() {
+    let env = TestEnv::new();
+    let (root, index) = on_disk(&env);
+    // A repository holds the tree: a plan asks for the environment, for
+    // git's configuration, once it has looked the mark up and walked it.
+    fs::create_dir(root.join(".git")).unwrap();
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let mut app = viewer_of(&index, &mocha, &classes);
+    let jobs = planning(&mut app);
+    let mut terminal = first_frame(&app, 200, 40);
+    let (dir, small) = (id_of(&index, "dir"), id_of(&index, "small.bin"));
+    app.jump(dir);
+    press(&mut app, &mut terminal, &char('d'));
+    press(&mut app, &mut terminal, &char('D'));
+    land(&mut app, &mut terminal, &jobs);
+    let text = text_of(terminal.backend().buffer());
+    assert!(text.contains("Type yes"), "{text}");
+    for c in ['y', 'e', 's'] {
+        press(&mut app, &mut terminal, &char(c));
+    }
+    press(&mut app, &mut terminal, &key(KeyCode::Enter));
+    let job = jobs.borrow_mut().remove(0);
+    // The index of folders by name is damaged while the plan is made again
+    // after `yes`: its own connection meets the damage looking the mark up,
+    // and keeps that read. `Esc` lands at its first read of the environment:
+    // the pane goes, and the plan, given up on, stops before it ends, having
+    // moved nothing.
+    damage_folders_by_name(index.file());
+    let (app, terminal) = (RefCell::new(app), RefCell::new(terminal));
+    let gave_up = Cell::new(false);
+    let env_then_esc = |_: &str| -> Option<OsString> {
+        if !gave_up.replace(true) {
+            let esc = key(KeyCode::Esc);
+            press(&mut app.borrow_mut(), &mut terminal.borrow_mut(), &esc);
+        }
+        None
+    };
+    let planned = job.run(&env_then_esc);
+    let (mut app, mut terminal) = (app.into_inner(), terminal.into_inner());
+    assert!(gave_up.get() && !app.pane_open());
+    assert!(!index.failed());
+    // The read it failed is the viewer's all the same, as any plan's is.
+    assert_eq!(app.input(Input::Planned(planned)), Flow::Redraw);
+    terminal
+        .draw(|f| app.draw(f.area(), f.buffer_mut()))
+        .unwrap();
+    let named = "cannot read the saved scan: ";
+    let line = key_line(&terminal);
+    assert!(line.contains(named), "{line}");
+    app.jump(small);
+    press(&mut app, &mut terminal, &char('d'));
+    let line = key_line(&terminal);
+    assert!(line.contains(named), "{line}");
+    assert_eq!(app.marked_ids(), [dir]);
+    assert_eq!(app.session().moved_count, 0);
+    assert!(root.join("dir").exists());
+    let failed = app.take_failed_read();
+    assert!(
+        matches!(failed, Some(CoreError::IndexCorrupt { .. })),
+        "{failed:?}"
+    );
+}
+
+#[test]
+#[should_panic(expected = "a test of the viewer reached the move of 0 items")]
+fn p5_core_19_a_test_that_reaches_the_move_fails_there() {
+    let env = TestEnv::new();
+    let (_root, index) = on_disk(&env);
+    let mut marks = Marks::default();
+    marks.toggle(&index, id_of(&index, "big.bin"));
+    let mut pane = planned_pane(&marks, &index);
+    let State::Planned(plan) = &mut pane.state else {
+        panic!("no plan");
+    };
+    // No item left, so nothing could move even past the guard.
+    plan.plan.items.clear();
+    let _ = super::trash(plan);
 }

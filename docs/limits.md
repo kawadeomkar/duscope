@@ -803,6 +803,42 @@ every list verb. `summary` gives each volume's share of the path's bytes there
 
 ## Deleting
 
+### What is checked between the question and the move
+
+On a terminal `clean` shows its plan and waits for `yes`, and the viewer's mark
+pane does the same; the question waits as long as it takes to answer it. So
+after `yes`, and before anything moves, the plan is made again: a `--from`
+handle's fifteen minutes are checked, each item whose path still holds the
+device and inode the plan saw is measured again, and what the items free now is
+held to what the plan showed, within 1%, or to `--expect-bytes` when it was
+given. Past that nothing moves (`expectation_mismatch`), and the message names
+the items whose figures changed. An item gone or replaced since, or refused
+now, is not moved, and the others go. `trashed_bytes` counts each item the
+Trash took at that last measure.
+
+Two windows are left. What is written into a directory after it was measured
+again, while the other items are measured and moved, goes with it: the window
+is the time those walks and moves take, not the time the question waited.
+`clean --yes` asks nothing, and acts on its plan as soon as it is made: there
+the window is the plan's own walks. What closes both is the check made just
+before each item goes, that its path still holds what the plan saw
+(`path_changed` otherwise); it compares the entry, not what it holds.
+
+### What a scan's excludes left out is no change
+
+A scan leaves a file its excludes match (`--exclude`, `--exclude-from`,
+`--ignore-from`, the configuration's `[excludes]`) out of its rows altogether.
+So `clean`'s walk of a directory, which compares what it finds with the rows,
+leaves out each file those rules match, matched as the scan matched them,
+against the file's path below the scan's root, and counts its bytes on top of
+the scan's figures: the directory is no change since the scan, and its figure
+is an upper bound. A file of patterns that changed since the scan, or cannot be
+read now, may not match what it matched then, so none of the files' patterns
+are taken: what they left out reads as a change, and a `--from` handle to such
+a directory fails `path_changed`. A file the rules match that arrived since the
+scan is counted with those the scan left out; its directory reads as changed
+by its own times.
+
 ### A btrfs subvolume is a mount point to `clean` (Linux)
 
 A btrfs subvolume reports a device of its own, another than its parent

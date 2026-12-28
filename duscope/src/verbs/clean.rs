@@ -21,10 +21,14 @@
 //! 1% of `--expect-bytes` (`expectation_mismatch`), checked before anything
 //! is touched. Without `--yes` nothing moves: on a terminal the plan is
 //! shown and `yes` asked for once; otherwise, or under `--no-input`, the
-//! plan comes back with `confirmation_required`. The saved scan is not
-//! changed: after a move or a deletion an `index_untouched` warning names
-//! the rescan that measures the tree again (for an import, a new scan), and
-//! `next` holds it.
+//! plan comes back with `confirmation_required`. The answer may come long after
+//! the question: after `yes` the handles are checked again and the plan made
+//! again ([`clean_recheck_until`]), and what it frees now must lie within 1%
+//! of what it showed, or of `--expect-bytes`, or nothing moves
+//! (`expectation_mismatch`, naming the items that changed). The saved scan
+//! is not changed: after a move or a deletion an `index_untouched` warning
+//! names the rescan that measures the tree again (for an import, a new
+//! scan), and `next` holds it.
 //!
 //! The MCP tool `duscope_delete` runs this verb through two flags of its
 //! own, never typed: `--expect-item-bytes`, one figure per `--from` in
@@ -40,17 +44,26 @@
 //! runs to its end. The plan's walks stop with the call, so a call given up
 //! on frees the server's one worker rather than measuring on for no one.
 //! Handles from different saved scans are a usage error: a plan is made
-//! against one.
+//! against one, and so is a handle beside a `--scan` or a path that leads
+//! the plan to another scan than its own.
+//!
+//! From a shell, Ctrl-C while it acts stops the run between two items
+//! ([`Interrupt`]): the item under way goes on to its end, and the run
+//! reports what went and what was not reached, and exits 130
+//! (`interrupted`).
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 
 use duscope_core::CoreError;
 use duscope_core::clean::{
-    CleanItem, CleanOutcome, Method, Plan, UNEXPECTED, clean_execute, clean_plan_until,
+    CleanItem, CleanOutcome, Drift, Method, Plan, UNEXPECTED, clean_execute_until,
+    clean_plan_until, clean_recheck_until,
 };
 use duscope_core::envelope::{
     CleanEnvelope, CleanQuery, CleanResult, ErrorObject, PlanItem, SCHEMA_VERSION, ScanBlock, Tool,
@@ -89,16 +102,17 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
     let handle_scan = handles(args, lookup.dir.as_deref(), &mut items)?;
     item_figures_given(args)?;
     let first = items[0].path.clone();
-    let (selector, path) = match (&args.scan, handle_scan) {
+    let (selector, path) = match (&args.scan, handle_scan.as_deref()) {
         (Some(text), _) => (ScanSelector::parse(text).map_err(core_failure)?, None),
         (None, Some(id)) if args.paths.is_empty() => {
-            (ScanSelector::parse(&id).map_err(core_failure)?, None)
+            (ScanSelector::parse(id).map_err(core_failure)?, None)
         }
         (None, _) => (ScanSelector::Latest, Some(first.as_path())),
     };
     let Some(resolved) = lookup.resolve(&selector, path)? else {
         return Err(no_scan(&first));
     };
+    held_to_handles(handle_scan.as_deref(), &resolved.index)?;
     let caches = scan::cache_rules(args.caches_extra.as_deref())?;
     let env = |name: &str| std::env::var_os(name);
     let q = ExplainQuery {
@@ -152,9 +166,28 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
         };
         act = out::ask(question).is_some_and(|a| a == "yes");
     }
+    // The answer is to the plan shown, which may have waited for it a long
+    // time: the handles are checked again, and the plan made again and held
+    // to --expect-bytes or to what it showed, before anything moves.
+    let mut drift = None;
+    if act && asked {
+        handles(args, lookup.dir.as_deref(), &mut Vec::new())?;
+        let now = rechecked(&plan, &items, &resolved.index, &q)?;
+        drift = plan.drift(&now, args.expect_bytes);
+        act = drift.is_none();
+        plan = now;
+    }
     let stopped = stopped_first(&mut act);
-    let outcome = act.then(|| clean_execute(&mut plan));
-    plan.plan.confirmation_required = !act && !blocked && !stopped && moving > 0;
+    // From a shell Ctrl-C stops the act between two items.
+    let interrupt = (act && super::mcp::running_call().is_none()).then(Interrupt::arm);
+    let never = AtomicBool::new(false);
+    let stop = interrupt
+        .as_ref()
+        .map_or(&never, |interrupt| &*interrupt.flag);
+    let outcome = act.then(|| clean_execute_until(&mut plan, stop));
+    let interrupted = stop.load(Ordering::Relaxed) && plan.unreached_count() > 0;
+    drop(interrupt);
+    plan.plan.confirmation_required = !act && !blocked && !stopped && drift.is_none() && moving > 0;
     // What moved or was deleted is still in the saved scan.
     let changed =
         outcome.is_some_and(|o| o.trashed_count + o.deleted_count > 0 || o.freed_bytes > 0);
@@ -162,19 +195,26 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
         warnings.push(index_untouched(&resolved.index, method));
     }
 
-    let failure = stopped.then(|| stopped_failure(method)).or_else(|| {
+    let ended = stopped.then(|| stopped_failure(method));
+    let ended = ended.or_else(|| interrupted.then(|| interrupted_failure(&plan, outcome)));
+    let failure = ended.or_else(|| {
         failure(
             &plan,
             refused > 0 && !args.skip_refused,
             mismatch,
+            drift.as_ref(),
             outcome,
             asked,
             args,
         )
     });
-    let error = failure
-        .as_ref()
-        .map(|f| run_error(f, &plan, outcome.is_some() && !blocked));
+    let error = failure.as_ref().map(|f| {
+        if interrupted {
+            out::error_object(f)
+        } else {
+            run_error(f, &plan, outcome.is_some() && !blocked)
+        }
+    });
     let next = match outcome {
         Some(_) => renew(changed, &resolved.index),
         None if args.dry_run || stopped => Vec::new(),
@@ -212,23 +252,40 @@ fn planned(
     method: Method,
 ) -> Result<Plan, Failure> {
     let stop = super::mcp::running_call().map_or_else(Arc::default, |call| call.cancel);
-    match clean_plan_until(items, index, q, method, &stop) {
-        Err(CoreError::PlanStopped) => {
+    clean_plan_until(items, index, q, method, &stop).map_err(|e| plan_failure(items, e, method))
+}
+
+/// `shown`, the plan of `items` answered at the prompt, made again before
+/// it acts ([`clean_recheck_until`]), failing as [`planned`] does.
+fn rechecked(
+    shown: &Plan,
+    items: &[CleanItem],
+    index: &Index,
+    q: &ExplainQuery<'_>,
+) -> Result<Plan, Failure> {
+    clean_recheck_until(shown, items, index, q, &Arc::default())
+        .map_err(|e| plan_failure(items, e, shown.method()))
+}
+
+/// The failure of a plan of `items` that could not be made.
+fn plan_failure(items: &[CleanItem], error: CoreError, method: Method) -> Failure {
+    match error {
+        CoreError::PlanStopped => {
             log::info!(
                 "the tool call was stopped before clean acted, while it planned: nothing is \
                  moved or deleted"
             );
-            Err(stopped_failure(method))
+            stopped_failure(method)
         }
         // Named by its path, an item has no handle to renew. In a race, its
         // path is right by now and the same command plans it; where a file
         // stands in a directory's place nothing is under it, and only what is
         // there can be planned.
-        Err(error @ CoreError::PathChanged(_)) if named_by_path(items, &error) => {
+        error @ CoreError::PathChanged(_) if named_by_path(items, &error) => {
             let hint = "Check the path, then run duscope clean on what is there now";
-            Err(core_failure(error).hint(hint))
+            core_failure(error).hint(hint)
         }
-        plan => plan.map_err(core_failure),
+        error => core_failure(error),
     }
 }
 
@@ -244,6 +301,114 @@ fn stopped_first(act: &mut bool) -> bool {
         *act = false;
     }
     stopped
+}
+
+/// Ctrl-C while `clean` acts, from a shell: SIGINT sets `flag`, which the
+/// act reads before each item ([`clean_execute_until`]), and the watcher
+/// says once on stderr that the run stops after the item under way, then
+/// gives SIGINT its usual action back, so a second Ctrl-C ends the run at
+/// once. Dropped once the act is over, it stands the watcher down, waits
+/// for it, so that its line is written before the run's answer, says the
+/// line itself if SIGINT came after the watcher stood down, and gives
+/// SIGINT its usual action back. Where SIGINT was inherited ignored (a
+/// background job) nothing is installed, and where the watcher cannot be
+/// started SIGINT gets its action back at once: Ctrl-C then has its usual
+/// effect, as for the scan's [`scan::Interrupts`].
+struct Interrupt {
+    flag: Arc<AtomicBool>,
+    /// The watcher, which returns whether it said the line.
+    watcher: Option<thread::JoinHandle<bool>>,
+}
+
+impl Interrupt {
+    fn arm() -> Interrupt {
+        let flag = Arc::new(AtomicBool::new(false));
+        if !matches!(duscope_walk::cancel_on_interrupt(&flag), Ok(true)) {
+            return Interrupt {
+                flag,
+                watcher: None,
+            };
+        }
+        let watcher = thread::Builder::new()
+            .name("interrupt".to_owned())
+            .spawn(|| {
+                let interrupted = duscope_walk::wait_for_interrupt();
+                if interrupted {
+                    stopping();
+                    let _ = duscope_walk::restore_interrupt();
+                }
+                interrupted
+            });
+        if watcher.is_err() {
+            let _ = duscope_walk::restore_interrupt();
+        }
+        Interrupt {
+            flag,
+            watcher: watcher.ok(),
+        }
+    }
+}
+
+impl Drop for Interrupt {
+    fn drop(&mut self) {
+        if let Some(watcher) = self.watcher.take() {
+            duscope_walk::stand_down_interrupt();
+            let said = watcher.join().unwrap_or(false);
+            let _ = duscope_walk::restore_interrupt();
+            if !said && self.flag.load(Ordering::Relaxed) {
+                stopping();
+            }
+        }
+    }
+}
+
+/// The line on stderr that says Ctrl-C was heard.
+fn stopping() {
+    out::stderr_line(
+        "duscope: interrupted: clean stops once the item under way is done (Ctrl-C again \
+         stops it at once)",
+    );
+}
+
+/// The failure of a run Ctrl-C stopped between two items: how many went,
+/// how many failed, and which were not reached, each left where it is.
+fn interrupted_failure(plan: &Plan, outcome: Option<CleanOutcome>) -> Failure {
+    let outcome = outcome.unwrap_or_default();
+    let (moved, done) = match plan.method() {
+        Method::Trash => ("moved", outcome.trashed_count),
+        Method::Permanent => ("deleted", outcome.deleted_count),
+    };
+    let left: Vec<&str> = plan
+        .plan
+        .items
+        .iter()
+        .filter(|item| item.action != "refused" && item.outcome.is_none())
+        .map(|item| item.path.as_str())
+        .collect();
+    let failed = match outcome.failed_count {
+        0 => String::new(),
+        n => format!(", {} failed", thousands(n)),
+    };
+    let shown = &left[..left.len().min(PLACES)];
+    let more = left.len() - shown.len();
+    let mut paths = shown.join(", ");
+    if more > 0 {
+        let _ = write!(paths, " and {} more", thousands(more as u64));
+    }
+    let acting = done + outcome.failed_count + left.len() as u64;
+    Failure::new(
+        Exit::Interrupted,
+        "interrupted",
+        format!(
+            "interrupted: {} of the {} items {} {moved}{failed}, and {} {} not reached: {paths}",
+            thousands(done),
+            thousands(acting),
+            if done == 1 { "was" } else { "were" },
+            thousands(left.len() as u64),
+            if left.len() == 1 { "was" } else { "were" },
+        ),
+    )
+    .hint("Run duscope clean again to plan what is left")
 }
 
 /// The failure of a run whose MCP tool call was stopped (cancelled, past
@@ -340,13 +505,15 @@ fn block(index: &Index, items: &[PlanItem]) -> ScanBlock {
 
 /// Why the run did not do all it was asked, if it did not: a refused item
 /// without `--skip-refused` (`refused`), a plan that frees other than
-/// `--expect-bytes` says (`mismatch`, the bytes expected), an item that could
-/// not be moved or deleted, or a plan that waits for a yes (`asked`: the
+/// `--expect-bytes` says (`mismatch`, the bytes expected), a plan that changed
+/// while the question waited for its answer (`drift`), an item that could not
+/// be moved or deleted, or a plan that waits for a yes (`asked`: the
 /// prompt was answered otherwise).
 fn failure(
     plan: &Plan,
     refused: bool,
     mismatch: Option<u64>,
+    drift: Option<&Drift>,
     outcome: Option<CleanOutcome>,
     asked: bool,
     args: &CleanArgs,
@@ -384,6 +551,13 @@ fn failure(
         return Some(
             Failure::new(Exit::Runtime, "expectation_mismatch", message)
                 .hint("Run duscope clean without --yes and review the plan again"),
+        );
+    }
+    if let Some(drift) = drift {
+        let message = drift.message(&|n| format!("{} bytes", thousands(n)), moved);
+        return Some(
+            Failure::new(Exit::Runtime, "expectation_mismatch", message)
+                .hint("Run duscope clean again to plan what is there now"),
         );
     }
     if let Some(outcome) = outcome {
@@ -615,6 +789,30 @@ fn handles(
         });
     }
     Ok(scan)
+}
+
+/// A plan against another saved scan than the one the `--from` handles
+/// were read from (`handle_scan`) is a usage error, as handles of two
+/// scans are: each handle's item is held to the rows of the scan `explain`
+/// read it from, and another scan's rows would hold it to what that scan
+/// saw, which may be the item as it is now, however it changed since.
+fn held_to_handles(handle_scan: Option<&str>, index: &Index) -> Result<(), Failure> {
+    let plan_scan = index.meta().scan_id.as_str();
+    match handle_scan {
+        Some(id) if id != plan_scan => Err(Failure::new(
+            Exit::Usage,
+            "usage",
+            format!(
+                "the --from handles come from saved scan {id}, and this plan would be made \
+                 against saved scan {plan_scan}: a handle is held to the scan explain read it \
+                 from"
+            ),
+        )
+        .hint(format!(
+            "Run duscope clean with the --from handles alone, or with --scan {id}"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// The envelope of `plan`.

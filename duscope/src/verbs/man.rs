@@ -26,7 +26,7 @@ use crate::cli::{Cli, WalkArgs, visible_verbs};
 use crate::out::emit_bytes;
 
 /// The page's date, changed with its hand-written prose.
-const DATE: &str = "2026-12-24";
+const DATE: &str = "2026-12-25";
 
 /// Where the documents the page names are, beside the source distribution:
 /// the repository's `docs/` at this release's tag.

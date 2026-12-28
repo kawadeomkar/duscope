@@ -4,6 +4,10 @@
 //! P5-CORE-04: a folder holding a mounted volume stays out of the Trash,
 //! one mounted between the plan and `yes` included (a platform test, on
 //! disk images).
+//!
+//! P5-CORE-19: the plan is made again after `yes`, and what arrived while the
+//! question waited stops it, past 1% of the plan shown or past
+//! `--expect-bytes`; within, it acts, and counts what it moved.
 
 use std::fs;
 #[cfg(target_os = "macos")]
@@ -304,4 +308,195 @@ fn p5_core_04_macos_a_folder_holding_a_mounted_image_stays_out_of_the_trash() {
         assert_eq!(fs::read(&file).unwrap(), bytes, "{}", file.display());
     }
     images.detach();
+}
+
+/// `duscope clean` with `args` in a pseudo-terminal wide enough for a
+/// message on one line, run by `/bin/sh`, which prints its exit status.
+fn clean_with(env: &TestEnv, args: &[&str]) -> Terminal {
+    let quoted: Vec<String> = args.iter().map(|arg| format!("'{arg}'")).collect();
+    let script = format!(
+        "'{}' clean {}; echo \"exit=$?\"",
+        duscope_bin().display(),
+        quoted.join(" ")
+    );
+    Terminal::builder()
+        .size(300, 40)
+        .timeout(Duration::from_secs(60))
+        .env_clear()
+        .envs(env.vars())
+        .current_dir(env.work_dir())
+        .args(["-c", &script])
+        .spawn("/bin/sh")
+        .unwrap()
+}
+
+/// Folders `names` in a tree with a saved scan, each holding `a.bin` of
+/// `bytes` bytes: the tree.
+fn saved_folders(env: &TestEnv, names: &[&str], bytes: usize) -> PathBuf {
+    let tree = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+    for name in names {
+        fs::create_dir_all(tree.join(name)).unwrap();
+        fs::write(tree.join(name).join("a.bin"), vec![7u8; bytes]).unwrap();
+    }
+    let out = env
+        .cmd()
+        .arg("scan")
+        .arg(&tree)
+        .args(["--save", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    tree
+}
+
+/// What `clean --permanent` plans `dir` to free, read from its dry run.
+fn frees(env: &TestEnv, dir: &Path) -> u64 {
+    let out = env
+        .cmd()
+        .args(["clean", "--permanent", "--json"])
+        .arg(dir)
+        .output()
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    value["result"]["plan"]["total_frees_bytes"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("{value}"))
+}
+
+/// The exit status a terminal's `/bin/sh` printed, once it has exited.
+fn exited(terminal: &mut Terminal) -> (i32, String) {
+    terminal.wait_exit().unwrap();
+    let text = terminal.screen().full_text();
+    let status = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("exit="))
+        .unwrap_or_else(|| panic!("no exit status:\n{text}"));
+    (status.trim().parse().unwrap(), text)
+}
+
+/// Waits for the question, runs `change`, then answers `yes`.
+fn yes_after(terminal: &mut Terminal, change: impl FnOnce()) -> (i32, String) {
+    terminal
+        .wait_until(|screen| screen.full_text().contains("Type yes"))
+        .unwrap();
+    change();
+    terminal.send_str("yes").unwrap();
+    terminal.send(Key::Enter).unwrap();
+    exited(terminal)
+}
+
+#[test]
+fn p5_core_19_what_arrives_while_the_question_waits_moves_nothing() {
+    let env = TestEnv::new();
+    let tree = saved_folders(&env, &["dl", "held"], 20_000);
+    let (dl, held) = (tree.join("dl"), tree.join("held"));
+    let expected = frees(&env, &held).to_string();
+    // Without --expect-bytes, the plan shown is the figure; with it, the
+    // figure typed. 500 kB written into the folder while the question
+    // waits: `yes` deletes nothing, and says what changed.
+    for (dir, args) in [
+        (&dl, vec!["--permanent", dl.to_str().unwrap()]),
+        (
+            &held,
+            vec![
+                "--permanent",
+                held.to_str().unwrap(),
+                "--expect-bytes",
+                &expected,
+            ],
+        ),
+    ] {
+        let mut terminal = clean_with(&env, &args);
+        let (status, text) = yes_after(&mut terminal, || {
+            fs::write(dir.join("b.bin"), vec![8u8; 500_000]).unwrap();
+        });
+        assert_eq!(status, 1, "{text}");
+        assert!(
+            text.contains("duscope: while the question waited, what the plan frees went from "),
+            "{text}"
+        );
+        let held_to = if args.len() == 2 {
+            "more than 1%, so nothing was deleted: "
+        } else {
+            "not within 1% of --expect-bytes "
+        };
+        assert!(text.contains(held_to), "{text}");
+        assert!(!text.contains("deleted 1 item"), "{text}");
+        assert_eq!(fs::read(dir.join("a.bin")).unwrap(), vec![7u8; 20_000]);
+        assert_eq!(fs::read(dir.join("b.bin")).unwrap(), vec![8u8; 500_000]);
+    }
+}
+
+#[test]
+fn p5_core_19_a_plan_within_one_percent_of_the_one_shown_acts() {
+    let env = TestEnv::new();
+    let tree = saved_folders(&env, &["dl"], 2_000_000);
+    let dl = tree.join("dl");
+    // One byte arrives, a block on disk: well within 1% of 2 MB.
+    let mut terminal = clean_with(&env, &["--permanent", dl.to_str().unwrap()]);
+    let (status, text) = yes_after(&mut terminal, || {
+        fs::write(dl.join("c.bin"), b"c").unwrap();
+    });
+    assert_eq!(status, 0, "{text}");
+    assert!(text.contains("deleted 1 item, "), "{text}");
+    assert!(fs::symlink_metadata(&dl).is_err());
+}
+
+#[test]
+fn p5_core_19_a_plan_that_still_meets_expect_bytes_acts() {
+    let env = TestEnv::new();
+    let tree = saved_folders(&env, &["dl"], 30_000);
+    let dl = tree.join("dl");
+    let expected = frees(&env, &dl).to_string();
+    let mut terminal = clean_with(
+        &env,
+        &[
+            "--permanent",
+            dl.to_str().unwrap(),
+            "--expect-bytes",
+            &expected,
+        ],
+    );
+    let (status, text) = yes_after(&mut terminal, || {});
+    assert_eq!(status, 0, "{text}");
+    assert!(text.contains("deleted 1 item, "), "{text}");
+    assert!(fs::symlink_metadata(&dl).is_err());
+}
+
+/// What a folder holds on disk now, itself and every entry under it, as
+/// the plan's walk counts it.
+#[cfg(target_os = "linux")]
+fn on_disk(dir: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let mut bytes = fs::symlink_metadata(dir).unwrap().blocks() * 512;
+    for entry in fs::read_dir(dir).unwrap() {
+        bytes += entry.unwrap().metadata().unwrap().blocks() * 512;
+    }
+    bytes
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn p5_core_19_linux_the_trash_counts_what_it_moved_not_the_plan_shown() {
+    let env = TestEnv::new();
+    let tree = saved_folders(&env, &["dl"], 2_000_000);
+    let dl = tree.join("dl");
+    let mut terminal = clean_with(&env, &["--bytes", dl.to_str().unwrap()]);
+    let mut now = 0;
+    let (status, text) = yes_after(&mut terminal, || {
+        fs::write(dl.join("c.bin"), vec![9u8; 5000]).unwrap();
+        now = on_disk(&dl);
+    });
+    assert_eq!(status, 0, "{text}");
+    // What moved, measured after the answer: the plan shown had less.
+    assert!(
+        text.contains(&format!("moved 1 item to the Trash, {now} (not yet freed)")),
+        "{text}"
+    );
+    let trashed = env.xdg_data_home().join("Trash/files/dl");
+    assert_eq!(fs::read(trashed.join("c.bin")).unwrap(), vec![9u8; 5000]);
 }

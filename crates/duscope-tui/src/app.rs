@@ -1298,10 +1298,17 @@ impl<'a> App<'a> {
                     self.failed_before = self.failed_before.take().or(failed);
                     false
                 };
-                if self.pane.as_mut().is_some_and(|pane| pane.land(planned)) || kept {
-                    Flow::Redraw
-                } else {
-                    Flow::Wait
+                if !self.pane.as_mut().is_some_and(|pane| pane.land(planned)) {
+                    return if kept { Flow::Redraw } else { Flow::Wait };
+                }
+                // The plan made again after `yes` acts as it lands.
+                match self
+                    .pane
+                    .as_mut()
+                    .and_then(|pane| pane.moved(&*self.effects.size))
+                {
+                    Some(moved) => self.moved(moved),
+                    None => Flow::Redraw,
                 }
             }
             Input::NotShown(path) => {
@@ -1553,23 +1560,32 @@ impl<'a> App<'a> {
         }
     }
 
-    /// `⏎` in the mark pane: acts on `yes`. What moved leaves the marks for
-    /// the freed tiles; the pane stays open when something failed, to show
-    /// what, and otherwise the key line says what moved. Any other answer
-    /// closes the pane, moving nothing: the question is asked once.
+    /// `⏎` in the mark pane: on `yes`, the plan made again beside the
+    /// viewer, which moves what it holds when it lands ([`App::moved`]).
+    /// Any other answer closes the pane, moving nothing: the question is
+    /// asked once.
     fn answer_pane(&mut self) -> Flow {
         let Some(pane) = &mut self.pane else {
             return Flow::Wait;
         };
-        let moved = match pane.answer(&*self.effects.size) {
-            Answer::Unasked => return Flow::Redraw,
+        match pane.answer(&*self.effects.size) {
+            Answer::Unasked => Flow::Redraw,
             Answer::Declined => {
                 self.pane = None;
-                return self.warn(mark::DECLINED.to_owned());
+                self.warn(mark::DECLINED.to_owned())
             }
-            Answer::Moved(moved) => moved,
-        };
-        let stays = pane.stays_open();
+            Answer::Confirmed => {
+                pane.check(self.effects.plan.as_mut());
+                Flow::Redraw
+            }
+        }
+    }
+
+    /// What the mark pane's plan moved: what moved leaves the marks for the
+    /// freed tiles; the pane stays open when something failed, to show
+    /// what, and otherwise the key line says what moved.
+    fn moved(&mut self, moved: mark::Moved) -> Flow {
+        let stays = self.pane.as_ref().is_some_and(mark::Pane::stays_open);
         for &id in &moved.ids {
             self.marks.remove(id);
             self.freed.add(self.view, id);

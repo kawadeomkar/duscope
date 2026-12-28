@@ -411,6 +411,13 @@ envelope. What stdout holds depends on when:
   on stderr say that nothing was saved. `query`, `export` and `view` save such
   a scan before they print, so they have printed nothing.
 
+Ctrl-C while `clean` moves items to the Trash or deletes them stops it between
+two items: the item under way goes on to its end, and a second Ctrl-C ends the
+run at once. `clean` then prints its plan, each item's `outcome` saying what
+went (`null` for an item not reached, left where it is), with this error, whose
+message counts what went and names what was not reached; on stderr the message
+takes the place of the one line.
+
 Under `duscope mcp` a client sees this code from `duscope_delete` alone, when
 its input ended before the call acted: nothing was moved. A call that is
 cancelled gets no answer, and one past its deadline gets
@@ -682,6 +689,13 @@ the link, or give `--dir` a folder that holds none.
 
 Exit 1. The plan frees bytes not within 1% of `--expect-bytes`, or an item could
 not be read whole, so what it frees is unknown: nothing was moved or deleted.
+
+After `yes` at `clean`'s question, or in the viewer's mark pane, the plan is
+made again before anything moves, and this code says that what it frees
+changed while the question waited: past 1% of what the plan showed, or of
+`--expect-bytes`. The message names the items whose figures changed
+([limits.md](limits.md#what-is-checked-between-the-question-and-the-move)).
+Run `duscope clean` again to plan what is there now.
 
 Under `duscope mcp`, `duscope_delete` holds each item to the figure the client
 gives with its handle, and refuses with this `reason` an item that frees other
