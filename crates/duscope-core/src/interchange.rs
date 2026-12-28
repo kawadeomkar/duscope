@@ -24,8 +24,10 @@ pub mod qdirstat;
 use std::collections::HashMap;
 use std::os::unix::ffi::OsStringExt;
 
+use rusqlite::OptionalExtension;
+
 use crate::CoreError;
-use crate::index::reader::{Nesting, Placed, name_of};
+use crate::index::reader::{Nesting, Placed, layout_error, misplaced, missing, name_of};
 use crate::index::{AUTOMOUNT, EXCLUDED, EXCLUDED_CACHE, Index, LATER_LINK};
 use crate::query::TreeView;
 
@@ -162,7 +164,7 @@ pub fn walk(
         .prepare(
             "SELECT f.id, f.name, f.apparent, f.allocated, f.charged, f.mtime, f.atime, \
              f.btime, f.mode, f.uid, f.gid, f.nlink, f.kind, f.flags, d.depth + 1, f.parent_id \
-             FROM files AS f JOIN dirs AS d ON d.id = f.parent_id \
+             FROM files AS f LEFT JOIN dirs AS d ON d.id = f.parent_id \
              WHERE f.id BETWEEN ?1 AND ?2 ORDER BY f.id",
         )
         .map_err(corrupt)?;
@@ -193,20 +195,20 @@ pub fn walk(
         };
         Ok(Some((facts.file(r)?, placed)))
     };
-    let mut nesting = Nesting::new(base);
+    let mut ids = Ids::new(index, base, last).map_err(corrupt)?;
     let mut dir = next_dir().map_err(corrupt)?;
     let mut file = next_file().map_err(corrupt)?;
     // The two tables share one id sequence: the smaller id comes first.
     loop {
         match (dir.take(), file.take()) {
             (Some((d, at)), f) if f.as_ref().is_none_or(|(f, _)| d.id < f.id) => {
-                nesting.hold(&at).map_err(corrupt)?;
+                ids.hold(&at).map_err(corrupt)?;
                 each(&d)?;
                 dir = next_dir().map_err(corrupt)?;
                 file = f;
             }
             (d, Some((f, at))) => {
-                nesting.hold(&at).map_err(corrupt)?;
+                ids.hold(&at).map_err(corrupt)?;
                 each(&f)?;
                 file = next_file().map_err(corrupt)?;
                 dir = d;
@@ -214,7 +216,108 @@ pub fn walk(
             _ => break,
         }
     }
+    ids.done().map_err(corrupt)?;
     sound(index)
+}
+
+/// The ids [`walk`] reads, held to the layout as it reads them: every id
+/// from the exported entry's to its `last_id`, each a row of one table,
+/// in order and none left out, each row where the rows before it place it
+/// ([`Nesting`]); for the root, its `last_id` the last id of the scan, and
+/// below it, the row after its `last_id` one that its subtree does not
+/// hold.
+///
+/// A table's rows in a range of ids are read from its key, which says
+/// where the range ends: a damaged page whose key reads past `last_id`
+/// ends the read there, as the range's end would, without an error, and
+/// every row after it is left out. So the walk holds what it read to what
+/// the layout says it must read, and a read cut short fails at the first
+/// id it did not reach, before the walk returns.
+struct Ids<'a> {
+    index: &'a Index,
+    nesting: Nesting,
+    /// The id the next row must have; past `last`, none.
+    next: Option<u32>,
+    last: u32,
+}
+
+impl<'a> Ids<'a> {
+    /// The ids of the subtree of `base`, which ends at `last`.
+    fn new(index: &'a Index, base: u32, last: u32) -> rusqlite::Result<Ids<'a>> {
+        if base == 0 && u64::from(last) + 1 != u64::from(index.len()) {
+            return Err(layout_error(format!(
+                "the root's last_id {last} is not the scan's last id, one less than n_entries {}",
+                index.len()
+            )));
+        }
+        // Below the root, a `last_id` that ends the subtree early would end
+        // the walk there just as quietly. The row after an entry's subtree
+        // is a later directory of one above the entry, whose parent comes
+        // before the entry; one that the entry's subtree places it in is
+        // left out by that `last_id`.
+        if base != 0 && u64::from(last) + 1 < u64::from(index.len()) {
+            let after = last + 1;
+            let row: Option<(String, Option<u32>)> = index
+                .db()
+                .query_row(
+                    "SELECT 'dirs', parent_id FROM dirs WHERE id = ?1 \
+                     UNION ALL SELECT 'files', parent_id FROM files WHERE id = ?1",
+                    [after],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match row {
+                None => return Err(missing(after, index.len())),
+                Some((table, parent)) if parent.is_none_or(|p| p >= base) => {
+                    return Err(misplaced(
+                        &table,
+                        after,
+                        &format!(
+                            "it follows the last_id {last} of entry {base}, but its parent_id {} \
+                             is no directory above that entry",
+                            parent.map_or_else(|| "NULL".to_owned(), |p| p.to_string())
+                        ),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(Ids {
+            index,
+            nesting: Nesting::new(base),
+            next: Some(base),
+            last,
+        })
+    }
+
+    /// Holds `row`, the next the walk reads.
+    fn hold(&mut self, row: &Placed) -> rusqlite::Result<()> {
+        let table = if row.dir.is_some() { "dirs" } else { "files" };
+        match self.next {
+            Some(next) if row.id > next => return Err(missing(next, self.index.len())),
+            Some(next) if row.id == next => {}
+            // A second row of an id, or one whose key reads below the
+            // id the walk has reached.
+            _ => {
+                return Err(misplaced(
+                    table,
+                    row.id,
+                    "a walk in id order has read a row of its id or a later one before it",
+                ));
+            }
+        }
+        self.nesting.hold(row)?;
+        self.next = (row.id < self.last).then(|| row.id + 1);
+        Ok(())
+    }
+
+    /// Holds that the walk read every id up to `last`.
+    fn done(&self) -> rusqlite::Result<()> {
+        match self.next {
+            Some(next) => Err(missing(next, self.index.len())),
+            None => Ok(()),
+        }
+    }
 }
 
 /// What turns the index's rows into [`Row`] values.
@@ -277,7 +380,25 @@ impl Facts<'_> {
         let id: u32 = row.get(0)?;
         let flags: u32 = row.get(13)?;
         let kind: String = row.get(12)?;
-        let depth: u32 = row.get(14)?;
+        // One below its parent's, which a file's row is read with. A scan
+        // of a single file stores the file as the root, with no directory
+        // row: it is read all the same, and is at depth 0. Any other file
+        // whose parent is no directory's row breaks the layout.
+        let depth = match row.get::<_, Option<u32>>(14)? {
+            Some(depth) => depth,
+            None if id == 0 => 0,
+            None => {
+                let parent: Option<u32> = row.get(15)?;
+                return Err(misplaced(
+                    "files",
+                    id,
+                    &format!(
+                        "its parent_id {} is the id of no directory",
+                        parent.map_or_else(|| "NULL".to_owned(), |p| p.to_string())
+                    ),
+                ));
+            }
+        };
         Ok(Row {
             id,
             depth: depth.saturating_sub(self.base_depth),

@@ -696,6 +696,17 @@ Under `--json`, and in a table, they hold their rows until the last is read,
 so a failed read writes none of them: the error envelope alone under `--json`,
 and nothing on stdout in a table.
 
+`export` writes its rows as it reads them too, in every format, and holds that
+it read every entry under the path: a read that fails, or that ends before the
+last of them (a damaged page of the file that SQLite reads as the end of the
+rows), ends the export with `index_corrupt`, exit 5, and no `exported` line on
+stderr. Under `--format ndjson` the error is the last line on stdout, as JSON;
+the other formats write it to stderr. So under `csv` and `qdirstat` stdout ends
+at the last whole row, with nothing to mark the cut, as `--plain` does: the
+exit status is the only sign. The JSON of `ncdu` and the XML of `gpscan` (in a
+whole gzip stream) end part-way and do not parse. An `-o` file is written whole
+or not at all.
+
 ### `scan.volumes` and a firmlink below the path (macOS)
 
 A result read at a path names the volumes within it (`scan.volumes`): the one

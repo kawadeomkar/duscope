@@ -13,10 +13,11 @@ use duscope_testkit::TestEnv;
 use duscope_walk::MemProvider;
 
 use super::flat::{self, Flat};
-use super::{Paths, qdirstat};
+use super::{Paths, gpscan, ncdu, qdirstat};
 use crate::CoreError;
 use crate::index::Index;
 use crate::index::reader::tests::small_index;
+use crate::query::TreeView;
 
 /// The root of [`chain`]'s scan.
 const ROOT: &str = "/t";
@@ -449,4 +450,263 @@ fn p5_sec_18_a_scan_of_the_root_exports_one_slash_after_it() {
             vec!["/", "/ab%FF", "/c"],
         )
     );
+}
+
+/// A saved scan under `dir` whose `files` rows take many pages: twelve
+/// directories of sixty files, each with a long name.
+fn many_pages(dir: &Path) -> PathBuf {
+    let mut tree = MemProvider::new(ROOT);
+    for d in 0..12 {
+        tree.dir(format!("d{d:02}"));
+        for f in 0..60 {
+            tree.file(
+                format!("d{d:02}/a-file-with-a-long-name-{f:04}.bin"),
+                100 + f,
+            );
+        }
+    }
+    small_index(dir, &tree, "abcdef012345", 1)
+}
+
+/// `index` from entry `base` in `format`, any of the five, through the
+/// writers the binary calls: what it wrote, or its error.
+fn written_or(index: &Index, base: u32, format: &str) -> Result<Vec<u8>, CoreError> {
+    let mut out = Vec::new();
+    match format {
+        "ncdu" => {
+            let opts = ncdu::NcduOpts {
+                progver: "0.0.0",
+                timestamp: 0,
+            };
+            ncdu::write(index, base, &opts, &mut out)
+        }
+        "gpscan" => {
+            let opts = gpscan::GpscanOpts {
+                apparent: false,
+                volume_path: b"/".to_vec(),
+                volume_size: 0,
+                free_space: 0,
+                scan_time_ns: 0,
+                app_version: "0.0.0",
+            };
+            gpscan::write(index, base, &opts, &mut out)
+        }
+        "qdirstat" => qdirstat::write(index, base, "0.0.0", &mut out),
+        "csv" => flat::write(index, base, Flat::Csv, &mut out),
+        _ => flat::write(index, base, Flat::Ndjson, &mut out),
+    }
+    .map(|()| out)
+}
+
+/// The root's `last_id` short of the scan's last id, at the end of a
+/// directory's subtree, would have an export of the root read the rows up
+/// to it and stop, every row after it left out: it fails instead, in
+/// every format.
+#[test]
+fn p5_cli_14_an_export_of_the_root_reads_to_the_scans_last_id() {
+    let env = TestEnv::new();
+    let file = many_pages(&env.tmp_dir().join("saved"));
+    let db = rusqlite::Connection::open(&file).unwrap();
+    db.execute(
+        "UPDATE dirs SET last_id = (SELECT last_id FROM dirs WHERE name = x'643035') WHERE id = 0",
+        [],
+    )
+    .unwrap();
+    // The owners a `qdirstat` export needs.
+    db.execute(
+        "UPDATE scan_meta SET value = 'full' WHERE key = 'attrs'",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    let index = Index::open(&file).unwrap();
+    for format in ["ncdu", "gpscan", "qdirstat", "csv", "ndjson"] {
+        let Err(CoreError::IndexCorrupt { message, .. }) = written_or(&index, 0, format) else {
+            panic!("{format}: no IndexCorrupt");
+        };
+        assert!(message.contains("last_id"), "{format}: {message}");
+    }
+}
+
+/// Damage anywhere in a saved scan, up to a page and a half of 0xa5: its
+/// NDJSON export either writes every entry of the scan, or fails
+/// `IndexCorrupt`, never Ok with fewer. (A row whose values the damage
+/// changed and that still reads is written as it reads: the file holds no
+/// checksum.) A file that fails to open fails every verb before it writes.
+#[test]
+fn p5_cli_14_an_export_of_a_damaged_scan_writes_every_row_or_fails() {
+    use proptest::prelude::*;
+    use proptest::test_runner::{RngSeed, TestRunner};
+
+    let env = TestEnv::new();
+    let file = many_pages(&env.tmp_dir().join("saved"));
+    let bytes = std::fs::read(&file).unwrap();
+    let rows = usize::try_from(Index::open(&file).unwrap().len()).unwrap();
+    let copy = env.tmp_dir().join("damaged.db");
+    let config = ProptestConfig {
+        failure_persistence: None,
+        rng_seed: RngSeed::Fixed(0x5c1_1400),
+        ..ProptestConfig::with_cases(128)
+    };
+    TestRunner::new(config)
+        .run(&(0..bytes.len(), 1usize..6144), |(start, len)| {
+            let stop = (start + len).min(bytes.len());
+            let mut damaged = bytes.clone();
+            damaged[start..stop].fill(0xa5);
+            std::fs::write(&copy, &damaged).unwrap();
+            let Ok(index) = Index::open(&copy) else {
+                return Ok(());
+            };
+            match written_or(&index, 0, "ndjson") {
+                Ok(out) => prop_assert_eq!(
+                    String::from_utf8_lossy(&out).lines().count(),
+                    rows,
+                    "damage at {}..{}",
+                    start,
+                    stop
+                ),
+                Err(e) => prop_assert!(
+                    matches!(e, CoreError::IndexCorrupt { .. }),
+                    "damage at {}..{}: {}",
+                    start,
+                    stop,
+                    e
+                ),
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// A saved scan under `dir` with directories inside directories: [`ROOT`]
+/// holds `a` and then `z`; `a` holds three files and then `b` and `c`, of
+/// three files each; `z` holds one. Taken as if with `--attrs full`, for
+/// the owners a `qdirstat` export needs. Each directory's id and `last_id`
+/// by its name.
+fn nested(dir: &Path) -> (PathBuf, std::collections::HashMap<String, (u32, u32)>) {
+    let mut tree = MemProvider::new(ROOT);
+    tree.dir("a");
+    for f in 0..3 {
+        tree.file(format!("a/f{f}"), 100);
+    }
+    for d in ["b", "c"] {
+        tree.dir(format!("a/{d}"));
+        for f in 0..3 {
+            tree.file(format!("a/{d}/f{f}"), 100);
+        }
+    }
+    tree.dir("z");
+    tree.file("z/f0", 100);
+    let file = small_index(dir, &tree, "abcdef012345", 1);
+    let db = rusqlite::Connection::open(&file).unwrap();
+    db.execute(
+        "UPDATE scan_meta SET value = 'full' WHERE key = 'attrs'",
+        [],
+    )
+    .unwrap();
+    let mut stmt = db
+        .prepare("SELECT name, id, last_id FROM dirs WHERE id > 0")
+        .unwrap();
+    let dirs = stmt
+        .query_map([], |row| {
+            let name: Vec<u8> = row.get(0)?;
+            Ok((String::from_utf8(name).unwrap(), (row.get(1)?, row.get(2)?)))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    drop(stmt);
+    drop(db);
+    (file, dirs)
+}
+
+/// A directory's `last_id` short of the end of its subtree, at the end of
+/// its first directory's, would have an export of it read the rows up to
+/// that one's and stop, its later directories left out, with no error: the
+/// row after the subtree it names is one of the directory's own. It fails
+/// instead, in every format, as the root's `last_id` does (above). The
+/// row after an honest subtree is a later directory of the one above it,
+/// or there is none: the exports of `b`, `c` and `z` hold each.
+#[test]
+fn p5_cli_14_an_export_of_a_directory_reads_to_the_end_of_its_subtree() {
+    let env = TestEnv::new();
+    let (file, dirs) = nested(&env.tmp_dir().join("saved"));
+    let formats = ["ncdu", "gpscan", "qdirstat", "csv", "ndjson"];
+    {
+        let index = Index::open(&file).unwrap();
+        for (name, rows) in [("a", 12), ("b", 4), ("c", 4), ("z", 2)] {
+            let (id, _) = dirs[name];
+            for format in formats {
+                let out = written_or(&index, id, format)
+                    .unwrap_or_else(|e| panic!("{name} {format}: {e}"));
+                if format == "ndjson" {
+                    let lines = String::from_utf8_lossy(&out).lines().count();
+                    assert_eq!(lines, rows, "{name}");
+                }
+            }
+        }
+    }
+    let ((a, _), (_, b_last)) = (dirs["a"], dirs["b"]);
+    let db = rusqlite::Connection::open(&file).unwrap();
+    db.execute("UPDATE dirs SET last_id = ?1 WHERE id = ?2", [b_last, a])
+        .unwrap();
+    drop(db);
+    let index = Index::open(&file).unwrap();
+    for format in formats {
+        let Err(CoreError::IndexCorrupt { message, .. }) = written_or(&index, a, format) else {
+            panic!("{format}: no IndexCorrupt");
+        };
+        assert!(message.contains("parent_id"), "{format}: {message}");
+    }
+}
+
+/// A file's row is read with its parent's, looked up by the parent's id,
+/// which `SQLite` finds through the `dirs` table's interior pages, where a
+/// range of rows is read through their child pointers alone. A damaged
+/// divider key there, read as 0, has every lookup of a directory in the
+/// first leaf miss while a range still reads it: each file under one of
+/// them is read with no parent's depth. Only the root of a scan of a single
+/// file has no parent row; any other file with none fails `IndexCorrupt`,
+/// where giving it depth 0 would export every row with exit 0, the files
+/// at the wrong depth.
+#[test]
+fn p5_cli_14_a_file_whose_parent_row_is_not_found_fails() {
+    let env = TestEnv::new();
+    let mut tree = MemProvider::new(ROOT);
+    for d in 0..300 {
+        let dir = format!("a-directory-with-a-long-name-{d:04}");
+        tree.dir(dir.clone());
+        tree.file(format!("{dir}/f"), 100);
+    }
+    let file = small_index(&env.tmp_dir().join("saved"), &tree, "abcdef012345", 1);
+    let whole = written_or(&Index::open(&file).unwrap(), 0, "ndjson").unwrap();
+    assert_eq!(String::from_utf8_lossy(&whole).lines().count(), 601);
+    let db = rusqlite::Connection::open(&file).unwrap();
+    let size: usize = db
+        .query_row("PRAGMA page_size", [], |row| row.get::<_, i64>(0))
+        .map(|n| usize::try_from(n).unwrap())
+        .unwrap();
+    let root: usize = db
+        .query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = 'dirs'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|n| usize::try_from(n).unwrap())
+        .unwrap();
+    drop(db);
+    let mut bytes = std::fs::read(&file).unwrap();
+    // A table's interior page: its type 0x05, its cells' offsets from 12,
+    // each cell a child's page number and then its divider key, a varint.
+    let at = (root - 1) * size;
+    let head = at + usize::from(root == 1) * 100;
+    assert_eq!(bytes[head], 0x05, "the dirs table's root page is a leaf");
+    let cell = at + usize::from(u16::from_be_bytes([bytes[head + 12], bytes[head + 13]]));
+    bytes[cell + 4] = 0;
+    std::fs::write(&file, &bytes).unwrap();
+    let index = Index::open(&file).unwrap();
+    let Err(CoreError::IndexCorrupt { message, .. }) = written_or(&index, 0, "ndjson") else {
+        panic!("no IndexCorrupt");
+    };
+    assert!(message.contains("is the id of no directory"), "{message}");
 }

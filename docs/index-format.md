@@ -527,7 +527,11 @@ duscope opens every index file the same way, trusted or not ([SECURITY.md](../SE
   siblings would lend it their files. A directory the scan listed without
   entering (flag bits 10, 11 and 14) holds no rows. A verb that reads every
   row from the root as one range (`by-type`, `caches`, `export`) holds each
-  row it reads to where the rows before it place it. A walk holds each
+  row it reads to where the rows before it place it. `export` holds too that
+  it read every id of its entry's subtree, the root's to `n_entries - 1`,
+  and below the root, that the row after its `last_id` has its parent before
+  the entry: SQLite ends a range of ids at the first key it reads past the
+  range, a damaged one too, without an error. A walk holds each
   directory's children as it lists them. Each entry whose path a verb builds, and each directory on the way
   up, must lie where its parent's ids place it (each step against its
   parent's row alone). A `files` row of kind `dir` is refused. `scans --check` reads every row.
