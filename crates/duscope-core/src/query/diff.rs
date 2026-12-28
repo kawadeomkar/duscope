@@ -19,6 +19,8 @@ use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::os::unix::ffi::OsStrExt;
 
+use duscope_walk::Kind;
+
 use super::ties::{Decided, Place, Places, Spell, Speller};
 use super::{Best, Node, Page, SizeKind, TreeView, joined, kind_name, remain};
 use crate::envelope::{DiffEntry, DiffTotals, name_fields, path_fields};
@@ -394,36 +396,81 @@ fn entries(node: &Node) -> u64 {
     }
 }
 
-/// Entries by id and name.
-type Named = Vec<(u32, Vec<u8>)>;
+/// An entry the walk listed: what it reads of its node, from the one read
+/// that listed it, so that comparing it and listing its children read it
+/// no more.
+#[derive(Debug, Clone, Copy)]
+struct Listed {
+    id: u32,
+    kind: Kind,
+    /// Its own size in the size compared: a directory's subtree.
+    size: u64,
+    files_end: u32,
+    last_id: u32,
+}
 
-/// A directory's children, its files and then its subdirectories, as
-/// (id, name), in the order both scans number them. Held to the layout as
+impl Listed {
+    fn new(id: u32, node: &Node, size: SizeKind) -> Listed {
+        Listed {
+            id,
+            kind: node.kind,
+            size: node.size(size),
+            files_end: node.files_end,
+            last_id: node.last_id,
+        }
+    }
+
+    fn is_dir(&self) -> bool {
+        self.kind == Kind::Dir
+    }
+}
+
+/// Entries by what the walk read of them, and name.
+type Named = Vec<(Listed, Vec<u8>)>;
+
+/// Entry `id` of `view`, which directory `dir`'s ids place among its files
+/// (or its subdirectories, when `is_dir`), when it is one: its node read
+/// once, and held to the layout as [`super::own_child`] holds it, which
+/// records one that is not, and ends the list at a read that failed.
+fn child(
+    view: &(impl TreeView + ?Sized),
+    (dir, id, is_dir): (u32, u32, bool),
+    size: SizeKind,
+) -> Option<Listed> {
+    let node = view.node(id);
+    if super::failed(view) {
+        return None;
+    }
+    let own = view.as_index().is_none() || (node.parent == dir && node.is_dir() == is_dir);
+    (own || super::own_child(view, dir, id, is_dir)).then(|| Listed::new(id, &node, size))
+}
+
+/// A directory's children, its files and then its subdirectories, with
+/// their names, in the order both scans number them. Held to the layout as
 /// [`super::children`] holds them, so that the walk reads each entry once:
 /// a child that is not `dir`'s, or a last subtree that ends past `dir`'s,
 /// is the index's failed read, and the lists end there.
-fn children(view: &(impl TreeView + ?Sized), dir: u32) -> (Named, Named) {
-    let node = view.node(dir);
+fn children(view: &(impl TreeView + ?Sized), dir: &Listed, size: SizeKind) -> (Named, Named) {
     let mut files = Vec::new();
-    for id in super::ids(view, dir + 1, node.files_end) {
-        if !super::own_child(view, dir, id, false) {
+    for id in super::ids(view, dir.id + 1, dir.files_end) {
+        let Some(file) = child(view, (dir.id, id, false), size) else {
             return (files, Vec::new());
-        }
-        files.push((id, view.name(id).into_owned()));
+        };
+        files.push((file, view.name(id).into_owned()));
     }
     // From sibling to sibling through the nodes, whose blocks a walk of the
     // whole tree has read, rather than the index's query per directory.
     let mut dirs = Vec::new();
-    let mut next = node.files_end.checked_add(1);
-    while let Some(id) = next.filter(|&id| id <= node.last_id) {
-        if !super::own_child(view, dir, id, true) {
+    let mut next = dir.files_end.checked_add(1);
+    while let Some(id) = next.filter(|&id| id <= dir.last_id) {
+        let Some(sub) = child(view, (dir.id, id, true), size) else {
             return (files, dirs);
-        }
-        dirs.push((id, view.name(id).into_owned()));
-        next = view.node(id).last_id.checked_add(1);
+        };
+        dirs.push((sub, view.name(id).into_owned()));
+        next = sub.last_id.checked_add(1);
     }
-    if node.is_dir() && next != node.last_id.checked_add(1) {
-        super::unfilled(view, dir, node.files_end, node.last_id);
+    if dir.is_dir() && next != dir.last_id.checked_add(1) {
+        super::unfilled(view, dir.id, dir.files_end, dir.last_id);
     }
     (files, dirs)
 }
@@ -561,15 +608,15 @@ fn unmatched(mut only_old: Named, mut only_new: Named) -> (Vec<u32>, Vec<u32>, V
         };
         match order {
             Ordering::Less => {
-                removed.push(only_old[at_old].0);
+                removed.push(only_old[at_old].0.id);
                 at_old += 1;
             }
             Ordering::Greater => {
-                added.push(only_new[at_new].0);
+                added.push(only_new[at_new].0.id);
                 at_new += 1;
             }
             Ordering::Equal => {
-                kinds.push((only_old[at_old].0, only_new[at_new].0));
+                kinds.push((only_old[at_old].0.id, only_new[at_new].0.id));
                 at_old += 1;
                 at_new += 1;
             }
@@ -581,8 +628,8 @@ fn unmatched(mut only_old: Named, mut only_new: Named) -> (Vec<u32>, Vec<u32>, V
 /// A directory of each scan at one path, still to compare: how deep, and
 /// whether its changes are rows (not beneath a directory compared whole).
 struct Open {
-    was: u32,
-    is: u32,
+    was: Listed,
+    is: Listed,
     depth: u32,
     report: bool,
 }
@@ -595,7 +642,11 @@ fn walk(
     found: &mut Found,
 ) {
     let mut stack: Vec<Open> = Vec::new();
-    pair(old, new, (0, 0), 0, true, q, found, &mut stack);
+    let roots = (
+        Listed::new(0, &old.node(0), q.size),
+        Listed::new(0, &new.node(0), q.size),
+    );
+    pair(old, new, roots, 0, true, q, found, &mut stack);
     while let Some(Open {
         was,
         is,
@@ -603,8 +654,8 @@ fn walk(
         report,
     }) = stack.pop()
     {
-        let (old_files, old_dirs) = children(old, was);
-        let (new_files, new_dirs) = children(new, is);
+        let (old_files, old_dirs) = children(old, &was, q.size);
+        let (new_files, new_dirs) = children(new, &is, q.size);
         found.odd |= [&old_files, &old_dirs, &new_files, &new_dirs]
             .into_iter()
             .flatten()
@@ -614,7 +665,7 @@ fn walk(
         // one of each, and matched after.
         let mut only_old: Named = Vec::new();
         let mut only_new: Named = Vec::new();
-        let mut pairs: Vec<(u32, u32)> = Vec::new();
+        let mut pairs: Vec<(Listed, Listed)> = Vec::new();
         for (olds, news) in [(old_files, new_files), (old_dirs, new_dirs)] {
             merge(olds, news, &mut only_old, &mut only_new, &mut pairs);
         }
@@ -623,7 +674,7 @@ fn walk(
             found.kind_changed((old, gone), (new, came), q, report);
         }
         for id in removed {
-            found.removed(old, (id, is), q, report);
+            found.removed(old, (id, is.id), q, report);
         }
         for id in added {
             found.added(new, id, q, report);
@@ -636,31 +687,33 @@ fn walk(
 
 /// Compares `was` of `old` with `is` of `new`, at one path and `depth`: a
 /// change of kind; a directory to walk (compared whole as well when it is
-/// at `--depth`); a file whose own size changed.
+/// at `--depth`); a file whose own size changed. Once a read of either
+/// scan has failed, nothing: the diff fails, and the walk enters no more.
 // The walk's state, each piece its own.
 #[allow(clippy::too_many_arguments)]
 fn pair(
     old: &(impl TreeView + ?Sized),
     new: &(impl TreeView + ?Sized),
-    (was, is): (u32, u32),
+    (was, is): (Listed, Listed),
     depth: u32,
     report: bool,
     q: &DiffQuery,
     found: &mut Found,
     stack: &mut Vec<Open>,
 ) {
-    let (was_node, is_node) = (old.node(was), new.node(is));
-    if was_node.kind != is_node.kind {
-        found.kind_changed((old, was), (new, is), q, report);
+    if super::failed(old) || super::failed(new) {
         return;
     }
-    if is_node.is_dir() {
+    if was.kind != is.kind {
+        found.kind_changed((old, was.id), (new, is.id), q, report);
+        return;
+    }
+    if is.is_dir() {
         // At the depth asked, the directory's row holds what changed
         // beneath it, which the walk below still counts.
         let whole = q.depth.is_some_and(|d| depth >= d);
         if whole && report {
-            let (ob, nb) = (size_of(old, was, q.size), size_of(new, is, q.size));
-            found.resized(is, ob, nb, q);
+            found.resized(is.id, was.size, is.size, q);
         }
         stack.push(Open {
             was,
@@ -671,13 +724,13 @@ fn pair(
         return;
     }
     // A file by its own size: a charge moved to another link is no change.
-    let (ob, nb) = (was_node.size(q.size), is_node.size(q.size));
+    let (ob, nb) = (was.size, is.size);
     if ob == nb {
         return;
     }
     found.totals.changed_count += 1;
     if report {
-        found.resized(is, ob, nb, q);
+        found.resized(is.id, ob, nb, q);
     }
 }
 
@@ -688,7 +741,7 @@ fn merge(
     news: Named,
     only_old: &mut Named,
     only_new: &mut Named,
-    pairs: &mut Vec<(u32, u32)>,
+    pairs: &mut Vec<(Listed, Listed)>,
 ) {
     let mut olds = olds.into_iter().peekable();
     let mut news = news.into_iter().peekable();
