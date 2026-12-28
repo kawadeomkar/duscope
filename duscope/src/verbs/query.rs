@@ -717,6 +717,23 @@ fn stale_written(
     if args.atime {
         warnings.extend(prepared.source.atime_unreliable());
     }
+    if let Source::Saved { index, .. } = &prepared.source
+        && !index.holds_ctimes()
+    {
+        warnings.push(Warning {
+            code: "attrs_not_collected",
+            message: format!(
+                "saved scan {} is an import ({}), which holds no change times: stale judged the \
+                 modification times alone",
+                index.meta().scan_id,
+                index.meta().source
+            ),
+            count: None,
+            hint: Some(
+                "Scan the tree with duscope scan --save to judge its change times too".to_owned(),
+            ),
+        });
+    }
     let source = write_ranked(
         prepared,
         &args.walk,
@@ -960,6 +977,9 @@ fn prepare(
             "--time atime or btime",
         )));
     }
+    if let Source::Saved { index, .. } = &source {
+        import_ages(index, &filters, owns, args)?;
+    }
     let mut warnings = Vec::new();
     if tz_unavailable {
         warnings.push(Warning {
@@ -986,6 +1006,60 @@ fn prepare(
         warnings,
         source,
     })
+}
+
+/// Refuses an age question a saved import cannot answer, as a scan without
+/// `--attrs full` refuses one of access times: any, where the import's file
+/// gave no modification times (ncdu's export without `-e`); one of change
+/// times, which no file an import reads gives. `stale` asks one
+/// (`owns.older_than`), and so do `--older-than`, `--newer-than`,
+/// `--since`, `--until` and `--sort mtime`.
+fn import_ages(
+    index: &duscope_core::index::Index,
+    filters: &Filters,
+    owns: Owns,
+    args: Option<&QueryArgs>,
+) -> Result<(), Failure> {
+    let dated = filters.before.is_some() || filters.after.is_some();
+    let sorted = args.is_some_and(|a| matches!(a.sort, Some(SortKey::Mtime)));
+    let id = &index.meta().scan_id;
+    let source = &index.meta().source;
+    if index.times_absent() && (owns.older_than || dated || sorted) {
+        let flag = filters.given.iter().find_map(|given| {
+            ["--older-than", "--newer-than", "--since", "--until"]
+                .into_iter()
+                .find(|flag| given.starts_with(flag))
+        });
+        let asked = match (owns.older_than, flag) {
+            (true, _) => "stale",
+            (false, Some(flag)) => flag,
+            (false, None) => "--sort mtime",
+        };
+        return Err(Failure::new(
+            Exit::Runtime,
+            "attrs_not_collected",
+            format!(
+                "{asked} needs modification times, and saved scan {id} holds none: it is an \
+                 import ({source}) of a file that gave none"
+            ),
+        )
+        .hint(
+            "Export the tree again with ncdu -e -o FILE and import that file, or scan it with \
+             duscope scan --save",
+        ));
+    }
+    if dated && filters.time == TimeField::Ctime && !index.holds_ctimes() {
+        return Err(Failure::new(
+            Exit::Runtime,
+            "attrs_not_collected",
+            format!(
+                "--time ctime needs change times, and saved scan {id} holds none: it is an \
+                 import ({source}), and no file an import reads gives them"
+            ),
+        )
+        .hint("Rerun the command with --time mtime, or scan the tree with duscope scan --save"));
+    }
+    Ok(())
 }
 
 /// The rows a list returns: `--limit`, else the configuration file's

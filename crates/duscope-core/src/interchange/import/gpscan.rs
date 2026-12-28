@@ -4,11 +4,17 @@
 //!
 //! - **The root** is the top folder's name joined onto `ScanInfo`'s
 //!   `volumePath`, as GrandPerspective names it below its volume.
-//! - **`size`** is the measure `fileSizeMeasure` names, and stands for both
-//!   sizes; folders have none of their own.
-//! - **`modified`** (RFC 3339) is the modification time; `created` and
-//!   `accessed` are not kept, an import being a basic scan. `scanTime` is
-//!   when the tree was read.
+//! - **`size`** is the measure `fileSizeMeasure` names, `logical` (the
+//!   apparent size) or `physical` (the allocated size, GrandPerspective's
+//!   default, taken where the attribute is missing), and stands for both
+//!   sizes; folders have none of their own. A `tally` counts files rather
+//!   than bytes, and is refused.
+//! - **`modified`** (RFC 3339) is the modification time; an element
+//!   without it makes the tree one that holds no times
+//!   ([`Arena::times_absent`]). `created` and `accessed` are not kept, an
+//!   import being a basic scan. `scanTime` is when the tree was read.
+//!
+//! [`Arena::times_absent`]: crate::arena::Arena::times_absent
 //! - **Other elements** are passed over with what is in them.
 
 // GrandPerspective is a name, not code.
@@ -20,7 +26,9 @@ use duscope_walk::Kind;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 
-use super::{Builder, ImportFormat, Imported, Item, SKIP_DEPTH_MAX, invalid, read_error};
+use super::{
+    Builder, ImportFormat, Imported, Item, SKIP_DEPTH_MAX, SizeMeasure, invalid, read_error,
+};
 use crate::CoreError;
 
 /// The most bytes one event the XML reader reads may take: a tag with its
@@ -50,6 +58,7 @@ pub(super) fn read(input: &mut dyn BufRead, mut tree: Builder) -> Result<Importe
     let mut buf = Vec::new();
     let mut volume: Option<Vec<u8>> = None;
     let mut scanned_at = None;
+    let mut measure = None;
     // Inside the file's `GrandPerspectiveScanDump`, and past its `ScanInfo`:
     // one of each, so that neither nests.
     let mut dump = false;
@@ -94,9 +103,11 @@ pub(super) fn read(input: &mut dyn BufRead, mut tree: Builder) -> Result<Importe
                 "ScanInfo" if info => return Err(invalid("the file holds a second ScanInfo")),
                 "ScanInfo" if dump => {
                     info = true;
-                    let [path, time_of_scan] = attributes(&e, &["volumePath", "scanTime"])?;
+                    let [path, time_of_scan, size_measure] =
+                        attributes(&e, &["volumePath", "scanTime", "fileSizeMeasure"])?;
                     volume = path;
                     scanned_at = time_of_scan.as_deref().map(time).transpose()?;
+                    measure = Some(size_measure_of(size_measure.as_deref())?);
                 }
                 "Folder" if dump => {
                     let item = folder(&e, &tree, volume.as_deref())?;
@@ -135,7 +146,30 @@ pub(super) fn read(input: &mut dyn BufRead, mut tree: Builder) -> Result<Importe
     if !dump {
         return Err(invalid("the file is not a GrandPerspectiveScanDump"));
     }
-    tree.finish(ImportFormat::Gpscan, scanned_at)
+    // A dump with no `ScanInfo` holds no tree, which `finish` refuses.
+    tree.finish(
+        ImportFormat::Gpscan,
+        scanned_at,
+        Some(measure.unwrap_or(SizeMeasure::Allocated)),
+    )
+}
+
+/// The measure `fileSizeMeasure` names: `physical` where it is missing, as
+/// GrandPerspective measures by default; a `tally` is refused.
+fn size_measure_of(name: Option<&[u8]>) -> Result<SizeMeasure, CoreError> {
+    match name {
+        None | Some(b"physical") => Ok(SizeMeasure::Allocated),
+        Some(b"logical") => Ok(SizeMeasure::Apparent),
+        Some(b"tally") => Err(invalid(
+            "the .gpscan measures its files by tally, a count of files rather than their bytes, \
+             which an import cannot size: save the scan again in GrandPerspective with the \
+             logical or the physical file size measure",
+        )),
+        Some(other) => Err(invalid(&format!(
+            "the .gpscan's fileSizeMeasure {:?} is none of logical, physical or tally",
+            String::from_utf8_lossy(&other[..other.len().min(64)])
+        ))),
+    }
 }
 
 /// A folder; the top one named by its path below the volume.
@@ -148,7 +182,7 @@ fn folder(e: &BytesStart<'_>, tree: &Builder, volume: Option<&[u8]>) -> Result<I
         name
     };
     let mut item = Item::new(name, Kind::Dir);
-    item.mtime_ns = modified.as_deref().map(time).transpose()?.unwrap_or(0);
+    item.mtime_ns = modified.as_deref().map(time).transpose()?;
     Ok(item)
 }
 
@@ -166,7 +200,7 @@ fn file(e: &BytesStart<'_>) -> Result<Item, CoreError> {
     let mut item = Item::new(name, Kind::File);
     item.apparent = size;
     item.allocated = size;
-    item.mtime_ns = modified.as_deref().map(time).transpose()?.unwrap_or(0);
+    item.mtime_ns = modified.as_deref().map(time).transpose()?;
     Ok(item)
 }
 

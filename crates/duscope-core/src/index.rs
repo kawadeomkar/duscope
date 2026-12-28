@@ -27,7 +27,7 @@ pub const INDEX_VERSION: &str = "3.0";
 
 /// The keys of `scan_meta`, every one present in an index; the DDL writes
 /// `index_version` and the writer the others.
-pub const SCAN_META_KEYS: [&str; 25] = [
+pub const SCAN_META_KEYS: [&str; 27] = [
     "index_version",
     "scan_id",
     "root",
@@ -53,6 +53,8 @@ pub const SCAN_META_KEYS: [&str; 25] = [
     "source",
     "tool_version",
     "sibling_order",
+    "times_absent",
+    "size_measure",
 ];
 
 /// The DDL of the index: the tables, the `index_version` row, then the

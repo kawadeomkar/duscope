@@ -129,7 +129,9 @@ pub fn write(
             escape(&row.name),
             size(row)
         )?;
-        if row.nlink > 1 {
+        // A link count the scan did not record is a hard link's all the
+        // same: the scan grouped its links.
+        if row.nlink.map_or(row.inode.is_some(), |n| n > 1) {
             write!(gz, " flags=\"{HARDLINKED}\"")?;
         }
         times(&mut gz, row)?;

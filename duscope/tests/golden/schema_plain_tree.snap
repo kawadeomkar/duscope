@@ -1,5 +1,5 @@
-scan_meta	key	TEXT	false	["macos","linux"]	25
-scan_meta	value		true	["macos","linux"]	25
+scan_meta	key	TEXT	false	["macos","linux"]	27
+scan_meta	value		true	["macos","linux"]	27
 scan_volumes	dev	INTEGER	false	["macos","linux"]	1
 scan_volumes	mnt_id	INTEGER	false	["macos","linux"]	1
 scan_volumes	mount_point	BLOB	false	["macos","linux"]	1
@@ -30,7 +30,7 @@ dirs	cum_du_compatible	INTEGER	false	["macos","linux"]	5
 dirs	n_files	INTEGER	false	["macos","linux"]	5
 dirs	n_dirs	INTEGER	false	["macos","linux"]	5
 dirs	mtime	INTEGER	false	["macos","linux"]	5
-dirs	ctime	INTEGER	false	["macos","linux"]	5
+dirs	ctime	INTEGER	true	["macos","linux"]	5
 dirs	max_mtime	INTEGER	false	["macos","linux"]	5
 dirs	dev	INTEGER	false	["macos","linux"]	5
 dirs	flags	INTEGER	false	["macos","linux"]	5
@@ -47,13 +47,13 @@ files	apparent	INTEGER	false	["macos","linux"]	5
 files	allocated	INTEGER	false	["macos","linux"]	5
 files	charged	INTEGER	false	["macos","linux"]	5
 files	mtime	INTEGER	false	["macos","linux"]	5
-files	ctime	INTEGER	false	["macos","linux"]	5
+files	ctime	INTEGER	true	["macos","linux"]	5
 files	atime	INTEGER	true	["macos","linux"]	5
 files	btime	INTEGER	true	["macos","linux"]	5
 files	mode	INTEGER	true	["macos","linux"]	5
 files	uid	INTEGER	true	["macos","linux"]	5
 files	gid	INTEGER	true	["macos","linux"]	5
-files	nlink	INTEGER	false	["macos","linux"]	5
+files	nlink	INTEGER	true	["macos","linux"]	5
 files	kind	TEXT	false	["macos","linux"]	5
 files	flags	INTEGER	false	["macos","linux"]	5
 files	ext	TEXT	false	["macos","linux"]	5

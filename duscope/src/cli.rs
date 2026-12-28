@@ -342,6 +342,17 @@ pub enum Verb {
     )]
     Export(ExportArgs),
     /// Save a tree that ncdu, gdu or GrandPerspective wrote as a scan
+    #[command(
+        after_help = "An import holds what its file held. It holds no change time, which no format\n\
+                      holds, and no access or creation time: --time ctime refuses it, and stale\n\
+                      judges its modification times alone and says so. ncdu writes modification\n\
+                      times, owners and modes only under -e (ncdu -e -o FILE): an import of an\n\
+                      export without them refuses every age question (stale, --older-than,\n\
+                      --newer-than, --since, --until, --sort mtime) and export --format qdirstat.\n\
+                      A hard link whose file gives no link count (ncdu 1) has none. A .gpscan holds\n\
+                      one size, in the measure it names, logical (apparent) or physical\n\
+                      (allocated), which stands for both; one measured by tally is refused."
+    )]
     Import(ImportArgs),
     /// Draw the treemap as a picture, --format svg or png, at any size
     Render(RenderArgs),

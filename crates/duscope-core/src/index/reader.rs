@@ -94,6 +94,7 @@ use super::writer::{
     AUTOMOUNT, EXCLUDED, EXCLUDED_CACHE, LATER_LINK, SKIPPED_CONTAINERS, ScanMeta, UPPER_BOUND,
 };
 use crate::CoreError;
+use crate::arena::CTIME_UNKNOWN;
 use crate::query::{Dataless, Node, TreeView, abs_path};
 
 /// The major version of the index this build reads.
@@ -406,6 +407,11 @@ pub struct Index {
     meta: ScanMeta,
     version: String,
     attrs: Attrs,
+    /// `scan_meta.times_absent`: the tree's source left out a modification
+    /// time.
+    times_absent: bool,
+    /// `scan_meta.size_measure`: the one size the tree's source held.
+    size_measure: Option<&'static str>,
     len: u32,
     root: PathBuf,
     /// Whether the file has a size index the plans can name.
@@ -629,6 +635,10 @@ impl Index {
             meta: read,
             version,
             attrs,
+            // A file written before the two facts holds neither key:
+            // nothing left out, both sizes held.
+            times_absent: meta.opt_int("times_absent").is_some_and(|n| n != 0),
+            size_measure: meta.size_measure(),
             len,
             blocks: RefCell::new(Vec::new()),
             singles: RefCell::new(HashMap::new()),
@@ -724,6 +734,41 @@ impl Index {
     /// The attributes the scan collected.
     pub fn attrs(&self) -> Attrs {
         self.attrs
+    }
+
+    /// Whether the tree is an import of another tool's file
+    /// (`scan_meta.source` `import:<format>`), which holds what the file
+    /// held: never a change time, an access or creation time.
+    pub fn imported(&self) -> bool {
+        self.meta.source.starts_with("import:")
+    }
+
+    /// Whether the tree's source left out the modification time of an
+    /// entry, which then reads as 0 (`scan_meta.times_absent`): an import
+    /// of ncdu's export made without `-e`, or of a `.gpscan` whose elements
+    /// lack `modified`. Every age question refuses such a scan.
+    pub fn times_absent(&self) -> bool {
+        self.times_absent
+    }
+
+    /// Whether the scan records each entry's change time: a scan does, an
+    /// import never does, as no format it reads holds one.
+    pub fn holds_ctimes(&self) -> bool {
+        !self.imported()
+    }
+
+    /// The one size the tree's source held, `apparent` or `allocated`,
+    /// which both of an entry's sizes hold (`scan_meta.size_measure`): a
+    /// `.gpscan`'s, in the measure it names; `None` where both are held.
+    pub fn size_measure(&self) -> Option<&'static str> {
+        self.size_measure
+    }
+
+    /// Whether the scan holds each entry's owner and mode: a scan with
+    /// `--attrs full` does, and an import whose file gave them (ncdu's
+    /// `-e`), its root's mode read.
+    pub fn holds_modes(&self) -> bool {
+        self.attrs == Attrs::Full || (self.imported() && self.node(0).mode.is_some())
     }
 
     /// The first read that failed after the file opened, which the queries
@@ -2216,7 +2261,7 @@ fn dir_from_row(id: u32, row: &Row<'_>, len: u32) -> rusqlite::Result<Node> {
         dir_count: unsigned(row.get(8)?).saturating_add(1),
         mtime_ns: row.get(9)?,
         max_mtime_ns: row.get(11)?,
-        ctime_ns: row.get(10)?,
+        ctime_ns: ctime_of(row.get(10)?),
         atime_ns: row.get(15)?,
         btime_ns: row.get(16)?,
         mode: row.get(17)?,
@@ -2271,11 +2316,12 @@ fn file_from_row(id: u32, row: &Row<'_>) -> rusqlite::Result<Node> {
         dir_count: 0,
         mtime_ns: row.get(5)?,
         max_mtime_ns: row.get(5)?,
-        ctime_ns: row.get(6)?,
+        ctime_ns: ctime_of(row.get(6)?),
         atime_ns: row.get(7)?,
         btime_ns: row.get(8)?,
         mode: row.get(9)?,
-        nlink: row.get(10)?,
+        // None where the scan recorded none, which a node reads as 0.
+        nlink: row.get::<_, Option<u32>>(10)?.unwrap_or(0),
         charged: row.get(4)?,
         linked_away: flags & LATER_LINK != 0,
         flags: Flags::from_bits_truncate(flags),
@@ -2285,6 +2331,12 @@ fn file_from_row(id: u32, row: &Row<'_>) -> rusqlite::Result<Node> {
         files_end: id,
         last_id: id,
     })
+}
+
+/// A node's change time from its row: [`CTIME_UNKNOWN`] where the scan
+/// recorded none (NULL, an import).
+fn ctime_of(ctime: Option<i64>) -> i64 {
+    ctime.unwrap_or(CTIME_UNKNOWN)
 }
 
 /// Refuses the row of directory `id` unless its ids keep the layout every
@@ -3964,7 +4016,12 @@ fn departure(table: &Shape, written: &Shape) -> Result<(), String> {
                 w.name, c.declared, w.declared
             ));
         }
-        if c.not_null != w.not_null || c.default != w.default || c.key != w.key {
+        // A column the format lets hold NULL may be declared NOT NULL, as
+        // the 3.0 files written before `dirs.ctime`, `files.ctime` and
+        // `files.nlink` took NULL declare them: its values are a part of
+        // those the reader takes.
+        let stricter = c.not_null && !w.not_null;
+        if (c.not_null != w.not_null && !stricter) || c.default != w.default || c.key != w.key {
             return Err(format!(
                 "{t}.{} is not declared as the index format declares it",
                 w.name
@@ -4145,6 +4202,16 @@ impl Meta<'_> {
 
     fn text(&self, key: &str) -> String {
         self.opt_text(key).unwrap_or_default()
+    }
+
+    /// `size_measure`: the one size the tree's source held, or `None`
+    /// where it held both (or the file predates the key).
+    fn size_measure(&self) -> Option<&'static str> {
+        match self.opt_text("size_measure").as_deref() {
+            Some("apparent") => Some("apparent"),
+            Some("allocated") => Some("allocated"),
+            _ => None,
+        }
     }
 
     fn opt_text(&self, key: &str) -> Option<String> {

@@ -57,7 +57,7 @@ use super::reader::{self, OPEN_DEADLINE};
 use super::scanid::ScanId;
 use super::schema_parts;
 use crate::CoreError;
-use crate::arena::{Arena, DirRec, EntryIdx};
+use crate::arena::{Arena, CTIME_UNKNOWN, DirRec, EntryIdx, NLINK_UNKNOWN};
 use crate::query::kind_name;
 use crate::rollup::RollUp;
 use crate::rules::ext;
@@ -1112,11 +1112,18 @@ fn rows(
         for &site in &group.sites {
             members.entry(rollup.id_of(site)).or_default().0 = Some(lowest);
         }
+        // A link count an import's file did not give: the links it lists,
+        // and at least 2, which a hard link has. A scan's is the walk's.
+        let nlink = if group.nlink == NLINK_UNKNOWN && imported(meta) {
+            u32::try_from(group.sites.len()).unwrap_or(u32::MAX).max(2)
+        } else {
+            group.nlink
+        };
         link.execute(params![
             signed(group.dev),
             signed(group.ino),
             first(&group.sites),
-            group.nlink,
+            nlink,
             count(group.sites.len()),
         ])?;
     }
@@ -1154,9 +1161,11 @@ fn meta_rows(
     meta: &ScanMeta,
 ) -> rusqlite::Result<()> {
     let mut row = tx.prepare("INSERT INTO scan_meta VALUES (?1, ?2)")?;
+    // An import is a basic scan, holding no access or creation time, even
+    // where its file gives the owners and modes ([`imported`]).
     let attrs = match arena.attrs() {
-        Attrs::Basic => "basic",
-        Attrs::Full => "full",
+        Attrs::Full if !imported(meta) => "full",
+        _ => "basic",
     };
     row.execute(params!["scan_id", meta.scan_id.as_str()])?;
     row.execute(params!["root", meta.root])?;
@@ -1185,7 +1194,32 @@ fn meta_rows(
     row.execute(params!["source", meta.source])?;
     row.execute(params!["tool_version", meta.tool_version])?;
     row.execute(params!["sibling_order", "bytewise"])?;
+    row.execute(params!["times_absent", arena.times_absent()])?;
+    // The one size a `.gpscan` holds, in the measure it names, which the
+    // import saves it in.
+    let size_measure = (meta.source == "import:gpscan").then_some(meta.size_kind);
+    row.execute(params!["size_measure", size_measure])?;
     Ok(())
+}
+
+/// Whether the scan is an import of another tool's file, whose arena holds
+/// owners and modes where the file gives them (ncdu's `-e`) but never an
+/// access or creation time: the index stores neither.
+fn imported(meta: &ScanMeta) -> bool {
+    meta.source.starts_with("import:")
+}
+
+/// The change time to store: none for an import, whose file held none
+/// ([`CTIME_UNKNOWN`]); a scan's as the walk read it, one before 1677 that
+/// it clamped to `i64::MIN` included, which reads back the same.
+fn ctime(ctime_ns: i64, scanned: bool) -> Option<i64> {
+    (scanned || ctime_ns != CTIME_UNKNOWN).then_some(ctime_ns)
+}
+
+/// The link count to store: none for an import's hard link whose file gave
+/// none ([`NLINK_UNKNOWN`]); a scan's as the walk read it.
+fn nlink(nlink: u32, scanned: bool) -> Option<u32> {
+    (scanned || nlink != NLINK_UNKNOWN).then_some(nlink)
 }
 
 /// `scan_volumes`: every volume the walk met, each entered one with its
@@ -1258,6 +1292,7 @@ fn entry_rows(
          (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
     )?;
     let charges = rollup.charges();
+    let scanned = !imported(meta);
     // The device and the boundary of each directory where one starts.
     let crossings: HashMap<EntryIdx, (u64, Boundary)> = arena
         .crossings()
@@ -1303,12 +1338,13 @@ fn entry_rows(
                     n_files: rec.n_files,
                     n_dirs: rec.n_dirs,
                     mtime: view.mtime_ns,
-                    ctime: view.ctime_ns,
+                    ctime: ctime(view.ctime_ns, scanned),
                     max_mtime: rec.max_mtime_ns,
                     dev,
                     flags,
                     errors: arena.unreadable().get(&dir).copied(),
                     full: arena.full(idx),
+                    times: scanned,
                 },
             )?;
             continue;
@@ -1331,13 +1367,13 @@ fn entry_rows(
             signed(view.allocated),
             is_charged,
             view.mtime_ns,
-            view.ctime_ns,
-            full.map(|f| f.atime_ns),
-            full.and_then(|f| f.btime_ns),
+            ctime(view.ctime_ns, scanned),
+            full.filter(|_| scanned).map(|f| f.atime_ns),
+            full.filter(|_| scanned).and_then(|f| f.btime_ns),
             full.map(|f| f.mode),
             full.map(|f| f.uid),
             full.map(|f| f.gid),
-            view.nlink,
+            nlink(view.nlink, scanned),
             kind_name(view.kind),
             view.flags.bits() | if later_link { LATER_LINK } else { 0 },
             suffix,
@@ -1400,13 +1436,17 @@ struct DirRow<'a> {
     n_files: u32,
     n_dirs: u32,
     mtime: i64,
-    ctime: i64,
+    /// None where the tree's source recorded none (an import).
+    ctime: Option<i64>,
     max_mtime: i64,
     dev: u64,
     flags: u32,
     errors: Option<i32>,
-    /// The attributes `--attrs full` collected.
+    /// The attributes `--attrs full` collected, or an import's file gave.
     full: Option<FullAttrs>,
+    /// Whether `full` holds the access and creation times: an import's
+    /// holds the owner and mode alone.
+    times: bool,
 }
 
 fn insert_dir(stmt: &mut Statement<'_>, r: &DirRow<'_>) -> rusqlite::Result<usize> {
@@ -1430,8 +1470,8 @@ fn insert_dir(stmt: &mut Statement<'_>, r: &DirRow<'_>) -> rusqlite::Result<usiz
         signed(r.dev),
         r.flags,
         r.errors,
-        r.full.map(|f| f.atime_ns),
-        r.full.and_then(|f| f.btime_ns),
+        r.full.filter(|_| r.times).map(|f| f.atime_ns),
+        r.full.filter(|_| r.times).and_then(|f| f.btime_ns),
         r.full.map(|f| f.mode),
         r.full.map(|f| f.uid),
         r.full.map(|f| f.gid),

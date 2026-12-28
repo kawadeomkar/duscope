@@ -1063,6 +1063,85 @@ fn p5_sec_11_a_later_minor_still_opens() {
     }
 }
 
+/// A 3.0 file saved before `dirs.ctime`, `files.ctime` and `files.nlink`
+/// took NULL declares them `NOT NULL` and lacks `times_absent` and
+/// `size_measure`: it opens, and reads as the file it was made from, as a
+/// scan whose source left nothing out and held both sizes. A column the
+/// format declares `NOT NULL` that a file lets hold NULL is still refused.
+#[test]
+fn p5_core_32a_a_3_0_file_saved_before_the_nullable_columns_opens() {
+    let env = TestEnv::new();
+    let dir = env.tmp_dir();
+    let mut tree = MemProvider::new("/t");
+    tree.file("a/x", 10).file("a/y", 20).file("b/z", 30);
+    let file = small_index(&dir, &tree, "abcdef012345", 1);
+    let plain = Index::open(&file).unwrap();
+    let copy = file.with_file_name("before.db");
+    fs::copy(&file, &copy).unwrap();
+    let db = Connection::open(&copy).unwrap();
+    for (table, columns) in [
+        ("dirs", &["ctime             INTEGER"][..]),
+        ("files", &["ctime     INTEGER", "nlink     INTEGER"]),
+    ] {
+        let schema = |kind: &str| -> Vec<String> {
+            let mut stmt = db
+                .prepare(
+                    "SELECT sql FROM sqlite_schema WHERE type = ?1 AND tbl_name = ?2 \
+                     AND sql IS NOT NULL",
+                )
+                .unwrap();
+            stmt.query_map([kind, table], |row| row.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let mut sql = schema("table").remove(0);
+        for column in columns {
+            let before = sql.clone();
+            sql = sql.replacen(&format!("{column},"), &format!("{column} NOT NULL,"), 1);
+            assert_ne!(sql, before, "{table}: {column}");
+        }
+        let indexes = schema("index");
+        db.execute_batch(&format!(
+            "ALTER TABLE {table} RENAME TO old; {sql}; \
+             INSERT INTO {table} SELECT * FROM old; DROP TABLE old; {};",
+            indexes.join("; ")
+        ))
+        .unwrap();
+    }
+    db.execute_batch("DELETE FROM scan_meta WHERE key IN ('times_absent', 'size_measure');")
+        .unwrap();
+    let not_null: Vec<String> = db
+        .prepare(
+            "SELECT m.name || '.' || c.name FROM sqlite_schema AS m, pragma_table_info(m.name) AS c \
+             WHERE m.name IN ('dirs', 'files') AND c.name IN ('ctime', 'nlink') AND c.\"notnull\" \
+             ORDER BY 1",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(not_null, ["dirs.ctime", "files.ctime", "files.nlink"]);
+    drop(db);
+    let before = Index::open(&copy).unwrap();
+    assert!(answers(&before, false) == answers(&plain, false));
+    assert!(before.failure().is_none(), "{:?}", before.failure());
+    assert!(!before.times_absent() && before.holds_ctimes());
+    assert_eq!(before.size_measure(), None);
+    for id in 0..before.len() {
+        assert_eq!(before.node(id), plain.node(id), "{id}");
+        assert!(before.node(id).ctime().is_some(), "{id}");
+    }
+    let file = remade(&dir, "nullable-mtime", "files", |sql| {
+        sql.replacen("mtime     INTEGER NOT NULL,", "mtime     INTEGER,", 1)
+    });
+    refused_everywhere(
+        &file,
+        "files.mtime is not declared as the index format declares it",
+    );
+}
+
 /// A scan dated in the future would be the newest of its root for as
 /// long as the date lies ahead (a scan planted with 2^63 - 1): one whose
 /// start or end lies past now by more than the clock's skew is never the

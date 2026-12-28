@@ -87,9 +87,9 @@ impl StaleRows {
             allocated_bytes: node.allocated,
             apparent_bytes: node.apparent,
             mtime: iso8601(node.mtime_ns),
-            ctime: iso8601(node.ctime_ns),
+            ctime: node.ctime().map(iso8601).unwrap_or_default(),
             atime: node.atime_ns.map(iso8601),
-            nlink: node.nlink,
+            nlink: node.links().unwrap_or_default(),
             flags: flag_names(&node),
             path_raw,
         }
@@ -153,7 +153,7 @@ pub fn stale_rows(view: &(impl TreeView + ?Sized), q: &StaleQuery) -> Result<Sta
         let node = view.node(id);
         !node.is_dir()
             && node.mtime_ns < cutoff
-            && node.ctime_ns < cutoff
+            && node.ctime().is_none_or(|ctime| ctime < cutoff)
             && (!q.atime || node.atime_ns.is_some_and(|atime| atime < cutoff))
             && node.size(q.size) >= q.min_size
             && q.filters.keeps(view, &node, q.size)
