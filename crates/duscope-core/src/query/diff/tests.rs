@@ -6,7 +6,10 @@ use duscope_testkit::TestEnv;
 use duscope_walk::{Attrs, MemProvider, WalkOptions, walk_with};
 use proptest::prelude::*;
 
-use super::{DEFAULT_MIN_DELTA, DiffQuery, diff};
+use super::{
+    Apart, Cause, DEFAULT_MIN_DELTA, DiffQuery, DiffRows, Format, LeftOut, diff, diff_rows_apart,
+    left_out,
+};
 use crate::arena::Arena;
 use crate::envelope::{DiffEntry, DiffTotals};
 use crate::query::tests::{
@@ -1215,6 +1218,840 @@ fn p5_core_33_a_row_out_of_the_layout_fails_the_diff_as_before() {
                 "{damage}, {damaged}"
             );
             assert_eq!(held.failure(), None, "{damage}, {damaged}");
+        }
+    }
+}
+
+/// The id of the entry at `path` below the root of `view` (`""` the root).
+fn id_of(view: &(impl crate::query::TreeView + ?Sized), path: &str) -> u32 {
+    (0..view.len())
+        .find(|&id| view.path(id) == path.as_bytes())
+        .unwrap_or_else(|| panic!("no entry at {path}"))
+}
+
+/// [`diff`] of `old` and `new` in memory, what each scan did not read
+/// beside the entries' word in `left_out`: its rows, its totals and what it
+/// counted apart.
+fn apart_rows(
+    old: &MemProvider,
+    new: &MemProvider,
+    q: &DiffQuery,
+    left_out: (&LeftOut, &LeftOut),
+) -> (Page<DiffEntry>, DiffTotals, Apart) {
+    let (oa, or) = scan(old);
+    let (na, nr) = scan(new);
+    let ov = ArenaView::new(&oa, &or, old.root_path().to_owned());
+    let nv = ArenaView::new(&na, &nr, new.root_path().to_owned());
+    let (rows, totals) = diff_rows_apart(&ov, &nv, q, left_out);
+    let apart = rows.apart.clone();
+    (rows.page(&ov, &nv), totals, apart)
+}
+
+/// The id of the entry at `path` in a scan of `tree` in memory.
+fn mem_id(tree: &MemProvider, path: &str) -> u32 {
+    let (arena, rollup) = scan(tree);
+    id_of(
+        &ArenaView::new(&arena, &rollup, tree.root_path().to_owned()),
+        path,
+    )
+}
+
+/// [`tree`] with `left` (a directory below the root, holding `x.bin` and
+/// `deep/y.bin`) read, or listed and not entered, as a scan that left it
+/// out holds it: the directory alone.
+fn read_or_not(left: &str, read: bool) -> MemProvider {
+    let mut tree = tree();
+    if read {
+        tree.file(format!("{left}/x.bin"), 2 * MIB)
+            .file(format!("{left}/deep/y.bin"), 3 * MIB);
+    } else {
+        tree.dir(left);
+    }
+    tree
+}
+
+/// Every row of a diff: no `--min-delta`.
+fn every_row() -> DiffQuery {
+    DiffQuery {
+        min_delta: 0,
+        ..query()
+    }
+}
+
+/// The set of one scan that left out `dir` for `cause`.
+fn one_left_out(dir: u32, cause: Cause) -> LeftOut {
+    LeftOut {
+        dirs: vec![(dir, cause)],
+        format: None,
+    }
+}
+
+/// P5-CORE-25: a directory one scan listed and did not enter (an exclude
+/// pattern, a cache rule, `--skip-containers` or a mount it did not enter,
+/// as its set says) is no row and is not compared below itself, in either
+/// scan: it is counted apart, with its bytes in each, and none of the
+/// totals holds it. Without the set, what it holds is a row.
+#[test]
+fn p5_core_25_a_directory_one_scan_did_not_enter_is_counted_apart() {
+    let (read, left) = (read_or_not("media", true), read_or_not("media", false));
+    let left_id = mem_id(&left, "media");
+    let none = LeftOut::default();
+    let held = 5 * MIB;
+    for cause in [
+        Cause::Excluded,
+        Cause::ExcludedCache,
+        Cause::SkippedContainers,
+        Cause::NotEntered,
+    ] {
+        let set = one_left_out(left_id, cause);
+        // The old scan left it out, then the new.
+        for in_old in [true, false] {
+            let (old, new, sets) = if in_old {
+                (&left, &read, (&set, &none))
+            } else {
+                (&read, &left, (&none, &set))
+            };
+            let (page, totals, apart) = apart_rows(old, new, &every_row(), sets);
+            assert!(
+                page.entries.is_empty(),
+                "{cause:?}, old {in_old}: {:?}",
+                rows(&page)
+            );
+            assert_eq!(totals, DiffTotals::default(), "{cause:?}, old {in_old}");
+            assert_eq!(
+                apart.causes().collect::<Vec<_>>(),
+                [(in_old, cause, 1)],
+                "{cause:?}, old {in_old}"
+            );
+            assert_eq!(apart.count(), 1);
+            let bytes = if in_old { (0, held) } else { (held, 0) };
+            assert_eq!((apart.old_bytes, apart.new_bytes), bytes);
+        }
+    }
+    // Without the set, the scan's word alone: what the other holds there
+    // is a row, as before.
+    let (page, totals, apart) = apart_rows(&read, &left, &every_row(), (&none, &none));
+    assert_eq!(
+        rows(&page),
+        [
+            ("media/deep".to_owned(), "removed", -3 * DELTA_MIB),
+            ("media/x.bin".to_owned(), "removed", -2 * DELTA_MIB),
+        ]
+    );
+    assert_eq!(totals.removed_bytes, held);
+    assert!(apart.is_empty());
+}
+
+/// P5-CORE-25: a directory one scan could not read, which its own entry
+/// says, is counted apart through [`diff`] itself, with no set: in either
+/// scan, no row and no change in the totals.
+#[test]
+fn p5_core_25_a_directory_one_scan_could_not_read_is_no_row() {
+    let read = read_or_not("media", true);
+    let mut unread = read_or_not("media", false);
+    unread.unreadable("media", 13);
+    for (old, new) in [(&read, &unread), (&unread, &read)] {
+        let (page, totals) = run(old, new, &every_row());
+        assert!(page.entries.is_empty(), "{:?}", rows(&page));
+        assert_eq!(totals, DiffTotals::default());
+    }
+    let (_, totals, apart) = apart_rows(
+        &unread,
+        &read,
+        &every_row(),
+        (&LeftOut::default(), &LeftOut::default()),
+    );
+    assert_eq!(
+        apart.causes().collect::<Vec<_>>(),
+        [(true, Cause::Unreadable, 1)]
+    );
+    assert_eq!((apart.old_bytes, apart.new_bytes), (0, 5 * MIB));
+    assert_eq!(totals.net_bytes, 0);
+}
+
+/// P5-CORE-25: a directory neither scan read is no difference, whatever
+/// kept each scan out of it: the same cause in both (each cause of the
+/// set, or both unable to read it), or an exclude in one and no read in
+/// the other. Nothing is counted apart and there is no row, in either
+/// order: the two scans hold the same there.
+#[test]
+fn p5_core_25_what_neither_scan_read_is_not_counted_apart() {
+    let left = read_or_not("media", false);
+    let mut unread = read_or_not("media", false);
+    unread.unreadable("media", 13);
+    let set_of = |cause| one_left_out(mem_id(&left, "media"), cause);
+    let none = LeftOut::default();
+    let mut cases = vec![];
+    for cause in [
+        Cause::Excluded,
+        Cause::ExcludedCache,
+        Cause::SkippedContainers,
+        Cause::NotEntered,
+    ] {
+        cases.push((
+            format!("{cause:?} in both"),
+            &left,
+            &left,
+            set_of(cause),
+            set_of(cause),
+        ));
+    }
+    cases.push((
+        "unreadable in both".to_owned(),
+        &unread,
+        &unread,
+        none.clone(),
+        none.clone(),
+    ));
+    let excluded = set_of(Cause::Excluded);
+    cases.push((
+        "excluded, then unreadable".to_owned(),
+        &left,
+        &unread,
+        excluded.clone(),
+        none.clone(),
+    ));
+    cases.push((
+        "unreadable, then excluded".to_owned(),
+        &unread,
+        &left,
+        none,
+        excluded,
+    ));
+    for (case, old, new, old_set, new_set) in &cases {
+        let (page, totals, apart) = apart_rows(old, new, &every_row(), (old_set, new_set));
+        assert!(page.entries.is_empty(), "{case}: {:?}", rows(&page));
+        assert_eq!(totals, DiffTotals::default(), "{case}");
+        assert!(apart.is_empty(), "{case}: {apart:?}");
+    }
+}
+
+/// P5-CORE-25: with something counted apart, `net_bytes` is no longer the
+/// new total less the old: it leaves out the bytes counted apart in each
+/// scan, as `added_bytes` and `removed_bytes` do, and holds what changed
+/// in what both scans read.
+#[test]
+fn p5_core_25_net_bytes_leaves_out_what_is_counted_apart() {
+    let read = read_or_not("media", true);
+    // docs/a.txt grown by 2 MiB, and media left out.
+    let mut left = MemProvider::new("/r");
+    left.file("docs/a.txt", 5 * MIB)
+        .file("docs/b.txt", 5 * MIB)
+        .file("docs/tiny.txt", 1_000)
+        .file("old/x/1.bin", MIB)
+        .file("old/x/2.bin", MIB)
+        .file("photos/p.jpg", 4 * MIB)
+        .file("thing", 10)
+        .dir("media");
+    let set = one_left_out(mem_id(&left, "media"), Cause::ExcludedCache);
+    let none = LeftOut::default();
+    let (page, totals, apart) = apart_rows(&read, &left, &every_row(), (&none, &set));
+    assert_eq!(
+        rows(&page),
+        [("docs/a.txt".to_owned(), "grown", 2 * DELTA_MIB)]
+    );
+    assert_eq!((totals.added_bytes, totals.removed_bytes), (0, 0));
+    assert_eq!(totals.net_bytes, 2 * DELTA_MIB);
+    assert_eq!((apart.old_bytes, apart.new_bytes), (5 * MIB, 0));
+    // The new total less the old: the 2 MiB grown, less the 5 MiB the new
+    // scan did not read.
+    let total = |tree: &MemProvider| {
+        let (arena, rollup) = scan(tree);
+        let view = ArenaView::new(&arena, &rollup, tree.root_path().to_owned());
+        i64::try_from(crate::query::TreeView::node(&view, 0).apparent).unwrap()
+    };
+    assert_eq!(total(&left) - total(&read), -3 * DELTA_MIB);
+}
+
+/// P5-CORE-25 (`-x`): a mount point the set of one scan holds, as a scan
+/// under `-x` records the mount it did not enter, is not compared below
+/// itself, however deep what the other scan read there: no row, in either
+/// scan, and the mount counted apart once.
+#[test]
+fn p5_core_25_a_mount_point_in_the_set_is_not_compared_below_itself() {
+    let mut entered = tree();
+    entered
+        .file("mnt/vol/a/1.bin", 7 * MIB)
+        .file("mnt/vol/a/b/2.bin", MIB)
+        .file("mnt/top.bin", 10);
+    let mut not = tree();
+    not.dir("mnt");
+    let set = one_left_out(mem_id(&not, "mnt"), Cause::NotEntered);
+    let none = LeftOut::default();
+    let held = 8 * MIB + 10;
+    for in_old in [true, false] {
+        let (old, new, sets) = if in_old {
+            (&not, &entered, (&set, &none))
+        } else {
+            (&entered, &not, (&none, &set))
+        };
+        let whole = DiffQuery {
+            depth: Some(1),
+            min_delta: 1,
+            ..query()
+        };
+        for q in [every_row(), whole] {
+            let (page, totals, apart) = apart_rows(old, new, &q, sets);
+            assert!(page.entries.is_empty(), "{q:?}: {:?}", rows(&page));
+            assert_eq!(totals, DiffTotals::default(), "{q:?}");
+            assert_eq!(
+                apart.causes().collect::<Vec<_>>(),
+                [(in_old, Cause::NotEntered, 1)]
+            );
+            let bytes = if in_old { (0, held) } else { (held, 0) };
+            assert_eq!((apart.old_bytes, apart.new_bytes), bytes);
+        }
+    }
+}
+
+/// A provider for a tree in memory whose `mount` (a directory below its
+/// root) is the mount point of another filesystem, device 2.
+struct Mounted {
+    tree: MemProvider,
+    mount: PathBuf,
+}
+
+impl duscope_walk::Provider for Mounted {
+    fn read_dir(
+        &self,
+        dir: &duscope_walk::DirHandle,
+        opts: &WalkOptions,
+        out: &mut Vec<duscope_walk::Entry>,
+        errs: &mut Vec<duscope_walk::ScanError>,
+    ) -> std::io::Result<()> {
+        let from = out.len();
+        self.tree.read_dir(dir, opts, out, errs)?;
+        let path = dir.path();
+        // What lies at and below the mount point is the other device's.
+        let below = path.starts_with(&self.mount);
+        for entry in &mut out[from..] {
+            if below || path.join(entry.name.as_os_str()) == self.mount {
+                (entry.dev, entry.mnt_id) = (2, 2);
+            }
+        }
+        Ok(())
+    }
+
+    fn volume(&self, path: &std::path::Path) -> std::io::Result<duscope_walk::VolumeInfo> {
+        let mut volume = self.tree.volume(path)?;
+        if path.starts_with(&self.mount) {
+            (volume.dev, volume.mnt_id) = (2, 2);
+            volume.mount_point.clone_from(&self.mount);
+        }
+        Ok(volume)
+    }
+
+    fn root(
+        &self,
+        path: &std::path::Path,
+        opts: &WalkOptions,
+    ) -> std::io::Result<duscope_walk::Entry> {
+        self.tree.root(path, opts)
+    }
+}
+
+/// A saved scan of `events` under `dir`, of the tree at `root`, from
+/// `source` (`scan` or `import:<format>`), its excludes counted: opened.
+fn saved(
+    dir: &std::path::Path,
+    root: &str,
+    events: Vec<duscope_walk::ScanEvent>,
+    source: &str,
+) -> crate::index::Index {
+    use crate::index::{IndexWriter, ScanId, ScanMeta, index_path};
+    let excluded = events
+        .iter()
+        .filter(|e| matches!(e, duscope_walk::ScanEvent::Skipped { .. }))
+        .count();
+    let (arena, rollup) = in_memory(events);
+    let meta = ScanMeta {
+        scan_id: ScanId::new(b"left-out", 1, [0; 8]),
+        root: root.as_bytes().to_vec(),
+        root_as_given: root.as_bytes().to_vec(),
+        started_at: 1,
+        finished_at: 2,
+        options: "{}".to_owned(),
+        platform: "test".to_owned(),
+        scanning_uid: 501,
+        thread_count: 1,
+        size_kind: "allocated",
+        volume_total: 1 << 40,
+        volume_free: 1 << 39,
+        unaccounted_bytes: None,
+        error_count: 0,
+        vanished_count: 0,
+        excluded_count: u64::try_from(excluded).unwrap(),
+        clones_unavailable: true,
+        incremental: false,
+        parent_scan_id: None,
+        source: source.to_owned(),
+        tool_version: "0.0.0".to_owned(),
+    };
+    std::fs::create_dir_all(dir).unwrap();
+    IndexWriter::write(&arena, &rollup, &meta, dir).unwrap();
+    crate::index::Index::open(&index_path(dir, &meta.scan_id)).unwrap()
+}
+
+/// The events of a walk of `provider` from `root`, under `opts`.
+fn walked(
+    provider: &impl duscope_walk::Provider,
+    root: &str,
+    opts: &WalkOptions,
+) -> Vec<duscope_walk::ScanEvent> {
+    let mut events = Vec::new();
+    walk_with(provider, std::path::Path::new(root), opts, |e| {
+        events.push(e);
+    })
+    .unwrap();
+    events
+}
+
+/// P5-CORE-25 (`-x`): a saved scan made under `-x` marks no directory: the
+/// one record of the mount it did not enter is its volume, saved with
+/// `entered` false. [`left_out`] finds the mount point there, among the
+/// saved scan's ids, once for the scan; and `diff` against a scan that
+/// entered the mount compares nothing below it, in either scan.
+#[test]
+fn p5_core_25_the_set_holds_the_mount_a_saved_scan_did_not_enter() {
+    let env = TestEnv::new();
+    let mut tree = tree();
+    tree.file("mnt/vol/a/1.bin", 7 * MIB)
+        .file("mnt/top.bin", 10);
+    let mounted = Mounted {
+        tree,
+        mount: PathBuf::from("/r/mnt"),
+    };
+    let x = WalkOptions {
+        one_file_system: true,
+        ..WalkOptions::default()
+    };
+    let scans = env.tmp_dir().join("scans");
+    let entered = saved(
+        &scans.join("entered"),
+        "/r",
+        walked(&mounted, "/r", &WalkOptions::default()),
+        "scan",
+    );
+    let not = saved(&scans.join("not"), "/r", walked(&mounted, "/r", &x), "scan");
+    let volumes: Vec<(Vec<u8>, bool)> = not
+        .volumes()
+        .into_iter()
+        .map(|v| (v.mount_point, v.entered))
+        .collect();
+    assert!(
+        volumes.contains(&(b"/r/mnt".to_vec(), false)),
+        "{volumes:?}"
+    );
+    let mount = id_of(&Subtree::new(&not, 0), "mnt");
+    assert_eq!(left_out(&not, 0), one_left_out(mount, Cause::NotEntered));
+    assert_eq!(left_out(&entered, 0), LeftOut::default());
+    // From below the root, by the view's ids; and not at all from beside
+    // the mount.
+    let under = id_of(&Subtree::new(&not, 0), "mnt");
+    assert_eq!(left_out(&not, under), one_left_out(0, Cause::NotEntered));
+    let docs = id_of(&Subtree::new(&not, 0), "docs");
+    assert_eq!(left_out(&not, docs), LeftOut::default());
+    let sets = (left_out(&not, 0), left_out(&entered, 0));
+    for (old, new, (old_set, new_set), in_old) in [
+        (&not, &entered, (&sets.0, &sets.1), true),
+        (&entered, &not, (&sets.1, &sets.0), false),
+    ] {
+        let (ov, nv) = (Subtree::new(old, 0), Subtree::new(new, 0));
+        let (rows, totals) = diff_rows_apart(&ov, &nv, &every_row(), (old_set, new_set));
+        assert_eq!(rows.total_count, 0);
+        assert_eq!(totals.net_bytes, 0);
+        assert_eq!(
+            rows.apart.causes().collect::<Vec<_>>(),
+            [(in_old, Cause::NotEntered, 1)]
+        );
+    }
+}
+
+/// P5-CORE-25: [`left_out`] reads a saved scan's directories kept out by
+/// an exclude, a cache rule and `--skip-containers` once, each with its
+/// cause, by the ids of the view compared (below `--under`'s entry, less
+/// its id; none outside it); and the format of an import from its source.
+#[test]
+fn p5_core_25_the_set_holds_what_a_saved_scan_kept_out() {
+    use duscope_walk::Kind::{Dir, File};
+    use duscope_walk::{DirId, ScanEvent, Skip};
+    let env = TestEnv::new();
+    let mut events = stream(&[
+        ("a", Dir, 0),
+        ("a/f", File, 10),
+        ("a/cache", Dir, 0),
+        ("a/photos", Dir, 0),
+        ("b", Dir, 0),
+        ("b/Containers", Dir, 0),
+    ]);
+    // Directory ids by the order `stream` numbers them: a 1, a/cache 2,
+    // a/photos 3, b 4, b/Containers 5.
+    for (dir, reason) in [
+        (2, Skip::ExcludedCache),
+        (3, Skip::Excluded),
+        (5, Skip::Containers),
+    ] {
+        events.push(ScanEvent::Skipped {
+            dir: DirId::new(dir),
+            reason,
+            automount: false,
+        });
+    }
+    let index = saved(
+        &env.tmp_dir().join("kept"),
+        CHAIN_ROOT,
+        events.clone(),
+        "scan",
+    );
+    let view = Subtree::new(&index, 0);
+    let ids = ["a/cache", "a/photos", "b/Containers"].map(|p| id_of(&view, p));
+    assert_eq!(
+        left_out(&index, 0),
+        LeftOut {
+            dirs: vec![
+                (ids[0], Cause::ExcludedCache),
+                (ids[1], Cause::Excluded),
+                (ids[2], Cause::SkippedContainers),
+            ],
+            format: None,
+        }
+    );
+    let a = id_of(&view, "a");
+    assert_eq!(
+        left_out(&index, a),
+        LeftOut {
+            dirs: vec![
+                (ids[0] - a, Cause::ExcludedCache),
+                (ids[1] - a, Cause::Excluded)
+            ],
+            format: None,
+        }
+    );
+    for (source, format) in [
+        ("import:gpscan", Some(Format::Gpscan)),
+        ("import:ncdu", Some(Format::Ncdu)),
+        ("import:gdu", Some(Format::Ncdu)),
+        ("scan", None),
+    ] {
+        let dir = env.tmp_dir().join(source.replace(':', "-"));
+        let imported = saved(&dir, CHAIN_ROOT, events.clone(), source);
+        assert_eq!(left_out(&imported, 0).format, format, "{source}");
+    }
+}
+
+/// P5-CORE-25: an automount point a saved scan did not mount, which its own
+/// entry says (the walk skipped it as an automount, and no volume of it was
+/// saved), is counted apart as one, with what the other scan read there:
+/// no row and no change, in either order; the set holds nothing for it.
+/// Against a scan that did not mount it either, nothing is counted apart.
+#[test]
+fn p5_core_25_an_automount_point_a_saved_scan_did_not_mount_is_counted_apart() {
+    use duscope_walk::Kind::{Dir, File};
+    use duscope_walk::{DirId, ScanEvent, Skip};
+    let env = TestEnv::new();
+    let listed = [("a", Dir, 0), ("a/f", File, 10), ("net", Dir, 0)];
+    let mut mounted = listed.to_vec();
+    mounted.extend([
+        ("net/x.bin", File, 2 * MIB),
+        ("net/d", Dir, 0),
+        ("net/d/y.bin", File, MIB),
+    ]);
+    // Directory ids by the order `stream` numbers them: a 1, net 2.
+    let mut skipped = stream(&listed);
+    skipped.push(ScanEvent::Skipped {
+        dir: DirId::new(2),
+        reason: Skip::Network,
+        automount: true,
+    });
+    let scans = env.tmp_dir().join("scans");
+    let not = saved(&scans.join("not"), CHAIN_ROOT, skipped.clone(), "scan");
+    let neither = saved(&scans.join("neither"), CHAIN_ROOT, skipped, "scan");
+    let read = saved(&scans.join("read"), CHAIN_ROOT, stream(&mounted), "scan");
+    assert_eq!(left_out(&not, 0), LeftOut::default());
+    let sets = (left_out(&not, 0), left_out(&read, 0));
+    for (old, new, (old_set, new_set), in_old) in [
+        (&not, &read, (&sets.0, &sets.1), true),
+        (&read, &not, (&sets.1, &sets.0), false),
+    ] {
+        let (ov, nv) = (Subtree::new(old, 0), Subtree::new(new, 0));
+        let (rows, totals) = diff_rows_apart(&ov, &nv, &every_row(), (old_set, new_set));
+        assert_eq!(rows.total_count, 0, "old {in_old}");
+        assert_eq!(totals, DiffTotals::default(), "old {in_old}");
+        assert_eq!(
+            rows.apart.causes().collect::<Vec<_>>(),
+            [(in_old, Cause::Automount, 1)]
+        );
+        let bytes = if in_old { (0, 3 * MIB) } else { (3 * MIB, 0) };
+        assert_eq!((rows.apart.old_bytes, rows.apart.new_bytes), bytes);
+    }
+    let (ov, nv) = (Subtree::new(&not, 0), Subtree::new(&neither, 0));
+    let (rows, totals) = diff_rows_apart(&ov, &nv, &every_row(), (&sets.0, &sets.0));
+    assert_eq!(rows.total_count, 0);
+    assert_eq!(totals, DiffTotals::default());
+    assert!(rows.apart.is_empty(), "{:?}", rows.apart);
+}
+
+/// P5-CORE-25: at `--depth`, a directory compared whole leaves out of its
+/// row what was counted apart below it: no row when nothing else changed,
+/// the change alone when something did.
+#[test]
+fn p5_core_25_a_directory_compared_whole_leaves_out_what_is_counted_apart_below_it() {
+    let mut read = tree();
+    read.file("docs/media/x.bin", 2 * MIB)
+        .file("docs/media/y/z.bin", 3 * MIB);
+    let mut left = tree();
+    left.dir("docs/media");
+    let set = one_left_out(mem_id(&left, "docs/media"), Cause::Excluded);
+    let none = LeftOut::default();
+    let whole = DiffQuery {
+        depth: Some(1),
+        min_delta: 1,
+        ..query()
+    };
+    let (page, totals, apart) = apart_rows(&read, &left, &whole, (&none, &set));
+    assert!(page.entries.is_empty(), "{:?}", rows(&page));
+    assert_eq!(totals, DiffTotals::default());
+    assert_eq!(apart.count(), 1);
+    // A change beside it is the row's.
+    let mut grown = tree();
+    grown.file("docs/more.bin", MIB).dir("docs/media");
+    let set = one_left_out(mem_id(&grown, "docs/media"), Cause::Excluded);
+    for (old, new, sets, delta) in [
+        (&read, &grown, (&none, &set), DELTA_MIB),
+        (&grown, &read, (&set, &none), -DELTA_MIB),
+    ] {
+        let (page, totals, _) = apart_rows(old, new, &whole, sets);
+        let change = if delta > 0 { "grown" } else { "shrunk" };
+        assert_eq!(rows(&page), [("docs".to_owned(), change, delta)]);
+        assert_eq!(totals.net_bytes, delta);
+    }
+}
+
+/// The set of a scan imported from `format`'s file, which left nothing out
+/// by its own word.
+fn imported(format: Format) -> LeftOut {
+    LeftOut {
+        dirs: Vec::new(),
+        format: Some(format),
+    }
+}
+
+/// P5-CORE-25: against a `.gpscan` import of an unchanged tree, what the
+/// format cannot hold is no row, in either scan: an empty file, a
+/// directory of no bytes are counted apart; a name written with a control character, which the
+/// format writes otherwise, is the import's entry of that name; and a
+/// symbolic link, which it holds as a file, is compared by its size.
+/// Against a scan, the same tree is the rows it was.
+#[test]
+fn p5_core_25_what_a_gpscan_cannot_hold_is_counted_apart() {
+    let mut scanned = tree();
+    scanned
+        .file("docs/h1", 4096)
+        .file("a/zero.txt", 0)
+        .dir("empty_dir")
+        .symlink("link", 10)
+        .file("new\nline", 4096)
+        .file("tab\there\u{1}", 4096)
+        .file("nul/\u{7f}", 4096);
+    // As the import of its `.gpscan` holds it.
+    let mut held = tree();
+    held.file("docs/h1", 4096)
+        .file("link", 10)
+        .file("new line", 4096)
+        .file("tab here?", 4096)
+        .file("nul/?", 4096)
+        .dir("a");
+    let none = LeftOut::default();
+    let gpscan = imported(Format::Gpscan);
+    for in_old in [true, false] {
+        let (old, new, sets) = if in_old {
+            (&held, &scanned, (&gpscan, &none))
+        } else {
+            (&scanned, &held, (&none, &gpscan))
+        };
+        let (page, totals, apart) = apart_rows(old, new, &every_row(), sets);
+        assert!(page.entries.is_empty(), "old {in_old}: {:?}", rows(&page));
+        assert_eq!(totals, DiffTotals::default(), "old {in_old}");
+        // The empty file and the empty directory.
+        assert_eq!(
+            apart.causes().collect::<Vec<_>>(),
+            [(in_old, Cause::NotHeld, 2)]
+        );
+        assert_eq!((apart.old_bytes, apart.new_bytes), (0, 0));
+    }
+    // Two scans: each of those is a row.
+    let (page, _) = run(&held, &scanned, &every_row());
+    let mut changes: Vec<(String, &str)> = rows(&page)
+        .into_iter()
+        .map(|(path, change, _)| (path, change))
+        .collect();
+    changes.sort();
+    let row = |path: &str, change| (path.to_owned(), change);
+    assert_eq!(
+        changes,
+        [
+            row("a/zero.txt", "added"),
+            row("empty_dir", "added"),
+            row("link", "kind_changed"),
+            row("new\nline", "added"),
+            row("new line", "removed"),
+            row("nul/?", "removed"),
+            row("nul/\u{7f}", "added"),
+            row("tab\there\u{1}", "added"),
+            row("tab here?", "removed"),
+        ]
+    );
+}
+
+/// P5-CORE-25: a `.gpscan`'s folders hold no bytes of their own, so the
+/// bytes each directory of the other scan takes itself are counted apart
+/// (the directory still compared below itself), and `net_bytes` of an
+/// unchanged tree is 0. Against the import of a format that holds them,
+/// they are compared.
+#[test]
+fn p5_core_25_the_bytes_a_directory_takes_itself_are_counted_apart_against_a_gpscan() {
+    use duscope_walk::Kind::{Dir, File};
+    let scanned = stream(&[("d", Dir, 4096), ("d/f", File, 100), ("d/e", Dir, 4096)]);
+    let mut scanned = scanned;
+    // The root's own bytes too.
+    if let duscope_walk::ScanEvent::Entry(root) = &mut scanned[0] {
+        (root.apparent, root.allocated) = (4096, 4096);
+    }
+    let held = stream(&[("d", Dir, 0), ("d/f", File, 100), ("d/e", Dir, 0)]);
+    let ((sa, sr), (ha, hr)) = (in_memory(scanned), in_memory(held));
+    let scan_view = ArenaView::new(&sa, &sr, PathBuf::from(CHAIN_ROOT));
+    let held_view = ArenaView::new(&ha, &hr, PathBuf::from(CHAIN_ROOT));
+    let none = LeftOut::default();
+    for size in [SizeKind::Apparent, SizeKind::Allocated] {
+        let q = DiffQuery {
+            size,
+            ..every_row()
+        };
+        for format in [Format::Gpscan, Format::Ncdu] {
+            let set = imported(format);
+            let (rows, totals) = diff_rows_apart(&held_view, &scan_view, &q, (&set, &none));
+            let (_, depth_totals) = diff_rows_apart(
+                &held_view,
+                &scan_view,
+                &DiffQuery {
+                    depth: Some(1),
+                    ..q.clone()
+                },
+                (&set, &none),
+            );
+            if format == Format::Gpscan {
+                assert_eq!(rows.total_count, 0, "{size:?}");
+                assert_eq!(totals, DiffTotals::default(), "{size:?}");
+                assert_eq!(depth_totals.net_bytes, 0);
+                assert_eq!(
+                    rows.apart.causes().collect::<Vec<_>>(),
+                    [(true, Cause::OwnBytes, 3)]
+                );
+                assert_eq!((rows.apart.old_bytes, rows.apart.new_bytes), (0, 3 * 4096));
+            } else {
+                assert_eq!(totals.net_bytes, 3 * 4096, "{size:?}");
+                assert!(rows.apart.is_empty());
+            }
+        }
+    }
+}
+
+/// P5-CORE-25: an import from ncdu's or gdu's format gives an entry that
+/// is not a regular file, where the file has no mode, an unknown kind:
+/// against a scan, that entry is compared by its size, in either scan.
+/// Another change of kind is still one; two scans compare kinds.
+#[test]
+fn p5_core_25_an_entry_whose_kind_an_import_cannot_hold_is_compared_by_size() {
+    use duscope_walk::Kind::{Dir, File, Symlink, Unknown};
+    let import = stream(&[
+        ("link", Unknown, 10),
+        ("dir", File, 10),
+        ("same", Unknown, 7),
+    ]);
+    let scan = stream(&[("link", Symlink, 10), ("same", Symlink, 9), ("dir", Dir, 0)]);
+    let ((ia, ir), (sa, sr)) = (in_memory(import), in_memory(scan));
+    let import_view = ArenaView::new(&ia, &ir, PathBuf::from(CHAIN_ROOT));
+    let scan_view = ArenaView::new(&sa, &sr, PathBuf::from(CHAIN_ROOT));
+    let none = LeftOut::default();
+    let ncdu = imported(Format::Ncdu);
+    let listed = |rows: DiffRows, old: &ArenaView<'_>, new: &ArenaView<'_>| {
+        let mut listed: Vec<(String, &str)> = rows
+            .page(old, new)
+            .entries
+            .iter()
+            .map(|e| (rows_path(e), e.change))
+            .collect();
+        listed.sort();
+        listed
+    };
+    let (rows, _) = diff_rows_apart(&import_view, &scan_view, &every_row(), (&ncdu, &none));
+    assert_eq!(
+        listed(rows, &import_view, &scan_view),
+        [
+            ("dir".to_owned(), "kind_changed"),
+            ("same".to_owned(), "grown"),
+        ]
+    );
+    let (rows, _) = diff_rows_apart(&scan_view, &import_view, &every_row(), (&none, &ncdu));
+    assert_eq!(
+        listed(rows, &scan_view, &import_view),
+        [
+            ("dir".to_owned(), "kind_changed"),
+            ("same".to_owned(), "shrunk"),
+        ]
+    );
+    let (rows, _) = diff_rows_apart(&import_view, &scan_view, &every_row(), (&none, &none));
+    assert_eq!(rows.total_count, 3);
+}
+
+/// P5-CORE-25: a `.gpscan` holds a hard-linked file once, at its first
+/// link: against its import, each later link of the other scan is counted
+/// apart (no bytes in the totals, which count the file once), in either
+/// scan. A file the import does not hold that is not a later link is
+/// still `added` or `removed`.
+#[test]
+fn p5_core_25_the_later_links_a_gpscan_leaves_out_are_counted_apart() {
+    use duscope_walk::Kind::File;
+    let linked = |events: &mut Vec<duscope_walk::ScanEvent>, at: &[usize]| {
+        for &i in at {
+            if let duscope_walk::ScanEvent::Entry(entry) = &mut events[i] {
+                (entry.ino, entry.nlink) = (99, 3);
+            }
+        }
+    };
+    let mut scanned = stream(&[("h1", File, 4096), ("h2", File, 4096), ("h3", File, 4096)]);
+    linked(&mut scanned, &[1, 2, 3]);
+    let held = stream(&[("h1", File, 4096), ("gone", File, 10)]);
+    let ((sa, sr), (ha, hr)) = (in_memory(scanned), in_memory(held));
+    let scan_view = ArenaView::new(&sa, &sr, PathBuf::from(CHAIN_ROOT));
+    let held_view = ArenaView::new(&ha, &hr, PathBuf::from(CHAIN_ROOT));
+    let none = LeftOut::default();
+    let gpscan = imported(Format::Gpscan);
+    for size in [SizeKind::Apparent, SizeKind::Allocated] {
+        let q = DiffQuery {
+            size,
+            ..every_row()
+        };
+        for in_old in [true, false] {
+            let (rows, totals) = if in_old {
+                diff_rows_apart(&held_view, &scan_view, &q, (&gpscan, &none))
+            } else {
+                diff_rows_apart(&scan_view, &held_view, &q, (&none, &gpscan))
+            };
+            assert_eq!(rows.total_count, 1, "{size:?}, old {in_old}");
+            let (gone, came) = if in_old { (1, 0) } else { (0, 1) };
+            assert_eq!(
+                (totals.removed_count, totals.added_count),
+                (gone, came),
+                "{size:?}, old {in_old}"
+            );
+            let net = if in_old { -10 } else { 10 };
+            assert_eq!(totals.net_bytes, net, "{size:?}, old {in_old}");
+            assert_eq!(
+                rows.apart.causes().collect::<Vec<_>>(),
+                [(in_old, Cause::NotHeld, 2)]
+            );
+            assert_eq!((rows.apart.old_bytes, rows.apart.new_bytes), (0, 0));
         }
     }
 }
