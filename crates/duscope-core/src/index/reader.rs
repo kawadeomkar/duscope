@@ -1869,6 +1869,8 @@ pub(crate) struct FileRow {
 
 /// A row [`Paged`] reads.
 pub(crate) trait PagedRow: Sized {
+    /// The table it is read from.
+    const TABLE: &'static str;
     /// Its id.
     fn id(&self) -> u32;
     /// The bytes of its name.
@@ -1881,6 +1883,8 @@ pub(crate) trait PagedRow: Sized {
 }
 
 impl PagedRow for DirRow {
+    const TABLE: &'static str = "dirs";
+
     fn id(&self) -> u32 {
         self.id
     }
@@ -1911,6 +1915,8 @@ impl PagedRow for DirRow {
 }
 
 impl PagedRow for FileRow {
+    const TABLE: &'static str = "files";
+
     fn id(&self) -> u32 {
         self.id
     }
@@ -1965,7 +1971,12 @@ fn outside(
 /// that a stretch passed over is not read. A read that fails, or a row that
 /// breaks the subtree's layout ([`PagedRow::read`]), is the index's failed
 /// read ([`Index::failure`]) and ends the rows, as every read ends once one
-/// has failed.
+/// has failed. So is a row a page gives outside the ids it asked for, or
+/// not after the row before it ([`read_page`]), which a file whose pages
+/// lead back to earlier ones gives: each page then starts past the start of
+/// the one before, so the rows end after at most one page for each id of
+/// the range, each a statement held to the step budget, however the file's
+/// pages lie and however the caller passes over ids.
 #[derive(Debug)]
 pub(crate) struct Paged<'a, T> {
     index: &'a Index,
@@ -2056,9 +2067,12 @@ impl<'a, T: PagedRow> Paged<'a, T> {
         let range = (self.first, self.last, self.index.len);
         match read_page(stmt, self.from, to, range, &mut self.page) {
             Ok(full) => {
-                let next = match self.page.back() {
-                    Some(row) if full => row.id().checked_add(1),
-                    _ => to.checked_add(1),
+                // Past the page's last row, which `read_page` holds at or
+                // after `from`, or past `to`, which is not before it: after
+                // `from` either way.
+                let next = match full {
+                    Some(last) => last.checked_add(1),
+                    None => to.checked_add(1),
                 };
                 match next.filter(|&next| next <= self.last) {
                     Some(next) => self.from = next,
@@ -2077,29 +2091,51 @@ impl<'a, T: PagedRow> Paged<'a, T> {
 /// Reads into `page` the rows of `stmt` from id `from` to `to`, at most
 /// [`PAGE`] (its `LIMIT`) and up to the one whose name passes
 /// [`PAGE_BYTES`], each held to the layout of the subtree `range` gives
-/// (its first and last ids, and the scan's entry count): whether the page
-/// is full, so that rows may follow its last.
+/// (its first and last ids, and the scan's entry count), and to the range
+/// and order asked for: a row before `from` or past `to`, or not after the
+/// row before it, fails the read. `SQLite` checks a row against the upper
+/// bound alone once it has sought the lower, so a file whose pages lead
+/// back to earlier ones gives rows of lower ids after the last it held in
+/// order. When the page is full, so that rows may follow its last, the id
+/// of its last row, at or after `from`.
 fn read_page<T: PagedRow>(
     stmt: &mut Statement<'_>,
     from: u32,
     to: u32,
     (first, last, len): (u32, u32, u32),
     page: &mut VecDeque<T>,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<Option<u32>> {
     stmt.raw_bind_parameter(1, from)?;
     stmt.raw_bind_parameter(2, to)?;
     let mut rows = stmt.raw_query();
     let (mut n, mut bytes) = (0, 0usize);
+    let mut before: Option<u32> = None;
     while let Some(row) = rows.next()? {
         let row = T::read(row, first, last, len)?;
+        let id = row.id();
+        if let Some(before) = before.filter(|&before| id <= before) {
+            return Err(misplaced(
+                T::TABLE,
+                id,
+                &format!("a read in id order gave it after row {before}"),
+            ));
+        }
+        if id < from || id > to {
+            return Err(misplaced(
+                T::TABLE,
+                id,
+                &format!("a read of ids {from} to {to} gave it"),
+            ));
+        }
+        before = Some(id);
         bytes = bytes.saturating_add(row.bytes());
         page.push_back(row);
         n += 1;
         if bytes > PAGE_BYTES {
-            return Ok(true);
+            return Ok(Some(id));
         }
     }
-    Ok(n == PAGE)
+    Ok(before.filter(|_| n == PAGE))
 }
 
 impl<T: PagedRow> Iterator for Paged<'_, T> {

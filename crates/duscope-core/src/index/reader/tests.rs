@@ -5094,3 +5094,75 @@ fn p5_core_30_latest_passes_over_a_newer_scan_it_cannot_read() {
         .unwrap();
     assert_eq!(latest(), "100000000000");
 }
+
+/// A range read page by page holds each page's rows to the ids it asked
+/// for, in order: a row before the page's start or past its end, or not
+/// after the row before it, fails the read, `index_corrupt`, and ends the
+/// rows, so that each page starts past the start of the one before. A file
+/// whose pages lead back to earlier ones has `SQLite` give a page such
+/// rows; statements over an honest scan that give them stand in for it.
+#[test]
+fn p5_sec_24_a_page_with_a_row_out_of_its_range_or_order_is_refused() {
+    use super::{FileRow, Paged};
+    let env = TestEnv::new();
+    let mut tree = MemProvider::new("/t");
+    for n in 1..=1500 {
+        tree.file(format!("f{n:04}"), 1);
+    }
+    let file = small_index(&env.tmp_dir(), &tree, "000000000001", 0);
+    // The ids each read gives before its rows end, and the index's failure.
+    let read = |sql: &str, upto: &[u32]| -> (Vec<u32>, Option<String>) {
+        let index = Index::open(&file).unwrap();
+        let mut rows = Paged::<FileRow>::new(&index, sql, 0, 1500, &[]);
+        let mut ids = Vec::new();
+        for &upto in upto {
+            while let Some(row) = rows.next_upto(upto) {
+                ids.push(row.id);
+                assert!(ids.len() <= 1500, "{sql}: the rows read on past the range");
+            }
+        }
+        assert!(rows.next().is_none(), "{sql}: the rows end");
+        (ids, index.failure())
+    };
+    let columns = "SELECT id, parent_id, name FROM files";
+    let page =
+        |condition: &str, order: &str| format!("{columns} WHERE {condition} {order} LIMIT 1024");
+    // In order and within the range: every file, a full page then the rest.
+    let honest = page("id BETWEEN ?1 AND ?2", "ORDER BY id");
+    assert_eq!(read(&honest, &[u32::MAX]), ((1..=1500).collect(), None));
+    assert_eq!(read(&honest, &[2, u32::MAX]), ((1..=1500).collect(), None));
+    // The second page, from 1025, starts again at the first file.
+    let (ids, failure) = read(&page("?1 >= 0 AND id <= ?2", "ORDER BY id"), &[u32::MAX]);
+    assert_eq!(ids, (1..=1024).collect::<Vec<u32>>());
+    assert_eq!(
+        failure.as_deref(),
+        Some("files row 1: a read of ids 1025 to 1500 gave it")
+    );
+    // Past the end: a read up to id 2 that gives id 3.
+    let (ids, failure) = read(&page("id >= ?1 AND ?2 >= 0", "ORDER BY id"), &[2, u32::MAX]);
+    assert!(ids.is_empty(), "{ids:?}");
+    assert_eq!(
+        failure.as_deref(),
+        Some("files row 3: a read of ids 0 to 2 gave it")
+    );
+    // Backward, and a row twice: not after the row before.
+    let (ids, failure) = read(
+        &page("id BETWEEN ?1 AND ?2", "ORDER BY id DESC"),
+        &[u32::MAX],
+    );
+    assert!(ids.is_empty(), "{ids:?}");
+    assert_eq!(
+        failure.as_deref(),
+        Some("files row 1499: a read in id order gave it after row 1500")
+    );
+    let twice = format!(
+        "{columns} WHERE id BETWEEN ?1 AND ?2 UNION ALL {columns} WHERE id = ?1 + 1 \
+         ORDER BY 1 LIMIT 1024"
+    );
+    let (ids, failure) = read(&twice, &[u32::MAX]);
+    assert!(ids.is_empty(), "{ids:?}");
+    assert_eq!(
+        failure.as_deref(),
+        Some("files row 1: a read in id order gave it after row 1")
+    );
+}

@@ -481,7 +481,7 @@ duscope opens every index file the same way, trusted or not ([SECURITY.md](../SE
   history of a volume at 64 places where the scan entered it at most, 256 in
   all. (`query --sql` runs its statement in a sandbox, a connection of its
   own, checked as every connection is, with limits of its own.)
-  Every read stops after 65,536 steps for each page the file holds, at
+  Every statement stops after 65,536 steps for each page the file holds, at
   least 1,048,576 and at most 2^35, failing `index_corrupt`: an honest file
   never comes near it, while one whose pages lead back to one another
   fails. The pages a file holds are its page count, but where its blocks
