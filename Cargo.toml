@@ -137,10 +137,24 @@ missing_debug_implementations = "warn"
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
-pedantic = { level = "warn", priority = -1 }
+# Pedantic is denied, so a lint the tree meets stays met. Each lint set to warn
+# below had warnings when this was set (Rust 1.89, all targets, on macOS and on
+# Linux; the `pixels` build on 1.90 had none), and is denied once they are fixed.
+pedantic = { level = "deny", priority = -1 }
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
 missing_errors_doc = "allow"
+case_sensitive_file_extension_comparisons = "warn"
+doc_markdown = "warn"
+format_collect = "warn"
+map_unwrap_or = "warn"
+match_same_arms = "warn"
+semicolon_if_nothing_returned = "warn"
+similar_names = "warn"
+struct_excessive_bools = "warn"
+struct_field_names = "warn"
+too_many_lines = "warn"
+unnecessary_wraps = "warn"
 unwrap_used = "deny"
 expect_used = "deny"
 print_stdout = "deny"
