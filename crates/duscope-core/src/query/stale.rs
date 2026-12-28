@@ -5,9 +5,10 @@
 use crate::CoreError;
 use crate::envelope::{StaleEntry, name_fields, path_fields};
 
+use super::ties::Shared;
 use super::{
-    After, Cut, Filters, Page, SizeKind, SortKey, TreeView, abs_path, attrs_not_collected,
-    flag_names, ids, kind_name, next_after, page_of, ranked_after, ranked_files, remain,
+    After, Cut, Filters, Page, SizeKind, SortKey, TreeView, attrs_not_collected, flag_names, ids,
+    joined, kind_name, next_after, page_of, ranked_after, ranked_files, remain,
     timegrammar::iso8601,
 };
 
@@ -66,13 +67,15 @@ pub struct StaleRows {
     pub next: Option<After>,
     /// Whether rows remain after this page.
     pub truncated: bool,
+    /// The rows' paths, each spelled from the last one's as it is built.
+    paths: Shared,
 }
 
 impl StaleRows {
     /// The row of `id`, one of [`StaleRows::ids`].
     pub fn row(&self, view: &(impl TreeView + ?Sized), id: u32) -> StaleEntry {
         let node = view.node(id);
-        let path_bytes = abs_path(view, id);
+        let path_bytes = joined(view.root_path(), &self.paths.spell(view, id));
         let (path, path_raw) = path_fields(&path_bytes);
         let (name, name_raw) = name_fields(&view.name(id));
         StaleEntry {
@@ -173,5 +176,6 @@ pub fn stale_rows(view: &(impl TreeView + ?Sized), q: &StaleQuery) -> Result<Sta
         ids,
         total_count,
         next,
+        paths: Shared::default(),
     })
 }

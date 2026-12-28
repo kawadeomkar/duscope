@@ -17,9 +17,10 @@
 //! stops when the plan is given up on.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Write as _};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -41,6 +42,7 @@ use crate::arena::{Arena, DirRec};
 use crate::envelope::PlanItem;
 use crate::index::{AUTOMOUNT, Index, IndexWriter, ScanId, ScanMeta, index_path};
 use crate::live::tests::{Deep, Limit, bound, counted};
+use crate::query::tests::{grown, in_a_child, measurable, measuring};
 use crate::query::{ExplainQuery, TreeView};
 use crate::rollup::roll_up;
 use crate::rules::Caches;
@@ -2990,4 +2992,287 @@ fn p5_core_18_an_export_of_a_directory_writes_no_row_of_a_broken_layout() {
         other => panic!("{other:?}"),
     }
     assert_eq!(String::from_utf8_lossy(&out), "");
+}
+
+/// A directory entry of a made-up scan's stream, every figure 0.
+fn dir_entry(name: &[u8], parent: u32, dir: u32) -> duscope_walk::ScanEvent {
+    duscope_walk::ScanEvent::Entry(Entry {
+        name: duscope_walk::NameRef::from(name),
+        parent: duscope_walk::DirId::new(parent),
+        dir: Some(duscope_walk::DirId::new(dir)),
+        kind: duscope_walk::Kind::Dir,
+        apparent: 0,
+        allocated: 0,
+        mtime_ns: 0,
+        ctime_ns: 0,
+        nlink: 1,
+        dev: 7,
+        ino: 0,
+        mnt_id: 7,
+        share: duscope_walk::Share::None,
+        boundary: Boundary::None,
+        flags: duscope_walk::Flags::empty(),
+        full: None,
+    })
+}
+
+/// A saved scan, written under `scans`, of the directory `root` holding
+/// `item`, in which the scan found a chain of `levels` directories of
+/// `name`-byte names, each holding `beside` directories it could not read,
+/// and the deepest `bottom` more. Its file.
+fn unread_below(
+    root: &Path,
+    scans: &Path,
+    levels: u32,
+    name: usize,
+    beside: u32,
+    bottom: u32,
+) -> PathBuf {
+    let long = vec![b'd'; name];
+    let root_name = root.file_name().unwrap().as_encoded_bytes();
+    let mut events = vec![dir_entry(root_name, 0, 0), dir_entry(b"item", 0, 1)];
+    let (mut at, mut next) = (1, 2);
+    for level in 0..=levels {
+        let count = if level == levels { bottom } else { beside };
+        for i in 0..count {
+            events.push(dir_entry(format!("u{i}").as_bytes(), at, next));
+            events.push(duscope_walk::ScanEvent::DirClosed {
+                dir: duscope_walk::DirId::new(next),
+                errno: Some(13),
+            });
+            next += 1;
+        }
+        if level < levels {
+            events.push(dir_entry(&long, at, next));
+            at = next;
+            next += 1;
+        }
+    }
+    let mut arena = Arena::new(Attrs::Basic);
+    for event in events {
+        arena.push(event).unwrap();
+    }
+    let rollup = roll_up(&mut arena);
+    let meta = meta(root);
+    fs::create_dir_all(scans).unwrap();
+    IndexWriter::write(&arena, &rollup, &meta, scans).unwrap();
+    index_path(scans, &meta.scan_id)
+}
+
+/// The plan's item in a scan [`unread_below`] made: `item` under its root.
+fn unread_item(index: &Index) -> PathBuf {
+    Path::new(OsStr::from_bytes(&index.meta().root)).join("item")
+}
+
+/// P5-SEC-19: a plan for a directory under which the scan did not
+/// enter 20,000 directories, each under 10 of 200-byte names (paths of
+/// 2 KB), holds their ids, not a path for each of them: measured from
+/// outside, in a child process.
+#[test]
+fn p5_sec_19_a_plan_holds_no_path_for_each_directory_the_scan_did_not_enter() {
+    if !measurable() {
+        return;
+    }
+    let env = TestEnv::new();
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+    fs::create_dir_all(root.join("item")).unwrap();
+    let scans = env.tmp_dir().join("scans");
+    // A plan of a small one first, so that what a process's first plan
+    // brings in (the code it runs, the allocator's first pools) is not
+    // counted against the large one.
+    unread_below(&root, &scans.join("warm"), 2, 200, 0, 20);
+    unread_below(&root, &scans.join("deep"), 10, 200, 0, 20_000);
+    in_a_child(
+        &env,
+        "clean::tests::p5_sec_19_a_plan_in_a_child_process",
+        &scans,
+    );
+}
+
+#[test]
+#[ignore = "run in a child process by p5_sec_19_a_plan_holds_no_path_for_each_directory_the_scan_did_not_enter"]
+fn p5_sec_19_a_plan_in_a_child_process() {
+    let Some(scans) = measuring("clean::tests::p5_sec_19_a_plan_in_a_child_process") else {
+        return;
+    };
+    let opened = |which: &str| {
+        let id = meta(Path::new("/")).scan_id;
+        Index::open(&index_path(&scans.join(which), &id)).unwrap()
+    };
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    let plan =
+        |index: &Index| clean_plan(&[item(unread_item(index))], index, &q, Method::Trash).unwrap();
+    plan(&opened("warm"));
+    let index = opened("deep");
+    let (plan, grew) = grown(|| plan(&index));
+    // The folder on disk is empty: what the scan found under it has gone.
+    assert_eq!(plan.plan.items[0].kind, "dir");
+    assert_eq!(plan.changed_count(), 1);
+    eprintln!("the plan raised the peak by {grew} bytes");
+    assert!(grew < 12 << 20, "the plan raised the peak by {grew} bytes");
+}
+
+/// P5-SEC-19: a plan for a directory under which the scan did not enter a
+/// directory at each level of a chain takes a time that grows with the
+/// depth, not with its square: eight times as deep, 1,600 levels of
+/// 200-byte names against 200, takes less than 16 times as long, where a
+/// plan that spells the path of each such directory takes 64 times as
+/// long, and one that hashes every prefix of each of them 512. The least
+/// of up to ten plans each, taken in turns, so that a load that comes and
+/// goes slows both alike.
+#[test]
+fn p5_sec_19_a_plans_time_grows_less_than_the_square_of_the_depth() {
+    use std::time::Instant;
+    const SHALLOW: u32 = 200;
+    const DEEP: u32 = 1_600;
+    let env = TestEnv::new();
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+    fs::create_dir_all(root.join("item")).unwrap();
+    let opened = |levels: u32, dir: &str| {
+        Index::open(&unread_below(
+            &root,
+            &env.tmp_dir().join(dir),
+            levels,
+            200,
+            1,
+            1,
+        ))
+        .unwrap()
+    };
+    let (shallow_index, deep_index) = (opened(SHALLOW, "a"), opened(DEEP, "b"));
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    let timed = |index: &Index| {
+        let start = Instant::now();
+        let plan = clean_plan(&[item(root.join("item"))], index, &q, Method::Trash).unwrap();
+        assert_eq!(plan.changed_count(), 1);
+        start.elapsed()
+    };
+    timed(&shallow_index);
+    let (mut shallow, mut deep) = (Duration::MAX, Duration::MAX);
+    for _ in 0..10 {
+        shallow = shallow.min(timed(&shallow_index));
+        deep = deep.min(timed(&deep_index));
+        // Within the bound, or so far past it that no load explains it.
+        if deep < shallow * 16 || deep > shallow * 64 {
+            break;
+        }
+    }
+    eprintln!("{shallow:?} at {SHALLOW} levels, {deep:?} at {DEEP}");
+    assert!(
+        deep < shallow * 16,
+        "{shallow:?} at {SHALLOW} levels, {deep:?} at {DEEP}"
+    );
+}
+
+/// A plan finds each directory the scan did not enter by its name, at each
+/// level, among siblings whose names sort around it once a `/` follows
+/// them: what is under them now, and what changed there, changes no
+/// figure, and a change beside them does.
+#[test]
+fn p5_sec_19_a_plan_finds_each_directory_the_scan_did_not_enter_by_name() {
+    let env = TestEnv::new();
+    let top = fs::canonicalize(env.tmp_dir()).unwrap().join("proj");
+    for dir in ["a/c/in", "a.b/c/in", "a-b/c", "a/c2/deeper/c/in", "a/d"] {
+        fs::create_dir_all(top.join(dir)).unwrap();
+    }
+    for file in [
+        "a/c/in/x",
+        "a.b/c/in/x",
+        "a-b/c/x",
+        "a/c2/deeper/c/in/x",
+        "a/d/x",
+    ] {
+        fs::write(top.join(file), vec![3u8; 5000]).unwrap();
+    }
+    let mut arena = Arena::new(Attrs::Basic);
+    let opts = WalkOptions {
+        excludes: duscope_walk::glob::Set::new(
+            [
+                &globset::Glob::new("a/c").unwrap(),
+                &globset::Glob::new("a.b/c").unwrap(),
+                &globset::Glob::new("a/c2/deeper/c").unwrap(),
+            ],
+            duscope_walk::glob::Limits::Shell,
+        )
+        .unwrap(),
+        ..WalkOptions::default()
+    };
+    walk(&top, &opts, |e| arena.push(e).unwrap()).unwrap();
+    let rollup = roll_up(&mut arena);
+    let meta = meta(&top);
+    let dir = env.tmp_dir().join("index");
+    fs::create_dir_all(&dir).unwrap();
+    IndexWriter::write(&arena, &rollup, &meta, &dir).unwrap();
+    let index = Index::open(&index_path(&dir, &meta.scan_id)).unwrap();
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    let under = [
+        top.join("a/c/in/x"),
+        top.join("a.b/c/in/x"),
+        top.join("a/c2/deeper/c/in/x"),
+    ];
+    for item_dir in [top.join("a"), top.join("a.b"), top.join("a/c2")] {
+        let plan = clean_plan(&[signed(&item_dir)], &index, &q, Method::Trash).unwrap();
+        assert_eq!(plan.changed_count(), 0, "{}", item_dir.display());
+        assert!(plan.unmeasured(0), "{}", item_dir.display());
+    }
+    for file in &under {
+        fs::write(file, vec![3u8; 9000]).unwrap();
+    }
+    for item_dir in [top.join("a"), top.join("a.b"), top.join("a/c2")] {
+        let plan = clean_plan(&[signed(&item_dir)], &index, &q, Method::Trash).unwrap();
+        assert_eq!(plan.changed_count(), 0, "{}", item_dir.display());
+    }
+    // `a-b/c`, entered, beside `a/c` and `a.b/c`, which were not.
+    fs::write(top.join("a-b/c/x"), vec![3u8; 9000]).unwrap();
+    let plan = clean_plan(&[item(top.join("a-b"))], &index, &q, Method::Trash).unwrap();
+    assert_eq!(plan.changed_count(), 1);
+    fs::write(top.join("a/d/x"), vec![3u8; 9000]).unwrap();
+    let plan = clean_plan(&[item(top.join("a"))], &index, &q, Method::Trash).unwrap();
+    assert_eq!(plan.changed_count(), 1);
+}
+
+/// The walk of [`super::walked_by`], told the directories the scan did not
+/// enter by their paths below `path`, as a test names them: each directory
+/// on the way to one numbered as a scan numbers its directories, the
+/// walk's root 0.
+pub(super) fn walked(
+    path: &Path,
+    unentered: &std::collections::HashSet<Vec<u8>>,
+    stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    held: Option<&std::sync::Arc<duscope_walk::HeldRoot>>,
+) -> super::Walked {
+    let mut next: Vec<super::Next> = vec![super::Next::new()];
+    for below in unentered {
+        let names: Vec<&[u8]> = below.split(|&b| b == b'/').collect();
+        let mut at = 0;
+        for (i, name) in names.iter().enumerate() {
+            if i + 1 == names.len() {
+                next[at].insert(name.to_vec(), None);
+                break;
+            }
+            let fresh = u32::try_from(next.len()).unwrap();
+            match *next[at].entry(name.to_vec()).or_insert(Some(fresh)) {
+                Some(id) => {
+                    if id == fresh {
+                        next.push(super::Next::new());
+                    }
+                    at = usize::try_from(id).unwrap();
+                }
+                // Under a directory not entered already.
+                None => break,
+            }
+        }
+    }
+    let ways = super::Ways {
+        root: 0,
+        next: Box::new(move |at| {
+            next.get(usize::try_from(at).unwrap())
+                .cloned()
+                .unwrap_or_default()
+        }),
+    };
+    super::walked_by(path, (!unentered.is_empty()).then_some(&ways), stop, held)
 }

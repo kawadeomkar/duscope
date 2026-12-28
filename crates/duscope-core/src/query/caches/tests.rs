@@ -10,9 +10,13 @@ use duscope_walk::{Attrs, MemProvider, WalkOptions, walk, walk_with};
 use proptest::prelude::*;
 use rusqlite::Connection;
 
-use super::{CachesQuery, Entries, caches, looked_for, projects, rule_markers};
+use super::{CachesQuery, Entries, caches, joined_cmp, looked_for, projects, rule_markers};
 use crate::arena::Arena;
 use crate::index::{Index, IndexWriter, ScanId, ScanMeta, index_path};
+use crate::query::tests::{
+    BROOM, Beside, CHAIN_ROOT, DEEP, DEEP_GROWTH, NamesRead, SIDED, chain_entry, chains, grown,
+    in_a_child, measurable, measuring, opened, sided_bound, sided_path, sided_tree, written,
+};
 use crate::query::{ArenaView, Filters, SizeKind, SortKey, Subtree, TreeView};
 use crate::rollup::{RollUp, roll_up};
 use crate::rules::{Caches, Confirm};
@@ -998,4 +1002,869 @@ fn p5_cli_01_a_cache_under_a_non_utf8_directory_carries_path_raw() {
             (Some("/p/ok".to_owned()), None),
         ]
     );
+}
+
+/// P5-SEC-19: `caches` and `caches --by-project`, `--limit 5`, of a
+/// chain of 800 directories of 200-byte names, each the project of a
+/// `node_modules` of one byte beside a `package.json`, hold the paths of
+/// the rows they list, not two for each of the 801 caches they find:
+/// measured from outside, in a child process.
+#[test]
+fn p5_sec_19_caches_hold_the_paths_of_the_rows_they_list() {
+    if !measurable() {
+        return;
+    }
+    let env = TestEnv::new();
+    let scans = env.tmp_dir().join("scans");
+    chains(&scans, Beside::Cache);
+    in_a_child(
+        &env,
+        "query::caches::tests::p5_sec_19_caches_in_a_child_process",
+        &scans,
+    );
+}
+
+#[test]
+#[ignore = "run in a child process by p5_sec_19_caches_hold_the_paths_of_the_rows_they_list"]
+fn p5_sec_19_caches_in_a_child_process() {
+    let Some(scans) = measuring("query::caches::tests::p5_sec_19_caches_in_a_child_process") else {
+        return;
+    };
+    let vendored = Caches::vendored();
+    let q = CachesQuery {
+        limit: Some(5),
+        ..query(&vendored, &nothing_above)
+    };
+    let by_path = CachesQuery {
+        sort: SortKey::Path,
+        ..query(&vendored, &nothing_above)
+    };
+    let by_path = CachesQuery {
+        limit: Some(5),
+        ..by_path
+    };
+    let run = |index: &Index| {
+        (
+            caches(index, &q),
+            caches(index, &by_path),
+            projects(index, &q),
+        )
+    };
+    run(&opened(&scans, "warm"));
+    let deep = opened(&scans, "deep");
+    let ((each, by_path, grouped), grew) = grown(|| run(&deep));
+    let levels = u64::from(DEEP.0) + 1;
+    let deep = CHAIN_ROOT.len() + usize::try_from(DEEP.0).unwrap() * (DEEP.1 + 1);
+    // Equal sizes by path: the deepest first.
+    for page in [&each, &by_path] {
+        assert_eq!(page.total_count, levels);
+        assert_eq!(page.entries.len(), 5);
+        assert_eq!(page.entries[0].path.len(), deep + "/node_modules".len());
+        assert_eq!(
+            page.entries[0].project_root.as_ref().map(String::len),
+            Some(deep)
+        );
+    }
+    // Equal projects by path: the root first, a prefix of every other.
+    assert_eq!(grouped.total_count, levels);
+    assert_eq!(grouped.entries.len(), 5);
+    assert_eq!(grouped.entries[0].project_root.as_deref(), Some(CHAIN_ROOT));
+    assert_eq!(
+        grouped.entries[1].caches,
+        [format!("{CHAIN_ROOT}/{}/node_modules", "d".repeat(DEEP.1))]
+    );
+    eprintln!("caches raised the peak by {grew} bytes");
+    assert!(grew < DEEP_GROWTH, "caches raised the peak by {grew} bytes");
+}
+
+/// A tree of the projects and caches `picks` name: each under up to three
+/// directories whose names sort apart once a `/` follows them, a cache of
+/// a size from a few, with its marker or without, so that projects and
+/// caches of equal sizes, which paths order, are many.
+fn projects_tree(picks: &[(Vec<u8>, u8, u8)]) -> MemProvider {
+    const DIRS: [&str; 4] = ["a", "a.b", "a-b", "a b"];
+    // A cache and the marker that confirms it, if any.
+    const CACHES: [(&str, Option<&str>); 4] = [
+        ("node_modules", Some("package.json")),
+        ("target", Some("Cargo.toml")),
+        ("__pycache__", Some("pyproject.toml")),
+        ("node_modules", None),
+    ];
+    let mut tree = MemProvider::new("/r");
+    for (i, (dirs, cache, size)) in picks.iter().enumerate() {
+        let project: Vec<&str> = dirs
+            .iter()
+            .map(|&d| DIRS[usize::from(d) % DIRS.len()])
+            .collect();
+        let project = project.join("/");
+        let (name, marker) = CACHES[usize::from(*cache) % CACHES.len()];
+        let at = |rest: &str| {
+            if project.is_empty() {
+                rest.to_owned()
+            } else {
+                format!("{project}/{rest}")
+            }
+        };
+        if let Some(marker) = marker {
+            tree.file(at(marker), 0);
+        }
+        tree.file(at(&format!("{name}/f{i}")), MIB * u64::from(size % 3));
+    }
+    tree
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// P5-SEC-19: under a limit, `caches` and `caches --by-project`,
+    /// which hold a path for at most as many rows as the limit, list the
+    /// rows the whole list gives first, in its order; the whole list of
+    /// projects is ranked by its key, path among equals, and each project
+    /// names its largest caches, path among equals, for random trees with
+    /// many equal sizes, under each sort, reversed or not.
+    #[test]
+    fn p5_sec_19_a_limits_caches_list_what_the_whole_list_lists_first(
+        picks in prop::collection::vec(
+            (prop::collection::vec(any::<u8>(), 0..3), any::<u8>(), any::<u8>()),
+            1..30,
+        ),
+    ) {
+        let tree = projects_tree(&picks);
+        let (arena, rollup) = scan(&tree);
+        let view = ArenaView::new(&arena, &rollup, PathBuf::from("/r"));
+        let vendored = Caches::vendored();
+        for sort in [SortKey::Size, SortKey::Count, SortKey::Mtime, SortKey::Path] {
+            for reverse in [false, true] {
+                let q = CachesQuery { sort, reverse, ..query(&vendored, &nothing_above) };
+                let each = caches(&view, &q);
+                let grouped = projects(&view, &q);
+                // The order a full sort gives the projects.
+                let key = |p: &crate::envelope::ProjectEntry| match sort {
+                    SortKey::Size => i128::from(p.apparent_bytes).wrapping_neg(),
+                    SortKey::Count => i128::from(p.cache_count).wrapping_neg(),
+                    SortKey::Mtime | SortKey::Path => 0,
+                };
+                let mut sorted = grouped.entries.clone();
+                sorted.sort_by(|a, b| {
+                    let (ka, kb) = if reverse { (key(b), key(a)) } else { (key(a), key(b)) };
+                    let paths = if reverse && sort == SortKey::Path {
+                        b.project_root.cmp(&a.project_root)
+                    } else {
+                        a.project_root.cmp(&b.project_root)
+                    };
+                    ka.cmp(&kb).then(paths)
+                });
+                let order = |e: &[crate::envelope::ProjectEntry]| -> Vec<Option<String>> {
+                    e.iter().map(|p| p.project_root.clone()).collect()
+                };
+                if sort != SortKey::Mtime {
+                    prop_assert_eq!(order(&grouped.entries), order(&sorted));
+                }
+                // Each project's caches: the largest ten, path among equals.
+                for project in &grouped.entries {
+                    let mut own: Vec<(u64, String)> = each
+                        .entries
+                        .iter()
+                        .filter(|c| c.project_root == project.project_root)
+                        .map(|c| (c.apparent_bytes, c.path.clone()))
+                        .collect();
+                    own.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    let named: Vec<String> = own.into_iter().take(super::PROJECT_CACHES).map(|c| c.1).collect();
+                    prop_assert_eq!(&project.caches, &named);
+                    prop_assert_eq!(project.cache_count, each.entries.iter().filter(|c| c.project_root == project.project_root).count() as u64);
+                }
+                for limit in 0..=grouped.entries.len() + 1 {
+                    let at_limit = CachesQuery { limit: Some(limit), ..CachesQuery { sort, reverse, ..query(&vendored, &nothing_above) } };
+                    let page = projects(&view, &at_limit);
+                    prop_assert_eq!(&page.entries[..], &grouped.entries[..limit.min(grouped.entries.len())]);
+                    prop_assert_eq!(page.total_count, grouped.total_count);
+                }
+                for limit in 0..=each.entries.len() + 1 {
+                    let at_limit = CachesQuery { limit: Some(limit), ..CachesQuery { sort, reverse, ..query(&vendored, &nothing_above) } };
+                    let page = caches(&view, &at_limit);
+                    prop_assert_eq!(&page.entries[..], &each.entries[..limit.min(each.entries.len())]);
+                    prop_assert_eq!(page.total_count, each.total_count);
+                }
+            }
+        }
+    }
+}
+
+/// A chain of 100 directories of 20-byte names below [`CHAIN_ROOT`], and
+/// at its bottom 1,000 directories, found in their order, each holding a
+/// `node_modules` with a file of 1 block, 2 blocks, … when `rising`, else
+/// 1,000 blocks, 999, …; each beside a `package.json`, its project, when
+/// `confirmed`.
+fn projects_broom(rising: bool, confirmed: bool) -> MemProvider {
+    let (levels, name, files) = BROOM;
+    let mut tree = MemProvider::new(CHAIN_ROOT);
+    let chain = vec!["d".repeat(name); levels].join("/");
+    for i in 0..files {
+        let blocks = if rising { i + 1 } else { files - i };
+        if confirmed {
+            tree.file(format!("{chain}/p{i:06}/package.json"), 0);
+        }
+        tree.file(
+            format!("{chain}/p{i:06}/node_modules/f"),
+            blocks as u64 * 4096,
+        );
+    }
+    tree
+}
+
+/// P5-SEC-19: `caches`, `caches --by-project` and a project's ten largest
+/// caches, `--limit 5`, over caches each larger than the one the pass
+/// found before it, at the bottom of a chain of 100 directories, read no
+/// more names than over caches each smaller: they spell the paths of the
+/// rows they list, not one for each cache or project that ranks first
+/// when it is found (a path of 102 names for each of the 1,000).
+#[test]
+fn p5_sec_19_caches_spell_no_path_for_each_row_that_ranks_first_when_found() {
+    let (levels, _, files) = BROOM;
+    let vendored = Caches::vendored();
+    let read = |rising| {
+        let mut names = Vec::new();
+        for confirmed in [true, false] {
+            let tree = projects_broom(rising, confirmed);
+            let (arena, rollup) = scan(&tree);
+            let view = ArenaView::new(&arena, &rollup, PathBuf::from(CHAIN_ROOT));
+            let counted = NamesRead::new(&view);
+            let q = CachesQuery {
+                loose: !confirmed,
+                limit: Some(5),
+                ..query(&vendored, &nothing_above)
+            };
+            let largest = if rising { files - 1 } else { 0 };
+            let each = caches(&counted, &q);
+            names.push(counted.take());
+            assert_eq!(each.total_count, files as u64);
+            assert!(
+                each.entries[0]
+                    .path
+                    .ends_with(&format!("/p{largest:06}/node_modules")),
+                "{}",
+                each.entries[0].path
+            );
+            let grouped = projects(&counted, &q);
+            names.push(counted.take());
+            let first = &grouped.entries[0];
+            if confirmed {
+                assert_eq!(grouped.total_count, files as u64);
+                assert!(first.caches[0].ends_with(&format!("/p{largest:06}/node_modules")));
+            } else {
+                // One group, of the caches no marker confirms: its ten
+                // largest.
+                assert_eq!(grouped.total_count, 1);
+                assert_eq!(first.cache_count, files as u64);
+                assert_eq!(first.caches.len(), 10);
+                assert!(first.caches[0].ends_with(&format!("/p{largest:06}/node_modules")));
+            }
+        }
+        names
+    };
+    let (rising, falling) = (read(true), read(false));
+    eprintln!("names read, sizes rising {rising:?}, falling {falling:?}");
+    for (rising, falling) in rising.iter().zip(&falling) {
+        assert!(
+            *rising <= falling + levels + 3,
+            "{rising} names read against {falling}"
+        );
+    }
+    // And at most the names the pass reads, one for each entry of the scan
+    // (4,101 with the markers, 3,101 without), and for each of the ten
+    // rows listed at most (a project's ten largest caches) two paths of up
+    // to 102 names and three names to spare. A path spelled for each cache
+    // or project found is 102,000 more.
+    let entries = 1 + levels + 4 * files;
+    let bound = entries + 10 * 2 * (levels + 5);
+    for names in rising.iter().chain(&falling) {
+        assert!(*names <= bound, "{names} names read, more than {bound}");
+    }
+}
+
+/// [`projects_broom`] with every cache of one block: `files` projects,
+/// each the project of a `node_modules` of one size, beside a
+/// `package.json` when `confirmed`.
+fn tied_projects_broom(files: usize, confirmed: bool) -> MemProvider {
+    let (levels, name, _) = BROOM;
+    let mut tree = MemProvider::new(CHAIN_ROOT);
+    let chain = vec!["d".repeat(name); levels].join("/");
+    for i in 0..files {
+        if confirmed {
+            tree.file(format!("{chain}/p{i:06}/package.json"), 0);
+        }
+        tree.file(format!("{chain}/p{i:06}/node_modules/f"), 4096);
+    }
+    tree
+}
+
+/// P5-SEC-19: `caches` and `caches --by-project`, over 1,000 projects of
+/// one size at the bottom of a chain of 100 directories, each with a
+/// `node_modules` of one size, with their markers and without (`--loose`),
+/// in every sort, reversed or not, order the rows whose keys tie by one
+/// name of each, below the directory they share: `--limit 5` reads as
+/// many names and entries over the 1,000 as over 10 of them, but for the
+/// pass's and a few for each project more; and the whole list spells the
+/// chain's names once for the order and once for the rows, not once for
+/// each row (102 names for each of the 1,000), twice for a cache and its
+/// project.
+#[test]
+fn p5_sec_19_caches_order_tied_rows_by_a_name_each() {
+    let (levels, _, files) = BROOM;
+    let vendored = Caches::vendored();
+    // The names and entries read over `n` projects, for each query, and
+    // the rows listed.
+    let read = |n: usize, limit: Option<usize>| {
+        let mut reads = Vec::new();
+        for confirmed in [true, false] {
+            let tree = tied_projects_broom(n, confirmed);
+            let (arena, rollup) = scan(&tree);
+            let view = ArenaView::new(&arena, &rollup, PathBuf::from(CHAIN_ROOT));
+            let counted = NamesRead::new(&view);
+            for sort in [SortKey::Size, SortKey::Count, SortKey::Mtime, SortKey::Path] {
+                for reverse in [false, true] {
+                    let q = CachesQuery {
+                        loose: !confirmed,
+                        sort,
+                        reverse,
+                        limit,
+                        ..query(&vendored, &nothing_above)
+                    };
+                    let first = if sort == SortKey::Path && reverse {
+                        n - 1
+                    } else {
+                        0
+                    };
+                    let each = caches(&counted, &q);
+                    let each_reads = (counted.take(), counted.take_nodes());
+                    assert_eq!(each.total_count, n as u64);
+                    assert_eq!(each.entries.len(), limit.unwrap_or(n).min(n));
+                    let cache = format!("/p{first:06}/node_modules");
+                    assert!(
+                        each.entries[0].path.ends_with(&cache),
+                        "{}",
+                        each.entries[0].path
+                    );
+                    let grouped = projects(&counted, &q);
+                    let grouped_reads = (counted.take(), counted.take_nodes());
+                    if confirmed {
+                        assert_eq!(grouped.total_count, n as u64);
+                        let project = format!("/p{first:06}");
+                        let root = grouped.entries[0].project_root.as_deref().unwrap();
+                        assert!(root.ends_with(&project), "{root}");
+                    } else {
+                        // One group: its ten largest caches, path among equals.
+                        assert_eq!(grouped.total_count, 1);
+                        assert!(grouped.entries[0].caches[0].ends_with("/p000000/node_modules"));
+                    }
+                    reads.push((confirmed, sort, reverse, each_reads, grouped_reads));
+                }
+            }
+        }
+        reads
+    };
+    let (few, many) = (read(10, Some(5)), read(files, Some(5)));
+    for (few, many) in few.iter().zip(&many) {
+        eprintln!("--limit 5, 10 projects {few:?}, 1,000 projects {many:?}");
+        let (confirmed, sort, reverse, _, _) = few;
+        for ((names_few, nodes_few), (names, nodes)) in [(few.3, many.3), (few.4, many.4)] {
+            // The pass reads each entry's name once (four entries a
+            // project with its marker, three without) and its entry a few
+            // times; placing a row beside the others costs a name and a few
+            // entries more. A path for each is 102 names and 102 entries.
+            assert!(
+                names <= names_few + 6 * (files - 10),
+                "{confirmed} {sort:?} reverse={reverse}: {names} names over {files}, {names_few} over 10"
+            );
+            assert!(
+                nodes <= nodes_few + 12 * (files - 10),
+                "{confirmed} {sort:?} reverse={reverse}: {nodes} entries over {files}, {nodes_few} over 10"
+            );
+        }
+    }
+    for (confirmed, sort, reverse, each, grouped) in read(files, None) {
+        eprintln!(
+            "--all, 1,000 projects: {confirmed} {sort:?} reverse={reverse} {each:?} {grouped:?}"
+        );
+        // The pass's names (four entries a project, and the chain's), each
+        // row's own name, and the chain's names once for the order and once
+        // for the rows, with a few for each row to spare.
+        let bound = 1 + levels + 4 * files + 4 * (levels + 2) + 8 * files;
+        for (names, _) in [each, grouped] {
+            assert!(
+                names <= bound,
+                "{confirmed} {sort:?} reverse={reverse}: --all read {names} names, more than {bound}"
+            );
+        }
+    }
+}
+
+/// P5-SEC-19: the paths `caches` and `caches --by-project` hold, each
+/// row's, its project's and a project's caches', are built at their exact
+/// lengths, whatever the limit, and a project's caches hold only the part
+/// of their paths below the project's.
+#[test]
+fn p5_sec_19_caches_build_paths_at_their_exact_length() {
+    let tree = tied_projects_broom(20, true);
+    let (arena, rollup) = scan(&tree);
+    let view = ArenaView::new(&arena, &rollup, PathBuf::from(CHAIN_ROOT));
+    let vendored = Caches::vendored();
+    for limit in [None, Some(3)] {
+        let q = CachesQuery {
+            limit,
+            ..query(&vendored, &nothing_above)
+        };
+        for row in caches(&view, &q).entries {
+            assert_eq!(row.path_bytes.capacity(), row.path_bytes.len());
+            assert_eq!(row.project_bytes.capacity(), row.project_bytes.len());
+        }
+        for (path, listed) in super::project_rows(&view, &q).projects {
+            let path = path.unwrap();
+            assert_eq!(path.capacity(), path.len());
+            for (shared, rest) in listed.largest {
+                assert_eq!(shared, path.len());
+                assert_eq!(rest.capacity(), rest.len());
+            }
+        }
+    }
+}
+
+/// The levels of [`deep_tied_projects`]' chain: more than the index
+/// reader keeps of its entries, so that a climb of it reads the scan's
+/// rows afresh.
+const DEEP_TIED: u32 = 8_200;
+
+/// A saved scan, written under `dir`, of a chain of [`DEEP_TIED`]
+/// directories of one-byte names below [`CHAIN_ROOT`], and at its bottom
+/// `n` projects, `p000000`, …, each a `package.json` beside a
+/// `node_modules` holding a file of one byte: projects and caches of one
+/// size.
+fn deep_tied_projects(dir: &Path, n: u32) -> PathBuf {
+    let mut events = vec![chain_entry(b"t", 0, Some(0), 0)];
+    for level in 0..DEEP_TIED {
+        events.push(chain_entry(b"d", level, Some(level + 1), 0));
+    }
+    let mut next = DEEP_TIED + 1;
+    for i in 0..n {
+        let project = next;
+        let cache = next + 1;
+        next += 2;
+        events.push(chain_entry(
+            format!("p{i:06}").as_bytes(),
+            DEEP_TIED,
+            Some(project),
+            0,
+        ));
+        events.push(chain_entry(b"package.json", project, None, 0));
+        events.push(chain_entry(b"node_modules", project, Some(cache), 0));
+        events.push(chain_entry(b"x", cache, None, 1));
+    }
+    written(dir, events)
+}
+
+/// P5-SEC-19: `caches --by-project` and `caches`, of a saved scan of 50
+/// projects of one size at the bottom of a chain of 8,200 directories,
+/// deeper than the index reader keeps, `--limit 5` with and without their
+/// markers (`--loose`) and the whole list, read no more names and entries
+/// than of one such project, but for a few for each project more: a climb
+/// of the chain for each project or cache that ties is 8,200 names and
+/// 8,200 entries.
+#[test]
+fn p5_sec_19_caches_of_tied_projects_below_a_deep_chain_climb_it_once() {
+    let env = TestEnv::new();
+    let vendored = Caches::vendored();
+    let n = 50;
+    let work = |n: u32| {
+        let index =
+            Index::open(&deep_tied_projects(&env.tmp_dir().join(format!("n{n}")), n)).unwrap();
+        let counted = NamesRead::new(&index);
+        let mut reads = Vec::new();
+        for (loose, limit) in [(false, Some(5)), (true, Some(5)), (false, None)] {
+            let q = CachesQuery {
+                loose,
+                limit,
+                ..query(&vendored, &nothing_above)
+            };
+            let grouped = projects(&counted, &q);
+            reads.push(counted.take_reads());
+            assert_eq!(grouped.total_count, u64::from(n));
+            assert_eq!(
+                grouped.entries.len(),
+                limit.unwrap_or(usize::MAX).min(n as usize)
+            );
+            let root = grouped.entries[0].project_root.as_deref().unwrap();
+            assert!(root.ends_with("/d/p000000"), "{}", &root[root.len() - 20..]);
+            let each = caches(&counted, &q);
+            reads.push(counted.take_reads());
+            assert_eq!(each.total_count, u64::from(n));
+            assert!(each.entries[0].path.ends_with("/d/p000000/node_modules"));
+        }
+        reads
+    };
+    let (one, many) = (work(1), work(n));
+    eprintln!("names and entries read, 1 project {one:?}, {n} projects {many:?}");
+    for (one, many) in one.iter().zip(&many) {
+        // The pass reads each project's four entries, and the rows each a
+        // few; to place a project beside the others costs a name and a few
+        // entries more, where a path's climb is 16,402. Tied rows are
+        // ordered by one climb of the chain for all of them (the whole list
+        // spells their paths, and its rows spell them again), where one
+        // project has none to order.
+        let chain = 2 * (DEEP_TIED as usize + 1);
+        let bound = one + chain + 40 * (n as usize - 1);
+        assert!(
+            *many <= bound,
+            "{many} names and entries over {n} projects, more than {bound}"
+        );
+    }
+}
+
+/// P5-SEC-19: `caches` and `caches --by-project` of a scan whose root
+/// is `/` spell each path with one `/` between its names: the root's own
+/// `/` is not doubled.
+#[test]
+fn p5_sec_19_caches_of_a_scan_of_the_root_spell_one_slash() {
+    let mut tree = MemProvider::new("/");
+    tree.file("alpha/package.json", 0)
+        .file("alpha/node_modules/x", 4096)
+        .file("beta/gamma/Cargo.toml", 0)
+        .file("beta/gamma/target/y", 8192)
+        .file("node_modules/z", 4096)
+        .file("package.json", 0);
+    let (arena, rollup) = scan(&tree);
+    let view = ArenaView::new(&arena, &rollup, PathBuf::from("/"));
+    let vendored = Caches::vendored();
+    for limit in [None, Some(2)] {
+        let q = CachesQuery {
+            limit,
+            ..query(&vendored, &nothing_above)
+        };
+        let each: Vec<(String, Option<String>)> = caches(&view, &q)
+            .entries
+            .into_iter()
+            .map(|e| (e.path, e.project_root))
+            .collect();
+        let all = [
+            ("/beta/gamma/target", Some("/beta/gamma")),
+            ("/alpha/node_modules", Some("/alpha")),
+            ("/node_modules", Some("/")),
+        ];
+        let expected: Vec<(String, Option<String>)> = all
+            .iter()
+            .take(limit.unwrap_or(all.len()))
+            .map(|(p, r)| ((*p).to_owned(), r.map(str::to_owned)))
+            .collect();
+        assert_eq!(each, expected, "limit {limit:?}");
+        let grouped: Vec<(Option<String>, Vec<String>)> = projects(&view, &q)
+            .entries
+            .into_iter()
+            .map(|p| (p.project_root, p.caches))
+            .collect();
+        // Projects of equal sizes by path: `/` before `/alpha`.
+        let by_project = [
+            ("/beta/gamma", "/beta/gamma/target"),
+            ("/", "/node_modules"),
+            ("/alpha", "/alpha/node_modules"),
+        ];
+        let expected: Vec<(Option<String>, Vec<String>)> = by_project
+            .iter()
+            .take(limit.unwrap_or(by_project.len()))
+            .map(|(r, p)| (Some((*r).to_owned()), vec![(*p).to_owned()]))
+            .collect();
+        assert_eq!(grouped, expected, "limit {limit:?}");
+    }
+}
+
+/// The levels of [`zigzag_spine`]'s chain.
+const ZIGZAG: usize = 400;
+
+/// A chain of [`ZIGZAG`] directories of one-byte names below
+/// [`CHAIN_ROOT`], each a project: a `package.json` beside a
+/// `node_modules` holding a file, or with `caches` more than one, beside
+/// that many directories `s000`, `s001`, … each holding such a
+/// `node_modules`, all of one size. The size ranks the projects by depth
+/// in zigzag order, the deepest first, then the shallowest, then the
+/// second deepest, …; with `pairs`, the two projects ranked one after the
+/// other are of one size, so that every key ties and its rows lie far
+/// apart. The depths of the projects, in that order.
+fn zigzag_spine(pairs: bool, caches: usize) -> (MemProvider, Vec<usize>) {
+    let levels = ZIGZAG;
+    let mut tree = MemProvider::new(CHAIN_ROOT);
+    let depths: Vec<usize> = (0..levels)
+        .map(|rank| {
+            if rank % 2 == 0 {
+                levels - rank / 2
+            } else {
+                1 + rank / 2
+            }
+        })
+        .collect();
+    for (rank, &depth) in depths.iter().enumerate() {
+        let blocks = if pairs {
+            levels - rank / 2 * 2
+        } else {
+            levels - rank
+        };
+        let dir = vec!["d"; depth].join("/");
+        tree.file(format!("{dir}/package.json"), 0);
+        for cache in zigzag_caches(caches) {
+            tree.file(format!("{dir}/{cache}/x"), blocks as u64 * 4096);
+        }
+    }
+    (tree, depths)
+}
+
+/// The caches of each project of a [`zigzag_spine`] of `caches` caches a
+/// project, below its directory, in the order of their paths.
+fn zigzag_caches(caches: usize) -> Vec<String> {
+    if caches == 1 {
+        return vec!["node_modules".to_owned()];
+    }
+    (0..caches)
+        .map(|at| format!("s{at:03}/node_modules"))
+        .collect()
+}
+
+/// P5-SEC-19: `caches --by-project` and `caches`, over projects at every
+/// depth of a chain of 400 directories, ranked in zigzag order (the
+/// deepest, the shallowest, the second deepest, …), with every size apart,
+/// with each size shared by two projects far apart, and with eleven caches
+/// of one size in each project, of which `--by-project` lists ten (and
+/// these under `--loose` too), `--limit 100` and with no limit, spell the
+/// paths they list in the order of the scan, not of the ranking, and order
+/// a project's caches from its directory down: beyond what they read with
+/// nothing to list, they read at most a name and an entry for each
+/// directory on the paths listed (twice for `caches`, which orders the rows
+/// of a key by paths of its own, and builds its rows' afterwards) and a few
+/// for each cache ranked. Each path spelled from the one listed before it
+/// would climb about half the chain: 80,000 names and entries and more with
+/// no limit; and a project's caches ordered from the root would climb the
+/// chain to the project once for each project, 20,000 with 100 projects
+/// listed and 80,000 with no limit.
+#[test]
+fn p5_sec_19_caches_spell_the_paths_they_list_in_the_scans_order() {
+    let vendored = Caches::vendored();
+    for (pairs, each, loose) in [
+        (false, 1, false),
+        (true, 1, false),
+        (false, 11, false),
+        (false, 11, true),
+    ] {
+        let (tree, depths) = zigzag_spine(pairs, each);
+        let (arena, rollup) = scan(&tree);
+        let view = ArenaView::new(&arena, &rollup, PathBuf::from(CHAIN_ROOT));
+        let counted = NamesRead::new(&view);
+        let path_of = |depth: usize| format!("{CHAIN_ROOT}{}", "/d".repeat(depth));
+        let below = zigzag_caches(each);
+        // The caches a project lists, and the directories on their paths
+        // below the project's.
+        let shown = each.min(super::PROJECT_CACHES);
+        let steps = below.first().map_or(0, |c| c.split('/').count());
+        let shape = format!("pairs={pairs} caches={each} loose={loose}");
+        for limit in [Some(100), None] {
+            let q = |limit| CachesQuery {
+                loose,
+                limit,
+                ..query(&vendored, &nothing_above)
+            };
+            let listed = limit.unwrap_or(ZIGZAG);
+            let depths = &depths[..listed];
+            // The directories on the paths listed: the chain down to the
+            // deepest project listed, and below each listed project its
+            // caches'.
+            let deepest = depths.iter().max().copied().unwrap_or(0);
+            let dirs = deepest + listed * shown * steps;
+            projects(&counted, &q(Some(0)));
+            let nothing = counted.take_reads();
+            let grouped = projects(&counted, &q(limit));
+            let reads = counted.take_reads() - nothing;
+            eprintln!(
+                "{shape} limit={limit:?}: by project {reads} reads beyond {nothing}, {dirs} directories"
+            );
+            assert_eq!(grouped.total_count, ZIGZAG as u64);
+            let roots: Vec<String> = grouped
+                .entries
+                .iter()
+                .map(|e| e.project_root.clone().unwrap_or_default())
+                .collect();
+            // Within a size, the shorter path first.
+            let mut expected: Vec<String> = depths.iter().map(|&d| path_of(d)).collect();
+            if pairs {
+                for two in expected.chunks_mut(2) {
+                    two.sort();
+                }
+            }
+            assert_eq!(roots, expected, "{shape} limit={limit:?}");
+            for entry in &grouped.entries {
+                let root = entry.project_root.as_deref().unwrap_or_default();
+                let caches: Vec<String> = below
+                    .iter()
+                    .take(shown)
+                    .map(|cache| format!("{root}/{cache}"))
+                    .collect();
+                assert_eq!(entry.caches, caches, "{shape} limit={limit:?}");
+            }
+            // A cache ranked in a listed project costs a few reads: its
+            // entry and its parent's, to climb to the project, and a name
+            // or two to place it among the others.
+            let bound = 2 * dirs + 4 * listed + 6 * listed * (each - 1);
+            assert!(
+                reads <= bound,
+                "{shape} limit={limit:?}: by project {reads} reads, more than {bound}"
+            );
+            caches(&counted, &q(Some(0)));
+            let nothing = counted.take_reads();
+            let each_listed = caches(&counted, &q(limit));
+            let reads = counted.take_reads() - nothing;
+            eprintln!("{shape} limit={limit:?}: caches {reads} reads beyond {nothing}");
+            let paths: Vec<String> = each_listed.entries.iter().map(|e| e.path.clone()).collect();
+            // Within a size, by the caches' paths: a deeper `d` before
+            // the shallower `node_modules`, and a project's caches by
+            // their names.
+            let mut cached: Vec<String> = depths
+                .iter()
+                .flat_map(|&d| below.iter().map(move |c| format!("{}/{c}", path_of(d))))
+                .collect();
+            if pairs {
+                for two in cached.chunks_mut(2) {
+                    two.sort();
+                }
+            }
+            let rows = limit.unwrap_or(cached.len()).min(cached.len());
+            cached.truncate(rows);
+            assert_eq!(paths, cached, "{shape} limit={limit:?}");
+            // The directories on the rows' paths: the chain down to the
+            // deepest listed, and each row's own below its project.
+            let deepest = depths.iter().take(rows.div_ceil(each)).max().copied();
+            let dirs = deepest.unwrap_or(0) + rows * steps;
+            // And the entry of each cache it ranks, which `--limit 0`
+            // counts without reading.
+            let bound = 4 * dirs + 4 * rows + ZIGZAG * each;
+            assert!(
+                reads <= bound,
+                "{shape} limit={limit:?}: caches {reads} reads, more than {bound}"
+            );
+        }
+    }
+}
+
+/// P5-SEC-19: a `caches` row takes its path out of those the rows hold,
+/// and does not copy it, so that the rows built while they are written
+/// hold each path listed once; a row built again spells its path anew, and
+/// is the same.
+#[test]
+fn p5_sec_19_cache_rows_take_their_paths_out() {
+    let vendored = Caches::vendored();
+    let mut tree = MemProvider::new("/r");
+    tree.file("app/package.json", 0)
+        .file("app/node_modules/x", 2 * 4096)
+        .file("lib/package.json", 0)
+        .file("lib/node_modules/y", 4096);
+    let (arena, rollup) = scan(&tree);
+    let view = ArenaView::new(&arena, &rollup, tree.root_path().to_owned());
+    let rows = super::cache_rows(&view, &query(&vendored, &nothing_above));
+    assert_eq!(rows.len(), 2);
+    let built: Vec<_> = (0..rows.len()).map(|at| rows.row(&view, at)).collect();
+    let listed: Vec<(&str, Option<&str>)> = built
+        .iter()
+        .map(|e| (e.path.as_str(), e.project_root.as_deref()))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("/r/app/node_modules", Some("/r/app")),
+            ("/r/lib/node_modules", Some("/r/lib"))
+        ]
+    );
+    let held: Vec<usize> = rows.paths.borrow().iter().map(|(p, _)| p.len()).collect();
+    assert_eq!(held, [0, 0], "the rows' paths were copied, not taken");
+    let again: Vec<_> = (0..rows.len()).map(|at| rows.row(&view, at)).collect();
+    assert_eq!(again, built);
+}
+
+/// P5-SEC-19: `caches`, over caches of one size, each in a project of its
+/// own side by side at the bottom of a chain of 300 directories, `--limit
+/// 5` and `--limit 100`, orders the rows that tie without copying the
+/// directories above each: under `--sort path -r` over 2,000 caches, and
+/// by size over 200 whose paths are in the reverse order of their
+/// projects' names, which the walk follows, each row found ranks before
+/// those kept and takes the worst one's place, and the rows kept hold the
+/// directories above them, shared, so ordering them writes each directory
+/// once and a few ids for each row, where a copy of the chain for each row
+/// took 302 ids for each.
+#[test]
+fn p5_sec_19_cache_ties_hold_the_directories_above_them_without_a_copy_each() {
+    let vendored = Caches::vendored();
+    let (levels, rising, dotted) = SIDED;
+    for (rows, sort, reverse) in [
+        (rising, SortKey::Path, true),
+        (dotted, SortKey::Size, false),
+    ] {
+        let is_dotted = rows == dotted;
+        let tree = sided_tree(
+            levels,
+            rows,
+            is_dotted,
+            &[("package.json", 0), ("node_modules/x", 4096)],
+        );
+        let (arena, rollup) = scan(&tree);
+        let view = ArenaView::new(&arena, &rollup, PathBuf::from(CHAIN_ROOT));
+        let bound = sided_bound(rows);
+        let shape = format!("{rows} rows {sort:?} reverse={reverse}");
+        for limit in [5, 100] {
+            crate::query::ties::ids_written();
+            let page = caches(
+                &view,
+                &CachesQuery {
+                    sort,
+                    reverse,
+                    limit: Some(limit),
+                    ..query(&vendored, &nothing_above)
+                },
+            );
+            let wrote = crate::query::ties::ids_written();
+            eprintln!("{shape} --limit {limit}: caches wrote {wrote} ids");
+            assert_eq!(page.total_count, rows as u64, "{shape}");
+            assert_eq!(page.entries.len(), limit, "{shape}");
+            for (at, row) in [(0, rows - 1), (1, rows - 2)] {
+                let path = sided_path(levels, row, is_dotted, "node_modules");
+                assert_eq!(page.entries[at].path, path, "{shape}");
+            }
+            assert!(
+                wrote <= bound,
+                "{shape} --limit {limit}: wrote {wrote} ids, more than {bound}"
+            );
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    /// P5-SEC-19: two caches' paths held below their project's path, each
+    /// as a count of its first bytes and the rest, are ordered as the paths
+    /// spelled whole, whatever count each holds (all of them, none, some,
+    /// or more than it has, which holds none) and whatever the rests hold.
+    #[test]
+    fn p5_sec_19_caches_below_a_project_order_as_their_whole_paths(
+        above in proptest::collection::vec(prop_oneof![Just(b'/'), Just(b'.'), Just(b'a'), Just(b'b')], 0..12),
+        held in proptest::collection::vec((0usize..16, proptest::collection::vec(prop_oneof![Just(b'/'), Just(b'.'), Just(b'a'), Just(b'b')], 0..6)), 2),
+    ) {
+        let below = |&(shared, ref rest): &(usize, Vec<u8>)| {
+            let shared = match shared % 4 {
+                0 => 0,
+                1 | 2 => above.len(),
+                _ => shared,
+            };
+            (shared, rest.clone())
+        };
+        let (a, b) = (below(&held[0]), below(&held[1]));
+        let whole = |(shared, rest): &(usize, Vec<u8>)| {
+            let mut path = above.get(..*shared).unwrap_or_default().to_vec();
+            path.extend_from_slice(rest);
+            path
+        };
+        prop_assert_eq!(joined_cmp(&above, &a, &b), whole(&a).cmp(&whole(&b)));
+        prop_assert_eq!(joined_cmp(&above, &b, &a), whole(&b).cmp(&whole(&a)));
+    }
 }

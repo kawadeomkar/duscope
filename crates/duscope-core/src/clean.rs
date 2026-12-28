@@ -633,10 +633,9 @@ fn judged(
     let (from, walk) = match id {
         // Made since the scan: a directory with what is under it, not its
         // inode alone.
-        None if under_root && is_dir => (
-            Priced::Unscanned,
-            Some(measured(item, found, &HashSet::new(), stop)?),
-        ),
+        None if under_root && is_dir => {
+            (Priced::Unscanned, Some(measured(item, found, None, stop)?))
+        }
         None => (Priced::Unscanned, None),
         // A refused item moves nothing: the scan's figures stand.
         Some(_) if reason.is_some() => (Priced::Scan, None),
@@ -693,7 +692,7 @@ fn compared(
     let node = index.node(id);
     if node.is_dir() != is_dir {
         let walk = is_dir
-            .then(|| measured(item, found, &HashSet::new(), stop))
+            .then(|| measured(item, found, None, stop))
             .transpose()?;
         return Ok((Priced::Changed, walk));
     }
@@ -714,16 +713,13 @@ fn compared(
         return Ok((if same { Priced::Scan } else { Priced::Changed }, None));
     }
     if !index.entered(id) {
-        return Ok((
-            Priced::Unscanned,
-            Some(measured(item, found, &HashSet::new(), stop)?),
-        ));
+        return Ok((Priced::Unscanned, Some(measured(item, found, None, stop)?)));
     }
     // Its rows are read as one range: held to the layout first.
     index.held_subtree(id)?;
     let skipped = unentered(index, id, node.last_id)?;
-    let below: HashSet<Vec<u8>> = skipped.iter().map(|dir| dir.below.clone()).collect();
-    let walk = measured(item, found, &below, stop)?;
+    let ways = (!skipped.is_empty()).then(|| Ways::in_scan(index, id, &skipped));
+    let walk = measured(item, found, ways.as_ref(), stop)?;
     if walk.tally != rows(index, id, node.last_id, &skipped)? {
         return Ok((Priced::Changed, Some(walk)));
     }
@@ -889,8 +885,6 @@ struct Unentered {
     id: u32,
     /// The last id under it.
     last: u32,
-    /// Its path below the planned directory.
-    below: Vec<u8>,
 }
 
 /// The directories under `id` (to `last`) the scan listed without entering
@@ -912,24 +906,55 @@ fn unentered(index: &Index, id: u32, last: u32) -> Result<Vec<Unentered>, CoreEr
         .map_err(corrupt)?
         .collect::<Result<_, _>>()
         .map_err(corrupt)?;
-    let base = index.path(id);
     Ok(candidates
         .into_iter()
         .filter(|&(dir, _)| !index.entered(dir))
-        .filter_map(|(dir, last)| {
-            let path = index.path(dir);
-            let below = if base.is_empty() {
-                &path[..]
-            } else {
-                path.strip_prefix(base.as_slice())?.strip_prefix(b"/")?
-            };
-            Some(Unentered {
-                id: dir,
-                last,
-                below: below.to_vec(),
-            })
-        })
+        .map(|(id, last)| Unentered { id, last })
         .collect())
+}
+
+/// What the subdirectories of a directory of the scan lead to, by name:
+/// each that leads to a directory the scan did not enter, its id, or
+/// `None` when it is one.
+type Next = HashMap<Vec<u8>, Option<u32>>;
+
+/// The ways from a walk's root to the directories under it that the scan
+/// listed without entering, read from the scan as the walk goes: a
+/// directory of the walk reached by them is known by its id in the scan,
+/// and its subdirectories by their names.
+struct Ways<'a> {
+    /// The scan's id of the walk's root.
+    root: u32,
+    /// The subdirectories of the scan's directory `id` that lead on.
+    next: Box<dyn Fn(u32) -> Next + 'a>,
+}
+
+impl<'a> Ways<'a> {
+    /// The ways in `index` from directory `id` to `skipped`, the
+    /// directories under it the scan did not enter, in id order: a
+    /// subdirectory leads to one when its ids hold one's.
+    fn in_scan(index: &'a Index, id: u32, skipped: &'a [Unentered]) -> Ways<'a> {
+        let next = move |at: u32| {
+            let mut next = Next::new();
+            for (dir, last) in index.child_dirs(at) {
+                let first = skipped.partition_point(|u| u.id < dir);
+                let Some(inside) = skipped.get(first).filter(|u| u.id <= last) else {
+                    continue;
+                };
+                let step = (inside.id != dir).then_some(dir);
+                // Of two subdirectories of one name, which only a damaged
+                // scan holds, the one not entered.
+                next.entry(index.name(dir).into_owned())
+                    .and_modify(|was| *was = was.and(step))
+                    .or_insert(step);
+            }
+            next
+        };
+        Ways {
+            root: id,
+            next: Box::new(next),
+        }
+    }
 }
 
 /// Fails when an item is named twice, or lies inside another item: the
@@ -996,23 +1021,8 @@ struct Walked {
     kept_peak: usize,
 }
 
-/// The paths below a walk's root that lead to one of the `unentered`
-/// directories (paths below it too), the root's own (empty) included: only
-/// a directory at one of them can.
-fn leading(unentered: &HashSet<Vec<u8>>) -> HashSet<&[u8]> {
-    unentered
-        .iter()
-        .flat_map(|below| {
-            let ends = below.iter().enumerate().filter(|&(_, &b)| b == b'/');
-            std::iter::once(0)
-                .chain(ends.map(|(at, _)| at))
-                .map(move |end| &below[..end])
-        })
-        .collect()
-}
-
-/// The options of [`walked`]'s walk: one volume, clones not read, stopped by
-/// `stop`, reading `held`, the item held open.
+/// The options of [`walked_by`]'s walk: one volume, clones not read,
+/// stopped by `stop`, reading `held`, the item held open.
 fn walk_options(stop: &Arc<AtomicBool>, held: Option<&Arc<HeldRoot>>) -> WalkOptions {
     WalkOptions {
         one_file_system: true,
@@ -1024,16 +1034,16 @@ fn walk_options(stop: &Arc<AtomicBool>, held: Option<&Arc<HeldRoot>>) -> WalkOpt
 }
 
 /// Walks the directory `item` names, found as `found`, held open for it
-/// ([`hold`]), as [`walked`] does. One this process may not read fails as a
-/// walk that reads the directory and nothing in it.
+/// ([`hold`]), as [`walked_by`] does. One this process may not read fails as
+/// a walk that reads the directory and nothing in it.
 fn measured(
     item: &CleanItem,
     found: &Found,
-    unentered: &HashSet<Vec<u8>>,
+    ways: Option<&Ways<'_>>,
     stop: &Arc<AtomicBool>,
 ) -> Result<Walked, CoreError> {
     if let Some(held) = hold(item, found)? {
-        return Ok(walked(&item.path, unentered, stop, Some(&held)));
+        return Ok(walked_by(&item.path, ways, stop, Some(&held)));
     }
     let stat = &found.stat;
     let allocated = stat.blocks.saturating_mul(512);
@@ -1058,15 +1068,15 @@ fn measured(
 }
 
 /// Walks the directory `path` and what is under it on its volume. The
-/// tally leaves out what lies under each directory named in `unentered`
-/// (paths below `path`, as [`unentered`] gives them); the bytes on disk
-/// count everything. A walk stopped by `stop` has failed, as one that
-/// could not read part of the tree has. A walk of `held`, the directory held
-/// open for it, reads that directory, whatever `path` leads to by then
+/// tally leaves out what lies under each directory the scan did not enter,
+/// found by `ways` ([`unentered`]); the bytes on disk count everything. A
+/// walk stopped by `stop` has failed, as one that could not read part of
+/// the tree has. A walk of `held`, the directory held open for it, reads
+/// that directory, whatever `path` leads to by then
 /// ([`WalkOptions::held_root`]).
-fn walked(
+fn walked_by(
     path: &Path,
-    unentered: &HashSet<Vec<u8>>,
+    ways: Option<&Ways<'_>>,
     stop: &Arc<AtomicBool>,
     held: Option<&Arc<HeldRoot>>,
 ) -> Walked {
@@ -1077,11 +1087,11 @@ fn walked(
     let mut failed = false;
     let mut mount = false;
     let mut tally = Tally::new();
-    let leading = leading(unentered);
-    // The path below `path` of each directory that leads to an unentered
-    // one, and the directories under an unentered one, each kept while it
-    // is read: the walk delivers what a directory holds before it closes it.
-    let mut paths: HashMap<DirId, Vec<u8>> = HashMap::new();
+    // What the subdirectories of each directory that leads to an unentered
+    // one lead to, and the directories under an unentered one, each kept
+    // while it is read: the walk delivers what a directory holds before it
+    // closes it.
+    let mut leading: HashMap<DirId, Next> = HashMap::new();
     let mut left_out: HashSet<DirId> = HashSet::new();
     #[cfg(test)]
     let mut kept_peak = 0;
@@ -1090,7 +1100,7 @@ fn walked(
             ScanEvent::Entry(entry) => entry,
             ScanEvent::DirClosed { dir, errno } => {
                 failed |= errno.is_some();
-                paths.remove(&dir);
+                leading.remove(&dir);
                 left_out.remove(&dir);
                 return;
             }
@@ -1133,34 +1143,32 @@ fn walked(
         tally.max_mtime_ns = tally.max_mtime_ns.max(entry.mtime_ns);
         tally.max_ctime_ns = tally.max_ctime_ns.max(entry.ctime_ns);
         tally.add_ctime(entry.ctime_ns);
-        if let Some(dir) = entry.dir.filter(|_| !unentered.is_empty()) {
+        if let (Some(dir), Some(ways)) = (entry.dir, ways) {
             // The walk's root is its own parent; a directory whose parent
             // leads to no unentered one leads to none either.
-            let below = if dir == entry.parent {
-                Some(Vec::new())
+            let way = if dir == entry.parent {
+                Some(Some(ways.root))
             } else {
-                paths.get(&entry.parent).map(|up| {
-                    let mut below = up.clone();
-                    if !below.is_empty() {
-                        below.push(b'/');
-                    }
-                    below.extend_from_slice(entry.name.as_bytes());
-                    below
-                })
+                leading
+                    .get(&entry.parent)
+                    .and_then(|next| next.get(entry.name.as_bytes()).copied())
             };
-            match below {
-                Some(below) if unentered.contains(&below) => {
+            match way {
+                Some(None) => {
                     left_out.insert(dir);
                 }
-                Some(below) if leading.contains(below.as_slice()) => {
-                    paths.insert(dir, below);
+                Some(Some(id)) => {
+                    let next = (ways.next)(id);
+                    if !next.is_empty() {
+                        leading.insert(dir, next);
+                    }
                 }
-                _ => {}
+                None => {}
             }
         }
         #[cfg(test)]
         {
-            kept_peak = std::cmp::max(kept_peak, paths.len() + left_out.len());
+            kept_peak = std::cmp::max(kept_peak, leading.len() + left_out.len());
         }
     });
     Walked {
@@ -1745,6 +1753,9 @@ fn error_object(
         fixable_by,
     }
 }
+
+#[cfg(test)]
+use tests::walked;
 
 #[cfg(test)]
 mod tests;

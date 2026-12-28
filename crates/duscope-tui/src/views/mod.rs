@@ -25,7 +25,7 @@ use std::cmp::Reverse;
 use std::ops::Range;
 use std::rc::Rc;
 
-use duscope_core::query::{SortKey, children, sort_ids};
+use duscope_core::query::{SortKey, children, sort_siblings};
 use ratatui_core::layout::Rect;
 
 use crate::mark::{Freed, Marks};
@@ -199,8 +199,8 @@ impl Viewing<'_> {
     /// them in, so that whatever the sort a block of entries is read once:
     /// each one's size, and whether the mask keeps it, within one budget
     /// for the list. Then sorted: by size from what was read; in another
-    /// sort as `sort_ids` sorts them, which reads them again in the same
-    /// order.
+    /// sort as `sort_siblings` sorts them, by their names, which reads them
+    /// again in the same order.
     fn list(&self, ctx: &Context<'_>, dir: u32) -> Children {
         let (view, size) = (ctx.view, ctx.opts.size);
         let node = view.node(dir);
@@ -224,7 +224,7 @@ impl Viewing<'_> {
             read
         } else {
             let mut ids: Vec<u32> = read.iter().map(|&(id, _)| id).collect();
-            sort_ids(view, &mut ids, self.sort.key(), size, false);
+            sort_siblings(view, &mut ids, self.sort.key(), size, false);
             read.sort_unstable_by_key(|&(id, _)| id);
             ids.into_iter()
                 .map(|id| {

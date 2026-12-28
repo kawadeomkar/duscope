@@ -169,7 +169,7 @@ A fixed limit bounds what a client or a file can make duscope hold or do:
 | A file a scan's options name (`--exclude-from`, `--ignore-from`, `[caches] extra`), which `rescan` reads again from a saved scan | 1 MiB each, and only a regular file: a FIFO, a device or a directory is refused unopened |
 | A pattern in gitignore syntax: each line of an `--ignore-from` file, and each line of the ignore files `explain` reads (an `--exclude`, `--exclude-from` or `[excludes]` pattern is a glob, one ending in `/` included: the rows on a running tool call and on duscope's configuration in a tool call) | At most 8 `**` as git's matcher reads them ([docs/limits.md](docs/limits.md#fixed-limits-on-input) gives the count), a line of at most 4,096 bytes as written, and no class member `[` followed by `:` that opens no named class (`[[:]`, `[a[:digit]]`), the class read as the matcher reads it: each `**` may double the time one match takes, the rest of the pattern adds to it in proportion to its length, and such a `[:` makes the matcher read the rest of the pattern again from offsets that double each time. Past any of them a scan fails with `usage` before it reads the tree, and so does a `rescan` whose file now holds such a line, saving nothing; `explain`'s git lookup fails, which its answer reports as low confidence, and in a call says only that the file holds a pattern past these caps, the same for every line, cap and file. Within them, one match takes time in proportion to the path's length: over a path of 4,096 bytes, up to about 7 ms on arm64 macOS (an 18-core Mac) and 25 ms on Linux x86_64 (a 6-vCPU VM, whose times varied by up to 1.8 times with its host's load) for short lines of 8 `**`, and up to about 2 s and 8 s for the costliest lines of 4,096 bytes found, in a search of about a million shapes and a timing of each kind of class member with case folding and without, where a line of 800 KB, now refused, had taken 21 s and 58 s. A scan and `explain`'s lookup try their patterns one at a time, and a stopped call tries no more, so the next call waits for one match at most, of the path `explain` was given, of at most 4,096 bytes, so up to one match of the costliest accepted line, about 2 s on arm64 macOS and 8 s on Linux x86_64, where it had waited more than two minutes; a call's scan matches no pattern of this syntax. A line of 26 `**`, which had made the next call wait 35 s past that deadline on arm64 macOS and 110 s on Linux x86_64 when an `[excludes]` pattern ending in `/` was matched by these rules, is refused at once. An `[excludes]` pattern of 34 `**/` ending in `/`, as a glob, took under a millisecond to try against a path of 32 KiB, on arm64 macOS as on Linux x86_64 |
 | duscope's configuration in an MCP tool call, and the files its `[classes] extra` and `[caches] extra` name | 1 MiB each, and only a regular file, opened without waiting and checked through its descriptor: a FIFO, a device or a directory is refused. A default configuration that is not a regular file is no configuration, as a missing one is; a `--config` that is not one fails the call. In a tool call a classes table's directory rules hold at most 1,024 path components and a caches table at most 1,024 names, each table at most 64 KiB of glob text; the configuration's `[excludes]` hold at most 1,024 globs and 64 KiB; and a call's scan runs at most 32 workers, whatever the configuration asks. Past a cap the call fails with `usage` before anything compiles. Compiled (below the table), a classes table is a glob for each component and a set of the rules' last components: at most 1,024 × 184 KiB + 15 MiB, about 270 MiB with the globs' text and their compiling; a caches table, a glob for each name and the set of them, the same; `[excludes]`, one set that each worker matches with caches of its own: at most 8 MiB + 32 × 7 MiB, about 300 MiB in all. One call can compile a classes table and its own arguments' globs: `duscope_by_type`, about 300 MiB. Measured with globs of the costliest shapes and names to match, the whole server peaked below 80 MiB with a classes table at its caps, below 85 MiB with a caches table at its caps, below 125 MiB with `[excludes]` at its cap and 32 workers, and below 110 MiB for `duscope_by_type` with a classes table and its arguments at their caps. A 1 MiB table, or 1 MiB of `[excludes]`, fails before anything compiles. From a shell none of these caps applies |
-| An index file | The bounds under [Index files](#3-index-files): only a regular file, opened once, and duscope's wait for SQLite's open of it 10 s at most; each connection's schema checked before its first statement; refused where its blocks on disk hold fewer than an eighth of the pages it claims and its data fewer than half; statements of 4 KiB, a schema of 256 objects, pages of 4 KiB at least, strings of 4 KiB (1 MB in `scan_meta`, of 64 rows and 2 MiB at most, and in `scan_volumes`), and a name below the root of 1 KiB where a verb reads it. SQLite's heap is held to 256 MiB in the process: one read of a crafted file may take that much, and fails past it. The names a verb keeps take 32 MiB at most and those a read takes at once 4 MiB; a path it builds takes the depth times 1 KiB at most, names the file holds once each, where `export` counts the depth to which the rows' last ids nest, whatever their `depth` column says; `export` holds the row's text beside the path, a few times it: in CSV, for a path that is not UTF-8, about 8 times (the path as text, 3 bytes for each such byte, its base64, and the record), so the depth times 8 KiB, and about 4 and 5 times in QDirStat's format and NDJSON. Exporting a chain of 4,000 directories with 1 KiB names of the byte 0xff, each holding a file of a one-byte name, a saved scan of 5.9 MB whose deepest path is 4.1 MB, peaked at 44 MiB in CSV, 32 MiB in NDJSON and 27 MiB in QDirStat's format on arm64 macOS, and at 42 MiB in CSV on Linux x86_64 (release builds, the output to a byte counter; on Linux a build allocating with glibc, where the Linux archives and `.deb`s allocate with mimalloc). `scans --check` holds one path, and 1 MiB of paths and one path more waiting to be read; and a read that keeps every row, `rescan`'s of the scan it starts from included, counts no more bytes than the file holds, which lets what it keeps grow to several times the file. `explain --clones` is an exception: it holds the paths of all the files under the directory it explains at once, and their names, of up to 4 KiB, can share their bytes in the file. Until a later release, so are `top` and `stale` where rows tie, `diff`, `caches`, `tree`'s sort and `clean`'s plan: each holds a path for each row it considers, not only for each row it lists. Each read stops after 65,536 steps for each page the file is read as, 2^35 at most: its claim, up to 8 times the pages its blocks hold. Its time grows with that, times the seeks it makes, under the ceiling, not with the data the file holds |
+| An index file | The bounds under [Index files](#3-index-files): only a regular file, opened once, and duscope's wait for SQLite's open of it 10 s at most; each connection's schema checked before its first statement; refused where its blocks on disk hold fewer than an eighth of the pages it claims and its data fewer than half; statements of 4 KiB, a schema of 256 objects, pages of 4 KiB at least, strings of 4 KiB (1 MB in `scan_meta`, of 64 rows and 2 MiB at most, and in `scan_volumes`), and a name below the root of 1 KiB where a verb reads it. SQLite's heap is held to 256 MiB in the process: one read of a crafted file may take that much, and fails past it. The names a verb keeps take 32 MiB at most and those a read takes at once 4 MiB; a path it builds takes the depth times 1 KiB at most, names the file holds once each, where `export` counts the depth to which the rows' last ids nest, whatever their `depth` column says, and `top`, `stale`, `diff` and `caches` hold one for each row they list, `--limit` of them, not one for each row they find, `tree` and the viewer none to sort a directory's entries, and `clean`'s plan none for the directories the scan did not enter; `export` holds the row's text beside the path, a few times it: in CSV, for a path that is not UTF-8, about 8 times (the path as text, 3 bytes for each such byte, its base64, and the record), so the depth times 8 KiB, and about 4 and 5 times in QDirStat's format and NDJSON. Exporting a chain of 4,000 directories with 1 KiB names of the byte 0xff, each holding a file of a one-byte name, a saved scan of 5.9 MB whose deepest path is 4.1 MB, peaked at 44 MiB in CSV, 32 MiB in NDJSON and 27 MiB in QDirStat's format on arm64 macOS, and at 42 MiB in CSV on Linux x86_64 (release builds, the output to a byte counter; on Linux a build allocating with glibc, where the Linux archives and `.deb`s allocate with mimalloc). `scans --check` holds one path, and 1 MiB of paths and one path more waiting to be read; and a read that keeps every row, `rescan`'s of the scan it starts from included, counts no more bytes than the file holds, which lets what it keeps grow to several times the file. `explain --clones` is the exception: it holds the paths of all the files under the directory it explains at once, and their names, of up to 4 KiB, can share their bytes in the file. Each read stops after 65,536 steps for each page the file is read as, 2^35 at most: its claim, up to 8 times the pages its blocks hold. Its time grows with that, times the seeks it makes, under the ceiling, not with the data the file holds |
 | A compressed import, or one read from a pipe | 1 GiB once decompressed, and the tree the file holds in proportion to that: at most 8,388,608 entries, one for each 128 bytes of the cap (the root, every directory and file, and every entry the tool could not read count), and no directory more than 4,096 levels below the root, one for each 256 KiB of it. An import read from a pipe, or from anything else that is not a regular file (`import -` at the end of a pipe, a FIFO), is held to the same, gzipped or not: 1 GiB read, and that tree. Past any of them the input is refused with `usage` as it is read, and nothing is saved; the refusal hints at the export saved to a regular file not gzipped, which has no such limit (below the table), and leaves that choice to the person (`fixable_by` `user`), as such a file is held by its size alone. In every import, gzipped or not, a string of ncdu's or gdu's file is held to 4 KiB and one character as it is read, whatever its escapes, and one event of a `.gpscan` (a tag with its attributes, a comment, a text between tags) takes at most 2 MiB, an element's name at most 256 bytes, and an element passed over nests at most 4,096 deep. Within the limits the import holds less than 4.5 GiB: 40 to 300 bytes an entry by its shape with glibc's allocator, and with mimalloc, as the Linux archives allocate, up to about 350, or 420 where SQLite's sort runs in memory ([Index files](#3-index-files)), its name besides. The costliest trees measured, of 8,388,608 entries of about 120 bytes each in the file (directories each on a device of its own, and files each a hard link with its own extension and device), peaked at 2.9 GiB with glibc's allocator, at 3.33 GiB with mimalloc's giving back of freed memory turned off, as on a machine fast enough that none comes before the peak, and at 4.02 GiB with that and the sort in memory, 10% under the bound; 8,388,608 files 4,096 levels down, each with its own extension, at 1.9 GiB with glibc's. A gzipped file of 2 MB that decompresses to a chain of 71.6 million directories, which had made the import hold 3 GiB within 10 s and was stopped there (some 15 GiB at its end), is refused at once, holding 11 MiB; so is that chain decompressed into `import -` through a pipe, holding 12 MiB, which had held 3 GiB within 12 s and was stopped there; and so is a `.gpscan` holding a 1 GiB attribute, which had held 2 GiB. A gzipped `.gpscan` of 1 MB nesting 512 elements, each named by 2 MB, which had held 1 GiB in their names, is refused at the first, holding 12 MiB. A name of 1 GiB of `\u` escapes of lone surrogates, from a 1.6 MB gzip, had held 519 MiB in one string; it is refused holding 11 MiB, read to its end in 8 s. The time hard links take grows with their depth, and only the limits bound it: at them, 8.4 million hard links spread over 128 chains of directories 4,096 levels deep, each file linked from every chain, took up to 12.6 minutes (8.0 and 12.6 in two runs, by the host's load; 8.4 million links to one file 4,096 levels down, 5 minutes), and Ctrl-C waits for that count: sent 2 minutes in, it ended the import 6 minutes later, saving nothing. All measured on Linux x86_64 with release builds, each import under a memory limit (a `systemd-run --scope` with `MemoryMax`, or a watchdog), its peak the resident set; mimalloc's figures with the build described below the table, for a file not gzipped |
 
 **Globs in a tool call.** duscope compiles each glob it matches with the regex crate, which counts
@@ -721,20 +721,105 @@ virtual tables and crafted pages.
     hold several times the file, up to about twenty, before it is refused: linear in the file. A
     directory's subdirectories are read up to the first row that does not follow the one before.
     What a verb returns, its rows and their paths, still grows with what it lists, and a path
-    with its depth: each name in it is at most 1 KiB, held in the file once. `explain --clones`
-    is an exception: it holds the paths of all the files under the directory it explains at
-    once, and their names, of up to 4 KiB, can share their bytes in the file. Until a later
-    release, so are `top` and `stale` where rows tie, `diff`, `caches`, `tree`'s sort and
-    `clean`'s plan: each holds a path for each row it considers, not only for each row it
-    lists, so what it holds grows with those rows times their depth. An incremental
-    `rescan` (macOS) holds the directories of the scan it starts from that it reads again for an
-    entry changed lately, or where the scan entered another volume, and those on the way down to
-    them, by their ids: four bytes each, whatever their depth. It replays a volume's history at
-    64 of the directories where the scan entered it at most, and at 256 of all volumes
-    (`crates/duscope-core/src/rescan/incremental.rs`, `VOLUME_ENTRY_POINTS`, `ENTRY_POINTS`),
-    building each one's path, the depth times a name, for its replay alone; they are counted
-    before any path is built, and past them a volume below the root is read whole and the
-    root's falls back to a full rescan (`history_gone`).
+    with its depth: each name in it is at most 1 KiB, held in the file once. What it holds to
+    choose them does not, but for a few bytes, and no path, for each row that ties with the last
+    row kept: `top`, `stale`, `diff` and `caches` (`--by-project` too, with the ten largest
+    caches of each project it lists) rank the rows they find by their sort keys alone, keeping
+    the `--limit` rows ranked first so far, and those whose key ties with the last of them,
+    without their paths. Once every row is counted, they order the rows kept that share a key by
+    their places in the scan: two rows' paths are one down to the deepest directory both lie
+    below, and a name of each below it decides between them. The rows are taken in the order of
+    their places, each holding the ids of the directories above it, four bytes a level, in runs
+    it shares with the rows taken before it, so that ordering them reads each directory above
+    them once: for a row, those it does not share with the row taken before it. Beside those, a
+    row copies the ids of a run it parts from midway where the run holds more ids below the part
+    than above it, or holds 32 or fewer with the new ones: together the rows copy no more ids
+    than ordering reads and 32 for each row, and a row holds at most twice its depth of ids and
+    a run for each level at most (64 bytes beside its ids): ordering holds those of the
+    `--limit` rows ranked first so far and of the row taken last. `caches --by-project`
+    places a project's caches from the project's directory down. Two scans of different roots,
+    and a damaged scan's names (empty, holding a `/`, or one name twice in a directory), leave
+    two rows to their paths, spelled whole, as do two projects above the scanned root, whose
+    paths are parts of its own. They build no path for a row they rank and pass over, whatever
+    order the keys come in, but for a row left to its path that ties with one kept, spelled to
+    weigh it; a glob, regex or exclude still builds each row's path to match it, and a later
+    page (`--cursor`) those of the rows that tie with its cursor. `diff` and `caches` build the
+    paths of the rows they list in the order of the rows' places in the scan, each from the one
+    before it, so that a directory on them is read once whatever order the rows rank in. `top`
+    and `stale` spell so the paths of a key's rows listed whole, to sort them by those, then
+    build each row's path again as they write the row, in the order the rows rank, each from the
+    path before it: a row reads the directories its path does not share with that one. With no
+    limit (`--all`, `--format ndjson`) every row is listed and its path held. `tree` and the
+    viewer sort a directory's entries by their names, which order them as their paths do, and
+    build no path to sort them. `clean`'s plan, the viewer's clean and `duscope_delete` keep the
+    directories under an item that the scan did not enter by their ids, and find them by name as
+    their walk reaches them. Their bound: beyond the pass over the scan's entries that a verb
+    makes anyway (reading each entry, at the costs named below for an index without its indexes,
+    ranking it by its key, ordering the rows tied with the last kept, and building the paths
+    that a glob, regex, exclude or later page matches), the time of `top`, `stale`, `diff`,
+    `caches` and `tree` is linear in the rows they list times their depth, with a logarithm's
+    factor where they sort them by path, and their memory linear in `--limit` times the depth,
+    or in their answer with no limit. Beside that they hold no path: a few bytes for each row
+    tied with the last kept (16 in `top` and `stale`, 48 in `diff`) and for each cache `caches`
+    finds, and in `tree` 16 bytes for each entry it has yet to visit and the names of the
+    directory it sorts. `clean`'s plan takes the time of its walk of the item, of its reads of
+    the groups of links and clones among what it would remove (below), and of reading from the
+    scan the subdirectories of each directory on the way to one the scan did not enter, and
+    holds those directories' ids and, for each directory its walk has open, the names of its
+    subdirectories that lead to them; as before, it also builds, one at a time, the absolute
+    path of each directory under the item that the scan flags as a mount root or a firmlink, to
+    compare it with the mount points of the volumes the scan did not enter. Measured on Linux
+    x86_64 (8 vCPUs, kernel 6.8) on 2026-12-26, alone on the machine, with release builds of
+    duscope from before these verbs held only the paths they list and from after, three runs
+    each, the two alternating, peak resident set and wall time: over saved scans of chains of
+    200-byte names, `top --files --sort path --limit 5` at 2,000 levels, each holding an empty
+    file, a scan of 1.2 MB, peaked at 18.8 to 18.9 MiB where it had taken 399.1 to 399.2 MiB,
+    `diff --limit 5` of two such scans at 21.3 to 21.5 MiB where 398.9 to 399.3 MiB, and `caches
+    --min-size 0 --limit 5` at 1,414 levels, each holding a project and its cache, at 21.5 to
+    21.9 MiB where 595.4 to 595.5 MiB; a `summary` of the 2,000-level scan, which builds no
+    path, peaks at 11.1 MiB. A dry run of `clean` over a chain with an unreadable directory at
+    each of 1,000 levels took 0.03 s and 11.8 to 12.1 MiB where 6.39 to 6.44 s and 203.9 to
+    204.4 MiB, and at 2,000 levels 0.04 s and 13.6 to 14.2 MiB where 50.7 to 51.7 s and 781.4 to
+    781.6 MiB. Over 1,000 empty files at the bottom of a 1,000-level chain, `tree --depth 1002
+    --limit 5` peaked at 11.1 to 11.2 MiB where 205.0 to 205.5 MiB. Over chains of one-byte
+    names, `caches --by-project --min-size 0 --limit 5` over 10,000 projects whose caches are of
+    one size, side by side at the bottom of a 9,000-level chain, took 0.38 to 0.40 s and peaked
+    at 16.6 to 16.7 MiB where 0.57 to 0.58 s and 362.2 to 362.3 MiB, and `top --files --sort
+    path --limit 5` over 1,000 empty files there 0.03 s and 12.2 to 12.5 MiB where 8.12 to 8.28
+    s and 42.9 to 44.4 MiB. A ranking whose keys improve with each row found builds no path for
+    the rows it passes over: `top --files --sort mtime --limit 5` over 32,000 empty files at the
+    bottom of a 1,000-level chain, each newer than the one before, took 0.05 s where 0.05 s,
+    newest first and oldest first (`-r`). Some rows take longer than they did, within the bound
+    (ratios of the medians, after over before): ordering many rows of one key a few levels down,
+    up to a few microseconds a row, 1.25 to 1.31 for `caches --by-project` over 20,000 or 50,000
+    projects of one size 100 or five levels down, 1.20 for `caches` with no limit over the
+    50,000, 1.14 for `diff --limit 5` over 100,000 files of one size five levels down (0.32 to
+    0.33 s where 0.28 s) and 1.09 with no limit (0.48 to 0.49 s where 0.44 s), and 1.25 for
+    `diff` at its default limit over 2,000,000 changes of one size, a million empty files in
+    1,000 directories each renamed (3.79 to 3.81 s where 3.03 to 3.08 s, peaking at 112.7 to
+    113.2 MiB where 240.0 to 240.3 MiB); about 1 µs for each directory a tied row does not share
+    with the row before it, 1.18 to 1.33 for `diff --limit 5` and `top --files --sort path -r
+    --limit 100` over 1,000 tied files, each 100 levels down a branch of its own; the paths
+    `caches --by-project` lists, which it reads from the scan where its pass held them, 1.05 to
+    1.07 with no limit over a project at every level of a 9,000-level chain, and 1.67 to 3.00
+    over 1,000 projects each at the bottom of a 100-level branch of its own or 100 of 1,000
+    levels (0.10 to 0.17 s where 0.04 to 0.07 s); a project's caches of one size ordered from
+    the project down, 1.02 with no limit over 1,000 projects of twelve such caches below 9,000
+    levels, ten of each listed; and `caches --loose --by-project --limit 5` over 1,000 caches of
+    one size below 9,000 levels, 1.06 to 1.08 by either size and with no limit (medians of 21
+    runs each, 182.1 to 183.3 ms where 168.6 to 172.3 ms; every run between 176.1 and 192.1 ms
+    where between 164.4 and 179.8 ms). Over the branches of their own, `caches --by-project`
+    peaked up to 1.5 MiB above its peak before, every other command within 0.6 MiB of its peak
+    before or below it. `explain --clones` is the exception: it holds the paths of all the files
+    under the directory it explains at once, and their names, of up to 4 KiB, can share their
+    bytes in the file. An incremental `rescan` (macOS) holds the directories of the scan it
+    starts from that it reads again for an entry changed lately, or where the scan entered
+    another volume, and those on the way down to them, by their ids: four bytes each, whatever
+    their depth. It replays a volume's history at 64 of the directories where the scan entered
+    it at most, and at 256 of all volumes (`crates/duscope-core/src/rescan/incremental.rs`,
+    `VOLUME_ENTRY_POINTS`, `ENTRY_POINTS`), building each one's path, the depth times a name,
+    for its replay alone; they are counted before any path is built, and past them a volume
+    below the root is read whole and the root's falls back to a full rescan (`history_gone`).
   - **Steps:** every read of the file stops after 65,536 virtual-machine steps for each page the
     file holds, 1,048,576 at least and 2^35 (about 34 billion) at most, failing `index_corrupt`:
     many times what reading every row of an honest file takes, so no honest file meets it, while a

@@ -13,9 +13,11 @@ use std::collections::HashMap;
 
 use crate::envelope::{TopEntry, name_fields, path_fields};
 
+use super::ties::Shared;
 use super::{
     After, Cut, Filters, Node, Page, SizeKind, SortKey, TreeView, abs_path, flag_names, ids,
-    kind_name, next_after, page_of, pct, ranked_after, ranked_files, remain, timegrammar::iso8601,
+    joined, kind_name, next_after, page_of, pct, ranked_after, ranked_files, remain,
+    timegrammar::iso8601,
 };
 
 /// A child holding at least this share of its directory replaces it.
@@ -79,6 +81,8 @@ pub struct TopRows {
     root_total: u64,
     /// The size rows are shown by.
     size: SizeKind,
+    /// The rows' paths, each spelled from the last one's as it is built.
+    paths: Shared,
 }
 
 impl TopRows {
@@ -92,13 +96,15 @@ impl TopRows {
             vias: HashMap::new(),
             root_total: 0,
             size,
+            paths: Shared::default(),
         }
     }
 
     /// The row of `id`, one of [`TopRows::ids`].
     pub fn row(&self, view: &(impl TreeView + ?Sized), id: u32) -> TopEntry {
         let via = self.vias.get(&id).map(Vec::as_slice).unwrap_or_default();
-        entry(view, &view.node(id), via, self.root_total, self.size)
+        let path = joined(view.root_path(), &self.paths.spell(view, id));
+        entry(view, &view.node(id), path, via, self.root_total, self.size)
     }
 
     /// The rows in order, each built as it is read.
@@ -199,6 +205,7 @@ pub fn top_rows(view: &(impl TreeView + ?Sized), q: &TopQuery) -> TopRows {
         vias,
         root_total: root.size(q.size),
         size: q.size,
+        paths: Shared::default(),
     }
 }
 
@@ -235,11 +242,11 @@ fn cut_through<V: TreeView + ?Sized>(
 fn entry(
     view: &(impl TreeView + ?Sized),
     node: &Node,
+    path_bytes: Vec<u8>,
     via: &[u32],
     root_total: u64,
     size: SizeKind,
 ) -> TopEntry {
-    let path_bytes = abs_path(view, node.id);
     let (path, path_raw) = path_fields(&path_bytes);
     let (name, name_raw) = name_fields(&view.name(node.id));
     TopEntry {
