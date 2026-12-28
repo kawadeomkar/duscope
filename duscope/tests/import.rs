@@ -6,7 +6,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::os::unix::net::UnixStream;
@@ -1345,4 +1345,51 @@ fn p5_core_32a_clean_takes_no_imported_file_for_the_one_listed() {
     let error = &result["structuredContent"]["error"];
     assert_eq!(error["code"], "path_changed", "{response}");
     assert!(file.exists());
+}
+
+/// The gpscan export of an import whose file held no times writes no date,
+/// as that file did, where it wrote 1970: an import of the export holds no
+/// times either, and refuses an age question. That of an import with times
+/// writes them.
+#[test]
+fn p5_core_32a_a_gpscan_export_dates_nothing_its_import_did_not_hold() {
+    let env = TestEnv::new();
+    for (name, text, dated) in [
+        ("default.json", NCDU_DEFAULT, false),
+        ("extended.json", NCDU_EXTENDED, true),
+    ] {
+        let id = imported(&env, name, text);
+        let file = env.tmp_dir().join(format!("{name}.gpscan"));
+        let to = file.to_str().unwrap();
+        ok(&run(
+            &env,
+            &["export", "--scan", &id, "--format", "gpscan", "-o", to],
+        ));
+        let mut xml = String::new();
+        flate2::read::GzDecoder::new(fs::File::open(&file).unwrap())
+            .read_to_string(&mut xml)
+            .unwrap();
+        for attribute in [" created=\"", " modified=\""] {
+            assert_eq!(xml.contains(attribute), dated, "{xml}");
+        }
+        let again = json(&run(&env, &["import", to, "--json"]));
+        let again = again["scan"]["id"].as_str().unwrap();
+        let stale = run(
+            &env,
+            &["stale", "--scan", again, "--min-size", "0", "--json"],
+        );
+        if dated {
+            assert!(
+                xml.contains(r#"<File name="old-2019.iso" size="1503232" created="2019-03-01T12:00:00Z" modified="2019-03-01T12:00:00Z"/>"#),
+                "{xml}"
+            );
+            assert_eq!(json(&stale)["entries"][0]["mtime"], "2019-03-01T12:00:00Z");
+        } else {
+            not_collected(
+                &stale,
+                &format!("stale needs modification times, and saved scan {again} holds none"),
+                "ncdu -e -o FILE",
+            );
+        }
+    }
 }
