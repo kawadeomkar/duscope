@@ -4,7 +4,8 @@
 //!
 //! A saved scan is used only when it was taken with the options the verb
 //! would scan with (excludes, `-x`, clones, links, and `--attrs full` when
-//! asked): one taken otherwise holds another tree. `--scan` names a scan
+//! asked), and the files of patterns it read are unchanged: one taken
+//! otherwise holds another tree. `--scan` names a scan
 //! outright, `--no-scan` fails where no saved scan answers, and `--no-save`
 //! keeps a scan the verb runs from being saved.
 
@@ -21,6 +22,7 @@ use duscope_core::query::{
     self, Resolved, ScanQuery, ScanSelector, SizeKind, Subtree, TreeView, clock, index_files,
     resolve_scan, short_id, timegrammar,
 };
+use duscope_core::rescan;
 use duscope_core::resolve::resolve_path;
 use duscope_core::{CoreError, TimedOut};
 use duscope_mcp::roots::Visibility;
@@ -91,6 +93,9 @@ pub fn source(
         )
     })?;
     let path = walk.path.as_ref().map(|p| real_path(&cwd, p));
+    // The command's files of patterns, read once whether each saved scan's
+    // check or the scan run reads them first.
+    let files = scan::PatternFiles::default();
     // An index file needs no index directory, though without one it is
     // outside it, so --trust must name it; a prefix needs one, and latest
     // without one has nothing to find.
@@ -116,8 +121,8 @@ pub fn source(
             now,
             trust: &index_args.trust,
         };
-        let resolved =
-            resolve_saved(&selector, &q, |index| usable(walk, index)).map_err(core_failure)?;
+        let resolved = resolve_saved(&selector, &q, |index| usable(walk, index, &files))
+            .map_err(core_failure)?;
         if let Some(r) = resolved {
             let stale = r.stale.then(|| stale_index(&r.index, max_age));
             let unreadable = r
@@ -132,14 +137,20 @@ pub fn source(
         }
     }
     if index_args.no_scan {
-        // `latest` takes only a scan with this command's scan options; one
+        // `latest` takes only a scan with this command's scan options, and
+        // the files of patterns they name unchanged since it read them; one
         // `--scan` names is read whatever they were.
         let shown = path.as_deref().unwrap_or(&cwd).display().to_string();
+        let files = if scan::scan_options(walk, &[]).files().next().is_some() {
+            " and unchanged files of patterns"
+        } else {
+            ""
+        };
         let (message, hint) = match selector {
             ScanSelector::Latest => (
                 format!(
                     "no saved scan holds {shown} that was taken with this command's scan \
-                     options, and --no-scan forbids scanning it{}",
+                     options{files}, and --no-scan forbids scanning it{}",
                     older_skipped(index_dir)
                 ),
                 format!(
@@ -157,7 +168,7 @@ pub fn source(
         };
         return Err(Failure::new(Exit::NotFound, "scan_not_found", message).hint(hint));
     }
-    let scanned = scan::scan(walk, &[])?;
+    let scanned = scan::scan_reading(walk, &[], &files)?;
     let save = match (dir, index_args.no_save) {
         (Some(dir), false) => Some((scan::scan_id(&scanned)?, dir)),
         _ => None,
@@ -328,15 +339,35 @@ pub(super) fn older_skipped(index_dir: Option<&Path>) -> String {
     }
 }
 
-/// The newest saved scan of exactly `walk`'s path, taken with its options
-/// and `excludes`, that finished within `age`: what `scan --reuse` prints in
-/// place of scanning. `None` when there is none, or no index directory to
-/// look in.
+/// [`reusable_reading`], for a command that reads its files of patterns
+/// nowhere else: kept for tests.
+#[cfg(test)]
 pub fn reusable(
     walk: &WalkArgs,
     excludes: &[String],
     age: &str,
     index_dir: Option<&Path>,
+) -> Result<Option<Source>, Failure> {
+    reusable_reading(
+        walk,
+        excludes,
+        age,
+        index_dir,
+        &scan::PatternFiles::default(),
+    )
+}
+
+/// The newest saved scan of exactly `walk`'s path, taken with its options
+/// and `excludes`, that finished within `age`: what `scan --reuse` prints in
+/// place of scanning. `None` when there is none, or no index directory to
+/// look in. The files of patterns are read into `files`, the command's,
+/// which the scan run in its place takes them from.
+pub fn reusable_reading(
+    walk: &WalkArgs,
+    excludes: &[String],
+    age: &str,
+    index_dir: Option<&Path>,
+    files: &scan::PatternFiles,
 ) -> Result<Option<Source>, Failure> {
     let age_ns = timegrammar::parse_age(age)
         .map_err(|e| Failure::new(Exit::Usage, "usage", format!("--reuse {e}")))?;
@@ -366,7 +397,7 @@ pub fn reusable(
     let fresh = |index: &Index| {
         index.root_path() == path
             && now.saturating_sub(index.meta().finished_at) <= age_ns
-            && usable_with(walk, excludes, index)
+            && usable_with(walk, excludes, index, files)
     };
     let resolved = resolve_saved(&ScanSelector::Latest, &q, fresh).map_err(core_failure)?;
     Ok(resolved.map(|r| {
@@ -384,13 +415,20 @@ pub fn reusable(
 
 /// Whether `index` holds the tree a scan with `walk`'s options would: the
 /// same excludes, filesystems, clone and link handling, and the attributes
-/// the verb may ask for; a scan, never an import.
-fn usable(walk: &WalkArgs, index: &Index) -> bool {
-    usable_with(walk, &[], index)
+/// the verb may ask for, and the same files of patterns, unchanged since it
+/// read them, their bytes as `files` (the command's) holds them; a scan,
+/// never an import.
+fn usable(walk: &WalkArgs, index: &Index, files: &scan::PatternFiles) -> bool {
+    usable_with(walk, &[], index, files)
 }
 
 /// [`usable`], for a scan that leaves out `excludes` besides.
-fn usable_with(walk: &WalkArgs, excludes: &[String], index: &Index) -> bool {
+pub(super) fn usable_with(
+    walk: &WalkArgs,
+    excludes: &[String],
+    index: &Index,
+    files: &scan::PatternFiles,
+) -> bool {
     if !scanned(index) {
         return false;
     }
@@ -400,14 +438,38 @@ fn usable_with(walk: &WalkArgs, excludes: &[String], index: &Index) -> bool {
             map.remove("threads");
             map.remove("size_kind");
             // What a rescan checks the scan against, not how it read.
-            for key in ["full_read_started_at", "path_ctimes", "option_files"] {
+            for key in [
+                "full_read_started_at",
+                "path_ctimes",
+                "option_files",
+                "option_file_sha256",
+            ] {
                 map.remove(key);
             }
         }
         value
     };
     let attrs = walk.attrs == AttrsArg::Basic || index.attrs() == Attrs::Full;
-    attrs && content(&scan::saved_options(walk, excludes)) == content(&index.meta().options)
+    // The files the options name hold the patterns the scan left out only
+    // while each is the file it read, unchanged, as a rescan checks them: one
+    // edited, replaced or gone since holds others, which a scan run now reads.
+    // Its stamp first, then its bytes, as the scan took them: a file written
+    // again within its stamp's tick keeps the stamp. A scan that holds no
+    // digest of a file (an earlier build's), or names a descriptor
+    // (`/dev/stdin`), whose bytes no later run can be held to, is told
+    // before any is read. The bytes come from the command's table, which the
+    // scan run in the saved scan's place takes them from too.
+    let files_unchanged = || {
+        rescan::options(index).is_ok_and(|(options, _)| {
+            let baseline = rescan::baseline(index);
+            rescan::changed_file(&options, &baseline).is_none()
+                && rescan::unhashed_file(&options, &baseline).is_none()
+                && scan::option_file_sha256(&options, files) == baseline.option_file_sha256
+        })
+    };
+    attrs
+        && content(&scan::saved_options(walk, excludes)) == content(&index.meta().options)
+        && files_unchanged()
 }
 
 /// A JSON value as its text spells it. `serde_json`'s own `Value`, with the

@@ -195,8 +195,24 @@ checks:
   its options name (`--exclude-from`, `--ignore-from`, the configuration's
   cache rules) is not the one the scan read: another device, inode or
   status-change time, which a file moved or copied into its place with an older
-  modification time also changes. A saved scan that recorded none of them for
-  such a file is not rescanned from the history.
+  modification time also changes; or other bytes than the scan built its
+  patterns from, which a file holds under the same stamp when written again
+  within the tick of its status-change time (a few milliseconds on Linux
+  before 6.13, a second on HFS+), and on FAT and exFAT, whose status-change
+  time is the modification time, whenever an edit puts its times back
+  (`touch -r`): there the bytes alone tell the edit. A saved scan that
+  recorded no stamp or no digest for such a file is not rescanned from the
+  history, nor is one whose options name a descriptor of the process
+  (`/dev/stdin`, `/dev/fd/N`, `/proc/self/fd/N`, or a link to one, as
+  `--exclude-from /dev/stdin < FILE` names it), whose bytes are another
+  run's in each run, nor one whose options name
+  two files whose paths differ only in bytes that are not UTF-8, which it
+  records under one text. On either platform, the list verbs and `scan
+  --reuse` hold a saved scan to the same check of its files: one whose file
+  changed, or that names a descriptor, answers neither, and they scan the
+  tree afresh. One command reads each file once, however many flags name
+  it and whichever of its checks and scans reads it first, so a descriptor's
+  bytes, which macOS gives only once, reach the scan.
 - `post_check_failed`: the root, or a volume's mount point below it, is no
   longer the directory the scan read; or, before saving, it reads again 1% of
   the directories it took from the saved scan (at least 1,000, or all of them

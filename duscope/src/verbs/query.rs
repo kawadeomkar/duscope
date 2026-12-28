@@ -80,6 +80,9 @@ pub fn scan(args: &ScanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
     } else {
         None
     };
+    // The files of patterns, read once whether a saved scan's check or the
+    // scan reads them first.
+    let files = scan::PatternFiles::default();
     if let Some(age) = &args.reuse {
         if style.is_some() {
             return Err(Failure::new(
@@ -89,11 +92,13 @@ pub fn scan(args: &ScanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
             )
             .hint("Run duscope scan --reuse with --treemap never, --plain or --json, or draw the saved scan with duscope view"));
         }
-        if let Some(saved) = source::reusable(&args.walk, &args.exclude, age, index_dir)? {
+        if let Some(saved) =
+            source::reusable_reading(&args.walk, &args.exclude, age, index_dir, &files)?
+        {
             return reused(saved, args, output);
         }
     }
-    let scanned = scan::scan(&args.walk, &args.exclude)?;
+    let scanned = scan::scan_reading(&args.walk, &args.exclude, &files)?;
     // The id is chosen before anything is written, so the output can carry
     // it; the index is written only after the output is out.
     let id = args.save.then(|| scan::scan_id(&scanned)).transpose()?;

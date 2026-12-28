@@ -72,7 +72,7 @@ use duscope_walk::{
 };
 use rusqlite::{Connection, Row, Statement};
 
-use super::{Baseline, FileStamp, ScanOptions};
+use super::{Baseline, ScanOptions};
 use crate::CoreError;
 use crate::ancestry::Ancestry;
 use crate::index::Index;
@@ -699,17 +699,11 @@ fn options_unchanged(
              cover",
         ));
     }
-    for file in options.files() {
-        let same = baseline
-            .option_files
-            .get(file)
-            .is_some_and(|saved| FileStamp::of(Path::new(file)).as_ref() == Some(saved));
-        if !same {
-            return Err(Stop::fallback(
-                Fallback::OptionsChanged,
-                format!("{file}, which the scan's options name, changed since the scan"),
-            ));
-        }
+    if let Some(file) = super::changed_file(options, baseline) {
+        return Err(Stop::fallback(
+            Fallback::OptionsChanged,
+            format!("{file}, which the scan's options name, changed since the scan"),
+        ));
     }
     Ok(())
 }

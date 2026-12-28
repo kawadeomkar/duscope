@@ -661,7 +661,8 @@ pub struct ScanArgs {
 
     /// Print a saved scan of PATH younger than AGE instead of scanning (h, d, w, y)
     ///
-    /// One taken with the same options; nothing new is saved. Not with the treemap
+    /// One taken with the same options, its files of patterns unchanged; nothing new is
+    /// saved. Not with the treemap
     #[arg(
         long,
         value_name = "AGE",
