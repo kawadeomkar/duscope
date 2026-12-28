@@ -51,10 +51,12 @@
 //! client cannot point a tool at a file outside the index directory. A saved
 //! scan whose root lies under a root is visible as it is; one whose root lies
 //! above a root is read at that root, as `--under` reads a subtree; any other
-//! is invisible, as if it did not exist. So is one whose root holds a `..`,
-//! as an import's may (its root is the one its file gives): by its name
-//! `<root>/../elsewhere` lies under the root while it says `elsewhere`, and
-//! a path a client sends is refused for a `..` alike ([`Roots::visibility`]).
+//! is invisible, as if it did not exist. A root is judged by its name: a
+//! scan's own is canonical, and an import's is saved without `.` or `..`,
+//! resolved by name, and judged by that name. One that held a `..` all the
+//! same would be invisible, since by its name `<root>/../elsewhere` lies
+//! under the root while it says `elsewhere`, as a path a client sends is
+//! refused for a `..` ([`Roots::visibility`]).
 //! So is a scan that followed symbolic links (`--follow-symlinks`), wherever
 //! its root lies: below a link within its root it holds the tree the link
 //! led to, which the roots may not hold ([`Roots::scan_visibility`]). With
@@ -185,7 +187,9 @@ pub enum Visibility {
     /// The scan's root lies above these roots: read at one of them.
     Above(Vec<PathBuf>),
     /// The scan's root shares nothing with the roots, is not absolute or
-    /// holds a `..`, or the scan followed symbolic links: invisible.
+    /// holds a `..` (which no saved root does: an import's is saved
+    /// without `.` or `..`), or the scan followed symbolic links:
+    /// invisible.
     Hidden,
 }
 
@@ -624,7 +628,8 @@ impl Roots {
     /// `<root>/../elsewhere` lies under the root while it says `elsewhere`.
     /// A path a client sends is refused for a `..` alike
     /// ([`Roots::bound_path`]). A scan's own root is canonical; an import's
-    /// is the one its file gives, which may hold one.
+    /// is saved without `.` or `..`, resolved by name, and judged by that
+    /// name: the rule holds against a file that holds one all the same.
     pub fn visibility(&self, scan_root: &Path) -> Visibility {
         if !scan_root.is_absolute()
             || scan_root

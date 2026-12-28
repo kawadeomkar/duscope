@@ -66,9 +66,9 @@ directories the client may reach, and it can be given several:
   `duscope import` is read as its root says, whatever the tool that made it
   measured: an import records no `--follow-symlinks`, so an export of a scan
   that followed links, imported again, is read as any scan of its root, the
-  trees its links led to included. No tool imports. An import whose root
-  holds `..`, as its file may give it, is invisible: by its name
-  `<root>/../elsewhere` lies under the root while it says `elsewhere`. A
+  trees its links led to included. No tool imports. An import's root is
+  saved without `.` or `..`, resolved by name (`<root>/a/../b` is saved as
+  `<root>/b`), and judged by that name. A
   `cursor` pages only a saved scan the roots show, by its whole id, as the
   server wrote it: any other cursor, whatever it names, a prefix of an id
   among them, is refused with `invalid_cursor`, the same refusal for each.

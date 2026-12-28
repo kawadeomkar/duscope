@@ -485,9 +485,8 @@ newest 8 ([The MCP server](#the-mcp-server), Writes).
     made it measured. An import records no `--follow-symlinks`: an export of a scan that followed
     links, imported again, or another tool's export of a tree it read through links, is listed
     and read as any scan of its root, the trees the links led to included. No tool imports; only
-    the user's own `import` makes one. An import whose root holds `..`, as its file may give it,
-    is invisible, whatever the roots: by its name `<root>/../elsewhere` lies under the root while
-    it says `elsewhere`, and a path a client sends is refused for a `..` alike.
+    the user's own `import` makes one. An import's root is saved without `.` or `..`, resolved by
+    name (`<root>/a/../b` is saved as `<root>/b`), and judged by that name.
   - A saved scan whose root lies above a root is read at that root, as `--under` reads a
     subtree. Its rows stop at the root; the result's `scan` block still names the scan's own
     root and its totals.

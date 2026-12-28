@@ -3711,3 +3711,45 @@ fn p5_mcp_05_a_scan_max_age_hands_back_survives_the_next_save() {
         "the oldest handed out goes: {kept:?}"
     );
 }
+
+/// A miss through a tool counts no saved scan of an older index version:
+/// such a scan says nothing of its root, so the roots cannot place it, and
+/// the count would tell a client of scans outside them. From a shell the
+/// miss says how many the index directory holds.
+#[test]
+fn p5_mcp_05_a_tool_s_miss_counts_no_saved_scan_the_roots_cannot_place() {
+    let env = TestEnv::new();
+    let base = small_tree(&env);
+    let root = base.join("root");
+    let scans = env.index_dir().join("scans");
+    std::fs::create_dir_all(&scans).unwrap();
+    let older = scans.join("f17ed0000200.db");
+    let fixtures =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/duscope-core/tests/fixtures/index");
+    std::fs::copy(fixtures.join("v2.0.db"), &older).unwrap();
+    std::fs::set_permissions(&older, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let shell: Value =
+        serde_json::from_str(&cli_json(&env, &args(&[&"summary", &root, &"--no-scan"]))).unwrap();
+    let message = shell["error"]["message"].as_str().unwrap();
+    assert!(
+        message.ends_with(
+            " (the index directory holds 1 saved scan of an older index version, which this \
+             duscope cannot read)"
+        ),
+        "{message}"
+    );
+    let served = serve(
+        &env,
+        &roots(&[&root]),
+        &[
+            call(1, "duscope_summary", &json!({"path": root})),
+            call(2, "duscope_top", &json!({"path": root})),
+        ],
+    );
+    for id in 1..=2 {
+        let error = &served.result(id)["structuredContent"]["error"];
+        assert_eq!(error["code"], "scan_not_found", "{error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(!message.contains("older index version"), "{message}");
+    }
+}

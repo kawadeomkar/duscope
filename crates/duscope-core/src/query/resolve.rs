@@ -339,10 +339,10 @@ fn latest(
     let mut found: Option<(Index, u32)> = None;
     for (_, file) in index_files(q.index_dir)? {
         // A file that cannot be read is no candidate. One of another index
-        // version, which `scans` counts, or gone since the listing, is
-        // passed over without a word; one damaged or refused by the system
-        // may be the newest scan of the path, so stderr says it is passed
-        // over.
+        // version (`scans` counts those of an older major, and warns of each
+        // other one), or gone since the listing, is passed over without a
+        // word here; one damaged or refused by the system may be the newest
+        // scan of the path, so stderr says it is passed over.
         let index = match Index::open(&file) {
             Ok(index) => index,
             Err(CoreError::IndexVersion { .. }) => continue,

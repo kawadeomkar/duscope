@@ -35,9 +35,12 @@ A saved scan of a directory under a root is seen as it is, one of a
 directory above a root is read at that root, and any other is not seen;
 nor is a scan taken with
 .BR \-\-follow\-symlinks ,
-which may hold trees a link within its root led to, or an import whose
-root holds
-.BR \&.. .
+which may hold trees a link within its root led to.
+An import's root is saved without
+.B \&.
+or
+.BR \&.. ,
+resolved by name, and judged by that name.
 .B duscope_query
 reads no
 .B scan_meta
