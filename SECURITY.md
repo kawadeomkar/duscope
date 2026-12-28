@@ -965,8 +965,10 @@ virtual tables and crafted pages.
       SQLite reads as the end of the rows fails the read at the first id it did not reach,
       where the verb answered from the rows before it. The rows of `shared_members` and
       `hardlinks` are not one for each id: `export` holds each file of more than one link, or
-      of a count the scan did not know, to its group there, and `clean` counts each item's rows
-      again in its whole read of `shared_members` and fails where the two counts differ.
+      of a count the scan did not know, to its group there (not a file in a directory on an
+      overlay, whose links the scan leaves out of the groups on purpose), and `clean` counts
+      each item's rows again in its whole read of `shared_members` and fails where the two
+      counts differ.
       `by-type` of the root reads `type_stats` whole in one pass that keeps no row it has
       added, each key held above the one before, so pages that lead back to a row it gave
       fail at that row.

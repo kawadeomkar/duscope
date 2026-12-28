@@ -21,7 +21,7 @@ pub mod import;
 pub mod ncdu;
 pub mod qdirstat;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::ffi::OsStringExt;
 
 use crate::CoreError;
@@ -151,6 +151,7 @@ pub fn walk(
         base_depth: index.node(base).depth,
         inodes: inodes(index, base, last).map_err(corrupt)?,
         unentered: unentered(index),
+        overlays: Overlays::of(index),
     };
     let db = index.db();
     let mut dirs = db
@@ -163,8 +164,8 @@ pub fn walk(
     let mut files = db
         .prepare(
             "SELECT f.id, f.name, f.apparent, f.allocated, f.charged, f.mtime, f.atime, \
-             f.btime, f.mode, f.uid, f.gid, f.nlink, f.kind, f.flags, d.depth + 1, f.parent_id \
-             FROM files AS f LEFT JOIN dirs AS d ON d.id = f.parent_id \
+             f.btime, f.mode, f.uid, f.gid, f.nlink, f.kind, f.flags, d.depth + 1, f.parent_id, \
+             d.dev FROM files AS f LEFT JOIN dirs AS d ON d.id = f.parent_id \
              WHERE f.id BETWEEN ?1 AND ?2 ORDER BY f.id",
         )
         .map_err(corrupt)?;
@@ -222,6 +223,42 @@ struct Facts<'a> {
     base_depth: u32,
     inodes: HashMap<u32, (u64, u64)>,
     unentered: HashMap<u32, &'static str>,
+    overlays: Overlays,
+}
+
+/// The overlay volumes a scan met, by device: their files' links the
+/// scan's accounting leaves out of `hardlinks` and `shared_members` on
+/// purpose, since inode numbers are not stable across an overlay's layers
+/// ([`crate::accounting::charge`]). A directory's row gives the device of
+/// the volume it lies on; a scan of a single file has no directory row, and
+/// its file lies on the root's volume.
+struct Overlays {
+    devs: HashSet<u64>,
+    root: Option<u64>,
+}
+
+impl Overlays {
+    /// The devices of `index`'s volumes whose filesystem type is `overlay`
+    /// (the walk's [`duscope_walk::VolumeClass::Overlay`]), and the root's:
+    /// the first volume the scan entered.
+    fn of(index: &Index) -> Overlays {
+        let volumes = index.volumes();
+        Overlays {
+            devs: volumes
+                .iter()
+                .filter(|v| v.fs_type.eq_ignore_ascii_case("overlay"))
+                .map(|v| v.dev)
+                .collect(),
+            root: volumes.iter().find(|v| v.entered).map(|v| v.dev),
+        }
+    }
+
+    /// Whether a file whose parent directory is on `dev` (`None`: the root
+    /// of a scan of a single file) lies on an overlay.
+    fn contain(&self, dev: Option<u64>) -> bool {
+        dev.or(self.root)
+            .is_some_and(|dev| self.devs.contains(&dev))
+    }
 }
 
 impl Facts<'_> {
@@ -296,9 +333,15 @@ impl Facts<'_> {
         // A file of more than one link, or of a count the scan did not
         // know, is in its inode's group of links, which `shared_members`
         // and `hardlinks` hold ([`inodes`]): where they give it none, their
-        // read left its row out.
+        // read left its row out. A file on an overlay is in none
+        // ([`Overlays`]).
         let nlink = row.get::<_, Option<i64>>(11)?;
-        if !self.inodes.contains_key(&id) && nlink.is_none_or(|n| n > 1) {
+        if !self.inodes.contains_key(&id)
+            && nlink.is_none_or(|n| n > 1)
+            && !self
+                .overlays
+                .contain(row.get::<_, Option<i64>>(16)?.map(unsigned))
+        {
             return Err(misplaced(
                 "files",
                 id,

@@ -768,3 +768,131 @@ fn p5_core_31_an_export_whose_read_of_the_links_is_cut_short_fails() {
         }
     }
 }
+
+/// Scans whose hard-linked files lie on an overlay, which the scan's
+/// accounting leaves out of `hardlinks` and `shared_members` on purpose:
+/// the root on the overlay (a container's root, where two links of an
+/// inode on another device sit beside them, as an overlay whose layers lie
+/// on another filesystem reports its files), an overlay mounted on a
+/// directory below the root, and a scan of a single file of an overlay.
+/// Each is written by the crate's writer and held to its rows, then
+/// exported in every format: each answers, the overlay's files with their
+/// count of links and no inode, the others with theirs. Where the overlay
+/// is mounted below the root, the links in the root, their rows of the
+/// groups gone, are still refused.
+#[test]
+fn p5_core_31_an_export_of_hard_links_on_an_overlay_answers() {
+    use duscope_walk::{Attrs, Boundary, DirId, ScanEvent};
+
+    use crate::arena::Arena;
+    use crate::index::writer::totals::{disagreements, events, meta, tree};
+    use crate::index::{IndexWriter, index_path};
+    use crate::rollup::roll_up;
+    let env = TestEnv::new();
+    // `b-0.txt`, a directory, holds two links of an overlay's inode (group
+    // 2); the root holds two links of an inode on the tree's own device
+    // (group 0).
+    let nodes = tree(&[
+        (0, 0, 1, 0),
+        (1, 8, 1, 2),
+        (1, 8, 2, 2),
+        (0, 8, 1, 0),
+        (0, 8, 2, 0),
+    ]);
+    for case in ["root", "mount", "single"] {
+        let mut events = events(&nodes, 3);
+        let overlay = events
+            .iter()
+            .find_map(|e| match e {
+                ScanEvent::Volume(v) => Some(v.dev),
+                _ => None,
+            })
+            .unwrap();
+        match case {
+            "root" => {
+                let ScanEvent::Entry(root) = &mut events[0] else {
+                    panic!("{:?}", events[0]);
+                };
+                (root.dev, root.mnt_id) = (overlay, overlay);
+            }
+            "mount" => {
+                for event in &mut events {
+                    match event {
+                        ScanEvent::Entry(e)
+                            if e.dir.is_some_and(|dir| dir != DirId::ROOT)
+                                && e.parent == DirId::ROOT =>
+                        {
+                            (e.dev, e.mnt_id, e.boundary) = (overlay, overlay, Boundary::Mount);
+                        }
+                        ScanEvent::Volume(v) => v.mount_point = PathBuf::from("/r/b-0.txt"),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {
+                let mut file = events
+                    .iter()
+                    .find_map(|e| match e {
+                        ScanEvent::Entry(e) if e.dev == overlay => Some(e.clone()),
+                        _ => None,
+                    })
+                    .unwrap();
+                file.parent = DirId::ROOT;
+                let volume = events.remove(1);
+                events = vec![ScanEvent::Entry(file), volume];
+            }
+        }
+        let mut arena = Arena::new(Attrs::Full);
+        for event in events {
+            arena.push(event).unwrap();
+        }
+        let rollup = roll_up(&mut arena);
+        let dir = env.tmp_dir().join(case);
+        fs::create_dir_all(&dir).unwrap();
+        let id = IndexWriter::write(&arena, &rollup, &meta(), &dir).unwrap();
+        let file = index_path(&dir, &id);
+        // The totals of a tree's rows; a scan of a single file has none.
+        if case != "single" {
+            assert_eq!(disagreements(&file), Vec::<String>::new(), "{case}");
+        }
+        let index = Index::open(&file).unwrap();
+        for format in ["ncdu", "gpscan", "qdirstat", "csv", "ndjson"] {
+            written_or(&index, 0, format).unwrap_or_else(|e| panic!("{case}, {format}: {e}"));
+        }
+        // Every link with its count; ncdu's export gives an inode (`ino`,
+        // `hlnkc`) to the grouped ones alone.
+        let ndjson = String::from_utf8(written_or(&index, 0, "ndjson").unwrap()).unwrap();
+        let links = ndjson
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|row| row["nlink"].as_u64() == Some(9))
+            .count();
+        let ncdu = String::from_utf8(written_or(&index, 0, "ncdu").unwrap()).unwrap();
+        let grouped = ncdu.matches("\"hlnkc\":true").count();
+        let expected = if case == "single" { (1, 0) } else { (4, 2) };
+        assert_eq!((links, grouped), expected, "{case}: {ndjson}{ncdu}");
+        assert_eq!(index.failure(), None, "{case}");
+        drop(index);
+        if case != "mount" {
+            continue;
+        }
+        // The links in a directory on the tree's own device, their rows of
+        // the groups gone, as a read a damaged page ends early leaves them
+        // out: the overlay below them does not let them through.
+        let db = rusqlite::Connection::open(&file).unwrap();
+        assert_eq!(db.execute("DELETE FROM shared_members", []).unwrap(), 2);
+        drop(db);
+        let index = Index::open(&file).unwrap();
+        for format in ["ncdu", "gpscan", "qdirstat", "csv", "ndjson"] {
+            match written_or(&index, 0, format) {
+                Err(CoreError::IndexCorrupt { message, .. }) => assert!(
+                    message.contains(
+                        "it has 9 links, but shared_members and hardlinks give it no inode"
+                    ),
+                    "{case}, {format}: {message}"
+                ),
+                other => panic!("{case}, {format}: {:?}", other.map(|_| ())),
+            }
+        }
+    }
+}
