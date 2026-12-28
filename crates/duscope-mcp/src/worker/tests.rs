@@ -2198,6 +2198,116 @@ fn p5_sec_05_a_request_the_worker_takes_at_once_is_never_busy() {
     assert!(client.close().is_empty());
 }
 
+/// P5-MCP-04: no shape of message holds more than 44 MiB by the queue's
+/// measure: the most is an array of objects of one member each, a short
+/// string (`{"":"a"}`), as long as a message's limits take, about 43.5 MiB.
+/// Neither objects of one member nested in one another, which held nearly
+/// twice as much before objects had a limit of their own, nor those
+/// nested in arrays of one value, nor wide objects, long keys, strings,
+/// zeros or nested arrays hold more. Each shape fills a line, an array of
+/// one unit repeated, until the next unit would pass the values, the
+/// objects or the line's 1 MiB.
+#[test]
+fn p5_mcp_04_no_shape_of_message_holds_more_than_44_mib() {
+    const MOST: usize = 44 << 20;
+    /// The values and the objects `value` holds.
+    fn count(value: &Value) -> (usize, usize) {
+        let inner: Vec<_> = match value {
+            Value::Array(items) => items.iter().map(count).collect(),
+            Value::Object(members) => members.values().map(count).collect(),
+            _ => Vec::new(),
+        };
+        inner.iter().fold(
+            (1, usize::from(value.is_object())),
+            |(values, objects), (more, more_objects)| (values + more, objects + more_objects),
+        )
+    }
+    /// `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x",
+    /// "arguments":{"a":[<units>]}}}`, as many units as the limits take,
+    /// and what its params hold by the queue's measure.
+    fn held(unit: &str) -> usize {
+        let line = |units: usize| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"x","arguments":{{"a":[{}]}}}}}}"#,
+                vec![unit; units].join(",")
+            )
+        };
+        let (values, objects) = count(&serde_json::from_str(unit).unwrap());
+        let (outer_values, outer_objects) = count(&serde_json::from_str(&line(0)).unwrap());
+        let units = [
+            (jsonrpc::MAX_MESSAGE_VALUES - outer_values) / values,
+            (jsonrpc::MAX_MESSAGE_OBJECTS - outer_objects)
+                .checked_div(objects)
+                .unwrap_or(usize::MAX),
+            (crate::transport::MAX_MESSAGE_BYTES - line(0).len()) / (unit.len() + 1),
+        ]
+        .into_iter()
+        .min()
+        .unwrap();
+        let line = line(units);
+        match jsonrpc::parse(line.as_bytes()) {
+            Ok(jsonrpc::Incoming::Request(request)) => {
+                held_by_fields(request.params.as_ref().unwrap())
+            }
+            other => panic!("{unit}: {units} units refused: {other:?}"),
+        }
+    }
+    let nested = |open: &str, close: &str, depth: usize| {
+        format!("{}0{}", open.repeat(depth), close.repeat(depth))
+    };
+    let wide = |members: usize| {
+        let members: Vec<_> = (0..members).map(|n| format!(r#""k{n:02}":0"#)).collect();
+        format!("{{{}}}", members.join(","))
+    };
+    let costliest = held(r#"{"":"a"}"#);
+    let mut shapes = vec![
+        ("zeros".to_owned(), held("0")),
+        ("strings of one character".to_owned(), held(r#""a""#)),
+        ("{\"\":0}".to_owned(), held(r#"{"":0}"#)),
+        (
+            "{\"\":\"abcdefghi\"}".to_owned(),
+            held(r#"{"":"abcdefghi"}"#),
+        ),
+        (
+            "{\"\":\"a\",\"b\":\"a\"}".to_owned(),
+            held(r#"{"":"a","b":"a"}"#),
+        ),
+        ("[{\"\":0}]".to_owned(), held(r#"[{"":0}]"#)),
+        ("{\"\":[0]}".to_owned(), held(r#"{"":[0]}"#)),
+        (
+            "a key of 25 bytes".to_owned(),
+            held(&format!(r#"{{"{}":0}}"#, "k".repeat(25))),
+        ),
+        ("objects of 11 members".to_owned(), held(&wide(11))),
+        ("objects of 12 members".to_owned(), held(&wide(12))),
+        (
+            "arrays nested 100 deep".to_owned(),
+            held(&nested("[", "]", 100)),
+        ),
+        (
+            "objects in arrays of one value, 50 of each nested".to_owned(),
+            held(&nested(r#"{"":["#, "]}", 50)),
+        ),
+    ];
+    for depth in [2, 10, 50, 100, 120] {
+        shapes.push((
+            format!("objects of one member nested {depth} deep"),
+            held(&nested(r#"{"":"#, "}", depth)),
+        ));
+    }
+    eprintln!("{{\"\":\"a\"}}: {costliest} bytes");
+    for (shape, held) in &shapes {
+        eprintln!("{shape}: {held} bytes");
+        assert!(
+            held <= &costliest,
+            "{shape}: {held} bytes, past {costliest}"
+        );
+    }
+    // Within 44 MiB, and close to it: the figure SECURITY.md and the
+    // limit's documentation state.
+    assert!((43 << 20..MOST).contains(&costliest), "{costliest} bytes");
+}
+
 /// A tool whose argument checks wait for a latch, as binding a path to the
 /// roots waits on a slow file system.
 struct SlowChecks {

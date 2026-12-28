@@ -43,16 +43,28 @@ pub const SERVER_BUSY: i64 = -31000;
 
 /// The most JSON values one message may hold: 131,072. Every number,
 /// string, boolean, null, array and object counts one, at any depth. A
-/// parsed value takes a 32-byte slot, and an object a node of its own, so
-/// this bounds what reading one line can make, where its 1 MiB had bounded
-/// it alone: a line of 500,000 zeros had made one array of 16 MiB of slots,
-/// which macOS's allocator kept once it was freed, so that a client sending
-/// one such line after another left the server holding about 1 GB. An array
-/// now takes 4 MiB of slots at most, and a message about 42 MB at most, as
-/// objects of one member each. Every request duscope's tools take holds a
-/// few thousand values at most; one holding more than the queue's bytes
+/// parsed value takes a 32-byte slot, so this bounds what reading one line
+/// can make, where its 1 MiB had bounded it alone: a line of 500,000 zeros
+/// had made one array of 16 MiB of slots, which macOS's allocator kept once
+/// it was freed, so that a client sending one such line after another left
+/// the server holding about 1 GB. An array now takes 4 MiB of slots at most.
+/// Every request duscope's tools take holds a few thousand values at most;
+/// one holding more than the queue's bytes
 /// ([`crate::worker::MAX_QUEUED_BYTES`]) still fits.
 pub const MAX_MESSAGE_VALUES: usize = 131_072;
+
+/// The most JSON objects one message may hold: 65,536, each counted among
+/// its values too ([`MAX_MESSAGE_VALUES`]). An object takes a node of its
+/// own, about 630 bytes for up to eleven members, twenty times a value's
+/// slot: within the values alone, objects of one member nested in one
+/// another, every value but the innermost an object, held about 80 MiB by
+/// the queue's measure ([`crate::worker::MAX_QUEUED_BYTES`]). With at most
+/// half the values objects, no shape holds more than 44 MiB by that
+/// measure: objects of one member each holding a short string
+/// (`[{"":"a"},…]`) hold about 43.5 MiB, and 43.94 MiB with one of the
+/// strings taking the rest of the line's 1 MiB. Every request duscope's
+/// tools take holds about a hundred objects at most.
+pub const MAX_MESSAGE_OBJECTS: usize = 65_536;
 
 /// A request's id: a string or an integer. MCP narrows JSON-RPC here: an id
 /// is never null, and a fraction is not an integer.
@@ -77,11 +89,29 @@ impl Id {
     }
 }
 
-/// `number` as an integer: as sent when it is written as one; and a number
-/// JSON writes otherwise, as a float, when its value is a whole number a
-/// 64-bit integer holds (`1e2` is 100, `-0` and `0.0` are 0), since JSON
-/// numbers are values, however written. `None` for a fraction, and for a
-/// whole number past `u64::MAX` or below `i64::MIN`.
+/// `number` as an integer: as sent when it is written as one, in the range
+/// of an `i64` or a `u64`; and a number read as a float (one written with a
+/// fraction or an exponent, `-0`, or an integer past those ranges) when that
+/// float is a whole number of at most 2^50 either way (`1e2` is 100, `-0` and
+/// `0.0` are 0), since JSON numbers are values, however written. `None` for
+/// a fraction, and for a float past 2^50, which may be another whole number
+/// rounded to it as it was read, so that two ids the client told apart would
+/// be answered as one: `-9223372036854775809` reads as `i64::MIN`.
+///
+/// Why 2^50, not 2^53, the last whole number a float holds every one below:
+/// how `serde_json` rounds a long literal depends on its features. Without
+/// `float_roundtrip`, as the binary builds it, it rounds the digits to a
+/// float, then divides or multiplies by a power of ten, rounding again, so
+/// that `9007199254740991.0`, below 2^53, reads as `9007199254740990`; with
+/// it, as the workspace's tests build it (a dev-dependency enables it), it
+/// rounds once, so that `9007199254740993.0` reads as 2^53. Either way a
+/// float read is within a few roundings of the number written, less than 1
+/// within 2^50, so a whole float there is the whole number written, when one
+/// was. Written `N.0` or `Ne0`, a whole number reads as itself; written with
+/// more digits than it needs, it can read as a fraction without
+/// `float_roundtrip`, and is refused (`1125899906842622.00`). A literal
+/// holding more digits than a float keeps, a fraction too, can still read
+/// as the whole number nearest it (`100.0000000000000001` as 100).
 // The comparisons are exact by design, and each cast is of a whole number
 // checked to be in range first.
 #[allow(
@@ -90,25 +120,21 @@ impl Id {
     clippy::cast_sign_loss
 )]
 fn integer(number: &Number) -> Option<Number> {
-    /// 2^64, the first whole number past `u64::MAX`, exact as a float.
-    const PAST_U64: f64 = 18_446_744_073_709_551_616.0;
-    /// -2^63, `i64::MIN`, exact as a float.
-    const I64_MIN: f64 = -9_223_372_036_854_775_808.0;
+    /// 2^50: within it, a whole number a float reads as is the one written.
+    const EXACT: f64 = 1_125_899_906_842_624.0;
     if number.is_i64() || number.is_u64() {
         return Some(number.clone());
     }
     let float = number.as_f64()?;
-    if float.trunc() != float {
+    if float.trunc() != float || float.abs() > EXACT {
         return None;
     }
-    if (0.0..PAST_U64).contains(&float) {
-        // `-0` is `0.0` here too.
-        Some(Number::from(float as u64))
-    } else if (I64_MIN..0.0).contains(&float) {
-        Some(Number::from(float as i64))
+    // `-0` is `0.0` here too.
+    Some(if float >= 0.0 {
+        Number::from(float as u64)
     } else {
-        None
-    }
+        Number::from(float as i64)
+    })
 }
 
 impl fmt::Display for Id {
@@ -249,15 +275,15 @@ impl Rejection {
 /// of its own. Of a name an object holds twice, the last counts, as in most
 /// JSON readers.
 ///
-/// A line holding more than [`MAX_MESSAGE_VALUES`] values is not read past
-/// the one that tips it over: it is refused `-32600`, with its id when it
-/// names one.
+/// A line holding more than [`MAX_MESSAGE_VALUES`] values, or more than
+/// [`MAX_MESSAGE_OBJECTS`] objects, is not read past the one that tips it
+/// over: it is refused `-32600`, with its id when it names one.
 pub fn parse(line: &[u8]) -> Result<Incoming, Rejection> {
     let values = Values::default();
-    let value = match read_literal(line, &values) {
-        Ok(value) => value,
-        Err(_) if values.over.get() => return past_the_values(line),
-        Err(e) => {
+    let value = match (read_literal(line, &values), values.over.get()) {
+        (Ok(value), _) => value,
+        (Err(_), Some(past)) => return past_the_values(line, past),
+        (Err(e), None) => {
             return Err(Rejection::without_id(RpcError::new(
                 PARSE_ERROR,
                 format!("parse error: {e}"),
@@ -338,18 +364,30 @@ fn read_literal(line: &[u8], values: &Values) -> serde_json::Result<Value> {
     Ok(value)
 }
 
-/// How many more values one message may make ([`MAX_MESSAGE_VALUES`]), and
-/// whether it tried to make more.
+/// How many more values, and objects, one message may make
+/// ([`MAX_MESSAGE_VALUES`], [`MAX_MESSAGE_OBJECTS`]), and which limit it
+/// tried to pass, if it did.
 struct Values {
     left: Cell<usize>,
-    over: Cell<bool>,
+    objects_left: Cell<usize>,
+    over: Cell<Option<Past>>,
+}
+
+/// The limit a message tried to pass.
+#[derive(Clone, Copy)]
+enum Past {
+    /// [`MAX_MESSAGE_VALUES`].
+    Values,
+    /// [`MAX_MESSAGE_OBJECTS`].
+    Objects,
 }
 
 impl Default for Values {
     fn default() -> Values {
         Values {
             left: Cell::new(MAX_MESSAGE_VALUES),
-            over: Cell::new(false),
+            objects_left: Cell::new(MAX_MESSAGE_OBJECTS),
+            over: Cell::new(None),
         }
     }
 }
@@ -359,7 +397,7 @@ impl Values {
     /// read where it is.
     fn take<E: de::Error>(&self) -> Result<(), E> {
         let Some(left) = self.left.get().checked_sub(1) else {
-            self.over.set(true);
+            self.over.set(Some(Past::Values));
             return Err(E::custom(format_args!(
                 "more than {MAX_MESSAGE_VALUES} values"
             )));
@@ -367,15 +405,29 @@ impl Values {
         self.left.set(left);
         Ok(())
     }
+
+    /// Counts one more object, a value too, or refuses it past either limit.
+    fn take_object<E: de::Error>(&self) -> Result<(), E> {
+        self.take()?;
+        let Some(left) = self.objects_left.get().checked_sub(1) else {
+            self.over.set(Some(Past::Objects));
+            return Err(E::custom(format_args!(
+                "more than {MAX_MESSAGE_OBJECTS} objects"
+            )));
+        };
+        self.objects_left.set(left);
+        Ok(())
+    }
 }
 
-/// The rejection, or the response, a line past [`MAX_MESSAGE_VALUES`] is:
-/// the line is read again for its outline alone ([`Outline`]), which holds
-/// none of its values but the id, so that the checks [`parse`] makes before
-/// it reads a request's other members decide as they would have: a line
-/// that is not JSON further on is a parse error, a batch is refused as one,
-/// a response is a response, and a request is refused with its id.
-fn past_the_values(line: &[u8]) -> Result<Incoming, Rejection> {
+/// The rejection, or the response, a line past [`MAX_MESSAGE_VALUES`] or
+/// [`MAX_MESSAGE_OBJECTS`] (`past` says which) is: the line is read again
+/// for its outline alone ([`Outline`]), which holds none of its values but
+/// the id, so that the checks [`parse`] makes before it reads a request's
+/// other members decide as they would have: a line that is not JSON further
+/// on is a parse error, a batch is refused as one, a response is a
+/// response, and a request is refused with its id.
+fn past_the_values(line: &[u8], past: Past) -> Result<Incoming, Rejection> {
     let outline = serde_json::from_slice::<Outline>(line).map_err(|e| {
         Rejection::without_id(RpcError::new(PARSE_ERROR, format!("parse error: {e}")))
     })?;
@@ -401,17 +453,23 @@ fn past_the_values(line: &[u8]) -> Result<Incoming, Rejection> {
             )));
         }
     };
+    let message = match past {
+        Past::Values => format!("the message holds more than {MAX_MESSAGE_VALUES} JSON values"),
+        Past::Objects => {
+            format!("the message holds more than {MAX_MESSAGE_OBJECTS} JSON objects")
+        }
+    };
     Err(Rejection {
         id,
-        error: RpcError::invalid_request(format_args!(
-            "the message holds more than {MAX_MESSAGE_VALUES} JSON values"
-        ))
-        .with_data(json!({ "max_message_values": MAX_MESSAGE_VALUES })),
+        error: RpcError::invalid_request(message).with_data(json!({
+            "max_message_values": MAX_MESSAGE_VALUES,
+            "max_message_objects": MAX_MESSAGE_OBJECTS,
+        })),
     })
 }
 
 /// A JSON value read as written, in which no key has a meaning of its own,
-/// counted against the values one message may make.
+/// counted against the values and the objects one message may make.
 ///
 /// It reads as a [`Value`] reads, with the same numbers and strings, the
 /// last of duplicate keys and `serde_json`'s limit of 128 levels, but for two
@@ -421,7 +479,8 @@ fn past_the_values(line: &[u8]) -> Result<Incoming, Rejection> {
 /// read that way can differ from the one the client sent and showed, and
 /// from the one a reader without that rule sees, so the server reads every
 /// message, and each value in it, through this reader alone. And it stops
-/// at the value past [`MAX_MESSAGE_VALUES`].
+/// at the value past [`MAX_MESSAGE_VALUES`], or the object past
+/// [`MAX_MESSAGE_OBJECTS`].
 #[derive(Clone, Copy)]
 struct Literal<'a>(&'a Values);
 
@@ -481,11 +540,15 @@ impl<'de> Visitor<'de> for Literal<'_> {
         while let Some(value) = seq.next_element_seed(self)? {
             values.push(value);
         }
+        // A slot a value and no more: grown by pushes, an array of one value
+        // keeps four, 128 bytes, which objects of one member each holding
+        // such an array would add to what the objects' limit bounds.
+        values.shrink_to_fit();
         Ok(Value::Array(values))
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
-        self.0.take()?;
+        self.0.take_object()?;
         let mut members = Map::new();
         // Of a name the object holds twice, the last counts, as `Value` reads
         // it and as most JSON readers do: JSON leaves that to the reader.
@@ -499,7 +562,8 @@ impl<'de> Visitor<'de> for Literal<'_> {
 
 /// What a line says of itself at its top, read without holding its values
 /// (each read as [`IgnoredAny`], which keeps nothing), but the id's: for a
-/// line past [`MAX_MESSAGE_VALUES`], to answer it as [`parse`] would.
+/// line past [`MAX_MESSAGE_VALUES`] or [`MAX_MESSAGE_OBJECTS`], to answer it
+/// as [`parse`] would.
 enum Outline {
     /// One object.
     Object {

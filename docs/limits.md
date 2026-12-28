@@ -356,8 +356,9 @@ bytes on average, the names fill 4 GiB at about 200 million entries.
 Some inputs have a fixed limit, so that a client or a file cannot make duscope
 hold or do without bound; they are listed in
 [SECURITY.md](../SECURITY.md#limits-on-memory-and-time), and the MCP server's
-in [mcp.md](mcp.md#limits). Among them: an MCP message of at most 1 MiB; at
-most 64 requests, or 32 MiB of them, waiting behind the running call, past
+in [mcp.md](mcp.md#limits). Among them: an MCP message of at most 1 MiB,
+131,072 JSON values and 65,536 JSON objects; at most 64 requests, or 32 MiB
+of them, waiting behind the running call, past
 which a request is answered `-31000` ("the server is busy"); a statement of
 `query --sql` within its `--timeout` (5 seconds by default, 60 at most) and
 256 MiB of SQLite's heap, its answer (rows, column names and the statement)

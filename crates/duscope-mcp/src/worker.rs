@@ -8,14 +8,15 @@
 //! (`initialize`, a method there is none of), so those requests are answered
 //! in the order they came. The reader also answers at once, ahead of the
 //! answers queued, a line it refuses (one that is not JSON, holds more than
-//! [`MAX_MESSAGE_BYTES`](crate::transport::MAX_MESSAGE_BYTES) or
-//! [`jsonrpc::MAX_MESSAGE_VALUES`], or is no valid request: `jsonrpc` not
-//! `"2.0"`, `method` not a string), with its id when the line holds one it
-//! can read, and a request the queue cannot hold ([`jsonrpc::SERVER_BUSY`]):
-//! those answers can overtake answers owed to earlier calls. Indexes are immutable
-//! snapshots opened read-only, so a call reads without locking anything; two
-//! `duscope_scan` calls of one root run one after the other, and the second
-//! finds the first's scan under its `max_age`.
+//! [`MAX_MESSAGE_BYTES`](crate::transport::MAX_MESSAGE_BYTES),
+//! [`jsonrpc::MAX_MESSAGE_VALUES`] or [`jsonrpc::MAX_MESSAGE_OBJECTS`], or is
+//! no valid request: `jsonrpc` not `"2.0"`, `method` not a string), with its
+//! id when the line holds one it can read, and a request the queue cannot
+//! hold ([`jsonrpc::SERVER_BUSY`]): those answers can overtake answers owed
+//! to earlier calls. Indexes are immutable snapshots opened read-only, so a
+//! call reads without locking anything; two `duscope_scan` calls of one root
+//! run one after the other, and the second finds the first's scan under its
+//! `max_age`.
 //!
 //! A call's verb runs on a thread of its own while the worker watches it:
 //!
