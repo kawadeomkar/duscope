@@ -20,9 +20,13 @@
 //! time grows with the product of their arguments' lengths are duscope's own
 //! and look at the clock themselves or do not start past it (`functions`),
 //! and the statement runs on a thread of its own, which the answer does not
-//! wait for past the deadline (`deadline`). What still runs then holds the
-//! memory it took until it ends: the next statement waits for it, and so
-//! does every call of `duscope mcp` ([`settled`]).
+//! wait for past the deadline, and whose connection is interrupted from the
+//! deadline on, which stops what the progress handler cannot: the count of
+//! a whole table (`count(*)`), which walks its pages in one step
+//! (`deadline`). What still runs then, a function's call under way or the
+//! rest of a row's columns, holds the memory it took until it ends: the
+//! next statement waits for it, and so does every call of `duscope mcp`
+//! ([`settled`]).
 //!
 //! Beside `SQLite`'s functions, `path(id)` is an entry's absolute path,
 //! `human_size(bytes)` a size as tables show it (`412.3 GiB`), and
@@ -51,7 +55,7 @@ use rusqlite::{Batch, Connection, ErrorCode, Statement};
 use std::os::unix::ffi::OsStrExt;
 
 pub use self::deadline::STATEMENT_THREAD;
-use self::deadline::{Clock, Late, Statements, Unanswered};
+use self::deadline::{Clock, Late, Statements, Unanswered, running};
 use super::{TreeView, scaled};
 use crate::envelope::{SqlResult, SqlValue};
 use crate::index::Index;
@@ -382,6 +386,12 @@ fn rows(
     let (body, limited, numbered) = statement(q.sql);
     let limit = limit(limited, q.max_rows);
     let (mut db, reader) = sandbox(file, scan, deadline)?;
+    // From here until the statement has ended, the connection is interrupted
+    // once the deadline has passed, which it may have as the file opened.
+    let running = running(&db);
+    if Instant::now() >= deadline {
+        return Err(timed_out(Unanswered::Ran, q.timeout));
+    }
     // Why the authorizer denied what it denied first: SQLite says only
     // "not authorized".
     let refused: Arc<Mutex<Option<String>>> = Arc::default();
@@ -453,6 +463,7 @@ fn rows(
         rows.push(values);
     }
     drop(cursor);
+    drop(running);
     // What `path` and `under` could not read, they answered wrongly: the
     // reader they read through says what failed, and whether a budget cut
     // to the pages the file holds stopped it.
