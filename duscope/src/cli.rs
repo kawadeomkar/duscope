@@ -14,6 +14,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use clap::builder::TypedValueParser as _;
 use clap::parser::ValueSource;
 use clap::{ArgAction, ArgMatches, Args, Parser, Subcommand, ValueEnum};
 use duscope_core::config::{Config, Setting};
@@ -85,7 +86,12 @@ pub struct GlobalArgs {
     /// The configuration file, or none for the built-in defaults
     ///
     /// Default: DUSCOPE_CONFIG, else $XDG_CONFIG_HOME/duscope/config.toml
-    #[arg(long, global = true, value_name = "FILE")]
+    #[arg(
+        long,
+        global = true,
+        value_name = "FILE",
+        value_parser = clap::builder::OsStringValueParser::new().try_map(config_file)
+    )]
     pub config: Option<OsString>,
 
     /// Print phase timings to stderr; -vv adds each volume and the workers
@@ -1454,6 +1460,18 @@ pub fn parse_threads(text: &str) -> Result<usize, String> {
     }
 }
 
+/// `--config`'s value: a file, or `none`. An empty one names neither, and
+/// is refused rather than read as unset, as an empty `DUSCOPE_CONFIG` is: a
+/// flag typed with nothing after it is a mistake, such as a variable that
+/// was meant to hold a path.
+fn config_file(value: OsString) -> Result<OsString, &'static str> {
+    if value.is_empty() {
+        Err("no file has an empty name: name the file, or none")
+    } else {
+        Ok(value)
+    }
+}
+
 /// The multipliers of size suffixes: `K/M/G/T` are powers of 1,024, `KB/MB/GB/TB`
 /// of 1,000; a bare number is bytes.
 const SIZE_SUFFIXES: [(&str, u64); 9] = [
@@ -1481,7 +1499,10 @@ pub fn parse_size(text: &str) -> Result<u64, String> {
             "{text:?} is not a size: use a number with K, M, G or T (KB, MB, … for powers of 1,000)"
         )
     };
-    if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit() || c == '.') {
+    // A size needs a digit: `.` and `.K` are none.
+    if !number.chars().any(|c| c.is_ascii_digit())
+        || !number.chars().all(|c| c.is_ascii_digit() || c == '.')
+    {
         return Err(bad());
     }
     match number.split_once('.') {
