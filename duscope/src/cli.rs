@@ -143,6 +143,46 @@ pub fn apply_environment(
     Ok(())
 }
 
+/// What a configuration error tells people to do: every error the
+/// configuration file is the cause of carries it, and duscope reports an
+/// error that carries it as the flags and the environment ask, never as the
+/// file's own `format` does.
+pub const CONFIG_HINT: &str = "Fix the configuration file, or run duscope with --config none";
+
+/// A value from the configuration file, with where it is (`file:line:
+/// [defaults] key`), for an error about it that a verb raises where it uses
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Configured<T> {
+    /// The value.
+    pub value: T,
+    /// `config.toml:line: [defaults] key`.
+    pub at: String,
+}
+
+impl<T> Configured<T> {
+    /// The value at `line` of `config`'s `[defaults] key`.
+    fn new(config: &Config, key: &str, line: usize, value: T) -> Configured<T> {
+        Configured {
+            value,
+            at: format!("{}: [defaults] {key}", config.at(line)),
+        }
+    }
+
+    /// The usage error of a verb that cannot use the value, `why`: it names
+    /// the file and line, never a flag nobody typed. A tool call's reply
+    /// names the file's role alone.
+    pub fn refused(&self, why: &str) -> Failure {
+        configuration_error(&self.at, why)
+    }
+}
+
+/// A usage error about the configuration file's value at `at`.
+fn configuration_error(at: &str, why: &str) -> Failure {
+    let failure = Failure::new(Exit::Usage, "usage", format!("{at}: {why}")).hint(CONFIG_HINT);
+    crate::verbs::mcp::unquoted(failure, crate::verbs::mcp::CONFIGURATION)
+}
+
 /// The flags every verb takes before or after its name, beside the output
 /// flags: the configuration file and how much goes to stderr.
 #[derive(Debug, Clone, Default, Args)]
@@ -592,6 +632,13 @@ pub struct QueryArgs {
     #[arg(long, value_name = "N")]
     pub limit: Option<usize>,
 
+    /// The configuration file's `limit`, which stands in for the built-in 25
+    /// where no `--limit` was typed. Kept apart from `limit`, which holds
+    /// only what was typed, so that a stream (ndjson) can tell a limit asked
+    /// of it from the file's default for a page.
+    #[arg(skip)]
+    pub configured_limit: Option<Configured<usize>>,
+
     /// How deep to list (alias: --max-depth)
     #[arg(long, visible_alias = "max-depth", value_name = "N")]
     pub depth: Option<u32>,
@@ -921,6 +968,11 @@ pub struct DiffArgs {
     /// diff does not page: past the limit, --all or -o FILE gives the rest
     #[arg(long, value_name = "N")]
     pub limit: Option<usize>,
+
+    /// The configuration file's `limit`, kept apart from `limit` as the
+    /// list verbs keep it ([`QueryArgs::configured_limit`]).
+    #[arg(skip)]
+    pub configured_limit: Option<Configured<usize>>,
 
     /// Every row, with no --limit: as ndjson, unless --plain or --format
     #[arg(long, conflicts_with = "limit")]
@@ -1286,11 +1338,15 @@ pub enum ProviderArg {
 /// still unset here was given neither way; `matches` (the verb's, or the
 /// top level's without one) tell a defaulted `--attrs` from a given one. The
 /// format goes to [`OutputArgs::configured`], below `DUSCOPE_FORMAT` and the
-/// agent variables. A value the flag would refuse is a usage error naming
-/// the file and line.
+/// agent variables, once every key has passed: an error in the file is
+/// reported as the flags and the environment ask, whichever key it is in. A
+/// value the flag would refuse is a usage error naming the file and line;
+/// the limit, which a verb can refuse only where it uses it (`--limit` past
+/// 100), keeps its place in the file for it.
 pub fn apply_config(cli: &mut Cli, matches: &ArgMatches, config: &Config) -> Result<(), Failure> {
     let d = &config.defaults;
     let refused = |key: &str, line: usize, why: &str| refused(config, key, line, why);
+    let mut configured_format = None;
     if let Some(format) = &d.format {
         let configured: FormatArg = choice(config, "format", format)?;
         if let Some(verbs) = configured.verbs() {
@@ -1300,7 +1356,7 @@ pub fn apply_config(cli: &mut Cli, matches: &ArgMatches, config: &Config) -> Res
                 &format!("that format is for {verbs} alone, named with --format"),
             ));
         }
-        cli.output.configured = Some(configured);
+        configured_format = Some(configured);
     }
     cli.output.quiet = cli.global.quiet;
     if cli.global.index_dir.is_none() {
@@ -1342,7 +1398,7 @@ pub fn apply_config(cli: &mut Cli, matches: &ArgMatches, config: &Config) -> Res
     };
     let index_defaults = |index: &mut IndexArgs| max_age_default(&mut index.max_age);
     let query_defaults = |query: &mut QueryArgs, index: &mut IndexArgs| {
-        limit_default(config, &mut query.limit);
+        query.configured_limit = configured_limit(config);
         index_defaults(index);
     };
     let list_defaults = |walk: &mut WalkArgs,
@@ -1421,7 +1477,7 @@ pub fn apply_config(cli: &mut Cli, matches: &ArgMatches, config: &Config) -> Res
         }
         Some(Verb::Diff(args)) => {
             size_default(config, &mut args.size)?;
-            limit_default(config, &mut args.limit);
+            args.configured_limit = configured_limit(config);
         }
         Some(Verb::Explain(args)) => {
             max_age_default(&mut args.max_age);
@@ -1445,7 +1501,17 @@ pub fn apply_config(cli: &mut Cli, matches: &ArgMatches, config: &Config) -> Res
             | Verb::Completions(_),
         ) => {}
     }
+    cli.output.configured = configured_format;
     Ok(())
+}
+
+/// `[defaults] limit`, the default of `--limit` where the built-in 25 is
+/// one: the verb checks it, against the format and `-o`, where it is used.
+fn configured_limit(config: &Config) -> Option<Configured<usize>> {
+    config.defaults.limit.as_ref().map(|set| {
+        let value = usize::try_from(set.value).unwrap_or(usize::MAX);
+        Configured::new(config, "limit", set.line, value)
+    })
 }
 
 /// `[defaults] size` where no flag set `--size`.
@@ -1458,15 +1524,6 @@ fn size_default(config: &Config, size: &mut Option<SizeKind>) -> Result<(), Fail
     Ok(())
 }
 
-/// `[defaults] limit` where no flag set `--limit`.
-fn limit_default(config: &Config, limit: &mut Option<usize>) {
-    if limit.is_none()
-        && let Some(set) = &config.defaults.limit
-    {
-        *limit = Some(usize::try_from(set.value).unwrap_or(usize::MAX));
-    }
-}
-
 /// A `[defaults]` value the flag would refuse: a usage error naming the file
 /// and line.
 fn refused(config: &Config, key: &str, line: usize, why: &str) -> Failure {
@@ -1475,7 +1532,7 @@ fn refused(config: &Config, key: &str, line: usize, why: &str) -> Failure {
         "usage",
         format!("{}: [defaults] {key}: {why}", config.at(line)),
     )
-    .hint("Fix the configuration file, or run duscope with --config none")
+    .hint(CONFIG_HINT)
 }
 
 /// The value of a flag of enumerated values that the `[defaults]` key

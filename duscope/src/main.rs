@@ -23,7 +23,7 @@ use duscope_core::CoreError;
 use duscope_core::config::{Config, ConfigSource};
 
 use cli::{Cli, McpArgs, TreemapWhen, Verb};
-use out::{Capture, Output};
+use out::{Capture, Output, OutputArgs};
 use verbs::{Exit, Failure};
 
 /// The musl builds (the Linux archives and `.deb`s) allocate with mimalloc:
@@ -122,11 +122,9 @@ fn execute(mut cli: Cli, matches: &ArgMatches, capture: Option<&Capture>) -> u8 
         .and_then(|config| cli::apply_config(&mut cli, matches, &config))
         .map_err(|failure| verbs::mcp::unquoted(failure, verbs::mcp::CONFIGURATION));
     if let Err(failure) = configured {
-        // Reported as the flags ask, without the file's own format.
-        match Output::decide(&cli.output, treemap) {
-            Ok(output) => captured(output, capture).failure(&failure),
-            Err(_) => report_undecided(&failure, capture),
-        }
+        // Reported as the flags ask: apply_config sets the file's format
+        // only once every key has passed.
+        report_configuration(&failure, &cli.output, treemap, capture);
         return failure.exit.code();
     }
     // import's --format names the file's format, not the output's.
@@ -161,6 +159,12 @@ fn execute(mut cli: Cli, matches: &ArgMatches, capture: Option<&Capture>) -> u8 
         output.failure(&failure);
         return failure.exit.code();
     }
+    // The output flags without the file's format, for an error in the file
+    // that a verb finds where it uses a value.
+    let flags_alone = OutputArgs {
+        configured: None,
+        ..cli.output.clone()
+    };
     // A spilled envelope goes beside the saved scans, where scans --prune
     // finds it.
     output.spill_dir = cli
@@ -210,10 +214,33 @@ fn execute(mut cli: Cli, matches: &ArgMatches, capture: Option<&Capture>) -> u8 
             out::to_stderr(&failure);
             failure.exit.code()
         }
+        // An error in the configuration file that the verb found where it
+        // used a value (a limit, a theme) is reported as one apply_config
+        // finds is.
+        Err(failure) if failure.hint.as_deref() == Some(cli::CONFIG_HINT) => {
+            report_configuration(&failure, &flags_alone, treemap, capture);
+            failure.exit.code()
+        }
         Err(failure) => {
             output.failure(&failure);
             failure.exit.code()
         }
+    }
+}
+
+/// An error in the configuration file, reported as the flags and the
+/// environment ask (`args` holds none of the file's format), whichever key
+/// it is in: a file whose own `format` decided how its errors are reported
+/// would answer a JSON reader in text or a person in JSON, by key.
+fn report_configuration(
+    failure: &Failure,
+    args: &OutputArgs,
+    treemap: Option<TreemapWhen>,
+    capture: Option<&Capture>,
+) {
+    match Output::decide(args, treemap) {
+        Ok(output) => captured(output, capture).failure(failure),
+        Err(_) => report_undecided(failure, capture),
     }
 }
 
@@ -242,7 +269,7 @@ pub(crate) fn config_failure(error: &CoreError) -> Failure {
         }
         _ => Failure::new(Exit::Usage, "usage", error.to_string()),
     };
-    failure.hint("Fix the configuration file, or run duscope with --config none")
+    failure.hint(cli::CONFIG_HINT)
 }
 
 /// A `--format` the verb does not take: beside `--json` or `--plain`,

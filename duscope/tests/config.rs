@@ -769,3 +769,57 @@ fn p5_cli_12a_a_size_needs_a_digit_and_a_config_path_a_name() {
     let err = told(&run(&env, &["top", root, "--config", ""], &[]));
     assert!(err.contains("'--config <FILE>'"), "{err}");
 }
+
+#[test]
+fn p5_cli_12a_diff_takes_the_configured_limit_as_a_list_verb_does() {
+    let env = TestEnv::new();
+    let root = env.work_dir().join("grown");
+    fs::create_dir_all(&root).unwrap();
+    let names = ["a.bin", "b.bin", "c.bin"];
+    for name in names {
+        fs::write(root.join(name), vec![1u8; 1 << 20]).unwrap();
+    }
+    let root = fs::canonicalize(&root).unwrap();
+    let save = || {
+        let args = ["scan", root.to_str().unwrap(), "--save", "--json"];
+        let saved = json(&run(&env, &args, &[]));
+        saved["scan"]["id"].as_str().unwrap().to_owned()
+    };
+    let before = save();
+    for name in names {
+        fs::write(root.join(name), vec![2u8; 3 << 20]).unwrap();
+    }
+    let after = save();
+    let diff = |more: &[&str]| {
+        let mut args = vec!["diff", before.as_str(), after.as_str(), "--min-delta", "1"];
+        args.extend_from_slice(more);
+        run(&env, &args, &[])
+    };
+    // Where the built-in 25 applies, the file's limit replaces it.
+    config(&env, "[defaults]\nlimit = 1\n");
+    let listed = json(&diff(&["--json"]));
+    assert_eq!(listed["entries"].as_array().unwrap().len(), 1, "{listed}");
+    // A stream has no default limit: every row.
+    let out = diff(&["--format", "ndjson"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let rows = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.contains("\"type\":\"entry\""))
+        .count();
+    assert!(rows >= names.len(), "{rows} rows");
+    // Past 100 rows, the file's limit is refused naming its line, and a
+    // typed one naming the flag.
+    let path = config(&env, "[defaults]\nlimit = 500\n");
+    let error = usage_error(&diff(&["--json"]));
+    assert_eq!(
+        error["message"],
+        format!(
+            "{}:2: [defaults] limit: 500 is more than the 100 rows a list returns",
+            path.display()
+        )
+    );
+    assert_eq!(error["hint"], FIX_THE_FILE);
+    let error = usage_error(&diff(&["--json", "--limit", "500"]));
+    let message = error["message"].as_str().unwrap();
+    assert!(message.starts_with("--limit 500 "), "{message}");
+}
