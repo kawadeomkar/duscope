@@ -39,10 +39,11 @@ exists: .exists()
 
 ## crates/duscope-core/src/handle.rs
 
-create: DirBuilder::new, File::open, OpenOptions::new, fs::hard_link, fs::remove_file
+create: File::open, OpenOptions::new, fs::hard_link, fs::remove_file
   The handle key, made where none is, in the index directory (a person's
   --index-dir or DUSCOPE_INDEX_DIR, else the cache directory): the directory
-  made 0700, 40 bytes read from /dev/urandom, the key written to a staged name
+  made 0700 whatever the umask (index/writer.rs make_private_dir), 40 bytes
+  read from /dev/urandom, the key written to a staged name
   with O_CREAT|O_EXCL and mode 0600 whatever the umask, linked into place (a key
   already there wins) and the staged name removed. No client path reaches it.
 open: fs::symlink_metadata x2
@@ -82,6 +83,12 @@ connect: Connection::open_with_flags
   triggers off, the schema untrusted, limits lowered, SQLite's heap held to 256
   MiB, and the schema, layout and page size checked on every connection before
   its first statement (SECURITY.md, Index files).
+regular_at: fs::symlink_metadata
+  A saved scan's path (see connect) whose open or first read the system
+  failed: an lstat, not followed, so the failure is the system's only while a
+  regular file is still at the name, where a FIFO or a directory put there,
+  which SQLite opening by the name then fails to read, is the file's.
+  Metadata only.
 
 sqlite_name: fs::canonicalize
   The directory of a saved scan's path connect is handed where the platform
@@ -103,6 +110,20 @@ kill_before_rename: Command::new
   Debug builds only (DUSCOPE_TEST_KILL_BEFORE_RENAME, a test's knob): kill(1),
   found through PATH, given -KILL and this process's own id. No path from a
   person, an agent or the tree reaches it.
+made_private: fs::remove_dir
+  Each directory make_private_dir_with has just made, where owner_alone could
+  not give it mode 0700: removed (an rmdir, which never follows a link at the
+  name and removes only an empty directory), so a directory left 0000 by the
+  umask fails no later save. What is at the name and not an empty directory
+  is left. No client path reaches it.
+make_private_dir_with: DirBuilder::new, fs::symlink_metadata
+  The index directory's `scans`, once index.rs scans_dir has refused one that
+  is a symbolic link, and for the handle key the index directory (handle.rs
+  create, through make_private_dir): an lstat of it, and of each directory
+  above it until one is there; each missing one made with mode 0700 (a
+  mkdir, which never follows a link at the name), then given that mode where
+  the umask narrowed it (made_private). A directory there already is left as
+  it is. Reads no contents; no client path reaches it.
 names: .metadata(), fs::symlink_metadata
   The temporary file's path and the file create_empty made: an lstat of the
   path and an fstat of the file, compared by device and inode, so a link at the
@@ -112,28 +133,53 @@ open: Connection::open_with_flags_and_vfs
   `scans` and create_checked: O_CREAT|O_EXCL, mode 0600, no link followed at
   `scans`, above it or at the name): on macOS by its descriptor's /dev/fd/N
   (duscope_walk::descriptor_path), so nothing at its path is opened; on Linux by
-  its path under the index directory made canonical (write_between), under the
+  its path under the index directory made canonical (write_with), under the
   readers' 10-second deadline, the path looked at again before a statement runs
   (connect_path). Read and write without SQLITE_OPEN_CREATE, so a file gone
   from the path is not made again, and with SQLITE_OPEN_NOFOLLOW, so a symbolic
   link at the file's name or at `scans` is refused, not written through. What
   passes on Linux: SECURITY.md, Index files. The scan id names the file; no
   client path reaches it.
+owner_alone: .metadata(), fs::symlink_metadata
+  Each directory make_private_dir_with has just made: an lstat, not followed,
+  refusing what is not a directory and leaving one not this user's, or one
+  mode 0700 already (the umask took none of its bits); else 0700 set by its
+  name, never through a link at it (duscope_walk::make_private: fchmodat with
+  AT_SYMLINK_NOFOLLOW, which needs no permission on the directory, so a umask
+  that clears the owner's read bit is undone too), or, where the C library
+  cannot do that or a sandbox refuses it, through a descriptor of it opened
+  as a directory without following a link (duscope_walk::open_directory),
+  fstat'd for its owner. Reads no contents; no client path reaches it.
+place: .metadata(), fs::symlink_metadata
+  The scan's name, <id>.db, in the canonical `scans` (write_with): the
+  temporary file renamed to it through `scans`' descriptor only where nothing
+  has it (duscope_walk::rename_no_replace), else, where the filesystem has no
+  such rename, linked to it the same way (duscope_walk::link_no_replace) and
+  its temporary name removed through the descriptor while an fstat of the
+  file made finds that file's device and inode there
+  (duscope_walk::unlink_checked). Where the name is taken, an lstat of it,
+  not followed, tells a saved scan (a regular file: a fresh id) from anything
+  else (the save fails). Nothing is replaced; no contents read. The scan id
+  names the file; no client path reaches it.
 remove_own: .metadata()
   fstat of the file create_empty made, a failed or stopped save's temporary
   file, whose device and inode duscope_walk::unlink_checked must find at the
   name, read through the descriptor of the `scans` it was created in, before
   it removes it there: never a link or another's file put in its place, and
   never through a link put at `scans`. Reads no contents.
-write_between: .metadata(), DirBuilder::new, fs::canonicalize, fs::rename
-  The index directory's `scans`, once index.rs scans_dir has refused one that
-  is a symbolic link, made 0700 with each directory above it that is missing;
-  the index directory then made canonical, `scans` and the file's name joined
-  after it unresolved, for every path of the save; the file create_empty made
-  fstat'd, and the save refused unless that file holds the scan and is still
-  at the name (names); the temporary file renamed to <id>.db, so a snapshot
-  appears whole or not at all, and the directory synced through the descriptor
-  it was opened on, never by its path (duscope_walk::sync_checked).
+save_as: .metadata()
+  fstat of the file create_empty made, the save refused unless that file
+  holds the scan (not empty) and is still at the name (names), before it is
+  given the scan's name (place). Reads no contents.
+write_with: fs::canonicalize
+  The index directory (a person's --index-dir or DUSCOPE_INDEX_DIR, else the
+  cache directory), once its `scans` is made (make_private_dir_with): made
+  canonical, `scans` and the file's name joined after it unresolved, for
+  every path of the save; `scans` then opened from `/` without following a
+  link (CheckedDir::open), and the file created, given its name (place),
+  removed after a failure, and the directory synced through that descriptor,
+  never by its path (duscope_walk::sync_checked), so a snapshot appears whole
+  or not at all, and never in place of another.
 
 ## crates/duscope-core/src/interchange/import/ncdu.rs
 
@@ -172,6 +218,11 @@ index_files: fs::read_dir
   The index directory's `scans`, once index.rs scans_dir has refused one that
   is a symbolic link: listed, keeping regular files alone (by the entry's own
   type, so no link) named <id>.db.
+latest: fs::symlink_metadata
+  A file index_files listed that could not be opened as a saved scan: an
+  lstat, not followed, to tell one gone since the listing, passed over
+  without a word, from one damaged or refused, passed over with a warning.
+  Metadata only.
 trusted: fs::canonicalize x3
   The file --scan names, the files --trust names (a person's flags; no MCP tool
   passes either) and the index directory, resolved, so the file opened is the
@@ -553,7 +604,7 @@ open_with: libc::openat
   volume_trash). CheckedDir::open's callers:
   crates/duscope-core/src/clean.rs delete,
   crates/duscope-core/src/clean.rs no_mount_in,
-  crates/duscope-core/src/index/writer.rs write_between,
+  crates/duscope-core/src/index/writer.rs write_with,
   crates/duscope-core/src/live.rs open, crates/duscope-mcp/src/roots.rs new,
   crates/duscope-mcp/src/roots.rs top,
   crates/duscope-walk/src/platform/linux/mounts.rs mount_point,
@@ -596,6 +647,30 @@ open_to_write_no_wait: OpenOptions::new
   descriptor's fstat and writes through it with write_waiting, which waits
   for room with select where a write would wait and changes no flag of the
   open.
+
+## crates/duscope-walk/src/platform/posix/place.rs
+
+exclusive_rename: libc::SYS_renameat2
+  A save's temporary file given its scan's name, <id>.db, in the index
+  directory's `scans`, through the descriptor CheckedDir::open reached from
+  `/` without following a link, each name checked to be one name there
+  (rename_no_replace): renameat2 with RENAME_NOREPLACE on Linux, renameatx_np
+  with RENAME_EXCL on macOS, never over an entry already there, and neither
+  follows a link at either name. Where the filesystem refuses the flag,
+  nothing is renamed: the caller links the file at the name through the same
+  descriptor instead (link_no_replace, a linkat that never replaces either
+  and follows no link). Called by crates/duscope-core/src/index/writer.rs
+  place alone.
+make_private: libc::fchmodat
+  A directory a save has just made in or above the index directory, which an
+  lstat found to be a directory of this user's whose mode the umask narrowed
+  (writer.rs owner_alone): given mode 0700 by its name, fchmodat with
+  AT_SYMLINK_NOFOLLOW, which never follows a link at the name (Linux refuses
+  one) and needs no permission on the directory. Only the mode changes;
+  nothing is read. The path is the index directory's (a person's --index-dir
+  or DUSCOPE_INDEX_DIR, else the cache directory); no client path reaches
+  it. Called by crates/duscope-core/src/index/writer.rs owner_alone alone,
+  passed to it by make_private_dir and write_between.
 
 ## crates/duscope-walk/src/platform/posix/stamp.rs
 
@@ -644,8 +719,11 @@ remove_at: libc::unlinkat
   `out` opened once, while its (dev, ino) is the listing's. A save's
   temporary file after a failed write, through the `scans` it was created
   in, and a spill a failed write left, through its `out`, each while its
-  (dev, ino) is the file's duscope made. unlink_checked's callers:
+  (dev, ino) is the file's duscope made; the same for a save's temporary
+  name once the file is linked at the scan's name, where the filesystem
+  cannot rename without replacing. unlink_checked's callers:
   crates/duscope-core/src/clean.rs delete,
+  crates/duscope-core/src/index/writer.rs place,
   crates/duscope-core/src/index/writer.rs remove_own,
   duscope/src/out/spill.rs remove, duscope/src/verbs/scans.rs remove.
 renameat: libc::renameat

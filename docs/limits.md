@@ -668,6 +668,40 @@ of those readings, its "not found" counts the bytes found on the later
 volume (the Data volume, in a scan of `/`) as not found. Scan again for the
 figure as described here.
 
+## Saved scans
+
+### A save never replaces a saved scan
+
+A save builds its file under a temporary name in the index directory's
+`scans` (`<id>.db.tmp-<pid>`), then gives it its name only where nothing has
+that name: Linux's `renameat2` with `RENAME_NOREPLACE`, macOS's
+`renameatx_np` with `RENAME_EXCL`. A scan id is 12 hex digits (48 bits), so
+two scans draw one id about once in 3 × 10^11 saves into an index directory
+that holds a thousand (1,000 / 2^48). Where a saved scan has the name, the
+new scan is saved under a fresh id, from the same root and start with new
+random bytes, four ids at most, and stderr names the id it is saved under:
+the output, printed before the save, gives the first. A save that finds
+something other than a regular file at the name fails, and leaves it.
+
+Where the filesystem has no such rename (NFS, 9p and some FUSE and overlay
+setups on Linux; some volumes on macOS, an SMB share among them), the file
+is given its name by a hard link, which never replaces either, and its
+temporary name is then removed. A crash or a kill between the two leaves
+the temporary name beside the saved scan, a second name of the same file:
+`duscope scans --prune` removes it once its writer has exited or a day has
+passed. A filesystem with neither such a rename nor hard links refuses the
+save, naming both errors; give `--index-dir` a directory on another
+filesystem.
+
+### Saving to an NFS directory without locks (Linux)
+
+On Linux SQLite builds a saved scan's file under POSIX advisory locks
+(`fcntl`), as its default VFS takes them, though nothing else opens the
+file while it is built. On an NFS mount whose locks fail (an NFSv3 server
+or client with no lock service running), every save fails with SQLite's
+locking error. Mount the share with working locks, or give `--index-dir` a
+local directory. On macOS the file is built without locks.
+
 ## Output
 
 ### `--limit` does not apply to `--format ndjson`

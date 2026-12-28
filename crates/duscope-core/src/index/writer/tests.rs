@@ -12,8 +12,8 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, ErrorCode};
 
 use super::{
-    IndexWriter, ScanMeta, Step, connect_path, create_empty, index_path, write_between,
-    write_file_with, write_in,
+    IndexWriter, ScanMeta, Seams, Step, connect_path, create_empty, index_path, made_private,
+    write_between, write_file_with, write_in, write_with,
 };
 use crate::CoreError;
 use crate::arena::Arena;
@@ -1079,4 +1079,361 @@ fn p5_sec_11_a_fifo_put_at_scans_never_holds_the_save() {
     assert!(real.join(format!("{id}.db")).is_file());
     let there = fs::symlink_metadata(&scans).unwrap();
     assert!(there.file_type().is_fifo(), "{there:?}");
+}
+
+/// A save of the small tree under `dir` with `meta`, through `rename`,
+/// `link` and `draw` in place of the system's: what [`write_with`] returns.
+fn save_with(
+    dir: &Path,
+    meta: &ScanMeta,
+    rename: &dyn Fn(&CheckedDir, &std::ffi::OsStr, &std::ffi::OsStr) -> std::io::Result<()>,
+    link: &dyn Fn(&CheckedDir, &std::ffi::OsStr, &std::ffi::OsStr) -> std::io::Result<()>,
+    draw: &dyn Fn() -> std::io::Result<[u8; 8]>,
+) -> Result<ScanId, CoreError> {
+    let (arena, rollup) = scanned();
+    let seams = Seams {
+        create_indexes: &|db: &Connection, ddl: &str| db.execute_batch(ddl),
+        between: &|_, _| (),
+        rename,
+        link,
+        draw,
+        chmod: &duscope_walk::make_private,
+    };
+    write_with(&arena, &rollup, meta, dir, &Arc::default(), &seams)
+}
+
+/// The id recorded in the saved scan at `file`.
+fn recorded_id(file: &Path) -> String {
+    let db = Connection::open(file).unwrap();
+    db.query_row(
+        "SELECT value FROM scan_meta WHERE key = 'scan_id'",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// A rename that the filesystem refuses its flag for, as NFS refuses
+/// `RENAME_NOREPLACE`: nothing renamed.
+fn no_exclusive_rename(
+    _: &CheckedDir,
+    _: &std::ffi::OsStr,
+    _: &std::ffi::OsStr,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "the filesystem cannot rename without replacing (Invalid argument (os error 22))",
+    ))
+}
+
+/// P5-CORE-30: a save whose scan id names a saved scan already never
+/// replaces it: the saved file stays byte for byte, and the scan is saved
+/// under a fresh id, which the save returns and the new file records, from
+/// the same root and start with fresh random bytes. Before, the rename
+/// replaced the older file, the one place an index changed after its save.
+#[test]
+fn p5_core_30_a_save_never_replaces_a_saved_scan() {
+    let env = duscope_testkit::TestEnv::new();
+    let dir = env.index_dir().join("collide");
+    let (_, _, first) = written(&dir);
+    let before = fs::read(&first).unwrap();
+    let (arena, rollup) = scanned();
+    let mut again = meta("a");
+    again.finished_at = 3_000;
+    let id = IndexWriter::write(&arena, &rollup, &again, &dir).unwrap();
+    assert_ne!(id, again.scan_id);
+    assert_eq!(fs::read(&first).unwrap(), before, "the saved scan changed");
+    let second = index_path(&dir, &id);
+    assert_eq!(recorded_id(&second), id.as_str());
+    assert_eq!(recorded_id(&first), again.scan_id.as_str());
+    let mut names = left(&dir);
+    names.sort();
+    let mut expected = vec![format!("{}.db", again.scan_id), format!("{id}.db")];
+    expected.sort();
+    assert_eq!(names, expected, "nothing else is left");
+    // The fresh id is the root's and start's, with fresh random bytes.
+    let draws = std::cell::Cell::new(0);
+    let other = env.index_dir().join("collide-drawn");
+    written(&other);
+    let id = save_with(
+        &other,
+        &again,
+        &duscope_walk::rename_no_replace,
+        &duscope_walk::link_no_replace,
+        &|| {
+            draws.set(draws.get() + 1);
+            Ok([7; 8])
+        },
+    )
+    .unwrap();
+    assert_eq!(id, ScanId::new(b"/t", 1_000, [7; 8]));
+    assert_eq!(draws.get(), 1);
+}
+
+/// P5-CORE-30: the fresh ids are bounded. Where every id drawn names a
+/// saved scan too, the save gives up after four, each saved file unchanged
+/// and no temporary file left, and says why.
+#[test]
+fn p5_core_30_the_fresh_ids_a_save_draws_are_bounded() {
+    let env = duscope_testkit::TestEnv::new();
+    let dir = env.index_dir().join("bounded");
+    let meta = meta("bounded");
+    let fresh = ScanId::new(b"/t", 1_000, [9; 8]);
+    fs::create_dir_all(dir.join("scans")).unwrap();
+    for id in [&meta.scan_id, &fresh] {
+        fs::write(index_path(&dir, id), id.as_str()).unwrap();
+    }
+    let draws = std::cell::Cell::new(0);
+    let error = save_with(
+        &dir,
+        &meta,
+        &duscope_walk::rename_no_replace,
+        &duscope_walk::link_no_replace,
+        &|| {
+            draws.set(draws.get() + 1);
+            Ok([9; 8])
+        },
+    )
+    .unwrap_err();
+    let CoreError::IndexWrite { message, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert!(
+        message.contains("each of the 4 scan ids drawn for it names a saved scan already"),
+        "{message}"
+    );
+    assert_eq!(draws.get(), 3, "the scan's own id, then three fresh ones");
+    for id in [&meta.scan_id, &fresh] {
+        assert_eq!(
+            fs::read(index_path(&dir, id)).unwrap(),
+            id.as_str().as_bytes()
+        );
+    }
+    assert_eq!(left(&dir).len(), 2, "{:?}", left(&dir));
+}
+
+/// P5-CORE-30: where the filesystem cannot rename without replacing (NFS's
+/// `EINVAL` for `RENAME_NOREPLACE`, macOS's `ENOTSUP` for `RENAME_EXCL`),
+/// the save never falls back to a plain rename: it links its file at the
+/// scan's name, which never replaces, then removes the temporary name. The
+/// scan is whole under its id, with one link, and nothing else is left.
+/// Where a file has the name already, the link refuses as the rename does,
+/// and the scan is saved under a fresh id, the other file unchanged.
+#[test]
+fn p5_core_30_where_the_rename_cannot_refuse_a_name_the_file_is_linked_into_place() {
+    use std::os::unix::fs::MetadataExt;
+
+    let env = duscope_testkit::TestEnv::new();
+    let dir = env.index_dir().join("linked");
+    let meta = meta("linked");
+    let id = save_with(
+        &dir,
+        &meta,
+        &no_exclusive_rename,
+        &duscope_walk::link_no_replace,
+        &super::super::random_bytes,
+    )
+    .unwrap();
+    assert_eq!(id, meta.scan_id);
+    let file = index_path(&dir, &id);
+    assert_eq!(fs::metadata(&file).unwrap().nlink(), 1);
+    assert_eq!(recorded_id(&file), id.as_str());
+    assert_eq!(left(&dir), [format!("{id}.db")]);
+    reader::Index::open(&file).unwrap();
+    // The name taken: a fresh id, through the link again.
+    let before = fs::read(&file).unwrap();
+    let again = save_with(
+        &dir,
+        &meta,
+        &no_exclusive_rename,
+        &duscope_walk::link_no_replace,
+        &|| Ok([3; 8]),
+    )
+    .unwrap();
+    assert_eq!(again, ScanId::new(b"/t", 1_000, [3; 8]));
+    assert_eq!(fs::read(&file).unwrap(), before);
+    assert_eq!(recorded_id(&index_path(&dir, &again)), again.as_str());
+    assert_eq!(left(&dir).len(), 2, "{:?}", left(&dir));
+}
+
+/// P5-CORE-30: a filesystem with neither a rename that refuses a name nor
+/// hard links (the link refused with `EPERM`, as FAT's) refuses the save,
+/// saying both, rather than rename over whatever may have the name: no file
+/// at the scan's name, no temporary file left.
+#[test]
+fn p5_core_30_a_filesystem_with_neither_refuses_the_save() {
+    let env = duscope_testkit::TestEnv::new();
+    let dir = env.index_dir().join("neither");
+    let meta = meta("neither");
+    let error = save_with(
+        &dir,
+        &meta,
+        &no_exclusive_rename,
+        // EPERM, 1 on Linux and macOS alike.
+        &|_, _, _| Err(std::io::Error::from_raw_os_error(1)),
+        &super::super::random_bytes,
+    )
+    .unwrap_err();
+    let CoreError::IndexWrite { message, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert!(
+        message.contains("can neither rename a file without replacing")
+            && message.contains("nor link one"),
+        "{message}"
+    );
+    assert_eq!(left(&dir), Vec::<String>::new());
+}
+
+/// P5-CORE-30: a write the system refuses for a reason other than a full
+/// disk is "disk I/O error" to `SQLite`, a disk quota reached among them
+/// (`EDQUOT`): the message names the quota beside a failing disk. A full
+/// disk keeps `SQLite`'s own words.
+#[test]
+fn p5_core_30_a_refused_write_names_the_disk_quota() {
+    let env = duscope_testkit::TestEnv::new();
+    let dir = env.index_dir();
+    let (arena, rollup) = scanned();
+    let refused = |db: &Connection, ddl: &str| {
+        db.execute_batch(ddl)?;
+        Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_WRITE),
+            Some("disk I/O error".to_owned()),
+        ))
+    };
+    let meta = meta("quota");
+    let error = write_in(&arena, &rollup, &meta, &dir, &Arc::default(), &refused).unwrap_err();
+    let CoreError::IndexWrite { message, .. } = &error else {
+        panic!("{error:?}");
+    };
+    assert!(
+        message.starts_with("disk I/O error") && message.contains("disk quota"),
+        "{message}"
+    );
+    let full = |db: &Connection, ddl: &str| {
+        db.execute_batch(ddl)?;
+        Err(disk_full())
+    };
+    let error = write_in(&arena, &rollup, &meta, &dir, &Arc::default(), &full).unwrap_err();
+    assert!(!error.to_string().contains("quota"), "{error}");
+    assert_eq!(left(&dir), Vec::<String>::new());
+}
+
+/// P5-CORE-30: a save into a `scans` it cannot open or write says so: an
+/// open, or a create, that was refused, never "cannot remove", which the
+/// error it shares with a removal said of the directory.
+#[test]
+fn p5_core_30_a_save_into_a_scans_it_cannot_open_says_so() {
+    if duscope_walk::effective_uid() == 0 {
+        duscope_testkit::skip("root opens a directory of mode 000");
+        return;
+    }
+    let env = duscope_testkit::TestEnv::new();
+    let dir = env.index_dir().join("closed");
+    let scans = dir.join("scans");
+    fs::create_dir_all(&scans).unwrap();
+    fs::set_permissions(&scans, fs::Permissions::from_mode(0o000)).unwrap();
+    let (arena, rollup) = scanned();
+    let error = IndexWriter::write(&arena, &rollup, &meta("closed"), &dir).unwrap_err();
+    fs::set_permissions(&scans, fs::Permissions::from_mode(0o700)).unwrap();
+    let message = error.to_string();
+    assert!(!message.contains("cannot remove"), "{message}");
+    assert!(message.contains("Permission denied"), "{message}");
+}
+
+/// P5-CORE-30: every directory a save makes on the way to `scans` is the
+/// owner's alone, 0700, and one there already is left as it is.
+#[test]
+fn p5_core_30_the_directories_a_save_makes_are_0700_and_others_are_left() {
+    let env = duscope_testkit::TestEnv::new();
+    let deeper = env.index_dir().join("made").join("deeper");
+    written(&deeper);
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+    for dir in [
+        env.index_dir().join("made"),
+        deeper.clone(),
+        deeper.join("scans"),
+    ] {
+        assert_eq!(mode(&dir), 0o700, "{}", dir.display());
+    }
+    let kept = env.index_dir().join("kept");
+    fs::create_dir_all(&kept).unwrap();
+    fs::set_permissions(&kept, fs::Permissions::from_mode(0o750)).unwrap();
+    written(&kept);
+    assert_eq!(mode(&kept), 0o750);
+    assert_eq!(mode(&kept.join("scans")), 0o700);
+}
+
+/// P5-CORE-30: a save under the usual umask (022) sets no mode by its name:
+/// mkdir's 0700 is the owner's already, so a sandbox that refuses the call
+/// (here, every call answered `EPERM`) never meets it, and the save, three
+/// directories made, succeeds.
+#[test]
+fn p5_core_30_a_save_under_the_usual_umask_sets_no_mode_by_name() {
+    let env = duscope_testkit::TestEnv::new();
+    let dir = env.index_dir().join("a").join("b");
+    let calls = Cell::new(0);
+    let refused = |_: &Path| {
+        calls.set(calls.get() + 1);
+        Err(std::io::Error::from_raw_os_error(1))
+    };
+    let (arena, rollup) = scanned();
+    let seams = Seams {
+        create_indexes: &|db: &Connection, ddl: &str| db.execute_batch(ddl),
+        between: &|_, _| (),
+        rename: &duscope_walk::rename_no_replace,
+        link: &duscope_walk::link_no_replace,
+        draw: &|| Ok([7; 8]),
+        chmod: &refused,
+    };
+    let meta = meta("a1b2c3d4e5f6");
+    let id = write_with(&arena, &rollup, &meta, &dir, &Arc::default(), &seams).unwrap();
+    assert!(index_path(&dir, &id).is_file());
+    assert_eq!(
+        calls.get(),
+        0,
+        "a mode was set by name under the usual umask"
+    );
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+    for made in [env.index_dir().join("a"), dir.clone(), dir.join("scans")] {
+        assert_eq!(mode(&made), 0o700, "{}", made.display());
+    }
+}
+
+/// P5-CORE-30: where the umask took a bit of the directory a save made and
+/// setting the mode by its name is refused (a sandbox's `EPERM`), the mode
+/// is set through a descriptor of the directory; where that cannot open it
+/// either (no read bit for its owner, as under umask 0777), the save fails
+/// and the directory goes, so nothing is left for a later save to fail on:
+/// beside an index directory of 0750 there already, which stays 0750, no
+/// `scans` of 0000 is left, and the next save makes it 0700.
+#[test]
+fn p5_core_30_a_mode_refused_by_name_is_set_through_the_directory_or_it_goes() {
+    if duscope_walk::effective_uid() == 0 {
+        duscope_testkit::skip("root opens a directory of mode 000");
+        return;
+    }
+    let env = duscope_testkit::TestEnv::new();
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+    let refused = |_: &Path| Err(std::io::Error::from_raw_os_error(1));
+    let readable = env.index_dir().join("readable");
+    fs::create_dir_all(&readable).unwrap();
+    fs::set_permissions(&readable, fs::Permissions::from_mode(0o500)).unwrap();
+    made_private(&readable, &refused).unwrap();
+    assert_eq!(mode(&readable), 0o700);
+    let kept = env.index_dir().join("kept");
+    fs::create_dir_all(&kept).unwrap();
+    fs::set_permissions(&kept, fs::Permissions::from_mode(0o750)).unwrap();
+    let scans = kept.join("scans");
+    fs::create_dir(&scans).unwrap();
+    fs::set_permissions(&scans, fs::Permissions::from_mode(0o000)).unwrap();
+    made_private(&scans, &refused).unwrap_err();
+    assert!(
+        fs::symlink_metadata(&scans).is_err(),
+        "a scans of 0000 is left"
+    );
+    assert_eq!(mode(&kept), 0o750);
+    written(&kept);
+    assert_eq!(mode(&kept), 0o750);
+    assert_eq!(mode(&scans), 0o700);
 }

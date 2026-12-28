@@ -460,12 +460,22 @@ impl Index {
     /// otherwise, under the deadline ([`connect_held`]), and the connection
     /// is checked as the first one was ([`Index::from_held`]).
     pub(crate) fn again(&self) -> Result<Index, CoreError> {
-        let held = self.held.try_clone().map_err(|e| CoreError::IndexCorrupt {
-            file: self.path.display().to_string(),
-            message: format!("it could not be opened again: {e}"),
-            budget_cut: false,
-        })?;
+        let held = self.held.try_clone().map_err(|e| self.not_again(&e))?;
         Index::from_held(&self.path, held, None, &self.reopen.opening())
+    }
+
+    /// The system's refusal `e` of a second descriptor of the file (the
+    /// descriptor limit met): [`CoreError::IndexUnreadable`], as the file
+    /// holds nothing that decides it.
+    fn not_again(&self, e: &std::io::Error) -> CoreError {
+        let file = self.path.display().to_string();
+        Unopened::opened(e, format!("it could not be opened again: {e}")).error(&file, |message| {
+            CoreError::IndexCorrupt {
+                file: file.clone(),
+                message,
+                budget_cut: false,
+            }
+        })
     }
 
     /// A connection of its own to the same file, the sandbox of `query
@@ -491,15 +501,13 @@ impl Index {
             message,
             budget_cut: false,
         };
-        let held = self
-            .held
-            .try_clone()
-            .map_err(|e| corrupt(format!("it could not be opened again: {e}")))?;
-        let (mut db, _) =
-            connect_held(&self.path, held, &self.reopen.opening()).map_err(corrupt)?;
+        let file = self.path.display().to_string();
+        let held = self.held.try_clone().map_err(|e| self.not_again(&e))?;
+        let (mut db, _) = connect_file(&self.path, held, &self.reopen.opening())
+            .map_err(|e| e.error(&file, corrupt))?;
         db.execute_batch("PRAGMA temp_store = MEMORY;")
             .map_err(|e| corrupt(read_error(&e)))?;
-        let tables = check_schema(&mut db, &Arc::default()).map_err(corrupt)?;
+        let tables = schema_of(&mut db, &Arc::default()).map_err(|e| e.error(&file, corrupt))?;
         held_to_layout(&tables).map_err(corrupt)?;
         page_size(&db).map_err(|e| corrupt(read_error(&e)))?;
         Ok(db)
@@ -514,10 +522,19 @@ impl Index {
         // The one open of the scan's path duscope makes: a FIFO, a device or
         // a symbolic link there is refused at once, unopened, and nothing
         // waits.
-        let held = duscope_walk::open_regular(path).map_err(|e| CoreError::IndexCorrupt {
-            file: path.display().to_string(),
-            message: format!("it is not a saved scan's file: {e}"),
-            budget_cut: false,
+        // The system's refusal (its permissions, the descriptor limit, a
+        // failing disk) is the system's, said so, never the file's content.
+        let held = duscope_walk::open_regular(path).map_err(|e| {
+            let file = path.display().to_string();
+            let mut refused = Unopened::opened(&e, format!("it could not be opened: {e}"));
+            if refused.system.is_none() {
+                refused.message = format!("it is not a saved scan's file: {e}");
+            }
+            refused.error(&file, |message| CoreError::IndexCorrupt {
+                file: file.clone(),
+                message,
+                budget_cut: false,
+            })
         })?;
         Index::from_held(path, held, disk, opening)
     }
@@ -539,11 +556,12 @@ impl Index {
         if let Some(before) = &opening.before {
             before();
         }
-        let (mut db, held) = connect_held(path, held, opening).map_err(corrupt)?;
+        let (mut db, held) =
+            connect_file(path, held, opening).map_err(|e| e.error(&file, corrupt))?;
         if let Some(after) = &opening.after {
             after();
         }
-        let tables = check_schema(&mut db, &Arc::default()).map_err(corrupt)?;
+        let tables = schema_of(&mut db, &Arc::default()).map_err(|e| e.error(&file, corrupt))?;
         Budget::install(&budget, &mut db, disk.unwrap_or(&held))
             .map_err(|e| corrupt(read_error(&e)))?;
         // The version first: a file of another major may lay out its tables
@@ -1389,7 +1407,7 @@ impl Index {
             return None;
         }
         if id >= self.len {
-            self.fail(&rusqlite::Error::QueryReturnedNoRows);
+            self.fail(&past_count(id, self.len));
             return None;
         }
         let start = id - id % BLOCK;
@@ -2562,6 +2580,15 @@ pub(crate) fn missing(id: u32, len: u32) -> rusqlite::Error {
     ))
 }
 
+/// The error of id `id`, at or past the scan's `len` entries, which a row
+/// named (a parent, a hard link's first link, an entry a lookup found):
+/// the ids stop below `n_entries`.
+pub(crate) fn past_count(id: u32, len: u32) -> rusqlite::Error {
+    layout_error(format!(
+        "a row names id {id}, which is not below n_entries {len}"
+    ))
+}
+
 /// What a read that keeps every row it reads holds ([`Index::kept`]),
 /// counted against the bytes the file holds: each row's names and text
 /// values (a file's `kind`, a volume's mount point, type and options), and
@@ -2890,11 +2917,11 @@ const OPEN_STACK: usize = 2 << 20;
 /// renamed over the path there is read under the checks every connection
 /// gets, with the checked file's budget, under the ceiling and the heap
 /// limit.
-fn connect_held(
+fn connect_file(
     path: &Path,
     held: std::fs::File,
     opening: &Opening,
-) -> Result<(Connection, std::fs::File), String> {
+) -> Result<(Connection, std::fs::File), Unopened> {
     let named = if opening.by_name {
         None
     } else {
@@ -2910,10 +2937,123 @@ fn connect_held(
     let (db, lent) = in_time(opening.deadline, opening.parked, move || {
         (tried(most, || connect(&name)), lent)
     })?;
-    let db = db.map_err(|e| open_error(&e))?;
+    let db = db.map_err(|e| Unopened::sqlite(&e, open_error(&e)))?;
     match lent.or(kept) {
         Some(held) => Ok((db, held)),
-        None => Err("it could not be opened: the open stopped".to_owned()),
+        None => Err("it could not be opened: the open stopped".to_owned().into()),
+    }
+}
+
+/// [`connect_file`], its refusal's message alone.
+#[cfg(test)]
+fn connect_held(
+    path: &Path,
+    held: std::fs::File,
+    opening: &Opening,
+) -> Result<(Connection, std::fs::File), String> {
+    connect_file(path, held, opening).map_err(|refused| refused.message)
+}
+
+/// Why a saved scan's file did not open: the message, and where the
+/// system refused it, not what the file holds, the kind of the system's
+/// error ([`system_refusal`]). A refusal the file's content decides (not a
+/// database, a schema no duscope writes, a FIFO or a link at its name) has
+/// none.
+#[derive(Debug)]
+struct Unopened {
+    /// What failed, in duscope's words.
+    message: String,
+    /// The kind of the system's error, where the system refused it.
+    system: Option<std::io::ErrorKind>,
+}
+
+impl From<String> for Unopened {
+    fn from(message: String) -> Unopened {
+        Unopened {
+            message,
+            system: None,
+        }
+    }
+}
+
+impl Unopened {
+    /// `SQLite`'s failed open or first read `e`, said as `message`.
+    fn sqlite(e: &rusqlite::Error, message: String) -> Unopened {
+        Unopened {
+            message,
+            system: system_refusal(e),
+        }
+    }
+
+    /// The failed open of the file, `e`, as `message` says it: one with an
+    /// error number is the system's (its permissions, the descriptor
+    /// limit, a failing disk), but for a file gone from its path, which
+    /// reads as a scan no longer there; a refusal of what is at the path,
+    /// which [`duscope_walk::open_regular`] makes with none (a link, a
+    /// FIFO, a device, a directory), is the file's.
+    fn opened(e: &std::io::Error, message: String) -> Unopened {
+        let system = e.raw_os_error().is_some() && e.kind() != std::io::ErrorKind::NotFound;
+        Unopened {
+            message,
+            system: system.then(|| e.kind()),
+        }
+    }
+
+    /// As the error the scan at `file` answers: [`CoreError::IndexUnreadable`]
+    /// where the system refused it and a regular file is still at `file`,
+    /// `corrupt`'s otherwise. What `SQLite` opens by the name may not be
+    /// the file duscope checked: a FIFO or a directory put at the name
+    /// fails its reads with an I/O error, which is what is at the name, as
+    /// [`duscope_walk::open_regular`] refuses those itself.
+    fn error(self, file: &str, corrupt: impl FnOnce(String) -> CoreError) -> CoreError {
+        match self.system {
+            Some(kind) if regular_at(file) => CoreError::IndexUnreadable {
+                file: file.to_owned(),
+                message: format!("cannot read the index {file}: {}", self.message),
+                kind,
+            },
+            _ => corrupt(self.message),
+        }
+    }
+}
+
+/// Whether a regular file is at `file` (an lstat, not followed), or what is
+/// there cannot be looked at either, which leaves the system's refusal as
+/// it is. Nothing at `file`, or anything but a regular file, is no.
+fn regular_at(file: &str) -> bool {
+    match std::fs::symlink_metadata(file) {
+        Ok(found) => found.file_type().is_file(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Where `SQLite`'s error `e`, met as it opened a saved scan or loaded its
+/// schema, is the system's refusal and not the file's content: the kind of
+/// the system's error. `SQLITE_PERM` is the permissions'
+/// (`PermissionDenied`); `SQLITE_CANTOPEN` (but a link refused) and an
+/// I/O error (`SQLITE_IOERR_*`: `EIO`, `ESTALE`, a descriptor limit met)
+/// another's. A short read, a file shorter than its header says, and
+/// memory past the heap limit a crafted file can claim are the file's, as
+/// is every other code (`SQLITE_CORRUPT`, `SQLITE_NOTADB`, a schema
+/// refused).
+fn system_refusal(e: &rusqlite::Error) -> Option<std::io::ErrorKind> {
+    use rusqlite::ffi;
+
+    let error = e.sqlite_error()?;
+    match error.code {
+        rusqlite::ErrorCode::PermissionDenied => Some(std::io::ErrorKind::PermissionDenied),
+        rusqlite::ErrorCode::CannotOpen if error.extended_code != ffi::SQLITE_CANTOPEN_SYMLINK => {
+            Some(std::io::ErrorKind::Other)
+        }
+        rusqlite::ErrorCode::SystemIoFailure
+            if !matches!(
+                error.extended_code,
+                ffi::SQLITE_IOERR_SHORT_READ | ffi::SQLITE_IOERR_NOMEM
+            ) =>
+        {
+            Some(std::io::ErrorKind::Other)
+        }
+        _ => None,
     }
 }
 
@@ -3376,8 +3516,10 @@ fn statement(stmt: &StmtRef<'_>) -> usize {
 /// `SQLite` and not to a reading of its text. Held to the bytes, the rows
 /// typed `table` are `SQLite`'s tables. And where the schema has no view,
 /// `SQLite`'s own list of its tables must be those ([`sqlite_tables`]).
-/// Returns each table's shape.
-fn check_schema(db: &mut Connection, calls: &Arc<AtomicU32>) -> Result<Vec<Shape>, String> {
+/// Returns each table's shape. The schema's load is the first read of the
+/// file: where the system refuses it (`EIO`, `ESTALE`), so says the
+/// refusal ([`Unopened`]).
+fn schema_of(db: &mut Connection, calls: &Arc<AtomicU32>) -> Result<Vec<Shape>, Unopened> {
     let counted = Arc::clone(calls);
     db.progress_handler(
         STEPS_PER_CALL,
@@ -3385,29 +3527,24 @@ fn check_schema(db: &mut Connection, calls: &Arc<AtomicU32>) -> Result<Vec<Shape
     )
     .map_err(|e| e.to_string())?;
     let too_large = || format!("its schema has more than {SCHEMA_OBJECTS} objects");
+    let refused = |e: &rusqlite::Error| {
+        if calls.load(Ordering::Relaxed) >= SCHEMA_CALLS {
+            Unopened::from(too_large())
+        } else {
+            Unopened::sqlite(e, e.to_string())
+        }
+    };
     let schema = (|| {
         // The schema loads as the first statement is prepared.
-        let mut stmt = db.prepare(OBJECTS).map_err(|e| {
-            if calls.load(Ordering::Relaxed) >= SCHEMA_CALLS {
-                too_large()
-            } else {
-                e.to_string()
-            }
-        })?;
+        let mut stmt = db.prepare(OBJECTS).map_err(|e| refused(&e))?;
         calls.store(0, Ordering::Relaxed);
-        schema_objects(&mut stmt).map_err(|e| {
-            if calls.load(Ordering::Relaxed) >= SCHEMA_CALLS {
-                too_large()
-            } else {
-                e.to_string()
-            }
-        })
+        schema_objects(&mut stmt).map_err(|e| refused(&e))
     })();
     db.progress_handler(0, None::<fn() -> bool>)
         .map_err(|e| e.to_string())?;
     let objects = schema?;
     if objects.len() > SCHEMA_OBJECTS {
-        return Err(too_large());
+        return Err(too_large().into());
     }
     let tables = objects
         .iter()
@@ -3422,6 +3559,12 @@ fn check_schema(db: &mut Connection, calls: &Arc<AtomicU32>) -> Result<Vec<Shape
     }
     unlisted(db, &objects, &tables)?;
     Ok(tables)
+}
+
+/// [`schema_of`], its refusal's message alone.
+#[cfg(test)]
+fn check_schema(db: &mut Connection, calls: &Arc<AtomicU32>) -> Result<Vec<Shape>, String> {
+    schema_of(db, calls).map_err(|refused| refused.message)
 }
 
 /// The statement [`schema_objects`] reads.
@@ -3714,10 +3857,21 @@ fn index_version(db: &Connection, found: &[Shape]) -> Result<String, String> {
             return Err(format!("scan_meta.{} is a generated column", c.name));
         }
     }
+    // Any value is a version: one that is not text, or not `major.minor`,
+    // is of no major this build reads ([`major`]), and refused so, never
+    // as a damaged file.
     db.query_row(
         "SELECT value FROM scan_meta WHERE key = 'index_version'",
         [],
-        |row| row.get(0),
+        |row| {
+            Ok(match row.get_ref(0)? {
+                ValueRef::Text(text) => String::from_utf8_lossy(text).into_owned(),
+                ValueRef::Integer(n) => format!("{n} (stored as an integer, not as text)"),
+                ValueRef::Real(x) => format!("{x} (stored as a real, not as text)"),
+                ValueRef::Blob(_) => "a blob, not text".to_owned(),
+                ValueRef::Null => "NULL, not text".to_owned(),
+            })
+        },
     )
     .map_err(|e| e.to_string())
 }
@@ -3918,9 +4072,14 @@ pub fn older_major(version: &str) -> bool {
     major(version).is_some_and(|major| major < MAJOR)
 }
 
-/// The major of a `major.minor` version.
+/// The major of a `major.minor` version, each part ASCII digits alone: a
+/// sign, a space or a third part makes no version.
 fn major(version: &str) -> Option<u32> {
     let (major, minor) = version.split_once('.')?;
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if !digits(major) || !digits(minor) {
+        return None;
+    }
     minor.parse::<u32>().ok()?;
     major.parse().ok()
 }

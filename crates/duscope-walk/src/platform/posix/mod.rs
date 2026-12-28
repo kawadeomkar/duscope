@@ -4,6 +4,7 @@
 pub(crate) mod data;
 mod identity;
 pub(crate) mod output;
+pub(crate) mod place;
 pub(crate) mod signal;
 pub(crate) mod stamp;
 pub(crate) mod system;

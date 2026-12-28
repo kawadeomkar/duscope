@@ -5,7 +5,9 @@ directory, mode 0600. The index directory is the one `--index-dir`,
 `DUSCOPE_INDEX_DIR` or the configuration file's `index_dir` names, else
 `$XDG_CACHE_HOME/duscope` (an absolute `XDG_CACHE_HOME`), else
 `~/Library/Caches/duscope` on macOS and `~/.cache/duscope` on Linux. duscope writes the file once,
-after the scan, and never changes it: a rescan writes a new file. This page
+after the scan, and never changes it: a rescan writes a new file, and a save
+never replaces a file at its name ([limits](limits.md#a-save-never-replaces-a-saved-scan)).
+This page
 describes `index_version` 3.0, whose DDL is
 [schemas/index/v3.sql](../schemas/index/v3.sql).
 
@@ -408,7 +410,8 @@ secondary index changes no version. A change to what an existing column means
 is a new major version (2.2, which only builds of `main` wrote, changed
 what an excluded directory's totals count as a minor; [2.2](#22)). A reader
 refuses a file of any other major, older or newer, and an `index_version`
-that is not `major.minor`, before it reads the other tables:
+that is not `major.minor` (text, each part ASCII digits alone: not `+3.0`,
+nor `3` or `3.0` stored as a number), before it reads the other tables:
 `index_version_mismatch`, exit 5, with a hint to scan again. `scans` counts
 the files of an older major it finds, and `scans --prune` removes them.
 
@@ -451,7 +454,10 @@ duscope opens every index file the same way, trusted or not ([SECURITY.md](../SE
   size checked before its first statement, and reads that schema for as
   long as it is open.
 - **Read-only and immutable.** Defensive mode is on and the schema is
-  untrusted. SQLite's heap is held to 256 MiB in the process: a read that
+  untrusted. A `-wal` or `-journal` file beside a saved scan is never read,
+  as `immutable=1` reads none: duscope answers from the saved file alone,
+  where SQLite's own shell, given a plain path, would read an edit someone
+  left in a WAL there. SQLite's heap is held to 256 MiB in the process: a read that
   needs more, as one that meets an index key overflowing into hundreds of
   megabytes would, fails `index_corrupt`.
 - **Switched off.** Views, triggers and attached databases. A view is never

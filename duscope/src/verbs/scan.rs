@@ -316,6 +316,21 @@ pub fn save(
     output: &Output,
     announce: bool,
 ) -> Result<(), Failure> {
+    save_under(scanned, walk, excludes, id, index_dir, output, announce).map(drop)
+}
+
+/// [`save`], returning the id the scan is saved under: `id`, or a fresh one
+/// where `id` names a saved scan by the time of the save, which is never
+/// replaced. What a caller that reads the saved scan back opens.
+pub fn save_under(
+    scanned: &Scanned,
+    walk: &WalkArgs,
+    excludes: &[String],
+    id: &ScanId,
+    index_dir: Option<&Path>,
+    output: &Output,
+    announce: bool,
+) -> Result<ScanId, Failure> {
     let dir = match index_dir {
         Some(dir) => dir.to_owned(),
         None => {
@@ -327,7 +342,7 @@ pub fn save(
     };
     // Ctrl-C, or a tool call's cancellation, stays unreported: `main` then
     // replaces a tool's envelope, whose scan id names no file (P3-MCP-09).
-    write_index(scanned, walk, excludes, id, &dir).map_err(|failure| {
+    let saved = write_index(scanned, walk, excludes, id, &dir).map_err(|failure| {
         if save_refused(&failure) {
             failure.reported()
         } else {
@@ -336,15 +351,24 @@ pub fn save(
     })?;
     // An MCP tool's scan is the server's to remove; a person's never is.
     if super::mcp::running_call().is_some() {
-        super::scans::mark_served(&dir, id);
+        super::scans::mark_served(&dir, &saved);
     }
-    if announce && !output.is_json() {
+    // The id the output gave named a saved scan by the time of the save,
+    // which is never replaced: the scan is saved under a fresh id, and
+    // stderr says so whatever the mode.
+    if saved != *id {
+        log::warn!(
+            "scan id {id}, which the output gives, names another saved scan by now: this scan \
+             is saved as {saved} ({})",
+            index_path(&dir, &saved).display()
+        );
+    } else if announce && !output.is_json() {
         crate::out::stderr_line(&format!(
             "saved as {id} ({})",
             index_path(&dir, id).display()
         ));
     }
-    Ok(())
+    Ok(saved)
 }
 
 /// Whether `failure` is a save that failed, `index_write_failed`, or that
@@ -376,14 +400,15 @@ pub(super) fn save_hint(failure: Failure, hint: impl Into<String>) -> Failure {
 /// Writes the index of `scanned` under `dir`, silently: what `save` and a
 /// rescan the viewer runs beside its terminal share. Stopped by the scan's
 /// flag ([`Scanned::stop`]), it fails `interrupted` (exit 130) and saves
-/// nothing.
+/// nothing. Returns the id the scan is saved under: `id`, or a fresh one
+/// where `id` names a saved scan by then, which is never replaced.
 pub(super) fn write_index(
     scanned: &Scanned,
     walk: &WalkArgs,
     excludes: &[String],
     id: &ScanId,
     dir: &Path,
-) -> Result<(), Failure> {
+) -> Result<ScanId, Failure> {
     let root_volume = scanned.arena.volumes().first();
     let meta = ScanMeta {
         scan_id: id.clone(),
@@ -409,21 +434,21 @@ pub(super) fn write_index(
         tool_version: env!("CARGO_PKG_VERSION").to_owned(),
     };
     let started = Instant::now();
-    IndexWriter::write_until(&scanned.arena, &scanned.rollup, &meta, dir, &scanned.stop).map_err(
-        |e| match e {
-            // Ctrl-C, or the tool call's cancellation or deadline, after the
-            // walk or an import's read: one line on stderr from a shell, as
-            // during the walk.
-            CoreError::IndexWriteStopped => Failure::new(
-                Exit::Interrupted,
-                "interrupted",
-                "the scan was interrupted before its index was saved",
-            ),
-            // Refused before anything is written: the location rule's code.
-            e @ CoreError::LinkedScans(_) => super::source::core_failure(e),
-            e => save_failed(e.to_string()),
-        },
-    )?;
+    let saved =
+        IndexWriter::write_until(&scanned.arena, &scanned.rollup, &meta, dir, &scanned.stop)
+            .map_err(|e| match e {
+                // Ctrl-C, or the tool call's cancellation or deadline, after the
+                // walk or an import's read: one line on stderr from a shell, as
+                // during the walk.
+                CoreError::IndexWriteStopped => Failure::new(
+                    Exit::Interrupted,
+                    "interrupted",
+                    "the scan was interrupted before its index was saved",
+                ),
+                // Refused before anything is written: the location rule's code.
+                e @ CoreError::LinkedScans(_) => super::source::core_failure(e),
+                e => save_failed(e.to_string()),
+            })?;
     let secs = started.elapsed().as_secs_f64();
     let entries = scanned.rollup.len();
     #[allow(clippy::cast_precision_loss)]
@@ -432,7 +457,7 @@ pub(super) fn write_index(
         "write: {} entries in {secs:.3} s: {per_entry:.2} µs/entry",
         thousands(entries as u64)
     );
-    Ok(())
+    Ok(saved)
 }
 
 /// The scan's options as `scan_meta.options` records them, for a rescan

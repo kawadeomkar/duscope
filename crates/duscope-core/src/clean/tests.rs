@@ -629,8 +629,8 @@ fn scan_of(env: &TestEnv, root: &Path) -> Index {
     let meta = meta(root);
     let dir = env.tmp_dir().join("index");
     fs::create_dir_all(&dir).unwrap();
-    IndexWriter::write(&arena, &rollup, &meta, &dir).unwrap();
-    Index::open(&index_path(&dir, &meta.scan_id)).unwrap()
+    let id = IndexWriter::write(&arena, &rollup, &meta, &dir).unwrap();
+    Index::open(&index_path(&dir, &id)).unwrap()
 }
 
 /// Appends `n` bytes to the file at `path`: the same inode, grown.

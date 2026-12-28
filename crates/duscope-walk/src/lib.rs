@@ -1343,6 +1343,70 @@ pub fn sync_checked(dir: &CheckedDir) -> io::Result<()> {
     platform::sync_checked(dir)
 }
 
+/// Renames `from` to `to`, both names in `dir`, only where nothing is at
+/// `to`, through `dir`'s descriptor: the system's rename that refuses a
+/// name taken (`renameat2`'s `RENAME_NOREPLACE` on Linux, `renameatx_np`'s
+/// `RENAME_EXCL` on macOS). Nothing at `to` is ever replaced. A saved scan
+/// is put at its name so.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::AlreadyExists`] when something is at `to`;
+/// [`io::ErrorKind::Unsupported`], nothing renamed, where the filesystem or
+/// the kernel has no such rename (NFS, 9p and some FUSE and overlay setups
+/// on Linux; some filesystems on macOS): [`link_no_replace`] then does what
+/// it can; [`io::ErrorKind::InvalidInput`] when a name is not one name in
+/// the directory; otherwise the rename's error.
+pub fn rename_no_replace(dir: &CheckedDir, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    platform::rename_no_replace(dir, from, to)
+}
+
+/// Gives the file `from` in `dir` the name `to` there too, only where
+/// nothing is at `to` (`linkat`, through `dir`'s descriptor, never
+/// following a link at `from`): where [`rename_no_replace`] is unsupported,
+/// a save gives its file its name so, then removes the temporary name.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::AlreadyExists`] when something is at `to`;
+/// [`io::ErrorKind::InvalidInput`] when a name is not one name in the
+/// directory; otherwise the link's error, where the filesystem has no hard
+/// links among them.
+pub fn link_no_replace(dir: &CheckedDir, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    platform::link_no_replace(dir, from, to)
+}
+
+/// Gives what is at `path` the mode 0700, the owner's alone, by its name
+/// and never through a symbolic link at its last component (`fchmodat`
+/// with `AT_SYMLINK_NOFOLLOW`): no permission on the directory itself is
+/// needed, so a directory a save made under a umask that clears its
+/// owner's read bit is given its mode too.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::Unsupported`], nothing changed, where the C library
+/// cannot set a mode so (an old glibc, or glibc without `/proc`) or a
+/// symbolic link is at `path` on Linux; [`io::ErrorKind::NotFound`] from
+/// musl without `/proc` as from a path with nothing at it;
+/// [`io::ErrorKind::PermissionDenied`] from a sandbox that refuses the
+/// system call glibc 2.39 makes (`fchmodat2`) as from another user's
+/// directory; otherwise the system's error.
+pub fn make_private(path: &Path) -> io::Result<()> {
+    platform::make_private(path)
+}
+
+/// Syncs `file`'s data to the disk: on macOS to the disk's medium
+/// (`F_FULLFSYNC`), with `fsync` where the filesystem has no such sync, as
+/// `SQLite` falls back (an SMB share, a FUSE filesystem); `fsync` on Linux.
+/// [`sync_checked`] syncs a directory the same way.
+///
+/// # Errors
+///
+/// The sync's error.
+pub fn sync_file(file: &std::fs::File) -> io::Result<()> {
+    platform::sync_file(file)
+}
+
 /// Deletes the directory `name` and everything under it from `parent`, as
 /// `clean --permanent` does: only when its device and inode are `expect`;
 /// then depth first through each directory's descriptor, each opened with
