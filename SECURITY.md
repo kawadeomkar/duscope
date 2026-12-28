@@ -197,10 +197,10 @@ applies:
   holds: a comb of 2,600 levels with two more directories beside each (7,801 in all) took 8.4 s
   on one thread, which reaches past them, and 3.6 s on 16 (arm64 macOS).
 - **A query or a verb on a saved scan** takes time and memory that grow with the scan. No single
-  read of the file runs past its step budget ([Index files](#3-index-files)), and once one read
-  has met it every later read of the file fails at once, but a crafted file can stop each read
-  just short of it, so the most a file can cost a verb, or an MCP call, is the reads the verb
-  makes times the budget. An incremental `rescan` (macOS) also waits, outside that budget, for
+  statement run on the file passes its step budget ([Index files](#3-index-files)), and once one
+  has met it every later statement on the file fails at once, but a crafted file can stop each
+  statement just short of it, so the most a file can cost a verb, or an MCP call, is the statements
+  it runs times the budget. An incremental `rescan` (macOS) also waits, outside that budget, for
   the system's history of the volumes the scan entered: 30 s at most in all by default, or
   twice the saved scan's own duration where that is less; under `--incremental`, 30 s for each
   place the scan entered a volume, of which it replays 64 a volume and 256 in all, about two
@@ -618,7 +618,7 @@ virtual tables and crafted pages.
     `crates/duscope-core/src/ancestry.rs`).
   - **Time.** Each statement stops at the step budget drawn from what the file holds, 2^35
     steps at most (`Budget`, `budget_pages`), and the open at its deadline. Within these a
-    crafted file can still cost each read a verb makes about 7 minutes at the ceiling, and each
+    crafted file can still cost each statement a verb runs about 7 minutes at the ceiling, and each
     seek that meets an index key overflowing into data the file holds a copy of that key, up to
     256 MiB, in a step the budget does not count: the seeks times the copy.
 
@@ -690,7 +690,8 @@ virtual tables and crafted pages.
     many: a read of a range of rows a page at a time runs a statement for each page, and ends
     because each page's rows are held to the ids it asked for, in id order, so that the next page
     starts past it; a file whose pages lead back to earlier ones gives a page rows out of that
-    range or order, and the read fails `index_corrupt` at that page. The pages a file holds are
+    range or order, and the read fails `index_corrupt` at the first such row its statement returns,
+    or ends without them where the statement leaves those rows out. The pages a file holds are
     its page count, but where its blocks on disk (`st_blocks`) hold fewer than an eighth of them,
     the data it holds are asked (`lseek`'s `SEEK_DATA` and `SEEK_HOLE`): a file whose data fill
     fewer than half the pages it claims is
