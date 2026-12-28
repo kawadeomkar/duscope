@@ -316,7 +316,9 @@ fn parse(argv: impl IntoIterator<Item = OsString>) -> Result<(Cli, ArgMatches), 
             ));
         }
     }
-    let cli = Cli::from_arg_matches(&matches)?;
+    let mut cli = Cli::from_arg_matches(&matches)?;
+    cli::apply_environment(&mut cli, |name| std::env::var_os(name))
+        .map_err(|why| command.error(ErrorKind::InvalidValue, why))?;
     let verb = matches
         .subcommand()
         .map_or_else(|| matches.clone(), |(_, sub)| sub.clone());

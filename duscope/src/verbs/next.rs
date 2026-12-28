@@ -259,9 +259,11 @@ fn selector(id: &str, file: &Path) -> Vec<String> {
     }
 }
 
-/// The index directory a command without `--index-dir` reads.
+/// The index directory a command without `--index-dir` reads: an exported
+/// but empty `DUSCOPE_INDEX_DIR` names none, as for the command itself.
 fn plain_dir() -> Option<PathBuf> {
     std::env::var_os("DUSCOPE_INDEX_DIR")
+        .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .or_else(|| duscope_core::index::default_dir(|name| std::env::var_os(name)))
 }

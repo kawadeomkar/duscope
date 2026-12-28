@@ -40,9 +40,7 @@ Options:
 
 Scan:
       --threads <N>
-          Worker threads (default: the platform's, from its thread sweep)
-          
-          [env: DUSCOPE_THREADS=]
+          Worker threads (default: DUSCOPE_THREADS, else the platform's, from its thread sweep)
 
   -x, --one-file-system
           Stay on the root's mount
@@ -136,9 +134,7 @@ Output:
       --theme <THEME>
           The colours: a theme name or the path of a theme file
           
-          mocha|tokyo-night|dracula|gruvbox|light|terminal-native|no-color
-          
-          [env: DUSCOPE_THEME=]
+          mocha|tokyo-night|dracula|gruvbox|light|terminal-native|no-color; by default DUSCOPE_THEME
 
       --pool-files
           Pool files into their directory's tile
@@ -249,6 +245,4 @@ Output:
       --index-dir <DIR>
           Where saved scans are kept
           
-          Default: $XDG_CACHE_HOME/duscope, else in the platform's cache directory
-          
-          [env: DUSCOPE_INDEX_DIR]
+          Default: DUSCOPE_INDEX_DIR, else $XDG_CACHE_HOME/duscope, else in the platform's cache directory

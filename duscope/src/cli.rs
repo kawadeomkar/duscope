@@ -76,6 +76,71 @@ impl Cli {
             _ => self.query_args().is_some_and(|q| q.all),
         }
     }
+
+    /// The flags of the scan the verb runs, for a verb that scans.
+    fn walk_args_mut(&mut self) -> Option<&mut WalkArgs> {
+        match &mut self.verb {
+            None => Some(&mut self.scan.walk),
+            Some(
+                Verb::Scan(ScanArgs { walk, .. })
+                | Verb::View(ViewArgs { walk, .. })
+                | Verb::Top(TopArgs { walk, .. })
+                | Verb::Tree(TreeArgs { walk, .. })
+                | Verb::ByType(ByTypeArgs { walk, .. })
+                | Verb::Stale(StaleArgs { walk, .. })
+                | Verb::Caches(CachesArgs { walk, .. })
+                | Verb::Summary(SummaryArgs { walk, .. })
+                | Verb::Query(SqlArgs { walk, .. })
+                | Verb::Export(ExportArgs { walk, .. })
+                | Verb::Render(RenderArgs { walk, .. }),
+            ) => Some(walk),
+            Some(_) => None,
+        }
+    }
+
+    /// `--theme`, for a verb that draws the map and takes `DUSCOPE_THEME`
+    /// for it (`render` reads the variable where it draws).
+    fn theme_mut(&mut self) -> Option<&mut Option<OsString>> {
+        match &mut self.verb {
+            None => Some(&mut self.scan.theme),
+            Some(Verb::Scan(ScanArgs { theme, .. }) | Verb::View(ViewArgs { theme, .. })) => {
+                Some(theme)
+            }
+            Some(_) => None,
+        }
+    }
+}
+
+/// The variables that stand in for a flag not given: `DUSCOPE_INDEX_DIR`
+/// for `--index-dir`, `DUSCOPE_THREADS` for `--threads` and `DUSCOPE_THEME`
+/// for `--theme`, each read through `var` (`std::env::var_os` in the
+/// binary) where the verb has the flag. A variable exported but empty is
+/// unset, as every `DUSCOPE_` variable is. clap's own reading of a
+/// variable takes an empty one as a value given, and duscope cannot unset
+/// one before clap reads it (`remove_var` is unsafe), so these are read
+/// here, after clap, and a value refused names the variable, not the flag.
+pub fn apply_environment(
+    cli: &mut Cli,
+    var: impl Fn(&str) -> Option<OsString>,
+) -> Result<(), String> {
+    let set = |name: &str| var(name).filter(|value| !value.is_empty());
+    if cli.global.index_dir.is_none() {
+        cli.global.index_dir = set("DUSCOPE_INDEX_DIR").map(PathBuf::from);
+    }
+    if let Some(walk) = cli.walk_args_mut()
+        && walk.threads.is_none()
+        && let Some(threads) = set("DUSCOPE_THREADS")
+    {
+        let text = threads.to_string_lossy();
+        walk.threads =
+            Some(parse_threads(&text).map_err(|why| format!("DUSCOPE_THREADS={text}: {why}"))?);
+    }
+    if let Some(theme) = cli.theme_mut()
+        && theme.is_none()
+    {
+        *theme = set("DUSCOPE_THEME");
+    }
+    Ok(())
 }
 
 /// The flags every verb takes before or after its name, beside the output
@@ -108,14 +173,9 @@ pub struct GlobalArgs {
 
     /// Where saved scans are kept
     ///
-    /// Default: $XDG_CACHE_HOME/duscope, else in the platform's cache directory
-    #[arg(
-        long,
-        global = true,
-        env = "DUSCOPE_INDEX_DIR",
-        hide_env_values = true,
-        value_name = "DIR"
-    )]
+    /// Default: DUSCOPE_INDEX_DIR, else $XDG_CACHE_HOME/duscope, else in the platform's cache
+    /// directory
+    #[arg(long, global = true, value_name = "DIR")]
     pub index_dir: Option<PathBuf>,
 }
 
@@ -442,8 +502,8 @@ pub struct WalkArgs {
     #[arg(value_name = "PATH")]
     pub path: Option<PathBuf>,
 
-    /// Worker threads (default: the platform's, from its thread sweep)
-    #[arg(long, env = "DUSCOPE_THREADS", value_parser = parse_threads, value_name = "N")]
+    /// Worker threads (default: DUSCOPE_THREADS, else the platform's, from its thread sweep)
+    #[arg(long, value_parser = parse_threads, value_name = "N")]
     pub threads: Option<usize>,
 
     /// Stay on the root's mount
@@ -642,10 +702,10 @@ pub struct ScanArgs {
 
     /// The colours: a theme name or the path of a theme file
     ///
-    /// mocha|tokyo-night|dracula|gruvbox|light|terminal-native|no-color
+    /// mocha|tokyo-night|dracula|gruvbox|light|terminal-native|no-color; by default
+    /// DUSCOPE_THEME
     #[arg(
         long,
-        env = "DUSCOPE_THEME",
         value_name = "THEME",
         value_parser = ThemeName,
         hide_possible_values = true,
@@ -702,10 +762,9 @@ pub struct ViewArgs {
     /// The colours: a theme name or the path of a theme file
     ///
     /// mocha|tokyo-night|dracula|gruvbox|light|terminal-native|no-color; by
-    /// default the terminal's background picks light or mocha
+    /// default DUSCOPE_THEME, else the terminal's background picks light or mocha
     #[arg(
         long,
-        env = "DUSCOPE_THEME",
         value_name = "THEME",
         value_parser = ThemeName,
         hide_possible_values = true,
@@ -1222,10 +1281,10 @@ pub enum ProviderArg {
 }
 
 /// Fills from the configuration file what no flag and no environment
-/// variable set: flag > environment > file > built-in. clap reads
-/// `DUSCOPE_THREADS` and `DUSCOPE_THEME` into their flags, so a flag still
-/// unset here was given neither way; `matches` (the verb's, or the top
-/// level's without one) tell a defaulted `--attrs` from a given one. The
+/// variable set: flag > environment > file > built-in. [`apply_environment`]
+/// read `DUSCOPE_THREADS` and `DUSCOPE_THEME` into their flags, so a flag
+/// still unset here was given neither way; `matches` (the verb's, or the
+/// top level's without one) tell a defaulted `--attrs` from a given one. The
 /// format goes to [`OutputArgs::configured`], below `DUSCOPE_FORMAT` and the
 /// agent variables. A value the flag would refuse is a usage error naming
 /// the file and line.
@@ -1442,8 +1501,9 @@ fn choice<T: ValueEnum>(
 pub const MAX_THREADS: usize = 1024;
 
 /// A thread count (`--threads`, `DUSCOPE_THREADS`): a whole number up to
-/// [`MAX_THREADS`]. Empty, like 0, leaves the choice to the platform, so an
-/// exported but empty `DUSCOPE_THREADS` is the same as an unset one.
+/// [`MAX_THREADS`]. Blank, like 0, leaves the choice to the platform. (An
+/// exported but empty `DUSCOPE_THREADS` is unset, and the configuration
+/// file's `threads` applies: [`apply_environment`].)
 pub fn parse_threads(text: &str) -> Result<usize, String> {
     let text = text.trim();
     if text.is_empty() {
@@ -1451,12 +1511,8 @@ pub fn parse_threads(text: &str) -> Result<usize, String> {
     }
     match text.parse::<usize>() {
         Ok(n) if n <= MAX_THREADS => Ok(n),
-        Ok(_) => Err(format!(
-            "at most {MAX_THREADS} threads (from --threads or DUSCOPE_THREADS)"
-        )),
-        Err(_) => {
-            Err("not a whole number of threads (from --threads or DUSCOPE_THREADS)".to_owned())
-        }
+        Ok(_) => Err(format!("at most {MAX_THREADS} threads")),
+        Err(_) => Err("not a whole number of threads".to_owned()),
     }
 }
 
