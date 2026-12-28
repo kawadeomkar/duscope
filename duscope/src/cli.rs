@@ -12,13 +12,14 @@
 #![allow(clippy::doc_markdown, clippy::struct_excessive_bools)]
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::builder::TypedValueParser as _;
 use clap::parser::ValueSource;
 use clap::{ArgAction, ArgMatches, Args, Parser, Subcommand, ValueEnum};
 use duscope_core::config::{Config, Setting};
 use duscope_core::query::timegrammar;
+use duscope_treemap::packs::Pack;
 
 use crate::log::Verbosity;
 use crate::out::{FormatArg, OutputArgs};
@@ -98,14 +99,15 @@ impl Cli {
         }
     }
 
-    /// `--theme`, for a verb that draws the map and takes `DUSCOPE_THEME`
-    /// for it (`render` reads the variable where it draws).
-    fn theme_mut(&mut self) -> Option<&mut Option<OsString>> {
+    /// `--theme`, for a verb that draws the map.
+    fn theme_mut(&mut self) -> Option<&mut Option<Theme>> {
         match &mut self.verb {
             None => Some(&mut self.scan.theme),
-            Some(Verb::Scan(ScanArgs { theme, .. }) | Verb::View(ViewArgs { theme, .. })) => {
-                Some(theme)
-            }
+            Some(
+                Verb::Scan(ScanArgs { theme, .. })
+                | Verb::View(ViewArgs { theme, .. })
+                | Verb::Render(RenderArgs { theme, .. }),
+            ) => Some(theme),
             Some(_) => None,
         }
     }
@@ -138,7 +140,10 @@ pub fn apply_environment(
     if let Some(theme) = cli.theme_mut()
         && theme.is_none()
     {
-        *theme = set("DUSCOPE_THEME");
+        *theme = set("DUSCOPE_THEME").map(|name| Theme {
+            name,
+            from: Origin::Variable,
+        });
     }
     Ok(())
 }
@@ -181,6 +186,50 @@ impl<T> Configured<T> {
 fn configuration_error(at: &str, why: &str) -> Failure {
     let failure = Failure::new(Exit::Usage, "usage", format!("{at}: {why}")).hint(CONFIG_HINT);
     crate::verbs::mcp::unquoted(failure, crate::verbs::mcp::CONFIGURATION)
+}
+
+/// A theme as given: a pack's name or a theme file's path, and where it
+/// came from, which an error about it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Theme {
+    /// The pack's name or the file's path.
+    pub name: OsString,
+    /// Where it was given.
+    pub from: Origin,
+}
+
+/// Where a value that a flag also takes was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin {
+    /// The flag.
+    Flag,
+    /// The flag's variable (`DUSCOPE_THEME`).
+    Variable,
+    /// The configuration file, at `config.toml:line: [defaults] key`.
+    File(String),
+}
+
+impl Theme {
+    /// Whether it was named with `--theme`.
+    pub fn typed(&self) -> bool {
+        self.from == Origin::Flag
+    }
+
+    /// The usage error of a theme that cannot be used, `why` (which starts
+    /// with the name or the file's path): it names where the theme was
+    /// given, and how to give another.
+    pub fn refused(&self, why: &str) -> Failure {
+        let usage = |message: String| Failure::new(Exit::Usage, "usage", message);
+        match &self.from {
+            Origin::Flag => usage(format!("--theme {why}")).hint(
+                "Run duscope scan --theme with mocha, tokyo-night, dracula, gruvbox, light, terminal-native, no-color or a theme file",
+            ),
+            Origin::Variable => usage(format!("DUSCOPE_THEME={why}")).hint(
+                "Set DUSCOPE_THEME to mocha, tokyo-night, dracula, gruvbox, light, terminal-native, no-color or a theme file, or unset it",
+            ),
+            Origin::File(at) => configuration_error(at, why),
+        }
+    }
 }
 
 /// The flags every verb takes before or after its name, beside the output
@@ -758,7 +807,7 @@ pub struct ScanArgs {
         hide_possible_values = true,
         help_heading = "Output"
     )]
-    pub theme: Option<OsString>,
+    pub theme: Option<Theme>,
 
     /// Pool files into their directory's tile
     #[arg(long, help_heading = "Output")]
@@ -817,7 +866,7 @@ pub struct ViewArgs {
         hide_possible_values = true,
         help_heading = "Viewer"
     )]
-    pub theme: Option<OsString>,
+    pub theme: Option<Theme>,
 }
 
 /// `top`'s flags.
@@ -1015,7 +1064,8 @@ pub struct RenderArgs {
     /// The colours: a theme name or the path of a theme file
     ///
     /// mocha|tokyo-night|dracula|gruvbox|light, or a theme file; by default
-    /// DUSCOPE_THEME where it names a pack with colours, else mocha
+    /// the first of DUSCOPE_THEME and the configuration file's theme that has
+    /// colours of its own, else mocha
     #[arg(
         long,
         value_name = "THEME",
@@ -1023,7 +1073,7 @@ pub struct RenderArgs {
         hide_possible_values = true,
         help_heading = "Render"
     )]
-    pub theme: Option<OsString>,
+    pub theme: Option<Theme>,
 
     /// How deep the map opens folders (the scan reads the whole tree)
     #[arg(
@@ -1048,7 +1098,7 @@ pub struct RenderArgs {
 
     /// The configuration file's `theme`, a default below `DUSCOPE_THEME`.
     #[arg(skip)]
-    pub configured_theme: Option<OsString>,
+    pub configured_theme: Option<Theme>,
 }
 
 /// `--layout`.
@@ -1341,8 +1391,8 @@ pub enum ProviderArg {
 /// agent variables, once every key has passed: an error in the file is
 /// reported as the flags and the environment ask, whichever key it is in. A
 /// value the flag would refuse is a usage error naming the file and line;
-/// the limit, which a verb can refuse only where it uses it (`--limit` past
-/// 100), keeps its place in the file for it.
+/// the limit and the theme, which a verb can refuse only where it uses them
+/// (`--limit` past 100, a theme file), keep their place in the file for it.
 pub fn apply_config(cli: &mut Cli, matches: &ArgMatches, config: &Config) -> Result<(), Failure> {
     let d = &config.defaults;
     let refused = |key: &str, line: usize, why: &str| refused(config, key, line, why);
@@ -1411,10 +1461,8 @@ pub fn apply_config(cli: &mut Cli, matches: &ArgMatches, config: &Config) -> Res
     };
     let scan_defaults = |scan: &mut ScanArgs| -> Result<(), Failure> {
         walk_defaults(&mut scan.walk)?;
-        if scan.theme.is_none()
-            && let Some(theme) = &d.theme
-        {
-            scan.theme = Some(OsString::from(&theme.value));
+        if scan.theme.is_none() {
+            scan.theme = configured_theme(config);
         }
         if scan.color_by.is_none()
             && let Some(by) = &d.color_by
@@ -1454,7 +1502,7 @@ pub fn apply_config(cli: &mut Cli, matches: &ArgMatches, config: &Config) -> Res
         Some(Verb::Render(args)) => {
             walk_defaults(&mut args.walk)?;
             index_defaults(&mut args.index);
-            args.configured_theme = d.theme.as_ref().map(|theme| OsString::from(&theme.value));
+            args.configured_theme = configured_theme(config);
             if args.color_by.is_none()
                 && let Some(by) = &d.color_by
             {
@@ -1464,10 +1512,8 @@ pub fn apply_config(cli: &mut Cli, matches: &ArgMatches, config: &Config) -> Res
         Some(Verb::View(args)) => {
             walk_defaults(&mut args.walk)?;
             index_defaults(&mut args.index);
-            if args.theme.is_none()
-                && let Some(theme) = &d.theme
-            {
-                args.theme = Some(OsString::from(&theme.value));
+            if args.theme.is_none() {
+                args.theme = configured_theme(config);
             }
             if args.color_by.is_none()
                 && let Some(by) = &d.color_by
@@ -1511,6 +1557,25 @@ fn configured_limit(config: &Config) -> Option<Configured<usize>> {
     config.defaults.limit.as_ref().map(|set| {
         let value = usize::try_from(set.value).unwrap_or(usize::MAX);
         Configured::new(config, "limit", set.line, value)
+    })
+}
+
+/// `[defaults] theme`, which the verb reads where it draws the map. A pack's
+/// name stays a name; any other value is a theme file's path, relative to
+/// the configuration file's directory, so a bare `mine.toml` is the file
+/// beside config.toml, never one in the working directory. (The file's
+/// reader has joined a path with a separator already; one without, it
+/// cannot tell from a pack's name.)
+fn configured_theme(config: &Config) -> Option<Theme> {
+    let set = config.defaults.theme.as_ref()?;
+    let bare = !set.value.contains('/') && Pack::named(&set.value).is_none();
+    let name = match config.file.as_deref().and_then(Path::parent) {
+        Some(dir) if bare => dir.join(&set.value).into_os_string(),
+        _ => OsString::from(&set.value),
+    };
+    Some(Theme {
+        name,
+        from: Origin::File(format!("{}: [defaults] theme", config.at(set.line))),
     })
 }
 
@@ -1653,15 +1718,18 @@ pub fn parse_size(text: &str) -> Result<u64, String> {
 struct ThemeName;
 
 impl clap::builder::TypedValueParser for ThemeName {
-    type Value = OsString;
+    type Value = Theme;
 
     fn parse_ref(
         &self,
         _command: &clap::Command,
         _arg: Option<&clap::Arg>,
         value: &std::ffi::OsStr,
-    ) -> Result<OsString, clap::Error> {
-        Ok(value.to_owned())
+    ) -> Result<Theme, clap::Error> {
+        Ok(Theme {
+            name: value.to_owned(),
+            from: Origin::Flag,
+        })
     }
 
     fn possible_values(

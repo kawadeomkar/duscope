@@ -32,7 +32,6 @@
 //! rescan's `r` ran.
 
 use std::cell::{Cell, RefCell};
-use std::ffi::OsString;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -167,7 +166,7 @@ pub fn scan(args: &ScanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
 
 /// The map's flags, as `view` or `scan` took them.
 struct Look<'a> {
-    theme: Option<&'a OsString>,
+    theme: Option<&'a crate::cli::Theme>,
     color_by: Option<ColorBy>,
     depth: Option<u32>,
     min_tile: Option<MinTile>,

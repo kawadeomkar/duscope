@@ -528,6 +528,12 @@ fn p5_cli_12a_an_exported_but_empty_variable_is_unset() {
     let out = run(&env, &map, &[truecolor[0], ("DUSCOPE_THEME", "")]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert!(String::from_utf8_lossy(&out.stdout).contains(base));
+    // A set one beats the file's: Gruvbox's base, not the file's.
+    let out = run(&env, &map, &[truecolor[0], ("DUSCOPE_THEME", "gruvbox")]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let drawn = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(drawn.contains("2;40;40;40m"), "Gruvbox's base: {drawn}");
+    assert!(!drawn.contains(base), "not the file's theme: {drawn}");
 }
 
 #[test]
