@@ -69,7 +69,8 @@
                 "deprecated_flag",
                 "tz_unavailable",
                 "changed_since_scan",
-                "excluded_truncated"
+                "excluded_truncated",
+                "compared_in_part"
               ]
             },
             {

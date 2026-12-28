@@ -516,7 +516,8 @@
                 "deprecated_flag",
                 "tz_unavailable",
                 "changed_since_scan",
-                "excluded_truncated"
+                "excluded_truncated",
+                "compared_in_part"
               ]
             },
             {
@@ -664,7 +665,7 @@
           "type": "integer"
         },
         "net_bytes": {
-          "description": "The new total less the old.",
+          "description": "The new total less the old, each less what the warning\n`compared_in_part` counts apart.",
           "format": "int64",
           "type": "integer"
         },

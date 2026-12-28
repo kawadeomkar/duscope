@@ -23,7 +23,7 @@ pub const SCHEMA_VERSION: &str = "0.2";
 
 /// The warning codes of the conventions appendix, the only values of
 /// [`Warning::code`].
-pub const WARNING_CODES: [&str; 17] = [
+pub const WARNING_CODES: [&str; 18] = [
     "partial_read",
     "mounts_excluded",
     "stale_index",
@@ -41,6 +41,7 @@ pub const WARNING_CODES: [&str; 17] = [
     "tz_unavailable",
     "changed_since_scan",
     "excluded_truncated",
+    "compared_in_part",
 ];
 
 /// The error codes of the conventions appendix, the only values of
@@ -724,7 +725,8 @@ pub struct DiffCounts {
     pub added_bytes: u64,
     /// Bytes in the entries removed.
     pub removed_bytes: u64,
-    /// The new total less the old.
+    /// The new total less the old, each less what the warning
+    /// `compared_in_part` counts apart.
     pub net_bytes: i64,
     /// Entries in the new scan only, those in added directories included.
     pub added_count: u64,
@@ -1347,7 +1349,8 @@ pub struct DiffTotals {
     pub added_bytes: u64,
     /// Bytes in the entries removed.
     pub removed_bytes: u64,
-    /// The new total less the old.
+    /// The new total less the old, each less what the warning
+    /// `compared_in_part` counts apart.
     pub net_bytes: i64,
     /// Entries in the new scan only, those in added directories included.
     pub added_count: u64,
