@@ -341,6 +341,9 @@ fn p2_cli_03_what_cannot_be_imported() {
 /// P5-SEC-16: `format`'s file (`ncdu`, `gdu` or `gpscan`) of the tree at
 /// `root`, with a file named `name` beside a directory and its file; a
 /// `.gpscan` names its root by the volume's path and the folder's name.
+/// Each entry has its modification time, as ncdu's `-e` and gdu write
+/// it, and a `.gpscan` its `modified`: `reads_back` asks `stale`, which
+/// refuses an import of a file without them.
 fn export_of(format: &str, root: &str, name: &str) -> Vec<u8> {
     if format == "gpscan" {
         let (volume, folder) = match root.rfind('/') {
@@ -352,7 +355,7 @@ fn export_of(format: &str, root: &str, name: &str) -> Vec<u8> {
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <GrandPerspectiveScanDump appVersion="3.8.1" formatVersion="7">
 <ScanInfo volumePath="{volume}" scanTime="2037-01-01T00:00:00Z" fileSizeMeasure="physical">
-<Folder name="{folder}"><File name="{name}" size="10"/><Folder name="sub"><File name="inner" size="7"/></Folder></Folder>
+<Folder name="{folder}" modified="2037-01-01T00:00:00Z"><File name="{name}" size="10" modified="2037-01-01T00:00:00Z"/><Folder name="sub" modified="2037-01-01T00:00:00Z"><File name="inner" size="7" modified="2037-01-01T00:00:00Z"/></Folder></Folder>
 </ScanInfo>
 </GrandPerspectiveScanDump>
 "#
@@ -361,9 +364,9 @@ fn export_of(format: &str, root: &str, name: &str) -> Vec<u8> {
     }
     format!(
         r#"[1,2,{{"progname":"{format}","progver":"2.4","timestamp":2114380800}},
-[{{"name":"{root}","asize":4096,"dsize":4096}},
-{{"name":"{name}","asize":10,"dsize":4096}},
-[{{"name":"sub","asize":4096,"dsize":4096}},{{"name":"inner","asize":7,"dsize":4096}}]]]"#
+[{{"name":"{root}","asize":4096,"dsize":4096,"mtime":2114380800}},
+{{"name":"{name}","asize":10,"dsize":4096,"mtime":2114380800}},
+[{{"name":"sub","asize":4096,"dsize":4096,"mtime":2114380800}},{{"name":"inner","asize":7,"dsize":4096,"mtime":2114380800}}]]]"#
     )
     .into_bytes()
 }
