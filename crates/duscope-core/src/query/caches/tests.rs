@@ -158,12 +158,23 @@ fn p2_qry_05_markers_above_the_root_and_a_cache_at_the_root() {
         rows(&tree, &q),
         [row("/w/crate/target", "target", Some("/w/crate"), true)]
     );
-    // Under the project, from a subdirectory of it.
+    // Under the project, from a subdirectory of it: a name only a tool
+    // gives is found through the marker above the path; a target there is
+    // the crate's own folder (P5-CORE-22: cargo's is beside its marker).
     let mut tree = MemProvider::new("/w/crate/src");
-    tree.file("target/debug/bin", MIB);
+    tree.file("target/debug/bin", MIB)
+        .file("web/node_modules/x/index.js", MIB);
+    let above = |dir: &Path, marker: &str| {
+        dir == Path::new("/w/crate") && matches!(marker, "Cargo.toml" | "package.json")
+    };
     assert_eq!(
-        rows(&tree, &q),
-        [row("/w/crate/src/target", "target", Some("/w/crate"), true)]
+        rows(&tree, &query(&vendored, &above)),
+        [row(
+            "/w/crate/src/web/node_modules",
+            "node_modules",
+            Some("/w/crate"),
+            true
+        )]
     );
 }
 
@@ -1867,4 +1878,328 @@ proptest! {
         prop_assert_eq!(joined_cmp(&above, &a, &b), whole(&a).cmp(&whole(&b)));
         prop_assert_eq!(joined_cmp(&above, &b, &a), whole(&b).cmp(&whole(&a)));
     }
+}
+
+// P5-CORE-22: a rule says where its markers are (`markers_in`). A name that
+// is also a source folder's (`target`, `venv`, `build`, `Pods`, `vendor`) is
+// a cache only beside its marker, where its tool puts it and where `scan
+// --exclude-caches` looks; a name only a tool gives (`node_modules`,
+// `__pycache__`, the tools' dot-directories) anywhere below its marker.
+
+/// Each confirmed row's path, command and project.
+fn confirmed(
+    tree: &MemProvider,
+    above: &dyn Fn(&Path, &str) -> bool,
+) -> Vec<(String, &'static str, Option<String>)> {
+    let vendored = Caches::vendored();
+    let q = query(&vendored, above);
+    let (arena, rollup) = scan(tree);
+    let view = ArenaView::new(&arena, &rollup, tree.root_path().to_owned());
+    caches(&view, &q)
+        .entries
+        .into_iter()
+        .filter(|e| e.confirmed)
+        .map(|e| (e.path, e.regenerable_by, e.project_root))
+        .collect()
+}
+
+/// A confirmed row as [`confirmed`] lists it.
+fn kept(path: &str, by: &'static str, project: &str) -> (String, &'static str, Option<String>) {
+    (path.to_owned(), by, Some(project.to_owned()))
+}
+
+/// Whether `--loose` lists each of `paths` unconfirmed, as a name without
+/// its marker.
+fn loose_only(tree: &MemProvider, paths: &[&str]) {
+    let vendored = Caches::vendored();
+    let q = CachesQuery {
+        loose: true,
+        ..query(&vendored, &nothing_above)
+    };
+    let listed = rows(tree, &q);
+    for path in paths {
+        assert!(
+            listed
+                .iter()
+                .any(|(p, _, project, confirmed)| p == path && project.is_none() && !confirmed),
+            "{path}: {listed:?}"
+        );
+    }
+}
+
+#[test]
+fn p5_core_22_a_crates_own_src_target_is_not_cargos_cache() {
+    // The cc crate's layout: src/target/ holds its target-parsing modules.
+    let mut tree = MemProvider::new("/w");
+    tree.file("cc/Cargo.toml", 400)
+        .file("cc/src/lib.rs", 300)
+        .file("cc/src/target.rs", 300)
+        .file("cc/src/target/apple.rs", 40 << 10)
+        .file("cc/src/target/parser.rs", 40 << 10);
+    assert_eq!(confirmed(&tree, &nothing_above), []);
+    loose_only(&tree, &["/w/cc/src/target"]);
+    // From inside the crate, its Cargo.toml above the path.
+    let mut inside = MemProvider::new("/w/cc/src");
+    inside.file("target/apple.rs", 40 << 10);
+    let above = |dir: &Path, marker: &str| dir == Path::new("/w/cc") && marker == "Cargo.toml";
+    assert_eq!(confirmed(&inside, &above), []);
+}
+
+#[test]
+fn p5_core_22_laravels_published_vendor_folders_are_not_composers() {
+    // Laravel's vendor:publish convention: views and translations the
+    // developer edits and commits, and published assets.
+    let mut tree = MemProvider::new("/w");
+    tree.file("laravel/composer.json", 200)
+        .file(
+            "laravel/resources/views/vendor/mail/html/layout.blade.php",
+            20 << 10,
+        )
+        .file(
+            "laravel/resources/views/vendor/pagination/simple.blade.php",
+            4 << 10,
+        )
+        .file("laravel/lang/vendor/backup/en/notifications.php", 4 << 10)
+        .file("laravel/public/vendor/horizon/app.js", 50 << 10);
+    assert_eq!(confirmed(&tree, &nothing_above), []);
+    loose_only(
+        &tree,
+        &[
+            "/w/laravel/resources/views/vendor",
+            "/w/laravel/lang/vendor",
+            "/w/laravel/public/vendor",
+        ],
+    );
+}
+
+#[test]
+fn p5_core_22_a_java_package_named_build_is_not_gradles() {
+    let mut tree = MemProvider::new("/w");
+    tree.file("gradle-app/build.gradle", 200)
+        .file(
+            "gradle-app/src/main/java/com/acme/build/BuildInfo.java",
+            30 << 10,
+        )
+        .file("kts-app/build.gradle.kts", 200)
+        .file(
+            "kts-app/src/main/kotlin/com/acme/build/Version.kt",
+            30 << 10,
+        );
+    assert_eq!(confirmed(&tree, &nothing_above), []);
+    loose_only(
+        &tree,
+        &[
+            "/w/gradle-app/src/main/java/com/acme/build",
+            "/w/kts-app/src/main/kotlin/com/acme/build",
+        ],
+    );
+}
+
+#[test]
+fn p5_core_22_cmakes_scripts_build_is_not_cmakes() {
+    let mut tree = MemProvider::new("/w");
+    tree.file("cmake-proj/CMakeLists.txt", 200)
+        .file("cmake-proj/scripts/build/toolchain.cmake", 8 << 10)
+        .file("cmake-proj/tools/build/package.py", 8 << 10);
+    assert_eq!(confirmed(&tree, &nothing_above), []);
+    loose_only(
+        &tree,
+        &["/w/cmake-proj/scripts/build", "/w/cmake-proj/tools/build"],
+    );
+}
+
+#[test]
+fn p5_core_22_a_go_modules_checked_in_vendor_is_not_composers() {
+    // A PHP repository with a Go tool whose vendored sources are checked in.
+    let mut tree = MemProvider::new("/w");
+    tree.file("php-repo/composer.json", 200)
+        .file("php-repo/tools/gomod/go.mod", 100)
+        .file("php-repo/tools/gomod/vendor/github.com/x/lib.go", 64 << 10);
+    assert_eq!(confirmed(&tree, &nothing_above), []);
+    loose_only(&tree, &["/w/php-repo/tools/gomod/vendor"]);
+}
+
+#[test]
+fn p5_core_22_a_python_package_named_venv_is_not_a_virtualenv() {
+    // A project's own subpackage named venv (as hatch's src/hatch/venv).
+    let mut tree = MemProvider::new("/w");
+    tree.file("hatch/pyproject.toml", 200)
+        .file("hatch/src/hatch/venv/core.py", 8 << 10)
+        .file("hatch/src/hatch/venv/utils.py", 4 << 10);
+    assert_eq!(confirmed(&tree, &nothing_above), []);
+    loose_only(&tree, &["/w/hatch/src/hatch/venv"]);
+}
+
+#[test]
+fn p5_core_22_an_apps_own_pods_folder_is_not_cocoapods() {
+    // An iOS app's views of a cluster's pods, in a project with a Podfile.
+    let mut tree = MemProvider::new("/w");
+    tree.file("ios/Podfile", 200)
+        .file("ios/App/Views/Pods/PodList.swift", 8 << 10);
+    assert_eq!(confirmed(&tree, &nothing_above), []);
+    loose_only(&tree, &["/w/ios/App/Views/Pods"]);
+}
+
+#[test]
+fn p5_core_22_cargos_target_beside_its_cargo_toml_is_kept() {
+    // A crate's, and a workspace's beside the workspace's Cargo.toml, its
+    // members' Cargo.toml below.
+    let mut tree = MemProvider::new("/w");
+    tree.file("crate/Cargo.toml", 400)
+        .file("crate/src/lib.rs", 300)
+        .file("crate/target/debug/crate", 2 * MIB)
+        .file("ws/Cargo.toml", 400)
+        .file("ws/crates/a/Cargo.toml", 300)
+        .file("ws/target/release/a", MIB);
+    assert_eq!(
+        confirmed(&tree, &nothing_above),
+        [
+            kept("/w/crate/target", "cargo build", "/w/crate"),
+            kept("/w/ws/target", "cargo build", "/w/ws"),
+        ]
+    );
+}
+
+#[test]
+fn p5_core_22_composers_vendor_beside_composer_json_is_kept() {
+    let mut tree = MemProvider::new("/w");
+    tree.file("laravel/composer.json", 200)
+        .file("laravel/vendor/autoload.php", 1 << 10)
+        .file("laravel/vendor/laravel/framework/src/x.php", 3 * MIB)
+        .file(
+            "laravel/resources/views/vendor/mail/layout.blade.php",
+            4 << 10,
+        );
+    assert_eq!(
+        confirmed(&tree, &nothing_above),
+        [kept("/w/laravel/vendor", "composer install", "/w/laravel")]
+    );
+}
+
+#[test]
+fn p5_core_22_gradles_build_beside_each_build_script_is_kept() {
+    // The root project's and a subproject's, each beside its own script.
+    let mut tree = MemProvider::new("/w");
+    tree.file("app/build.gradle", 200)
+        .file("app/build/libs/app.jar", 2 * MIB)
+        .file("app/lib/build.gradle.kts", 200)
+        .file("app/lib/build/classes/X.class", MIB);
+    assert_eq!(
+        confirmed(&tree, &nothing_above),
+        [
+            kept("/w/app/build", "gradle build", "/w/app"),
+            kept("/w/app/lib/build", "gradle build", "/w/app/lib"),
+        ]
+    );
+}
+
+#[test]
+fn p5_core_22_a_cmake_build_tree_beside_cmakelists_is_kept() {
+    let mut tree = MemProvider::new("/w");
+    tree.file("cmake-app/CMakeLists.txt", 200)
+        .file("cmake-app/build/CMakeCache.txt", 20 << 10)
+        .file("cmake-app/build/app", MIB)
+        .file("cmake-app/scripts/build/toolchain.cmake", 8 << 10);
+    assert_eq!(
+        confirmed(&tree, &nothing_above),
+        [kept("/w/cmake-app/build", "cmake --build", "/w/cmake-app")]
+    );
+}
+
+#[test]
+fn p5_core_22_a_venv_beside_its_project_file_is_kept() {
+    let mut tree = MemProvider::new("/w");
+    tree.file("py-setup/setup.py", 200)
+        .file("py-setup/venv/lib/python3.12/site-packages/x.py", MIB)
+        .file("py-req/requirements.txt", 100)
+        .file("py-req/venv/bin/python", 2 * MIB);
+    assert_eq!(
+        confirmed(&tree, &nothing_above),
+        [
+            kept("/w/py-req/venv", "pip install", "/w/py-req"),
+            kept("/w/py-setup/venv", "pip install", "/w/py-setup"),
+        ]
+    );
+}
+
+#[test]
+fn p5_core_22_pods_beside_the_podfile_is_kept() {
+    let mut tree = MemProvider::new("/w");
+    tree.file("ios/Podfile", 200)
+        .file("ios/Pods/Alamofire/Source/x.swift", MIB)
+        .file("ios/App/Views/Pods/PodList.swift", 8 << 10);
+    assert_eq!(
+        confirmed(&tree, &nothing_above),
+        [kept("/w/ios/Pods", "pod install", "/w/ios")]
+    );
+}
+
+#[test]
+fn p5_core_22_a_nested_cache_of_a_tools_own_name_is_still_found_through_an_ancestor() {
+    // node_modules, __pycache__ and the tools' dot-directories are found
+    // below their marker, without one of their own beside them.
+    let mut tree = MemProvider::new("/w");
+    tree.file("mono/package.json", 300)
+        .file("mono/tools/scratch/node_modules/x/index.js", 2 * MIB)
+        .file("mono/apps/web/.next/cache/x", MIB)
+        .file("py/pyproject.toml", 200)
+        .file("py/src/pkg/__pycache__/m.pyc", 64 << 10)
+        .file("py/src/.mypy_cache/x.json", 32 << 10);
+    assert_eq!(
+        confirmed(&tree, &nothing_above),
+        [
+            kept(
+                "/w/mono/tools/scratch/node_modules",
+                "npm install",
+                "/w/mono"
+            ),
+            kept("/w/mono/apps/web/.next", "npm install", "/w/mono"),
+            kept("/w/py/src/pkg/__pycache__", "pip install", "/w/py"),
+            kept("/w/py/src/.mypy_cache", "pip install", "/w/py"),
+        ]
+    );
+}
+
+#[test]
+fn p5_core_22_a_saved_scan_answers_as_the_arena_with_the_rules_depths() {
+    // The ecosystem cases and the caches beside them, read sparsely from a
+    // saved scan and from the arena: the same rows.
+    let mut tree = MemProvider::new("/w");
+    tree.file("cc/Cargo.toml", 400)
+        .file("cc/src/target/apple.rs", 40 << 10)
+        .file("cc/target/debug/cc", MIB)
+        .file("laravel/composer.json", 200)
+        .file("laravel/resources/views/vendor/mail/x.blade.php", 4 << 10)
+        .file("laravel/vendor/autoload.php", 1 << 10)
+        .file("mono/package.json", 300)
+        .file("mono/tools/scratch/node_modules/x/index.js", 2 << 10);
+    let vendored = Caches::vendored();
+    let env = TestEnv::new();
+    let (arena, rollup) = scan(&tree);
+    let view = ArenaView::new(&arena, &rollup, PathBuf::from("/w"));
+    let index = saved(&arena, &rollup, Path::new("/w"), &env.tmp_dir());
+    assert!(sparse(&index, &vendored));
+    for loose in [false, true] {
+        let q = CachesQuery {
+            loose,
+            ..query(&vendored, &nothing_above)
+        };
+        assert_eq!(caches(&index, &q), caches(&view, &q), "loose {loose}");
+        assert_eq!(projects(&index, &q), projects(&view, &q), "loose {loose}");
+    }
+    let q = query(&vendored, &nothing_above);
+    let paths: Vec<String> = caches(&index, &q)
+        .entries
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "/w/cc/target",
+            "/w/mono/tools/scratch/node_modules",
+            "/w/laravel/vendor"
+        ]
+    );
+    assert!(index.failure().is_none(), "{:?}", index.failure());
 }

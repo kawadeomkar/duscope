@@ -137,7 +137,10 @@ and
 each
 .B [[rule]]
 names a directory, by name or glob, and the marker files
-.RB ( markers )
+.RB ( markers ),
+looked for in its parent or, with
+.BR "markers_in = \(dqancestors\(dq" ,
+in every ancestor,
 or the parent path
 .RB ( under )
 that confirm it is a cache, or takes any directory that holds a valid

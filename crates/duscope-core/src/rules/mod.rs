@@ -380,12 +380,29 @@ impl Regenerable {
 /// What confirms that a directory is the cache a rule names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Confirm {
-    /// One of these files in an ancestor of the directory.
+    /// One of these files in the directory's parent, or in any ancestor
+    /// of it ([`MarkersIn`]).
     Markers(Vec<String>),
     /// The directory's parent path ends with these components.
     Under(Vec<String>),
     /// A valid `CACHEDIR.TAG` inside the directory, whatever its name.
     CachedirTag,
+}
+
+/// Where a rule confirmed by markers looks for them (`markers_in`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MarkersIn {
+    /// Only in the directory's parent, where a tool puts its cache beside
+    /// its marker and where `scan --exclude-caches` looks: the default, and
+    /// the vendored rules' for the names a source folder takes too
+    /// (`target`, `build`, `vendor`, `venv`, `Pods`).
+    #[default]
+    Parent,
+    /// In every ancestor, the nearest first: for the names only a tool
+    /// gives (`node_modules`, `__pycache__`, the tools' dot-directories),
+    /// found below their marker without one beside them.
+    Ancestors,
 }
 
 /// One cache rule.
@@ -395,6 +412,9 @@ pub struct CacheRule {
     pub name: Option<String>,
     /// What confirms the match.
     pub confirm: Confirm,
+    /// Where a rule confirmed by markers looks for them; the other rules
+    /// look for none.
+    pub markers_in: MarkersIn,
     /// What regenerates the cache.
     pub regenerable_by: Regenerable,
     matcher: Option<Matcher>,
@@ -414,9 +434,9 @@ impl CacheRule {
     }
 
     /// Whether the rule takes a directory whose path, as components, is
-    /// `path`: `has_marker` says whether an ancestor holds a file of that
-    /// name, `cachedir_tag` whether the directory holds a valid
-    /// `CACHEDIR.TAG`.
+    /// `path`: `has_marker` says whether a directory the rule looks in (the
+    /// parent, or any ancestor: [`MarkersIn`]) holds a file of that name,
+    /// `cachedir_tag` whether the directory holds a valid `CACHEDIR.TAG`.
     pub fn matches(
         &self,
         path: &[&[u8]],
@@ -443,13 +463,15 @@ impl CacheRule {
         }
     }
 
-    /// For a rule confirmed by markers, the nearest ancestor of the
-    /// directory whose path, as components, is `path` that holds one of
-    /// them, as its number of components: `holds(k, marker)` says whether
-    /// `path[..k]` holds a file `marker`. The search stops at an ancestor
-    /// the rule's name matches: a marker beyond it confirms that ancestor,
-    /// and the directory is inside it (a `target` under a cargo project's
-    /// `target` is not confirmed by the project's `Cargo.toml`).
+    /// For a rule confirmed by markers, the directory holding one of them
+    /// that confirms the directory whose path, as components, is `path`, as
+    /// its number of components: `holds(k, marker)` says whether
+    /// `path[..k]` holds a file `marker`. A rule of [`MarkersIn::Parent`]
+    /// asks the parent alone: a `target` among a crate's sources is not
+    /// cargo's, though the crate's `Cargo.toml` lies above it. One of
+    /// [`MarkersIn::Ancestors`] asks each ancestor, nearest first, and
+    /// stops at one the rule's name matches: a marker beyond it confirms
+    /// that ancestor, and the directory is inside it.
     pub fn marker_at(
         &self,
         path: &[&[u8]],
@@ -462,7 +484,13 @@ impl CacheRule {
         if !self.name_matches(name) {
             return None;
         }
-        for k in (0..path.len()).rev() {
+        // The parent has one component fewer than the directory.
+        let parent = path.len() - 1;
+        let farthest = match self.markers_in {
+            MarkersIn::Parent => parent,
+            MarkersIn::Ancestors => 0,
+        };
+        for k in (farthest..=parent).rev() {
             if markers.iter().any(|m| holds(k, m)) {
                 return Some(k);
             }
@@ -497,6 +525,7 @@ struct RuleFile {
     name: Option<String>,
     #[serde(default)]
     markers: Vec<String>,
+    markers_in: Option<MarkersIn>,
     under: Option<String>,
     #[serde(default)]
     cachedir_tag: bool,
@@ -572,6 +601,11 @@ impl Caches {
             {
                 return Err(fail("a marker is a file name"));
             }
+            if rule.markers_in.is_some() && !matches!(confirm, Confirm::Markers(_)) {
+                return Err(fail(
+                    "markers_in goes with markers, not with under or cachedir_tag",
+                ));
+            }
             let matcher = match &rule.name {
                 Some(name) if name.contains('/') || name.is_empty() => {
                     return Err(fail("a rule's name is one path component"));
@@ -600,6 +634,7 @@ impl Caches {
             rules.push(CacheRule {
                 name: rule.name,
                 confirm,
+                markers_in: rule.markers_in.unwrap_or_default(),
                 regenerable_by: rule.regenerable_by,
                 matcher,
             });
@@ -692,8 +727,10 @@ impl Caches {
     }
 
     /// The rules as the scanner takes them for `--exclude-caches`: a name
-    /// and the markers it looks for in the directory's parent listing. Only
-    /// rules confirmed by markers compile. A rule confirmed by an ancestor
+    /// and the markers it looks for in the directory's parent listing, as a
+    /// rule of [`MarkersIn::Parent`] does (one of [`MarkersIn::Ancestors`]
+    /// confirms more, which the scanner enters). Only rules confirmed by
+    /// markers compile. A rule confirmed by an ancestor
     /// path (the one such rule, `DerivedData`, is Xcode's) has no marker the
     /// walker could check, and its name alone would exclude every directory
     /// so named; the `CACHEDIR.TAG` rule is the scanner's own check.

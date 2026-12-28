@@ -124,8 +124,11 @@ not when the
 is further up the tree.
 The
 .B caches
-verb, which comes with saved scans, looks for markers in every ancestor,
-so it can report a cache the scan entered.
+verb looks for the markers of a few rules
+.RI ( node_modules ,
+.I __pycache__
+and the tools' dot\-directories) in every ancestor, so it can report a
+cache the scan entered.
 .PP
 Patterns given to
 .B \-\-exclude

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use duscope_testkit::TestEnv;
 use duscope_walk::{DirId, Kind, ScanEvent, WalkOptions, walk};
 
-use super::{Caches, Class, Classes, Confirm, Regenerable, ext};
+use super::{Caches, Class, Classes, Confirm, MarkersIn, Regenerable, ext};
 use crate::CoreError;
 use crate::config::{CHECKED_GLOB_TEXT, CHECKED_GLOBS};
 
@@ -745,4 +745,176 @@ fn p5_sec_08_a_stopped_call_matches_no_more_of_a_tables_globs() {
         crate::live::checked_until(&stopped, answers),
         (None, 0, false)
     );
+}
+
+// P5-CORE-22: where a cache rule's markers are looked for (`markers_in`).
+
+/// The vendored names whose rules look only in the parent: each is also a
+/// source folder's name.
+const IN_THE_PARENT: [&str; 5] = ["target", "venv", "build", "Pods", "vendor"];
+
+#[test]
+fn p5_core_22_markers_in_is_parent_or_ancestors_and_parent_by_default() {
+    let table = Caches::parse(
+        r#"
+[[rule]]
+name = "out"
+markers = ["meson.build"]
+regenerable_by = "unknown"
+
+[[rule]]
+name = "dist"
+markers = ["deno.json"]
+markers_in = "ancestors"
+regenerable_by = "unknown"
+
+[[rule]]
+name = "obj"
+markers = ["Makefile"]
+markers_in = "parent"
+regenerable_by = "unknown"
+"#,
+        "user.toml",
+    )
+    .unwrap();
+    let within: Vec<MarkersIn> = table.rules().iter().map(|r| r.markers_in).collect();
+    assert_eq!(
+        within,
+        [MarkersIn::Parent, MarkersIn::Ancestors, MarkersIn::Parent]
+    );
+    // The marker two levels up: only the rule that searches the ancestors
+    // takes the directory.
+    let two_up = |k: usize, _: &str| k == 1;
+    assert!(table.taking(&path("p/src/out"), two_up, false).is_none());
+    assert!(table.taking(&path("p/src/obj"), two_up, false).is_none());
+    let (rule, at) = table.taking(&path("p/src/dist"), two_up, false).unwrap();
+    assert_eq!((rule.name.as_deref(), at), (Some("dist"), Some(1)));
+    // Beside it: each one.
+    let beside = |k: usize, _: &str| k == 2;
+    for name in ["out", "dist", "obj"] {
+        let dir = format!("p/src/{name}");
+        let (rule, at) = table.taking(&path(&dir), beside, false).unwrap();
+        assert_eq!((rule.name.as_deref(), at), (Some(name), Some(2)));
+    }
+}
+
+#[test]
+fn p5_core_22_markers_in_goes_with_markers_and_takes_two_values() {
+    let cases = [
+        (
+            "[[rule]]\nname = \"DerivedData\"\nunder = \"Library/Developer/Xcode\"\n\
+             markers_in = \"parent\"\nregenerable_by = \"xcodebuild\"\n",
+            1,
+            "markers_in goes with markers",
+        ),
+        (
+            "\n[[rule]]\ncachedir_tag = true\nmarkers_in = \"ancestors\"\nregenerable_by = \"unknown\"\n",
+            2,
+            "markers_in goes with markers",
+        ),
+        (
+            "[[rule]]\nname = \"out\"\nmarkers = [\"meson.build\"]\nmarkers_in = \"siblings\"\n\
+             regenerable_by = \"unknown\"\n",
+            4,
+            "unknown variant",
+        ),
+        (
+            "[[rule]]\nname = \"out\"\nmarkers = [\"meson.build\"]\nmarkers_in = \"Parent\"\n\
+             regenerable_by = \"unknown\"\n",
+            4,
+            "unknown variant",
+        ),
+    ];
+    for (text, expected, said) in cases {
+        let (line, message) = rules_error(Caches::parse(text, "user.toml"));
+        assert_eq!(line, expected, "{text:?}: {message}");
+        assert!(message.contains(said), "{text:?}: {message}");
+    }
+}
+
+#[test]
+fn p5_core_22_the_vendored_rules_say_where_their_markers_are() {
+    let caches = Caches::vendored();
+    for rule in caches.rules() {
+        let Some(name) = rule.name.as_deref() else {
+            continue;
+        };
+        if !matches!(rule.confirm, Confirm::Markers(_)) {
+            continue;
+        }
+        let expected = if IN_THE_PARENT.contains(&name) {
+            MarkersIn::Parent
+        } else {
+            MarkersIn::Ancestors
+        };
+        assert_eq!(rule.markers_in, expected, "{name}");
+    }
+    // Each marker rule of the file says so itself, not by the default.
+    let text = super::CACHES_TOML;
+    let records: Vec<&str> = text.split("\n[[rule]]\n").skip(1).collect();
+    assert_eq!(records.len(), caches.rules().len());
+    for record in records {
+        let marked = record.contains("\nmarkers = ");
+        let says = record.contains("\nmarkers_in = \"parent\"")
+            || record.contains("\nmarkers_in = \"ancestors\"");
+        assert_eq!(marked, says, "{record}");
+    }
+}
+
+#[test]
+fn p5_core_22_a_parent_rule_takes_what_exclude_caches_leaves_out() {
+    // For each name a source folder takes too, the rule and the scanner's
+    // compiled rule agree: the marker beside the directory confirms it, one
+    // further up does not.
+    let caches = Caches::vendored();
+    let compiled = caches.compile();
+    let with_markers = caches
+        .rules()
+        .iter()
+        .filter(|r| matches!(r.confirm, Confirm::Markers(_)));
+    let mut seen = BTreeSet::new();
+    for (rule, walk_rule) in with_markers.zip(&compiled) {
+        let name = rule.name.as_deref().unwrap();
+        if rule.markers_in != MarkersIn::Parent {
+            continue;
+        }
+        seen.insert(name);
+        assert!(walk_rule.name.is_match(name));
+        let Confirm::Markers(markers) = &rule.confirm else {
+            unreachable!()
+        };
+        for marker in markers {
+            let walked: Vec<String> = walk_rule
+                .markers
+                .iter()
+                .map(|m| m.to_string_lossy().into_owned())
+                .collect();
+            assert!(walked.contains(marker), "{name}: {marker}");
+            let dir = format!("p/src/{name}");
+            let beside = |k: usize, m: &str| k == 2 && m == marker;
+            assert!(rule.marker_at(&path(&dir), beside) == Some(2), "{name}");
+            let above = |k: usize, m: &str| k < 2 && m == marker;
+            assert!(rule.marker_at(&path(&dir), above).is_none(), "{name}");
+        }
+    }
+    assert_eq!(seen, BTreeSet::from(IN_THE_PARENT));
+}
+
+#[test]
+fn p5_core_22_a_user_rule_searches_the_ancestors_only_when_it_says_so() {
+    // A user's meson build tree, nested below its marker: found with
+    // `ancestors`, not by the default.
+    let dir = path("proj/sub/builddir");
+    let up = |k: usize, m: &str| k == 1 && m == "meson.build";
+    for (within, found) in [("", false), ("markers_in = \"ancestors\"\n", true)] {
+        let text = format!(
+            "[[rule]]\nname = \"builddir\"\nmarkers = [\"meson.build\"]\n{within}regenerable_by = \"unknown\"\n"
+        );
+        let caches = Caches::vendored().merged(Caches::parse(&text, "user.toml").unwrap());
+        assert_eq!(
+            caches.taking(&dir, up, false).is_some(),
+            found,
+            "{within:?}"
+        );
+    }
 }
