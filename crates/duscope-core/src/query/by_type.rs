@@ -21,7 +21,7 @@ use std::path::Path;
 
 use crate::CoreError;
 use crate::envelope::{ByTypeEntry, Example, name_fields, path_fields};
-use crate::index::reader::range::{Ids, each_file, sum};
+use crate::index::reader::range::{Ascending, Ids, each_file, sum};
 use crate::index::reader::{Placed, dir_ids, name_fits};
 use crate::index::writer::LATER_LINK;
 use crate::rules::{Class, Classes, ext};
@@ -399,21 +399,6 @@ fn from_index(view: &(impl TreeView + ?Sized), q: &ByTypeQuery<'_>) -> Option<Ve
             return subtree_tallies(saved, base, last, &ranges, q, class_of).map(Some);
         }
         let (_, above) = root_dirs(q.classes, view.root_path());
-        // Every sum below adds the sizes of files that `type_stats` counts:
-        // when its columns add up within 2^63 - 1, none of them can pass it.
-        let mut stmt = db.prepare("SELECT ext, n, allocated, apparent FROM type_stats")?;
-        let stats: Vec<(String, i64, i64, i64)> = stmt
-            .query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        let within = |column: fn(&(String, i64, i64, i64)) -> i64| {
-            let sum: i128 = stats.iter().map(|row| i128::from(column(row))).sum();
-            stats.iter().all(|row| column(row) >= 0) && sum <= i128::from(i64::MAX)
-        };
-        if !within(|row| row.2) || !within(|row| row.3) {
-            return Ok(None);
-        }
         let mut tallies: Vec<Tally> = vec![Tally::default(); Class::ALL.len()];
         let mut add = |class: Class, files: i64, allocated: i64, apparent: i64, sign: i64| {
             let tally = &mut tallies[index(class)];
@@ -431,10 +416,33 @@ fn from_index(view: &(impl TreeView + ?Sized), q: &ByTypeQuery<'_>) -> Option<Ve
              SUM(CASE WHEN flags & {LATER_LINK} = 0 AND charged THEN allocated ELSE 0 END), \
              SUM(CASE WHEN flags & {LATER_LINK} = 0 THEN apparent ELSE 0 END)"
         );
-        if above.is_none() {
-            for (suffix, files, allocated, apparent) in &stats {
-                add(class_of(suffix, false), *files, *allocated, *apparent, 1);
+        // Every sum below adds the sizes of files that `type_stats` counts:
+        // when its columns add up within 2^63 - 1, none of them can pass it.
+        // One pass over the table adds each row as it is read, and holds no
+        // row past it: its sizes' running sums, in 128 bits, say after the
+        // last whether they stay within, and its keys are held to rise
+        // ([`Ascending`]), so a b-tree whose pages lead back to a row it
+        // gave fails at that row, however many times they would give it.
+        let mut stmt = db.prepare("SELECT rowid, ext, n, allocated, apparent FROM type_stats")?;
+        let mut rows = stmt.query([])?;
+        let mut keys = Ascending::new("type_stats");
+        let (mut sums, mut negative) = ([0_i128; 2], false);
+        while let Some(row) = rows.next()? {
+            keys.hold(row.get::<_, i64>(0)?)?;
+            let (files, allocated, apparent) = (row.get(2)?, row.get(3)?, row.get(4)?);
+            for (total, n) in sums.iter_mut().zip([allocated, apparent]) {
+                *total = total.saturating_add(i128::from(n));
+                negative |= n < 0;
             }
+            if above.is_none() {
+                let suffix = row.get_ref(1)?.as_str()?;
+                add(class_of(suffix, false), files, allocated, apparent, 1);
+            }
+        }
+        if negative || sums.iter().any(|&total| total > i128::from(i64::MAX)) {
+            return Ok(None);
+        }
+        if above.is_none() {
             // `type_stats` is keyed by extension alone, so it counts a
             // file without one as `other`, though an execute bit makes it
             // `binaries`.

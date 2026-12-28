@@ -967,6 +967,9 @@ virtual tables and crafted pages.
       `hardlinks` are not one for each id: `export` holds each file of more than one link, or
       of a count the scan did not know, to its group there, and `clean` counts each item's rows
       again in its whole read of `shared_members` and fails where the two counts differ.
+      `by-type` of the root reads `type_stats` whole in one pass that keeps no row it has
+      added, each key held above the one before, so pages that lead back to a row it gave
+      fail at that row.
     - Each entry it lists by path, and each directory that path climbs through: each lies where
       its parent's ids place it, and its name is at most 1 KiB and would name no other entry
       joined to a path (not empty, `.` or `..`, without a `/`), so a path names the entry its
