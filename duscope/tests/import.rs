@@ -1222,3 +1222,36 @@ fn p5_core_32a_a_gpscan_is_saved_in_the_measure_it_names() {
     );
     assert_eq!(saved_files(&env), before);
 }
+
+/// What an import does not hold is null in the rows: `stale`'s and
+/// `explain`'s `ctime` for every entry, and `nlink` for a hard link ncdu 1
+/// lists without its count, where they gave the modification time and 2.
+#[test]
+fn p5_core_32a_stale_and_explain_give_null_where_an_import_holds_none() {
+    let env = TestEnv::new();
+    let id = imported(&env, "extended.json", NCDU_EXTENDED);
+    let stale = json(&run(
+        &env,
+        &["stale", "--scan", &id, "--min-size", "0", "--json"],
+    ));
+    let row = &stale["entries"][0];
+    assert_eq!(row["path"], "/srv/tree/sub/old-2019.iso", "{stale}");
+    assert_eq!(row["mtime"], "2019-03-01T12:00:00Z", "{stale}");
+    assert!(
+        row["ctime"].is_null() && row.get("ctime").is_some(),
+        "{stale}"
+    );
+    assert_eq!(row["nlink"], 1, "{stale}");
+    let explain = |path: &str| json(&run(&env, &["explain", path, "--scan", &id, "--json"]));
+    let one = explain("/srv/tree/one");
+    let result = &one["result"];
+    assert!(
+        result["ctime"].is_null() && result.get("ctime").is_some(),
+        "{one}"
+    );
+    assert!(
+        result["nlink"].is_null() && result.get("nlink").is_some(),
+        "{one}"
+    );
+    assert_eq!(explain("/srv/tree/today.bin")["result"]["nlink"], 1);
+}

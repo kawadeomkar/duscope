@@ -87,9 +87,9 @@ impl StaleRows {
             allocated_bytes: node.allocated,
             apparent_bytes: node.apparent,
             mtime: iso8601(node.mtime_ns),
-            ctime: node.ctime().map(iso8601).unwrap_or_default(),
+            ctime: node.ctime().map(iso8601),
             atime: node.atime_ns.map(iso8601),
-            nlink: node.links().unwrap_or_default(),
+            nlink: node.links(),
             flags: flag_names(&node),
             path_raw,
         }

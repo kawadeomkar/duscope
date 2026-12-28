@@ -629,14 +629,16 @@ pub struct StaleEntry {
     /// Last modification.
     #[cfg_attr(test, schemars(extend("format" = "date-time")))]
     pub mtime: String,
-    /// Last inode change.
+    /// Last inode change; null when the scan recorded none (an import,
+    /// whose file holds none).
     #[cfg_attr(test, schemars(extend("format" = "date-time")))]
-    pub ctime: String,
+    pub ctime: Option<String>,
     /// Last access; null when the scan did not collect it.
     #[cfg_attr(test, schemars(extend("format" = "date-time")))]
     pub atime: Option<String>,
-    /// Its hard links.
-    pub nlink: u32,
+    /// Its hard links; null when the scan recorded no count (an import
+    /// whose file lists a hard link without one).
+    pub nlink: Option<u32>,
     /// What else is true of it.
     #[cfg_attr(test, schemars(extend("items" = {"type": "string", "anyOf": known(values::FLAGS)})))]
     pub flags: Vec<&'static str>,
@@ -955,9 +957,10 @@ pub struct Explain {
     /// Its modification time.
     #[cfg_attr(test, schemars(extend("format" = "date-time")))]
     pub mtime: String,
-    /// Its inode change time.
+    /// Its inode change time; null when the scan recorded none (an import,
+    /// whose file holds none).
     #[cfg_attr(test, schemars(extend("format" = "date-time")))]
-    pub ctime: String,
+    pub ctime: Option<String>,
     /// Its access time, when collected.
     #[cfg_attr(test, schemars(extend("format" = "date-time")))]
     pub atime: Option<String>,
@@ -970,7 +973,9 @@ pub struct Explain {
     pub uid: Option<u32>,
     /// Its group, when collected.
     pub gid: Option<u32>,
-    /// A file's link count; null for a directory.
+    /// A file's link count; null for a directory, and when the scan
+    /// recorded no count (an import whose file lists a hard link without
+    /// one).
     pub nlink: Option<u64>,
     /// Links of the inodes under the path that lie outside it.
     pub links_outside_subtree: Option<u64>,
@@ -1601,7 +1606,9 @@ pub struct PlanItem {
     /// `exact`, `lower_bound` or `upper_bound`; null with `frees_bytes`.
     #[cfg_attr(test, schemars(extend("enum" = nullable(&values::FREEABLE_KINDS))))]
     pub frees_kind: Option<&'static str>,
-    /// A file's link count; null for a directory.
+    /// A file's link count; null for a directory, and when the scan
+    /// recorded no count (an import whose file lists a hard link without
+    /// one).
     pub nlink: Option<u64>,
     /// Links of the inodes under it that lie outside it.
     pub links_outside_subtree: Option<u64>,
@@ -1963,9 +1970,9 @@ mod tests {
             allocated_bytes: 1,
             apparent_bytes: 1,
             mtime: "t".into(),
-            ctime: "t".into(),
+            ctime: Some("t".into()),
             atime: Some("t".into()),
-            nlink: 1,
+            nlink: Some(1),
             flags: Vec::new(),
             path_raw: raw(),
         });

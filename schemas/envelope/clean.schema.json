@@ -340,7 +340,7 @@
           ]
         },
         "nlink": {
-          "description": "A file's link count; null for a directory.",
+          "description": "A file's link count; null for a directory, and when the scan\nrecorded no count (an import whose file lists a hard link without\none).",
           "format": "uint64",
           "minimum": 0,
           "type": [

@@ -322,9 +322,12 @@
           ]
         },
         "ctime": {
-          "description": "Last inode change.",
+          "description": "Last inode change; null when the scan recorded none (an import,\nwhose file holds none).",
           "format": "date-time",
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "flags": {
           "description": "What else is true of it.",
@@ -381,10 +384,13 @@
           ]
         },
         "nlink": {
-          "description": "Its hard links.",
+          "description": "Its hard links; null when the scan recorded no count (an import\nwhose file lists a hard link without one).",
           "format": "uint32",
           "minimum": 0,
-          "type": "integer"
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "path": {
           "description": "The file's absolute path, as lossy UTF-8.",
