@@ -233,3 +233,27 @@ fn p5_sec_23_a_count_over_pages_that_lead_back_ends_at_its_deadline() {
     assert_eq!(next.rows, [[SqlValue::Integer(1)]]);
     eprintln!("answered after {answered:?}, ended by {ended:?}");
 }
+
+/// A statement whose file took its whole deadline to open is answered
+/// `sql_timeout` before it starts: past the deadline, `SELECT 1` would end
+/// before the progress handler is first called, and answer.
+#[test]
+fn p5_sec_23_a_statement_whose_file_took_its_deadline_to_open_does_not_start() {
+    let env = TestEnv::new();
+    let mut tree = MemProvider::new("/t");
+    tree.file("x", 1);
+    let file = small_index(&env.tmp_dir(), &tree, "000000000001", 0);
+    let scan = Index::open(&file).unwrap();
+    let root_last = scan.node(0).last_id;
+    let q = SqlQuery {
+        sql: "SELECT 1",
+        max_rows: DEFAULT_LIMIT,
+        timeout: Duration::from_secs(1),
+        root_id: 0,
+    };
+    let answer = rows(&file, scan, &q, root_last, Instant::now(), false);
+    assert!(
+        matches!(answer, Err(CoreError::SqlTimeout(TimedOut::Ran(1)))),
+        "{answer:?}"
+    );
+}

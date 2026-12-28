@@ -186,7 +186,10 @@ fn query(env: &TestEnv, root: &Path, name: &str, sql: &str) -> (ExitStatus, Valu
 
 /// The file opens and answers as a saved scan; a count the progress handler
 /// stops, and the count it does not, are each answered `sql_timeout`, and
-/// the process ends.
+/// the process ends. It passes before the interrupt too, as the command line
+/// ends its process after its answer: it guards that half, and that the file
+/// is one the binary reads, while the tests of the sandbox and of `duscope
+/// mcp` hold the statement's end.
 #[test]
 fn p5_sec_23_query_answers_a_count_over_pages_that_lead_back_at_its_deadline() {
     let env = TestEnv::new();

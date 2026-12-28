@@ -161,14 +161,20 @@ struct Handle {
 }
 
 impl Interrupt {
-    /// Interrupts the connection if its statement runs. The statement's
-    /// thread takes the same lock as the statement ends, so no interrupt
-    /// reaches a statement that comes after it on the connection: `SQLite`
-    /// would stop one started while the interrupted one still ran.
+    /// Interrupts the connection if its statement runs.
     fn now(&self) {
+        self.fire(InterruptHandle::interrupt);
+    }
+
+    /// Calls `interrupt` on the connection's handle if its statement runs,
+    /// holding the lock the statement's thread takes as the statement ends:
+    /// so the end waits for an interrupt under way, and none reaches a
+    /// statement that comes after it on the connection, which `SQLite`
+    /// would stop if it started while the interrupt was still to land.
+    fn fire(&self, interrupt: impl FnOnce(&InterruptHandle)) {
         let mut handle = self.handle();
         if let Some(running) = &handle.running {
-            running.interrupt();
+            interrupt(running);
             handle.fired = true;
         }
     }
@@ -280,6 +286,8 @@ impl From<Late> for Error {
 
 #[cfg(test)]
 mod tests {
+    use rusqlite::functions::FunctionFlags;
+
     use super::*;
 
     const SOON: Duration = Duration::from_millis(50);
@@ -378,6 +386,71 @@ mod tests {
         assert_eq!(ran, Err(Unanswered::Ran));
         let endless = got.recv_timeout(LATER).unwrap();
         assert!(interrupted(&endless), "{endless:?}");
+    }
+
+    /// A statement that starts only after its caller stopped waiting for
+    /// it, past every interrupt of [`Statements::run`], is interrupted by
+    /// the next statement's wait for it ([`Statements::ended`]), and ends.
+    #[test]
+    fn p5_sec_23_the_wait_for_a_statement_left_running_interrupts_it() {
+        let statements = Statements::default();
+        let (sent, got) = mpsc::channel();
+        let ran = run(&statements, SOON, move || {
+            let db = Connection::open_in_memory().unwrap();
+            let _running = running(&db);
+            thread::sleep(GRACE + SOON * 4);
+            sent.send(db.query_row(ENDLESS, [], |row| row.get::<_, i64>(0)))
+                .unwrap();
+        });
+        assert_eq!(ran, Err(Unanswered::Ran));
+        assert!(statements.ended(Instant::now() + LATER));
+        let endless = got.recv_timeout(LATER).unwrap();
+        assert!(interrupted(&endless), "{endless:?}");
+    }
+
+    /// [`MILLION`], whose first row calls `started()`.
+    const COUNTED: &str = "WITH RECURSIVE c(x) AS (SELECT started() UNION ALL SELECT x + 1 \
+                           FROM c WHERE x < 1000000) SELECT count(*) FROM c";
+
+    /// A statement that ends by itself while an interrupt of it is under
+    /// way has ended only once the interrupt has landed, so the next
+    /// statement on the connection, started at once, runs to its end. The
+    /// interrupt here lands as soon as that next statement has started, and
+    /// so in it, if the first one's end did not wait for it.
+    #[test]
+    fn p5_sec_23_an_interrupt_under_way_lands_before_its_statement_has_ended() {
+        let interrupt = Arc::new(Interrupt::default());
+        let its = Arc::clone(&interrupt);
+        let (armed, is_armed) = mpsc::channel();
+        let (under_way, is_under_way) = mpsc::channel();
+        let (started, has_started) = mpsc::channel();
+        let statement = thread::spawn(move || {
+            INTERRUPT.with(|own| *own.borrow_mut() = Some(its));
+            let db = Connection::open_in_memory().unwrap();
+            let flags = FunctionFlags::SQLITE_UTF8;
+            db.create_scalar_function("started", 0, flags, move |_| {
+                started.send(()).ok();
+                Ok(1)
+            })
+            .unwrap();
+            let running = running(&db);
+            armed.send(()).unwrap();
+            let one = db.query_row("SELECT 1", [], |row| row.get::<_, i64>(0));
+            is_under_way.recv().unwrap();
+            drop(running);
+            let next = db.query_row(COUNTED, [], |row| row.get::<_, i64>(0));
+            (one, next)
+        });
+        is_armed.recv().unwrap();
+        interrupt.fire(|handle| {
+            under_way.send(()).unwrap();
+            // The next statement cannot start while this holds the lock.
+            let _ = has_started.recv_timeout(SOON);
+            handle.interrupt();
+        });
+        let (one, next) = statement.join().unwrap();
+        assert_eq!(one, Ok(1));
+        assert_eq!(next, Ok(1_000_000));
     }
 
     /// Off a statement's thread, nothing interrupts the connection.
