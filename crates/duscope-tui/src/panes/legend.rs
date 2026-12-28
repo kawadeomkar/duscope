@@ -324,9 +324,8 @@ pub fn legend_label(ctx: &Context<'_>, node: &Node) -> String {
 }
 
 /// The legend's rows under `--color-by folder`: the root's tiles in the
-/// order the map lays them out, each in its colour of the cycle; under
-/// `--pool-files` the root's files as one tile in the colour of most of
-/// their bytes.
+/// order the map lays them out, each in its colour of the cycle, the
+/// root's files pooled under `--pool-files` as one more.
 fn folder_rows(ctx: &Context<'_>) -> Vec<LegendRow> {
     let (pack, view, size) = (ctx.opts.pack, ctx.view, ctx.opts.size);
     let root = view.node(0);
@@ -345,18 +344,17 @@ fn folder_rows(ctx: &Context<'_>) -> Vec<LegendRow> {
                     },
                 ));
             } else if !node.is_dir() {
-                pooled += node.counted(size);
+                pooled = pooled.saturating_add(node.counted(size));
             }
         }
     }
     if let Some(rank) = ctx.ranks.files {
-        let class = ctx.dominants(0).own;
         ranked.push((
             rank,
             LegendRow {
                 label: "files".to_owned(),
                 bytes: pooled,
-                color: pack.class(class),
+                color: pack.cycle[rank % pack.cycle.len()],
             },
         ));
     }
@@ -395,7 +393,7 @@ pub fn ranks(view: &dyn TreeView, opts: &PaintOpts<'_>) -> Ranks {
     for id in children(view, &root) {
         let node = view.node(id);
         if opts.pool_files && !node.is_dir() {
-            pooled += node.counted(opts.size);
+            pooled = pooled.saturating_add(node.counted(opts.size));
             any = true;
         } else {
             items.push((node.counted(opts.size), Some(id)));

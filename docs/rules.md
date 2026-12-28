@@ -112,11 +112,17 @@ An `--exclude-from` file holds one pattern a line, LF or CRLF; blank lines, line
 | `cycle` | ten colours, for `--color-by folder` and `--color-by level` |
 | `age` | five colours, newest to oldest, for `--color-by age` |
 
-The colours drawn as borders or fills (`link`, `overlay1`, `surface1`, `surface2`, `accent`) must differ from the seven class colours. This example is Catppuccin Mocha, the default:
+The colours drawn as borders or fills (`link`, `overlay1`, `surface1`, `surface2`, `accent`) must differ from the seven class colours. No tile may be filled like the viewer's cursor, drawn in `accent`, or the borders of its path, drawn in `link`: neither may equal a class, `cycle` or `age` colour, nor the tint of one that every second sibling takes (20% toward `base`). Colours are compared as written and as the 256-colour palette draws them, which is how the map is drawn when `COLORTERM` does not say the terminal has 24-bit colour, so two colours that differ can still clash. A file that breaks either rule is refused, and the error names each clash:
+
+```
+duscope: --theme t.toml: a tile colour equals a colour the viewer's cursor or path is drawn in: cycle colour 7 = accent, age colour 3 = accent at 256 colours
+```
+
+This example is Catppuccin Mocha, the default:
 
 ```toml theme
-cycle = ["#89b4fa", "#f5c2e7", "#fab387", "#94e2d5", "#cba6f7", "#a6e3a1", "#f9e2af", "#eba0ac", "#74c7ec", "#b4befe"]
-age = ["#a6e3a1", "#94e2d5", "#f9e2af", "#fab387", "#f38ba8"]
+cycle = ["#89b4fa", "#f5c2e7", "#fab387", "#94e2d5", "#cba6f7", "#a6e3a1", "#f38ba8", "#eba0ac", "#f5e0dc", "#b4befe"]
+age = ["#a6e3a1", "#94e2d5", "#cba6f7", "#fab387", "#f38ba8"]
 
 [roles]
 base = "#1e1e2e"

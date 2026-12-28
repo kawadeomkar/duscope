@@ -12,7 +12,7 @@ use duscope_core::rules::Class;
 use duscope_treemap::cells::{CellBuffer, Color};
 use duscope_treemap::columns;
 use duscope_treemap::packs::Pack;
-use duscope_treemap::paint::{Glyphs, truncate};
+use duscope_treemap::paint::{Glyphs, truncate, truncate_start};
 use ratatui_core::layout::Rect;
 
 /// A run of text in one colour.
@@ -92,30 +92,11 @@ impl<'p> Canvas<'p> {
     }
 
     /// `text` cut to `room` columns from the front, starting with `…` when
-    /// cut: the end of a path is what tells it apart.
+    /// cut: the end of a path is what tells it apart. Cut between two
+    /// glyphs, so no combining mark rides on the `…`.
     #[must_use]
     pub fn cut_left(&self, text: &str, room: u16) -> String {
-        if self.width(text) <= room || room == 0 {
-            return if room == 0 {
-                String::new()
-            } else {
-                text.to_owned()
-            };
-        }
-        let more = self.glyph("…", "~");
-        let budget = room.saturating_sub(self.width(more));
-        let mut tail: Vec<char> = Vec::new();
-        let mut used = 0u16;
-        for ch in text.chars().rev() {
-            let width = self.width(&ch.to_string());
-            if used + width > budget {
-                break;
-            }
-            used += width;
-            tail.push(ch);
-        }
-        tail.reverse();
-        format!("{more}{}", tail.iter().collect::<String>())
+        truncate_start(text, usize::from(room), self.glyphs)
     }
 
     /// Paints the cells of `area` blank on `bg`.

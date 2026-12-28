@@ -321,3 +321,66 @@ fn p4_tui_01_colours_follow_the_static_maps_depths() {
     assert_eq!(color(red, Depth::None), Shown::Reset);
     assert_eq!(color(Color::Reset, Depth::TrueColor), Shown::Reset);
 }
+
+#[test]
+fn p5_map_01_the_viewer_draws_emoji_names_as_wide_as_they_are_counted() {
+    use unicode_width::UnicodeWidthStr as _;
+    let mib = 1u64 << 20;
+    let mut json = String::from(r#"[1,2,{"progname":"ncdu"},[{"name":"/e"}"#);
+    // Each emoji right against the letters after it, so a cell lost
+    // behind it would show.
+    for (dir, size) in [
+        ("\u{2764}\u{fe0f}love", 30 * mib),
+        ("\u{2600}\u{fe0f}sun", 25 * mib),
+        ("\u{1f44d}\u{1f3fd}up", 20 * mib),
+        ("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}kin", 15 * mib),
+    ] {
+        let _ = write!(
+            json,
+            r#",[{{"name":"{dir}"}},{{"name":"f","asize":{size},"dsize":{size}}}]"#
+        );
+    }
+    json.push_str("]]");
+    let mut arena = import(json.as_bytes(), Some(ImportFormat::Ncdu))
+        .unwrap()
+        .arena;
+    let rollup = roll_up(&mut arena);
+    let view = ArenaView::new(&arena, &rollup, PathBuf::from("/e"));
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), Classes::vendored());
+    let mut app = App::new(
+        &view,
+        opts(&mocha, &classes),
+        Depth::TrueColor,
+        Some(Path::new("/e")),
+        "90 MiB · 4 files · 5 dirs".to_owned(),
+        None,
+    );
+    let terminal = run_on(&mut app, 100, 30, vec![char('q')]);
+    let buffer = terminal.backend().buffer();
+    let mut screen = String::new();
+    for y in 0..30 {
+        // The row as the frame diff writes it: a symbol two columns wide
+        // covers the cell after it, which must be the painter's right half.
+        let mut x = 0;
+        while x < 100 {
+            let symbol = buffer[(x, y)].symbol();
+            let width = symbol.width();
+            assert!(width <= 2, "{symbol:?} at {x},{y}");
+            if width == 2 {
+                assert!(x + 1 < 100, "{symbol:?} at the edge, row {y}");
+                assert_eq!(buffer[(x + 1, y)].symbol(), " ", "{symbol:?} at {x},{y}");
+            }
+            screen.push_str(symbol);
+            x += u16::try_from(width.max(1)).unwrap();
+        }
+        screen.push('\n');
+    }
+    for name in [
+        "\u{2764}love",
+        "\u{2600}sun",
+        "\u{1f44d}up",
+        "\u{1f468}\\x200d",
+    ] {
+        assert!(screen.contains(name), "{name} not in\n{screen}");
+    }
+}

@@ -869,3 +869,110 @@ fn p5_tui_04_the_panes_times_carry_their_zone() {
         );
     }
 }
+
+#[test]
+fn p5_map_01_under_pool_files_the_legend_colours_the_tiles_the_map_does() {
+    use super::{Context, legend_rows, ranks};
+    use duscope_core::rules::Class;
+    use std::cell::RefCell;
+    // Files with no suffix are `other`, a colour not in the cycle.
+    let tree = small(
+        "/r",
+        &[("a/x", 10), ("a/y", 2), ("b/z", 5), ("f1", 3), ("f2", 3)],
+    );
+    let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/r"));
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), Classes::vendored());
+    let opts = PaintOpts {
+        pool_files: true,
+        ..opts(&mocha, &classes, ColorBy::Folder)
+    };
+    let class_of = duscope_treemap::paint::classes_of(&view, &classes);
+    let ranks = ranks(&view, &opts);
+    let dominant = RefCell::default();
+    let (_, rows) = legend_rows(&Context {
+        view: &view,
+        opts: &opts,
+        class_of: &class_of,
+        dominant: &dominant,
+        ranks: &ranks,
+        root: "/r",
+        root_parent: "/",
+    });
+    let map = duscope_treemap::paint::paint(&view, &opts, 60, 20);
+    let found: Vec<_> = (0..20)
+        .flat_map(|y| (0..60).map(move |x| (x, y)))
+        .filter_map(|(x, y)| map.get(x, y))
+        .flat_map(|cell| [cell.fg, cell.bg])
+        .collect();
+    // A colour on the map, as it is or as every second sibling's tint
+    // (20% toward the base).
+    let has = |color| found.contains(&color) || found.contains(&color.mix(mocha.roles.base, 20));
+    let labels: Vec<&str> = rows.iter().map(|row| row.label.as_str()).collect();
+    assert_eq!(labels, ["a", "files", "b"]);
+    for row in &rows {
+        assert!(has(row.color), "{} {:?}", row.label, row.color);
+    }
+    assert_eq!(rows[1].color, mocha.cycle[1]);
+    assert!(!has(mocha.class(Class::Other)));
+}
+
+/// A view whose root files `x` and `y` are 2^63 bytes each, and the root
+/// `u64::MAX`, as a walk of sparse files can make them (an import refuses
+/// such a tree).
+struct Huge<'a>(ArenaView<'a>);
+
+impl duscope_core::query::TreeView for Huge<'_> {
+    fn len(&self) -> u32 {
+        self.0.len()
+    }
+
+    fn node(&self, id: u32) -> duscope_core::query::Node {
+        let mut node = self.0.node(id);
+        let size = match self.0.name(id).as_ref() {
+            b"x" | b"y" => 1 << 63,
+            b"d" | b"z" => 1 << 20,
+            _ => u64::MAX,
+        };
+        (node.apparent, node.allocated) = (size, size);
+        node
+    }
+
+    fn root_path(&self) -> &Path {
+        self.0.root_path()
+    }
+
+    fn full_attrs(&self) -> bool {
+        self.0.full_attrs()
+    }
+
+    fn name(&self, id: u32) -> std::borrow::Cow<'_, [u8]> {
+        self.0.name(id)
+    }
+}
+
+#[test]
+fn p5_map_01_pooled_bytes_past_the_largest_size_saturate_in_the_legend() {
+    use super::{Context, legend_rows, ranks};
+    use std::cell::RefCell;
+    let tree = small("/r", &[("x", 1), ("y", 1), ("d/z", 1)]);
+    let view = Huge(ArenaView::new(&tree.0, &tree.1, PathBuf::from("/r")));
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), Classes::vendored());
+    let opts = PaintOpts {
+        pool_files: true,
+        ..opts(&mocha, &classes, ColorBy::Folder)
+    };
+    let class_of = duscope_treemap::paint::classes_of(&view, &classes);
+    let ranks = ranks(&view, &opts);
+    assert_eq!(ranks.files, Some(0));
+    let dominant = RefCell::default();
+    let (_, rows) = legend_rows(&Context {
+        view: &view,
+        opts: &opts,
+        class_of: &class_of,
+        dominant: &dominant,
+        ranks: &ranks,
+        root: "/r",
+        root_parent: "/",
+    });
+    assert_eq!((rows[0].label.as_str(), rows[0].bytes), ("files", u64::MAX));
+}
