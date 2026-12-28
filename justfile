@@ -346,12 +346,15 @@ size target="":
     #!/usr/bin/env bash
     set -euo pipefail
     target={{quote(target)}}
+    # The binary this build wrote: under the target directory cargo builds into, wherever
+    # CARGO_TARGET_DIR, CARGO_BUILD_TARGET_DIR or a cargo config's build.target-dir puts it.
+    dir=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
     if [[ -n $target ]]; then
       cargo build --release --locked -p duscope --target "$target"
-      binary=target/$target/release/duscope
+      binary=$dir/$target/release/duscope
     else
       cargo build --release --locked -p duscope
-      binary=target/release/duscope
+      binary=$dir/release/duscope
     fi
     bytes=$(wc -c < "$binary" | tr -d ' ')
     awk -v b="$bytes" -v l={{size_budget}} 'BEGIN { printf "duscope: %d bytes stripped, %.2f MB of the %.2f MB budget\n", b, b / 1e6, l / 1e6 }'
