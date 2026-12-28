@@ -57,7 +57,7 @@ pub use excludes::{
 };
 pub use mem::MemProvider;
 pub use options::{Attrs, CONTAINERS, CacheRule, Counters, WalkOptions};
-pub use platform::{CheckedDir, HeldRoot, InterruptWatch};
+pub use platform::{CheckedDir, HeldRoot, InterruptWatch, SaveWatch};
 
 use counters::{Flushing, Slot, Timer};
 use excludes::Excludes;
@@ -1054,6 +1054,49 @@ pub fn prepare() {
 /// [`cancel_on_interrupt`].
 pub fn watch_interrupt(flag: &Arc<AtomicBool>, action: fn()) -> io::Result<Option<InterruptWatch>> {
     platform::watch_interrupt(flag, action)
+}
+
+/// The signal that asks a process to end, which a save armed through
+/// [`watch_save`] takes: Ctrl-C's `SIGINT`, `SIGTERM` (a service manager's
+/// or `kill`'s stop) and `SIGHUP` (the terminal or the session gone).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ending {
+    Interrupt,
+    Terminate,
+    HangUp,
+}
+
+/// Arms a save whose stop flag is `flag` (the index writer's): until the
+/// guard stands down ([`SaveWatch::stand_down`], or its drop), `SIGINT`,
+/// `SIGTERM` and `SIGHUP` each set `flag`, so that the save stops and
+/// removes what it wrote, and the guard keeps the first that came, which
+/// its stand-down returns for the program to end by ([`end_by`]).
+///
+/// The signals reach the process's one watcher, as a Ctrl-C reaches it for
+/// [`watch_interrupt`]: a save is armed beside the walks, through the same
+/// handler, pipe and thread, never through [`cancel_on_interrupt`]'s
+/// waiter, and starts them where no walk did. Each signal sets the flags of
+/// the saves armed when it came and of the walks armed then; `SIGINT` also
+/// calls the walks' actions, as it always has, `SIGTERM` and `SIGHUP`
+/// none. `SIGTERM` and `SIGHUP` get their handler only while a save is
+/// armed and their earlier actions back once the last stands down: a
+/// program with handlers of its own for them, such as a terminal viewer,
+/// keeps them, as long as it arms no save. A signal that comes after the
+/// last save's own look, or a `SIGINT` while nothing is armed and no walk
+/// has stood down, once a save has been armed, ends the process as its
+/// default action would. A signal inherited ignored stays ignored.
+///
+/// Returns `None`, arming nothing, when the watcher cannot be started.
+pub fn watch_save(flag: &Arc<AtomicBool>) -> io::Result<Option<SaveWatch>> {
+    platform::watch_save(flag)
+}
+
+/// Ends the process by `ending`'s signal: its default action put back, on
+/// this path alone, and the signal raised again, so that the process ends
+/// as that signal ends it by default and its parent reads the status it
+/// would have (a shell's 130, 143 or 129).
+pub fn end_by(ending: Ending) -> ! {
+    platform::end_by(ending)
 }
 
 /// Makes SIGINT set `flag`, the [`WalkOptions::cancel`] of the walks it is

@@ -698,6 +698,41 @@ fn stray_temporaries(dir: &Path) -> Vec<Found> {
     files
 }
 
+/// Removes from the index directory `dir`'s `scans` the temporary files of
+/// writes that will not finish ([`stray_temporaries`]), each as `--prune`
+/// removes one: what every save does first, and an MCP server as it starts
+/// and after each call ([`trim_served`]), so that a write a signal or a
+/// crash cut short leaves its file no longer than the next save or server.
+/// What cannot be removed, a `scans` that is a symbolic link included, is
+/// logged, and fails nothing.
+pub fn sweep_temporaries(dir: &Path) {
+    let strays = stray_temporaries(dir);
+    if strays.is_empty() {
+        return;
+    }
+    let scans = match folder(dir, "scans", "saved scans", "") {
+        Ok(Some(scans)) => scans,
+        Ok(None) => return,
+        Err(failure) => {
+            log::warn!(
+                "cannot remove the temporary files of writes that will not finish: {}",
+                failure.message
+            );
+            return;
+        }
+    };
+    for file in &strays {
+        match remove(&scans, file, "temporary", None) {
+            Ok(row) => log::info!(
+                "removed {} ({} bytes), the temporary file of a write that will not finish",
+                row.path,
+                row.size_bytes
+            ),
+            Err(failure) => log::warn!("{}", failure.message),
+        }
+    }
+}
+
 /// The process id in `name` when it is a name the index writer gives its
 /// temporary file (`duscope_core::index::writer`'s `write_in`):
 /// `<id>.db.tmp-<pid>`, `<id>` a scan id and `<pid>` the writer's process
@@ -796,8 +831,10 @@ pub fn renew_served(dir: &Path, id: &str) {
 /// `scans --prune`'s. Each file is removed as `--prune` removes one, through
 /// its folder opened once and only while it is the file listed; what cannot
 /// be removed, a folder that is a symbolic link included, is logged, and
-/// fails no call.
+/// fails no call. The temporary files of writes that will not finish go
+/// first, as before a save ([`sweep_temporaries`]).
 pub fn trim_served(dir: &Path) {
+    sweep_temporaries(dir);
     let mut removed: Vec<PrunedEntry> = Vec::new();
     let fail = |failure: Failure| {
         log::warn!(

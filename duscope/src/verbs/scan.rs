@@ -9,8 +9,8 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use duscope_core::CoreError;
@@ -400,11 +400,22 @@ pub(super) fn save_hint(failure: Failure, hint: impl Into<String>) -> Failure {
 }
 
 /// Writes the index of `scanned` under `dir`, silently: what `save` and a
-/// rescan the viewer runs beside its terminal share. Stopped by the scan's
-/// flag ([`Scanned::stop`]), or a tool call's save by a stop of the call
-/// before the file has its name, it fails `interrupted` (exit 130) and saves
-/// nothing. Returns the id the scan is saved under: `id`, or a fresh one
-/// where `id` names a saved scan by then, which is never replaced.
+/// verb that reads a scan it ran as an index file share. Stopped by the
+/// scan's flag ([`Scanned::stop`]), or a tool call's save by a stop of the
+/// call before the file has its name, it fails `interrupted` (exit 130) and
+/// saves nothing. Returns the id the scan is saved under: `id`, or a fresh
+/// one where `id` names a saved scan by then, which is never replaced.
+///
+/// The save first removes the temporary files of writes that will not
+/// finish ([`super::scans::sweep_temporaries`]). From before its own
+/// temporary file is made to its rename, SIGINT, SIGTERM and SIGHUP set the
+/// flag the write polls, the scan's or the tool call's, through the walk's
+/// watcher ([`duscope_walk::watch_save`]), so the write stops and removes
+/// its file; the signal is kept ([`ending`]). From a shell the process then
+/// ends as `main` ends an interrupted command, and by the signal itself for
+/// SIGTERM and SIGHUP ([`report_interrupt`]); a SIGTERM or SIGHUP that came
+/// once the file had its name ends it too. Under MCP the call is answered,
+/// then the server ends ([`super::mcp`]).
 pub(super) fn write_index(
     scanned: &Scanned,
     walk: &WalkArgs,
@@ -412,6 +423,48 @@ pub(super) fn write_index(
     id: &ScanId,
     dir: &Path,
 ) -> Result<ScanId, Failure> {
+    write_index_with(scanned, walk, excludes, id, dir, true)
+}
+
+/// [`write_index`] for a rescan the viewer runs beside its terminal, which
+/// arms no signal: SIGTERM and SIGHUP are the viewer's, which puts the
+/// terminal back before the process ends.
+pub(super) fn write_index_in_viewer(
+    scanned: &Scanned,
+    walk: &WalkArgs,
+    excludes: &[String],
+    id: &ScanId,
+    dir: &Path,
+) -> Result<ScanId, Failure> {
+    write_index_with(scanned, walk, excludes, id, dir, false)
+}
+
+/// The signal that stopped this process's save, or came while it was armed
+/// ([`write_index`]), for the process to end by.
+static ENDED: Mutex<Option<duscope_walk::Ending>> = Mutex::new(None);
+
+/// The signal [`ENDED`] keeps, if any.
+pub(super) fn ending() -> Option<duscope_walk::Ending> {
+    *ENDED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The signal [`ENDED`] keeps, taken: a server takes it once its call's
+/// verb has returned.
+pub(super) fn take_ending() -> Option<duscope_walk::Ending> {
+    ENDED.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
+/// [`write_index`], with SIGINT, SIGTERM and SIGHUP armed over the write
+/// when `armed`.
+fn write_index_with(
+    scanned: &Scanned,
+    walk: &WalkArgs,
+    excludes: &[String],
+    id: &ScanId,
+    dir: &Path,
+    armed: bool,
+) -> Result<ScanId, Failure> {
+    super::scans::sweep_temporaries(dir);
     let root_volume = scanned.arena.volumes().first();
     let meta = ScanMeta {
         scan_id: id.clone(),
@@ -438,7 +491,18 @@ pub(super) fn write_index(
     };
     let started = Instant::now();
     let write = |stop: &Arc<AtomicBool>| {
-        IndexWriter::write_until(&scanned.arena, &scanned.rollup, &meta, dir, stop)
+        // Armed on the flag the write polls, whichever it is.
+        let watch = armed
+            .then(|| duscope_walk::watch_save(stop).ok().flatten())
+            .flatten();
+        let written = IndexWriter::write_until(&scanned.arena, &scanned.rollup, &meta, dir, stop);
+        if let Some(ending) = watch.and_then(duscope_walk::SaveWatch::stand_down) {
+            ENDED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_or_insert(ending);
+        }
+        written
     };
     // A tool call's save is the call's point of no return, claimed as the
     // file takes its name: a cancellation or a deadline that comes after
@@ -461,6 +525,22 @@ pub(super) fn write_index(
         e @ CoreError::LinkedScans(_) => super::source::core_failure(e),
         e => save_failed(e.to_string()),
     })?;
+    // A SIGTERM or SIGHUP after the write's last look, the file named: from
+    // a shell the process still ends by it, through `main`, which drops a
+    // scratch directory first. A Ctrl-C there is a Ctrl-C after the save,
+    // which ends nothing, as before. Under MCP the server ends once the call
+    // is answered with what its verb did.
+    if super::mcp::running_call().is_none()
+        && let Some(ending @ (duscope_walk::Ending::Terminate | duscope_walk::Ending::HangUp)) =
+            ending()
+    {
+        log::info!("the scan is saved as {saved}, and the process was asked to end ({ending:?})");
+        return Err(Failure::new(
+            Exit::Interrupted,
+            "interrupted",
+            format!("the scan was saved as {saved}, and the process was asked to end"),
+        ));
+    }
     let secs = started.elapsed().as_secs_f64();
     let entries = scanned.rollup.len();
     #[allow(clippy::cast_precision_loss)]
@@ -1568,10 +1648,15 @@ fn walk_failure(root: &Path, error: WalkError) -> Failure {
 /// down; it waits for an exit begun, so a Ctrl-C while the output is
 /// written lets it finish rather than cut it off from another thread. A
 /// later Ctrl-C, while no other scan is armed, still sets the flag, which
-/// the index write reads ([`write_index`]), stopping it and removing its
-/// temporary file before the process exits 130; an output waiting on a
-/// full pipe goes on waiting, since the kernel restarts its write after the
-/// handler, and the save stops once the pipe drains. Where SIGINT was
+/// the index write reads and arms itself ([`write_index`]), stopping it and
+/// removing its temporary file before the process exits 130; an output
+/// waiting on a full pipe goes on waiting, since the kernel restarts its
+/// write after the handler, and the save stops once the pipe drains. That
+/// holds for one scan a command: where a command runs two (a rescan whose
+/// incremental walk gives up and falls back to a full scan), a Ctrl-C after
+/// the first stood down and before the second is armed sets the first
+/// one's flag, which nothing reads again, and the second runs and saves
+/// unless a second Ctrl-C stops it. Where SIGINT was
 /// inherited ignored (a background job), nothing is installed; where the
 /// watcher cannot be started, SIGINT gets back the action the handler
 /// replaced. Either way Ctrl-C keeps its usual effect.
@@ -1610,11 +1695,19 @@ fn interrupted() {
     std::process::exit(i32::from(Exit::Interrupted.code()));
 }
 
-/// Reports Ctrl-C: one line on stderr, once, whatever the format.
+/// Reports Ctrl-C: one line on stderr, once, whatever the format. A save
+/// that SIGTERM or SIGHUP stopped ([`write_index`]) is reported alike, and
+/// the process then ends by that signal, its default action put back, as
+/// it would have ended without duscope's handler, its save's file removed.
 pub fn report_interrupt() {
     static REPORTED: AtomicBool = AtomicBool::new(false);
     if !REPORTED.swap(true, Ordering::SeqCst) {
         crate::out::stderr_line("duscope: interrupted");
+    }
+    if let Some(ending @ (duscope_walk::Ending::Terminate | duscope_walk::Ending::HangUp)) =
+        ending()
+    {
+        duscope_walk::end_by(ending);
     }
 }
 

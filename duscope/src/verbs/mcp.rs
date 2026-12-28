@@ -28,10 +28,18 @@
 //! and the scans they saved, the server bounds itself as it starts and after
 //! each call ([`super::scans::trim_served`]); a person's scans and spills it
 //! never removes.
+//!
+//! SIGINT, SIGTERM or SIGHUP while a call's scan is saved stops the save, as
+//! the call's cancellation does, and the call is answered `interrupted`;
+//! then the server ends as the signal asks ([`Asked`]).
 
 use std::cell::RefCell;
 use std::ffi::OsString;
+use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::Duration;
 
 use duscope_core::config::{Config, ConfigSource};
 use duscope_core::envelope::Warning;
@@ -41,7 +49,7 @@ use duscope_mcp::roots::{Refusal, Roots};
 use duscope_mcp::server::{Server, Tools};
 use duscope_mcp::tools::{Invocation, MAX_RESULT_CHARS, Outcome, Registry, Runner};
 use duscope_mcp::transport::Transport;
-use duscope_mcp::worker::{CallSignals, Timing};
+use duscope_mcp::worker::{CallSignals, Timing, WORKER_THREAD};
 
 use super::{Exit, Failure};
 use crate::cli::{GlobalArgs, McpArgs};
@@ -113,9 +121,121 @@ pub fn serve(args: &McpArgs, global: &GlobalArgs, output: &OutputArgs) -> Result
             format!("the MCP transport failed: {e}"),
         )
     };
-    Transport::start(std::io::stdin(), std::io::stdout(), server)
+    Transport::start(std::io::stdin(), Answering::new(std::io::stdout()), server)
         .and_then(Transport::wait)
         .map_err(failed)
+}
+
+/// The end a signal asks of the server: SIGINT, SIGTERM or SIGHUP that
+/// stopped a call's save, or came while it was armed
+/// ([`super::scan::write_index`]). The call is answered first, with what its
+/// verb did (`interrupted` for a stopped save, which removed its file), then
+/// the process ends: exit 130 for SIGINT, and by SIGTERM or SIGHUP itself,
+/// its default action put back ([`duscope_walk::end_by`]). The worker's
+/// next response ends it ([`Answering`]); a call that owes none, cancelled
+/// or past its deadline, leaves that to [`wind_up`]. Meanwhile any other
+/// call is refused `interrupted`.
+struct Asked {
+    /// The signal, once a call's verb has returned with it kept.
+    signal: Mutex<Option<duscope_walk::Ending>>,
+    /// Whether a line is being written to stdout, under the lock that
+    /// [`wind_up`] holds as it ends the process, so that no line is cut.
+    writing: Mutex<bool>,
+    /// Signalled as each line is written.
+    written: Condvar,
+}
+
+static ASKED: Asked = Asked {
+    signal: Mutex::new(None),
+    writing: Mutex::new(false),
+    written: Condvar::new(),
+};
+
+/// How long [`wind_up`] waits for the worker's response before it ends the
+/// process without one: the worker answers as its call's verb returns.
+const ANSWER_GRACE: Duration = Duration::from_secs(2);
+
+/// How long [`wind_up`] waits for a line under way to be written: a client
+/// that reads nothing more cannot hold the end longer.
+const LINE_GRACE: Duration = Duration::from_secs(10);
+
+/// What a response's line starts with, as the transport writes it; a
+/// notification's names its method there instead.
+const RESPONSE: &[u8] = br#"{"jsonrpc":"2.0","id":"#;
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The signal the server was asked to end by, if any.
+fn asked() -> Option<duscope_walk::Ending> {
+    *locked(&ASKED.signal)
+}
+
+/// Ends the server as `signal` asks.
+fn end(signal: duscope_walk::Ending) -> ! {
+    log::info!("ending on {signal:?}, which stopped a tool call's save or came during it");
+    match signal {
+        duscope_walk::Ending::Interrupt => std::process::exit(i32::from(Exit::Interrupted.code())),
+        other => duscope_walk::end_by(other),
+    }
+}
+
+/// Ends the server once a call that owed no response has gone
+/// [`ANSWER_GRACE`] without one, waiting out a line under way.
+fn wind_up(signal: duscope_walk::Ending) {
+    thread::sleep(ANSWER_GRACE);
+    let writing = locked(&ASKED.writing);
+    let _held = ASKED
+        .written
+        .wait_timeout_while(writing, LINE_GRACE, |writing| *writing)
+        .unwrap_or_else(PoisonError::into_inner);
+    end(signal);
+}
+
+/// The server's stdout: once the server is asked to end, the worker's next
+/// response, written and flushed, ends it ([`Asked`]). The transport writes
+/// each message as one line and flushes it, under its own lock.
+struct Answering<W> {
+    out: W,
+    /// The first bytes of the line under way, enough to tell a response.
+    head: Vec<u8>,
+}
+
+impl<W: Write> Answering<W> {
+    fn new(out: W) -> Answering<W> {
+        Answering {
+            out,
+            head: Vec::with_capacity(RESPONSE.len()),
+        }
+    }
+}
+
+impl<W: Write> Write for Answering<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.head.is_empty() {
+            *locked(&ASKED.writing) = true;
+        }
+        let n = self.out.write(buf)?;
+        let room = RESPONSE.len().saturating_sub(self.head.len());
+        self.head.extend_from_slice(&buf[..n.min(room)]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let flushed = self.out.flush();
+        let response = self.head.starts_with(RESPONSE);
+        self.head.clear();
+        *locked(&ASKED.writing) = false;
+        ASKED.written.notify_all();
+        if response
+            && thread::current().name() == Some(WORKER_THREAD)
+            && let Some(signal) = asked()
+        {
+            end(signal);
+        }
+        flushed
+    }
 }
 
 /// The `--max-chars` the server applies, `given`: what its tools declare as
@@ -298,6 +418,13 @@ impl Runner for VerbRunner {
     }
 
     fn run_call(&self, invocation: &Invocation, call: &CallSignals) -> Outcome {
+        if asked().is_some() {
+            return self.refuse(&Refusal {
+                code: "interrupted",
+                message: "the server is ending: a signal stopped an earlier call's save".to_owned(),
+                hint: "Start the server again, then call the tool again".to_owned(),
+            });
+        }
         let outer = RUNNING_CALL.with(|running| running.replace(Some(call.clone())));
         // A call bound to the roots reads the tree itself through
         // descriptors (P5-SEC-07), and what a file names only within the
@@ -312,6 +439,16 @@ impl Runner for VerbRunner {
         };
         RUNNING_CALL.with(|running| running.replace(outer));
         super::scans::trim_served(&self.index_dir);
+        if let Some(signal) = super::scan::take_ending() {
+            *locked(&ASKED.signal) = Some(signal);
+            if thread::Builder::new()
+                .name("ending".to_owned())
+                .spawn(move || wind_up(signal))
+                .is_err()
+            {
+                end(signal);
+            }
+        }
         outcome
     }
 

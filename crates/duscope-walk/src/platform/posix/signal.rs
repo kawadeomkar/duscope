@@ -4,12 +4,21 @@
 //! its own makes instead ([`cancel_on_interrupt`], [`wait_for_interrupt`],
 //! [`stand_down`]); and the action the handler replaced, which a program
 //! that cannot wait for it puts back.
+//!
+//! SIGTERM and SIGHUP, while a save is armed ([`watch_save`]): a second
+//! handler records them and wakes the same watcher through the same pipe,
+//! which takes each to the saves armed, as it takes SIGINT to them too; once
+//! the last save stands down, each gets back the action it replaced. And the
+//! process's end as one of the three asks ([`end_by`]): its default action
+//! put back, the signal raised again.
 
 use std::io;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
+
+use crate::Ending;
 
 /// The flag SIGINT sets; null until a handler is installed. It points to
 /// [`CTRL_C`] once a walk is armed through [`watch`]; after
@@ -36,9 +45,17 @@ static BEFORE: Mutex<Option<libc::sigaction>> = Mutex::new(None);
 /// The walks armed through [`watch`], and whether the watcher runs.
 static WATCHES: Mutex<Watches> = Mutex::new(Watches::new());
 
-/// What a byte on the pipe means.
+/// SIGTERM and SIGHUP, recorded by their handler ([`on_ending`]) and not
+/// yet taken to the saves they reached ([`Watches::route_endings`]).
+static TERM: AtomicBool = AtomicBool::new(false);
+static HUP: AtomicBool = AtomicBool::new(false);
+
+/// What a byte on the pipe means: SIGINT, a stand-down of the waiter API,
+/// SIGTERM or SIGHUP. The watcher takes any byte as a wake-up; a thread in
+/// [`wait_for_interrupt`] takes only the first as SIGINT.
 const INTERRUPTED: u8 = b'i';
 const STOOD_DOWN: u8 = b's';
+const ENDED: u8 = b'e';
 
 extern "C" fn on_interrupt(_signal: libc::c_int) {
     let flag = FLAG.load(Ordering::Acquire);
@@ -53,6 +70,32 @@ extern "C" fn on_interrupt(_signal: libc::c_int) {
     // The interrupted code may be about to read errno.
     super::set_errno(saved);
 }
+
+/// SIGTERM's and SIGHUP's handler, installed while a save is armed
+/// ([`watch_save`]): records the signal and wakes the watcher, as
+/// [`on_interrupt`] does for SIGINT. It never touches [`FLAG`], which is
+/// SIGINT's alone.
+extern "C" fn on_ending(signal: libc::c_int) {
+    let pending = if signal == libc::SIGTERM { &TERM } else { &HUP };
+    pending.store(true, Ordering::SeqCst);
+    let saved = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    wake(ENDED);
+    // The interrupted code may be about to read errno.
+    super::set_errno(saved);
+}
+
+/// The signal `ending` names.
+fn number(ending: Ending) -> libc::c_int {
+    match ending {
+        Ending::Interrupt => libc::SIGINT,
+        Ending::Terminate => libc::SIGTERM,
+        Ending::HangUp => libc::SIGHUP,
+    }
+}
+
+/// SIGTERM and SIGHUP, in the order [`Watches::replaced`] keeps their
+/// earlier actions.
+const ENDINGS: [libc::c_int; 2] = [libc::SIGTERM, libc::SIGHUP];
 
 /// Writes `byte` to the wake-up pipe, if there is one. A full pipe only
 /// loses a wake-up that is already pending.
@@ -167,6 +210,13 @@ fn drain() {
     while unsafe { libc::read(fd, (&raw mut byte).cast(), 1) } == 1 {}
 }
 
+/// Opens the wake-up pipe once, for a save armed while SIGINT is ignored,
+/// whose SIGTERM and SIGHUP still wake the watcher.
+fn open_pipe_once() -> io::Result<()> {
+    let _held = BEFORE.lock().unwrap_or_else(PoisonError::into_inner);
+    open_pipe()
+}
+
 /// Installs the handler, which then sets the flag `point` gives, called
 /// once the pipe is open; `false`, installing nothing and calling nothing,
 /// when SIGINT is ignored (as the shell leaves it for a background job).
@@ -226,8 +276,18 @@ struct Armed {
     action: fn(),
 }
 
+/// A save armed through [`watch_save`].
+struct Saving {
+    id: u64,
+    flag: Arc<AtomicBool>,
+    /// The first of SIGINT, SIGTERM and SIGHUP that reached it.
+    ending: Option<Ending>,
+}
+
 /// Who a Ctrl-C reaches: the walks armed when it came, or, with none armed,
-/// the walk that stood down last.
+/// the walk that stood down last; and the saves armed when it came. Who
+/// SIGTERM and SIGHUP reach: the saves armed when each came, and the walks
+/// armed then, whose flags alone they set.
 struct Watches {
     /// Whether the watcher runs, SIGINT's handler setting [`CTRL_C`].
     running: bool,
@@ -238,6 +298,12 @@ struct Watches {
     /// The flag of the walk that stood down last, which a Ctrl-C while no
     /// walk is armed sets: the save that follows a walk reads it.
     last: Option<Arc<AtomicBool>>,
+    /// The saves armed now, in the order they were armed.
+    saves: Vec<Saving>,
+    /// SIGTERM's and SIGHUP's actions before [`on_ending`] replaced them,
+    /// in [`ENDINGS`]' order, while a save is armed: `None` for one not
+    /// replaced (ignored, as `nohup` leaves SIGHUP).
+    replaced: [Option<libc::sigaction>; 2],
 }
 
 impl Watches {
@@ -247,6 +313,8 @@ impl Watches {
             next: 0,
             armed: Vec::new(),
             last: None,
+            saves: Vec::new(),
+            replaced: [None, None],
         }
     }
 
@@ -260,13 +328,21 @@ impl Watches {
     /// none stood down before it. One that comes before any walk was armed
     /// or stood down, which only the first walk's own arming can precede,
     /// between the handler's installation and the walk's arm, is left for
-    /// the watcher, which takes it to that walk.
-    fn route(&self, ctrl_c: &AtomicBool) {
-        if self.armed.is_empty() && self.last.is_none() {
+    /// the watcher, which takes it to that walk. Each save armed has its
+    /// flag set too, before any walk's action is called; one that comes
+    /// while nothing is armed and no walk has stood down, after a save
+    /// stood down, is left for the watcher, which ends the process by it
+    /// ([`Watches::unclaimed`]).
+    fn route(&mut self, ctrl_c: &AtomicBool) {
+        if self.armed.is_empty() && self.saves.is_empty() && self.last.is_none() {
             return;
         }
         if !ctrl_c.swap(false, Ordering::SeqCst) {
             return;
+        }
+        for save in &mut self.saves {
+            save.flag.store(true, Ordering::SeqCst);
+            save.ending.get_or_insert(Ending::Interrupt);
         }
         if self.armed.is_empty() {
             if let Some(last) = &self.last {
@@ -305,6 +381,153 @@ impl Watches {
             self.last = Some(self.armed.remove(at).flag);
         }
     }
+
+    /// Takes the SIGTERM and SIGHUP `term` and `hup` hold, if any, to the
+    /// saves armed, each recording the first signal that reached it, and
+    /// sets the flags of the walks armed, calling nothing. With no save
+    /// armed they are left for the watcher, which ends the process by
+    /// them ([`Watches::unclaimed`]): they came after the last save's own
+    /// look ([`Watches::stand_down_save`]).
+    fn route_endings(&mut self, term: &AtomicBool, hup: &AtomicBool) {
+        if self.saves.is_empty() {
+            return;
+        }
+        for (pending, ending) in [(term, Ending::Terminate), (hup, Ending::HangUp)] {
+            if !pending.swap(false, Ordering::SeqCst) {
+                continue;
+            }
+            for save in &mut self.saves {
+                save.flag.store(true, Ordering::SeqCst);
+                save.ending.get_or_insert(ending);
+            }
+            for armed in &self.armed {
+                armed.flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Arms a save, whose id it returns: SIGINT, SIGTERM and SIGHUP from now
+    /// on set `flag`. The signals that came before are taken first, to who
+    /// was armed then.
+    fn arm_save(
+        &mut self,
+        (ctrl_c, term, hup): (&AtomicBool, &AtomicBool, &AtomicBool),
+        flag: &Arc<AtomicBool>,
+    ) -> u64 {
+        self.route(ctrl_c);
+        self.route_endings(term, hup);
+        let id = self.next;
+        self.next += 1;
+        self.saves.push(Saving {
+            id,
+            flag: Arc::clone(flag),
+            ending: None,
+        });
+        id
+    }
+
+    /// Stands the save `id` down, once the signals that came before are
+    /// taken to it: the first that reached it. The last save stood down
+    /// gives SIGTERM and SIGHUP back the actions they had.
+    fn stand_down_save(
+        &mut self,
+        (ctrl_c, term, hup): (&AtomicBool, &AtomicBool, &AtomicBool),
+        id: u64,
+    ) -> Option<Ending> {
+        self.route(ctrl_c);
+        self.route_endings(term, hup);
+        let at = self.saves.iter().position(|save| save.id == id)?;
+        let save = self.saves.remove(at);
+        if self.saves.is_empty() {
+            give_back(&mut self.replaced);
+        }
+        save.ending
+    }
+
+    /// The signal nothing armed can take, which the watcher ends the process
+    /// by: a SIGTERM or SIGHUP that came after the last save's own look,
+    /// while no save is armed; a SIGINT that came while nothing is armed
+    /// and no walk has stood down, once a save has been (a process that
+    /// armed only saves, such as the MCP server, whose SIGINT then has the
+    /// effect its default action has). One that comes before anything was
+    /// armed stays the first walk's, as [`Watches::route`] says.
+    fn unclaimed(
+        &self,
+        ctrl_c: &AtomicBool,
+        term: &AtomicBool,
+        hup: &AtomicBool,
+    ) -> Option<Ending> {
+        if !self.saves.is_empty() {
+            return None;
+        }
+        if term.load(Ordering::SeqCst) {
+            return Some(Ending::Terminate);
+        }
+        if hup.load(Ordering::SeqCst) {
+            return Some(Ending::HangUp);
+        }
+        let idle = self.next > 0 && self.armed.is_empty() && self.last.is_none();
+        (idle && ctrl_c.load(Ordering::SeqCst)).then_some(Ending::Interrupt)
+    }
+}
+
+/// The pending signals the process's handlers record.
+fn pending() -> (
+    &'static AtomicBool,
+    &'static AtomicBool,
+    &'static AtomicBool,
+) {
+    (&CTRL_C, &TERM, &HUP)
+}
+
+/// Replaces SIGTERM's and SIGHUP's actions with [`on_ending`], keeping each
+/// in `replaced`; one ignored stays ignored. On a failure the actions
+/// replaced are given back.
+fn take_endings(replaced: &mut [Option<libc::sigaction>; 2]) -> io::Result<()> {
+    for (signal, kept) in ENDINGS.into_iter().zip(replaced.iter_mut()) {
+        // SAFETY: `sigaction` is plain data, for which all-zero bytes are a
+        // valid value.
+        let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+        // SAFETY: a null new action only reads the current one into
+        // `current`, which lives through the call.
+        if unsafe { libc::sigaction(signal, ptr::null(), &raw mut current) } != 0 {
+            let error = io::Error::last_os_error();
+            give_back(replaced);
+            return Err(error);
+        }
+        if current.sa_sigaction == libc::SIG_IGN {
+            continue;
+        }
+        // SAFETY: as above; the fields that matter are set below.
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = on_ending as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        action.sa_flags = libc::SA_RESTART;
+        // SAFETY: `sa_mask` is a valid `sigset_t` for `sigemptyset` to clear,
+        // and `action` lives through the `sigaction` call, which copies it.
+        let installed = unsafe {
+            libc::sigemptyset(&raw mut action.sa_mask);
+            libc::sigaction(signal, &raw const action, ptr::null_mut())
+        };
+        if installed != 0 {
+            let error = io::Error::last_os_error();
+            give_back(replaced);
+            return Err(error);
+        }
+        *kept = Some(current);
+    }
+    Ok(())
+}
+
+/// Gives SIGTERM and SIGHUP back the actions `replaced` keeps, emptying it.
+fn give_back(replaced: &mut [Option<libc::sigaction>; 2]) {
+    for (signal, kept) in ENDINGS.into_iter().zip(replaced.iter_mut()) {
+        if let Some(action) = kept.take() {
+            // SAFETY: `action` is the action sigaction(2) returned for
+            // `signal`, a valid one to install again, and lives through the
+            // call, which copies it.
+            unsafe { libc::sigaction(signal, &raw const action, ptr::null_mut()) };
+        }
+    }
 }
 
 /// The walks armed and the watcher, locked: every arm, stand-down and
@@ -328,6 +551,32 @@ impl Drop for InterruptWatch {
     }
 }
 
+/// A save armed for SIGINT, SIGTERM and SIGHUP
+/// ([`watch_save`](crate::watch_save)); dropping it stands the save down,
+/// as [`SaveWatch::stand_down`] does.
+#[derive(Debug)]
+#[must_use = "dropping it stands the save down"]
+pub struct SaveWatch {
+    id: Option<u64>,
+}
+
+impl SaveWatch {
+    /// Stands the save down: the first of the three signals that reached it
+    /// while it was armed, if any.
+    pub fn stand_down(mut self) -> Option<Ending> {
+        let id = self.id.take()?;
+        watches().stand_down_save(pending(), id)
+    }
+}
+
+impl Drop for SaveWatch {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            watches().stand_down_save(pending(), id);
+        }
+    }
+}
+
 /// Arms Ctrl-C for a walk: until the guard is dropped, SIGINT sets `flag`
 /// and calls `action`. The first walk armed installs the handler and
 /// starts the process's one watcher thread, `interrupt`, which takes each
@@ -341,34 +590,102 @@ pub(crate) fn watch(flag: &Arc<AtomicBool>, action: fn()) -> io::Result<Option<I
         // A Ctrl-C the handler recorded for a watcher that did not start,
         // or has ended, is not this walk's.
         CTRL_C.store(false, Ordering::SeqCst);
-        if !install(|| ptr::from_ref(&CTRL_C).cast_mut())? {
+        if !install(|| ptr::from_ref(&CTRL_C).cast_mut())? || !start(&mut watches) {
             return Ok(None);
         }
-        let fd = WAIT.load(Ordering::Acquire);
-        let started = thread::Builder::new()
-            .name("interrupt".to_owned())
-            .spawn(move || watcher(fd));
-        if started.is_err() {
-            // No thread would take a Ctrl-C to the walk, and a read of a
-            // pipe or a terminal, which the kernel restarts after the
-            // handler, might never end: SIGINT gets its earlier action
-            // back, one sigaction(2) returned and so does not refuse.
-            let _ = restore();
-            return Ok(None);
-        }
-        watches.running = true;
     }
     let id = watches.arm(&CTRL_C, flag, action);
     Ok(Some(InterruptWatch { id }))
 }
 
+/// Starts the process's one watcher, the pipe open: whether it runs. Where
+/// it cannot start, no thread would take a Ctrl-C to a walk, and a read of
+/// a pipe or a terminal, which the kernel restarts after the handler, might
+/// never end: SIGINT gets its earlier action back, one sigaction(2)
+/// returned and so does not refuse.
+fn start(watches: &mut Watches) -> bool {
+    let fd = WAIT.load(Ordering::Acquire);
+    let started = thread::Builder::new()
+        .name("interrupt".to_owned())
+        .spawn(move || watcher(fd));
+    if started.is_err() {
+        let _ = restore();
+        return false;
+    }
+    watches.running = true;
+    true
+}
+
+/// Arms SIGINT, SIGTERM and SIGHUP for a save: until the guard stands down,
+/// each sets `flag`, which the save polls, and the guard records the first
+/// that came. They reach the process's one watcher as a Ctrl-C reaches it
+/// ([`watch`]), which a save started where no walk did, its SIGINT handler
+/// installed too, and which takes each to the saves armed when it came, and
+/// sets the flags of the walks armed then: a SIGTERM or SIGHUP calls no
+/// walk's action. SIGTERM and SIGHUP get [`on_ending`] while a save is
+/// armed, and back the actions they had once the last stands down; SIGINT's
+/// handler stays, as for a walk, and one that then finds nothing armed and
+/// no walk stood down ends the process as its default action would
+/// ([`Watches::unclaimed`]). A signal inherited ignored stays ignored.
+/// `None`, arming nothing, when the watcher cannot start.
+pub(crate) fn watch_save(flag: &Arc<AtomicBool>) -> io::Result<Option<SaveWatch>> {
+    let mut watches = watches();
+    if !watches.running {
+        CTRL_C.store(false, Ordering::SeqCst);
+        // SIGINT ignored, SIGTERM and SIGHUP still wake the watcher.
+        install(|| ptr::from_ref(&CTRL_C).cast_mut())?;
+        open_pipe_once()?;
+        if !start(&mut watches) {
+            return Ok(None);
+        }
+    }
+    if watches.saves.is_empty() {
+        take_endings(&mut watches.replaced)?;
+    }
+    let id = watches.arm_save(pending(), flag);
+    Ok(Some(SaveWatch { id: Some(id) }))
+}
+
+/// Ends the process by `ending`'s signal, its default action put back and
+/// the signal raised again on this thread, unblocked: the process ends as
+/// that signal ends it by default, its status saying so (a shell reads
+/// 128 plus its number: 130, 143, 129). Should it not end, which the
+/// default actions of the three never fail to, it exits with that number.
+pub(crate) fn end_by(ending: Ending) -> ! {
+    let signal = number(ending);
+    // SAFETY: `sigaction` and `sigset_t` are plain data, for which all-zero
+    // bytes are valid values; `sigemptyset` and `sigaddset` fill sets that
+    // live through the calls; `action` and `set` live through the
+    // sigaction(2) and pthread_sigmask(3) calls, which copy them; raise(3)
+    // takes a signal number.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = libc::SIG_DFL;
+        libc::sigemptyset(&raw mut action.sa_mask);
+        libc::sigaction(signal, &raw const action, ptr::null_mut());
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&raw mut set);
+        libc::sigaddset(&raw mut set, signal);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, ptr::null_mut());
+        libc::raise(signal);
+    }
+    std::process::exit(128 + signal)
+}
+
 /// The process's one watcher, reading the pipe's read end `fd`: takes each
-/// Ctrl-C to the walks it reached, for as long as the process runs. Should
+/// Ctrl-C to the walks and saves it reached, and each SIGTERM and SIGHUP to
+/// the saves (and the walks' flags), for as long as the process runs; one
+/// nothing armed can take ends the process ([`Watches::unclaimed`]). Should
 /// the pipe fail, which it does not, SIGINT gets back the action the
 /// handler replaced, and the next walk armed starts another watcher.
 fn watcher(fd: libc::c_int) {
     while take(fd).is_ok() {
-        watches().route(&CTRL_C);
+        let mut watches = watches();
+        watches.route(&CTRL_C);
+        watches.route_endings(&TERM, &HUP);
+        if let Some(ending) = watches.unclaimed(&CTRL_C, &TERM, &HUP) {
+            end_by(ending);
+        }
     }
     let mut state = watches();
     state.running = false;

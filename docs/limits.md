@@ -786,6 +786,18 @@ or client with no lock service running), every save fails with SQLite's
 locking error. Mount the share with working locks, or give `--index-dir` a
 local directory. On macOS the file is built without locks.
 
+### A save stopped by a signal
+
+From the creation of a save's temporary file to its rename (a rescan the
+interactive viewer runs aside), `SIGINT`, `SIGTERM` and `SIGHUP` stop the
+save, which removes its file; then `SIGINT`
+exits 130, and `SIGTERM` and `SIGHUP` end the process as their default
+action does (a shell reports 143 and 129). The MCP server answers the call
+whose save stopped `interrupted`, then ends the same way. `SIGKILL`, any
+other signal, or a crash leaves the temporary file: every save first removes
+those whose writer has exited or that are a day old, as
+`duscope scans --prune` does, and the MCP server does so as it starts.
+
 ## Output
 
 ### `--limit` does not apply to `--format ndjson`

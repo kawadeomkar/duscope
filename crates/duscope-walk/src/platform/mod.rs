@@ -32,7 +32,7 @@ pub(crate) use posix::ident_of_path;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use posix::place::{link_no_replace, make_private, rename_no_replace, sync_file};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use posix::signal::InterruptWatch;
+pub use posix::signal::{InterruptWatch, SaveWatch};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use posix::unlink::CheckedDir;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -52,6 +52,20 @@ pub enum HeldRoot {}
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 #[derive(Debug)]
 pub enum InterruptWatch {}
+
+/// A save armed for SIGINT, SIGTERM and SIGHUP: none is armed on this
+/// platform.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[derive(Debug)]
+pub enum SaveWatch {}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl SaveWatch {
+    /// Stands the save down: there is none.
+    pub fn stand_down(self) -> Option<crate::Ending> {
+        match self {}
+    }
+}
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl HeldRoot {
@@ -210,6 +224,21 @@ pub(crate) fn watch_interrupt(
     action: fn(),
 ) -> std::io::Result<Option<InterruptWatch>> {
     posix::signal::watch(flag, action)
+}
+
+/// Arms SIGINT, SIGTERM and SIGHUP for a save, through the process's one
+/// watcher.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn watch_save(
+    flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::io::Result<Option<SaveWatch>> {
+    posix::signal::watch_save(flag)
+}
+
+/// Ends the process by `ending`'s signal, its default action put back.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn end_by(ending: crate::Ending) -> ! {
+    posix::signal::end_by(ending)
 }
 
 /// Whether the directory at `dir` holds a valid `CACHEDIR.TAG`.
@@ -756,6 +785,26 @@ pub(crate) fn watch_interrupt(
     _action: fn(),
 ) -> std::io::Result<Option<InterruptWatch>> {
     Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Arms a save for the signals that end a process: not on this platform.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn watch_save(
+    _flag: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::io::Result<Option<SaveWatch>> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Ends the process with the status `ending`'s signal gives: by exiting
+/// with 128 plus its number on this platform.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn end_by(ending: crate::Ending) -> ! {
+    let number = match ending {
+        crate::Ending::Interrupt => 2,
+        crate::Ending::Terminate => 15,
+        crate::Ending::HangUp => 1,
+    };
+    std::process::exit(128 + number)
 }
 
 /// The fallback provider: none is built here.

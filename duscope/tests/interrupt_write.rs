@@ -12,6 +12,10 @@
 //! than walking one, stops as `scan` does: Ctrl-C while it reads ends the
 //! process at once, Ctrl-C after it stops the write, and Ctrl-C once the
 //! index has its name leaves the save to finish.
+//!
+//! P5-MCP-05: SIGTERM and SIGHUP stop a save as Ctrl-C does, and the process
+//! then ends by them; under MCP the call is answered first. A temporary file
+//! a killed write left is removed by the next save, or the next server.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
@@ -541,4 +545,249 @@ fn p5_core_09_ctrl_c_after_import_s_rename_keeps_the_scan() {
     assert_eq!(entries[0]["id"], id, "{listed}");
     assert_eq!(entries[0]["source"], "import:ncdu", "{listed}");
     assert_eq!(entries[0]["file_count"], 300, "{listed}");
+}
+
+// P5-MCP-05: from the temporary file's creation to the rename, SIGINT,
+// SIGTERM and SIGHUP each stop the save, which removes its file; then
+// SIGINT exits 130, and SIGTERM and SIGHUP end the process as their default
+// action does (a shell's 143 and 129), for every verb that saves and for
+// `duscope_scan`, whose call is answered `interrupted` before the server
+// ends. And a write a kill cut short leaves its file no longer than the next
+// save, or the next server.
+
+/// The signals a save takes: `kill`'s name for each, and its number.
+const SIGNALS: [(&str, i32); 3] = [("INT", 2), ("TERM", 15), ("HUP", 1)];
+
+/// Sends `child`, which the test started, the signal `kill` names `name`.
+fn signal(child: &Child, name: &str) {
+    let sent = Command::new("kill")
+        .args([&format!("-{name}"), &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+}
+
+/// Whether `status` is the end the signal `name` (number `number`) asks
+/// for: exit 130 for SIGINT, else the signal itself.
+fn ended_by(status: ExitStatus, name: &str, number: i32) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    if name == "INT" {
+        status.code() == Some(130)
+    } else {
+        status.signal() == Some(number)
+    }
+}
+
+/// Runs `args` with the write held, sends the signal `name` once the write
+/// has begun, and checks the process ended as it asks, saying it was
+/// interrupted, with nothing of the write left: `before`, the names under
+/// `scans` the test saved first, are all there is. What stdout held.
+fn stopped_save(
+    env: &TestEnv,
+    args: &[&std::ffi::OsStr],
+    name: &str,
+    number: i32,
+    before: &[String],
+) -> Vec<u8> {
+    let mut child = env
+        .cmd()
+        .args(args)
+        .env("DUSCOPE_TEST_SLOW_WRITE_MS", HOLD_MS)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_the_write(env, &mut child);
+    signal(&child, name);
+    let signalled = Instant::now();
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        ended_by(out.status, name, number),
+        "SIG{name}: {:?}: {stderr}",
+        out.status
+    );
+    assert!(
+        signalled.elapsed() < PATIENCE,
+        "SIG{name}: the hold ran out"
+    );
+    interrupted_alone(&stderr);
+    assert_eq!(scans(env), before, "SIG{name}: no new .db, no .db.tmp-*");
+    out.stdout
+}
+
+#[test]
+fn p5_mcp_05_a_signal_during_scan_save_s_write_ends_it_and_leaves_nothing() {
+    for (name, number) in SIGNALS {
+        let env = TestEnv::new();
+        let root = tree(&env, 300);
+        let stdout = stopped_save(
+            &env,
+            &[
+                "scan".as_ref(),
+                root.as_os_str(),
+                "--save".as_ref(),
+                "--json".as_ref(),
+            ],
+            name,
+            number,
+            &[],
+        );
+        // The output stands: it was out before the write began.
+        let envelope: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(envelope["ok"], true, "SIG{name}: {envelope}");
+        assert_eq!(envelope["scan"]["file_count"], 300, "SIG{name}");
+    }
+}
+
+#[test]
+fn p5_mcp_05_a_signal_during_rescan_s_write_ends_it_and_leaves_nothing() {
+    for (name, number) in SIGNALS {
+        let env = TestEnv::new();
+        let root = tree(&env, 300);
+        let saved = env
+            .cmd()
+            .arg("scan")
+            .arg(&root)
+            .arg("--save")
+            .output()
+            .unwrap();
+        assert!(saved.status.success(), "{saved:?}");
+        let before = scans(&env);
+        assert_eq!(before.len(), 1, "{before:?}");
+        stopped_save(
+            &env,
+            &["rescan".as_ref(), root.as_os_str(), "--json".as_ref()],
+            name,
+            number,
+            &before,
+        );
+    }
+}
+
+#[test]
+fn p5_mcp_05_a_signal_during_import_s_write_ends_it_and_leaves_nothing() {
+    for (name, number) in SIGNALS {
+        let env = TestEnv::new();
+        let file = export_file(&env, 300);
+        let stdout = stopped_save(
+            &env,
+            &["import".as_ref(), file.as_os_str(), "--json".as_ref()],
+            name,
+            number,
+            &[],
+        );
+        let envelope: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(
+            envelope["query"]["command"], "import",
+            "SIG{name}: {envelope}"
+        );
+    }
+}
+
+/// A verb given a path no saved scan holds scans it, prints its rows, then
+/// saves the scan: the save stops as `scan --save`'s does.
+#[test]
+fn p5_mcp_05_a_signal_during_the_save_of_a_verb_given_a_path_ends_it_and_leaves_nothing() {
+    for (name, number) in SIGNALS {
+        let env = TestEnv::new();
+        let root = tree(&env, 300);
+        let stdout = stopped_save(
+            &env,
+            &["top".as_ref(), root.as_os_str(), "--json".as_ref()],
+            name,
+            number,
+            &[],
+        );
+        let envelope: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(envelope["ok"], true, "SIG{name}: {envelope}");
+    }
+}
+
+/// A signal while `duscope_scan`'s save is held: the call is answered
+/// `interrupted`, its save having removed its file, and then the server
+/// ends as the signal asks.
+#[test]
+fn p5_mcp_05_a_signal_during_duscope_scan_s_write_answers_the_call_then_ends_the_server() {
+    for (name, number) in SIGNALS {
+        let env = TestEnv::new();
+        let root = tree(&env, 300);
+        let mut server = Server::start(&env, &root, &[]);
+        server.send(&call(1, "duscope_scan", &json!({"root": root})));
+        wait_for_the_write(&env, &mut server.child);
+        signal(&server.child, name);
+        let (response, _) = server.response(1);
+        let result = &response["result"];
+        assert_eq!(result["isError"], true, "SIG{name}: {response}");
+        assert_eq!(
+            result["structuredContent"]["error"]["code"], "interrupted",
+            "SIG{name}: {response}"
+        );
+        let status = exited(&mut server.child);
+        assert!(ended_by(status, name, number), "SIG{name}: {status:?}");
+        assert_eq!(
+            scans(&env),
+            Vec::<String>::new(),
+            "SIG{name}: no .db, no .db.tmp-*"
+        );
+    }
+}
+
+/// The temporary files of the writes in `env`'s index directory.
+fn temporaries(env: &TestEnv) -> Vec<String> {
+    scans(env)
+        .into_iter()
+        .filter(|name| name.contains(".db.tmp-"))
+        .collect()
+}
+
+#[test]
+fn p5_mcp_05_a_save_after_a_write_killed_before_its_rename_leaves_no_temporary() {
+    let env = TestEnv::new();
+    let root = tree(&env, 40);
+    let killed = env
+        .cmd()
+        .arg("scan")
+        .arg(&root)
+        .args(["--save", "--json"])
+        .env("DUSCOPE_TEST_KILL_BEFORE_RENAME", "1")
+        .output()
+        .unwrap();
+    assert!(!killed.status.success(), "{killed:?}");
+    assert_eq!(temporaries(&env).len(), 1, "{:?}", scans(&env));
+    let saved = env
+        .cmd()
+        .arg("scan")
+        .arg(&root)
+        .args(["--save", "--json"])
+        .output()
+        .unwrap();
+    assert!(saved.status.success(), "{saved:?}");
+    assert_eq!(temporaries(&env), Vec::<String>::new(), "{:?}", scans(&env));
+    assert_eq!(scans(&env).len(), 1, "{:?}", scans(&env));
+}
+
+/// A server killed during `duscope_scan`'s write leaves its temporary file;
+/// the next server removes it as it starts.
+#[test]
+fn p5_mcp_05_a_server_killed_during_a_write_leaves_no_temporary_once_the_next_has_started() {
+    let env = TestEnv::new();
+    let root = tree(&env, 40);
+    let mut server = Server::start(
+        &env,
+        &root,
+        &[
+            ("DUSCOPE_TEST_KILL_BEFORE_RENAME", "1"),
+            ("DUSCOPE_TEST_SLOW_WRITE_MS", "0"),
+        ],
+    );
+    server.send(&call(1, "duscope_scan", &json!({"root": root})));
+    let status = exited(&mut server.child);
+    assert!(!status.success(), "{status:?}");
+    assert_eq!(temporaries(&env).len(), 1, "{:?}", scans(&env));
+    let mut server = Server::start(&env, &root, &[("DUSCOPE_TEST_SLOW_WRITE_MS", "0")]);
+    let (entries, _) = listed(&mut server, 1);
+    assert_eq!(entries, json!([]));
+    assert_eq!(temporaries(&env), Vec::<String>::new(), "{:?}", scans(&env));
+    server.finish();
 }
