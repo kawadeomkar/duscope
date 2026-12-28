@@ -560,11 +560,13 @@ What to do: rewrite it as one `SELECT` of those tables;
 
 Exit 1, and running it again may succeed. The statement ran past `--timeout`
 (5 seconds by default, 60 at most). It was answered then, or a quarter of a
-second after, and interrupted, which ends it within a tenth of a second unless
-a function's call was under way: that runs to its end, which can take several
-minutes, up to about eight on arm64 macOS and fifteen on Linux x86_64. Under
-`duscope mcp` the calls after it wait for it to end, and one still waiting at
-its own deadline, even a scan, is answered without having run (see
+second after, and interrupted, which ends it within a tenth of a second as
+measured (14.8 ms past the deadline at most, with a busy loop on every core of
+a Linux x86_64 host; [SECURITY.md](../SECURITY.md#limits-on-memory-and-time))
+unless a function's call was under way: that runs to its end, which can take
+several minutes, up to about eight on arm64 macOS and fifteen on Linux x86_64.
+Under `duscope mcp` the calls after it wait for it to end, and one still
+waiting at its own deadline, even a scan, is answered without having run (see
 [`deadline_exceeded`](#deadline_exceeded)).
 
 What to do: narrow the statement (a subtree with `under(id, :root_id)`, a
@@ -762,9 +764,11 @@ then saved nothing ([mcp.md](mcp.md#limits)). Or, as its message says, the
 call never ran: every call waits, within its deadline, for a `duscope_query`
 statement that runs on after its own answer, since the two would share one
 memory limit, and the statement had not ended. A statement interrupted at its
-deadline ends within a tenth of a second, but one inside a function's call runs
-to the call's end, which can take several minutes, up to about eight on arm64
-macOS and fifteen on Linux x86_64, so even a scan can be answered this way.
+deadline ends within a tenth of a second as measured (14.8 ms past the
+deadline at most, with a busy loop on every core of a Linux x86_64 host), but
+one inside a function's call runs to the call's end, which can take several
+minutes, up to about eight on arm64 macOS and fifteen on Linux x86_64, so even
+a scan can be answered this way.
 
 What to do: call the tool again on a smaller directory, or run the command in a
 terminal, where no deadline applies but `duscope query`'s `--timeout`. For a
