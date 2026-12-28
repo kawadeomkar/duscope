@@ -758,6 +758,33 @@ pub fn mark_served(dir: &Path, id: &ScanId) {
     }
 }
 
+/// Renews the mark of the scan `id` in the index directory `dir`, a scan an
+/// MCP tool has just handed back again rather than saved (`duscope_scan`'s
+/// `max_age`): the mark is made again, so that [`trim_served`], which keeps
+/// the newest marks, keeps the scans last handed to a client. A scan without
+/// a mark is a person's, and stays unmarked; one whose mark cannot be made
+/// again is logged.
+pub fn renew_served(dir: &Path, id: &str) {
+    let Some(scan) = ScanId::parse(id) else {
+        return;
+    };
+    let Some(mark) = newest_first(dir, SERVED_MARKS, |name| name == id).pop() else {
+        return;
+    };
+    let removed = folder(dir, SERVED_MARKS, MARKS, "").and_then(|marks| match marks {
+        Some(marks) => remove(&marks, &mark, "mark", Some(id.to_owned())).map(|_| true),
+        None => Ok(false),
+    });
+    match removed {
+        Ok(true) => mark_served(dir, &scan),
+        Ok(false) => {}
+        Err(failure) => log::warn!(
+            "cannot renew the mark of the scan {id}: {}",
+            failure.message
+        ),
+    }
+}
+
 /// What an MCP server keeps of what its tools left in the index directory
 /// `dir`, run as it starts and after each call: of its spills (named `mcp-`
 /// before the verb, [`is_served_spill_name`]) the newest, at most

@@ -95,6 +95,13 @@ pub fn scan(args: &ScanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
         if let Some(saved) =
             source::reusable_reading(&args.walk, &args.exclude, age, index_dir, &files)?
         {
+            // Handed to a tool call again: the server keeps it as one of the
+            // scans it handed out last, not by when it was saved.
+            if super::mcp::running_call().is_some()
+                && let (Source::Saved { index, .. }, Some(dir)) = (&saved, index_dir)
+            {
+                super::scans::renew_served(dir, index.meta().scan_id.as_str());
+            }
             return reused(saved, args, output);
         }
     }

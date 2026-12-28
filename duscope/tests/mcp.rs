@@ -3666,3 +3666,48 @@ fn p5_mcp_05_duscope_stale_with_atime_reads_the_newest_scan_with_access_times() 
         );
     }
 }
+
+/// `duscope_scan` with `max_age` hands back a saved scan, which then counts
+/// as the newest the server handed out: the trim after the next save keeps
+/// it, where it had kept the eight saved last.
+#[test]
+fn p5_mcp_05_a_scan_max_age_hands_back_survives_the_next_save() {
+    let env = TestEnv::new();
+    let base = env.work_dir().canonicalize().unwrap().join("dirs");
+    let dirs: Vec<PathBuf> = (0..=8).map(|n| base.join(format!("d{n}"))).collect();
+    for dir in &dirs {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("file"), b"x").unwrap();
+    }
+    let mut calls: Vec<Value> = (1..=8)
+        .zip(&dirs)
+        .map(|(n, dir)| call(n, "duscope_scan", &json!({"root": dir})))
+        .collect();
+    calls.push(call(
+        9,
+        "duscope_scan",
+        &json!({"root": dirs[0], "max_age": "1h"}),
+    ));
+    calls.push(call(10, "duscope_scan", &json!({"root": dirs[8]})));
+    let served = serve(&env, &roots(&[&base]), &calls);
+    let id = |n: u64| {
+        let result = served.result(n);
+        assert_eq!(result["isError"], false, "{n}: {result}");
+        result["structuredContent"]["scan"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first = id(1);
+    assert_eq!(id(9), first, "max_age handed back the first scan");
+    let kept = saved_ids(&env);
+    assert_eq!(kept.len(), 8, "{kept:?}");
+    assert!(
+        kept.contains(&first),
+        "the scan handed back is kept: {kept:?}"
+    );
+    assert!(
+        !kept.contains(&id(2)),
+        "the oldest handed out goes: {kept:?}"
+    );
+}
