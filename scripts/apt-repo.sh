@@ -37,7 +37,8 @@
 #   test-key DIR DAYS         a throwaway key as the key ceremony leaves one:
 #                             DIR/duscope.gpg, DIR/subkey.asc, DIR/passphrase,
 #                             DIR/doc.md, and DIR/primary.asc, the secret it
-#                             never exports; its subkey expires in DAYS days
+#                             never exports; its subkey expires in DAYS days;
+#                             when gpg fails making it, it starts again once
 #   self-test                 the key commands, and the install commands' key
 #                             check (offline, without root), against throwaway
 #                             keys: what they accept and what they refuse
@@ -70,6 +71,15 @@ fail() {
     echo "apt-repo: $*" >&2
   fi
   exit 1
+}
+
+# A message on stderr that does not stop the script.
+warn() {
+  if [[ -n ${GITHUB_ACTIONS:-} ]]; then
+    echo "::warning title=apt-repo::$*" >&2
+  else
+    echo "apt-repo: $*" >&2
+  fi
 }
 
 usage() {
@@ -504,18 +514,29 @@ cmd_wait_live() {
 
 cmd_test_key() {
   (( $# == 2 )) || usage
-  local dir=$1 days=$2 home pass primary subkey expires
+  local dir=$1 days=$2 home pass primary subkey expires try g=()
   [[ $days =~ ^[0-9]+$ ]] || usage
   mkdir -p "$dir"
-  home=$(tempdir)/gnupg
-  mkdir -m 700 "$home"
-  pass=$(head -c 18 /dev/urandom | base64)
-  local g=(gpg --homedir "$home" --batch --quiet --pinentry-mode loopback --passphrase "$pass")
-  # As the ceremony makes it (P5-SEC-02): a primary key that certifies and
-  # never expires, and a signing subkey with an expiry.
-  "${g[@]}" --quick-gen-key "duscope apt test key, thrown away <apt-test@example.invalid>" ed25519 cert never 2>/dev/null
-  primary=$("${g[@]}" --with-colons --list-keys | awk -F: '$1 == "fpr" { print $10; exit }')
-  "${g[@]}" --quick-add-key "$primary" ed25519 sign "${days}d"
+  # gpg now and then fails while it makes the key ("signing failed: Corrupted
+  # protection" from --quick-add-key, about one call in 800). Then it starts
+  # again once, in a new home with a new passphrase, and a second failure
+  # stops the script; each failure shows gpg's messages.
+  for try in 1 2; do
+    home=$(tempdir)/gnupg
+    mkdir -m 700 "$home"
+    pass=$(head -c 18 /dev/urandom | base64)
+    g=(gpg --homedir "$home" --batch --quiet --pinentry-mode loopback --passphrase "$pass")
+    # As the ceremony makes it (P5-SEC-02): a primary key that certifies and
+    # never expires, and a signing subkey with an expiry.
+    if "${g[@]}" --quick-gen-key "duscope apt test key, thrown away <apt-test@example.invalid>" ed25519 cert never 2> "$home.log" &&
+      primary=$("${g[@]}" --with-colons --list-keys | awk -F: '$1 == "fpr" { print $10; exit }') &&
+      "${g[@]}" --quick-add-key "$primary" ed25519 sign "${days}d" 2>> "$home.log"; then
+      break
+    fi
+    cat "$home.log" >&2
+    (( try == 1 )) || fail "gpg failed twice making the throwaway key"
+    warn "gpg failed making the throwaway key: making it again, in a new home with a new passphrase"
+  done
   read -r subkey expires < <("${g[@]}" --with-colons --list-keys "$primary" | signing_subkeys "")
   "${g[@]}" --export "$primary" > "$dir/duscope.gpg"
   "${g[@]}" --armor --export-secret-subkeys "$subkey!" > "$dir/subkey.asc"
