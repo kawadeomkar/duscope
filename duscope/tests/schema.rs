@@ -143,12 +143,12 @@ fn p2_qry_08_people_read_the_ddl_with_each_tables_rows() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(
         text.lines()
-            .any(|l| l == "files\tid\tINTEGER\tfalse\tmacos,linux\t4"),
+            .any(|l| l == "files\tid\tINTEGER\tfalse\t[\"macos\",\"linux\"]\t4"),
         "{text}"
     );
     assert!(
         text.lines()
-            .any(|l| l.starts_with("scan_volumes\tfsevents_uuid\tTEXT\ttrue\tmacos\t")),
+            .any(|l| l.starts_with("scan_volumes\tfsevents_uuid\tTEXT\ttrue\t[\"macos\"]\t")),
         "{text}"
     );
     // -0 and --header, as every verb's --plain.
@@ -168,7 +168,7 @@ fn p2_qry_08_people_read_the_ddl_with_each_tables_rows() {
         records.next(),
         Some("table\tcolumn\ttype\tnullable\tplatforms\trow_count")
     );
-    assert!(records.any(|r| r == "files\tid\tINTEGER\tfalse\tmacos,linux\t4"));
+    assert!(records.any(|r| r == "files\tid\tINTEGER\tfalse\t[\"macos\",\"linux\"]\t4"));
 }
 
 #[test]

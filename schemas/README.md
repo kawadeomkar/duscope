@@ -6,6 +6,7 @@ against, and the DDL of the index.
 | Path | Contents | Added by |
 | --- | --- | --- |
 | `envelope/<verb>.schema.json` | the `--json` envelope of each verb; `error.schema.json` for a failure, `spilled.schema.json` for the stub `--max-chars` prints | P2-CLI-01 |
+| `envelope/ndjson.schema.json` | a line of `--format ndjson`, whichever verb wrote it | P5-CLI-08 |
 | `envelope/history/<schema_version>/` | the envelope as the release that published that `schema_version` printed it, for the compatibility tests: `0.2/` alone until 1.0 | P2-CLI-01 |
 | `mcp/<tool>.input.json`, `mcp/<tool>.output.json` | the input and output schema of each MCP tool | P3-MCP-04, P3-MCP-07 |
 | `mcp/MAPPING.md` | per tool: the verb flags exposed, renamed and excluded | P3-MCP-04, P3-MCP-07 |
@@ -49,7 +50,8 @@ copy there. The copies never change: an addition edits the file in `envelope/`
 alone. Before 1.0 no other copy is made, since `schema_version` does not move;
 when it becomes `1.0`, the tests ask for `history/1.0/`.
 
-`duscope schema --envelope <verb>` prints a verb's file; the binary carries a
+`duscope schema --envelope <verb>` prints a verb's file, and
+`duscope schema --envelope ndjson` the lines' file; the binary carries a
 copy of each (`duscope/src/verbs/schema/`), which a test holds equal to this
 directory's.
 
@@ -82,6 +84,30 @@ of their own. A failure of either is the error envelope (`error.schema.json`).
   the skill was written to (an array of strings: under the working directory,
   or `--dir` as given, in the order they were written; a path that is not UTF-8
   as `to_string_lossy` gives it).
+
+## The lines of `--format ndjson`
+
+`ndjson.schema.json` (from 0.5) describes one line of `--format ndjson`,
+whichever verb wrote it. Each line is one JSON object whose `type` names its
+kind:
+
+- `scan`: a list's first line, the envelope's shared fields with `scan` and
+  `query`; `diff`'s also names both scans, `old_scan` and `new_scan`, as its
+  `diff` block does.
+- `listing`: `scans`'s first line, with its `query`.
+- `entry`: a row, as it stands in `entries` (`export`'s rows too).
+- `end`: a list's last line: `returned_count`, `total_count` and `warnings`;
+  `diff`'s also carries its `diff` block's totals (`added_bytes`,
+  `removed_bytes`, `net_bytes`, `added_count`, `removed_count`,
+  `changed_count`).
+- `result`: the whole answer of a verb that answers with one object (the
+  verb's `--json` envelope, which its own file describes).
+- `error`: the error envelope (`error.schema.json`), on its own or in place
+  of a list's `end` line when a read fails after rows were written.
+
+No row has a field named `type`. `schema --envelope NAME` refuses
+`--format ndjson`: it prints one schema, whose own `type` would read as a
+line's.
 
 ## Checks
 

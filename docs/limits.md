@@ -614,8 +614,9 @@ A Linux name can be any bytes, and JSON holds text. Each row's `path` and
 `name` is the text with invalid bytes replaced, and `path_raw` and `name_raw`
 carry the exact bytes in base64 (standard, padded) when they are not UTF-8:
 decoded, they are the path to give a command on the command line. `--plain`
-writes each field as people are shown it, a byte that is not UTF-8 as U+FFFD,
-so the exact bytes are in `--json` alone. Some fields have no such twin and stay
+writes each field as people are shown it, a byte that is not UTF-8 as U+FFFD
+(a list, such as `via`, as its JSON), so the exact bytes are in `--json`
+alone. Some fields have no such twin and stay
 lossy, among them `scan.root`, `scan.excluded[].path`, `query.path`, `via`,
 `mount_point`, the commands in `next`, and the paths `scans` lists.
 
@@ -683,8 +684,8 @@ With `--format ndjson` or `--plain`, the list verbs (`top`, `tree`, `by-type`,
 from the saved scan. A read that fails after rows were written (the file
 damaged, or overwritten while it is read: `index_corrupt`, exit 5) ends the rows
 there: those already written were read whole, and the row whose read failed is
-not written, nor any after it. `ndjson` then has no `end` line: the error
-envelope follows on stdout in its place. `--plain` has no trailer, so nothing on
+not written, nor any after it. `ndjson` then has no `end` line: an `error`
+line, the error envelope, follows on stdout in its place. `--plain` has no trailer, so nothing on
 stdout marks the cut: the output ends with the last row read, the error goes to
 stderr, and the exit status is the only sign a script can test. The warnings
 are lost too: `ndjson` carries them only in its `end` line, and `--plain` writes

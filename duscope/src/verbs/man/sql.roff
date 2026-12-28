@@ -190,8 +190,10 @@ and
 in the statement's order, a BLOB as
 .BR {\(dq$bytes\(dq:\ \(dq <base64> \(dq} .
 .B \-\-plain
-writes a line of the column names, then a tab\-separated record for each
-row, NULL as nothing; each field is written as a name is shown to people
+writes a tab\-separated record for each row, NULL as nothing, after a
+record of the column names under
+.BR \-\-header ;
+each field is written as a name is shown to people
 (control and invisible characters as
 .B \ex
 and the code point in hex, a backslash doubled, a byte that is not UTF\-8

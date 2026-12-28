@@ -217,6 +217,22 @@ $ duscope top ~ --files --limit 3 --plain
 5242880	5242880	1	0	2036-12-12T00:00:00Z	file	~/Movies/screen-recording.mov
 ```
 
+A `--plain` record is one line, or ends with NUL under `-0`, and its fields
+are separated by tabs; `--header` writes a record of the field names first.
+No field holds a tab, a newline or NUL, so a script splits the output on the
+record's end, then on tabs. Each field is written as a name is shown to
+people: a control character as `\x` and its two hex digits (`\x09` for a
+tab, `\x0a` for a newline), a character that would reorder or hide the text
+around it as `\x` and its code point (`\x61c`, `\x200b` to `\x200f`,
+`\x2028` to `\x202e`, `\x2060`, `\x2066` to `\x2069`, `\xfeff`), a
+backslash as `\\`, and a byte that is not UTF-8 as U+FFFD; a list or an
+object is written as its JSON. Read `\\` as a backslash and `\x` with
+the hex digits after it as that character: two digits, or three when they
+start with `61` and four when they start with `20` or `fe`, as no control
+character's two do. A field read so is the text `--json` gives;
+the exact bytes of a name that is not UTF-8 are in `--json` alone, as
+`name_raw` and `path_raw`.
+
 The envelope is one JSON object: `"ok": true`, the scan and the query, and the
 rows in `entries`, here picked out with jq:
 
@@ -225,6 +241,14 @@ $ duscope top ~ --files --limit 2 --json | jq -c '.entries[] | {path, kind, allo
 {"path":"~/Movies/holiday-2035.mov","kind":"file","allocated_bytes":7340032}
 {"path":"~/Movies/wedding.mp4","kind":"file","allocated_bytes":6291456}
 ```
+
+`--format ndjson` writes one JSON object per line, each naming its kind in
+`type`: a list's `scan` line, an `entry` per row, then `end` with the counts
+and warnings (`scans` starts with `listing`); a verb that answers with one
+object writes it as one `result` line, and a failure as one `error` line, the
+error envelope. `diff`'s first line names both scans (`old_scan`,
+`new_scan`) and its `end` line carries the totals of its `diff` block.
+`duscope schema --envelope ndjson` prints the schema of every line.
 
 `scans` lists the saved scans; here the one the first command saved:
 
@@ -246,7 +270,7 @@ $ duscope explain ~/dev/node_modules --json | jq -c '.result | {kind, allocated_
 here the extensions holding the most data:
 
 ```console
-$ duscope query ~ --plain --sql "SELECT human_size(sum(apparent)) AS size, count(*) AS files, ext FROM files WHERE ext != '' GROUP BY ext ORDER BY sum(apparent) DESC, ext LIMIT 4"
+$ duscope query ~ --plain --header --sql "SELECT human_size(sum(apparent)) AS size, count(*) AS files, ext FROM files WHERE ext != '' GROUP BY ext ORDER BY sum(apparent) DESC, ext LIMIT 4"
 size	files	ext
 17.1 MiB	147	mov
 8.0 MiB	2	mkv

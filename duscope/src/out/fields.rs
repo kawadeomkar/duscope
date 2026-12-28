@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 
-use duscope_core::envelope::{Envelope, Listing};
+use duscope_core::envelope::{Envelope, Listing, json};
 use serde::Serialize;
 use serde::ser::SerializeMap;
 use serde_json::{Map, Value};
@@ -198,8 +198,10 @@ pub fn select_listing<'f, T: Row>(
 }
 
 /// A row's `--plain` record of `fields`: a field `--plain` writes anyway
-/// as it writes it (bytes as integers, paths raw), another from its JSON
-/// value (a string as it is, a list joined with commas, null empty).
+/// as it writes it (bytes as integers, paths by their bytes), another from
+/// its JSON value (a string as it is, a list or an object as its compact
+/// JSON, null empty). Each is then written as every field is
+/// ([`super::format::record`]).
 pub fn plain<'r, T: Row>(row: &'r T, fields: &[&'static str]) -> Vec<Cow<'r, [u8]>> {
     let own = row.plain();
     let mut own: Vec<Option<Cow<'r, [u8]>>> = own.into_iter().map(Some).collect();
@@ -218,12 +220,13 @@ pub fn plain<'r, T: Row>(row: &'r T, fields: &[&'static str]) -> Vec<Cow<'r, [u8
         .collect()
 }
 
-/// A JSON value as `--plain` writes it.
+/// A JSON value as `--plain` writes it: a list or an object as its compact
+/// JSON, so that a path in a list that holds a comma stays one item.
 fn text(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
         Value::String(s) => s.clone(),
-        Value::Array(items) => items.iter().map(text).collect::<Vec<_>>().join(","),
+        Value::Array(_) | Value::Object(_) => json::to_string(value).unwrap_or_default(),
         other => other.to_string(),
     }
 }

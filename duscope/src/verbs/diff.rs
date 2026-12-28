@@ -160,14 +160,15 @@ impl Changes for DiffRows {
     }
 }
 
-/// Writes the `rows` of `compared` with their `totals`. With `stream`, in
-/// a format that [`Output::streams`], each row is built as it is written
-/// and none is held: both scans are checked before the first row, and
-/// after each row is built ([`Index::failed`]); the rows end before the
-/// first built from a failed read, and the failure is returned (`ndjson`
-/// has no trailer). Otherwise every row is built first, as the
-/// envelope's entries (which the hints read), and the scans checked
-/// before they are written.
+/// Writes the `rows` of `compared` with their `totals`: after the shared
+/// fields under `--json`, and under `--format ndjson` the scans' ids in the
+/// first line and the totals in the last. With `stream`, in a format that
+/// [`Output::streams`], each row is built as it is written and none is
+/// held: both scans are checked before the first row, and after each row
+/// is built ([`Index::failed`]); the rows end before the first built from
+/// a failed read, and the failure is returned (`ndjson` has no trailer).
+/// Otherwise every row is built first, as the envelope's entries (which the
+/// hints read), and the scans checked before they are written.
 fn write<C: Changes>(
     compared: &Compared,
     rows: &C,
@@ -242,9 +243,10 @@ fn write<C: Changes>(
     let built = (0..rows.len())
         .map(|at| rows.row(&old_view, &new_view, at))
         .take_while(|_| !old.failed() && !new.failed());
-    output.list_rows(
+    output.list_rows_diff(
         &envelope,
         built,
+        &totals,
         || {
             check(old)?;
             check(new)

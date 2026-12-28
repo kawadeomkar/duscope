@@ -74,11 +74,7 @@ pub fn run(args: &AgentArgs, output: &Output) -> Result<(), Failure> {
     };
     let written = write_skill(&base, args.force)?;
     if output.is_json() {
-        return output.sink(|out| {
-            duscope_core::envelope::json::to_writer(&mut *out, &Written::of(&written))
-                .map_err(io::Error::from)
-                .and_then(|()| out.write_all(b"\n"))
-        });
+        return output.answer(&Written::of(&written));
     }
     // The files written, for people: control characters in the folder's
     // path shown as escapes (`\x1b`), as the tables show them.

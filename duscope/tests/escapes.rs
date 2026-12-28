@@ -301,6 +301,7 @@ fn p5_cli_13_every_plain_field_shows_a_names_escapes() {
             os("--sql"),
             os(sql),
             os("--plain"),
+            os("--header"),
         ],
         &[],
     );

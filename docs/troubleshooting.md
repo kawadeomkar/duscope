@@ -430,8 +430,8 @@ depends on the verb:
   result was printed, and the scan id in it names no file. On the command line
   the error goes to stderr alone, never as a second envelope.
 - `query` and `export` save the scan they ran before they answer from it:
-  nothing was printed, and the error is the answer: the error envelope under
-  `--format ndjson`, and for `query` under `--json` too (`export` takes no
+  nothing was printed, and the error is the answer: the error envelope, as an
+  `error` line under `--format ndjson`, and for `query` under `--json` too (`export` takes no
   `--json`), and two lines on stderr otherwise; an `-o` file is left as it
   was. `view` saves before it takes the terminal, and the error goes to
   stderr.
@@ -482,8 +482,8 @@ honest scan comes near it.
 The list verbs, `scan --reuse` and `diff` under `--format ndjson` or `--plain`
 write each row as they read it. A read that fails after the first rows ends
 them there: the rows written before it are whole, and none is written from the
-failed read or after it. `ndjson` then has no `end` line, and the error
-envelope follows on stdout in its place; `--plain` has no trailer, so the
+failed read or after it. `ndjson` then has no `end` line, and an `error`
+line, the error envelope, follows on stdout in its place; `--plain` has no trailer, so the
 output ends with the last row read, the error is on stderr, and exit 5 is the
 only sign ([limits.md](limits.md#a-stream-cut-short-has-no-end-line)).
 

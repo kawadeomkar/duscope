@@ -10,7 +10,14 @@
 //! hex; and a backslash as `\\`. So a field holds no tab or newline, a
 //! record splits on its tabs into its fields, and no field drives a terminal
 //! that shows it. The exact bytes of a name are in `--json` (`name_raw`,
-//! `path_raw`).
+//! `path_raw`). The escapes are unambiguous: a control character's code
+//! point has two digits, U+061C's three and the others' four, which start
+//! `20` or `fe`, as no control character's do. The README states the rule
+//! a reader splits and reads records by.
+//!
+//! Every `ndjson` line names its kind in `type` ([`NdjsonLine`]): a list's
+//! `scan`, `entry` and `end` lines (`scans`'s first is `listing`), the
+//! `result` of a verb that answers with one object, and an `error`.
 //!
 //! The decision, first match wins: an explicit flag; `DUSCOPE_FORMAT`; an
 //! agent's environment (`CLAUDECODE`, `CODEX_THREAD_ID`/`CODEX_VERSION`,
@@ -23,7 +30,7 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 
 use duscope_core::envelope::{
-    Envelope, ErrorEnvelope, ErrorObject, Listing, NdjsonLine, SCHEMA_VERSION, Tool,
+    DiffTotals, Envelope, ErrorEnvelope, ErrorObject, Listing, NdjsonLine, SCHEMA_VERSION, Tool,
 };
 use serde::Serialize;
 
@@ -114,23 +121,14 @@ pub fn json(out: &mut dyn Write, value: &impl Serialize) -> io::Result<()> {
     out.write_all(b"\n")
 }
 
-/// The `ndjson` lines of an envelope.
-pub fn ndjson<T: Serialize>(out: &mut dyn Write, envelope: &Envelope<T>) -> io::Result<()> {
-    let mut line = |value: &NdjsonLine<'_, T>| json(out, value);
-    line(&NdjsonLine::Scan {
-        schema_version: envelope.schema_version,
-        tool: envelope.tool,
-        scan: &envelope.scan,
-        query: &envelope.query,
-    })?;
-    for entry in &envelope.entries {
-        line(&NdjsonLine::Entry(entry))?;
-    }
-    line(&NdjsonLine::End {
-        returned_count: envelope.returned_count,
-        total_count: envelope.total_count,
-        warnings: &envelope.warnings,
-    })
+/// The `ndjson` lines of an envelope; with `diff`, its first line names the
+/// two scans and its last carries the totals.
+pub fn ndjson<T: Serialize>(
+    out: &mut dyn Write,
+    envelope: &Envelope<T>,
+    diff: Option<&DiffTotals>,
+) -> io::Result<()> {
+    ndjson_rows(out, envelope, &envelope.entries, diff, || Ok(()))
 }
 
 /// [`ndjson`] of `envelope` with `rows` for its entries, each row written
@@ -142,6 +140,7 @@ pub fn ndjson_rows<T, R: Serialize>(
     out: &mut dyn Write,
     envelope: &Envelope<T>,
     rows: impl IntoIterator<Item = R>,
+    diff: Option<&DiffTotals>,
     settle: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     let header: NdjsonLine<'_, R> = NdjsonLine::Scan {
@@ -149,6 +148,7 @@ pub fn ndjson_rows<T, R: Serialize>(
         tool: envelope.tool,
         scan: &envelope.scan,
         query: &envelope.query,
+        compared: diff.map(DiffTotals::scans),
     };
     json(out, &header)?;
     let mut returned = 0u64;
@@ -161,6 +161,7 @@ pub fn ndjson_rows<T, R: Serialize>(
         returned_count: returned,
         total_count: envelope.total_count,
         warnings: &envelope.warnings,
+        totals: diff.map(DiffTotals::counts),
     };
     json(out, &trailer)
 }
@@ -180,7 +181,20 @@ pub fn ndjson_listing<T: Serialize>(out: &mut dyn Write, listing: &Listing<T>) -
         returned_count: listing.returned_count,
         total_count: listing.total_count,
         warnings: &listing.warnings,
+        totals: None,
     })
+}
+
+/// A one-object answer (`explain`, `summary`, `query --sql`, ...) as its
+/// one `ndjson` line: `type` `result`, then the object's fields.
+pub fn ndjson_answer<T: Serialize>(out: &mut dyn Write, answer: &T) -> io::Result<()> {
+    json(out, &NdjsonLine::Answer(answer))
+}
+
+/// A failure as an `ndjson` line: `type` `error`, then the error
+/// envelope's fields.
+pub fn ndjson_error(out: &mut dyn Write, envelope: &ErrorEnvelope) -> io::Result<()> {
+    json(out, &NdjsonLine::<()>::Error(envelope))
 }
 
 /// `--plain`: one record per row, fields tab-separated, each record ended
@@ -467,6 +481,144 @@ mod tests {
                 "{field:?}"
             );
         }
+    }
+
+    /// A field read back by the rule the docs state: `\\` is a backslash;
+    /// `\x` and the lowercase hex code point of an escaped character, two
+    /// digits for a control character (U+0000-U+001F, U+007F-U+009F), three
+    /// for U+061C, four for the others (which start `20` or `fe`, as no
+    /// control character's two digits do); anything else as it is.
+    fn unescape(field: &str) -> String {
+        let mut text = String::new();
+        let mut rest = field;
+        while let Some(at) = rest.find('\\') {
+            text.push_str(&rest[..at]);
+            rest = &rest[at..];
+            if let Some(after) = rest.strip_prefix("\\\\") {
+                text.push('\\');
+                rest = after;
+                continue;
+            }
+            let hex = rest
+                .strip_prefix("\\x")
+                .expect("a backslash starts an escape");
+            let digits = match &hex[..2] {
+                "61" => 3,
+                "20" | "fe" => 4,
+                _ => 2,
+            };
+            let code = u32::from_str_radix(&hex[..digits], 16).unwrap();
+            text.push(char::from_u32(code).unwrap());
+            rest = &hex[digits..];
+        }
+        text.push_str(rest);
+        text
+    }
+
+    /// Bytes for a field: arbitrary, and weighted towards what a record's
+    /// shape rests on (a tab, a newline, NUL, a backslash, an `x` and hex
+    /// digits after it) and what is escaped (ESC, C1 and the bidirectional,
+    /// zero-width and separator characters as UTF-8, a byte that is not).
+    fn field_bytes() -> impl proptest::strategy::Strategy<Value = Vec<u8>> {
+        use proptest::prelude::*;
+        let piece = prop_oneof![
+            any::<u8>().prop_map(|b| vec![b]),
+            prop::sample::select(vec![
+                &b"\t"[..],
+                b"\n",
+                b"\0",
+                b"\\",
+                b"\\x1b",
+                b"x",
+                b"0",
+                b"1c",
+                b"20",
+                b"fe",
+                b"\x1b",
+                b"\xc2\x9b",
+                b"\x7f",
+                b"\xd8\x9c",
+                b"\xe2\x80\x8b",
+                b"\xe2\x80\xae",
+                b"\xe2\x80\xa8",
+                b"\xe2\x81\xa6",
+                b"\xef\xbb\xbf",
+                b"\xff",
+                b"\xe2\x80",
+                "é写".as_bytes(),
+            ])
+            .prop_map(<[u8]>::to_vec),
+        ];
+        prop::collection::vec(piece, 0..24).prop_map(|pieces| pieces.concat())
+    }
+
+    proptest::proptest! {
+        /// Every record splits on its tabs back into its fields, whatever
+        /// bytes they hold, with or without `-0`, and each field read back
+        /// by the docs' rule is its bytes as UTF-8 (a byte that is not shown
+        /// as U+FFFD): none holds a tab, a newline or NUL, and a record
+        /// holds its terminator once, at its end.
+        #[test]
+        fn p5_cli_08_every_plain_record_splits_back_into_its_fields(
+            rows in proptest::collection::vec(proptest::collection::vec(field_bytes(), 1..6), 1..5),
+            null: bool,
+        ) {
+            let names: Vec<String> = (0..rows[0].len()).map(|i| format!("f{i}")).collect();
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            let mut out = Vec::new();
+            let records = rows.iter().map(|row| {
+                row.iter().map(|f| Cow::Borrowed(f.as_slice())).collect::<Vec<_>>()
+            });
+            plain(&mut out, &names, records, null, false).unwrap();
+            let end = if null { b'\0' } else { b'\n' };
+            proptest::prop_assert_eq!(out.last(), Some(&end));
+            let written: Vec<&[u8]> = out[..out.len() - 1].split(|&b| b == end).collect();
+            proptest::prop_assert_eq!(written.len(), rows.len());
+            for (record, row) in written.iter().zip(&rows) {
+                proptest::prop_assert!(!record.contains(&b'\n') && !record.contains(&0));
+                let record = std::str::from_utf8(record).unwrap();
+                let fields: Vec<&str> = record.split('\t').collect();
+                proptest::prop_assert_eq!(fields.len(), row.len());
+                for (field, bytes) in fields.iter().zip(row) {
+                    proptest::prop_assert_eq!(unescape(field), String::from_utf8_lossy(bytes));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn p5_cli_08_the_reader_reads_every_escape_the_writer_writes() {
+        // Every character the writer escapes, beside hex digits that could
+        // pass for more of its code point.
+        for c in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+            let text = format!("{c}0b{c}1cfe{c}");
+            let mut out = Vec::new();
+            record(&mut out, &[Cow::Borrowed(text.as_bytes())], false).unwrap();
+            let written = std::str::from_utf8(&out[..out.len() - 1]).unwrap();
+            assert_eq!(unescape(written), text, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn p5_cli_08_ndjson_types_a_one_object_answer_and_a_failure() {
+        let answer = serde_json::json!({"ok": true, "result": {"a": 1}});
+        let mut out = Vec::new();
+        super::ndjson_answer(&mut out, &answer).unwrap();
+        assert_eq!(
+            out,
+            b"{\"type\":\"result\",\"ok\":true,\"result\":{\"a\":1}}\n"
+        );
+        let failure = Failure::new(Exit::Usage, "usage", "no");
+        let mut out = Vec::new();
+        super::ndjson_error(&mut out, &error_envelope(&failure)).unwrap();
+        let line: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        // One line.
+        assert_eq!(out.iter().position(|&b| b == b'\n'), Some(out.len() - 1));
+        assert!(
+            out.starts_with(b"{\"type\":\"error\",\"ok\":false,"),
+            "{line}"
+        );
+        assert_eq!(line["error"]["code"], "usage");
     }
 
     #[test]
