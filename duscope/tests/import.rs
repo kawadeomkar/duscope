@@ -6,15 +6,16 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 use std::fs;
+use std::io::Write;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{MetadataExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
 use duscope_testkit::{TestEnv, golden, normalize};
 use rusqlite::Connection;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn run(env: &TestEnv, args: &[&str]) -> Output {
     env.cmd().args(args).output().unwrap()
@@ -1254,4 +1255,94 @@ fn p5_core_32a_stale_and_explain_give_null_where_an_import_holds_none() {
         "{one}"
     );
     assert_eq!(explain("/srv/tree/today.bin")["result"]["nlink"], 1);
+}
+
+/// ncdu `-e`'s export of `root` and the file `name` in it, as they are now.
+fn exported_now(root: &Path, name: &str) -> String {
+    let entry = |path: &Path, name: &str| {
+        let stat = fs::symlink_metadata(path).unwrap();
+        json!({
+            "name": name, "asize": stat.len(), "dsize": stat.blocks() * 512,
+            "uid": stat.uid(), "gid": stat.gid(), "mode": stat.mode(), "mtime": stat.mtime(),
+        })
+    };
+    let mut top = entry(root, root.to_str().unwrap());
+    top["dev"] = fs::symlink_metadata(root).unwrap().dev().into();
+    json!([
+        1,
+        2,
+        {"progname": "ncdu", "progver": "1.19", "timestamp": 2_114_380_800},
+        [top, entry(&root.join(name), name)],
+    ])
+    .to_string()
+}
+
+/// No import holds a change time, so `clean` cannot tell a file is the one
+/// the import's file listed, and does not take it to be: one whose size,
+/// blocks and modification time all match is priced from disk with a
+/// warning in a dry run, and `duscope_delete` refuses it, by the handle
+/// `explain` gave, as changed. Nothing moves.
+#[test]
+fn p5_core_32a_clean_takes_no_imported_file_for_the_one_listed() {
+    let env = TestEnv::new();
+    let root = env.tmp_dir().join("live");
+    let file = root.join("old.iso");
+    fs::create_dir(&root).unwrap();
+    fs::write(&file, vec![7u8; 1500]).unwrap();
+    // A whole second, as ncdu writes it.
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_551_441_600))
+        .unwrap();
+    let id = imported(&env, "live.json", &exported_now(&root, "old.iso"));
+    let path = file.to_str().unwrap();
+    let out = run(&env, &["clean", path, "--scan", &id, "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["error"]["code"], "confirmation_required", "{value}");
+    assert_eq!(
+        value["warnings"][0]["code"], "changed_since_scan",
+        "{value}"
+    );
+    let item = &value["result"]["plan"]["items"][0];
+    assert_eq!(item["frees_kind"], "upper_bound", "{value}");
+    let facts = json(&run(&env, &["explain", path, "--scan", &id, "--json"]));
+    let delete = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            },
+            "name": "duscope_delete",
+            "arguments": {
+                "dry_run": true,
+                "items": [{
+                    "path": path,
+                    "handle": facts["result"]["handle"],
+                    "expect_bytes": facts["result"]["freeable_now_bytes"],
+                }],
+            },
+        },
+    });
+    let mut server = env
+        .cmd()
+        .args(["mcp", "--roots", root.to_str().unwrap(), "--allow-delete"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(server.stdin.take().unwrap(), "{delete}").unwrap();
+    let out = server.wait_with_output().unwrap();
+    let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let result = &response["result"];
+    assert_eq!(result["isError"], true, "{response}");
+    let error = &result["structuredContent"]["error"];
+    assert_eq!(error["code"], "path_changed", "{response}");
+    assert!(file.exists());
 }
