@@ -1,16 +1,15 @@
-//! P0-REPO-04: `DEPENDENCIES.md` against `cargo metadata`, the licences of the
-//! dev-only crates, and the one exemption dev-only crates get from `cargo deny`.
-//! P5-REPO-01A: the tables against the policy's exceptions.
+//! P0-REPO-04: `DEPENDENCIES.md` against `cargo metadata`, and the one exemption
+//! dev-only crates get from `cargo deny`.
+//! P5-REPO-01A: the tables against the policy's exceptions, and the licence check
+//! that holds dev-only crates.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use cargo_metadata::semver::{Op, VersionReq};
-use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, Node, Package, PackageId};
+use cargo_metadata::{DependencyKind, Metadata, MetadataCommand, Package};
 
 /// The columns of both tables in `DEPENDENCIES.md`, in order.
 const COLUMNS: [&str; 7] = [
@@ -475,203 +474,46 @@ fn p5_repo_01a_the_exception_check_reports_unlisted_and_stale_entries() {
     );
 }
 
-/// The `[licenses] allow` list of `deny.toml`.
-fn allowed_licences() -> BTreeSet<String> {
-    let deny = read("deny.toml");
-    let mut list = String::new();
-    for line in deny
-        .lines()
+/// The settings of `deny.toml`'s `[licenses]` table, comments and blanks dropped:
+/// its lines up to the next table header.
+fn licences_table(deny: &str) -> Vec<String> {
+    deny.lines()
+        .skip_while(|line| line.trim() != "[licenses]")
+        .skip(1)
+        .take_while(|line| !line.trim_start().starts_with('['))
         .map(|line| line.split_once('#').map_or(line, |(code, _)| code).trim())
-        .skip_while(|line| *line != "[licenses]")
-        .skip(1)
-        .take_while(|line| !line.starts_with('['))
-        .skip_while(|line| !line.starts_with("allow "))
-    {
-        list.push_str(line);
-        if line.ends_with(']') {
-            break;
-        }
-    }
-    list.split('"')
-        .skip(1)
-        .step_by(2)
+        .filter(|line| !line.is_empty())
         .map(str::to_owned)
         .collect()
 }
 
-/// Whether an SPDX expression is satisfied by the allow-list: `OR` needs one
-/// operand allowed, `AND` needs every operand, `id WITH exception` is allowed only
-/// when listed whole, and `/` is the legacy spelling of `OR`. `None` when the
-/// expression does not parse.
-fn licence_allowed(expression: &str, allow: &BTreeSet<String>) -> Option<bool> {
-    let spaced = expression
-        .replace('(', " ( ")
-        .replace(')', " ) ")
-        .replace('/', " OR ");
-    let tokens: Vec<&str> = spaced.split_whitespace().collect();
-    let mut position = 0;
-    let allowed = any_of(&tokens, &mut position, allow)?;
-    (position == tokens.len()).then_some(allowed)
-}
-
-fn any_of(tokens: &[&str], position: &mut usize, allow: &BTreeSet<String>) -> Option<bool> {
-    let mut allowed = all_of(tokens, position, allow)?;
-    while tokens.get(*position) == Some(&"OR") {
-        *position += 1;
-        allowed |= all_of(tokens, position, allow)?;
-    }
-    Some(allowed)
-}
-
-fn all_of(tokens: &[&str], position: &mut usize, allow: &BTreeSet<String>) -> Option<bool> {
-    let mut allowed = licence(tokens, position, allow)?;
-    while tokens.get(*position) == Some(&"AND") {
-        *position += 1;
-        allowed &= licence(tokens, position, allow)?;
-    }
-    Some(allowed)
-}
-
-fn licence(tokens: &[&str], position: &mut usize, allow: &BTreeSet<String>) -> Option<bool> {
-    let token = *tokens.get(*position)?;
-    *position += 1;
-    match token {
-        "(" => {
-            let allowed = any_of(tokens, position, allow)?;
-            if tokens.get(*position) != Some(&")") {
-                return None;
-            }
-            *position += 1;
-            Some(allowed)
-        }
-        ")" | "OR" | "AND" | "WITH" => None,
-        id if tokens.get(*position) == Some(&"WITH") => {
-            let exception = tokens.get(*position + 1)?;
-            *position += 2;
-            Some(allow.contains(&format!("{id} WITH {exception}")))
-        }
-        id => Some(allow.contains(id)),
-    }
-}
-
+/// cargo deny's licence check leaves out the crates only dev-dependencies pull in
+/// unless `[licenses] include-dev` is set, and nothing else checks their licences:
+/// so `deny.toml` sets it, and `just deny` runs the licence check by default.
 #[test]
-fn p0_repo_04_licence_expressions_follow_spdx_operators() {
-    let allow: BTreeSet<String> = [
-        "MIT",
-        "Apache-2.0",
-        "Unicode-3.0",
-        "Apache-2.0 WITH LLVM-exception",
-    ]
-    .map(String::from)
-    .into();
-    for (expression, expected) in [
-        ("MIT", Some(true)),
-        ("GPL-3.0-only", Some(false)),
-        ("MIT OR GPL-3.0-only", Some(true)),
-        ("MIT AND GPL-3.0-only", Some(false)),
-        ("(MIT OR Apache-2.0) AND Unicode-3.0", Some(true)),
-        ("(MIT OR Apache-2.0) AND Unicode-DFS-2016", Some(false)),
-        ("MIT/Apache-2.0", Some(true)),
-        ("Apache-2.0 WITH LLVM-exception", Some(true)),
-        ("GPL-2.0-only WITH Classpath-exception-2.0", Some(false)),
-        ("MIT OR", None),
-        ("(MIT", None),
-        ("MIT Apache-2.0", None),
-        ("", None),
-    ] {
-        assert_eq!(
-            licence_allowed(expression, &allow),
-            expected,
-            "{expression:?}"
-        );
-    }
-}
-
-/// The host triple of the cargo running the tests.
-fn host() -> String {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo"));
-    let output = Command::new(cargo).arg("-vV").output().unwrap();
-    let version = String::from_utf8(output.stdout).unwrap();
-    version
-        .lines()
-        .find_map(|line| line.strip_prefix("host: "))
-        .expect("cargo -vV prints the host")
-        .to_owned()
-}
-
-/// The packages reachable from the workspace only through a dev-dependency edge:
-/// the ones `just deny`'s `--exclude-dev` takes out of the bans check alone; the
-/// licence check reads them too.
-fn dev_only_packages(metadata: &Metadata) -> Vec<&Package> {
-    let nodes: BTreeMap<&PackageId, &Node> = metadata
-        .resolve
-        .as_ref()
-        .expect("cargo metadata resolved the graph")
-        .nodes
-        .iter()
-        .map(|node| (&node.id, node))
-        .collect();
-    let mut checked_by_deny = BTreeSet::new();
-    let mut queue: Vec<&PackageId> = metadata.workspace_members.iter().collect();
-    while let Some(id) = queue.pop() {
-        if checked_by_deny.insert(id) {
-            queue.extend(
-                nodes[id]
-                    .deps
-                    .iter()
-                    .filter(|dep| {
-                        dep.dep_kinds
-                            .iter()
-                            .any(|k| k.kind != DependencyKind::Development)
-                    })
-                    .map(|dep| &dep.pkg),
-            );
-        }
-    }
-    metadata
-        .packages
-        .iter()
-        .filter(|package| !checked_by_deny.contains(&package.id))
-        .collect()
-}
-
-#[test]
-fn p0_repo_04_dev_only_crates_pass_the_licence_allow_list() {
-    let allow = allowed_licences();
-    assert!(allow.contains("MIT"), "deny.toml allows {allow:?}");
-    // The host's graph only: other platforms' crates may not be downloaded, and CI
-    // runs this test on both macOS and Linux.
-    let metadata = MetadataCommand::new()
-        .manifest_path(root().join("Cargo.toml"))
-        .other_options(vec!["--filter-platform".to_owned(), host()])
-        .exec()
-        .unwrap();
-    let dev_only = dev_only_packages(&metadata);
+fn p5_repo_01a_dev_only_crates_are_held_to_the_licence_list() {
+    let table = licences_table(&read("deny.toml"));
     assert!(
-        dev_only.iter().any(|p| p.name.as_str() == "cargo_metadata"),
-        "cargo_metadata, a dev-dependency, was reached through normal or build edges"
+        table
+            .iter()
+            .any(|line| line.split_whitespace().collect::<String>() == "include-dev=true"),
+        "deny.toml's [licenses] does not set include-dev = true, so cargo deny's licence \
+         check leaves out the crates only dev-dependencies pull in: {table:?}"
     );
-    let refused: Vec<String> = dev_only
-        .iter()
-        .filter_map(|package| {
-            let expression = package.license.as_deref().unwrap_or("");
-            match licence_allowed(expression, &allow) {
-                Some(true) => None,
-                Some(false) => Some(format!(
-                    "{} {}: {expression}",
-                    package.name, package.version
-                )),
-                None => Some(format!(
-                    "{} {}: no SPDX `license` expression this test can read ({expression:?})",
-                    package.name, package.version
-                )),
-            }
-        })
-        .collect();
+    let justfile = read("justfile");
+    let head = justfile
+        .lines()
+        .find(|line| line.starts_with("deny "))
+        .unwrap_or_else(|| panic!("the justfile has no deny recipe"));
     assert!(
-        refused.is_empty(),
-        "dev-only crates whose licence is not on deny.toml's [licenses] allow list:\n{}",
-        refused.join("\n")
+        head.contains("licenses"),
+        "the deny recipe's default checks leave out the licences: {head}"
+    );
+    assert_eq!(
+        licences_table(
+            "[licenses]\n# a\nallow = [\n  \"MIT\",\n]\ninclude-dev = true # b\n\n[licenses.private]\nignore = true\n"
+        ),
+        ["allow = [", "\"MIT\",", "]", "include-dev = true"]
     );
 }
 

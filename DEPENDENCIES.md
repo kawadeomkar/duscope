@@ -1,12 +1,12 @@
 # Dependencies
 
-Every external crate a workspace crate depends on directly has a row here. The row gives what the crate is for, the alternative considered, why it isn't written in-tree, its pin, its maintainer count and its last release. `deny.toml` enforces the policy below. `duscope/tests/dependencies.rs` fails when these tables and `cargo metadata` disagree.
+Every external crate a workspace crate depends on directly has a row here. The row gives what the crate is for, the alternative considered, why it isn't written in-tree, its pin, its maintainer count and its last release. `deny.toml` enforces the licences, the bans, the sources and the advisories below. The admission rules are applied by hand, when a crate is added or a pin changes: a crate admitted outside one is listed under [Exceptions](#exceptions), with its reason. `duscope/tests/dependencies.rs` fails when these tables and `cargo metadata` disagree, and when a row with one crates.io owner, or held behind its newest release, has no entry there.
 
 ## Policy
 
-- **Admission.** A new crate needs all of the following:
-  - a release in the last twelve months, or a crate the proposal names, at its newest release: unicode-width 0.2.2, released 2025-10-06 (DEV-43), crossterm 0.29.0, released 2025-04-05 (P4-TUI-01), and objc2-foundation 0.3.2, released 2025-10-04 (P5-CORE-06); and filedescriptor 0.8.3, released 2025-02-11, which crossterm's `use-dev-tty` brings (DEV-211)
-  - two maintainers, or the code vendored instead (see [VENDOR.md](VENDOR.md))
+- **Admission.** A new crate, and a pin that changes, meets each of the following, or is listed under [Exceptions](#exceptions) with its reason:
+  - a release in the last twelve months, at its newest release
+  - two crates.io owners, or the code vendored instead (see [VENDOR.md](VENDOR.md))
   - semver 1.0 or later, or an exact pin
   - pure Rust, unless it is SQLite or libc
   - features trimmed to what is used
@@ -14,23 +14,40 @@ Every external crate a workspace crate depends on directly has a row here. The r
 - **Pins.** Versions are set once, in `[workspace.dependencies]`. A 0.x crate is pinned with `=`. A crate at 1.0 or later takes a caret requirement, and the committed `Cargo.lock` holds the exact version. A new crate starts at its newest release on the day its package starts. Pins change only in a `DEPS: <yyyy-mm>` pull request, which updates this file in the same commit.
 - **Licences.** MIT, MIT-0, Apache-2.0, BSD-3-Clause, ISC, OFL-1.1, Unicode-3.0, Unicode-DFS-2016 and Zlib (`[licenses]` in `deny.toml`). MIT-0 and Zlib were added by DEV-2 for jsonschema's dependencies.
 - **Never added.** tokio, rmcp, resvg, jaq-core, reqwest, hyper, h2, ureq, minreq, isahc, attohttpc, curl, curl-sys, openssl, native-tls, rustls, socket2, objc2-core-services, catppuccin, supports-color, terminal_size, ansi_colours, directories, notify and fsevent-sys (`[bans]` in `deny.toml`, each with its reason).
-- **Graph.** One version of each crate (`multiple-versions = "deny"`), from crates.io only (`[sources]`), with no open RustSec advisory but the one waived below (`[advisories]`). Three exceptions (`[bans] skip` in `deny.toml`). `syn` 2 beside `syn` 3: the procedural-macro library `strum_macros` (through ratatui-core) and `derive_more-impl` (through crossterm) still build on, run at compile time only, so none of it reaches the binary. A `DEPS:` pull request drops the exception once both move to `syn` 3 (DEV-71). `thiserror` 1 beside `thiserror` 2: filedescriptor 0.8.3, which crossterm's `use-dev-tty` brings, derives its error type with it (DEV-211). And the `pixels` feature's tree, which no shipped build turns on: ratatui-image 11.1.0 and image's png codec bring `thiserror` 1, `rustix` 0.38 (with `linux-raw-sys` 0.4), `rand` 0.8 (with `rand_core` 0.6 and `getrandom` 0.2) and `miniz_oxide` 0.8 beside the versions the default build uses; `cargo tree -e normal` without the feature holds none of them but `thiserror` 1 (P4-TUI-07).
+- **Graph.** One version of each crate (`multiple-versions = "deny"`), from crates.io only (`[sources]`), with no open RustSec advisory but the one waived below (`[advisories]`). Three exceptions (`[bans] skip` in `deny.toml`). `syn` 2 beside `syn` 3: the procedural-macro library `strum_macros` (through ratatui-core), `derive_more-impl` (through crossterm) and `thiserror-impl` 1 (through filedescriptor, below) still build on, and `palette_derive` under the `pixels` feature (through ratatui-image); it runs at compile time only, so none of it reaches the binary. A `DEPS:` pull request drops the exception once they all move to `syn` 3 (DEV-71). `thiserror` 1 beside `thiserror` 2: filedescriptor 0.8.3, which crossterm's `use-dev-tty` brings, derives its error type with it (DEV-211). And the `pixels` feature's tree, which no shipped build turns on: ratatui-image 11.1.0 and image's png codec bring `thiserror` 1, `rustix` 0.38 (with `linux-raw-sys` 0.4), `rand` 0.8 (with `rand_core` 0.6 and `getrandom` 0.2) and `miniz_oxide` 0.8 beside the versions the default build uses; `cargo tree -e normal` without the feature holds none of them but `thiserror` 1 (P4-TUI-07).
 - **Dev-dependencies** are held to the licence list, crates.io as the only source and the advisory database like every other crate, but are exempt from the bans and the one-version rule: `just deny` runs `cargo deny --exclude-dev check bans`. That exemption lets rmcp serve as the MCP conformance oracle in tests without entering the binary. One advisory is waived, for a crate only rmcp brings in (`[advisories] ignore`, with its reason): `chrono` is unmaintained, with no release to move to (RUSTSEC-2026-0543), and rmcp needs it whatever its features. The waiver goes when rmcp drops `chrono` or the oracle leaves rmcp.
 - **Budgets.** With a new crate, the stripped release binary must stay at 10 MB or less and a cold `cargo build --release` at 120 s or less. Both are CI jobs.
 - **Updates.** Dependabot opens one grouped pull request a month for cargo and one for GitHub Actions. Each lands as a `DEPS: <yyyy-mm>` commit once `just check`, `cargo deny`, the budgets and the benchmark regression job pass.
+
+## Exceptions
+
+The crates admitted outside a rule of the policy, with why. `duscope/tests/dependencies.rs` holds the tables to the first two lists.
+
+- **One crates.io owner**, under the policy's two:
+  - `crossterm`, `gix-ignore`, `globset`, `jiff`, `mimalloc` and `thiserror`, which ship, and `jsonschema`, `schemars`, `tempfile` and `termlens`, which only the tests use: the crates the proposal names for their jobs, or puts on its audited lists (D36).
+  - `libc`: the system-call declarations the Rust project keeps for every target, which this policy names beside SQLite.
+  - `rustix`: the version crossterm already brings, for the terminal calls of the `pixels` feature and the test kit's removal of a test's directory by descriptor.
+  - `cargo_metadata`, which only the tests use: the typed reader of cargo's own JSON, with which `duscope/tests/dependencies.rs` checks these tables.
+- **Older than twelve months, or behind its newest release:**
+  - `crossterm` 0.29.0, released 2025-04-05: the terminal crate the proposal names, at its newest release (P4-TUI-01).
+  - `objc2-foundation` 0.3.2, released 2025-10-04: the Foundation bindings the proposal names, at their newest release (P5-CORE-06).
+  - `signal-hook` 0.3.18, released 2025-05-09, behind its newest release: the version crossterm 0.29 depends on, so the viewer's SIGTERM and SIGHUP go through the registry crossterm already handles SIGWINCH through; 0.4 would be a second copy (P4-TUI-08).
+  - `filedescriptor` 0.8.3, released 2025-02-11, which crossterm's `use-dev-tty` brings (DEV-211); not a direct dependency, so no row.
+- **C beyond SQLite and libc:** `mimalloc`, whose allocator is C compiled by `cc`, in the musl builds alone (the Linux archives and `.deb`s), where musl's own allocator serialises the scanner's workers (P1-BENCH-03). No macOS or glibc build compiles it.
 
 ## Checks
 
 - `just check` runs `just deny`: `cargo deny check licenses sources`, then `cargo deny --exclude-dev check bans`. `just check-full` (what CI runs) adds `advisories`.
 - `just test-pkg P0-REPO-04` runs `duscope/tests/dependencies.rs`. It checks that each table lists exactly the crates `cargo metadata` reports for it, with the manifests' pins, and that every 0.x pin is exact.
-- The same test checks the licence of every crate that only dev-dependencies pull in. `exclude-dev` takes those crates out of every `cargo deny` check, so the test holds them to the `[licenses]` list itself.
+- `cargo deny check licenses` holds the crates that only dev-dependencies pull in to the `[licenses]` list too, because `deny.toml` sets `[licenses] include-dev = true`: without it, cargo deny's licence check leaves them out. `--exclude-dev` reaches the bans alone. The same test checks both: that the key is set, and that `just deny` passes `--exclude-dev` to the bans check only.
+- The same test holds the tables to [Exceptions](#exceptions) (`cargo test -p duscope --test dependencies p5_repo_01a`): a row with fewer than two owners is named in the first list, and a row held behind its newest release in the second, at the version and date of its bracket; each name in the first list has a row, and each entry of the second that has a row gives its pin and its date. The twelve months are not checked: the tables do not record when a row was read.
 
 ## Reading the tables
 
 - **Which table.** The first lists the direct normal and build dependencies of the six published crates: what ships in the binary and what a crates.io build compiles. The second lists everything else a workspace crate depends on directly: dev-dependencies, and the dependencies of unpublished members (`duscope-testkit`, the fixture generator). A crate in both scopes is listed once, in the first table. Transitive crates aren't listed; `cargo tree` shows them.
 - **Pin** is the version requirement as `cargo metadata` prints it: `=x.y.z`, or `^x.y.z` with the exact version in `Cargo.lock`. Requirements that differ between crates are listed comma-separated.
 - **Maintainers** is the number of crates.io owners (users and teams) who can publish the crate.
-- **Last release** is the crate's newest version on crates.io and its date.
+- **Last release** is the crate's newest version on crates.io and its date. Where the pin is held behind it, the pinned version, its date and why follow in brackets; a bracket that calls the pinned version the newest stable is not held back.
 - Maintainers and last release are read from the crates.io API (`/api/v1/crates/<name>` and `/api/v1/crates/<name>/owners`) when a row is added or its pin changes.
 - **The fuzz targets** (`fuzz/`) are a crate of their own outside the workspace, as cargo-fuzz lays them out, built on nightly only and never published, so neither table lists them. Beside the workspace crates they depend on `libfuzzer-sys` (`=0.4.13`, the libFuzzer runtime cargo-fuzz builds targets against; MIT or Apache-2.0, with LLVM's NCSA licence for libFuzzer's C++ sources), `serde_json` and `serde`, with which the `jsonrpc` target reads back what it writes, and `rusqlite`, the workspace's own pin, with which the `index_rows` target changes the rows of its copy of an index.
 
