@@ -240,14 +240,18 @@ fn p0_ci_02_token_is_widened_only_where_a_job_needs_it() {
         "the workflow-wide permissions are `contents: read` alone"
     );
     // host creates the GitHub Release; build-local-artifacts attests the
-    // archives, and deb the packages.
+    // archives, and build-global-artifacts the installer, sha256.sum and the
+    // packages (P5-REL-02: deb runs on pull requests, so it writes nothing).
     let expected: BTreeMap<&str, Vec<&str>> = [
         ("host", vec!["contents: write"]),
         (
             "build-local-artifacts",
             vec!["attestations: write", "id-token: write"],
         ),
-        ("deb", vec!["attestations: write", "id-token: write"]),
+        (
+            "build-global-artifacts",
+            vec!["attestations: write", "id-token: write"],
+        ),
         // Trusted publishing to crates.io (DEV-22).
         ("publish-crates", vec!["id-token: write"]),
     ]
@@ -1642,10 +1646,18 @@ fn p1_pkg_01_the_debs_build_on_pull_requests() {
         ),
         "{condition}"
     );
-    // A pull request's packages are not attested.
-    assert_eq!(
-        step_condition(deb, "Attest"),
-        Some("${{ needs.plan.outputs.publishing == 'true' }}")
+    // A pull request's packages are not attested: deb, which runs on pull
+    // requests, has no Attest step and its token writes nothing (P5-REL-02:
+    // build-global-artifacts, for a tag alone, attests the packages).
+    assert!(
+        !deb.lines.iter().any(|line| line.trim() == "- name: Attest"),
+        "deb attests"
+    );
+    assert!(
+        !deb.lines
+            .iter()
+            .any(|line| line.trim().ends_with(": write")),
+        "deb's token writes"
     );
     let install = job(&jobs, "deb-install").key("if").unwrap();
     assert!(
@@ -1961,4 +1973,701 @@ fn p1_pkg_02_the_formula_template_builds_the_binary_and_tests_paths() {
         ),
         Err(_) => duscope_testkit::skip("ruby is not installed"),
     }
+}
+
+/// The conditions an `if:` joins with `&&` outside parentheses, `${{ }}` taken
+/// off.
+fn conjuncts(condition: &str) -> Vec<String> {
+    let inner = condition
+        .trim()
+        .strip_prefix("${{")
+        .and_then(|rest| rest.strip_suffix("}}"))
+        .unwrap_or(condition)
+        .trim();
+    let (mut parts, mut part, mut depth) = (Vec::new(), String::new(), 0_i32);
+    let mut rest = inner;
+    while let Some(c) = rest.chars().next() {
+        if depth == 0 && rest.starts_with(" && ") {
+            parts.push(part.trim().to_owned());
+            part.clear();
+            rest = &rest[4..];
+            continue;
+        }
+        depth += match c {
+            '(' => 1,
+            ')' => -1,
+            _ => 0,
+        };
+        part.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    parts.push(part.trim().to_owned());
+    parts
+}
+
+/// The jobs of release.yml that run for a tag alone: those whose `if:`
+/// requires plan's `publishing`; build-local-artifacts, whose other way in is
+/// dist's `pr-run-mode` `upload`, which dist-workspace.toml does not set; and,
+/// since a job without `always()` is skipped when a job it needs is, every job
+/// that needs one of those without `always()`.
+fn tag_only_jobs(jobs: &[Job]) -> BTreeSet<String> {
+    let pr_run_mode = dist_value(&read(DIST_CONFIG), "pr-run-mode").unwrap();
+    let mut tag_only = BTreeSet::new();
+    loop {
+        let before = tag_only.len();
+        for job in jobs {
+            let condition = job.key("if").unwrap_or_default();
+            let parts = conjuncts(condition);
+            let publishing = parts
+                .iter()
+                .any(|part| part == "needs.plan.outputs.publishing == 'true'");
+            let dist_upload = parts.iter().any(|part| {
+                part == "(needs.plan.outputs.publishing == 'true' || fromJson(needs.plan.outputs.val).ci.github.pr_run_mode == 'upload')"
+            }) && pr_run_mode != "\"upload\"";
+            let after_tag_only = !condition.contains("always()")
+                && job.needs().iter().any(|need| tag_only.contains(*need));
+            if publishing || dist_upload || after_tag_only {
+                tag_only.insert(job.id.clone());
+            }
+        }
+        if tag_only.len() == before {
+            return tag_only;
+        }
+    }
+}
+
+/// A YAML scalar without one pair of enclosing quotes, `"` or `'`.
+fn unquote(scalar: &str) -> &str {
+    let scalar = scalar.trim();
+    ['"', '\'']
+        .into_iter()
+        .find_map(|q| scalar.strip_prefix(q).and_then(|rest| rest.strip_suffix(q)))
+        .unwrap_or(scalar)
+}
+
+/// A YAML mapping entry's key, unquoted, and its value, unquoted, with any
+/// trailing comment dropped: `"id-token": 'write' # x` is (`id-token`, `write`).
+fn key_value(entry: &str) -> Option<(&str, &str)> {
+    let entry = entry.trim();
+    let (key, value) = match entry.chars().next() {
+        Some(q @ ('"' | '\'')) => {
+            let end = entry[1..].find(q)? + 1;
+            (
+                &entry[1..end],
+                entry[end + 1..].trim_start().strip_prefix(':')?,
+            )
+        }
+        _ => entry.split_once(':')?,
+    };
+    let value = value.split(" #").next().unwrap_or_default();
+    Some((key.trim(), unquote(value)))
+}
+
+/// The scopes a `permissions:` value grants write to, from its lines (the key's
+/// own line first, then the deeper lines of a block): `write-all` grants every
+/// scope (`*`), `read-all` and `{}` none; a flow map or a block lists them.
+/// Keys and levels are read without their quotes. A value of any other form is
+/// not read, and fails.
+fn write_grants(lines: &[&str]) -> BTreeSet<String> {
+    let (key, value) = key_value(lines[0]).unwrap_or_else(|| panic!("not a key: {}", lines[0]));
+    assert_eq!(key, "permissions", "not a permissions key: {}", lines[0]);
+    let entries: Vec<&str> = match value {
+        "write-all" => return BTreeSet::from(["*".to_owned()]),
+        "read-all" | "{}" => Vec::new(),
+        "" => {
+            let indent = lines[0].len() - lines[0].trim_start().len();
+            lines[1..]
+                .iter()
+                .take_while(|line| {
+                    line.trim().is_empty() || line.len() - line.trim_start().len() > indent
+                })
+                .map(|line| line.trim())
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .collect()
+        }
+        flow => flow
+            .strip_prefix('{')
+            .and_then(|rest| rest.strip_suffix('}'))
+            .unwrap_or_else(|| panic!("a permissions value this test cannot read: {flow}"))
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .collect(),
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let (scope, level) = key_value(entry)
+                .unwrap_or_else(|| panic!("a permission this test cannot read: {entry}"));
+            (level == "write").then(|| scope.to_owned())
+        })
+        .collect()
+}
+
+/// Whether a line is the key `permissions`, quoted or not, at this indent.
+fn is_permissions(line: &str, indent: usize) -> bool {
+    line.len() - line.trim_start().len() == indent
+        && key_value(line).is_some_and(|(key, _)| key == "permissions")
+}
+
+/// What of `id-token` and `attestations` write a workflow grants: through its
+/// own permissions, which a job without its own inherits, and each job's that
+/// widens either, in order.
+fn widened(workflow: &str) -> (Vec<String>, Vec<(String, Vec<String>)>) {
+    let widens = |grants: &BTreeSet<String>| -> Vec<String> {
+        ["id-token", "attestations"]
+            .into_iter()
+            .filter(|scope| grants.contains(*scope) || grants.contains("*"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let top: Vec<&str> = workflow
+        .lines()
+        .skip_while(|line| !is_permissions(line, 0))
+        .enumerate()
+        .take_while(|(n, line)| *n == 0 || line.starts_with(' ') || line.is_empty())
+        .map(|(_, line)| line)
+        .collect();
+    assert!(
+        !top.is_empty(),
+        "the workflow sets no permissions of its own"
+    );
+    let inherited = widens(&write_grants(&top));
+    let mut by_job = Vec::new();
+    for job in jobs(workflow) {
+        let Some(at) = job.lines.iter().position(|line| is_permissions(line, 4)) else {
+            continue;
+        };
+        let own: Vec<&str> = job.lines[at..].iter().map(String::as_str).collect();
+        let scopes = widens(&write_grants(&own));
+        if !scopes.is_empty() {
+            by_job.push((job.id.clone(), scopes));
+        }
+    }
+    (inherited, by_job)
+}
+
+/// P5-REL-02: a pull request runs this file, its own copy of it, so no job that
+/// runs on one holds the token's `id-token` or `attestations` write, however
+/// the permissions are spelled (`write-all`, a flow map or a block, keys and
+/// levels quoted or not, the job's own or the workflow's): an attestation the
+/// documented check accepts is made for a tag alone. The pull request's own
+/// jobs, the .debs' among them, hold neither.
+#[test]
+fn p5_rel_02_no_job_that_runs_on_a_pull_request_holds_id_token_or_attestations_write() {
+    let workflow = read(WORKFLOW);
+    let jobs = jobs(&workflow);
+    let tag_only = tag_only_jobs(&jobs);
+    for id in ["verify-tag", "plan", "deb-assets", "deb", "deb-install"] {
+        assert!(
+            !tag_only.contains(id),
+            "job `{id}` runs on pull requests, but reads as tag-only"
+        );
+    }
+    let (inherited, by_job) = widened(&workflow);
+    assert!(inherited.is_empty(), "every job inherits {inherited:?}");
+    let mut attesting = Vec::new();
+    for (id, scopes) in &by_job {
+        let job = jobs.iter().find(|job| job.id == *id).unwrap();
+        assert!(
+            tag_only.contains(id),
+            "job `{id}` holds {scopes:?} write and runs on pull requests: {:?}",
+            job.key("if")
+        );
+        if scopes.iter().any(|scope| scope == "attestations") {
+            attesting.push(id.as_str());
+        }
+    }
+    assert_eq!(
+        attesting,
+        ["build-local-artifacts", "build-global-artifacts"],
+        "the jobs that attest"
+    );
+}
+
+/// P5-REL-02: the reader of the test above takes YAML's quotes off keys and
+/// levels, as GitHub does: `deb`, which runs on pull requests, given
+/// `id-token` or `attestations` write in each quoted spelling, or the
+/// workflow given it, reads as holding it.
+#[test]
+fn p5_rel_02_quoted_permission_keys_and_levels_are_read() {
+    let workflow = read(WORKFLOW);
+    let (inherited, by_job) = widened(&workflow);
+    assert!(inherited.is_empty() && by_job.iter().all(|(id, _)| id != "deb"));
+    for (permissions, want) in [
+        (
+            r#"    permissions: { contents: read, "id-token": write }"#,
+            "id-token",
+        ),
+        (
+            "    permissions: { contents: read, 'id-token': 'write' }",
+            "id-token",
+        ),
+        ("    permissions:\n      id-token: \"write\"", "id-token"),
+        (
+            "    permissions:\n      'attestations': 'write' # quoted",
+            "attestations",
+        ),
+        (
+            "    \"permissions\":\n      \"id-token\": write",
+            "id-token",
+        ),
+        ("    'permissions': \"write-all\"", "attestations"),
+    ] {
+        let given = workflow.replacen("\n  deb:\n", &format!("\n  deb:\n{permissions}\n"), 1);
+        let (_, by_job) = widened(&given);
+        let deb = by_job.iter().find(|(id, _)| id == "deb");
+        assert!(
+            deb.is_some_and(|(_, scopes)| scopes.iter().any(|scope| scope == want)),
+            "`deb` given\n{permissions}\nreads as {deb:?}"
+        );
+    }
+    for permissions in [
+        "permissions: { contents: read, 'id-token': \"write\" }",
+        "\"permissions\":\n  \"attestations\": write",
+    ] {
+        let given = workflow.replacen(
+            "\npermissions:\n  contents: read\n",
+            &format!("\n{permissions}\n"),
+            1,
+        );
+        assert_ne!(given, workflow);
+        let (inherited, _) = widened(&given);
+        assert!(
+            !inherited.is_empty(),
+            "the workflow given\n{permissions}\nreads as granting nothing"
+        );
+    }
+}
+
+/// P5-REL-02: build-global-artifacts, for a tag alone, adds the two .debs to
+/// dist's `sha256.sum` and attests the shell installer, `sha256.sum` and the
+/// .debs; the release waits for it, and the .debs' install tests, whose
+/// containers come from Docker Hub, start only after it.
+#[test]
+fn p5_rel_02_the_installer_sha256_sum_and_the_debs_are_attested() {
+    let jobs = jobs(&read(WORKFLOW));
+    let global = job(&jobs, "build-global-artifacts");
+    assert!(tag_only_jobs(&jobs).contains("build-global-artifacts"));
+    assert!(global.needs().contains(&"deb"), "{:?}", global.needs());
+    let steps: Vec<&str> = global
+        .lines
+        .iter()
+        .filter_map(|line| line.trim().strip_prefix("- name: "))
+        .collect();
+    let at = |name: &str| {
+        steps
+            .iter()
+            .position(|step| *step == name)
+            .unwrap_or_else(|| panic!("build-global-artifacts has no step `{name}`: {steps:?}"))
+    };
+    assert!(
+        at("Fetch local artifacts") < at("Add the .debs to sha256.sum")
+            && at("Add the .debs to sha256.sum") < at("Attest")
+            && at("Attest") < at("\"Upload artifacts\""),
+        "{steps:?}"
+    );
+    let text = global.lines.join("\n");
+    let attest = &text[text.find("- name: Attest").unwrap()..];
+    let subjects: Vec<&str> = attest
+        .lines()
+        .skip_while(|line| line.trim() != "subject-path: |")
+        .skip(1)
+        .take_while(|line| line.starts_with("            "))
+        .map(str::trim)
+        .collect();
+    assert_eq!(
+        subjects,
+        [
+            "target/distrib/duscope-installer.sh",
+            "target/distrib/sha256.sum",
+            "target/distrib/duscope_*.deb"
+        ]
+    );
+    assert!(
+        attest.contains("uses: actions/attest@"),
+        "the step attests: {attest}"
+    );
+    let install = job(&jobs, "deb-install");
+    assert!(install.needs().contains(&"build-global-artifacts"));
+    let host = job(&jobs, "host").key("if").unwrap();
+    assert!(
+        host.contains("needs.build-global-artifacts.result == 'success'")
+            && !host.contains("needs.build-global-artifacts.result == 'skipped'"),
+        "a release without its attested installer is not published: {host}"
+    );
+}
+
+/// P5-REL-02: build-global-artifacts' step that adds the .debs to
+/// `sha256.sum`, run on files laid out as the job has them: dist's sum
+/// (`<sha256> *<name>`, then an empty line, as dist 0.33.1 writes it) gains
+/// the two .debs' lines, in the same form, and checks; with one .deb it fails.
+#[test]
+fn p5_rel_02_the_sums_step_adds_the_debs_to_dists_sum() {
+    let jobs = jobs(&read(WORKFLOW));
+    let global = job(&jobs, "build-global-artifacts");
+    if Command::new("sha256sum").arg("--version").output().is_err() {
+        duscope_testkit::skip("sha256sum is not installed");
+        return;
+    }
+    let script = global.step_script("Add the .debs to sha256.sum");
+    let run = |debs: &[&str]| {
+        let dir = tempfile::tempdir().unwrap();
+        let distrib = dir.path().join("target/distrib");
+        fs::create_dir_all(&distrib).unwrap();
+        for (name, bytes) in [("source.tar.gz", "source"), ("duscope-installer.sh", "sh")]
+            .into_iter()
+            .chain(debs.iter().map(|deb| (*deb, *deb)))
+        {
+            fs::write(distrib.join(name), bytes).unwrap();
+        }
+        let sum = Command::new("sha256sum")
+            .args(["--binary", "source.tar.gz"])
+            .current_dir(&distrib)
+            .output()
+            .unwrap();
+        let mut dist = String::from_utf8(sum.stdout).unwrap();
+        dist.push('\n');
+        fs::write(distrib.join("sha256.sum"), dist).unwrap();
+        let out = Command::new("bash")
+            .args(["-e", "-c", &script])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        let sum = fs::read_to_string(distrib.join("sha256.sum")).unwrap();
+        (out, sum)
+    };
+    let (out, sum) = run(&["duscope_1.2.3_amd64.deb", "duscope_1.2.3_arm64.deb"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let names: Vec<&str> = sum
+        .lines()
+        .map(|line| {
+            let (hash, name) = line.split_once(" *").unwrap_or_else(|| panic!("{line:?}"));
+            assert!(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+            name
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "source.tar.gz",
+            "duscope_1.2.3_amd64.deb",
+            "duscope_1.2.3_arm64.deb"
+        ],
+        "{sum}"
+    );
+    let (out, _) = run(&["duscope_1.2.3_amd64.deb"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("expected the two .debs"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+/// P5-REL-02: dist writes a release's notes with `gh attestation verify
+/// <file> --repo kawadeomkar/duscope`, which an attestation made by any run of
+/// any workflow of the repository passes. host's step publishes them naming
+/// this file and the tag, as README.md's command does, and refuses notes with
+/// a check that names neither.
+#[test]
+fn p5_rel_02_the_release_notes_check_attestations_by_the_release_workflow_at_the_tag() {
+    let jobs = jobs(&read(WORKFLOW));
+    let host = job(&jobs, "host");
+    let script = host.step_script("Create GitHub Release");
+    assert!(
+        !script.contains("${{"),
+        "the step's script reads its values from env"
+    );
+    let dist = "## Verifying GitHub Artifact Attestations\n\n\
+        ```sh\ngh attestation verify <file-path of downloaded artifact> --repo kawadeomkar/duscope\n```\n\n\
+        ```sh\ngh attestation verify <file-path of downloaded artifact> --bundle <file-path of downloaded attestation> --repo kawadeomkar/duscope\n```\n";
+    let run = |body: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let gh = bin.join("gh");
+        fs::write(
+            &gh,
+            "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  case $1 in --notes-file) cp \"$2\" \"$NOTES\" ;; esac\n  shift\ndone\necho \"$*\" > /dev/null\n",
+        )
+        .unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+        let notes = dir.path().join("notes.md");
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let out = Command::new("bash")
+            .args(["-e", "-c", &script])
+            .current_dir(dir.path())
+            .env("PATH", path)
+            .env("RUNNER_TEMP", dir.path())
+            .env("NOTES", &notes)
+            .env("ANNOUNCEMENT_BODY", body)
+            .env("ANNOUNCEMENT_TITLE", "v1.2.3")
+            .env("PRERELEASE_FLAG", "")
+            .env("RELEASE_COMMIT", "0123456789abcdef0123456789abcdef01234567")
+            .env("LATEST", "true")
+            .env("TAG", "v1.2.3")
+            .output()
+            .unwrap();
+        (out, fs::read_to_string(&notes).unwrap_or_default())
+    };
+    let (out, notes) = run(&format!("## Release Notes\n\n- a change\n\n{dist}"));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let checks: Vec<&str> = notes
+        .lines()
+        .filter(|line| line.contains("gh attestation verify"))
+        .collect();
+    assert_eq!(checks.len(), 2, "{notes}");
+    for check in checks {
+        assert!(
+            check.ends_with(
+                " --repo kawadeomkar/duscope --signer-workflow kawadeomkar/duscope/.github/workflows/release.yml --source-ref refs/tags/v1.2.3"
+            ),
+            "{check}"
+        );
+    }
+    assert!(notes.contains("- a change"), "{notes}");
+    // A check the step cannot rewrite stops the release before it is made.
+    let (out, notes) = run("```sh\ngh attestation verify <file> --owner kawadeomkar\n```\n");
+    assert!(!out.status.success());
+    assert!(notes.is_empty(), "the release was created: {notes}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("::error::"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+/// A job's `environment:`, in either form.
+fn environment(job: &Job) -> Option<&str> {
+    match job.key("environment") {
+        Some("") => job
+            .block("environment")
+            .into_iter()
+            .find_map(|entry| entry.strip_prefix("name: ")),
+        other => other,
+    }
+}
+
+/// The name of the step a line of the job belongs to (its `- name:`, or its
+/// first line), or None for a line above the steps.
+fn step_of(job: &Job, n: usize) -> Option<String> {
+    let start = job.lines[..=n].iter().rposition(|line| {
+        line.starts_with("      - ") && line.len() - line.trim_start().len() == 6
+    })?;
+    Some(
+        job.lines[start]
+            .trim()
+            .trim_start_matches("- ")
+            .trim_start_matches("name: ")
+            .to_owned(),
+    )
+}
+
+/// P5-REL-02: every secret release.yml and apt.yml read (the run's own
+/// `GITHUB_TOKEN` aside) lives in an environment that the job reading it
+/// names, and reaches one step of one job, never a job's `env:`. Nothing reads
+/// the `secrets` context but by name (`toJSON(secrets)` or `secrets[...]`
+/// hands a job every repository secret), and no job passes them on
+/// (`secrets: inherit`).
+#[test]
+fn p5_rel_02_each_secret_lives_in_an_environment_its_job_names() {
+    let mut found = BTreeSet::new();
+    for file in [WORKFLOW, ".github/workflows/apt.yml"] {
+        let workflow = read(file);
+        // Comments aside, every `secrets` is `secrets.NAME`.
+        for (n, line) in workflow.lines().enumerate() {
+            if line.trim_start().starts_with('#') {
+                continue;
+            }
+            for (at, _) in line.match_indices("secrets") {
+                let before = line[..at].chars().next_back();
+                if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    continue;
+                }
+                let after = &line[at + "secrets".len()..];
+                assert!(
+                    after
+                        .strip_prefix('.')
+                        .and_then(|rest| rest.chars().next())
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_'),
+                    "{file}:{}: the secrets context read but by name: {line}",
+                    n + 1
+                );
+            }
+        }
+        let before_jobs = &workflow[..workflow.find("\njobs:\n").unwrap()];
+        assert!(
+            !before_jobs.contains("secrets."),
+            "{file}: a secret outside a job"
+        );
+        for job in jobs(&workflow) {
+            for (n, line) in job.lines.iter().enumerate() {
+                let mut rest = line.as_str();
+                while let Some(at) = rest.find("secrets.") {
+                    rest = &rest[at + "secrets.".len()..];
+                    let name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if name == "GITHUB_TOKEN" {
+                        continue;
+                    }
+                    let env = environment(&job).unwrap_or_else(|| {
+                        panic!(
+                            "{file}: job `{}` reads {name} and names no environment",
+                            job.id
+                        )
+                    });
+                    // A step's `env:` is indented by ten spaces; the job's by six.
+                    let indent = line.len() - line.trim_start().len();
+                    let block = job.lines[..n]
+                        .iter()
+                        .rev()
+                        .find(|l| l.trim() == "env:")
+                        .map(|l| l.len() - l.trim_start().len());
+                    let step =
+                        step_of(&job, n).filter(|_| indent >= 10 && block == Some(indent - 2));
+                    let step = step.unwrap_or_else(|| {
+                        panic!(
+                            "{file}: job `{}` gives {name} to more than one step: {line}",
+                            job.id
+                        )
+                    });
+                    found.insert((name, job.id.clone(), env.to_owned(), step));
+                }
+            }
+        }
+    }
+    // One entry a secret: a second step, or a second job, reading one is a
+    // second entry.
+    let want: BTreeSet<(String, String, String, String)> = [
+        (
+            "HOMEBREW_GITHUB_API_TOKEN",
+            "homebrew",
+            "tap",
+            "Open the version-bump pull request in the tap",
+        ),
+        (
+            "APT_SIGNING_SUBKEY",
+            "build",
+            "apt",
+            "Import the signing subkey",
+        ),
+        (
+            "APT_SIGNING_PASSPHRASE",
+            "build",
+            "apt",
+            "Build, sign and verify the repository",
+        ),
+    ]
+    .into_iter()
+    .map(|(a, b, c, d)| (a.to_owned(), b.to_owned(), c.to_owned(), d.to_owned()))
+    .collect();
+    assert_eq!(found, want);
+}
+
+/// P5-REL-02: the jobs that name an environment, and the environments
+/// docs/github-settings.md sets up for them: `tap` (homebrew's token) and
+/// `release` (publish-crates, which crates.io's trusted publishers name, and
+/// which waits for the author's approval), each for `v*` tags, for jobs that run for a tag
+/// alone; `apt` (the signing secrets) and `github-pages` from `main`. RELEASING.md
+/// says where each secret and the publishing gate are set, and the gate's
+/// limit.
+#[test]
+fn p5_rel_02_the_environments_are_named_by_their_jobs_and_set_up() {
+    let mut named = BTreeSet::new();
+    for file in [WORKFLOW, ".github/workflows/apt.yml"] {
+        for job in jobs(&read(file)) {
+            if let Some(env) = environment(&job) {
+                named.insert((job.id.clone(), env.to_owned()));
+            }
+        }
+    }
+    let want: BTreeSet<(String, String)> = [
+        ("homebrew", "tap"),
+        ("publish-crates", "release"),
+        ("build", "apt"),
+        ("publish", "github-pages"),
+    ]
+    .into_iter()
+    .map(|(job, env)| (job.to_owned(), env.to_owned()))
+    .collect();
+    assert_eq!(named, want);
+    let tag_only = tag_only_jobs(&jobs(&read(WORKFLOW)));
+    assert!(tag_only.contains("homebrew") && tag_only.contains("publish-crates"));
+
+    let settings = read("docs/github-settings.md");
+    for (env, policy) in [
+        ("tap", "-f name='v*' -f type=tag"),
+        ("release", "-f name='v*' -f type=tag"),
+        ("apt", "-f name=main -f type=branch"),
+        ("github-pages", "-f name=main -f type=branch"),
+    ] {
+        let command = format!(
+            "gh api -X POST repos/kawadeomkar/duscope/environments/{env}/deployment-branch-policies {policy}"
+        );
+        assert!(
+            settings.contains(&command),
+            "docs/github-settings.md lacks `{command}`"
+        );
+    }
+    let release = settings
+        .split("\n- [ ] `release`: ")
+        .nth(1)
+        .and_then(|rest| rest.split("\n- [").next())
+        .expect("docs/github-settings.md sets up the release environment");
+    let release = release.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needle in [
+        "waits for the author's approval on the run's page",
+        "tick the protection rule that requires approval before a deployment",
+        "the workflow `release.yml` and the environment `release`: delete the one with no environment",
+    ] {
+        assert!(
+            release.contains(needle),
+            "the release environment's item lacks `{needle}`"
+        );
+    }
+    let releasing = read("docs/RELEASING.md");
+    for (secret, env) in [
+        ("`HOMEBREW_GITHUB_API_TOKEN`", "tap"),
+        ("`APT_SIGNING_SUBKEY` and `APT_SIGNING_PASSPHRASE`", "apt"),
+    ] {
+        let row = releasing
+            .lines()
+            .find(|line| line.starts_with(&format!("| {secret} |")))
+            .unwrap_or_else(|| panic!("RELEASING.md's Secrets table has no row {secret}"));
+        assert!(
+            row.contains(&format!("| the `{env}` environment, ")),
+            "RELEASING.md does not set {secret} in `{env}`: {row}"
+        );
+    }
+    let trusted = releasing
+        .lines()
+        .find(|line| line.starts_with("| crates.io trusted publishing |"))
+        .unwrap();
+    assert!(
+        trusted.contains("the `release` environment, which deploys from `v*` tags alone after the author's approval"),
+        "{trusted}"
+    );
+    let releasing = releasing.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needle in [
+        "each crate's one trusted publisher names `release` too",
+        "The limit: the environment stops a run of another ref and a run nobody approved, not a credential that administers the repository.",
+        "`publish-crates` waits for your approval in the `release` environment",
+        "gh secret set HOMEBREW_GITHUB_API_TOKEN --env tap",
+    ] {
+        assert!(releasing.contains(needle), "RELEASING.md lacks `{needle}`");
+    }
+    assert!(
+        read("docs/apt.md").contains("gh secret set APT_SIGNING_SUBKEY --env apt < subkey.asc")
+    );
 }

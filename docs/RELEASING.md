@@ -151,17 +151,27 @@ which entries it may hold), and a pre-release (`v1.0.0-rc.1`) may come before a 
    violations"), check that both are gone, and tag again as above.
 
    Watch `verify-tag`, the builds, the `.deb` jobs and their install tests, `host` and
-   `publish-crates` to the end, then check the attestations:
+   `publish-crates` to the end. `publish-crates` waits for your approval in the `release`
+   environment: approve it (the run's page, "Review deployments") once `host` has published the
+   GitHub Release. Then check the attestations:
 
    ```sh
    gh release download vX.Y.Z --dir /tmp/duscope-vX.Y.Z
-   for f in /tmp/duscope-vX.Y.Z/duscope-*.tar.xz /tmp/duscope-vX.Y.Z/*.deb; do
-     gh attestation verify "$f" --repo kawadeomkar/duscope
+   for f in /tmp/duscope-vX.Y.Z/duscope-*.tar.xz /tmp/duscope-vX.Y.Z/*.deb \
+     /tmp/duscope-vX.Y.Z/duscope-installer.sh /tmp/duscope-vX.Y.Z/sha256.sum; do
+     gh attestation verify "$f" --repo kawadeomkar/duscope \
+       --signer-workflow kawadeomkar/duscope/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z
    done
+   (cd /tmp/duscope-vX.Y.Z && sha256sum -c sha256.sum)
    ```
 
-   Each binary archive and `.deb` carries an attestation; `source.tar.gz`, cargo-dist's source
-   archive, carries none, so the loop leaves it out.
+   Each binary archive, each `.deb`, the shell installer and `sha256.sum` carry an attestation
+   made by `release.yml` at the tag (v0.4.1 and earlier: the archives and `.deb`s alone), and
+   `sha256.sum` lists the archives, `source.tar.gz` and the `.deb`s.
+   `source.tar.gz`, cargo-dist's source archive, carries none, so the loop leaves it out.
+   `--repo` alone would accept an attestation made by any workflow run of the repository, a
+   pull request's included; `--signer-workflow` and `--source-ref` accept only this file's, at
+   this tag.
 
    Then check that each archive holds the binary its source builds (DEV-188). On the runner
    image the tag's `build-local-artifacts` job used for the target (the target's runner in
@@ -303,7 +313,9 @@ fixes, the version bump and the assembled changelog; nothing else ships. In orde
    `hotfix/vX.Y.Z` labelled `full-ci`, which runs `main`'s full set of checks. No branch
    protection holds a hotfix branch
    ([github-settings.md](github-settings.md#owned-by-other-packages)), so merge each only once
-   its checks pass.
+   its checks pass. For the same reason `verify-tag`'s check that a patch's tag is on its hotfix
+   branch proves only that someone pushed the commit there: the signed tag is the only gate, so
+   sign only a commit whose checks you have seen pass.
 3. **The release commit.** Steps 2 and 3, on a branch `rel-vX.Y.Z` from `hotfix/vX.Y.Z` and
    through a pull request into it, labelled `full-ci` as well as `no-changelog`.
 4. **The tag.** Step 4 on the branch, at the release commit. `verify-tag` reads the signers
@@ -409,15 +421,20 @@ as a patch release of the latest minor, the only one supported before 1.0. In or
 
 ## Secrets
 
-Every secret the release and benchmark pipelines read, and the one key outside GitHub.
+Every secret the release and benchmark pipelines read, and the one key outside GitHub. A secret
+a release step reads lives in a GitHub environment that its job names, which hands it to that
+job alone, and only on the refs the environment's deployment policy allows
+([github-settings.md](github-settings.md#environments)); a repository secret reaches every
+workflow run of every branch and pull request of the repository. `BENCH_RUNNERS_TOKEN`
+(Administration read) and the vendor keys (budget-capped) are repository secrets.
 
 | Name | Where used | Scope | Where set | Created | Expires | Rotation owner |
 | --- | --- | --- | --- | --- | --- | --- |
-| crates.io trusted publishing | `release.yml`, `publish-crates`: `rust-lang/crates-io-auth-action` trades the job's OIDC token for a crates.io token that lives 30 minutes | the six `duscope*` crates, publishing from `kawadeomkar/duscope`'s `release.yml` only | crates.io, each crate's Settings → Trusted Publishing | at the v0.1.0 release | never (no standing secret) | author |
-| `CARGO_REGISTRY_TOKEN` | none from v0.1.0; v0.0.1 published with it | `publish-update` on `duscope*` (DEV-12) | repository secret | 2026-10-25 | revoke after v0.1.0 publishes through trusted publishing | author |
-| `HOMEBREW_GITHUB_API_TOKEN` | `release.yml`, the tap's pull request: the version bump, or the first release's formula | fine-grained: contents and pull requests (write) on `kawadeomkar/homebrew-tap` only | repository secret | at the v0.1.0 release | 12 months after creation | author |
+| crates.io trusted publishing | `release.yml`, `publish-crates`: `rust-lang/crates-io-auth-action` trades the job's OIDC token for a crates.io token that lives 30 minutes | the six `duscope*` crates, publishing from `kawadeomkar/duscope`'s `release.yml` in the `release` environment only | crates.io, each crate's Settings → Trusted Publishing; the `release` environment, which deploys from `v*` tags alone after the author's approval | at the v0.1.0 release; the environment before the first tag whose `release.yml` names it | never (no standing secret) | author |
+| `CARGO_REGISTRY_TOKEN` | none from v0.1.0; v0.0.1 published with it | `publish-update` on `duscope*` (DEV-12) | repository secret, still set after v0.4.0 | 2026-10-25 | to be revoked on crates.io and the secret deleted, as was due after v0.1.0 ([github-settings.md](github-settings.md#environments)) | author |
+| `HOMEBREW_GITHUB_API_TOKEN` | `release.yml`, the `homebrew` job's one step that opens the tap's pull request: the version bump, or the first release's formula | fine-grained: contents and pull requests (write) on `kawadeomkar/homebrew-tap` only | the `tap` environment, which deploys from `v*` tags alone | at the v0.1.0 release | 12 months after creation | author |
 | `BENCH_RUNNERS_TOKEN` | `nightly-bench.yml`, the probe that lists the runners (DEV-4) | fine-grained: Administration (read) on `kawadeomkar/duscope`, nothing else | repository secret | 2026-10-25 | 12 months after creation | author |
-| `APT_SIGNING_SUBKEY` and `APT_SIGNING_PASSPHRASE` | `apt.yml`, the `build` job alone (from phase 5): the subkey its import step, the passphrase its signing step | the signing subkey of the apt key, exported alone under its own passphrase; the primary key stays offline on a hardware token (P5-SEC-02, DEV-140) | repository secrets | at P5-SEC-02 | 12 months after creation; `apt.yml` fails 60 days before; rotated as [apt.md](apt.md#rotating-the-signing-subkey) says | author |
+| `APT_SIGNING_SUBKEY` and `APT_SIGNING_PASSPHRASE` | `apt.yml`, the `build` job alone (from phase 5): the subkey its import step, the passphrase its signing step | the signing subkey of the apt key, exported alone under its own passphrase; the primary key stays offline on a hardware token (P5-SEC-02, DEV-140) | the `apt` environment, which deploys from `main` alone | at P5-SEC-02 | 12 months after creation; `apt.yml` fails 60 days before; rotated as [apt.md](apt.md#rotating-the-signing-subkey) says | author |
 | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` | the MCP smoke scripts, run by a dispatch of `ci.yml` (`mcp-smoke`); the eval runs on the author's machine with the author's own Claude Code login, not these | each vendor's key with a monthly budget cap | repository secrets | before 1.0 (the Gate 5 checklist); not set before | 12 months after creation | author |
 | Tag-signing key | `git tag -s`; `verify-tag` checks the public half in `.github/allowed_signers` | the author's SSH signing key | the author's machine | before v0.0.1 | at the author's discretion; a new key is a pull request to `allowed_signers` | author |
 
@@ -427,8 +444,8 @@ Every secret the release and benchmark pipelines read, and the one key outside G
 page (`github.com/settings/personal-access-tokens/new`) with repository access "Only select
 repositories" set to `kawadeomkar/homebrew-tap` and the repository permissions Contents and
 Pull requests set to "Read and write" (Contents "Read-only" is the 403). GitHub shows the value
-once: while it is on screen, check that it can push, then store it with
-`gh secret set HOMEBREW_GITHUB_API_TOKEN --repo kawadeomkar/duscope`:
+once: while it is on screen, check that it can push, then store it in the `tap` environment
+with `gh secret set HOMEBREW_GITHUB_API_TOKEN --env tap --repo kawadeomkar/duscope`:
 
 ```sh
 read -rs T   # paste the token
@@ -449,8 +466,24 @@ not the long-lived `CARGO_REGISTRY_TOKEN`: no standing secret can be stolen and 
 publish, and a crate published from anywhere but `release.yml` on this repository is refused.
 crates.io allows it only for a crate that already exists, which all six do since v0.0.1. Before
 the v0.1.0 tag the author adds, on crates.io, a trusted publisher to each of the six crates
-(repository `kawadeomkar/duscope`, workflow `release.yml`, no environment); after v0.1.0 has
-published, the author revokes the token on crates.io and deletes the secret.
+(repository `kawadeomkar/duscope`, workflow `release.yml`); after v0.1.0 has published, the
+author revokes the token on crates.io and deletes the secret (still to do after v0.4.0:
+[github-settings.md](github-settings.md#environments)).
+
+A publisher that names no environment accepts any run of a file named `release.yml` in the
+repository, on any branch: whoever can push a changed one can publish. So `publish-crates`
+names the `release` environment, which deploys from `v*` tags alone and waits for the author's
+approval, and each crate's one trusted publisher names `release` too
+([github-settings.md](github-settings.md#environments): replace the publisher, never add a
+second, since one without an environment stays valid beside it).
+
+The limit: the environment stops a run of another ref and a run nobody approved, not a
+credential that administers the repository. Such a credential can change the environment's
+deployment policy and its approval rule, or approve its own deployment; the author's `gh`
+login, and any tool that acts with it, holds one. So the gate holds only while the author
+alone administers the repository and the tag-signing key cannot sign without the author (a
+passphrase or a touch at each use). It is revisited before anyone else gets push rights, and
+at 1.0.
 
 ## Pulling a release
 
