@@ -1338,18 +1338,17 @@ A confirmed vulnerability is fixed like this. The full procedure is in
 
 1. The private report becomes a draft GitHub security advisory (GHSA). The fix is made in the
    advisory's temporary private fork, and the reporter is invited to review it.
-2. A CVE is requested through GitHub, from the advisory, when the vulnerability lets someone
-   other than the user cross a boundary duscope promises: the MCP server's roots, or the
-   approval a deletion needs. Any other confirmed vulnerability, such as a crafted file that
-   makes duscope hang or hold too much memory, or a race that needs a second account on the
-   machine, gets the GitHub advisory alone.
+2. Before 1.0, a CVE is requested through GitHub, from the advisory, only when the maintainer
+   chooses to; otherwise the advisory has none. From 1.0 on, a CVE is considered for each
+   vulnerability found.
 3. The fix ships as a patch release of the latest minor, whose changelog holds fixes alone
    ([Patch releases](docs/RELEASING.md#patch-releases)): from `main` when no other change waits
    there to be released, and otherwise from a branch made from the latest release, so that the
    patch carries no other change.
-4. The advisory is published with the release, with a CVE or without.
-5. A `RUSTSEC` advisory is filed for an affected library crate (`duscope-core`, `duscope-walk`,
-   `duscope-treemap`, `duscope-tui`, `duscope-mcp`) once it has dependents of its own, crates
-   outside duscope's that depend on it on crates.io, so that `cargo audit` reports it to them;
-   it names the CVE as an alias where there is one. Until then the GitHub advisory alone
-   stands, which reaches Dependabot, OSV and the common scanners for `duscope`.
+4. The advisory is published with the release, with a CVE or without, before 1.0 and after.
+   Published, it reaches Dependabot, OSV and the common scanners for `duscope`.
+5. Before 1.0, no `RUSTSEC` advisory is filed: the GitHub advisory alone stands. From 1.0 on,
+   one is considered for each vulnerability that affects a library crate (`duscope-core`,
+   `duscope-walk`, `duscope-treemap`, `duscope-tui`, `duscope-mcp`) with dependents of its own,
+   crates outside duscope's that depend on it on crates.io, so that `cargo audit` reports it to
+   them; it names the CVE as an alias where there is one.
