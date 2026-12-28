@@ -422,6 +422,11 @@ envelope. What stdout holds depends on when:
   on stderr say that nothing was saved. `query`, `export` and `view` save such
   a scan before they print, so they have printed nothing.
 
+`SIGTERM` and `SIGHUP` stop a save as Ctrl-C does, with the same line on
+stderr and the same stdout, but the process then ends by that signal: a shell
+reports 143 and 129, not 130. One that comes once the scan has its name ends
+the process the same way, the scan saved.
+
 Ctrl-C while `clean` moves items to the Trash or deletes them stops it between
 two items: the item under way goes on to its end, and a second Ctrl-C ends the
 run at once. `clean` then prints its plan, each item's `outcome` saying what
@@ -429,8 +434,10 @@ went (`null` for an item not reached, left where it is), with this error, whose
 message counts what went and names what was not reached; on stderr the message
 takes the place of the one line.
 
-Under `duscope mcp` a client sees this code from `duscope_delete` alone, when
-its input ended before the call acted: nothing was moved. A call that is
+Under `duscope mcp` a client sees this code from `duscope_delete` when its
+input ended before the call acted: nothing was moved; and from `duscope_scan`
+when a `SIGINT`, `SIGTERM` or `SIGHUP` stopped its save: nothing was saved,
+and the server ends once it has answered. A call that is
 cancelled gets no answer, and one past its deadline gets
 [`deadline_exceeded`](#deadline_exceeded).
 
