@@ -1,7 +1,8 @@
 //! P2-QRY-07: the parts of the sandbox that run no SQL. P5-CORE-14: how it
 //! tells one statement from more, and a statement that ran past its deadline
 //! from one that never started. P5-SEC-11: what a failed read of the
-//! functions' reader reports.
+//! functions' reader reports. P5-SEC-23: a statement that no progress
+//! handler stops ends at its deadline.
 
 use std::fs;
 use std::thread;
@@ -12,11 +13,15 @@ use duscope_walk::MemProvider;
 use rusqlite::{Connection, Error};
 
 use super::deadline::Unanswered;
-use super::{DEFAULT_LIMIT, SqlQuery, TABLES, human_size, limit, one, rows, statement, timed_out};
-use crate::CoreError;
-use crate::index::reader::tests::{Figures, small_index};
+use super::{
+    DEFAULT_LIMIT, SqlQuery, TABLES, human_size, limit, one, rows, settled, sql, statement,
+    timed_out,
+};
+use crate::envelope::SqlValue;
+use crate::index::reader::tests::{Figures, page_loop, small_index};
 use crate::index::{Index, SCHEMA};
 use crate::query::{TreeView, scaled};
+use crate::{CoreError, TimedOut};
 
 #[test]
 fn p2_qry_07_the_tables_are_the_index_layouts() {
@@ -186,4 +191,45 @@ fn p5_sec_11_a_function_read_stopped_at_a_cut_budget_reports_the_cut() {
         other => panic!("{other:?}"),
     }
     assert!(!index.budget_cut(), "the verb's own index read no cut");
+}
+
+/// What a test waits for a statement to end, far past what it takes, so
+/// that a busy machine does not fail it: it guards against one that never
+/// ends.
+const CEILING: Duration = Duration::from_secs(20);
+
+/// `count(*)` of a table whose pages lead back to one another (501^7 copies
+/// of its one row) is one step of `SQLite`'s, which no progress handler
+/// stops. Interrupted at its deadline, it is answered `sql_timeout` and
+/// ends, and the next statement on the same scan runs.
+#[test]
+fn p5_sec_23_a_count_over_pages_that_lead_back_ends_at_its_deadline() {
+    let env = TestEnv::new();
+    let mut tree = MemProvider::new("/t");
+    tree.file("x", 1);
+    let file = small_index(&env.tmp_dir(), &tree, "000000000001", 0);
+    let db = Connection::open(&file).unwrap();
+    db.execute_batch("INSERT INTO shared_members VALUES (1, NULL, NULL);")
+        .unwrap();
+    drop(db);
+    page_loop(&file, "shared_members", 6);
+    let index = Index::open(&file).unwrap();
+    let q = |sql| SqlQuery {
+        sql,
+        max_rows: DEFAULT_LIMIT,
+        timeout: Duration::from_secs(1),
+        root_id: 0,
+    };
+    let started = Instant::now();
+    let answer = sql(&index, &q("SELECT count(*) FROM shared_members"));
+    let answered = started.elapsed();
+    assert!(
+        matches!(answer, Err(CoreError::SqlTimeout(TimedOut::Ran(1)))),
+        "{answer:?}"
+    );
+    assert!(settled(Instant::now() + CEILING), "the statement runs on");
+    let ended = started.elapsed();
+    let next = sql(&index, &q("SELECT count(1) FROM files")).unwrap();
+    assert_eq!(next.rows, [[SqlValue::Integer(1)]]);
+    eprintln!("answered after {answered:?}, ended by {ended:?}");
 }
