@@ -1,0 +1,29 @@
+# rename_noreplace (unlink.rs:810-813) renames with a plain renameat in
+# place of renameat2's RENAME_NOREPLACE: the move into the Trash replaces
+# an entry already there.
+# config: fast
+# expect: Invariant RemovesOnlyInside is violated
+--- Clean.tla
++++ Clean.tla
+@@ -377,19 +377,12 @@
+         if o = None then
+             outcome := "changed";
+             goto Finish;
+-        elsif t # None then
+-            if tn = Len(TName) then
+-                outcome := "failed";
+-                goto Finish;
+-            else
+-                tn := tn + 1;
+-                goto L_rc_check;
+-            end if;
+         elsif Covered(o) \/ fdP.mnt # TrashFd.mnt then
+             outcome := "failed";
+             goto Finish;
+         else
+-            links := MoveLink(fdP.obj, "b", "T", TName[tn]);
++            links := RenameOver(fdP.obj, "b", "T", TName[tn]);
++            removed := IF t = None THEN removed ELSE removed \cup {t};
+             trashed := trashed \cup {o};
+             mountsMoved := mountsMoved \cup MountsUnder(o);
+             goto L_after;

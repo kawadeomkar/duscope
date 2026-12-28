@@ -1,0 +1,16 @@
+# remove_dir_checked (unlink.rs:632) refuses the item only when it is a
+# mount's root and on another device ("||" made "&&"): a bind mount of the
+# item on itself, made after the plan, is entered and emptied through it.
+# config: permanent
+# expect: Invariant NeverAcross is violated
+--- Clean.tla
++++ Clean.tla
+@@ -585,7 +585,7 @@
+         elsif s.kind # "dir" then
+             outcome := "changed";
+             goto Finish;
+-        elsif s.mount = "yes" \/ s.dev # Dev(fdP.obj) then
++        elsif s.mount = "yes" /\ s.dev # Dev(fdP.obj) then
+             outcome := "refused";
+             goto Finish;
+         else

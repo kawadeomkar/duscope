@@ -1,0 +1,16 @@
+# trash (clean.rs:1820-1824) no longer calls no_mount_in for a directory:
+# the mount table is not read again before the move, so a volume mounted in
+# the item after the plan's walk goes to the Trash with it.
+# config: mounts
+# expect: Invariant NoMountTrashed is violated
+--- Clean.tla
++++ Clean.tla
+@@ -289,8 +289,6 @@
+             goto P_read;
+         elsif Method = "permanent" then
+             goto D_open;
+-        elsif plan.kind = "dir" then
+-            goto N_open;
+         elsif Platform = "linux" then
+             goto L_open;
+         else

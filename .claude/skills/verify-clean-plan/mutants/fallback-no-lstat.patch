@@ -1,0 +1,16 @@
+# rename_noreplace's fallback (unlink.rs:814-821) renames without first
+# looking for the name: the move into the Trash replaces an entry already
+# there, not only one made in the instant before the rename.
+# config: fallback
+# expect: Invariant RemovesOnlyInside is violated
+--- Clean.tla
++++ Clean.tla
+@@ -398,7 +398,7 @@
+ L_fb_lstat:
+     \* rename_noreplace's fallback (unlink.rs:814-821): renameat2 refused the
+     \* flag (EINVAL, ENOSYS, EOPNOTSUPP); lstat_at of the new name: taken is EEXIST.
+-    if EntryOf("T", TName[tn]) # None then
++    if FALSE then
+         if tn = Len(TName) then
+             outcome := "failed";
+             goto Finish;

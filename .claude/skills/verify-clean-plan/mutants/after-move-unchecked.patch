@@ -1,0 +1,16 @@
+# rename_checked (unlink.rs:780-784) no longer reads what it moved
+# (stat_after_move): another entry that took the item's name stays in the
+# Trash, and clean answers that the item was moved.
+# config: fast
+# expect: Invariant OnlyPlanned is violated
+--- Clean.tla
++++ Clean.tla
+@@ -433,7 +433,7 @@
+     \* stat_after_move (unlink.rs:780-784, 799): what moved, read at its new
+     \* name through the Trash's descriptor; the plan's (dev, ino) is the item.
+     with s = StatAt(TrashFd, TName[tn]) do
+-        if s.err = "ok" /\ s.ident = plan.ident then
++        if TRUE then
+             outcome := "trashed";
+             goto Finish;
+         elsif ~NoReplace then

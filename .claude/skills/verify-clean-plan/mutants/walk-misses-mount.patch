@@ -1,0 +1,16 @@
+# The plan's walk no longer refuses an item it meets a mount in
+# (walked_by's Skipped arm, clean.rs:1397-1402, or judged, :885-890): a
+# volume the mount table does not list where clean looks goes to the Trash.
+# config: unlisted
+# expect: Invariant NoMountTrashed is violated
+--- Clean.tla
++++ Clean.tla
+@@ -281,7 +281,7 @@
+         if plan.kind = "dir" /\ (r.err # "ok" \/ r.st.ident # plan.ident \/ r.st.kind # "dir") then
+             outcome := IF round = 1 THEN "planfailed" ELSE "changed";
+             goto Finish;
+-        elsif plan.kind = "dir" /\ Method = "trash" /\ WalkMeets(r.st.obj) then
++        elsif plan.kind = "dir" /\ Method = "trash" /\ WalkMeets(r.st.obj) /\ FALSE then
+             outcome := IF round = 1 THEN "planrefused" ELSE "refused";
+             goto Finish;
+         elsif Recheck /\ round = 1 then
