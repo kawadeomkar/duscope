@@ -3234,6 +3234,211 @@ fn p5_sec_19_a_plan_finds_each_directory_the_scan_did_not_enter_by_name() {
     assert_eq!(plan.changed_count(), 1);
 }
 
+/// A chain of `levels` directories of `name`-byte names `d…d` below `top`,
+/// the deepest holding `wide` empty directories `u0`… and the files
+/// `files`, each holding its name. It is made a few levels at a time and
+/// renamed into place, so that no path past macOS's `PATH_MAX` (1,024
+/// bytes) is handed to the kernel, and `top` and all it holds are removed
+/// so when this is dropped.
+struct Chain {
+    top: PathBuf,
+    name: String,
+    /// The levels of a part: what a path handed to the kernel holds.
+    part: usize,
+}
+
+impl Chain {
+    fn new(top: &Path, levels: usize, name: usize, wide: usize, files: &[&str]) -> Chain {
+        let long = "d".repeat(name);
+        let parts = top.with_extension("parts");
+        // A part's deepest path, one more name and a short one below it,
+        // within 1,000 bytes.
+        let room = 1_000usize.saturating_sub(parts.as_os_str().len() + 32);
+        let part = (room / (name + 1)).saturating_sub(1).max(1);
+        fs::create_dir_all(top).unwrap();
+        fs::create_dir_all(&parts).unwrap();
+        let sizes: Vec<usize> = (0..levels)
+            .step_by(part)
+            .map(|at| part.min(levels - at))
+            .collect();
+        let deepest = |n: usize| {
+            let mut dir = parts.join(n.to_string());
+            for _ in 0..sizes[n] {
+                dir.push(&long);
+            }
+            dir
+        };
+        for n in 0..sizes.len() {
+            fs::create_dir_all(deepest(n)).unwrap();
+        }
+        let bottom = sizes.len().checked_sub(1).map_or(top.to_owned(), deepest);
+        for u in 0..wide {
+            fs::create_dir(bottom.join(format!("u{u}"))).unwrap();
+        }
+        for file in files {
+            fs::write(bottom.join(file), file).unwrap();
+        }
+        // Joined from the bottom: each part's chain moves below the deepest
+        // directory of the part above it, and the first below `top`.
+        for n in (1..sizes.len()).rev() {
+            let from = parts.join(n.to_string()).join(&long);
+            fs::rename(from, deepest(n - 1).join(&long)).unwrap();
+        }
+        if !sizes.is_empty() {
+            fs::rename(parts.join("0").join(&long), top.join(&long)).unwrap();
+        }
+        fs::remove_dir_all(&parts).unwrap();
+        Chain {
+            top: top.to_owned(),
+            name: long,
+            part,
+        }
+    }
+}
+
+impl Drop for Chain {
+    fn drop(&mut self) {
+        // From the top, the chain below a part's levels moves out beside
+        // it, what is left is removed, and so on with what moved.
+        let mut at = self.top.clone();
+        for cut in 0.. {
+            let mut below = at.clone();
+            for _ in 0..self.part {
+                below.push(&self.name);
+            }
+            let out = self.top.with_extension(format!("cut{cut}"));
+            let moved = fs::rename(&below, &out).is_ok();
+            let _ = fs::remove_dir_all(&at);
+            if !moved {
+                break;
+            }
+            at = out;
+        }
+    }
+}
+
+/// Unix nanoseconds now.
+fn now_ns() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    )
+    .unwrap()
+}
+
+/// The saved scan of `root`, written in `dir`, recorded as taken with
+/// `options` (`scan_meta.options`) and started now. Its walk leaves out
+/// `**/*.log`, as the scan's own compiles `--exclude '*.log'`, the
+/// configuration's `[excludes]` or an ignore file's `*.log`: the files
+/// the options of these tests leave out.
+fn logs_left_out(root: &Path, dir: &Path, options: &str) -> Index {
+    let glob = globset::GlobBuilder::new("**/*.log")
+        .literal_separator(true)
+        .build()
+        .unwrap();
+    let opts = WalkOptions {
+        excludes: duscope_walk::glob::Set::new(&[glob], duscope_walk::glob::Limits::of(false))
+            .unwrap(),
+        ..WalkOptions::default()
+    };
+    let mut arena = Arena::new(Attrs::Basic);
+    walk(root, &opts, |e| arena.push(e).unwrap()).unwrap();
+    let rollup = roll_up(&mut arena);
+    let meta = ScanMeta {
+        options: options.to_owned(),
+        started_at: now_ns(),
+        ..meta(root)
+    };
+    fs::create_dir_all(dir).unwrap();
+    IndexWriter::write(&arena, &rollup, &meta, dir).unwrap();
+    Index::open(&index_path(dir, &meta.scan_id)).unwrap()
+}
+
+/// The options of a scan that left out `*.log`: by a pattern, and by an
+/// ignore file, `ignore`, which this writes.
+fn log_rules(ignore: &Path) -> [String; 2] {
+    fs::write(ignore, b"*.log\n").unwrap();
+    [
+        r#"{"excludes":["*.log"]}"#.to_owned(),
+        format!(r#"{{"ignore_files":[{:?}]}}"#, ignore.to_str().unwrap()),
+    ]
+}
+
+/// The directories at the bottom of the chain of
+/// [`p5_core_35_a_plan_under_the_scans_excludes_holds_no_path_for_each_directory_it_has_yet_to_read`],
+/// and its levels.
+const PENDING: (usize, usize) = (2_000, 100);
+
+/// P5-CORE-35: under the scan's excludes (`--exclude '*.log'`, and an
+/// ignore file's `*.log`), a plan for a directory that holds 2,000 empty
+/// directories at the bottom of a chain of 100 levels of 200-byte names
+/// (paths of 20 KB), which its walk lists before it reads them, holds a
+/// name and a parent for each, not its path: measured from outside, in a
+/// child process, to the bound of
+/// [`p5_sec_19_a_plan_holds_no_path_for_each_directory_the_scan_did_not_enter`].
+/// A log at each end of the chain, left out by the scan, is left out by the
+/// plan, matched by its path below the scan's root.
+#[test]
+fn p5_core_35_a_plan_under_the_scans_excludes_holds_no_path_for_each_directory_it_has_yet_to_read()
+{
+    if !measurable() {
+        return;
+    }
+    let env = TestEnv::new();
+    let base = fs::canonicalize(env.tmp_dir()).unwrap();
+    let (wide, levels) = PENDING;
+    // A small one first, planned first in the child, so that what a
+    // process's first plan brings in is not counted against the large one.
+    let _chains = [("warm", 2, 20), ("deep", levels, wide)].map(|(tree, levels, wide)| {
+        let top = base.join(tree).join("item");
+        let chain = Chain::new(&top, levels, 200, wide, &["a.log"]);
+        fs::write(top.join("a.log"), b"log").unwrap();
+        chain
+    });
+    for (n, options) in log_rules(&base.join("ignore")).iter().enumerate() {
+        let scans = base.join(format!("scans{n}"));
+        for tree in ["warm", "deep"] {
+            logs_left_out(&base.join(tree), &scans.join(tree), options);
+        }
+        in_a_child(
+            &env,
+            "clean::tests::p5_core_35_a_plan_in_a_child_process",
+            &scans,
+        );
+    }
+}
+
+#[test]
+#[ignore = "run in a child process by p5_core_35_a_plan_under_the_scans_excludes_holds_no_path_for_each_directory_it_has_yet_to_read"]
+fn p5_core_35_a_plan_in_a_child_process() {
+    let Some(scans) = measuring("clean::tests::p5_core_35_a_plan_in_a_child_process") else {
+        return;
+    };
+    let opened = |tree: &str| {
+        let id = meta(Path::new("/")).scan_id;
+        Index::open(&index_path(&scans.join(tree), &id)).unwrap()
+    };
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    let plan = |index: &Index| {
+        let path = Path::new(OsStr::from_bytes(&index.meta().root)).join("item");
+        clean_plan(&[item(path)], index, &q, Method::Trash).unwrap()
+    };
+    let warm = plan(&opened("warm"));
+    assert_eq!(warm.priced, [super::Priced::Partly]);
+    let index = opened("deep");
+    let (plan, grew) = grown(|| plan(&index));
+    // What the scan saw, and the logs it left out, left out again.
+    assert_eq!(plan.priced, [super::Priced::Partly]);
+    eprintln!(
+        "{}: the plan raised the peak by {grew} bytes",
+        index.meta().options
+    );
+    assert!(grew < 12 << 20, "the plan raised the peak by {grew} bytes");
+}
+
 /// The walk of [`super::walked_by`], told the directories the scan did not
 /// enter by their paths below `path`, as a test names them: each directory
 /// on the way to one numbered as a scan numbers its directories, the
