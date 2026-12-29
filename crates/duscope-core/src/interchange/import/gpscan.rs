@@ -240,7 +240,8 @@ fn root_path(volume: Option<&[u8]>, name: &[u8]) -> Vec<u8> {
     }
 }
 
-/// An RFC 3339 time, in Unix nanoseconds.
+/// An RFC 3339 time, in Unix nanoseconds: one past 2262, or before 1677,
+/// at the end of the range an `i64` holds, as the walk saturates one.
 fn time(text: &[u8]) -> Result<i64, CoreError> {
     let not = || {
         invalid(&format!(
@@ -252,7 +253,8 @@ fn time(text: &[u8]) -> Result<i64, CoreError> {
         .map_err(|_| not())?
         .parse()
         .map_err(|_| not())?;
-    i64::try_from(stamp.as_nanosecond()).map_err(|_| not())
+    let ns = stamp.as_nanosecond();
+    Ok(i64::try_from(ns).unwrap_or(if ns < 0 { i64::MIN } else { i64::MAX }))
 }
 
 /// A quick-xml error: the file's, or the XML's.

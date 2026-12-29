@@ -1434,6 +1434,47 @@ fn p5_core_26a_the_format_hint_only_where_the_format_was_guessed() {
     assert_eq!(limit["fixable_by"], "user", "{limit}");
 }
 
+/// A relative root within the longest path a saved scan reads as the file
+/// gives it, but past it once joined to the working directory, is refused
+/// with the hint every other refusal of the file gives: to leave
+/// `--format` out where it named the format, to name it where the import
+/// told it.
+#[test]
+fn p5_core_26a_a_root_too_long_once_joined_hints_as_the_files_refusals_do() {
+    let env = TestEnv::new();
+    fs::create_dir_all(env.tmp_dir()).unwrap();
+    // 4,095 bytes: within the 4,096 a saved scan reads, as the file gives
+    // it; more once joined to any absolute directory.
+    let root = vec!["x"; 2048].join("/");
+    let file = env.tmp_dir().join("long-root.json");
+    fs::write(
+        &file,
+        format!(r#"[1,2,{{"progname":"ncdu"}},[{{"name":"{root}"}}]]"#),
+    )
+    .unwrap();
+    let file = file.to_str().unwrap();
+    for (args, hint) in [
+        (
+            vec!["import", file, "--format", "ncdu", "--json"],
+            "Rerun duscope import without --format if another tool may have written the file",
+        ),
+        (
+            vec!["import", file, "--json"],
+            "Rerun duscope import with --format naming the tool that wrote the file",
+        ),
+    ] {
+        let out = run(&env, &args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        let error = serde_json::from_slice::<Value>(&out.stdout).unwrap()["error"].clone();
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.contains("the root's path") && message.contains("more than 4096"),
+            "{args:?}: {error}"
+        );
+        assert_eq!(error["hint"], hint, "{args:?}: {error}");
+    }
+}
+
 /// `summary --json` of the saved scan `id`: its scan block.
 fn scan_block(env: &TestEnv, id: &str) -> Value {
     json(&run(env, &["summary", "--scan", id, "--json"]))["scan"].clone()

@@ -55,13 +55,7 @@ pub(super) fn read(
     } else {
         ImportFormat::Ncdu
     });
-    let scanned_at = meta
-        .timestamp
-        .map(|secs| {
-            secs.checked_mul(1_000_000_000)
-                .ok_or_else(|| p.invalid("the timestamp is out of range"))
-        })
-        .transpose()?;
+    let scanned_at = meta.timestamp.map(nanoseconds);
     p.expect(b',')?;
     if p.white()? == Some(b'{') {
         return Err(p.invalid("the tree's root is not a directory"));
@@ -98,6 +92,12 @@ pub(super) fn read(
         return Err(p.invalid("data follows the export"));
     }
     tree.finish(format, scanned_at, None)
+}
+
+/// Unix seconds in nanoseconds: a time past 2262, or before 1677, at the
+/// end of the range an `i64` holds, as the walk saturates one.
+fn nanoseconds(secs: i64) -> i64 {
+    secs.saturating_mul(1_000_000_000)
 }
 
 /// What the metadata object says.
@@ -163,13 +163,7 @@ impl Info {
         } else {
             (self.asize, self.dsize)
         };
-        let mtime_ns = self
-            .mtime
-            .map(|secs| {
-                secs.checked_mul(1_000_000_000)
-                    .ok_or_else(|| invalid("an mtime is out of range"))
-            })
-            .transpose()?;
+        let mtime_ns = self.mtime.map(nanoseconds);
         let nlink = match (self.ino, self.nlink) {
             (Some(_), Some(n)) => {
                 u32::try_from(n).map_or(NLINK_UNKNOWN - 1, |n| n.min(NLINK_UNKNOWN - 1))
