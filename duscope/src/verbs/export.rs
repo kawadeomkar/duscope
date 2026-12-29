@@ -92,6 +92,7 @@ pub fn run(
     // output's, which ends quietly on a closed pipe. An -o file is written
     // whole or not at all.
     let mut failed = None;
+    let mut rows = 0;
     let written = output.sink(|out| {
         let written = match format {
             FormatArg::Ncdu => {
@@ -99,18 +100,21 @@ pub fn run(
                     progver: version,
                     timestamp: index.meta().started_at.div_euclid(1_000_000_000),
                 };
-                ncdu::write(index, base, &opts, out)
+                ncdu::write_counted(index, base, &opts, out)
             }
             FormatArg::Gpscan => {
                 let opts = gpscan_opts(index, base, &args.walk, version);
-                gpscan::write(index, base, &opts, out)
+                gpscan::write_counted(index, base, &opts, out)
             }
-            FormatArg::Qdirstat => qdirstat::write(index, base, version, out),
-            FormatArg::Csv => flat::write(index, base, flat::Flat::Csv, out),
-            _ => flat::write(index, base, flat::Flat::Ndjson, out),
+            FormatArg::Qdirstat => qdirstat::write_counted(index, base, version, out),
+            FormatArg::Csv => flat::write_counted(index, base, flat::Flat::Csv, out),
+            _ => flat::write_counted(index, base, flat::Flat::Ndjson, out),
         };
         match written {
-            Ok(()) => Ok(()),
+            Ok(written) => {
+                rows = written;
+                Ok(())
+            }
             Err(CoreError::ExportWrite(e)) => Err(e),
             Err(e) => {
                 failed = Some(core_failure(e));
@@ -124,12 +128,11 @@ pub fn run(
     written?;
     if !output.quiet {
         out::warn(&warnings);
-        // The entries written: the export read every id from the entry's
-        // to its `last_id` (a file's is its own), or failed above.
-        let entries = u64::from(index.node(base).last_id.saturating_sub(base)) + 1;
+        // The rows the format wrote: every entry from the exported one
+        // down, but those a .gpscan leaves out.
         stderr_line(&format!(
             "exported {} entries as {name} · {}",
-            thousands(entries),
+            thousands(rows),
             indexed.label
         ));
     }

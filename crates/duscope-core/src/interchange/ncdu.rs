@@ -65,6 +65,20 @@ pub fn write(
     opts: &NcduOpts,
     out: &mut dyn Write,
 ) -> Result<(), CoreError> {
+    write_counted(index, base, opts, out).map(|_| ())
+}
+
+/// [`write()`], and the rows it wrote: every entry from `base` down.
+///
+/// # Errors
+///
+/// As [`write()`].
+pub fn write_counted(
+    index: &Index,
+    base: u32,
+    opts: &NcduOpts,
+    out: &mut dyn Write,
+) -> Result<u64, CoreError> {
     writeln!(
         out,
         "[1,2,{{\"progname\":\"duscope\",\"progver\":\"{}\",\"timestamp\":{}}},",
@@ -76,7 +90,9 @@ pub fn write(
     // The inodes of clone members charged elsewhere that have later links.
     let mut cloned: HashSet<(u64, u64)> = HashSet::new();
     let mut first = true;
+    let mut rows = 0;
     walk(index, base, |row| {
+        rows += 1;
         while open.last().is_some_and(|&(last, _)| last < row.id) {
             out.write_all(b"]")?;
             open.pop();
@@ -117,7 +133,7 @@ pub fn write(
         out.write_all(b"]")?;
     }
     out.write_all(b"]\n")?;
-    Ok(())
+    Ok(rows)
 }
 
 /// A row's info object; `parent_dev` is the open directory's device;

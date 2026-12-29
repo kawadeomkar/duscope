@@ -71,6 +71,21 @@ pub fn write(
     opts: &GpscanOpts,
     out: &mut dyn Write,
 ) -> Result<(), CoreError> {
+    write_counted(index, base, opts, out).map(|_| ())
+}
+
+/// [`write()`], and the rows it wrote: its folders and files, the entries
+/// the format leaves out not counted.
+///
+/// # Errors
+///
+/// As [`write()`].
+pub fn write_counted(
+    index: &Index,
+    base: u32,
+    opts: &GpscanOpts,
+    out: &mut dyn Write,
+) -> Result<u64, CoreError> {
     let mut gz = GzEncoder::new(out, Compression::default());
     write!(
         gz,
@@ -95,6 +110,7 @@ pub fn write(
     let mut open: Vec<u32> = Vec::new();
     // Inside a folder left out, until its last id.
     let mut skip_until: Option<u32> = None;
+    let mut rows = 0;
     walk(index, base, |row| {
         if skip_until.is_some_and(|last| row.id <= last) {
             return Ok(());
@@ -117,6 +133,7 @@ pub fn write(
                 row.name.clone()
             };
             write!(gz, "<Folder name=\"{}\"", escape(&name))?;
+            rows += 1;
             if dated {
                 times(&mut gz, row)?;
             }
@@ -138,6 +155,7 @@ pub fn write(
             escape(&row.name),
             size(row)
         )?;
+        rows += 1;
         // A link count the scan did not record is a hard link's all the
         // same: the scan grouped its links.
         if row.nlink.map_or(row.inode.is_some(), |n| n > 1) {
@@ -154,7 +172,7 @@ pub fn write(
     }
     gz.write_all(b"</ScanInfo>\n</GrandPerspectiveScanDump>\n")?;
     gz.finish()?;
-    Ok(())
+    Ok(rows)
 }
 
 /// A row's `created`, `modified` and `accessed` attributes.

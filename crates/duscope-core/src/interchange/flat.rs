@@ -79,13 +79,21 @@ pub fn write(index: &Index, base: u32, flat: Flat, out: &mut dyn Write) -> Resul
     write_with(index, base, flat, out, &mut Paths::default())
 }
 
-/// [`write`], each row's path built in `paths`.
+/// [`write()`], and the rows it wrote: every entry from `base` down.
 ///
-/// What a row needs as long as its path (the path as text where it is not
-/// UTF-8, its `path_raw`, a CSV record) is built in a buffer every row
-/// reuses, so that the rows allocate for it as often as the longest grows,
-/// not once a row: a deep tree's paths take megabytes each, and a copy of
-/// each, every one larger than the last, left the allocator holding many.
+/// # Errors
+///
+/// As [`write()`].
+pub fn write_counted(
+    index: &Index,
+    base: u32,
+    flat: Flat,
+    out: &mut dyn Write,
+) -> Result<u64, CoreError> {
+    counted_with(index, base, flat, out, &mut Paths::default())
+}
+
+/// [`write()`], each row's path built in `paths`.
 pub(crate) fn write_with(
     index: &Index,
     base: u32,
@@ -93,13 +101,32 @@ pub(crate) fn write_with(
     out: &mut dyn Write,
     paths: &mut Paths,
 ) -> Result<(), CoreError> {
+    counted_with(index, base, flat, out, paths).map(|_| ())
+}
+
+/// [`write_counted`], each row's path built in `paths`.
+///
+/// What a row needs as long as its path (the path as text where it is not
+/// UTF-8, its `path_raw`, a CSV record) is built in a buffer every row
+/// reuses, so that the rows allocate for it as often as the longest grows,
+/// not once a row: a deep tree's paths take megabytes each, and a copy of
+/// each, every one larger than the last, left the allocator holding many.
+fn counted_with(
+    index: &Index,
+    base: u32,
+    flat: Flat,
+    out: &mut dyn Write,
+    paths: &mut Paths,
+) -> Result<u64, CoreError> {
     if flat == Flat::Csv {
         writeln!(out, "{}", FIELDS.join(","))?;
     }
     let mut lossy = String::new();
     let mut base64ed = String::new();
     let mut record = String::new();
+    let mut rows = 0;
     walk(index, base, |row| {
+        rows += 1;
         let path = paths.path(row);
         let (path, path_raw) = if let Ok(path) = std::str::from_utf8(path) {
             (path, None)
@@ -148,7 +175,8 @@ pub(crate) fn write_with(
             }
         }
         Ok(())
-    })
+    })?;
+    Ok(rows)
 }
 
 fn kind(row: &Row) -> &'static str {

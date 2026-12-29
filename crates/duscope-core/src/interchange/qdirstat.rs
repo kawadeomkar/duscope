@@ -44,10 +44,21 @@ pub fn write(
     write_with(index, base, version, out, &mut Paths::default())
 }
 
-/// [`write`], each row's path built in `paths`, and each line in a buffer
-/// every row reuses, so that the rows allocate for a directory's line, which
-/// names it by its path, as often as the longest grows, not once a row (as
-/// the flat formats build their records).
+/// [`write()`], and the rows it wrote: every entry from `base` down.
+///
+/// # Errors
+///
+/// As [`write()`].
+pub fn write_counted(
+    index: &Index,
+    base: u32,
+    version: &str,
+    out: &mut dyn Write,
+) -> Result<u64, CoreError> {
+    counted_with(index, base, version, out, &mut Paths::default())
+}
+
+/// [`write()`], each row's path built in `paths`.
 pub(crate) fn write_with(
     index: &Index,
     base: u32,
@@ -55,6 +66,20 @@ pub(crate) fn write_with(
     out: &mut dyn Write,
     paths: &mut Paths,
 ) -> Result<(), CoreError> {
+    counted_with(index, base, version, out, paths).map(|_| ())
+}
+
+/// [`write_counted`], each row's path built in `paths`, and each line in a
+/// buffer every row reuses, so that the rows allocate for a directory's
+/// line, which names it by its path, as often as the longest grows, not
+/// once a row (as the flat formats build their records).
+fn counted_with(
+    index: &Index,
+    base: u32,
+    version: &str,
+    out: &mut dyn Write,
+    paths: &mut Paths,
+) -> Result<u64, CoreError> {
     if !index.holds_modes() {
         return Err(CoreError::AttrsNotCollected("export --format qdirstat"));
     }
@@ -67,7 +92,9 @@ pub(crate) fn write_with(
          # Type\tpath\tsize\tuid\tgid\tperm.\tmtime\t<optional fields>\n\n"
     )?;
     let mut line = String::new();
+    let mut rows = 0;
     walk(index, base, |row| {
+        rows += 1;
         let path = paths.path(row);
         line.clear();
         if row.dir.is_some() {
@@ -104,7 +131,8 @@ pub(crate) fn write_with(
         line.push('\n');
         out.write_all(line.as_bytes())?;
         Ok(())
-    })
+    })?;
+    Ok(rows)
 }
 
 /// The type a non-directory's line starts with: from its mode, which the
