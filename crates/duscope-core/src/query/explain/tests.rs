@@ -930,3 +930,132 @@ fn p5_core_17_deleting_a_directory_frees_the_excluded_ones_its_total_leaves_out(
         }
     }
 }
+
+#[test]
+fn p5_core_27_extents_on_a_link_says_why_nothing_was_read() {
+    use super::shared_extents_by;
+
+    let env = TestEnv::new();
+    let caches = Caches::vendored();
+    let q = ExplainQuery {
+        caches: &caches,
+        env: &no_env,
+    };
+    let unread = |path: &Path| -> std::io::Result<Option<duscope_walk::Extents>> {
+        panic!("{} is not a regular file, and was read", path.display())
+    };
+    let not_a_file = "clones: not a regular file, so no extent map was read";
+    // A saved scan with no clone ids (a Linux scan's) that holds the link.
+    let mut tree = MemProvider::new("/extents-tree");
+    tree.file("d/f", 10).symlink("d/link", 5);
+    let index = linux_index(&env, &tree);
+    let path = Path::new("/extents-tree/d/link");
+    let id = resolve_in_index(&index, path).unwrap();
+    let mut facts = explain(&index, id, &q).unwrap();
+    assert_eq!(facts.kind, "symlink");
+    shared_extents_by(Some(&index), id, path, &mut facts, unread).unwrap();
+    assert_eq!(facts.evidence.last().map(String::as_str), Some(not_a_file));
+    // A link no saved scan holds.
+    let tmp = fs::canonicalize(env.tmp_dir()).unwrap();
+    let link = tmp.join("link");
+    std::os::unix::fs::symlink("absent", &link).unwrap();
+    let mut facts = explain_unindexed(&link, &q).unwrap();
+    assert_eq!(facts.kind, "symlink");
+    shared_extents_by(None, 0, &link, &mut facts, unread).unwrap();
+    assert_eq!(facts.evidence.last().map(String::as_str), Some(not_a_file));
+    // A directory no saved scan holds keeps its own line.
+    let mut facts = explain_unindexed(&tmp, &q).unwrap();
+    shared_extents_by(None, 0, &tmp, &mut facts, unread).unwrap();
+    assert_eq!(
+        facts.evidence.last().map(String::as_str),
+        Some("clones: no saved scan lists the files under the path, so none was read")
+    );
+}
+
+#[test]
+fn p5_core_27_a_rule_without_its_marker_says_where_it_looks() {
+    // A rule's marker may be in the directory's parent or further up
+    // (`markers_in`): the line says it is not where the rule looks.
+    let env = TestEnv::new();
+    let mut tree = MemProvider::new("/marker-tree");
+    tree.file("stray/node_modules/x/index.js", 10);
+    let index = linux_index(&env, &tree);
+    let caches = Caches::vendored();
+    let q = ExplainQuery {
+        caches: &caches,
+        env: &no_env,
+    };
+    let id = resolve_in_index(&index, Path::new("/marker-tree/stray/node_modules")).unwrap();
+    let facts = explain(&index, id, &q).unwrap();
+    assert_eq!(facts.regenerable_by, None);
+    assert!(
+        facts.evidence.iter().any(|e| e
+            == "caches.toml: node_modules names a cache rule, but no marker is where the rule looks"),
+        "{:?}",
+        facts.evidence
+    );
+}
+
+#[test]
+fn p5_core_27_a_sparse_entry_lowers_confidence_and_is_named() {
+    // A repository whose sparse index keeps `b/` as one entry, and a file
+    // written below it since.
+    let env = TestEnv::new();
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("sparse");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(root.join("a")).unwrap();
+    fs::create_dir_all(root.join("b/deep")).unwrap();
+    fs::write(root.join("a/one.txt"), b"one").unwrap();
+    fs::write(root.join("b/deep/untracked.txt"), b"later").unwrap();
+    let mut index = b"DIRC\0\0\0\x02\0\0\0\x02".to_vec();
+    for path in [&b"a/one.txt"[..], b"b/"] {
+        let start = index.len();
+        index.extend([0u8; 60]);
+        index.extend(u16::try_from(path.len()).unwrap().to_be_bytes());
+        index.extend(path);
+        let len = index.len() - start;
+        index.resize(start + ((len + 8) & !7), 0);
+    }
+    index.extend(b"sdir\0\0\0\0");
+    index.extend([0u8; 20]);
+    fs::write(root.join(".git/index"), index).unwrap();
+    let mut arena = Arena::new(Attrs::Basic);
+    walk(&root, &WalkOptions::default(), |e| arena.push(e).unwrap()).unwrap();
+    let rollup = roll_up(&mut arena);
+    let scan = meta(&root);
+    let dir = env.tmp_dir().join("index");
+    IndexWriter::write(&arena, &rollup, &scan, &dir).unwrap();
+    let saved = Index::open(&index_path(&dir, &scan.scan_id)).unwrap();
+    let caches = Caches::vendored();
+    let q = ExplainQuery {
+        caches: &caches,
+        env: &no_env,
+    };
+    let facts = |rel: &str| {
+        let id = resolve_in_index(&saved, &root.join(rel)).unwrap();
+        explain(&saved, id, &q).unwrap()
+    };
+    let named = format!(
+        "git: {} is one entry of a sparse index, which lists none of the files below it",
+        root.join("b").display()
+    );
+    for rel in ["b/deep", "b/deep/untracked.txt"] {
+        let below = facts(rel);
+        assert!(!below.git.as_ref().unwrap().tracked_inside, "{rel}");
+        assert_eq!(below.confidence, "medium", "{rel}");
+        assert!(
+            below.evidence.contains(&named),
+            "{rel}: {:?}",
+            below.evidence
+        );
+    }
+    // The entry itself holds tracked files, as git says.
+    let entry = facts("b");
+    assert!(entry.git.as_ref().unwrap().tracked_inside);
+    assert_eq!(entry.confidence, "high");
+    assert!(!entry.evidence.contains(&named));
+    // A path no saved scan holds: low as ever, and the entry named.
+    let loose = explain_unindexed(&root.join("b/deep/untracked.txt"), &q).unwrap();
+    assert_eq!(loose.confidence, "low");
+    assert!(loose.evidence.contains(&named), "{:?}", loose.evidence);
+}

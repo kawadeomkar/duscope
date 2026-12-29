@@ -150,3 +150,60 @@ fn p5_sec_22b_a_handle_holds_only_in_the_index_directory_whose_key_signed_it() {
     assert_eq!(code(&there, None), "handle_invalid");
     assert!(Path::new(file).exists());
 }
+
+/// `file`'s modification time set to `secs` seconds and `nanos`
+/// nanoseconds after the epoch, and its access time to one second before;
+/// whether the filesystem kept the nanoseconds.
+fn set_mtime(file: &Path, secs: u64, nanos: u32) -> bool {
+    let at = std::time::UNIX_EPOCH + std::time::Duration::new(secs, nanos);
+    let times = fs::FileTimes::new()
+        .set_modified(at)
+        .set_accessed(at - std::time::Duration::from_secs(1));
+    fs::File::options()
+        .write(true)
+        .open(file)
+        .unwrap()
+        .set_times(times)
+        .unwrap();
+    let kept = fs::symlink_metadata(file).unwrap();
+    kept.mtime() == i64::try_from(secs).unwrap() && kept.mtime_nsec() == i64::from(nanos)
+}
+
+#[test]
+fn p5_core_27_a_file_replaced_within_the_scans_second_gets_no_handle() {
+    let env = TestEnv::new();
+    let root = env.tmp_dir().join("tree");
+    fs::create_dir_all(&root).unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let (kept, replaced, chmodded) = (
+        root.join("kept.bin"),
+        root.join("replaced.bin"),
+        root.join("chmodded.bin"),
+    );
+    for file in [&kept, &replaced, &chmodded] {
+        fs::write(file, vec![b'x'; 4096]).unwrap();
+        if !set_mtime(file, 1_700_000_000, 100_000_000) {
+            return duscope_testkit::skip("this filesystem keeps no sub-second modification times");
+        }
+    }
+    json(&run(
+        &env,
+        &["scan", root.to_str().unwrap(), "--save", "--json"],
+    ));
+    let handle = |file: &Path| {
+        json(&run(&env, &["explain", file.to_str().unwrap(), "--json"]))["result"]["handle"].clone()
+    };
+    // Untouched since the scan: the scan's facts are the entry's.
+    assert!(handle(&kept).is_string());
+    // Replaced by another file, its modification time 0.8 s later within
+    // the same second: the scan's facts are not the entry's.
+    let new = root.join("new.bin");
+    fs::write(&new, vec![b'y'; 1 << 20]).unwrap();
+    assert!(set_mtime(&new, 1_700_000_000, 900_000_000));
+    fs::rename(&new, &replaced).unwrap();
+    assert_eq!(handle(&replaced), Value::Null);
+    // Its mode changed since the scan, its modification time not: its
+    // change time moved, which `cp -p` and `rsync -a` cannot set back.
+    fs::set_permissions(&chmodded, Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(handle(&chmodded), Value::Null);
+}
