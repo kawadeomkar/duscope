@@ -87,7 +87,7 @@ use crate::layout::{Panes, inner, layout};
 use crate::mark::{self, Answer, Freed, Toggled};
 use crate::mask::Mask;
 use crate::mouse::{Clicks, Press};
-use crate::panes::{self, Context, Facts, LegendRow, Ranks, Sources};
+use crate::panes::{self, Context, Facts, LegendKey, LegendRow, Ranks, Sources};
 use crate::path::Path as Selection;
 use crate::term::MIN_SIZE;
 use crate::views::{self, Focus, Rows, Sort, Tab, Viewing};
@@ -276,6 +276,9 @@ pub struct App<'a> {
     ranks: Ranks,
     /// The legend's title and rows.
     legend: (&'static str, Vec<LegendRow>),
+    /// What each of the legend's rows stands for, in their order: what `⏎`
+    /// on a row filters by.
+    legend_keys: Vec<LegendKey>,
     /// The selected path, the zoom and the maps painted for them.
     cursor: Cursor,
     /// The tab: the map or a table.
@@ -464,8 +467,8 @@ impl<'a> App<'a> {
             .root_path()
             .parent()
             .map_or_else(|| root.clone(), |parent| root_label(parent, home));
-        let legend = if by_folder {
-            panes::legend_rows(&Context {
+        let (title, keyed) = if by_folder {
+            panes::keyed_rows(&Context {
                 view,
                 opts: &opts,
                 class_of: &class_of,
@@ -475,8 +478,9 @@ impl<'a> App<'a> {
                 root_parent: &root_parent,
             })
         } else {
-            (panes::legend_title(&opts), tally.rows())
+            (panes::legend_title(&opts), tally.keyed())
         };
+        let (legend_keys, rows) = keyed.into_iter().unzip();
         App {
             view,
             cursor: Cursor::new(Selection::largest(view, opts.size)),
@@ -508,7 +512,8 @@ impl<'a> App<'a> {
             class_of,
             dominant,
             ranks,
-            legend,
+            legend: (title, rows),
+            legend_keys,
             opts,
             depth,
             answer: false,
@@ -1923,12 +1928,13 @@ impl<'a> App<'a> {
         if self.legend_shown() == 0 {
             return Flow::Wait;
         }
-        let Some(row) = self.legend.1.get(self.legend_row()) else {
+        let at = self.legend_row();
+        let (Some(row), Some(key)) = (self.legend.1.get(at), self.legend_keys.get(at)) else {
             return Flow::Wait;
         };
         let word = color_word(&self.opts.color_by);
         let text = format!("{word}: {}", row.label);
-        let mask = Mask::legend(row.label.clone());
+        let mask = Mask::legend(key.clone());
         self.set_mask(mask, text);
         Flow::Redraw
     }
@@ -1983,7 +1989,10 @@ impl<'a> App<'a> {
     /// Everything the colours went into: the legend and the maps (the
     /// pictures too, DEV-136).
     fn repaint(&mut self) {
-        self.legend = panes::legend_rows(&self.context());
+        let (title, keyed) = panes::keyed_rows(&self.context());
+        let (keys, rows) = keyed.into_iter().unzip();
+        self.legend = (title, rows);
+        self.legend_keys = keys;
         self.legend_at = 0;
         self.cursor.forget();
         self.forget_pictures();

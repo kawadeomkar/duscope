@@ -758,7 +758,7 @@ fn p4_tui_02_folder_colours_follow_the_maps_tiles_under_pool_files() {
         rows,
         [
             ("a".to_owned(), 10),
-            ("files".to_owned(), 6),
+            ("files ./".to_owned(), 6),
             ("b".to_owned(), 5)
         ]
     );
@@ -908,7 +908,7 @@ fn p5_map_01_under_pool_files_the_legend_colours_the_tiles_the_map_does() {
     // (20% toward the base).
     let has = |color| found.contains(&color) || found.contains(&color.mix(mocha.roles.base, 20));
     let labels: Vec<&str> = rows.iter().map(|row| row.label.as_str()).collect();
-    assert_eq!(labels, ["a", "files", "b"]);
+    assert_eq!(labels, ["a", "files ./", "b"]);
     for row in &rows {
         assert!(has(row.color), "{} {:?}", row.label, row.color);
     }
@@ -974,5 +974,8 @@ fn p5_map_01_pooled_bytes_past_the_largest_size_saturate_in_the_legend() {
         root: "/r",
         root_parent: "/",
     });
-    assert_eq!((rows[0].label.as_str(), rows[0].bytes), ("files", u64::MAX));
+    assert_eq!(
+        (rows[0].label.as_str(), rows[0].bytes),
+        ("files ./", u64::MAX)
+    );
 }

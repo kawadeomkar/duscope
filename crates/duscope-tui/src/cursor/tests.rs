@@ -27,7 +27,7 @@ use ratatui_core::buffer::Buffer;
 use ratatui_core::style::Color as Shown;
 use ratatui_core::terminal::Terminal;
 
-use super::{Dir, beam};
+use super::{Dir, beam, block_beam};
 use crate::panes::tests::{classes, mockup, opts, status};
 use crate::path::{Path, siblings};
 use crate::zoom::{KEPT_PICTURES, Map, Mark, Zoom};
@@ -214,6 +214,200 @@ fn p4_tui_03_the_beam_rule_prefers_overlap_to_a_nearer_edge() {
     );
     // An empty rectangle is no tile.
     assert_eq!(beam(cursor, Dir::Up, [(0, Rect::new(10, 2, 4, 0))]), None);
+}
+
+// ------------------------------------------------- the beam under a mask
+
+/// The first shown tile of `tiles` (an index, a rectangle and whether it
+/// is shown) some other shown tile does not reach by arrows, with that
+/// other; checking on the way that every arrow lands on a shown tile.
+fn unreached(tiles: &[(usize, Rect, bool)]) -> Result<Option<(usize, usize)>, TestCaseError> {
+    let shown: Vec<usize> = tiles
+        .iter()
+        .filter(|t| t.2 && t.1.w > 0 && t.1.h > 0)
+        .map(|t| t.0)
+        .collect();
+    let mut moves = std::collections::HashMap::new();
+    for &from in &shown {
+        let mut to = Vec::new();
+        for dir in Dir::ALL {
+            if let Some(next) = block_beam(tiles, from, dir) {
+                prop_assert!(next != from && shown.contains(&next), "{from} to {next}");
+                to.push(next);
+            }
+        }
+        moves.insert(from, to);
+    }
+    for &start in &shown {
+        let mut seen = std::collections::HashSet::from([start]);
+        let mut stack = vec![start];
+        while let Some(at) = stack.pop() {
+            for &next in &moves[&at] {
+                if seen.insert(next) {
+                    stack.push(next);
+                }
+            }
+        }
+        if let Some(&missed) = shown.iter().find(|i| !seen.contains(i)) {
+            return Ok(Some((start, missed)));
+        }
+    }
+    Ok(None)
+}
+
+/// A random guillotine partition of `area` into about `n` tiles: each cut
+/// splits a part across, as squarify's strips do, at a place `next` picks.
+fn guillotine(area: Rect, n: usize, next: &mut impl FnMut(u64) -> u64, out: &mut Vec<Rect>) {
+    if n <= 1 || (area.w < 2 && area.h < 2) {
+        out.push(area);
+        return;
+    }
+    let k = 1 + usize::try_from(next(n as u64 - 1)).unwrap();
+    let mut cut = |len: u16| {
+        let at = u64::from(len) * k as u64 / n as u64;
+        let jitter = next(3);
+        let at = (at + jitter).saturating_sub(1);
+        u16::try_from(at.clamp(1, u64::from(len) - 1)).unwrap()
+    };
+    if (area.w >= area.h && area.w >= 2) || area.h < 2 {
+        let c = cut(area.w);
+        guillotine(Rect::new(area.x, area.y, c, area.h), k, next, out);
+        guillotine(
+            Rect::new(area.x + c, area.y, area.w - c, area.h),
+            n - k,
+            next,
+            out,
+        );
+    } else {
+        let c = cut(area.h);
+        guillotine(Rect::new(area.x, area.y, area.w, c), k, next, out);
+        guillotine(
+            Rect::new(area.x, area.y + c, area.w, area.h - c),
+            n - k,
+            next,
+            out,
+        );
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(512))]
+
+    /// Under a mask, on a block laid out as the map lays one out, and on
+    /// random guillotine partitions, every shown tile is reached by arrows
+    /// from every other shown tile; with nothing hidden the arrows go where
+    /// the beam rule over the block as drawn sends them.
+    #[test]
+    fn p5_tui_02_under_a_mask_the_arrows_reach_every_shown_tile_of_a_block(
+        (items, area, algorithm, min) in block(),
+        (seed, n) in (any::<u64>(), 2usize..40),
+        (dense, draws) in (0.2f64..0.8, prop::collection::vec(0.0f64..1.0, 64)),
+    ) {
+        let laid = layout(&items, area, algorithm, min);
+        let squarified: Vec<Rect> = laid
+            .tiles
+            .iter()
+            .map(|t| t.rect)
+            .chain(laid.small.iter().map(|s| s.rect))
+            .collect();
+        let mut state = seed | 1;
+        let mut next = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below.max(1)
+        };
+        let mut cut = Vec::new();
+        guillotine(area, n, &mut next, &mut cut);
+        for rects in [squarified, cut] {
+            let tiles: Vec<(usize, Rect, bool)> = rects
+                .iter()
+                .enumerate()
+                .map(|(i, &r)| (i, r, draws[i % draws.len()] >= dense))
+                .collect();
+            prop_assert_eq!(unreached(&tiles)?, None, "{:?}", tiles);
+            let whole: Vec<(usize, Rect, bool)> = tiles.iter().map(|&(i, r, _)| (i, r, true)).collect();
+            for &(from, rect, _) in &whole {
+                for dir in Dir::ALL {
+                    let others = whole.iter().filter(|t| t.0 != from).map(|t| (t.0, t.1));
+                    prop_assert_eq!(block_beam(&whole, from, dir), beam(rect, dir, others));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn p5_tui_02_under_a_mask_the_arrows_reach_the_tile_the_beam_passed_by() {
+    // A block whose shown tile (20, 27, 8, 8), in half cells, the beam over
+    // the shown tiles alone never lands on: from each neighbour another
+    // shown tile ranks first.
+    let rects = [
+        (0, 0, 10, 9),
+        (10, 0, 5, 9),
+        (15, 0, 7, 9),
+        (22, 0, 6, 9),
+        (0, 9, 3, 19),
+        (3, 9, 5, 14),
+        (8, 9, 12, 7),
+        (8, 16, 12, 7),
+        (3, 23, 17, 5),
+        (0, 28, 12, 7),
+        (12, 28, 8, 7),
+        (20, 9, 8, 8),
+        (20, 17, 8, 10),
+        (20, 27, 8, 8),
+        (0, 35, 10, 5),
+        (0, 40, 10, 9),
+        (10, 35, 4, 14),
+        (14, 35, 4, 14),
+        (18, 35, 10, 9),
+        (18, 44, 10, 5),
+        (28, 0, 10, 9),
+        (38, 0, 8, 9),
+        (46, 0, 7, 9),
+        (28, 9, 7, 12),
+        (35, 9, 5, 12),
+        (40, 9, 6, 12),
+        (28, 21, 6, 11),
+        (34, 21, 7, 11),
+        (41, 21, 5, 11),
+        (46, 9, 7, 9),
+        (46, 18, 7, 14),
+        (28, 32, 15, 5),
+        (43, 32, 10, 5),
+        (28, 37, 5, 12),
+        (33, 37, 6, 12),
+        (39, 37, 7, 12),
+        (46, 37, 7, 12),
+    ];
+    let shown = [0, 6, 13, 17, 20, 21, 23, 30, 33];
+    let tiles: Vec<(usize, Rect, bool)> = rects
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, y, w, h))| (i, Rect::new(x, y, w, h), shown.contains(&i)))
+        .collect();
+    let lit: Vec<(usize, Rect)> = tiles.iter().filter(|t| t.2).map(|t| (t.0, t.1)).collect();
+    // The beam over the shown tiles as drawn: no arrow from any of them
+    // lands on tile 13.
+    for &(from, rect) in &lit {
+        for dir in Dir::ALL {
+            let others = lit.iter().copied().filter(|t| t.0 != from);
+            assert_ne!(
+                beam(rect, dir, others),
+                Some(13),
+                "from {from} going {dir:?}"
+            );
+        }
+    }
+    // Over the block without the hidden tiles, every shown tile is reached.
+    assert_eq!(unreached(&tiles).unwrap(), None);
+    let reaching: Vec<(usize, Dir)> = lit
+        .iter()
+        .flat_map(|&(from, _)| Dir::ALL.map(|dir| (from, dir)))
+        .filter(|&(from, dir)| block_beam(&tiles, from, dir) == Some(13))
+        .collect();
+    assert!(!reaching.is_empty());
 }
 
 // ------------------------------------------------------------ the fixtures

@@ -3392,3 +3392,268 @@ fn p5_sec_19_a_sort_of_a_deep_folder_reads_its_entries_names_not_their_paths() {
         );
     }
 }
+
+/// A scan under `/scan` of `tops`: each a folder holding one file, or with
+/// no file name a file of its own at the root; names as bytes, sizes in
+/// MiB.
+fn tops(tops: &[(&[u8], Option<&str>, u64)]) -> (Arena, RollUp) {
+    let mib = 1u64 << 20;
+    let mut json = br#"[1,2,{"progname":"ncdu"},[{"name":"/scan"}"#.to_vec();
+    for &(name, file, size) in tops {
+        let size = size * mib;
+        let entry = |name: &[u8]| {
+            let mut out = br#"{"name":""#.to_vec();
+            out.extend_from_slice(name);
+            out.extend_from_slice(format!(r#"","asize":{size},"dsize":{size}}}"#).as_bytes());
+            out
+        };
+        json.push(b',');
+        match file {
+            Some(file) => {
+                json.extend_from_slice(br#"[{"name":""#);
+                json.extend_from_slice(name);
+                json.extend_from_slice(br#""},"#);
+                json.extend(entry(file.as_bytes()));
+                json.push(b']');
+            }
+            None => json.extend(entry(name)),
+        }
+    }
+    json.extend_from_slice(b"]]");
+    let mut arena = import(json.as_slice(), Some(ImportFormat::Ncdu))
+        .unwrap()
+        .arena;
+    let rollup = roll_up(&mut arena);
+    (arena, rollup)
+}
+
+/// `⏎` on legend row `row` of a viewer of `view` painted with `paint`, at
+/// 120×40: the filter's text, and the names the largest view then lists.
+fn legend_kept(
+    view: &ArenaView<'_>,
+    paint: &duscope_treemap::paint::PaintOpts<'_>,
+    row: usize,
+) -> (Option<String>, String) {
+    let mut app = App::new(
+        view,
+        paint.clone(),
+        Depth::TrueColor,
+        None,
+        status(view),
+        None,
+    );
+    let mut terminal = first_frame(&app, 120, 40);
+    for _ in 0..2 {
+        press(&mut app, &mut terminal, &key(KeyCode::Tab));
+    }
+    for _ in 0..row {
+        press(&mut app, &mut terminal, &key(KeyCode::Down));
+    }
+    assert_eq!(
+        press(&mut app, &mut terminal, &key(KeyCode::Enter)),
+        Flow::Redraw
+    );
+    assert_eq!(press(&mut app, &mut terminal, &char('3')), Flow::Redraw);
+    (app.filter.clone(), map_text(terminal.backend().buffer()))
+}
+
+#[test]
+fn p5_tui_02_enter_on_a_legend_row_keeps_what_the_row_stands_for_not_its_text() {
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    // Under `--color-by folder --pool-files` a top folder named `files`
+    // beside the root's files, which the legend pools in a row of their
+    // own: each row keeps its own files alone.
+    let tree = tops(&[
+        (b"files", Some("inner.bin"), 40),
+        (b"docs", Some("d.pdf"), 25),
+        (b"a.txt", None, 20),
+        (b"b.txt", None, 10),
+    ]);
+    let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/scan"));
+    let mut paint = opts(&mocha, &classes, ColorBy::Folder);
+    paint.pool_files = true;
+    let app = App::new(
+        &view,
+        paint.clone(),
+        Depth::TrueColor,
+        None,
+        status(&view),
+        None,
+    );
+    let labels: Vec<&str> = app.legend().1.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(labels, ["files", "files ./", "docs"]);
+    let names = ["inner.bin", "d.pdf", "a.txt", "b.txt"];
+    for (row, (label, kept)) in [
+        ("files", &["inner.bin"][..]),
+        ("files ./", &["a.txt", "b.txt"][..]),
+        ("docs", &["d.pdf"][..]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (filter, listed) = legend_kept(&view, &paint, row);
+        assert_eq!(filter.as_deref(), Some(format!("folder: {label}").as_str()));
+        for name in names {
+            assert_eq!(
+                listed.contains(name),
+                kept.contains(&name),
+                "row {label}: {name} in\n{listed}"
+            );
+        }
+    }
+
+    // Two top folders whose names read the same once made UTF-8 (APFS
+    // refuses such names; a scan from elsewhere can hold them): two rows of
+    // one label, each keeping its own folder's file.
+    let tree = tops(&[
+        (b"a\xff", Some("one.bin"), 40),
+        (b"a\xfe", Some("two.bin"), 25),
+    ]);
+    let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/scan"));
+    let paint = opts(&mocha, &classes, ColorBy::Folder);
+    let app = App::new(
+        &view,
+        paint.clone(),
+        Depth::TrueColor,
+        None,
+        status(&view),
+        None,
+    );
+    let labels: Vec<&str> = app.legend().1.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(labels, ["a\u{fffd}", "a\u{fffd}"]);
+    for (row, kept, gone) in [(0, "one.bin", "two.bin"), (1, "two.bin", "one.bin")] {
+        let (_, listed) = legend_kept(&view, &paint, row);
+        assert!(listed.contains(kept), "row {row}: {kept} in\n{listed}");
+        assert!(!listed.contains(gone), "row {row}: {gone} in\n{listed}");
+    }
+}
+
+#[test]
+fn p5_tui_02_a_legend_key_holds_the_files_its_row_counts() {
+    use crate::panes::{Context, keyed_rows, legend_key, ranks};
+
+    // In every colour mode, with and without a `--depth` cap and pooled
+    // files, a row's key holds a file, read alone, exactly when the file
+    // counts under that row; every file counts under one row.
+    let ls = LsColors {
+        executable: Some(Color::Rgb(1, 2, 3)),
+        suffixes: vec![
+            (".mp4".to_owned(), Color::Rgb(255, 0, 0)),
+            (".db".to_owned(), Color::Rgb(0, 255, 0)),
+            ("b.db".to_owned(), Color::Rgb(0, 0, 255)),
+        ],
+    };
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let (mockup, flat) = (
+        mockup(),
+        tops(&[
+            (b"files", Some("inner.bin"), 40),
+            (b"docs", Some("d.pdf"), 25),
+            (b"a.txt", None, 20),
+            (b"b.txt", None, 10),
+        ]),
+    );
+    let views = [
+        mockup_view(&mockup),
+        ArenaView::new(&flat.0, &flat.1, PathBuf::from("/scan")),
+    ];
+    for view in &views {
+        let class_of = duscope_treemap::paint::classes_of(view, &classes);
+        for color_by in [
+            ColorBy::Type,
+            ColorBy::LsColors(ls.clone()),
+            ColorBy::Level,
+            ColorBy::Age,
+            ColorBy::Folder,
+        ] {
+            for (depth, pool_files) in [(None, false), (Some(1), false), (None, true)] {
+                let mut paint = opts(&mocha, &classes, color_by.clone());
+                paint.depth = depth;
+                paint.pool_files = pool_files;
+                paint.now = 2_000_000_000 * 1_000_000_000;
+                let dominant = RefCell::default();
+                let ranks = ranks(view, &paint);
+                let ctx = Context {
+                    view,
+                    opts: &paint,
+                    class_of: &class_of,
+                    dominant: &dominant,
+                    ranks: &ranks,
+                    root: "/",
+                    root_parent: "/",
+                };
+                let what = format!(
+                    "{} {color_by:?} {depth:?} {pool_files}",
+                    view.root_path().display()
+                );
+                let (_, rows) = keyed_rows(&ctx);
+                for node in (0..view.len()).map(|id| view.node(id)) {
+                    let own = (!node.is_dir()).then(|| legend_key(&ctx, &node));
+                    let holding: Vec<_> = rows
+                        .iter()
+                        .filter(|(key, _)| key.holds(&ctx, &node))
+                        .collect();
+                    for (key, row) in &rows {
+                        assert_eq!(
+                            key.holds(&ctx, &node),
+                            own.as_ref() == Some(key),
+                            "{what}: {} under {}",
+                            String::from_utf8_lossy(&view.path(node.id)),
+                            row.label
+                        );
+                    }
+                    if !node.is_dir() && node.counted(paint.size) > 0 {
+                        assert_eq!(holding.len(), 1, "{what}: {}", node.id);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn p5_tui_02_a_reload_keeps_a_folder_row_s_filter_on_that_folder() {
+    use crate::mask::Mask;
+    use crate::panes::{Context, keyed_rows, ranks};
+
+    // A reload whose sizes move the ranks keeps a folder row's filter on
+    // that folder: the key is its name, not its place.
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let before = tops(&[
+        (b"files", Some("inner.bin"), 40),
+        (b"docs", Some("d.pdf"), 25),
+    ]);
+    let after = tops(&[
+        (b"files", Some("inner.bin"), 10),
+        (b"docs", Some("d.pdf"), 25),
+    ]);
+    let paint = opts(&mocha, &classes, ColorBy::Folder);
+    let dominant = RefCell::default();
+    let mut mask = None;
+    for tree in [&before, &after] {
+        let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/scan"));
+        let class_of = duscope_treemap::paint::classes_of(&view, &classes);
+        let ranks = ranks(&view, &paint);
+        let ctx = Context {
+            view: &view,
+            opts: &paint,
+            class_of: &class_of,
+            dominant: &dominant,
+            ranks: &ranks,
+            root: "/",
+            root_parent: "/",
+        };
+        let mask = mask.get_or_insert_with(|| {
+            let (_, rows) = keyed_rows(&ctx);
+            assert_eq!(rows[0].1.label, "files");
+            Mask::legend(rows[0].0.clone())
+        });
+        let kept: Vec<Vec<u8>> = (0..view.len())
+            .map(|id| view.node(id))
+            .filter(|node| mask.keeps(&ctx, node))
+            .map(|node| view.name(node.id).into_owned())
+            .collect();
+        assert_eq!(kept, [b"inner.bin".to_vec()]);
+        *mask = mask.fresh();
+    }
+}

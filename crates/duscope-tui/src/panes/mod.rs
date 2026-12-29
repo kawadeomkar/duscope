@@ -35,7 +35,9 @@ mod selected;
 mod siblings;
 
 pub use facts::{Facts, ScanFacts, Sources};
-pub use legend::{Tally, legend, legend_label, legend_rows, legend_title, ranks, shown_rows};
+pub use legend::{Key as LegendKey, Tally, keyed_rows, legend, legend_title, ranks, shown_rows};
+#[cfg(test)]
+pub use legend::{legend_key, legend_label, legend_rows};
 #[cfg(test)]
 use selected::mode_text;
 pub use selected::{folded, selected};

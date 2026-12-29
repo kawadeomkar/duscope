@@ -21,7 +21,9 @@
 //!
 //! With the siblings pane focused and in the list view the arrows move
 //! along that same order ([`Cursor::step`]); a mask leaves out of the
-//! spatial moves the tiles it hides.
+//! spatial moves the tiles it hides, and the beam then reads the block as
+//! if they were not laid out ([`block_beam`]), so that the arrows reach
+//! every tile it shows.
 //!
 //! The cursor is an accent outline around its tile, with an accent tag
 //! carrying `name · size` on the tile's top edge when the tile is at least
@@ -160,22 +162,31 @@ pub fn beam(
     dir: Dir,
     candidates: impl IntoIterator<Item = (usize, Rect)>,
 ) -> Option<usize> {
+    beam_edges(
+        Edges::of(from),
+        dir,
+        candidates.into_iter().map(|(i, r)| (i, Edges::of(r))),
+    )
+}
+
+/// [`beam`] over rectangles given by their edges.
+fn beam_edges(
+    from: Edges,
+    dir: Dir,
+    candidates: impl IntoIterator<Item = (usize, Edges)>,
+) -> Option<usize> {
     // Along the move and across it, as (start, end) spans.
-    let spans = |r: Rect| -> ((u32, u32), (u32, u32)) {
-        let x = (u32::from(r.x), u32::from(r.x) + u32::from(r.w));
-        let y = (u32::from(r.y), u32::from(r.y) + u32::from(r.h));
-        match dir {
-            Dir::Left | Dir::Right => (x, y),
-            Dir::Up | Dir::Down => (y, x),
-        }
+    let spans = |e: Edges| match dir {
+        Dir::Left | Dir::Right => (e.span(Axis::X), e.span(Axis::Y)),
+        Dir::Up | Dir::Down => (e.span(Axis::Y), e.span(Axis::X)),
     };
     let (along, across) = spans(from);
-    let mut best: Option<((bool, u32, u32), usize)> = None;
-    for (i, rect) in candidates {
-        if rect.w == 0 || rect.h == 0 {
+    let mut best: Option<((bool, u64, u64), usize)> = None;
+    for (i, edges) in candidates {
+        if edges.is_empty() {
             continue;
         }
-        let (c_along, c_across) = spans(rect);
+        let (c_along, c_across) = spans(edges);
         // How far its near edge is past the cursor's edge.
         let gap = match dir {
             Dir::Right | Dir::Down => c_along.0.checked_sub(along.1),
@@ -191,6 +202,227 @@ pub fn beam(
         }
     }
     best.map(|(_, i)| i)
+}
+
+/// Where the cursor on tile `from` of a block goes moving `dir`, of the
+/// block's `tiles` (an index, a rectangle in half-cell units, and whether
+/// the mask shows it): the beam rule over the shown tiles. Where the mask
+/// hides some, over the block laid out again without them
+/// ([`collapsed`]), so that a hidden tile between two shown ones does not
+/// keep them apart: every shown tile is then reached by arrows from every
+/// other. With nothing hidden it is [`beam`] over the block as drawn.
+#[must_use]
+pub fn block_beam(tiles: &[(usize, Rect, bool)], from: usize, dir: Dir) -> Option<usize> {
+    let rect = tiles.iter().find(|t| t.0 == from)?.1;
+    if tiles.iter().all(|t| t.2) {
+        let others = tiles.iter().filter(|t| t.0 != from).map(|t| (t.0, t.1));
+        return beam(rect, dir, others);
+    }
+    // The cursor's own tile stays, hidden or not: it is where the move
+    // starts.
+    let kept: Vec<(usize, Rect, bool)> = tiles
+        .iter()
+        .map(|&(i, rect, shown)| (i, rect, shown || i == from))
+        .collect();
+    let laid = collapsed(&kept);
+    let edges = laid.iter().find(|t| t.0 == from)?.1;
+    beam_edges(edges, dir, laid.iter().copied().filter(|t| t.0 != from))
+}
+
+/// The units of [`collapsed`]'s layout to a half cell: room to share a
+/// strip's length among what is left of it, rounding down, and keep every
+/// tile some of it.
+const FINE: u64 = 1 << 20;
+
+/// An axis of the map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Axis {
+    X,
+    Y,
+}
+
+impl Axis {
+    fn other(self) -> Axis {
+        match self {
+            Axis::X => Axis::Y,
+            Axis::Y => Axis::X,
+        }
+    }
+}
+
+/// A rectangle by its edges, in any unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Edges {
+    x: (u64, u64),
+    y: (u64, u64),
+}
+
+impl Edges {
+    fn of(r: Rect) -> Edges {
+        let (x, y) = (u64::from(r.x), u64::from(r.y));
+        Edges {
+            x: (x, x + u64::from(r.w)),
+            y: (y, y + u64::from(r.h)),
+        }
+    }
+
+    /// Its start and end on `axis`.
+    fn span(self, axis: Axis) -> (u64, u64) {
+        match axis {
+            Axis::X => self.x,
+            Axis::Y => self.y,
+        }
+    }
+
+    /// With `span` on `axis` and `other` on the other.
+    fn with(axis: Axis, span: (u64, u64), other: (u64, u64)) -> Edges {
+        match axis {
+            Axis::X => Edges { x: span, y: other },
+            Axis::Y => Edges { x: other, y: span },
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        self.x.0 >= self.x.1 || self.y.0 >= self.y.1
+    }
+
+    /// What bounds them all.
+    fn around(all: &[(usize, Edges, bool)]) -> Edges {
+        let mut out = all.first().map_or(
+            Edges {
+                x: (0, 0),
+                y: (0, 0),
+            },
+            |t| t.1,
+        );
+        for &(_, e, _) in all {
+            out.x = (out.x.0.min(e.x.0), out.x.1.max(e.x.1));
+            out.y = (out.y.0.min(e.y.0), out.y.1.max(e.y.1));
+        }
+        out
+    }
+}
+
+/// A block's `tiles` (an index, a rectangle, and whether it is shown) laid
+/// out again as if those not shown were not there, for the beam under a
+/// mask: the shown tiles, by their edges in [`FINE`] units of a half cell.
+/// Where a line cuts the block across, from edge to edge, the tiles between
+/// two such cuts are a strip; a strip of tiles none of which is shown is
+/// taken out, and the strips left share its room in proportion to their
+/// lengths; within each strip the same again, its cuts the other way. The
+/// map's blocks are cut so all the way down (squarify lays out strips, the
+/// pool one more), so the shown tiles fill the block, touching where a
+/// hidden tile kept them apart; a part no line cuts keeps its tiles where
+/// they lie. With every tile shown it is the block as drawn, scaled.
+fn collapsed(tiles: &[(usize, Rect, bool)]) -> Vec<(usize, Edges)> {
+    let all: Vec<(usize, Edges, bool)> = tiles
+        .iter()
+        .map(|&(i, rect, shown)| (i, Edges::of(rect), shown))
+        .collect();
+    let from = Edges::around(&all);
+    let to = Edges {
+        x: (from.x.0 * FINE, from.x.1 * FINE),
+        y: (from.y.0 * FINE, from.y.1 * FINE),
+    };
+    let mut out = Vec::new();
+    place(all, from, to, &mut out);
+    out
+}
+
+/// Lays `tiles`, bounded by `from`, into `to` ([`collapsed`]).
+fn place(tiles: Vec<(usize, Edges, bool)>, from: Edges, to: Edges, out: &mut Vec<(usize, Edges)>) {
+    if !tiles.iter().any(|t| t.2) {
+        return;
+    }
+    if let [(i, _, _)] = tiles.as_slice() {
+        out.push((*i, to));
+        return;
+    }
+    for axis in [Axis::X, Axis::Y] {
+        let all = strips(&tiles, axis);
+        if all.len() < 2 {
+            continue;
+        }
+        // The strips that hold a shown tile, each with its bounds.
+        let strips: Vec<_> = all
+            .into_iter()
+            .filter(|strip| strip.iter().any(|t| t.2))
+            .map(|strip| {
+                let around = Edges::around(&strip);
+                (strip, around)
+            })
+            .collect();
+        let length = |e: Edges| e.span(axis).1 - e.span(axis).0;
+        let total: u64 = strips.iter().map(|s| length(s.1)).sum();
+        if total == 0 {
+            continue;
+        }
+        let other = axis.other();
+        let (start, end) = to.span(axis);
+        let mut at = 0;
+        for (strip, around) in strips {
+            let first = share(start, end, at, total);
+            at += length(around);
+            let last = share(start, end, at, total);
+            let (lo, hi) = around.span(other);
+            let across = (map_to(from, to, other, lo), map_to(from, to, other, hi));
+            place(strip, around, Edges::with(axis, (first, last), across), out);
+        }
+        return;
+    }
+    // No line cuts it: each shown tile where it lies.
+    for (i, e, shown) in tiles {
+        if shown {
+            out.push((
+                i,
+                Edges {
+                    x: (
+                        map_to(from, to, Axis::X, e.x.0),
+                        map_to(from, to, Axis::X, e.x.1),
+                    ),
+                    y: (
+                        map_to(from, to, Axis::Y, e.y.0),
+                        map_to(from, to, Axis::Y, e.y.1),
+                    ),
+                },
+            ));
+        }
+    }
+}
+
+/// The strips of `tiles` along `axis`: the runs between the lines that cut
+/// across them all, in order.
+fn strips(tiles: &[(usize, Edges, bool)], axis: Axis) -> Vec<Vec<(usize, Edges, bool)>> {
+    let mut sorted = tiles.to_vec();
+    sorted.sort_by_key(|t| t.1.span(axis));
+    let mut out: Vec<Vec<(usize, Edges, bool)>> = Vec::new();
+    let mut reach = 0;
+    for tile in sorted {
+        let (lo, hi) = tile.1.span(axis);
+        match out.last_mut() {
+            Some(strip) if lo < reach => strip.push(tile),
+            _ => out.push(vec![tile]),
+        }
+        reach = reach.max(hi);
+    }
+    out
+}
+
+/// The point `part` of `whole` along `start..end`, rounded down.
+fn share(start: u64, end: u64, part: u64, whole: u64) -> u64 {
+    let into = u128::from(end - start) * u128::from(part) / u128::from(whole.max(1));
+    start + u64::try_from(into).unwrap_or(end - start)
+}
+
+/// Where `at`, on `axis` of `from`, lies on that axis of `to`.
+fn map_to(from: Edges, to: Edges, axis: Axis, at: u64) -> u64 {
+    let (f0, f1) = from.span(axis);
+    let (t0, t1) = to.span(axis);
+    if f1 == f0 {
+        t0
+    } else {
+        share(t0, t1, at - f0, f1 - f0)
+    }
 }
 
 /// A cursor as paths, to carry across a reload: see [`Cursor::paths`].
@@ -468,7 +700,7 @@ impl Cursor {
     }
 
     /// The spatial move: by the beam rule among the tiles of the cursor's
-    /// block the mask leaves; true when the cursor moved.
+    /// block the mask leaves ([`block_beam`]); true when the cursor moved.
     fn spatial(&mut self, ctx: &Context<'_>, dir: Dir, viewing: &Viewing<'_>) -> bool {
         let Some(parent) = self.path.parent() else {
             return false;
@@ -477,15 +709,29 @@ impl Cursor {
         let view = ctx.view;
         let cursor = self.path.cursor();
         let mark = map.mark(view, cursor);
-        let from = map.rect(mark);
         let hidden = viewing.mask.map(|mask| mask.hidden_tiles(ctx, &map));
-        let candidates = map
-            .block(parent)
-            .iter()
-            .filter(|&&i| mark != Mark::Tile(i))
-            .filter(|&&i| !hidden.as_ref().is_some_and(|hidden| hidden.tile(i)))
-            .map(|&i| (i, map.tiles()[i].rect));
-        let Some(to) = beam(from, dir, candidates) else {
+        let block = map.block(parent);
+        let to = match mark {
+            Mark::Tile(from) if block.contains(&from) => {
+                let tiles: Vec<(usize, Rect, bool)> = block
+                    .iter()
+                    .map(|&i| {
+                        let shown = !hidden.as_ref().is_some_and(|hidden| hidden.tile(i));
+                        (i, map.tiles()[i].rect, shown)
+                    })
+                    .collect();
+                block_beam(&tiles, from, dir)
+            }
+            _ => {
+                let candidates = block
+                    .iter()
+                    .filter(|&&i| mark != Mark::Tile(i))
+                    .filter(|&&i| !hidden.as_ref().is_some_and(|hidden| hidden.tile(i)))
+                    .map(|&i| (i, map.tiles()[i].rect));
+                beam(map.rect(mark), dir, candidates)
+            }
+        };
+        let Some(to) = to else {
             return false;
         };
         match Self::entry_on(ctx, viewing, &map, to) {

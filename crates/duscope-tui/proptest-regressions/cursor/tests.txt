@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 8c3d2867aa4a8e2e09b4baeed3fc52d160b815324b5ddfba52dc441ed6f1d907 # shrinks to kids = [F(1024), D([])], (w, h) = (110, 24), pool_files = false, events = [(20, 0, 33790), (16, 0, 24165)]
+cc 57ae44a72f9760cc3ae3ba2feff88a28902ca6d0a1db661ab916c0e034212561 # shrinks to (items, area, algorithm, min) = ([(1, 0)], Rect { x: 0, y: 0, w: 80, h: 7 }, Squarify, 1), (seed, n) = (346041142736243074, 34), (dense, draws) = (0.7582180571677852, [0.9204101122485899, 0.0, 0.0, 0.0, 0.0, 0.0, 0.9577572721117129, 0.0, 0.0, 0.0, 0.8715395925844583, 0.0, 0.0, 0.0, 0.0, 0.8703797970784851, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.8769215378545017, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
