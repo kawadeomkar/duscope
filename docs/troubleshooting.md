@@ -272,7 +272,7 @@ not mount, or a directory it could not read. Against an import, so is what the
 import's file cannot hold: a `.gpscan` leaves out entries of no bytes and the
 later links of a hard-linked file, and gives a folder no bytes of its own, so
 those, and the bytes each directory of the other scan takes itself, are
-counted apart; a name it wrote with a space or a `?` for a control character
+counted apart; a name it wrote with a space or a `?` for what XML cannot hold
 is the same entry, and an entry of a kind the file cannot hold (in a `.gpscan`,
 or in an ncdu or gdu file without its mode) is compared by its size. The
 message names each cause, the scan it was in and how many entries, then the

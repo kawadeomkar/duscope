@@ -19,10 +19,13 @@
 //! - **Names** are UTF-8 (a name that is not is read lossily), with `&`,
 //!   `<` and `"` escaped, tab, line feed and carriage return written as a
 //!   space and other control characters as `?`, as GrandPerspective writes
-//!   them.
+//!   them; so is any other character XML 1.0 cannot hold (U+FFFE, U+FFFF),
+//!   which would stop a strict reader.
 //! - **The root folder** is named by its path below its volume's mount
 //!   point, which `ScanInfo` gives with the volume's size and free space
-//!   at the scan's start. `flags` marks a hard-linked file (2).
+//!   at the scan's start, and `""` at the mount point itself, as
+//!   GrandPerspective names the folder of a whole volume: a reader joins
+//!   the name to `volumePath`. `flags` marks a hard-linked file (2).
 
 // GrandPerspective is a name, not code.
 #![allow(clippy::doc_markdown)]
@@ -169,34 +172,50 @@ fn times(out: &mut impl Write, row: &Row) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The root folder's name: its path below the volume's mount point, or
-/// its last component at the mount point itself.
+/// The root folder's name, as GrandPerspective writes it: `""` at the
+/// volume's mount point itself (`/` on `/` among them), its path below the
+/// mount point otherwise, which a reader joins to `volumePath`. A path not
+/// below the mount point is written whole: an absolute name is read as it
+/// is.
 fn root_name(path: &[u8], volume: &[u8]) -> Vec<u8> {
-    let below = path
-        .strip_prefix(volume)
-        .map(|rest| rest.strip_prefix(b"/").unwrap_or(rest))
-        .filter(|rest| !rest.is_empty());
-    match below {
-        Some(rest) => rest.to_vec(),
-        None => path
-            .rsplit(|&b| b == b'/')
-            .find(|part| !part.is_empty())
-            .unwrap_or(path)
-            .to_vec(),
+    let mount = volume.strip_suffix(b"/").unwrap_or(volume);
+    let below = path.strip_prefix(mount).and_then(|rest| match rest {
+        b"" => Some(rest),
+        _ => rest.strip_prefix(b"/"),
+    });
+    below.unwrap_or(path).to_vec()
+}
+
+/// A character of a name as a `.gpscan` holds it: tab, line feed and
+/// carriage return as a space, as GrandPerspective writes them, and DEL
+/// and every character outside XML 1.0's `Char` production (any other
+/// control character, U+FFFE, U+FFFF) as `?`, so that the file is XML a
+/// strict reader takes.
+fn held(c: char) -> char {
+    match c {
+        '\t' | '\n' | '\r' => ' ',
+        '\u{7f}' => '?',
+        ' '..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'.. => c,
+        _ => '?',
     }
+}
+
+/// `name` as a `.gpscan` holds it, before XML's escapes: UTF-8 (a name
+/// that is not is read lossily), each character as [`held`] gives it.
+/// `diff` matches the names of a `.gpscan`'s import with it.
+pub(crate) fn spelled(name: &[u8]) -> String {
+    String::from_utf8_lossy(name).chars().map(held).collect()
 }
 
 /// `bytes` as GrandPerspective writes an attribute value.
 fn escape(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    for c in text.chars().map(held) {
         match c {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '"' => out.push_str("&quot;"),
-            '\t' | '\n' | '\r' => out.push(' '),
-            c if c < ' ' || c == '\u{7f}' => out.push('?'),
             c => out.push(c),
         }
     }
@@ -213,7 +232,7 @@ mod tests {
         assert_eq!(escape(b"caf\xc3\xa9 \xff"), "caf\u{e9} \u{fffd}");
         assert_eq!(root_name(b"/Users/a/b", b"/"), b"Users/a/b");
         assert_eq!(root_name(b"/Volumes/X/b", b"/Volumes/X"), b"b");
-        assert_eq!(root_name(b"/Volumes/X", b"/Volumes/X"), b"X");
-        assert_eq!(root_name(b"/", b"/"), b"/");
+        assert_eq!(root_name(b"/Volumes/X", b"/Volumes/X"), b"");
+        assert_eq!(root_name(b"/", b"/"), b"");
     }
 }

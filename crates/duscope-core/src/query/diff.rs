@@ -106,9 +106,9 @@ enum Format {
     /// `GrandPerspective` does: no entry of no bytes in its measure (a folder
     /// with nothing under it among them), no later link of a hard-linked
     /// file (nor, in bytes on disk, a clone charged elsewhere); names as
-    /// UTF-8, tab, line feed and carriage return written as a space and
-    /// other control characters as `?`; folders and files alone, and a
-    /// folder with no bytes of its own.
+    /// the export writes them (`gpscan::spelled`: UTF-8, tab, line feed and
+    /// carriage return as a space, any other character XML cannot hold as
+    /// `?`); folders and files alone, and a folder with no bytes of its own.
     Gpscan,
     /// ncdu's JSON, and gdu's: every entry and its name, but the kind of
     /// one that is not a regular file only where the file gives its mode
@@ -155,15 +155,7 @@ impl Format {
         if self != Format::Gpscan {
             return None;
         }
-        let text = String::from_utf8_lossy(name);
-        let written: String = text
-            .chars()
-            .map(|c| match c {
-                '\t' | '\n' | '\r' => ' ',
-                c if c < ' ' || c == '\u{7f}' => '?',
-                c => c,
-            })
-            .collect();
+        let written = crate::interchange::gpscan::spelled(name);
         (written.as_bytes() != name).then(|| written.into_bytes())
     }
 

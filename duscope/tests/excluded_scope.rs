@@ -937,7 +937,7 @@ fn p5_cli_05_a_gpscan_records_the_volume_its_root_lies_on() {
             path("data/proj/nas"),
             3_000_000_000,
             3_000_000,
-            "nas".to_owned()
+            String::new()
         )
     );
     let bound = scan_info(&env, &id, &at("data/loop"));
@@ -947,7 +947,7 @@ fn p5_cli_05_a_gpscan_records_the_volume_its_root_lies_on() {
             path("data/loop"),
             4_000_000_000,
             4_000_000,
-            "loop".to_owned()
+            String::new()
         )
     );
 }
