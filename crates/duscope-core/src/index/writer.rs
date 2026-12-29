@@ -372,8 +372,9 @@ enum Attempt {
 
 /// One try of a save: the scan, under `meta`'s id, built in a temporary
 /// file in `folder` (`scans`, opened once, at the canonical `scans`) and
-/// given its name there, never in place of what has it ([`place`]). On a
-/// failure the temporary file goes.
+/// given its name there, never in place of what has it ([`place`]), under
+/// the lock its lock file holds ([`hold`]). On a failure the temporary file
+/// goes; then, as after a success, the lock file does.
 fn save_as(
     arena: &Arena,
     rollup: &RollUp,
@@ -394,7 +395,14 @@ fn save_as(
     let name = format!("{}.db.tmp-{}", meta.scan_id, std::process::id());
     let target = format!("{}.db", meta.scan_id);
     let tmp = scans.join(&name);
-    let made = create_empty(folder, &name).map_err(|e| fail(&e))?;
+    let held = hold(folder, scans, &name, &tmp);
+    let made = match create_empty(folder, &name) {
+        Ok(made) => made,
+        Err(e) => {
+            let_go(folder, held);
+            return Err(fail(&e));
+        }
+    };
     (seams.between)(Step::Created, &tmp);
     let written = write_file_until(arena, rollup, meta, &tmp, &made, stop, seams.create_indexes)
         .map_err(|e| fail(&e))
@@ -421,6 +429,7 @@ fn save_as(
     if written.is_err() {
         remove_own(folder, &name, &made);
     }
+    let_go(folder, held);
     written
 }
 
@@ -597,7 +606,8 @@ fn owner_alone(dir: &Path, chmod: &dyn Fn(&Path) -> io::Result<()>) -> io::Resul
     }
 }
 
-/// Creates the temporary file `name`, empty, mode 0600 whatever the umask,
+/// Creates the temporary file `name`, or its lock file ([`hold`]), empty,
+/// mode 0600 whatever the umask,
 /// where nothing was (`O_CREAT|O_EXCL`), in the directory `folder`, `scans`
 /// opened without following a link (`duscope_walk::CheckedDir`), through its
 /// descriptor (`duscope_walk::create_checked`): wherever `scans` is, or
@@ -615,6 +625,152 @@ fn create_empty(folder: &CheckedDir, name: &str) -> io::Result<File> {
         return Err(e);
     }
     Ok(made)
+}
+
+/// The lock file of a save, held: its name in `scans` and the file, which
+/// holds the lock.
+struct Held {
+    name: String,
+    file: File,
+}
+
+/// Makes the lock file of the save whose temporary file is `name`, at `tmp`
+/// in `scans`, and locks it, before the temporary file is made:
+/// `<name>.lock`, empty, made as [`create_empty`] makes a file, under an
+/// exclusive `flock` the save holds until its temporary file is renamed or
+/// removed ([`let_go`]), and which the system lets go when the process ends,
+/// however it ends. `SQLite` never opens that file, so the lock covers no
+/// byte it reads or writes. A sweep of `scans` in any process that sees the
+/// lock, on this system or another sharing the directory, keeps the files
+/// of a save so locked (`scans --prune`, and the sweep every save makes
+/// first). A sweep's look takes a shared lock, held until it has removed
+/// what it takes: the save tries for its lock [`HOLD_TRIES`] times, a
+/// millisecond apart ([`lock`]), never waiting for the lock itself. A lock
+/// file a sweep removed before its lock was had is made again; so is one
+/// whose lock a look still holds after those tries, which the save removes
+/// first while it is still that file, so that the sweep's removal, of the
+/// file it looked at, leaves the new one. Either way the temporary file is
+/// made only once its lock file is locked at its name, [`HOLD_MAKES`] lock
+/// files at most. Where the file is not made, or the lock not had, as on a
+/// filesystem that takes no locks, the save goes on: a sweep then judges its
+/// files by the writer's process id and their age alone.
+fn hold(folder: &CheckedDir, scans: &Path, name: &str, tmp: &Path) -> Option<Held> {
+    // `SQLite`'s `unix-dotfile` VFS would take this name, `<database>.lock`,
+    // for its own lock of the temporary file; the file is built under
+    // `unix-none` or `unix` (`connect`), which make no file to lock.
+    let name = format!("{name}.lock");
+    let path = scans.join(&name);
+    for _ in 0..HOLD_MAKES {
+        let file = match create_empty(folder, &name) {
+            Ok(file) => file,
+            Err(e) => {
+                log::debug!("{} is saved without its lock file: {e}", tmp.display());
+                return None;
+            }
+        };
+        lock_pause(&path);
+        match lock(&file, File::try_lock) {
+            Tried::Taken if names(&path, &file) => return Some(Held { name, file }),
+            // A sweep removed it before its lock was had.
+            Tried::Taken => {}
+            // A sweep's look still holds it, and may yet remove it.
+            Tried::Held => remove_own(folder, &name, &file),
+            Tried::Failed(e) => {
+                log::debug!("{} is saved without its lock: {e}", tmp.display());
+                return Some(Held { name, file });
+            }
+        }
+    }
+    log::debug!(
+        "{} is saved without its lock: its lock file was removed, or its lock held, each time \
+         it was made",
+        tmp.display()
+    );
+    None
+}
+
+/// The tries [`hold`] makes for the lock of each lock file it makes, a
+/// millisecond apart.
+const HOLD_TRIES: u32 = 100;
+
+/// The lock files [`hold`] makes at most.
+const HOLD_MAKES: u32 = 3;
+
+/// What a try for a lock found.
+#[derive(Debug)]
+pub enum Tried {
+    /// The lock is had.
+    Taken,
+    /// Another holds it.
+    Held,
+    /// Neither: the try failed, as on a filesystem that takes no locks.
+    Failed(io::Error),
+}
+
+/// What `result`, a try for a lock (`File::try_lock`,
+/// `File::try_lock_shared`), found. `WouldBlock` is a lock another holds;
+/// so is `EACCES` (`PermissionDenied`), with which a Linux CIFS (SMB) mount
+/// refuses a lock another holds, and which `flock(2)` lists for no other
+/// case.
+pub fn tried(result: Result<(), fs::TryLockError>) -> Tried {
+    match result {
+        Ok(()) => Tried::Taken,
+        Err(fs::TryLockError::WouldBlock) => Tried::Held,
+        Err(fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::PermissionDenied => {
+            Tried::Held
+        }
+        Err(fs::TryLockError::Error(e)) => Tried::Failed(e),
+    }
+}
+
+/// Tries for the lock of `file` with `try_lock` while another holds it,
+/// [`HOLD_TRIES`] times at most, a millisecond apart: what the last try
+/// found.
+fn lock(file: &File, mut try_lock: impl FnMut(&File) -> Result<(), fs::TryLockError>) -> Tried {
+    let mut tries = 1;
+    loop {
+        match tried(try_lock(file)) {
+            Tried::Held if tries < HOLD_TRIES => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            found => return found,
+        }
+    }
+}
+
+/// `DUSCOPE_TEST_LOCK_PAUSE_MS`, in a debug build: waits that many
+/// milliseconds at the lock file `lock_file`, as a save does between making
+/// its lock file and locking it, each time it makes one (`hold`), and a
+/// sweep between its look at a write's lock file and removing that write's
+/// files (`scans`), so that a test can have a sweep look at a lock file
+/// whose lock is not yet had, and hold its look while the save tries for
+/// that lock. The wait is logged first, at debug level.
+pub fn lock_pause(lock_file: &Path) {
+    let pause = cfg!(debug_assertions)
+        .then(|| std::env::var("DUSCOPE_TEST_LOCK_PAUSE_MS").ok())
+        .flatten()
+        .and_then(|ms| ms.parse().ok())
+        .map(Duration::from_millis);
+    if let Some(pause) = pause {
+        log::debug!(
+            "waiting {} ms at {} (DUSCOPE_TEST_LOCK_PAUSE_MS)",
+            pause.as_millis(),
+            lock_file.display()
+        );
+        std::thread::sleep(pause);
+    }
+}
+
+/// Removes the save's lock file, once its temporary file is renamed or
+/// removed, as [`remove_own`] removes that, and then lets go of its lock as
+/// the file is closed: the end of a write never shows a sweep its temporary
+/// file without its lock file, nor a lock file it can take while the write
+/// is under way.
+fn let_go(folder: &CheckedDir, held: Option<Held>) {
+    if let Some(held) = held {
+        remove_own(folder, &held.name, &held.file);
+    }
 }
 
 /// Whether `path` names `made` now, the file itself and not where a link

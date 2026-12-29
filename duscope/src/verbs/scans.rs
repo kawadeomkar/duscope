@@ -76,7 +76,10 @@ const KEEP_NEWEST: usize = 5;
 /// How long `--prune` keeps every scan, and a spill file.
 const KEEP_DAYS: u64 = 7;
 
-/// How long `--prune` keeps a temporary file whose writer still runs.
+/// How long `--prune` keeps the files of a write whose writer's process id
+/// still runs, when no process holds the lock of its lock file: one of an
+/// earlier duscope, which made none, one on a filesystem that takes no
+/// locks, or one whose id another process has since.
 const TEMP_HOURS: u64 = 24;
 
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
@@ -459,8 +462,8 @@ fn prune(dir: &Path, now: i64, output: &Output) -> Result<(), Failure> {
         for (id, file) in read.older {
             pruned.take_scan(scans, &file, &id);
         }
-        for file in stray_temporaries(dir) {
-            pruned.take(scans, &file, "temporary", None);
+        for stray in stray_temporaries(dir) {
+            stray.remove(|file| pruned.take_write(scans, file));
         }
     }
     if let Some(out) = &out {
@@ -504,6 +507,22 @@ impl Pruned {
         match remove(folder, file, kind, id) {
             Ok(row) => self.removed.push(row),
             Err(failure) => self.not_removed(folder, &file.path, failure),
+        }
+    }
+
+    /// [`Pruned::take`] of a file of a write ([`Stray::remove`]): one gone
+    /// or made again since it was listed is passed over ([`moved_on`]).
+    /// Whether the file is gone from its name.
+    fn take_write(&mut self, folder: &CheckedDir, file: &Found) -> bool {
+        match remove(folder, file, "temporary", None) {
+            Ok(row) => {
+                self.removed.push(row);
+                true
+            }
+            Err(failure) => moved_on(folder, file).unwrap_or_else(|| {
+                self.failed.push(failure);
+                false
+            }),
         }
     }
 
@@ -677,32 +696,126 @@ fn not_removed(path: &Path, why: &dyn std::fmt::Display) -> Failure {
     .hint("Remove the file by hand, then run duscope scans --prune again")
 }
 
-/// The temporary files of writes that will not finish: regular files with
-/// the name the index writer gives one, whose process is gone or that are
-/// older than a day. Nothing else in `scans` is taken.
-fn stray_temporaries(dir: &Path) -> Vec<Found> {
-    let Ok(entries) = fs::read_dir(dir.join("scans")) else {
+/// The files of writes that will not finish, each write's temporary file
+/// and the lock file beside it, `<temporary>.lock`, which its writer makes
+/// and locks before the temporary file and removes after it
+/// (`duscope_core::index::writer`'s `hold`); either may be missing. Regular
+/// files with the names the index writer gives them, whose writer's process
+/// is gone or that are all older than a day, and whose lock file's lock no
+/// process holds ([`Stray::look`]). Nothing else in `scans` is taken.
+fn stray_temporaries(dir: &Path) -> Vec<Stray> {
+    let scans = dir.join("scans");
+    let Ok(entries) = fs::read_dir(&scans) else {
         return Vec::new();
     };
-    let mut files: Vec<Found> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let pid = entry.file_name().to_str().and_then(temporary_pid)?;
-            Found::regular(&entry).filter(|file| {
-                !duscope_walk::process_alive(pid)
-                    || file.older_than(Duration::from_secs(TEMP_HOURS * 3600))
-            })
-        })
-        .collect();
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    files
+    let mut writes: BTreeMap<String, Stray> = BTreeMap::new();
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let Some((temporary, pid, lock)) = name.to_str().and_then(writer_file) else {
+            continue;
+        };
+        let Some(file) = Found::regular(&entry) else {
+            continue;
+        };
+        let write = writes.entry(temporary.to_owned()).or_insert_with(|| Stray {
+            pid,
+            lock_path: scans.join(format!("{temporary}.lock")),
+            temporary: None,
+            lock: None,
+            held: None,
+        });
+        if lock {
+            write.lock = Some(file);
+        } else {
+            write.temporary = Some(file);
+        }
+    }
+    writes.into_values().filter_map(Stray::look).collect()
 }
 
-/// Removes from the index directory `dir`'s `scans` the temporary files of
-/// writes that will not finish ([`stray_temporaries`]), each as `--prune`
-/// removes one: what every save does first, and an MCP server as it starts
-/// and after each call ([`trim_served`]), so that a write a signal or a
-/// crash cut short leaves its file no longer than the next save or server.
+/// The files of one write in `scans` ([`stray_temporaries`]).
+struct Stray {
+    /// Its writer's process id, as the names hold it.
+    pid: u32,
+    /// Where its lock file is, listed or not.
+    lock_path: PathBuf,
+    temporary: Option<Found>,
+    lock: Option<Found>,
+    /// The lock file, opened under the shared lock [`Stray::look`] took,
+    /// held until the files are removed ([`Stray::remove`]).
+    held: Option<fs::File>,
+}
+
+impl Stray {
+    /// The write, when its files are a stray's: its writer's process id
+    /// names no process here, or each of its files is older than a day, and
+    /// no process holds the lock of its lock file. That lock tells a writer
+    /// still at work wherever it runs, on another system sharing the
+    /// directory, or in another PID namespace, whose process id says
+    /// nothing here; a lock refused with `EACCES`, as a CIFS (SMB) mount
+    /// refuses one another holds, is held
+    /// (`duscope_core::index::writer::tried`). The lock file is looked at by
+    /// its name, listed or not, as a regular file alone, no link followed and
+    /// no FIFO opened (`duscope_walk::open_regular`), under a shared lock,
+    /// taken at once or not at all, which is held until the files are
+    /// removed ([`Stray::remove`]): a writer that made its lock file a moment
+    /// before takes its own lock only once that file is removed, and then
+    /// sees it removed and makes another, or, its tries spent, removes it
+    /// and makes another, which the removal, of the file looked at, leaves.
+    /// Where the lock tells nothing, there being no lock file (a write of an
+    /// earlier duscope, which made none, or one whose lock file was not
+    /// made), the file not opened, or a filesystem that takes no locks, the
+    /// writer's process id and the files' age decide alone.
+    fn look(mut self) -> Option<Stray> {
+        use duscope_core::index::writer::{Tried, tried};
+        let day = Duration::from_secs(TEMP_HOURS * 3600);
+        let old = self
+            .temporary
+            .iter()
+            .chain(&self.lock)
+            .all(|file| file.older_than(day));
+        if duscope_walk::process_alive(self.pid) && !old {
+            return None;
+        }
+        match duscope_walk::open_regular(&self.lock_path) {
+            Ok(file) => match tried(file.try_lock_shared()) {
+                Tried::Taken => self.held = Some(file),
+                Tried::Held => return None,
+                Tried::Failed(e) => log::debug!(
+                    "{} tells nothing of its writer: {e}",
+                    self.lock_path.display()
+                ),
+            },
+            Err(e) => log::debug!(
+                "{} tells nothing of its writer: {e}",
+                self.lock_path.display()
+            ),
+        }
+        Some(self)
+    }
+
+    /// Removes the write's files with `remove`, which says whether a file
+    /// is gone from its name: the temporary file first, then the lock file
+    /// once the temporary file is gone, so that no temporary file is ever
+    /// left without the lock file that keeps it. Then the lock is let go.
+    /// (`DUSCOPE_TEST_LOCK_PAUSE_MS` holds a debug build here first:
+    /// `duscope_core::index::writer::lock_pause`.)
+    fn remove(self, mut remove: impl FnMut(&Found) -> bool) {
+        duscope_core::index::writer::lock_pause(&self.lock_path);
+        if self.temporary.as_ref().is_none_or(&mut remove)
+            && let Some(lock) = &self.lock
+        {
+            remove(lock);
+        }
+        drop(self.held);
+    }
+}
+
+/// Removes from the index directory `dir`'s `scans` the files of writes
+/// that will not finish ([`stray_temporaries`]), each as `--prune` removes
+/// one: what every save does first, and an MCP server as it starts and
+/// after each call ([`trim_served`]), so that a write a signal or a crash
+/// cut short leaves its files no longer than the next save or server.
 /// What cannot be removed, a `scans` that is a symbolic link included, is
 /// logged, and fails nothing.
 pub fn sweep_temporaries(dir: &Path) {
@@ -721,16 +834,58 @@ pub fn sweep_temporaries(dir: &Path) {
             return;
         }
     };
-    for file in &strays {
-        match remove(&scans, file, "temporary", None) {
-            Ok(row) => log::info!(
-                "removed {} ({} bytes), the temporary file of a write that will not finish",
-                row.path,
-                row.size_bytes
-            ),
-            Err(failure) => log::warn!("{}", failure.message),
-        }
+    for stray in strays {
+        stray.remove(|file| match remove(&scans, file, "temporary", None) {
+            Ok(row) => {
+                log::info!(
+                    "removed {} ({} bytes), a file of a write that will not finish",
+                    row.path,
+                    row.size_bytes
+                );
+                true
+            }
+            Err(failure) => moved_on(&scans, file).unwrap_or_else(|| {
+                log::warn!("{}", failure.message);
+                false
+            }),
+        });
     }
+}
+
+/// Why `file`, a file of a write listed in `folder`, could not be removed,
+/// when that is no failure: it has gone since it was listed (`Some(true)`),
+/// as another sweep removes it, or its name has another file
+/// (`Some(false)`), as a writer whose lock file a sweep's look held through
+/// every try removes that file and makes another, which keeps the write's
+/// files. Each is logged at debug level. `None` where the name still has
+/// the file listed, or cannot be read.
+fn moved_on(folder: &CheckedDir, file: &Found) -> Option<bool> {
+    let name = file.path.file_name()?;
+    match folder.stat(name) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            log::debug!("{} has gone since it was listed", file.path.display());
+            Some(true)
+        }
+        Ok(now) if (now.dev, now.ino) != file.ident => {
+            log::debug!(
+                "{} has been made again since it was listed, and stays",
+                file.path.display()
+            );
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+/// The temporary file's name and its writer's process id, when `name` is a
+/// name the index writer gives a file of a write: its temporary file
+/// ([`temporary_pid`]), or that file's lock file, its name and `.lock`; and
+/// whether it is the lock file.
+fn writer_file(name: &str) -> Option<(&str, u32, bool)> {
+    let (temporary, lock) = name
+        .strip_suffix(".lock")
+        .map_or((name, false), |temporary| (temporary, true));
+    temporary_pid(temporary).map(|pid| (temporary, pid, lock))
 }
 
 /// The process id in `name` when it is a name the index writer gives its
