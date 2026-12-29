@@ -34,8 +34,10 @@ fn checkout() -> PathBuf {
 
 /// `text` without what differs between runs and machines: the shared
 /// normalisation, the scan id, the whole tree's totals (a directory's
-/// blocks differ between runners), the entries' times and owners, and the
-/// checkout's path.
+/// blocks differ between runners), the entries' change, access and
+/// creation times and owners, and the checkout's path. The modification
+/// times stay: the fixture's are fixed by its manifest, and the test sets
+/// its own file's.
 fn normalize(text: &str, root: &Path, id: &str) -> String {
     let mut text = duscope_testkit::normalize(text, root);
     text = text.replace(id, "<id>");
@@ -43,7 +45,7 @@ fn normalize(text: &str, root: &Path, id: &str) -> String {
     for key in ["total_allocated_bytes", "total_apparent_bytes"] {
         replace_values(&mut text, &format!("\"{key}\":"), ',', "<total>");
     }
-    for key in ["mtime", "ctime", "atime", "btime"] {
+    for key in ["ctime", "atime", "btime"] {
         replace_values(&mut text, &format!("\"{key}\":\""), '"', "<time>");
     }
     for key in ["uid", "gid"] {
@@ -130,8 +132,16 @@ fn p2_qry_04_goldens_for_each_kind_of_fact() {
     let id = saved["scan"]["id"].as_str().unwrap().to_owned();
     let loose = env.tmp_dir().join("loose.txt");
     fs::write(&loose, b"not in any scan").unwrap();
-    // Its mode, whatever the umask (the golden shows it).
+    // Its mode, whatever the umask, and a fixed modification time
+    // (2023-11-14T22:13:20Z): the golden shows both.
     fs::set_permissions(&loose, fs::Permissions::from_mode(0o644)).unwrap();
+    let mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    fs::File::options()
+        .write(true)
+        .open(&loose)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(mtime))
+        .unwrap();
     let os = std::env::consts::OS;
     let cases: [(&str, PathBuf); 7] = [
         ("hard_link", root.join("cases/hard-links/a/original.bin")),
