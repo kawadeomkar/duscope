@@ -896,3 +896,111 @@ fn p5_core_31_an_export_of_hard_links_on_an_overlay_answers() {
         }
     }
 }
+
+/// Whether `c` is a character of XML 1.0's `Char` production: `#x9 | #xA
+/// | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]`.
+fn xml_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r' | ' '..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..)
+}
+
+/// A `.gpscan` is well-formed XML whatever the names: a character outside
+/// XML 1.0's `Char` production (U+FFFE, U+FFFF) is written as a control
+/// character is, `?`, as `GrandPerspective` writes a character it cannot;
+/// U+0085, U+FFFD and U+10FFFF are characters and stay. A strict reader
+/// (libxml2, Foundation's) stops at the first character outside the
+/// production, which the import's reader does not check.
+#[test]
+fn p5_core_26a_a_gpscan_name_holds_only_xml_characters() {
+    let env = TestEnv::new();
+    let names: [(&str, &str); 7] = [
+        ("a\u{fffe}b", "a?b"),
+        ("c\u{ffff}", "c?"),
+        ("d\u{1}e", "d?e"),
+        ("f\u{7f}", "f?"),
+        ("g\u{85}h", "g\u{85}h"),
+        ("i\u{10ffff}", "i\u{10ffff}"),
+        ("j\u{fffd}\u{fffe}\u{ffff}", "j\u{fffd}??"),
+    ];
+    let mut tree = MemProvider::new("/t");
+    for (name, _) in names {
+        tree.file(name, 100);
+    }
+    tree.dir("k\u{fffe}").file("k\u{fffe}/l", 10);
+    let index = Index::open(&small_index(&env.tmp_dir(), &tree, "abcdef012345", 1)).unwrap();
+    let gz = written_or(&index, 0, "gpscan").unwrap();
+    let mut xml = String::new();
+    std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(gz.as_slice()), &mut xml)
+        .unwrap();
+    let outside: Vec<char> = xml.chars().filter(|&c| !xml_char(c)).collect();
+    assert!(outside.is_empty(), "{outside:?} in {xml}");
+    for (_, written) in names {
+        assert!(
+            xml.contains(&format!("<File name=\"{written}\" size=")),
+            "{written}: {xml}"
+        );
+    }
+    assert!(xml.contains("<Folder name=\"k?\""), "{xml}");
+    // The import reads each name as written.
+    let imported = super::import::import(gz.as_slice(), None).unwrap();
+    let read: Vec<String> = imported
+        .arena
+        .entries()
+        .map(|e| String::from_utf8_lossy(e.name).into_owned())
+        .collect();
+    assert!(read.iter().any(|n| n == "a?b"), "{read:?}");
+    assert!(!read.iter().any(|n| n.contains('\u{fffe}')), "{read:?}");
+}
+
+/// ncdu spells a firmlink it left out `frmlnk`: the export writes that
+/// for the volume a macOS scan reaches through its firmlinks, and the
+/// import reads it, and still reads `frmlink`, which duscope 0.4's exports
+/// wrote, as a mount left out, not as a pattern's exclude.
+#[test]
+fn p5_core_26a_frmlnk_is_read_and_written_as_ncdu_spells_it() {
+    use duscope_walk::Skip;
+
+    let env = TestEnv::new();
+    let mut tree = MemProvider::new("/t");
+    tree.dir("Data").file("f", 10);
+    let file = small_index(&env.tmp_dir(), &tree, "abcdef012345", 1);
+    let db = rusqlite::Connection::open(&file).unwrap();
+    // The Data volume, mounted at /t/Data and not entered: a firmlink
+    // reaches it.
+    let added = db
+        .execute(
+            "INSERT INTO scan_volumes SELECT dev + 1, mnt_id + 1, CAST(?1 AS BLOB), fs_type, \
+             read_only, 0, 'firmlinked', case_sensitive, normalization, NULL, NULL, os_build, \
+             total_bytes, free_bytes, options, used_bytes FROM scan_volumes WHERE entered = 1",
+            ["/t/Data"],
+        )
+        .unwrap();
+    assert_eq!(added, 1);
+    drop(db);
+    let index = Index::open(&file).unwrap();
+    let export = String::from_utf8(written_or(&index, 0, "ncdu").unwrap()).unwrap();
+    assert!(
+        export.contains(r#"{"name":"Data","asize":0,"dsize":0,"excluded":"frmlnk""#),
+        "{export}"
+    );
+    assert!(!export.contains("frmlink"), "{export}");
+    // ncdu's spelling, and duscope 0.4's, are a mount left out.
+    for spelled in ["frmlnk", "frmlink"] {
+        let file = export.replace("frmlnk", spelled);
+        let imported = super::import::import(file.as_bytes(), None).unwrap();
+        assert_eq!(
+            (
+                imported.skipped_dirs,
+                imported.mounts_excluded,
+                imported.excluded
+            ),
+            (1, 1, 0),
+            "{spelled}"
+        );
+        let skipped: Vec<Skip> = imported.arena.skipped().values().copied().collect();
+        assert_eq!(skipped, [Skip::Firmlinked], "{spelled}");
+        assert!(
+            imported.arena.entries().any(|e| e.name == b"Data"),
+            "{spelled}"
+        );
+    }
+}

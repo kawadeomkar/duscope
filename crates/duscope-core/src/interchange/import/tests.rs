@@ -1766,3 +1766,84 @@ fn p5_core_32a_a_saved_import_stores_what_its_file_held() {
     );
     assert_eq!(index.size_measure(), Some("allocated"));
 }
+
+/// A time past 2262, or before 1677, saturates to the ends of the
+/// nanoseconds an `i64` holds, as the walk's does, rather than fail the
+/// whole import: ncdu's `mtime` and `timestamp`, and a `.gpscan`'s
+/// `modified` and `scanTime`. The tree holds its times.
+#[test]
+fn p5_core_26a_a_time_past_2262_imports_saturated() {
+    // 2300-01-01 and 1600-01-01, in Unix seconds.
+    let (late, early) = (10_413_792_000_i64, -11_676_096_000_i64);
+    let ncdu = format!(
+        r#"[1,2,{{"progname":"ncdu","progver":"1.19","timestamp":{late}}},
+[{{"name":"/t","asize":0,"dsize":0,"mtime":{late}}},
+{{"name":"late","asize":1,"dsize":4096,"mtime":{late}}},
+{{"name":"early","asize":1,"dsize":4096,"mtime":{early}}},
+{{"name":"now","asize":1,"dsize":4096,"mtime":1700000000}}]]"#
+    );
+    let gpscan = r#"<?xml version="1.0" encoding="UTF-8"?>
+<GrandPerspectiveScanDump appVersion="3.8.1" formatVersion="7">
+<ScanInfo volumePath="/" scanTime="2300-01-01T00:00:00Z" fileSizeMeasure="physical">
+<Folder name="t" modified="2300-01-01T00:00:00Z">
+<File name="late" size="4096" modified="2300-01-01T00:00:00Z"/>
+<File name="early" size="4096" modified="1600-01-01T00:00:00Z"/>
+<File name="now" size="4096" modified="2023-11-14T22:13:20Z"/>
+</Folder>
+</ScanInfo>
+</GrandPerspectiveScanDump>
+"#;
+    for file in [ncdu.as_str(), gpscan] {
+        let imported = import(file.as_bytes(), None).unwrap();
+        assert_eq!(imported.scanned_at, Some(i64::MAX), "{file}");
+        assert!(!imported.arena.times_absent());
+        let mtime = |name: &[u8]| imported.arena.entry(entry_named(&imported, name)).mtime_ns;
+        assert_eq!(
+            (mtime(b"t"), mtime(b"late"), mtime(b"early"), mtime(b"now")),
+            (i64::MAX, i64::MAX, i64::MIN, 1_700_000_000_000_000_000),
+            "{file}"
+        );
+    }
+}
+
+/// A gzip member of `blocks` empty stored deflate blocks, five bytes each
+/// that decompress to nothing, and no final block.
+fn empty_blocks(blocks: usize) -> Vec<u8> {
+    let mut gz = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+    for _ in 0..blocks {
+        gz.extend_from_slice(&[0, 0, 0, 0xff, 0xff]);
+    }
+    gz
+}
+
+/// A gzipped stream is held to the cap in bytes read as well as in bytes
+/// decompressed: endless empty deflate blocks, or empty gzip members,
+/// which decompress to nothing, are refused at the cap with the pipe's
+/// refusal, which ends in the limits' words. A regular file is bounded by
+/// its size, and is read to its end.
+#[test]
+fn p5_core_26a_a_gzipped_stream_is_held_to_the_cap_in_bytes_read() {
+    use super::past_limits;
+
+    let cap = 1 << 16;
+    let refusal = format!(
+        "the pipe gives more than {cap} bytes, the most an import reads from one; a file not gzipped has no such limit"
+    );
+    let blocks = empty_blocks(usize::try_from(cap).unwrap() / 5 + 64);
+    let members: Vec<u8> = gzip(b"").repeat(usize::try_from(cap).unwrap() / 16);
+    for input in [&blocks, &members] {
+        assert!(input.len() as u64 > cap);
+        let why = refused_streamed(input, cap);
+        assert_eq!(why, refusal);
+        assert!(past_limits(&why));
+        // As a regular file, it is read to its end, and refused for what
+        // it holds.
+        match import_within(&input[..], None, cap, Origin::File) {
+            Err(CoreError::ImportInvalid(why)) => assert!(!past_limits(&why), "{why}"),
+            other => panic!("{:?}", other.map(|_| ())),
+        }
+    }
+    // Within the cap in both, a gzipped stream imports.
+    let tree = gzip(&tree_of(ImportFormat::Ncdu, br#",{"name":"x"}"#));
+    import_within(&tree[..], None, cap, Origin::Stream).unwrap();
+}
