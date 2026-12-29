@@ -1019,7 +1019,7 @@ impl<'a> App<'a> {
                     &mut canvas,
                     siblings,
                     &ctx,
-                    self.selected(),
+                    (self.selected(), self.cursor.zoom().root()),
                     &viewing,
                     focus == Focus::Siblings,
                 );
@@ -1786,7 +1786,8 @@ impl<'a> App<'a> {
     /// off the rows, else whether the cursor moved.
     fn click_sibling(&mut self, pane: Rect, y: u16) -> Option<bool> {
         let (ctx, viewing) = fields!(self);
-        let id = panes::siblings_row(pane, &ctx, self.cursor.selected(), &viewing, y)?;
+        let at = (self.cursor.selected(), self.cursor.zoom().root());
+        let id = panes::siblings_row(pane, &ctx, at, &viewing, y)?;
         Some(self.go_to(id))
     }
 

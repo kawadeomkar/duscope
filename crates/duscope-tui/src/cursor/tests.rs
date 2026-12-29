@@ -388,6 +388,98 @@ proptest! {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// In the viewer, on random trees at random sizes, the navigation keys
+    /// and clicks on the siblings pane's rows (single and double) and on
+    /// the map leave the cursor under the zoom's root, and every zoom's
+    /// root under the one it replaced.
+    #[test]
+    fn p5_tui_02_keys_and_clicks_keep_the_cursor_under_the_zoom_root(
+        kids in tree_strategy(),
+        (w, h) in (80u16..170, 24u16..50),
+        pool_files in any::<bool>(),
+        events in prop::collection::vec((0usize..24, any::<u16>(), any::<u16>()), 1..80),
+    ) {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        use crate::layout::{Panes, layout};
+
+        const KEYS: [KeyCode; 16] = [
+            KeyCode::Up, KeyCode::Down, KeyCode::Left, KeyCode::Right,
+            KeyCode::Enter, KeyCode::Backspace, KeyCode::Esc, KeyCode::Char('z'),
+            KeyCode::Char('z'), KeyCode::Char('Z'), KeyCode::Char('0'), KeyCode::Char('G'),
+            KeyCode::Char('g'), KeyCode::PageDown, KeyCode::Backspace, KeyCode::Tab,
+        ];
+        let tree = scan(&kids);
+        let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/scan"));
+        let (mocha, classes) = (Pack::named("mocha").unwrap(), Classes::vendored());
+        let opts = PaintOpts {
+            pool_files,
+            ..opts(&mocha, &classes, ColorBy::Type)
+        };
+        let mut app = viewer(&view, opts);
+        let mut terminal = first_frame(&app, w, h);
+        let at = layout(w, h);
+        let click = |x: u16, y: u16| {
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        // A cell inside `rect`'s border, picked by `a` and `b`.
+        let inside = |rect: ratatui_core::layout::Rect, a: u16, b: u16| {
+            let x = rect.x + 1 + a % rect.width.saturating_sub(2).max(1);
+            let y = rect.y + 1 + b % rect.height.saturating_sub(2).max(1);
+            (x, y)
+        };
+        for (k, a, b) in events {
+            let siblings = match at.panes {
+                Panes::Column { siblings, .. } => Some(siblings),
+                Panes::Folded { .. } => None,
+            };
+            match (k, siblings) {
+                (0..16, _) => {
+                    press(&mut app, &mut terminal, &key(KEYS[k]));
+                }
+                (16..20, Some(pane)) => {
+                    let (x, y) = inside(pane, a, b);
+                    press(&mut app, &mut terminal, &click(x, y));
+                }
+                (20..22, Some(pane)) => {
+                    // A double click: the same cell twice, at once.
+                    let (x, y) = inside(pane, a, b);
+                    press(&mut app, &mut terminal, &click(x, y));
+                    press(&mut app, &mut terminal, &click(x, y));
+                }
+                _ => {
+                    let (x, y) = inside(at.map_pane, a, b);
+                    press(&mut app, &mut terminal, &click(x, y));
+                }
+            }
+            let selected = app.selected();
+            let zoom = app.cursor().zoom();
+            let root = zoom.root();
+            let last = view.node(root).last_id;
+            prop_assert!(
+                root <= selected && selected <= last,
+                "{selected} outside the zoom's root {root}..={last}"
+            );
+            let roots: Vec<u32> = zoom.stack().iter().map(|&(r, _)| r).chain([root]).collect();
+            for pair in roots.windows(2) {
+                let outer = view.node(pair[0]);
+                prop_assert!(
+                    pair[0] < pair[1] && pair[1] <= outer.last_id,
+                    "zoom root {} not under {}", pair[1], pair[0]
+                );
+            }
+        }
+    }
+}
+
+proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
     /// In pixels, on random trees at random sizes, every arrow lands on

@@ -1,5 +1,8 @@
 //! The siblings pane: the selection's parent's children, largest first or
-//! in the sort `s` chose ([`crate::views::Viewing::children`]), the order
+//! in the sort `s` chose ([`crate::views::Viewing::children`]); on the
+//! map's root, the scan's or the zoom's, which the cursor does not leave,
+//! the root's own children, as the root's pane of `view` of that folder
+//! lists them. The order
 //! `g`, `G` and the pages walk them: the first nine with 6-cell bars, then
 //! `… n more`; titled with the parent's name, size and file count, and the
 //! sort where it is not by size. A selection past the first nine, reached
@@ -25,19 +28,19 @@ const SIBLINGS: usize = 9;
 const SIBLING_BAR: u16 = 6;
 
 /// The siblings pane in `pane`, border included: the selection's parent's
-/// children in the sort of `viewing`, the selection marked; the accent
-/// border when it is `focused`.
+/// children in the sort of `viewing`, the selection marked, or with the
+/// selection on the map's `root` the root's children; the accent border
+/// when it is `focused`.
 pub fn siblings(
     canvas: &mut Canvas<'_>,
     pane: Rect,
     ctx: &Context<'_>,
-    id: u32,
+    (id, root): (u32, u32),
     viewing: &Viewing<'_>,
     focused: bool,
 ) {
     let roles = canvas.pack.roles;
-    let node = ctx.view.node(id);
-    let parent = ctx.parent(&node);
+    let parent = listed_in(ctx, id, root);
     let mut title = format!(
         "in {} · {} · {} files",
         ctx.name(parent.id, false),
@@ -127,15 +130,15 @@ pub fn siblings(
 }
 
 /// The sibling drawn in the row at `y` of the pane, with the selection
-/// `id`: `None` on the frame or a `… n more` row.
+/// `id` on the map of `root`: `None` on the frame or a `… n more` row.
 pub fn siblings_row(
     pane: Rect,
     ctx: &Context<'_>,
-    id: u32,
+    (id, root): (u32, u32),
     viewing: &Viewing<'_>,
     y: u16,
 ) -> Option<u32> {
-    let parent = ctx.parent(&ctx.view.node(id));
+    let parent = listed_in(ctx, id, root);
     let area = inner(pane);
     let row = y.checked_sub(area.y).filter(|&dy| dy < area.height)?;
     let listed = viewing.children(ctx, parent.id);
@@ -145,6 +148,14 @@ pub fn siblings_row(
     let (start, shown) = window(kids.len(), at, SIBLINGS, usize::from(area.height));
     let row = usize::from(row).checked_sub(usize::from(start > 0))?;
     (row < shown).then(|| kids[start + row])
+}
+
+/// The folder whose children the pane lists with the selection `id` on the
+/// map of `root`: the selection's parent; the root itself where the
+/// selection is the root, since its parent lies outside the map.
+fn listed_in(ctx: &Context<'_>, id: u32, root: u32) -> duscope_core::query::Node {
+    let node = ctx.view.node(id);
+    if id == root { node } else { ctx.parent(&node) }
 }
 
 /// How many of `count` rows a list shows in `room` rows when it shows at

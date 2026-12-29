@@ -527,3 +527,132 @@ fn p5_tui_02_below_80_by_24_marks_and_the_mark_pane_take_no_key() {
     let text = terminal.screen().full_text();
     assert!(!text.contains("moved"), "{text}");
 }
+
+// P5-TUI-02: a click on the siblings pane keeps the cursor under the
+// zoom's root.
+
+/// `duscope view` in a 120×40 pseudo-terminal of a tree whose largest
+/// folder, `big`, holds `x.bin`, `y.bin` and `sub/`, beside `other.bin` and
+/// `small/`; up, the cursor on `x.bin`, the largest file.
+fn zoom_viewer(env: &TestEnv) -> Terminal {
+    let root = env.work_dir().canonicalize().unwrap().join("zoomed");
+    for (name, kib) in [
+        ("big/x.bin", 400),
+        ("big/y.bin", 200),
+        ("big/sub/z.bin", 100),
+        ("other.bin", 300),
+        ("small/w.bin", 50),
+    ] {
+        let path = root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, vec![1u8; kib * 1024]).unwrap();
+    }
+    let script = format!(
+        "'{}' view '{}'; echo \"exit=$?\"; stty -a",
+        duscope_bin().display(),
+        root.display()
+    );
+    let mut terminal = Terminal::builder()
+        .size(120, 40)
+        .timeout(Duration::from_secs(60))
+        .env_clear()
+        .envs(env.vars())
+        .current_dir(env.work_dir())
+        .args(["-c", &script])
+        .spawn("/bin/sh")
+        .unwrap();
+    terminal.wait_until(|s| frame_at(s, 120, 40)).unwrap();
+    terminal
+}
+
+/// Puts the viewer of [`zoom_viewer`] in a zoom into `big`, the cursor on
+/// it, the zoom's root: `0` first undoes the zooms there are and puts the
+/// cursor back on `x.bin`, where the first began; `z` on `x.bin` zooms
+/// into its folder, and `⌫` takes the cursor up to the zoom's root.
+fn at_the_zoom_root(terminal: &mut Terminal) {
+    let unzoomed = |s: &Screen| s.row_text(2).contains("/zoomed · ");
+    if !unzoomed(&terminal.screen()) {
+        terminal.send(Key::Char('0')).unwrap();
+        terminal
+            .wait_until(unzoomed)
+            .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().text()));
+    }
+    terminal.send(Key::Char('z')).unwrap();
+    terminal
+        .wait_until(|s| {
+            s.row_text(1).trim_end().ends_with("big › x.bin")
+                && s.row_text(2).contains("/zoomed/big · ")
+        })
+        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().text()));
+    terminal.send(Key::Backspace).unwrap();
+    terminal
+        .wait_until(|s| s.row_text(1).trim_end().ends_with("zoomed › big"))
+        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().text()));
+}
+
+#[test]
+fn p5_tui_02_a_siblings_click_at_the_zoom_root_keeps_the_cursor_under_it() {
+    let env = TestEnv::new();
+    let mut terminal = zoom_viewer(&env);
+    at_the_zoom_root(&mut terminal);
+    let screen = terminal.screen();
+    // The siblings pane's rows: from its top border, which names the folder
+    // it lists ("in big · …"), down to its bottom border.
+    let (top, left) = (0..40)
+        .find_map(|y| {
+            let row = screen.row_text(y);
+            row.rfind("╭─ in ")
+                .map(|at| (y, u16::try_from(row[..at].chars().count()).unwrap()))
+        })
+        .unwrap_or_else(|| panic!("no siblings pane:\n{}", screen.text()));
+    let rows: Vec<(u16, String)> = (top + 1..40)
+        .map(|y| (y, screen.row_text(y)))
+        .take_while(|(_, row)| {
+            !row.chars()
+                .skip(usize::from(left))
+                .take(3)
+                .any(|c| c == '╰')
+        })
+        .filter(|(_, row)| {
+            row.chars()
+                .skip(usize::from(left) + 1)
+                .any(char::is_alphanumeric)
+        })
+        .collect();
+    assert!(!rows.is_empty(), "{}", screen.text());
+    for (y, text) in rows {
+        // A single click, then a double click, on the same row.
+        for clicks in [1, 2] {
+            at_the_zoom_root(&mut terminal);
+            for _ in 0..clicks {
+                terminal.click(left + 4, y).unwrap();
+            }
+            // The clicks are answered before the keys that follow them: `2`
+            // and `1` switch the view and back, a frame drawn for each.
+            terminal.send(Key::Char('2')).unwrap();
+            terminal
+                .wait_until(|s| s.text().contains("list · "))
+                .unwrap();
+            terminal.send(Key::Char('1')).unwrap();
+            terminal
+                .wait_until(|s| s.text().contains("treemap · ") && frame_at(s, 120, 40))
+                .unwrap();
+            // The breadcrumbs end in the cursor, the map's frame names the
+            // zoom's root: both under `big`.
+            let screen = terminal.screen();
+            assert!(
+                screen.row_text(1).contains("zoomed › big"),
+                "{clicks} click(s) on {text:?}: the cursor left the zoom's root:\n{}",
+                screen.text()
+            );
+            assert!(
+                screen.row_text(2).contains("/zoomed/big"),
+                "{clicks} click(s) on {text:?}:\n{}",
+                screen.text()
+            );
+        }
+    }
+    terminal.send(Key::Char('q')).unwrap();
+    assert_eq!(exited(&mut terminal), 0);
+    assert_restored(&terminal);
+}

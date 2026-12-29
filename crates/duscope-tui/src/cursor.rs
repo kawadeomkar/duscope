@@ -330,14 +330,23 @@ impl Cursor {
         self.path = Path::to(view, id);
     }
 
-    /// Puts the cursor on `id`, anywhere under the scan's root; false when
-    /// it was there.
+    /// Puts the cursor on `id`, under the map's root; false when it was
+    /// there, and when `id` lies outside the map: the cursor never leaves
+    /// the zoom's root ([`Cursor::inside`]).
     pub fn go_to(&mut self, view: &dyn duscope_core::query::TreeView, id: u32) -> bool {
-        if self.path.cursor() == id {
+        if self.path.cursor() == id || !self.inside(view, id) {
             return false;
         }
         self.path.jump(view, id);
         true
+    }
+
+    /// Whether `id` lies under the map's root (the zoom's), the root
+    /// included: where the cursor is kept. A click, a list's row and `z`
+    /// read it; the keys that walk the path keep to it by themselves.
+    fn inside(&self, view: &dyn duscope_core::query::TreeView, id: u32) -> bool {
+        let root = self.zoom.root();
+        (root..=view.node(root).last_id).contains(&id)
     }
 
     /// The zoom stack and the selection, as paths relative to the view's
@@ -409,7 +418,8 @@ impl Cursor {
                     (false, Some(parent)) => parent,
                     (false, None) => return false,
                 };
-                if target == self.zoom.root() {
+                // The new root lies under the one it replaces.
+                if target == self.zoom.root() || !self.inside(view, target) {
                     return false;
                 }
                 self.zoom.push(target, cursor);
