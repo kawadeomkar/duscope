@@ -431,20 +431,22 @@ fn p2_qry_02_what_the_review_found() {
         ],
     );
     assert_eq!(stub["preview"][0].as_object().unwrap().len(), 1);
-    // A cursor whose count of rows seen was tampered with pages without
-    // a panic, and ends the list.
+    // A cursor whose count of rows seen was tampered with is refused,
+    // without a panic.
     let page = json(&env, &["top", &home, "--files", "--limit", "2"]);
     let cursor = page["next_cursor"].as_str().unwrap();
     let text = decode(cursor);
     let mut wire: Value = serde_json::from_slice(&text).unwrap();
     wire["seen"] = u64::MAX.into();
     let forged = encode(&serde_json::to_vec(&wire).unwrap());
-    let next = json(
+    let next = run(
         &env,
-        &["top", &home, "--files", "--limit", "2", "--cursor", &forged],
+        &[
+            "top", &home, "--files", "--limit", "2", "--cursor", &forged, "--json",
+        ],
     );
-    assert_eq!(next["truncated"], false);
-    assert!(next["next_cursor"].is_null());
+    assert_eq!(next.status.code(), Some(2));
+    assert_eq!(error_code(&next), "invalid_cursor");
 }
 
 const URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
