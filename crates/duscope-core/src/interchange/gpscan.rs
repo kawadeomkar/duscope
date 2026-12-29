@@ -2,14 +2,17 @@
 //! `GrandPerspectiveScanDump` → `ScanInfo` → nested `Folder` and `File`.
 //!
 //! - **The measure** is `physical` (bytes on disk) or `logical` (apparent
-//!   bytes), as GrandPerspective names them. A file whose bytes count at
-//!   another entry is left out, so the files add up to duscope's folder
-//!   totals: under both, a later link of a hard-linked file, which
-//!   GrandPerspective's own scan counts once too; under `physical`, also a
-//!   clone whose shared blocks are charged to another member.
+//!   bytes), as GrandPerspective names them. A folder has no size of its
+//!   own in the format, so the files add up to duscope's folder totals less
+//!   the bytes each folder takes itself. A file whose bytes count at
+//!   another entry is left out: under both, a later link of a hard-linked
+//!   file, which GrandPerspective's own scan counts once too; under
+//!   `physical`, also a clone whose shared blocks are charged to another
+//!   member.
 //! - **Zero-size entries are left out**, a file of no bytes and a folder
-//!   with none under it, as GrandPerspective drops them; a folder's files
-//!   come before its folders, the order the index already has.
+//!   with none under it, as GrandPerspective drops them; a folder whose
+//!   only bytes are its own is written, with nothing in it. A folder's
+//!   files come before its folders, the order the index already has.
 //! - **Times** are RFC 3339 with a `Z`, whole seconds: `created` is the
 //!   creation time, or the modification time where the scan has none;
 //!   `accessed` is left out where the scan did not collect it. The export
