@@ -362,6 +362,37 @@ struct Block {
     entries: Vec<(Node, Vec<u8>)>,
 }
 
+/// The statements a walk over a saved scan keeps from one read to the next
+/// ([`Index::load`]): a block's rows of `dirs` and of `files`
+/// ([`Index::read_block`]), and an entry's row read alone
+/// ([`Index::read_one`]), each prepared at its first use. Each read runs
+/// its statement afresh, reset and bound again, so that the step budget
+/// ([`Budget`]) holds each run alone, as it holds a statement prepared for
+/// one read; the walk prepares each statement once, where a read without
+/// them prepares its own.
+#[derive(Debug, Default)]
+pub(crate) struct Held<'a> {
+    dirs: Option<Statement<'a>>,
+    files: Option<Statement<'a>>,
+    dir: Option<Statement<'a>>,
+    file: Option<Statement<'a>>,
+}
+
+/// The statement of `sql` for one read on `db`: the one `held` keeps,
+/// prepared there at its first use; or, for a read that keeps none, one
+/// prepared into `fresh` for this read alone.
+fn kept<'s, 'a>(
+    db: &'a Connection,
+    held: Option<&'s mut Option<Statement<'a>>>,
+    fresh: &'s mut Option<Statement<'a>>,
+    sql: impl FnOnce() -> String,
+) -> rusqlite::Result<&'s mut Statement<'a>> {
+    Ok(match held.unwrap_or(fresh) {
+        Some(stmt) => stmt,
+        empty => empty.insert(db.prepare(&sql())?),
+    })
+}
+
 /// What a scan could not read: a directory's id, the entry's name (none
 /// for the directory itself), and the error number.
 pub type ScanErrorRow = (u32, Option<Vec<u8>>, i32);
@@ -1448,6 +1479,26 @@ impl Index {
     /// holds would otherwise cost a query each, and a crafted `n_entries`
     /// leaves billions of them.
     fn entry<T>(&self, id: u32, f: impl FnOnce(&(Node, Vec<u8>)) -> T) -> Option<T> {
+        self.entry_through(id, None, f)
+    }
+
+    /// Reads entry `id` into the caches as [`Index::entry`] would, through
+    /// the statements `held` keeps, so that a read of it that follows finds
+    /// it there: the reads a walk of the scan's entries makes, each block
+    /// and entry read alone with the statement it prepared for the one
+    /// before, where [`TreeView::node`] prepares one for each read.
+    pub(crate) fn load<'a>(&'a self, id: u32, held: &mut Held<'a>) {
+        let _ = self.entry_through(id, Some(held), |_| ());
+    }
+
+    /// [`Index::entry`], its block or entry read through the statements
+    /// `held` keeps, where it keeps them.
+    fn entry_through<'a, T>(
+        &'a self,
+        id: u32,
+        mut held: Option<&mut Held<'a>>,
+        f: impl FnOnce(&(Node, Vec<u8>)) -> T,
+    ) -> Option<T> {
         if self.failed() {
             return None;
         }
@@ -1481,7 +1532,7 @@ impl Index {
         };
         if alone {
             drop(blocks);
-            match self.read_one(id) {
+            match self.read_one(id, held.as_deref_mut()) {
                 Ok(entry) => {
                     let found = f(&entry);
                     let mut singles = self.singles.borrow_mut();
@@ -1501,7 +1552,7 @@ impl Index {
                 }
             }
         }
-        let block = match self.read_block(start) {
+        let block = match self.read_block(start, held) {
             Ok(block) => block,
             Err(e) => {
                 drop(blocks);
@@ -1521,39 +1572,58 @@ impl Index {
     }
 
     /// Entry `id` alone, from whichever table holds it, its name within
-    /// [`NAME_BYTES`].
-    fn read_one(&self, id: u32) -> rusqlite::Result<(Node, Vec<u8>)> {
-        let dir = self
-            .db
-            .prepare(&format!("SELECT {DIR_COLUMNS} FROM dirs WHERE id = ?1"))?
-            .query_row([id], |row| {
-                Ok((
-                    dir_from_row(id, row, self.len)?,
-                    name_of("dirs", id, row.get(14)?)?,
-                ))
-            })
-            .optional()?;
+    /// [`NAME_BYTES`]; through `held`'s statements, where it keeps them.
+    fn read_one<'a>(
+        &'a self,
+        id: u32,
+        mut held: Option<&mut Held<'a>>,
+    ) -> rusqlite::Result<(Node, Vec<u8>)> {
+        let mut fresh = None;
+        let dir = kept(
+            &self.db,
+            held.as_deref_mut().map(|held| &mut held.dir),
+            &mut fresh,
+            || format!("SELECT {DIR_COLUMNS} FROM dirs WHERE id = ?1"),
+        )?
+        .query_row([id], |row| {
+            Ok((
+                dir_from_row(id, row, self.len)?,
+                name_of("dirs", id, row.get(14)?)?,
+            ))
+        })
+        .optional()?;
         if let Some(entry) = dir {
             return Ok(entry);
         }
-        self.db
-            .prepare(&format!(
-                "SELECT {FILE_COLUMNS} FROM files AS f LEFT JOIN dirs AS d ON d.id = f.parent_id \
-                 WHERE f.id = ?1"
-            ))?
-            .query_row([id], |row| {
-                Ok((file_from_row(id, row)?, name_of("files", id, row.get(14)?)?))
-            })
-            .map_err(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => missing(id, self.len),
-                e => e,
-            })
+        let mut fresh = None;
+        kept(
+            &self.db,
+            held.map(|held| &mut held.file),
+            &mut fresh,
+            || {
+                format!(
+                    "SELECT {FILE_COLUMNS} FROM files AS f LEFT JOIN dirs AS d \
+                     ON d.id = f.parent_id WHERE f.id = ?1"
+                )
+            },
+        )?
+        .query_row([id], |row| {
+            Ok((file_from_row(id, row)?, name_of("files", id, row.get(14)?)?))
+        })
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => missing(id, self.len),
+            e => e,
+        })
     }
 
     /// The block of ids from `start`, every id in it found in one table or
     /// the other, each name within [`NAME_BYTES`] and together within
-    /// [`BLOCK_BYTES`].
-    fn read_block(&self, start: u32) -> rusqlite::Result<Block> {
+    /// [`BLOCK_BYTES`]; through `held`'s statements, where it keeps them.
+    fn read_block<'a>(
+        &'a self,
+        start: u32,
+        mut held: Option<&mut Held<'a>>,
+    ) -> rusqlite::Result<Block> {
         let end = start.saturating_add(BLOCK).min(self.len);
         let mut slots: Vec<Option<(Node, Vec<u8>)>> = (start..end).map(|_| None).collect();
         let mut bytes = 0usize;
@@ -1573,19 +1643,32 @@ impl Index {
             }
             Ok(())
         };
-        let mut dirs = self.db.prepare(&format!(
-            "SELECT {DIR_COLUMNS} FROM dirs WHERE id >= ?1 AND id < ?2"
-        ))?;
+        let mut fresh = None;
+        let dirs = kept(
+            &self.db,
+            held.as_deref_mut().map(|held| &mut held.dirs),
+            &mut fresh,
+            || format!("SELECT {DIR_COLUMNS} FROM dirs WHERE id >= ?1 AND id < ?2"),
+        )?;
         let mut rows = dirs.query([start, end])?;
         while let Some(row) = rows.next()? {
             let id: u32 = row.get(0)?;
             let node = dir_from_row(id, row, self.len)?;
             put(id, (node, name_of("dirs", id, row.get(14)?)?))?;
         }
-        let mut files = self.db.prepare(&format!(
-            "SELECT {FILE_COLUMNS} FROM files AS f LEFT JOIN dirs AS d ON d.id = f.parent_id \
-             WHERE f.id >= ?1 AND f.id < ?2"
-        ))?;
+        drop(rows);
+        let mut fresh = None;
+        let files = kept(
+            &self.db,
+            held.map(|held| &mut held.files),
+            &mut fresh,
+            || {
+                format!(
+                    "SELECT {FILE_COLUMNS} FROM files AS f LEFT JOIN dirs AS d \
+                     ON d.id = f.parent_id WHERE f.id >= ?1 AND f.id < ?2"
+                )
+            },
+        )?;
         let mut rows = files.query([start, end])?;
         while let Some(row) = rows.next()? {
             let id: u32 = row.get(0)?;

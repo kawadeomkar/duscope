@@ -24,6 +24,8 @@ use duscope_walk::Kind;
 use super::ties::{Decided, Place, Places, Spell, Speller};
 use super::{Best, Node, Page, SizeKind, TreeView, joined, kind_name, remain};
 use crate::envelope::{DiffEntry, DiffTotals, name_fields, path_fields};
+use crate::index::Index;
+use crate::index::reader::Held;
 
 /// `diff`'s default `--min-delta`: 1 MiB.
 pub const DEFAULT_MIN_DELTA: u64 = 1 << 20;
@@ -428,15 +430,42 @@ impl Listed {
 /// Entries by what the walk read of them, and name.
 type Named = Vec<(Listed, Vec<u8>)>;
 
+/// How the walk reads one scan's entries: where the view is a saved scan,
+/// each entry is read into the index's caches through the statements the
+/// walk keeps from one block to the next ([`Held`]) before the view's own
+/// read of it, which then finds it there.
+struct Reads<'a> {
+    index: Option<(&'a Index, u32)>,
+    held: Held<'a>,
+}
+
+impl<'a> Reads<'a> {
+    fn of(view: &'a (impl TreeView + ?Sized)) -> Reads<'a> {
+        Reads {
+            index: view.as_index(),
+            held: Held::default(),
+        }
+    }
+
+    /// Reads entry `id` of the view, where it is a saved scan's.
+    fn load(&mut self, id: u32) {
+        if let Some((index, base)) = self.index {
+            index.load(base.saturating_add(id), &mut self.held);
+        }
+    }
+}
+
 /// Entry `id` of `view`, which directory `dir`'s ids place among its files
 /// (or its subdirectories, when `is_dir`), when it is one: its node read
 /// once, and held to the layout as [`super::own_child`] holds it, which
 /// records one that is not, and ends the list at a read that failed.
 fn child(
     view: &(impl TreeView + ?Sized),
+    reads: &mut Reads<'_>,
     (dir, id, is_dir): (u32, u32, bool),
     size: SizeKind,
 ) -> Option<Listed> {
+    reads.load(id);
     let node = view.node(id);
     if super::failed(view) {
         return None;
@@ -450,10 +479,15 @@ fn child(
 /// [`super::children`] holds them, so that the walk reads each entry once:
 /// a child that is not `dir`'s, or a last subtree that ends past `dir`'s,
 /// is the index's failed read, and the lists end there.
-fn children(view: &(impl TreeView + ?Sized), dir: &Listed, size: SizeKind) -> (Named, Named) {
+fn children(
+    view: &(impl TreeView + ?Sized),
+    reads: &mut Reads<'_>,
+    dir: &Listed,
+    size: SizeKind,
+) -> (Named, Named) {
     let mut files = Vec::new();
     for id in super::ids(view, dir.id + 1, dir.files_end) {
-        let Some(file) = child(view, (dir.id, id, false), size) else {
+        let Some(file) = child(view, reads, (dir.id, id, false), size) else {
             return (files, Vec::new());
         };
         files.push((file, view.name(id).into_owned()));
@@ -463,7 +497,7 @@ fn children(view: &(impl TreeView + ?Sized), dir: &Listed, size: SizeKind) -> (N
     let mut dirs = Vec::new();
     let mut next = dir.files_end.checked_add(1);
     while let Some(id) = next.filter(|&id| id <= dir.last_id) {
-        let Some(sub) = child(view, (dir.id, id, true), size) else {
+        let Some(sub) = child(view, reads, (dir.id, id, true), size) else {
             return (files, dirs);
         };
         dirs.push((sub, view.name(id).into_owned()));
@@ -642,6 +676,7 @@ fn walk(
     found: &mut Found,
 ) {
     let mut stack: Vec<Open> = Vec::new();
+    let (mut old_reads, mut new_reads) = (Reads::of(old), Reads::of(new));
     let roots = (
         Listed::new(0, &old.node(0), q.size),
         Listed::new(0, &new.node(0), q.size),
@@ -654,8 +689,8 @@ fn walk(
         report,
     }) = stack.pop()
     {
-        let (old_files, old_dirs) = children(old, &was, q.size);
-        let (new_files, new_dirs) = children(new, &is, q.size);
+        let (old_files, old_dirs) = children(old, &mut old_reads, &was, q.size);
+        let (new_files, new_dirs) = children(new, &mut new_reads, &is, q.size);
         found.odd |= [&old_files, &old_dirs, &new_files, &new_dirs]
             .into_iter()
             .flatten()
