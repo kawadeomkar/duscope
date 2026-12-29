@@ -5438,3 +5438,93 @@ fn p5_core_33_b_a_damaged_depth_before_the_block_is_refused_as_an_entry_alone_is
         .to_string();
     assert_eq!(block, alone);
 }
+
+/// P5-CORE-33: a file whose `parent_id` is not below its own id (itself,
+/// a file after it, a directory after it in its block or in a later one,
+/// an id past every entry), in a block whose files are read apart from
+/// `dirs`, is refused as a read of it alone refuses it, with the same
+/// message: the parent a read apart takes from the row is held to the
+/// layout as the joined read's is.
+#[test]
+fn p5_core_33_b_a_parent_not_below_its_file_is_refused_in_a_block_read_apart() {
+    let env = TestEnv::new();
+    let dir = env.tmp_dir();
+    let mut tree = MemProvider::new("/t");
+    for f in 0..300u64 {
+        tree.file(format!("a/b/f{f:03}"), f);
+    }
+    tree.file("c/g", 1);
+    // The root is 0, a 1, a/b 2, a/b's files 3 to 302, c 303 and c/g 304:
+    // block 0 holds a/b and the files whose depth comes from it in the
+    // block, block 256 the files whose parent lies before it, and c.
+    let cases: [(u32, i64); 7] = [
+        (10, 10),
+        (10, 11),
+        (10, 303),
+        (300, 300),
+        (300, 302),
+        (300, 303),
+        (300, i64::from(u32::MAX)),
+    ];
+    for (n, (id, parent)) in cases.into_iter().enumerate() {
+        let file = small_index(&dir, &tree, &format!("{:012}", n + 1), 0);
+        let db = Connection::open(&file).unwrap();
+        db.execute(
+            "UPDATE files SET parent_id = ?1 WHERE id = ?2",
+            (parent, id),
+        )
+        .unwrap();
+        drop(db);
+        let index = Index::open(&file).unwrap();
+        assert_eq!(index.len(), 305);
+        let start = id / 256 * 256;
+        let alone = index.read_one(id, None).unwrap_err().to_string();
+        assert!(
+            alone.contains(&format!(
+                "files row {id}: its parent_id {parent} is not below"
+            )),
+            "{alone}"
+        );
+        let block = index.read_block(start, None).unwrap_err().to_string();
+        assert_eq!(block, alone, "parent {parent} of {id}");
+        let mut held = super::Held::default();
+        let block = index
+            .read_block(start, Some(&mut held))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(block, alone, "parent {parent} of {id}, held");
+    }
+}
+
+/// P5-CORE-33: a `files` row's kind, read without a copy of its text,
+/// reads as its text names it, and a value that is not text, or not
+/// UTF-8, fails with the error a `String`'s read of it gives.
+#[test]
+fn p5_core_33_c_a_kind_reads_as_its_text_and_fails_as_a_strings_read() {
+    use super::KindText;
+    let db = Connection::open_in_memory().unwrap();
+    let read = |sql: &str| {
+        db.query_row(&format!("SELECT {sql} AS kind"), [], |row| {
+            Ok((row.get::<_, KindText>(0), row.get::<_, String>(0)))
+        })
+        .unwrap()
+    };
+    for (sql, kind) in [
+        ("'file'", KindText::File),
+        ("'symlink'", KindText::Symlink),
+        ("'dir'", KindText::Dir),
+        ("'fifo'", KindText::Other),
+        ("''", KindText::Other),
+        ("'File'", KindText::Other),
+    ] {
+        assert_eq!(read(sql).0.unwrap(), kind, "{sql}");
+    }
+    for sql in ["7", "1.5", "NULL", "x'66696c65'", "CAST(x'ff' AS TEXT)"] {
+        let (kind, text) = read(sql);
+        assert_eq!(
+            kind.unwrap_err().to_string(),
+            text.unwrap_err().to_string(),
+            "{sql}"
+        );
+    }
+}

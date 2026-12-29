@@ -84,7 +84,7 @@ use duscope_walk::{Attrs, Flags, Kind};
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
 use rusqlite::trace::{StmtRef, TraceEvent, TraceEventCodes};
-use rusqlite::types::{Value, ValueRef};
+use rusqlite::types::{FromSql, FromSqlResult, Value, ValueRef};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, PrepFlags, Row, Statement};
 use unicode_normalization::UnicodeNormalization;
 
@@ -1516,10 +1516,15 @@ impl Index {
         let start = id - id % BLOCK;
         let mut blocks = self.blocks.borrow_mut();
         if let Some(at) = blocks.iter().position(|b| b.start == start) {
-            let block = blocks.remove(at);
-            let found = block.entries.get((id - start) as usize).map(f);
-            blocks.insert(0, block);
-            return found;
+            // Moved first, as the block used last; a walk's reads find it
+            // there, and leave the others where they are.
+            if let Some(used) = blocks.get_mut(..=at) {
+                used.rotate_right(1);
+            }
+            return blocks
+                .first()
+                .and_then(|block| block.entries.get((id - start) as usize))
+                .map(f);
         }
         if let Some(entry) = self.singles.borrow().get(&id) {
             return Some(f(entry));
@@ -1616,7 +1621,7 @@ impl Index {
         )?
         .query_row([id], |row| {
             Ok((
-                file_from_row(id, row, |row| row.get(13))?,
+                file_from_row(id, row, |row| Ok((row.get(13)?, None)))?,
                 name_of("files", id, row.get(14)?)?,
             ))
         })
@@ -1727,23 +1732,25 @@ impl Index {
         while let Some(row) = rows.next()? {
             let id: u32 = row.get(0)?;
             let node = if joined {
-                file_from_row(id, row, |row| row.get(13))?
+                file_from_row(id, row, |row| Ok((row.get(13)?, None)))?
             } else {
                 file_from_row(id, row, |row| {
-                    let depth = row.get::<_, u32>(1).and_then(|parent| {
+                    let read = row.get::<_, u32>(1).and_then(|parent| {
                         let inside = parent.checked_sub(start).map(|i| depths.get(i as usize));
                         match (inside.flatten(), looked) {
-                            (Some(&depth), _) => Ok(depth),
-                            (None, Some((before, depth))) if before == parent => Ok(depth),
+                            (Some(&depth), _) => Ok((depth, Some(parent))),
+                            (None, Some((before, depth))) if before == parent => {
+                                Ok((depth, Some(parent)))
+                            }
                             (None, _) => {
                                 let depth = self.depth_of(parent, held_depth.as_deref_mut())?;
                                 looked = Some((parent, depth));
-                                Ok(depth)
+                                Ok((depth, Some(parent)))
                             }
                         }
                     });
-                    *apart &= depth.is_ok();
-                    depth
+                    *apart &= read.is_ok();
+                    read
                 })?
             };
             put(id, (node, name_of("files", id, row.get(14)?)?))?;
@@ -2451,30 +2458,60 @@ fn dir_from_row(id: u32, row: &Row<'_>, len: u32) -> rusqlite::Result<Node> {
     })
 }
 
+/// The kind a `files` row's text names, as [`file_from_row`] reads it:
+/// matched where the row holds it, with no copy of the text. A value that
+/// is not text, or not UTF-8, fails as a `String`'s read of it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KindText {
+    File,
+    Symlink,
+    Dir,
+    /// Any other text, read as [`Kind::Unknown`].
+    Other,
+}
+
+impl FromSql for KindText {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<KindText> {
+        Ok(match value.as_str()? {
+            "file" => KindText::File,
+            "symlink" => KindText::Symlink,
+            "dir" => KindText::Dir,
+            _ => KindText::Other,
+        })
+    }
+}
+
 /// A non-directory's node from its `files` row and its parent's depth, as
-/// [`Index::read_block`] selects them (`id` first), the depth as
-/// `parent_depth` reads it from the row: its joined column, or apart; a
-/// row whose parent is not before it fails, as a directory's does
-/// ([`dir_ids`]), and so does a row of kind `dir`: `files` holds no
+/// [`Index::read_block`] selects them (`id` first), each column read once;
+/// the depth as `parent_depth` reads it from the row: its joined column, or
+/// apart, with the `parent_id` that read took from the row (none where it
+/// took none). A row whose parent is not before it fails, as a directory's
+/// does ([`dir_ids`]), and so does a row of kind `dir`: `files` holds no
 /// directory, and a node read as one would be listed, sized and walked as
 /// a directory with no row of `dirs`.
 fn file_from_row(
     id: u32,
     row: &Row<'_>,
-    parent_depth: impl FnOnce(&Row<'_>) -> rusqlite::Result<Option<u32>>,
+    parent_depth: impl FnOnce(&Row<'_>) -> rusqlite::Result<(Option<u32>, Option<u32>)>,
 ) -> rusqlite::Result<Node> {
     let flags: u32 = row.get(12)?;
-    let kind: String = row.get(11)?;
-    let parent_depth = parent_depth(row)?;
-    let parent: u32 = row.get(1)?;
+    let kind: KindText = row.get(11)?;
+    let (parent_depth, parent) = parent_depth(row)?;
+    let parent: u32 = match parent {
+        Some(parent) => parent,
+        None => row.get(1)?,
+    };
     file_ids(id, parent)?;
-    if kind == "dir" {
+    if kind == KindText::Dir {
         return Err(misplaced(
             "files",
             id,
             "its kind is dir, and files holds no directory",
         ));
     }
+    let allocated = unsigned(row.get(3)?);
+    let apparent = unsigned(row.get(2)?);
+    let mtime_ns = row.get(5)?;
     Ok(Node {
         id,
         parent,
@@ -2485,17 +2522,17 @@ fn file_from_row(
         } else {
             parent_depth.map_or(0, |d| d.saturating_add(1))
         },
-        kind: match kind.as_str() {
-            "file" => Kind::File,
-            "symlink" => Kind::Symlink,
-            _ => Kind::Unknown,
+        kind: match kind {
+            KindText::File => Kind::File,
+            KindText::Symlink => Kind::Symlink,
+            KindText::Dir | KindText::Other => Kind::Unknown,
         },
-        allocated: unsigned(row.get(3)?),
-        apparent: unsigned(row.get(2)?),
+        allocated,
+        apparent,
         file_count: 1,
         dir_count: 0,
-        mtime_ns: row.get(5)?,
-        max_mtime_ns: row.get(5)?,
+        mtime_ns,
+        max_mtime_ns: mtime_ns,
         ctime_ns: ctime_of(row.get(6)?),
         atime_ns: row.get(7)?,
         btime_ns: row.get(8)?,
