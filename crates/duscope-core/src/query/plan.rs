@@ -39,12 +39,12 @@
 //! `Index::first_in_path_order`, never by id), and the count before the
 //! limit.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use rusqlite::OptionalExtension;
 use rusqlite::types::Value;
 
-use super::{Filters, Node, SizeKind, SortKey, TimeField, TreeView, sort_ids_by};
+use super::{Filters, Node, SizeKind, TimeField, TreeView, rel_path};
 use crate::CoreError;
 use crate::index::Index;
 use crate::index::reader::name_of;
@@ -465,6 +465,10 @@ impl Index {
     /// the first `skip + limit` rows, ranked, and how many matched. When
     /// `skip` is that count or more, no row is read: the count alone
     /// answers, with no rows.
+    ///
+    /// # Errors
+    ///
+    /// A [`CoreError`] when the index cannot be read.
     pub fn largest_files_past(
         &self,
         dir: u32,
@@ -473,9 +477,8 @@ impl Index {
         cut: Option<Cut>,
         plan: Option<Plan>,
     ) -> Result<Ranked, CoreError> {
-        let limit = usize::try_from(skip)
-            .unwrap_or(usize::MAX)
-            .saturating_add(limit);
+        let from = usize::try_from(skip).unwrap_or(usize::MAX);
+        let limit = from.saturating_add(limit);
         let cut = cut.unwrap_or_default();
         let root = self.node(dir);
         let corrupt = |e: rusqlite::Error| self.corrupt(&e);
@@ -535,39 +538,61 @@ impl Index {
                 total_count,
             });
         }
-        // The rows larger than the last one kept are all here, and few: they
-        // are ranked by size, then path. The rows tied with the last one may
-        // be most of the tree (a tree of equal files), so the first of them
-        // in path order are found by walking the tree in that order. The
-        // rows' paths are read in id order, which is the index's: a deep
-        // page reads its rows' entries in blocks, not one read a row in the
-        // order of their sizes. Rows of one size come in id order already,
-        // so the ranking is the same.
-        let size_of = |n: &Node| n.size(cut.size);
+        // The rows larger than the last one kept are all here: they are
+        // ranked by size, then path. The rows tied with the last one may be
+        // most of the tree (a tree of equal files), so the first of them in
+        // path order are found by walking the tree in that order.
         let mut ids: Vec<u32> = match found.last() {
             Some(&(_, boundary)) if found.len() == limit => {
-                let mut above: Vec<u32> = found
-                    .iter()
-                    .filter(|&&(_, size)| size != boundary)
-                    .map(|&(id, _)| id)
-                    .collect();
-                above.sort_unstable();
-                sort_ids_by(self, &mut above, SortKey::Size, false, size_of);
+                let above = found.partition_point(|&(_, size)| size != boundary);
+                let mut above = self.ties_in_path_order(&found[..above], from);
                 let ties = self
                     .first_in_path_order(dir, boundary, &terms, limit - above.len())
                     .map_err(corrupt)?;
                 above.extend(ties);
                 above
             }
-            _ => {
-                let mut all: Vec<u32> = found.into_iter().map(|(id, _)| id).collect();
-                all.sort_unstable();
-                sort_ids_by(self, &mut all, SortKey::Size, false, size_of);
-                all
-            }
+            _ => self.ties_in_path_order(&found, from),
         };
         ids.truncate(limit);
         Ok(Ranked { ids, total_count })
+    }
+
+    /// The ids of `found`, rows as the size index ranks them (largest
+    /// first, then by id), with the rows of each size put in path order
+    /// (bytewise, as the arena ranks ties) where they reach the last row
+    /// before row `from`, the one a cursor names, or a row after it: the
+    /// rows before that one are skipped, the same rows in any order. Only
+    /// the paths of rows that share their size there are read, in id order,
+    /// the index's own: a deep page reads no entry of a row it skips but
+    /// those tied with the rows on either side of its start, nor of a row
+    /// whose size alone ranks it.
+    fn ties_in_path_order(&self, found: &[(u32, i64)], from: usize) -> Vec<u32> {
+        let mut runs = Vec::new();
+        let mut end = 0;
+        for run in found.chunk_by(|a, b| a.1 == b.1) {
+            end += run.len();
+            runs.push((run, run.len() > 1 && end >= from));
+        }
+        let mut tied: Vec<u32> = runs
+            .iter()
+            .filter(|&&(_, ranked)| ranked)
+            .flat_map(|&(run, _)| run.iter().map(|&(id, _)| id))
+            .collect();
+        tied.sort_unstable();
+        let paths: HashMap<u32, Vec<u8>> = tied
+            .into_iter()
+            .map(|id| (id, rel_path(self, id)))
+            .collect();
+        let mut ids = Vec::with_capacity(found.len());
+        for (run, ranked) in runs {
+            let at = ids.len();
+            ids.extend(run.iter().map(|&(id, _)| id));
+            if ranked {
+                ids[at..].sort_by(|a, b| paths.get(a).cmp(&paths.get(b)));
+            }
+        }
+        ids
     }
 
     /// `plan` as this file can take it: the walk reads the size index, so

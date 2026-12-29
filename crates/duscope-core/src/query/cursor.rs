@@ -108,7 +108,11 @@ impl Cursor {
     }
 
     /// The cursor `text` encodes, and the instant of its first page where
-    /// it carries one; [`CoreError::InvalidCursor`] when it is not one: not
+    /// it carries one.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::InvalidCursor`] when `text` is not a cursor: not
     /// base64url of a cursor's JSON, or not the very text [`Cursor::encode`]
     /// or [`Cursor::encode_at`] writes of what it decodes to (padded, with
     /// bits set past its last byte, spaced, its fields in another order or

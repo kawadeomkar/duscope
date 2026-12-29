@@ -2481,3 +2481,73 @@ fn p5_core_23_a_cursor_past_the_list_is_answered_by_the_count() {
     );
     assert!(index.failure().is_none());
 }
+
+/// A deep page of rows that share their sizes reads the paths of the rows
+/// tied with its own, not those of every row it skips: the rows before it
+/// are skipped whatever their order.
+#[test]
+fn p5_core_23_a_deep_page_reads_the_paths_of_its_own_ties() {
+    let env = TestEnv::new();
+    // 3,000 files, ten of each size, half of them in `d` and half in its
+    // subdirectory `d/a`: in path order `d/a/b…` before `d/z…`, which the
+    // index's layout, a directory's files before its subdirectories, does
+    // not keep.
+    let mut events = vec![
+        chain_entry(b"t", 0, Some(0), 0),
+        chain_entry(b"d", 0, Some(1), 0),
+        chain_entry(b"a", 1, Some(2), 0),
+    ];
+    for i in 0..3_000_u32 {
+        let (name, parent) = if i % 2 == 0 {
+            (format!("z{i:06}"), 1)
+        } else {
+            (format!("b{i:06}"), 2)
+        };
+        events.push(chain_entry(
+            name.as_bytes(),
+            parent,
+            None,
+            (u64::from(i / 10) + 1) << 12,
+        ));
+    }
+    let index = crate::index::Index::open(&written(&env.tmp_dir().join("ties"), events)).unwrap();
+    let ask = |limit: usize, after: Option<super::After>| TopQuery {
+        files: true,
+        limit: Some(limit),
+        after,
+        ..TopQuery::default()
+    };
+    let whole = super::top_rows(&index, &ask(3_000, None));
+    assert!(
+        whole.ids[..10].windows(2).any(|pair| pair[0] > pair[1]),
+        "path order is the ids' order: {:?}",
+        &whole.ids[..10]
+    );
+    PATH_NAMES.set(0);
+    let first = super::top_rows(&index, &ask(100, None));
+    let first_names = PATH_NAMES.get();
+    assert_eq!(first.ids, whole.ids[..100]);
+    // Its first row the sixth of the ten of its size, or the first: the
+    // row a cursor names, the last before the page, is in path order.
+    for seen in [1_005, 1_995, 2_000] {
+        let node = index.node(whole.ids[seen - 1]);
+        let at = super::After::of(&node, SortKey::Size, SizeKind::Allocated, seen as u64);
+        PATH_NAMES.set(0);
+        let rows = super::top_rows(&index, &ask(100, Some(at)));
+        let names = PATH_NAMES.get();
+        assert_eq!(rows.ids, whole.ids[seen..seen + 100], "seen {seen}");
+        // From the index's ranking, not the walk.
+        let cut = ask(100, None).cut().unwrap();
+        let ranked = super::ranked_page(&index, cut, 100, Some(&at));
+        assert_eq!(
+            ranked.map(|ranked| ranked.ids),
+            Some(whole.ids[seen..seen + 100].to_vec()),
+            "seen {seen}"
+        );
+        assert!(
+            names <= first_names + first_names / 2,
+            "seen {seen}: {names} names read, the first page {first_names}"
+        );
+    }
+    assert!(index.failure().is_none());
+}
