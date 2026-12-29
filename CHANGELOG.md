@@ -10,6 +10,15 @@ change adds a fragment, `changelog.d/<ID>.md`, in the format given in
 `scripts/changelog.py` assembles the fragments into the version's dated section
 and deletes them.
 
+## [0.4.2] - 2026-12-29
+
+No nightly benchmark result of the last 72 hours stands behind this release: no benchmark runner was reporting.
+
+### Security
+
+- `query --sql` and `duscope_query` now interrupt a statement at its `--timeout`. Over a saved scan whose pages lead back to one another, a statement that SQLite works through in one step ran on for ever after its `sql_timeout` answer, holding a core and the memory it took, and `duscope mcp` answered every later call `deadline_exceeded` until it was restarted. Such a statement now ends by its answer, within a tenth of a second of the deadline as measured (at most 14.8 ms past it, with a busy loop on every core of a Linux x86_64 host); only a function's call under way still runs to its end first, which can take several minutes. (GHSA-qg58-fgjg-8cjv)
+- `caches` reads a saved scan's rows a page at a time, and a crafted saved scan whose pages lead back to earlier ones made a page start before the one it followed, so that `caches` read the same rows again for ever at one core; over MCP, `duscope_caches` was answered at its deadline while its verb ran on, and no later call of the session was answered. Each page's rows are now held to the ids it asked for, in id order: a saved scan whose rows come out of that order fails `index_corrupt`, exit 5, at that page, from a shell as in a tool call. (GHSA-vfrg-fgjf-xrm3)
+
 ## [0.4.1] - 2026-12-26
 
 ### Changed
