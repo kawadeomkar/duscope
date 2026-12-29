@@ -12,7 +12,7 @@
 #   4. a debug build: it honours DUSCOPE_TEST_NOW, so it honours the Trash guard (env.sh debug);
 #   5. the environment: under `env.sh run`, /usr/bin/env prints the run's variables, PATH and
 #      the pass-through names that are set, and nothing else;
-#   6. the run root: made by env.sh new, owned by this user, mode 0700, and every directory
+#   6. the run root: one env.sh root takes, owned by this user, mode 0700, and every directory
 #      the variables name exists inside it; DUSCOPE_INDEX_DIR is the run's own.
 set -eu
 
@@ -23,7 +23,7 @@ repo=$(cd "$here/../../../.." && pwd -P)
     exit 2
 }
 evidence=$("$here/env.sh" evidence "$1") || exit 2
-root=$(cd "$1" && pwd -P)
+root=$("$here/env.sh" root "$1") || exit 2
 report=$evidence/doctor.txt
 : >"$report"
 say() {

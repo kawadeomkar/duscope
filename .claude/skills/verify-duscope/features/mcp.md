@@ -27,8 +27,13 @@ run unless told otherwise.
 
 Preconditions:
 
-- A fresh run root and `BIN` from `doctor.sh`. `--roots "$TREE"` always: never a directory
-  outside the run. The server's index is the run's (`DUSCOPE_INDEX_DIR`).
+- A fresh run root and `BIN` from `doctor.sh`. `--roots "$TREE"` always, and only it:
+  `mcp-drive.py` refuses any other `--roots`. The server's index is the run's
+  (`DUSCOPE_INDEX_DIR`).
+- The delete steps need a saved scan of the tree: run **Scan, then read** (its `duscope_scan`)
+  in the same run root first. Without one, `duscope_explain` gives `freeable_now_bytes` null
+  (its evidence says no saved scan holds the path) and `duscope_delete` answers
+  `scan_not_found` (clean plans from a saved scan).
 - In `--call TOOL ARGS_JSON`, `@TREE@` stands for `$TREE`.
 
 - **Handshake and list.** Run `"$V"/mcp-drive.py "$ROOT" list -- "$BIN" mcp --roots "$TREE"`.
@@ -67,9 +72,10 @@ Preconditions:
 - `duscope_scan` takes `root`, not `path`; a wrong name answers `usage` with the names it takes.
 - A handle is valid across server processes of one run (its key is in the run's index), for
   fifteen minutes; `expect_bytes` must be within 1% of what the plan frees.
-- `mcp-drive.py` refuses `--allow-delete` with a build other than debug, and a `duscope_delete`
-  with `dry_run` false that names a path outside the run's tree. Never start the server another
-  way for a delete.
+- `mcp-drive.py` refuses `--allow-delete` with a build other than debug, `--roots` other than
+  `$TREE` alone, an `env` prefix, and a `duscope_delete` with `dry_run` false that names a path
+  outside the run's tree (as written or resolved). Never start the server another way for a
+  delete.
 - The server writes its log to stderr (`NAME.stderr.txt`); stdout carries only JSON-RPC.
 - `duscope_scan` leaves `$ROOT/index/mcp/<id>`, the mark of a scan the server made.
 - The clock is pinned: a tool reading "the newest scan" picks among ties; pass `scan_id`.

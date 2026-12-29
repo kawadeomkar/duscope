@@ -32,6 +32,8 @@ Trash and reviews them, and quits with the terminal as it was.
 Preconditions:
 
 - A fresh run root and `BIN` from `doctor.sh` (a debug build: `view-drive.py` refuses another).
+- The viewer names `$TREE` or a path inside it; `view-drive.py` refuses any other path, a
+  command line without one, and an `env` prefix.
 - Every key the viewer gets goes through `view-drive.py`; it answers the terminal's questions
   (colour, device attributes, cursor position) the way a terminal does.
 
@@ -68,7 +70,8 @@ Preconditions:
   `big.bin`, `this help` do on both platforms.
 - `o` without `DUSCOPE_TEST_OPENER` starts the real file manager (Finder on macOS, the session's
   file manager over D-Bus on Linux); the knob works in debug builds alone. `view-drive.py` sets
-  it and refuses any build but debug; never drive the viewer another way.
+  it, and refuses any build but debug and any path outside `$TREE`; never drive the viewer
+  another way.
 - `D` and a typed `yes` with `⏎` move the marked items to the Trash. Like `clean --yes`, only a
   debug build keeps that to the run: on macOS it refuses (`trash_unavailable`), on Linux the item
   goes to `$ROOT/xdg/data/Trash`. The recipes here stop at the review.

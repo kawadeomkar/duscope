@@ -14,9 +14,13 @@ newline-framed JSON-RPC message a line, each waiting for its answer by id:
            isError true with error.code CODE (an expected refusal).
 Then it closes stdin and waits for the server to end.
 
-The command must be the server (`mcp`). With `--allow-delete`, BIN must be a debug build
-(`env.sh debug`), and a `duscope_delete` call with `dry_run` false may name only items inside the
-run's tree: only a debug build keeps the Trash to the run.
+The command passes gate.py first, as every driver's does, and runs only if it holds: it starts with
+the duscope binary (no `env NAME=VALUE` in front: the run's variables are its whole environment);
+it is the server (`mcp`) with `--roots` the run's tree alone, every path argument inside the tree
+as written and resolved whole; and with `--allow-delete`, BIN is a debug build (`env.sh debug`),
+the only kind that keeps the Trash to the run. A `duscope_delete` call with `dry_run` other than
+true may name only items strictly inside the run's tree, by the same rule: checked before the gate
+(so such a call never starts the binary) and again after it, once the gate's debug scan is done.
 
 Evidence, in the run's evidence directory (`env.sh evidence ROOT`):
     NAME.jsonl         every message, one a line: {"dir": "sent"|"received", "at": seconds,
@@ -25,7 +29,7 @@ Evidence, in the run's evidence directory (`env.sh evidence ROOT`):
                        fields of its structuredContent, the exit status
     NAME.stderr.txt    the server's log (stderr)
 Exit 0 when every request got its answer, every called tool was listed and each call answered as
-expected; 1 otherwise; 2 on bad usage.
+expected; 1 otherwise; 2 on bad usage or a command the gate refused (it never starts).
 """
 import argparse
 import json
@@ -54,7 +58,7 @@ def evidence_dir(root):
                 if line.startswith("evidence="):
                     return line[len("evidence="):].rstrip("\n")
     except OSError as e:
-        sys.exit(f"mcp-drive.py: {root} is not a run root made by env.sh new: {e}")
+        sys.exit(f"mcp-drive.py: {root} is not a run root: {e}")
     sys.exit(f"mcp-drive.py: no evidence directory in {root}/{MARKER}")
 
 
@@ -161,28 +165,35 @@ class Client:
             f.write("\n".join(self.summary) + "\n")
 
 
-def binary_and_verb(cmd):
-    """The binary and its verb in CMD, past a leading `env NAME=VALUE …` that sets a test knob."""
-    i = 0
-    if os.path.basename(cmd[0]) == "env":
-        i = 1
-        while i < len(cmd) and "=" in cmd[i] and not cmd[i].startswith("-"):
-            i += 1
-    if i + 1 >= len(cmd):
-        return None, None
-    return cmd[i], cmd[i + 1]
-
-
-def debug_build(root, binary):
-    """Whether BINARY is a debug build, which alone honours the Trash guard (env.sh debug)."""
-    import subprocess
-    return subprocess.run([ENV_SH, "debug", root, binary], stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL).returncode == 0
+def load_gate():
+    """gate.py, the check every driver runs on its command line, loaded from beside this file."""
+    import importlib.util
+    sys.dont_write_bytecode = True  # no __pycache__ beside the helpers
+    spec = importlib.util.spec_from_file_location("verify_duscope_gate", os.path.join(HERE, "gate.py"))
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+    return gate
 
 
 def brief(value, width=160):
     text = json.dumps(value, ensure_ascii=False)
     return text if len(text) <= width else text[:width] + "…"
+
+
+def deletes_inside(gate, calls, tree):
+    """Exits 2, refused, unless every item of each duscope_delete call whose dry_run is other than
+    true is an absolute path strictly inside TREE, as written and resolved whole."""
+    for tool, args, _ in calls:
+        if tool == "duscope_delete" and args.get("dry_run", True) is not True:
+            items = args.get("items")
+            for item in items if isinstance(items, list) else [items]:
+                path = item.get("path") if isinstance(item, dict) else None
+                if not (isinstance(path, str) and os.path.isabs(path)
+                        and gate.within(path, tree, tree, strict=True)):
+                    print(f"mcp-drive.py: refused: duscope_delete with dry_run other than true: "
+                          f"{path!r} is not an absolute path inside the run's tree ({tree})",
+                          file=sys.stderr)
+                    sys.exit(2)
 
 
 def main():
@@ -203,8 +214,12 @@ def main():
         p.error("no command after --")
     if not re.fullmatch(r"[A-Za-z0-9._-]+", a.name):
         p.error("NAME: letters, digits, dot, dash, underscore")
-    root = os.path.realpath(a.root)
-    tree = os.path.join(root, "work", "tree")
+    gate = load_gate()
+    try:
+        root, tree = gate.run_tree(a.root)
+    except gate.Refused as e:
+        print(f"mcp-drive.py: refused: {e}", file=sys.stderr)
+        sys.exit(2)
     calls = []
     for tool, args, *code in a.calls:
         try:
@@ -215,19 +230,13 @@ def main():
             p.error(f"--call {tool}: ARGS_JSON must be an object")
         calls.append((tool, args, code[0] if code else None))
 
-    binary, verb = binary_and_verb(cmd)
-    if verb != "mcp":
-        p.error("the command must be the server: BIN mcp --roots TREE …")
-    if "--allow-delete" in cmd and not debug_build(root, binary):
-        p.error(f"{binary} is not a debug build: duscope_delete moves items to the Trash, and only "
-                "a debug build keeps that to the run (DUSCOPE_TEST_TRASH)")
-    for tool, args, _ in calls:
-        if tool == "duscope_delete" and args.get("dry_run", True) is not True:
-            for item in args.get("items", []):
-                path = item.get("path", "") if isinstance(item, dict) else ""
-                where = os.path.realpath(os.path.dirname(path)) if os.path.isabs(path) else ""
-                if not where.startswith(tree + os.sep) and where != tree:
-                    p.error(f"duscope_delete with dry_run false: {path!r} is not inside the run's tree")
+    deletes_inside(gate, calls, tree)
+    try:
+        gate.check("mcp", root, cmd)
+    except gate.Refused as e:
+        print(f"mcp-drive.py: refused: {e}", file=sys.stderr)
+        sys.exit(2)
+    deletes_inside(gate, calls, tree)
     c = Client(root, a.name, a.timeout, cmd)
     failed = None
     try:

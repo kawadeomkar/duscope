@@ -37,9 +37,12 @@ the binary: a verb or tool added or removed without its file here fails `just ch
   home, the real index directory and the caller's variables.
 - Scan only `$TREE`, or a directory inside it. Pass `--json` for the envelope; read the fields
   the recipe names, never column positions of the tables.
-- A test knob (`DUSCOPE_TEST_*`) goes on the one command that needs it, in front of the
-  binary: `-- env NAME=VALUE "$BIN" …`. Only a debug build reads one, and `cli.sh` refuses one
-  on a `clean` that can act.
+- The run's variables are a command's whole environment. Every driver refuses a command line
+  that does not start with `"$BIN"`, an `env NAME=VALUE` prefix included; `view-drive.py` sets
+  the one test knob a recipe needs, `DUSCOPE_TEST_OPENER`, itself.
+- Every path argument lies inside `$TREE`, as written and resolved whole: the drivers refuse
+  another (a command line that cannot move anything may name a path in `$ROOT`, such as an `-o`
+  file in `$ROOT/tmp`). Give a flag's value as an argument of its own (`-o FILE`, not `-oFILE`).
 - The run's clock is pinned, so every scan of a run starts at the same instant and "the latest
   scan" cannot tell them apart: after a second scan of a tree, name the scan with `--scan ID`
   (`scan_id` over MCP).

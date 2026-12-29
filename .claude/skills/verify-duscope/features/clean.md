@@ -28,7 +28,8 @@ Preconditions:
 - A fresh run root, `BIN` from `doctor.sh` (a debug build: `doctor: debug build: yes`), and a
   saved scan: `"$V"/cli.sh "$ROOT" save -- "$BIN" scan "$TREE" --save --json`.
 - Every `--yes` and `--permanent` goes through `cli.sh`, which refuses it unless the binary is
-  a debug build and every path is inside `$TREE`.
+  a debug build and every path is an item inside `$TREE`, as written and resolved whole
+  (`$TREE/..` and a link out of the tree are refused).
 
 - **Plan.** Run `"$V"/cli.sh "$ROOT" clean-plan -- "$BIN" clean "$TREE/app/node_modules" --json`.
   Exit 1; `error.code` `confirmation_required`; `result.plan.items[0]` has `action` `trash`,

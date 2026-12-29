@@ -4,12 +4,14 @@
     view-drive.py ROOT NAME [--cols 80] [--rows 24] [--timeout 30] -s STEP [-s STEP ...] -- BIN view [ARG ...]
 
 Runs `env.sh run ROOT BIN view ...` (the run's cleared environment) in a new pseudo-terminal, then
-the steps in order. The command must be the viewer (`view`, or `scan -i`), and BIN a debug build
-(`env.sh debug`): the viewer's mark pane (`D`, then a typed `yes`) moves items to the Trash,
-which only a debug build keeps to the run. A test knob may come first:
-`-- env DUSCOPE_TEST_X=VALUE BIN view TREE`. The driver always sets DUSCOPE_TEST_OPENER (to
-NAME.opened.txt in the evidence directory, unless the command sets it), so `o` writes the command
-line it would start there and never opens a file manager.
+the steps in order. The command passes gate.py first, as every driver's does, and runs only if it
+holds: it starts with the duscope binary (no `env NAME=VALUE` in front: the run's variables are its
+whole environment); it is the viewer (`view`, or `scan -i`) on the run's tree or a path inside it,
+every path argument inside the tree as written and resolved whole; and BIN is a debug build
+(`env.sh debug`), as the viewer's mark pane (`D`, then a typed `yes`) moves items to the Trash,
+which only a debug build keeps to the run. The driver itself sets DUSCOPE_TEST_OPENER, to
+NAME.opened.txt in the evidence directory, so `o` writes the command line it would start there
+and never opens a file manager.
 
     wait:TEXT    wait until the screen shows TEXT
     gone:TEXT    wait until the screen no longer shows TEXT
@@ -35,7 +37,8 @@ Evidence, in the run's evidence directory (`env.sh evidence ROOT`):
     NAME.final.txt        the last screen
     NAME.raw.txt          what the viewer wrote, escapes made visible (the first 512 KiB)
     NAME.opened.txt       the command lines `o` would have started, if it was pressed
-Exit 0 when every step passed; 1 when one failed (the screen is printed on stderr); 2 on bad usage.
+Exit 0 when every step passed; 1 when one failed (the screen is printed on stderr); 2 on bad usage
+or a command the gate refused (it never starts).
 """
 import argparse
 import codecs
@@ -559,23 +562,14 @@ class Driver:
         write(os.path.join(self.evidence, f"{self.name}.raw.txt"), visible + "\n")
 
 
-def binary_and_verb(cmd):
-    """The binary and its verb in CMD, past a leading `env NAME=VALUE …` that sets a test knob."""
-    i = 0
-    if os.path.basename(cmd[0]) == "env":
-        i = 1
-        while i < len(cmd) and "=" in cmd[i] and not cmd[i].startswith("-"):
-            i += 1
-    if i + 1 >= len(cmd):
-        return None, None
-    return cmd[i], cmd[i + 1]
-
-
-def debug_build(root, binary):
-    """Whether BINARY is a debug build, which alone honours the Trash guard (env.sh debug)."""
-    import subprocess
-    return subprocess.run([ENV_SH, "debug", root, binary], stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL).returncode == 0
+def load_gate():
+    """gate.py, the check every driver runs on its command line, loaded from beside this file."""
+    import importlib.util
+    sys.dont_write_bytecode = True  # no __pycache__ beside the helpers
+    spec = importlib.util.spec_from_file_location("verify_duscope_gate", os.path.join(HERE, "gate.py"))
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+    return gate
 
 
 def key_bytes(name):
@@ -611,7 +605,7 @@ def evidence_dir(root):
                 if line.startswith("evidence="):
                     return line[len("evidence="):].rstrip("\n")
     except OSError as e:
-        sys.exit(f"view-drive.py: {root} is not a run root made by env.sh new: {e}")
+        sys.exit(f"view-drive.py: {root} is not a run root: {e}")
     sys.exit(f"view-drive.py: no evidence directory in {root}/{MARKER}")
 
 
@@ -632,17 +626,15 @@ def main():
         p.error("no command after --")
     if not re.fullmatch(r"[A-Za-z0-9._-]+", a.name):
         p.error("NAME: letters, digits, dot, dash, underscore")
-    root = os.path.realpath(a.root)
-    binary, verb = binary_and_verb(cmd)
-    if verb not in ("view", "scan") or (verb == "scan" and not {"-i", "--interactive"} & set(cmd)):
-        p.error("the command must be the viewer: BIN view …, or BIN scan -i …")
-    if not debug_build(root, binary):
-        p.error(f"{binary} is not a debug build: the viewer's mark pane moves items to the Trash, "
-                "and only a debug build keeps that to the run (DUSCOPE_TEST_TRASH)")
-    if not any(arg.startswith("DUSCOPE_TEST_OPENER=") for arg in cmd[:cmd.index(binary)]):
-        # `o` would start the real file manager; with the knob it writes the command line here.
-        opened = os.path.join(evidence_dir(root), f"{a.name}.opened.txt")
-        cmd = ["env", f"DUSCOPE_TEST_OPENER={opened}"] + (cmd[1:] if os.path.basename(cmd[0]) == "env" else cmd)
+    gate = load_gate()
+    try:
+        root, _ = gate.check("view", a.root, cmd)
+    except gate.Refused as e:
+        print(f"view-drive.py: refused: {e}", file=sys.stderr)
+        sys.exit(2)
+    # `o` would start the real file manager; with the knob it writes the command line here.
+    opened = os.path.join(evidence_dir(root), f"{a.name}.opened.txt")
+    cmd = ["/usr/bin/env", f"DUSCOPE_TEST_OPENER={opened}"] + cmd
     d = Driver(root, a.name, a.cols, a.rows, a.timeout, cmd)
     failed = None
     try:

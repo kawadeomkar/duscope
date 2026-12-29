@@ -13,6 +13,10 @@
 #                               TestEnv::apply does, with env_clear): nothing else of
 #                               the caller's environment reaches CMD
 #   env.sh evidence ROOT        print the run's evidence directory
+#   env.sh root ROOT            print ROOT resolved when it is a run root: a directory
+#                               verify-duscope.XXXXXX in env.sh's temporary directory (the one
+#                               `new` uses under the same TMPDIR) whose marker file names it;
+#                               else say why and exit 2. Every subcommand takes ROOT this way
 #   env.sh debug ROOT BIN       exit 0 when BIN is a debug build, which honours the test
 #                               variables (DUSCOPE_TEST_NOW, and DUSCOPE_TEST_TRASH, the
 #                               Trash guard); else say so and exit 1. It scans the run's
@@ -58,7 +62,8 @@ serves() {
     printf '%s\n' "$d"
 }
 
-# $TMPDIR, else the system's temporary directory (the account's on macOS).
+# The directory run roots are made in, resolved: $TMPDIR, else the system's temporary
+# directory (the account's on macOS). Says on stderr when it is not $TMPDIR.
 base() {
     if [ -n "${TMPDIR:-}" ] && serves "$TMPDIR"; then
         return 0
@@ -76,12 +81,24 @@ base() {
     die "no temporary directory outside a git repository: set TMPDIR to one"
 }
 
-# A run root made by `new`, resolved; refuses anything else.
+# A run root, resolved; refuses anything else: a directory named verify-duscope.XXXXXX
+# whose parent is base() and whose marker names it, resolved. With no base() at all, it
+# refuses.
 root_of() {
     [ $# -ge 1 ] || die "no run root given"
     case $1 in /*) ;; *) die "the run root must be absolute: $1" ;; esac
     r=$(cd "$1" 2>/dev/null && pwd -P) || die "no run root at $1"
-    [ -f "$r/$marker" ] || die "$r is not a run root made by env.sh new (no $marker)"
+    case ${r##*/} in
+        verify-duscope.??????*) ;;
+        *) die "$r is not a run root: its name is not verify-duscope.XXXXXX" ;;
+    esac
+    [ -f "$r/$marker" ] || die "$r is not a run root (no $marker)"
+    named=$(sed -n 's/^root=//p' "$r/$marker")
+    [ "$named" = "$r" ] || die "$r is not a run root: its $marker names '$named'"
+    b=$(base 2>/dev/null) && [ -n "$b" ] ||
+        die "$r cannot be held to env.sh's temporary directory: there is none (TMPDIR and the system's are missing or in a git repository)"
+    [ "${r%/*}" = "$b" ] ||
+        die "$r is not a run root: it lies outside env.sh's temporary directory ($b; TMPDIR as env.sh new saw it)"
     printf '%s\n' "$r"
 }
 
@@ -148,13 +165,17 @@ new)
         "$root"/*) die "the evidence directory must lie outside the run root" ;;
     esac
     instant >/dev/null
-    printf 'evidence=%s\n' "$evidence" >"$root/$marker"
+    printf 'root=%s\nevidence=%s\n' "$root" "$evidence" >"$root/$marker"
     tree "$root/work/tree"
     printf '%s\n' "$root"
     ;;
 vars)
     [ $# -eq 1 ] || die "usage: env.sh vars ROOT"
     vars "$(root_of "$1")"
+    ;;
+root)
+    [ $# -eq 1 ] || die "usage: env.sh root ROOT"
+    root_of "$1"
     ;;
 evidence)
     [ $# -eq 1 ] || die "usage: env.sh evidence ROOT"
@@ -200,6 +221,6 @@ run)
     exec env -i "PATH=${PATH:-/usr/bin:/bin}" "$@"
     ;;
 *)
-    die "usage: env.sh new [EVIDENCE_DIR] | vars ROOT | evidence ROOT | debug ROOT BIN | run ROOT CMD [ARG...]"
+    die "usage: env.sh new [EVIDENCE_DIR] | vars ROOT | root ROOT | evidence ROOT | debug ROOT BIN | run ROOT CMD [ARG...]"
     ;;
 esac

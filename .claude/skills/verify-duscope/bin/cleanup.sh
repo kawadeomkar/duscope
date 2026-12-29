@@ -1,10 +1,16 @@
 #!/bin/sh
-# cleanup.sh ROOT: remove what a run made, by its run root, and keep its evidence.
+# cleanup.sh ROOT: remove what a run made, by its run root, and keep its evidence. ROOT must be a
+# run root as `env.sh root` takes one: a verify-duscope.XXXXXX directory in env.sh's temporary
+# directory (run it with the TMPDIR env.sh new saw) whose marker names it; anything else is
+# refused before anything is stopped or removed.
 #   1. Each process the drivers started and recorded in ROOT/pids/ that still runs, and whose
 #      command line names the run root (so a reused pid is never hit), gets SIGTERM, then
 #      SIGKILL. Nothing is stopped by its name.
-#   2. The run root goes by rmtree.py: however deep, without following a link, never across a
-#      mount.
+#   2. The run root goes by rmtree.py: however deep, without following a link. It refuses a root
+#      with a mount at or under it, and one whose Trash (ROOT/xdg/data/Trash) holds an item that
+#      came from outside the run's tree, naming the items; it stops when a climb back up lands
+#      anywhere but where it came down from; and it removes the marker last, so a refused or
+#      stopped removal can run again.
 #   3. It checks the root is gone and the evidence directory is still there, and prints a
 #      `Cleaned: …; left: …` line.
 # It removes nothing else: the build (cargo's target directory) stays for the next run.
@@ -20,7 +26,7 @@ if [ ! -e "$1" ]; then
     exit 0
 fi
 evidence=$("$here/env.sh" evidence "$1") || exit 2
-root=$(cd "$1" && pwd -P)
+root=$("$here/env.sh" root "$1") || exit 2
 
 stopped=0
 if [ -d "$root/pids" ]; then
