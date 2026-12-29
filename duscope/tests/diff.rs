@@ -189,7 +189,8 @@ fn p2_qry_06_scans_of_other_roots_are_incompatible_unless_under() {
 
 /// T2 against itself, under 2 s: `DUSCOPE_BENCH_INDEX` names a saved scan
 /// of T2, and the build is a release one (`cargo test --release -p duscope
-/// --test diff -- --ignored`).
+/// --test diff -- --ignored`). The scan lies outside the test's own index
+/// directory, so `--trust` names it.
 #[test]
 #[ignore = "times diff on T2; set DUSCOPE_BENCH_INDEX and run in release"]
 fn p2_qry_06_t2_against_itself_under_two_seconds() {
@@ -199,7 +200,10 @@ fn p2_qry_06_t2_against_itself_under_two_seconds() {
     let env = TestEnv::new();
     let index = index.to_str().unwrap().to_owned();
     let started = Instant::now();
-    let listed = ok(&run(&env, &["diff", &index, &index, "--json"]));
+    let listed = ok(&run(
+        &env,
+        &["diff", &index, &index, "--json", "--trust", &index],
+    ));
     let secs = started.elapsed().as_secs_f64();
     assert_eq!(listed["entries"], serde_json::json!([]));
     eprintln!("diff of T2 against itself: {secs:.2} s");
