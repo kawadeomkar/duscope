@@ -2439,3 +2439,45 @@ fn p5_sec_19_ties_hold_the_directories_above_them_without_a_copy_each() {
         }
     }
 }
+
+#[test]
+fn p5_core_23_a_cursor_past_the_list_is_answered_by_the_count() {
+    let env = TestEnv::new();
+    let index =
+        crate::index::Index::open(&broom(&env.tmp_dir().join("broom"), 2, 8, 3_000)).unwrap();
+    let ask = |limit: usize, after: Option<super::After>| TopQuery {
+        files: true,
+        limit: Some(limit),
+        after,
+        ..TopQuery::default()
+    };
+    let whole = super::top_rows(&index, &ask(3_000, None));
+    assert_eq!((whole.ids.len(), whole.total_count), (3_000, 3_000));
+    let first = super::top_rows(&index, &ask(10, None));
+    let after = first.next.unwrap();
+    assert_eq!(after.seen, 10);
+    // A cursor that counts none, or the whole list or more, before its
+    // page: no row's path is read, and its page is empty (which the verb
+    // refuses, the count in hand).
+    for seen in [0, 3_000, 3_001, 1 << 40, u64::MAX] {
+        PATH_NAMES.set(0);
+        let rows = super::top_rows(&index, &ask(10, Some(super::After { seen, ..after })));
+        assert_eq!(PATH_NAMES.get(), 0, "seen {seen}");
+        assert_eq!(
+            (rows.ids.len(), rows.total_count, rows.next),
+            (0, 3_000, None),
+            "seen {seen}"
+        );
+    }
+    // A deep page within the list is the whole list's rows at its place.
+    let deep = whole.ids[2_989];
+    let node = index.node(deep);
+    let at = super::After::of(&node, SortKey::Size, SizeKind::Allocated, 2_990);
+    let rows = super::top_rows(&index, &ask(100, Some(at)));
+    assert_eq!(rows.ids, whole.ids[2_990..]);
+    assert_eq!(
+        (rows.total_count, rows.truncated, rows.next),
+        (3_000, false, None)
+    );
+    assert!(index.failure().is_none());
+}

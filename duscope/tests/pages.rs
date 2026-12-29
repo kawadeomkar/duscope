@@ -659,6 +659,50 @@ fn p5_core_23_a_cursor_whose_instant_was_changed_is_refused() {
     }
 }
 
+/// A cursor names its scan by the whole id duscope gave it; a cursor
+/// that names it any other way (as `--scan` may: a prefix, `latest`, a
+/// path) is no cursor of duscope's, refused as such.
+#[test]
+fn p5_core_23_a_cursor_that_names_its_scan_otherwise_is_refused() {
+    let env = TestEnv::new();
+    let (root, id) = aged(&env);
+    let args = [
+        "top",
+        root.as_str(),
+        "--files",
+        "--scan",
+        &id,
+        "--limit",
+        "1",
+    ];
+    let cursor = json(&env, &args)["next_cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let wire = wire_of(&cursor);
+    let named = format!("\"scan\":\"{id}\"");
+    assert!(wire.contains(&named), "{wire}");
+    for scan in [
+        id[..6].to_owned(),
+        id.to_uppercase(),
+        format!("{id}0"),
+        "latest".to_owned(),
+        root.clone(),
+    ] {
+        let edited = wire.replace(&named, &format!("\"scan\":{}", serde_json::json!(scan)));
+        let forged = encode(edited.as_bytes());
+        // With `--scan` and without: the cursor is refused before either is read.
+        for given in [&["--scan", id.as_str()][..], &[][..]] {
+            let mut again = vec!["top", root.as_str(), "--files", "--limit", "1"];
+            again.extend(given);
+            again.extend(["--cursor", &forged, "--json"]);
+            let out = run(&env, &again);
+            assert_eq!(out.status.code(), Some(2), "{scan} {given:?}");
+            assert_eq!(error_code(&out), "invalid_cursor", "{scan} {given:?}");
+        }
+    }
+}
+
 #[test]
 fn p5_core_23_a_cursor_of_an_earlier_duscope_is_refused() {
     let env = TestEnv::new();
@@ -863,4 +907,43 @@ fn p5_core_23_limit_zero_counts_and_gives_no_cursor() {
             "{args:?}: {hints:?}"
         );
     }
+}
+
+#[test]
+fn p5_core_23_a_caches_cursor_binds_its_rules_by_their_bytes() {
+    let env = TestEnv::new();
+    let (home, _) = saved_home(&env);
+    let base = fs::canonicalize(env.tmp_dir()).unwrap();
+    let table = |name: &str| {
+        format!(
+            "[[rule]]\nname = \"{name}\"\nmarkers = [\"no-such-marker\"]\nregenerable_by = \"unknown\"\n"
+        )
+    };
+    let config = env.xdg_config_home().join("duscope");
+    fs::create_dir_all(&config).unwrap();
+    let rules_at = |file: &Path| {
+        fs::write(
+            config.join("config.toml"),
+            format!("[caches]\nextra = {:?}\n", file.to_str().unwrap()),
+        )
+        .unwrap();
+    };
+    let first = base.join("caches.toml");
+    fs::write(&first, table("aaaa")).unwrap();
+    rules_at(&first);
+    let args = ["caches", &home, "--min-size", "0", "--limit", "2"];
+    let page = json(&env, &args);
+    let cursor = page["next_cursor"].as_str().unwrap().to_owned();
+    let mut next = args.to_vec();
+    next.extend(["--cursor", &cursor, "--json"]);
+    // The same bytes under another name: the same rules, the same list.
+    let moved = base.join("moved.toml");
+    fs::write(&moved, table("aaaa")).unwrap();
+    rules_at(&moved);
+    ok(&run(&env, &next));
+    // The same name, other bytes of the same length: other rules.
+    fs::write(&moved, table("bbbb")).unwrap();
+    let out = run(&env, &next);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(error_code(&out), "invalid_cursor");
 }

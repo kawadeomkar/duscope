@@ -1464,14 +1464,45 @@ pub(super) const OPTION_FILE_CAP: u64 = 1 << 20;
 /// merged over them, the configuration's or on a rescan the saved scan's: a
 /// regular file of at most [`OPTION_FILE_CAP`] bytes, links followed.
 pub(super) fn cache_rules(extra: Option<&Path>) -> Result<Caches, Failure> {
+    cache_rules_held(extra).map(|(caches, _)| caches)
+}
+
+/// [`cache_rules`], and what holds the rules a page of `caches` lists by:
+/// the SHA-256 of the `[caches] extra` table's bytes as a scan records an
+/// option file's (`option_file_sha256`), or the table's text where its
+/// path names a descriptor, of which a scan records none; `None` for the
+/// vendored rules alone.
+pub(super) fn cache_rules_held(extra: Option<&Path>) -> Result<(Caches, Option<String>), Failure> {
     let Some(file) = extra else {
-        return Ok(Caches::vendored());
+        return Ok((Caches::vendored(), None));
     };
     // In an MCP tool call through descriptors, where the configuration led
     // (Config::load); from a shell by path.
     let bytes = duscope_core::live::read_regular(file, OPTION_FILE_CAP, true)
         .map_err(|e| caches_failure(&format!("{}: {e}", file.display())))?;
-    caches_with(file, bytes)
+    let (caches_extra, caches_extra_raw) = rescan::path_text(file);
+    let options = ScanOptions {
+        clones: true,
+        one_file_system: false,
+        include_network: false,
+        follow_symlinks: false,
+        excludes: Vec::new(),
+        exclude_files: Vec::new(),
+        exclude_files_raw: Vec::new(),
+        ignore_files: Vec::new(),
+        ignore_files_raw: Vec::new(),
+        exclude_caches: true,
+        caches_extra: Some(caches_extra),
+        caches_extra_raw,
+        skip_containers: false,
+        threads: 0,
+        size_kind: String::new(),
+    };
+    let held = rescan::option_file_sha256(&options, |_| Some(&bytes))
+        .into_values()
+        .next()
+        .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
+    Ok((caches_with(file, bytes)?, Some(held)))
 }
 
 /// The vendored cache rules, with the `[caches] extra` table `file` held,

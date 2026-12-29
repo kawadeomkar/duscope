@@ -719,13 +719,26 @@ pub fn ranked_files(
     limit: usize,
     cut: Option<Cut>,
 ) -> Option<Ranked> {
+    ranked_files_past(view, dir, 0, limit, cut)
+}
+
+/// [`ranked_files`] for the `limit` rows past the first `skip`: the first
+/// `skip + limit` rows, read by the count alone when `skip` is the count
+/// or more ([`Index::largest_files_past`]).
+fn ranked_files_past(
+    view: &(impl TreeView + ?Sized),
+    dir: u32,
+    skip: u64,
+    limit: usize,
+    cut: Option<Cut>,
+) -> Option<Ranked> {
     let (index, base) = view.as_index()?;
     // One range of ids: held to the layout first.
     index.hold_subtree(dir + base);
     if index.failed() {
         return None;
     }
-    match index.largest_files(dir + base, limit, cut, None) {
+    match index.largest_files_past(dir + base, skip, limit, cut, None) {
         Ok(ranked) => Some(Ranked {
             ids: ranked
                 .ids
@@ -1776,6 +1789,35 @@ pub fn after_fits(
 ) -> bool {
     after.id < view.len()
         && After::of(&view.node(after.id), key, size, after.seen).value == after.value
+}
+
+/// The page after `after` (the first page without it) of the files `cut`
+/// keeps under the root of `view`, `limit` long, from the view's own
+/// ranking where it has one (the index's plans): the page's rows and how
+/// many matched. `None` for the arena, when the read failed, or when the
+/// cursor's row is not where it says (the walk pages). A cursor counts at
+/// least one row before its page and fewer than the list holds: one that
+/// counts none, or the whole list or more, names no page of it, so its
+/// page has no rows, found by the count alone, never by reading the rows
+/// it counts; the verb refuses it.
+pub fn ranked_page(
+    view: &(impl TreeView + ?Sized),
+    cut: Cut,
+    limit: usize,
+    after: Option<&After>,
+) -> Option<Ranked> {
+    let Some(after) = after else {
+        return ranked_files(view, 0, limit, Some(cut));
+    };
+    let limit = if after.seen == 0 { 0 } else { limit };
+    let ranked = ranked_files_past(view, 0, after.seen, limit, Some(cut))?;
+    if after.seen == 0 || after.seen >= ranked.total_count {
+        return Some(Ranked {
+            ids: Vec::new(),
+            total_count: ranked.total_count,
+        });
+    }
+    page_of(ranked, Some(after))
 }
 
 /// The page of `ranked` (the first `seen + limit` rows, as the index's

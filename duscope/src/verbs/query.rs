@@ -11,6 +11,7 @@ use duscope_core::envelope::{
     ByTypeEntry, CacheEntry, Envelope, ProjectEntry, QueryBlock, SCHEMA_VERSION, StaleEntry, Tool,
     TopEntry, TreeEntry, Warning,
 };
+use duscope_core::index::ScanId;
 use duscope_core::query::{
     self, After, ByTypeQuery, ByTypeRows, CacheRows, CachesQuery, Cursor, DEFAULT_MIN_SIZE,
     Filters, Page, ProjectRows, Regex, SizeKind, StaleQuery, StaleRows, TimeField, TopQuery,
@@ -48,6 +49,13 @@ struct Prepared {
     reverse: bool,
     /// Warnings the flags themselves raise (`tz_unavailable`).
     warnings: Vec<Warning>,
+}
+
+/// `--cursor`, decoded: the cursor, and the instant its first page read
+/// as now, which a cursor of an earlier duscope does not carry.
+pub(super) struct Given {
+    cursor: Cursor,
+    now: Option<i64>,
 }
 
 /// The shared flags a verb reads itself, not as filters.
@@ -203,6 +211,7 @@ fn top_written(
         output,
     )?;
     let rows = query::top_rows(&*asked.prepared.source.view(), &asked.q);
+    check_seen(asked.q.after.as_ref(), rows.total_count)?;
     let source = write_ranked(
         asked.prepared,
         &args.walk,
@@ -238,7 +247,7 @@ pub(super) fn top_envelope(
     verb: &'static str,
     files: bool,
     cut_through: bool,
-    cursor: Option<&Cursor>,
+    cursor: Option<&Given>,
     output: &Output,
 ) -> Result<(Envelope<TopEntry>, String, Source), Failure> {
     let asked = top_asked(
@@ -252,6 +261,7 @@ pub(super) fn top_envelope(
         output,
     )?;
     let page = query::top(&*asked.prepared.source.view(), &asked.q);
+    check_seen(asked.q.after.as_ref(), page.total_count)?;
     Ok(envelope(
         asked.prepared,
         walk,
@@ -274,16 +284,17 @@ fn top_asked(
     verb: &'static str,
     files: bool,
     cut_through: bool,
-    cursor: Option<&Cursor>,
+    cursor: Option<&Given>,
     output: &Output,
 ) -> Result<TopAsked, Failure> {
-    let prepared = prepare(
+    let prepared = prepare_at(
         source,
         walk,
         query,
         output,
         DepthUse::Lists,
         Owns::default(),
+        cursor.and_then(|given| given.now),
     )?;
     let depth = query.and_then(|q| q.depth);
     // The depth the rows were listed at: --depth 0 lists depth 1.
@@ -660,7 +671,7 @@ fn stale_written(
     limit(Some(&args.query), output)?;
     let (cursor, index) = cursor_of(args.cursor.as_deref(), &args.index)?;
     let source = source::source(&args.walk, &index, index_dir)?;
-    let mut prepared = prepare(
+    let mut prepared = prepare_at(
         source,
         &args.walk,
         Some(&args.query),
@@ -670,18 +681,14 @@ fn stale_written(
             min_size: true,
             older_than: true,
         },
+        cursor.as_ref().and_then(|given| given.now),
     )?;
-    prepared
-        .filters
-        .given
-        .insert(0, format!("--older-than={older}"));
     let min_size = args.query.min_size.unwrap_or(DEFAULT_MIN_SIZE);
-    prepared
-        .filters
-        .given
-        .insert(1, format!("--min-size={min_size}"));
+    let given = &mut prepared.filters.given;
+    given.insert(0, format!("--older-than={older}"));
+    given.insert(1, format!("--min-size={min_size}"));
     if args.atime {
-        prepared.filters.given.push("--atime".to_owned());
+        given.push("--atime".to_owned());
     }
     let hash = page_hash(&prepared, "stale", args.query.depth, &[]);
     let after = cursor
@@ -701,6 +708,7 @@ fn stale_written(
         after,
     };
     let rows = query::stale_rows(&*prepared.source.view(), &q).map_err(core_failure)?;
+    check_seen(q.after.as_ref(), rows.total_count)?;
     let mut warnings = Vec::new();
     warnings.extend(
         scan_age(
@@ -791,7 +799,7 @@ fn caches_written(
         )
         .hint("Run duscope caches without --exclude-caches"));
     }
-    let rules = scan::cache_rules(args.walk.caches_extra.as_deref())?;
+    let (rules, rules_held) = scan::cache_rules_held(args.walk.caches_extra.as_deref())?;
     let listed = if args.by_project {
         output.fields_first::<ProjectEntry>("caches --by-project")?
     } else {
@@ -809,7 +817,7 @@ fn caches_written(
     let (cursor, index) = cursor_of(args.cursor.as_deref(), &args.index)?;
     let source = source::source(&args.walk, &index, index_dir)?;
     refuse_scan_without_caches(&source)?;
-    let mut prepared = prepare(
+    let mut prepared = prepare_at(
         source,
         &args.walk,
         Some(&args.query),
@@ -819,6 +827,7 @@ fn caches_written(
             min_size: true,
             older_than: false,
         },
+        cursor.as_ref().and_then(|given| given.now),
     )?;
     // --min-size is the query's own, with its default; by project, it is a
     // project's total.
@@ -837,14 +846,9 @@ fn caches_written(
         "caches"
     };
     // The rules decide which directories are rows: a cursor of other
-    // rules pages another list.
-    let rules_file = args
-        .walk
-        .caches_extra
-        .as_ref()
-        .map(|file| file.display().to_string())
-        .unwrap_or_default();
-    let hash = page_hash(&prepared, verb, args.query.depth, &[&rules_file]);
+    // rules, by the bytes of the `[caches] extra` table, pages another list.
+    let held = rules_held.unwrap_or_default();
+    let hash = page_hash(&prepared, verb, args.query.depth, &[&held]);
     let after = cursor
         .as_ref()
         .map(|cursor| check_cursor(cursor, &prepared, &hash))
@@ -871,6 +875,7 @@ fn caches_written(
         )?
     } else {
         let rows = query::cache_rows(&*source.view(), &q);
+        check_seen(q.after.as_ref(), rows.total_count)?;
         write_ranked(
             prepared,
             walk,
@@ -886,26 +891,38 @@ fn caches_written(
     source.finish(walk, output)
 }
 
-/// `--cursor`, decoded, and the saved scans to read: the one the cursor
-/// pages, unless `--scan` names one (which must be the same scan). Only
-/// `top`, `stale` and `caches` take the flag: the other verbs do not page.
+/// `--cursor`, decoded before any saved scan is read, and the saved scans
+/// to read: the one the cursor pages, unless `--scan` names one (which
+/// must be the same scan). Only `top`, `stale` and `caches` take the flag:
+/// the other verbs do not page.
 fn cursor_of(
     cursor: Option<&str>,
     index: &IndexArgs,
-) -> Result<(Option<Cursor>, IndexArgs), Failure> {
+) -> Result<(Option<Given>, IndexArgs), Failure> {
     let mut index = index.clone();
     let Some(text) = cursor else {
         return Ok((None, index));
     };
-    let cursor = Cursor::decode(text).map_err(core_failure)?;
+    let (cursor, now) = Cursor::decode_at(text).map_err(core_failure)?;
+    // A cursor duscope writes names its scan by the whole id; anything
+    // else (a prefix, `latest`, a path) is no cursor of duscope's, not a
+    // `--scan` given.
+    if ScanId::parse(&cursor.scan).is_none() {
+        return Err(core_failure(CoreError::InvalidCursor(
+            "--cursor does not name a saved scan by its id".to_owned(),
+        )));
+    }
     if index.scan.is_none() {
         index.scan = Some(cursor.scan.clone());
     }
-    Ok((Some(cursor), index))
+    Ok((Some(Given { cursor, now }), index))
 }
 
-/// The hash a cursor carries of the query it pages: the verb, the path,
-/// the depth, the sort, the filters as given, and the verb's own switches
+/// The hash a cursor carries of the query it pages, as resolved: the
+/// verb, the path, the depth, the sort, the size kind (which a size filter
+/// reads whatever the sort), the instant the first page read as now, the
+/// instants its time filters resolved to (a bare date's local midnight
+/// moves with the zone), the filters as given, and the verb's own switches
 /// (`shape`).
 fn page_hash(prepared: &Prepared, verb: &str, depth: Option<u32>, shape: &[&str]) -> String {
     let path = prepared
@@ -916,7 +933,22 @@ fn page_hash(prepared: &Prepared, verb: &str, depth: Option<u32>, shape: &[&str]
         .into_owned();
     let depth = depth.map(|d| d.to_string()).unwrap_or_default();
     let sort = prepared.sort.describe(prepared.size, prepared.reverse);
-    let mut parts: Vec<&str> = vec![verb, &path, &depth, &sort];
+    let now = prepared.now.to_string();
+    let instant = |at: Option<i64>| at.map(|ns| ns.to_string()).unwrap_or_default();
+    let (after, before) = (
+        instant(prepared.filters.after),
+        instant(prepared.filters.before),
+    );
+    let mut parts: Vec<&str> = vec![
+        verb,
+        &path,
+        &depth,
+        &sort,
+        prepared.size.as_str(),
+        &now,
+        &after,
+        &before,
+    ];
     parts.extend(prepared.filters.given.iter().map(String::as_str));
     // Between the filters and the switches, so neither runs into the other.
     parts.push("\u{1}");
@@ -924,10 +956,17 @@ fn page_hash(prepared: &Prepared, verb: &str, depth: Option<u32>, shape: &[&str]
     query_hash(parts)
 }
 
-/// The key the page `cursor` names starts after, when the cursor is this
-/// command's: of the scan it reads, its query, and a row of it.
-fn check_cursor(cursor: &Cursor, prepared: &Prepared, hash: &str) -> Result<After, Failure> {
+/// The key the page `given` names starts after, when the cursor is this
+/// command's: of the scan it reads, its query as its first page resolved
+/// it, and a row of it.
+fn check_cursor(given: &Given, prepared: &Prepared, hash: &str) -> Result<After, Failure> {
     let invalid = |why: &str| core_failure(CoreError::InvalidCursor(format!("--cursor {why}")));
+    let cursor = &given.cursor;
+    if given.now.is_none() {
+        return Err(invalid(
+            "was written by an earlier duscope, and does not say when its first page was asked",
+        ));
+    }
     if prepared.source.scan_id().as_deref() != Some(cursor.scan.as_str()) {
         return Err(invalid(
             "pages another scan than the one this command reads",
@@ -935,8 +974,8 @@ fn check_cursor(cursor: &Cursor, prepared: &Prepared, hash: &str) -> Result<Afte
     }
     if cursor.filters != hash {
         return Err(invalid(
-            "pages another query: the verb, path, depth, sort and filters must be the ones \
-             that returned it",
+            "pages another query: the verb, path, depth, sort, size and filters must be the \
+             ones that returned it, read in the same zone",
         ));
     }
     let view = prepared.source.view();
@@ -944,6 +983,23 @@ fn check_cursor(cursor: &Cursor, prepared: &Prepared, hash: &str) -> Result<Afte
         return Err(invalid("names no row of this scan"));
     }
     Ok(cursor.after)
+}
+
+/// Refuses a cursor whose count of the rows before its page does not fall
+/// within the list it pages, of `total` rows: a cursor is written after at
+/// least one row, and only while rows remain. Checked once the list is
+/// counted: on a saved scan's plans the count alone is read for such a
+/// cursor, never the rows up to it ([`query::ranked_page`]).
+fn check_seen(after: Option<&After>, total: u64) -> Result<(), Failure> {
+    match after {
+        Some(after) if after.seen == 0 || after.seen >= total => {
+            Err(core_failure(CoreError::InvalidCursor(format!(
+                "--cursor counts {} rows before its page, and this list has {total}",
+                after.seen
+            ))))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Scans' common preparation: the size kind, now, the filters, the limit
@@ -956,6 +1012,21 @@ fn prepare(
     depth: DepthUse,
     owns: Owns,
 ) -> Result<Prepared, Failure> {
+    prepare_at(source, walk, args, output, depth, owns, None)
+}
+
+/// [`prepare`], with now `asked` where a cursor carries the instant its
+/// first page read as now, which every relative time is measured from;
+/// otherwise the clock (or `--test-now`).
+fn prepare_at(
+    source: Source,
+    walk: &WalkArgs,
+    args: Option<&QueryArgs>,
+    output: &Output,
+    depth: DepthUse,
+    owns: Owns,
+    asked: Option<i64>,
+) -> Result<Prepared, Failure> {
     let unreadable = source.unreadable_dirs();
     if args.is_some_and(|a| a.strict) && unreadable > 0 {
         return Err(Failure::new(
@@ -967,7 +1038,10 @@ fn prepare(
         )
         .hint("Run without --strict to accept totals that leave them out"));
     }
-    let now = scan::now(walk)?;
+    let now = match asked {
+        Some(now) => now,
+        None => scan::now(walk)?,
+    };
     let (filters, tz_unavailable) = match args {
         Some(args) => glob_budget(args).and_then(|()| filters(args, now, depth, owns))?,
         None => (Filters::default(), false),
@@ -1268,12 +1342,12 @@ fn envelope<T: Hinted>(
     let Prepared {
         source,
         size,
+        now,
         filters,
         limit,
         sort,
         reverse,
         warnings: flag_warnings,
-        ..
     } = prepared;
     let block = source.scan_block(walk, size, Some(source::LISTED_EXCLUDED));
     let footer = source.footer(&block, output);
@@ -1286,7 +1360,8 @@ fn envelope<T: Hinted>(
     warnings.extend(extra);
     let returned_count = page.entries.len() as u64;
     // The next page's cursor: a saved scan's (or one this command saves),
-    // for a verb that pages, when rows remain.
+    // for a verb that pages, when rows remain; with the instant this page
+    // read as now, which the next measures relative times from.
     let next_cursor = match (page.next, hash, &block.id) {
         (Some(after), Some(hash), Some(scan)) => Some(
             Cursor {
@@ -1294,7 +1369,7 @@ fn envelope<T: Hinted>(
                 after,
                 filters: hash.to_owned(),
             }
-            .encode(),
+            .encode_at(now),
         ),
         _ => None,
     };

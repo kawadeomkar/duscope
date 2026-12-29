@@ -331,17 +331,26 @@ impl<'c> Terms<'c> {
     fn rest(&self, binds: &mut Binds, out: &mut Vec<String>) {
         let cut = self.cut;
         if !cut.kinds.is_empty() {
-            // A row of `files` is never a directory.
+            // A row of `files` is never a directory. The reader takes a
+            // kind it does not name for `other` (whatever the text says),
+            // so `other` keeps every row whose kind is not one it names.
             let marks: Vec<String> = cut
                 .kinds
                 .iter()
-                .filter(|&&kind| kind != "dir")
+                .filter(|&&kind| kind == "file" || kind == "symlink")
                 .map(|&kind| binds.mark(kind.to_owned()))
                 .collect();
-            out.push(if marks.is_empty() {
-                "0".to_owned()
-            } else {
-                format!("f.kind IN ({})", marks.join(", "))
+            let mut keeps = Vec::new();
+            if !marks.is_empty() {
+                keeps.push(format!("f.kind IN ({})", marks.join(", ")));
+            }
+            if cut.kinds.contains(&"other") {
+                keeps.push("f.kind NOT IN ('file', 'symlink', 'dir')".to_owned());
+            }
+            out.push(match keeps.len() {
+                0 => "0".to_owned(),
+                1 => keeps.remove(0),
+                _ => format!("({})", keeps.join(" OR ")),
             });
         }
         let time = match cut.time {
@@ -449,6 +458,24 @@ impl Index {
         cut: Option<Cut>,
         plan: Option<Plan>,
     ) -> Result<Ranked, CoreError> {
+        self.largest_files_past(dir, 0, limit, cut, plan)
+    }
+
+    /// [`Index::largest_files`] for the `limit` rows past the first `skip`:
+    /// the first `skip + limit` rows, ranked, and how many matched. When
+    /// `skip` is that count or more, no row is read: the count alone
+    /// answers, with no rows.
+    pub fn largest_files_past(
+        &self,
+        dir: u32,
+        skip: u64,
+        limit: usize,
+        cut: Option<Cut>,
+        plan: Option<Plan>,
+    ) -> Result<Ranked, CoreError> {
+        let limit = usize::try_from(skip)
+            .unwrap_or(usize::MAX)
+            .saturating_add(limit);
         let cut = cut.unwrap_or_default();
         let root = self.node(dir);
         let corrupt = |e: rusqlite::Error| self.corrupt(&e);
@@ -477,7 +504,7 @@ impl Index {
             }
             None => self.choose(&terms, &root, limit).map_err(corrupt)?,
         };
-        if limit == 0 || total_count == 0 {
+        if limit == 0 || skip >= total_count {
             return Ok(Ranked {
                 ids: Vec::new(),
                 total_count,
@@ -511,7 +538,11 @@ impl Index {
         // The rows larger than the last one kept are all here, and few: they
         // are ranked by size, then path. The rows tied with the last one may
         // be most of the tree (a tree of equal files), so the first of them
-        // in path order are found by walking the tree in that order.
+        // in path order are found by walking the tree in that order. The
+        // rows' paths are read in id order, which is the index's: a deep
+        // page reads its rows' entries in blocks, not one read a row in the
+        // order of their sizes. Rows of one size come in id order already,
+        // so the ranking is the same.
         let size_of = |n: &Node| n.size(cut.size);
         let mut ids: Vec<u32> = match found.last() {
             Some(&(_, boundary)) if found.len() == limit => {
@@ -520,6 +551,7 @@ impl Index {
                     .filter(|&&(_, size)| size != boundary)
                     .map(|&(id, _)| id)
                     .collect();
+                above.sort_unstable();
                 sort_ids_by(self, &mut above, SortKey::Size, false, size_of);
                 let ties = self
                     .first_in_path_order(dir, boundary, &terms, limit - above.len())
@@ -529,6 +561,7 @@ impl Index {
             }
             _ => {
                 let mut all: Vec<u32> = found.into_iter().map(|(id, _)| id).collect();
+                all.sort_unstable();
                 sort_ids_by(self, &mut all, SortKey::Size, false, size_of);
                 all
             }

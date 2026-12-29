@@ -1599,3 +1599,67 @@ fn p5_core_31_a_count_of_an_honest_scan_is_its_files_of_the_kind() {
     assert_eq!(index.failure(), None);
     assert_eq!(single.failure(), None);
 }
+
+#[test]
+fn p5_core_23_type_other_keeps_on_the_plans_what_the_reader_reads_as_other() {
+    let env = TestEnv::new();
+    let dir = env.tmp_dir();
+    let (_, _, _, index) = fixture(&dir);
+    // Three files whose kind is a word the reader does not name, as
+    // another program may write: each reads back as `other`.
+    let ids = index.largest_files(0, 3, None, None).unwrap().ids;
+    drop(index);
+    let file = index_path(&dir, &ScanId::new(b"plan", 1, [0; 8]));
+    let db = rusqlite::Connection::open(&file).unwrap();
+    for (id, kind) in ids.iter().zip(["fifo", "socket", "block device"]) {
+        let changed = db
+            .execute(
+                "UPDATE files SET kind = ?1 WHERE id = ?2",
+                rusqlite::params![kind, id],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+    drop(db);
+    let index = Index::open(&file).unwrap();
+    for &id in &ids {
+        assert_eq!(query::kind_name(index.node(id).kind), "other");
+    }
+    let everything = query::globs(["*"]).unwrap();
+    for kinds in [
+        vec!["other"],
+        vec!["file", "other"],
+        vec!["symlink", "other"],
+        vec!["file"],
+        vec!["dir", "other"],
+    ] {
+        // The walk: a glob reads paths, which no plan does.
+        let walked = query::top(
+            &index,
+            &TopQuery {
+                files: true,
+                limit: Some(1_000),
+                filters: Filters {
+                    kinds: kinds.clone(),
+                    glob: Some(everything.clone()),
+                    ..Filters::default()
+                },
+                ..TopQuery::default()
+            },
+        );
+        let want: Vec<String> = walked.entries.iter().map(|e| e.path.clone()).collect();
+        if kinds.contains(&"other") {
+            assert!(walked.total_count >= 3, "{kinds:?}");
+        }
+        for plan in PLANS {
+            let cut = Cut {
+                kinds: kinds.clone(),
+                ..Cut::default()
+            };
+            let got = index.largest_files(0, 1_000, Some(cut), plan).unwrap();
+            assert_eq!(paths(&index, &got.ids), want, "{kinds:?} {plan:?}");
+            assert_eq!(got.total_count, walked.total_count, "{kinds:?} {plan:?}");
+        }
+    }
+    assert!(index.failure().is_none());
+}
