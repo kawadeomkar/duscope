@@ -57,6 +57,19 @@ or
 .BR treemap ,
 or the agent and CI variables of ENVIRONMENT), or when the terminal is
 smaller than 80\(mu24.
+Made smaller than that while it runs, the viewer draws one line asking for
+more room, and until it has 80\(mu24 again answers only
+.BR q ,
+.B Ctrl\-C
+and
+.BR ? ;
+with the filter prompt or the mark pane open, where
+.B q
+and
+.B ?
+would be typed into what cannot be seen, only
+.BR Ctrl\-C .
+No other key, click, wheel or paste does anything.
 The viewer gives the terminal back as it found it when it ends: by
 .B q
 or
@@ -65,6 +78,11 @@ by an error, or by the signals
 .B SIGTERM
 and
 .BR SIGHUP .
+A save that
+.B r
+has under way is stopped first, and waited for, up to 2 seconds, so that
+it leaves nothing behind; a rescan still walking has written nothing, and
+is not waited for.
 .SS Screen
 The top row holds the scan's path, the four views and the status; the
 second, the path from the scan's root to the selection.
@@ -74,7 +92,9 @@ selection's facts (its size, its counts, its shares of its folder and of
 the scan, its type, when it was modified, its mode and owner); its
 siblings, the entries of its folder, largest first or in the
 .B s
-sort, which reach entries too small to have a tile; and the legend, what
+sort, which reach entries too small to have a tile (on the map's root, the
+scan's or the zoomed folder, which the selection does not leave, the
+root's own entries); and the legend, what
 the colours stand for and how much of the map each takes.
 Narrower, the facts fold into a pane under the map.
 The last row is the key line: six keys for the view and the pane in
@@ -267,6 +287,8 @@ or a scan that
 .B \-\-no\-save
 kept unsaved), walk the command's path again with its own options instead,
 reload on that walk, and save nothing.
+Quitting while the rescan runs stops it: its scan is not saved, and
+nothing of it is left.
 .TP
 .B ?
 List the keys;

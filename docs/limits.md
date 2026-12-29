@@ -792,9 +792,8 @@ local directory. On macOS the file is built without locks.
 
 ### A save stopped by a signal
 
-From the creation of a save's temporary file to its rename (a rescan the
-interactive viewer runs aside), `SIGINT`, `SIGTERM` and `SIGHUP` stop the
-save, which removes its file; then `SIGINT`
+From the creation of a save's temporary file to its rename, `SIGINT`,
+`SIGTERM` and `SIGHUP` stop the save, which removes its file; then `SIGINT`
 exits 130, and `SIGTERM` and `SIGHUP` end the process as their default
 action does (a shell reports 143 and 129). The MCP server answers the call
 whose save stopped `interrupted`, then ends the same way. `SIGKILL`, any
@@ -802,6 +801,24 @@ other signal, or a crash leaves the temporary file and its lock file, and
 the system lets go of the save's lock. Every save first removes such
 files, as `duscope scans --prune` does, and the MCP server does so as it
 starts ([Saves that share an index directory](#saves-that-share-an-index-directory)).
+
+The rescan the interactive viewer runs aside (`r`) saves the same way, and
+its save stops when the viewer ends: by `q` or `Ctrl-C` (keys in the
+viewer, not signals), or by `SIGTERM` or `SIGHUP`. The viewer waits for the
+save to remove its file, up to 2 seconds, before it gives the terminal
+back; then `q` and `Ctrl-C` exit 0, and `SIGTERM` and `SIGHUP` end the
+process as above. A stopped save ends in milliseconds: 24 stops at random
+points of the save of a rescanned tree of 875,000 files (8 each of `q`,
+`SIGTERM` and `SIGHUP`, a debug build on macOS) each ended the process
+within 19 ms. Once the viewer is ending no save begins, and a rescan still
+walking has nothing to remove, so the viewer does not wait for it. A save
+still running when the wait is up ends with the process, which leaves its
+files to the next save. The rescan stopped this way is not reported, and
+its scan is not saved; one whose file has its name already stays. A
+`SIGINT` sent from outside while the save runs stops it too, and removes
+its file, but leaves the viewer running, which says the rescan was
+interrupted ([`kill -INT` and `kill -QUIT` leave the terminal
+raw](#kill--int-and-kill--quit-leave-the-terminal-raw)).
 
 ### Saves that share an index directory
 
