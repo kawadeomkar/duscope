@@ -5385,3 +5385,56 @@ fn p5_core_33_files_named_reads_the_last_file_after_a_full_page() {
     assert_eq!(rows[1_023], last - 1);
     assert_eq!(rows.last(), Some(&last));
 }
+
+/// P5-CORE-33: a block's files read apart from `dirs` take every column
+/// an entry read alone takes, in its place, but their parent's depth.
+#[test]
+fn p5_core_33_b_a_blocks_file_columns_are_an_entrys_but_the_depth() {
+    let columns = |list: &str| -> Vec<String> {
+        list.split(',')
+            .map(|column| column.trim().to_owned())
+            .collect()
+    };
+    let alone = columns(super::FILE_COLUMNS);
+    let block = columns(super::BLOCK_FILE_COLUMNS);
+    assert_eq!(alone.len(), block.len());
+    for (n, (alone, block)) in alone.iter().zip(&block).enumerate() {
+        if n == 13 {
+            assert_eq!((alone.as_str(), block.as_str()), ("d.depth", "NULL"));
+        } else {
+            assert_eq!(alone, block, "column {n}");
+        }
+    }
+}
+
+/// P5-CORE-33: a block whose files take their parent's depth from a row
+/// before the block, its depth damaged, is refused as a read of one of
+/// those files alone refuses it, with the same message: the block's files
+/// are read again, each joined to its parent's row.
+#[test]
+fn p5_core_33_b_a_damaged_depth_before_the_block_is_refused_as_an_entry_alone_is() {
+    let env = TestEnv::new();
+    let dir = env.tmp_dir();
+    let mut tree = MemProvider::new("/t");
+    for f in 0..300u64 {
+        tree.file(format!("a/b/f{f:03}"), f);
+    }
+    let file = small_index(&dir, &tree, "000000000001", 0);
+    let db = Connection::open(&file).unwrap();
+    db.execute_batch("UPDATE dirs SET depth = -1 WHERE id = 2")
+        .unwrap();
+    drop(db);
+    let index = Index::open(&file).unwrap();
+    // a/b (id 2) holds ids 3 to 302: the second block's files are its.
+    assert_eq!(index.len(), 303);
+    let alone = index.read_one(300, None).unwrap_err().to_string();
+    assert!(alone.contains("13"), "the joined column's: {alone}");
+    let block = index.read_block(256, None).unwrap_err().to_string();
+    assert_eq!(block, alone);
+    let mut held = super::Held::default();
+    let block = index
+        .read_block(256, Some(&mut held))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(block, alone);
+}
