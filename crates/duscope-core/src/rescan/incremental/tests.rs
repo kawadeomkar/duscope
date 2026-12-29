@@ -2451,6 +2451,67 @@ fn p5_core_31_a_graft_from_a_damaged_saved_scan_fails() {
     }
 }
 
+/// A rescan that takes a subtree from a saved scan whose ids repeat in
+/// pairs that balance fails `IndexCorrupt` before it writes: two files
+/// moved onto the ids of two directories of the subtree, one up and one
+/// down by one, so that the count, least id, greatest id and sum of the
+/// subtree's ids are those of each id once. The graft holds each row, not
+/// those four figures.
+#[test]
+fn p5_core_31_a_graft_from_ids_that_repeat_in_pairs_that_balance_fails() {
+    let env = TestEnv::new();
+    let (saved, root, _) = grafted(&env);
+    let dir = |name: &str| -> (u32, u32) {
+        saved
+            .db()
+            .query_row(
+                "SELECT id, last_id FROM dirs WHERE name = ?1",
+                [name.as_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    };
+    let ((first, last), (low, _), (high, _)) = (dir("keep"), dir("k03"), dir("k10"));
+    let figures = |index: &Index| -> (i64, i64, i64, i64) {
+        index
+            .db()
+            .query_row(
+                "SELECT COUNT(*), MIN(id), MAX(id), SUM(id) FROM (SELECT id FROM dirs \
+                 WHERE id BETWEEN ?1 AND ?2 UNION ALL SELECT id FROM files \
+                 WHERE id BETWEEN ?1 AND ?2)",
+                [first, last],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap()
+    };
+    let parents: (u32, u32) = saved
+        .db()
+        .query_row(
+            "SELECT (SELECT parent_id FROM files WHERE id = ?1), \
+             (SELECT parent_id FROM files WHERE id = ?2)",
+            [low + 1, high - 1],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(parents, (low, dir("k09").0));
+    let sql = format!(
+        "UPDATE files SET id = {low} WHERE id = {}; UPDATE files SET id = {high} WHERE id = {};",
+        low + 1,
+        high - 1
+    );
+    let parent = damaged(&env, &saved, "balanced", changed_by(&sql));
+    assert_eq!(figures(&parent), figures(&saved));
+    let replay = |under: &Path| Ok(reporting(under, &["changed"]));
+    let history = script(&replay);
+    let merged = env.tmp_dir().join("merged");
+    match incremental(&parent, &root, &merged, &history) {
+        Err(Stop::Index(CoreError::IndexCorrupt { .. })) => {}
+        Err(other) => panic!("{other:?}"),
+        Ok((merged, _)) => panic!("merged {} entries", merged.len()),
+    }
+    assert!(!merged.exists(), "wrote {}", merged.display());
+}
+
 /// The same rescan of the honest saved scan grafts every row: it equals a
 /// full scan.
 #[test]

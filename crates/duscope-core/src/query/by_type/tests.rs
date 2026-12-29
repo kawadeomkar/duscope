@@ -14,7 +14,7 @@ use proptest::prelude::*;
 
 use super::{ByTypeQuery, Kept, from_index, index, keep_largest, largest_first, tally};
 use crate::arena::Arena;
-use crate::index::reader::range::tests::{ROOT, cut, dir_of, single};
+use crate::index::reader::range::tests::{ROOT, cut, dir_of, ended, lower, single, twice};
 use crate::index::reader::tests::small_index;
 use crate::index::writer::totals::{tree, written};
 use crate::index::{Index, IndexWriter, ScanId, ScanMeta, index_path};
@@ -696,8 +696,8 @@ fn many_pages(dir: &Path) -> PathBuf {
 }
 
 /// by-type of a directory whose read of `files` a damaged page ends early
-/// fails `IndexCorrupt` at the first id the read did not reach, where it
-/// answered from the files before it.
+/// fails `IndexCorrupt`, its figures those of the ids before the first it
+/// did not reach, where it answered from the files before it.
 #[test]
 fn p5_core_31_by_type_of_a_directory_cut_short_fails() {
     let env = TestEnv::new();
@@ -715,7 +715,7 @@ fn p5_core_31_by_type_of_a_directory_cut_short_fails() {
             None
         );
         let failure = index.failure().expect("the read failed");
-        assert!(failure.contains(&format!("has id {first},")), "{failure}");
+        assert!(failure.contains(&ended(big, last, first - 1)), "{failure}");
     }
 }
 
@@ -733,7 +733,10 @@ fn p5_core_31_by_type_of_the_scan_with_a_rule_range_cut_short_fails() {
     let index = Index::open(&file).unwrap();
     assert_eq!(from_index(&index, &query(&Classes::vendored(), 0)), None);
     let failure = index.failure().expect("the read failed");
-    assert!(failure.contains(&format!("has id {first},")), "{failure}");
+    assert!(
+        failure.contains(&ended(modules, last, first - 1)),
+        "{failure}"
+    );
 }
 
 /// by-type of the whole scan whose read of `dirs` a damaged page ends
@@ -753,6 +756,47 @@ fn p5_core_31_by_type_of_the_scan_with_its_directories_cut_short_fails() {
     assert_eq!(from_index(&index, &query(&Classes::vendored(), 0)), None);
     let failure = index.failure().expect("the read failed");
     assert!(failure.contains(&format!("has id {first},")), "{failure}");
+}
+
+/// by-type of a directory, and of the scan through a rule's directory,
+/// whose read of `files` a damaged key or page leads astray but does not
+/// end, fails `IndexCorrupt`, where it counted the wrong rows: a row whose
+/// key reads below the range, which the read gives in place of its own id,
+/// or a leaf given twice in place of the next.
+#[test]
+fn p5_core_31_by_type_of_a_read_led_astray_fails() {
+    let env = TestEnv::new();
+    let classes = Classes::vendored();
+    for (name, whole) in [("big", false), ("node_modules", true)] {
+        for led in ["below", "twice"] {
+            let file = many_pages(&env.tmp_dir().join(format!("{name}-{led}")));
+            let index = Index::open(&file).unwrap();
+            let (first, last) = dir_of(&index, name);
+            drop(index);
+            let range = (first + 300, last - 1);
+            let read = if led == "below" {
+                lower(&file, "files", range, 1);
+                format!(
+                    "a read of them gave {} rows of ids 1 to {last} ",
+                    last - first + 1
+                )
+            } else {
+                twice(&file, "files", range);
+                "a read of them gave ".to_owned()
+            };
+            let index = Index::open(&file).unwrap();
+            let q = query(&classes, 0);
+            let answer = if whole {
+                from_index(&index, &q)
+            } else {
+                from_index(&Subtree::new(&index, first), &q)
+            };
+            assert_eq!(answer, None, "{name} {led}");
+            let failure = index.failure().expect("the read failed");
+            let what = format!("from id {first} to {last} are not each id once: {read}");
+            assert!(failure.contains(&what), "{name} {led}: {failure}");
+        }
+    }
 }
 
 /// The scans the damage tests take, whole, answer as the walk: the scan,

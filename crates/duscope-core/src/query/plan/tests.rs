@@ -20,7 +20,7 @@ use super::{Cut, Plan, walks};
 use crate::CoreError;
 use crate::arena::Arena;
 use crate::envelope::{StaleEntry, TopEntry};
-use crate::index::reader::range::tests::{ROOT, cut, dir_of, single};
+use crate::index::reader::range::tests::{ROOT, cut, dir_of, ended, lower, single, twice};
 use crate::index::reader::tests::small_index;
 use crate::index::{Index, IndexWriter, ScanId, ScanMeta, index_path};
 use crate::query::{
@@ -1517,23 +1517,62 @@ fn files_counted(index: &Index, at: u32) -> Result<u64, CoreError> {
 }
 
 /// A count of a directory's files of a kind, whose read of `files` a
-/// damaged page ends early, fails `IndexCorrupt` at the first id the read
-/// did not reach, where it counted the files before it.
+/// damaged page ends early, fails `IndexCorrupt`, its figures those of the
+/// ids before the first it did not reach, where it counted the files
+/// before it; so does the scan's, whose read of the directories after it
+/// is whole.
 #[test]
 fn p5_core_31_a_count_of_a_directory_cut_short_fails() {
     let env = TestEnv::new();
     let file = many_pages(&env.tmp_dir().join("saved"));
     let index = Index::open(&file).unwrap();
     let (big, last) = dir_of(&index, "big");
+    let scan_last = index.len() - 1;
     drop(index);
     let first = cut(&file, "files", big + 300, last - 1);
-    for at in [big, 0] {
+    for (at, what) in [
+        (big, ended(big, last, first - 1)),
+        (0, format!("from id 0 to {scan_last} are not each id once")),
+    ] {
         let index = Index::open(&file).unwrap();
         match files_counted(&index, at) {
             Err(CoreError::IndexCorrupt { message, .. }) => {
-                assert!(message.contains(&format!("has id {first},")), "{message}");
+                assert!(message.contains(&what), "{message}");
             }
             other => panic!("{at}: {other:?}"),
+        }
+    }
+}
+
+/// A count of a directory's files of a kind whose read of `files` a
+/// damaged key or page leads astray but does not end fails `IndexCorrupt`,
+/// where it counted the wrong rows: a row whose key reads below the range,
+/// which the read gives in place of its own id, or a leaf given twice in
+/// place of the next.
+#[test]
+fn p5_core_31_a_count_of_a_read_led_astray_fails() {
+    let env = TestEnv::new();
+    for led in ["below", "twice"] {
+        let file = many_pages(&env.tmp_dir().join(led));
+        let index = Index::open(&file).unwrap();
+        let (big, last) = dir_of(&index, "big");
+        drop(index);
+        let read = if led == "below" {
+            lower(&file, "files", (big + 300, last - 1), 1);
+            format!(
+                "a read of them gave {} rows of ids 1 to {last} ",
+                last - big + 1
+            )
+        } else {
+            twice(&file, "files", (big + 300, last - 1));
+            "a read of them gave ".to_owned()
+        };
+        let what = format!("from id {big} to {last} are not each id once: {read}");
+        match files_counted(&Index::open(&file).unwrap(), big) {
+            Err(CoreError::IndexCorrupt { message, .. }) => {
+                assert!(message.contains(&what), "{led}: {message}");
+            }
+            other => panic!("{led}: {other:?}"),
         }
     }
 }

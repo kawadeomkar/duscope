@@ -1,11 +1,15 @@
 //! P5-CORE-31: a verb that reads a saved scan's rows by a range of ids
 //! fails `index_corrupt` (exit 5) where a damaged page or key ends the read
-//! early, before it answers from the rows before it: `by-type` of a
+//! early, or gives a row in place of another, before it answers from the
+//! rows it read: `by-type` of a
 //! directory (and the MCP server's `duscope_by_type`), `top --files` with a
 //! kind, `export` of a directory's hard links, and `clean`'s plan. The
 //! damage is done to a real save, at a leaf of the table the test finds in
 //! it. The same scan, whole, answers: a directory of many files, one of a
 //! single file, an empty one, one file, and a scan of a single file.
+//! `clean`'s plan and `export` hold each row they read, so they also fail
+//! on ids that repeat in pairs that balance, which the four figures the
+//! verbs that only add rows up hold let through.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
@@ -149,11 +153,14 @@ fn leaves(file: &Path, table: &str) -> (Vec<(usize, i64)>, usize) {
 /// How a leaf is damaged: 0xa5 over its cells, its header and its cells'
 /// offsets left whole, so that its first row's key reads as a huge id; or
 /// that key alone rewritten to the largest its bytes hold, the row whole,
-/// which a read of the whole table still reads.
+/// which a read of the whole table still reads; or that key rewritten to 1
+/// in the same bytes, which a read by a range of ids gives in place of the
+/// row's own id, and does not end.
 #[derive(Debug, Clone, Copy)]
 enum Damage {
     Cells,
     Key,
+    Below,
 }
 
 /// Damages the saved scan `file` so that a read of `table`'s rows by a
@@ -188,9 +195,29 @@ fn cut(file: &Path, table: &str, (after, before): (u32, u32), damage: Damage) ->
             bytes[key + length - 1] = 0x7f;
             assert!(varint(&bytes[key..]).0 > before);
         }
+        Damage::Below => {
+            let cell = at + usize::from(u16::from_be_bytes([bytes[at + 8], bytes[at + 9]]));
+            let (_, payload) = varint(&bytes[cell..]);
+            let (_, length) = varint(&bytes[cell + payload..]);
+            let key = cell + payload;
+            bytes[key..key + length - 1].fill(0x80);
+            bytes[key + length - 1] = 0x01;
+            assert_eq!(varint(&bytes[key..]), (1, length));
+        }
     }
     fs::write(file, bytes).unwrap();
     u32::try_from(first).unwrap()
+}
+
+/// The error of a read of the ids from `first` to `last`, held by its
+/// figures, that a damaged page ended after `reached`.
+fn ended(first: u32, last: u32, reached: u32) -> String {
+    format!(
+        "the rows of dirs and files from id {first} to {last} are not each id once: a read of \
+         them gave {} rows of ids {first} to {reached} that add up to {}",
+        reached - first + 1,
+        (u64::from(first) + u64::from(reached)) * u64::from(reached - first + 1) / 2
+    )
 }
 
 /// `duscope ARGS --json` against the scan `id`.
@@ -213,13 +240,19 @@ fn envelope(out: &Output) -> Value {
     })
 }
 
-/// `out` failed as a damaged index does: exit 5, `index_corrupt`, its
-/// message naming `what`.
-fn corrupt(out: &Output, what: &str) {
+/// `out` failed as a damaged index does: exit 5, `index_corrupt`. Its
+/// message.
+fn refused(out: &Output) -> String {
     let value = envelope(out);
     assert_eq!(out.status.code(), Some(5), "{value}");
     assert_eq!(value["error"]["code"], "index_corrupt", "{value}");
-    let message = value["error"]["message"].as_str().unwrap();
+    value["error"]["message"].as_str().unwrap().to_owned()
+}
+
+/// `out` failed as a damaged index does ([`refused`]), its message naming
+/// `what`.
+fn corrupt(out: &Output, what: &str) {
+    let message = refused(out);
     assert!(message.contains(what), "{what}: {message}");
 }
 
@@ -267,8 +300,32 @@ fn p5_core_31_by_type_and_a_count_of_a_directory_cut_short_fail() {
     }
     let (first, last) = ids_of(&file, "big");
     let left_out = cut(&file, "files", (first + 300, last - 1), Damage::Cells);
-    let reported = format!("no row of dirs or files has id {left_out},");
+    let reported = ended(first, last, left_out - 1);
     let big = big.to_str().unwrap();
+    corrupt(&run(&env, &id, &["by-type", big]), &reported);
+    corrupt(
+        &run(&env, &id, &["top", "--files", "--type", "file", big]),
+        &reported,
+    );
+}
+
+/// `by-type` of a directory and `top --files --type file` of it, whose
+/// reads of `files` give a row whose damaged key reads below the
+/// directory's id, in place of its own, fail `index_corrupt` where they
+/// counted that row among the directory's files.
+#[test]
+fn p5_core_31_by_type_and_a_count_of_a_read_given_a_key_below_it_fail() {
+    let env = TestEnv::new();
+    let (root, id, file) = saved(&env);
+    let big = root.join("big");
+    let big = big.to_str().unwrap();
+    let (first, last) = ids_of(&file, "big");
+    cut(&file, "files", (first + 300, last - 1), Damage::Below);
+    let reported = format!(
+        "the rows of dirs and files from id {first} to {last} are not each id once: a read of \
+         them gave {} rows of ids 1 to {last} ",
+        last - first + 1
+    );
     corrupt(&run(&env, &id, &["by-type", big]), &reported);
     corrupt(
         &run(&env, &id, &["top", "--files", "--type", "file", big]),
@@ -323,7 +380,7 @@ fn p5_core_31_the_by_type_tool_of_a_directory_cut_short_fails() {
         error["message"]
             .as_str()
             .unwrap()
-            .contains(&format!("no row of dirs or files has id {left_out},")),
+            .contains(&ended(first, last, left_out - 1)),
         "{error}"
     );
 }
@@ -392,6 +449,94 @@ fn p5_core_31_a_clean_plan_cut_short_fails() {
     let (first, last) = ids_of(&file, "linked/a");
     cut(&file, "shared_members", (first, last - 10), Damage::Key);
     corrupt(&run(&env, &id, &["clean", a]), "shared_members");
+}
+
+/// The count, least id, greatest id and sum of the ids of `dirs` and
+/// `files` from `first` to `last` in the saved scan `file`.
+fn figures(file: &Path, first: u32, last: u32) -> (i64, i64, i64, i64) {
+    let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    db.query_row(
+        "SELECT COUNT(*), MIN(id), MAX(id), SUM(id) FROM (SELECT id FROM dirs \
+         WHERE id BETWEEN ?1 AND ?2 UNION ALL SELECT id FROM files WHERE id BETWEEN ?1 AND ?2)",
+        [first, last],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )
+    .unwrap()
+}
+
+/// `clean`'s plan and `export` of a directory whose ids repeat in pairs
+/// that balance fail `index_corrupt` (exit 5), where a read held by the
+/// count, least id, greatest id and sum of its ids alone takes the
+/// directory's rows as whole: two files moved onto the ids of two of its
+/// subdirectories, one up and one down by one, so that each of those ids
+/// comes twice, the two left out are missing, and the four figures are
+/// those of each id once. Whole, the plan is a dry run's and the export
+/// writes. The two subdirectories lie past the first 256 ids, the block of
+/// rows the reader loads to find `big`, so that its read of the range
+/// meets the damage first.
+#[test]
+fn p5_core_31_a_clean_plan_and_an_export_of_ids_that_repeat_in_pairs_that_balance_fail() {
+    let env = TestEnv::new();
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+    for d in 0..20 {
+        let dir = root.join(format!("big/d{d:02}"));
+        fs::create_dir_all(&dir).unwrap();
+        for f in 0..30 {
+            fs::write(dir.join(format!("f{f:02}.txt")), vec![b'x'; f % 7 + 1]).unwrap();
+        }
+    }
+    let id = save(&env, &root);
+    let file = env.index_dir().join("scans").join(format!("{id}.db"));
+    let big = root.join("big");
+    let big = big.to_str().unwrap();
+    let export = |env: &TestEnv| {
+        env.cmd()
+            .args(["export", big, "--scan", &id, "--format", "ndjson"])
+            .output()
+            .unwrap()
+    };
+    let plan = answered(&run(&env, &id, &["clean", big]), 1);
+    assert_eq!(plan["error"]["code"], "confirmation_required", "{plan}");
+    let out = export(&env);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (first, last) = ids_of(&file, "big");
+    let (low, _) = ids_of(&file, "big/d10");
+    let (high, _) = ids_of(&file, "big/d15");
+    assert!(256 <= low && low + 1 < high - 1, "{low}, {high}");
+    let whole = figures(&file, first, last);
+    let db = Connection::open(&file).unwrap();
+    let parents: (u32, u32) = db
+        .query_row(
+            "SELECT (SELECT parent_id FROM files WHERE id = ?1), \
+             (SELECT parent_id FROM files WHERE id = ?2)",
+            [low + 1, high - 1],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(parents, (low, ids_of(&file, "big/d14").0));
+    db.execute_batch(&format!(
+        "UPDATE files SET id = {low} WHERE id = {}; UPDATE files SET id = {high} WHERE id = {};",
+        low + 1,
+        high - 1
+    ))
+    .unwrap();
+    drop(db);
+    assert_eq!(figures(&file, first, last), whole);
+    refused(&run(&env, &id, &["clean", big]));
+    let out = export(&env);
+    assert_eq!(
+        out.status.code(),
+        Some(5),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let error: Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(error["error"]["code"], "index_corrupt", "{error}");
 }
 
 /// A scan of a single file, stored as its root with no directory row,

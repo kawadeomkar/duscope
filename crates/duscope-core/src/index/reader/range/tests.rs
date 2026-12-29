@@ -7,7 +7,7 @@ use std::path::Path;
 use duscope_testkit::TestEnv;
 use duscope_walk::{Attrs, MemProvider, WalkOptions};
 
-use super::{Ascending, Held, Ids, Pass};
+use super::{Ascending, Held, Ids, Pass, SPAN, Span};
 use crate::arena::Arena;
 use crate::index::reader::Placed;
 use crate::index::reader::tests::small_index;
@@ -141,6 +141,91 @@ pub(crate) fn rekey(file: &Path, table: &str, after: u32, before: u32) -> u32 {
     );
     std::fs::write(file, bytes).unwrap();
     u32::try_from(first).unwrap()
+}
+
+/// Damages the saved scan `file` at the leaf [`cut`] finds, in one key
+/// alone: the key of the leaf's first row rewritten to `key`, below the
+/// ids before it, in the same bytes (a varint of the file format may lead
+/// with groups of zero), its row whole. A read by a range of ids that
+/// reaches the leaf gives that row there, with its new key. Returns the
+/// key the row had.
+pub(crate) fn lower(file: &Path, table: &str, (after, before): (u32, u32), key: u8) -> u32 {
+    let (page, first, size) = leaf_after(file, table, after, before);
+    let mut bytes = std::fs::read(file).unwrap();
+    let at = (page - 1) * size;
+    let cell = at + usize::from(u16::from_be_bytes([bytes[at + 8], bytes[at + 9]]));
+    let (_, payload) = varint(&bytes[cell..]);
+    let (old, length) = varint(&bytes[cell + payload..]);
+    assert_eq!(old, first);
+    assert!(key < 0x80 && length < 9, "key {key} in {length} bytes");
+    bytes[cell + payload..cell + payload + length - 1].fill(0x80);
+    bytes[cell + payload + length - 1] = key;
+    assert_eq!(varint(&bytes[cell + payload..]), (i64::from(key), length));
+    std::fs::write(file, bytes).unwrap();
+    u32::try_from(first).unwrap()
+}
+
+/// Damages the saved scan `file` so that a read of `table`'s rows by a
+/// range of ids reads a leaf twice, in place of the leaf after it: of the
+/// first two leaves in key order whose first keys lie past `after`, the
+/// second's at or before `before`, the interior page that points to both
+/// is rewritten to point to the first twice. Returns both leaves' first
+/// keys: the first's, which the read gives twice, and the second's, which
+/// it leaves out with the rest of its leaf.
+pub(crate) fn twice(file: &Path, table: &str, (after, before): (u32, u32)) -> (u32, u32) {
+    let (leaves, size) = leaves(file, table);
+    let (after, before) = (i64::from(after), i64::from(before));
+    let Some(&[(again, first), (instead, second)]) = leaves
+        .windows(2)
+        .find(|pair| pair[0].1 > after && pair[1].1 <= before)
+    else {
+        panic!("no two leaves of {table} start in {after} + 1..={before}")
+    };
+    let mut bytes = std::fs::read(file).unwrap();
+    let pages = bytes.len() / size;
+    let number = |at: usize, bytes: &[u8]| {
+        usize::try_from(u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap())).unwrap()
+    };
+    // Each interior page's pointers in key order: its cells' first four
+    // bytes, then its rightmost child at 8.
+    let pointer = (1..=pages).find_map(|page| {
+        let at = (page - 1) * size;
+        let head = at + usize::from(page == 1) * 100;
+        if bytes[head] != 0x05 {
+            return None;
+        }
+        let cells = usize::from(u16::from_be_bytes([bytes[head + 3], bytes[head + 4]]));
+        let mut pointers: Vec<usize> = (0..cells)
+            .map(|cell| {
+                let offset = head + 12 + 2 * cell;
+                at + usize::from(u16::from_be_bytes([bytes[offset], bytes[offset + 1]]))
+            })
+            .collect();
+        pointers.push(head + 8);
+        pointers.windows(2).find_map(|pair| {
+            (number(pair[0], &bytes) == again && number(pair[1], &bytes) == instead)
+                .then_some(pair[1])
+        })
+    });
+    let pointer = pointer.unwrap_or_else(|| panic!("no interior page of {table} points to both"));
+    bytes[pointer..pointer + 4].copy_from_slice(&u32::try_from(again).unwrap().to_be_bytes());
+    std::fs::write(file, bytes).unwrap();
+    (
+        u32::try_from(first).unwrap(),
+        u32::try_from(second).unwrap(),
+    )
+}
+
+/// The error of a read of the ids from `first` to `last`, held by its
+/// figures, that gave each id from `first` up to `reached` and no other:
+/// one that a damaged page ended after `reached`.
+pub(crate) fn ended(first: u32, last: u32, reached: u32) -> String {
+    format!(
+        "the rows of dirs and files from id {first} to {last} are not each id once: a read of \
+         them gave {} rows of ids {first} to {reached} that add up to {}",
+        reached - first + 1,
+        (u64::from(first) + u64::from(reached)) * u64::from(reached - first + 1) / 2
+    )
 }
 
 /// The root of the tests' saved scans.
@@ -420,4 +505,137 @@ fn p5_core_31_a_whole_read_holds_its_keys_ascending() {
     let mut ids = Ascending::new("shared_members");
     ids.hold(3_u32).unwrap();
     assert!(ids.hold(2).is_err());
+}
+
+/// The figures of a read that gave the ids `dirs` of `dirs` and `files` of
+/// `files`, taken as a statement takes them ([`SPAN`]) from crafted tables
+/// whose ids may repeat or lie outside a range, as a damaged or crafted
+/// file's pages can give them; the same as those of the ids given one at a
+/// time ([`Span::add`]).
+fn figures(dirs: &[i64], files: &[i64]) -> Span {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    let (mut read, mut added) = (Span::default(), Span::default());
+    for (table, ids) in [("dirs", dirs), ("files", files)] {
+        db.execute(&format!("CREATE TABLE {table} (id INTEGER)"), [])
+            .unwrap();
+        for &id in ids {
+            db.execute(&format!("INSERT INTO {table} VALUES (?1)"), [id])
+                .unwrap();
+            added.add(id);
+        }
+        let span = db
+            .query_row(&format!("SELECT {SPAN} FROM {table}"), [], |row| {
+                Span::of(row, 0)
+            })
+            .unwrap();
+        read = read.and(span);
+    }
+    assert_eq!(read, added);
+    read
+}
+
+/// The error of the figures `span` held to the ids from `first` to `last`:
+/// the layout's, which a reader answers `IndexCorrupt`.
+fn refused(span: Span, first: u32, last: u32) -> String {
+    let err = span.hold(first, last).unwrap_err();
+    assert!(
+        matches!(&err, rusqlite::Error::SqliteFailure(e, _) if e.code == rusqlite::ErrorCode::DatabaseCorrupt),
+        "{err:?}"
+    );
+    err.to_string()
+}
+
+/// The figures of each id of a range once, in either table, hold: a
+/// subtree's, a directory's alone, a file's alone, and those of the
+/// largest ids a scan can have, whose sum the figures add up within.
+#[test]
+fn p5_core_31_the_figures_of_each_id_once_hold() {
+    figures(&[10, 13], &[11, 12, 14]).hold(10, 14).unwrap();
+    figures(&[7], &[]).hold(7, 7).unwrap();
+    figures(&[], &[0]).hold(0, 0).unwrap();
+    let top = i64::from(u32::MAX);
+    figures(&[top - 1], &[top])
+        .hold(u32::MAX - 1, u32::MAX)
+        .unwrap();
+}
+
+/// A read that left ids out, as one a damaged page ends early does, fails
+/// its figures: fewer rows, which add up to less; so does a read of no row.
+#[test]
+fn p5_core_31_the_figures_of_a_read_with_a_gap_fail() {
+    let err = refused(figures(&[10], &[11, 13, 14]), 10, 14);
+    assert!(
+        err.contains(
+            "the rows of dirs and files from id 10 to 14 are not each id once: a read of them \
+             gave 4 rows of ids 10 to 14 that add up to 48, where each id once is 5 rows that \
+             add up to 60"
+        ),
+        "{err}"
+    );
+    let err = refused(figures(&[], &[]), 3, 5);
+    assert!(err.contains("gave 0 rows of no id, where"), "{err}");
+}
+
+/// A read that gave an id below the range fails its least id, though its
+/// count, greatest id and sum are each id's once.
+#[test]
+fn p5_core_31_the_figures_of_a_read_with_an_id_below_the_range_fail() {
+    let err = refused(figures(&[9], &[12, 12, 13, 14]), 10, 14);
+    assert!(
+        err.contains("gave 5 rows of ids 9 to 14 that add up to 60, where each id once is 5"),
+        "{err}"
+    );
+}
+
+/// A read that gave an id above the range fails its greatest id, though
+/// its count, least id and sum are each id's once. A range read of the
+/// file format ends at the first key past its end, so only a crafted read
+/// gives one: the figures do not count on it.
+#[test]
+fn p5_core_31_the_figures_of_a_read_with_an_id_above_the_range_fail() {
+    let err = refused(figures(&[10], &[11, 11, 13, 15]), 10, 14);
+    assert!(
+        err.contains("gave 5 rows of ids 10 to 15 that add up to 60, where each id once is 5"),
+        "{err}"
+    );
+}
+
+/// A read whose ids repeat to more rows than the range has ids fails its
+/// count, though its least and greatest ids and its sum are each id's
+/// once.
+#[test]
+fn p5_core_31_the_figures_of_a_read_whose_ids_repeat_to_more_rows_fail() {
+    let err = refused(
+        figures(&[10, 20], &[13, 14, 13, 14, 13, 14, 13, 14, 13, 14]),
+        10,
+        20,
+    );
+    assert!(
+        err.contains(
+            "gave 12 rows of ids 10 to 20 that add up to 165, where each id once is 11 rows \
+             that add up to 165"
+        ),
+        "{err}"
+    );
+}
+
+/// A read that gave an id twice in place of another, as one that reads a
+/// page twice in place of the next does, fails its sum, though its count
+/// and least and greatest ids are each id's once.
+#[test]
+fn p5_core_31_the_figures_of_a_read_whose_id_comes_in_place_of_another_fail() {
+    let err = refused(figures(&[10], &[11, 11, 13, 14]), 10, 14);
+    assert!(
+        err.contains("gave 5 rows of ids 10 to 14 that add up to 59, where each id once is 5"),
+        "{err}"
+    );
+}
+
+/// What the figures do not hold: ids that repeat in pairs that balance, one
+/// above and one below each id they take the place of, inside the range,
+/// give each id's figures once. Only a crafted file gives such a read; its
+/// sums are of rows inside the range, no more of them than it has ids.
+#[test]
+fn p5_core_31_the_figures_pass_ids_that_repeat_in_pairs_that_balance() {
+    figures(&[10], &[12, 12, 12, 14]).hold(10, 14).unwrap();
 }
