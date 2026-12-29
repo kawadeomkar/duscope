@@ -384,3 +384,222 @@ fn p5_map_01_the_viewer_draws_emoji_names_as_wide_as_they_are_counted() {
         assert!(screen.contains(name), "{name} not in\n{screen}");
     }
 }
+
+/// [`app`], under a name a test's own `app` does not hide.
+fn viewer<'a>(view: &'a ArenaView<'a>, pack: &'a Pack, classes: &'a Classes) -> App<'a> {
+    app(view, pack, classes)
+}
+
+/// The bottom row of `terminal`'s screen: the key line.
+fn key_line(terminal: &Terminal<TestBackend>) -> String {
+    let buffer = terminal.backend().buffer();
+    let y = buffer.area.height - 1;
+    (0..buffer.area.width)
+        .map(|x| buffer[(x, y)].symbol())
+        .collect()
+}
+
+/// Draws `app`'s frame on `terminal` at `w`×`h`, as a resize does.
+fn resized(app: &mut App<'_>, terminal: &mut Terminal<TestBackend>, w: u16, h: u16) {
+    terminal.backend_mut().resize(w, h);
+    assert_eq!(app.on(&Event::Resize(w, h)), Flow::Redraw);
+    terminal
+        .draw(|f| app.draw(f.area(), f.buffer_mut()))
+        .unwrap();
+}
+
+#[test]
+fn p5_tui_02_a_key_the_prompt_ignores_redraws_when_it_clears_a_message() {
+    use crate::Input;
+    use crate::cursor::tests::{first_frame, press};
+
+    let (tree, classes) = (tree(), Classes::vendored());
+    let view = view(&tree);
+    let mocha = Pack::named("mocha").unwrap();
+    for ignored in [
+        key(KeyCode::Left, KeyModifiers::NONE),
+        key(KeyCode::Tab, KeyModifiers::NONE),
+        key(KeyCode::Home, KeyModifiers::NONE),
+        key(KeyCode::F(5), KeyModifiers::NONE),
+        key(KeyCode::Char('x'), KeyModifiers::CONTROL),
+    ] {
+        // `/`, `[`, `⏎`: no glob, and why beside the prompt.
+        let mut app = viewer(&view, &mocha, &classes);
+        let mut terminal = first_frame(&app, 100, 30);
+        for c in ['/', '['] {
+            press(&mut app, &mut terminal, &char(c));
+        }
+        press(
+            &mut app,
+            &mut terminal,
+            &key(KeyCode::Enter, KeyModifiers::NONE),
+        );
+        assert!(key_line(&terminal).contains("not a filter"));
+        // A key the prompt ignores clears it, and the screen shows that.
+        assert_eq!(
+            press(&mut app, &mut terminal, &ignored),
+            Flow::Redraw,
+            "{ignored:?}"
+        );
+        let line = key_line(&terminal);
+        assert!(!line.contains("not a filter"), "{ignored:?}: {line}");
+        assert!(line.contains("[▌"), "{ignored:?}: the prompt stays: {line}");
+        // With nothing left to clear it changes nothing.
+        assert_eq!(app.on(&ignored), Flow::Wait, "{ignored:?}");
+        // A rescan's failure said while the prompt is open goes the same way.
+        assert_eq!(
+            app.input(Input::RescanFailed("the tree has gone".to_owned())),
+            Flow::Redraw
+        );
+        terminal
+            .draw(|f| app.draw(f.area(), f.buffer_mut()))
+            .unwrap();
+        assert!(key_line(&terminal).contains("rescan failed"));
+        assert_eq!(
+            press(&mut app, &mut terminal, &ignored),
+            Flow::Redraw,
+            "{ignored:?}"
+        );
+        let line = key_line(&terminal);
+        assert!(!line.contains("rescan failed"), "{ignored:?}: {line}");
+    }
+}
+
+#[test]
+fn p5_tui_02_below_80_by_24_only_q_ctrl_c_and_the_help_act() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+    use crate::cursor::tests::{first_frame, press};
+
+    let (tree, classes) = (tree(), Classes::vendored());
+    let view = view(&tree);
+    let mocha = Pack::named("mocha").unwrap();
+    let ctrl_c = key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    let mouse = |kind| {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: 10,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    // With no frame drawn yet the keys act, as the tests of each key that
+    // draw nothing rely on.
+    let mut app = viewer(&view, &mocha, &classes);
+    let first = app.selected();
+    let up = key(KeyCode::Backspace, KeyModifiers::NONE);
+    assert_eq!(app.on(&up), Flow::Redraw);
+    assert_ne!(app.selected(), first);
+
+    // A frame drawn at 70×20 is the line asking for room: the keys, the
+    // wheel, a click and a paste that would act on what it does not show do
+    // nothing.
+    let mut app = viewer(&view, &mocha, &classes);
+    let mut terminal = first_frame(&app, 70, 20);
+    let first = app.selected();
+    for event in [
+        up.clone(),
+        char('G'),
+        char('j'),
+        char('d'),
+        char('D'),
+        char('/'),
+        char('z'),
+        char('2'),
+        char('i'),
+        char('c'),
+        key(KeyCode::Down, KeyModifiers::NONE),
+        key(KeyCode::Enter, KeyModifiers::NONE),
+        key(KeyCode::Tab, KeyModifiers::NONE),
+        key(KeyCode::Esc, KeyModifiers::NONE),
+        Event::Paste("*.db".to_owned()),
+        mouse(MouseEventKind::ScrollDown),
+        mouse(MouseEventKind::ScrollUp),
+        mouse(MouseEventKind::Down(MouseButton::Left)),
+    ] {
+        assert_eq!(
+            press(&mut app, &mut terminal, &event),
+            Flow::Wait,
+            "{event:?}"
+        );
+    }
+    assert_eq!(app.selected(), first);
+    assert!(app.marked_ids().is_empty());
+    assert!(!app.pane_open());
+    assert!(!app.facts_open());
+    assert_eq!(app.zoom_root(), 0);
+    assert_eq!(app.tab_label(), "treemap");
+    // `?` opens the help and closes it; `q` and Ctrl-C quit.
+    assert_eq!(press(&mut app, &mut terminal, &char('?')), Flow::Redraw);
+    assert_eq!(press(&mut app, &mut terminal, &char('?')), Flow::Redraw);
+    assert_eq!(app.on(&char('q')), Flow::Quit);
+    assert_eq!(app.on(&ctrl_c), Flow::Quit);
+    // Made larger again, the keys act.
+    resized(&mut app, &mut terminal, 100, 30);
+    assert_eq!(press(&mut app, &mut terminal, &up), Flow::Redraw);
+    assert_ne!(app.selected(), first);
+
+    // With the filter prompt open, made smaller: `q` and `?` would be its
+    // text, and nothing is typed into a prompt the screen does not show;
+    // Ctrl-C quits. Made larger, the prompt is as it was.
+    let mut app = viewer(&view, &mocha, &classes);
+    let mut terminal = first_frame(&app, 100, 30);
+    for c in ['/', 'a'] {
+        press(&mut app, &mut terminal, &char(c));
+    }
+    resized(&mut app, &mut terminal, 70, 20);
+    for event in [
+        char('q'),
+        char('?'),
+        char('b'),
+        key(KeyCode::Backspace, KeyModifiers::NONE),
+        key(KeyCode::Enter, KeyModifiers::NONE),
+        key(KeyCode::Esc, KeyModifiers::NONE),
+        Event::Paste("*.db".to_owned()),
+    ] {
+        assert_eq!(
+            press(&mut app, &mut terminal, &event),
+            Flow::Wait,
+            "{event:?}"
+        );
+    }
+    assert_eq!(app.on(&ctrl_c), Flow::Quit);
+    resized(&mut app, &mut terminal, 100, 30);
+    let line = key_line(&terminal);
+    assert!(line.contains(" a▌"), "{line}");
+    assert!(app.filter.is_none());
+}
+
+#[test]
+fn p5_tui_02_below_80_by_24_the_mark_pane_takes_only_ctrl_c() {
+    use crate::cursor::tests::{first_frame, press};
+
+    let (tree, classes) = (tree(), Classes::vendored());
+    let view = view(&tree);
+    let mocha = Pack::named("mocha").unwrap();
+    let ctrl_c = key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    // With the mark pane open, made smaller: `q` and `?` would be its
+    // answer; nothing is typed, `Esc` does not close it; Ctrl-C quits.
+    let mut app = viewer(&view, &mocha, &classes);
+    let mut terminal = first_frame(&app, 100, 30);
+    for c in ['d', 'D'] {
+        press(&mut app, &mut terminal, &char(c));
+    }
+    assert!(app.pane_open());
+    resized(&mut app, &mut terminal, 70, 20);
+    for event in [
+        char('q'),
+        char('?'),
+        char('y'),
+        key(KeyCode::Enter, KeyModifiers::NONE),
+        key(KeyCode::Esc, KeyModifiers::NONE),
+    ] {
+        assert_eq!(
+            press(&mut app, &mut terminal, &event),
+            Flow::Wait,
+            "{event:?}"
+        );
+    }
+    assert!(app.pane_open());
+    assert_eq!(app.on(&ctrl_c), Flow::Quit);
+}

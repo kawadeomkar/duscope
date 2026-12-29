@@ -415,3 +415,115 @@ fn p4_tui_01_a_key_sent_as_resizes_land_is_answered() {
     assert_eq!(exited(&mut terminal), 0);
     assert_restored(&terminal);
 }
+
+// P5-TUI-02: made smaller than 80×24 while it runs, the viewer takes no
+// key but `q`, `Ctrl-C` and `?`, none with the mark pane open but `Ctrl-C`.
+
+/// Whether `s` shows the viewer's own frame at `cols`×`rows`: the key line
+/// on the last row, the panes' bottom border ending at the last column of
+/// the row above. What a resize leaves of the frame before has neither: a
+/// growth from below 80×24 leaves one line.
+fn frame_at(s: &Screen, cols: u16, rows: u16) -> bool {
+    let border = s.row_text(rows - 2);
+    let border = border.trim_end();
+    up(s)
+        && !s.row_text(rows - 1).trim().is_empty()
+        && border.ends_with('╯')
+        && border.chars().count() == usize::from(cols)
+}
+
+/// Resizes `terminal` to `cols`×`rows` and waits for what the viewer
+/// draws there: its frame, or below 80×24 the line asking for more room.
+/// A key sent with the resize's SIGWINCH could be lost (crossterm#1126).
+fn resized(terminal: &mut Terminal, cols: u16, rows: u16) {
+    terminal.resize(cols, rows).unwrap();
+    let small = format!("this terminal is {cols}×{rows}");
+    terminal
+        .wait_until(|s| {
+            if cols < 80 || rows < 24 {
+                s.text().contains(&small)
+            } else {
+                frame_at(s, cols, rows)
+            }
+        })
+        .unwrap_or_else(|e| panic!("{cols}×{rows}: {e}:\n{}", terminal.screen().text()));
+}
+
+/// `duscope view` of a saved tree of three files, `a.bin` the largest, in
+/// a 100×30 pseudo-terminal, up: the terminal and the tree.
+fn three_files(env: &TestEnv) -> (Terminal, std::path::PathBuf) {
+    let root = env.work_dir().canonicalize().unwrap().join("three");
+    std::fs::create_dir_all(&root).unwrap();
+    for (name, kib) in [("a.bin", 512), ("b.bin", 128), ("c.bin", 32)] {
+        std::fs::write(root.join(name), vec![1u8; kib * 1024]).unwrap();
+    }
+    let saved = env
+        .cmd()
+        .arg("scan")
+        .arg(&root)
+        .arg("--save")
+        .output()
+        .unwrap();
+    assert!(saved.status.success(), "{saved:?}");
+    let script = format!(
+        "'{}' view '{}'; echo \"exit=$?\"; stty -a",
+        duscope_bin().display(),
+        root.display()
+    );
+    let mut terminal = Terminal::builder()
+        .size(100, 30)
+        .timeout(Duration::from_secs(60))
+        .env_clear()
+        .envs(env.vars())
+        .current_dir(env.work_dir())
+        .args(["-c", &script])
+        .spawn("/bin/sh")
+        .unwrap();
+    terminal.wait_until(|s| frame_at(s, 100, 30)).unwrap();
+    (terminal, root)
+}
+
+#[test]
+fn p5_tui_02_below_80_by_24_marks_and_the_mark_pane_take_no_key() {
+    let env = TestEnv::new();
+    let (mut terminal, root) = three_files(&env);
+    // `d` and `D` on a view too small to see mark nothing and open nothing.
+    resized(&mut terminal, 70, 20);
+    terminal.send(Key::Char('d')).unwrap();
+    terminal.send(Key::Char('D')).unwrap();
+    resized(&mut terminal, 100, 30);
+    let text = terminal.screen().text();
+    assert!(!text.contains("marked"), "{text}");
+    assert!(!text.contains("Type yes"), "{text}");
+    // The pane opened at full size, then `yes⏎` typed into it while it
+    // cannot be seen: nothing moves, and the pane still asks.
+    terminal.send(Key::Char('d')).unwrap();
+    terminal
+        .wait_until(|s| s.text().contains("1 marked"))
+        .unwrap();
+    terminal.send(Key::Char('D')).unwrap();
+    terminal
+        .wait_until(|s| s.text().contains("Type yes to move them to the Trash: ▌"))
+        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().text()));
+    resized(&mut terminal, 70, 20);
+    for key in [Key::Char('y'), Key::Char('e'), Key::Char('s'), Key::Enter] {
+        terminal.send(key).unwrap();
+    }
+    resized(&mut terminal, 100, 30);
+    let text = terminal.screen().text();
+    assert!(
+        text.contains("Type yes to move them to the Trash: ▌"),
+        "{text}"
+    );
+    assert!(root.join("a.bin").exists());
+    terminal.send(Key::Esc).unwrap();
+    terminal
+        .wait_until(|s| !s.text().contains("Type yes"))
+        .unwrap();
+    terminal.send(Key::Char('q')).unwrap();
+    assert_eq!(exited(&mut terminal), 0);
+    assert_restored(&terminal);
+    assert!(root.join("a.bin").exists());
+    let text = terminal.screen().full_text();
+    assert!(!text.contains("moved"), "{text}");
+}
