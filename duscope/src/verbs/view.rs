@@ -554,10 +554,13 @@ fn viewer(
 /// `o`'s reveal runs, what it ends with, the terminal polled between looks
 /// at their channels and at the reveal's thread.
 fn next_input(shared: &Shared<'_>, root: &Path, landed: &mut Option<Shown>) -> io::Result<Input> {
-    assert!(
-        !shared.test_panic,
-        "DUSCOPE_TEST_PANIC: a panic after the first frame"
-    );
+    // test-only, in debug builds alone, as its read in `show` is.
+    if cfg!(debug_assertions) {
+        assert!(
+            !shared.test_panic,
+            "DUSCOPE_TEST_PANIC: a panic after the first frame"
+        );
+    }
     loop {
         if !shared.running.get()
             && shared.planning.get() == 0
