@@ -5,7 +5,7 @@
 # expect: Invariant RemovesOnlyInside is violated
 --- Clean.tla
 +++ Clean.tla
-@@ -398,7 +398,7 @@
+@@ -404,7 +404,7 @@
  L_fb_lstat:
      \* rename_noreplace's fallback (unlink.rs:814-821): renameat2 refused the
      \* flag (EINVAL, ENOSYS, EOPNOTSUPP); lstat_at of the new name: taken is EEXIST.

@@ -5,7 +5,7 @@
 # expect: Invariant RemovesOnlyInside is violated
 --- Clean.tla
 +++ Clean.tla
-@@ -377,19 +377,12 @@
+@@ -383,19 +383,12 @@
          if o = None then
              outcome := "changed";
              goto Finish;

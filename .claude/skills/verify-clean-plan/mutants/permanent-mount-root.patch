@@ -5,7 +5,7 @@
 # expect: Invariant NeverAcross is violated
 --- Clean.tla
 +++ Clean.tla
-@@ -585,7 +585,7 @@
+@@ -597,7 +597,7 @@
          elsif s.kind # "dir" then
              outcome := "changed";
              goto Finish;

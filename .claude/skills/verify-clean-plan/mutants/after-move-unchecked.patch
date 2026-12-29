@@ -5,7 +5,7 @@
 # expect: Invariant OnlyPlanned is violated
 --- Clean.tla
 +++ Clean.tla
-@@ -433,7 +433,7 @@
+@@ -439,7 +439,7 @@
      \* stat_after_move (unlink.rs:780-784, 799): what moved, read at its new
      \* name through the Trash's descriptor; the plan's (dev, ino) is the item.
      with s = StatAt(TrashFd, TName[tn]) do

@@ -4,14 +4,18 @@
 #   check.sh                      the safety configs (stops at the first failure)
 #   check.sh wide permanent-wide  the configs named (the wide ones take minutes each)
 #   check.sh --limits             each config in limits/ must fail as its header says: the
-#                                 windows docs/limits.md and SECURITY.md state, shown by TLC
+#                                 windows docs/limits.md and SECURITY.md state, shown by TLC,
+#                                 each with its trace
 #   check.sh --mutants            each mutant in mutants/ must still fail as its header says
 #                                 (header lines: "# config:", "# expect:" regex, optional "# tlc:" flags)
 #   check.sh --write-translation  translate the PlusCal and write it back into Clean.tla
 #
 # Needs a JDK (11 or later) and tla2tools.jar 1.7.4, at $DUSCOPE_TLA_JAR or in
-# ${XDG_CACHE_HOME:-~/.cache}/duscope-formal/. Writes only to a temporary directory
-# (and Clean.tla under --write-translation). Exit 0: every check passed.
+# ${XDG_CACHE_HOME:-~/.cache}/duscope-formal/. TLC runs with 4 workers; DUSCOPE_TLC_WORKERS
+# (a number, or auto for one per core) changes that. Writes only to a temporary directory,
+# removed at the end, and keeps one file: a failing safety config's TLC output,
+# $TMPDIR/duscope-tlc-<config>.out (and Clean.tla under --write-translation).
+# Exit 0: every check passed.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -59,21 +63,23 @@ translate() {
 }
 
 # Runs TLC on config $2 in directory $1, with any further arguments passed to
-# TLC; prints the outcome; returns TLC's status.
+# TLC; prints the outcome; returns 0 only when TLC exits 0 and says it found no
+# error, and otherwise TLC's status, or 1 where that is 0.
 run_tlc() {
     local dir=$1 cfg=$2 status=0
     shift 2
     local started=$SECONDS
-    (cd "$dir" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers "${DUSCOPE_TLC_WORKERS:-auto}" \
+    (cd "$dir" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers "${DUSCOPE_TLC_WORKERS:-4}" \
         "$@" -config "$cfg.cfg" -metadir "$dir/states-$cfg" -cleanup Clean.tla) \
         >"$dir/$cfg.out" 2>&1 || status=$?
     local states
     states=$(grep -Eo '[0-9,]+ distinct states found' "$dir/$cfg.out" | tail -1 || true)
     if [ "$status" -eq 0 ] && grep -q 'No error has been found' "$dir/$cfg.out"; then
         echo "PASS  $cfg  (${states:-? distinct states}, $((SECONDS - started)) s)"
-    else
-        echo "FAIL  $cfg  (TLC exit $status, $((SECONDS - started)) s)"
+        return 0
     fi
+    echo "FAIL  $cfg  (TLC exit $status, $((SECONDS - started)) s)"
+    [ "$status" -ne 0 ] || status=1
     return "$status"
 }
 
@@ -106,7 +112,7 @@ if [ "${1:-}" = "--mutants" ]; then
             echo "killed    $name: $(grep -E "$expect" "$dir/$cfg.out" | head -1)"
         else
             echo "WRONG     $name: failed, but not with: $expect" >&2
-            grep -E '^Error' "$dir/$cfg.out" | head -3 >&2
+            grep -E '^Error' "$dir/$cfg.out" | head -3 >&2 || true
             survived=1
         fi
     done
@@ -124,15 +130,13 @@ if [ "${1:-}" = "--limits" ]; then
             missing=1
         elif grep -Eq "$expect" "$work/model/$cfg.out"; then
             echo "shown     $cfg: $(grep -E "$expect" "$work/model/$cfg.out" | head -1)"
-            saved="$tmp/duscope-tlc-$cfg.out"
-            cp "$work/model/$cfg.out" "$saved"
+            awk -f "$here/trace.awk" "$work/model/$cfg.out" | grep -v '^Error:' | sed 's/^./    &/' || true
         else
             echo "WRONG     $cfg: failed, but not with: $expect" >&2
-            grep -E '^Error' "$work/model/$cfg.out" | head -3 >&2
+            grep -E '^Error' "$work/model/$cfg.out" | head -3 >&2 || true
             missing=1
         fi
     done
-    [ "$missing" -ne 0 ] || echo "each trace: $tmp/duscope-tlc-<config>.out (awk -f $here/trace.awk it)"
     exit "$missing"
 fi
 

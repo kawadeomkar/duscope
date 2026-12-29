@@ -245,10 +245,12 @@ variables
 begin
 \* ---- The plan (clean_plan_until; clean_recheck_until in the second round) ----
 P_read:
-    \* read_item (clean.rs:709-749): the entry at /a/b, read through its
-    \* folder without following a link (stat_in_dir); refusal (:1478): a
-    \* symbolic link, a mount point (:1505). The second round (rechecked,
-    \* :489-523) also wants the plan's (dev, ino).
+    \* read_item (clean.rs:711-751): the entry at /a/b, read through its
+    \* folder without following a link (stat_in_dir); refusal (:1730): a
+    \* symbolic link, a mount point (:1757). The second round (rechecked,
+    \* :491-525) also wants the answered plan's (dev, ino) (:503-506, 517).
+    \* What refusal takes from the saved scan, for an entry the scan holds,
+    \* is left out with the index: the plan here refuses on what it reads now.
     with r = PlanLook do
         if r.err # "ok" then
             outcome := IF round = 1 THEN "planfailed" ELSE "changed";
@@ -260,23 +262,27 @@ P_read:
             outcome := IF round = 1 THEN "planrefused" ELSE "refused";
             goto Finish;
         else
-            plan := [ident |-> r.st.ident, kind |-> r.st.kind];
+            \* The act compares with the answered plan's (dev, ino): the plan
+            \* made again keeps the first round's (clean.rs:498, 2085).
+            if round = 1 then
+                plan := [ident |-> r.st.ident, kind |-> r.st.kind];
+            end if;
             pfd := r.fd;
         end if;
     end with;
 P_table:
-    \* holds_mount (clean.rs:725-727): for the Trash, a directory the mount
-    \* table lists a mount point in (refusal, :1511).
+    \* holds_mount (clean.rs:727-729): for the Trash, a directory the mount
+    \* table lists a mount point in (refusal, :1763).
     if Method = "trash" /\ plan.kind = "dir" /\ TableAt(FdPath(pfd, "b")) then
         outcome := IF round = 1 THEN "planrefused" ELSE "refused";
         goto Finish;
     end if;
 P_walk:
-    \* judged (clean.rs:861-892): a directory is measured by a walk of it,
-    \* held open as the plan's entry (hold, :819; hold_as, :792), that stays
-    \* on its volume (walk_options, :1268) and is told of each mount it does
-    \* not enter (walked_by, :1397-1402); for the Trash a mount met refuses
-    \* the item (:885-890).
+    \* judged (clean.rs:863-894): a directory is measured by a walk of it,
+    \* held open as the plan's entry (hold, :821; hold_as, :794), that stays
+    \* on its volume (walk_options, :1329) and is told of each mount it does
+    \* not enter (walked_by, :1648-1653); for the Trash a mount met refuses
+    \* the item (:887-892).
     with r = PlanLook do
         if plan.kind = "dir" /\ (r.err # "ok" \/ r.st.ident # plan.ident \/ r.st.kind # "dir") then
             outcome := IF round = 1 THEN "planfailed" ELSE "changed";
@@ -298,9 +304,9 @@ P_walk:
         end if;
     end with;
 
-\* ---- The Trash: no_mount_in, for a directory (trash, clean.rs:1820-1824) ----
+\* ---- The Trash: no_mount_in, for a directory (trash, clean.rs:2146-2150) ----
 N_open:
-    \* no_mount_in (clean.rs:1885): CheckedDir::open(parent) (:1891;
+    \* no_mount_in (clean.rs:2211): CheckedDir::open(parent) (:2217;
     \* unlink.rs:82, walk :128-173), "a" from "/" with O_NOFOLLOW.
     with r = WayOpen do
         wayLink := wayLink \/ (r.err = "ok" /\ LinkOnWay);
@@ -312,7 +318,7 @@ N_open:
         end if;
     end with;
 N_stat:
-    \* holding.stat(name) is the plan's (dev, ino) (clean.rs:1892)
+    \* holding.stat(name) is the plan's (dev, ino) (clean.rs:2218)
     with s = StatAt(fdN, "b") do
         if s.err # "ok" \/ s.ident # plan.ident then
             outcome := "changed";
@@ -320,7 +326,7 @@ N_stat:
         end if;
     end with;
 N_path:
-    \* holding.mount_point_under(name) (clean.rs:1893; unlink.rs:409-412):
+    \* holding.mount_point_under(name) (clean.rs:2219; unlink.rs:409-412):
     \* fd_path(holding), the folder's path now, joined with the name ...
     npath := FdPath(fdN, "b");
 N_table:
@@ -335,7 +341,7 @@ N_table:
         goto M_open;
     end if;
 
-\* ---- The Trash on Linux: move_to_trash (lib.rs:1304), linux/trash.rs ----
+\* ---- The Trash on Linux: move_to_trash (lib.rs:1347), linux/trash.rs ----
 L_open:
     \* trash_to (linux/trash.rs:77): CheckedDir::open_with_top(dir)
     \* (unlink.rs:100); the home Trash, on the folder's device (:88).
@@ -498,7 +504,9 @@ M_open:
     end with;
 M_ident:
     \* ident(by_id.join(name)) (macos/trash.rs:170): what that name leads to
-    \* now is the plan's (dev, ino).
+    \* now is the plan's (dev, ino). The code looks up the /.vol path, as the
+    \* move does (the folder's id to its path, then that path); the model
+    \* reads the name through the held folder (see M_entry).
     with s = StatAt(fdP, "b") do
         if s.err # "ok" \/ s.ident # plan.ident then
             outcome := "changed";
@@ -507,7 +515,11 @@ M_ident:
     end with;
 M_entry:
     \* entry_id (macos/trash.rs:207, 709): the entry's own id, read through
-    \* the held folder, with the plan's inode.
+    \* the held folder, with the plan's inode. The code answers the plan's
+    \* inode when the read fails (:720-722); the model stops here, as
+    \* changed. With both read as the code reads them (M_ident through the
+    \* path, a failed read here going on with that inode as the id), the
+    \* macos and macos-dir configs still pass: M_check judges by the id.
     with s = StatAt(fdP, "b") do
         if s.err # "ok" \/ s.ident[2] # plan.ident[2] then
             outcome := "changed";
@@ -554,9 +566,9 @@ M_check:
     end if;
     goto Finish;
 
-\* ---- --permanent: delete (clean.rs:1953-1968) ----
+\* ---- --permanent: delete (clean.rs:2279-2294) ----
 D_open:
-    \* CheckedDir::open(parent) (clean.rs:1959; unlink.rs:82)
+    \* CheckedDir::open(parent) (clean.rs:2285; unlink.rs:82)
     with r = WayOpen do
         wayLink := wayLink \/ (r.err = "ok" /\ LinkOnWay);
         if r.err # "ok" then
@@ -983,7 +995,10 @@ P_read == /\ pc["clean"] = "P_read"
                                         THEN /\ outcome' = (IF round = 1 THEN "planrefused" ELSE "refused")
                                              /\ pc' = [pc EXCEPT !["clean"] = "Finish"]
                                              /\ UNCHANGED << plan, pfd >>
-                                        ELSE /\ plan' = [ident |-> r.st.ident, kind |-> r.st.kind]
+                                        ELSE /\ IF round = 1
+                                                   THEN /\ plan' = [ident |-> r.st.ident, kind |-> r.st.kind]
+                                                   ELSE /\ TRUE
+                                                        /\ plan' = plan
                                              /\ pfd' = r.fd
                                              /\ pc' = [pc EXCEPT !["clean"] = "P_table"]
                                              /\ UNCHANGED outcome

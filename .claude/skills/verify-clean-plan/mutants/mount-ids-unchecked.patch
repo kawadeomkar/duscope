@@ -5,7 +5,7 @@
 # expect: Invariant NeverAcross is violated
 --- Clean.tla
 +++ Clean.tla
-@@ -667,8 +667,7 @@
+@@ -679,8 +679,7 @@
          elsif r.err # "ok" \/ Ident(r.fd.obj) # st.ident then
              outcome := "changed";
              goto Finish;

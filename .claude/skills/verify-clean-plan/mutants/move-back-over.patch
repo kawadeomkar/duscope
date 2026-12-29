@@ -5,7 +5,7 @@
 # expect: Invariant RemovesOnlyInside is violated
 --- Clean.tla
 +++ Clean.tla
-@@ -445,11 +445,12 @@
+@@ -451,11 +451,12 @@
      \* an entry; EEXIST or ENOENT is RenameError::Stranded, whose message
      \* says to look in the Trash (linux/trash.rs:391-401).
      with o = EntryOf("T", TName[tn]), t = EntryOf(fdP.obj, "b") do

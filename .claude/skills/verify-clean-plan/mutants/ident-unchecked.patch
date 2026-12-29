@@ -5,7 +5,7 @@
 # expect: Invariant OnlyPlanned is violated
 --- Clean.tla
 +++ Clean.tla
-@@ -351,7 +351,7 @@
+@@ -357,7 +357,7 @@
  L_check:
      \* unlink::check_entry (linux/trash.rs:78; unlink.rs:668-675)
      with s = StatAt(fdP, "b") do
@@ -14,7 +14,7 @@
              outcome := "changed";
              goto Finish;
          end if;
-@@ -361,7 +361,7 @@
+@@ -367,7 +367,7 @@
      \* and calls rename_checked (:378), whose checked() (unlink.rs:761)
      \* reads the entry again.
      with s = StatAt(fdP, "b") do
@@ -23,7 +23,7 @@
              outcome := "changed";
              goto Finish;
          elsif ~NoReplace then
-@@ -572,7 +572,7 @@
+@@ -584,7 +584,7 @@
      \* (:589, :629); a directory is no mount's root and on its folder's
      \* device (:632-634).
      with s = StatAt(fdP, "b") do
