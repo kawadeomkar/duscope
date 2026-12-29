@@ -13,8 +13,8 @@ use duscope_core::envelope::{
 use duscope_core::handle::{Handle, HandlePayload, Key, LIFETIME_NS};
 use duscope_core::index::Index;
 use duscope_core::query::{
-    ExplainQuery, ScanSelector, SizeKind, abs_path, clock, explain, explain_stat,
-    explain_unindexed, shared_extents, timegrammar,
+    ExplainQuery, Node, ScanSelector, SizeKind, TreeView as _, abs_path, clock, explain,
+    explain_stat, explain_unindexed, shared_extents,
 };
 use duscope_core::resolve::resolve_path;
 use duscope_walk::{EntryStat, Kind};
@@ -71,7 +71,7 @@ pub fn run(args: &ExplainArgs, index_dir: Option<&Path>, output: &Output) -> Res
     };
     super::source::between_reads();
     let resolved = lookup.resolve(&selector, Some(&path))?;
-    let (scan, file, mut result, warnings) = if let Some(r) = resolved {
+    let (scan, file, mut result, warnings, row) = if let Some(r) = resolved {
         let mut facts = explain(&r.index, r.base, &q).map_err(core_failure)?;
         if args.extents {
             shared_extents(Some(&r.index), r.base, &path, &mut facts).map_err(core_failure)?;
@@ -95,6 +95,7 @@ pub fn run(args: &ExplainArgs, index_dir: Option<&Path>, output: &Output) -> Res
             Some(file),
             facts,
             warnings,
+            Some(r.index.node(r.base)),
         )
     } else {
         let mut facts = live.unindexed(&path, &q)?;
@@ -102,7 +103,7 @@ pub fn run(args: &ExplainArgs, index_dir: Option<&Path>, output: &Output) -> Res
             shared_extents(None, 0, &path, &mut facts).map_err(core_failure)?;
         }
         let warnings = clones_named(&crate::command_line()).into_iter().collect();
-        (None, None, facts, warnings)
+        (None, None, facts, warnings, None)
     };
     let found = live.found(&path)?;
     result.handle = handle(
@@ -112,6 +113,7 @@ pub fn run(args: &ExplainArgs, index_dir: Option<&Path>, output: &Output) -> Res
         found.as_ref(),
         &result,
         scan.as_ref(),
+        row.as_ref(),
     );
     let path = path.to_string_lossy().into_owned();
     let next = next(scan.as_ref(), file.as_deref(), &path, result.kind);
@@ -211,10 +213,10 @@ fn changed(path: &Path) -> Failure {
 /// final link: the path itself, not what a link leads to; for an MCP tool
 /// call, through descriptors), its bytes on disk in `result`, the scan, fifteen
 /// minutes from now by the clock; signed with the key in the index
-/// directory `dir`. A saved scan's facts are signed only for the entry it
-/// saw: the same kind, and for a non-directory the same modification time.
-/// None where the path is gone or changed since the scan, or the key cannot
-/// be read or made, which a warning in the log says.
+/// directory `dir`. A saved scan's facts are signed only for the entry its
+/// `row` records ([`differs`]). None where the path is gone or changed since
+/// the scan, or the key cannot be read or made, which a warning in the log
+/// says.
 fn handle(
     output: &Output,
     dir: Option<&Path>,
@@ -222,6 +224,7 @@ fn handle(
     found: Option<&EntryStat>,
     result: &Explain,
     scan: Option<&ScanBlock>,
+    row: Option<&Node>,
 ) -> Option<String> {
     if !output.is_json() {
         return None;
@@ -234,8 +237,7 @@ fn handle(
         Kind::Symlink => "symlink",
         _ => "other",
     };
-    let mtime = timegrammar::iso8601(found.mtime_ns);
-    if scan.is_some() && (kind != result.kind || (kind != "dir" && mtime != result.mtime)) {
+    if row.is_some_and(|row| kind != result.kind || (kind != "dir" && differs(found, row))) {
         log::warn!("no handle: {} has changed since the scan", path.display());
         return None;
     }
@@ -256,6 +258,21 @@ fn handle(
         expires_at: clock::now().saturating_add(LIFETIME_NS),
     };
     Some(Handle::issue(&key, &payload))
+}
+
+/// Whether a non-directory `found` at the path now is not the entry a saved
+/// scan's `row` records, at the precision the scan kept: another
+/// modification time to the nanosecond, or another change time where the
+/// scan recorded one, which moves with a new file, a mode, owner or link
+/// count changed, and which `cp -p` or `rsync -a` cannot set back. An
+/// import keeps whole seconds and no change time: the modification time's
+/// second is compared.
+fn differs(found: &EntryStat, row: &Node) -> bool {
+    const SECOND: i64 = 1_000_000_000;
+    match row.ctime() {
+        Some(ctime) => found.mtime_ns != row.mtime_ns || found.ctime_ns != ctime,
+        None => found.mtime_ns.div_euclid(SECOND) != row.mtime_ns.div_euclid(SECOND),
+    }
 }
 
 /// `explain`'s hints: what the scan could not read, when it could not
