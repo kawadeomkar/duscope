@@ -416,6 +416,179 @@ fn p4_tui_01_a_key_sent_as_resizes_land_is_answered() {
     assert_restored(&terminal);
 }
 
+// P5-TUI-02: the viewer's ending, by a key or a signal, while `r`'s save
+// is under way stops the save and waits for it before the terminal goes
+// back: nothing of the save is left, and the viewer exits as without one.
+
+/// How long the held save would hold: far longer than a stopped one takes
+/// to end.
+const HOLD_MS: &str = "120000";
+
+/// How long the tests wait for a state before they fail; a viewer whose
+/// ending waited out the hold would take [`HOLD_MS`].
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// A tree of 300 files under the work directory, canonical: rows enough
+/// for the save's statements to reach the write's progress handler, where
+/// `DUSCOPE_TEST_SLOW_WRITE_MS` holds it.
+fn files_tree(env: &TestEnv) -> std::path::PathBuf {
+    let root = env.work_dir().canonicalize().unwrap().join("tree");
+    for n in 0..300 {
+        let dir = root.join(format!("d{:02}", n / 100));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("file-with-a-longer-name-{n:05}")), b"x").unwrap();
+    }
+    root
+}
+
+/// The names under the index directory's `scans`, sorted.
+fn saved_names(env: &TestEnv) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(env.index_dir().join("scans"))
+        .map(|entries| {
+            entries
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// `duscope view --scan <id>` in a 100×30 pseudo-terminal, over a scan of
+/// a tree of 300 files saved first, with the saves the viewer makes held
+/// (`DUSCOPE_TEST_SLOW_WRITE_MS`), its process id written to `viewer.pid`
+/// under the work directory; then `r`, and the wait for the rescan's save
+/// to begin: its temporary file is there. The terminal, and the names
+/// under `scans` before `r`.
+fn held_rescan(env: &TestEnv) -> (Terminal, Vec<String>) {
+    let tree = files_tree(env);
+    let saved = env
+        .cmd()
+        .arg("scan")
+        .arg(&tree)
+        .arg("--save")
+        .output()
+        .unwrap();
+    assert!(saved.status.success(), "{saved:?}");
+    let before = saved_names(env);
+    let [file] = &before[..] else {
+        panic!("one saved scan: {before:?}");
+    };
+    let id = file.strip_suffix(".db").unwrap();
+    let pid = env.work_dir().join("viewer.pid");
+    let script = format!(
+        "sh -c 'echo $$ > \"$0\"; exec \"$1\" view --scan \"$2\"' '{}' '{}' '{id}'; echo \"exit=$?\"; stty -a",
+        pid.display(),
+        duscope_bin().display(),
+    );
+    let mut terminal = Terminal::builder()
+        .size(100, 30)
+        .timeout(Duration::from_secs(60))
+        .env_clear()
+        .envs(env.vars())
+        .env("DUSCOPE_TEST_SLOW_WRITE_MS", HOLD_MS)
+        .current_dir(env.work_dir())
+        .args(["-c", &script])
+        .spawn("/bin/sh")
+        .unwrap();
+    terminal.wait_until(up).unwrap();
+    terminal.send(Key::Char('r')).unwrap();
+    let began = std::time::Instant::now();
+    while !saved_names(env)
+        .iter()
+        .any(|name| name.contains(".db.tmp-") && !name.contains(".lock"))
+    {
+        assert!(
+            began.elapsed() < PATIENCE,
+            "the rescan's save never began: {:?}\n{}",
+            saved_names(env),
+            terminal.screen().full_text()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    (terminal, before)
+}
+
+#[test]
+fn p5_tui_02_q_and_ctrl_c_during_r_s_save_stop_it_and_leave_nothing() {
+    for key in [Key::Char('q'), Key::Ctrl('c')] {
+        let env = TestEnv::new();
+        let (mut terminal, before) = held_rescan(&env);
+        terminal.send(key).unwrap();
+        let sent = std::time::Instant::now();
+        assert_eq!(exited(&mut terminal), 0, "{key:?}");
+        assert!(sent.elapsed() < PATIENCE, "{key:?}: the hold ran out");
+        assert_restored(&terminal);
+        // Neither the temporary nor its lock is left, and no new scan.
+        assert_eq!(saved_names(&env), before, "{key:?}");
+        let text = terminal.screen().full_text();
+        assert!(!text.contains("interrupted"), "{key:?}: {text}");
+    }
+}
+
+#[test]
+fn p5_tui_02_sigterm_and_sighup_during_r_s_save_stop_it_and_end_the_viewer() {
+    for (signal, number) in [("TERM", 15), ("HUP", 1)] {
+        let env = TestEnv::new();
+        let (mut terminal, before) = held_rescan(&env);
+        let id = std::fs::read_to_string(env.work_dir().join("viewer.pid")).unwrap();
+        let sent = std::time::Instant::now();
+        let killed = Command::new("kill")
+            .arg(format!("-{signal}"))
+            .arg(id.trim())
+            .status()
+            .unwrap();
+        assert!(killed.success(), "kill -{signal} {id}");
+        assert_eq!(exited(&mut terminal), 128 + number, "{signal}");
+        assert!(sent.elapsed() < PATIENCE, "{signal}: the hold ran out");
+        assert_restored(&terminal);
+        assert_eq!(saved_names(&env), before, "{signal}");
+    }
+}
+
+#[test]
+fn p5_tui_02_a_sigterm_during_q_s_wait_for_r_s_save_leaves_nothing() {
+    use std::io::Write as _;
+    // `q` ends the viewer, which stops the held save and waits for it. A
+    // SIGTERM sent 0 to 2 ms after `q` lands in that wait in most runs; in
+    // the rest it comes before the wait, and does the stopping itself, or
+    // after the exit. With the ending taking the signal's hook back before
+    // its wait, 115 of 144 runs at these delays left the save's temporary
+    // and lock (a debug build on macOS, 25 to 29 of 30 at 0 to 1 ms, 17 and
+    // 19 of 27 at 1.5 and 2 ms). At those rates fifteen runs, three at each
+    // delay, let such a fault through far less than once in a million.
+    for round in 0..15_u64 {
+        let delay = Duration::from_micros(500 * (round % 5));
+        let env = TestEnv::new();
+        let (mut terminal, before) = held_rescan(&env);
+        let id = std::fs::read_to_string(env.work_dir().join("viewer.pid")).unwrap();
+        // A shell that sends the signal once told, so that it goes without a
+        // process to start first; the viewer may have exited by then.
+        let mut kill = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "read _ && kill -TERM \"$0\" 2>/dev/null; true",
+                id.trim(),
+            ])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        terminal.send(Key::Char('q')).unwrap();
+        std::thread::sleep(delay);
+        kill.stdin.take().unwrap().write_all(b"\n").unwrap();
+        assert!(kill.wait().unwrap().success());
+        let code = exited(&mut terminal);
+        assert!(code == 0 || code == 128 + 15, "round {round}: exit {code}");
+        assert_restored(&terminal);
+        assert_eq!(
+            saved_names(&env),
+            before,
+            "round {round}: SIGTERM {delay:?} after `q`"
+        );
+    }
+}
+
 // P5-TUI-02: made smaller than 80×24 while it runs, the viewer takes no
 // key but `q`, `Ctrl-C` and `?`, none with the mark pane open but `Ctrl-C`.
 

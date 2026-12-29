@@ -23,7 +23,10 @@
 //! below the saved scan's root (`view ~/proj` over a scan of `~`); of the
 //! saved scan again as `rescan` does it otherwise; or the walk again where
 //! nothing was saved. The viewer reloads on the new index; the terminal
-//! stays the viewer's, so nothing is logged while it runs. When the viewer
+//! stays the viewer's, so nothing is logged while it runs. The viewer's
+//! ending, `q`, `Ctrl-C`, `SIGTERM` or `SIGHUP`, stops the rescan's save
+//! and waits for it, up to [`SAVE_WAIT`], before the terminal goes back
+//! ([`SaveGate`]); a rescan still walking is not waited for. When the viewer
 //! closes, what it moved to the Trash is printed on stderr, and the
 //! `index_untouched` warning with it. A read of a saved scan the session
 //! showed that failed ends it as any verb that met it ends, `index_corrupt`
@@ -34,7 +37,8 @@
 use std::cell::{Cell, RefCell};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -56,6 +60,16 @@ use super::treemap::shell_quote;
 use super::{Exit, Failure, next, rescan, scan, source, treemap};
 use crate::cli::{ColorBy, IndexArgs, MinTile, ScanArgs, TreemapWhen, ViewArgs, WalkArgs};
 use crate::out::{Format, Output, stderr_line, thousands};
+
+/// How long the viewer, ending, waits for `r`'s save to stop. The write
+/// looks at its flag every 1,000 steps of its statements, then removes its
+/// temporary file and lock: `q`, `SIGTERM` and `SIGHUP`, 8 of each at
+/// random points of the save of a rescanned tree of 875,000 files (a debug
+/// build, on macOS), each ended the process within 19 ms, a hundredth of
+/// this wait. The PTY tests of the viewer's ending check that the wait is
+/// not waited out. A save still running after it ends with the process:
+/// what it left, the next save removes.
+const SAVE_WAIT: Duration = Duration::from_secs(2);
 
 /// The hint of every refusal.
 const HINT: &str = "Run duscope view in a terminal of at least 80×24, or duscope top or duscope tree for text output";
@@ -276,6 +290,106 @@ struct Shared<'a> {
     /// is read, and the thread that runs its command lines, which ends with
     /// whether one succeeded; no thread where none of them could start.
     revealing: RefCell<Option<(PathBuf, Option<thread::JoinHandle<bool>>)>>,
+    /// Where `r`'s save asks to begin, and the viewer's ending stops it.
+    gate: Arc<SaveGate>,
+}
+
+/// `r`'s save as the viewer's ending sees it. Once the viewer ends, by
+/// `q`, `Ctrl-C` or a signal, no save begins, and one under way is stopped
+/// through the flag its write looks at, and waited for, up to
+/// [`SAVE_WAIT`]: the process does not end between the save's creation of
+/// its temporary file and its removal of it. A rescan still walking has
+/// written nothing, and is not waited for.
+#[derive(Default)]
+pub(super) struct SaveGate {
+    state: Mutex<Gated>,
+    /// Told when a save is over.
+    over: Condvar,
+}
+
+/// What [`SaveGate`] knows.
+#[derive(Default)]
+struct Gated {
+    /// The viewer is ending.
+    ending: bool,
+    /// The flag of the save under way, which stops it.
+    saving: Option<Arc<AtomicBool>>,
+}
+
+/// A save [`SaveGate::begin`] let begin: over when dropped, whether it
+/// saved, stopped or failed.
+pub(super) struct Saving<'g>(&'g SaveGate);
+
+impl SaveGate {
+    /// Lets a save that `stop` stops begin; `None` once the viewer is
+    /// ending, and the save does not begin.
+    pub(super) fn begin(&self, stop: &Arc<AtomicBool>) -> Option<Saving<'_>> {
+        let mut gated = self.lock();
+        if gated.ending {
+            return None;
+        }
+        gated.saving = Some(Arc::clone(stop));
+        Some(Saving(self))
+    }
+
+    /// The viewer ends: no save begins from now on, and the one under way,
+    /// if any, is stopped and waited for, for up to `within`.
+    fn close(&self, within: Duration) {
+        let mut gated = self.lock();
+        gated.ending = true;
+        if let Some(stop) = &gated.saving {
+            stop.store(true, Ordering::SeqCst);
+        }
+        let _ = self
+            .over
+            .wait_timeout_while(gated, within, |gated| gated.saving.is_some())
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+
+    /// Whether the viewer is ending.
+    fn ending(&self) -> bool {
+        self.lock().ending
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Gated> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for Saving<'_> {
+    fn drop(&mut self) {
+        self.0.lock().saving = None;
+        self.0.over.notify_all();
+    }
+}
+
+/// The viewer's ending as its [`SaveGate`] needs it: from its making to
+/// its drop, a signal that ends the viewer closes the gate before the
+/// terminal goes back ([`duscope_tui::before_ending`]); its drop closes it
+/// too, for `q`, `Ctrl-C` and an error, and only then takes the hook back.
+/// Made after the terminal is taken, it drops before the terminal is given
+/// back.
+struct Ending(Arc<SaveGate>);
+
+impl Ending {
+    fn new() -> Ending {
+        let gate = Arc::new(SaveGate::default());
+        let closing = Arc::clone(&gate);
+        duscope_tui::before_ending(Some((
+            Arc::new(move || closing.close(SAVE_WAIT)),
+            SAVE_WAIT,
+        )));
+        Ending(gate)
+    }
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        // The gate first, the hook after: a signal that comes during the wait
+        // still finds the hook, whose close waits for the same save.
+        self.0.close(SAVE_WAIT);
+        duscope_tui::before_ending(None);
+    }
 }
 
 /// What a rescan has to show for itself.
@@ -329,6 +443,7 @@ fn show(
         cfg!(debug_assertions) && std::env::var_os("DUSCOPE_TEST_PANIC").is_some_and(|v| v == "1");
     let probe = treemap::asks_background(look.theme, output.color);
     let mut tui = Tui::enter(probe).map_err(|e| terminal_failure(&e))?;
+    let ending = Ending::new();
     let light = tui.background().map(|b| b == Background::Light);
     let style = treemap::viewer_style(look.theme, output.color, light)?;
     // The pixel probe needs the terminal held and its events not yet read;
@@ -365,6 +480,7 @@ fn show(
         plan_tx,
         planning: Cell::new(0),
         revealing: RefCell::new(None),
+        gate: Arc::clone(&ending.0),
     };
     let mut shown = Shown { source, file };
     let mut carried = None;
@@ -390,6 +506,7 @@ fn show(
             }
         }
     };
+    drop(ending); // `r`'s save stopped before the terminal is given back
     drop(tui);
     if let Some(why) = in_cells {
         log::warn!("--treemap pixels: {why}, so the map was drawn in cells");
@@ -579,6 +696,11 @@ fn next_input(shared: &Shared<'_>, root: &Path, landed: &mut Option<Shown>) -> i
         }
         if shared.running.get() {
             match shared.rx.try_recv() {
+                // A signal is ending the viewer, which shows nothing of a
+                // rescan its ending stopped, or that it would reload on.
+                Ok(_) | Err(mpsc::TryRecvError::Disconnected) if shared.gate.ending() => {
+                    shared.running.set(false);
+                }
                 Ok(result) => {
                     shared.running.set(false);
                     return Ok(match result {
@@ -687,6 +809,7 @@ fn start_rescan(shown: &Shown, shared: &Shared<'_>) -> Result<(), String> {
         Some(file) => Job::Saved {
             file: file.clone(),
             root: shown.source.view().root_path().to_owned(),
+            gate: Arc::clone(&shared.gate),
         },
         None => Job::Walked(Box::new(shared.walk.clone()), shared.excludes.to_vec()),
     };
@@ -711,9 +834,14 @@ fn start_rescan(shown: &Shown, shared: &Shared<'_>) -> Result<(), String> {
 }
 
 /// What `r` runs: a rescan of the saved scan in `file` for a viewer rooted
-/// at `root`, or the walk again for a scan not saved.
+/// at `root`, whose save asks `gate` to begin, or the walk again for a scan
+/// not saved, which saves nothing.
 enum Job {
-    Saved { file: PathBuf, root: PathBuf },
+    Saved {
+        file: PathBuf,
+        root: PathBuf,
+        gate: Arc<SaveGate>,
+    },
     Walked(Box<WalkArgs>, Vec<String>),
 }
 
@@ -722,7 +850,7 @@ impl Job {
     /// failed is told apart from any other failure.
     fn run(self, dir: Option<&Path>) -> Result<Landing, rescan::Stopped> {
         match self {
-            Job::Saved { file, root } => {
+            Job::Saved { file, root, gate } => {
                 let dir = dir.ok_or_else(|| {
                     Failure::new(
                         Exit::NotFound,
@@ -731,7 +859,7 @@ impl Job {
                          XDG_CACHE_HOME is set",
                     )
                 })?;
-                rescan::in_viewer(&file, dir, &root).map(Landing::Saved)
+                rescan::in_viewer(&file, dir, &root, &gate).map(Landing::Saved)
             }
             Job::Walked(walk, excludes) => {
                 Ok(Landing::Walked(Box::new(scan::scan(&walk, &excludes)?)))
@@ -847,4 +975,82 @@ fn terminal_failure(e: &io::Error) -> Failure {
         "io_error",
         format!("the terminal failed: {e}"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::SaveGate;
+
+    #[test]
+    fn p5_tui_02_no_save_begins_once_the_viewer_is_ending() {
+        let gate = SaveGate::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        // Before the ending a save begins, and its end lets the next begin.
+        drop(gate.begin(&stop).expect("a save begins before the ending"));
+        assert!(!gate.ending());
+        gate.close(Duration::ZERO);
+        assert!(gate.ending());
+        assert!(gate.begin(&stop).is_none(), "a save began once ending");
+        // Nothing under way was stopped: the flag of a save never begun is
+        // the rescan's own.
+        assert!(!stop.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn p5_tui_02_the_ending_stops_the_save_under_way_and_waits_for_it() {
+        let gate = SaveGate::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let over = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let saving = gate.begin(&stop).expect("a save begins");
+            scope.spawn(|| {
+                // The save, on its own thread: it runs until stopped, then
+                // takes a while to remove its files.
+                let saving = saving;
+                while !stop.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                thread::sleep(Duration::from_millis(50));
+                over.store(true, Ordering::SeqCst);
+                drop(saving);
+            });
+            let began = Instant::now();
+            gate.close(Duration::from_secs(60));
+            let waited = began.elapsed();
+            assert!(stop.load(Ordering::SeqCst), "the save was not stopped");
+            assert!(over.load(Ordering::SeqCst), "the ending did not wait");
+            assert!(waited >= Duration::from_millis(50), "{waited:?}");
+            assert!(waited < Duration::from_secs(60), "{waited:?}");
+        });
+    }
+
+    #[test]
+    fn p5_tui_02_the_ending_gives_up_on_a_save_that_outlasts_its_wait() {
+        let gate = SaveGate::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let release = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let saving = gate.begin(&stop).expect("a save begins");
+            scope.spawn(|| {
+                // A save that does not stop when told, until the test is done.
+                let saving = saving;
+                while !release.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                drop(saving);
+            });
+            let began = Instant::now();
+            gate.close(Duration::from_millis(100));
+            let waited = began.elapsed();
+            assert!(stop.load(Ordering::SeqCst));
+            assert!(waited >= Duration::from_millis(100), "{waited:?}");
+            assert!(waited < Duration::from_secs(30), "{waited:?}");
+            release.store(true, Ordering::SeqCst);
+        });
+    }
 }
