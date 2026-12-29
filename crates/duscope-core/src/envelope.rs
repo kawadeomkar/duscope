@@ -1037,11 +1037,17 @@ pub struct Explain {
 pub struct ExplainGit {
     /// The repository's working tree root.
     pub repo_root: String,
-    /// Whether git ignores the path, or a directory above it.
+    /// Whether git ignores the path, or a directory above it: git's answer,
+    /// except that a pattern written `$name` is read as gitoxide's mark of a
+    /// precious file, where git reads it as a pattern for a file named
+    /// `$name`.
     pub ignored: bool,
-    /// Whether the pattern that ignores it marks it precious (`$name`).
+    /// Whether the pattern that ignores it is written `$name`, gitoxide's
+    /// mark of a precious file, which git lacks.
     pub precious: bool,
-    /// Whether a tracked file lies at or under the path.
+    /// Whether a tracked file lies at or under the path; false below a sparse
+    /// index's directory entry, which lists none of the files below it, the
+    /// evidence naming the entry.
     pub tracked_inside: bool,
 }
 

@@ -61,6 +61,9 @@ Linux filesystems report no clone ids, so a scan counts every reflinked copy
 with a snapshot) in full, as `du` does. Nothing marks such totals as upper
 bounds: on btrfs and XFS a total can be larger than the space its files take,
 with no warning. `--clones` on Linux only adds the warning `clones_unavailable`.
+For the same reason `explain` without `--extents` calls what deleting a
+reflinked file frees `exact`, at confidence `high`: the scan has no clone ids to
+say otherwise, and `explain --extents` measures it.
 
 `duscope explain --clones PATH` measures the sharing where it matters: it opens
 each file under the path read-only for its extent map (FIEMAP), without reading
@@ -1198,6 +1201,97 @@ folder inside the item can bring this about, such as that folder's owner
 through FUSE on Linux or `hdiutil attach -mountpoint` on macOS. Nothing of the
 item is lost; unmount the volume before you empty the Trash.
 
+## What `explain` reads of git
+
+`explain`'s `git` facts are git's own answer, read from git's files, except
+where this section says. They never run git.
+
+### The repository is the nearest `.git`
+
+The repository of a path is the nearest directory at or above it that holds an
+entry named `.git`: a directory, or a file naming the git directory with a
+`gitdir:` line. Nothing checks that the entry is a repository. git skips an
+empty `.git` directory and looks further up, and refuses a `.git` file whose
+git directory is gone; `explain` takes either as the repository, says nothing
+there is tracked, and keeps its confidence. (Through the MCP server, a `.git`
+file whose git directory is gone fails the lookup: see the MCP server's
+section.)
+
+### The configuration read, and what stays unread
+
+Four keys are read, as git parses its configuration files (sections in any
+case, quotes, escapes, comments, continued lines, and git's booleans: `yes`,
+`on`, `1` and a bare key are true):
+
+- `core.excludesFile`, `core.ignoreCase` and `core.precomposeUnicode`, from
+  `$XDG_CONFIG_HOME/git/config` (else `~/.config/git/config`), `~/.gitconfig`
+  and the repository's own `config` (a linked worktree's common directory's),
+  the last value read winning, so the repository's wins, as in git. A relative
+  `core.excludesFile` is read from the top of the working tree, as git reads it
+  from wherever it runs; `~` and `~/` are the home.
+- `extensions.objectFormat`, from the repository's `config` alone.
+
+A value of these keys that git refuses (`ignoreCase = maybe`, a bare
+`excludesFile`, an `objectFormat` other than `sha1` or `sha256`), or a file
+read that git cannot parse, fails the lookup, as git exits with an error:
+`git` is null and `confidence` low, and the evidence names the file and the
+key, or the line git stops at (in a tool call, the file by its role and no
+line), never the value. Where several are wrong, it names the one git names:
+git parses the user's files first, then the repository's for its format (an
+`objectFormat` it refuses or a line it cannot parse, whichever comes first),
+and reads the values only then, the user's files first. A value git refuses
+of a key `explain` does not read (`core.fileMode = maybe`) fails git and not
+`explain`.
+
+An exclude file that is a directory (`core.excludesFile`, its default
+`$XDG_CONFIG_HOME/git/ignore`, or `info/exclude`) fails the lookup too, as git
+cannot use it; a `.gitignore` that is a directory adds nothing, as in git. A
+`core.excludesFile` under another user's home (`~name/`) fails the lookup
+wherever it is set: git reads that user's file, or fails for a user that does
+not exist, and `explain` looks up no user. So does `~` or `~/` without a home
+(`HOME` unset), which git fails to expand.
+
+Unread: `include` and `includeIf`, whose files are not read; the system file
+(`/etc/gitconfig`); the configuration a linked worktree keeps for itself
+(git's `worktreeConfig` extension); the `GIT_*` environment
+variables (`GIT_DIR`, `GIT_CONFIG_GLOBAL`, `GIT_CEILING_DIRECTORIES` and the
+rest) and `git -c`; a configuration file that is not UTF-8, which adds
+nothing; and a `core.excludesFile` under git's prefix (`%(prefix)/`), which
+names no file read.
+
+### `$name` is a precious mark
+
+A `.gitignore` line `$name` is read as gitoxide's mark of a precious file: the
+path is `ignored` and `precious`. git has no such mark: it reads the line as a
+pattern for a file named `$name`: under the pattern `$important.cache`,
+`git check-ignore important.cache` exits 1.
+
+### Below a sparse index's directory entry, nothing reads as tracked
+
+A sparse index (`git sparse-checkout set --sparse-index`) keeps a directory
+outside the sparse checkout as one entry that lists none of the files below it.
+Below such an entry `tracked_inside` is false, `confidence` is at most
+`medium`, and the evidence names the entry, as in `git: /repo/b is one entry of
+a sparse index, which lists none of the files below it`. git reads the tree the
+entry names, and says that a tracked file there is tracked. The entry itself,
+and the directories above it, read as tracked.
+
+### Names composed as macOS's git composes them, on every OS
+
+Where `core.precomposeUnicode` is true, the names below the repository's root
+are composed before they are compared with the ignore patterns and the index,
+as git on macOS composes the names it reads from the disk; `git init` sets the
+key on macOS. git on another OS ignores the key, so on Linux a repository that
+sets it by hand reads composed in `explain` and byte for byte in git. The
+composition is that of macOS's iconv, which git uses: a base character joined
+to the combining marks after it, without decomposing first, so a singleton
+such as U+212B ANGSTROM SIGN stays as it is, and without the composites Unicode
+added after version 3.2, which macOS's table lacks (Balinese, and every
+composite beyond the Basic Multilingual Plane). git 2.98 on macOS leaves
+exactly those 24 of Unicode 13's 941 primary composites uncomposed, and
+composes the other 917 as `explain` does. A name that is not UTF-8 is compared
+as its bytes.
+
 ## The MCP server
 
 ### What a tool reads of the tree, it reads through descriptors
@@ -1207,9 +1301,10 @@ A tool call's path is resolved once, when the call is checked against
 symbolic link followed in any component (SECURITY.md, "Agent paths and
 handles"). These differences from the command line follow from that.
 
-- In `duscope_explain`, a file of a git directory or a `.gitignore` that is a
-  symbolic link (`.git/config`, `info/exclude`) reads as absent, where
-  `duscope explain` in a shell follows it. A `.git` or an index that is a link
+- In `duscope_explain`, a file of a git directory that is a symbolic link
+  (`.git/config`, `info/exclude`) reads as absent, where `duscope explain` in a
+  shell follows it. A `.gitignore` that is a link reads as absent in both, as
+  git has not followed one since 2.32. A `.git` or an index that is a link
   makes the git lookup fail, which the reply reports as low confidence: a
   repository whose `.git` is a link to its git directory has no git facts
   through the server.
