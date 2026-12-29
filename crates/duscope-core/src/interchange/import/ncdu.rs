@@ -133,7 +133,8 @@ impl Info {
         let skipped = self.excluded.map(|why| match why.as_slice() {
             b"otherfs" | b"othfs" => Skip::OneFileSystem,
             b"kernfs" => Skip::Kernel,
-            b"frmlink" => Skip::Firmlinked,
+            // ncdu's spelling, and duscope 0.4's.
+            b"frmlnk" | b"frmlink" => Skip::Firmlinked,
             _ => Skip::Excluded,
         });
         let kind = if array {

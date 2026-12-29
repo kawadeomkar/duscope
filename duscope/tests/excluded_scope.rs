@@ -943,12 +943,7 @@ fn p5_cli_05_a_gpscan_records_the_volume_its_root_lies_on() {
     let bound = scan_info(&env, &id, &at("data/loop"));
     assert_eq!(
         bound,
-        (
-            path("data/loop"),
-            4_000_000_000,
-            4_000_000,
-            String::new()
-        )
+        (path("data/loop"), 4_000_000_000, 4_000_000, String::new())
     );
 }
 
