@@ -252,7 +252,14 @@ pub struct Envelope<T> {
     pub total_count: u64,
     /// Whether `--limit` left rows out.
     pub truncated: bool,
-    /// Where the next page starts (`--cursor`); null on the last page.
+    /// Where the next page starts (`--cursor`); null on the last page. Null
+    /// too where an answer cut short has no next page to ask: under
+    /// `--limit 0`, which counts the rows (`total_count`) and returns none;
+    /// from `scan`, `rescan` and `import`, which list at most 25 rows and
+    /// never page, saved or not (a saved scan's `next` names `top --scan
+    /// ID`, which pages); from a list verb under `--no-save` that scanned the
+    /// path; and from a verb that does not page (`tree`, `by-type`, `diff`,
+    /// `caches --by-project`).
     pub next_cursor: Option<String>,
     /// Warnings, with their codes.
     pub warnings: Vec<Warning>,
@@ -1085,7 +1092,8 @@ pub struct Listing<T> {
     pub total_count: u64,
     /// Whether a limit left rows out.
     pub truncated: bool,
-    /// Where the next page starts; null on the last page.
+    /// Where the next page starts; null on the last page. `scans` returns
+    /// every saved scan at once, so it is always null.
     pub next_cursor: Option<String>,
     /// Warnings, with their codes.
     pub warnings: Vec<Warning>,
