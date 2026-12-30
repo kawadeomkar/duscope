@@ -1,0 +1,22 @@
+# rename_checked's move back (unlink.rs:785) renames over what is at the
+# item's name now, without checking that nothing is there: an entry put at
+# the item's name since the move is replaced.
+# config: fast
+# expect: Invariant RemovesOnlyInside is violated
+--- Clean.tla
++++ Clean.tla
+@@ -451,11 +451,12 @@
+     \* an entry; EEXIST or ENOENT is RenameError::Stranded, whose message
+     \* says to look in the Trash (linux/trash.rs:391-401).
+     with o = EntryOf("T", TName[tn]), t = EntryOf(fdP.obj, "b") do
+-        if o = None \/ t # None then
++        if o = None then
+             outcome := "stranded";
+             goto Finish;
+         else
+-            links := MoveLink("T", TName[tn], fdP.obj, "b");
++            links := RenameOver("T", TName[tn], fdP.obj, "b");
++            removed := IF t = None THEN removed ELSE removed \cup {t};
+             trashed := trashed \ {o};
+             mountsMoved := mountsMoved \ MountsUnder(o);
+             outcome := "changed";

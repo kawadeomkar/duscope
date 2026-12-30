@@ -1,0 +1,34 @@
+# trash (clean.rs:2146-2151) calls no_mount_in after move_to_trash, not
+# before: the item's path no longer holds the folder, so the answer is
+# path_changed while the folder is in the Trash.
+# config: fast
+# expect: Invariant LeftWhereItIs is violated
+--- Clean.tla
++++ Clean.tla
+@@ -295,8 +295,6 @@
+             goto P_read;
+         elsif Method = "permanent" then
+             goto D_open;
+-        elsif plan.kind = "dir" then
+-            goto N_open;
+         elsif Platform = "linux" then
+             goto L_open;
+         else
+@@ -336,7 +334,7 @@
+         outcome := "refused";
+         goto Finish;
+     elsif Platform = "linux" then
+-        goto L_open;
++        goto Finish;
+     else
+         goto M_open;
+     end if;
+@@ -441,7 +439,7 @@
+     with s = StatAt(TrashFd, TName[tn]) do
+         if s.err = "ok" /\ s.ident = plan.ident then
+             outcome := "trashed";
+-            goto Finish;
++            if plan.kind = "dir" then goto N_open; else goto Finish; end if;
+         elsif ~NoReplace then
+             goto L_back_lstat;
+         end if;

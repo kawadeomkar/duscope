@@ -1,0 +1,19 @@
+# CheckedDir's walk from "/" (unlink.rs:128-173) opens each directory
+# without O_NOFOLLOW (ON_THE_WAY, :1184, :1205): a folder on the way swapped
+# for a symbolic link is followed, where it should be path_changed.
+# config: fast
+# expect: Invariant NoLinkFollowed is violated
+--- Clean.tla
++++ Clean.tla
+@@ -142,7 +142,10 @@
+            ELSE [err |-> "ok",
+                  fd |-> [obj |-> o, mnt |-> IF Covered(e) THEN Over(e).id ELSE fd.mnt]]
+     \* CheckedDir's walk from "/" to the item's folder, one name: "a".
+-    WayOpen == OpenDir(RootFd, "a")
++    WayOpen == LET e == EntryOf("R", "a")
++               IN IF e # None /\ Kind(e) = "link"
++                  THEN [err |-> "ok", fd |-> [obj |-> Target(e), mnt |-> 1]]
++                  ELSE OpenDir(RootFd, "a")
+     \* statx(fd, n, AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT), or fstatat: a link
+     \* is the link; mount is "unknown" where statx does not flag a mount's root.
+     StatAt(fd, n) ==

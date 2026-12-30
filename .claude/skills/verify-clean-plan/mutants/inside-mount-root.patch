@@ -1,0 +1,16 @@
+# empty (unlink.rs:1079-1080) enters a directory under the item unless it
+# is both a mount's root and on another device ("||" made "&&"): a bind
+# mount under the item is emptied through it.
+# config: permanent
+# expect: Invariant NeverAcross is violated
+--- Clean.tla
++++ Clean.tla
+@@ -658,7 +658,7 @@
+         if s.err # "ok" then
+             goto E_next;
+         elsif s.kind = "dir" then
+-            if s.mount = "yes" \/ s.dev # Dev(levels[Len(levels)].fd.obj) then
++            if s.mount = "yes" /\ s.dev # Dev(levels[Len(levels)].fd.obj) then
+                 outcome := "refused";
+                 goto Finish;
+             else

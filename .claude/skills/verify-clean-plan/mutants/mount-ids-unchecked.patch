@@ -1,0 +1,17 @@
+# empty (unlink.rs:1100-1104) no longer asks MountCheck where statx does not
+# flag a mount's root (Linux before 5.8): a bind mount under the item, on
+# the item's own device, is entered.
+# config: permanent-old
+# expect: Invariant NeverAcross is violated
+--- Clean.tla
++++ Clean.tla
+@@ -679,8 +679,7 @@
+         elsif r.err # "ok" \/ Ident(r.fd.obj) # st.ident then
+             outcome := "changed";
+             goto Finish;
+-        elsif st.mount = "unknown" /\ Platform = "linux"
+-              /\ r.fd.mnt # levels[Len(levels)].fd.mnt then
++        elsif FALSE then
+             outcome := "refused";
+             goto Finish;
+         else
