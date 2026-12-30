@@ -17,7 +17,7 @@
 use std::future::Future;
 use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
 use std::os::fd::OwnedFd;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -104,7 +104,14 @@ impl Tool for TestTool {
 ///   a plan is made, then claims the point of no return, and acts on
 ///   nothing (`stopped`) when its call was stopped first;
 /// - `test_panic` panics;
-/// - `test_commit_panic` claims its call's point of no return, then panics.
+/// - `test_commit_panic` claims its call's point of no return, then panics;
+/// - `test_save` saves as a scan saves its index, through
+///   [`CallSignals::commit_with`]: the save waits for the latch, or stops
+///   when its flag is set, then gives its file its name (`renamed`); with
+///   the label `late` it then waits for its flag before it returns, as a
+///   stop that lands after the rename; with `held`, the verb waits for the
+///   latch before its save, and the save waits for nothing;
+/// - `test_flood` counts an entry every millisecond until the latch opens.
 fn tools() -> Vec<TestTool> {
     [
         ("test_echo", "echo"),
@@ -115,6 +122,8 @@ fn tools() -> Vec<TestTool> {
         ("test_commit_late", "commit_late"),
         ("test_panic", "panic"),
         ("test_commit_panic", "commit_panic"),
+        ("test_save", "save"),
+        ("test_flood", "flood"),
     ]
     .into_iter()
     .map(|(name, verb)| TestTool { name, verb })
@@ -129,6 +138,12 @@ struct Latch {
 }
 
 impl Latch {
+    fn open_now() -> Latch {
+        let latch = Latch::default();
+        latch.open();
+        latch
+    }
+
     fn open(&self) {
         *self.open.lock().unwrap() = true;
         self.opened.notify_all();
@@ -249,6 +264,52 @@ impl TestRunner {
         self.log.lock().unwrap().clone()
     }
 
+    /// The fake verb `save` ([`tools`]): what its save did, `saved LABEL`
+    /// or `save stopped LABEL`, goes to the log.
+    fn save(&self, label: &str, call: &CallSignals) -> Waited {
+        call.entries.fetch_add(1, Ordering::Relaxed);
+        if label == "held" {
+            self.latch.wait(|| false);
+        }
+        let saved = call.commit_with(|stop: &Arc<AtomicBool>| {
+            self.note(format!("saving {label}"));
+            let stopped = || stop.load(Ordering::Relaxed);
+            let waited = if label == "held" {
+                if stopped() {
+                    Waited::Stopped
+                } else {
+                    Waited::Opened
+                }
+            } else {
+                self.latch.wait(stopped)
+            };
+            if waited != Waited::Opened {
+                return Err(waited);
+            }
+            self.note(format!("renamed {label}"));
+            if label == "late" {
+                let started = Instant::now();
+                while !stopped() {
+                    if started.elapsed() >= PATIENCE {
+                        return Err(Waited::OutOfPatience);
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+            Ok(())
+        });
+        match saved {
+            Ok(()) => {
+                self.note(format!("saved {label}"));
+                Waited::Opened
+            }
+            Err(waited) => {
+                self.note(format!("save stopped {label}"));
+                waited
+            }
+        }
+    }
+
     /// Waits until the log holds `line`.
     fn wait_for(&self, line: &str) {
         let started = Instant::now();
@@ -309,6 +370,11 @@ impl Runner for TestRunner {
                 self.note(format!("committed {label}"));
                 panic!("the verb {label} panicked past its point of no return");
             }
+            "save" => self.save(&label, call),
+            "flood" => self.latch.wait(|| {
+                call.entries.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
             "count" => {
                 for _ in 0..30 {
                     thread::sleep(Duration::from_millis(5));
@@ -395,11 +461,18 @@ struct Client {
 
 impl Client {
     fn start(server: Server) -> Client {
+        Client::start_held(server, Arc::new(Latch::open_now()))
+    }
+
+    /// A client that reads nothing the server writes until `reading` opens,
+    /// so that the server's writes fill the pipe and wait.
+    fn start_held(server: Server, reading: Arc<Latch>) -> Client {
         let (server_in, client_out) = io::pipe().unwrap();
         let (client_in, server_out) = io::pipe().unwrap();
         let transport = Transport::start(server_in, server_out, server).unwrap();
         let (sent, messages) = mpsc::channel();
         thread::spawn(move || {
+            reading.wait(|| false);
             for line in BufReader::new(client_in).lines() {
                 let Ok(line) = line else { break };
                 if sent.send(serde_json::from_str(&line).unwrap()).is_err() {
@@ -1175,6 +1248,208 @@ fn p5_mcp_01_the_input_ending_stops_every_call_before_its_point_of_no_return() {
     );
 }
 
+// P5-MCP-04: a save's point of no return is the moment its file takes its
+// name, claimed through `CallSignals::commit_with`: a stop that lands before
+// it stops the save, one that lands after it is ignored, and the call is
+// answered with its result and id. A call whose verb returned before its
+// deadline is answered with its result, however late the worker sees it.
+
+/// The answer to `id`, past any other message the server writes first.
+fn answer_to(client: &Client, id: u64) -> Value {
+    loop {
+        let message = client.next();
+        if message["id"] == id {
+            return message;
+        }
+    }
+}
+
+#[test]
+fn p5_mcp_04_a_cancel_after_the_save_s_rename_is_ignored_and_the_call_answered() {
+    let env = TestEnv::new();
+    let runner = TestRunner::new();
+    let mut client = Client::start(server(&env, &runner, quick()));
+    client.send(&call(1, "test_save", "late"));
+    runner.wait_for("saving late");
+    runner.latch.open();
+    runner.wait_for("renamed late");
+    client.send(&cancel(1));
+    let answered = answer_to(&client, 1);
+    assert_eq!(answered["result"]["isError"], false, "{answered}");
+    assert_eq!(answered["result"]["structuredContent"]["label"], "late");
+    // The verb was never told to stop: a committed call's reads go on.
+    let signals = runner.calls.lock().unwrap()[0].clone();
+    assert!(!signals.cancel.load(Ordering::Relaxed));
+    assert!(signals.committed());
+    assert_eq!(
+        runner.log(),
+        [
+            "start late",
+            "saving late",
+            "renamed late",
+            "saved late",
+            "end late"
+        ]
+    );
+    assert!(client.close().is_empty());
+}
+
+#[test]
+fn p5_mcp_04_a_cancel_before_the_save_s_rename_stops_the_save() {
+    let env = TestEnv::new();
+    let runner = TestRunner::new();
+    let mut client = Client::start(server(&env, &runner, quick()));
+    // Cancelled as it saves: the save stops before its file has its name.
+    client.send(&call(1, "test_save", "early"));
+    runner.wait_for("saving early");
+    client.send(&cancel(1));
+    runner.wait_for("save stopped early");
+    // Cancelled before its save begins: the save is handed its flag set.
+    client.send(&call(2, "test_save", "held"));
+    runner.wait_for("start held");
+    client.send(&cancel(2));
+    let started = Instant::now();
+    while runner.calls.lock().unwrap().len() < 2
+        || !runner.calls.lock().unwrap()[1]
+            .cancel
+            .load(Ordering::Relaxed)
+    {
+        assert!(started.elapsed() < PATIENCE, "the call was never stopped");
+        thread::sleep(Duration::from_millis(1));
+    }
+    runner.latch.open();
+    runner.wait_for("save stopped held");
+    // A cancelled call is not answered; the next request is.
+    client.send(&call(3, "test_echo", "third"));
+    assert_eq!(client.next()["id"], 3);
+    for signals in runner.calls.lock().unwrap().iter().take(2) {
+        assert!(!signals.committed());
+    }
+    assert_eq!(
+        runner.log(),
+        [
+            "start early",
+            "saving early",
+            "save stopped early",
+            "stopped early",
+            "start held",
+            "saving held",
+            "save stopped held",
+            "stopped held",
+            "start third",
+            "end third"
+        ]
+    );
+    assert!(client.close().is_empty());
+}
+
+#[test]
+fn p5_mcp_04_a_deadline_after_the_save_s_rename_leaves_the_call_its_result() {
+    // The save waits, after its rename, for the flag the deadline sets: the
+    // call is answered once its deadline has passed, with its result.
+    let env = TestEnv::new();
+    let runner = TestRunner::new();
+    let mut client = Client::start(server(
+        &env,
+        &runner,
+        Timing {
+            deadline: Some(Duration::from_millis(100)),
+            ..quick()
+        },
+    ));
+    client.send(&call(1, "test_save", "late"));
+    runner.wait_for("saving late");
+    runner.latch.open();
+    let answered = answer_to(&client, 1);
+    assert_eq!(answered["result"]["isError"], false, "{answered}");
+    assert_eq!(
+        runner.log(),
+        [
+            "start late",
+            "saving late",
+            "renamed late",
+            "saved late",
+            "end late"
+        ]
+    );
+    assert!(client.close().is_empty());
+}
+
+#[test]
+fn p5_mcp_04_a_save_after_the_input_ended_still_saves() {
+    // The input ends while one call waits before its save and another
+    // saves: both save, as a scan still saves its index, and both are
+    // answered with their results; a commit, which takes nothing back
+    // either, would fail (P5-MCP-01).
+    let env = TestEnv::new();
+    let runner = TestRunner::new();
+    let mut client = Client::start(server(&env, &runner, quick()));
+    client.send(&call(1, "test_save", "held"));
+    client.send(&call(2, "test_save", "second"));
+    runner.wait_for("start held");
+    drop(client.input.take());
+    let first = runner.calls.lock().unwrap()[0].clone();
+    let started = Instant::now();
+    while first.stage.load(Ordering::Acquire) != STOPPED {
+        assert!(started.elapsed() < PATIENCE, "the input's end was not seen");
+        thread::sleep(Duration::from_millis(1));
+    }
+    runner.latch.open();
+    let answers = client.close();
+    let ids: Vec<&Value> = answers.iter().map(|answer| &answer["id"]).collect();
+    assert_eq!(ids, [1, 2], "{answers:?}");
+    for answer in &answers {
+        assert_eq!(answer["result"]["isError"], false, "{answer}");
+    }
+    assert!(first.committed());
+    assert!(runner.log().contains(&"saved held".to_owned()));
+    assert!(runner.log().contains(&"saved second".to_owned()));
+}
+
+#[test]
+fn p5_mcp_04_a_verb_that_returned_in_time_is_answered_with_its_result() {
+    // The client reads nothing for a while: the server's writes fill the
+    // pipe, the worker waits to send the call's progress, and the verb
+    // returns before its deadline meanwhile. The worker sees it return only
+    // after the deadline; the call is answered with its result.
+    let env = TestEnv::new();
+    let runner = TestRunner::new();
+    let reading = Arc::new(Latch::default());
+    let mut client = Client::start_held(
+        server(
+            &env,
+            &runner,
+            Timing {
+                progress_every: Duration::from_millis(1),
+                deadline: Some(Duration::from_millis(1500)),
+            },
+        ),
+        Arc::clone(&reading),
+    );
+    client.send(&call_with_progress(1, "test_flood", "first"));
+    runner.wait_for("start first");
+    // Pings past what both pipes hold, from a thread, since the writes wait
+    // once the server stops reading.
+    let mut input = client.input.as_ref().unwrap().try_clone().unwrap();
+    let pinger = thread::spawn(move || {
+        for n in 0..4_000 {
+            let ping = json!({"jsonrpc": "2.0", "id": format!("p{n}"), "method": "ping"});
+            writeln!(input, "{ping}").unwrap();
+        }
+    });
+    thread::sleep(Duration::from_millis(300));
+    runner.latch.open();
+    runner.wait_for("end first");
+    thread::sleep(Duration::from_millis(1700));
+    reading.open();
+    let answered = answer_to(&client, 1);
+    assert_eq!(answered["result"]["isError"], false, "{answered}");
+    pinger.join().unwrap();
+    // The rest answer the pings, some at once (busy), the others queued.
+    let rest = client.close();
+    assert!(rest.iter().all(|message| message["id"] != 1), "{rest:?}");
+}
+
 // P3-MCP-08: the panic hook answers before the process ends. The hook is
 // the binary's; here the worker's part of it is called on a worker of the
 // test's own, since a test process runs many servers at once and the hook
@@ -1921,6 +2196,205 @@ fn p5_sec_05_a_request_the_worker_takes_at_once_is_never_busy() {
     assert_eq!(answered["id"], 1);
     assert_eq!(answered["result"]["isError"], true, "{answered}");
     assert!(client.close().is_empty());
+}
+
+/// An output that notes, as each answer is written, what the running
+/// call's params still hold: the members of each, its id beside them.
+struct Observing {
+    shared: Arc<Shared>,
+    seen: Arc<Mutex<Vec<(Id, usize)>>>,
+}
+
+impl Write for Observing {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let running = self.shared.state().running.clone();
+        if let Some(call) = running {
+            let members = call.read_params().map_or(0, |params| params.len());
+            self.seen.lock().unwrap().push((call.id.clone(), members));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// P5-MCP-04: a finished call's params are freed before its answer is
+/// written, so that a client which sends its next request once it reads
+/// the answer never has the server hold both: for a call that ran, and for
+/// one refused before it ran. (A call answered at its deadline is answered
+/// first, and its params freed once its verb returns.)
+#[test]
+fn p5_mcp_04_a_call_s_params_are_freed_before_its_answer_is_written() {
+    let env = TestEnv::new();
+    let runner = TestRunner::new();
+    let worker = Worker::start(
+        Arc::new(fake_tools(&env, &runner)),
+        ServerConfig::new(PLACEHOLDER_INSTRUCTIONS),
+        quick(),
+    )
+    .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let outbox = Outbox::new(Observing {
+        shared: Arc::clone(&worker.shared),
+        seen: Arc::clone(&seen),
+    });
+    worker.call(
+        tool_request(1, "test_echo", "first"),
+        Revision::PerRequest,
+        Responder::new(id(1), outbox.clone()),
+    );
+    worker.call(
+        tool_request(2, "test_no_such_tool", "second"),
+        Revision::PerRequest,
+        Responder::new(id(2), outbox),
+    );
+    let start = Instant::now();
+    while [1, 2].iter().any(|&n| {
+        !seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, _)| *id == super::tests::id(n))
+    }) {
+        assert!(start.elapsed() < PATIENCE, "{:?}", seen.lock().unwrap());
+        thread::sleep(Duration::from_millis(5));
+    }
+    for (id, members) in seen.lock().unwrap().iter() {
+        assert_eq!(
+            *members, 0,
+            "request {id}'s params, as its answer was written"
+        );
+    }
+}
+
+/// The values and the objects `value` holds, for the shapes test.
+fn values_and_objects(value: &Value) -> (usize, usize) {
+    let inner: Vec<_> = match value {
+        Value::Array(items) => items.iter().map(values_and_objects).collect(),
+        Value::Object(members) => members.values().map(values_and_objects).collect(),
+        _ => Vec::new(),
+    };
+    inner.iter().fold(
+        (1, usize::from(value.is_object())),
+        |(values, objects), (more, more_objects)| (values + more, objects + more_objects),
+    )
+}
+
+/// `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x",
+/// "arguments":{"a":[<units>]}}}`, as many units as the limits take.
+fn filled_line(unit: &str) -> String {
+    let line = |units: usize| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"x","arguments":{{"a":[{}]}}}}}}"#,
+            vec![unit; units].join(",")
+        )
+    };
+    let (values, objects) = values_and_objects(&serde_json::from_str(unit).unwrap());
+    let (outer_values, outer_objects) =
+        values_and_objects(&serde_json::from_str(&line(0)).unwrap());
+    let units = [
+        (jsonrpc::MAX_MESSAGE_VALUES - outer_values) / values,
+        (jsonrpc::MAX_MESSAGE_OBJECTS - outer_objects)
+            .checked_div(objects)
+            .unwrap_or(usize::MAX),
+        (crate::transport::MAX_MESSAGE_BYTES - line(0).len()) / (unit.len() + 1),
+    ]
+    .into_iter()
+    .min()
+    .unwrap();
+    line(units)
+}
+
+/// What `line`'s params hold by the queue's measure.
+fn held_by_line(line: &str) -> usize {
+    assert!(line.len() <= crate::transport::MAX_MESSAGE_BYTES);
+    match jsonrpc::parse(line.as_bytes()) {
+        Ok(jsonrpc::Incoming::Request(request)) => held_by_fields(request.params.as_ref().unwrap()),
+        other => panic!("{} bytes refused: {other:?}", line.len()),
+    }
+}
+
+/// P5-MCP-04: no shape of message holds more than 44 MiB by the queue's
+/// measure: the most is an array of objects of one member each, a short
+/// string (`{"":"a"}`), as long as a message's limits take, about 43.5 MiB,
+/// and 43.94 MiB with one of its strings taking the rest of the line's
+/// 1 MiB. Neither objects of one member nested in one another, which held
+/// nearly twice as much before objects had a limit of their own, nor those
+/// nested in arrays of one value, nor wide objects, long keys, strings,
+/// zeros or nested arrays hold more. Each shape fills a line, an array of
+/// one unit repeated, until the next unit would pass the values, the
+/// objects or the line's 1 MiB.
+#[test]
+fn p5_mcp_04_no_shape_of_message_holds_more_than_44_mib() {
+    const MOST: usize = 44 << 20;
+    let held = |unit: &str| held_by_line(&filled_line(unit));
+    let nested = |open: &str, close: &str, depth: usize| {
+        format!("{}0{}", open.repeat(depth), close.repeat(depth))
+    };
+    let wide = |members: usize| {
+        let members: Vec<_> = (0..members).map(|n| format!(r#""k{n:02}":0"#)).collect();
+        format!("{{{}}}", members.join(","))
+    };
+    let costliest = held(r#"{"":"a"}"#);
+    let mut shapes = vec![
+        ("zeros".to_owned(), held("0")),
+        ("strings of one character".to_owned(), held(r#""a""#)),
+        ("{\"\":0}".to_owned(), held(r#"{"":0}"#)),
+        (
+            "{\"\":\"abcdefghi\"}".to_owned(),
+            held(r#"{"":"abcdefghi"}"#),
+        ),
+        (
+            "{\"\":\"a\",\"b\":\"a\"}".to_owned(),
+            held(r#"{"":"a","b":"a"}"#),
+        ),
+        ("[{\"\":0}]".to_owned(), held(r#"[{"":0}]"#)),
+        ("{\"\":[0]}".to_owned(), held(r#"{"":[0]}"#)),
+        (
+            "a key of 25 bytes".to_owned(),
+            held(&format!(r#"{{"{}":0}}"#, "k".repeat(25))),
+        ),
+        ("objects of 11 members".to_owned(), held(&wide(11))),
+        ("objects of 12 members".to_owned(), held(&wide(12))),
+        (
+            "arrays nested 100 deep".to_owned(),
+            held(&nested("[", "]", 100)),
+        ),
+        (
+            "objects in arrays of one value, 50 of each nested".to_owned(),
+            held(&nested(r#"{"":["#, "]}", 50)),
+        ),
+    ];
+    for depth in [2, 10, 50, 100, 120] {
+        shapes.push((
+            format!("objects of one member nested {depth} deep"),
+            held(&nested(r#"{"":"#, "}", depth)),
+        ));
+    }
+    // The costliest, with its first string taking the rest of the line.
+    let line = filled_line(r#"{"":"a"}"#);
+    let spare = crate::transport::MAX_MESSAGE_BYTES - line.len();
+    let padded = line.replacen(
+        r#"{"":"a"}"#,
+        &format!(r#"{{"":"a{}"}}"#, "a".repeat(spare)),
+        1,
+    );
+    assert_eq!(padded.len(), crate::transport::MAX_MESSAGE_BYTES);
+    let padded = held_by_line(&padded);
+    eprintln!("{{\"\":\"a\"}}: {costliest} bytes; padded to 1 MiB: {padded} bytes");
+    for (shape, held) in &shapes {
+        eprintln!("{shape}: {held} bytes");
+        assert!(
+            held <= &costliest,
+            "{shape}: {held} bytes, past {costliest}"
+        );
+    }
+    // Within 44 MiB, and close to it: the figure SECURITY.md and the
+    // limit's documentation state.
+    assert!(costliest < padded, "{costliest} bytes, padded {padded}");
+    assert!((43 << 20..MOST).contains(&padded), "{padded} bytes");
 }
 
 /// A tool whose argument checks wait for a latch, as binding a path to the

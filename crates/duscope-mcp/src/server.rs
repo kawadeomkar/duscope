@@ -20,7 +20,11 @@
 //! in the order received, while the reader answers `ping`,
 //! `server/discover` and `tools/list` at once and reads
 //! `notifications/cancelled`; the answers to the other requests wait for
-//! the calls received before them.
+//! the calls received before them. Two kinds of answer do not wait, and can
+//! overtake answers owed to earlier calls: the transport's to a line it
+//! refuses before it reaches this handler (not JSON, too long, too many
+//! values, or no valid request, answered with its id when the line holds
+//! one), and the worker's `-31000` to a request its queue cannot hold.
 
 use std::fmt;
 use std::io;

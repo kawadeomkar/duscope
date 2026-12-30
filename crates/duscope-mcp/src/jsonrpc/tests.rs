@@ -335,3 +335,402 @@ fn p5_core_29_every_line_writes_del_and_c1_as_u_escapes() {
     // value's.
     assert_eq!(lines[0], lines[1]);
 }
+
+/// P5-MCP-04: `_meta`'s two 2026-07-28 members, each held in the key alone,
+/// are read as written: a version held in it is no string, and capabilities
+/// held in it are the object that holds the key, which the server takes as
+/// capabilities, whatever the string in it spells. Read again through
+/// `Value`, each would become what its string spells (the version a string,
+/// the capabilities a number), and the request's version would change.
+#[test]
+fn p5_mcp_04_meta_s_version_and_capabilities_held_in_the_key_are_read_as_keys() {
+    const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+    const CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
+    let held = |text: &str| json!({KEY: text});
+    let version_error =
+        RpcError::invalid_params(format!("_meta[\"{VERSION_KEY}\"] must be a string"));
+    let cases = [
+        (
+            json!({VERSION_KEY: held(r#""2026-07-28""#), CAPABILITIES_KEY: {}}),
+            Err(version_error),
+        ),
+        (
+            json!({VERSION_KEY: "2026-07-28", CAPABILITIES_KEY: held("1")}),
+            Ok("2026-07-28"),
+        ),
+    ];
+    for (meta, expected) in cases {
+        let line = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list",
+            "params": {"_meta": meta}})
+        .to_string();
+        let read = params(&line);
+        assert_eq!(read["_meta"], meta, "{line}");
+        assert_eq!(
+            crate::discover::request_version(Some(&read)),
+            Some(expected),
+            "{line}"
+        );
+    }
+}
+
+/// The line of a request whose id is the JSON text `id`.
+fn with_id(id: &str) -> String {
+    format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"ping"}}"#)
+}
+
+/// P5-MCP-04: an id is a JSON number's value, however written: a whole
+/// number a 64-bit integer holds is an id, answered as an integer, and a
+/// fraction or a whole number past both integers is refused as before.
+#[test]
+fn p5_mcp_04_an_integral_number_is_an_id_answered_as_an_integer() {
+    let ids: &[(&str, Value)] = &[
+        ("1e2", json!(100)),
+        ("-0", json!(0)),
+        ("0.0", json!(0)),
+        ("100.0", json!(100)),
+        ("-5e0", json!(-5)),
+        ("2.5e1", json!(25)),
+        ("4294967296.0", json!(4_294_967_296_u64)),
+        // 2^50 either way, the last whole numbers taken as floats.
+        ("1125899906842624.0", json!(1_125_899_906_842_624_u64)),
+        ("-1.125899906842624e15", json!(-1_125_899_906_842_624_i64)),
+        // Written as integers, as sent, as before, past 2^50 too.
+        ("9007199254740993", json!(9_007_199_254_740_993_u64)),
+        ("-9007199254740993", json!(-9_007_199_254_740_993_i64)),
+        ("18446744073709551615", json!(u64::MAX)),
+        ("-9223372036854775808", json!(i64::MIN)),
+        ("7", json!(7)),
+    ];
+    for (text, expected) in ids {
+        let line = with_id(text);
+        let Ok(Incoming::Request(request)) = parse(line.as_bytes()) else {
+            panic!("refused: {line}");
+        };
+        let answer = result_line(&request.id, &json!({})).unwrap();
+        let back: Value = serde_json::from_slice(&answer).unwrap();
+        assert_eq!(&back["id"], expected, "{line}");
+        // Written as an integer: no fraction, no exponent.
+        let written = back["id"].to_string();
+        assert!(
+            written.bytes().all(|b| b == b'-' || b.is_ascii_digit()),
+            "{line}: {written}"
+        );
+        // A cancellation naming it either way names the same call.
+        assert_eq!(
+            Id::from_value(&serde_json::from_str(text).unwrap()),
+            Id::from_value(expected),
+            "{line}"
+        );
+    }
+    let no_id = Err(Rejection {
+        id: None,
+        error: RpcError::invalid_request("id must be a string or an integer"),
+    });
+    for text in [
+        "1.5",
+        "-0.5",
+        "1e-1",
+        "1e30",
+        "-1e30",
+        // Past 2^50 a float is refused, whole or not: it may be another
+        // number, rounded to it as it was read. 2^50 + 1 either way; 2^53 - 1,
+        // which reads as 2^53 - 2 without serde_json's `float_roundtrip`;
+        // 2^53 and 2^53 + 1, which reads as 2^53 with it and as 2^53 + 2
+        // without; 2^63 and 2^64 - 2^11 written as floats; the integers just
+        // past the 64-bit ones, which read as floats, the one below
+        // `i64::MIN` as `i64::MIN`.
+        "1125899906842625.0",
+        "-1.125899906842625e15",
+        "9007199254740991.0",
+        "9007199254740992.0",
+        "9007199254740993.0",
+        "-9007199254740993.0",
+        "-9.223372036854775808e18",
+        "1.8446744073709549568e19",
+        "18446744073709551616",
+        "-9223372036854775809",
+        "1.8446744073709552e19",
+        "-9.223372036854777856e18",
+        "null",
+        "true",
+        "[1]",
+        "{}",
+    ] {
+        let line = with_id(text);
+        assert_eq!(parse(line.as_bytes()), no_id, "{line}");
+    }
+}
+
+/// A whole number written as a float is read as itself or refused, never as
+/// another, however it is written, up to 2^54 either way; and within 2^50,
+/// written plainly (`N.0`, `Ne0`), it is read as itself. How `serde_json`
+/// rounds depends on its `float_roundtrip` feature, which the workspace's
+/// tests turn on and the binary does not: the test holds in both builds.
+#[test]
+fn p5_mcp_04_a_whole_float_id_is_read_as_itself_or_refused() {
+    let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+    for round in 0..4_000_u32 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let bits = [20, 46, 49, 50, 51, 52, 53, 54][usize::try_from(round % 8).unwrap()];
+        let whole = (state >> 11) % (1 << bits);
+        let digits = whole.to_string();
+        let scientific = if digits.len() > 1 {
+            format!("{}.{}e{}", &digits[..1], &digits[1..], digits.len() - 1)
+        } else {
+            format!("{digits}e0")
+        };
+        // Written plainly, and every other way.
+        let forms = [
+            (format!("{whole}.0"), true),
+            (format!("{whole}e0"), true),
+            (format!("{whole}.00"), false),
+            (format!("{whole}0e-1"), false),
+            (format!("{whole}000e-3"), false),
+            (format!("{whole}.000000000000000000000"), false),
+            (scientific, false),
+        ];
+        let negative = Number::from(-i64::try_from(whole).unwrap());
+        for (sign, value) in [("", Number::from(whole)), ("-", negative)] {
+            let value = Id::Number(value);
+            for (form, plain) in &forms {
+                let text = format!("{sign}{form}");
+                let read = Id::from_value(&serde_json::from_str(&text).unwrap());
+                assert!(
+                    read.is_none() || read.as_ref() == Some(&value),
+                    "{text}: {read:?}"
+                );
+                if *plain && whole <= 1 << 50 {
+                    assert_eq!(read.as_ref(), Some(&value), "{text}");
+                }
+            }
+        }
+    }
+}
+
+/// The request `{"jsonrpc":"2.0",<id>"method":"tools/call","params":
+/// {"name":"x","arguments":{"a":[0,…]}}}` with `zeros` zeros, `id` the
+/// text before `"method"` (an id member and its comma, or nothing): eight
+/// values and the zeros, with an id.
+fn zeros(id: &str, zeros: usize) -> String {
+    let array = vec!["0"; zeros].join(",");
+    format!(
+        r#"{{"jsonrpc":"2.0",{id}"method":"tools/call","params":{{"name":"x","arguments":{{"a":[{array}]}}}}}}"#
+    )
+}
+
+/// The data of a refusal past either limit of a message: both limits.
+fn limits() -> Value {
+    json!({"max_message_values": 131_072, "max_message_objects": 65_536})
+}
+
+/// P5-MCP-04: a message holds at most 131,072 JSON values. Past that it is
+/// refused `-32600`, with its id wherever the id is, and the limits in the
+/// data; the checks made before a request's other members are read decide
+/// as they do for any line.
+#[test]
+fn p5_mcp_04_a_message_past_the_values_is_refused_with_its_id() {
+    assert_eq!(MAX_MESSAGE_VALUES, 131_072);
+    let most = MAX_MESSAGE_VALUES - 8;
+    let line = zeros(r#""id":7,"#, most);
+    assert!(line.len() < crate::transport::MAX_MESSAGE_BYTES);
+    let read = params(&line);
+    assert_eq!(read["arguments"]["a"].as_array().map(Vec::len), Some(most));
+    let past = Err(Rejection {
+        id: Some(Id::Number(7u64.into())),
+        error: RpcError::invalid_request("the message holds more than 131072 JSON values")
+            .with_data(limits()),
+    });
+    assert_eq!(parse(zeros(r#""id":7,"#, most + 1).as_bytes()), past);
+    // The id after the values, an id written as a float, the last of two.
+    let late = format!(
+        r#"{{"jsonrpc":"2.0","method":"m","params":{{"a":[{}]}},"id":"late"}}"#,
+        vec!["[]"; MAX_MESSAGE_VALUES].join(",")
+    );
+    let rejection = parse(late.as_bytes()).unwrap_err();
+    assert_eq!(rejection.id, Some(Id::String("late".to_owned())));
+    assert_eq!(rejection.error.data, Some(limits()));
+    let float = parse(zeros(r#""id":7e0,"#, most + 1).as_bytes());
+    assert_eq!(float, past);
+    let twice = parse(zeros(r#""id":[1],"id":7,"#, most + 1).as_bytes());
+    assert_eq!(twice, past);
+    // No id: refused without one (the line holds one value fewer); an id
+    // neither a string nor an integer: refused for that, as any line is.
+    let anonymous = parse(zeros("", most + 2).as_bytes()).unwrap_err();
+    assert_eq!(anonymous.id, None);
+    assert_eq!(anonymous.error.data, Some(limits()));
+    let bad_id = parse(zeros(r#""id":1.5,"#, most + 1).as_bytes()).unwrap_err();
+    assert_eq!(
+        bad_id,
+        Rejection {
+            id: None,
+            error: RpcError::invalid_request("id must be a string or an integer"),
+        }
+    );
+    // An id that is itself past the values is no id.
+    let huge_id = format!(
+        r#"{{"jsonrpc":"2.0","id":[{}],"method":"m"}}"#,
+        vec!["0"; MAX_MESSAGE_VALUES].join(",")
+    );
+    assert_eq!(parse(huge_id.as_bytes()).unwrap_err().error, bad_id.error);
+    // A response is a response, whatever it holds.
+    let response = format!(
+        r#"{{"jsonrpc":"2.0","id":3,"result":[{}]}}"#,
+        vec!["0"; MAX_MESSAGE_VALUES].join(",")
+    );
+    assert_eq!(
+        parse(response.as_bytes()),
+        Ok(Incoming::Response(Some(Id::Number(3u64.into()))))
+    );
+    // A batch is refused as one.
+    let batch = format!("[{}]", vec!["0"; MAX_MESSAGE_VALUES].join(","));
+    let refused = parse(batch.as_bytes()).unwrap_err();
+    assert_eq!(refused.id, None);
+    assert_eq!(
+        refused.error,
+        RpcError::invalid_request("batches are not supported; send one message per line")
+    );
+    // A line that is not JSON further on is a parse error, as it is
+    // without the values.
+    let broken = format!("{} x", zeros(r#""id":7,"#, most + 1));
+    let refused = parse(broken.as_bytes()).unwrap_err();
+    let error = serde_json::from_str::<Value>(&broken).unwrap_err();
+    assert_eq!(refused.id, None);
+    assert_eq!(refused.error.code, PARSE_ERROR);
+    assert_eq!(refused.error.message, format!("parse error: {error}"));
+}
+
+/// `depth` objects of one member, each but the innermost holding the next,
+/// around a zero: `{"":{"":0}}` for 2, and `0` for none.
+fn chain(depth: usize) -> String {
+    format!("{}0{}", r#"{"":"#.repeat(depth), "}".repeat(depth))
+}
+
+/// The request `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":
+/// {"name":"x","arguments":{"a":[…]}}}` whose array holds chains of 100
+/// objects of one member ([`chain`]), and one of fewer, `objects` in all:
+/// three objects and eight values more.
+fn chains(objects: usize) -> String {
+    let mut chains = vec![chain(100); objects / 100];
+    chains.push(chain(objects % 100));
+    format!(
+        r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"x","arguments":{{"a":[{}]}}}}}}"#,
+        chains.join(",")
+    )
+}
+
+/// P5-MCP-04: a message holds at most 65,536 JSON objects, each counted
+/// among its values too: objects of one member nested in one another, the
+/// shape that holds the most objects for its values, are refused past it,
+/// as a message past the values is, though their values are well within
+/// that limit.
+#[test]
+fn p5_mcp_04_a_message_past_the_objects_is_refused_with_its_id() {
+    fn objects(value: &Value) -> usize {
+        match value {
+            Value::Array(items) => items.iter().map(objects).sum(),
+            Value::Object(members) => 1 + members.values().map(objects).sum::<usize>(),
+            _ => 0,
+        }
+    }
+    assert_eq!(MAX_MESSAGE_OBJECTS, 65_536);
+    let most = MAX_MESSAGE_OBJECTS - 3;
+    let line = chains(most);
+    assert!(line.len() < crate::transport::MAX_MESSAGE_BYTES);
+    let read = params(&line);
+    assert_eq!(objects(&read["arguments"]["a"]), most);
+    let past = Err(Rejection {
+        id: Some(Id::Number(7u64.into())),
+        error: RpcError::invalid_request("the message holds more than 65536 JSON objects")
+            .with_data(limits()),
+    });
+    assert_eq!(parse(chains(most + 1).as_bytes()), past);
+    // Empty objects count as any other: a value each, and an object.
+    let empty = |count: usize| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":7,"method":"m","params":{{"a":[{}]}}}}"#,
+            vec!["{}"; count].join(",")
+        )
+    };
+    assert!(matches!(
+        parse(empty(MAX_MESSAGE_OBJECTS - 2).as_bytes()),
+        Ok(Incoming::Request(_))
+    ));
+    assert_eq!(parse(empty(MAX_MESSAGE_OBJECTS - 1).as_bytes()), past);
+}
+
+/// P5-MCP-04: the largest arguments each tool's schema allows, as
+/// `tools/call` requests, hold a small part of the values, and of the
+/// objects, a message may:
+/// every array a tool takes has a `maxItems` of at most 1,024 (`exclude`,
+/// `glob`, `items`), but for `fields`, whose names are a row's, counted
+/// here at 64, more than any verb's rows have. (`--roots` is the server's
+/// command line, not a message.)
+#[test]
+fn p5_mcp_04_the_largest_real_requests_hold_few_values() {
+    /// The values `value` holds, and the objects.
+    fn count(value: &Value) -> (usize, usize) {
+        let inner = match value {
+            Value::Array(items) => items.iter().map(count).collect::<Vec<_>>(),
+            Value::Object(members) => members.values().map(count).collect(),
+            _ => Vec::new(),
+        };
+        inner.iter().fold(
+            (1, usize::from(value.is_object())),
+            |(values, objects), (more, more_objects)| (values + more, objects + more_objects),
+        )
+    }
+    /// The largest value `schema` allows, as far as counting goes: every
+    /// array at its `maxItems` (64 without one), every object with each of
+    /// its properties.
+    fn largest(schema: &Value) -> Value {
+        match schema["type"].as_str() {
+            Some("array") => {
+                let most = schema["maxItems"].as_u64().unwrap_or(64);
+                Value::Array(vec![
+                    largest(&schema["items"]);
+                    usize::try_from(most).unwrap()
+                ])
+            }
+            Some("object") => Value::Object(
+                schema["properties"]
+                    .as_object()
+                    .map(|properties| {
+                        properties
+                            .iter()
+                            .map(|(name, property)| (name.clone(), largest(property)))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            ),
+            _ => json!(0),
+        }
+    }
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tools/schemas");
+    let mut tools = 0;
+    let mut most = (0, String::new());
+    let mut most_objects = (0, String::new());
+    for file in std::fs::read_dir(&dir).unwrap() {
+        let schema: Value =
+            serde_json::from_slice(&std::fs::read(file.unwrap().path()).unwrap()).unwrap();
+        let name = schema["title"].as_str().unwrap().to_owned();
+        let line = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            },
+            "name": name, "arguments": largest(&schema)}});
+        let (values, objects) = count(&line);
+        assert!(values * 16 < MAX_MESSAGE_VALUES, "{name}: {values}");
+        assert!(objects * 16 < MAX_MESSAGE_OBJECTS, "{name}: {objects}");
+        most_objects = most_objects.max((objects, name.clone()));
+        most = most.max((values, name));
+        tools += 1;
+    }
+    assert!(tools >= 12, "{tools} schemas in {}", dir.display());
+    eprintln!(
+        "the largest real request holds {} values: {}; the most objects, {}: {}",
+        most.0, most.1, most_objects.0, most_objects.1
+    );
+}

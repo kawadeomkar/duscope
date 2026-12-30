@@ -84,9 +84,11 @@ impl io::Write for Counted {
 /// Cuts the strings of `value`, the longest first, from their ends, until
 /// its JSON is at least `excess` characters shorter; whether it now is,
 /// which it is not when every string emptied is not enough. A string under
-/// a `$bytes` key, or a key ending in `_raw`, is base64 and keeps a multiple
-/// of four characters, so what is left of it still decodes, to the first
-/// bytes.
+/// a `$bytes` key, or a key ending in `_raw`, that is base64, every
+/// character of it one of base64's, keeps a multiple of four characters, so
+/// what is left of it still decodes, to the first bytes. Any other string,
+/// whatever its key (a column of `query --sql` can be named `x_raw` and
+/// hold any text), is cut by characters, never within one.
 pub fn cut(value: &mut Value, excess: usize, count: Count) -> bool {
     let mut left = excess;
     while left > 0 {
@@ -119,10 +121,17 @@ pub fn cut(value: &mut Value, excess: usize, count: Count) -> bool {
 }
 
 /// Calls `f` with every string of `value`, in order, and whether it is
-/// base64 (`base64` for `value` itself).
+/// base64: under a key that marks base64 (`base64` for `value` itself), and
+/// written in base64's characters alone, which are ASCII.
 fn strings(value: &mut Value, base64: bool, f: &mut dyn FnMut(&mut String, bool)) {
     match value {
-        Value::String(text) => f(text, base64),
+        Value::String(text) => {
+            let base64 = base64
+                && text
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='));
+            f(text, base64);
+        }
         Value::Array(items) => {
             for item in items {
                 strings(item, false, f);
@@ -144,11 +153,11 @@ pub fn written(text: &str, count: Count) -> usize {
 }
 
 /// Cuts `text` to its longest start that takes at most `keep` characters
-/// inside a JSON string (a multiple of four for base64), and returns what it
-/// takes now.
+/// inside a JSON string (a multiple of four for base64, which [`strings`]
+/// found to be ASCII), and returns what it takes now.
 fn shorten(text: &mut String, keep: usize, base64: bool, count: Count) -> usize {
     if base64 {
-        // base64 is ASCII: a character is a byte.
+        // base64 is ASCII, none of it escaped: a character is a byte.
         let end = (keep.min(text.len()) / 4) * 4;
         text.truncate(end);
         return end;
@@ -234,6 +243,46 @@ mod tests {
         let mut value = json!({"a": "xy", "n": 123_456});
         assert!(!cut(&mut value, 10, Count::Chars));
         assert_eq!(value, json!({"a": "", "n": 123_456}));
+    }
+
+    /// A string under `$bytes` or a `_raw` key that is not base64, as a
+    /// column of `query --sql` named `x_raw` can hold, is cut by characters,
+    /// never within one, by as much as asked; a string of base64's
+    /// characters there still keeps a multiple of four.
+    #[test]
+    fn p5_mcp_04_a_cut_never_splits_a_character_under_a_base64_key() {
+        let texts = [
+            "日本".repeat(10),
+            "é".repeat(15),
+            "a日€\u{1f600}".repeat(6),
+            "QUJ\n".repeat(5),
+        ];
+        for count in [Count::Chars, Count::Utf16] {
+            for text in &texts {
+                for key in ["$bytes", "name_raw", "x_raw"] {
+                    let value = json!({ key: text, "n": 1 });
+                    let before = chars(&value, count);
+                    for excess in 1..=written(text, count) {
+                        let mut cut_value = value.clone();
+                        assert!(cut(&mut cut_value, excess, count), "{key}: {text}");
+                        let left = cut_value[key].as_str().unwrap();
+                        assert!(text.starts_with(left), "{key}: {left}");
+                        let after = chars(&cut_value, count);
+                        assert!(after <= before - excess, "{key} {excess}: {after}");
+                        // At most one character's escape or surrogate pair
+                        // more than asked.
+                        assert!(after + 5 >= before - excess, "{key} {excess}: {after}");
+                    }
+                }
+            }
+        }
+        let mut value = json!({"name_raw": "QUJD".repeat(3), "x_raw": "日".repeat(13)});
+        assert!(cut(&mut value, 2, Count::Chars));
+        assert_eq!(value["name_raw"], "QUJD".repeat(3));
+        assert_eq!(value["x_raw"], "日".repeat(11));
+        let mut value = json!({"name_raw": "QUJD".repeat(3)});
+        assert!(cut(&mut value, 2, Count::Chars));
+        assert_eq!(value["name_raw"], "QUJD".repeat(2));
     }
 
     /// DEL and C1 count as the six characters duscope writes them in

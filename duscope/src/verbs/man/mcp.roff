@@ -123,13 +123,17 @@ One call runs at a time, and the rest wait in order.
 has 10 minutes and the other tools 30 seconds; a call past its deadline
 is answered
 .BR deadline_exceeded ,
-and a scan past it, or cancelled, saves nothing.
-A message is at most 1 MiB.
+and a scan past it, or cancelled, saves nothing, unless its saved scan has
+taken its name by then: the call is then answered with the scan.
+A message is at most 1 MiB, 131,072 JSON values and 65,536 JSON objects;
+past any of them it is refused (\-32600).
 At most 64 requests, holding 32 MiB between them, wait behind the running
 call; one more is answered at once with the JSON\-RPC error \-31000, the
 server is busy.
 If duscope panics, the server answers the running call and every one
-waiting with an internal error (\-32603) before it ends.
+waiting with an internal error (\-32603) before it ends, if its output
+comes free within a moment: a client that has stopped reading loses those
+answers.
 .SS Registering
 Each client takes one command:
 .PP

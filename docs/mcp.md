@@ -214,6 +214,23 @@ than they finish meets these limits:
   973 KB. Paths whose characters JSON escapes (a quote or a backslash in two bytes, a control
   character in six) can pass the bound; the request is then refused whole (`-32600`) before
   anything is planned, and the client should split it into several calls.
+- A message holds at most 131,072 JSON values and 65,536 JSON objects: every number, string,
+  `true`, `false`, `null`, array and object counts one value, at any depth, and an object counts
+  among the objects too. A line past either is refused as it is read (`-32600`, with the
+  request's id, its `data` giving `max_message_values` and `max_message_objects`), and none of
+  it is kept. Every tool's largest request holds a few thousand values and about a hundred
+  objects at most.
+- A request's id is a string or an integer. A number written with a fraction or an exponent
+  (`1e2`, `100.0`), or as `-0`, is read as a float, and is taken as an integer when that float is
+  a whole number of at most 2^50 (1,125,899,906,842,624) either way, the range in which a whole
+  float read is the whole number written: the answer gives the id back in integer form (`100`,
+  `0`), and a cancellation may name the request either way. A whole number written as `N.0` or
+  `Ne0` always reads as itself; written with more digits than it needs (`1125899906842622.00`),
+  it may read as a fraction, and be refused. Any other number is refused (`-32600`, without an
+  id): a fraction, a float past 2^50, which may be another number rounded to it as it was read,
+  and an integer past the 64-bit range. An integer written as one is taken as sent. A number
+  written with more digits than a float holds is read as the float nearest it
+  (`100.0000000000000001` as 100).
 - At most 64 requests, holding 32 MiB between them once parsed, ids included, wait behind the
   running call. A request past either is not queued and never runs: it is answered at once with
   the JSON-RPC error `-31000` ("the server is busy"), whose `data` gives `max_queued_requests` and
@@ -225,9 +242,13 @@ than they finish meets these limits:
   `refused_path`, and a path that leads outside the roots is refused as outside them,
   whatever its length.
 - `duscope_scan` has 10 minutes and the other tools 30 seconds, counted from before the call's
-  arguments are checked; a call past its deadline is answered `deadline_exceeded`. A scan past
-  its deadline, or cancelled (`notifications/cancelled`, which gets no answer), stops whether it
-  is reading the tree or saving the scan, and saves nothing.
+  arguments are checked; a call past its deadline is answered `deadline_exceeded`, and a call
+  whose tool returned by its deadline is answered with its result, however late the answer is
+  written. A scan past its deadline, or cancelled (`notifications/cancelled`, which gets no
+  answer), stops whether it is reading the tree or saving the scan, and saves nothing, unless
+  the saved scan has taken its name by then: that is the scan's point of no return, after which
+  the call is answered with the scan, its deadline and a cancellation ignored, as the protocol
+  allows for a request that can no longer be cancelled.
 - `duscope_query`'s statement has 5 seconds, and is answered `sql_timeout` past them. It is
   interrupted then, which ends it within a tenth of a second wherever SQLite can stop it, as
   measured (14.8 ms past the deadline at most, with a busy loop on every core of a Linux x86_64
@@ -274,11 +295,19 @@ call with a JSON-RPC internal error (`-32603`) saying the server is stopping, wh
 never ran says too. A call that had begun to change something when the panic came, such as a
 `duscope_delete` moving entries, says that some of the change may be done; `duscope_explain`
 shows what is still there. The client starts the server again; the panic's message is in the
-server's log, on stderr.
+server's log, on stderr. Those answers are written only if the output comes free within a tenth
+of a second: when the client has stopped reading and a write to it waits, they are lost, a
+request whose answer could not be written gets none and nor does any after it, and the last
+line the client reads may end part way, the rest of the write it was.
 
 The log holds warnings by default; `-q` keeps errors alone, `-v` adds what the server does, and
 `--debug` every message read and written; without one of them, `DUSCOPE_LOG` or `RUST_LOG` sets
-it, as for every verb. `--log-level`, which set it before, still works until the next minor
+it, as for every verb. A client that does not read stderr does not stall the server: a log line
+waits at most a second to be written, and while stderr goes unread the server keeps up to 64 KiB
+of lines and drops the rest, then says how many it dropped once stderr is read again (`duscope:
+warn: dropped 12 log records: stderr was not read`). A client should still read stderr, or send
+it to a file: what is dropped is lost.
+`--log-level`, which set it before, still works until the next minor
 release, with a `deprecated_flag` warning at start. Nothing but protocol messages goes to stdout,
 so the server refuses the output flags that name a format, a file or fields (`--json`, `--plain`,
 `--format`, `-o`, `--fields`, `--detail`, `--header`, `-0`); `--max-chars` caps its results.

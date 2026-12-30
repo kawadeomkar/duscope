@@ -5,11 +5,18 @@
 //! once, whatever a call is doing, and reads `notifications/cancelled`.
 //! Every other request waits in one FIFO queue: a `tools/call` waits for the
 //! calls before it, and so does the answer to any other request
-//! (`initialize`, a method there is none of), so the requests other than
-//! those three are answered in the order they came. Indexes are immutable
-//! snapshots opened read-only, so a call reads without locking anything; two
-//! `duscope_scan` calls of one root run one after the other, and the second
-//! finds the first's scan under its `max_age`.
+//! (`initialize`, a method there is none of), so those requests are answered
+//! in the order they came. The reader also answers at once, ahead of the
+//! answers queued, a line it refuses (one that is not JSON, holds more than
+//! [`MAX_MESSAGE_BYTES`](crate::transport::MAX_MESSAGE_BYTES),
+//! [`jsonrpc::MAX_MESSAGE_VALUES`] or [`jsonrpc::MAX_MESSAGE_OBJECTS`], or is
+//! no valid request: `jsonrpc` not `"2.0"`, `method` not a string), with its
+//! id when the line holds one it can read, and a request the queue cannot
+//! hold ([`jsonrpc::SERVER_BUSY`]): those answers can overtake answers owed
+//! to earlier calls. Indexes are immutable snapshots opened read-only, so a
+//! call reads without locking anything; two `duscope_scan` calls of one root
+//! run one after the other, and the second finds the first's scan under its
+//! `max_age`.
 //!
 //! A call's verb runs on a thread of its own while the worker watches it:
 //!
@@ -23,7 +30,10 @@
 //!   `deadline_exceeded`, with `isError: true`, and its cancellation flag is
 //!   set, which stops a scan's walk within one directory per walk worker. A
 //!   verb that returns after its deadline has passed is answered the same
-//!   way. The clock starts before the call's arguments are checked, which
+//!   way; one that returned before it is answered with its result, however
+//!   late the worker sees it return (busy sending the call's progress to a
+//!   client slow to read it): lateness is judged where the verb ends, on its
+//!   own thread. The clock starts before the call's arguments are checked, which
 //!   the call's thread does first: binding a path to the roots and finding a
 //!   saved scan read the file system. `duscope_query`'s statement has the sandbox's own 5-second
 //!   deadline, which its verb answers `sql_timeout`, as the command line
@@ -56,7 +66,12 @@
 //! to its end and is always answered with its verb's result, after its
 //! deadline too: the deadline does not answer it `deadline_exceeded`, and a
 //! cancellation of it is ignored, as the protocol allows for a request that
-//! can no longer be cancelled.
+//! can no longer be cancelled. `duscope_scan`'s save has its point of no
+//! return as the scan's index takes its name ([`CallSignals::commit_with`]): a stop
+//! that comes while it saves tells it to stop and waits for it, and stops
+//! the call if the save stopped before the rename; after the rename the
+//! call is committed, and the stop ignored. A verb that has returned before
+//! its deadline can no longer be stopped either.
 //!
 //! When the input ends, the worker answers the calls already received, then
 //! stops. A client whose input has ended may have gone, so from then on
@@ -64,7 +79,8 @@
 //! unless it is past it already, and each call still queued find their
 //! call stopped when they reach it, act on nothing, and are answered with
 //! what their verbs did; a call that never reaches one, a dry run or a
-//! read, is answered as before. A call waiting for a statement still
+//! read, is answered as before. A scan still saves its index, which takes
+//! nothing back. A call waiting for a statement still
 //! running waits on, within its deadline, as a running call runs on.
 //!
 //! Once a write to the client has failed, from any thread, nothing more
@@ -107,9 +123,12 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
+use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
+use std::sync::{
+    Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, TryLockError, Weak,
+};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -198,9 +217,18 @@ pub struct CallSignals {
     /// reports: a scan adds each entry its walk reads.
     pub entries: Arc<AtomicU64>,
     /// Where the call stands against its point of no return: [`RUNNING`],
-    /// [`COMMITTED`] or [`STOPPED`], each change claimed by one
-    /// compare-and-swap so that the verb and the worker cannot both win.
+    /// [`COMMITTED`], [`STOPPED`] or [`RETURNED`], each change claimed by
+    /// one compare-and-swap so that the verb and the worker cannot both win.
     stage: Arc<AtomicU8>,
+    /// Held while a save runs ([`CallSignals::commit_with`]), for a stop
+    /// that comes meanwhile to wait on.
+    saving: Arc<Mutex<()>>,
+    /// Whether a save runs, under its own lock, as are the claims of a
+    /// stop, of a save and of a returned verb: a stop that finds a save
+    /// running sets `cancel`, which the save polls, and the save clears it
+    /// again under this lock if it claims the point of no return, so that
+    /// no committed call is left with the flag set.
+    in_save: Arc<Mutex<bool>>,
     /// The roots the call's paths were bound to, set for a call the
     /// registry runs ([`CallSignals::bound`]): its verb reads the path it is
     /// given as bound, never resolving it again, reads only the saved scans
@@ -217,8 +245,15 @@ static SERVING: Mutex<Weak<Shared>> = Mutex::new(Weak::new());
 const RUNNING: u8 = 0;
 /// A call whose verb has passed its point of no return.
 const COMMITTED: u8 = 1;
-/// A call cancelled, past its deadline, or whose client has gone.
+/// A call cancelled, past its deadline, or whose client has gone, its
+/// `cancel` flag set; or a call that was running or queued when the input
+/// ended, the flag not set ([`CallSignals::forbid_commit`]): it runs on,
+/// but may not pass a point of no return ([`CallSignals::commit`]), while a
+/// save still saves ([`CallSignals::commit_with`]).
 const STOPPED: u8 = 2;
+/// A call whose verb returned before its deadline: answered with its
+/// result, however long the worker takes to see it.
+const RETURNED: u8 = 3;
 
 /// A call whose verb has yet to begin.
 const READY: u8 = 0;
@@ -244,9 +279,48 @@ impl CallSignals {
     /// what it cannot take back: true when the call is committed, now or
     /// before, and is then answered with the verb's result whatever comes
     /// after; false when the call was stopped first (cancelled, past its
-    /// deadline, its client gone), and the verb must change nothing.
+    /// deadline, its client gone), or the input has ended, and the verb must
+    /// change nothing.
     pub fn commit(&self) -> bool {
-        self.claim(COMMITTED)
+        self.claim(&[RUNNING], COMMITTED) == COMMITTED
+    }
+
+    /// Runs `save`, a step whose last act gives what it made its name (a
+    /// scan's index, renamed into place), with the flag it polls to stop
+    /// before that act, the call's `cancel`: the call's point of no return
+    /// is that act. Once `save` returns `Ok` the call is committed, and is
+    /// answered with its verb's result whatever comes after; the end of the
+    /// input does not forbid it, since a save takes nothing back. A stop of
+    /// the call that comes while `save` runs sets the flag and waits for
+    /// `save` to end: it stops the call only when `save` failed, or stopped
+    /// before that act; else the call is committed, its flag cleared, and
+    /// the stop ignored. A call stopped before `save` begins hands it the
+    /// flag set.
+    pub fn commit_with<T, E>(
+        &self,
+        save: impl FnOnce(&Arc<AtomicBool>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let saving = lock(&self.saving);
+        let stopped = {
+            let mut in_save = lock(&self.in_save);
+            *in_save = true;
+            self.cancel.load(Ordering::Relaxed)
+        };
+        let saved = save(&self.cancel);
+        let mut in_save = lock(&self.in_save);
+        *in_save = false;
+        // A save that failed leaves the flag set by a stop that came
+        // meanwhile, and that stop the call: its verb cannot claim its result
+        // first ([`CallSignals::claim_unstopped`]).
+        if saved.is_ok() && !stopped {
+            // The flag set now was set by a stop that came during the save
+            // and waits for it: the call is committed, and the stop ignored.
+            self.cancel.store(false, Ordering::Relaxed);
+            self.claim_unstopped(COMMITTED);
+        }
+        drop(in_save);
+        drop(saving);
+        saved
     }
 
     /// Whether the call's verb has passed its point of no return.
@@ -254,12 +328,56 @@ impl CallSignals {
         self.stage.load(Ordering::Acquire) == COMMITTED
     }
 
-    /// Stops the call unless its verb has passed its point of no return,
-    /// setting [`cancel`](CallSignals::cancel): true when the call is
-    /// stopped, now or before; false when it is committed, and runs to its
-    /// end.
+    /// Whether the call is answered with its verb's result whenever its
+    /// verb returns: committed, or returned before its deadline.
+    fn final_result(&self) -> bool {
+        matches!(self.stage.load(Ordering::Acquire), COMMITTED | RETURNED)
+    }
+
+    /// Stops the call unless its verb has passed its point of no return or
+    /// returned, setting [`cancel`](CallSignals::cancel): true when the call
+    /// is stopped, now or before; false when it runs to its end, or has
+    /// ended, and is answered with its result. A save under way is told to
+    /// stop, and waited for ([`CallSignals::commit_with`]).
     pub(crate) fn stop(&self) -> bool {
-        let stopped = self.claim(STOPPED);
+        let in_save = lock(&self.in_save);
+        if !*in_save {
+            return self.stop_held();
+        }
+        self.cancel.store(true, Ordering::Relaxed);
+        drop(in_save);
+        let saving = lock(&self.saving);
+        let in_save = lock(&self.in_save);
+        let stopped = self.stop_held();
+        drop(in_save);
+        drop(saving);
+        stopped
+    }
+
+    /// [`CallSignals::stop`], for the panic hook, which waits neither on a
+    /// save under way nor on a lock for more than a moment: whether the call
+    /// may be past its point of no return, committed or with a save under
+    /// way (or a lock held), which is told to stop but may give its file its
+    /// name all the same.
+    fn stop_before_abort(&self) -> bool {
+        let in_save = match lock_briefly(&self.in_save) {
+            Ok(in_save) => in_save,
+            Err(TryLockError::Poisoned(in_save)) => in_save.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                self.cancel.store(true, Ordering::Relaxed);
+                return true;
+            }
+        };
+        if *in_save {
+            self.cancel.store(true, Ordering::Relaxed);
+            return true;
+        }
+        !self.stop_held() && self.committed()
+    }
+
+    /// Stops the call, its caller holding `in_save`: whether it is stopped.
+    fn stop_held(&self) -> bool {
+        let stopped = self.claim(&[RUNNING], STOPPED) == STOPPED;
         if stopped {
             self.cancel.store(true, Ordering::Relaxed);
         }
@@ -268,20 +386,49 @@ impl CallSignals {
 
     /// Stops the call's point of no return, not the call: its verb runs on,
     /// and the call is answered with its result, but a [`commit`] now fails
-    /// and the verb changes nothing. True when it is stopped, now or before;
-    /// false when the call is committed, and runs to its end.
+    /// and the verb changes nothing; a save still saves. True when the call
+    /// can no longer commit; false when it is committed, and runs to its
+    /// end, or its verb has returned.
     ///
     /// [`commit`]: CallSignals::commit
     fn forbid_commit(&self) -> bool {
-        self.claim(STOPPED)
+        !matches!(self.claim(&[RUNNING], STOPPED), COMMITTED | RETURNED)
     }
 
-    /// Moves a running call to `stage`, by one compare-and-swap: whether
-    /// the call is at `stage` now, by this claim or an earlier one.
-    fn claim(&self, stage: u8) -> bool {
-        self.stage
-            .compare_exchange(RUNNING, stage, Ordering::AcqRel, Ordering::Acquire)
-            .map_or_else(|now| now == stage, |_| true)
+    /// The call's verb has returned before its deadline: from now on the
+    /// call cannot be stopped, and is answered with its result.
+    fn returned(&self) {
+        let in_save = lock(&self.in_save);
+        self.claim_unstopped(RETURNED);
+        drop(in_save);
+    }
+
+    /// Moves the call to `to` unless it was stopped, its caller holding
+    /// `in_save`: from running, or from the stop the end of its input put it
+    /// at, which leaves its `cancel` flag unset; a stop sets it under that
+    /// lock.
+    fn claim_unstopped(&self, to: u8) {
+        if self.cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        self.claim(&[RUNNING, STOPPED], to);
+    }
+
+    /// Moves the call from any of `from` to `to`, by one compare-and-swap:
+    /// the stage the call is at now, `to` when this claim or an earlier one
+    /// won.
+    fn claim(&self, from: &[u8], to: u8) -> u8 {
+        let mut now = self.stage.load(Ordering::Acquire);
+        while from.contains(&now) {
+            match self
+                .stage
+                .compare_exchange(now, to, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return to,
+                Err(stage) => now = stage,
+            }
+        }
+        now
     }
 }
 
@@ -343,7 +490,10 @@ impl Job {
 /// shares with the worker.
 struct Call {
     id: Id,
-    params: Option<Map<String, Value>>,
+    /// The request's params, read while the call runs and freed once its
+    /// verb returns ([`Call::free_params`]): before a finished call's answer
+    /// is written, after the answer of one answered at its deadline.
+    params: Option<RwLock<Map<String, Value>>>,
     /// Roughly what `params` holds in memory ([`held_bytes`]) and the two
     /// copies of the id, this one and the one in the responder.
     bytes: usize,
@@ -402,13 +552,45 @@ impl Call {
         self.verb.load(Ordering::Acquire) == BEGUN
     }
 
-    /// The tool the request names.
-    fn tool(&self) -> &str {
+    /// The tool the request names, for the panic hook: "the tool" while
+    /// the params are being freed, which it does not wait for.
+    fn tool(&self) -> String {
+        let named = |params: &Map<String, Value>| {
+            params
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        let name = self
+            .params
+            .as_ref()
+            .and_then(|params| match params.try_read() {
+                Ok(params) => named(&params),
+                Err(TryLockError::Poisoned(params)) => named(&params.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
+            });
+        name.unwrap_or_else(|| "the tool".to_owned())
+    }
+
+    /// The request's params, to read while the call runs.
+    fn read_params(&self) -> Option<RwLockReadGuard<'_, Map<String, Value>>> {
         self.params
             .as_ref()
-            .and_then(|params| params.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or("the tool")
+            .map(|params| params.read().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Frees the request's params once its verb has returned, before the
+    /// answer of a call that finished is written: a client that sends its
+    /// next request once it reads that answer would otherwise have it read
+    /// while these are still being freed, and the server hold both at once.
+    /// A call answered `deadline_exceeded` is answered first, by `watch`,
+    /// while its verb still reads them; they are freed once it returns.
+    fn free_params(&self) {
+        if let Some(params) = &self.params {
+            // Taken under the lock, freed past it.
+            let held = mem::take(&mut *params.write().unwrap_or_else(PoisonError::into_inner));
+            drop(held);
+        }
     }
 
     /// For the panic hook: the response, if the call still owes one, taken
@@ -424,7 +606,7 @@ impl Call {
         };
         Ok(owed
             .take()
-            .map(|responder| (responder, !self.signals.stop())))
+            .map(|responder| (responder, self.signals.stop_before_abort())))
     }
 
     /// Ends the call without a response and tells its verb to stop, unless
@@ -494,8 +676,12 @@ impl State {
 
 /// Roughly what `value` holds in memory beyond its own slot: a string's
 /// bytes, an array's slots, an object's nodes, and the same of what they
-/// hold. It walks the value once; a parsed value nests at most 128 deep
-/// (`serde_json`'s limit), so the recursion is bounded.
+/// hold. It walks the value once, recursing as deep as the value nests: a
+/// request's parameters were read by [`jsonrpc::parse`], whose reader is
+/// `serde_json`'s, refusing a line that nests past its depth limit of 128,
+/// and which reads every key as a plain string, `serde_json`'s `RawValue`
+/// key included, so no string is read as JSON a second time with a depth
+/// of its own; the recursion is bounded by that limit.
 fn held_bytes(value: &Value) -> usize {
     match value {
         Value::String(text) => block(text.capacity()),
@@ -755,7 +941,7 @@ impl Worker {
         }
         let call = Arc::new(Call {
             id: request.id,
-            params: request.params,
+            params: request.params.map(RwLock::new),
             bytes,
             revision,
             responder: Mutex::new(Some(responder)),
@@ -829,8 +1015,8 @@ impl Worker {
                 return true;
             }
             info!(
-                "request {id} is past its point of no return: the cancellation is ignored, and \
-                 the call is answered with its result"
+                "request {id} is past its point of no return, or its verb has returned: the \
+                 cancellation is ignored, and the call is answered with its result"
             );
         }
         false
@@ -838,10 +1024,11 @@ impl Worker {
 
     /// Answers the requests already queued, then stops the worker thread.
     /// The client's input has ended, so it may have gone: neither the
-    /// running call nor a queued one may pass its point of no return from
-    /// now on, and a verb that tries acts on nothing. Each is still run and
-    /// answered; the running call past its point of no return runs to its
-    /// end.
+    /// running call nor a queued one may pass a point of no return from now
+    /// on ([`CallSignals::commit`]), and a verb that tries acts on nothing;
+    /// a save still saves ([`CallSignals::commit_with`]). Each is still run
+    /// and answered; the running call past its point of no return runs to
+    /// its end.
     pub(crate) fn finish(mut self) {
         let state = self.shared.state();
         let queued = state.queue.iter().filter_map(|job| match job {
@@ -940,19 +1127,38 @@ fn work(shared: &Shared, setup: &Setup) {
 
 impl Setup {
     /// Runs `call`'s verb on a thread of its own, watches it, and answers
-    /// the call, unless it was cancelled.
+    /// the call, unless it was cancelled. Its params are freed once the
+    /// verb returns: before a finished call's answer, and after the answer
+    /// of a call answered at its deadline, which `watch` writes.
     fn run(&self, call: &Call) {
         if !call.is_open() {
             debug!("request {} was cancelled before it ran", call.id);
             return;
         }
+        let params = call.read_params();
+        let result = self.result(call, params.as_deref());
+        drop(params);
+        call.free_params();
+        if let Some(result) = result {
+            self.answer(call, result);
+        }
+    }
+
+    /// Runs `call`'s verb, `params` its request's params, and watches it:
+    /// the result to answer the call with; `None` once it is answered, or
+    /// owes no answer.
+    fn result(
+        &self,
+        call: &Call,
+        params: Option<&Map<String, Value>>,
+    ) -> Option<Result<CallResult, RpcError>> {
         let context = Context {
             roots: &self.tools.roots,
             index_dir: &self.tools.index_dir,
         };
-        let prepared = match self.tools.registry.prepare(call.params.as_ref(), &context) {
+        let prepared = match self.tools.registry.prepare(params, &context) {
             Ok(prepared) => prepared,
-            Err(error) => return self.answer(call, Err(error)),
+            Err(error) => return Some(Err(error)),
         };
         let deadline = self
             .timing
@@ -974,6 +1180,12 @@ impl Setup {
                     // call is stopped or its deadline comes first.
                     let outcome = (settle(runner, call, due) && call.begin())
                         .then(|| prepared.run(runner, &call.signals));
+                    // Lateness is judged here, where the verb ends, not where
+                    // the worker sees it end: it may be busy sending the
+                    // call's progress to a client slow to read it.
+                    if due.is_none_or(|due| Instant::now() < due) {
+                        call.signals.returned();
+                    }
                     // The worker's wait ends as `done` goes, here or as a
                     // panic unwinds.
                     drop(done);
@@ -983,19 +1195,20 @@ impl Setup {
                 Ok(verb) => verb,
                 Err(e) => {
                     let error = RpcError::internal(format!("cannot start the call's thread: {e}"));
-                    return self.answer(call, Err(error));
+                    return Some(Err(error));
                 }
             };
-            self.watch(call, prepared, deadline, due, started, &verb_done);
+            self.watch(call, params, prepared, deadline, due, started, &verb_done);
             let outcome = verb.join();
             if !call.is_open() {
                 debug!("request {} ended: its answer was sent or not owed", call.id);
-                return;
+                return None;
             }
             // A call past its point of no return is answered with what its
-            // verb did, however long it took.
-            let late = due.is_some_and(|due| Instant::now() >= due);
-            let result = if late && !call.signals.committed() {
+            // verb did, however long it took, and so is one whose verb
+            // returned before its deadline.
+            let late = !call.signals.final_result() && due.is_some_and(|due| Instant::now() >= due);
+            let result = if late {
                 self.expired(prepared, deadline, !call.never_ran())
             } else {
                 match outcome {
@@ -1009,16 +1222,18 @@ impl Setup {
                     ))),
                 }
             };
-            self.answer(call, result);
-        });
+            Some(result)
+        })
     }
 
     /// Waits for the call's verb to return, sending the call's progress
     /// meanwhile, and answers the call `deadline_exceeded` at `due` unless
     /// its verb is past its point of no return by then.
+    #[allow(clippy::too_many_arguments)]
     fn watch(
         &self,
         call: &Call,
+        params: Option<&Map<String, Value>>,
         prepared: &Prepared<'_>,
         deadline: Duration,
         mut due: Option<Instant>,
@@ -1026,7 +1241,7 @@ impl Setup {
         verb_done: &mpsc::Receiver<()>,
     ) {
         let every = self.timing.progress_every.max(MIN_PROGRESS_EVERY);
-        let mut reporter = progress::token(call.params.as_ref())
+        let mut reporter = progress::token(params)
             .map(|token| Reporter::new(token, Arc::clone(&call.signals.entries)));
         let mut tick = started + every;
         loop {
@@ -1075,8 +1290,8 @@ impl Setup {
         let ran = !call.never_ran();
         if !call.signals.stop() {
             info!(
-                "request {} ran past its deadline of {}, past its point of no return: it is \
-                 answered with its result once its verb returns",
+                "request {} reached its deadline of {} past its point of no return, or as its \
+                 verb returned: it is answered with its result once its verb returns",
                 call.id,
                 spoken(deadline)
             );
