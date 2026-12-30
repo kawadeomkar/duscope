@@ -78,6 +78,9 @@ The design is fixed by two documents; read the parts a task cites before writing
 - Tests never touch the network, the real home directory or the user's index directory.
 - Run `just test-pkg <ID>` while working and `just check` before opening the PR; it must be green.
 - Never modify, skip or ignore a test outside your package; report it in the PR instead.
+- To see a change working in the real app (a verb's envelope, the viewer, an MCP tool), drive it
+  with the verify-duscope skill (`.claude/skills/verify-duscope/`): a debug build in a fresh run
+  root with testkit's environment; never the binary bare.
 
 ## Working beside other agents
 - You have one package; the author claimed it in the Tracker (Owner, In progress) before this
