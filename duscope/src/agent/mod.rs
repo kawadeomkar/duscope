@@ -62,15 +62,11 @@ pub fn run(args: &AgentArgs, output: &Output) -> Result<(), Failure> {
     if !args.skill {
         return emit_bytes(briefing().as_bytes());
     }
+    // Under the working directory where no folder is given; a relative
+    // `--dir` is opened from it as it is.
     let base = match &args.dir {
         Some(dir) => dir.clone(),
-        None => std::env::current_dir().map_err(|e| {
-            Failure::new(
-                Exit::Runtime,
-                "io_error",
-                format!("cannot read the working directory: {e}"),
-            )
-        })?,
+        None => crate::verbs::working_dir()?,
     };
     let written = write_skill(&base, args.force)?;
     if output.is_json() {

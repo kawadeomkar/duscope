@@ -628,8 +628,23 @@ pub(super) fn excludes_read_otherwise(options: &ScanOptions, saved: &str) -> boo
         && value.get(key).and_then(serde_json::Value::as_str) != Some(glob)
 }
 
+/// The files of patterns `walk` names (`--exclude-from`, `--ignore-from`,
+/// and the configuration's `[caches] extra` under `--exclude-caches`), as
+/// named: a verb reads the working directory before it reads its scans or
+/// scans ([`super::working_dir_for`]) where one of them is relative.
+pub(super) fn named_files(walk: &WalkArgs) -> impl Iterator<Item = &Path> {
+    walk.exclude_from
+        .iter()
+        .chain(&walk.ignore_from)
+        .chain(walk.caches_extra.iter().filter(|_| walk.exclude_caches))
+        .map(PathBuf::as_path)
+}
+
 /// [`saved_options`], as the options themselves.
 pub(super) fn scan_options(walk: &WalkArgs, excludes: &[String]) -> ScanOptions {
+    // Each file joined here is absolute, or the verb read the working
+    // directory where one is relative ([`named_files`]) before it got here:
+    // the empty path of one gone stands for no file.
     let cwd = std::env::current_dir().unwrap_or_default();
     // Each path as UTF-8, and its bytes beside it where they are not, so
     // that a rescan reads the file the scan read.
@@ -946,6 +961,8 @@ impl PatternFiles {
         file: &Path,
         read: impl FnOnce() -> Result<Vec<u8>, Failure>,
     ) -> Read {
+        // As [`scan_options`] joins them: absolute, or the working directory
+        // read where one is relative.
         let at = std::env::current_dir().unwrap_or_default().join(file);
         if let Some(read) = self.read.borrow().get(&at) {
             return Rc::clone(read);
@@ -958,6 +975,7 @@ impl PatternFiles {
 
     /// The bytes of `file`, where the command read them; nothing is read.
     fn read_already(&self, file: &Path) -> Option<Vec<u8>> {
+        // As [`PatternFiles::bytes`] keys them.
         let at = std::env::current_dir().unwrap_or_default().join(file);
         let read = self.read.borrow();
         read.get(&at)?.as_ref().as_ref().ok().cloned()
@@ -989,17 +1007,14 @@ pub(super) fn scan_by<E>(
     files: &PatternFiles,
     read: impl ReadTree<E>,
 ) -> Result<Result<Scanned, E>, Failure> {
-    let given = match &walk_args.path {
-        Some(path) => path.clone(),
-        None => std::env::current_dir().map_err(|e| {
-            Failure::new(
-                Exit::Runtime,
-                "io_error",
-                format!("cannot read the current directory: {e}"),
-            )
-        })?,
-    };
-    let cwd = std::env::current_dir().unwrap_or_default();
+    // The working directory, only where a path needs it: none given (the
+    // tree is the working directory), a relative one, or a relative file of
+    // patterns.
+    let cwd = super::working_dir_for(
+        std::iter::once(walk_args.path.as_deref().unwrap_or(Path::new(".")))
+            .chain(named_files(walk_args)),
+    )?;
+    let given = walk_args.path.clone().unwrap_or_else(|| cwd.clone());
     let (root, held_root) = walk_root(&cwd, &given)?;
     let home = std::env::var_os("HOME").filter(|home| !home.is_empty());
     // Before the option files are read and before the walk samples the

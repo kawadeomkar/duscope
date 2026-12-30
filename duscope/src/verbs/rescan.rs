@@ -602,21 +602,19 @@ fn short(dir: &Path, parent: &ScanId, child: &ScanId) -> String {
 /// the path, when one is given), or the newest that holds the path (the
 /// working directory by default).
 fn parent(args: &RescanArgs, dir: &Path) -> Result<Parent, Failure> {
-    let cwd = std::env::current_dir().map_err(|e| {
-        Failure::new(
-            Exit::Runtime,
-            "io_error",
-            format!("cannot read the working directory: {e}"),
-        )
-    })?;
-    let path = args
-        .path
-        .as_deref()
-        .map_or_else(|| cwd.clone(), |p| resolve_path(&cwd, p).real);
     let selector = match &args.scan {
         Some(text) => super::source::selector(text, "--scan", "scan_id")?,
         None => ScanSelector::Latest,
     };
+    // The working directory where a relative path, or the scan asked for,
+    // reads it.
+    let cwd = super::working_dir_for(args.path.as_deref().into_iter().chain(
+        super::source::selector_paths(&selector, &args.trust, args.path.is_none()),
+    ))?;
+    let path = args
+        .path
+        .as_deref()
+        .map_or_else(|| cwd.clone(), |p| resolve_path(&cwd, p).real);
     let q = ScanQuery {
         index_dir: dir,
         path: (matches!(selector, ScanSelector::Latest) || args.path.is_some())

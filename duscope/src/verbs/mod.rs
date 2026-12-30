@@ -257,6 +257,38 @@ pub(crate) fn needed(index_dir: Option<&Path>) -> Result<&Path, Failure> {
     index_dir.ok_or_else(|| no_index_dir(running_verb()))
 }
 
+/// The working directory, which a relative path needs, or a verb that
+/// reads it where no path is given. One that cannot be read (removed, or a
+/// directory above it no longer searchable) is `io_error`, which the same
+/// command run from there meets again.
+pub(crate) fn working_dir() -> Result<PathBuf, Failure> {
+    std::env::current_dir().map_err(|e| {
+        Failure::new(
+            Exit::Runtime,
+            "io_error",
+            format!("cannot read the working directory: {e}"),
+        )
+        .hint("cd to an existing directory, or give an absolute path")
+        .not_retryable()
+    })
+}
+
+/// The working directory ([`working_dir`]) where one of `paths`, each a
+/// path the command joins to it, is relative; else the empty path, which
+/// an absolute path joined to it stays: a command whose paths are all
+/// absolute reads no working directory, so one that is gone stops none of
+/// them. A verb that reads the working directory where no path is given
+/// passes `.` for it.
+pub(crate) fn working_dir_for<'a>(
+    paths: impl IntoIterator<Item = &'a Path>,
+) -> Result<PathBuf, Failure> {
+    if paths.into_iter().any(Path::is_relative) {
+        working_dir()
+    } else {
+        Ok(PathBuf::new())
+    }
+}
+
 /// Runs the verb `cli` names, writing as `output` says, with the index
 /// directory `index_dir` resolved for the command ([`index_dir`]): no verb
 /// resolves it again.

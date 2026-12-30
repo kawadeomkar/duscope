@@ -296,13 +296,7 @@ fn list(dir: &Path, paths: &[PathBuf], output: &Output) -> Result<(), Failure> {
         unread,
     } = saved(&files);
     if !paths.is_empty() {
-        let cwd = std::env::current_dir().map_err(|e| {
-            Failure::new(
-                Exit::Runtime,
-                "io_error",
-                format!("cannot read the working directory: {e}"),
-            )
-        })?;
+        let cwd = super::working_dir_for(paths.iter().map(PathBuf::as_path))?;
         let under: Vec<PathBuf> = paths
             .iter()
             .map(|p| super::source::real_path(&cwd, p))
@@ -1082,13 +1076,7 @@ fn check(
     output: &Output,
 ) -> Result<(), Failure> {
     let selector = super::source::selector(selector, "--check", "check")?;
-    let cwd = std::env::current_dir().map_err(|e| {
-        Failure::new(
-            Exit::Runtime,
-            "io_error",
-            format!("cannot read the working directory: {e}"),
-        )
-    })?;
+    let cwd = super::working_dir_for(super::source::selector_paths(&selector, trust, true))?;
     let q = ScanQuery {
         index_dir: dir,
         path: None,

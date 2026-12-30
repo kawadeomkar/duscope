@@ -91,13 +91,19 @@ pub fn source(
         _ => Some(looked_in(&selector, index_dir)?),
     };
     let now = scan::now(walk)?;
-    let cwd = std::env::current_dir().map_err(|e| {
-        Failure::new(
-            Exit::Runtime,
-            "io_error",
-            format!("cannot read the working directory: {e}"),
-        )
-    })?;
+    // The working directory, only where a path needs it: a relative path
+    // or file of patterns, or the saved scan asked for ([`selector_paths`]).
+    let cwd = super::working_dir_for(
+        walk.path
+            .as_deref()
+            .into_iter()
+            .chain(selector_paths(
+                &selector,
+                &index_args.trust,
+                walk.path.is_none(),
+            ))
+            .chain(scan::named_files(walk)),
+    )?;
     let path = walk.path.as_ref().map(|p| real_path(&cwd, p));
     // The command's files of patterns, read once whether each saved scan's
     // check or the scan run reads them first.
@@ -176,6 +182,28 @@ pub(super) fn looked_in<'a>(
             Err(super::no_index_dir(super::running_verb()))
         }
     }
+}
+
+/// The paths the saved scan `selector` names reads from the working
+/// directory where they are relative ([`super::working_dir_for`]): an index
+/// file, and `trust`, the `--trust` files it is checked against; for
+/// `latest` with no path given (`no_path`), `.`, since it looks for the
+/// working directory; none for an id prefix.
+pub(super) fn selector_paths<'a>(
+    selector: &'a ScanSelector,
+    trust: &'a [PathBuf],
+    no_path: bool,
+) -> impl Iterator<Item = &'a Path> {
+    let (file, here) = match selector {
+        ScanSelector::File(file) => (Some(file.as_path()), false),
+        ScanSelector::Latest => (None, no_path),
+        ScanSelector::Prefix(_) => (None, false),
+    };
+    let trusted = file.is_some().then_some(trust).into_iter().flatten();
+    here.then_some(Path::new("."))
+        .into_iter()
+        .chain(file)
+        .chain(trusted.map(PathBuf::as_path))
 }
 
 /// `given`, a path the command line named, as the verb reads it: absolute,
@@ -873,14 +901,9 @@ pub fn reusable_reading(
         return Ok(None);
     };
     let now = scan::now(walk)?;
-    let cwd = std::env::current_dir().map_err(|e| {
-        Failure::new(
-            Exit::Runtime,
-            "io_error",
-            format!("cannot read the working directory: {e}"),
-        )
-    })?;
-    let path = real_path(&cwd, walk.path.as_deref().unwrap_or(Path::new(".")));
+    let given = walk.path.as_deref().unwrap_or(Path::new("."));
+    let cwd = super::working_dir_for(std::iter::once(given).chain(scan::named_files(walk)))?;
+    let path = real_path(&cwd, given);
     let q = ScanQuery {
         index_dir: dir,
         path: Some(&path),
@@ -1079,7 +1102,6 @@ pub(super) struct Lookup {
     pub(super) max_age: String,
     max_age_ns: i64,
     now: i64,
-    pub(super) cwd: PathBuf,
     /// The command's index directory ([`super::index_dir`]), if it has
     /// one.
     pub(super) dir: Option<PathBuf>,
@@ -1104,18 +1126,10 @@ impl Lookup {
                 .map_err(|e| Failure::new(Exit::Usage, "usage", format!("--test-now {e}")))?,
             None => clock::now(),
         };
-        let cwd = std::env::current_dir().map_err(|e| {
-            Failure::new(
-                Exit::Runtime,
-                "io_error",
-                format!("cannot read the working directory: {e}"),
-            )
-        })?;
         Ok(Lookup {
             max_age,
             max_age_ns,
             now,
-            cwd,
             dir: index_dir.map(Path::to_owned),
             trust: trust.to_vec(),
         })
@@ -1145,10 +1159,12 @@ impl Lookup {
             (None, ScanSelector::Latest) => return Ok(None),
             (dir, selector) => looked_in(selector, dir.as_deref())?,
         };
+        // The working directory, where the scan asked for reads it.
+        let cwd = super::working_dir_for(selector_paths(selector, &self.trust, path.is_none()))?;
         let q = ScanQuery {
             index_dir: dir,
             path,
-            cwd: &self.cwd,
+            cwd: &cwd,
             max_age_ns: self.max_age_ns,
             now: self.now,
             trust: &self.trust,
