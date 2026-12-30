@@ -131,13 +131,15 @@ pub fn unaccounted(scanned: &Scanned) -> Option<u64> {
 
 /// `scan`: the root's largest entries, as `top` lists them, under the
 /// scan block, or the treemap on a terminal; with `--save`, the index after
-/// them, under `index_dir` (`--index-dir`, `DUSCOPE_INDEX_DIR` or the
-/// configuration's) or the default directory.
+/// them, under `index_dir`, the command's ([`super::index_dir`]). A save
+/// asked for needs it: with none, `scan --save` and `scan -i --save` are
+/// refused before the walk, and before the viewer asks for a terminal.
 pub fn run(args: &ScanArgs, index_dir: Option<&Path>, output: &Output) -> Result<(), Failure> {
+    let save_in = args.save.then(|| super::needed(index_dir)).transpose()?;
     if args.interactive {
-        return super::view::scan(args, index_dir, output);
+        return super::view::scan(args, index_dir, save_in, output);
     }
-    super::query::scan(args, index_dir, output)
+    super::query::scan(args, index_dir, save_in, output)
 }
 
 impl Scanned {
@@ -314,11 +316,11 @@ pub fn save(
     walk: &WalkArgs,
     excludes: &[String],
     id: &ScanId,
-    index_dir: Option<&Path>,
+    dir: &Path,
     output: &Output,
     announce: bool,
 ) -> Result<(), Failure> {
-    save_under(scanned, walk, excludes, id, index_dir, output, announce).map(drop)
+    save_under(scanned, walk, excludes, id, dir, output, announce).map(drop)
 }
 
 /// [`save`], returning the id the scan is saved under: `id`, or a fresh one
@@ -329,22 +331,13 @@ pub fn save_under(
     walk: &WalkArgs,
     excludes: &[String],
     id: &ScanId,
-    index_dir: Option<&Path>,
+    dir: &Path,
     output: &Output,
     announce: bool,
 ) -> Result<ScanId, Failure> {
-    let dir = match index_dir {
-        Some(dir) => dir.to_owned(),
-        None => {
-            duscope_core::index::default_dir(|name| std::env::var_os(name)).ok_or_else(|| {
-                save_failed("no index directory: neither HOME nor XDG_CACHE_HOME is set".to_owned())
-                    .reported()
-            })?
-        }
-    };
     // Ctrl-C, or a tool call's cancellation, stays unreported: `main` then
     // replaces a tool's envelope, whose scan id names no file (P3-MCP-09).
-    let saved = write_index(scanned, walk, excludes, id, &dir).map_err(|failure| {
+    let saved = write_index(scanned, walk, excludes, id, dir).map_err(|failure| {
         if save_refused(&failure) {
             failure.reported()
         } else {
@@ -353,7 +346,7 @@ pub fn save_under(
     })?;
     // An MCP tool's scan is the server's to remove; a person's never is.
     if super::mcp::running_call().is_some() {
-        super::scans::mark_served(&dir, &saved);
+        super::scans::mark_served(dir, &saved);
     }
     // The id the output gave named a saved scan by the time of the save,
     // which is never replaced: the scan is saved under a fresh id, and
@@ -362,12 +355,12 @@ pub fn save_under(
         log::warn!(
             "scan id {id}, which the output gives, names another saved scan by now: this scan \
              is saved as {saved} ({})",
-            index_path(&dir, &saved).display()
+            index_path(dir, &saved).display()
         );
     } else if announce && !output.is_json() {
         crate::out::stderr_line(&format!(
             "saved as {id} ({})",
-            index_path(&dir, id).display()
+            index_path(dir, id).display()
         ));
     }
     Ok(saved)

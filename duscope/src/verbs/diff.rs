@@ -50,8 +50,9 @@ struct Compared {
     bases: (u32, u32),
     /// `--under`, resolved.
     under: Option<PathBuf>,
-    /// The index directory the scans were looked for in.
-    dir: PathBuf,
+    /// The index directory the scans were looked for in: none where there
+    /// is none, and both are index files --trust names.
+    dir: Option<PathBuf>,
     q: DiffQuery,
     /// What each scan did not read that its entries do not say: the
     /// old's, the new's ([`query::diff::left_out`]).
@@ -83,6 +84,12 @@ fn compare(
     output: &Output,
 ) -> Result<Compared, Failure> {
     let limit = row_limit(args, output)?;
+    // Each side is looked for before either is read: `latest` or an id
+    // prefix needs the index directory, and two index files --trust names
+    // need none.
+    let (old_named, new_named) = (["<OLD>", "old"], ["<NEW>", "new"]);
+    let old = selected(&args.old, old_named, index_dir)?;
+    let new = selected(&args.new, new_named, index_dir)?;
     let cwd = std::env::current_dir().map_err(|e| {
         Failure::new(
             Exit::Runtime,
@@ -90,34 +97,22 @@ fn compare(
             format!("cannot read the working directory: {e}"),
         )
     })?;
-    let dir: PathBuf = index_dir
-        .map(Path::to_owned)
-        .or_else(|| duscope_core::index::default_dir(|name| std::env::var_os(name)))
-        .ok_or_else(|| {
-            Failure::new(
-                Exit::NotFound,
-                "scan_not_found",
-                "no index directory to look for the scans in: neither HOME nor XDG_CACHE_HOME \
-                 is set",
-            )
-            .hint("Run duscope with --index-dir naming the directory the scans are in")
-        })?;
     let under = args
         .under
         .as_deref()
         .map(|path| source::real_path(&cwd, path));
     let old = open(
         &args.old,
-        ["<OLD>", "old"],
-        &dir,
+        old_named,
+        old,
         &cwd,
         under.as_deref(),
         &args.trust,
     )?;
     let new = open(
         &args.new,
-        ["<NEW>", "new"],
-        &dir,
+        new_named,
+        new,
         &cwd,
         under.as_deref(),
         &args.trust,
@@ -157,7 +152,7 @@ fn compare(
         new,
         bases,
         under,
-        dir,
+        dir: index_dir.map(Path::to_owned),
         q,
         left_out,
     })
@@ -252,10 +247,12 @@ fn write<C: Changes>(
         .into_iter()
         .chain(compared_in_part(&rows.apart(), sources))
         .collect();
-    let ids = (
-        query::short_id(dir, &totals.old_scan),
-        query::short_id(dir, &totals.new_scan),
-    );
+    // Without an index directory, nothing to tell the ids apart from.
+    let short = |id: &str| match dir {
+        Some(dir) => query::short_id(dir, id),
+        None => query::shortest_prefix(id, &[]).to_owned(),
+    };
+    let ids = (short(&totals.old_scan), short(&totals.new_scan));
     let footer = footer(&totals, &ids, output);
     let mut envelope = Envelope {
         ok: true,
@@ -323,19 +320,31 @@ fn row_limit(args: &DiffArgs, output: &Output) -> Result<Option<usize>, Failure>
     }
 }
 
-/// The saved scan a selector names, `text`, the argument `argument` names
-/// (on the command line, then in a tool call). `under` picks `latest`;
-/// whether a named scan holds it is the comparison's to say
-/// (`incompatible_scans`), not the lookup's.
+/// The selector `text`, the argument `argument` names (on the command
+/// line, then in a tool call), and the index directory it is looked for in
+/// ([`source::looked_in`]).
+fn selected<'a>(
+    text: &str,
+    [argument, tool_argument]: [&str; 2],
+    index_dir: Option<&'a Path>,
+) -> Result<(ScanSelector, &'a Path), Failure> {
+    let selector = super::source::selector(text, argument, tool_argument)?;
+    let dir = source::looked_in(&selector, index_dir)?;
+    Ok((selector, dir))
+}
+
+/// The saved scan `selector` names, `text` as given, the argument
+/// `argument` names (on the command line, then in a tool call), in `dir`.
+/// `under` picks `latest`; whether a named scan holds it is the
+/// comparison's to say (`incompatible_scans`), not the lookup's.
 fn open(
     text: &str,
     [argument, tool_argument]: [&str; 2],
-    dir: &Path,
+    (selector, dir): (ScanSelector, &Path),
     cwd: &Path,
     under: Option<&Path>,
     trust: &[PathBuf],
 ) -> Result<Index, Failure> {
-    let selector = super::source::selector(text, argument, tool_argument)?;
     let path = match selector {
         ScanSelector::Latest => under,
         _ => None,

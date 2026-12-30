@@ -41,7 +41,7 @@ pub fn run(args: &ExplainArgs, index_dir: Option<&Path>, output: &Output) -> Res
         if output.fields_first::<ScanErrorEntry>("explain --errors")? {
             return Ok(());
         }
-        let selector = super::source::selector(selector, "--errors", "errors")?;
+        let selector = lookup.named(super::source::selector(selector, "--errors", "errors")?)?;
         let Some(resolved) = lookup.resolve(&selector, ["--errors", "errors"], None)? else {
             return Err(Failure::new(
                 Exit::NotFound,
@@ -54,7 +54,7 @@ pub fn run(args: &ExplainArgs, index_dir: Option<&Path>, output: &Output) -> Res
     }
     let path = unresolved_last(&lookup.cwd, args.path.as_deref().unwrap_or(Path::new(".")));
     let selector = match &args.scan {
-        Some(text) => super::source::selector(text, "--scan", "scan_id")?,
+        Some(text) => lookup.named(super::source::selector(text, "--scan", "scan_id")?)?,
         None => ScanSelector::Latest,
     };
     let caches = scan::cache_rules_at(

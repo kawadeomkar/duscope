@@ -968,7 +968,7 @@ fn p2_idx_03_an_index_file_needs_no_index_directory() {
         .env_remove("HOME")
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(out.status.code(), Some(2));
 }
 
 #[test]

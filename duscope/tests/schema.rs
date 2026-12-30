@@ -192,9 +192,9 @@ fn p2_qry_08_without_a_saved_scan_the_rows_are_null() {
         .args(["schema", root.to_str().unwrap(), "--scan", "3f9a", "--json"])
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(out.status.code(), Some(2));
     let error: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(error["error"]["code"], "scan_not_found");
+    assert_eq!(error["error"]["code"], "usage");
 }
 
 #[test]
