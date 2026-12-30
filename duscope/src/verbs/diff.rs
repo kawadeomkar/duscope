@@ -106,8 +106,22 @@ fn compare(
         .under
         .as_deref()
         .map(|path| source::real_path(&cwd, path));
-    let old = open(&args.old, &dir, &cwd, under.as_deref(), &args.trust)?;
-    let new = open(&args.new, &dir, &cwd, under.as_deref(), &args.trust)?;
+    let old = open(
+        &args.old,
+        ["<OLD>", "old"],
+        &dir,
+        &cwd,
+        under.as_deref(),
+        &args.trust,
+    )?;
+    let new = open(
+        &args.new,
+        ["<NEW>", "new"],
+        &dir,
+        &cwd,
+        under.as_deref(),
+        &args.trust,
+    )?;
     // The entry each scan compares from: the root, or the path both hold.
     let bases = match &under {
         Some(path) => {
@@ -309,17 +323,19 @@ fn row_limit(args: &DiffArgs, output: &Output) -> Result<Option<usize>, Failure>
     }
 }
 
-/// The saved scan a selector names. `under` picks `latest`; whether a
-/// named scan holds it is the comparison's to say (`incompatible_scans`),
-/// not the lookup's.
+/// The saved scan a selector names, `text`, the argument `argument` names
+/// (on the command line, then in a tool call). `under` picks `latest`;
+/// whether a named scan holds it is the comparison's to say
+/// (`incompatible_scans`), not the lookup's.
 fn open(
     text: &str,
+    [argument, tool_argument]: [&str; 2],
     dir: &Path,
     cwd: &Path,
     under: Option<&Path>,
     trust: &[PathBuf],
 ) -> Result<Index, Failure> {
-    let selector = ScanSelector::parse(text).map_err(core_failure)?;
+    let selector = super::source::selector(text, argument, tool_argument)?;
     let path = match selector {
         ScanSelector::Latest => under,
         _ => None,
@@ -334,7 +350,7 @@ fn open(
         trust,
     };
     let resolved = source::resolve_saved(&selector, &q, scanned)
-        .map_err(core_failure)?
+        .map_err(source::resolve_failure(argument, tool_argument))?
         .ok_or_else(|| {
             Failure::new(
                 Exit::NotFound,

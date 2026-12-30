@@ -41,8 +41,8 @@ pub fn run(args: &ExplainArgs, index_dir: Option<&Path>, output: &Output) -> Res
         if output.fields_first::<ScanErrorEntry>("explain --errors")? {
             return Ok(());
         }
-        let selector = ScanSelector::parse(selector).map_err(core_failure)?;
-        let Some(resolved) = lookup.resolve(&selector, None)? else {
+        let selector = super::source::selector(selector, "--errors", "errors")?;
+        let Some(resolved) = lookup.resolve(&selector, ["--errors", "errors"], None)? else {
             return Err(Failure::new(
                 Exit::NotFound,
                 "scan_not_found",
@@ -54,7 +54,7 @@ pub fn run(args: &ExplainArgs, index_dir: Option<&Path>, output: &Output) -> Res
     }
     let path = unresolved_last(&lookup.cwd, args.path.as_deref().unwrap_or(Path::new(".")));
     let selector = match &args.scan {
-        Some(text) => ScanSelector::parse(text).map_err(core_failure)?,
+        Some(text) => super::source::selector(text, "--scan", "scan_id")?,
         None => ScanSelector::Latest,
     };
     let caches = scan::cache_rules(args.caches_extra.as_deref())?;
@@ -72,7 +72,7 @@ pub fn run(args: &ExplainArgs, index_dir: Option<&Path>, output: &Output) -> Res
         Live::ByPath
     };
     super::source::between_reads();
-    let resolved = lookup.resolve(&selector, Some(&path))?;
+    let resolved = lookup.resolve(&selector, ["--scan", "scan_id"], Some(&path))?;
     let (scan, file, mut result, warnings, row) = if let Some(r) = resolved {
         let mut facts = explain(&r.index, r.base, &q).map_err(core_failure)?;
         if args.extents {

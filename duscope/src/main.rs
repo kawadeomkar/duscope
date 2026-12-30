@@ -407,9 +407,10 @@ fn refused(error: &clap::Error, args: &[OsString]) -> ExitCode {
     ExitCode::from(failure.exit.code())
 }
 
-/// The usage error of a command line clap refused: its first line. A
-/// `--cursor` given to a verb that has none, since it does not page, is
-/// `invalid_cursor`, as any cursor a verb cannot take is.
+/// The usage error of a command line clap refused: its first line, and
+/// for required arguments not given, their names, which clap lists below
+/// it. A `--cursor` given to a verb that has none, since it does not page,
+/// is `invalid_cursor`, as any cursor a verb cannot take is.
 fn usage_failure(error: &clap::Error) -> Failure {
     if let Some(verb) = unpaged(error) {
         return Failure::new(
@@ -426,6 +427,14 @@ fn usage_failure(error: &clap::Error) -> Failure {
         .unwrap_or_default()
         .trim_start_matches("error: ")
         .to_owned();
+    let message = match (error.kind(), error.get(ContextKind::InvalidArg)) {
+        (ErrorKind::MissingRequiredArgument, Some(ContextValue::Strings(missing)))
+            if !missing.is_empty() =>
+        {
+            format!("{message} {}", missing.join(", "))
+        }
+        _ => message,
+    };
     Failure::new(Exit::Usage, "usage", message)
         .hint("Run duscope --help for the verbs and their flags")
 }

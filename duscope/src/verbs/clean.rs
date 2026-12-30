@@ -102,14 +102,18 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
     let handle_scan = handles(args, lookup.dir.as_deref(), &mut items)?;
     item_figures_given(args)?;
     let first = items[0].path.clone();
-    let (selector, path) = match (&args.scan, handle_scan.as_deref()) {
-        (Some(text), _) => (ScanSelector::parse(text).map_err(core_failure)?, None),
-        (None, Some(id)) if args.paths.is_empty() => {
-            (ScanSelector::parse(id).map_err(core_failure)?, None)
-        }
-        (None, _) => (ScanSelector::Latest, Some(first.as_path())),
+    let scan = ["--scan", "scan_id"];
+    let handle = ["the handle's scan id"; 2];
+    let (selector, named, path) = match (&args.scan, handle_scan.as_deref()) {
+        (Some(text), _) => (super::source::selector(text, scan[0], scan[1])?, scan, None),
+        (None, Some(id)) if args.paths.is_empty() => (
+            super::source::selector(id, handle[0], handle[1])?,
+            handle,
+            None,
+        ),
+        (None, _) => (ScanSelector::Latest, scan, Some(first.as_path())),
     };
-    let Some(resolved) = lookup.resolve(&selector, path)? else {
+    let Some(resolved) = lookup.resolve(&selector, named, path)? else {
         return Err(no_scan(&first));
     };
     held_to_handles(handle_scan.as_deref(), &resolved.index)?;

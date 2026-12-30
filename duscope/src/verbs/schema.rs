@@ -180,7 +180,7 @@ fn saved(
     path: &Path,
 ) -> Result<Option<Index>, Failure> {
     let selector = match &args.scan {
-        Some(text) => ScanSelector::parse(text).map_err(core_failure)?,
+        Some(text) => super::source::selector(text, "--scan", "scan_id")?,
         None => ScanSelector::Latest,
     };
     let dir: Option<PathBuf> = index_dir
@@ -209,7 +209,8 @@ fn saved(
         now: clock::now(),
         trust: &args.trust,
     };
-    let resolved = super::source::resolve_saved(&selector, &q, scanned).map_err(core_failure)?;
+    let resolved = super::source::resolve_saved(&selector, &q, scanned)
+        .map_err(super::source::resolve_failure("--scan", "scan_id"))?;
     Ok(resolved.map(|r| r.index))
 }
 

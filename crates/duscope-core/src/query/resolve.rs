@@ -37,7 +37,13 @@ pub enum ScanSelector {
 }
 
 impl ScanSelector {
-    /// Reads `--scan`'s value.
+    /// Reads a selector: `--scan`'s value, or another argument that names
+    /// a saved scan. The error names no argument: the caller, which knows
+    /// which one `text` came from, names it.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Selector`] when `text` is none of the three.
     pub fn parse(text: &str) -> Result<ScanSelector, CoreError> {
         if text == "latest" {
             return Ok(ScanSelector::Latest);
@@ -50,8 +56,8 @@ impl ScanSelector {
             return Ok(ScanSelector::Prefix(text.to_owned()));
         }
         Err(CoreError::Selector(format!(
-            "--scan {text:?} is not latest, a scan id or at least {MIN_PREFIX} of its leading \
-             hex digits, or a path containing / or ."
+            "{text:?} is not latest, a scan id or at least {MIN_PREFIX} of its leading hex \
+             digits, or a path containing / or ."
         )))
     }
 }
@@ -221,7 +227,8 @@ pub fn resolve_scan(
                 ))),
                 [(_, file)] => named(Index::open(file)?),
                 more => Err(CoreError::Selector(format!(
-                    "{} saved scans have ids starting {prefix}: {}",
+                    "{:?} starts the ids of {} saved scans: {}",
+                    prefix.as_str(),
                     more.len(),
                     more.iter()
                         .map(|(id, _)| id.as_str())

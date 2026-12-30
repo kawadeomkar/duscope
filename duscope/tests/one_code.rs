@@ -1831,3 +1831,109 @@ fn p5_cli_07a_the_manual_lists_each_exit_status_codes() {
     listed.sort();
     assert_eq!(listed, table, "the manual's EXIT STATUS");
 }
+
+#[test]
+fn p5_cli_07a_a_missing_argument_is_named() {
+    let env = TestEnv::new();
+    for (args, named) in [
+        (&["diff", "latest"][..], "<NEW>"),
+        (&["query"][..], "--sql"),
+        (&["mcp"][..], "--roots"),
+    ] {
+        let mut args = args.to_vec();
+        args.push("--json");
+        let error = error(&run(&env, &args), 2);
+        assert_eq!(fields(&error), expect("usage", false, "agent"), "{error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("the following required arguments were not provided: ")
+                && message.contains(named),
+            "{args:?}: {message}"
+        );
+        assert_eq!(
+            error["hint"], "Run duscope --help for the verbs and their flags",
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn p5_cli_07a_a_bad_selector_names_the_argument_it_came_from() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    let saved = run(&env, &["scan", s(&root), "--save", "--json"]);
+    let saved: Value = serde_json::from_slice(&saved.stdout).unwrap();
+    let id = saved["scan"]["id"].as_str().unwrap().to_owned();
+    let file = s(&root.join("a.bin")).to_owned();
+    let path = s(&root).to_owned();
+    let why = "\"zz\" is not latest, a scan id or at least 4 of its leading hex digits, or a path \
+               containing / or .";
+    for (args, named) in [
+        (vec!["top", &path, "--scan", "zz"], "--scan"),
+        (vec!["schema", &path, "--scan", "zz"], "--scan"),
+        (vec!["rescan", &path, "--scan", "zz"], "--scan"),
+        (vec!["explain", &file, "--scan", "zz"], "--scan"),
+        (vec!["explain", "--errors", "zz"], "--errors"),
+        (vec!["scans", "--check", "zz"], "--check"),
+        (vec!["diff", "zz", "latest"], "<OLD>"),
+        (vec!["diff", &id, "zz"], "<NEW>"),
+        (vec!["clean", &file, "--scan", "zz"], "--scan"),
+    ] {
+        let mut args = args.clone();
+        args.push("--json");
+        let error = error(&run(&env, &args), 2);
+        assert_eq!(fields(&error), expect("usage", false, "agent"), "{error}");
+        assert_eq!(error["message"], format!("{named} {why}"), "{args:?}");
+    }
+}
+
+/// An id prefix two saved scans share, which no one scan answers, is a
+/// usage error that names the argument it came from, as one that is no
+/// selector is.
+#[test]
+fn p5_cli_07a_a_prefix_two_saved_scans_share_names_the_argument() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    let saved = run(&env, &["scan", s(&root), "--save", "--json"]);
+    let saved: Value = serde_json::from_slice(&saved.stdout).unwrap();
+    let id = saved["scan"]["id"].as_str().unwrap().to_owned();
+    let prefix = id[..4].to_owned();
+    // A second saved scan whose id starts as the first one's does.
+    let tail = if id[4..].starts_with('f') {
+        "eeeeeeee"
+    } else {
+        "ffffffff"
+    };
+    let other = format!("{prefix}{tail}");
+    let scans = env.index_dir().join("scans");
+    fs::copy(
+        scans.join(format!("{id}.db")),
+        scans.join(format!("{other}.db")),
+    )
+    .unwrap();
+    let file = s(&root.join("a.bin")).to_owned();
+    let path = s(&root).to_owned();
+    for (args, named) in [
+        (vec!["top", &path, "--scan", &prefix], "--scan"),
+        (vec!["schema", &path, "--scan", &prefix], "--scan"),
+        (vec!["rescan", &path, "--scan", &prefix], "--scan"),
+        (vec!["explain", &file, "--scan", &prefix], "--scan"),
+        (vec!["clean", &file, "--scan", &prefix], "--scan"),
+        (vec!["explain", "--errors", &prefix], "--errors"),
+        (vec!["scans", "--check", &prefix], "--check"),
+        (vec!["diff", &prefix, &id], "<OLD>"),
+        (vec!["diff", &id, &prefix], "<NEW>"),
+    ] {
+        let mut args = args.clone();
+        args.push("--json");
+        let error = error(&run(&env, &args), 2);
+        assert_eq!(fields(&error), expect("usage", false, "agent"), "{error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.starts_with(&format!(
+                "{named} \"{prefix}\" starts the ids of 2 saved scans: "
+            )),
+            "{args:?}: {message}"
+        );
+    }
+}

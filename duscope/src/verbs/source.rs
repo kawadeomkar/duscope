@@ -78,7 +78,7 @@ pub fn source(
     let max_age_ns = timegrammar::parse_age(max_age)
         .map_err(|e| Failure::new(Exit::Usage, "usage", format!("--max-age {e}")))?;
     let selector = match &index_args.scan {
-        Some(text) => ScanSelector::parse(text).map_err(core_failure)?,
+        Some(text) => selector(text, "--scan", "scan_id")?,
         None => ScanSelector::Latest,
     };
     let dir = index_dir
@@ -122,7 +122,7 @@ pub fn source(
             trust: &index_args.trust,
         };
         let resolved = resolve_saved(&selector, &q, |index| usable(walk, index, &files))
-            .map_err(core_failure)?;
+            .map_err(resolve_failure("--scan", "scan_id"))?;
         if let Some(r) = resolved {
             let stale = r.stale.then(|| stale_index(&r.index, max_age));
             let unreadable = r
@@ -1116,6 +1116,7 @@ impl Lookup {
     pub(super) fn resolve(
         &self,
         selector: &ScanSelector,
+        [argument, tool_argument]: [&str; 2],
         path: Option<&Path>,
     ) -> Result<Option<Resolved>, Failure> {
         let dir = match (&self.dir, selector) {
@@ -1140,7 +1141,7 @@ impl Lookup {
             now: self.now,
             trust: &self.trust,
         };
-        resolve_saved(selector, &q, scanned).map_err(core_failure)
+        resolve_saved(selector, &q, scanned).map_err(resolve_failure(argument, tool_argument))
     }
 }
 
@@ -1812,6 +1813,39 @@ fn as_given(given: &[u8], root: &Path) -> String {
         lossy(given)
     } else {
         root.to_string_lossy().into_owned()
+    }
+}
+
+/// The saved scan `text` names, read as a selector: `argument` names where
+/// `text` came from, as the command line spells it (`--scan`, `<OLD>`), and
+/// `tool_argument` as an MCP tool call does (`scan_id`, `old`), in the
+/// error of one that is no selector.
+pub(super) fn selector(
+    text: &str,
+    argument: &str,
+    tool_argument: &str,
+) -> Result<ScanSelector, Failure> {
+    ScanSelector::parse(text).map_err(resolve_failure(argument, tool_argument))
+}
+
+/// The failure of an engine error met reading or resolving the selector
+/// `argument` (or under an MCP tool call `tool_argument`) gave, as
+/// [`selector`] names them: one that is no selector, or that more than one
+/// saved scan answers ([`CoreError::Selector`]), names the argument.
+pub(super) fn resolve_failure<'a>(
+    argument: &'a str,
+    tool_argument: &'a str,
+) -> impl Fn(CoreError) -> Failure + 'a {
+    move |error| match error {
+        CoreError::Selector(why) => {
+            let named = if super::mcp::running_call().is_some() {
+                tool_argument
+            } else {
+                argument
+            };
+            core_failure(CoreError::Selector(format!("{named} {why}")))
+        }
+        other => core_failure(other),
     }
 }
 

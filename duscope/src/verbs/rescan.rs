@@ -619,7 +619,7 @@ fn parent(args: &RescanArgs, dir: &Path) -> Result<Parent, Failure> {
         .as_deref()
         .map_or_else(|| cwd.clone(), |p| resolve_path(&cwd, p).real);
     let selector = match &args.scan {
-        Some(text) => ScanSelector::parse(text).map_err(core_failure)?,
+        Some(text) => super::source::selector(text, "--scan", "scan_id")?,
         None => ScanSelector::Latest,
     };
     let q = ScanQuery {
@@ -632,7 +632,8 @@ fn parent(args: &RescanArgs, dir: &Path) -> Result<Parent, Failure> {
         now: clock::now(),
         trust: &args.trust,
     };
-    let resolved = resolve_scan(&selector, &q, scanned).map_err(core_failure)?;
+    let resolved = resolve_scan(&selector, &q, scanned)
+        .map_err(super::source::resolve_failure("--scan", "scan_id"))?;
     let index = resolved.map(|r| r.index).ok_or_else(|| {
         Failure::new(
             Exit::NotFound,
