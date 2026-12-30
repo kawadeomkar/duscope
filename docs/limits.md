@@ -298,7 +298,13 @@ to the directory itself (its mode, owner or links), makes the scan stale
 reads now. A file written in place under an unchanged directory does not.
 
 The index directory and everything under it are left out, since every save
-writes there; the scan's root never is. The first save into an index directory
+writes there: by its own path, and where the scan's root is another path to it
+or to a directory above it (on Linux a bind mount of the tree, on macOS the
+tree's `/System/Volumes/Data/...` path), by the root's path too. The scan's root
+never is. A root above the point where the other path joins, such as
+`/System/Volumes/Data` itself or a directory above a bind mount, reaches the
+index directory by a path that is not left out, so a scan of it still checks
+stale after any save into that directory. The first save into an index directory
 that does not exist yet creates it, which changes its parent: where the scanned
 tree holds that parent, that one scan checks stale.
 
@@ -757,6 +763,18 @@ the temporary name beside the saved scan, a second name of the same file:
 passed. A filesystem with neither such a rename nor hard links refuses the
 save, naming both errors; give `--index-dir` a directory on another
 filesystem.
+
+### `scans --prune` after the clock is set back
+
+A saved scan dated more than an hour after now is one no clock running
+forward could have written: no verb takes it as `latest`, and
+`duscope scans --prune` removes it, whatever the age of its root's other
+scans. A clock that ran ahead and was then set back (a dual-boot machine
+reading the hardware clock in the wrong zone until it syncs, a virtual
+machine restored from a snapshot, a date set by hand and put right) makes
+every scan saved while it ran more than an hour ahead such a scan: `--prune`
+removes all of them, the newest scan of a root among them. No verb read them
+before either: a verb reads the newest of the others, or scans again.
 
 ### Saving to an NFS directory without locks (Linux)
 

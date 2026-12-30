@@ -65,6 +65,14 @@ the flag `unreadable` and the sizes of its own entry.
 measured it: what that item frees is unknown (`frees_bytes` is null), so no
 `--expect-bytes` is met.
 
+`scans` gives it for the files in the index directory's `scans` that its
+listing, and its total, leave out: saved scans of an older index version,
+which this duscope cannot read, in one warning, and in another the files
+named as saved scans that cannot be read at all (a damaged file, one a newer
+duscope saved, one the system refuses), with the first one's reason.
+`count` says how many each. `scans --prune` gives the second for the files it
+left alone.
+
 What to do:
 
 - `duscope explain --errors SCAN` lists the directories and entries a saved
@@ -79,6 +87,9 @@ What to do:
   verbs take no `--strict`.
 - For `clean`, make what is under the item readable, then run `duscope clean`
   again.
+- For `scans`, `duscope scans --prune` removes the saved scans of an older
+  index version; `duscope scans --check ID` says why another file cannot be
+  read.
 
 ### `mounts_excluded`
 

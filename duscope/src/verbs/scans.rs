@@ -4,6 +4,12 @@
 //! temporary and spill files left behind; with `--check`, one checked for
 //! damage and for changes to its tree.
 //!
+//! The listing and `--prune` read each saved scan and close it before they
+//! open the next, so that they read every one however many there are. A
+//! file they leave out is a `partial_read` warning in the envelope: those
+//! of an older index version, counted, and those that cannot be read, with
+//! the first one's reason.
+//!
 //! `--prune` keeps the five newest scans of each root and every scan under
 //! seven days old, a temporary file (`<id>.db.tmp-<pid>`) while its writer
 //! runs and for 24 hours, and a spill file for seven days. A scan of an
@@ -15,12 +21,20 @@
 //! and anything in `out` that is not a regular file with a spill's name; a
 //! `scans` or `out` that is a symbolic link is refused before anything is
 //! removed, and each file is removed through the folder opened once, while
-//! it is still the file listed. `--check` runs `PRAGMA quick_check`, a
-//! damaged file exiting 5 (`index_corrupt`), then sweeps every directory
-//! the scan holds (`duscope_core::check`): one that changed since makes the
-//! scan `structurally_stale`, exiting 1 (`index_stale`) with the row
-//! printed. The index directory, which the save itself wrote to, is left
-//! out of the sweep with everything under it, but never the scan's root.
+//! it is still the file listed. A file gone since it was listed is passed
+//! over, and one that cannot be removed stops nothing: the rest go, the
+//! listing says what went, and the failure, on stderr, what stayed.
+//!
+//! `--check` runs `PRAGMA quick_check`, a damaged file exiting 5
+//! (`index_corrupt`), then sweeps every directory the scan holds
+//! (`duscope_core::check`): one that changed since makes the scan
+//! `structurally_stale`, exiting 1 (`index_stale`) with the row printed.
+//! The index directory, which the save itself wrote to, is left out of the
+//! sweep with everything under it, by its own path and, where the scan's
+//! root is another path to it or to a directory above it, by the root's;
+//! never the scan's root. A root above the point where another path joins
+//! (`/System/Volumes/Data` itself, a directory above a bind mount) reaches
+//! it by a path not left out, and its saves make the scan stale.
 //!
 //! What an MCP server's tools leave in the index directory is bounded by the
 //! server itself, as it starts and after each call ([`trim_served`]): its
@@ -40,11 +54,11 @@ use std::time::{Duration, SystemTime};
 use duscope_core::CoreError;
 use duscope_core::check;
 use duscope_core::envelope::{
-    CheckedEntry, Listing, ListingQuery, PrunedEntry, SCHEMA_VERSION, SavedScanEntry, Tool,
+    CheckedEntry, Listing, ListingQuery, PrunedEntry, SCHEMA_VERSION, SavedScanEntry, Tool, Warning,
 };
-use duscope_core::index::{Index, ScanId, older_major};
+use duscope_core::index::{Index, ScanId, ScanMeta, older_major};
 use duscope_core::query::{
-    ScanQuery, ScanSelector, TreeView, clock, index_files, resolve_scan, shortest_prefix,
+    Node, ScanQuery, ScanSelector, TreeView, clock, index_files, resolve_scan, shortest_prefix,
     timegrammar,
 };
 use duscope_mcp::roots::Visibility;
@@ -128,41 +142,156 @@ pub fn run(args: &ScansArgs, index_dir: Option<&Path>, output: &Output) -> Resul
     }
 }
 
-/// The saved scans among `files` that can be read, newest first, and those
-/// of an older index version ([`older_major`]), which no lookup reads; a
-/// line on stderr for each file that cannot be read.
-fn saved(files: &[(ScanId, PathBuf)]) -> (Vec<Index>, Vec<(ScanId, PathBuf)>) {
-    let mut older = Vec::new();
-    let mut scans: Vec<Index> = files
-        .iter()
-        .filter_map(|(id, file)| match Index::open(file) {
+/// A saved scan as `scans` read it, its file closed since: what a row of
+/// the listing shows, and what `--prune` ranks it by.
+struct Saved {
+    meta: ScanMeta,
+    root: PathBuf,
+    file: PathBuf,
+    version: String,
+    attrs: Attrs,
+    entry_count: u64,
+    /// The root's row: the scan's totals.
+    totals: Node,
+    /// Whether the roots of the MCP tool call it is read for keep it from
+    /// the client: a scan that followed symbolic links, which may hold
+    /// trees outside them.
+    hidden: bool,
+}
+
+/// What [`saved`] read of the saved scans.
+#[derive(Default)]
+struct Read {
+    /// The scans read, newest first.
+    scans: Vec<Saved>,
+    /// The files of an older index version ([`older_major`]), which no
+    /// lookup reads.
+    older: Vec<(ScanId, PathBuf)>,
+    /// The other files that could not be read, each with why.
+    unread: Vec<(ScanId, String)>,
+}
+
+/// The saved scans among `files`, each opened, read and closed before the
+/// next is opened, so that however many there are, one is open at a time:
+/// one file's descriptors, and one connection's pages under the process's
+/// heap limit for `SQLite`. A file that cannot be read gets a line on
+/// stderr, with why, but one of an older index version, which the listing
+/// counts in one warning and `--prune` removes.
+fn saved(files: &[(ScanId, PathBuf)]) -> Read {
+    let roots = super::mcp::bound_roots();
+    let mut read = Read::default();
+    for (id, file) in files {
+        match Index::open(file) {
             Ok(index) => {
                 // The root's row gives the listing its totals; a file whose
                 // rows cannot be read is left to --check.
-                let _ = index.node(0);
-                match index.failure() {
-                    None => Some(index),
-                    Some(e) => {
-                        log::warn!("cannot read the index {}: {e}", file.display());
-                        None
-                    }
+                let totals = index.node(0);
+                if let Some(e) = index.failure() {
+                    let why = format!("cannot read the index {}: {e}", file.display());
+                    log::warn!("{why}");
+                    read.unread.push((id.clone(), why));
+                    continue;
                 }
+                read.scans.push(Saved {
+                    hidden: roots
+                        .as_ref()
+                        .is_some_and(|roots| roots.scan_visibility(&index) == Visibility::Hidden),
+                    meta: index.meta().clone(),
+                    root: index.root_path().to_owned(),
+                    file: index.file().to_owned(),
+                    version: index.version().to_owned(),
+                    attrs: index.attrs(),
+                    entry_count: u64::from(index.len()),
+                    totals,
+                });
+            }
+            Err(CoreError::IndexVersion { found, .. }) if older_major(&found) => {
+                log::debug!("{} is of the older index version {found}", file.display());
+                read.older.push((id.clone(), file.clone()));
+            }
+            // Gone since the folder was listed: another prune, or an MCP
+            // server's trim, removed it, and there is nothing to leave out.
+            Err(_) if gone(file) => {
+                log::debug!("{} has gone since it was listed", file.display());
             }
             Err(e) => {
                 log::warn!("{e}");
-                if let CoreError::IndexVersion { found, .. } = &e
-                    && older_major(found)
-                {
-                    older.push((id.clone(), file.clone()));
-                }
-                None
+                read.unread.push((id.clone(), e.to_string()));
             }
-        })
-        .collect();
-    scans.sort_by(|a, b| {
-        (b.meta().started_at, &b.meta().scan_id).cmp(&(a.meta().started_at, &a.meta().scan_id))
+        }
+    }
+    read.scans.sort_by(|a, b| {
+        (b.meta.started_at, &b.meta.scan_id).cmp(&(a.meta.started_at, &a.meta.scan_id))
     });
-    (scans, older)
+    read
+}
+
+/// Whether no file is at `path` now: its lstat ([`Found::at`]) finds
+/// nothing there.
+fn gone(path: &Path) -> bool {
+    Found::at(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// The warning of a listing that leaves out `count` saved scans of an
+/// older index version in the index directory `dir`; none when it leaves
+/// none out.
+fn older_left_out(dir: &Path, count: usize) -> Option<Warning> {
+    let (scans, are, them) = if count == 1 {
+        ("scan", "is", "it")
+    } else {
+        ("scans", "are", "them")
+    };
+    (count > 0).then(|| Warning {
+        code: "partial_read",
+        message: format!(
+            "{} saved {scans} in {} {are} of an older index version, which this duscope cannot \
+             read, so the listing and its total leave {them} out",
+            thousands(count as u64),
+            dir.display()
+        ),
+        count: Some(count as u64),
+        hint: Some(format!("Run duscope scans --prune to remove {them}")),
+    })
+}
+
+/// The warning of a listing, or of `--prune` (`pruning`), that leaves out
+/// the files `unread` of the index directory `dir`, named as saved scans,
+/// which could not be read: how many, and why the first could not; none
+/// when there are none.
+fn unread_left_out(dir: &Path, unread: &[(ScanId, String)], pruning: bool) -> Option<Warning> {
+    let ((id, why), count) = (unread.first()?, unread.len());
+    let fate = match (pruning, count) {
+        (false, 1) => "the listing and its total leave it out",
+        (false, _) => "the listing and its total leave them out",
+        (true, 1) => "--prune left it alone and did not count it",
+        (true, _) => "--prune left them alone and counted none of them",
+    };
+    let scans = dir.join("scans");
+    let (message, hint) = if count == 1 {
+        (
+            format!(
+                "1 file in {} named as a saved scan could not be read, so {fate}: {why}",
+                scans.display()
+            ),
+            format!("Run duscope scans --check {id} to see why it cannot be read"),
+        )
+    } else {
+        (
+            format!(
+                "{} files in {} named as saved scans could not be read, so {fate}; the first: \
+                 {why}",
+                thousands(count as u64),
+                scans.display()
+            ),
+            format!("Run duscope scans --check {id} to see why the first cannot be read"),
+        )
+    };
+    Some(Warning {
+        code: "partial_read",
+        message,
+        count: Some(count as u64),
+        hint: Some(hint),
+    })
 }
 
 /// The listing of saved scans: every one, or with `paths`, those whose
@@ -171,7 +300,11 @@ fn list(dir: &Path, paths: &[PathBuf], output: &Output) -> Result<(), Failure> {
     // People see each id's shortest prefix among every index file, so the
     // prefix they type to --scan names this one.
     let files = index_files(dir).map_err(core_failure)?;
-    let (mut scans, older) = saved(&files);
+    let Read {
+        mut scans,
+        older,
+        unread,
+    } = saved(&files);
     if !paths.is_empty() {
         let cwd = std::env::current_dir().map_err(|e| {
             Failure::new(
@@ -184,40 +317,36 @@ fn list(dir: &Path, paths: &[PathBuf], output: &Output) -> Result<(), Failure> {
             .iter()
             .map(|p| super::source::real_path(&cwd, p))
             .collect();
-        scans.retain(|index| under.iter().any(|p| index.root_path().starts_with(p)));
+        scans.retain(|scan| under.iter().any(|p| scan.root.starts_with(p)));
     }
-    // An MCP tool call lists only what its roots let it read: not a scan
-    // that followed symbolic links, which may hold trees outside them.
-    if let Some(roots) = super::mcp::bound_roots() {
-        scans.retain(|index| roots.scan_visibility(index) != Visibility::Hidden);
-    }
+    // An MCP tool call lists only what its roots let it read.
+    scans.retain(|scan| !scan.hidden);
     let ids: Vec<&str> = files.iter().map(|(id, _)| id.as_str()).collect();
     let entries: Vec<SavedScanEntry> = scans
         .iter()
-        .map(|index| {
-            let meta = index.meta();
-            let root = index.node(0);
+        .map(|scan| {
+            let (meta, root) = (&scan.meta, &scan.totals);
             let id = meta.scan_id.to_string();
             SavedScanEntry {
                 short_id: shortest_prefix(&id, &ids).to_owned(),
                 id,
-                root: index.root_path().to_string_lossy().into_owned(),
+                root: scan.root.to_string_lossy().into_owned(),
                 started_at: iso8601(meta.started_at),
                 finished_at: iso8601(meta.finished_at),
-                attrs: match index.attrs() {
+                attrs: match scan.attrs {
                     Attrs::Basic => "basic",
                     Attrs::Full => "full",
                 },
-                entry_count: u64::from(index.len()),
+                entry_count: scan.entry_count,
                 allocated_bytes: root.allocated,
                 apparent_bytes: root.apparent,
                 file_count: root.file_count,
                 dir_count: root.dir_count,
                 parent_scan_id: meta.parent_scan_id.clone(),
                 source: meta.source.clone(),
-                index_version: index.version().to_owned(),
-                index_bytes: fs::metadata(index.file()).map_or(0, |m| m.len()),
-                index_path: index.file().to_string_lossy().into_owned(),
+                index_version: scan.version.clone(),
+                index_bytes: fs::metadata(&scan.file).map_or(0, |m| m.len()),
+                index_path: scan.file.to_string_lossy().into_owned(),
             }
         })
         .collect();
@@ -236,7 +365,10 @@ fn list(dir: &Path, paths: &[PathBuf], output: &Output) -> Result<(), Failure> {
             format!(" · {n} of an older index version not read")
         }
     );
-    if !older.is_empty() {
+    // The envelope's warnings reach stderr in the formats people read
+    // (`Output::listing`); JSON keeps them in the envelope, and this line
+    // says it on stderr there.
+    if !older.is_empty() && output.is_json() {
         let (scans, are, them) = if older.len() == 1 {
             ("scan", "is", "it")
         } else {
@@ -250,6 +382,12 @@ fn list(dir: &Path, paths: &[PathBuf], output: &Output) -> Result<(), Failure> {
         );
     }
     let mut listed = listing("scans", dir, entries);
+    // A file left out is a warning, never a gap in a listing that looks
+    // whole.
+    listed.warnings = older_left_out(dir, older.len())
+        .into_iter()
+        .chain(unread_left_out(dir, &unread, false))
+        .collect();
     // The newest scan, at the top.
     if let Some(newest) = listed.entries.first()
         && let Some(mut hints) = Hints::new(Some(&newest.id), Some(Path::new(&newest.index_path)))
@@ -281,62 +419,143 @@ fn prune(dir: &Path, now: i64, output: &Output) -> Result<(), Failure> {
         "spills",
         "Remove the link, then run duscope scans --prune again",
     )?;
-    let mut removed = Vec::new();
+    let mut pruned = Pruned::default();
     let mut kept = 0u64;
+    let mut warnings = Vec::new();
     if let Some(scans) = &scans {
         // The scans of each root, newest first: the first five stay, and
         // any younger than a week. A scan dated in the future is neither:
         // it goes.
-        let mut by_root: BTreeMap<Vec<u8>, Vec<Index>> = BTreeMap::new();
+        let mut by_root: BTreeMap<Vec<u8>, Vec<Saved>> = BTreeMap::new();
         let mut future = Vec::new();
-        let (indexes, older) = saved(&index_files(dir).map_err(core_failure)?);
-        for index in indexes {
-            if index.meta().in_the_future(now) {
-                future.push(index);
+        let read = saved(&index_files(dir).map_err(core_failure)?);
+        warnings.extend(unread_left_out(dir, &read.unread, true));
+        for scan in read.scans {
+            if scan.meta.in_the_future(now) {
+                future.push(scan);
                 continue;
             }
             by_root
-                .entry(index.meta().root.clone())
+                .entry(scan.meta.root.clone())
                 .or_default()
-                .push(index);
+                .push(scan);
         }
-        for indexes in by_root.into_values() {
-            for (n, index) in indexes.into_iter().enumerate() {
-                let age = now.saturating_sub(index.meta().finished_at);
+        for of_root in by_root.into_values() {
+            for (n, scan) in of_root.into_iter().enumerate() {
+                let age = now.saturating_sub(scan.meta.finished_at);
                 let young = age < DAY_NS * i64::try_from(KEEP_DAYS).unwrap_or(i64::MAX);
                 if n < KEEP_NEWEST || young {
                     kept += 1;
                     continue;
                 }
-                removed.push(remove_scan(scans, index)?);
+                pruned.take_scan(scans, &scan.file, &scan.meta.scan_id);
             }
         }
-        for index in future {
-            removed.push(remove_scan(scans, index)?);
+        for scan in future {
+            pruned.take_scan(scans, &scan.file, &scan.meta.scan_id);
         }
         // No lookup reads a scan of an older index version, and no rule
         // of keeping can: its root and times are not read.
-        for (id, file) in older {
-            let found = Found::at(&file).map_err(|e| not_removed(&file, &e))?;
-            removed.push(remove(scans, &found, "index", Some(id.to_string()))?);
+        for (id, file) in read.older {
+            pruned.take_scan(scans, &file, &id);
         }
         for file in stray_temporaries(dir) {
-            removed.push(remove(scans, &file, "temporary", None)?);
+            pruned.take(scans, &file, "temporary", None);
         }
     }
     if let Some(out) = &out {
         for file in old_spills(dir) {
-            removed.push(remove(out, &file, "spill", None)?);
+            pruned.take(out, &file, "spill", None);
         }
     }
-    let bytes: u64 = removed.iter().map(|r| r.size_bytes).sum();
+    let bytes: u64 = pruned.removed.iter().map(|r| r.size_bytes).sum();
+    let stayed = match pruned.failed.len() {
+        0 => String::new(),
+        n => format!(" · {} not removed", thousands(n as u64)),
+    };
     let footer = format!(
-        "removed {} files, {} · kept {} saved scans",
-        thousands(removed.len() as u64),
+        "removed {} files, {} · kept {} saved scans{stayed}",
+        thousands(pruned.removed.len() as u64),
         output.units.size(bytes),
         thousands(kept)
     );
-    output.listing(&listing("scans --prune", dir, removed), &footer)
+    let failure = pruned.failure();
+    let mut listed = listing("scans --prune", dir, pruned.removed);
+    listed.warnings = warnings;
+    output.listing(&listed, &footer)?;
+    // What was removed is listed; what could not be is the failure, on
+    // stderr, the output standing.
+    failure.map_or(Ok(()), Err)
+}
+
+/// What `--prune` removed, and the failures of what it could not remove.
+#[derive(Default)]
+struct Pruned {
+    removed: Vec<PrunedEntry>,
+    failed: Vec<Failure>,
+}
+
+impl Pruned {
+    /// Removes `file` from `folder` ([`remove`]), a row of the listing; one
+    /// gone since it was listed (another prune, or an MCP server's trim,
+    /// removed it) is what was asked, and is passed over. One that cannot
+    /// be removed is a failure, and the rest are still removed.
+    fn take(&mut self, folder: &CheckedDir, file: &Found, kind: &'static str, id: Option<String>) {
+        match remove(folder, file, kind, id) {
+            Ok(row) => self.removed.push(row),
+            Err(failure) => self.not_removed(folder, &file.path, failure),
+        }
+    }
+
+    /// [`Pruned::take`] of the saved scan `id`, at `file`, whose file
+    /// [`saved`] read and closed.
+    fn take_scan(&mut self, folder: &CheckedDir, file: &Path, id: &ScanId) {
+        match Found::at(file) {
+            Ok(found) => self.take(folder, &found, "index", Some(id.to_string())),
+            Err(e) => self.not_removed(folder, file, not_removed(file, &e)),
+        }
+    }
+
+    /// `failure` to remove the file at `path` from `folder`, unless the
+    /// file is no longer there.
+    fn not_removed(&mut self, folder: &CheckedDir, path: &Path, failure: Failure) {
+        let gone = path.file_name().is_some_and(|name| {
+            folder
+                .stat(name)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        });
+        if gone {
+            log::debug!("{} has gone since it was listed", path.display());
+        } else {
+            self.failed.push(failure);
+        }
+    }
+
+    /// The failure of the files it could not remove, the first named, each
+    /// other one on a line of stderr; none when it removed every one.
+    fn failure(&mut self) -> Option<Failure> {
+        let mut failed = std::mem::take(&mut self.failed).into_iter();
+        let first = failed.next()?;
+        let others = failed.len();
+        for other in failed {
+            log::warn!("{}", other.message);
+        }
+        let (message, files) = match others {
+            0 => (first.message, "file"),
+            1 => (format!("{}, and 1 more file", first.message), "files"),
+            n => (
+                format!("{}, and {} more files", first.message, thousands(n as u64)),
+                "files",
+            ),
+        };
+        Some(
+            Failure::new(Exit::Runtime, "io_error", message)
+                .hint(format!(
+                    "Remove the {files} by hand, then run duscope scans --prune again"
+                ))
+                .reported(),
+        )
+    }
 }
 
 /// The index directory's folder `name`, of `what`, opened once for
@@ -446,15 +665,6 @@ fn remove(
         id,
         size_bytes: file.bytes,
     })
-}
-
-/// Removes the saved scan `index` from `scans`, its file closed first.
-fn remove_scan(scans: &CheckedDir, index: Index) -> Result<PrunedEntry, Failure> {
-    let id = index.meta().scan_id.to_string();
-    let file = index.file().to_owned();
-    drop(index);
-    let found = Found::at(&file).map_err(|e| not_removed(&file, &e))?;
-    remove(scans, &found, "index", Some(id))
 }
 
 /// `--prune`'s failure to remove the file at `path`, for `why`.
@@ -713,7 +923,12 @@ fn check(
     }
     // The index directory changes with every save into it: a scan of a
     // tree that holds it would otherwise never be fresh.
-    let leave_out = [fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned())];
+    let real = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
+    let leave_out = index_spellings(&real, index.root_path(), |path| {
+        fs::symlink_metadata(path)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()))
+    });
     let swept = check::checked(&index, &leave_out).map_err(core_failure)?;
     let stale = swept.stale();
     let id = index.meta().scan_id.to_string();
@@ -768,6 +983,41 @@ fn check(
     .reported())
 }
 
+/// The spellings of the index directory, `real` (canonical), that the sweep
+/// of a scan rooted at `root` leaves out: `real` itself, and the ones
+/// `root` spells, told apart by device and inode (`ident`), since a root
+/// may reach the index directory by another path than its canonical one (a
+/// bind mount on Linux; on macOS the Data volume's own path,
+/// `/System/Volumes/Data/...`, which `realpath` keeps). Where a directory
+/// at or above `real` is the root, the index directory under the root is
+/// spelled from the root; where a directory at or above the root is the
+/// index directory, it is spelled as the root spells it.
+fn index_spellings(
+    real: &Path,
+    root: &Path,
+    ident: impl Fn(&Path) -> Option<(u64, u64)>,
+) -> Vec<PathBuf> {
+    let mut spellings = vec![real.to_owned()];
+    let same = |a: &Path, b: Option<(u64, u64)>| b.is_some() && ident(a) == b;
+    let root_ident = ident(root);
+    if let Some(at) = real.ancestors().find(|above| same(above, root_ident))
+        && let Ok(under) = real.strip_prefix(at)
+    {
+        spellings.push(if under.as_os_str().is_empty() {
+            root.to_owned()
+        } else {
+            root.join(under)
+        });
+    }
+    let real_ident = ident(real);
+    if let Some(at) = root.ancestors().find(|above| same(above, real_ident)) {
+        spellings.push(at.to_owned());
+    }
+    spellings.sort();
+    spellings.dedup();
+    spellings
+}
+
 /// The listing envelope of `rows`.
 fn listing<T>(command: &'static str, dir: &Path, rows: Vec<T>) -> Listing<T> {
     let count = rows.len() as u64;
@@ -792,12 +1042,13 @@ fn listing<T>(command: &'static str, dir: &Path, rows: Vec<T>) -> Listing<T> {
 #[cfg(test)]
 mod tests {
     use std::fs::{self, File};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::time::{Duration, SystemTime};
 
+    use duscope_core::index::ScanId;
     use duscope_testkit::TestEnv;
 
-    use super::{folder, old_spills, remove, trim_served};
+    use super::{Found, Pruned, folder, index_spellings, old_spills, remove, saved, trim_served};
 
     /// Writes a spill at `path`, last modified eight days ago.
     fn old_spill(path: &Path) {
@@ -980,5 +1231,125 @@ mod tests {
         std::os::unix::fs::symlink(&elsewhere, dir.join("out")).unwrap();
         trim_served(&dir);
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 20);
+    }
+
+    /// P5-CLI-11: `--prune` passes over a file gone since it was listed, as
+    /// another prune or an MCP server's trim leaves it, removes the rest,
+    /// and fails for one replaced since, which stays; the failure, reported
+    /// after the listing, names it.
+    #[test]
+    fn p5_cli_11_prune_passes_over_a_file_gone_since_it_was_listed() {
+        let env = TestEnv::new();
+        let dir = env.index_dir();
+        let scans = dir.join("scans");
+        fs::create_dir_all(&scans).unwrap();
+        let paths: Vec<PathBuf> = (0..4).map(|n| scans.join(format!("{n:012x}.db"))).collect();
+        for path in &paths {
+            fs::write(path, b"an index").unwrap();
+        }
+        let opened = folder(&dir, "scans", "saved scans", "").unwrap().unwrap();
+        let listed: Vec<Found> = paths.iter().map(|p| Found::at(p).unwrap()).collect();
+        // Gone since it was listed: the second, and the fourth, which goes
+        // by its path. The third replaced, by a file made while it was there.
+        fs::remove_file(&paths[1]).unwrap();
+        let other = scans.join("other");
+        fs::write(&other, b"another index").unwrap();
+        fs::rename(&other, &paths[2]).unwrap();
+        fs::remove_file(&paths[3]).unwrap();
+        let mut pruned = Pruned::default();
+        for found in &listed[..3] {
+            pruned.take(&opened, found, "index", None);
+        }
+        let fourth = ScanId::parse(&format!("{:012x}", 3)).unwrap();
+        pruned.take_scan(&opened, &paths[3], &fourth);
+        let removed: Vec<&str> = pruned.removed.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(removed, [paths[0].to_str().unwrap()]);
+        assert!(paths[2].exists());
+        let message = format!(
+            "cannot remove {}: it has gone or been replaced since it was listed",
+            paths[2].display()
+        );
+        let failure = pruned.failure().unwrap();
+        assert_eq!(
+            (failure.code, failure.message.as_str(), failure.reported),
+            ("io_error", message.as_str(), true)
+        );
+        assert_eq!(
+            failure.hint.as_deref(),
+            Some("Remove the file by hand, then run duscope scans --prune again")
+        );
+        assert!(pruned.failure().is_none());
+    }
+
+    /// P5-CLI-11: a file gone between the folder's listing and its open,
+    /// as a listing racing a prune or an MCP server's trim meets it, is
+    /// passed over, not reported as a file that cannot be read; one that is
+    /// there and cannot be read still is.
+    #[test]
+    fn p5_cli_11_a_file_gone_before_its_open_is_passed_over() {
+        let env = TestEnv::new();
+        let scans = env.index_dir().join("scans");
+        fs::create_dir_all(&scans).unwrap();
+        let gone = scans.join("00000000000a.db");
+        let junk = scans.join("00000000000b.db");
+        fs::write(&gone, b"an index").unwrap();
+        fs::write(&junk, b"not an index").unwrap();
+        let listed = [
+            (ScanId::parse("00000000000a").unwrap(), gone.clone()),
+            (ScanId::parse("00000000000b").unwrap(), junk.clone()),
+        ];
+        fs::remove_file(&gone).unwrap();
+        let read = saved(&listed);
+        assert!(read.scans.is_empty() && read.older.is_empty());
+        let unread: Vec<&str> = read.unread.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(unread, ["00000000000b"]);
+        assert!(read.unread[0].1.contains(&junk.display().to_string()));
+    }
+
+    /// P5-CLI-11: the index directory is left out of a sweep by the
+    /// spelling the scan's root gives it, told by device and inode: under a
+    /// root that is another path to one of its ancestors, and as a root's
+    /// ancestor that is another path to it.
+    #[test]
+    fn p5_cli_11_the_index_directory_is_left_out_as_the_root_spells_it() {
+        let real = Path::new("/home/me/.cache/duscope");
+        // `/srv/view` is a bind mount of `/home/me`; `/srv/cache` of the
+        // index directory.
+        let ident = |path: &Path| {
+            let named = |p: &str| path == Path::new(p);
+            Some(if named("/home/me") || named("/srv/view") {
+                (1, 2)
+            } else if named("/home/me/.cache/duscope") || named("/srv/cache") {
+                (1, 3)
+            } else if named("/") {
+                (1, 1)
+            } else {
+                let bytes = path.to_string_lossy();
+                (
+                    9,
+                    bytes
+                        .bytes()
+                        .fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(u64::from(b))),
+                )
+            })
+        };
+        let spellings = |root: &str| index_spellings(real, Path::new(root), ident);
+        assert_eq!(
+            spellings("/srv/view"),
+            [real, Path::new("/srv/view/.cache/duscope")]
+        );
+        assert_eq!(spellings("/home/me"), [real]);
+        assert_eq!(spellings("/"), [real]);
+        assert_eq!(
+            spellings("/srv/cache/scans"),
+            [real, Path::new("/srv/cache")]
+        );
+        assert_eq!(spellings("/srv/cache"), [real, Path::new("/srv/cache")]);
+        assert_eq!(spellings("/elsewhere/tree"), [real]);
+        // Nothing to tell them by: the canonical spelling alone.
+        assert_eq!(
+            index_spellings(real, Path::new("/srv/view"), |_| None),
+            [real]
+        );
     }
 }

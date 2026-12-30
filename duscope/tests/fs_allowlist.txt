@@ -962,8 +962,15 @@ at: fs::symlink_metadata
   An index file --prune removes (a regular file of `scans` named <id>.db, as
   query/resolve.rs index_files lists it): an lstat for the (dev, ino) its
   removal must find through the folder's descriptor.
-check: fs::canonicalize
-  The index directory, resolved to leave it out of scans --check's sweep.
+check: fs::canonicalize, fs::symlink_metadata
+  The index directory, resolved to leave it out of scans --check's sweep; then
+  an lstat of it, of the scan's root and of the directories above each, for
+  the (dev, ino) that tells the other paths by which the root reaches the
+  index directory (a bind mount on Linux, /System/Volumes/Data on macOS), each
+  left out too. The root comes from the saved scan, which --trust may name
+  from anyone: an lstat reads no contents, follows no link and opens nothing,
+  so a FIFO cannot block it, and the sweep that follows stats each directory
+  under that root anyway.
 folder: fs::canonicalize, fs::symlink_metadata
   scans --prune (a person's), and an MCP server's trim of what its tools left
   (trim_served; no tool names a file): the index directory's `scans`, `out`
