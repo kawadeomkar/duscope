@@ -937,18 +937,13 @@ fn p5_cli_05_a_gpscan_records_the_volume_its_root_lies_on() {
             path("data/proj/nas"),
             3_000_000_000,
             3_000_000,
-            "nas".to_owned()
+            String::new()
         )
     );
     let bound = scan_info(&env, &id, &at("data/loop"));
     assert_eq!(
         bound,
-        (
-            path("data/loop"),
-            4_000_000_000,
-            4_000_000,
-            "loop".to_owned()
-        )
+        (path("data/loop"), 4_000_000_000, 4_000_000, String::new())
     );
 }
 
@@ -1085,4 +1080,43 @@ fn p5_cli_02_macos_a_scan_of_slash_names_the_data_volume_below_private() {
     let top = read("top");
     assert_eq!(mount_points(&top["scan"]), [DATA], "{top}");
     assert_eq!(top["scan"]["volumes"][0]["read_only"], false);
+}
+
+/// A `.gpscan` of a mount point names its top folder `""`, as
+/// `GrandPerspective` names the folder of a whole volume, and imports with
+/// the root it was exported from: the mount the scan did not enter and the
+/// bind mount beside it. One of a directory below its volume's mount point,
+/// named by its path below that, imports with its own root too.
+#[test]
+fn p5_core_26a_a_gpscan_at_a_mount_point_imports_as_that_root() {
+    let env = TestEnv::new();
+    let (root, id) = firmlinked(&env);
+    sized(&env, &id);
+    for (dir, top) in [
+        ("data/proj/nas", Some("")),
+        ("data/loop", Some("")),
+        ("data/proj", None),
+        ("sys/usr/bin", None),
+        ("", None),
+    ] {
+        let at = if dir.is_empty() {
+            root.clone()
+        } else {
+            root.join(dir)
+        };
+        let (volume, _, _, name) = scan_info(&env, &id, &at);
+        if let Some(top) = top {
+            assert_eq!(
+                (volume.as_str(), name.as_str()),
+                (at.to_str().unwrap(), top)
+            );
+        }
+        let file = env.tmp_dir().join("export.gpscan");
+        let imported = run(&env, &[os("import"), file.as_os_str(), os("--json")]);
+        assert_eq!(
+            imported["scan"]["root"],
+            at.to_str().unwrap(),
+            "{dir}: {imported}"
+        );
+    }
 }

@@ -97,7 +97,7 @@ pub struct Row {
     pub inode: Option<(u64, u64)>,
     /// Why the scan listed it without entering it, as ncdu names it:
     /// `pattern` (an exclude), `otherfs` (another filesystem, an automount
-    /// point not mounted included), `kernfs`, or `frmlink` (the volume a
+    /// point not mounted included), `kernfs`, or `frmlnk` (the volume a
     /// macOS scan reaches through its firmlinks).
     pub excluded: Option<&'static str>,
     /// A directory's facts.
@@ -431,7 +431,7 @@ fn unentered(index: &Index) -> HashMap<u32, &'static str> {
         .filter_map(|v| {
             let reason = match v.reason.as_deref() {
                 Some("kernel") => "kernfs",
-                Some("firmlinked") => "frmlink",
+                Some("firmlinked") => "frmlnk",
                 Some("excluded" | "excluded_cache") => "pattern",
                 _ => "otherfs",
             };

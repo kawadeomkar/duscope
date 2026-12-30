@@ -344,10 +344,11 @@ fn p5_cli_14_an_export_of_a_single_file_scan_writes_its_row() {
     }
 }
 
-/// The line for people counts the rows the export wrote, which are every
-/// id from the entry's to its `last_id`, not the counts the entry's row
-/// stores: a root whose stored file count reads 999, its rows whole,
-/// exports every row and says how many, in every format.
+/// The line for people counts the rows the export wrote, not the counts
+/// the entry's row stores: a root whose stored file count reads 999, its
+/// rows whole, exports and says how many rows it wrote, in every format.
+/// Those are every id from the entry's to its `last_id`, but in a
+/// `.gpscan`, which leaves out files of no bytes: it writes fewer.
 #[test]
 fn p5_cli_14_the_exported_line_counts_the_rows_written() {
     let env = TestEnv::new();
@@ -362,8 +363,20 @@ fn p5_cli_14_the_exported_line_counts_the_rows_written() {
         let out = export(&env, &root, &id, format, &[]);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{format}: {stderr}");
-        // Fewer than a thousand: no comma in the count.
-        let said = format!("exported {rows} entries as {format} ");
+        // Fewer than a thousand: no comma in the count. A .gpscan holds
+        // the folders and files of some bytes alone.
+        let written = if format == "gpscan" {
+            let mut xml = String::new();
+            std::io::Read::read_to_string(
+                &mut flate2::read::GzDecoder::new(out.stdout.as_slice()),
+                &mut xml,
+            )
+            .unwrap();
+            xml.matches("<File ").count() + xml.matches("<Folder ").count()
+        } else {
+            rows
+        };
+        let said = format!("exported {written} entries as {format} ");
         assert!(
             stderr.lines().any(|line| line.starts_with(&said)),
             "{format}: {stderr}"

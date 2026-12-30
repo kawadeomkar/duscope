@@ -1393,3 +1393,294 @@ fn p5_core_32a_a_gpscan_export_dates_nothing_its_import_did_not_hold() {
         }
     }
 }
+
+/// The hint to name the format with `--format` is given where the import
+/// told the format from the file; where `--format` named it, the hint is
+/// to let the import tell it. A refusal for a limit keeps its own hint,
+/// the person's, with `--format` too.
+#[test]
+fn p5_core_26a_the_format_hint_only_where_the_format_was_guessed() {
+    let env = TestEnv::new();
+    fs::create_dir_all(env.tmp_dir()).unwrap();
+    let error = |args: &[&str]| -> Value {
+        let out = run(&env, args);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["error"].clone()
+    };
+    let guessed = "Rerun duscope import with --format naming the tool that wrote the file";
+    let named = "Rerun duscope import without --format if another tool may have written the file";
+    let twice = env.tmp_dir().join("twice.json");
+    let body = br#"[1,2,{"progname":"ncdu"},[{"name":"/t"},{"name":"x"},{"name":"x"}]]"#;
+    fs::write(&twice, body).unwrap();
+    let gpscan = env.tmp_dir().join("tree.gpscan");
+    fs::write(&gpscan, GPSCAN_UNDATED).unwrap();
+    let (twice, gpscan) = (twice.to_str().unwrap(), gpscan.to_str().unwrap());
+    for (file, format) in [(twice, "ncdu"), (gpscan, "ncdu"), (twice, "gpscan")] {
+        let error = error(&["import", file, "--format", format, "--json"]);
+        assert_eq!(error["code"], "usage", "{error}");
+        assert_eq!(error["hint"], named, "{format}: {error}");
+        assert_eq!(error["fixable_by"], "agent", "{error}");
+    }
+    let error_guessed = error(&["import", twice, "--json"]);
+    assert_eq!(error_guessed["hint"], guessed, "{error_guessed}");
+    // Past a limit of a gzipped file: the person's, as without --format.
+    let gz = env.tmp_dir().join("deep.json.gz");
+    fs::write(&gz, flate(&chain_of("ncdu", 4097))).unwrap();
+    let limit = error(&["import", gz.to_str().unwrap(), "--format", "ncdu", "--json"]);
+    assert_eq!(
+        limit["hint"],
+        "Rerun duscope import on the export saved to a file, not gzipped, if you trust it"
+    );
+    assert_eq!(limit["fixable_by"], "user", "{limit}");
+}
+
+/// A relative root within the longest path a saved scan reads as the file
+/// gives it, but past it once joined to the working directory, is refused
+/// with the hint every other refusal of the file gives: to leave
+/// `--format` out where it named the format, to name it where the import
+/// told it.
+#[test]
+fn p5_core_26a_a_root_too_long_once_joined_hints_as_the_files_refusals_do() {
+    let env = TestEnv::new();
+    fs::create_dir_all(env.tmp_dir()).unwrap();
+    // 4,095 bytes: within the 4,096 a saved scan reads, as the file gives
+    // it; more once joined to any absolute directory.
+    let root = vec!["x"; 2048].join("/");
+    let file = env.tmp_dir().join("long-root.json");
+    fs::write(
+        &file,
+        format!(r#"[1,2,{{"progname":"ncdu"}},[{{"name":"{root}"}}]]"#),
+    )
+    .unwrap();
+    let file = file.to_str().unwrap();
+    for (args, hint) in [
+        (
+            vec!["import", file, "--format", "ncdu", "--json"],
+            "Rerun duscope import without --format if another tool may have written the file",
+        ),
+        (
+            vec!["import", file, "--json"],
+            "Rerun duscope import with --format naming the tool that wrote the file",
+        ),
+    ] {
+        let out = run(&env, &args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        let error = serde_json::from_slice::<Value>(&out.stdout).unwrap()["error"].clone();
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.contains("the root's path") && message.contains("more than 4096"),
+            "{args:?}: {error}"
+        );
+        assert_eq!(error["hint"], hint, "{args:?}: {error}");
+    }
+}
+
+/// `summary --json` of the saved scan `id`: its scan block.
+fn scan_block(env: &TestEnv, id: &str) -> Value {
+    json(&run(env, &["summary", "--scan", id, "--json"]))["scan"].clone()
+}
+
+/// Every entry that is not a directory: its id, name and kind.
+fn kinds(db: &Connection) -> Vec<(u32, Vec<u8>, String)> {
+    let mut stmt = db
+        .prepare("SELECT id, name, kind FROM files ORDER BY id")
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// `diff` of the saved scans `old` and `new` finds nothing changed but
+/// the files named `shrunk`, each down to no bytes, and no net change.
+fn unchanged(env: &TestEnv, old: &str, new: &str, shrunk: &[&str]) {
+    let diff = json(&run(env, &["diff", old, new, "--json"]));
+    let mut names: Vec<&str> = diff["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            assert_eq!(
+                (&e["change"], &e["new_bytes"]),
+                (&json!("shrunk"), &json!(0)),
+                "{diff}"
+            );
+            e["name"].as_str().unwrap()
+        })
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, shrunk, "{diff}");
+    for field in ["net_bytes", "added_count", "removed_count"] {
+        assert_eq!(diff["diff"][field], 0, "{field}: {diff}");
+    }
+}
+
+/// The round trip's tree, canonical: a directory an exclude leaves out
+/// (`skip`) and a cache its `CACHEDIR.TAG` marks, a hard link, a symbolic
+/// link, a file dated 2300, and a name with U+FFFE where the filesystem
+/// takes one.
+fn trip_tree(env: &TestEnv) -> PathBuf {
+    let root = env.tmp_dir().join("trip");
+    for (path, size) in [
+        ("a.bin", 50_000),
+        ("keep/b.txt", 3000),
+        ("skip/c.bin", 9000),
+        ("cache/d.bin", 7000),
+        ("late.bin", 100),
+    ] {
+        let file = root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, vec![b'x'; size]).unwrap();
+    }
+    // A cache its CACHEDIR.TAG marks.
+    fs::write(
+        root.join("cache/CACHEDIR.TAG"),
+        b"Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    fs::hard_link(root.join("a.bin"), root.join("keep/a-link.bin")).unwrap();
+    symlink("a.bin", root.join("lnk")).unwrap();
+    // 2300-01-01.
+    let late = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10_413_792_000);
+    let file = fs::File::options()
+        .write(true)
+        .open(root.join("late.bin"))
+        .unwrap();
+    if file.set_modified(late).is_err() {
+        duscope_testkit::skip("the filesystem refuses a time past 2262");
+    }
+    // APFS takes no noncharacter in a name, as it takes no name that is not
+    // UTF-8; a filesystem of names of any bytes takes it.
+    if fs::write(root.join("odd\u{fffe}.txt"), b"odd").is_err() {
+        assert!(
+            !env.fixtures().built("non-utf8-names"),
+            "the fixtures hold a name that is not UTF-8, this directory refused U+FFFE"
+        );
+        eprintln!("skipped: the filesystem refuses U+FFFE in a name");
+    }
+    fs::canonicalize(root).unwrap()
+}
+
+/// The directories a scan block lists as excluded: their paths and why.
+fn excluded_of(block: &Value) -> Vec<(String, String)> {
+    block["excluded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["path"].as_str().unwrap().to_owned(),
+                e["reason"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// A tree through ncdu's JSON and back is the scan it came from: a
+/// directory an exclude kept the scan out of and a cache directory (whose
+/// mark comes back as a pattern's), a symbolic link, a hard link, a name
+/// with U+FFFE where the filesystem takes one, a time past 2262 (saved as
+/// the walk saturates it), and clones where the filesystem makes them.
+/// Every directory with its totals, every entry with its kind, and the
+/// excluded directories and their count come back; `diff` finds nothing
+/// changed but each clone charged elsewhere, shrunk to no bytes. Through a
+/// `.gpscan`, the total is the bytes the scan charged the files (a
+/// `.gpscan` holds no directory's own), and `diff` finds nothing changed.
+#[test]
+fn p5_core_26a_a_round_trip_gives_back_the_scans_totals() {
+    let env = TestEnv::new();
+    let root = trip_tree(&env);
+    let clones = fs::canonicalize(env.fixtures().path("cases/clones")).unwrap();
+    let leave_out = ["--exclude", "skip", "--exclude-caches"];
+    for (root, options) in [(&root, &leave_out[..]), (&clones, &[])] {
+        let path = root.to_str().unwrap();
+        let mut args = vec!["scan", path, "--save", "--json"];
+        args.extend(options);
+        let scan = json(&run(&env, &args))["scan"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let scan_db = index(&env, &scan);
+        let ncdu = env.tmp_dir().join("trip.json");
+        let to = ncdu.to_str().unwrap();
+        ok(&run(
+            &env,
+            &["export", "--scan", &scan, "--format", "ncdu", "-o", to],
+        ));
+        let back = json(&run(&env, &["import", to, "--json"]))["scan"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let back_db = index(&env, &back);
+        assert_eq!(dirs(&back_db), dirs(&scan_db), "{path}");
+        assert_eq!(kinds(&back_db), kinds(&scan_db), "{path}");
+        let (was, is) = (scan_block(&env, &scan), scan_block(&env, &back));
+        for field in [
+            "total_allocated_bytes",
+            "total_apparent_bytes",
+            "file_count",
+            "dir_count",
+            "error_count",
+            "excluded_count",
+        ] {
+            assert_eq!(is[field], was[field], "{path}, {field}");
+        }
+        // The cache's mark comes back as a pattern's.
+        let mut expected = excluded_of(&was);
+        for (_, reason) in &mut expected {
+            if reason == "excluded_cache" {
+                "excluded".clone_into(reason);
+            }
+        }
+        assert_eq!(excluded_of(&is), expected, "{path}");
+        let expected_count = if options.is_empty() { 0 } else { 2 };
+        assert_eq!(expected.len(), expected_count, "{path}");
+        // Clones the scan charged once: every other member, and each link
+        // of its inode, carries no bytes on disk in the export, which
+        // `diff` shows as each shrunk to none, the totals unchanged.
+        let mut elsewhere: Vec<String> = scan_db
+            .prepare("SELECT name FROM files WHERE charged = 0 AND kind = 'file' AND nlink = 1")
+            .unwrap()
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))
+            .unwrap()
+            .map(|name| String::from_utf8(name.unwrap()).unwrap())
+            .collect();
+        elsewhere.sort_unstable();
+        let grouped: i64 = scan_db
+            .query_row("SELECT COUNT(*) FROM clones", [], |r| r.get(0))
+            .unwrap();
+        if grouped > 0 {
+            assert_eq!(elsewhere.len(), 2, "{elsewhere:?}");
+            let text = fs::read_to_string(&ncdu).unwrap();
+            let members = text
+                .lines()
+                .filter(|line| line.contains(".img\"") && line.contains("\"dsize\":0,"))
+                .count();
+            assert_eq!(members, 2, "{text}");
+        } else {
+            assert_eq!(elsewhere, Vec::<String>::new());
+        }
+        let shrunk: Vec<&str> = elsewhere.iter().map(String::as_str).collect();
+        unchanged(&env, &scan, &back, &shrunk);
+        // Through a .gpscan: the bytes the scan charged the files.
+        let gpscan = env.tmp_dir().join("trip.gpscan");
+        let to = gpscan.to_str().unwrap();
+        ok(&run(
+            &env,
+            &["export", "--scan", &scan, "--format", "gpscan", "-o", to],
+        ));
+        let held = json(&run(&env, &["import", to, "--json"]))["scan"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let charged: i64 = scan_db
+            .query_row(
+                "SELECT SUM(allocated) FROM files WHERE charged = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dirs(&index(&env, &held))[0].3, charged, "{path}");
+        unchanged(&env, &scan, &held, &[]);
+    }
+}

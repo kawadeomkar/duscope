@@ -335,6 +335,20 @@ fn import_within(
     let gzip = head.starts_with(&[0x1f, 0x8b]);
     let input = io::Cursor::new(head).chain(rest);
     if gzip {
+        // From a stream, the bytes read are held to the cap as well as the
+        // bytes decompressed: deflate's empty blocks, or empty gzip
+        // members, decompress to nothing, and would be read for ever. A
+        // regular file's size bounds them.
+        let input: Box<dyn Read + '_> = if origin == Origin::Stream {
+            Box::new(Capped {
+                inner: input,
+                cap,
+                left: cap,
+                of: Held::Pipe,
+            })
+        } else {
+            Box::new(input)
+        };
         let capped = Capped {
             inner: MultiGzDecoder::new(input),
             cap,

@@ -337,3 +337,43 @@ fn p2_cli_02_qdirstat_collects_the_owners_it_needs() {
     assert!(stderr.contains("needs --attrs full"), "{stderr}");
     assert_eq!(fs::read(&file).unwrap(), b"before");
 }
+
+/// The line for people counts the rows the export wrote: a `.gpscan`
+/// leaves out the empty file and the hard link's later link, in either
+/// measure, and its count is the folders and files it holds; ncdu's JSON
+/// holds every entry.
+#[test]
+fn p5_core_26a_the_exported_line_counts_the_rows_gpscan_wrote() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    save(&env, &root);
+    let file = env.tmp_dir().join("tree.out");
+    let said = |format: &str, args: &[&str]| -> (String, String) {
+        let mut all = vec!["export", root.to_str().unwrap(), "--format", format];
+        all.extend(args);
+        all.extend(["-o", file.to_str().unwrap()]);
+        let out = run(&env, &all);
+        ok(&out);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (stderr, fs::read_to_string(&file).unwrap_or_default())
+    };
+    let every = {
+        let (stderr, ncdu) = said("ncdu", &[]);
+        let rows = ncdu.matches("{\"name\":").count();
+        assert!(
+            stderr.contains(&format!("exported {rows} entries as ncdu ")),
+            "{stderr}"
+        );
+        rows
+    };
+    for args in [&[][..], &["--size", "apparent"]] {
+        let (stderr, _) = said("gpscan", args);
+        let xml = gunzip(&fs::read(&file).unwrap());
+        let rows = xml.matches("<File ").count() + xml.matches("<Folder ").count();
+        assert!(rows < every, "{args:?}: {rows} of {every}: {xml}");
+        assert!(
+            stderr.contains(&format!("exported {rows} entries as gpscan ")),
+            "{args:?}: {stderr}"
+        );
+    }
+}

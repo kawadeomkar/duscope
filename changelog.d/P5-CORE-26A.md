@@ -1,0 +1,11 @@
+### Fixed
+
+- An ncdu export of a scan with clones gave every clone its full bytes on disk, so ncdu, and duscope's import of the export, counted the shared blocks at every clone. A clone the scan charged to another now has `dsize` 0, as has every link of its inode, and the totals read back as the scan's.
+- An ncdu export of a scan taken without `--attrs full` lost two kinds on import: a directory an exclude pattern or `--exclude-caches` kept the scan out of was left out of the imported tree, and a symbolic link came back as an entry of unknown kind, which `diff` then reported as changed. Both now carry their type in `mode`, and come back as they were.
+- An ncdu export marked the volume a macOS scan reaches through its firmlinks `"excluded":"frmlink"`, which ncdu spells `frmlnk`, and an import read ncdu's spelling as an exclude pattern's mark. The export now writes `frmlnk`, and the import reads both.
+- A `.gpscan` export of a volume's mount point named its top folder after the mount point, so its import gave a root one level too deep (`/Volumes/X/X`), and one of `/` named it `/`. The folder is now named `""` there, as GrandPerspective names the folder of a whole volume.
+- A `.gpscan` export wrote a name holding U+FFFE or U+FFFF as it was, which XML cannot hold, so a strict XML reader stopped at it. Such a character is now written as `?`, as a control character is.
+- An import refused a whole file for a time past 2262 or before 1677, in ncdu's `mtime` or `timestamp` or a `.gpscan`'s `modified` or `scanTime`. The time is now held at the end of the range, as a scan holds one.
+- A gzipped import from a pipe was held to 1 GiB decompressed only, so a stream of data that decompresses to nothing was read for as long as the pipe gave it. Such an import is now refused past 1 GiB read as well, as the documentation said.
+- The refusal of a file that is not what `--format` named hinted at naming the format with `--format`; it now hints at leaving `--format` out.
+- The `exported N entries` line counted every entry of the exported directory, whatever the format wrote; it now counts the rows written, which in a `.gpscan` leave out entries of no bytes, a hard link's later links and clones charged elsewhere.

@@ -2,14 +2,17 @@
 //! `GrandPerspectiveScanDump` → `ScanInfo` → nested `Folder` and `File`.
 //!
 //! - **The measure** is `physical` (bytes on disk) or `logical` (apparent
-//!   bytes), as GrandPerspective names them. A file whose bytes count at
-//!   another entry is left out, so the files add up to duscope's folder
-//!   totals: under both, a later link of a hard-linked file, which
-//!   GrandPerspective's own scan counts once too; under `physical`, also a
-//!   clone whose shared blocks are charged to another member.
+//!   bytes), as GrandPerspective names them. A folder has no size of its
+//!   own in the format, so the files add up to duscope's folder totals less
+//!   the bytes each folder takes itself. A file whose bytes count at
+//!   another entry is left out: under both, a later link of a hard-linked
+//!   file, which GrandPerspective's own scan counts once too; under
+//!   `physical`, also a clone whose shared blocks are charged to another
+//!   member.
 //! - **Zero-size entries are left out**, a file of no bytes and a folder
-//!   with none under it, as GrandPerspective drops them; a folder's files
-//!   come before its folders, the order the index already has.
+//!   with none under it, as GrandPerspective drops them; a folder whose
+//!   only bytes are its own is written, with nothing in it. A folder's
+//!   files come before its folders, the order the index already has.
 //! - **Times** are RFC 3339 with a `Z`, whole seconds: `created` is the
 //!   creation time, or the modification time where the scan has none;
 //!   `accessed` is left out where the scan did not collect it. The export
@@ -19,10 +22,13 @@
 //! - **Names** are UTF-8 (a name that is not is read lossily), with `&`,
 //!   `<` and `"` escaped, tab, line feed and carriage return written as a
 //!   space and other control characters as `?`, as GrandPerspective writes
-//!   them.
+//!   them; so is any other character XML 1.0 cannot hold (U+FFFE, U+FFFF),
+//!   which would stop a strict reader.
 //! - **The root folder** is named by its path below its volume's mount
 //!   point, which `ScanInfo` gives with the volume's size and free space
-//!   at the scan's start. `flags` marks a hard-linked file (2).
+//!   at the scan's start, and `""` at the mount point itself, as
+//!   GrandPerspective names the folder of a whole volume: a reader joins
+//!   the name to `volumePath`. `flags` marks a hard-linked file (2).
 
 // GrandPerspective is a name, not code.
 #![allow(clippy::doc_markdown)]
@@ -68,6 +74,21 @@ pub fn write(
     opts: &GpscanOpts,
     out: &mut dyn Write,
 ) -> Result<(), CoreError> {
+    write_counted(index, base, opts, out).map(|_| ())
+}
+
+/// [`write()`], and the rows it wrote: its folders and files, the entries
+/// the format leaves out not counted.
+///
+/// # Errors
+///
+/// As [`write()`].
+pub fn write_counted(
+    index: &Index,
+    base: u32,
+    opts: &GpscanOpts,
+    out: &mut dyn Write,
+) -> Result<u64, CoreError> {
     let mut gz = GzEncoder::new(out, Compression::default());
     write!(
         gz,
@@ -92,6 +113,7 @@ pub fn write(
     let mut open: Vec<u32> = Vec::new();
     // Inside a folder left out, until its last id.
     let mut skip_until: Option<u32> = None;
+    let mut rows = 0;
     walk(index, base, |row| {
         if skip_until.is_some_and(|last| row.id <= last) {
             return Ok(());
@@ -114,6 +136,7 @@ pub fn write(
                 row.name.clone()
             };
             write!(gz, "<Folder name=\"{}\"", escape(&name))?;
+            rows += 1;
             if dated {
                 times(&mut gz, row)?;
             }
@@ -135,6 +158,7 @@ pub fn write(
             escape(&row.name),
             size(row)
         )?;
+        rows += 1;
         // A link count the scan did not record is a hard link's all the
         // same: the scan grouped its links.
         if row.nlink.map_or(row.inode.is_some(), |n| n > 1) {
@@ -151,7 +175,7 @@ pub fn write(
     }
     gz.write_all(b"</ScanInfo>\n</GrandPerspectiveScanDump>\n")?;
     gz.finish()?;
-    Ok(())
+    Ok(rows)
 }
 
 /// A row's `created`, `modified` and `accessed` attributes.
@@ -169,34 +193,50 @@ fn times(out: &mut impl Write, row: &Row) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The root folder's name: its path below the volume's mount point, or
-/// its last component at the mount point itself.
+/// The root folder's name, as GrandPerspective writes it: `""` at the
+/// volume's mount point itself (`/` on `/` among them), its path below the
+/// mount point otherwise, which a reader joins to `volumePath`. A path not
+/// below the mount point is written whole: an absolute name is read as it
+/// is.
 fn root_name(path: &[u8], volume: &[u8]) -> Vec<u8> {
-    let below = path
-        .strip_prefix(volume)
-        .map(|rest| rest.strip_prefix(b"/").unwrap_or(rest))
-        .filter(|rest| !rest.is_empty());
-    match below {
-        Some(rest) => rest.to_vec(),
-        None => path
-            .rsplit(|&b| b == b'/')
-            .find(|part| !part.is_empty())
-            .unwrap_or(path)
-            .to_vec(),
+    let mount = volume.strip_suffix(b"/").unwrap_or(volume);
+    let below = path.strip_prefix(mount).and_then(|rest| match rest {
+        b"" => Some(rest),
+        _ => rest.strip_prefix(b"/"),
+    });
+    below.unwrap_or(path).to_vec()
+}
+
+/// A character of a name as a `.gpscan` holds it: tab, line feed and
+/// carriage return as a space, as GrandPerspective writes them, and DEL
+/// and every character outside XML 1.0's `Char` production (any other
+/// control character, U+FFFE, U+FFFF) as `?`, so that the file is XML a
+/// strict reader takes.
+fn held(c: char) -> char {
+    match c {
+        '\t' | '\n' | '\r' => ' ',
+        '\u{7f}' => '?',
+        ' '..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'.. => c,
+        _ => '?',
     }
+}
+
+/// `name` as a `.gpscan` holds it, before XML's escapes: UTF-8 (a name
+/// that is not is read lossily), each character as [`held`] gives it.
+/// `diff` matches the names of a `.gpscan`'s import with it.
+pub(crate) fn spelled(name: &[u8]) -> String {
+    String::from_utf8_lossy(name).chars().map(held).collect()
 }
 
 /// `bytes` as GrandPerspective writes an attribute value.
 fn escape(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    for c in text.chars().map(held) {
         match c {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '"' => out.push_str("&quot;"),
-            '\t' | '\n' | '\r' => out.push(' '),
-            c if c < ' ' || c == '\u{7f}' => out.push('?'),
             c => out.push(c),
         }
     }
@@ -213,7 +253,7 @@ mod tests {
         assert_eq!(escape(b"caf\xc3\xa9 \xff"), "caf\u{e9} \u{fffd}");
         assert_eq!(root_name(b"/Users/a/b", b"/"), b"Users/a/b");
         assert_eq!(root_name(b"/Volumes/X/b", b"/Volumes/X"), b"b");
-        assert_eq!(root_name(b"/Volumes/X", b"/Volumes/X"), b"X");
-        assert_eq!(root_name(b"/", b"/"), b"/");
+        assert_eq!(root_name(b"/Volumes/X", b"/Volumes/X"), b"");
+        assert_eq!(root_name(b"/", b"/"), b"");
     }
 }

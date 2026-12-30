@@ -199,7 +199,19 @@ fn read(
         CoreError::ImportRead(e) => cannot(e),
         e => core_failure(e),
     };
-    let mut imported = import::import_from(input, format, origin).map_err(failure)?;
+    // The hint to name the format fits where the import told it from the
+    // file; where --format named it, the hint is to let the import tell.
+    // A refusal for a limit keeps its own. The root's path, checked again
+    // once joined to the working directory, is refused as the file is.
+    let refused = |e: CoreError| match e {
+        CoreError::ImportInvalid(ref why) if format.is_some() && !import::past_limits(why) => {
+            failure(e).hint(
+                "Rerun duscope import without --format if another tool may have written the file",
+            )
+        }
+        e => failure(e),
+    };
+    let mut imported = import::import_from(input, format, origin).map_err(refused)?;
     let root = PathBuf::from(OsString::from_vec(std::mem::take(&mut imported.root)));
     let root = if root.is_absolute() {
         root
@@ -207,7 +219,7 @@ fn read(
         std::env::current_dir().map_err(cannot)?.join(root)
     };
     let root = normal(&root);
-    import::check_root(root.as_os_str().as_bytes()).map_err(failure)?;
+    import::check_root(root.as_os_str().as_bytes()).map_err(refused)?;
     Ok((imported, root))
 }
 

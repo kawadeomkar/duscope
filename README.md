@@ -298,9 +298,19 @@ duscope diff 1fd3 7a2c
 tile per file, coloured by class, with the legend and the next commands below.
 `duscope render ~ -o home.svg` writes it as SVG (`--format png` for PNG), and
 `duscope export ~ --format ncdu -o home.json` writes the scan for ncdu (or
-GrandPerspective's `.gpscan`, QDirStat's cache or CSV), and `duscope import`
+GrandPerspective's `.gpscan`, QDirStat's cache, CSV or NDJSON), and `duscope import`
 saves a tree that ncdu, gdu or GrandPerspective wrote. `duscope man` prints the manual page, and `duscope completions bash`
 (or zsh, fish, elvish, powershell) the completion script.
+
+Each export format holds less than a saved scan, and an import of one holds what
+the file did:
+
+| Format | Holds | Does not hold |
+|---|---|---|
+| ncdu | Every entry, with its bytes on disk and apparent bytes, its hard links, the directories the scan did not enter or could not read, its modification time in whole seconds, and its owner and mode where the scan has them (`--attrs full`) | A clone's bytes on disk where the scan charged them to another clone (written as 0); a cache rule's mark (it reads back as an exclude pattern's) and the count of files an exclude left out; without `--attrs full`, the kind of an entry that is not a file, a directory or a symbolic link; a modification time before 1970 (the import of such a file then holds no times), and every other time |
+| GrandPerspective (`.gpscan`) | Folders and files, in one measure (bytes on disk, or with `--size apparent` apparent bytes), with their times | Entries of no bytes, an empty folder among them; the bytes a folder takes itself; a hard link's later links, and in bytes on disk a clone charged elsewhere; kinds, owners, and which directories the scan did not enter or could not read; a name's exact bytes: one that is not UTF-8 is read lossily, a tab, line feed or carriage return is a space, and a control character or another character XML cannot hold is `?`, and duscope's import refuses a file in which two names of one folder are written alike |
+| QDirStat | Every entry, with its apparent bytes, owner, mode, kind, link count and modification time (it needs a scan taken with `--attrs full`) | Bytes on disk but a sparse file's; which directories the scan did not enter or could not read; every other time |
+| CSV, NDJSON | Every entry, with its path, kind, depth, both sizes, whether they are charged, link count, modification time and a directory's subtree totals | Owners, modes, which directories the scan did not enter or could not read, and every other time; in CSV, a path's exact bytes where it is not UTF-8 (NDJSON adds them as `path_raw`) |
 
 ## The interactive viewer
 
