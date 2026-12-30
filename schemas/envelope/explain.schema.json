@@ -440,11 +440,11 @@
       "description": "What git says of a path.",
       "properties": {
         "ignored": {
-          "description": "Whether git ignores the path, or a directory above it.",
+          "description": "Whether git ignores the path, or a directory above it: git's answer,\nexcept that a pattern written `$name` is read as gitoxide's mark of a\nprecious file, where git reads it as a pattern for a file named\n`$name`.",
           "type": "boolean"
         },
         "precious": {
-          "description": "Whether the pattern that ignores it marks it precious (`$name`).",
+          "description": "Whether the pattern that ignores it is written `$name`, gitoxide's\nmark of a precious file, which git lacks.",
           "type": "boolean"
         },
         "repo_root": {
@@ -452,7 +452,7 @@
           "type": "string"
         },
         "tracked_inside": {
-          "description": "Whether a tracked file lies at or under the path.",
+          "description": "Whether a tracked file lies at or under the path; false below a sparse\nindex's directory entry, which lists none of the files below it, the\nevidence naming the entry.",
           "type": "boolean"
         }
       },

@@ -49,8 +49,9 @@
 //! link to any file made, so no failure a reply gives holds text read from a
 //! file, a path built from it included (`failed`).
 
+use std::borrow::Cow;
 use std::cell::Cell;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::{Display, Write as _};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -178,6 +179,11 @@ pub struct GitFacts {
     pub precious: bool,
     /// Whether a tracked file lies at or under the path.
     pub tracked_inside: bool,
+    /// Where the path lies below a sparse index's directory entry, which
+    /// lists none of the files it stands for: how many of the path's
+    /// components below the repository's root the entry spans (1 for `b/`).
+    /// `tracked_inside` is false there.
+    pub sparse_entry: Option<usize>,
 }
 
 thread_local! {
@@ -218,6 +224,9 @@ pub fn facts(
         Err(_) => git_dir.clone(),
     };
     let config = Config::read(&common, &env);
+    if let Some(refused) = config.refused {
+        return Err(refused);
+    }
     let rel: Vec<&[u8]> = path
         .strip_prefix(&root)
         .map_err(|e| e.to_string())?
@@ -227,13 +236,26 @@ pub fn facts(
             _ => None,
         })
         .collect();
-    let (ignored, precious) = ignored(&root, &common, &config, &rel, is_dir)?;
-    let tracked_inside = tracked_inside(&git_dir, &config, &rel)?;
+    // The names git compares: composed where the repository says git
+    // composes them, else the names on the disk.
+    let composed: Vec<Cow<'_, [u8]>> = rel
+        .iter()
+        .map(|name| {
+            if config.precompose_unicode {
+                precompose(name)
+            } else {
+                Cow::Borrowed(*name)
+            }
+        })
+        .collect();
+    let (ignored, precious) = ignored(&root, &common, &config, &rel, &composed, is_dir)?;
+    let (tracked_inside, sparse_entry) = tracked_inside(&git_dir, &config, &composed)?;
     Ok(Some(GitFacts {
         repo_root: root,
         ignored,
         precious,
         tracked_inside,
+        sparse_entry,
     }))
 }
 
@@ -273,92 +295,595 @@ fn named_dir(base: &Path, named: &str, theirs: bool) -> Result<PathBuf, String> 
 
 /// What git's configuration says that these facts read: the ignore file
 /// beside `info/exclude`, and whether a tool call's client may have written
-/// what names it; whether names compare without case; and the object format.
+/// what names it; whether names compare without case, and composed; and the
+/// object format. `refused` is why the lookup fails where git refuses the
+/// configuration, as it exits 128 for it.
 #[derive(Debug, Default)]
+// Independent settings, as git's configuration holds them.
+#[allow(clippy::struct_excessive_bools)]
 struct Config {
     excludes_file: Option<PathBuf>,
     excludes_theirs: bool,
     ignore_case: bool,
+    precompose_unicode: bool,
     sha256: bool,
+    refused: Option<String>,
 }
 
+/// The repository's configuration file, as a tool call's failure names it.
+const REPOSITORY_CONFIG: &str = "the repository's configuration";
+
+/// A configuration file of the user's, as a tool call's failure names it.
+const USER_CONFIG: &str = "the user's configuration";
+
 impl Config {
-    /// The repository's configuration (in its common directory), then the
-    /// user's (`$XDG_CONFIG_HOME/git/config`, `~/.gitconfig`), the
-    /// repository's winning; the excludes file defaults to
-    /// `$XDG_CONFIG_HOME/git/ignore`.
+    /// The configuration git reads for these facts, as git reads it: the
+    /// user's (`$XDG_CONFIG_HOME/git/config`, then `~/.gitconfig`), then the
+    /// repository's (in its common directory), each value the last one read
+    /// (so the repository's wins), and the object format from the
+    /// repository's alone. The excludes file defaults to
+    /// `$XDG_CONFIG_HOME/git/ignore`. A file that cannot be read adds
+    /// nothing; one git cannot parse, or a value of these keys git refuses,
+    /// sets `refused`, the one git stops at: a line of the user's files it
+    /// cannot parse, which it parses first; then in the repository's file,
+    /// read for its format, an object format it refuses or a line it cannot
+    /// parse, whichever comes first; then the first value of these keys it
+    /// refuses, the user's files first.
     fn read(common: &Path, env: &impl Fn(&str) -> Option<OsString>) -> Config {
         let home = env("HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
         let xdg = env("XDG_CONFIG_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| home.as_ref().map(|h| h.join(".config")));
-        let repo = read_text(&common.join("config"), CONFIG_CAP).unwrap_or_default();
-        let sha256 = repo.lines().any(|line| {
-            let line: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-            line.eq_ignore_ascii_case("objectformat=sha256")
-        });
-        // Each text, and whether a tool call's client may have written it.
-        let mut texts = vec![(repo, true)];
+        let repo_file = common.join("config");
+        // Read as text, as before: a file that is not UTF-8 adds nothing.
+        let read = |file: &Path| read_text(file, CONFIG_CAP).map(String::into_bytes);
+        let repo = read(&repo_file).unwrap_or_default();
+        // Each file git reads, in its order, its role, and whether a tool
+        // call's client may have written it.
+        let mut files = Vec::new();
         let user = [
-            home.as_ref().map(|h| h.join(".gitconfig")),
             xdg.as_ref().map(|x| x.join("git").join("config")),
+            home.as_ref().map(|h| h.join(".gitconfig")),
         ];
-        for file in user.into_iter().flatten().flat_map(|f| leads(&f, false)) {
-            let text = read_text(&file, CONFIG_CAP);
-            texts.extend(text.map(|text| (text, within(&file))));
+        for file in user.into_iter().flatten() {
+            let Ok(found) = leads(&file, false) else {
+                continue;
+            };
+            if let Ok(text) = read(&found) {
+                let theirs = within(&found);
+                files.push((file, USER_CONFIG, text, theirs));
+            }
         }
-        let value = |key: &str| {
-            texts
-                .iter()
-                .find_map(|(text, theirs)| core_value(text, key).map(|value| (value, *theirs)))
+        files.push((repo_file.clone(), REPOSITORY_CONFIG, repo, true));
+        let mut config = Config::default();
+        // The repository's format, from its file alone: the first object
+        // format git refuses, or the line it cannot parse, whichever comes
+        // first, as git reads it in one pass and stops at either.
+        let (_, _, repo, _) = &files[files.len() - 1];
+        let mut format_refused = false;
+        let parsed = parse_config(repo, |section, key, value| {
+            if section == b"extensions" && key == b"objectformat" && !format_refused {
+                match value {
+                    Some(b"sha256") => config.sha256 = true,
+                    Some(b"sha1") => config.sha256 = false,
+                    _ => format_refused = true,
+                }
+            }
+        });
+        let format = if format_refused {
+            Some(refuses("extensions.objectFormat"))
+        } else {
+            parsed.err().map(not_config)
         };
-        let expand = |path: String| match (path.strip_prefix("~/"), &home) {
-            (Some(rest), Some(home)) => home.join(rest),
-            _ => PathBuf::from(path),
-        };
-        let (excludes_file, excludes_theirs) = match value("excludesfile") {
-            Some((path, theirs)) => (Some(expand(path)), theirs),
+        // Each file's values in git's order, the last one read winning, and
+        // what git refuses in it: the line it cannot parse, and the first
+        // value of these keys.
+        // `None` while unset (git's default file), `Some(None)` when set to
+        // the empty value or a path not read (no file at all).
+        let mut excludes: Option<(Option<PathBuf>, bool)> = None;
+        let (mut syntax, mut value) = (None, None);
+        for (n, (file, what, text, theirs)) in files.iter().enumerate() {
+            let mut bad = None;
+            let parsed = parse_config(text, |section, key, value| {
+                if section != b"core" || bad.is_some() {
+                    return;
+                }
+                match key {
+                    b"ignorecase" | b"precomposeunicode" => {
+                        let (name, flag) = if key == b"ignorecase" {
+                            ("core.ignoreCase", &mut config.ignore_case)
+                        } else {
+                            ("core.precomposeUnicode", &mut config.precompose_unicode)
+                        };
+                        match config_bool(value) {
+                            Some(set) => *flag = set,
+                            None => bad = Some(refuses(name)),
+                        }
+                    }
+                    b"excludesfile" => match value.ok_or_else(|| refuses("core.excludesFile")) {
+                        Ok(value) => match expand(value, home.as_deref()) {
+                            Ok(found) => excludes = Some((found, *theirs)),
+                            Err(why) => bad = Some(why),
+                        },
+                        Err(why) => bad = Some(why),
+                    },
+                    _ => {}
+                }
+            });
+            // The repository's line git cannot parse is its format's.
+            let user = n + 1 < files.len();
+            if let (Err(line), true, None) = (parsed, user, &syntax) {
+                syntax = Some((file, *what, not_config(line)));
+            }
+            if let (Some(why), None) = (bad, &value) {
+                value = Some((file, *what, why));
+            }
+        }
+        // git parses every file before it reads a value: the user's when it
+        // starts, the repository's for its format.
+        let format = format.map(|why| (&repo_file, REPOSITORY_CONFIG, why));
+        config.refused = syntax
+            .or(format)
+            .or(value)
+            .map(|(file, what, why)| failed(file, Some(what), why));
+        (config.excludes_file, config.excludes_theirs) = match excludes {
+            Some(set) => set,
             None => (xdg.map(|x| x.join("git").join("ignore")), false),
         };
-        Config {
-            excludes_file,
-            excludes_theirs,
-            ignore_case: value("ignorecase").is_some_and(|(v, _)| v.eq_ignore_ascii_case("true")),
-            sha256,
-        }
+        config
     }
 }
 
-/// `key` (lower case) in the `[core]` section of a git configuration file.
-fn core_value(text: &str, key: &str) -> Option<String> {
-    let mut core = false;
-    let mut found = None;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            core = line
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .trim()
-                .eq_ignore_ascii_case("core");
+/// Why a lookup fails where git refuses a value of `key` (spelt as git's
+/// documentation spells it). The value itself is never named.
+fn refuses(key: &str) -> String {
+    format!("git refuses its {key} setting")
+}
+
+/// Why a lookup fails where a configuration file is not in git's syntax at
+/// `line`: from a shell, the line; in a tool call no line, which would tell
+/// what a file outside the roots holds.
+fn not_config(line: usize) -> String {
+    if live::is_checked() {
+        "it is not in git's configuration syntax".to_owned()
+    } else {
+        format!("line {line} is not in git's configuration syntax")
+    }
+}
+
+/// `core.excludesFile`'s `value` as git expands it: `~` and `~/` to the
+/// home; git's own prefix (`%(prefix)/`) is not read, and it and the empty
+/// value name no file. A relative path is kept, for the working tree's
+/// top, from which git reads it. `Err` is why the lookup fails where git's
+/// expansion does, or reads what `explain` does not: `~` without a home,
+/// which git fails for, and another user's home (`~name`), whose file git
+/// reads for a user that exists and fails for one that does not, where
+/// `explain` looks up no user.
+fn expand(value: &[u8], home: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    if value.is_empty() || value.starts_with(b"%(prefix)/") {
+        return Ok(None);
+    }
+    let Some(rest) = value.strip_prefix(b"~") else {
+        return Ok(Some(PathBuf::from(OsStr::from_bytes(value))));
+    };
+    let rest = match rest {
+        b"" => None,
+        _ => match rest.strip_prefix(b"/") {
+            Some(rest) => Some(rest),
+            None => {
+                return Err("core.excludesFile names another user's home (~name), \
+                            which explain does not look up"
+                    .to_owned());
+            }
+        },
+    };
+    let home = home.ok_or_else(|| refuses("core.excludesFile"))?;
+    Ok(Some(match rest {
+        Some(rest) => home.join(OsStr::from_bytes(rest)),
+        None => home.to_owned(),
+    }))
+}
+
+/// A boolean as git's `git_config_bool` reads it: a bare key (`None`) is
+/// true, the empty value false; `true`, `yes`, `on` and `false`, `no`, `off`
+/// in any case; else an integer as `strtoimax` reads it in base 0, with a
+/// `k`, `m` or `g` suffix in any case, within an `int`, nonzero being true.
+/// `None` for a value git refuses.
+fn config_bool(value: Option<&[u8]>) -> Option<bool> {
+    let Some(value) = value else {
+        return Some(true);
+    };
+    if value.is_empty() {
+        return Some(false);
+    }
+    let word = |words: [&[u8]; 3]| words.iter().any(|w| value.eq_ignore_ascii_case(w));
+    if word([b"true", b"yes", b"on"]) {
+        return Some(true);
+    }
+    if word([b"false", b"no", b"off"]) {
+        return Some(false);
+    }
+    config_int(value).map(|n| n != 0)
+}
+
+/// An integer as git's `git_parse_int` reads it: `strtoimax` in base 0
+/// (leading white space, a sign, `0x` for hexadecimal, `0` for octal), then
+/// nothing or a `k`, `m` or `g` in any case, the product within an `int`.
+fn config_int(value: &[u8]) -> Option<i64> {
+    // C's `isspace`, as `strtoimax` skips it.
+    let start = value
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'))?;
+    let mut rest = &value[start..];
+    let negative = match rest.first() {
+        Some(b'-') => {
+            rest = &rest[1..];
+            true
+        }
+        Some(b'+') => {
+            rest = &rest[1..];
+            false
+        }
+        _ => false,
+    };
+    let hex = matches!(rest, [b'0', b'x' | b'X', d, ..] if d.is_ascii_hexdigit());
+    let (radix, digits) = if hex {
+        (16, &rest[2..])
+    } else if rest.first() == Some(&b'0') {
+        (8, rest)
+    } else {
+        (10, rest)
+    };
+    let len = digits
+        .iter()
+        .take_while(|b| char::from(**b).is_digit(radix))
+        .count();
+    if len == 0 {
+        return None;
+    }
+    // Past `intmax_t`, `strtoimax` gives ERANGE, which git refuses; past an
+    // `int`, git refuses it all the same.
+    let mut magnitude: i128 = 0;
+    for b in &digits[..len] {
+        let digit = char::from(*b).to_digit(radix)?;
+        magnitude = magnitude * i128::from(radix) + i128::from(digit);
+        if magnitude > i128::from(i64::MAX) + 1 {
+            return None;
+        }
+    }
+    let number = if negative { -magnitude } else { magnitude };
+    if number > i128::from(i64::MAX) {
+        return None;
+    }
+    let unit = &digits[len..];
+    let factor: i128 = if unit.is_empty() {
+        1
+    } else if unit.eq_ignore_ascii_case(b"k") {
+        1 << 10
+    } else if unit.eq_ignore_ascii_case(b"m") {
+        1 << 20
+    } else if unit.eq_ignore_ascii_case(b"g") {
+        1 << 30
+    } else {
+        return None;
+    };
+    let product = number * factor;
+    i32::try_from(product).ok().map(i64::from)
+}
+
+/// Each `section`, `key` and value of a git configuration file's `text`,
+/// read as git's config parser reads it, to `found`: the section's name in
+/// lower case, with a subsection after a dot as written (`core.x` for
+/// `[core "x"]` or `[core.x]`, never `core`); the key in lower case; the
+/// value with white space at its ends removed, comments outside double
+/// quotes cut, quotes removed and git's escapes read, a line ending in `\`
+/// continued, or `None` for a bare key. A key before any section is
+/// skipped, as git skips it. The line git would stop at is the error.
+fn parse_config(
+    text: &[u8],
+    mut found: impl FnMut(&[u8], &[u8], Option<&[u8]>),
+) -> Result<(), usize> {
+    let mut source = Source::new(text);
+    // A byte order mark at the start is skipped; a part of one is refused.
+    if text.starts_with(&[0xef, 0xbb, 0xbf]) {
+        source.at = 3;
+    } else if text.first() == Some(&0xef) {
+        return Err(1);
+    }
+    let mut section: Option<Vec<u8>> = None;
+    let mut comment = false;
+    loop {
+        let c = source.next();
+        if c == b'\n' {
+            if source.eof {
+                return Ok(());
+            }
+            comment = false;
             continue;
         }
-        if let (true, Some((name, value))) = (core, line.split_once('='))
-            && name.trim().eq_ignore_ascii_case(key)
-        {
-            found = Some(value.trim().trim_matches('"').to_owned());
+        if comment || is_space(c) {
+            continue;
+        }
+        if c == b'#' || c == b';' {
+            comment = true;
+            continue;
+        }
+        if c == b'[' {
+            section = Some(source.section().ok_or(source.line)?);
+            continue;
+        }
+        if !c.is_ascii_alphabetic() {
+            return Err(source.line);
+        }
+        let (key, value) = source.entry(c).ok_or(source.line)?;
+        if let Some(section) = &section {
+            found(section, &key, value.as_deref());
         }
     }
-    found
 }
 
-/// Whether the path at `rel` below `root` is ignored, and precious.
+/// git's `isspace`, which its config parser uses: neither `\v` nor `\f`.
+fn is_space(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+/// A byte of a section's or key's name, as git's `iskeychar`.
+fn is_key_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'-'
+}
+
+/// A configuration file's bytes as git's config parser reads them: CRLF
+/// as one `\n`, and a `\n` at the end, ever after; `line` the line read.
+struct Source<'a> {
+    text: &'a [u8],
+    at: usize,
+    eof: bool,
+    line: usize,
+}
+
+impl<'a> Source<'a> {
+    fn new(text: &'a [u8]) -> Self {
+        Source {
+            text,
+            at: 0,
+            eof: false,
+            line: 1,
+        }
+    }
+
+    /// The next byte, as git's `get_next_char`.
+    fn next(&mut self) -> u8 {
+        let Some(&c) = self.text.get(self.at) else {
+            self.eof = true;
+            self.line += 1;
+            return b'\n';
+        };
+        self.at += 1;
+        let c = if c == b'\r' && self.text.get(self.at) == Some(&b'\n') {
+            self.at += 1;
+            b'\n'
+        } else {
+            c
+        };
+        if c == b'\n' {
+            self.line += 1;
+        }
+        c
+    }
+
+    /// The rest of a section's header after its `[`, as git's
+    /// `get_base_var`; `None` where git refuses it.
+    fn section(&mut self) -> Option<Vec<u8>> {
+        let mut name = Vec::new();
+        loop {
+            let c = self.next();
+            if self.eof {
+                return None;
+            }
+            if c == b']' {
+                break;
+            }
+            if is_space(c) {
+                self.subsection(&mut name, c)?;
+                break;
+            }
+            if !is_key_char(c) && c != b'.' {
+                return None;
+            }
+            name.push(c.to_ascii_lowercase());
+        }
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// A subsection, `"x"]` after white space, as git's
+    /// `get_extended_base_var`.
+    fn subsection(&mut self, name: &mut Vec<u8>, mut c: u8) -> Option<()> {
+        loop {
+            if c == b'\n' {
+                self.line -= 1;
+                return None;
+            }
+            c = self.next();
+            if !is_space(c) {
+                break;
+            }
+        }
+        if c != b'"' {
+            return None;
+        }
+        name.push(b'.');
+        loop {
+            let mut c = self.next();
+            if c == b'\n' {
+                self.line -= 1;
+                return None;
+            }
+            if c == b'"' {
+                break;
+            }
+            if c == b'\\' {
+                c = self.next();
+                if c == b'\n' {
+                    self.line -= 1;
+                    return None;
+                }
+            }
+            name.push(c);
+        }
+        (self.next() == b']').then_some(())
+    }
+
+    /// A key from its first byte `first` and its value, as git's
+    /// `get_value`; `None` where git refuses the line.
+    fn entry(&mut self, first: u8) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+        let mut key = vec![first.to_ascii_lowercase()];
+        let mut c;
+        loop {
+            c = self.next();
+            if self.eof || !is_key_char(c) {
+                break;
+            }
+            key.push(c.to_ascii_lowercase());
+        }
+        while c == b' ' || c == b'\t' {
+            c = self.next();
+        }
+        if c == b'\n' {
+            return Some((key, None));
+        }
+        if c != b'=' {
+            return None;
+        }
+        self.value().map(|value| (key, Some(value)))
+    }
+
+    /// A value after its `=`, as git's `parse_value`.
+    fn value(&mut self) -> Option<Vec<u8>> {
+        let mut value = Vec::new();
+        let (mut quote, mut comment) = (false, false);
+        // Where trailing white space outside quotes began, if any.
+        let mut trim: Option<usize> = None;
+        loop {
+            let mut c = self.next();
+            if c == b'\n' {
+                if quote {
+                    self.line -= 1;
+                    return None;
+                }
+                if let Some(len) = trim {
+                    value.truncate(len);
+                }
+                return Some(value);
+            }
+            if comment {
+                continue;
+            }
+            if is_space(c) && !quote {
+                if trim.is_none() && !value.is_empty() {
+                    trim = Some(value.len());
+                }
+                if !value.is_empty() {
+                    value.push(c);
+                }
+                continue;
+            }
+            if !quote && (c == b';' || c == b'#') {
+                comment = true;
+                continue;
+            }
+            trim = None;
+            if c == b'\\' {
+                c = match self.next() {
+                    b'\n' => continue,
+                    b't' => b'\t',
+                    b'b' => 0x08,
+                    b'n' => b'\n',
+                    c @ (b'\\' | b'"') => c,
+                    _ => return None,
+                };
+                value.push(c);
+                continue;
+            }
+            if c == b'"' {
+                quote = !quote;
+                continue;
+            }
+            value.push(c);
+        }
+    }
+}
+
+/// `key` (lower case) in the `[core]` section of a git configuration file,
+/// read as git reads it ([`parse_config`]): the last value, `""` for a bare
+/// key; `None` where the key is not there or git cannot parse the file.
+#[cfg(test)]
+fn core_value(text: &str, key: &str) -> Option<String> {
+    let mut last = None;
+    parse_config(text.as_bytes(), |section, name, value| {
+        if section == b"core" && name == key.as_bytes() {
+            last = Some(String::from_utf8_lossy(value.unwrap_or_default()).into_owned());
+        }
+    })
+    .ok()?;
+    last
+}
+
+/// `name`, one component of a path, as git composes it where
+/// `core.precomposeUnicode` is set: what macOS's iconv makes of it from
+/// `UTF-8-MAC`. A base character is joined to the combining marks that
+/// follow it (canonical composition, without the decomposition NFC does
+/// first, so a singleton such as U+212B stays as it is), except into the
+/// composites Unicode added after version 3.2, which that table lacks: those
+/// beyond the Basic Multilingual Plane, and Balinese. A name that is not
+/// UTF-8 stays as its bytes, as git leaves it.
+fn precompose(name: &[u8]) -> Cow<'_, [u8]> {
+    use unicode_normalization::char::{canonical_combining_class, compose};
+
+    let text = match std::str::from_utf8(name) {
+        Ok(text) if !text.is_ascii() => text,
+        _ => return Cow::Borrowed(name),
+    };
+    let known = |c: char| u32::from(c) < 0x1_0000 && !('\u{1b00}'..='\u{1b7f}').contains(&c);
+    let mut chars: Vec<char> = Vec::with_capacity(text.len());
+    // The last starter, and the class of the last character kept after it.
+    let mut starter: Option<usize> = None;
+    let mut last_class = 0;
+    for c in text.chars() {
+        let class = canonical_combining_class(c);
+        if let Some(s) = starter {
+            // Blocked by a character between, of class 0 or one not below
+            // this one's.
+            let blocked = chars.len() > s + 1 && (last_class == 0 || last_class >= class);
+            if let Some(joined) = compose(chars[s], c).filter(|&j| !blocked && known(j)) {
+                chars[s] = joined;
+                continue;
+            }
+        }
+        if class == 0 {
+            starter = Some(chars.len());
+        }
+        last_class = class;
+        chars.push(c);
+    }
+    let composed: String = chars.into_iter().collect();
+    if composed == text {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(composed.into_bytes())
+    }
+}
+
+/// Whether the path at `rel` below `root` is ignored, and precious: `rel`
+/// its components on the disk, by which the ignore files on the way are
+/// opened, and `composed` the names git compares, by which the patterns are
+/// matched and each `.gitignore`'s place is known.
 fn ignored(
     root: &Path,
     common: &Path,
     config: &Config,
     rel: &[&[u8]],
+    composed: &[Cow<'_, [u8]>],
     is_dir: bool,
 ) -> Result<(bool, bool), String> {
     let parse = Ignore {
@@ -374,13 +899,17 @@ fn ignored(
         read_ignore(file, left, follow)
     };
     // The excludes file, then `info/exclude`, as gix-ignore's
-    // `Search::from_git_dir` adds them (it reads them unbounded); as there,
-    // a file that is absent, a directory, or below a file that is not a
-    // directory (a `~/.config/git` file) adds nothing.
+    // `Search::from_git_dir` adds them (it reads them unbounded). As in git,
+    // a file that is absent or below a file that is not a directory (a
+    // `~/.config/git` file) adds nothing, and a directory fails the lookup,
+    // as git exits 128 for it ("cannot use ... as an exclude file"). A
+    // relative excludes file is read from the working tree's top, as git
+    // reads it from wherever it runs.
     let mut search = gix_ignore::Search::default();
     let excludes = config.excludes_file.iter().map(|file| {
-        let found = leads(file, config.excludes_theirs);
-        (file.clone(), "the excludes file", found)
+        let file = root.join(file);
+        let found = leads(&file, config.excludes_theirs);
+        (file, "the excludes file", found)
     });
     let exclude = common.join("info").join("exclude");
     let global = excludes.chain([(exclude.clone(), "info/exclude", Ok(exclude))]);
@@ -396,10 +925,12 @@ fn ignored(
             Err(e)
                 if matches!(
                     e.kind(),
-                    io::ErrorKind::NotFound
-                        | io::ErrorKind::IsADirectory
-                        | io::ErrorKind::NotADirectory
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
                 ) => {}
+            Err(e) if e.kind() == io::ErrorKind::IsADirectory => {
+                let why = "it is a directory, which git cannot use as an exclude file";
+                return Err(failed(&file, Some(what), why));
+            }
             Err(e) => return Err(failed(&file, Some(what), e)),
         }
     }
@@ -408,12 +939,15 @@ fn ignored(
     } else {
         Case::Sensitive
     };
-    // Each .gitignore from the root down to the path's directory.
-    let mut dir = root.to_owned();
+    // Each .gitignore from the root down to the path's directory, opened by
+    // its name on the disk, and placed by the names git compares: a nested
+    // file's patterns are relative to its directory.
+    let (mut dir, mut place) = (root.to_owned(), root.to_owned());
     let dirs = rel.len().saturating_sub(usize::from(!is_dir));
     for depth in 0..=dirs.min(rel.len()) {
         if depth > 0 {
-            dir.push(std::ffi::OsStr::from_bytes(rel[depth - 1]));
+            dir.push(OsStr::from_bytes(rel[depth - 1]));
+            place.push(OsStr::from_bytes(&composed[depth - 1]));
         }
         // Not followed through a link, which reads as absent.
         let file = dir.join(".gitignore");
@@ -421,10 +955,18 @@ fn ignored(
             Ok(text) => {
                 refused_line(&text, true).map_err(|line| failed(&file, None, refused(line)))?;
                 search
-                    .add_patterns_buffer(&text, file, Some(root), parse)
+                    .add_patterns_buffer(&text, place.join(".gitignore"), Some(root), parse)
                     .map_err(|e| e.to_string())?;
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            // As git: a `.gitignore` that is absent, a directory, or below
+            // a file that is not a directory adds nothing.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound
+                        | io::ErrorKind::IsADirectory
+                        | io::ErrorKind::NotADirectory
+                ) => {}
             Err(e) => return Err(failed(&file, None, e)),
         }
     }
@@ -432,12 +974,12 @@ fn ignored(
     // A stopped call stops before the next pattern: one match of a pattern
     // within the caps is the most it waits for (P5-SEC-08).
     let mut prefix = Vec::new();
-    for (n, name) in rel.iter().enumerate() {
+    for (n, name) in composed.iter().enumerate() {
         if n > 0 {
             prefix.push(b'/');
         }
         prefix.extend_from_slice(name);
-        let last = n + 1 == rel.len();
+        let last = n + 1 == composed.len();
         let matched = deciding(
             &search,
             &prefix,
@@ -453,25 +995,39 @@ fn ignored(
     Ok((false, false))
 }
 
-/// Whether the repository's index tracks a file at or under `rel`.
-fn tracked_inside(git_dir: &Path, config: &Config, rel: &[&[u8]]) -> Result<bool, String> {
+/// Whether the repository's index tracks a file at or under `rel`, the
+/// names git compares; and, where it does not as the path lies below a
+/// sparse index's directory entry, how many of `rel`'s components the entry
+/// spans.
+fn tracked_inside(
+    git_dir: &Path,
+    config: &Config,
+    rel: &[Cow<'_, [u8]>],
+) -> Result<(bool, Option<usize>), String> {
     let file = git_dir.join("index");
     if !exists(&file) {
-        return Ok(false);
+        return Ok((false, None));
     }
     // SHA-256 repositories say so in their configuration.
     let hash_len = if config.sha256 { 32 } else { 20 };
     let prefix = rel.join(&b'/');
+    let mut sparse = None;
     let mut inside = |path: &[u8]| {
-        // A sparse index keeps a directory outside the sparse checkout as
-        // one entry, `dir/`: what it holds is tracked.
         let dir = path.strip_suffix(b"/").unwrap_or(path);
-        prefix.is_empty()
+        let hit = prefix.is_empty()
             || dir == prefix.as_slice()
             || path
                 .strip_prefix(prefix.as_slice())
-                .is_some_and(|rest| rest.first() == Some(&b'/'))
-            || (path.ends_with(b"/") && prefix.starts_with(path))
+                .is_some_and(|rest| rest.first() == Some(&b'/'));
+        // A sparse index keeps a directory outside the sparse checkout as
+        // one entry, `dir/`, which lists none of the files it stands for:
+        // git's own answer below it needs the tree the entry names, which
+        // is not read. Nothing below it reads as tracked, and the facts say
+        // why.
+        if !hit && path.ends_with(b"/") && prefix.starts_with(path) {
+            sparse = Some(dir.split(|&b| b == b'/').count());
+        }
+        hit
     };
     // The index at `file`, as far as `inside` reads it.
     let mut read = |file: &Path| {
@@ -487,17 +1043,18 @@ fn tracked_inside(git_dir: &Path, config: &Config, rel: &[&[u8]]) -> Result<bool
             }
         })
     };
-    match read(&file)? {
-        Index::Hit => Ok(true),
-        Index::Miss { shared: None } => Ok(false),
+    let hit = match read(&file)? {
+        Index::Hit => true,
+        Index::Miss { shared: None } => false,
         // A split index keeps most entries in the shared index it names.
         // Its deletions are not applied: a file removed since the split
         // still counts as tracked.
         Index::Miss { shared: Some(name) } => {
             let file = git_dir.join(format!("sharedindex.{name}"));
-            read(&file).map(|index| matches!(index, Index::Hit))
+            matches!(read(&file)?, Index::Hit)
         }
-    }
+    };
+    Ok((hit, sparse.filter(|_| !hit)))
 }
 
 /// What an index file answered.
@@ -1145,6 +1702,775 @@ mod tests {
         assert_eq!(
             config.excludes_file,
             Some(home.join(".config").join("git").join("ignore"))
+        );
+    }
+
+    /// What [`Config::read`] makes of `repo` as the repository's
+    /// configuration, beside the user's `~/.gitconfig` and
+    /// `$XDG_CONFIG_HOME/git/config` where given, in a home of `env`'s.
+    fn config_of(env: &TestEnv, repo: &[u8], home: Option<&[u8]>, xdg: Option<&[u8]>) -> Config {
+        let common = env.tmp_dir().join("config_of");
+        fs::create_dir_all(&common).unwrap();
+        fs::write(common.join("config"), repo).unwrap();
+        let (home_dir, xdg_dir) = (env.home(), env.xdg_config_home());
+        for (file, text) in [
+            (home_dir.join(".gitconfig"), home),
+            (xdg_dir.join("git").join("config"), xdg),
+        ] {
+            match text {
+                Some(text) => {
+                    fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    fs::write(&file, text).unwrap();
+                }
+                None => drop(fs::remove_file(&file)),
+            }
+        }
+        let vars = |name: &str| match name {
+            "HOME" => Some(OsString::from(&home_dir)),
+            "XDG_CONFIG_HOME" => Some(OsString::from(&xdg_dir)),
+            _ => None,
+        };
+        Config::read(&common, &vars)
+    }
+
+    /// `core.ignoreCase` as [`Config::read`] reads it from `text`, the
+    /// repository's configuration.
+    fn ignore_case(env: &TestEnv, text: &str) -> bool {
+        config_of(env, text.as_bytes(), None, None).ignore_case
+    }
+
+    /// `core.excludesFile` as [`Config::read`] reads it from `text`.
+    fn excludes_file(env: &TestEnv, text: &[u8]) -> Option<PathBuf> {
+        config_of(env, text, None, None).excludes_file
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn p5_core_27_git_config_is_read_as_git_reads_it() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let env = TestEnv::new();
+        // Each form below, as git 2.98 reads it (`git check-ignore`).
+        // Sections: `[core]` in any case, a key on the header's line; a
+        // subsection, or its old form, is not `core`.
+        for (text, case) in [
+            ("[Core]\n\tIgnoreCase = true\n", true),
+            ("[CORE]\n\tIGNORECASE = true\n", true),
+            ("[core] ignorecase = true\n", true),
+            ("[core]ignorecase=true\n", true),
+            ("[core \"x\"]\n\tignorecase = true\n", false),
+            ("[core \"x\\\"y\"]\n\tignorecase = true\n", false),
+            ("[core.x]\n\tignorecase = true\n", false),
+            ("[core \"\"]\n\tignorecase = true\n", false),
+            // A key before any section is no key of `core`.
+            ("ignorecase = true\n[core]\n", false),
+            // CRLF line ends, and a byte order mark.
+            ("[core]\r\n\tignorecase = true\r\n", true),
+            ("\u{feff}[core]\n\tignorecase = true\n", true),
+        ] {
+            assert_eq!(ignore_case(&env, text), case, "{text:?}");
+        }
+        // git's booleans: its words in any case, an integer as `strtoimax`
+        // reads it with base 0 and a `k`, `m` or `g` suffix (within an
+        // `int`), the empty value false and a bare key true.
+        for (value, case) in [
+            ("true", true),
+            ("yes", true),
+            ("on", true),
+            ("TRUE", true),
+            ("Yes", true),
+            ("1", true),
+            ("2", true),
+            ("-1", true),
+            ("+1", true),
+            ("0x1", true),
+            ("0X1", true),
+            ("010", true),
+            ("07", true),
+            ("1k", true),
+            ("1K", true),
+            ("1m", true),
+            ("1g", true),
+            ("-2g", true),
+            ("\" 1\"", true),
+            ("false", false),
+            ("no", false),
+            ("off", false),
+            ("OFF", false),
+            ("0", false),
+            ("-0", false),
+            ("0x0", false),
+            ("0k", false),
+            ("", false),
+            // Comments outside quotes end the value; quotes go; a `\` at
+            // a line's end continues it.
+            ("yes # a comment", true),
+            ("yes ; a comment", true),
+            ("yes; a comment", true),
+            ("\"yes\"", true),
+            ("\"tr\"ue", true),
+            ("tr\\\nue", true),
+            ("\ttrue\t", true),
+        ] {
+            let text = format!("[core]\n\tignorecase = {value}\n");
+            assert_eq!(ignore_case(&env, &text), case, "{value:?}");
+        }
+        assert!(ignore_case(&env, "[core]\n\tignorecase\n"), "a bare key");
+        // Within one file the last value wins.
+        assert!(!ignore_case(
+            &env,
+            "[core]\n\tignorecase = true\n[core]\n\tignorecase = no\n"
+        ));
+        // Values: trimmed at both ends, comments outside double quotes cut,
+        // quotes removed with what they hold kept, git's escapes read, a
+        // continued line joined, and bytes kept as bytes.
+        for (text, file) in [
+            (
+                &b"[core]\n\texcludesFile = /a/b ; the shared one\n"[..],
+                &b"/a/b"[..],
+            ),
+            (b"[core]\n\texcludesFile = /a/b# the shared one\n", b"/a/b"),
+            (b"[core]\n\texcludesFile = \"/a;b#c\"\n", b"/a;b#c"),
+            (b"[core]\n\texcludesFile = \"/a\\\"q\\\\b\"\n", b"/a\"q\\b"),
+            (
+                b"[core]\n\texcludesFile = /a\\tb\\nc\\bd\n",
+                b"/a\tb\nc\x08d",
+            ),
+            (b"[core]\n\texcludesFile = /a\\\n/b\n", b"/a/b"),
+            (b"[core]\n\texcludesFile =   /a  b  \n", b"/a  b"),
+            (b"[core]\n\texcludesFile = \" /a \"\n", b" /a "),
+            (b"[core] excludesFile = /a\n", b"/a"),
+            (
+                "[core]\n\texcludesFile = /caf\u{e9}\n".as_bytes(),
+                "/caf\u{e9}".as_bytes(),
+            ),
+        ] {
+            let found = excludes_file(&env, text);
+            assert_eq!(
+                found.as_deref().map(|p| p.as_os_str().as_bytes()),
+                Some(file),
+                "{:?}",
+                String::from_utf8_lossy(text)
+            );
+        }
+        // `~/` is the home; a relative path is kept for the working tree's
+        // top, which `facts` joins.
+        let home = env.home();
+        assert_eq!(
+            excludes_file(&env, b"[core]\n\texcludesFile = ~/ignores # mine\n"),
+            Some(home.join("ignores"))
+        );
+        assert_eq!(
+            excludes_file(&env, b"[core]\n\texcludesFile = rel/ignore\n"),
+            Some(PathBuf::from("rel/ignore"))
+        );
+        // Across files: the repository's, then `~/.gitconfig`, then the
+        // XDG file, the first of them holding the key winning, as in git,
+        // which reads them the other way round and keeps the last.
+        let both = |repo: &str, home: &str, xdg: &str| {
+            config_of(
+                &env,
+                repo.as_bytes(),
+                Some(home.as_bytes()),
+                Some(xdg.as_bytes()),
+            )
+        };
+        let t = "[core]\n\tignorecase = true\n";
+        let f = "[core]\n\tignorecase = false\n";
+        assert!(both(t, f, f).ignore_case);
+        assert!(!both(f, t, t).ignore_case);
+        assert!(both("", t, f).ignore_case);
+        assert!(!both("", f, t).ignore_case);
+        assert!(both("", "", t).ignore_case);
+        // The object format, from the repository's configuration alone.
+        for (text, sha256) in [
+            ("[extensions]\n\tobjectformat = sha256\n", true),
+            ("[extensions]\n\tobjectFormat = sha256 # since 2.29\n", true),
+            ("[Extensions]\n\tobjectformat = \"sha256\"\n", true),
+            ("[extensions] objectformat = sha256\n", true),
+            ("[extensions]\n\tobjectformat = sha1\n", false),
+            ("[extensions \"x\"]\n\tobjectformat = sha256\n", false),
+        ] {
+            let config = config_of(&env, text.as_bytes(), None, None);
+            assert_eq!(config.sha256, sha256, "{text:?}");
+        }
+        let users = "[extensions]\n\tobjectformat = sha256\n";
+        assert!(!config_of(&env, b"", Some(users.as_bytes()), None).sha256);
+    }
+
+    /// The facts of `rel` below `repo`, its home `home`.
+    fn facts_of(
+        repo: &Path,
+        rel: impl AsRef<Path>,
+        is_dir: bool,
+        home: &Path,
+    ) -> Result<Option<GitFacts>, String> {
+        let home = home.to_owned();
+        let vars = move |name: &str| (name == "HOME").then(|| OsString::from(&home));
+        facts(&repo.join(rel), is_dir, vars)
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn p5_core_27_a_value_git_refuses_fails_the_lookup() {
+        let env = TestEnv::new();
+        let home = env.home();
+        let gitconfig = home.join(".gitconfig");
+        // Each a value `git check-ignore` refuses (git 2.98 exits 128), the
+        // key the failure names, and where the value is: the repository's
+        // configuration, or the user's beside a good one in the
+        // repository's, which git refuses all the same.
+        let cases: [(&str, &str, &str, bool); 11] = [
+            (
+                "maybe",
+                "[core]\n\tignorecase = maybe\n",
+                "core.ignoreCase",
+                false,
+            ),
+            (
+                "08",
+                "[core]\n\tignorecase = 08\n",
+                "core.ignoreCase",
+                false,
+            ),
+            (
+                "past an int",
+                "[core]\n\tignorecase = 2g\n",
+                "core.ignoreCase",
+                false,
+            ),
+            (
+                "junk",
+                "[core]\n\tignorecase = 1x\n",
+                "core.ignoreCase",
+                false,
+            ),
+            (
+                "maybe, then true",
+                "[core]\n\tignorecase = maybe\n\tignorecase = true\n",
+                "core.ignoreCase",
+                false,
+            ),
+            (
+                "bare",
+                "[core]\n\texcludesFile\n",
+                "core.excludesFile",
+                false,
+            ),
+            (
+                "precompose",
+                "[core]\n\tprecomposeUnicode = maybe\n",
+                "core.precomposeUnicode",
+                false,
+            ),
+            (
+                "object format",
+                "[extensions]\n\tobjectFormat = SHA256\n",
+                "extensions.objectFormat",
+                false,
+            ),
+            (
+                "bare object format",
+                "[extensions]\n\tobjectFormat\n",
+                "extensions.objectFormat",
+                false,
+            ),
+            (
+                "the user's",
+                "[core]\n\tignorecase = maybe\n",
+                "core.ignoreCase",
+                true,
+            ),
+            (
+                "the user's bare",
+                "[core]\n\texcludesFile\n",
+                "core.excludesFile",
+                true,
+            ),
+        ];
+        for (name, text, key, users) in cases {
+            let repo = repo(&env, &name.replace([' ', ',', '\''], "_"));
+            let (file, repos) = if users {
+                (
+                    gitconfig.clone(),
+                    "[core]\n\tignorecase = true\n\texcludesFile = /x\n",
+                )
+            } else {
+                (repo.join(".git").join("config"), text)
+            };
+            fs::write(repo.join(".git").join("config"), repos).unwrap();
+            if users {
+                fs::write(&gitconfig, text).unwrap();
+            }
+            let error = facts_of(&repo, "f", false, &home).unwrap_err();
+            let _ = fs::remove_file(&gitconfig);
+            let why = error.strip_prefix(&format!("{}: ", file.display()));
+            assert!(why.is_some_and(|why| why.contains(key)), "{name}: {error}");
+            // The value is never named.
+            for value in ["maybe", "08", "2g", "1x", "SHA256"] {
+                assert!(
+                    why.is_some_and(|why| !why.contains(value)),
+                    "{name}: {error}"
+                );
+            }
+        }
+        // A file git cannot read as configuration fails the lookup too, by
+        // its line.
+        for (name, text, line) in [
+            (
+                "bare key, then a comment",
+                "[core]\n\tignorecase # yes\n",
+                2,
+            ),
+            (
+                "unclosed section",
+                "[core]\n[core\n\tignorecase = true\n",
+                2,
+            ),
+            ("space before the name", "[ core ]\n", 1),
+            ("a key from a digit", "[core]\n\n\t1gnorecase = true\n", 3),
+            ("unknown escape", "[core]\n\texcludesFile = /a\\q\n", 2),
+            ("unclosed quote", "[core]\n\texcludesFile = \"/a\n", 2),
+            ("empty section", "[]\n", 1),
+            ("a NUL", "[core]\n\tbare = false\n\0", 3),
+        ] {
+            let repo = repo(&env, &name.replace([' ', ','], "_"));
+            fs::write(repo.join(".git").join("config"), text).unwrap();
+            let error = facts_of(&repo, "f", false, &home).unwrap_err();
+            let config = repo.join(".git").join("config");
+            assert!(
+                error.starts_with(&format!("{}: ", config.display()))
+                    && error.contains(&format!("line {line} ")),
+                "{name}: {error}"
+            );
+        }
+        // What git does not read is not refused: another key, a subsection,
+        // and the object format in the user's configuration.
+        let repo = repo(&env, "unread");
+        fs::write(
+            repo.join(".git").join("config"),
+            "[core]\n\tfilemode = maybe\n[core \"x\"]\n\tignorecase = maybe\n",
+        )
+        .unwrap();
+        fs::write(&gitconfig, "[extensions]\n\tobjectformat = md5\n").unwrap();
+        let found = facts_of(&repo, "f", false, &home);
+        let _ = fs::remove_file(&gitconfig);
+        assert!(found.unwrap().is_some());
+    }
+
+    #[test]
+    fn p5_core_27_a_relative_excludes_file_is_read_from_the_working_tree() {
+        // git reads a relative `core.excludesFile` from the top of the
+        // working tree, wherever it runs; this test runs elsewhere.
+        let env = TestEnv::new();
+        let repo = repo(&env, "relative");
+        fs::create_dir_all(repo.join("sub")).unwrap();
+        fs::write(repo.join("sub").join("g"), b"g").unwrap();
+        fs::write(repo.join("rel-ignore"), "f\ng\n").unwrap();
+        fs::write(
+            repo.join(".git").join("config"),
+            "[core]\n\texcludesFile = rel-ignore ; at the top\n",
+        )
+        .unwrap();
+        assert_ne!(std::env::current_dir().unwrap(), repo);
+        let home = env.home();
+        assert!(facts_of(&repo, "f", false, &home).unwrap().unwrap().ignored);
+        assert!(
+            facts_of(&repo, "sub/g", false, &home)
+                .unwrap()
+                .unwrap()
+                .ignored
+        );
+    }
+
+    /// An index of version 2 listing `paths`, as bytes, then `extensions`
+    /// and a checksum of zeros.
+    fn index_of(paths: &[&[u8]], extensions: &[u8]) -> Vec<u8> {
+        let mut bytes = header(2, paths.len());
+        for path in paths {
+            let start = bytes.len();
+            let flags = u16::try_from(path.len().min(0xfff)).unwrap();
+            bytes.extend(fixed(20, flags));
+            bytes.extend(*path);
+            let len = bytes.len() - start;
+            bytes.resize(start + ((len + 8) & !7), 0);
+        }
+        bytes.extend(extensions);
+        bytes.extend([0u8; 20]);
+        bytes
+    }
+
+    #[test]
+    fn p5_core_27_names_match_as_git_precomposes_them() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        // git on macOS keeps names composed in the index, as its own
+        // `core.precomposeUnicode` composes what it reads from the disk
+        // (iconv's UTF-8-MAC); the disk may hold them decomposed.
+        let env = TestEnv::new();
+        let home = env.home();
+        let repo = repo(&env, "composed");
+        let entries: [&[u8]; 6] = [
+            "caf\u{e9}.txt".as_bytes(),
+            "dir\u{e9}/a.txt".as_bytes(),
+            // A singleton stays as it is: full NFC would make it U+00C5.
+            "\u{212b}.txt".as_bytes(),
+            "\u{d55c}.txt".as_bytes(),
+            // Composites later than Unicode 3.2 stay decomposed in git.
+            "\u{1b05}\u{1b35}.txt".as_bytes(),
+            // Not UTF-8: bytes.
+            b"\xffe\xcc\x81.bin",
+        ];
+        fs::write(repo.join(".git").join("index"), index_of(&entries, &[])).unwrap();
+        fs::write(repo.join(".gitignore"), "ign\u{e9}.log\n").unwrap();
+        // A nested ignore file, under a directory whose name is decomposed
+        // on the disk: its patterns are relative to the composed name.
+        let dir = repo.join("dire\u{301}");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".gitignore"), "x.log\n").unwrap();
+        let facts = |rel: &[u8], is_dir: bool| {
+            facts_of(&repo, OsStr::from_bytes(rel), is_dir, &home)
+                .unwrap()
+                .unwrap()
+        };
+        let config = repo.join(".git").join("config");
+        fs::write(&config, "[core]\n\tprecomposeUnicode = true\n").unwrap();
+        for (rel, is_dir) in [
+            ("cafe\u{301}.txt", false),
+            ("caf\u{e9}.txt", false),
+            ("dire\u{301}", true),
+            ("dire\u{301}/a.txt", false),
+            ("\u{212b}.txt", false),
+            ("\u{1112}\u{1161}\u{11ab}.txt", false),
+            ("\u{1b05}\u{1b35}.txt", false),
+        ] {
+            assert!(facts(rel.as_bytes(), is_dir).tracked_inside, "{rel:?}");
+        }
+        assert!(facts(b"\xffe\xcc\x81.bin", false).tracked_inside);
+        assert!(!facts("\u{c5}.txt".as_bytes(), false).tracked_inside);
+        assert!(facts("igne\u{301}.log".as_bytes(), false).ignored);
+        assert!(facts("dire\u{301}/x.log".as_bytes(), false).ignored);
+        // Where the key is unset or false, bytes are compared, as git does.
+        for text in ["", "[core]\n\tprecomposeUnicode = false\n"] {
+            fs::write(&config, text).unwrap();
+            assert!(!facts("cafe\u{301}.txt".as_bytes(), false).tracked_inside);
+            assert!(!facts("dire\u{301}".as_bytes(), true).tracked_inside);
+            assert!(!facts("igne\u{301}.log".as_bytes(), false).ignored);
+            assert!(facts("dire\u{301}/x.log".as_bytes(), false).ignored);
+            assert!(facts("caf\u{e9}.txt".as_bytes(), false).tracked_inside);
+        }
+    }
+
+    #[test]
+    fn p5_core_27_below_a_sparse_entry_nothing_reads_tracked() {
+        // A cone-mode sparse index of git's: `b/` is one entry, standing for
+        // the files git checked out of `b` before, none of which it lists.
+        let env = TestEnv::new();
+        let home = env.home();
+        let repo = repo(&env, "sparse");
+        let sdir = b"sdir\0\0\0\0";
+        let index = index_of(&[b"a/one.txt", b"b/"], sdir);
+        fs::write(repo.join(".git").join("index"), index).unwrap();
+        let tracked = |rel: &str, is_dir: bool| {
+            facts_of(&repo, rel, is_dir, &home)
+                .unwrap()
+                .unwrap()
+                .tracked_inside
+        };
+        // The entry itself and what holds it hold tracked files.
+        assert!(tracked("", true));
+        assert!(tracked("b", true));
+        assert!(tracked("a/one.txt", false));
+        // Below it, nothing reads as tracked: git's own answer would need
+        // the tree the entry names.
+        for (rel, is_dir) in [
+            ("b/two.txt", false),
+            ("b/untracked.txt", false),
+            ("b/new", true),
+            ("b/new/untracked.txt", false),
+        ] {
+            assert!(!tracked(rel, is_dir), "{rel}");
+        }
+        assert!(!tracked("c", true));
+    }
+
+    #[test]
+    fn p5_core_27_a_gitignore_that_is_a_directory_adds_nothing() {
+        // git reads a directory named `.gitignore` as no patterns, and the
+        // other ignore files as ever (`sub/.gitignore:1:f`).
+        let env = TestEnv::new();
+        let home = env.home();
+        let repo = repo(&env, "folder");
+        fs::create_dir_all(repo.join(".gitignore")).unwrap();
+        fs::create_dir_all(repo.join("sub")).unwrap();
+        fs::write(repo.join("sub").join(".gitignore"), "f\n").unwrap();
+        fs::write(repo.join("sub").join("f"), b"f").unwrap();
+        let shell = facts_of(&repo, "sub/f", false, &home).unwrap().unwrap();
+        assert!(shell.ignored);
+        // Through descriptors, as in a tool call, alike.
+        let checked = crate::live::checked(|| facts_of(&repo, "sub/f", false, &home));
+        assert_eq!(checked.unwrap().unwrap(), shell);
+        // The asked directory's own `.gitignore`, a directory, alike.
+        fs::create_dir_all(repo.join("sub").join("deeper").join(".gitignore")).unwrap();
+        assert!(
+            facts_of(&repo, "sub/deeper", true, &home)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn p5_core_27_an_exclude_file_that_is_a_directory_fails_the_lookup() {
+        // git 2.98 and 2.43 exit 128 for each ("cannot use ... as an exclude
+        // file"); a `.gitignore` that is a directory adds nothing (above).
+        let env = TestEnv::new();
+        let home = env.home();
+        let gitconfig = home.join(".gitconfig");
+        let default = home.join(".config").join("git").join("ignore");
+        let why = "it is a directory, which git cannot use as an exclude file";
+        for (name, config, users, dir) in [
+            (
+                "tilde_slash",
+                "",
+                "[core]\n\texcludesFile = ~/xd\n",
+                "home/xd",
+            ),
+            ("tilde", "", "[core]\n\texcludesFile = ~\n", "home"),
+            ("default", "", "", "home/.config/git/ignore"),
+            ("info", "", "", "repo/.git/info/exclude"),
+            ("relative", "[core]\n\texcludesFile = sub\n", "", "repo/sub"),
+        ] {
+            let repo = repo(&env, name);
+            fs::write(repo.join(".git").join("config"), config).unwrap();
+            fs::write(&gitconfig, users).unwrap();
+            let dir = match dir.split_once('/') {
+                Some(("home", rest)) => home.join(rest),
+                Some((_, rest)) => repo.join(rest),
+                None => home.clone(),
+            };
+            fs::create_dir_all(&dir).unwrap();
+            let error = facts_of(&repo, "f", false, &home).unwrap_err();
+            assert_eq!(error, format!("{}: {why}", dir.display()), "{name}");
+            // In a tool call, by its role.
+            let role = if name == "info" {
+                "info/exclude"
+            } else {
+                "the excludes file"
+            };
+            let checked = crate::live::checked(|| facts_of(&repo, "f", false, &home));
+            assert_eq!(checked.unwrap_err(), format!("{role}: {why}"), "{name}");
+            if dir.starts_with(&default) || dir.starts_with(home.join("xd")) {
+                fs::remove_dir(&dir).unwrap();
+            }
+        }
+        // A value git refuses is named first: git refuses it when it reads
+        // the configuration, before it opens the excludes file.
+        let repo = repo(&env, "refused_first");
+        fs::create_dir_all(home.join("xd")).unwrap();
+        fs::write(&gitconfig, "[core]\n\tignorecase = maybe\n").unwrap();
+        fs::write(
+            repo.join(".git").join("config"),
+            "[core]\n\texcludesFile = ~/xd\n",
+        )
+        .unwrap();
+        let error = facts_of(&repo, "f", false, &home).unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "{}: git refuses its core.ignoreCase setting",
+                gitconfig.display()
+            )
+        );
+        let _ = fs::remove_file(&gitconfig);
+    }
+
+    #[test]
+    fn p5_core_27_another_users_home_fails_the_lookup() {
+        // git reads `~name` from that user's home, and exits 128 for a user
+        // that does not exist ("failed to expand user dir"), even where a
+        // later file names another excludes file; explain looks up no user.
+        let env = TestEnv::new();
+        let home = env.home();
+        let gitconfig = home.join(".gitconfig");
+        let why = "core.excludesFile names another user's home (~name), \
+                   which explain does not look up";
+        for (name, users, repos) in [
+            ("unknown", "~duscope-no-such-user-27/x", ""),
+            ("unknown_alone", "~duscope-no-such-user-27", ""),
+            ("root", "~root/x", ""),
+            ("overridden", "~duscope-no-such-user-27/x", "/x"),
+        ] {
+            let repo = repo(&env, name);
+            fs::write(&gitconfig, format!("[core]\n\texcludesFile = {users}\n")).unwrap();
+            let repos = if repos.is_empty() {
+                String::new()
+            } else {
+                format!("[core]\n\texcludesFile = {repos}\n")
+            };
+            fs::write(repo.join(".git").join("config"), repos).unwrap();
+            let error = facts_of(&repo, "f", false, &home).unwrap_err();
+            assert_eq!(error, format!("{}: {why}", gitconfig.display()), "{name}");
+        }
+        let _ = fs::remove_file(&gitconfig);
+        // `~` and `~/` without a home: git fails to expand them too.
+        let repo = repo(&env, "homeless");
+        let config = repo.join(".git").join("config");
+        for value in ["~", "~/x"] {
+            fs::write(&config, format!("[core]\n\texcludesFile = {value}\n")).unwrap();
+            let error = facts(&repo.join("f"), false, |_| None).unwrap_err();
+            assert_eq!(
+                error,
+                format!(
+                    "{}: git refuses its core.excludesFile setting",
+                    config.display()
+                ),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn p5_core_27_a_line_git_cannot_parse_is_named_before_a_refused_value() {
+        // Which failure git 2.98 and 2.43 name: they parse the user's files
+        // first, then the repository's for its format (an object format
+        // refused or a line not parsed, whichever comes first), and only
+        // then read the values, the user's files first.
+        let env = TestEnv::new();
+        let common = env.tmp_dir().join("config_of").join("config");
+        let gitconfig = env.home().join(".gitconfig");
+        let xdg = env.xdg_config_home().join("git").join("config");
+        let maybe = "[core]\n\tignorecase = maybe\n";
+        let broken = "[core\n";
+        let sha512 = "[extensions]\n\tobjectformat = sha512\n";
+        let line = |n: usize| format!("line {n} is not in git's configuration syntax");
+        let refused = |key: &str| format!("git refuses its {key} setting");
+        // Each the repository's, `~/.gitconfig` and the XDG file, the file
+        // named and why.
+        let cases: [(&str, &str, &str, &str, &Path, String); 13] = [
+            (
+                "a value, then a line, in one file",
+                "",
+                "[core]\n\tignorecase = maybe\n\tbad line here\n",
+                "",
+                &gitconfig,
+                line(3),
+            ),
+            (
+                "the XDG value, ~/.gitconfig's line",
+                "",
+                broken,
+                maybe,
+                &gitconfig,
+                line(1),
+            ),
+            (
+                "the XDG line, ~/.gitconfig's value",
+                "",
+                maybe,
+                broken,
+                &xdg,
+                line(1),
+            ),
+            (
+                "~/.gitconfig's value, the repository's line",
+                "[core]\n\tbare = false\n[core\n",
+                maybe,
+                "",
+                &common,
+                line(3),
+            ),
+            (
+                "~/.gitconfig's line, the repository's value",
+                maybe,
+                broken,
+                "",
+                &gitconfig,
+                line(1),
+            ),
+            (
+                "the XDG line, ~/.gitconfig's other user",
+                "",
+                "[core]\n\texcludesFile = ~nobody-here/x\n",
+                broken,
+                &xdg,
+                line(1),
+            ),
+            ("both lines", broken, broken, "", &gitconfig, line(1)),
+            (
+                "the format, then a line",
+                "[extensions]\n\tobjectformat = sha512\n[core\n",
+                "",
+                "",
+                &common,
+                refused("extensions.objectFormat"),
+            ),
+            (
+                "a line, then the format",
+                "[core\n[extensions]\n\tobjectformat = sha512\n",
+                "",
+                "",
+                &common,
+                line(1),
+            ),
+            (
+                "~/.gitconfig's line, the format",
+                sha512,
+                broken,
+                "",
+                &gitconfig,
+                line(1),
+            ),
+            (
+                "the XDG line, the format",
+                sha512,
+                "",
+                broken,
+                &xdg,
+                line(1),
+            ),
+            (
+                "~/.gitconfig's value, the format",
+                sha512,
+                maybe,
+                "",
+                &common,
+                refused("extensions.objectFormat"),
+            ),
+            (
+                "the XDG value, ~/.gitconfig's value",
+                "",
+                "[core]\n\texcludesFile\n",
+                maybe,
+                &xdg,
+                refused("core.ignoreCase"),
+            ),
+        ];
+        for (name, repo, home, xdg_text, file, why) in cases {
+            let some = |text: &'static str| (!text.is_empty()).then_some(text.as_bytes());
+            let config = config_of(&env, repo.as_bytes(), some(home), some(xdg_text));
+            assert_eq!(
+                config.refused,
+                Some(format!("{}: {why}", file.display())),
+                "{name}"
+            );
+        }
+        // An object format git refuses is refused where a later line names
+        // one it reads, as git stops at the first.
+        let config = config_of(
+            &env,
+            b"[extensions]\n\tobjectformat = sha512\n\tobjectformat = sha1\n",
+            None,
+            None,
+        );
+        assert_eq!(
+            config.refused,
+            Some(format!(
+                "{}: {}",
+                common.display(),
+                refused("extensions.objectFormat")
+            ))
         );
     }
 }
