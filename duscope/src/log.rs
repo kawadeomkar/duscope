@@ -77,26 +77,30 @@ pub struct Filter {
 }
 
 impl Filter {
-    /// Parses `spec`; with no level directive the default is `warn`.
+    /// Parses `spec`; with no level directive the default is `warn`. Of
+    /// two directives for one target, or two levels, the last wins.
     pub fn parse(spec: &str) -> Filter {
         let mut filter = Filter {
             default: LevelFilter::Warn,
             targets: Vec::new(),
         };
         for directive in spec.split(',').map(str::trim).filter(|d| !d.is_empty()) {
-            match directive.split_once('=') {
-                Some((target, level)) => {
-                    if let Ok(level) = level.trim().parse() {
-                        filter.targets.push((target.trim().to_owned(), level));
-                    }
-                }
-                None => match directive.parse() {
-                    Ok(level) => filter.default = level,
-                    Err(_) => filter
-                        .targets
-                        .push((directive.to_owned(), LevelFilter::Trace)),
+            let (target, level) = match directive.split_once('=') {
+                Some((target, level)) => match level.trim().parse() {
+                    Ok(level) => (target.trim(), level),
+                    Err(_) => continue,
                 },
-            }
+                None => match directive.parse() {
+                    Ok(level) => {
+                        filter.default = level;
+                        continue;
+                    }
+                    Err(_) => (directive, LevelFilter::Trace),
+                },
+            };
+            // The last directive for a target wins, as env_logger has it.
+            filter.targets.retain(|(given, _)| given != target);
+            filter.targets.push((target.to_owned(), level));
         }
         // Longest first, so the most specific target matches first.
         filter
@@ -589,5 +593,21 @@ mod tests {
             line(Level::Debug, "duscope::verbs::scan", "/t/a: denied"),
             "duscope: debug: duscope::verbs::scan: /t/a: denied"
         );
+    }
+
+    /// Of two directives for one target the last wins, as `env_logger`,
+    /// whose grammar the filter reads, takes it; the longest target still
+    /// matches first, wherever it stands.
+    #[test]
+    fn p5_cli_12a_of_two_directives_for_one_target_the_last_wins() {
+        let f = Filter::parse("duscope_walk=debug,duscope_walk=error");
+        assert_eq!(f.level("duscope_walk::lib"), LevelFilter::Error);
+        let f = Filter::parse("duscope_walk=error, duscope_walk");
+        assert_eq!(f.level("duscope_walk"), LevelFilter::Trace.min(cap()));
+        let f = Filter::parse("duscope_walk::platform=off,duscope_walk=debug,duscope_walk=info");
+        assert_eq!(f.level("duscope_walk::platform::linux"), LevelFilter::Off);
+        assert_eq!(f.level("duscope_walk"), LevelFilter::Info);
+        // A level alone: the last too.
+        assert_eq!(Filter::parse("debug,error").level("x"), LevelFilter::Error);
     }
 }

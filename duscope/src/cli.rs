@@ -12,12 +12,14 @@
 #![allow(clippy::doc_markdown, clippy::struct_excessive_bools)]
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use clap::builder::TypedValueParser as _;
 use clap::parser::ValueSource;
 use clap::{ArgAction, ArgMatches, Args, Parser, Subcommand, ValueEnum};
 use duscope_core::config::{Config, Setting};
 use duscope_core::query::timegrammar;
+use duscope_treemap::packs::Pack;
 
 use crate::log::Verbosity;
 use crate::out::{FormatArg, OutputArgs};
@@ -75,6 +77,159 @@ impl Cli {
             _ => self.query_args().is_some_and(|q| q.all),
         }
     }
+
+    /// The flags of the scan the verb runs, for a verb that scans.
+    fn walk_args_mut(&mut self) -> Option<&mut WalkArgs> {
+        match &mut self.verb {
+            None => Some(&mut self.scan.walk),
+            Some(
+                Verb::Scan(ScanArgs { walk, .. })
+                | Verb::View(ViewArgs { walk, .. })
+                | Verb::Top(TopArgs { walk, .. })
+                | Verb::Tree(TreeArgs { walk, .. })
+                | Verb::ByType(ByTypeArgs { walk, .. })
+                | Verb::Stale(StaleArgs { walk, .. })
+                | Verb::Caches(CachesArgs { walk, .. })
+                | Verb::Summary(SummaryArgs { walk, .. })
+                | Verb::Query(SqlArgs { walk, .. })
+                | Verb::Export(ExportArgs { walk, .. })
+                | Verb::Render(RenderArgs { walk, .. }),
+            ) => Some(walk),
+            Some(_) => None,
+        }
+    }
+
+    /// `--theme`, for a verb that draws the map.
+    fn theme_mut(&mut self) -> Option<&mut Option<Theme>> {
+        match &mut self.verb {
+            None => Some(&mut self.scan.theme),
+            Some(
+                Verb::Scan(ScanArgs { theme, .. })
+                | Verb::View(ViewArgs { theme, .. })
+                | Verb::Render(RenderArgs { theme, .. }),
+            ) => Some(theme),
+            Some(_) => None,
+        }
+    }
+}
+
+/// The variables that stand in for a flag not given: `DUSCOPE_INDEX_DIR`
+/// for `--index-dir`, `DUSCOPE_THREADS` for `--threads` and `DUSCOPE_THEME`
+/// for `--theme`, each read through `var` (`std::env::var_os` in the
+/// binary) where the verb has the flag. A variable exported but empty is
+/// unset, as every `DUSCOPE_` variable is. clap's own reading of a
+/// variable takes an empty one as a value given, and duscope cannot unset
+/// one before clap reads it (`remove_var` is unsafe), so these are read
+/// here, after clap, and a value refused names the variable, not the flag.
+pub fn apply_environment(
+    cli: &mut Cli,
+    var: impl Fn(&str) -> Option<OsString>,
+) -> Result<(), String> {
+    let set = |name: &str| var(name).filter(|value| !value.is_empty());
+    if cli.global.index_dir.is_none() {
+        cli.global.index_dir = set("DUSCOPE_INDEX_DIR").map(PathBuf::from);
+    }
+    if let Some(walk) = cli.walk_args_mut()
+        && walk.threads.is_none()
+        && let Some(threads) = set("DUSCOPE_THREADS")
+    {
+        let text = threads.to_string_lossy();
+        walk.threads =
+            Some(parse_threads(&text).map_err(|why| format!("DUSCOPE_THREADS={text}: {why}"))?);
+    }
+    if let Some(theme) = cli.theme_mut()
+        && theme.is_none()
+    {
+        *theme = set("DUSCOPE_THEME").map(|name| Theme {
+            name,
+            from: Origin::Variable,
+        });
+    }
+    Ok(())
+}
+
+/// What a configuration error tells people to do: every error the
+/// configuration file is the cause of carries it, and duscope reports an
+/// error that carries it as the flags and the environment ask, never as the
+/// file's own `format` does.
+pub const CONFIG_HINT: &str = "Fix the configuration file, or run duscope with --config none";
+
+/// A value from the configuration file, with where it is (`file:line:
+/// [defaults] key`), for an error about it that a verb raises where it uses
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Configured<T> {
+    /// The value.
+    pub value: T,
+    /// `config.toml:line: [defaults] key`.
+    pub at: String,
+}
+
+impl<T> Configured<T> {
+    /// The value at `line` of `config`'s `[defaults] key`.
+    fn new(config: &Config, key: &str, line: usize, value: T) -> Configured<T> {
+        Configured {
+            value,
+            at: format!("{}: [defaults] {key}", config.at(line)),
+        }
+    }
+
+    /// The usage error of a verb that cannot use the value, `why`: it names
+    /// the file and line, never a flag nobody typed. A tool call's reply
+    /// names the file's role alone.
+    pub fn refused(&self, why: &str) -> Failure {
+        configuration_error(&self.at, why)
+    }
+}
+
+/// A usage error about the configuration file's value at `at`.
+fn configuration_error(at: &str, why: &str) -> Failure {
+    let failure = Failure::new(Exit::Usage, "usage", format!("{at}: {why}")).hint(CONFIG_HINT);
+    crate::verbs::mcp::unquoted(failure, crate::verbs::mcp::CONFIGURATION)
+}
+
+/// A theme as given: a pack's name or a theme file's path, and where it
+/// came from, which an error about it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Theme {
+    /// The pack's name or the file's path.
+    pub name: OsString,
+    /// Where it was given.
+    pub from: Origin,
+}
+
+/// Where a value that a flag also takes was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Origin {
+    /// The flag.
+    Flag,
+    /// The flag's variable (`DUSCOPE_THEME`).
+    Variable,
+    /// The configuration file, at `config.toml:line: [defaults] key`.
+    File(String),
+}
+
+impl Theme {
+    /// Whether it was named with `--theme`.
+    pub fn typed(&self) -> bool {
+        self.from == Origin::Flag
+    }
+
+    /// The usage error of a theme that cannot be used, `why` (which starts
+    /// with the name or the file's path): it names where the theme was
+    /// given, and how to give another.
+    pub fn refused(&self, why: &str) -> Failure {
+        let usage = |message: String| Failure::new(Exit::Usage, "usage", message);
+        match &self.from {
+            Origin::Flag => usage(format!("--theme {why}")).hint(
+                "Run duscope scan --theme with mocha, tokyo-night, dracula, gruvbox, light, terminal-native, no-color or a theme file",
+            ),
+            Origin::Variable => usage(format!("DUSCOPE_THEME={why}")).hint(
+                "Set DUSCOPE_THEME to mocha, tokyo-night, dracula, gruvbox, light, terminal-native, no-color or a theme file, or unset it",
+            ),
+            Origin::File(at) => configuration_error(at, why),
+        }
+    }
 }
 
 /// The flags every verb takes before or after its name, beside the output
@@ -85,7 +240,12 @@ pub struct GlobalArgs {
     /// The configuration file, or none for the built-in defaults
     ///
     /// Default: DUSCOPE_CONFIG, else $XDG_CONFIG_HOME/duscope/config.toml
-    #[arg(long, global = true, value_name = "FILE")]
+    #[arg(
+        long,
+        global = true,
+        value_name = "FILE",
+        value_parser = clap::builder::OsStringValueParser::new().try_map(config_file)
+    )]
     pub config: Option<OsString>,
 
     /// Print phase timings to stderr; -vv adds each volume and the workers
@@ -102,14 +262,9 @@ pub struct GlobalArgs {
 
     /// Where saved scans are kept
     ///
-    /// Default: $XDG_CACHE_HOME/duscope, else in the platform's cache directory
-    #[arg(
-        long,
-        global = true,
-        env = "DUSCOPE_INDEX_DIR",
-        hide_env_values = true,
-        value_name = "DIR"
-    )]
+    /// Default: DUSCOPE_INDEX_DIR, else $XDG_CACHE_HOME/duscope, else in the platform's cache
+    /// directory
+    #[arg(long, global = true, value_name = "DIR")]
     pub index_dir: Option<PathBuf>,
 }
 
@@ -436,8 +591,8 @@ pub struct WalkArgs {
     #[arg(value_name = "PATH")]
     pub path: Option<PathBuf>,
 
-    /// Worker threads (default: the platform's, from its thread sweep)
-    #[arg(long, env = "DUSCOPE_THREADS", value_parser = parse_threads, value_name = "N")]
+    /// Worker threads (default: DUSCOPE_THREADS, else the platform's, from its thread sweep)
+    #[arg(long, value_parser = parse_threads, value_name = "N")]
     pub threads: Option<usize>,
 
     /// Stay on the root's mount
@@ -525,6 +680,13 @@ pub struct QueryArgs {
     /// Rows to show: 25 by default, at most 100 unless -o FILE (--all for every row)
     #[arg(long, value_name = "N")]
     pub limit: Option<usize>,
+
+    /// The configuration file's `limit`, which stands in for the built-in 25
+    /// where no `--limit` was typed. Kept apart from `limit`, which holds
+    /// only what was typed, so that a stream (ndjson) can tell a limit asked
+    /// of it from the file's default for a page.
+    #[arg(skip)]
+    pub configured_limit: Option<Configured<usize>>,
 
     /// How deep to list (alias: --max-depth)
     #[arg(long, visible_alias = "max-depth", value_name = "N")]
@@ -636,16 +798,16 @@ pub struct ScanArgs {
 
     /// The colours: a theme name or the path of a theme file
     ///
-    /// mocha|tokyo-night|dracula|gruvbox|light|terminal-native|no-color
+    /// mocha|tokyo-night|dracula|gruvbox|light|terminal-native|no-color; by default
+    /// DUSCOPE_THEME
     #[arg(
         long,
-        env = "DUSCOPE_THEME",
         value_name = "THEME",
         value_parser = ThemeName,
         hide_possible_values = true,
         help_heading = "Output"
     )]
-    pub theme: Option<OsString>,
+    pub theme: Option<Theme>,
 
     /// Pool files into their directory's tile
     #[arg(long, help_heading = "Output")]
@@ -696,16 +858,15 @@ pub struct ViewArgs {
     /// The colours: a theme name or the path of a theme file
     ///
     /// mocha|tokyo-night|dracula|gruvbox|light|terminal-native|no-color; by
-    /// default the terminal's background picks light or mocha
+    /// default DUSCOPE_THEME, else the terminal's background picks light or mocha
     #[arg(
         long,
-        env = "DUSCOPE_THEME",
         value_name = "THEME",
         value_parser = ThemeName,
         hide_possible_values = true,
         help_heading = "Viewer"
     )]
-    pub theme: Option<OsString>,
+    pub theme: Option<Theme>,
 }
 
 /// `top`'s flags.
@@ -857,6 +1018,11 @@ pub struct DiffArgs {
     #[arg(long, value_name = "N")]
     pub limit: Option<usize>,
 
+    /// The configuration file's `limit`, kept apart from `limit` as the
+    /// list verbs keep it ([`QueryArgs::configured_limit`]).
+    #[arg(skip)]
+    pub configured_limit: Option<Configured<usize>>,
+
     /// Every row, with no --limit: as ndjson, unless --plain or --format
     #[arg(long, conflicts_with = "limit")]
     pub all: bool,
@@ -898,7 +1064,8 @@ pub struct RenderArgs {
     /// The colours: a theme name or the path of a theme file
     ///
     /// mocha|tokyo-night|dracula|gruvbox|light, or a theme file; by default
-    /// DUSCOPE_THEME where it names a pack with colours, else mocha
+    /// the first of DUSCOPE_THEME and the configuration file's theme that has
+    /// colours of its own, else mocha
     #[arg(
         long,
         value_name = "THEME",
@@ -906,7 +1073,7 @@ pub struct RenderArgs {
         hide_possible_values = true,
         help_heading = "Render"
     )]
-    pub theme: Option<OsString>,
+    pub theme: Option<Theme>,
 
     /// How deep the map opens folders (the scan reads the whole tree)
     #[arg(
@@ -931,7 +1098,7 @@ pub struct RenderArgs {
 
     /// The configuration file's `theme`, a default below `DUSCOPE_THEME`.
     #[arg(skip)]
-    pub configured_theme: Option<OsString>,
+    pub configured_theme: Option<Theme>,
 }
 
 /// `--layout`.
@@ -1216,16 +1383,20 @@ pub enum ProviderArg {
 }
 
 /// Fills from the configuration file what no flag and no environment
-/// variable set: flag > environment > file > built-in. clap reads
-/// `DUSCOPE_THREADS` and `DUSCOPE_THEME` into their flags, so a flag still
-/// unset here was given neither way; `matches` (the verb's, or the top
-/// level's without one) tell a defaulted `--attrs` from a given one. The
+/// variable set: flag > environment > file > built-in. [`apply_environment`]
+/// read `DUSCOPE_THREADS` and `DUSCOPE_THEME` into their flags, so a flag
+/// still unset here was given neither way; `matches` (the verb's, or the
+/// top level's without one) tell a defaulted `--attrs` from a given one. The
 /// format goes to [`OutputArgs::configured`], below `DUSCOPE_FORMAT` and the
-/// agent variables. A value the flag would refuse is a usage error naming
-/// the file and line.
+/// agent variables, once every key has passed: an error in the file is
+/// reported as the flags and the environment ask, whichever key it is in. A
+/// value the flag would refuse is a usage error naming the file and line;
+/// the limit and the theme, which a verb can refuse only where it uses them
+/// (`--limit` past 100, a theme file), keep their place in the file for it.
 pub fn apply_config(cli: &mut Cli, matches: &ArgMatches, config: &Config) -> Result<(), Failure> {
     let d = &config.defaults;
     let refused = |key: &str, line: usize, why: &str| refused(config, key, line, why);
+    let mut configured_format = None;
     if let Some(format) = &d.format {
         let configured: FormatArg = choice(config, "format", format)?;
         if let Some(verbs) = configured.verbs() {
@@ -1235,7 +1406,7 @@ pub fn apply_config(cli: &mut Cli, matches: &ArgMatches, config: &Config) -> Res
                 &format!("that format is for {verbs} alone, named with --format"),
             ));
         }
-        cli.output.configured = Some(configured);
+        configured_format = Some(configured);
     }
     cli.output.quiet = cli.global.quiet;
     if cli.global.index_dir.is_none() {
@@ -1277,7 +1448,7 @@ pub fn apply_config(cli: &mut Cli, matches: &ArgMatches, config: &Config) -> Res
     };
     let index_defaults = |index: &mut IndexArgs| max_age_default(&mut index.max_age);
     let query_defaults = |query: &mut QueryArgs, index: &mut IndexArgs| {
-        limit_default(config, &mut query.limit);
+        query.configured_limit = configured_limit(config);
         index_defaults(index);
     };
     let list_defaults = |walk: &mut WalkArgs,
@@ -1290,10 +1461,8 @@ pub fn apply_config(cli: &mut Cli, matches: &ArgMatches, config: &Config) -> Res
     };
     let scan_defaults = |scan: &mut ScanArgs| -> Result<(), Failure> {
         walk_defaults(&mut scan.walk)?;
-        if scan.theme.is_none()
-            && let Some(theme) = &d.theme
-        {
-            scan.theme = Some(OsString::from(&theme.value));
+        if scan.theme.is_none() {
+            scan.theme = configured_theme(config);
         }
         if scan.color_by.is_none()
             && let Some(by) = &d.color_by
@@ -1333,7 +1502,7 @@ pub fn apply_config(cli: &mut Cli, matches: &ArgMatches, config: &Config) -> Res
         Some(Verb::Render(args)) => {
             walk_defaults(&mut args.walk)?;
             index_defaults(&mut args.index);
-            args.configured_theme = d.theme.as_ref().map(|theme| OsString::from(&theme.value));
+            args.configured_theme = configured_theme(config);
             if args.color_by.is_none()
                 && let Some(by) = &d.color_by
             {
@@ -1343,10 +1512,8 @@ pub fn apply_config(cli: &mut Cli, matches: &ArgMatches, config: &Config) -> Res
         Some(Verb::View(args)) => {
             walk_defaults(&mut args.walk)?;
             index_defaults(&mut args.index);
-            if args.theme.is_none()
-                && let Some(theme) = &d.theme
-            {
-                args.theme = Some(OsString::from(&theme.value));
+            if args.theme.is_none() {
+                args.theme = configured_theme(config);
             }
             if args.color_by.is_none()
                 && let Some(by) = &d.color_by
@@ -1356,7 +1523,7 @@ pub fn apply_config(cli: &mut Cli, matches: &ArgMatches, config: &Config) -> Res
         }
         Some(Verb::Diff(args)) => {
             size_default(config, &mut args.size)?;
-            limit_default(config, &mut args.limit);
+            args.configured_limit = configured_limit(config);
         }
         Some(Verb::Explain(args)) => {
             max_age_default(&mut args.max_age);
@@ -1380,7 +1547,36 @@ pub fn apply_config(cli: &mut Cli, matches: &ArgMatches, config: &Config) -> Res
             | Verb::Completions(_),
         ) => {}
     }
+    cli.output.configured = configured_format;
     Ok(())
+}
+
+/// `[defaults] limit`, the default of `--limit` where the built-in 25 is
+/// one: the verb checks it, against the format and `-o`, where it is used.
+fn configured_limit(config: &Config) -> Option<Configured<usize>> {
+    config.defaults.limit.as_ref().map(|set| {
+        let value = usize::try_from(set.value).unwrap_or(usize::MAX);
+        Configured::new(config, "limit", set.line, value)
+    })
+}
+
+/// `[defaults] theme`, which the verb reads where it draws the map. A pack's
+/// name stays a name; any other value is a theme file's path, relative to
+/// the configuration file's directory, so a bare `mine.toml` is the file
+/// beside config.toml, never one in the working directory. (The file's
+/// reader has joined a path with a separator already; one without, it
+/// cannot tell from a pack's name.)
+fn configured_theme(config: &Config) -> Option<Theme> {
+    let set = config.defaults.theme.as_ref()?;
+    let bare = !set.value.contains('/') && Pack::named(&set.value).is_none();
+    let name = match config.file.as_deref().and_then(Path::parent) {
+        Some(dir) if bare => dir.join(&set.value).into_os_string(),
+        _ => OsString::from(&set.value),
+    };
+    Some(Theme {
+        name,
+        from: Origin::File(format!("{}: [defaults] theme", config.at(set.line))),
+    })
 }
 
 /// `[defaults] size` where no flag set `--size`.
@@ -1393,15 +1589,6 @@ fn size_default(config: &Config, size: &mut Option<SizeKind>) -> Result<(), Fail
     Ok(())
 }
 
-/// `[defaults] limit` where no flag set `--limit`.
-fn limit_default(config: &Config, limit: &mut Option<usize>) {
-    if limit.is_none()
-        && let Some(set) = &config.defaults.limit
-    {
-        *limit = Some(usize::try_from(set.value).unwrap_or(usize::MAX));
-    }
-}
-
 /// A `[defaults]` value the flag would refuse: a usage error naming the file
 /// and line.
 fn refused(config: &Config, key: &str, line: usize, why: &str) -> Failure {
@@ -1410,7 +1597,7 @@ fn refused(config: &Config, key: &str, line: usize, why: &str) -> Failure {
         "usage",
         format!("{}: [defaults] {key}: {why}", config.at(line)),
     )
-    .hint("Fix the configuration file, or run duscope with --config none")
+    .hint(CONFIG_HINT)
 }
 
 /// The value of a flag of enumerated values that the `[defaults]` key
@@ -1436,8 +1623,9 @@ fn choice<T: ValueEnum>(
 pub const MAX_THREADS: usize = 1024;
 
 /// A thread count (`--threads`, `DUSCOPE_THREADS`): a whole number up to
-/// [`MAX_THREADS`]. Empty, like 0, leaves the choice to the platform, so an
-/// exported but empty `DUSCOPE_THREADS` is the same as an unset one.
+/// [`MAX_THREADS`]. Blank, like 0, leaves the choice to the platform. (An
+/// exported but empty `DUSCOPE_THREADS` is unset, and the configuration
+/// file's `threads` applies: [`apply_environment`].)
 pub fn parse_threads(text: &str) -> Result<usize, String> {
     let text = text.trim();
     if text.is_empty() {
@@ -1445,12 +1633,20 @@ pub fn parse_threads(text: &str) -> Result<usize, String> {
     }
     match text.parse::<usize>() {
         Ok(n) if n <= MAX_THREADS => Ok(n),
-        Ok(_) => Err(format!(
-            "at most {MAX_THREADS} threads (from --threads or DUSCOPE_THREADS)"
-        )),
-        Err(_) => {
-            Err("not a whole number of threads (from --threads or DUSCOPE_THREADS)".to_owned())
-        }
+        Ok(_) => Err(format!("at most {MAX_THREADS} threads")),
+        Err(_) => Err("not a whole number of threads".to_owned()),
+    }
+}
+
+/// `--config`'s value: a file, or `none`. An empty one names neither, and
+/// is refused rather than read as unset, as an empty `DUSCOPE_CONFIG` is: a
+/// flag typed with nothing after it is a mistake, such as a variable that
+/// was meant to hold a path.
+fn config_file(value: OsString) -> Result<OsString, &'static str> {
+    if value.is_empty() {
+        Err("no file has an empty name: name the file, or none")
+    } else {
+        Ok(value)
     }
 }
 
@@ -1481,7 +1677,10 @@ pub fn parse_size(text: &str) -> Result<u64, String> {
             "{text:?} is not a size: use a number with K, M, G or T (KB, MB, … for powers of 1,000)"
         )
     };
-    if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit() || c == '.') {
+    // A size needs a digit: `.` and `.K` are none.
+    if !number.chars().any(|c| c.is_ascii_digit())
+        || !number.chars().all(|c| c.is_ascii_digit() || c == '.')
+    {
         return Err(bad());
     }
     match number.split_once('.') {
@@ -1519,15 +1718,18 @@ pub fn parse_size(text: &str) -> Result<u64, String> {
 struct ThemeName;
 
 impl clap::builder::TypedValueParser for ThemeName {
-    type Value = OsString;
+    type Value = Theme;
 
     fn parse_ref(
         &self,
         _command: &clap::Command,
         _arg: Option<&clap::Arg>,
         value: &std::ffi::OsStr,
-    ) -> Result<OsString, clap::Error> {
-        Ok(value.to_owned())
+    ) -> Result<Theme, clap::Error> {
+        Ok(Theme {
+            name: value.to_owned(),
+            from: Origin::Flag,
+        })
     }
 
     fn possible_values(

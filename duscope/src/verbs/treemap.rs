@@ -18,7 +18,7 @@ use duscope_treemap::pixels::{self, Pixels};
 
 use super::scan::{self, Scanned};
 use super::{Exit, Failure};
-use crate::cli::{ColorBy as ColorByArg, MinTile, ScanArgs, TreemapWhen};
+use crate::cli::{ColorBy as ColorByArg, MinTile, ScanArgs, Theme, TreemapWhen};
 use crate::out::{Output, stderr_line};
 
 /// The size assumed when stdout is not a terminal (`--treemap always`).
@@ -109,7 +109,7 @@ impl MapEnv {
 /// with neither `--theme` nor `COLORFGBG` the terminal's answer to OSC 11
 /// (`light`) picks the light pack or Mocha.
 pub(super) fn viewer_style(
-    theme_arg: Option<&OsString>,
+    theme_arg: Option<&Theme>,
     color: bool,
     light: Option<bool>,
 ) -> Result<Style, Failure> {
@@ -117,13 +117,13 @@ pub(super) fn viewer_style(
         light,
         ..MapEnv::read(|name| std::env::var_os(name))
     };
-    decide(theme_arg, color, &env)
+    styled(theme_arg, color, &env)
 }
 
 /// Whether the viewer's colours wait on the terminal's background: no
 /// `--theme` (nor `DUSCOPE_THEME`, nor the configuration's), colour on, and
 /// no `COLORFGBG`.
-pub(super) fn asks_background(theme_arg: Option<&OsString>, color: bool) -> bool {
+pub(super) fn asks_background(theme_arg: Option<&Theme>, color: bool) -> bool {
     theme_arg.is_none() && color && std::env::var_os("COLORFGBG").is_none()
 }
 
@@ -199,7 +199,18 @@ pub fn style(args: &ScanArgs, output: &Output) -> Result<Style, Failure> {
     let env = MapEnv::read(|name| std::env::var_os(name));
     Ok(Style {
         pixels,
-        ..decide(args.theme.as_ref(), output.color, &env)?
+        ..styled(args.theme.as_ref(), output.color, &env)?
+    })
+}
+
+/// The style for the theme as given (by `--theme`, `DUSCOPE_THEME` or the
+/// configuration file): one that cannot be read is refused, named as it
+/// was given.
+fn styled(given: Option<&Theme>, color: bool, env: &MapEnv) -> Result<Style, Failure> {
+    decide(given.map(|theme| &theme.name), color, env).map_err(|why| match given {
+        Some(theme) => theme.refused(&why),
+        // Without a theme there is nothing to read, and nothing to refuse.
+        None => Failure::new(Exit::Usage, "usage", why),
     })
 }
 
@@ -259,8 +270,10 @@ fn colourless(pack: &Pack) -> bool {
 /// The style from `--theme`, whether what people read is coloured, and
 /// the environment: the theme is read (and a bad one refused) even when
 /// colour is off, which draws with `no-color`; the colour depth follows
-/// the pack and `COLORTERM`, the glyphs the locale.
-fn decide(theme_arg: Option<&OsString>, color: bool, env: &MapEnv) -> Result<Style, Failure> {
+/// the pack and `COLORTERM`, the glyphs the locale. What is wrong with the
+/// theme is the error, for the caller, which knows where it was given, to
+/// say.
+fn decide(theme_arg: Option<&OsString>, color: bool, env: &MapEnv) -> Result<Style, String> {
     let themed = theme(theme_arg, env)?;
     let pack = if color { themed } else { named("no-color") };
     let depth = if pack.shades {
@@ -286,26 +299,27 @@ fn decide(theme_arg: Option<&OsString>, color: bool, env: &MapEnv) -> Result<Sty
 }
 
 /// The colours of a picture (`render`): the pack `--theme` names; else the
-/// first of `DUSCOPE_THEME`'s and the configuration file's (`configured`)
-/// that names one with colours, or Mocha, a picture having no terminal
-/// behind it to suit; and `LS_COLORS`, for `--color-by lscolors`. A pack
-/// `--theme` names without colours of its own (`terminal-native`,
-/// `no-color`) is refused.
+/// first of `DUSCOPE_THEME`'s (`theme_arg`, not typed) and the
+/// configuration file's (`configured`) that names one with colours, or
+/// Mocha, a picture having no terminal behind it to suit; and `LS_COLORS`,
+/// for `--color-by lscolors`. A theme that is neither a pack nor a theme
+/// file is refused wherever it was given, as `scan` refuses it; a pack
+/// without colours of its own (`terminal-native`, `no-color`), set for the
+/// terminal, is passed over, and refused only where `--theme` names it.
 pub(super) fn picture(
-    theme_arg: Option<&OsString>,
-    configured: Option<&OsString>,
+    theme_arg: Option<&Theme>,
+    configured: Option<&Theme>,
 ) -> Result<(Pack, LsColors), Failure> {
     let env = MapEnv::read(|name| std::env::var_os(name));
-    let pack = match theme_arg {
-        Some(_) => theme(theme_arg, &env)?,
-        None => std::env::var_os("DUSCOPE_THEME")
-            .filter(|v| !v.is_empty())
-            .into_iter()
-            .chain(configured.cloned())
-            .filter_map(|name| theme(Some(&name), &env).ok())
-            .find(|pack| !colourless(pack))
-            .unwrap_or_else(|| named("mocha")),
-    };
+    let mut pack = None;
+    for given in theme_arg.into_iter().chain(configured) {
+        let read = theme(Some(&given.name), &env).map_err(|why| given.refused(&why))?;
+        if given.typed() || !colourless(&read) {
+            pack = Some(read);
+            break;
+        }
+    }
+    let pack = pack.unwrap_or_else(|| named("mocha"));
     if colourless(&pack) {
         return Err(Failure::new(
             Exit::Usage,
@@ -516,8 +530,11 @@ pub(super) fn legend(
 }
 
 /// The pack `--theme` names, or the theme file it names; without one, the
-/// light pack on a light terminal (`COLORFGBG`) and Mocha otherwise.
-fn theme(arg: Option<&OsString>, env: &MapEnv) -> Result<Pack, Failure> {
+/// light pack on a light terminal (`COLORFGBG`) and Mocha otherwise. The
+/// error says what is wrong with the theme, starting with its name; the
+/// caller says where it was given (`--theme`, `DUSCOPE_THEME` or the
+/// configuration file), so that each is refused alike.
+fn theme(arg: Option<&OsString>, env: &MapEnv) -> Result<Pack, String> {
     let Some(arg) = arg else {
         return Ok(named(if env.light_background() {
             "light"
@@ -529,17 +546,9 @@ fn theme(arg: Option<&OsString>, env: &MapEnv) -> Result<Pack, Failure> {
     if let Some(pack) = Pack::named(&text) {
         return Ok(pack);
     }
-    let usage = |message: String| {
-        Failure::new(Exit::Usage, "usage", message).hint(
-            "Run duscope scan --theme with mocha, tokyo-night, dracula, gruvbox, light, terminal-native, no-color or a theme file",
-        )
-    };
-    let contents = std::fs::read_to_string(arg).map_err(|e| {
-        usage(format!(
-            "--theme {text}: not a theme name, and the file cannot be read: {e}"
-        ))
-    })?;
-    Pack::from_toml(&contents, &text).map_err(|e| usage(format!("--theme {e}")))
+    let contents = std::fs::read_to_string(arg)
+        .map_err(|e| format!("{text}: not a theme name, and the file cannot be read: {e}"))?;
+    Pack::from_toml(&contents, &text).map_err(|e| e.to_string())
 }
 
 fn named(name: &str) -> Pack {

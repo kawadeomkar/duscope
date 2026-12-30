@@ -981,22 +981,32 @@ fn prepare(
     })
 }
 
-/// The rows a list returns: `--limit`, 25 by default, at most 100 unless
-/// `-o FILE` takes them; every row under `--all` or `--format ndjson`. A
-/// `--limit` above 100 is otherwise a usage error, raised before the scan.
+/// The rows a list returns: `--limit`, else the configuration file's
+/// `limit`, else 25, at most 100 unless `-o FILE` takes them; every row
+/// under `--all` or `--format ndjson`, which has no default limit for the
+/// file's to stand in for. A limit above 100 is otherwise a usage error,
+/// raised before the scan, that names the flag or the file's line.
 fn limit(args: Option<&QueryArgs>, output: &Output) -> Result<Option<usize>, Failure> {
     if output.format == Format::Ndjson || args.is_some_and(|a| a.all) {
         return Ok(None);
     }
-    match args.and_then(|a| a.limit) {
+    let too_many = |asked: usize| asked > MAX_LIMIT && output.file.is_none();
+    let more = |asked: usize| format!("{asked} is more than the {MAX_LIMIT} rows a list returns");
+    match (
+        args.and_then(|a| a.limit),
+        args.and_then(|a| a.configured_limit.as_ref()),
+    ) {
         // A file takes any number of rows.
-        Some(asked) if asked > MAX_LIMIT && output.file.is_none() => Err(Failure::new(
+        (Some(asked), _) if too_many(asked) => Err(Failure::new(
             Exit::Usage,
             "usage",
-            format!("--limit {asked} is more than the {MAX_LIMIT} rows a list returns"),
+            format!("--limit {}", more(asked)),
         )
         .hint("Rerun duscope with --format ndjson or --all to stream every row, or -o FILE")),
-        asked => Ok(Some(asked.unwrap_or(DEFAULT_LIMIT))),
+        (Some(asked), _) => Ok(Some(asked)),
+        (None, Some(set)) if too_many(set.value) => Err(set.refused(&more(set.value))),
+        (None, Some(set)) => Ok(Some(set.value)),
+        (None, None) => Ok(Some(DEFAULT_LIMIT)),
     }
 }
 

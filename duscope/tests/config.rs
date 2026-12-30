@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Output, Stdio};
 
 use duscope_testkit::{TestEnv, golden};
 
@@ -408,4 +408,424 @@ fn p2_core_02_excludes_and_extra_tables_apply_to_every_scan() {
         .find(|row| row["class"] == "media")
         .unwrap_or_else(|| panic!("no media row: {by_type}"));
     assert_eq!(media["file_count"], 1);
+}
+
+/// The theme file `docs/rules.md` gives, with its base colour `base` and,
+/// where `hidden`, its seventh cycle colour the accent the viewer's cursor
+/// is drawn in, which P5-MAP-01 refuses.
+fn theme_file(base: &str, hidden: bool) -> String {
+    let doc = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/rules.md")).unwrap();
+    let from = doc.find("```toml theme\n").unwrap() + "```toml theme\n".len();
+    let to = from + doc[from..].find("```").unwrap();
+    let theme = doc[from..to].replace("base = \"#1e1e2e\"", &format!("base = \"{base}\""));
+    if hidden {
+        theme.replacen("\"#f38ba8\", \"#eba0ac\"", "\"#f9e2af\", \"#eba0ac\"", 1)
+    } else {
+        theme
+    }
+}
+
+/// The error envelope of a command that failed with a usage error.
+fn usage_error(out: &Output) -> serde_json::Value {
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(out));
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!("{e}: {}", String::from_utf8_lossy(&out.stdout));
+    });
+    assert_eq!(envelope["error"]["code"], "usage");
+    envelope["error"].clone()
+}
+
+/// A usage error on stderr alone, as people are told it: stdout stays
+/// empty.
+fn told(out: &Output) -> String {
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(out));
+    assert!(
+        out.stdout.is_empty(),
+        "stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    stderr(out)
+}
+
+/// The hint of every error the configuration file is the cause of.
+const FIX_THE_FILE: &str = "Fix the configuration file, or run duscope with --config none";
+
+#[test]
+fn p5_cli_12a_an_exported_but_empty_variable_is_unset() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    let root = root.to_str().unwrap();
+    // DUSCOPE_INDEX_DIR: every verb runs, and saves where no variable
+    // names a directory.
+    let empty: &[(&str, &str)] = &[("DUSCOPE_INDEX_DIR", "")];
+    let top = json(&run(&env, &["top", root, "--json"], empty));
+    let id = top["scan"]["id"].as_str().unwrap();
+    let saved = env.xdg_cache_home().join("duscope/scans");
+    assert!(saved.join(format!("{id}.db")).is_file(), "{top}");
+    // The hints name the scan as a command without --index-dir reads it.
+    let hints: Vec<&str> = top["next"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|hint| hint.as_str())
+        .collect();
+    assert!(
+        hints.iter().any(|hint| hint.contains("--scan ")),
+        "{hints:?}"
+    );
+    assert!(
+        hints.iter().all(|hint| !hint.contains("--index-dir")),
+        "{hints:?}"
+    );
+    for args in [
+        &["scans", "--json"][..],
+        &["scan", root, "--json"],
+        &["schema", "--envelope", "top"],
+        &["man"],
+        &["completions", "zsh"],
+        &["agent"],
+    ] {
+        let out = run(&env, args, empty);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", stderr(&out));
+    }
+    // The MCP server starts, and ends with its input.
+    let out = env
+        .cmd()
+        .args(["mcp", "--roots", root])
+        .env("DUSCOPE_INDEX_DIR", "")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    // The file's index_dir comes next.
+    config(&env, "[defaults]\nindex_dir = \"indexes\"\n");
+    let top = json(&run(&env, &["top", root, "--json"], empty));
+    let id = top["scan"]["id"].as_str().unwrap();
+    let configured = env.xdg_config_home().join("duscope/indexes/scans");
+    assert!(configured.join(format!("{id}.db")).is_file(), "{top}");
+    // DUSCOPE_THREADS: the file's threads.
+    config(&env, "[defaults]\nthreads = 3\n");
+    let top = json(&run(
+        &env,
+        &["top", root, "--json", "--no-save"],
+        &[("DUSCOPE_THREADS", "")],
+    ));
+    assert_eq!(top["scan"]["thread_count"], 3);
+    // DUSCOPE_THEME: the file's theme draws scan's map.
+    let theme = env.xdg_config_home().join("duscope/mine.toml");
+    fs::write(&theme, theme_file("#010203", false)).unwrap();
+    config(
+        &env,
+        &format!("[defaults]\ntheme = \"{}\"\n", theme.display()),
+    );
+    let map = ["scan", root, "--treemap", "always", "--color", "always"];
+    let truecolor = [("COLORTERM", "truecolor")];
+    let unset = run(&env, &map, &truecolor);
+    assert_eq!(unset.status.code(), Some(0), "{}", stderr(&unset));
+    let base = "2;1;2;3m";
+    let drawn = String::from_utf8_lossy(&unset.stdout).into_owned();
+    assert!(drawn.contains(base), "the file's theme: {drawn}");
+    let out = run(&env, &map, &[truecolor[0], ("DUSCOPE_THEME", "")]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(String::from_utf8_lossy(&out.stdout).contains(base));
+    // A set one beats the file's: Gruvbox's base, not the file's.
+    let out = run(&env, &map, &[truecolor[0], ("DUSCOPE_THEME", "gruvbox")]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let drawn = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(drawn.contains("2;40;40;40m"), "Gruvbox's base: {drawn}");
+    assert!(!drawn.contains(base), "not the file's theme: {drawn}");
+}
+
+#[test]
+fn p5_cli_12a_a_configuration_error_answers_as_the_flags_and_environment_ask() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    let root = root.to_str().unwrap();
+    // A bad key after the format: off a terminal, no flag and no variable
+    // ask for JSON, so the error is a line on stderr.
+    let path = config(&env, "[defaults]\nformat = \"json\"\nthreads = 5000\n");
+    let threads = format!("{}:3: [defaults] threads: at most 1024", path.display());
+    let err = told(&run(&env, &["top", root], &[]));
+    assert!(err.contains(&threads), "{err}");
+    assert!(err.contains(FIX_THE_FILE), "{err}");
+    // As --json or DUSCOPE_FORMAT asks: the envelope.
+    for (args, vars) in [
+        (&["top", root, "--json"][..], &[][..]),
+        (&["top", root], &[("DUSCOPE_FORMAT", "json")]),
+    ] {
+        let error = usage_error(&run(&env, args, vars));
+        assert_eq!(error["message"], threads.as_str(), "{args:?} {vars:?}");
+    }
+    // A value refused where it is used is the file's error too.
+    let path = config(&env, "[defaults]\nformat = \"json\"\nlimit = 500\n");
+    let err = told(&run(&env, &["top", root], &[]));
+    let limit = format!(
+        "{}:3: [defaults] limit: 500 is more than the 100 rows a list returns",
+        path.display()
+    );
+    assert!(err.contains(&limit), "{err}");
+    let error = usage_error(&run(&env, &["top", root, "--json"], &[]));
+    assert_eq!(error["message"], limit.as_str());
+    // A failure that is not the file's takes the file's format.
+    config(&env, "[defaults]\nformat = \"json\"\n");
+    let missing = env.work_dir().join("missing");
+    let out = run(&env, &["top", missing.to_str().unwrap()], &[]);
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(envelope["error"]["code"], "scan_not_found");
+}
+
+#[test]
+fn p5_cli_12a_a_configured_value_refused_at_use_names_its_line() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    let root = root.to_str().unwrap();
+    let path = config(&env, "[defaults]\nlimit = 500\n");
+    let error = usage_error(&run(&env, &["top", root, "--json"], &[]));
+    assert_eq!(
+        error["message"],
+        format!(
+            "{}:2: [defaults] limit: 500 is more than the 100 rows a list returns",
+            path.display()
+        )
+    );
+    assert_eq!(error["hint"], FIX_THE_FILE);
+    // A verb that takes no --limit runs; a file takes any number of rows.
+    json(&run(&env, &["scan", root, "--json"], &[]));
+    let file = env.work_dir().join("rows.json");
+    let out = run(
+        &env,
+        &["top", root, "--json", "-o", file.to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    // A --limit typed is the flag's.
+    let error = usage_error(&run(&env, &["top", root, "--json", "--limit", "500"], &[]));
+    let message = error["message"].as_str().unwrap();
+    assert!(message.starts_with("--limit 500 "), "{message}");
+    // A theme: checked only where the map is drawn.
+    let path = config(&env, "[defaults]\ntheme = \"nosuch\"\n");
+    let err = told(&run(&env, &["scan", root, "--treemap", "always"], &[]));
+    assert!(
+        err.contains(&format!("{}:2: [defaults] theme: ", path.display())),
+        "{err}"
+    );
+    assert!(!err.contains("--theme"), "{err}");
+    assert!(err.contains(FIX_THE_FILE), "{err}");
+    json(&run(&env, &["scan", root, "--json"], &[]));
+}
+
+#[test]
+fn p5_cli_12a_a_misspelt_theme_fails_alike_in_scan_and_render() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    let root = root.to_str().unwrap();
+    let path = config(&env, "");
+    let dir = path.parent().unwrap();
+    let scan = ["scan", root, "--treemap", "always"];
+    let render = ["render", root, "--format", "svg"];
+    let line = format!("{}:2: [defaults] theme: ", path.display());
+    let variable: &[(&str, &str)] = &[("DUSCOPE_THEME", "draculla")];
+    for (vars, text, named) in [
+        (variable, "", "DUSCOPE_THEME=draculla: "),
+        (&[][..], "[defaults]\ntheme = \"draculla\"\n", line.as_str()),
+    ] {
+        config(&env, text);
+        for args in [&scan[..], &render[..]] {
+            let err = told(&run(&env, args, vars));
+            assert!(err.contains(named), "{args:?} {vars:?}: {err}");
+            assert!(err.contains("not a theme name"), "{err}");
+        }
+    }
+    // render passes over a pack without colours, from the file or the
+    // variable, and draws Mocha.
+    config(&env, "[defaults]\ntheme = \"terminal-native\"\n");
+    for vars in [&[][..], &[("DUSCOPE_THEME", "no-color")]] {
+        let out = run(&env, &render, vars);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("fill=\"#1e1e2e\""));
+    }
+    // A bare file name is the file beside config.toml, wherever duscope
+    // runs; one in the working directory alone is not read.
+    fs::write(dir.join("mine.toml"), theme_file("#010203", false)).unwrap();
+    config(&env, "[defaults]\ntheme = \"mine.toml\"\n");
+    for args in [&scan[..], &render[..]] {
+        let out = run(&env, args, &[]);
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", stderr(&out));
+    }
+    let out = run(&env, &render, &[]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("fill=\"#010203\""));
+    fs::write(
+        env.work_dir().join("here.toml"),
+        theme_file("#010203", false),
+    )
+    .unwrap();
+    config(&env, "[defaults]\ntheme = \"here.toml\"\n");
+    for args in [&scan[..], &render[..]] {
+        let err = told(&run(&env, args, &[]));
+        assert!(err.contains(&line), "{args:?}: {err}");
+    }
+    // A theme file that hides the viewer's cursor is refused by every route.
+    let hidden = dir.join("hidden.toml");
+    fs::write(&hidden, theme_file("#1e1e2e", true)).unwrap();
+    let clash = "cycle colour 7 = accent";
+    config(&env, "[defaults]\ntheme = \"hidden.toml\"\n");
+    for args in [&scan[..], &render[..]] {
+        let err = told(&run(&env, args, &[]));
+        assert!(
+            err.contains(&line) && err.contains(clash),
+            "{args:?}: {err}"
+        );
+    }
+    config(&env, "");
+    let named = format!("DUSCOPE_THEME={}: ", hidden.display());
+    for args in [&scan[..], &render[..]] {
+        let err = told(&run(
+            &env,
+            args,
+            &[("DUSCOPE_THEME", hidden.to_str().unwrap())],
+        ));
+        assert!(
+            err.contains(&named) && err.contains(clash),
+            "{args:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn p5_cli_12a_a_configured_limit_never_cuts_a_stream() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    let root = root.to_str().unwrap();
+    config(&env, "[defaults]\nlimit = 1\n");
+    // Where the built-in 25 applies, the file's limit replaces it.
+    let listed = json(&run(&env, &["top", root, "--files", "--json"], &[]));
+    assert_eq!(listed["entries"].as_array().unwrap().len(), 1);
+    // ndjson has no default limit: every row streams.
+    for args in [
+        &["top", root, "--files", "--format", "ndjson"][..],
+        &["top", root, "--files", "--all"],
+    ] {
+        let out = run(&env, args, &[]);
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+        let entries = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|line| line.contains("\"type\":\"entry\""))
+            .count();
+        assert_eq!(entries, 3, "{args:?}");
+    }
+}
+
+#[test]
+fn p5_cli_12a_a_relative_home_is_no_base_directory() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    let relative = env.work_dir().join("relative/dir");
+    let configured = relative.join(".config/duscope");
+    fs::create_dir_all(&configured).unwrap();
+    fs::write(
+        configured.join("config.toml"),
+        "[defaults]\nsize = \"apparent\"\n",
+    )
+    .unwrap();
+    let out = env
+        .cmd()
+        .args(["top", root.to_str().unwrap(), "--json"])
+        .env("HOME", "relative/dir")
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("DUSCOPE_INDEX_DIR")
+        .output()
+        .unwrap();
+    let top = json(&out);
+    // No configuration read, and nothing saved, under the working
+    // directory.
+    assert_eq!(top["scan"]["size_kind"], "allocated");
+    let entries: Vec<String> = fs::read_dir(&relative)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, [".config"]);
+}
+
+#[test]
+fn p5_cli_12a_a_size_needs_a_digit_and_a_config_path_a_name() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    let root = root.to_str().unwrap();
+    for size in [".", ".K", "K", ""] {
+        let err = told(&run(&env, &["top", root, "--min-size", size], &[]));
+        assert!(err.contains("is not a size"), "{size:?}: {err}");
+    }
+    // A fraction with no whole part is still a size: 0.5K is 512 bytes.
+    let listed = json(&run(
+        &env,
+        &[
+            "top",
+            root,
+            "--files",
+            "--json",
+            "--size",
+            "apparent",
+            "--min-size",
+            ".5K",
+        ],
+        &[],
+    ));
+    assert_eq!(listed["entries"].as_array().unwrap().len(), 2);
+    let err = told(&run(&env, &["top", root, "--config", ""], &[]));
+    assert!(err.contains("'--config <FILE>'"), "{err}");
+}
+
+#[test]
+fn p5_cli_12a_diff_takes_the_configured_limit_as_a_list_verb_does() {
+    let env = TestEnv::new();
+    let root = env.work_dir().join("grown");
+    fs::create_dir_all(&root).unwrap();
+    let names = ["a.bin", "b.bin", "c.bin"];
+    for name in names {
+        fs::write(root.join(name), vec![1u8; 1 << 20]).unwrap();
+    }
+    let root = fs::canonicalize(&root).unwrap();
+    let save = || {
+        let args = ["scan", root.to_str().unwrap(), "--save", "--json"];
+        let saved = json(&run(&env, &args, &[]));
+        saved["scan"]["id"].as_str().unwrap().to_owned()
+    };
+    let before = save();
+    for name in names {
+        fs::write(root.join(name), vec![2u8; 3 << 20]).unwrap();
+    }
+    let after = save();
+    let diff = |more: &[&str]| {
+        let mut args = vec!["diff", before.as_str(), after.as_str(), "--min-delta", "1"];
+        args.extend_from_slice(more);
+        run(&env, &args, &[])
+    };
+    // Where the built-in 25 applies, the file's limit replaces it.
+    config(&env, "[defaults]\nlimit = 1\n");
+    let listed = json(&diff(&["--json"]));
+    assert_eq!(listed["entries"].as_array().unwrap().len(), 1, "{listed}");
+    // A stream has no default limit: every row.
+    let out = diff(&["--format", "ndjson"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let rows = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.contains("\"type\":\"entry\""))
+        .count();
+    assert!(rows >= names.len(), "{rows} rows");
+    // Past 100 rows, the file's limit is refused naming its line, and a
+    // typed one naming the flag.
+    let path = config(&env, "[defaults]\nlimit = 500\n");
+    let error = usage_error(&diff(&["--json"]));
+    assert_eq!(
+        error["message"],
+        format!(
+            "{}:2: [defaults] limit: 500 is more than the 100 rows a list returns",
+            path.display()
+        )
+    );
+    assert_eq!(error["hint"], FIX_THE_FILE);
+    let error = usage_error(&diff(&["--json", "--limit", "500"]));
+    let message = error["message"].as_str().unwrap();
+    assert!(message.starts_with("--limit 500 "), "{message}");
 }

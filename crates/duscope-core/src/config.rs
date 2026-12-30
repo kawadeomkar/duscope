@@ -45,8 +45,8 @@ pub enum ConfigSource {
 
 impl ConfigSource {
     /// `--config` first, then `DUSCOPE_CONFIG`, then the default path under
-    /// `XDG_CONFIG_HOME` (when absolute, as the XDG specification asks) or
-    /// `HOME`. `env` reads a variable; the binary passes `std::env::var_os`.
+    /// `XDG_CONFIG_HOME` or `HOME`, each a [`base_dir`]. `env` reads a
+    /// variable; the binary passes `std::env::var_os`.
     pub fn locate(flag: Option<&OsStr>, env: impl Fn(&str) -> Option<OsString>) -> ConfigSource {
         let named = flag
             .map(OsStr::to_owned)
@@ -58,15 +58,22 @@ impl ConfigSource {
                 ConfigSource::Named(PathBuf::from(named))
             };
         }
-        let set = |name: &str| env(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let base = set("XDG_CONFIG_HOME")
-            .filter(|p| p.is_absolute())
-            .or_else(|| set("HOME").map(|home| home.join(".config")));
+        let base = base_dir(&env, "XDG_CONFIG_HOME")
+            .or_else(|| base_dir(&env, "HOME").map(|home| home.join(".config")));
         match base {
             Some(base) => ConfigSource::Default(base.join("duscope").join("config.toml")),
             None => ConfigSource::None,
         }
     }
+}
+
+/// A base directory from the environment: the variable `name`, which `env`
+/// reads, when it holds an absolute path. An empty or relative one is none,
+/// as the XDG Base Directory specification has it for its variables, and as
+/// duscope takes `HOME` too: a relative one would put the configuration file
+/// and the index directory under whatever the working directory is.
+pub fn base_dir(env: impl Fn(&str) -> Option<OsString>, name: &str) -> Option<PathBuf> {
+    env(name).map(PathBuf::from).filter(|dir| dir.is_absolute())
 }
 
 /// A value from the file, with the line it is on, so that a value the
