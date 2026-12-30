@@ -333,6 +333,31 @@ count what went.
 What to do: the command in the hint, `duscope rescan` (for a tree read by
 `import`, which cannot be rescanned, `duscope scan --save` of its root).
 
+### `index_not_saved`
+
+A verb that saves the scan it runs as well as answering (`top`, `tree`,
+`by-type`, `stale`, `caches`, `summary`, `render`, `view`, `export` and
+`query`, when no saved scan holds the path) could not save it, and answered from
+the scan all the same: exit 0, and `scan.id` is `null`. Such a verb saves before
+it prints, and gives this warning, after the scan's own, where the index
+directory had no room or no leave for the save: the volume is full (`ENOSPC`), the quota is spent
+(`EDQUOT`), the volume is read-only (`EROFS`), or the directory may not be
+written (`EACCES`, `EPERM`); and where there is no index directory ("no index
+directory: neither HOME nor XDG_CACHE_HOME names an absolute directory"). The
+message names the directory and the cause. `view` shows it in its frame and
+again on stderr when it ends; `render` and `export` write it on stderr.
+`--no-save` asks for no save, and gets no warning.
+
+A quota spent while SQLite writes the file's pages reads `disk I/O error`, with
+no cause duscope can tell, so it is [`index_write_failed`](#index_write_failed);
+so is any other failed save, before anything is printed. A save asked for
+(`scan --save`, `scan -i --save`, `rescan`, `import`, and under `duscope mcp`
+`duscope_scan`) fails `index_write_failed` for every cause.
+
+What to do: the hint's command: give `--index-dir` (or `DUSCOPE_INDEX_DIR`) a
+directory you may write that has room, or add `--no-save` when the scan need
+not be kept.
+
 ### `attrs_not_collected`
 
 As an error, exit 1: the command needs an attribute that only a scan with
@@ -483,7 +508,15 @@ neither `XDG_CACHE_HOME` nor `HOME` is an absolute path.
   files; `agent`, `man` and `completions`.
 - A verb that saves the scan it runs as well as answering (`top`, `tree`,
   `by-type`, `stale`, `caches`, `summary`, `render`, `view`, `export`,
-  `query`) answers, and saves nothing.
+  `query`) answers, saves nothing, and says so with
+  [`index_not_saved`](#index_not_saved). `--scan latest`, and `view latest`,
+  named, are refused all the same: `latest` names a saved scan, which only an
+  index directory holds, where the same command without it scans.
+
+An empty `index_dir` in the configuration file names no directory, and is
+refused at its line ("[defaults] index_dir is empty, which names no
+directory"): remove the key, or give it a directory. An empty
+`DUSCOPE_INDEX_DIR` is unset.
 
 What to do: correct the command; `duscope VERB --help` lists the verb's flags.
 For the viewer, run it in a terminal of at least 80×24, or use `duscope top`
@@ -593,9 +626,25 @@ holds the path, both of which look it up by path, and from every verb where it
 is spelled with `..`, where the walk verbs read the same path without `..` a
 directory at a time; a file `import` names that does not exist, is a directory, a socket or
 a device that cannot be read, has a name too long, or stands behind a loop of
-symbolic links; a `handle.key` in the index directory that is not a key duscope wrote; and an
-`-o FILE` that is a directory, a descriptor duscope was not started with, a
-block device, a disk, a linked device, or another user's file.
+symbolic links; a `handle.key` in the index directory that is not a key duscope wrote; a
+working directory that cannot be read; and an `-o FILE` that is a directory, a
+descriptor duscope was not started with, a block device, a disk, a linked
+device, or another user's file.
+
+duscope reads the working directory only where a path needs it: a relative
+path, index file or file of patterns, or no path where the verb reads the
+working directory's tree or its saved scans. A command whose paths are all
+absolute runs from a working directory that was removed; one that needs it says
+"cannot read the working directory", and its hint says to `cd` to an existing
+directory or give an absolute path.
+
+An output that cannot be written, stdout (a full disk, a quota) or `-o FILE`,
+says what to run in its hint: the verb again with `-o FILE` naming a file you
+can write; after a verb saved the scan it ran, or read a saved one by its id, a
+prefix or `latest`, the verb on that scan, `duscope VERB PATH --scan ID -o
+FILE`, which writes the output with no scan run again. A scan read from its
+file (`--scan FILE`) is read again by the command run again. Under `duscope mcp`
+the hint says to call the tool again.
 An `-o FILE` that cannot be written fails this way too, and is left as it was;
 [Writing `-o FILE`](#writing--o-file) lists the cases, and a message that names
 `.FILE.<…>.part` says that file could not be made.
@@ -604,7 +653,9 @@ nothing, before it writes or changes anything: it writes to the index
 directory's own folder alone.
 
 What to do: fix what the message names, then run the command again; the hint
-says how. For a scan too large to hold, scan one folder of the tree at a time.
+says how. For a working directory that cannot be read, `cd` to one that exists,
+or give absolute paths. For a scan too large to hold, scan one folder of the
+tree at a time.
 For a `handle.key` duscope did not write, remove it (duscope makes it again),
 then run `duscope explain --json` again for a fresh handle. For a linked `out`, remove the link; duscope makes `out` again. Where it says to look
 in the Trash, put back in Finder, or in your file manager on Linux, what you did
@@ -618,12 +669,16 @@ the command line it is one line on stderr, `duscope: interrupted`, and no error
 envelope. What stdout holds depends on when:
 
 - During the walk or the read, nothing: the result comes after it.
-- During the save, for `scan --save`, `rescan`, `import`, and a list verb,
-  `summary` or `render` that scanned because no saved scan held the path: the
-  whole result, printed before the save began, under `--json` an envelope with
+- During the save, for `scan --save`, `rescan` and `import`: the whole
+  result, printed before the save began, under `--json` an envelope with
   `"ok": true` whose `scan.id` names no file. Only the exit status and the line
-  on stderr say that nothing was saved. `query`, `export` and `view` save such
-  a scan before they print, so they have printed nothing.
+  on stderr say that nothing was saved. A verb that saves the scan it runs as
+  well as answering (the list verbs, `summary`, `render`, `view`, `export`,
+  `query`) saves it before it prints, so it has printed nothing.
+
+Ctrl-C once such a verb's scan is saved is not `interrupted`: it changes
+nothing, as after the walk of a verb run with `--no-save`. The output goes on to
+its end, exit 0, and the scan stays saved.
 
 `SIGTERM` and `SIGHUP` stop a save as Ctrl-C does, with the same line on
 stderr and the same stdout, but the process then ends by that signal: a shell
@@ -650,23 +705,27 @@ again itself.
 ### `index_write_failed`
 
 Exit 1, and running the command again may succeed. A scan could not be saved:
-the index directory cannot be written (permissions, a full disk). What came
-before it depends on the verb:
+the index directory cannot be written (permissions, a full disk, a `scans`
+that is not a directory, an I/O error). What came before it depends on the
+verb:
 
-- `scan --save`, `rescan`, `import`, and a list verb, `summary` or `render`
-  that scanned because no saved scan held the path, save after they print: the
-  result was printed, and the scan id in it names no file. On the command line
-  the error goes to stderr alone, never as a second envelope.
-- `query` and `export` save the scan they ran before they answer from it:
-  nothing was printed, and the error is the answer: the error envelope, as an
-  `error` line under `--format ndjson`, and for `query` under `--json` too (`export` takes no
-  `--json`), and two lines on stderr otherwise; an `-o` file is left as it
-  was. `view` saves before it takes the terminal, and the error goes to
-  stderr.
+- `scan --save`, `rescan` and `import`, the saves asked for, save after they
+  print, and give this error for every cause: the result was printed, and the
+  scan id in it names no file. On the command line the error goes to stderr
+  alone, never as a second envelope.
+- A verb that saves the scan it runs as well as answering (the list verbs,
+  `summary`, `render`, `view`, `export` and `query`, when no saved scan holds
+  the path) saves before it prints. Where the index directory had no room or no
+  leave for the save, it answers all the same, with
+  [`index_not_saved`](#index_not_saved). Any other failure is this error, and
+  nothing was printed: the error is the answer, the error envelope under
+  `--json` (`export` takes no `--json`), an `error` line under
+  `--format ndjson`, and two lines on stderr otherwise; an `-o` file is left as
+  it was. `view` gives it before it takes the terminal.
 - With no index directory there is nothing to write: `scan --save`,
   `scan -i --save`, `rescan` and `import` give [`usage`](#usage) instead,
   before they walk or read anything, and a verb that scans when no saved scan
-  holds the path saves nothing, with no error.
+  holds the path saves nothing, with [`index_not_saved`](#index_not_saved).
 
 Under `duscope mcp` the error replaces the result, so a client never holds an
 id that names nothing.
@@ -755,10 +814,11 @@ is data from whoever wrote it, so duscope reads one from elsewhere only when
 
 The same rule refuses an index directory whose `scans` is a symbolic link, even
 one to nothing, before any saved scan is listed, read or saved there: the saved
-scans it leads to are outside the index directory. A save refused so comes
-after the output, as a failed save does
+scans it leads to are outside the index directory. A save asked for that is
+refused so comes after the output, as a failed one does
 ([`index_write_failed`](#index_write_failed)): the output stands, and the scan
-id in it names no file. The index directory itself may be a link.
+id in it names no file. A verb that saves its scan as well as answering is
+refused before it prints. The index directory itself may be a link.
 
 What to do: if you trust the file, run the command again with
 `--trust FILE`, as the hint spells it. For a linked `scans`, move the folder it
