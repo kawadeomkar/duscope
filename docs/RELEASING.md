@@ -380,10 +380,10 @@ as a patch release of the latest minor, the only one supported before 1.0. In or
 1. **The advisory.** Accept the private report: it becomes the draft GitHub security advisory
    (GHSA). Set the affected versions (`< X.Y.Z`, the coming patch release) and the severity
    there, and keep the discussion in it.
-2. **The CVE.** Request one from the advisory page ("Request CVE") only when the rule in
-   [SECURITY.md](../SECURITY.md#security-releases) (step 2 there) gives the advisory one; GitHub
-   assigns it, usually within a few days, and it shows on the advisory. Otherwise the advisory
-   stands alone, and is published all the same.
+2. **The CVE.** Whether the advisory gets one is decided as
+   [SECURITY.md](../SECURITY.md#security-releases) says (step 2 there). Where it does, request
+   it from the advisory page ("Request CVE"); GitHub assigns it, usually within a few days, and
+   it shows on the advisory. Otherwise the advisory stands alone, and is published all the same.
 3. **The fix.** Open the advisory's temporary private fork ("Start a temporary private fork"),
    and invite the reporter to it when they want to review. The fix, its tests and a fragment
    `changelog.d/GHSA-xxxx-xxxx-xxxx.md` go there, on a branch from `main`. The fragment's
@@ -407,8 +407,8 @@ as a patch release of the latest minor, the only one supported before 1.0. In or
 5. **Disclosure.** Publish the advisory once the release's assets and crates are live, and no
    later than 90 days after the report. Publishing it adds it, with its CVE if it has one, to
    the GitHub Advisory Database, from which Dependabot alerts the crates' dependents.
-6. **RUSTSEC.** When an affected library crate (`duscope-core`, `duscope-walk`,
-   `duscope-treemap`, `duscope-tui` or `duscope-mcp`) has dependents of its own, as
+6. **RUSTSEC**, from 1.0 on. When an affected library crate (`duscope-core`, `duscope-walk`,
+   `duscope-treemap`, `duscope-tui` or `duscope-mcp`) is to have one, as
    [SECURITY.md](../SECURITY.md#security-releases) says (step 5 there), open a pull request in
    [rustsec/advisory-db](https://github.com/rustsec/advisory-db) that adds
    `crates/<crate>/RUSTSEC-0000-0000.md` (the database assigns the number), with the crate,
