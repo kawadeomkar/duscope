@@ -84,6 +84,15 @@ pub enum CoreError {
     /// No saved scan answers `--scan`.
     #[error("{0}")]
     ScanNotFound(String),
+    /// The path a command names is there, but cannot be read: a `stat` of
+    /// it failed other than for its absence.
+    #[error("cannot read {}: {source}", path.display())]
+    PathUnreadable {
+        /// The path.
+        path: std::path::PathBuf,
+        /// Why.
+        source: std::io::Error,
+    },
     /// `--scan` was given something that is not a scan selector, or an id
     /// prefix more than one scan has.
     #[error("{0}")]

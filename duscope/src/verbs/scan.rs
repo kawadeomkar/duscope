@@ -1090,7 +1090,22 @@ pub(super) fn scan_by<E>(
         Ok(walked) => walked,
         Err(gave_up) => return Ok(Err(gave_up)),
     };
-    let summary = walked.map_err(|e| walk_failure(&given, e))?;
+    let summary = walked.map_err(|e| match e {
+        // A tool call holds its root without following a link, so a root
+        // that is one is read as one by every call: the path itself must
+        // change. A held root gone since, or one a shell resolved, may read
+        // otherwise next time.
+        WalkError::RootChanged { .. }
+            if super::mcp::bound_roots().is_some()
+                && opts.held_root.as_ref().is_some_and(|held| {
+                    held.stat()
+                        .is_ok_and(|stat| stat.kind == duscope_walk::Kind::Symlink)
+                }) =>
+        {
+            root_changed(&given).not_retryable()
+        }
+        e => walk_failure(&given, e),
+    })?;
     if let Some(e) = push_error {
         return Err(super::source::core_failure(e));
     }
@@ -1099,20 +1114,7 @@ pub(super) fn scan_by<E>(
     // directory below it that cannot be read is a partial read.
     if let Some(&errno) = arena.unreadable().get(&DirId::ROOT) {
         let error = io::Error::from_raw_os_error(errno);
-        return Err(if error.kind() == io::ErrorKind::PermissionDenied {
-            Failure::new(
-                Exit::Permission,
-                "permission_denied",
-                format!("permission denied reading {}", given.display()),
-            )
-            .hint("Run duscope scan on a directory you can read")
-        } else {
-            Failure::new(
-                Exit::Runtime,
-                "io_error",
-                format!("cannot read {}: {error}", given.display()),
-            )
-        });
+        return Err(super::source::path_failure(&given, &error));
     }
     let rolled = Instant::now();
     let rollup = roll_up(&mut arena);
@@ -1630,25 +1632,7 @@ pub(super) fn flag_file_refused(file: &Path, flag: &str, e: &io::Error) -> Failu
 /// one exit 4, a cancelled walk 130.
 fn walk_failure(root: &Path, error: WalkError) -> Failure {
     match error {
-        WalkError::Root { source, .. } => match source.kind() {
-            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Failure::new(
-                Exit::NotFound,
-                "scan_not_found",
-                format!("{} does not exist", root.display()),
-            )
-            .hint("Check the path, or run duscope scan in the directory to measure"),
-            io::ErrorKind::PermissionDenied => Failure::new(
-                Exit::Permission,
-                "permission_denied",
-                format!("permission denied reading {}", root.display()),
-            )
-            .hint("Run duscope scan on a directory you can read"),
-            _ => Failure::new(
-                Exit::Runtime,
-                "io_error",
-                format!("cannot read {}: {source}", root.display()),
-            ),
-        },
+        WalkError::Root { source, .. } => super::source::path_failure(root, &source),
         WalkError::Cancelled => {
             Failure::new(Exit::Interrupted, "interrupted", "the scan was interrupted")
         }
@@ -1761,14 +1745,7 @@ fn walk_root(cwd: &Path, given: &Path) -> Result<(PathBuf, Option<Arc<HeldRoot>>
             Some(held) => Some(Arc::new(held)),
             // `/`, which no link can stand in for.
             None if root.parent().is_none() => None,
-            None => {
-                return Err(Failure::new(
-                    Exit::NotFound,
-                    "scan_not_found",
-                    format!("{} does not exist", root.display()),
-                )
-                .hint("Check the path, or run duscope scan in the directory to measure"));
-            }
+            None => return Err(super::source::missing_path(&root)),
         };
         return Ok((root, held));
     }
@@ -1801,8 +1778,10 @@ fn hold_root(root: &Path, given: &Path) -> Result<Option<Arc<HeldRoot>>, Failure
         Ok(Some(held)) => Ok(Some(Arc::new(held))),
         Ok(None) if root.parent().is_none() => Ok(None),
         Ok(None) => Err(unheld(io::ErrorKind::NotFound.into())),
+        // A link on the way, or in the root's place: answered for where
+        // it leads, as the stat that follows it found it.
         Err(duscope_core::live::Unread::Changed { .. }) => match std::fs::metadata(root) {
-            Err(e) => Err(unheld(e)),
+            Err(e) => Err(super::source::followed_failure(given, &e)),
             Ok(_) => Err(root_changed(given)),
         },
         Err(duscope_core::live::Unread::Io { source, .. }) => Err(unheld(source)),
@@ -1824,23 +1803,28 @@ fn root_changed(root: &Path) -> Failure {
     .hint("Name the directory again as it is now")
 }
 
-/// The failure of a root that is still a symbolic link once resolved: one
-/// that leads nowhere (exit 3) or into a loop (a runtime error), where
-/// scanning the link itself would report a few bytes as a success.
+/// The failure of a root that is still a symbolic link once resolved,
+/// where scanning the link itself would report a few bytes as a success:
+/// answered as the path it leads to is ([`super::source::followed_failure`]).
+/// One that leads nowhere is missing (exit 3), as is one that leads under
+/// a file; one that leads under a directory this user cannot search is
+/// denied (exit 4); one that loops, a runtime error. A root too long for a
+/// lookup by path (past macOS's 1,024 bytes, or Linux's 4,095) is answered
+/// as a shorter one where it is a symbolic link
+/// ([`super::source::long_root_link`]).
 fn unresolved_link(root: &Path, given: &Path) -> Result<(), Failure> {
-    let is_link = std::fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink());
+    let entry = std::fs::symlink_metadata(root);
+    if let Err(e) = &entry
+        && e.kind() == io::ErrorKind::InvalidFilename
+    {
+        return super::source::long_root_link(root, given, e);
+    }
+    let is_link = entry.is_ok_and(|m| m.file_type().is_symlink());
     match std::fs::metadata(root) {
-        Err(e) if is_link && e.kind() == io::ErrorKind::NotFound => Err(Failure::new(
-            Exit::NotFound,
-            "scan_not_found",
+        Err(e) if is_link && e.kind() == io::ErrorKind::NotFound => Err(super::source::missing(
             format!("{} is a symbolic link to nothing", given.display()),
-        )
-        .hint("Check where the link points, or scan the directory it should lead to")),
-        Err(e) if is_link => Err(Failure::new(
-            Exit::Runtime,
-            "io_error",
-            format!("cannot follow {}: {e}", given.display()),
         )),
+        Err(e) if is_link => Err(super::source::followed_failure(given, &e)),
         _ => Ok(()),
     }
 }

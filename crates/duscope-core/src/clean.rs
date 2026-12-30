@@ -435,9 +435,10 @@ pub fn plan_acts(plan: &CleanPlan, skip_refused: bool) -> bool {
 }
 
 /// The plan for `items` against `index`, the saved scan whose root they
-/// should lie under, acting by `method`. A path that does not exist, or
-/// whose device and inode are not those of its handle, fails the plan
-/// ([`CoreError::ScanNotFound`], [`CoreError::PathChanged`]), as does an
+/// should lie under, acting by `method`. A path that does not exist, that
+/// cannot be read, or whose device and inode are not those of its handle,
+/// fails the plan ([`CoreError::ScanNotFound`], [`CoreError::PathUnreadable`],
+/// [`CoreError::PathChanged`]), as does an
 /// item from a handle that has changed since the scan
 /// ([`CoreError::PathChanged`]) and an item named twice or inside another
 /// ([`CoreError::CleanOverlap`]): each fails the whole list, before
@@ -748,7 +749,9 @@ fn read_item(item: &CleanItem, method: Method) -> Result<Found, CoreError> {
 }
 
 /// The entry at `item`'s path, and the directory holding it, with no link
-/// followed on the way.
+/// followed on the way: nothing there is [`CoreError::ScanNotFound`]; a
+/// stat refused or failed otherwise, [`CoreError::PathUnreadable`], which
+/// answers as any path the command names does.
 fn read_entry(item: &CleanItem) -> Result<InDir, CoreError> {
     match crate::live::stat_in_dir(&item.path) {
         Ok(Some(found)) => Ok(found),
@@ -762,10 +765,10 @@ fn read_entry(item: &CleanItem) -> Result<InDir, CoreError> {
             item.path.display(),
             at.display()
         ))),
-        Err(Unread::Io { source, .. }) => Err(CoreError::ScanNotFound(format!(
-            "cannot stat {}: {source}",
-            item.path.display()
-        ))),
+        Err(Unread::Io { source, .. }) => Err(CoreError::PathUnreadable {
+            path: item.path.clone(),
+            source,
+        }),
     }
 }
 

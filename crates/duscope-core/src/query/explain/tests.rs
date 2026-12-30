@@ -211,6 +211,66 @@ fn p2_qry_04_a_path_no_saved_scan_holds_is_stat_with_low_confidence() {
     assert!(explain_unindexed(&env.tmp_dir().join("absent"), &q).is_err());
 }
 
+/// P5-CLI-07A: a path nothing is at is `ScanNotFound`, saying so, and so
+/// is one under a file; one a `stat` is denied is `PathUnreadable`, which
+/// the binary answers `permission_denied`.
+#[test]
+fn p5_cli_07a_explain_unindexed_tells_a_denied_path_from_a_missing_one() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::new();
+    let caches = Caches::vendored();
+    let q = ExplainQuery {
+        caches: &caches,
+        env: &no_env,
+    };
+    let tmp = fs::canonicalize(env.tmp_dir()).unwrap();
+    let absent = tmp.join("absent");
+    match explain_unindexed(&absent, &q) {
+        Err(CoreError::ScanNotFound(message)) => {
+            assert_eq!(message, format!("{} does not exist", absent.display()));
+        }
+        other => panic!("{:?}", other.map(|facts| facts.kind)),
+    }
+    fs::write(tmp.join("file"), b"").unwrap();
+    let under_a_file = tmp.join("file/inside");
+    match explain_unindexed(&under_a_file, &q) {
+        Err(CoreError::ScanNotFound(message)) => {
+            assert_eq!(
+                message,
+                format!("{} does not exist", under_a_file.display())
+            );
+        }
+        other => panic!("{:?}", other.map(|facts| facts.kind)),
+    }
+    let locked = tmp.join("locked");
+    fs::create_dir(&locked).unwrap();
+    fs::write(locked.join("f"), b"f").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let as_root = fs::read_dir(&locked).is_ok();
+    let denied = explain_unindexed(&locked.join("f"), &q);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    if as_root {
+        duscope_testkit::skip("running as root, the mode-000 directory is readable");
+        return;
+    }
+    match denied {
+        Err(CoreError::PathUnreadable { path, source }) => {
+            assert_eq!(path, locked.join("f"));
+            assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+        other => panic!("{:?}", other.map(|facts| facts.kind)),
+    }
+    // EPERM reads as EACCES does, on both platforms: the same answer.
+    for errno in [1, 13] {
+        assert_eq!(
+            std::io::Error::from_raw_os_error(errno).kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{errno}"
+        );
+    }
+}
+
 /// `path` as components.
 fn components(path: &str) -> Vec<&[u8]> {
     path.split('/').map(str::as_bytes).collect()

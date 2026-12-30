@@ -298,6 +298,11 @@ fn plan_failure(items: &[CleanItem], error: CoreError, method: Method) -> Failur
         // longer holds: the same handle meets the same change however often
         // it is run, and only a new one, of what is there now, plans it.
         error @ CoreError::PathChanged(_) => core_failure(error).not_retryable(),
+        // Nothing at an item's path, the plan's one `ScanNotFound`
+        // (`clean_plan`): missing as any path a command names is, though no
+        // run of clean goes without one.
+        CoreError::ScanNotFound(message) => Failure::new(Exit::NotFound, "scan_not_found", message)
+            .hint(format!("Check the path, then {} again", super::run_again())),
         error => core_failure(error),
     }
 }

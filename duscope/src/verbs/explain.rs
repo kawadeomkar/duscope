@@ -6,6 +6,7 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use duscope_core::CoreError;
 use duscope_core::envelope::{
     Envelope, Explain, ObjectEnvelope, ObjectQuery, QueryBlock, SCHEMA_VERSION, ScanBlock,
     ScanErrorEntry, Tool, Warning, path_fields,
@@ -21,7 +22,8 @@ use duscope_walk::{EntryStat, Kind};
 
 use super::next::Hints;
 use super::source::{
-    LISTED_EXCLUDED, Lookup, core_failure, excluded_truncated, live_stat, read_block, stale_index,
+    LISTED_EXCLUDED, Lookup, core_failure, excluded_truncated, live_stat, missing_path, read_block,
+    stale_index,
 };
 use super::{Exit, Failure, scan};
 use crate::cli::ExplainArgs;
@@ -168,12 +170,12 @@ impl Live {
     fn unindexed(&self, path: &Path, q: &ExplainQuery<'_>) -> Result<Explain, Failure> {
         match self {
             Live::Bound(Some(stat)) => Ok(explain_stat(path, stat, q)),
-            Live::Bound(None) => Err(Failure::new(
-                Exit::NotFound,
-                "scan_not_found",
-                format!("{} does not exist", path.display()),
-            )),
-            Live::ByPath => explain_unindexed(path, q).map_err(core_failure),
+            Live::Bound(None) => Err(missing_path(path)),
+            Live::ByPath => explain_unindexed(path, q).map_err(|e| match e {
+                // Nothing at the path: the answer every verb gives.
+                CoreError::ScanNotFound(_) => missing_path(path),
+                other => core_failure(other),
+            }),
         }
     }
 

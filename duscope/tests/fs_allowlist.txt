@@ -1022,6 +1022,13 @@ run: .symlink_metadata()
 drop: fs::remove_dir_all
   The scratch directory scratch_dir made for the index of a scan not kept,
   removed when done; remove_dir_all does not follow links inside it.
+failure: fs::symlink_metadata
+  The path the command line names (a person's), spelled with `..`, once a
+  read through descriptors refused it for its `..`: an lstat, the system
+  resolving `..` as a lookup by path does, to tell a path not there or under
+  a directory this user may not search from one that is there. Only on that
+  error path, and never in an MCP tool call, which takes no `..`. Metadata
+  only.
 scratch_dir: DirBuilder::new
   duscope-<verb>- and 16 hex digits from random_bytes, in the temporary
   directory: made 0700 by mkdir, which fails on anything there already, a

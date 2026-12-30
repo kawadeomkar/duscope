@@ -162,8 +162,36 @@ impl fmt::Display for Failure {
     }
 }
 
+thread_local! {
+    /// The verb that runs on this thread, as [`run`] names it: what a hint
+    /// given deep in a verb names.
+    static VERB: std::cell::Cell<&'static str> = const { std::cell::Cell::new("scan") };
+}
+
+/// The verb that runs on this thread, as the command line names it
+/// (`scan` for the form without one).
+pub(crate) fn running_verb() -> &'static str {
+    VERB.with(std::cell::Cell::get)
+}
+
+/// How a hint tells its reader to run the verb on this thread again: `run
+/// duscope VERB` from a shell; under an MCP tool call, which takes no
+/// command line, `call duscope_TOOL`.
+pub(crate) fn run_again() -> String {
+    let verb = running_verb();
+    if mcp::running_call().is_some() {
+        match verb {
+            "clean" => "call duscope_delete".to_owned(),
+            verb => format!("call duscope_{}", verb.replace('-', "_")),
+        }
+    } else {
+        format!("run duscope {verb}")
+    }
+}
+
 /// Runs the verb `cli` names, writing as `output` says.
 pub fn run(cli: Cli, output: &Output) -> Result<(), Failure> {
+    VERB.with(|verb| verb.set(cli.verb.as_ref().map_or("scan", verb_name)));
     if let Some(does) = own_text(cli.verb.as_ref()) {
         refuse_output_flags(&cli.output, does)?;
     }

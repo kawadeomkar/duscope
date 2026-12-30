@@ -76,9 +76,18 @@ pub fn serve(args: &McpArgs, global: &GlobalArgs, output: &OutputArgs) -> Result
     // Read before anything else, as main reads it for every other verb.
     let source = ConfigSource::locate(global.config.as_deref(), |name| std::env::var_os(name));
     let config = Config::load(&source).map_err(|e| crate::config_failure(&e))?;
+    // A directory this user may not reach is refused as any path is; one
+    // that is not there, or not a directory, is the command line's.
     let roots = Roots::new(&args.roots).map_err(|e| {
-        Failure::new(Exit::Usage, "usage", e.to_string())
-            .hint("Run duscope mcp with --roots naming directories there are")
+        if e.source.kind() == std::io::ErrorKind::PermissionDenied {
+            Failure::new(Exit::Permission, "permission_denied", e.to_string()).hint(
+                "Run duscope mcp with --roots naming directories you can read, or as a user who \
+                 can read them",
+            )
+        } else {
+            Failure::new(Exit::Usage, "usage", e.to_string())
+                .hint("Run duscope mcp with --roots naming directories there are")
+        }
     })?;
     let index_dir = index_dir(global.index_dir.clone(), &config, |name| {
         std::env::var_os(name)

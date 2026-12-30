@@ -250,13 +250,21 @@ pub(crate) fn excluded_bytes(index: &Index, first: u32, last: u32) -> rusqlite::
 
 /// The facts of `path`, which no saved scan holds, from a fresh `stat`: its
 /// own size and times, never a subtree's; low confidence.
+///
+/// # Errors
+///
+/// [`CoreError::ScanNotFound`] where nothing is at `path` (or a file stands
+/// where a directory on the way would); [`CoreError::PathUnreadable`] where
+/// the `stat` fails otherwise, permission denied among them.
 pub fn explain_unindexed(path: &Path, q: &ExplainQuery<'_>) -> Result<Explain, CoreError> {
-    let meta = std::fs::symlink_metadata(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
             CoreError::ScanNotFound(format!("{} does not exist", path.display()))
-        } else {
-            CoreError::ScanNotFound(format!("cannot stat {}: {e}", path.display()))
         }
+        _ => CoreError::PathUnreadable {
+            path: path.to_owned(),
+            source: e,
+        },
     })?;
     Ok(explain_stat(path, &EntryStat::from_metadata(&meta), q))
 }

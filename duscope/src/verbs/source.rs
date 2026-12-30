@@ -275,25 +275,325 @@ fn unread(path: &Path, error: Unread) -> Failure {
         // The path names what stands there now, which a second read reads
         // again: the path itself must change.
         .not_retryable(),
-        Unread::Io { source, .. } => io_failure(path, &source),
+        Unread::Io { source, .. } => path_failure(path, &source),
     }
 }
 
-/// The failure of a read of `path` that failed with `error`.
-fn io_failure(path: &Path, error: &std::io::Error) -> Failure {
-    if error.kind() == std::io::ErrorKind::PermissionDenied {
-        Failure::new(
-            Exit::Permission,
-            "permission_denied",
-            format!("permission denied reading {}", path.display()),
+/// The failure of a read of `path`, the path the command names, that
+/// failed with `error`: one answer for each kind, whichever verb or tool
+/// read it, its hint naming that verb or tool. std reads EPERM as it reads
+/// EACCES, on both platforms. The read did not follow a symbolic link in
+/// the path's place (an `lstat`, a hold); [`followed_failure`] answers for
+/// one that did.
+pub(super) fn path_failure(path: &Path, error: &std::io::Error) -> Failure {
+    failure(path, error, Last::Kept)
+}
+
+/// [`path_failure`] for a read that followed a symbolic link in the path's
+/// place, as `stat` does.
+pub(super) fn followed_failure(path: &Path, error: &std::io::Error) -> Failure {
+    failure(path, error, Last::Followed)
+}
+
+/// [`path_failure`], the read having kept or followed `last`.
+fn failure(path: &Path, error: &std::io::Error, last: Last) -> Failure {
+    let unread = || cannot_read(path, error);
+    match error.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => missing_path(path),
+        std::io::ErrorKind::PermissionDenied => denied(path),
+        // A path longer than a lookup by path takes (past macOS's 1,024
+        // bytes), or one with a name longer than the system takes: read
+        // again a directory at a time, and answered for what is there, as
+        // a shorter path is, whichever verb read it.
+        std::io::ErrorKind::InvalidFilename => reread_failure(path, error, reread(path, last)),
+        // A path spelled with `..`, which a read through descriptors does
+        // not take ([`live::stat`]): looked up by path, the system
+        // resolving `..`, and answered for what is there, as the same path
+        // without `..` is. Not under an MCP tool call, which takes no `..`
+        // and reads by path nothing it did not bind.
+        std::io::ErrorKind::InvalidInput if has_dot_dot(path) && !live::is_checked() => {
+            match std::fs::symlink_metadata(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::InvalidInput => failure(path, &e, last),
+                // There, and refused for its `..` on every run.
+                _ => unread().not_retryable(),
+            }
+        }
+        // A loop of symbolic links in the path's place or on the way to it
+        // (ELOOP) is followed the same way on every run, as a tool call
+        // finds a link there on every call: a link must change.
+        kind if format!("{kind:?}") == "FilesystemLoop" => unread().not_retryable(),
+        _ => unread(),
+    }
+}
+
+/// `io_error` for `path`, which a read failed with `error`.
+fn cannot_read(path: &Path, error: &std::io::Error) -> Failure {
+    Failure::new(
+        Exit::Runtime,
+        "io_error",
+        format!("cannot read {}: {error}", path.display()),
+    )
+    .hint(format!("Check the path, then {} again", super::run_again()))
+}
+
+/// `permission_denied` for `path`, which this user may not read.
+fn denied(path: &Path) -> Failure {
+    Failure::new(
+        Exit::Permission,
+        "permission_denied",
+        format!("permission denied reading {}", path.display()),
+    )
+    .hint(denied_hint("a path"))
+}
+
+/// Whether `path` names a `..`.
+fn has_dot_dot(path: &Path) -> bool {
+    path.components()
+        .any(|part| part == std::path::Component::ParentDir)
+}
+
+/// The failure of `path`, which a read refused as too long (`error`), by
+/// what [`reread`] found there.
+fn reread_failure(path: &Path, error: &std::io::Error, found: Reread) -> Failure {
+    match found {
+        Reread::Nothing => missing_path(path),
+        Reread::Failed(e) if e.kind() == std::io::ErrorKind::PermissionDenied => denied(path),
+        // A name longer than the system takes, or a directory past what a
+        // read a directory at a time descends, is refused the same way on
+        // every run: the path itself must change.
+        Reread::Failed(e) if e.kind() == std::io::ErrorKind::InvalidFilename => {
+            cannot_read(path, error).not_retryable().hint(LIMITS)
+        }
+        // Too long for a lookup by path, which the system refuses on every
+        // run, whatever is there.
+        Reread::There | Reread::Links | Reread::Failed(_) => {
+            cannot_read(path, error).not_retryable()
+        }
+    }
+}
+
+/// A root a lookup by path refused as too long (`error`: past macOS's
+/// 1,024 bytes, or Linux's 4,095) that is a symbolic link, answered as a shorter root link of
+/// the same kind, followed a directory at a time ([`reread`]): one that
+/// leads nowhere, or under a file, is missing; one under a directory this
+/// user cannot search, denied; a loop, a runtime error. One that leads to
+/// an entry, which a shorter root link would have scanned, is
+/// `path_changed`, not retryable: a scan follows no link it could not look
+/// up by path, so every run meets the same link. `Ok` where the root is no
+/// symbolic link, or cannot be read through descriptors: the walk answers
+/// for it.
+pub(super) fn long_root_link(
+    root: &Path,
+    given: &Path,
+    error: &std::io::Error,
+) -> Result<(), Failure> {
+    match live::stat(root) {
+        Ok(Some(found)) if found.kind == duscope_walk::Kind::Symlink => {}
+        _ => return Ok(()),
+    }
+    Err(match reread(root, Last::Followed) {
+        Reread::Nothing => missing(format!("{} is a symbolic link to nothing", given.display())),
+        Reread::There => Failure::new(
+            Exit::Runtime,
+            "path_changed",
+            format!(
+                "{} is a symbolic link whose path is longer than a lookup by path takes, which a \
+                 scan does not follow there: nothing was scanned",
+                given.display()
+            ),
+        )
+        .hint("Name the directory the link leads to")
+        .not_retryable(),
+        found => reread_failure(given, error, found),
+    })
+}
+
+/// The hint of a path, or a name in it, longer than the system takes.
+const LIMITS: &str = "Name a path of at most 4,096 bytes, each name at most 255 bytes";
+
+/// Whether the read that failed followed a symbolic link in the path's
+/// place.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Last {
+    /// Not: an `lstat`, or a hold, which speaks of the link itself.
+    Kept,
+    /// Followed, as `stat` does.
+    Followed,
+}
+
+/// What [`reread`] finds at a path.
+enum Reread {
+    /// An entry, where every symbolic link on the way and in the path's
+    /// place leads.
+    There,
+    /// Nothing: a directory on the way, or the entry, is not there, or a
+    /// file stands where a directory on the way would be.
+    Nothing,
+    /// More symbolic links than a lookup by path follows; in an MCP tool
+    /// call, any.
+    Links,
+    /// A read failed.
+    Failed(std::io::Error),
+}
+
+/// What is at `path`, which a lookup by path refused as too long, read a
+/// directory at a time with no link followed ([`live::stat_in_dir`]), from
+/// `/` or the working directory: the directory holding the entry within
+/// [`live::MAX_PATH_BYTES`] (`InvalidFilename` past them, as
+/// [`live::stat`] refuses it). Each symbolic link on the way is followed as
+/// a lookup by path follows it, up to the system's limit
+/// ([`duscope_walk::CheckedDir::LINK_LIMIT`]), and one in the path's place
+/// where the read that failed followed it (`last`); `..` goes back up the
+/// directories read, once the one it leaves is found searchable. Only to
+/// tell what failed: what a verb reads, and the walk, which follows no
+/// link, are left as they are. In an MCP tool call, whose paths are bound
+/// with no link on the way, under the call's reads, a link is followed
+/// nowhere.
+fn reread(path: &Path, last: Last) -> Reread {
+    let path = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        match std::env::current_dir() {
+            Ok(dir) => dir.join(path),
+            Err(e) => return Reread::Failed(e),
+        }
+    };
+    if path
+        .parent()
+        .is_some_and(|dir| dir.as_os_str().len() > live::MAX_PATH_BYTES)
+    {
+        return Reread::Failed(std::io::Error::new(
+            std::io::ErrorKind::InvalidFilename,
+            "a directory past the bytes a read a directory at a time descends",
+        ));
+    }
+    if live::is_checked() {
+        follow(&path, 0, last)
+    } else {
+        // Each directory read kept for the next part's read.
+        live::checked(|| follow(&path, duscope_walk::CheckedDir::LINK_LIMIT, last))
+    }
+}
+
+/// A name looked up in a directory to learn whether this user can search
+/// it: any name needs that, there or not, and `..`, the one the system
+/// looks up, is none a read through descriptors takes.
+const ANY_NAME: &str = "...";
+
+/// [`reread`] of `path`, absolute, following at most `limit` symbolic
+/// links, and one in the path's place where `last` says so.
+fn follow(path: &Path, limit: usize, last: Last) -> Reread {
+    let mut at = PathBuf::from("/");
+    let mut left: Vec<OsString> = path
+        .components()
+        .rev()
+        .map(|part| part.as_os_str().to_owned())
+        .collect();
+    let mut links = 0;
+    while let Some(name) = left.pop() {
+        match name.as_bytes() {
+            b"/" => at = PathBuf::from("/"),
+            b"." => {}
+            // The system looks `..` up in the directory it leaves, which
+            // this user must be able to search, as for any name in it.
+            b".." => {
+                if at.parent().is_some()
+                    && let Err(Unread::Io { source, .. }) = live::stat_in_dir(&at.join(ANY_NAME))
+                    && source.kind() == std::io::ErrorKind::PermissionDenied
+                {
+                    return Reread::Failed(source);
+                }
+                at.pop();
+            }
+            _ => {
+                let next = at.join(&name);
+                match live::stat_in_dir(&next) {
+                    Ok(None) => return Reread::Nothing,
+                    // The link the path names, which the read that failed
+                    // spoke of: there.
+                    Ok(Some((found, _)))
+                        if found.kind == duscope_walk::Kind::Symlink
+                            && left.is_empty()
+                            && last == Last::Kept =>
+                    {
+                        return Reread::There;
+                    }
+                    Ok(Some((found, Some(dir)))) if found.kind == duscope_walk::Kind::Symlink => {
+                        if links == limit {
+                            return Reread::Links;
+                        }
+                        links += 1;
+                        match dir.read_link(&name) {
+                            Ok(target) => left.extend(
+                                target
+                                    .components()
+                                    .rev()
+                                    .map(|part| part.as_os_str().to_owned()),
+                            ),
+                            Err(e) => return Reread::Failed(e),
+                        }
+                    }
+                    // A file where a directory on the way would be
+                    // (ENOTDIR).
+                    Ok(Some((found, _)))
+                        if found.kind != duscope_walk::Kind::Dir && !left.is_empty() =>
+                    {
+                        return Reread::Nothing;
+                    }
+                    Ok(Some(_)) => at = next,
+                    Err(Unread::Io { source, .. }) => return Reread::Failed(source),
+                    // A directory just read that is no longer one.
+                    Err(Unread::Changed { .. }) => {
+                        return Reread::Failed(std::io::Error::other(
+                            "a directory on the way changed",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Reread::There
+}
+
+/// `scan_not_found`: nothing is at `path`, the path the command names (or
+/// a file stands where a directory on the way to it would).
+pub(super) fn missing_path(path: &Path) -> Failure {
+    missing(format!("{} does not exist", path.display()))
+}
+
+/// `scan_not_found` for a path the command names, `message` saying why
+/// nothing is there.
+pub(super) fn missing(message: String) -> Failure {
+    Failure::new(Exit::NotFound, "scan_not_found", message).hint(format!(
+        "Check the path, or {} without one",
+        super::run_again()
+    ))
+}
+
+/// The hint of `what` (a path, a directory), which this user may not read:
+/// the verb, or under an MCP tool call the tool, on another, or run by one
+/// who may.
+fn denied_hint(what: &str) -> String {
+    if super::mcp::running_call().is_some() {
+        format!(
+            "{} on {what} you can read, or ask the person who runs the server to run it as a \
+             user who can read the path",
+            upper_first(&super::run_again())
         )
     } else {
-        Failure::new(
-            Exit::Runtime,
-            "io_error",
-            format!("cannot read {}: {error}", path.display()),
+        format!(
+            "{} on {what} you can read, or as a user who can read it",
+            upper_first(&super::run_again())
         )
     }
+}
+
+/// `text` with its first letter upper case, to start a hint.
+fn upper_first(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
 }
 
 /// Whether `index` is a scan, which `latest` may name, rather than a tree
@@ -1410,7 +1710,7 @@ pub fn core_failure(error: CoreError) -> Failure {
             if source.kind() == std::io::ErrorKind::PermissionDenied =>
         {
             Failure::new(Exit::Permission, "permission_denied", error.to_string())
-                .hint("Run duscope clean on a directory you can read")
+                .hint(denied_hint("a directory"))
         }
         CoreError::CleanOverlap(_) => Failure::new(Exit::Usage, "usage", error.to_string())
             .hint("Rerun duscope clean naming each item once, and none inside another"),
@@ -1442,6 +1742,10 @@ pub fn core_failure(error: CoreError) -> Failure {
             Failure::new(Exit::Runtime, "untrusted_index", error.to_string())
                 .hint(duscope_core::index::LINKED_SCANS_HINT)
         }
+        CoreError::PathUnreadable {
+            ref path,
+            ref source,
+        } => path_failure(path, source),
         // What a scan, an import or a rescan builds holds more than the
         // arena's fields: the same tree overflows them again.
         CoreError::ArenaFull(_) => Failure::new(Exit::Runtime, "io_error", error.to_string())

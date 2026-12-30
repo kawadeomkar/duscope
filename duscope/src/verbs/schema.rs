@@ -59,18 +59,12 @@ pub fn run(args: &SchemaArgs, index_dir: Option<&Path>, output: &Output) -> Resu
         .map_or_else(|| cwd.clone(), |p| super::source::real_path(&cwd, p));
     // For an MCP tool call, the path as it is through descriptors: no link
     // put in a directory's place since it was bound is followed.
-    let exists = if super::mcp::bound_roots().is_some() {
-        super::source::live_stat(&path)?.is_some()
-    } else {
-        path.symlink_metadata().is_ok()
-    };
-    if !exists {
-        return Err(Failure::new(
-            Exit::NotFound,
-            "scan_not_found",
-            format!("{} does not exist", path.display()),
-        )
-        .hint("Check the path, or run duscope schema without one"));
+    if super::mcp::bound_roots().is_some() {
+        if super::source::live_stat(&path)?.is_none() {
+            return Err(super::source::missing_path(&path));
+        }
+    } else if let Err(e) = path.symlink_metadata() {
+        return Err(super::source::path_failure(&path, &e));
     }
     // The list of envelopes reads no scan.
     let index = if args.envelope.is_some() {
