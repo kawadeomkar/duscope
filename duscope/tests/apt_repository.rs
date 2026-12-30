@@ -11,14 +11,18 @@
 //! throwaway key, and its `self-test` step runs the key checks. P5-REL-02: the
 //! install commands check the key's fingerprint before apt trusts it, and on
 //! Linux with gpg the script's `self-test` runs that check offline against
-//! throwaway keys.
+//! throwaway keys. P5-PKG-03: `test-key` makes the key again, once, in a new
+//! home with a new passphrase, when gpg fails while making it.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+
+use duscope_testkit::TestEnv;
 
 const SCRIPT: &str = "scripts/apt-repo.sh";
 const SOURCES: &str = "apt/duscope.sources";
@@ -512,4 +516,232 @@ fn p5_rel_02_the_install_commands_stop_on_a_key_of_another_fingerprint() {
         ),
         "{stdout}"
     );
+}
+
+/// gpg's two calls that make a key in `test-key`.
+const GEN: &str = "--quick-gen-key";
+const ADD: &str = "--quick-add-key";
+
+/// What `test-key` says when gpg failed once and it starts again.
+const AGAIN: &str = "apt-repo: gpg failed making the throwaway key: making it again, in a new home with a new passphrase\n";
+
+/// gpg's message for the failure `test-key` met: once in about 800 calls,
+/// gpg 2.4.4's `--quick-add-key` under a loopback passphrase.
+const GPG_FAILED: &str = "gpg: signing failed: Corrupted protection\n";
+
+/// One call that makes a key, of the `gpg` [`test_key`] puts on PATH: `GEN`
+/// or `ADD`, the home and passphrase it was given, and its key argument (the
+/// user id, or the primary key's fingerprint).
+#[derive(Debug)]
+struct KeyCall {
+    op: String,
+    home: String,
+    passphrase: String,
+    key: String,
+}
+
+/// A run of [`test_key`]: the script's output, the calls that make a key,
+/// and the key's directory, in the environment that holds them.
+struct TestKeyRun {
+    out: Output,
+    calls: Vec<KeyCall>,
+    dir: PathBuf,
+    env: TestEnv,
+}
+
+impl TestKeyRun {
+    fn ops(&self) -> Vec<&str> {
+        self.calls.iter().map(|call| call.op.as_str()).collect()
+    }
+}
+
+/// `scripts/apt-repo.sh test-key DIR 365` with a `gpg` before the real one on
+/// PATH. It logs each call that makes a key, and answers the first `fails`
+/// calls of `op` as gpg failed once, with [`GPG_FAILED`], making nothing;
+/// every other call goes to the real gpg. `None` off Linux (the apt
+/// repository's key is made there) and without gpg.
+fn test_key(op: &str, fails: u32) -> Option<TestKeyRun> {
+    if std::env::consts::OS != "linux" {
+        eprintln!("skipped: the apt repository's test key is made on Linux");
+        return None;
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let Some(gpg) = std::env::split_paths(&path)
+        .map(|dir| dir.join("gpg"))
+        .find(|gpg| gpg.is_file())
+    else {
+        duscope_testkit::skip("gpg is not installed");
+        return None;
+    };
+    let env = TestEnv::new();
+    let bin = env.root().join("bin");
+    let log = env.root().join("gpg-calls");
+    fs::create_dir(&bin).unwrap();
+    let wrapper = format!(
+        r#"#!/bin/sh
+op= home= pass= key= prev=
+for a in "$@"; do
+  case $prev in
+    --homedir) home=$a ;;
+    --passphrase) pass=$a ;;
+    {GEN}|{ADD}) op=$prev key=$a ;;
+  esac
+  prev=$a
+done
+if [ -n "$op" ]; then
+  printf '%s\t%s\t%s\t%s\n' "$op" "$home" "$pass" "$key" >> '{log}'
+  if [ "$op" = '{op}' ] && [ "$(grep -c -e "^$op" '{log}')" -le {fails} ]; then
+    printf '%s' '{GPG_FAILED}' >&2
+    echo 'gpg: Key generation failed: Corrupted protection' >&2
+    exit 2
+  fi
+fi
+exec '{gpg}' "$@"
+"#,
+        log = log.display(),
+        gpg = gpg.display(),
+    );
+    fs::write(bin.join("gpg"), wrapper).unwrap();
+    fs::set_permissions(bin.join("gpg"), fs::Permissions::from_mode(0o755)).unwrap();
+    let dir = env.root().join("key");
+    let out = env
+        .command("bash")
+        .arg(root().join(SCRIPT))
+        .arg("test-key")
+        .arg(&dir)
+        .arg("365")
+        .env(
+            "PATH",
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap(),
+        )
+        .output()
+        .unwrap();
+    let calls = fs::read_to_string(&log)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            assert_eq!(fields.len(), 4, "{line}");
+            KeyCall {
+                op: fields[0].to_owned(),
+                home: fields[1].to_owned(),
+                passphrase: fields[2].to_owned(),
+                key: fields[3].to_owned(),
+            }
+        })
+        .collect();
+    Some(TestKeyRun {
+        out,
+        calls,
+        dir,
+        env,
+    })
+}
+
+/// The run made the key `made`, the second try's subkey call: it passed, said
+/// gpg's message and that it starts again, and left the key of `made`'s home
+/// and passphrase, whole, with the page `check-key` takes it with.
+fn assert_made_again(run: &TestKeyRun, made: &KeyCall) {
+    let stdout = String::from_utf8_lossy(&run.out.stdout);
+    let stderr = String::from_utf8_lossy(&run.out.stderr);
+    assert!(run.out.status.success(), "{stdout}{stderr}");
+    assert_eq!(stderr.matches(GPG_FAILED).count(), 1, "{stderr}");
+    assert_eq!(stderr.matches(AGAIN).count(), 1, "{stderr}");
+    assert!(
+        stdout.starts_with(&format!(
+            "a throwaway key {}, its signing subkey ",
+            made.key
+        )),
+        "{stdout}"
+    );
+    let file = |name: &str| fs::read_to_string(run.dir.join(name)).unwrap();
+    assert_eq!(file("passphrase"), format!("{}\n", made.passphrase));
+    assert!(
+        file("doc.md").contains(&format!("\nfingerprint: {}\n", made.key)),
+        "{}",
+        file("doc.md")
+    );
+    for secret in ["subkey.asc", "primary.asc"] {
+        assert!(file(secret).starts_with("-----BEGIN PGP PRIVATE KEY BLOCK-----\n"));
+    }
+    let check = run
+        .env
+        .command("bash")
+        .arg(root().join(SCRIPT))
+        .arg("check-key")
+        .arg(run.dir.join("duscope.gpg"))
+        .arg(run.dir.join("doc.md"))
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&check.stdout);
+    assert!(
+        check.status.success() && said.contains(&format!(": the key {}, as ", made.key)),
+        "{said}{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+}
+
+/// P5-PKG-03: when gpg fails while `test-key` makes the signing subkey, as
+/// gpg 2.4.4 did once in about 800 calls ("signing failed: Corrupted
+/// protection"), or the primary key, the script shows gpg's message, says it
+/// starts again, and makes the key again, once, from the primary key, in a
+/// new home with a new passphrase. The key it leaves is the second try's,
+/// whole: `check-key` takes it with the page `test-key` wrote.
+#[test]
+fn p5_pkg_03_test_key_is_made_again_once_when_gpg_fails() {
+    let Some(run) = test_key(ADD, 1) else {
+        return;
+    };
+    assert_eq!(run.ops(), [GEN, ADD, GEN, ADD], "{:?}", run.calls);
+    let (first, second) = (&run.calls[..2], &run.calls[2..]);
+    for tried in [first, second] {
+        assert_eq!(tried[0].home, tried[1].home);
+        assert_eq!(tried[0].passphrase, tried[1].passphrase);
+    }
+    assert_ne!(first[0].home, second[0].home);
+    assert_ne!(first[0].passphrase, second[0].passphrase);
+    assert_ne!(first[1].key, second[1].key, "the second try's primary key");
+    assert_made_again(&run, &second[1]);
+
+    let Some(run) = test_key(GEN, 1) else {
+        return;
+    };
+    assert_eq!(run.ops(), [GEN, GEN, ADD], "{:?}", run.calls);
+    let calls = &run.calls;
+    assert_ne!(calls[0].home, calls[1].home);
+    assert_ne!(calls[0].passphrase, calls[1].passphrase);
+    assert_eq!(calls[1].home, calls[2].home);
+    assert_eq!(calls[1].passphrase, calls[2].passphrase);
+    assert_made_again(&run, &calls[2]);
+}
+
+/// P5-PKG-03: gpg failing on the second try too stops `test-key`, after
+/// gpg's message for each try, and leaves no key: two tries, never a third.
+#[test]
+fn p5_pkg_03_test_key_fails_when_gpg_fails_twice() {
+    for (op, ops) in [(ADD, &[GEN, ADD, GEN, ADD][..]), (GEN, &[GEN, GEN][..])] {
+        // Nine: every call of `op`, of the two at most.
+        let Some(run) = test_key(op, 9) else {
+            return;
+        };
+        let stderr = String::from_utf8_lossy(&run.out.stderr);
+        assert!(!run.out.status.success(), "{op}: {stderr}");
+        assert_eq!(run.ops(), ops, "{:?}", run.calls);
+        assert_eq!(stderr.matches(GPG_FAILED).count(), 2, "{op}: {stderr}");
+        assert_eq!(stderr.matches(AGAIN).count(), 1, "{op}: {stderr}");
+        assert_eq!(
+            stderr.lines().last(),
+            Some("apt-repo: gpg failed twice making the throwaway key"),
+            "{op}: {stderr}"
+        );
+        for file in [
+            "duscope.gpg",
+            "subkey.asc",
+            "primary.asc",
+            "passphrase",
+            "doc.md",
+        ] {
+            assert!(!run.dir.join(file).exists(), "{op}: {file}");
+        }
+    }
 }
