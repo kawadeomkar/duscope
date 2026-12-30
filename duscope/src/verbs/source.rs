@@ -321,7 +321,7 @@ fn failure(path: &Path, error: &std::io::Error, last: Last) -> Failure {
         // A loop of symbolic links in the path's place or on the way to it
         // (ELOOP) is followed the same way on every run, as a tool call
         // finds a link there on every call: a link must change.
-        kind if format!("{kind:?}") == "FilesystemLoop" => unread().not_retryable(),
+        kind if a_link_loop(kind) => unread().not_retryable(),
         _ => unread(),
     }
 }
@@ -586,6 +586,186 @@ fn denied_hint(what: &str) -> String {
             upper_first(&super::run_again())
         )
     }
+}
+
+/// Who named a file the command reads, which decides what a file that is
+/// not there, or not a file of its kind, answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Named<'a> {
+    /// A flag, such as `--exclude-from`: a usage error.
+    Flag(&'a str),
+    /// The configuration: the file `--config` or `DUSCOPE_CONFIG` names, or
+    /// one a key of it names. A usage error, which the configuration's hint
+    /// goes with.
+    Configuration,
+    /// The configuration's default file, which nothing on the command line
+    /// names: as [`Named::Configuration`], and `--config none` leaves it
+    /// unread.
+    DefaultConfiguration,
+    /// The verb, as the input it reads (`import FILE`): a file that could
+    /// not be read, which a rerun does not read either.
+    Input,
+}
+
+/// The failure of a read of `file`, a file the command line or the
+/// configuration names (`named`), that failed with `error`; `message` says
+/// so in the words of the caller. One answer for each kind of failure,
+/// whichever flag or verb named the file: denied, `permission_denied` with
+/// the `chmod` that lets it be read ([`chmod_hint`]); not there, or not a
+/// file of its kind (a directory, a FIFO, a socket or a device, past its
+/// cap, not UTF-8), or a path no read gets to (a name too long, a loop of
+/// symbolic links), as `named` says; anything else, `io_error`, which a
+/// later run may not meet.
+pub(crate) fn named_file_failure(
+    named: Named<'_>,
+    file: &Path,
+    message: String,
+    error: &std::io::Error,
+) -> Failure {
+    use std::io::ErrorKind;
+
+    let kind = error.kind();
+    if kind == ErrorKind::PermissionDenied {
+        let otherwise = match named {
+            Named::DefaultConfiguration => "or run duscope with --config none",
+            _ => "or rerun duscope as a user who can read it",
+        };
+        return Failure::new(Exit::Permission, "permission_denied", message)
+            .hint(chmod_hint(file, "u+r", otherwise));
+    }
+    let absent = matches!(
+        kind,
+        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::IsADirectory
+    );
+    let refused = matches!(
+        kind,
+        ErrorKind::InvalidInput
+            | ErrorKind::FileTooLarge
+            | ErrorKind::InvalidData
+            | ErrorKind::InvalidFilename
+    ) || a_link_loop(kind)
+        || (!absent && not_a_file(file));
+    match named {
+        Named::Flag(flag) if absent || refused => {
+            Failure::new(Exit::Usage, "usage", message).hint(format!(
+                "Check the file {flag} names, then {} again",
+                super::run_again()
+            ))
+        }
+        Named::Configuration | Named::DefaultConfiguration if absent || refused => {
+            Failure::new(Exit::Usage, "usage", message).hint(crate::cli::CONFIG_HINT)
+        }
+        Named::Input if absent || refused => Failure::new(Exit::Runtime, "io_error", message)
+            .hint("Check the file's path")
+            .not_retryable(),
+        _ => Failure::new(Exit::Runtime, "io_error", message).hint(format!(
+            "{} again once the file can be read",
+            upper_first(&super::run_again())
+        )),
+    }
+}
+
+/// The hint of `file`, which this user was denied: where its own entry can
+/// be looked at, its mode refused the read, and the `chmod` of `access`
+/// lets its owner read it; where a directory above it cannot be searched,
+/// the lookup refused it, and the hint names that directory and the
+/// `chmod u+x` that lets its owner search it. `otherwise` ends the hint.
+/// Told apart once the read has failed ([`closed_above`]), never before a
+/// read.
+pub(super) fn chmod_hint(file: &Path, access: &str, otherwise: &str) -> String {
+    match closed_above(file) {
+        Some(dir) => {
+            let dir = shell_quote(&dir.display().to_string());
+            format!(
+                "The directory {dir} above the file cannot be searched: run chmod u+x {dir} \
+                 where it is yours, {otherwise}"
+            )
+        }
+        None => format!(
+            "Run chmod {access} {} where it is yours, {otherwise}",
+            shell_quote(&file.display().to_string())
+        ),
+    }
+}
+
+/// The directory above `file` that this user may not search, where a read
+/// of `file` was refused by its lookup rather than by its own mode: a stat
+/// of the file, refused too, then of each directory above it, nearest
+/// first, until one's own entry can be looked at, which is the one whose
+/// search was refused. Where `file` is a symbolic link, whose own entry can
+/// be looked at, the lookup refused was of where it leads: that path is
+/// walked up instead. `None` where the file's own entry can be looked at
+/// and it is no link, or no directory above it is found to be the one; and
+/// in an MCP tool call, whose reply names neither the file nor where it
+/// lies (P5-SEC-08), and which looks nothing up by path for it.
+fn closed_above(file: &Path) -> Option<PathBuf> {
+    use std::io::ErrorKind;
+
+    if live::is_checked() {
+        return None;
+    }
+    match std::fs::metadata(file) {
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
+        _ => return None,
+    }
+    // Each link of a chain is looked at in turn: a loop fails the stat
+    // above with ELOOP, which ends it.
+    if std::fs::symlink_metadata(file).is_ok() {
+        let target = std::fs::read_link(file).ok()?;
+        let led = match file.parent() {
+            Some(dir) => dir.join(target),
+            None => target,
+        };
+        return closed_above(&led);
+    }
+    for dir in file.ancestors().skip(1) {
+        // A relative path's last directory above it: the working one.
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        match std::fs::metadata(dir) {
+            Ok(_) => return Some(dir.to_owned()),
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Whether `file` is a socket or a device, whose open failed: not a file of
+/// its kind, as a FIFO or a directory is not, whichever reader met it (one
+/// that checks the type first refuses it itself; one that opens first meets
+/// the open's error, a socket's EOPNOTSUPP on macOS and ENXIO on Linux).
+/// Asked once the read has failed, never before one. In an MCP tool call
+/// looked at through descriptors, no link followed, as the call reads.
+fn not_a_file(file: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+
+    if live::is_checked() {
+        return live::stat(file).ok().flatten().is_some_and(|found| {
+            matches!(
+                found.kind,
+                duscope_walk::Kind::Socket | duscope_walk::Kind::Char | duscope_walk::Kind::Block
+            )
+        });
+    }
+    std::fs::metadata(file).is_ok_and(|found| {
+        let kind = found.file_type();
+        kind.is_socket() || kind.is_char_device() || kind.is_block_device()
+    })
+}
+
+/// Whether `kind` is `ELOOP`'s: a symbolic link on the way to a file or a
+/// path, or in its place, leads round to itself or through too many others,
+/// as it will on the next run. Read through descriptors, as a tool call
+/// reads a table the configuration names, no such link is followed and the
+/// file reads as absent: for a named file, a usage error either way.
+/// `ErrorKind::FilesystemLoop` is not stable on the toolchain duscope
+/// builds with, so the kind is told by its name.
+fn a_link_loop(kind: std::io::ErrorKind) -> bool {
+    format!("{kind:?}") == "FilesystemLoop"
 }
 
 /// `text` with its first letter upper case, to start a hint.
@@ -1821,10 +2001,10 @@ fn unreadable(error: &CoreError) -> Failure {
             } else {
                 "u+r"
             };
-            let hint = format!(
-                "Run chmod {access} {} where it is yours, or rerun duscope as a user who can read \
-                 it",
-                shell_quote(file)
+            let hint = chmod_hint(
+                Path::new(file),
+                access,
+                "or rerun duscope as a user who can read it",
             );
             Failure::new(Exit::Permission, "permission_denied", error.to_string()).hint(hint)
         }

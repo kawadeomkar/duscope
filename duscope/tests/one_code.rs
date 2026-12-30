@@ -1166,3 +1166,668 @@ fn p5_cli_07a_a_root_the_server_cannot_reach_is_permission_denied() {
     );
     drop(sweep);
 }
+
+/// The files the command line or the configuration names, each with the
+/// command that reads it: a flag's file of patterns or of rules, a file
+/// the configuration's key names, the configuration itself, a saved scan
+/// named by its file, and the file `import` reads. `dir` holds each file,
+/// under the name the command gives; `config` is where each configuration
+/// that names a file is written.
+fn named_files(root: &Path, dir: &Path, config: &Path) -> Vec<(&'static str, Vec<String>)> {
+    let file = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+    let configured = |name: &str, text: String| {
+        let at = config.join(name);
+        fs::write(&at, text).unwrap();
+        at.to_str().unwrap().to_owned()
+    };
+    let root = s(root).to_owned();
+    let classes = configured(
+        "classes.config.toml",
+        format!("[classes]\nextra = {:?}\n", file("classes.toml")),
+    );
+    let caches = configured(
+        "caches.config.toml",
+        format!("[caches]\nextra = {:?}\n", file("caches.toml")),
+    );
+    let args = |list: &[&str]| list.iter().map(|&a| a.to_owned()).collect::<Vec<_>>();
+    vec![
+        (
+            "--exclude-from",
+            args(&["top", &root, "--exclude-from", &file("opt.txt")]),
+        ),
+        (
+            "--ignore-from",
+            args(&["scan", &root, "--ignore-from", &file("opt.txt")]),
+        ),
+        (
+            "--classes",
+            args(&["by-type", &root, "--classes", &file("classes.toml")]),
+        ),
+        (
+            "[classes] extra",
+            args(&["by-type", &root, "--config", &classes]),
+        ),
+        (
+            "[caches] extra",
+            args(&["caches", &root, "--config", &caches]),
+        ),
+        (
+            "--config",
+            args(&["top", &root, "--config", &file("config.toml")]),
+        ),
+        (
+            "--scan",
+            args(&[
+                "top",
+                &root,
+                "--trust",
+                &file("scan.duscope"),
+                "--scan",
+                &file("scan.duscope"),
+            ]),
+        ),
+        ("import", args(&["import", &file("import.json")])),
+    ]
+}
+
+/// The command's answer under `--json`.
+fn json_run(env: &TestEnv, args: &[String]) -> Output {
+    env.cmd().args(args).arg("--json").output().unwrap()
+}
+
+#[test]
+fn p5_cli_07a_a_missing_named_file_answers_its_kinds_code_from_every_flag() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    let config = fs::canonicalize(env.tmp_dir()).unwrap();
+    let none = config.join("none");
+    for (named, args) in named_files(&root, &none, &config) {
+        let out = json_run(&env, &args);
+        let (exit, code, retryable, fixable_by) = match named {
+            // A saved scan asked for: exit 3, as ever.
+            "--scan" => (3, "scan_not_found", false, "agent"),
+            // The file the verb reads, which no rerun finds either.
+            "import" => (1, "io_error", false, "user"),
+            // A file of options: the command line is wrong.
+            _ => (2, "usage", false, "agent"),
+        };
+        let error = error(&out, exit);
+        assert_eq!(
+            fields(&error),
+            expect(code, retryable, fixable_by),
+            "{named}: {error}"
+        );
+        let hint = error["hint"].as_str().unwrap();
+        match named {
+            "--exclude-from" | "--ignore-from" | "--classes" => {
+                assert!(
+                    hint.starts_with(&format!("Check the file {named} names")),
+                    "{hint}"
+                );
+            }
+            "[classes] extra" | "[caches] extra" | "--config" => assert_eq!(
+                hint,
+                "Fix the configuration file, or run duscope with --config none"
+            ),
+            "import" => assert_eq!(hint, "Check the file's path"),
+            _ => {}
+        }
+    }
+    // A FIFO, a directory: refused for their kind, as a missing file is.
+    let fifo = config.join("fifo");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for file in [&fifo, &config] {
+        let out = run(
+            &env,
+            &["top", s(&root), "--exclude-from", s(file), "--json"],
+        );
+        let error = error(&out, 2);
+        assert_eq!(fields(&error), expect("usage", false, "agent"), "{error}");
+    }
+}
+
+#[test]
+fn p5_cli_07a_an_unreadable_named_file_answers_one_code() {
+    let env = TestEnv::new();
+    if !env.fixtures().unreadable_effective() {
+        duscope_testkit::skip("running as root, a mode-000 file is readable");
+        return;
+    }
+    let root = tree(&env);
+    let config = fs::canonicalize(env.tmp_dir()).unwrap();
+    let closed = config.join("closed");
+    fs::create_dir(&closed).unwrap();
+    let names = [
+        "opt.txt",
+        "classes.toml",
+        "caches.toml",
+        "config.toml",
+        "scan.duscope",
+        "import.json",
+    ];
+    for name in names {
+        fs::write(closed.join(name), b"").unwrap();
+        fs::set_permissions(closed.join(name), fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    for (named, args) in named_files(&root, &closed, &config) {
+        let out = json_run(&env, &args);
+        let error = error(&out, 4);
+        assert_eq!(
+            fields(&error),
+            expect("permission_denied", false, "user"),
+            "{named}: {error}"
+        );
+        // The chmod that lets this user read the file it names.
+        let hint = error["hint"].as_str().unwrap();
+        assert!(hint.starts_with("Run chmod u+r "), "{named}: {hint}");
+        assert!(
+            names
+                .iter()
+                .any(|name| hint.contains(&format!("/closed/{name} "))),
+            "{named}: {hint}"
+        );
+    }
+    for name in names {
+        fs::set_permissions(closed.join(name), fs::Permissions::from_mode(0o644)).unwrap();
+    }
+}
+
+/// A file the command names that no read gets to, a loop of symbolic links
+/// in its place or a name too long, is refused as a missing one is: `usage`,
+/// exit 2, from every flag and from the configuration, and through
+/// `duscope mcp --config` for the tables the configuration names alike;
+/// `io_error`, not retryable, for `import`'s file; `scan_not_found` for a
+/// saved scan's. A rerun meets it again.
+#[test]
+fn p5_cli_07a_a_link_loop_or_a_long_name_is_usage_from_every_flag() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    let config = fs::canonicalize(env.tmp_dir()).unwrap();
+    // Each file a link to itself; each file in a directory whose name is
+    // past what the system takes.
+    let loops = config.join("loops");
+    fs::create_dir(&loops).unwrap();
+    for name in [
+        "opt.txt",
+        "classes.toml",
+        "caches.toml",
+        "config.toml",
+        "scan.duscope",
+        "import.json",
+    ] {
+        symlink(name, loops.join(name)).unwrap();
+    }
+    let long = config.join("a".repeat(300));
+    for (case, dir) in [("a loop of links", &loops), ("a name too long", &long)] {
+        for (named, args) in named_files(&root, dir, &config) {
+            match named {
+                // A saved scan asked for by its file: none is there, exit 3
+                // as for a missing one.
+                "--scan" => {
+                    let error = error(&json_run(&env, &args), 3);
+                    assert_eq!(
+                        fields(&error),
+                        expect("scan_not_found", false, "agent"),
+                        "{case}, {named}: {error}"
+                    );
+                    continue;
+                }
+                // The file the verb reads, which no rerun reads either.
+                "import" => {
+                    let error = error(&json_run(&env, &args), 1);
+                    assert_eq!(
+                        fields(&error),
+                        expect("io_error", false, "user"),
+                        "{case}, {named}: {error}"
+                    );
+                    assert_eq!(error["hint"], "Check the file's path", "{case}");
+                    continue;
+                }
+                _ => {}
+            }
+            let error = error(&json_run(&env, &args), 2);
+            assert_eq!(
+                fields(&error),
+                expect("usage", false, "agent"),
+                "{case}, {named}: {error}"
+            );
+            let hint = error["hint"].as_str().unwrap();
+            if named.starts_with("--") && named != "--config" {
+                assert!(
+                    hint.starts_with(&format!("Check the file {named} names")),
+                    "{case}, {named}: {hint}"
+                );
+            } else {
+                assert_eq!(
+                    hint, "Fix the configuration file, or run duscope with --config none",
+                    "{case}, {named}"
+                );
+            }
+        }
+        for (table, tool) in [("caches", "duscope_caches"), ("classes", "duscope_by_type")] {
+            let configured = config.join(format!("{table}.mcp.toml"));
+            let file = dir.join(format!("{table}.toml"));
+            fs::write(&configured, format!("[{table}]\nextra = {:?}\n", s(&file))).unwrap();
+            let args = ["mcp", "--roots", s(&root), "--config", s(&configured)];
+            let answers = served(&env, &args, &[(tool, json!({ "path": root }))]);
+            assert_eq!(
+                fields(&answers[0]["error"]),
+                expect("usage", false, "agent"),
+                "{case}, {tool}: {}",
+                answers[0]
+            );
+        }
+    }
+}
+
+/// A file whose read fails for a reason of its own: where there is one,
+/// `/proc/self/mem`, whose first page no process maps (EIO); else a
+/// descriptor this process has not opened, through macOS's `/dev/fd`
+/// (EBADF).
+fn unreadable_for_its_own_reason() -> &'static str {
+    if Path::new("/proc/self/mem").exists() {
+        "/proc/self/mem"
+    } else {
+        "/dev/fd/250"
+    }
+}
+
+/// A configuration file that cannot be read for a reason of its own says
+/// to run the verb that read it again, whichever verb that is, `mcp`
+/// included: the verb is named before the configuration is read.
+#[test]
+fn p5_cli_07a_a_configuration_read_failure_names_the_verb() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    let file = unreadable_for_its_own_reason();
+    for verb in ["top", "summary", "by-type"] {
+        let out = run(&env, &[verb, s(&root), "--config", file, "--json"]);
+        let error = error(&out, 1);
+        assert_eq!(error["code"], "io_error", "{verb}: {error}");
+        assert_eq!(
+            error["hint"],
+            format!("Run duscope {verb} again once the file can be read"),
+            "{verb}"
+        );
+    }
+    let out = run(&env, &["mcp", "--roots", s(&root), "--config", file]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        stderr_lines(&out).1,
+        "hint: Run duscope mcp again once the file can be read"
+    );
+}
+
+/// Modes taken from files and directories for a test, put back to 0755
+/// when dropped, so that the environment's cleanup removes them.
+#[derive(Default)]
+struct Closed(Vec<PathBuf>);
+
+impl Closed {
+    fn set(&mut self, path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        self.0.push(path.to_owned());
+    }
+}
+
+impl Drop for Closed {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+        }
+    }
+}
+
+/// A file this user is denied, named by a flag, by the configuration, by a
+/// key of it, by `--scan` or as `import`'s: where its own mode refuses the
+/// read, the `chmod u+r` of the file; where a directory above it cannot be
+/// searched (mode 000, or 0600, listed but not searched), that directory
+/// and the `chmod u+x` of it. The configuration's default file, which no
+/// flag names, may also be left unread with `--config none`.
+#[test]
+fn p5_cli_07a_a_denied_file_hint_names_what_to_open() {
+    let env = TestEnv::new();
+    if !env.fixtures().unreadable_effective() {
+        duscope_testkit::skip("running as root, a mode-000 file is readable");
+        return;
+    }
+    let root = tree(&env);
+    let saved = run(&env, &["scan", s(&root), "--save", "--json"]);
+    assert!(saved.status.success(), "{saved:?}");
+    let scans = env.index_dir().join("scans");
+    let index = fs::read_dir(&scans)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let dir = fs::canonicalize(env.tmp_dir()).unwrap();
+    let mut closed = Closed::default();
+    for (case, mode) in [("own", 0o755), ("shut", 0o000), ("listed", 0o600)] {
+        let holder = dir.join(case);
+        fs::create_dir(&holder).unwrap();
+        for name in ["opt.txt", "config.toml", "caches.toml", "import.json"] {
+            fs::write(holder.join(name), b"").unwrap();
+        }
+        fs::copy(&index, holder.join("scan.duscope")).unwrap();
+        let caches = dir.join(format!("{case}.caches.config.toml"));
+        let table = holder.join("caches.toml");
+        fs::write(&caches, format!("[caches]\nextra = {:?}\n", s(&table))).unwrap();
+        let file = |name: &str| s(&holder.join(name)).to_owned();
+        let index = file("scan.duscope");
+        let trusted = |verb: &[&str]| {
+            let mut args: Vec<String> = verb.iter().map(|arg| (*arg).to_owned()).collect();
+            args.extend(["--trust".to_owned(), index.clone()]);
+            args
+        };
+        let routes: [(&str, Vec<String>); 8] = [
+            (
+                "--exclude-from",
+                vec![
+                    "top".into(),
+                    s(&root).into(),
+                    "--exclude-from".into(),
+                    file("opt.txt"),
+                ],
+            ),
+            (
+                "--config",
+                vec![
+                    "top".into(),
+                    s(&root).into(),
+                    "--config".into(),
+                    file("config.toml"),
+                ],
+            ),
+            (
+                "[caches] extra",
+                vec![
+                    "caches".into(),
+                    s(&root).into(),
+                    "--config".into(),
+                    s(&caches).into(),
+                ],
+            ),
+            (
+                "--scan",
+                vec![
+                    "top".into(),
+                    s(&root).into(),
+                    "--trust".into(),
+                    file("scan.duscope"),
+                    "--scan".into(),
+                    file("scan.duscope"),
+                ],
+            ),
+            ("import", vec!["import".into(), file("import.json")]),
+            ("scans --check", trusted(&["scans", "--check", &index])),
+            ("diff", trusted(&["diff", &index, &index])),
+            (
+                "rescan --scan",
+                trusted(&["rescan", s(&root), "--scan", &index]),
+            ),
+        ];
+        if case == "own" {
+            for name in [
+                "opt.txt",
+                "config.toml",
+                "caches.toml",
+                "import.json",
+                "scan.duscope",
+            ] {
+                closed.set(&holder.join(name), 0o000);
+            }
+        } else {
+            closed.set(&holder, mode);
+        }
+        for (named, args) in routes {
+            let error = error(&json_run(&env, &args), 4);
+            assert_eq!(
+                fields(&error),
+                expect("permission_denied", false, "user"),
+                "{case}, {named}: {error}"
+            );
+            let hint = error["hint"].as_str().unwrap();
+            if case == "own" {
+                assert!(
+                    hint.starts_with(&format!("Run chmod u+r {}/", holder.display()))
+                        && hint.ends_with(
+                            " where it is yours, or rerun duscope as a user who can read it"
+                        ),
+                    "{case}, {named}: {hint}"
+                );
+            } else {
+                assert_eq!(
+                    hint,
+                    format!(
+                        "The directory {0} above the file cannot be searched: run chmod u+x {0} \
+                         where it is yours, or rerun duscope as a user who can read it",
+                        holder.display()
+                    ),
+                    "{case}, {named}"
+                );
+            }
+        }
+    }
+    // A symbolic link, in a directory this user may search, to a file under
+    // one it may not, and a link to that link: the hint names the directory
+    // the file lies under, not the link's own.
+    for case in ["shut", "listed"] {
+        let holder = dir.join(case);
+        for (name, flag) in [("opt.txt", "--exclude-from"), ("config.toml", "--config")] {
+            let link = dir.join(format!("{case}.{name}.link"));
+            symlink(format!("{case}/{name}"), &link).unwrap();
+            let chained = dir.join(format!("{case}.{name}.chained"));
+            symlink(link.file_name().unwrap(), &chained).unwrap();
+            for named in [&link, &chained] {
+                let args = ["top", s(&root), flag, s(named)].map(str::to_owned);
+                let error = error(&json_run(&env, &args), 4);
+                assert_eq!(
+                    error["hint"],
+                    format!(
+                        "The directory {0} above the file cannot be searched: run chmod u+x {0} \
+                         where it is yours, or rerun duscope as a user who can read it",
+                        holder.display()
+                    ),
+                    "{case}, {flag} {}: {error}",
+                    named.display()
+                );
+            }
+        }
+    }
+    // The default file, which --config none leaves unread.
+    let home = env.xdg_config_home().join("duscope");
+    fs::create_dir_all(&home).unwrap();
+    let config = home.join("config.toml");
+    fs::write(&config, "").unwrap();
+    closed.set(&config, 0o000);
+    let default_file = error(&run(&env, &["top", s(&root), "--json"]), 4);
+    assert_eq!(
+        default_file["hint"],
+        format!(
+            "Run chmod u+r {} where it is yours, or run duscope with --config none",
+            config.display()
+        )
+    );
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o644)).unwrap();
+    closed.set(&home, 0o000);
+    let default_dir = error(&run(&env, &["top", s(&root), "--json"]), 4);
+    assert_eq!(
+        default_dir["hint"],
+        format!(
+            "The directory {0} above the file cannot be searched: run chmod u+x {0} where it is \
+             yours, or run duscope with --config none",
+            home.display()
+        )
+    );
+    drop(closed);
+}
+
+/// A `[caches] extra` table under a directory this user may not search:
+/// `permission_denied` from a shell, wherever the configuration lies, and
+/// through `duscope_caches` where the server's own configuration, outside
+/// the roots, names it. A configuration within the roots, which a client
+/// may have written, must name files that can be followed within them: one
+/// that cannot be, for this reason or any other, is the configuration's
+/// one error, `usage`, which gives no reason.
+#[test]
+fn p5_cli_07a_a_table_under_a_closed_directory_answers_by_where_the_configuration_lies() {
+    let env = TestEnv::new();
+    if !env.fixtures().unreadable_effective() {
+        duscope_testkit::skip("running as root, a mode-000 directory is searchable");
+        return;
+    }
+    let root = tree(&env);
+    let dir = fs::canonicalize(env.tmp_dir()).unwrap();
+    let mut closed = Closed::default();
+    let cases = [
+        ("the server's", dir.join("shut"), dir.join("server.toml")),
+        ("a client's", root.join("shut"), root.join("client.toml")),
+    ];
+    for (_, holder, config) in &cases {
+        fs::create_dir(holder).unwrap();
+        let table = holder.join("caches.toml");
+        fs::write(&table, "").unwrap();
+        fs::write(config, format!("[caches]\nextra = {:?}\n", s(&table))).unwrap();
+        closed.set(holder, 0o000);
+    }
+    for (whose, _, config) in &cases {
+        let shell = error(
+            &run(&env, &["caches", s(&root), "--config", s(config), "--json"]),
+            4,
+        );
+        assert_eq!(
+            fields(&shell),
+            expect("permission_denied", false, "user"),
+            "{whose}: {shell}"
+        );
+        let args = ["mcp", "--roots", s(&root), "--config", s(config)];
+        let answers = served(&env, &args, &[("duscope_caches", json!({ "path": root }))]);
+        let error = &answers[0]["error"];
+        let (answer, message) = if *whose == "the server's" {
+            (
+                expect("permission_denied", false, "user"),
+                "the file the configuration's [caches] extra names cannot be used",
+            )
+        } else {
+            (
+                expect("usage", false, "agent"),
+                "duscope's configuration file cannot be used",
+            )
+        };
+        assert_eq!(fields(error), answer, "{whose}: {error}");
+        assert_eq!(error["message"], message, "{whose}");
+    }
+    drop(closed);
+}
+
+/// A socket named as a file, which no one reads as a file, is refused for
+/// its kind as a FIFO or a directory is, whichever reader meets it and
+/// whatever error its open gives: `usage` from every flag and from the
+/// configuration, on the command line and through `duscope mcp --config`;
+/// `io_error`, not retryable, as `import`'s file; `scan_not_found` as a
+/// saved scan's.
+#[test]
+fn p5_cli_07a_a_socket_named_as_a_file_answers_for_its_kind() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    let config = fs::canonicalize(env.tmp_dir()).unwrap();
+    let sockets = config.join("sockets");
+    fs::create_dir(&sockets).unwrap();
+    // Each bound where its path fits in a socket address, then moved
+    // beside the test's other files.
+    for name in [
+        "opt.txt",
+        "classes.toml",
+        "caches.toml",
+        "config.toml",
+        "scan.duscope",
+        "import.json",
+    ] {
+        let short = std::env::temp_dir().join(format!("one-code-{}.sock", std::process::id()));
+        drop(std::os::unix::net::UnixListener::bind(&short).unwrap());
+        fs::rename(&short, sockets.join(name)).unwrap();
+    }
+    for (named, args) in named_files(&root, &sockets, &config) {
+        let out = json_run(&env, &args);
+        let (exit, code, fixable_by) = match named {
+            "--scan" => (3, "scan_not_found", "agent"),
+            "import" => (1, "io_error", "user"),
+            _ => (2, "usage", "agent"),
+        };
+        let error = error(&out, exit);
+        assert_eq!(
+            fields(&error),
+            expect(code, false, fixable_by),
+            "{named}: {error}"
+        );
+    }
+    for (table, tool) in [("caches", "duscope_caches"), ("classes", "duscope_by_type")] {
+        let configured = config.join(format!("{table}.mcp.toml"));
+        let file = sockets.join(format!("{table}.toml"));
+        fs::write(&configured, format!("[{table}]\nextra = {:?}\n", s(&file))).unwrap();
+        let args = ["mcp", "--roots", s(&root), "--config", s(&configured)];
+        let answers = served(&env, &args, &[(tool, json!({ "path": root }))]);
+        assert_eq!(
+            fields(&answers[0]["error"]),
+            expect("usage", false, "agent"),
+            "{tool}: {}",
+            answers[0]
+        );
+    }
+}
+
+/// The manual's EXIT STATUS lists under each status the error codes that
+/// end a run with it, as the table every error object takes its exit from
+/// (`duscope_core::envelope::ERROR_TABLE`) gives them.
+#[test]
+fn p5_cli_07a_the_manual_lists_each_exit_status_codes() {
+    let env = TestEnv::new();
+    let out = run(&env, &["man"]);
+    assert!(out.status.success(), "{out:?}");
+    let page = String::from_utf8(out.stdout).unwrap();
+    let section = page
+        .split(".SH \"EXIT STATUS\"")
+        .nth(1)
+        .and_then(|rest| rest.split("\n.SH ").next())
+        .unwrap();
+    let mut listed: Vec<(u8, Vec<String>)> = Vec::new();
+    for paragraph in section.split(".TP\n.B ").skip(1) {
+        let (status, text) = paragraph.split_once('\n').unwrap();
+        let text = text.replace('\n', " ");
+        let mut codes: Vec<String> = text
+            .split_once("Codes: ")
+            .map(|(_, rest)| rest.split('.').next().unwrap())
+            .map(|list| list.split(", ").map(str::to_owned).collect())
+            .unwrap_or_default();
+        codes.sort();
+        listed.push((status.trim().parse().unwrap(), codes));
+    }
+    let mut statuses: Vec<u8> = duscope_core::envelope::ERROR_TABLE
+        .iter()
+        .map(|row| row.exit)
+        .chain([0])
+        .collect();
+    statuses.sort_unstable();
+    statuses.dedup();
+    let table: Vec<(u8, Vec<String>)> = statuses
+        .iter()
+        .map(|&status| {
+            let mut codes: Vec<String> = duscope_core::envelope::ERROR_TABLE
+                .iter()
+                .filter(|row| row.exit == status)
+                .map(|row| row.code.to_owned())
+                .collect();
+            codes.sort();
+            (status, codes)
+        })
+        .collect();
+    listed.sort();
+    assert_eq!(listed, table, "the manual's EXIT STATUS");
+}

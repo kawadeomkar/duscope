@@ -195,7 +195,8 @@ pub struct Resolved {
 /// with the same options as the verb would scan with), and is `Ok(None)`
 /// when none contains the path, which a verb then scans. A prefix or an
 /// index path that names nothing, or a path outside the scan it names, is
-/// [`CoreError::ScanNotFound`]; a prefix more than one scan has is
+/// [`CoreError::ScanNotFound`]; an index path the system refuses to look
+/// up, [`CoreError::IndexUnreadable`]; a prefix more than one scan has is
 /// [`CoreError::Selector`].
 pub fn resolve_scan(
     selector: &ScanSelector,
@@ -231,11 +232,24 @@ pub fn resolve_scan(
         }
         ScanSelector::File(file) => {
             let file = q.cwd.join(file);
-            if !file.is_file() {
-                return Err(CoreError::ScanNotFound(format!(
-                    "no index file at {}",
-                    file.display()
-                )));
+            match std::fs::metadata(&file) {
+                Ok(found) if found.is_file() => {}
+                // A directory above it this user may not search: whether a
+                // file is there cannot be told, and the system refused it,
+                // as it refuses an index file whose own mode is closed.
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Err(CoreError::IndexUnreadable {
+                        file: file.display().to_string(),
+                        message: format!("cannot read the index {}: {e}", file.display()),
+                        kind: e.kind(),
+                    });
+                }
+                _ => {
+                    return Err(CoreError::ScanNotFound(format!(
+                        "no index file at {}",
+                        file.display()
+                    )));
+                }
             }
             // The resolved path is the one checked, so the one opened: a
             // link on the way cannot be turned elsewhere in between.

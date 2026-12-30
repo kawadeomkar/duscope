@@ -22,6 +22,7 @@ mod treemap;
 mod view;
 
 pub use scan::report_interrupt;
+pub(crate) use source::{Named, named_file_failure};
 
 use std::fmt;
 
@@ -47,7 +48,8 @@ pub enum Exit {
     Usage = 2,
     /// The path (or scan) does not exist.
     NotFound = 3,
-    /// Permission denied on the root, or partial reads under `--strict`.
+    /// Permission denied on a path or a file the command names, or partial
+    /// reads under `--strict`.
     Permission = 4,
     /// A saved scan of another index version, or a damaged one.
     Index = 5,
@@ -163,8 +165,8 @@ impl fmt::Display for Failure {
 }
 
 thread_local! {
-    /// The verb that runs on this thread, as [`run`] names it: what a hint
-    /// given deep in a verb names.
+    /// The verb that runs on this thread, as [`set_running_verb`] names it:
+    /// what a hint given deep in a verb names.
     static VERB: std::cell::Cell<&'static str> = const { std::cell::Cell::new("scan") };
 }
 
@@ -172,6 +174,13 @@ thread_local! {
 /// (`scan` for the form without one).
 pub(crate) fn running_verb() -> &'static str {
     VERB.with(std::cell::Cell::get)
+}
+
+/// Names `verb` (`None`, the form without one: `scan`) as the verb that
+/// runs on this thread ([`running_verb`]): before the configuration is
+/// read, whose failure's hint names it too, and again by [`run`].
+pub(crate) fn set_running_verb(verb: Option<&Verb>) {
+    VERB.with(|running| running.set(verb.map_or("scan", verb_name)));
 }
 
 /// How a hint tells its reader to run the verb on this thread again: `run
@@ -191,7 +200,7 @@ pub(crate) fn run_again() -> String {
 
 /// Runs the verb `cli` names, writing as `output` says.
 pub fn run(cli: Cli, output: &Output) -> Result<(), Failure> {
-    VERB.with(|verb| verb.set(cli.verb.as_ref().map_or("scan", verb_name)));
+    set_running_verb(cli.verb.as_ref());
     if let Some(does) = own_text(cli.verb.as_ref()) {
         refuse_output_flags(&cli.output, does)?;
     }

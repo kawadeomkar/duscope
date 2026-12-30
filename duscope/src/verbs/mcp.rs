@@ -75,7 +75,7 @@ pub fn log_level_deprecated() -> Warning {
 pub fn serve(args: &McpArgs, global: &GlobalArgs, output: &OutputArgs) -> Result<(), Failure> {
     // Read before anything else, as main reads it for every other verb.
     let source = ConfigSource::locate(global.config.as_deref(), |name| std::env::var_os(name));
-    let config = Config::load(&source).map_err(|e| crate::config_failure(&e))?;
+    let config = Config::load(&source).map_err(|e| crate::config_source_failure(&e, &source))?;
     // A directory this user may not reach is refused as any path is; one
     // that is not there, or not a directory, is the command line's.
     let roots = Roots::new(&args.roots).map_err(|e| {

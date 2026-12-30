@@ -1481,7 +1481,7 @@ pub(super) fn cache_rules_held(extra: Option<&Path>) -> Result<(Caches, Option<S
     // In an MCP tool call through descriptors, where the configuration led
     // (Config::load); from a shell by path.
     let bytes = duscope_core::live::read_regular(file, OPTION_FILE_CAP, true)
-        .map_err(|e| caches_failure(&format!("{}: {e}", file.display())))?;
+        .map_err(|e| flag_file_refused(file, "[caches] extra", &e))?;
     let (caches_extra, caches_extra_raw) = rescan::path_text(file);
     let options = ScanOptions {
         clones: true,
@@ -1533,9 +1533,13 @@ fn caches_failure(message: &str) -> Failure {
 
 /// `failure`, of the `[caches] extra` table: the configuration's to fix.
 fn caches_refused(failure: Failure) -> Failure {
-    let failure = failure.hint("Fix the configuration file, or run duscope with --config none");
-    super::mcp::unquoted(failure, "the file the configuration's [caches] extra names")
+    let failure = failure.hint(crate::cli::CONFIG_HINT);
+    super::mcp::unquoted(failure, CACHES_EXTRA)
 }
+
+/// The file the configuration's `[caches] extra` names, as a tool call's
+/// reply calls it.
+const CACHES_EXTRA: &str = "the file the configuration's [caches] extra names";
 
 /// An `--exclude` pattern as the walk matches it, against paths relative to
 /// the root, and whether it leaves out directories only. A pattern is a
@@ -1618,14 +1622,17 @@ fn read_flag_file(file: &Path, flag: &str) -> Result<Vec<u8>, Failure> {
         .map_err(|e| flag_file_refused(file, flag, &e))
 }
 
-/// The usage error of `file`, which `flag` names, refused by its read
-/// (`e`).
+/// The failure of `file`, which `flag` names (`[caches] extra` for the
+/// configuration's key), refused by its read (`e`): as any file the
+/// command line names ([`super::named_file_failure`]).
 pub(super) fn flag_file_refused(file: &Path, flag: &str, e: &io::Error) -> Failure {
-    Failure::new(
-        Exit::Usage,
-        "usage",
-        format!("{flag} {}: {e}", file.display()),
-    )
+    let message = format!("{flag} {}: {e}", file.display());
+    if flag.starts_with('[') {
+        let failure = super::named_file_failure(super::Named::Configuration, file, message, e);
+        super::mcp::unquoted(failure, CACHES_EXTRA)
+    } else {
+        super::named_file_failure(super::Named::Flag(flag), file, message, e)
+    }
 }
 
 /// The failure a walk error is: a missing root is exit 3, an unreadable

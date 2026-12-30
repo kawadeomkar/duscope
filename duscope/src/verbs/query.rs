@@ -564,6 +564,15 @@ pub fn classes(file: Option<&Path>, label: &str) -> Result<Classes, Failure> {
         let failure = Failure::new(Exit::Usage, "usage", message);
         super::mcp::unquoted(failure, &what)
     };
+    let named = if label.starts_with('[') {
+        super::Named::Configuration
+    } else {
+        super::Named::Flag(label)
+    };
+    let unread = |e: std::io::Error| {
+        let message = format!("{label} {}: {e}", file.display());
+        super::mcp::unquoted(super::named_file_failure(named, file, message, &e), &what)
+    };
     // In an MCP tool call through descriptors, a regular file of at most
     // CHECKED_CAP bytes, where the configuration led (Config::load); from a
     // shell by path.
@@ -580,7 +589,7 @@ pub fn classes(file: Option<&Path>, label: &str) -> Result<Classes, Failure> {
     } else {
         std::fs::read_to_string(file)
     }
-    .map_err(|e| refused(format!("{label} {}: {e}", file.display())))?;
+    .map_err(unread)?;
     let user = Classes::parse(&text, &file.display().to_string())
         .map_err(|e| refused(format!("{label} {e}")))?;
     Ok(Classes::vendored().merged(user))

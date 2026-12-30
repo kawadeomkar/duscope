@@ -236,6 +236,11 @@ latest: fs::symlink_metadata
   lstat, not followed, to tell one gone since the listing, passed over
   without a word, from one damaged or refused, passed over with a warning.
   Metadata only.
+resolve_scan: fs::metadata
+  The file --scan names (a person's flag; no MCP tool passes one), before it
+  is resolved and opened: a stat, to tell a regular file there from nothing
+  there, and from a lookup the system refused (a directory above it this user
+  may not search), which answers as a refused index file does. Metadata only.
 trusted: fs::canonicalize x3
   The file --scan names, the files --trust names (a person's flags; no MCP tool
   passes either) and the index directory, resolved, so the file opened is the
@@ -1019,6 +1024,15 @@ run: .symlink_metadata()
 
 ## duscope/src/verbs/source.rs
 
+closed_above: fs::metadata x2, fs::symlink_metadata, fs::read_link
+  A file the command line or the configuration names (a person's), or a saved
+  scan's file, once its read was denied: a stat of it, then of each directory
+  above it, nearest first, until one can be looked at, to tell a file whose
+  own mode refused the read from one under a directory this user may not
+  search, which the hint names. A file whose own entry can be looked at is a
+  link: an lstat and a readlink of it, and the same steps for where it leads,
+  a loop ending at the stat's ELOOP. Only on that error path, and never in an
+  MCP tool call. Metadata and a link's target only.
 drop: fs::remove_dir_all
   The scratch directory scratch_dir made for the index of a scan not kept,
   removed when done; remove_dir_all does not follow links inside it.
@@ -1029,6 +1043,12 @@ failure: fs::symlink_metadata
   a directory this user may not search from one that is there. Only on that
   error path, and never in an MCP tool call, which takes no `..`. Metadata
   only.
+not_a_file: fs::metadata
+  A file the command line or the configuration names (a person's), once its
+  read failed: a stat, to tell a socket or a device, which is no file of its
+  kind, from a file the system could not read. Only on that error path; in an
+  MCP tool call looked at through descriptors instead (crate::live::stat).
+  Metadata only.
 scratch_dir: DirBuilder::new
   duscope-<verb>- and 16 hex digits from random_bytes, in the temporary
   directory: made 0700 by mkdir, which fails on anything there already, a
