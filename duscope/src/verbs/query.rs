@@ -134,6 +134,7 @@ pub fn scan(
         let fresh = Source::Fresh {
             scanned: Box::new(scanned),
             save: None,
+            not_saved: None,
         };
         let (mut envelope, footer, fresh) =
             top_envelope(fresh, &args.walk, None, "scan", false, true, None, output)?;
@@ -210,7 +211,7 @@ fn top_written(
     )?;
     let rows = query::top_rows(&*asked.prepared.source.view(), &asked.q);
     check_seen(asked.q.after.as_ref(), rows.total_count)?;
-    let source = write_ranked(
+    write_ranked(
         asked.prepared,
         &args.walk,
         "top",
@@ -220,8 +221,7 @@ fn top_written(
         asked.hash.as_deref(),
         output,
         stream,
-    )?;
-    source.finish(&args.walk, output)
+    )
 }
 
 /// What `top` (or `scan`) asks of a source: the preparation, the query,
@@ -452,7 +452,7 @@ impl Ranked for ProjectRows {
     }
 }
 
-/// Writes a verb's ranked `rows` and gives the source back. With `stream`,
+/// Writes a verb's ranked `rows`. With `stream`,
 /// in a format that [`Output::streams`], each row is built as it is written
 /// and none is held: the saved scan is checked before the first row, and
 /// each row once built ([`Source::failed`]). A row built from a failed read
@@ -472,7 +472,7 @@ fn write_ranked<R: Ranked>(
     hash: Option<&str>,
     output: &Output,
     stream: bool,
-) -> Result<Source, Failure> {
+) -> Result<(), Failure> {
     let mut page = rows.head();
     if !(stream && output.streams()) {
         let view = prepared.source.view();
@@ -481,8 +481,7 @@ fn write_ranked<R: Ranked>(
         let (envelope, footer, source) =
             envelope(prepared, walk, verb, depth, page, extra, hash, output);
         source.check()?;
-        output.list(&envelope, &footer)?;
-        return Ok(source);
+        return output.list(&envelope, &footer);
     }
     let (mut envelope, footer, source) =
         envelope(prepared, walk, verb, depth, page, extra, hash, output);
@@ -492,9 +491,7 @@ fn write_ranked<R: Ranked>(
     let built = (0..rows.len())
         .map(|at| rows.row(&*view, at))
         .take_while(|_| !source.failed());
-    output.list_rows(&envelope, built, || source.check(), &footer)?;
-    drop(view);
-    Ok(source)
+    output.list_rows(&envelope, built, || source.check(), &footer)
 }
 
 /// `tree`.
@@ -533,7 +530,7 @@ fn tree_written(
     };
     let rows = query::tree_rows(&*prepared.source.view(), &q);
     let depth = Some(args.query.depth.unwrap_or(2));
-    let source = write_ranked(
+    write_ranked(
         prepared,
         &args.walk,
         "tree",
@@ -543,8 +540,7 @@ fn tree_written(
         None,
         output,
         stream,
-    )?;
-    source.finish(&args.walk, output)
+    )
 }
 
 /// The file classes: the vendored ones, with the table `file` names (from
@@ -655,7 +651,7 @@ fn by_type_written(
         reverse: prepared.reverse,
     };
     let rows = query::by_type_rows(&*prepared.source.view(), &q);
-    let source = write_ranked(
+    write_ranked(
         prepared,
         &args.walk,
         "by-type",
@@ -665,8 +661,7 @@ fn by_type_written(
         None,
         output,
         stream,
-    )?;
-    source.finish(&args.walk, output)
+    )
 }
 
 /// `stale`.
@@ -765,7 +760,7 @@ fn stale_written(
             ),
         });
     }
-    let source = write_ranked(
+    write_ranked(
         prepared,
         &args.walk,
         "stale",
@@ -775,8 +770,7 @@ fn stale_written(
         Some(&hash),
         output,
         stream,
-    )?;
-    source.finish(&args.walk, output)
+    )
 }
 
 /// `caches`: each cache by default, each project's with `--by-project`.
@@ -894,11 +888,11 @@ fn caches_written(
         after,
     };
     let (walk, depth, extra) = (&args.walk, args.query.depth, Vec::new());
-    let source = if args.by_project {
+    if args.by_project {
         let rows = query::project_rows(&*source.view(), &q);
         write_ranked(
             prepared, walk, verb, depth, &rows, extra, None, output, stream,
-        )?
+        )
     } else {
         let rows = query::cache_rows(&*source.view(), &q);
         check_seen(q.after.as_ref(), rows.total_count)?;
@@ -912,9 +906,8 @@ fn caches_written(
             Some(&hash),
             output,
             stream,
-        )?
-    };
-    source.finish(walk, output)
+        )
+    }
 }
 
 /// `--cursor`, decoded before any saved scan is read, and the saved scans

@@ -46,13 +46,16 @@ pub const LISTED_EXCLUDED: usize = 20;
 #[derive(Debug)]
 pub enum Source {
     /// A scan run for the verb, and the id and index directory it is saved
-    /// under once the output is out (`None` under `--no-save`, without an
-    /// index directory, or when the caller saves it itself).
+    /// under (`None` under `--no-save`, without an index directory, where
+    /// the save found no room ([`not_saved`]), or when the caller saves it
+    /// itself once its output is out).
     Fresh {
         /// The scan.
         scanned: Box<Scanned>,
-        /// Its id and the index directory, when it will be saved.
+        /// Its id and the index directory, where it is saved.
         save: Option<(ScanId, PathBuf)>,
+        /// `index_not_saved`, where the scan was to be saved and is not.
+        not_saved: Option<Warning>,
     },
     /// A saved scan, read at the entry the verb is about.
     Saved {
@@ -166,14 +169,126 @@ pub fn source(
         return Err(Failure::new(Exit::NotFound, "scan_not_found", message).hint(hint));
     }
     let scanned = scan::scan_reading(walk, &[], &files)?;
-    let save = match (index_dir, index_args.no_save) {
-        (Some(dir), false) => Some((scan::scan_id(&scanned)?, dir.to_owned())),
-        _ => None,
+    // Saved before the verb prints anything, so that its output carries the
+    // id the scan is saved under, or `index_not_saved` where it is not.
+    let (save, not_saved) = match (index_dir, index_args.no_save) {
+        (_, true) => (None, None),
+        (None, false) => (None, Some(not_saved(None, super::NO_INDEX_DIR))),
+        (Some(dir), false) => match save_first(&scanned, walk, dir)? {
+            Ok(id) => (Some((id, dir.to_owned())), None),
+            Err(cause) => (None, Some(not_saved(Some(dir), &cause))),
+        },
     };
+    if let Some((id, _)) = &save {
+        super::answering_from(id.as_str(), &scanned.root);
+    }
     Ok(Source::Fresh {
         scanned: Box::new(scanned),
         save,
+        not_saved,
     })
+}
+
+/// The bonus save of a scan run for a verb that reads it (`top`, `tree`,
+/// `by-type`, `stale`, `caches`, `summary`, `render`, `view`, `export`,
+/// `query`), under `dir`, before the verb's output: the id the scan is
+/// saved under, a fresh one where the one drawn names a saved scan by now.
+/// A save the index directory had no room or no leave for ([`no_room`])
+/// leaves the scan unsaved, the verb answering from it with
+/// `index_not_saved`: the failure's message, `Ok(Err(..))`. Any other
+/// failure is the verb's, before it printed anything: `index_write_failed`
+/// with [`SAVE_HINT`], `untrusted_index` for a linked `scans`, or Ctrl-C's.
+/// An explicit save (`scan --save`, `rescan`, `import`, `duscope_scan`)
+/// is never this one: it fails `index_write_failed` for every cause.
+fn save_first(
+    scanned: &Scanned,
+    walk: &WalkArgs,
+    dir: &Path,
+) -> Result<Result<ScanId, String>, Failure> {
+    let id = scan::scan_id(scanned)?;
+    match scan::write_index(scanned, walk, &[], &id, dir) {
+        Ok(saved) => {
+            // An MCP tool's scan is the server's to remove; a person's
+            // never is.
+            if super::mcp::running_call().is_some() {
+                super::scans::mark_served(dir, &saved);
+            }
+            Ok(Ok(saved))
+        }
+        Err(failure) if failure.code == "index_write_failed" && no_room(&failure.message) => {
+            log::info!("the scan is not saved: {}", failure.message);
+            Ok(Err(failure.message))
+        }
+        Err(failure) => Err(scan::save_hint(failure, SAVE_HINT)),
+    }
+}
+
+/// Whether a failed save, `message` its failure's, failed for want of room
+/// or of leave to write: the last `(os error N)` of the message an error of
+/// the system's whose number [`unsaved_error`] takes, or `SQLite`'s
+/// `SQLITE_FULL`, a write that found the volume full. A write `SQLite` made
+/// that failed otherwise (`EDQUOT` among them) reads `disk I/O error`, with
+/// no number: it stays `index_write_failed`.
+fn no_room(message: &str) -> bool {
+    if message.contains("database or disk is full") {
+        return true;
+    }
+    let Some((_, after)) = message.rsplit_once("(os error ") else {
+        return false;
+    };
+    after
+        .strip_suffix(')')
+        .and_then(|n| n.parse().ok())
+        .is_some_and(unsaved_error)
+}
+
+/// Whether the system's error `errno`, from a save, leaves the scan unsaved
+/// for the verb to answer from ([`save_first`]): the volume full (`ENOSPC`),
+/// the quota spent (`EDQUOT`), the volume read-only (`EROFS`), or no leave
+/// to write in the index directory (`EACCES`, `EPERM`). Any other is a
+/// failure.
+fn unsaved_error(errno: i32) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        std::io::Error::from_raw_os_error(errno).kind(),
+        ErrorKind::StorageFull
+            | ErrorKind::QuotaExceeded
+            | ErrorKind::ReadOnlyFilesystem
+            | ErrorKind::PermissionDenied
+    )
+}
+
+/// `index_not_saved`: the scan run for the verb is not saved, in `dir` for
+/// `cause` (a failed save's message, [`save_first`]), or for want of an
+/// index directory (`dir` `None`, `cause` why there is none). The verb
+/// answers from the scan all the same, `scan.id` null.
+fn not_saved(dir: Option<&Path>, cause: &str) -> Warning {
+    let verb = super::running_verb();
+    let (message, hint) = match dir {
+        Some(dir) => (
+            format!(
+                "the scan was not saved in the index directory {}: {cause}",
+                dir.display()
+            ),
+            format!(
+                "Run duscope {verb} with --index-dir naming a writable directory to save the \
+                 scan, or with --no-save"
+            ),
+        ),
+        None => (
+            format!("the scan was not saved: {cause}"),
+            format!(
+                "Run duscope {verb} with --index-dir naming a directory to save the scan, or \
+                 with --no-save"
+            ),
+        ),
+    };
+    Warning {
+        code: "index_not_saved",
+        message,
+        count: None,
+        hint: Some(hint),
+    }
 }
 
 /// The index directory the saved scan `selector` names is looked for in:
@@ -1185,15 +1300,14 @@ impl Lookup {
 }
 
 impl Source {
-    /// The index file the scan is in, or will be once saved; `None` for a
-    /// scan not to be saved.
+    /// The index file the scan is in; `None` for a scan not saved.
     pub fn index_file(&self) -> Option<PathBuf> {
         match self {
             Source::Saved { index, .. } => Some(index.file().to_owned()),
             Source::Fresh {
                 save: Some((id, dir)),
                 ..
-            } => Some(duscope_core::index::index_path(dir, id)),
+            } => Some(index_path(dir, id)),
             Source::Fresh { save: None, .. } => None,
         }
     }
@@ -1217,7 +1331,7 @@ impl Source {
     }
 
     /// The id of the saved scan the rows come from, or of the one a scan
-    /// run for the verb is saved as; `None` when it is not saved.
+    /// run for the verb is saved as; `None` where it is not saved.
     pub fn scan_id(&self) -> Option<String> {
         match self {
             Source::Fresh { save, .. } => save.as_ref().map(|(id, _)| id.to_string()),
@@ -1315,7 +1429,7 @@ impl Source {
     /// saved under.
     pub fn scan_block(&self, walk: &WalkArgs, size: SizeKind, listed: Option<usize>) -> ScanBlock {
         match self {
-            Source::Fresh { scanned, save } => {
+            Source::Fresh { scanned, save, .. } => {
                 let mut block = scan::scan_block(scanned, walk, size, listed);
                 block.id = save.as_ref().map(|(id, _)| id.to_string());
                 block
@@ -1341,7 +1455,7 @@ impl Source {
     /// from a saved scan.
     pub fn footer(&self, block: &ScanBlock, output: &Output) -> String {
         match self {
-            Source::Fresh { scanned, save } => {
+            Source::Fresh { scanned, save, .. } => {
                 let footer = scan::footer(block, scanned, output);
                 match save {
                     Some((id, dir)) => format!("{footer}, saved as {}", short_id(dir, id.as_str())),
@@ -1373,10 +1487,17 @@ impl Source {
 
     /// The scan's warnings, the path's for `upper_bound` and
     /// `dataless_present`; and `stale_index`. `clones_unavailable` warns when this verb asked for
-    /// `--clones`, as a fresh scan does.
+    /// `--clones`, as a fresh scan does. A scan run for the verb that is not
+    /// saved adds `index_not_saved`, after the scan's own.
     pub fn warnings(&self, walk: &WalkArgs) -> Vec<Warning> {
         match self {
-            Source::Fresh { scanned, .. } => scan::warnings(scanned),
+            Source::Fresh {
+                scanned, not_saved, ..
+            } => {
+                let mut warnings = scan::warnings(scanned);
+                warnings.extend(not_saved.clone());
+                warnings
+            }
             Source::Saved {
                 index, base, stale, ..
             } => {
@@ -1427,29 +1548,12 @@ impl Source {
             ),
         }
     }
-
-    /// Once the output is out: a fresh scan's index, under the index
-    /// directory, its id in the summary line already rather than a line of
-    /// its own. A failure is `index_write_failed` (exit 1), as for
-    /// `scan --save`: the output stands, but the id it carries names no
-    /// file.
-    pub fn finish(&self, walk: &WalkArgs, output: &Output) -> Result<(), Failure> {
-        if let Source::Fresh {
-            scanned,
-            save: Some((id, dir)),
-        } = self
-        {
-            scan::save(scanned, walk, &[], id, dir, output, false)
-                .map_err(|failure| scan::save_hint(failure, SAVE_HINT))?;
-        }
-        Ok(())
-    }
 }
 
 /// A source as an index file, for the verbs that read one (`query`,
-/// `export`): a saved scan as it is; a scan run for the verb saved first,
-/// in the index directory, or under `--no-save` in a scratch directory
-/// that goes when this does.
+/// `export`): a saved scan as it is; a scan run for the verb as it was
+/// saved ([`source`]), or one not saved written in a scratch directory that
+/// goes when this does.
 #[derive(Debug)]
 pub struct Indexed {
     /// The index.
@@ -1477,8 +1581,8 @@ impl Drop for Scratch {
 }
 
 /// The hint of a scan run for a verb that cannot be saved in the index
-/// directory, for a save that failed ([`scan::save_hint`]): a refused one
-/// keeps its own.
+/// directory, for a save that failed otherwise than [`no_room`] says
+/// ([`scan::save_hint`]): a refused one keeps its own.
 const SAVE_HINT: &str = "Rerun with --no-save, or with --index-dir naming a writable directory";
 
 /// The hint of a scan run for a verb that cannot be written to a scratch
@@ -1488,9 +1592,9 @@ const SCRATCH_HINT: &str = "Rerun without --no-save, or with --index-dir";
 impl Source {
     /// The source as an index (see [`Indexed`]); `walk` and `excludes`
     /// are the fresh scan's, for its saved options, and `verb` names the
-    /// directory of an index not kept. A fresh scan is written before the
-    /// verb prints anything, so a failed save is the verb's failure, as any
-    /// other: `index_write_failed`, with the error envelope under `--json`.
+    /// directory of an index not kept. A fresh scan not saved is written
+    /// before the verb prints anything, so a failed write is the verb's
+    /// failure, as any other, with the error envelope under `--json`.
     pub fn indexed(
         self,
         verb: &str,
@@ -1509,30 +1613,34 @@ impl Source {
                     _scratch: Scratch(None),
                 })
             }
-            Source::Fresh { scanned, save } => {
-                let (id, dir, saved, scratch, hint) = if let Some((id, dir)) = save {
-                    (id, dir, true, Scratch(None), SAVE_HINT)
-                } else {
-                    let id = scan::scan_id(&scanned)?;
-                    let dir = scratch_dir(&std::env::temp_dir(), verb, draw)?;
-                    (id, dir.clone(), false, Scratch(Some(dir)), SCRATCH_HINT)
-                };
-                // Not scan::save, whose failure comes after the output.
-                // On a failure below, `scratch` goes, and its directory.
-                // The scan's id is the one it is saved under, a fresh one
-                // where `id` names a saved scan by now.
-                let id = scan::write_index(&scanned, walk, excludes, &id, &dir)
-                    .map_err(|failure| scan::save_hint(failure, hint))?;
-                let label = if saved {
-                    format!("saved as {}", short_id(&dir, id.as_str()))
-                } else {
-                    "not saved".to_owned()
-                };
+            Source::Fresh {
+                save: Some((id, dir)),
+                ..
+            } => {
                 let index = Index::open(&index_path(&dir, &id)).map_err(core_failure)?;
                 Ok(Indexed {
                     index: Box::new(index),
                     base: 0,
-                    label,
+                    label: format!("saved as {}", short_id(&dir, id.as_str())),
+                    _scratch: Scratch(None),
+                })
+            }
+            Source::Fresh {
+                scanned,
+                save: None,
+                ..
+            } => {
+                let id = scan::scan_id(&scanned)?;
+                let dir = scratch_dir(&std::env::temp_dir(), verb, draw)?;
+                let scratch = Scratch(Some(dir.clone()));
+                // On a failure below, `scratch` goes, and its directory.
+                let id = scan::write_index(&scanned, walk, excludes, &id, &dir)
+                    .map_err(|failure| scan::save_hint(failure, SCRATCH_HINT))?;
+                let index = Index::open(&index_path(&dir, &id)).map_err(core_failure)?;
+                Ok(Indexed {
+                    index: Box::new(index),
+                    base: 0,
+                    label: "not saved".to_owned(),
                     _scratch: scratch,
                 })
             }
@@ -2096,7 +2204,49 @@ mod tests {
     use duscope_core::{CoreError, TimedOut};
     use duscope_testkit::TestEnv;
 
-    use super::{Confinement, Json, SCRATCH_TRIES, core_failure, draw, scratch_dir, volume_within};
+    use super::{
+        Confinement, Json, SCRATCH_TRIES, core_failure, draw, no_room, scratch_dir, unsaved_error,
+        volume_within,
+    };
+
+    #[test]
+    fn p5_cli_07b_a_save_leaves_the_scan_unsaved_for_want_of_room_or_leave_alone() {
+        // EPERM, EACCES, ENOSPC and EROFS have one number on both systems;
+        // EDQUOT has its own on each.
+        let edquot = match std::env::consts::OS {
+            "linux" => 122,
+            "macos" => 69,
+            other => panic!("no EDQUOT known for {other}"),
+        };
+        let unsaved = [1, 13, 28, 30, edquot];
+        for errno in 1..=200 {
+            assert_eq!(
+                unsaved_error(errno),
+                unsaved.contains(&errno),
+                "{errno}: {}",
+                std::io::Error::from_raw_os_error(errno)
+            );
+            // As a save's failure says it: the last number of the message.
+            let message = format!(
+                "cannot write the index /i/scans/3f9a.db: {} (os error {errno})",
+                std::io::Error::from_raw_os_error(errno).kind()
+            );
+            assert_eq!(no_room(&message), unsaved.contains(&errno), "{message}");
+        }
+        // SQLite's own word for a full volume, which carries no number.
+        assert!(no_room(
+            "cannot write the index /i/scans/3f9a.db: database or disk is full"
+        ));
+        for other in [
+            "cannot write the index /i/scans/3f9a.db: disk I/O error",
+            "cannot write the index /i/scans/3f9a.db: File exists (os error 17)",
+            "cannot write the index /i/scans/3f9a.db: (os error 13) then (os error 17)",
+            "cannot write the index /i/scans/3f9a.db: (os error 13",
+            "cannot write the index /i/scans/3f9a.db: (os error x)",
+        ] {
+            assert!(!no_room(other), "{other}");
+        }
+    }
 
     #[test]
     fn p5_cli_09_a_scratch_directory_has_a_name_no_one_can_make_first() {

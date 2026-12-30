@@ -16,9 +16,14 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 use std::fs;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Output, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::Duration;
 
 use duscope_testkit::TestEnv;
 use serde_json::Value;
@@ -577,4 +582,95 @@ fn p5_cli_07b_an_empty_index_dir_in_the_configuration_is_refused() {
         .unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert!(value(&out, &["top"])["scan"]["id"].is_string());
+}
+
+/// Ctrl-C once `scan --save`'s walk is over and before its save, which
+/// follows its output: the envelope's write waits on a stdout the test
+/// filled (a socket, which says when it is full), the signal comes there,
+/// and the save never starts. Exit 130 with `interrupted` alone, the whole
+/// envelope out first, and nothing in the index directory, as for a save
+/// stopped once begun.
+#[test]
+fn p5_cli_07b_scan_save_interrupted_before_its_save_leaves_nothing() {
+    let env = TestEnv::new();
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("wide");
+    for n in 0..300 {
+        let dir = root.join(format!("d{:02}", n / 100));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(format!("file-{n:03}")), b"x").unwrap();
+    }
+    let (mut reader, writer) = UnixStream::pair().unwrap();
+    fill(&writer);
+    let mut child = env
+        .cmd()
+        .arg("scan")
+        .arg(&root)
+        .args(["--save", "--json", "-v"])
+        .stdin(Stdio::null())
+        .stdout(OwnedFd::from(writer))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // `-v`'s roll-up line: the walk is over, and the envelope's write waits.
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut said = String::new();
+    while !said.contains("roll-up") {
+        let mut line = String::new();
+        let read = stderr.read_line(&mut line).unwrap();
+        assert_ne!(read, 0, "stderr ended before the roll-up: {said}");
+        said.push_str(&line);
+    }
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "it did not wait: {said}"
+    );
+    let scans = env.index_dir().join("scans");
+    let names = || -> Vec<String> {
+        fs::read_dir(&scans).map_or_else(
+            |_| Vec::new(),
+            |entries| {
+                entries
+                    .map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .collect()
+            },
+        )
+    };
+    assert_eq!(names(), Vec::<String>::new(), "the save began");
+    let sent = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let mut out = Vec::new();
+    reader.read_to_end(&mut out).unwrap();
+    stderr.read_to_string(&mut said).unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(130), "{said}");
+    assert_eq!(said.lines().last(), Some("duscope: interrupted"), "{said}");
+    assert_eq!(said.matches("interrupted").count(), 1, "{said}");
+    // What the test filled, then the envelope, whole.
+    let envelope: Value = serde_json::from_str(text(&out).trim_matches('\n')).unwrap();
+    assert_eq!(envelope["ok"], true, "{envelope}");
+    assert_eq!(envelope["scan"]["file_count"], 300, "{envelope}");
+    let id = envelope["scan"]["id"].as_str().unwrap();
+    assert_eq!(names(), Vec::<String>::new(), "{id} left something");
+}
+
+/// Fills `stream`, which the process is to write, with empty lines until a
+/// write would block: in blocks, then a byte at a time, so that no line of
+/// the process fits.
+fn fill(stream: &UnixStream) {
+    stream.set_nonblocking(true).unwrap();
+    let mut writer = stream;
+    for block in [&[b'\n'; 4096][..], b"\n"] {
+        loop {
+            match writer.write(block) {
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => panic!("cannot fill the stream: {e}"),
+            }
+        }
+    }
+    stream.set_nonblocking(false).unwrap();
 }

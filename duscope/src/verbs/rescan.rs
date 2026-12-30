@@ -94,6 +94,7 @@ pub fn run(args: &RescanArgs, index_dir: Option<&Path>, output: &Output) -> Resu
     let fresh = Source::Fresh {
         scanned: Box::new(scanned),
         save: None,
+        not_saved: None,
     };
     let (mut envelope, footer, fresh) =
         top_envelope(fresh, &walk, None, "rescan", false, true, None, output)?;

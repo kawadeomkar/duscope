@@ -990,13 +990,19 @@ fn p2_idx_03_a_save_that_fails_after_the_output_exits_1() {
         .env("DUSCOPE_INDEX_DIR", &dir)
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    // The output stands, with the id the scan was to have; stderr says why.
+    // The save comes before the output now (P5-CLI-07B), and a directory
+    // with no leave to write leaves the scan unsaved: the verb answers,
+    // exit 0, with no id, and its warning says why.
+    assert_eq!(out.status.code(), Some(0));
     let written = envelope(&out);
     assert_eq!(written["ok"], true);
-    assert!(written["scan"]["id"].is_string());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("--no-save"), "{stderr}");
+    assert!(written["scan"]["id"].is_null());
+    let warning = written["warnings"].as_array().unwrap().last().unwrap();
+    assert_eq!(warning["code"], "index_not_saved", "{written}");
+    assert!(
+        warning["hint"].as_str().unwrap().contains("--no-save"),
+        "{written}"
+    );
     let out = env
         .cmd()
         .args(["top", home.to_str().unwrap(), "--json", "--no-save"])

@@ -27,8 +27,8 @@ pub fn run(args: &SqlArgs, index_dir: Option<&Path>, output: &Output) -> Result<
     let size = scan::size_kind(&args.walk);
     let block = source.scan_block(&args.walk, size, Some(source::LISTED_EXCLUDED));
     let mut warnings = source.warnings(&args.walk);
-    // A statement reads an index file: a scan run for the verb is saved
-    // first, where it is kept, or to a directory removed afterwards.
+    // A statement reads an index file: a scan run for the verb as it was
+    // saved, or, not saved, written to a directory removed afterwards.
     let indexed = source.indexed("query", &args.walk, &[])?;
     let (index, root_id) = (&*indexed.index, indexed.base);
     let q = SqlQuery {

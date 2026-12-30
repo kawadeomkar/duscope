@@ -140,11 +140,13 @@ fn interrupted_alone(stderr: &str) {
     assert!(!stderr.contains("cannot write"), "{stderr}");
 }
 
-/// Ctrl-C once the walk is over and before the write starts: here, while
-/// the output of `top` on a path no scan has saved, which scans it and saves
-/// the scan after its rows, waits on a full pipe. The write never starts.
+/// Ctrl-C once the walk is over: here, while the output of `top` on a path
+/// no scan has saved, which scans it and saves the scan before its rows,
+/// waits on a full pipe. The save is done, and stands: as after a rename
+/// (`p5_core_09_ctrl_c_after_import_s_rename_keeps_the_scan`), the signal
+/// changes nothing, and nothing of the write is left.
 #[test]
-fn p5_core_07_ctrl_c_before_the_write_exits_130_and_leaves_nothing() {
+fn p5_core_07_ctrl_c_after_the_save_exits_0_and_keeps_the_scan() {
     let env = TestEnv::new();
     let root = tree(&env, 3_000);
     let mut child = env
@@ -162,7 +164,12 @@ fn p5_core_07_ctrl_c_before_the_write_exits_130_and_leaves_nothing() {
     stdout.read_line(&mut header).unwrap();
     assert!(header.starts_with("{\"type\":\"scan\""), "{header}");
     thread::sleep(Duration::from_millis(200));
-    assert!(scans(&env).is_empty(), "the write began: {:?}", scans(&env));
+    // Saved before its rows: the index alone, no temporary or lock file.
+    let saved = scans(&env);
+    assert!(
+        matches!(saved.as_slice(), [db] if Path::new(db).extension().is_some_and(|e| e == "db")),
+        "the scan was not saved before its rows: {saved:?}"
+    );
     interrupt(&child);
     let mut rest = Vec::new();
     stdout.read_to_end(&mut rest).unwrap();
@@ -174,8 +181,8 @@ fn p5_core_07_ctrl_c_before_the_write_exits_130_and_leaves_nothing() {
         .read_to_string(&mut stderr)
         .unwrap();
     let status = child.wait().unwrap();
-    assert_eq!(status.code(), Some(130), "{stderr}");
-    interrupted_alone(&stderr);
+    assert_eq!(status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("interrupted"), "{stderr}");
     // The output was written whole: every row, then the trailer.
     let lines: Vec<Value> = String::from_utf8(rest)
         .unwrap()
@@ -185,7 +192,20 @@ fn p5_core_07_ctrl_c_before_the_write_exits_130_and_leaves_nothing() {
     let trailer = lines.last().unwrap();
     assert_eq!(trailer["type"], "end", "{trailer}");
     assert_eq!(trailer["returned_count"], 3_000, "{trailer}");
-    assert_eq!(scans(&env), Vec::<String>::new(), "no .db, no .db.tmp-*");
+    // The saved scan stands, whole: no journal, WAL or temporary file
+    // beside it, and `top` reads it.
+    assert_eq!(scans(&env), saved, "only the saved scan");
+    let id = saved[0].strip_suffix(".db").unwrap();
+    let read = env
+        .cmd()
+        .args(["top", "--files", "--json", "--scan", id])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_eq!(read.status.code(), Some(0), "{read:?}");
+    let envelope: Value = serde_json::from_slice(&read.stdout).unwrap();
+    assert_eq!(envelope["scan"]["id"], id, "{envelope}");
+    assert_eq!(envelope["scan"]["file_count"], 3_000, "{envelope}");
 }
 
 /// `duscope mcp` with its write slowed, and what it wrote, line by line.
@@ -688,8 +708,9 @@ fn p5_mcp_05_a_signal_during_import_s_write_ends_it_and_leaves_nothing() {
     }
 }
 
-/// A verb given a path no saved scan holds scans it, prints its rows, then
-/// saves the scan: the save stops as `scan --save`'s does.
+/// A verb given a path no saved scan holds scans it, saves the scan, then
+/// prints its rows: the save stops as `scan --save`'s does, before anything
+/// was printed.
 #[test]
 fn p5_mcp_05_a_signal_during_the_save_of_a_verb_given_a_path_ends_it_and_leaves_nothing() {
     for (name, number) in SIGNALS {
@@ -702,8 +723,11 @@ fn p5_mcp_05_a_signal_during_the_save_of_a_verb_given_a_path_ends_it_and_leaves_
             number,
             &[],
         );
-        let envelope: Value = serde_json::from_slice(&stdout).unwrap();
-        assert_eq!(envelope["ok"], true, "SIG{name}: {envelope}");
+        assert!(
+            stdout.is_empty(),
+            "SIG{name}: {}",
+            String::from_utf8_lossy(&stdout)
+        );
     }
 }
 

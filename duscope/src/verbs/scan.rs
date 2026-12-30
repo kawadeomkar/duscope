@@ -2338,6 +2338,7 @@ pub(super) mod tests {
         let fresh = super::super::source::Source::Fresh {
             scanned: Box::new(scanned),
             save: None,
+            not_saved: None,
         };
         let (envelope, _, _) =
             top_envelope(fresh, &args.walk, None, "scan", true, true, None, &output).unwrap();

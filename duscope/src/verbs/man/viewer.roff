@@ -10,12 +10,16 @@ scan's id names that scan;
 .B latest
 as the argument means what no argument does, the newest saved scan that
 holds the current directory.
-When no saved scan holds the path, it scans the path and saves the scan,
-as the list verbs do:
+When no saved scan holds the path, it scans the path and saves the scan
+before it takes the terminal, as the list verbs do:
 .B \-\-no\-save
 keeps that scan unsaved, and
 .B \-\-no\-scan
 fails instead.
+A scan it cannot save, for want of room or of leave to write the index
+directory, or of an index directory, is opened unsaved, the frame and
+stderr saying so
+.RB ( index_not_saved ).
 .B \-\-color\-by
 and
 .B \-\-theme

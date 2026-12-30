@@ -224,7 +224,7 @@ pub(crate) fn run_again() -> String {
 /// The message of every refusal for want of an index directory
 /// ([`no_index_dir`]). A `HOME` or `XDG_CACHE_HOME` that is relative names
 /// none, as one that is unset or empty.
-const NO_INDEX_DIR: &str =
+pub(crate) const NO_INDEX_DIR: &str =
     "no index directory: neither HOME nor XDG_CACHE_HOME names an absolute directory";
 
 /// The index directory, resolved once for the command, before its verb
