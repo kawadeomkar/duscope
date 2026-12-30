@@ -6,7 +6,9 @@
 //! cargo-auditable from (P5-SEC-01, DEV-229). P5-REL-01: verify-tag takes the
 //! changelog `scripts/changelog.py assemble` makes for every tag form, holds a
 //! patch to the sections a patch may hold, waits for open fuzz issues, and
-//! counts published releases, not tags, for the newest.
+//! counts published releases, not tags, for the newest. P5-REPO-01A: the
+//! `x86_64` macOS binary, cross-compiled on Apple silicon, runs under Rosetta 2
+//! before its archive is attested.
 //!
 //! release.yml is read as text, as `ci_workflow.rs` reads ci.yml: jobs are the
 //! keys indented by two spaces under `jobs:`, job-level keys by four. These
@@ -2670,4 +2672,128 @@ fn p5_rel_02_the_environments_are_named_by_their_jobs_and_set_up() {
     assert!(
         read("docs/apt.md").contains("gh secret set APT_SIGNING_SUBKEY --env apt < subkey.asc")
     );
+}
+
+/// The keys of the step with this name at the step's own level (the one after
+/// its dash included), comments dropped.
+fn step_keys<'a>(job: &'a Job, name: &str) -> Vec<&'a str> {
+    const STEP: &str = "      - ";
+    let named = job
+        .lines
+        .iter()
+        .position(|line| {
+            let entry = line.trim().trim_start_matches("- ");
+            entry.strip_prefix("name:").map(|n| unquote(n.trim())) == Some(name)
+        })
+        .unwrap_or_else(|| panic!("job `{}` has no step `{name}`", job.id));
+    let start = job.lines[..=named]
+        .iter()
+        .rposition(|line| line.starts_with(STEP))
+        .unwrap_or_else(|| panic!("job `{}`: step `{name}` has no dash", job.id));
+    let end = job.lines[start + 1..]
+        .iter()
+        .position(|line| {
+            line.starts_with(STEP) || (line.starts_with("    ") && !line.starts_with("      "))
+        })
+        .map_or(job.lines.len(), |n| start + 1 + n);
+    job.lines[start..end]
+        .iter()
+        .filter_map(|line| {
+            line.strip_prefix(STEP).or_else(|| {
+                line.strip_prefix("        ")
+                    .filter(|rest| !rest.starts_with(' '))
+            })
+        })
+        .filter(|key| !key.starts_with('#'))
+        .collect()
+}
+
+/// The `x86_64` macOS archive is cross-compiled on the Apple-silicon runner, so
+/// build-local-artifacts runs its binary there under Rosetta 2, after dist
+/// builds the archive and before it is attested: its version, then a saved
+/// scan of the fixture tree, which must answer ok. A failure stops the job: the
+/// step cannot fail softly, and the steps that attest and upload the archive
+/// run only after every step before them passed.
+#[test]
+fn p5_repo_01a_the_x86_64_macos_archive_runs_before_it_is_attested() {
+    const STEP: &str = "Run the x86_64 macOS binary";
+    let runners: Vec<String> = read(DIST_CONFIG)
+        .lines()
+        .skip_while(|line| line.trim() != "[dist.github-custom-runners]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .map(|line| line.split_whitespace().collect::<String>())
+        .collect();
+    assert!(
+        runners.contains(&"x86_64-apple-darwin=\"macos-26\"".to_owned()),
+        "{DIST_CONFIG}: x86_64-apple-darwin no longer builds on the Apple-silicon runner: {runners:?}"
+    );
+    let jobs = jobs(&read(WORKFLOW));
+    let build = job(&jobs, "build-local-artifacts");
+    let position = |needle: &str| {
+        build
+            .lines
+            .iter()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("build-local-artifacts has no line with `{needle}`"))
+    };
+    let step = position(&format!("- name: {STEP}"));
+    assert!(
+        position("dist build") < step && step < position("- name: Attest"),
+        "the x86_64 binary runs after dist builds the archive and before it is attested"
+    );
+    let condition = build.lines[step..]
+        .iter()
+        .take_while(|line| !line.trim().starts_with("run:"))
+        .find_map(|line| line.trim().strip_prefix("if:"))
+        .unwrap_or_else(|| panic!("step `{STEP}` has no `if:`"));
+    assert!(
+        condition.contains("contains(matrix.targets, 'x86_64-apple-darwin')"),
+        "step `{STEP}` runs only where the x86_64 macOS target builds: {condition}"
+    );
+    let script = build.step_script(STEP);
+    for needle in [
+        "set -euo pipefail",
+        "--install-rosetta",
+        "target/distrib/duscope-x86_64-apple-darwin.tar.",
+        "lipo -archs",
+        "arch -x86_64 \"$binary\" --version",
+        "just fixtures",
+        "arch -x86_64 \"$binary\" scan ",
+        "fixtures.noindex/tree --save --json",
+        "grep -q '\"ok\":true'",
+    ] {
+        assert!(
+            script.contains(needle),
+            "step `{STEP}` does not run `{needle}`:\n{script}"
+        );
+    }
+    let syntax = Command::new("bash")
+        .args(["-n", "-c", &script])
+        .output()
+        .unwrap();
+    assert!(
+        syntax.status.success(),
+        "step `{STEP}` is not valid bash: {}",
+        String::from_utf8_lossy(&syntax.stderr)
+    );
+
+    assert_eq!(
+        build.key("continue-on-error"),
+        None,
+        "build-local-artifacts goes on past a failed step"
+    );
+    let keys = step_keys(build, STEP);
+    assert!(
+        keys.iter().any(|key| key.starts_with("if:"))
+            && !keys.iter().any(|key| key.starts_with("continue-on-error:")),
+        "step `{STEP}` can fail without failing the job: {keys:?}"
+    );
+    for after in ["Attest", "Post-build", "Upload artifacts"] {
+        let keys = step_keys(build, after);
+        assert!(
+            !keys.iter().any(|key| key.starts_with("if:")),
+            "step `{after}` has an `if:`, so it may run after `{STEP}` failed: {keys:?}"
+        );
+    }
 }

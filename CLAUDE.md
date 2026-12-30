@@ -43,19 +43,23 @@ The design is fixed by two documents; read the parts a task cites before writing
 - `just repro`      the reproducible host build, made twice and compared by CI's `repro` job
 - `just repro-dist <target>`   the build release.yml makes for one target (dist profile)
 - `just deb`        build the .deb packages locally
-- `cargo +nightly fuzz run <target>`   fuzzing needs the nightly toolchain
+- `just fuzz <target> [seconds]`   one fuzz target on the pinned nightly (`fuzz_toolchain`; 60 s)
 
 ## Code conventions
 - Rust 1.89 (rust-toolchain.toml). Edition 2024. `cargo fmt` defaults; clippy config in
-  Cargo.toml [workspace.lints]; CI runs clippy::all as errors, pedantic as warnings.
+  Cargo.toml [workspace.lints]; clippy::all and pedantic are errors, except three pedantic lints set
+  to allow (module_name_repetitions, must_use_candidate, missing_errors_doc) and those the table
+  sets to warn until their warnings are fixed.
 - `#![forbid(unsafe_code)]` in every crate except duscope-walk, whose `src/platform/` modules
   (macos/, linux/, posix/) hold the only `unsafe` blocks, each with a `// SAFETY:` comment.
-- Errors: one `thiserror` enum per crate; the binary turns each into its `Failure`; every
-  error that reaches a user maps to an exit code and an error `code` from the conventions
-  appendix.
+- Errors: one `thiserror` enum per public interface, not per crate (duscope-walk has five); the
+  binary turns each into its `Failure`; every error that reaches a user maps to an exit code and
+  an error `code` from the conventions appendix.
 - No `unwrap`/`expect` outside tests (`#![cfg_attr(test, allow(clippy::unwrap_used,
-  clippy::expect_used))]` at each crate root); no `println!` outside duscope/src/out/
-  (the only module with `#![allow(clippy::print_stdout)]`); logging via the `log` facade.
+  clippy::expect_used))]` at each crate root); no `print!` or `println!` anywhere
+  (`clippy::print_stdout`, which no module allows); stdout is written in three places alone, which
+  the lint does not check: duscope/src/out/ (the --json and --plain payloads and the human output),
+  the transport `duscope mcp` starts, and the viewer's terminal; logging via the `log` facade.
 - Flag, field, warning and error names follow plan/SPEC.md "Conventions appendix"; a new name
   is a conventions change, not a local choice. Test-only knobs are `DUSCOPE_TEST_*` env vars.
 - Platform code is `cfg(target_os = ...)` inside duscope-walk/src/platform/; a `cfg` anywhere

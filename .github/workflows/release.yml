@@ -14,7 +14,8 @@
 #   plan         `dist host --steps=create`: what to build (pull requests: `dist plan`)
 #   build-local-artifacts
 #                one archive per target under the `just repro` environment, built
-#                with cargo-auditable and attested
+#                with cargo-auditable and attested; the x86_64 macOS binary is run
+#                under Rosetta 2 (its version, a saved scan of the fixture tree) first
 #   build-global-artifacts
 #                the shell installer and sha256.sum, to which the .debs' sums are
 #                added; the installer, sha256.sum and the .debs attested
@@ -57,8 +58,9 @@
 # path (CARGO_AUDITABLE_DIR, DEV-229); dist installed by its
 # installer checked against DIST_INSTALLER_SHA256 before it runs, in place of dist's
 # `curl | sh` (the installer checks the archive it downloads); the `just repro`
-# environment for the builds; every action pinned to a commit SHA with its version in
-# a comment.
+# environment for the builds; the run of the x86_64 macOS binary under Rosetta 2
+# before its archive is attested; every action pinned to a commit SHA with its
+# version in a comment.
 # After a dist upgrade, regenerate into a scratch copy and carry these over.
 
 name: Release
@@ -367,6 +369,39 @@ jobs:
           # Actually do builds and make zips and whatnot
           dist build ${{ needs.plan.outputs.tag-flag }} --print=linkage --output-format=json ${{ matrix.dist_args }} > dist-manifest.json
           echo "dist ran successfully"
+      - name: Run the x86_64 macOS binary
+        # The x86_64 macOS archive is cross-compiled on Apple silicon
+        # (dist-workspace.toml), so its binary runs here under Rosetta 2, before
+        # the archive is attested or uploaded: its version, then a scan of the
+        # fixture tree saved as an index, which runs its SQLite too. Here, rather
+        # than on GitHub's Intel runner: the archive is checked in the job that
+        # built it, and no release waits for a best-effort runner, or stops once
+        # GitHub retires it.
+        if: ${{ contains(matrix.targets, 'x86_64-apple-darwin') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          arch -x86_64 /usr/bin/true 2> /dev/null || sudo softwareupdate --install-rosetta --agree-to-license
+          archives=()
+          for archive in target/distrib/duscope-x86_64-apple-darwin.tar.*; do
+            [[ -f $archive && $archive != *.sha256 ]] && archives+=("$archive")
+          done
+          (( ${#archives[@]} == 1 )) || { echo "::error::expected one x86_64-apple-darwin archive in target/distrib, found ${#archives[@]}"; exit 1; }
+          unpacked="$RUNNER_TEMP/x86_64-apple-darwin"
+          mkdir -p "$unpacked"
+          tar -xf "${archives[0]}" -C "$unpacked"
+          binary=$(find "$unpacked" -type f -name duscope)
+          [[ -n $binary && $binary != *$'\n'* ]] || { echo "::error::expected one duscope in ${archives[0]}"; exit 1; }
+          [[ $(lipo -archs "$binary") == x86_64 ]] || { echo "::error::$binary holds $(lipo -archs "$binary"), not x86_64 alone"; exit 1; }
+          arch -x86_64 "$binary" --version
+          just fixtures
+          scan="$RUNNER_TEMP/x86_64-scan.json"
+          if ! DUSCOPE_INDEX_DIR="$RUNNER_TEMP/x86_64-index" arch -x86_64 "$binary" scan target/fixtures.noindex/tree --save --json > "$scan" || ! grep -q '"ok":true' "$scan"; then
+            echo "::error::the x86_64 binary's scan of the fixture tree did not answer ok"
+            cat "$scan"
+            exit 1
+          fi
+          echo "x86_64-apple-darwin: $(arch -x86_64 "$binary" --version) starts under Rosetta 2, and scans and saves the fixture tree"
       - name: Attest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -776,10 +811,11 @@ jobs:
         run: |
           version=${TAG#v}
           # Whether crates.io's sparse index lists the version (names of four or more
-          # characters live at /<first two>/<next two>/<name>).
+          # characters live at /<first two>/<next two>/<name>). The whole file is read
+          # before grep looks at it: through a pipe, grep -q would stop at the first
+          # match and curl, still writing, fail the pipe under pipefail.
           published() {
-            curl --proto '=https' --tlsv1.2 -fsS "https://index.crates.io/${1:0:2}/${1:2:2}/$1" 2>/dev/null |
-              grep -q "\"vers\":\"$2\""
+            grep -qF "\"vers\":\"$2\"" <<< "$(curl --proto '=https' --tlsv1.2 -fsS "https://index.crates.io/${1:0:2}/${1:2:2}/$1" 2>/dev/null)"
           }
           for crate in duscope-walk duscope-core duscope-treemap duscope-tui duscope-mcp duscope; do
             if published "$crate" "$version"; then

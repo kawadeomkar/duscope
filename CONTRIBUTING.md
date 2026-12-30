@@ -76,7 +76,8 @@ disagree, so a pin changes in both places in the same pull request.
 | `just setup` | install the pinned toolchains and tools for this platform |
 | `just check` | `just fmt`, `just clippy`, `just test`, `just docs` and `just deny`: the pull-request gate |
 | `just check-full` | `just check` plus the advisory database and the ignored platform tests; what CI runs (needs the network) |
-| `just platform-tests` | the ignored platform tests, by name, in a release build, but for the two FSEvents equality tests, which run from a debug build whose test clock dates their scans; they need root and skip without it (CI runs them under `sudo`, and there a missing prerequisite fails them) |
+| `just platform-tests` | the ignored platform tests, by name, in a release build, but for macOS's five FSEvents equality tests, which run from a debug build whose test clock dates their scans; they need root and skip without it (CI runs them under `sudo`, and there a missing prerequisite fails them) |
+| `just stress` | the race loops, ignored tests run by name in a release build: each races a change of the tree (an entry swapped for a symbolic link, or exchanged with one) against a clean plan, an MCP tool call, a write, a move to the Trash or a walk, hundreds to thousands of times; `nightly-fuzz.yml`'s stress job runs them |
 | `just test-pkg P2-QRY-06` | the tests of one package (names starting `p2_qry_06_`) |
 | `just test-crate duscope-core` | the tests of one crate |
 | `just size [TARGET]` | release build and the stripped binary size against the budget (`size_budget`, 10 MB) |

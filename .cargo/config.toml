@@ -25,8 +25,11 @@ CFLAGS_aarch64_unknown_linux_musl = "-DMI_DEFAULT_ARENA_EAGER_COMMIT=0 -DMI_DEFA
 CFLAGS_x86_64_unknown_linux_musl = "-DMI_DEFAULT_ARENA_EAGER_COMMIT=0 -DMI_DEFAULT_ALLOW_THP=0"
 # The SQLite the index is built with (P2-IDX-02) leaves out what duscope does
 # not use: full-text search, R-trees, dbstat, column metadata, soundex, stat4,
-# extension loading, the deprecated interfaces and shared cache. It saves 0.63
-# MB of the 1.98 MB SQLite adds to the binary (x86_64). JSON stays: the scan's
+# extension loading, the deprecated interfaces and shared cache. With SQLite at
+# -O1 (Cargo.toml) that saved 394,336 bytes of the stripped x86_64 glibc binary
+# in builds made on 2026-12-22, in which SQLite's code was then about 678 KB;
+# the first measure, 0.63 of the 1.98 MB SQLite added, was at cc's -O3
+# (DEV-66). JSON stays: the scan's
 # options are JSON, and `query --sql` may read them. Memory accounting stays
 # on (SQLite's default): without it the sandbox's 256 MiB heap limit is not
 # enforced (P2-QRY-07; it costs the index write under 3%). libsqlite3-sys

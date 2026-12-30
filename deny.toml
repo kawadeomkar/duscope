@@ -53,6 +53,10 @@ allow = [
 ]
 # This list is the policy, not an inventory, so a licence no crate uses yet is fine.
 unused-allowed-license = "allow"
+# The crates only dev-dependencies pull in (tokio through rmcp, borrow-or-share
+# through jsonschema) are held to the list too: cargo deny's licence check leaves
+# them out unless this is set. `just deny`'s `--exclude-dev` reaches the bans alone.
+include-dev = true
 
 [licenses.private]
 # Unpublished workspace members (the test kit, the fixture generator) are never
@@ -61,10 +65,12 @@ ignore = true
 
 [bans]
 multiple-versions = "deny"
-# DEV-71: strum_macros (through ratatui-core) and derive_more-impl (through
-# crossterm) still build on syn 2, where clap, serde and thiserror are on syn 3.
+# DEV-71: strum_macros (through ratatui-core), derive_more-impl (through
+# crossterm) and thiserror-impl 1 (through filedescriptor, below) still build on
+# syn 2, and so does palette_derive behind the pixels feature (through
+# ratatui-image), where clap, serde and thiserror 2 are on syn 3.
 skip = [
-    { crate = "syn@2", reason = "a procedural-macro library run at compile time for strum_macros and derive_more-impl; none of it reaches the binary (DEV-71)" },
+    { crate = "syn@2", reason = "a procedural-macro library run at compile time for strum_macros, derive_more-impl and thiserror-impl 1, and palette_derive behind the pixels feature; none of it reaches the binary (DEV-71)" },
     # crossterm's `use-dev-tty` (DEV-211) brings filedescriptor 0.8.3, whose error
     # type is thiserror 1's, into the binary; ratatui-image needs it too (below).
     { crate = "thiserror@1", reason = "filedescriptor's error type, through crossterm's use-dev-tty (DEV-211), and ratatui-image's behind the pixels feature (P4-TUI-07)" },
@@ -84,7 +90,7 @@ skip = [
 deny = [
     { crate = "tokio", reason = "the binary is synchronous; tokio comes only with rmcp, a dev-dependency (D36)" },
     { crate = "rmcp", reason = "the MCP protocol layer is in-tree; rmcp is the dev-only conformance oracle (D36)" },
-    { crate = "resvg", reason = "the SVG writer is in-tree and PNG goes through tiny-skia (D36)" },
+    { crate = "resvg", reason = "the SVG writer and the PNG rasteriser are in-tree (D36)" },
     { crate = "jaq-core", reason = "--jq was dropped from 1.0: SQL and --fields are the query languages (D36)" },
     # The binary opens no network socket (SECURITY.md, "No network"): no HTTP
     # client or server, TLS stack or socket crate. std::net needs no crate, so
@@ -98,7 +104,7 @@ deny = [
     { crate = "attohttpc", reason = "the binary opens no network socket: no HTTP crates" },
     { crate = "curl", reason = "the binary opens no network socket: no libcurl" },
     { crate = "curl-sys", reason = "the binary opens no network socket: no libcurl" },
-    { crate = "openssl", reason = "no network and no C beyond SQLite and libc" },
+    { crate = "openssl", reason = "no network, and no C beyond SQLite, libc and the musl builds' mimalloc" },
     { crate = "native-tls", reason = "the binary opens no network socket: no TLS" },
     { crate = "rustls", reason = "the binary opens no network socket: no TLS" },
     { crate = "socket2", reason = "the binary opens no network socket; socket2 comes only with tokio, under rmcp, a dev-dependency" },

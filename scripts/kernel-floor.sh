@@ -6,11 +6,14 @@
 # them there as CI runs them: duscope-walk's tests whole, a debug build, as the ssh user (the
 # crate that makes the scan's and clean's system calls), then as root the Linux platform tests
 # of the justfile's platform-tests list, which mount filesystems, a release build with the
-# duscope binary beside them, as `just platform-tests` runs them. A test that would skip for a
-# missing tool fails, as in CI, but one: the HFS+ test, skipped by name where HOST has no
-# mkfs.hfsplus (hfsprogs, which Debian 11 does not have). A filesystem the kernel has no driver
-# for is probed as CI's platform job probes it, and the parts of the tests that mount it skip. The commit's files go along, at the path they were built from, for the tests that read
-# them. Run before each release (docs/RELEASING.md, step 3).
+# duscope binary beside them, as `just platform-tests` runs them, but two left out by name: the
+# symbol test, which reads the imports of a dynamically linked binary (CI's platform job runs it
+# on the glibc build; this static musl build imports nothing, and the test refuses such a binary
+# rather than pass it), and the HFS+ test where HOST has no mkfs.hfsplus (hfsprogs, which Debian
+# 11 does not have). Any other test that would skip for a missing tool fails, as in CI. A
+# filesystem the kernel has no driver for is probed as CI's platform job probes it, and the
+# parts of the tests that mount it skip. The commit's files go along, at the path they were
+# built from, for the tests that read them. Run before each release (docs/RELEASING.md, step 3).
 #
 #   scripts/kernel-floor.sh [--keep] HOST    build here, run on HOST over ssh: a machine booted
 #                                            from Debian 11's cloud image, on its own kernel, 5.10
@@ -94,11 +97,23 @@ expected=$(sed -n 's/^[[:space:]]*\*) expected=\([0-9]*\).*/\1/p' <<< "$recipe")
 filesystems=$(sed -n '/^[[:space:]]*for fs in /,/; do$/p' .github/workflows/ci.yml \
   | sed 's/^[[:space:]]*for fs in //; s/; do$//; s/\\$//' | tr -s '[:space:]' ' ')
 [[ $filesystems == *btrfs* ]] || die "found no filesystem probe in ci.yml's platform job"
-# The floor, and the test skipped by name where HOST lacks its tool (run.sh checks on HOST).
+# The floor, and the tests of the list left out by name, each with why; the summary names each.
+# A name the justfile no longer holds stops the run, so that a renamed test meets a decision
+# here. The symbol test never runs here: it is left out of the list. The HFS+ test is left out
+# on HOST alone, where HOST lacks its tool (run.sh checks there).
 floor_version=5.10
+symbol_test=p5_sec_22b_the_release_binary_imports_no_network_socket_or_resolver_call
+symbol_why="it reads a dynamically linked binary's imports, which this static musl build has none of; CI's platform job runs it on the glibc build"
 hfsplus_test=p5_test_01_linux_hfsplus_is_foreign_with_links_and_case_unknown
-grep -qx -- "$hfsplus_test" < <(printf '%s\n' "${platform[@]}") \
-  || die "the justfile's list has no $hfsplus_test: update the test kernel-floor.sh skips by name"
+for name in "$symbol_test" "$hfsplus_test"; do
+  grep -qx -- "$name" < <(printf '%s\n' "${platform[@]}") \
+    || die "the justfile's list has no $name: update the tests kernel-floor.sh leaves out by name"
+done
+kept=()
+for name in "${platform[@]}"; do
+  [[ $name == "$symbol_test" ]] || kept+=("$name")
+done
+platform=("${kept[@]}")
 
 commit=$(git rev-parse HEAD)
 short=${commit:0:12}
@@ -175,8 +190,8 @@ while IFS=$'\t' read -r crate kind name test exe; do
 done < "$stage/release.tsv"
 [[ -s $floor/user.list ]] || die "the build made no test binary of duscope-walk"
 [[ -x $floor/target/release/duscope ]] || die "the build made no duscope binary"
-(( found == expected )) \
-  || die "$found of the justfile's $expected Linux platform tests found; update its list"
+(( found == expected - 1 )) \
+  || die "$found of the justfile's $expected Linux platform tests found, less $symbol_test, which is left out; update its list"
 
 # What runs there. Every line the summary reads starts `kernel-floor-`.
 cat > "$floor/run.sh" << 'RUN'
@@ -286,7 +301,7 @@ if (( here )); then
 else
   echo "kernel-floor: $target, $size of tests and files copied"
 fi
-by_name=$(grep -ac '^kernel-floor-skipped-test ' "$log" || true)
+by_name=$(( $(grep -ac '^kernel-floor-skipped-test ' "$log" || true) + 1 ))
 echo "kernel-floor: as the user, duscope-walk's tests (debug); as root, the justfile's $expected Linux platform tests, $by_name skipped by name (release)"
 while read -r _ phase name code result; do
   counts=${result#test result: }
@@ -299,6 +314,7 @@ if grep -aq '^kernel-floor-noroot' "$log"; then
 fi
 missing=$(sed -n 's/^kernel-floor-missing //p' "$log")
 [[ -z $missing ]] || echo "kernel-floor: root: no driver in this kernel for $missing"
+echo "kernel-floor: root: skipped by name: $symbol_test: $symbol_why"
 { grep -a '^kernel-floor-skipped-test ' "$log" || true; } | cut -d' ' -f2- \
   | sed 's/^\([^ ]*\) /kernel-floor: root: skipped by name: \1: /'
 { grep -a '^kernel-floor-skipped ' "$log" || true; } | cut -d' ' -f2,4- | sort -u \

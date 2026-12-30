@@ -83,6 +83,7 @@ ratatui-image = { version = "11.1.0", default-features = false }
 # buffer: the version ratatui-image asks for, with no codec of its own (the
 # `png` ratatui-image turns on stays).
 image = { version = "=0.25.10", default-features = false }
+regex = { version = "1.13.1", default-features = false, features = ["std", "perf", "unicode"] }
 # The index (P2-IDX-02): `bundled` compiles the SQLite the binary ships, with
 # the features duscope does not use left out (.cargo/config.toml); `functions`,
 # `hooks` and `limits` for the `query --sql` sandbox (P2-QRY-07). 0.41 is the
@@ -92,6 +93,10 @@ rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled
 # probe (P4-TUI-07): the version crossterm already brings, with the features it
 # already turns on.
 rustix = { version = "1.1.6", default-features = false, features = ["std", "termios"] }
+serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] }
+# `raw_value`: a tool result carries the verb's envelope as the verb wrote it
+# (P3-MCP-03).
+serde_json = { version = "1.0.154", default-features = false, features = ["std", "raw_value"] }
 # Scan ids: SHA-256 of the root, the start time and 8 random bytes.
 sha2 = { version = "=0.11.1", default-features = false }
 # The viewer's answer to SIGTERM and SIGHUP (P4-TUI-08): the registry crossterm
@@ -100,12 +105,14 @@ sha2 = { version = "=0.11.1", default-features = false }
 # whose self-pipe is a pair of sockets.
 signal-hook = { version = "=0.3.18", default-features = false }
 thiserror = "2.0.21"
+toml = { version = "1.1.8", default-features = false, features = ["std", "parse", "serde"] }
 # Default features off: no `cjk`, whose ambiguous-width variant the map does not use.
 unicode-normalization = { version = "=0.1.26", default-features = false, features = ["std"] }
 unicode-width = { version = "=0.2.3", default-features = false }
 
-# Dev-dependencies. 0.x crates are pinned with `=`; crates at 1.0 or later take
-# the caret range with Cargo.lock as the real pin.
+# Dev-dependencies, and the dependencies of the unpublished members alone. 0.x
+# crates are pinned with `=`; crates at 1.0 or later take the caret range with
+# Cargo.lock as the real pin.
 assert_cmd = "2.2.2"
 cargo_metadata = "=0.23.1"
 # Default features off: they fetch remote `$ref`s over HTTP (reqwest, rustls).
@@ -119,16 +126,10 @@ proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 # over the pipes the tests hand it.
 rmcp = { version = "=3.10.0", default-features = false, features = ["client", "transport-async-rw"] }
 schemars = { version = "1.2.3", default-features = false, features = ["derive"] }
-regex = { version = "1.13.1", default-features = false, features = ["std", "perf", "unicode"] }
-serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] }
-# `raw_value`: a tool result carries the verb's envelope as the verb wrote it
-# (P3-MCP-03).
-serde_json = { version = "1.0.154", default-features = false, features = ["std", "raw_value"] }
 tempfile = "3.27.0"
 termlens = { version = "=0.11.9", default-features = false }
 # The runtime rmcp's client runs on in the MCP tests, and the pipes it reads.
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "net"] }
-toml = { version = "1.1.8", default-features = false, features = ["std", "parse", "serde"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -136,10 +137,24 @@ missing_debug_implementations = "warn"
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }
-pedantic = { level = "warn", priority = -1 }
+# Pedantic is denied, so a lint the tree meets stays met. Each lint set to warn
+# below had warnings when this was set (Rust 1.89, all targets, on macOS and on
+# Linux; the `pixels` build on 1.90 had none), and is denied once they are fixed.
+pedantic = { level = "deny", priority = -1 }
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
 missing_errors_doc = "allow"
+case_sensitive_file_extension_comparisons = "warn"
+doc_markdown = "warn"
+format_collect = "warn"
+map_unwrap_or = "warn"
+match_same_arms = "warn"
+semicolon_if_nothing_returned = "warn"
+similar_names = "warn"
+struct_excessive_bools = "warn"
+struct_field_names = "warn"
+too_many_lines = "warn"
+unnecessary_wraps = "warn"
 unwrap_used = "deny"
 expect_used = "deny"
 print_stdout = "deny"
@@ -149,11 +164,25 @@ print_stdout = "deny"
 # as fast within noise (1,353 against 1,358 ms on T1, 3,640 against 3,614 ms on
 # T2); fat LTO had put the shared runners' cold builds past the spec's 90 s.
 #
-# Abort on panic: no unwinding tables or landing pads, which were 13% of the
-# binary (arm64 macOS: 4,889,664 bytes against 5,635,232), with T1 and T2 scans
-# as fast within noise (1,317 against 1,316 ms and 3,226 against 3,212 ms,
-# medians). A panic is a bug either way; it now ends the process where it
+# Abort on panic: no landing pads, the code that drops what is live as a panic
+# unwinds, and the binary 13% smaller (arm64 macOS: 4,889,664 bytes against
+# 5,635,232), with T1 and T2 scans as fast within noise (1,317 against 1,316 ms
+# and 3,226 against 3,212 ms, medians). The unwinding tables stay, for a panic's
+# backtrace (DEV-115), which no flag of stable Rust takes out of the precompiled
+# std: in builds made on 2026-12-22 of the tree of 2026-12-10, 864,396 bytes of
+# the x86_64 glibc binary (.eh_frame and .eh_frame_hdr, `size -A`) and 84,064 of
+# the arm64 macOS one (__eh_frame and __unwind_info, `size -m`); on 2026-12-28,
+# 925,548 of the x86_64 glibc binary's 9,268,448 and 86,792 of the arm64 macOS
+# one's 7,233,936. A panic is a bug either way; it now ends the process where it
 # happens, and the tests, which always unwind, are unaffected.
+#
+# One codegen unit: in the same builds of 2026-12-22, the x86_64 glibc binary
+# 913,408 bytes smaller than at cargo's default of 16 (8,744,032 against
+# 9,657,440 stripped; 9.1% of the size budget), for about 18 to 38 s more of a
+# cold build on four CPUs (54 s at 16 units; one build each, where under about
+# 10 s is noise). Scan and index speed at 16 units were not measured. CI's
+# platform job builds its release tests at 16 units and without LTO, for their
+# build time over some ninety test binaries.
 [profile.release]
 lto = "thin"
 codegen-units = 1
@@ -163,11 +192,14 @@ panic = "abort"
 # The bundled SQLite (P2-IDX-02) at -O1, on every target: one 250,000-line C file
 # whose compile sits on the critical path of a cold build. On the shared runners
 # it took 28 to 43 s of builds of 74 to 99 s at cc's -O3, and takes 10 to 27 s of
-# 49 to 81 s at -O1 (run 41235689135; DEV-66). The index writes as fast: 0.78 to
-# 0.96 us/entry on T1 and T2 on arm64 macOS, against 0.80 to 1.00 at -O3, and
-# 1.74 to 1.93 on T1 to T3 on the Linux bench runner, against 1.88 to 2.12 at
-# -Os. The override reaches SQLite alone, so mimalloc keeps -O3, and the `dist`
-# profile inherits it.
+# 49 to 81 s at -O1 (run 41235689135; DEV-66). What was compared for the index
+# write (DEV-66): on arm64 macOS, -O1 against -O3, 0.78 to 0.96 us/entry on T1
+# and T2 against 0.80 to 1.00; on the Linux bench runner, -O1 against -Os, 1.74
+# to 1.93 on T1 to T3 against 1.88 to 2.12, and once against -O2 (DEV-107): the
+# warm write of T2 at 2.52 against 2.36 us/entry, for an x86_64 musl binary
+# 172,032 bytes smaller (7,352,256 against 7,524,288). -O3 was not measured on
+# Linux. The override reaches SQLite alone, so mimalloc keeps -O3, and the
+# `dist` profile inherits it.
 [profile.release.package.libsqlite3-sys]
 opt-level = 1
 

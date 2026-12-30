@@ -188,6 +188,7 @@ platform-tests:
       p5_sec_12_linux_an_autofs_mount_entered_reads_what_it_mounts
       p5_sec_12_linux_filesystems_whose_inode_numbers_change_are_read_whole
       p5_core_10_linux_an_overlays_files_go_to_its_trash_and_its_mounts_stay
+      platform::linux::trash::tests::mounted::p5_walk_11_linux_an_item_on_a_mount_goes_to_the_trash_at_its_top_held_from_the_walk
       p5_mcp_03_linux_trash_unavailable_through_the_tool_names_no_flag
       platform::posix::unlink::tests::p5_core_10_linux_a_bound_file_is_a_mount_point_and_an_overlays_file_is_not
       p5_sec_06_a_release_build_ignores_the_test_variables
@@ -205,6 +206,7 @@ platform-tests:
       rescan::incremental::tests::mounts::linux::p5_core_20_linux_a_volume_mounted_below_the_root_is_read
       rescan::incremental::tests::mounts::linux::p5_core_20_linux_a_volume_the_scan_did_not_enter_is_read_where_it_was_unmounted
       rescan::incremental::tests::mounts::linux::p5_core_20_linux_a_bind_mount_gone_from_below_the_root_is_read_where_it_was
+      p5_cli_11_linux_a_root_through_a_bind_mount_checks_fresh
       tests::p5_test_01_macos_an_image_left_attached_in_a_test_directory_is_kept
     )
     # The FSEvents equality tests, from a debug build (above); macOS only.
@@ -218,11 +220,11 @@ platform-tests:
     cargo_test() { DUSCOPE_TEST_PLATFORM=1 cargo test --release --workspace --locked "$@"; }
     debug_test() { DUSCOPE_TEST_PLATFORM=1 cargo test -p duscope --test incremental --locked "$@"; }
     # Each platform builds its own share of the lists: fifty-two in release and five in debug
-    # on macOS, forty-three in release on Linux. A renamed test must not drop out unnoticed. A
+    # on macOS, forty-five in release on Linux. A renamed test must not drop out unnoticed. A
     # build that fails says so (cargo's errors are above), not that the tests were not found.
     case "$(uname -s)" in
       Darwin) expected=52 debug_expected=5 ;;
-      *) expected=43 debug_expected=0 ;;
+      *) expected=45 debug_expected=0 ;;
     esac
     listed=$(cargo_test --quiet -- --ignored --exact --list "${tests[@]}") \
       || { echo "platform-tests: the tests did not build" >&2; exit 1; }
@@ -344,12 +346,15 @@ size target="":
     #!/usr/bin/env bash
     set -euo pipefail
     target={{quote(target)}}
+    # The binary this build wrote: under the target directory cargo builds into, wherever
+    # CARGO_TARGET_DIR, CARGO_BUILD_TARGET_DIR or a cargo config's build.target-dir puts it.
+    dir=$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory)
     if [[ -n $target ]]; then
       cargo build --release --locked -p duscope --target "$target"
-      binary=target/$target/release/duscope
+      binary=$dir/$target/release/duscope
     else
       cargo build --release --locked -p duscope
-      binary=target/release/duscope
+      binary=$dir/release/duscope
     fi
     bytes=$(wc -c < "$binary" | tr -d ' ')
     awk -v b="$bytes" -v l={{size_budget}} 'BEGIN { printf "duscope: %d bytes stripped, %.2f MB of the %.2f MB budget\n", b, b / 1e6, l / 1e6 }'
