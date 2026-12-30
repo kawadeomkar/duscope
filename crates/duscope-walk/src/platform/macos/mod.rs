@@ -608,7 +608,12 @@ impl Provider for MacProvider {
         volume::mounts(dir)
     }
 
+    /// The entry of a root read by path, on the thread that starts the walk,
+    /// which first forgets the volumes it learnt of in walks before
+    /// ([`bulk::forget_volumes`]); a held root's is
+    /// [`held::held_entry`]'s, which forgets them too.
     fn root(&self, path: &Path, opts: &WalkOptions) -> io::Result<Entry> {
+        bulk::forget_volumes();
         let name = NameRef::from(path.file_name().unwrap_or(path.as_os_str()));
         stat::entry_of_path(path, name, opts)
     }

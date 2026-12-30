@@ -8,6 +8,8 @@
 //! `FSOPT_PACK_INVAL_ATTRS` an attribute the object lacks still takes its
 //! place, and the bitmap says which values are real.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io;
 use std::os::fd::BorrowedFd;
 use std::time::{Duration, Instant};
@@ -22,6 +24,76 @@ pub(super) const CLONE_FS: &str = "apfs";
 
 /// The bulk buffer: Apple's `fts` uses 32 KiB, dumac 128 KB.
 pub(super) const BUFFER_BYTES: usize = 64 * 1024;
+
+/// The filesystem whose folders hold no blocks of their own: HFS+ keeps a
+/// folder as records of the volume's catalog file, so `stat` gives it no
+/// blocks and `du` counts none, while the `ATTR_DIR_ALLOCSIZE` the kernel
+/// makes up for it, for a request without the extended common attributes
+/// (no clone ids), is its `ATTR_DIR_DATALENGTH` rounded up to a block.
+const FOLDERS_IN_CATALOG: &[u8] = b"hfs";
+
+thread_local! {
+    /// Of each device a thread has read a folder on, whether its folders
+    /// hold blocks of their own (`FOLDERS_IN_CATALOG`), and the last device
+    /// asked, which a directory's records share. A walk's workers end with
+    /// it; the thread that starts a walk forgets it all as it reads the
+    /// walk's root, by path or held ([`forget_volumes`]).
+    static FOLDER_BLOCKS: RefCell<FolderBlocks> = RefCell::new(FolderBlocks::default());
+}
+
+#[derive(Default)]
+struct FolderBlocks {
+    last: Option<(u64, bool)>,
+    known: HashMap<u64, bool>,
+}
+
+/// Whether the folders of the volume on device `dev` hold blocks of their
+/// own: all but HFS+'s. A device first met is looked up in the kernel's
+/// record of its mounts (`getfsstat`), which a worker reads again only for
+/// a device it has not seen; one the record does not hold keeps the
+/// allocation the filesystem reports.
+pub(super) fn folders_hold_blocks(dev: u64) -> bool {
+    FOLDER_BLOCKS.with_borrow_mut(|cache| {
+        if let Some((last, holds)) = cache.last
+            && last == dev
+        {
+            return holds;
+        }
+        if !cache.known.contains_key(&dev)
+            && let Ok(volumes) = ffi::mounted_volumes()
+        {
+            for fs in &volumes {
+                let name = fs.f_fstypename.map(libc::c_char::cast_unsigned);
+                let len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+                cache
+                    .known
+                    .insert(ffi::fsid_dev(fs), &name[..len] != FOLDERS_IN_CATALOG);
+            }
+        }
+        let holds = *cache.known.entry(dev).or_insert(true);
+        cache.last = Some((dev, holds));
+        holds
+    })
+}
+
+/// Forgets what this thread learnt of the volumes' folders: a device number
+/// may name another volume since (an image detached, and another attached
+/// in its place), so each walk looks its devices up afresh. Called as a walk
+/// reads its root, by path (`MacProvider::root`) or held
+/// ([`held_entry`](super::held::held_entry)).
+pub(super) fn forget_volumes() {
+    FOLDER_BLOCKS.take();
+}
+
+/// Has this thread take device `dev`'s folders to hold blocks of their own,
+/// or not, as a walk before might have learnt of another volume.
+#[cfg(test)]
+pub(super) fn assume_folder_blocks(dev: u64, holds: bool) {
+    FOLDER_BLOCKS.with_borrow_mut(|cache| {
+        cache.known.insert(dev, holds);
+        cache.last = Some((dev, holds));
+    });
+}
 
 /// `st_blocks` counts 512-byte units, and `du` sums them.
 const BLOCK: u64 = 512;
@@ -255,11 +327,17 @@ impl Record<'_> {
             return Err((name, None));
         }
         let dev = dev(self.dev);
+        let folder = kind == Kind::Dir;
+        let allocated = if folder && !folders_hold_blocks(dev) {
+            0
+        } else {
+            self.alloc.div_ceil(BLOCK) * BLOCK
+        };
         let mut entry = build(Fields {
             name,
             kind,
             apparent: self.len,
-            allocated: self.alloc.div_ceil(BLOCK) * BLOCK,
+            allocated,
             mtime_ns: self.mtime.ns(),
             ctime_ns: self.ctime.ns(),
             nlink: self.links,

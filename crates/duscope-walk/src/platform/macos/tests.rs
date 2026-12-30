@@ -2125,3 +2125,143 @@ impl Drop for Detach<'_> {
             .output();
     }
 }
+
+/// Makes and attaches an HFS+ image of 64 MB under `work`, at `mount`,
+/// which the returned guard detaches.
+fn hfs_image<'a>(env: &'a TestEnv, work: &Path, mount: &Path) -> Detach<'a> {
+    std::fs::create_dir_all(mount).unwrap();
+    let image = work.join("hfs.dmg");
+    env.hdiutil(&[
+        &"create",
+        &"-ov",
+        &"-size",
+        &"64m",
+        &"-fs",
+        &"Journaled HFS+",
+        &"-volname",
+        &"DUSCOPE",
+        &image,
+    ]);
+    env.hdiutil(&[&"attach", &"-nobrowse", &"-mountpoint", &mount, &image]);
+    Detach(env, mount.to_owned())
+}
+
+/// `du -sk path`, in bytes.
+fn du_bytes(env: &TestEnv, path: &Path) -> u64 {
+    let out = env
+        .command("/usr/bin/du")
+        .arg("-sk")
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "du: {out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    text.split_whitespace()
+        .next()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap()
+        * 1024
+}
+
+/// P5-WALK-19: a walk looks up afresh whether its volumes' folders hold
+/// blocks: what the thread that starts it learnt in a walk before may name
+/// another volume now, as when an image is detached and another attached
+/// under the same device number. So does a walk whose root is held, as
+/// `scan` holds its root and `clean` the item it measures.
+#[test]
+fn p5_walk_19_macos_a_walk_looks_up_its_volumes_afresh() {
+    use std::os::unix::fs::MetadataExt as _;
+    let env = TestEnv::new();
+    let dir = std::fs::canonicalize(env.tmp_dir()).unwrap();
+    let dev = std::fs::metadata(&dir).unwrap().dev();
+    let holds = bulk::folders_hold_blocks(dev);
+    // As if a walk before had met an HFS+ volume (or another) under it.
+    bulk::assume_folder_blocks(dev, !holds);
+    assert_eq!(bulk::folders_hold_blocks(dev), !holds);
+    MacProvider::new()
+        .root(&dir, &WalkOptions::default())
+        .unwrap();
+    assert_eq!(bulk::folders_hold_blocks(dev), holds, "a root read by path");
+    bulk::assume_folder_blocks(dev, !holds);
+    let parent = crate::CheckedDir::open(dir.parent().unwrap()).unwrap();
+    let opts = WalkOptions {
+        held_root: Some(std::sync::Arc::new(
+            parent.hold(dir.file_name().unwrap()).unwrap(),
+        )),
+        ..WalkOptions::default()
+    };
+    crate::walk_with(&MacProvider::new(), &dir, &opts, |_| {}).unwrap();
+    assert_eq!(bulk::folders_hold_blocks(dev), holds, "a held root");
+}
+
+/// P5-WALK-19: an HFS+ folder holds no blocks of its own, as `stat` and
+/// `du` say, where `getattrlist` makes up a block for it, so the walk's
+/// total is `du`'s. It attaches a disk image, so it runs only with
+/// `DUSCOPE_TEST_PLATFORM=1`; it needs no root.
+#[test]
+#[ignore = "attaches an HFS+ image; DUSCOPE_TEST_PLATFORM=1"]
+fn p5_walk_19_macos_an_hfs_folder_holds_no_blocks_as_du_counts() {
+    let env = TestEnv::new();
+    if std::env::var_os("DUSCOPE_TEST_PLATFORM").is_none_or(|v| v != "1") {
+        eprintln!("skipped: set DUSCOPE_TEST_PLATFORM=1");
+        return;
+    }
+    let work = std::fs::canonicalize(env.tmp_dir()).unwrap().join("hfs");
+    let mount = work.join("mnt");
+    let detach = hfs_image(&env, &work, &mount);
+    let root = mount.join("t");
+    std::fs::create_dir_all(root.join("a/b")).unwrap();
+    std::fs::create_dir_all(root.join("many")).unwrap();
+    std::fs::write(root.join("a/f"), vec![1u8; 10 * 1024]).unwrap();
+    for i in 0..300 {
+        std::fs::write(root.join(format!("many/a-longish-name-{i}")), b"").unwrap();
+    }
+    // A request with clone ids reads a folder's allocation as `stat` does,
+    // and one without as `getattrlist` makes it up.
+    for (label, clones) in [("clones", true), ("no clones", false)] {
+        let opts = WalkOptions {
+            clones,
+            ..WalkOptions::default()
+        };
+        let (entries, _) = walk_paths(&MacProvider::new(), &root, &opts);
+        let mut total = 0;
+        for (path, entry) in &entries {
+            let st = lstat(path);
+            assert_eq!(
+                entry.allocated,
+                u64::try_from(st.st_blocks).unwrap() * 512,
+                "{label}: {path:?}"
+            );
+            if entry.kind == Kind::Dir {
+                assert_eq!(entry.allocated, 0, "{label}: {path:?}");
+                assert_eq!(entry.share, Share::None, "{label}: {path:?}");
+            }
+            total += entry.allocated;
+        }
+        assert_eq!(entries.len(), 305, "{label}");
+        assert_eq!(total, du_bytes(&env, &root), "{label}");
+    }
+    // As if a walk this thread made before had met another volume under the
+    // image's device number: a walk looks the device up afresh, its root
+    // read by path or held (as `scan` and `clean` hold theirs), and the root
+    // folder holds no blocks still.
+    let dev = {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(&root).unwrap().dev()
+    };
+    let parent = crate::CheckedDir::open(&mount).unwrap();
+    for held in [false, true] {
+        bulk::assume_folder_blocks(dev, true);
+        let opts = WalkOptions {
+            clones: false,
+            held_root: held
+                .then(|| std::sync::Arc::new(parent.hold(std::ffi::OsStr::new("t")).unwrap())),
+            ..WalkOptions::default()
+        };
+        let (entries, _) = walk_paths(&MacProvider::new(), &root, &opts);
+        assert_eq!(entries[&root].allocated, 0, "held: {held}");
+    }
+    drop(parent);
+    drop(detach);
+}
