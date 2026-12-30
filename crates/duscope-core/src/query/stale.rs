@@ -8,8 +8,7 @@ use crate::envelope::{StaleEntry, name_fields, path_fields};
 use super::ties::Shared;
 use super::{
     After, Cut, Filters, Page, SizeKind, SortKey, TreeView, attrs_not_collected, flag_names, ids,
-    joined, kind_name, next_after, page_of, ranked_after, ranked_files, remain,
-    timegrammar::iso8601,
+    joined, kind_name, next_after, ranked_after, ranked_page, remain, timegrammar::iso8601,
 };
 
 /// `stale`'s default `--min-size`: 10 MiB.
@@ -145,10 +144,7 @@ pub fn stale_rows(view: &(impl TreeView + ?Sized), q: &StaleQuery) -> Result<Sta
         .then(|| q.cut())
         .flatten()
         .zip(q.limit)
-        .and_then(|(cut, limit)| {
-            let first = usize::try_from(seen).ok()?.checked_add(limit)?;
-            page_of(ranked_files(view, 0, first, Some(cut))?, after)
-        });
+        .and_then(|(cut, limit)| ranked_page(view, cut, limit, after));
     let candidates = ids(view, 0, root.last_id).filter(|&id| {
         let node = view.node(id);
         !node.is_dir()

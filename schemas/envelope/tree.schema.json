@@ -594,7 +594,7 @@
       "type": "array"
     },
     "next_cursor": {
-      "description": "Where the next page starts (`--cursor`); null on the last page.",
+      "description": "Where the next page starts (`--cursor`); null on the last page. Null\ntoo where an answer cut short has no next page to ask: under\n`--limit 0`, which counts the rows (`total_count`) and returns none;\nfrom `scan`, `rescan` and `import`, which list at most 25 rows and\nnever page, saved or not (a saved scan's `next` names `top --scan\nID`, which pages); from a list verb under `--no-save` that scanned the\npath; and from a verb that does not page (`tree`, `by-type`, `diff`,\n`caches --by-project`).",
       "type": [
         "string",
         "null"

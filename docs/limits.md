@@ -848,6 +848,53 @@ Under `--format ndjson` the list verbs (`top`, `tree`, `by-type`, `stale`,
 so `--limit 2` writes all of them. Read only the lines needed, or leave out
 `--format ndjson` for a page of `--limit` rows.
 
+### Pages of a list
+
+`top`, `stale` and `caches` on a saved scan page their rows: an answer that
+`--limit` cut short carries `next_cursor`, and the same command with `--cursor`
+and that text asks the next page. A cursor pages the query its first page asked,
+on the scan it names: the verb, the path, the depth, the sort, the size kind and
+the filters, and for `caches` the contents of the `[caches] extra` table. A
+relative time (`--older-than 10d`, `--newer-than`, `stale`'s age) is measured
+from the instant the first page was asked, and a bare `--since` or `--until`
+date is the midnight it was in that page's zone, so the pages join into the list
+the first page counted, with no row skipped or repeated, however long after it
+each is asked. A cursor of another query, of another scan, one edited, or one an
+earlier duscope wrote is refused with `invalid_cursor`: ask the first page
+again, without `--cursor`.
+
+An answer can be cut short with no cursor:
+
+- `--limit 0` counts: it returns `total_count` and no row, and no cursor;
+- `scan`, `rescan` and `import` list at most 25 rows and never page, saved or
+  not: a saved scan's `next` names `top --scan ID`, which pages its rows;
+- `top`, `stale` or `caches` with `--no-save`, where no saved scan held the
+  path, have no saved scan to page;
+- `tree`, `by-type`, `diff` and `caches --by-project` do not page.
+
+Page a saved scan with `top`, `stale` or `caches` and `--cursor`, or ask for
+every row with `--all` or `--format ndjson`.
+
+### A page deep in a list
+
+On a saved scan, a page of `top --files` or `stale` by size reads the ids and
+sizes of the rows before it from the index, and the entries of its own rows and
+of the rows tied in size with its first, no more: a page deep in a long list
+costs at most a few times what the first costs. On Linux (8 cores, a release
+build), on a saved scan of 1,000,000 files in 1,000 directories of 1,000, with
+every size distinct and with every size shared by ten files, a page of 100 rows
+(`duscope top --files --scan ID --no-scan --json --limit 100 --cursor CURSOR`,
+the cursor counting the rows before the page) took under 65 ms at every depth
+measured, from 100 to 100,000 rows deep, and the first page under 33 ms (the
+median of 5 runs). Another sort, `top` of directories, or a filter that reads
+paths (`--glob`, `--exclude`) reads every row the filters keep, the same work
+for every page.
+
+A cursor that counts more rows before its page than the list holds, or none, is
+refused with `invalid_cursor` once the rows are counted, without reading them:
+in under 8 ms on that scan. For every row of a long list at once, `--format
+ndjson` writes them as it reads them, in one pass.
+
 ### A stream cut short has no `end` line
 
 With `--format ndjson` or `--plain`, the list verbs (`top`, `tree`, `by-type`,

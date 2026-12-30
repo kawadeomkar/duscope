@@ -312,7 +312,7 @@
       "type": "array"
     },
     "next_cursor": {
-      "description": "Where the next page starts; null on the last page.",
+      "description": "Where the next page starts; null on the last page. `scans` returns\nevery saved scan at once, so it is always null.",
       "type": [
         "string",
         "null"

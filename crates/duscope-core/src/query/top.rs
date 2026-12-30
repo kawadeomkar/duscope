@@ -16,8 +16,7 @@ use crate::envelope::{TopEntry, name_fields, path_fields};
 use super::ties::Shared;
 use super::{
     After, Cut, Filters, Node, Page, SizeKind, SortKey, TreeView, abs_path, flag_names, ids,
-    joined, kind_name, next_after, page_of, pct, ranked_after, ranked_files, remain,
-    timegrammar::iso8601,
+    joined, kind_name, next_after, pct, ranked_after, ranked_page, remain, timegrammar::iso8601,
 };
 
 /// A child holding at least this share of its directory replaces it.
@@ -148,10 +147,7 @@ pub fn top_rows(view: &(impl TreeView + ?Sized), q: &TopQuery) -> TopRows {
         .then(|| q.cut())
         .flatten()
         .zip(q.limit)
-        .and_then(|(cut, limit)| {
-            let first = usize::try_from(seen).ok()?.checked_add(limit)?;
-            page_of(ranked_files(view, 0, first, Some(cut))?, after)
-        });
+        .and_then(|(cut, limit)| ranked_page(view, cut, limit, after));
     let (ids, total_count) = if let Some(from_view) = from_view {
         (from_view.ids, from_view.total_count)
     } else if q.files {

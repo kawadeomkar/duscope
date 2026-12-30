@@ -630,7 +630,10 @@ What to do: give `--under` a path both scans hold.
 
 Exit 2. `--cursor` is not a cursor duscope gave, or it pages another scan or
 another query: the verb, path, depth, sort and filters must be those of the
-command that returned it.
+command that returned it. The size kind (`--size`), the zone a bare `--since`
+or `--until` date is read in (`TZ`), and the `[caches] extra` table's contents
+must be the same too; a cursor an earlier duscope wrote, and one that counts
+more rows before its page than the list holds, are refused as well.
 
 What to do: run the command without `--cursor` for the first page, then page
 with the `next_cursor` it returns.
