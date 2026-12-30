@@ -40,6 +40,46 @@ either way. A scan of `t/b` itself counts the file there. A file's own
 `summary` counts it in full, and `explain` says what deleting a path frees,
 links that keep the data elsewhere left out.
 
+### A folder with several hard links (HFS+, macOS)
+
+HFS+ lets a folder have more than one hard link, and Time Machine's backups on
+an HFS+ disk (`Backups.backupdb`) link each folder that did not change since
+the backup before. A scan reads such a folder once, through its first link in
+the scan's order (names sorted bytewise, a folder before what it holds), and
+lists each other link without entering it, as a folder of no bytes that holds
+nothing; so the totals count the folder once, as `du` does. A link the scan
+would not enter (an exclude, `--exclude-caches`, `--skip-containers`, a mount
+it does not cross) is not the first: the next link is read. Without
+`--follow-symlinks`, which link is read, and every total, are the same on every
+run and at every thread count, and a rescan reads them as a full scan does.
+`--provider fallback` reads `stat`, which gives no folder's link count, so with
+it each link is read and counted. Under `--follow-symlinks` a symbolic link to
+such a folder is a way to it, not one of its links: the folder may be read
+through it, when it comes first, and is still counted once. Which link reads
+the folder, and so which folders' totals hold it, can then differ from one scan
+to the next, as the path that reads a followed directory can ([`--follow-symlinks`
+reads each linked directory once](#--follow-symlinks-reads-each-linked-directory-once));
+the root's total does not.
+
+A folder is read only once no link the scan has yet to meet can come before
+its first one, so a folder whose other links lie outside the scanned path waits
+until the rest of the tree is read, and such folders are then read one after
+another. So scanning one backup alone, each of whose unchanged folders has its
+other links in other backups, takes longer than scanning the backups together,
+where those folders are read side by side.
+
+The saved scan does not mark the links it listed, nor say which link it read:
+`top`, `tree`, `summary`, `query` and the exports show a later link as an empty
+folder, the treemap draws nothing for it, and `explain` of the link that was
+read says that deleting it frees the folder's bytes, though its other links
+keep them. `clean` refuses an item that is, or holds, a folder with more than
+one link (`hard_linked_folder`), for the Trash and for `--permanent` alike:
+moving one link frees nothing, and `--permanent`, which empties a folder before
+it removes it, would empty it under every link.
+
+An HFS+ folder holds no blocks of its own (it lives in the volume's catalog),
+so it counts 0 bytes on disk, as `stat` and `du` give it.
+
 ### APFS clones written to since they were cloned
 
 duscope counts an APFS clone once, by default: files that share all their
@@ -1209,6 +1249,14 @@ never following a link and never crossing into a mount, as `rm -r` does: a
 folder that a program which may write inside the item moves there after the
 plan is deleted with it. A move to the Trash renames the folder whole, with
 whatever it holds then.
+
+A folder with more than one hard link is refused when the plan is made
+(`hard_linked_folder`), but `--permanent` does not read a folder's link count
+again as it empties it: a folder linked into the item after the plan (HFS+,
+macOS) is emptied under its other links too. Only one who may link that folder
+can bring this about: its owner or root, or any user on a disk image attached
+without owners; inside Time Machine's own backups, their access lists refuse
+the deletion anyway.
 
 The mount table is read again just before each folder is moved to the Trash,
 and a folder with a volume mounted inside it stays where it is (`refused_path`).

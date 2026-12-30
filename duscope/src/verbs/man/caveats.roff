@@ -53,6 +53,12 @@ counts nothing for it, where
 .B du \-s
 run on that directory alone counts the file.
 .PP
+On HFS+, where a folder may have more than one hard link (Time Machine's
+backups), a scan reads such a folder once, through its first link in the
+same order, and lists each other link as an empty folder, as
+.B du
+counts the folder once.
+.PP
 Under
 .BR \-\-follow\-symlinks ,
 a directory reached through links is read once however many links lead
