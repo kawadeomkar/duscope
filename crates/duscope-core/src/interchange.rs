@@ -21,13 +21,12 @@ pub mod import;
 pub mod ncdu;
 pub mod qdirstat;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::ffi::OsStringExt;
 
-use rusqlite::OptionalExtension;
-
 use crate::CoreError;
-use crate::index::reader::{Nesting, Placed, layout_error, misplaced, missing, name_of};
+use crate::index::reader::range::{Held, Pass};
+use crate::index::reader::{Placed, misplaced, name_of};
 use crate::index::{AUTOMOUNT, EXCLUDED, EXCLUDED_CACHE, Index, LATER_LINK};
 use crate::query::TreeView;
 
@@ -152,6 +151,7 @@ pub fn walk(
         base_depth: index.node(base).depth,
         inodes: inodes(index, base, last).map_err(corrupt)?,
         unentered: unentered(index),
+        overlays: Overlays::of(index),
     };
     let db = index.db();
     let mut dirs = db
@@ -164,17 +164,20 @@ pub fn walk(
     let mut files = db
         .prepare(
             "SELECT f.id, f.name, f.apparent, f.allocated, f.charged, f.mtime, f.atime, \
-             f.btime, f.mode, f.uid, f.gid, f.nlink, f.kind, f.flags, d.depth + 1, f.parent_id \
-             FROM files AS f LEFT JOIN dirs AS d ON d.id = f.parent_id \
+             f.btime, f.mode, f.uid, f.gid, f.nlink, f.kind, f.flags, d.depth + 1, f.parent_id, \
+             d.dev FROM files AS f LEFT JOIN dirs AS d ON d.id = f.parent_id \
              WHERE f.id BETWEEN ?1 AND ?2 ORDER BY f.id",
         )
         .map_err(corrupt)?;
     let mut dir_rows = dirs.query([base, last]).map_err(corrupt)?;
     let mut file_rows = files.query([base, last]).map_err(corrupt)?;
-    // Each row with where it lies, which is held before it is written: at
-    // the root, whose rows no hold took first, a directory whose `last_id`
-    // takes in a later sibling fails at the sibling.
-    let mut next_dir = || -> rusqlite::Result<Option<(Row, Placed)>> {
+    // Each row with where it lies, which the pass holds before it is
+    // written ([`Pass`]): every id from the exported entry's to its
+    // `last_id`, none left out, so that a read a damaged page ends early
+    // fails at the first id it did not reach; and at the root, whose rows
+    // no hold took first, a directory whose `last_id` takes in a later
+    // sibling fails at the sibling.
+    let mut next_dir = || -> rusqlite::Result<Option<(Placed, Row)>> {
         let Some(r) = dir_rows.next()? else {
             return Ok(None);
         };
@@ -183,9 +186,9 @@ pub fn walk(
             parent: r.get(17)?,
             dir: Some((r.get(18)?, r.get(1)?)),
         };
-        Ok(Some((facts.dir(r)?, placed)))
+        Ok(Some((placed, facts.dir(r)?)))
     };
-    let mut next_file = || -> rusqlite::Result<Option<(Row, Placed)>> {
+    let mut next_file = || -> rusqlite::Result<Option<(Placed, Row)>> {
         let Some(r) = file_rows.next()? else {
             return Ok(None);
         };
@@ -194,131 +197,22 @@ pub fn walk(
             parent: r.get(15)?,
             dir: None,
         };
-        Ok(Some((facts.file(r)?, placed)))
+        Ok(Some((placed, facts.file(r)?)))
     };
-    let mut ids = Ids::new(index, base, last).map_err(corrupt)?;
-    let mut dir = next_dir().map_err(corrupt)?;
-    let mut file = next_file().map_err(corrupt)?;
-    // The two tables share one id sequence: the smaller id comes first.
-    loop {
-        match (dir.take(), file.take()) {
-            (Some((d, at)), f) if f.as_ref().is_none_or(|(f, _)| d.id < f.id) => {
-                ids.hold(&at).map_err(corrupt)?;
-                each(&d)?;
-                dir = next_dir().map_err(corrupt)?;
-                file = f;
-            }
-            (d, Some((f, at))) => {
-                ids.hold(&at).map_err(corrupt)?;
-                each(&f)?;
-                file = next_file().map_err(corrupt)?;
-                dir = d;
-            }
-            _ => break,
+    let pass = Pass::new(
+        index,
+        base,
+        last,
+        std::iter::from_fn(|| next_dir().transpose()),
+        std::iter::from_fn(|| next_file().transpose()),
+    )
+    .map_err(corrupt)?;
+    for row in pass {
+        match row.map_err(corrupt)? {
+            Held::Dir(row) | Held::File(row) => each(&row)?,
         }
     }
-    ids.done().map_err(corrupt)?;
     sound(index)
-}
-
-/// The ids [`walk`] reads, held to the layout as it reads them: every id
-/// from the exported entry's to its `last_id`, each a row of one table,
-/// in order and none left out, each row where the rows before it place it
-/// ([`Nesting`]); for the root, its `last_id` the last id of the scan, and
-/// below it, the row after its `last_id` one that its subtree does not
-/// hold.
-///
-/// A table's rows in a range of ids are read from its key, which says
-/// where the range ends: a damaged page whose key reads past `last_id`
-/// ends the read there, as the range's end would, without an error, and
-/// every row after it is left out. So the walk holds what it read to what
-/// the layout says it must read, and a read cut short fails at the first
-/// id it did not reach, before the walk returns.
-struct Ids<'a> {
-    index: &'a Index,
-    nesting: Nesting,
-    /// The id the next row must have; past `last`, none.
-    next: Option<u32>,
-    last: u32,
-}
-
-impl<'a> Ids<'a> {
-    /// The ids of the subtree of `base`, which ends at `last`.
-    fn new(index: &'a Index, base: u32, last: u32) -> rusqlite::Result<Ids<'a>> {
-        if base == 0 && u64::from(last) + 1 != u64::from(index.len()) {
-            return Err(layout_error(format!(
-                "the root's last_id {last} is not the scan's last id, one less than n_entries {}",
-                index.len()
-            )));
-        }
-        // Below the root, a `last_id` that ends the subtree early would end
-        // the walk there just as quietly. The row after an entry's subtree
-        // is a later directory of one above the entry, whose parent comes
-        // before the entry; one that the entry's subtree places it in is
-        // left out by that `last_id`.
-        if base != 0 && u64::from(last) + 1 < u64::from(index.len()) {
-            let after = last + 1;
-            let row: Option<(String, Option<u32>)> = index
-                .db()
-                .query_row(
-                    "SELECT 'dirs', parent_id FROM dirs WHERE id = ?1 \
-                     UNION ALL SELECT 'files', parent_id FROM files WHERE id = ?1",
-                    [after],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            match row {
-                None => return Err(missing(after, index.len())),
-                Some((table, parent)) if parent.is_none_or(|p| p >= base) => {
-                    return Err(misplaced(
-                        &table,
-                        after,
-                        &format!(
-                            "it follows the last_id {last} of entry {base}, but its parent_id {} \
-                             is no directory above that entry",
-                            parent.map_or_else(|| "NULL".to_owned(), |p| p.to_string())
-                        ),
-                    ));
-                }
-                Some(_) => {}
-            }
-        }
-        Ok(Ids {
-            index,
-            nesting: Nesting::new(base),
-            next: Some(base),
-            last,
-        })
-    }
-
-    /// Holds `row`, the next the walk reads.
-    fn hold(&mut self, row: &Placed) -> rusqlite::Result<()> {
-        let table = if row.dir.is_some() { "dirs" } else { "files" };
-        match self.next {
-            Some(next) if row.id > next => return Err(missing(next, self.index.len())),
-            Some(next) if row.id == next => {}
-            // A second row of an id, or one whose key reads below the
-            // id the walk has reached.
-            _ => {
-                return Err(misplaced(
-                    table,
-                    row.id,
-                    "a walk in id order has read a row of its id or a later one before it",
-                ));
-            }
-        }
-        self.nesting.hold(row)?;
-        self.next = (row.id < self.last).then(|| row.id + 1);
-        Ok(())
-    }
-
-    /// Holds that the walk read every id up to `last`.
-    fn done(&self) -> rusqlite::Result<()> {
-        match self.next {
-            Some(next) => Err(missing(next, self.index.len())),
-            None => Ok(()),
-        }
-    }
 }
 
 /// What turns the index's rows into [`Row`] values.
@@ -329,6 +223,42 @@ struct Facts<'a> {
     base_depth: u32,
     inodes: HashMap<u32, (u64, u64)>,
     unentered: HashMap<u32, &'static str>,
+    overlays: Overlays,
+}
+
+/// The overlay volumes a scan met, by device: their files' links the
+/// scan's accounting leaves out of `hardlinks` and `shared_members` on
+/// purpose, since inode numbers are not stable across an overlay's layers
+/// ([`crate::accounting::charge`]). A directory's row gives the device of
+/// the volume it lies on; a scan of a single file has no directory row, and
+/// its file lies on the root's volume.
+struct Overlays {
+    devs: HashSet<u64>,
+    root: Option<u64>,
+}
+
+impl Overlays {
+    /// The devices of `index`'s volumes whose filesystem type is `overlay`
+    /// (the walk's [`duscope_walk::VolumeClass::Overlay`]), and the root's:
+    /// the first volume the scan entered.
+    fn of(index: &Index) -> Overlays {
+        let volumes = index.volumes();
+        Overlays {
+            devs: volumes
+                .iter()
+                .filter(|v| v.fs_type.eq_ignore_ascii_case("overlay"))
+                .map(|v| v.dev)
+                .collect(),
+            root: volumes.iter().find(|v| v.entered).map(|v| v.dev),
+        }
+    }
+
+    /// Whether a file whose parent directory is on `dev` (`None`: the root
+    /// of a scan of a single file) lies on an overlay.
+    fn contain(&self, dev: Option<u64>) -> bool {
+        dev.or(self.root)
+            .is_some_and(|dev| self.devs.contains(&dev))
+    }
 }
 
 impl Facts<'_> {
@@ -400,6 +330,27 @@ impl Facts<'_> {
                 ));
             }
         };
+        // A file of more than one link, or of a count the scan did not
+        // know, is in its inode's group of links, which `shared_members`
+        // and `hardlinks` hold ([`inodes`]): where they give it none, their
+        // read left its row out. A file on an overlay is in none
+        // ([`Overlays`]).
+        let nlink = row.get::<_, Option<i64>>(11)?;
+        if !self.inodes.contains_key(&id)
+            && nlink.is_none_or(|n| n > 1)
+            && !self
+                .overlays
+                .contain(row.get::<_, Option<i64>>(16)?.map(unsigned))
+        {
+            return Err(misplaced(
+                "files",
+                id,
+                &format!(
+                    "it has {} links, but shared_members and hardlinks give it no inode",
+                    nlink.map_or_else(|| "an unknown count of".to_owned(), |n| n.to_string())
+                ),
+            ));
+        }
         Ok(Row {
             id,
             depth: depth.saturating_sub(self.base_depth),
@@ -446,7 +397,9 @@ fn unsigned(n: i64) -> u64 {
     n.cast_unsigned()
 }
 
-/// Each hard-linked file's device and inode between `first` and `last`.
+/// Each hard-linked file's device and inode between `first` and `last`. A
+/// read that a damaged page ends early leaves files out, which the export
+/// holds each file of more than one link to ([`Facts::file`]).
 fn inodes(index: &Index, first: u32, last: u32) -> rusqlite::Result<HashMap<u32, (u64, u64)>> {
     let mut stmt = index.db().prepare(
         "SELECT s.id, h.dev, h.ino FROM shared_members AS s \

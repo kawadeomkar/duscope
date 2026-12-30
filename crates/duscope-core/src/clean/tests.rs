@@ -15,6 +15,9 @@
 //! P5-CORE-15: what the plan frees is read in one pass over each table of
 //! groups, against the statement for each group it replaced, and the pass
 //! stops when the plan is given up on.
+//!
+//! P5-CORE-31: a tally of a directory's rows and a read of an item's
+//! members that a damaged page or key ends early fail.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -40,6 +43,7 @@ use super::{
 use crate::CoreError;
 use crate::arena::{Arena, DirRec};
 use crate::envelope::PlanItem;
+use crate::index::reader::range::tests::{cut, rekey};
 use crate::index::{AUTOMOUNT, Index, IndexWriter, ScanId, ScanMeta, index_path};
 use crate::live::tests::{Deep, Limit, bound, counted};
 use crate::query::tests::{grown, in_a_child, measurable, measuring};
@@ -3718,4 +3722,193 @@ pub(super) fn walked(
         stop,
         held,
     )
+}
+
+/// P5-CORE-31: [`super::rows`] as it was, a statement of SQL aggregates for
+/// each range of ids in each table: what the tally must still be.
+fn rows_by_sql(index: &Index, id: u32, last: u32, skipped: &[super::Unentered]) -> super::Tally {
+    let mut ranges = Vec::new();
+    let mut from = id;
+    for dir in skipped {
+        if dir.id >= from && dir.last > dir.id {
+            ranges.push((from, dir.id));
+            from = dir.last.saturating_add(1);
+        }
+    }
+    if from <= last {
+        ranges.push((from, last));
+    }
+    let mut tally = super::Tally::new();
+    for table in ["files", "dirs"] {
+        for &(first, end) in &ranges {
+            let (n, apparent, allocated, newest, changed, secs, nanos): (
+                i64,
+                i64,
+                i64,
+                Option<i64>,
+                Option<i64>,
+                i64,
+                i64,
+            ) = index
+                .db()
+                .query_row(
+                    &format!(
+                        "SELECT COUNT(*), COALESCE(SUM(apparent), 0), \
+                         COALESCE(SUM(allocated), 0), MAX(mtime), MAX(ctime), \
+                         COALESCE(SUM(ctime / 1000000000), 0), \
+                         COALESCE(SUM(ctime % 1000000000), 0) FROM {table} \
+                         WHERE id BETWEEN ?1 AND ?2"
+                    ),
+                    [first, end],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            let n = u64::try_from(n).unwrap();
+            if table == "files" {
+                tally.files += n;
+            } else {
+                tally.dirs += n;
+            }
+            tally.apparent += u64::try_from(apparent).unwrap();
+            tally.allocated += u64::try_from(allocated).unwrap();
+            tally.max_mtime_ns = tally.max_mtime_ns.max(newest.unwrap_or(i64::MIN));
+            tally.max_ctime_ns = tally.max_ctime_ns.max(changed.unwrap_or(i64::MIN));
+            tally.ctime_secs += secs;
+            tally.ctime_nanos += nanos;
+        }
+    }
+    tally
+}
+
+/// The tally of each directory of an honest scan, and of each with one of
+/// its subdirectories or all of them skipped, is the sums the SQL made of
+/// its ranges: an empty directory, one of one file, and one of many.
+#[test]
+fn p5_core_31_a_tally_is_the_sums_of_its_ranges() {
+    let env = TestEnv::new();
+    // d1 holds d2 (empty) and d3 (one file); d4 holds 300 files and d5
+    // with 3; the times differ from row to row.
+    let parents = [0, 1, 1, 0, 4];
+    let mut files = vec![Made {
+        dir: 3,
+        blocks: 2,
+        share: Sharing::None,
+    }];
+    for f in 0..300 {
+        files.push(Made {
+            dir: 4,
+            blocks: f % 5,
+            share: Sharing::None,
+        });
+    }
+    for _ in 0..3 {
+        files.push(Made {
+            dir: 5,
+            blocks: 1,
+            share: Sharing::None,
+        });
+    }
+    let index = made_scan(&env, &parents, &files);
+    let db = rusqlite::Connection::open(index.file()).unwrap();
+    db.execute_batch(
+        "UPDATE files SET mtime = id * 1000000007, ctime = id * 3000000011; \
+         UPDATE dirs SET mtime = id * 999999937, ctime = id * 2999999999",
+    )
+    .unwrap();
+    drop(db);
+    let index = Index::open(index.file()).unwrap();
+    for id in 0..index.len() {
+        let node = index.node(id);
+        if !node.is_dir() {
+            continue;
+        }
+        let children: Vec<super::Unentered> = index
+            .child_dirs(id)
+            .into_iter()
+            .map(|(child, _)| super::Unentered {
+                id: child,
+                last: index.node(child).last_id,
+            })
+            .collect();
+        let mut cases = vec![Vec::new(), children.clone()];
+        cases.extend(children.iter().map(|child| vec![child.clone()]));
+        for skipped in cases {
+            assert_eq!(
+                super::rows(&index, id, node.last_id, &skipped).unwrap(),
+                rows_by_sql(&index, id, node.last_id, &skipped),
+                "{id} {skipped:?}"
+            );
+        }
+    }
+    assert_eq!(index.failure(), None);
+}
+
+/// The tally of a directory whose read of `files` a damaged page ends
+/// early fails `IndexCorrupt`, where it tallied the files before it.
+#[test]
+fn p5_core_31_a_tally_cut_short_fails() {
+    let env = TestEnv::new();
+    let files: Vec<Made> = (0..600)
+        .map(|f| Made {
+            dir: 1,
+            blocks: f % 3,
+            share: Sharing::None,
+        })
+        .collect();
+    let index = made_scan(&env, &[0], &files);
+    let (file, last) = (index.file().to_owned(), index.node(1).last_id);
+    drop(index);
+    let first = cut(&file, "files", 300, last - 1);
+    let index = Index::open(&file).unwrap();
+    match super::rows(&index, 1, last, &[]) {
+        Err(CoreError::IndexCorrupt { message, .. }) => {
+            assert!(message.contains(&format!("has id {first},")), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A plan whose read of an item's members a damaged key ends early fails
+/// `IndexCorrupt`, where it left the item's later groups out and could
+/// price its bytes as freed whole though a link lies outside the plan.
+#[test]
+fn p5_core_31_a_plan_whose_read_of_an_items_members_is_cut_short_fails() {
+    let env = TestEnv::new();
+    // 500 inodes of two links each in d1, the last with a third link
+    // outside the scan.
+    let files: Vec<Made> = (0..1_000)
+        .map(|f| Made {
+            dir: 1,
+            blocks: 1,
+            share: Sharing::Link {
+                ino: f / 2,
+                nlink: if f >= 998 { 3 } else { 2 },
+            },
+        })
+        .collect();
+    let index = made_scan(&env, &[0], &files);
+    let fresh = || vec![row("trash", Some(0), Some("exact"))];
+    let mut planned = fresh();
+    super::plan_frees(&index, &[Some(1)], &mut planned, &|| false).unwrap();
+    assert_eq!(planned[0].frees_kind, Some("lower_bound"));
+    let file = index.file().to_owned();
+    drop(index);
+    let first = rekey(&file, "shared_members", 300, 990);
+    let index = Index::open(&file).unwrap();
+    match super::plan_frees(&index, &[Some(1)], &mut fresh(), &|| false) {
+        Err(CoreError::IndexCorrupt { message, .. }) => {
+            assert!(message.contains("shared_members"), "{first}: {message}");
+        }
+        other => panic!("{first}: {other:?}"),
+    }
 }

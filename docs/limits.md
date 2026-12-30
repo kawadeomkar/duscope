@@ -878,6 +878,32 @@ exit status is the only sign. The JSON of `ncdu` and the XML of `gpscan` (in a
 whole gzip stream) end part-way and do not parse. An `-o` file is written whole
 or not at all.
 
+The other verbs that read a directory's rows as one range of ids hold the same:
+`by-type`, the count of `top --files` with a filter and of `stale`
+(`total_count`), `clean`'s plan, and `rescan --incremental` where it keeps a
+directory's rows from the saved scan; the MCP server's `duscope_by_type`,
+`duscope_top`, `duscope_stale` and delete tools run the same reads. A read that
+ends before the directory's last id fails with `index_corrupt`, exit 5, before
+any row is written, and never answers from the rows before the damage. `clean`
+and `rescan --incremental` hold each row as they read it. `by-type` and the
+counts of `top --files` and `stale`, which only add rows up, hold four figures
+of the ids a read gave instead: the number of rows, the least id, the greatest
+and their sum must be those of each id of the directory once, so a read that
+leaves an id out, or that a damaged page leads below the range or through a
+page twice, fails as well. A file crafted so that its ids repeat in pairs that
+balance, one above and one below each id they take the place of, passes those
+figures: these verbs then count the wrong rows of the directory and exit 0,
+though such a read never counts a row outside the directory, nor more rows
+than the directory has ids. `by-type` of the root also counts the executable
+files without an extension in a read of the whole of `files`, which no such
+hold covers. The counts of `top --files` and `stale` are held where they are
+read from the directory's range of ids; a size filter over a large directory,
+counted along the index of sizes, and a depth filter, counted directory by
+directory, are not. The counts `explain` and `summary` show of a
+directory's read errors, excluded entries, volumes and dataless files come from
+tables that hold rows for some ids only, so no such hold applies to them: a
+damaged page there may leave rows out of those counts, with no warning.
+
 ### `scan.volumes` and a firmlink below the path (macOS)
 
 A result read at a path names the volumes within it (`scan.volumes`): the one

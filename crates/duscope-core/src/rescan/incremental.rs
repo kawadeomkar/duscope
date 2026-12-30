@@ -76,6 +76,7 @@ use super::{Baseline, ScanOptions};
 use crate::CoreError;
 use crate::ancestry::Ancestry;
 use crate::index::Index;
+use crate::index::reader::range::Ids;
 use crate::index::reader::{Kept, dir_ids, error_name, long_values, misplaced, name_of};
 use crate::index::writer::{EXCLUDED, EXCLUDED_CACHE, FIRMLINK, SKIPPED_CONTAINERS};
 use crate::query::{TreeView, kind_name};
@@ -1997,10 +1998,10 @@ struct Sampled {
 }
 
 /// The two reads of a grafted subtree's rows, its directories' and its
-/// files', each by its id range: prepared once for the merge, which runs
-/// them for every subtree it takes from the saved scan. They are not
-/// fields of [`Grafting`], which delivers each row while the files' read
-/// is open.
+/// files', each by its id range, the grafted directory's own row first:
+/// prepared once for the merge, which runs them for every subtree it takes
+/// from the saved scan. They are not fields of [`Grafting`], which
+/// delivers each row while the files' read is open.
 struct SubtreeRows<'a> {
     dirs: Statement<'a>,
     files: Statement<'a>,
@@ -2012,7 +2013,7 @@ impl<'a> SubtreeRows<'a> {
         Ok(SubtreeRows {
             dirs: db.prepare(
                 "SELECT id, parent_id, name, apparent, allocated, mtime, ctime, dev, flags, \
-                 errors, atime, btime, mode, uid, gid, last_id FROM dirs \
+                 errors, atime, btime, mode, uid, gid, last_id, files_end FROM dirs \
                  WHERE id BETWEEN ?1 AND ?2 ORDER BY id",
             )?,
             files: db.prepare(
@@ -2034,6 +2035,7 @@ impl<'a> SubtreeRows<'a> {
                 id,
                 parent: row.get(1)?,
                 last_id: row.get(15)?,
+                files_end: row.get(16)?,
                 name,
                 apparent: unsigned(row.get(3)?),
                 allocated: unsigned(row.get(4)?),
@@ -2075,6 +2077,7 @@ struct DirRow {
     id: u32,
     parent: u32,
     last_id: u32,
+    files_end: u32,
     name: Vec<u8>,
     apparent: u64,
     allocated: u64,
@@ -2084,6 +2087,17 @@ struct DirRow {
     flags: u32,
     errors: Option<i32>,
     full: Option<FullAttrs>,
+}
+
+impl DirRow {
+    /// Where its row lies.
+    fn at(&self) -> crate::index::reader::Placed {
+        crate::index::reader::Placed {
+            id: self.id,
+            parent: Some(self.parent),
+            dir: Some((self.files_end, self.last_id)),
+        }
+    }
 }
 
 /// A `files` row below a grafted directory.
@@ -2099,6 +2113,17 @@ struct FileRow {
     nlink: u32,
     kind: String,
     flags: u32,
+}
+
+impl FileRow {
+    /// Where its row lies.
+    fn at(&self) -> crate::index::reader::Placed {
+        crate::index::reader::Placed {
+            id: self.id,
+            parent: Some(self.parent),
+            dir: None,
+        }
+    }
 }
 
 /// The `--attrs full` columns at `at` (atime, btime, mode, uid, gid): none
@@ -2178,8 +2203,14 @@ impl<'a, 's> Grafting<'a, 's> {
     /// of the merge, read through `rows`. The grafted directories open
     /// above the row delivered are held as one path ([`Ancestry`]): the
     /// rows come in id order, pre-order, so a row's parent is the innermost
-    /// directory whose subtree holds it. A row whose parent was not
-    /// delivered is left out, as is everything under it.
+    /// directory whose subtree holds it. Each row, the grafted directory's
+    /// own first, is held to the layout before it is delivered ([`Ids`]):
+    /// every id from the directory's to its `last_id`, none left out, each
+    /// row where the rows before it place it. A read that a damaged page
+    /// ends early, an id no row holds, or a row whose parent is not the
+    /// directory whose subtree holds it fails the rescan, `index_corrupt`,
+    /// before it writes: a graft that left them out would write a smaller
+    /// tree than the disk holds, which reads as sound.
     fn run(
         &mut self,
         grafted: &Grafted,
@@ -2201,15 +2232,13 @@ impl<'a, 's> Grafting<'a, 's> {
         };
         placed.enter_at(&grafted.path, i64::from(last), topped);
         self.errors_of(first, grafted.dir);
-        if last == first {
-            return Ok(());
-        }
+        let mut ids = Ids::new(self.index, first, last).map_err(|e| self.corrupt(&e))?;
         let dirs = rows
-            .dirs(first + 1, last, &mut self.kept)
+            .dirs(first, last, &mut self.kept)
             .map_err(|e| self.corrupt(&e))?;
         let mut files = rows
             .files
-            .query([first + 1, last])
+            .query([first, last])
             .map_err(|e| self.corrupt(&e))?;
         let mut dirs = dirs.into_iter().peekable();
         while let Some(row) = files.next().map_err(|e| self.corrupt(&e))? {
@@ -2241,12 +2270,30 @@ impl<'a, 's> Grafting<'a, 's> {
                 .row(file.name.len() + file.kind.len())
                 .map_err(|e| self.corrupt(&e))?;
             while let Some(dir) = dirs.next_if(|d| d.id < file.id) {
-                self.dir(&dir, &mut placed, graft);
+                self.graft_dir(&mut ids, &dir, &mut placed, (graft, first))?;
             }
+            ids.hold(&file.at()).map_err(|e| self.corrupt(&e))?;
             self.file(&file, &mut placed)?;
         }
         for dir in dirs {
-            self.dir(&dir, &mut placed, graft);
+            self.graft_dir(&mut ids, &dir, &mut placed, (graft, first))?;
+        }
+        ids.done().map_err(|e| self.corrupt(&e))
+    }
+
+    /// Holds a `dirs` row of the `graft`th graft, of the directory `top`
+    /// ([`Ids`]), and delivers it unless it is the grafted directory's
+    /// own, which the walk delivered.
+    fn graft_dir(
+        &mut self,
+        ids: &mut Ids<'_>,
+        row: &DirRow,
+        placed: &mut Ancestry<Placed>,
+        (graft, top): (usize, u32),
+    ) -> Result<(), Stop> {
+        ids.hold(&row.at()).map_err(|e| self.corrupt(&e))?;
+        if row.id != top {
+            self.dir(row, placed, graft);
         }
         Ok(())
     }

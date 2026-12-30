@@ -957,6 +957,36 @@ virtual tables and crafted pages.
       innermost directory whose ids take it in, a file within that directory's files, a
       directory with its ids inside its parent's. `export DIR` holds the directory's rows
       first, as the verbs above do, and writes nothing of a file that fails.
+    - A range read that sums or lists the rows of a range of ids is held to each id of the
+      range. `export`, `clean`'s tally of each directory it compares with the tree, and the
+      directories `rescan --incremental` keeps from the saved scan and grafts into the new one
+      read `dirs` and `files` together in id order, and hold that each id is the next and the
+      last is the range's: a page that SQLite reads as the end of the rows fails the read at
+      the first id it did not reach, where the verb answered from the rows before it.
+      `by-type` and the `total_count` of `top --files` with a filter and of `stale` (and of
+      the MCP server's `duscope_by_type`, `duscope_top` and `duscope_stale`), which only add
+      the rows up, hold four figures that the statement reading them takes of their ids:
+      the count of rows, the least id, the greatest and their sum, with the directories' in
+      the range, must be those of each id of the range once. Ids are each table's integer
+      primary key, so a file whose pages are whole gives no id twice, and a read cut short,
+      one whose damaged key reads below the range, and one that reads a page twice in place of
+      another all fail. A crafted file whose keys repeat in pairs that balance, one above and
+      one below each id they take the place of, passes the four figures: these verbs then
+      add up the wrong rows and answer, but every row such a read adds lies inside the range
+      and it adds no more rows than the range has ids. (`by-type` of the root also counts the
+      executable files without an extension in a read of the whole of `files`, which neither
+      hold covers.) The count of `top --files` and `stale` is held where it is read from the
+      directory's range of ids: a size filter over a large directory counted along the index
+      of sizes, and a depth filter counted directory by directory, are held by neither. The
+      rows of `shared_members` and
+      `hardlinks` are not one for each id: `export` holds each file of more than one link, or
+      of a count the scan did not know, to its group there (not a file in a directory on an
+      overlay, whose links the scan leaves out of the groups on purpose), and `clean` counts
+      each item's rows again in its whole read of `shared_members` and fails where the two
+      counts differ.
+      `by-type` of the root reads `type_stats` whole in one pass that keeps no row it has
+      added, each key held above the one before, so pages that lead back to a row it gave
+      fail at that row.
     - Each entry it lists by path, and each directory that path climbs through: each lies where
       its parent's ids place it, and its name is at most 1 KiB and would name no other entry
       joined to a path (not empty, `.` or `..`, without a `/`), so a path names the entry its

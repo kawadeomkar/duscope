@@ -48,6 +48,7 @@ use super::{Filters, Node, SizeKind, SortKey, TimeField, TreeView, sort_ids_by};
 use crate::CoreError;
 use crate::index::Index;
 use crate::index::reader::name_of;
+use crate::index::reader::range::{SPAN, Span, hold_files};
 
 /// How a ranked read of a subtree's files is made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -634,23 +635,38 @@ impl Index {
 
     /// The rows `read` reads and how many of them its conditions keep;
     /// along the size index, the rows read are not counted, and are given
-    /// as the matches.
+    /// as the matches. The range's count takes the figures of the ids it
+    /// read ([`Span`]), held to the subtree's ([`hold_files`]): a read that
+    /// a damaged page ends early fails, and never counts part of the
+    /// subtree.
     fn count(&self, read: &Read, first: u32, last: u32) -> rusqlite::Result<(u64, u64)> {
+        let range = read.plan == Plan::Range;
+        let figures = if range {
+            format!(", {SPAN}")
+        } else {
+            String::new()
+        };
         let sql = if read.plan == Plan::Walk {
             format!("SELECT COUNT(*), COUNT(*) {}", read.rows())
         } else {
             format!(
-                "SELECT COUNT(*), COUNT(*) FILTER (WHERE {}) {} WHERE {}",
+                "SELECT COUNT(*), COUNT(*) FILTER (WHERE {}){figures} {} WHERE {}",
                 all_of(&read.judged),
                 read.from,
                 all_of(&read.reads)
             )
         };
-        let (rows, matched): (i64, i64) = self.db().query_row(
+        let (rows, matched, span): (i64, i64, Option<Span>) = self.db().query_row(
             &sql,
             rusqlite::params_from_iter(read.params(first, last)),
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| {
+                let span = if range { Some(Span::of(row, 2)?) } else { None };
+                Ok((row.get(0)?, row.get(1)?, span))
+            },
         )?;
+        if let Some(span) = span {
+            hold_files(self, first, last, span, None)?;
+        }
         Ok((
             u64::try_from(rows).unwrap_or(0),
             u64::try_from(matched).unwrap_or(0),

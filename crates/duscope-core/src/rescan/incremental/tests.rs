@@ -4,7 +4,8 @@
 //! fallback reason is reached. P5-CORE-11: each source of the volatile set
 //! reads again a file the history does not report. The real history's
 //! replay of the fixture tree is `duscope/tests/incremental.rs`, in the
-//! platform tests.
+//! platform tests. P5-CORE-31: a graft from a saved scan whose rows break
+//! the layout fails.
 
 use std::cell::Cell;
 use std::fs;
@@ -30,6 +31,7 @@ use super::{
 };
 use crate::CoreError;
 use crate::arena::Arena;
+use crate::index::reader::range::tests::rekey;
 use crate::index::{Index, IndexWriter, ScanId, ScanMeta, index_path};
 use crate::query::TreeView;
 use crate::rollup::roll_up;
@@ -2151,7 +2153,12 @@ fn p5_sec_11_a_parent_whose_rows_repeat_is_refused_in_each_read() {
                 assert_eq!(merged.node(0).file_count, 3, "{case}");
                 continue;
             }
-            assert_kept(&case, &refused(&case, rescan), read);
+            let message = refused(&case, rescan);
+            // The graft holds the rows it reads to every id of the
+            // subtree in order, so a row read again may be refused there.
+            if case != "old-files" || !out_of_layout(&message) {
+                assert_kept(&case, &message, read);
+            }
         }
     }
 }
@@ -2199,11 +2206,19 @@ fn p5_sec_11_grafts_whose_subtrees_overlap_are_refused() {
         &env.tmp_dir().join("overlap").join("merged"),
         &history,
     );
-    assert_kept(
-        "overlap",
-        &refused("overlap", rescan),
-        "the grafted dirs and files",
-    );
+    let message = refused("overlap", rescan);
+    // The graft holds the rows it reads to every id of the subtree in
+    // order, so the first overlapping row may be refused there.
+    if !out_of_layout(&message) {
+        assert_kept("overlap", &message, "the grafted dirs and files");
+    }
+}
+
+/// Whether `message` refuses a row that breaks the index's layout, which
+/// the graft's pass over every id of its subtree (P5-CORE-31) may find
+/// before the rows it kept pass the bytes the file holds.
+fn out_of_layout(message: &str) -> bool {
+    message.starts_with("dirs row ") || message.starts_with("files row ")
 }
 
 /// Asserts `message` is the refusal of a read that kept the rows of
@@ -2315,4 +2330,261 @@ fn p5_walk_14_a_rescan_reads_the_used_bytes_a_saved_scan_holds() {
             .collect()
     };
     assert_eq!(used(&index), [Some(4096)]);
+}
+
+/// P5-CORE-31: a saved scan of a tree whose `keep/` the history leaves
+/// alone, so that a rescan takes it whole from the saved scan, one graft:
+/// it holds `sub/deep/` with two files, `many/`, 600 files with long names,
+/// whose rows take many pages, and twenty directories of a file, so that
+/// the one directory the history reports is few of the scan's. The scan,
+/// its tree's root, and the ids of `deep` and `sub` and of `many` and its
+/// last.
+fn grafted(env: &TestEnv) -> (Index, PathBuf, [u32; 4]) {
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+    file(&root.join("changed/f"), 10);
+    file(&root.join("keep/sub/deep/f.txt"), 100);
+    file(&root.join("keep/sub/deep/payload.bin"), 64 * 1024);
+    for k in 0..20 {
+        file(&root.join(format!("keep/k{k:02}/x")), 10 + k);
+    }
+    for f in 0..600 {
+        file(
+            &root.join(format!("keep/many/a-file-with-a-long-name-{f:04}.bin")),
+            f % 7,
+        );
+    }
+    let (saved, _) = full(
+        &root,
+        &env.tmp_dir().join("index"),
+        "saved",
+        settled_ns(),
+        "{}",
+    );
+    let id = |name: &str, column: &str| -> u32 {
+        saved
+            .db()
+            .query_row(
+                &format!("SELECT {column} FROM dirs WHERE name = ?1"),
+                [name.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let ids = [
+        id("deep", "id"),
+        id("sub", "id"),
+        id("many", "id"),
+        id("many", "last_id"),
+    ];
+    (saved, root, ids)
+}
+
+/// A copy of `saved` in the directory `case` of `env`'s scratch, changed
+/// there by `damage`: an index is never edited in place.
+fn damaged(env: &TestEnv, saved: &Index, case: &str, damage: impl FnOnce(&Path)) -> Index {
+    let dir = env.tmp_dir().join(case).join("scans");
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join(saved.file().file_name().unwrap());
+    fs::copy(saved.file(), &file).unwrap();
+    damage(&file);
+    Index::open(&file).unwrap()
+}
+
+/// Runs `sql` on the saved scan `file`.
+fn changed_by(sql: &str) -> impl FnOnce(&Path) + '_ {
+    move |file| {
+        let db = rusqlite::Connection::open(file).unwrap();
+        db.execute_batch(sql).unwrap();
+    }
+}
+
+/// A rescan that takes a subtree from a saved scan whose rows of it break
+/// the layout fails `IndexCorrupt` before it writes, where it wrote a
+/// smaller tree than the disk holds, which reads as sound: an id no row
+/// holds; a directory whose parent comes before it but is not the
+/// directory whose subtree holds it; a read of `files` that a damaged key
+/// ends early. (Damage over a page's cells fails the rescan's read of the
+/// recent files first, which reads the whole table.)
+#[test]
+fn p5_core_31_a_graft_from_a_damaged_saved_scan_fails() {
+    let env = TestEnv::new();
+    let (saved, root, [deep, sub, many, last]) = grafted(&env);
+    let gap = many + 7;
+    let replay = |under: &Path| Ok(reporting(under, &["changed"]));
+    let history = script(&replay);
+    let gone = damaged(
+        &env,
+        &saved,
+        "gone",
+        changed_by(&format!("DELETE FROM files WHERE id = {gap}")),
+    );
+    let moved = damaged(
+        &env,
+        &saved,
+        "moved",
+        changed_by(&format!("UPDATE dirs SET parent_id = 0 WHERE id = {deep}")),
+    );
+    let mut first = 0;
+    let cut_short = damaged(&env, &saved, "cut", |file| {
+        first = rekey(file, "files", many + 300, last - 1);
+    });
+    for (parent, reported) in [
+        (gone, format!("no row of dirs or files has id {gap},")),
+        (
+            moved,
+            format!("dirs row {deep}: its parent_id 0 is not {sub}, the directory"),
+        ),
+        (
+            cut_short,
+            format!("no row of dirs or files has id {first},"),
+        ),
+    ] {
+        let dir = env.tmp_dir().join("merged");
+        match incremental(&parent, &root, &dir, &history) {
+            Err(Stop::Index(CoreError::IndexCorrupt { message, .. })) => {
+                assert!(message.contains(&reported), "{reported}: {message}");
+            }
+            Err(other) => panic!("{reported}: {other:?}"),
+            Ok((merged, _)) => panic!("{reported}: merged {} entries", merged.len()),
+        }
+        assert!(!dir.exists(), "{reported}: wrote {}", dir.display());
+    }
+}
+
+/// A rescan that takes a subtree from a saved scan whose ids repeat in
+/// pairs that balance fails `IndexCorrupt` before it writes: two files
+/// moved onto the ids of two directories of the subtree, one up and one
+/// down by one, so that the count, least id, greatest id and sum of the
+/// subtree's ids are those of each id once. The graft holds each row, not
+/// those four figures.
+#[test]
+fn p5_core_31_a_graft_from_ids_that_repeat_in_pairs_that_balance_fails() {
+    let env = TestEnv::new();
+    let (saved, root, _) = grafted(&env);
+    let dir = |name: &str| -> (u32, u32) {
+        saved
+            .db()
+            .query_row(
+                "SELECT id, last_id FROM dirs WHERE name = ?1",
+                [name.as_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    };
+    let ((first, last), (low, _), (high, _)) = (dir("keep"), dir("k03"), dir("k10"));
+    let figures = |index: &Index| -> (i64, i64, i64, i64) {
+        index
+            .db()
+            .query_row(
+                "SELECT COUNT(*), MIN(id), MAX(id), SUM(id) FROM (SELECT id FROM dirs \
+                 WHERE id BETWEEN ?1 AND ?2 UNION ALL SELECT id FROM files \
+                 WHERE id BETWEEN ?1 AND ?2)",
+                [first, last],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap()
+    };
+    let parents: (u32, u32) = saved
+        .db()
+        .query_row(
+            "SELECT (SELECT parent_id FROM files WHERE id = ?1), \
+             (SELECT parent_id FROM files WHERE id = ?2)",
+            [low + 1, high - 1],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(parents, (low, dir("k09").0));
+    let sql = format!(
+        "UPDATE files SET id = {low} WHERE id = {}; UPDATE files SET id = {high} WHERE id = {};",
+        low + 1,
+        high - 1
+    );
+    let parent = damaged(&env, &saved, "balanced", changed_by(&sql));
+    assert_eq!(figures(&parent), figures(&saved));
+    let replay = |under: &Path| Ok(reporting(under, &["changed"]));
+    let history = script(&replay);
+    let merged = env.tmp_dir().join("merged");
+    match incremental(&parent, &root, &merged, &history) {
+        Err(Stop::Index(CoreError::IndexCorrupt { .. })) => {}
+        Err(other) => panic!("{other:?}"),
+        Ok((merged, _)) => panic!("merged {} entries", merged.len()),
+    }
+    assert!(!merged.exists(), "wrote {}", merged.display());
+}
+
+/// The same rescan of the honest saved scan grafts every row: it equals a
+/// full scan.
+#[test]
+fn p5_core_31_a_graft_from_an_honest_saved_scan_equals_a_full_scan() {
+    let env = TestEnv::new();
+    let (saved, root, _) = grafted(&env);
+    let replay = |under: &Path| Ok(reporting(under, &["changed"]));
+    let history = script(&replay);
+    let (merged, outcome) =
+        incremental(&saved, &root, &env.tmp_dir().join("merged"), &history).unwrap();
+    let (fresh, walked) = full(&root, &env.tmp_dir().join("fresh"), "fresh", now_ns(), "{}");
+    assert_same(&merged, &fresh);
+    assert_eq!(outcome.summary.entries, walked.entries);
+    assert_eq!(outcome.rescanned_dirs, 2);
+}
+
+/// A graft holds the rows it reads of its parent to the bytes the file
+/// holds (`Kept`) as well as to every id of the subtree: a parent whose
+/// rows break no layout, each id met once, but whose names take more than
+/// the data the file holds, as a file sparse in pages it claims gives (its
+/// figures a test's: the data fill 55 hundredths of its pages, more than
+/// the half the open asks for), is refused `index_corrupt` by the graft's
+/// read. The same file, its data filling every page it claims, answers.
+#[test]
+fn p5_core_31_a_graft_whose_names_pass_what_the_file_holds_is_refused() {
+    use crate::index::reader::tests::Figures;
+    let env = TestEnv::new();
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+    for k in 0..1_200 {
+        file(&root.join(format!("d/f{k:04}")), 1);
+    }
+    let quiet = |under: &Path| Ok(reporting(under, &[]));
+    let history = script(&quiet);
+    let (saved, _) = full(
+        &root,
+        &env.tmp_dir().join("index"),
+        "parent",
+        settled_ns(),
+        "{}",
+    );
+    let parent = changed(
+        &env,
+        &saved,
+        "long",
+        |db| {
+            db.execute(
+                "UPDATE files SET name = CAST(name || zeroblob(900 - length(name)) AS BLOB)",
+                [],
+            )
+            .unwrap();
+        },
+        |_| {},
+    );
+    let file = parent.file().to_owned();
+    drop(parent);
+    let bytes = fs::metadata(&file).unwrap().len();
+    let names = 1_200 * 900;
+    assert!(names * 100 > bytes * 70, "{names} of {bytes}");
+    for (case, data) in [("sparse", bytes * 55 / 100), ("whole", bytes)] {
+        let figures = Figures::new(1, Some(data));
+        let parent = Index::open_on(&file, Some(&figures)).unwrap();
+        let rescan = incremental(
+            &parent,
+            &root,
+            &env.tmp_dir().join(case).join("merged"),
+            &history,
+        );
+        if case == "whole" {
+            let (merged, _) = rescan.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert_eq!(merged.node(0).file_count, 1_200, "{case}");
+            continue;
+        }
+        let message = refused(case, rescan);
+        assert_kept(case, &message, "the grafted dirs and files");
+    }
 }

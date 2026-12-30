@@ -2272,8 +2272,14 @@ fn p5_sec_19_the_paths_listed_hold_each_step_to_its_parents_ids() {
         },
     )
     .unwrap();
+    // Stale's count of the files it keeps holds the range in id order
+    // first, which may refuse the row by where it nests.
+    let nested = "files row 4: its parent_id 2 is not 3, the directory whose subtree its id \
+                  lies in";
     assert!(
-        index.failure().is_some_and(|f| f.starts_with(failure)),
+        index
+            .failure()
+            .is_some_and(|f| f.starts_with(failure) || f.starts_with(nested)),
         "stale: {:?} {:?}",
         index.failure(),
         page.entries

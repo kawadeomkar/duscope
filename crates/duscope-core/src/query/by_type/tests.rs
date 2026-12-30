@@ -1,6 +1,8 @@
 //! P2-QRY-02: `by-type` from the index's own tables answers as the walk;
 //! P2-QRY-09: so does a subtree's; P2-QRY-12: so does a scan with modes;
-//! P5-CORE-18: so do the empty files among a class's examples.
+//! P5-CORE-18: so do the empty files among a class's examples; P5-CORE-31:
+//! a read that a damaged page ends early fails, and the read of
+//! `type_stats` holds no row past the one it adds.
 
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -12,6 +14,8 @@ use proptest::prelude::*;
 
 use super::{ByTypeQuery, Kept, from_index, index, keep_largest, largest_first, tally};
 use crate::arena::Arena;
+use crate::index::reader::range::tests::{ROOT, cut, dir_of, ended, lower, single, twice};
+use crate::index::reader::tests::small_index;
 use crate::index::writer::totals::{tree, written};
 use crate::index::{Index, IndexWriter, ScanId, ScanMeta, index_path};
 use crate::query::{ArenaView, Filters, SizeKind, SortKey, Subtree, TreeView};
@@ -670,5 +674,347 @@ proptest! {
             keep_largest(&mut kept, examples, size, id);
         }
         prop_assert_eq!(largest_first(kept), kept_in_a_sorted_list(&files, examples));
+    }
+}
+
+/// P5-CORE-31: a saved scan under `dir` whose ids take many pages: [`ROOT`]
+/// holds `top.png`, then `app/node_modules`, 600 files with long names of
+/// three extensions, then `big`, 600 more.
+fn many_pages(dir: &Path) -> PathBuf {
+    let mut tree = MemProvider::new(ROOT);
+    tree.file("top.png", 7_000);
+    for under in ["app/node_modules", "big"] {
+        for f in 0..600_u64 {
+            let ext = ["png", "rs", "txt"][usize::try_from(f % 3).unwrap()];
+            tree.file(
+                format!("{under}/a-file-with-a-long-name-{f:04}.{ext}"),
+                1_000 + f,
+            );
+        }
+    }
+    small_index(dir, &tree, "abcdef012345", 1)
+}
+
+/// by-type of a directory whose read of `files` a damaged page ends early
+/// fails `IndexCorrupt`, its figures those of the ids before the first it
+/// did not reach, where it answered from the files before it.
+#[test]
+fn p5_core_31_by_type_of_a_directory_cut_short_fails() {
+    let env = TestEnv::new();
+    let file = many_pages(&env.tmp_dir().join("saved"));
+    let index = Index::open(&file).unwrap();
+    let (big, last) = dir_of(&index, "big");
+    drop(index);
+    // Past the block of ids the view's root is read from.
+    let first = cut(&file, "files", big + 300, last - 1);
+    let classes = Classes::vendored();
+    for examples in [0, 2] {
+        let index = Index::open(&file).unwrap();
+        assert_eq!(
+            from_index(&Subtree::new(&index, big), &query(&classes, examples)),
+            None
+        );
+        let failure = index.failure().expect("the read failed");
+        assert!(failure.contains(&ended(big, last, first - 1)), "{failure}");
+    }
+}
+
+/// by-type of the whole scan whose read of a rule's directory's files a
+/// damaged page ends early fails, where it moved part of them to the
+/// rule's class.
+#[test]
+fn p5_core_31_by_type_of_the_scan_with_a_rule_range_cut_short_fails() {
+    let env = TestEnv::new();
+    let file = many_pages(&env.tmp_dir().join("saved"));
+    let index = Index::open(&file).unwrap();
+    let (modules, last) = dir_of(&index, "node_modules");
+    drop(index);
+    let first = cut(&file, "files", modules + 300, last - 1);
+    let index = Index::open(&file).unwrap();
+    assert_eq!(from_index(&index, &query(&Classes::vendored(), 0)), None);
+    let failure = index.failure().expect("the read failed");
+    assert!(
+        failure.contains(&ended(modules, last, first - 1)),
+        "{failure}"
+    );
+}
+
+/// by-type of the whole scan whose read of `dirs` a damaged page ends
+/// early, before a directory a rule matches, fails, where it left the
+/// rule's files in the classes of their extensions.
+#[test]
+fn p5_core_31_by_type_of_the_scan_with_its_directories_cut_short_fails() {
+    let env = TestEnv::new();
+    let mut tree = MemProvider::new(ROOT);
+    for d in 0..300 {
+        tree.file(format!("d{d:03}/x.png"), 1_000);
+    }
+    tree.file("d299/node_modules/y.png", 5_000);
+    let file = small_index(&env.tmp_dir().join("saved"), &tree, "abcdef012345", 1);
+    let first = cut(&file, "dirs", 300, 500);
+    let index = Index::open(&file).unwrap();
+    assert_eq!(from_index(&index, &query(&Classes::vendored(), 0)), None);
+    let failure = index.failure().expect("the read failed");
+    assert!(failure.contains(&format!("has id {first},")), "{failure}");
+}
+
+/// by-type of a directory, and of the scan through a rule's directory,
+/// whose read of `files` a damaged key or page leads astray but does not
+/// end, fails `IndexCorrupt`, where it counted the wrong rows: a row whose
+/// key reads below the range, which the read gives in place of its own id,
+/// or a leaf given twice in place of the next.
+#[test]
+fn p5_core_31_by_type_of_a_read_led_astray_fails() {
+    let env = TestEnv::new();
+    let classes = Classes::vendored();
+    for (name, whole) in [("big", false), ("node_modules", true)] {
+        for led in ["below", "twice"] {
+            let file = many_pages(&env.tmp_dir().join(format!("{name}-{led}")));
+            let index = Index::open(&file).unwrap();
+            let (first, last) = dir_of(&index, name);
+            drop(index);
+            let range = (first + 300, last - 1);
+            let read = if led == "below" {
+                lower(&file, "files", range, 1);
+                format!(
+                    "a read of them gave {} rows of ids 1 to {last} ",
+                    last - first + 1
+                )
+            } else {
+                twice(&file, "files", range);
+                "a read of them gave ".to_owned()
+            };
+            let index = Index::open(&file).unwrap();
+            let q = query(&classes, 0);
+            let answer = if whole {
+                from_index(&index, &q)
+            } else {
+                from_index(&Subtree::new(&index, first), &q)
+            };
+            assert_eq!(answer, None, "{name} {led}");
+            let failure = index.failure().expect("the read failed");
+            let what = format!("from id {first} to {last} are not each id once: {read}");
+            assert!(failure.contains(&what), "{name} {led}: {failure}");
+        }
+    }
+}
+
+/// The scans the damage tests take, whole, answer as the walk: the scan,
+/// each directory, a directory of one file, an empty one, a view of one
+/// file, and a scan of a single file.
+#[test]
+fn p5_core_31_by_type_of_an_honest_scan_answers_as_the_walk() {
+    let env = TestEnv::new();
+    let mut tree = MemProvider::new(ROOT);
+    tree.file("one/x.rs", 10).dir("none");
+    let mut index = Index::open(&many_pages(&env.tmp_dir().join("saved"))).unwrap();
+    let small = small_index(&env.tmp_dir().join("small"), &tree, "abcdef012345", 1);
+    let single = single(&env.tmp_dir().join("single"));
+    let classes = Classes::vendored();
+    for file in [small, single] {
+        assert_eq!(every_subtree_answers_as_the_walk(&index, &[0, 2]), Ok(()));
+        for id in 0..index.len() {
+            let sub = Subtree::new(&index, id);
+            let q = query(&classes, 1);
+            assert_eq!(from_index(&sub, &q), Some(walked(&sub, &q)), "{id}");
+        }
+        assert_eq!(index.failure(), None);
+        index = Index::open(&file).unwrap();
+    }
+    assert_eq!(index.len(), 1);
+    let q = query(&classes, 1);
+    assert_eq!(from_index(&index, &q), Some(walked(&index, &q)));
+    assert_eq!(index.failure(), None);
+}
+
+/// The variable naming the saved scan the child process of
+/// [`p5_core_31_by_type_of_type_stats_that_repeat_a_row_holds_no_row`]
+/// reads.
+const REPEATED_INDEX: &str = "DUSCOPE_TEST_BY_TYPE_REPEATED_INDEX";
+
+/// Rewrites the saved scan `file` so that its `type_stats` b-tree gives one
+/// row, its extension `ext_len` bytes of `a`, `(fanout + 1) ^ levels`
+/// times to a read of the whole table: the table's root page, and
+/// `levels - 1` interior pages appended after it, each point every child at
+/// the next, the last at one leaf, appended too. `SQLite` checks no order of
+/// keys on a read of a whole table. The rest of the file is as written.
+fn repeat_type_stats(file: &Path, ext_len: usize, fanout: u16, levels: u32) {
+    fn varint(mut value: u64) -> Vec<u8> {
+        let mut bytes = vec![u8::try_from(value & 0x7f).unwrap()];
+        value >>= 7;
+        while value > 0 {
+            bytes.insert(0, u8::try_from(value & 0x7f).unwrap() | 0x80);
+            value >>= 7;
+        }
+        bytes
+    }
+    let root: u32 = rusqlite::Connection::open(file)
+        .unwrap()
+        .query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE name = 'type_stats'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut bytes = fs::read(file).unwrap();
+    let size = match u16::from_be_bytes([bytes[16], bytes[17]]) {
+        1 => 65_536,
+        size => usize::from(size),
+    };
+    assert_eq!(bytes[20], 0, "reserved bytes a page");
+    let count = u32::from_be_bytes(bytes[28..32].try_into().unwrap());
+    assert_eq!(bytes.len(), usize::try_from(count).unwrap() * size);
+    // The root, then the appended interior pages, then the leaf.
+    let chain: Vec<u32> = std::iter::once(root)
+        .chain(count + 1..count + levels)
+        .collect();
+    let leaf = count + levels;
+    bytes.resize(usize::try_from(leaf).unwrap() * size, 0);
+    for (k, &page) in chain.iter().enumerate() {
+        let child = chain.get(k + 1).copied().unwrap_or(leaf);
+        let at = usize::try_from(page - 1).unwrap() * size;
+        let cells: Vec<Vec<u8>> = (1..=u64::from(fanout))
+            .map(|key| [child.to_be_bytes().to_vec(), varint(key)].concat())
+            .collect();
+        let start = size - cells.iter().map(Vec::len).sum::<usize>();
+        assert!(
+            12 + 2 * usize::from(fanout) <= start,
+            "a fanout past the page"
+        );
+        let page_bytes = &mut bytes[at..at + size];
+        page_bytes.fill(0);
+        page_bytes[0] = 0x05;
+        page_bytes[3..5].copy_from_slice(&fanout.to_be_bytes());
+        page_bytes[5..7].copy_from_slice(&u16::try_from(start).unwrap().to_be_bytes());
+        page_bytes[8..12].copy_from_slice(&child.to_be_bytes());
+        let mut offset = start;
+        for (c, cell) in cells.iter().enumerate() {
+            page_bytes[offset..offset + cell.len()].copy_from_slice(cell);
+            let pointer = 12 + 2 * c;
+            page_bytes[pointer..pointer + 2]
+                .copy_from_slice(&u16::try_from(offset).unwrap().to_be_bytes());
+            offset += cell.len();
+        }
+    }
+    // One row: ext as text, then n, allocated and apparent, each 1.
+    let serial = u64::try_from(ext_len * 2 + 13).unwrap();
+    let header = [varint(serial), vec![1, 1, 1]].concat();
+    let record = [
+        varint(u64::try_from(header.len() + 1).unwrap()),
+        header,
+        vec![b'a'; ext_len],
+        vec![1, 1, 1],
+    ]
+    .concat();
+    let cell = [
+        varint(u64::try_from(record.len()).unwrap()),
+        varint(1),
+        record,
+    ]
+    .concat();
+    let at = usize::try_from(leaf - 1).unwrap() * size;
+    let start = size - cell.len();
+    let page_bytes = &mut bytes[at..at + size];
+    page_bytes[0] = 0x0d;
+    page_bytes[3..5].copy_from_slice(&1u16.to_be_bytes());
+    page_bytes[5..7].copy_from_slice(&u16::try_from(start).unwrap().to_be_bytes());
+    page_bytes[8..10].copy_from_slice(&u16::try_from(start).unwrap().to_be_bytes());
+    page_bytes[start..].copy_from_slice(&cell);
+    // The page count, and the change counter it is valid for.
+    bytes[28..32].copy_from_slice(&leaf.to_be_bytes());
+    bytes.copy_within(24..28, 92);
+    fs::write(file, bytes).unwrap();
+}
+
+/// by-type of the whole scan reads `type_stats` in one pass that holds no
+/// row past the one it adds, and holds the rows' keys to rise: a saved
+/// scan whose `type_stats` pages lead back to one row of a 1,000-byte
+/// extension, 64 million times, fails `IndexCorrupt` at the row's second
+/// time, and its child process's peak grows by less than 16 MiB, where
+/// keeping each row it read took hundreds of MiB.
+#[test]
+fn p5_core_31_by_type_of_type_stats_that_repeat_a_row_holds_no_row() {
+    if duscope_walk::peak_resident().is_none() {
+        duscope_testkit::skip("this platform does not say how much memory a process held");
+        return;
+    }
+    let env = TestEnv::new();
+    let file = many_pages(&env.tmp_dir().join("saved"));
+    repeat_type_stats(&file, 1_000, 400, 3);
+    let child = "query::by_type::tests::p5_core_31_by_type_of_repeated_type_stats_in_a_child";
+    let out = env
+        .command(std::env::current_exe().unwrap())
+        .args(["--exact", child, "--ignored", "--test-threads", "1"])
+        .env(REPEATED_INDEX, &file)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("1 passed"),
+        "the child did not run: {stdout}"
+    );
+}
+
+#[test]
+#[ignore = "run in a child process by p5_core_31_by_type_of_type_stats_that_repeat_a_row_holds_no_row"]
+fn p5_core_31_by_type_of_repeated_type_stats_in_a_child() {
+    // `--ignored` runs (the platform job) reach it without its parent.
+    let Some(file) = std::env::var_os(REPEATED_INDEX).map(PathBuf::from) else {
+        return;
+    };
+    let index = Index::open(&file).unwrap();
+    let before = duscope_walk::peak_resident().unwrap();
+    assert_eq!(from_index(&index, &query(&Classes::vendored(), 0)), None);
+    let grew = duscope_walk::peak_resident()
+        .unwrap()
+        .saturating_sub(before);
+    let failure = index.failure().expect("the read failed");
+    assert!(
+        grew < 16 << 20,
+        "by-type raised the peak by {grew} bytes: {failure}"
+    );
+    assert!(
+        failure
+            .contains("type_stats: a read of the whole table in key order gave the key 1 after 1"),
+        "{failure}"
+    );
+}
+
+/// by-type of the whole scan takes the walk where `type_stats`' sizes add
+/// up past 2^63 - 1, or one is negative, as the rows' sums would not hold
+/// them; read whole, it answers from the table.
+#[test]
+fn p5_core_31_by_type_takes_the_walk_where_type_stats_sizes_pass_2_63() {
+    let env = TestEnv::new();
+    let file = many_pages(&env.tmp_dir().join("saved"));
+    let classes = Classes::vendored();
+    let q = query(&classes, 0);
+    let index = Index::open(&file).unwrap();
+    assert_eq!(from_index(&index, &q), Some(walked(&index, &q)));
+    drop(index);
+    for (case, change) in [
+        (
+            "past",
+            "UPDATE type_stats SET allocated = 4611686018427387904",
+        ),
+        (
+            "negative",
+            "UPDATE type_stats SET apparent = -1 WHERE ext = 'rs'",
+        ),
+    ] {
+        let copy = env.tmp_dir().join(format!("{case}.db"));
+        fs::copy(&file, &copy).unwrap();
+        rusqlite::Connection::open(&copy)
+            .unwrap()
+            .execute(change, [])
+            .unwrap();
+        let index = Index::open(&copy).unwrap();
+        assert_eq!(from_index(&index, &q), None, "{case}");
+        assert_eq!(index.failure(), None, "{case}");
     }
 }

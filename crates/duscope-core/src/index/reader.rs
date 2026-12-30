@@ -4232,5 +4232,7 @@ impl Meta<'_> {
     }
 }
 
+pub(crate) mod range;
+
 #[cfg(test)]
 pub(crate) mod tests;
