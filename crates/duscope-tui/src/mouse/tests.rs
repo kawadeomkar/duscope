@@ -138,21 +138,24 @@ fn p4_tui_06_a_click_selects_the_deepest_tile_drawn_under_the_cell() {
     });
     assert_eq!(app.mouse(left(x, y), later), Flow::Redraw);
     assert_eq!(app.selected(), map.tiles()[j].id);
-    // A pool's tile selects the largest entry in it.
-    if let Some((i, tile)) = map
+    // A pool's tile selects the largest entry in it: of its folder's
+    // children, those the map marks on the pool's tile.
+    let (i, tile) = map
         .tiles()
         .iter()
         .enumerate()
         .find(|(_, tile)| matches!(tile.kind, DrawnKind::Small))
-    {
-        let area = layout(120, 40).map;
-        let middle = tile.rect.y + tile.rect.h / 2;
-        let (px, py) = (area.x + tile.rect.x + tile.rect.w / 2, area.y + middle / 2);
-        assert_eq!(app.mouse(left(px, py), later), Flow::Redraw);
-        assert_eq!(map.tiles()[i].id, tile.id);
-        let selected = view.node(app.selected());
-        assert_eq!(selected.parent, tile.id);
-    }
+        .expect("the mockup's map at 120x40 draws a pool's tile");
+    let size = opts(&mocha, &classes, ColorBy::Type).size;
+    let largest = (tile.id + 1..=view.node(tile.id).last_id)
+        .filter(|&id| map.mark(&view, id) == crate::zoom::Mark::Tile(i))
+        .max_by_key(|&id| (view.node(id).size(size), std::cmp::Reverse(id)))
+        .expect("the pool holds entries");
+    let area = layout(120, 40).map;
+    let middle = tile.rect.y + tile.rect.h / 2;
+    let (px, py) = (area.x + tile.rect.x + tile.rect.w / 2, area.y + middle / 2);
+    assert_eq!(app.mouse(left(px, py), later), Flow::Redraw);
+    assert_eq!(app.selected(), largest);
     // On the map's border, the screen around it and the key line: nothing.
     let pane = layout(120, 40).map_pane;
     assert_eq!(app.mouse(left(pane.x, pane.y), later), Flow::Wait);

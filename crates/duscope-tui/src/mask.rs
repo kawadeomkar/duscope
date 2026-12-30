@@ -31,7 +31,7 @@ use duscope_treemap::cells::Cell;
 use duscope_treemap::paint::{DrawnKind, Glyphs};
 use ratatui_core::layout::Rect as Area;
 
-use crate::panes::{Context, legend_label};
+use crate::panes::{Context, LegendKey};
 use crate::widgets::Canvas;
 use crate::zoom::Map;
 
@@ -49,8 +49,9 @@ pub(crate) const BOTTOM: u8 = 2;
 enum Rule {
     /// `/`: its path, or a folder above it, matches the glob.
     Glob(Box<Filters>),
-    /// `⏎` on a legend row: it counts under that row.
-    Legend(String),
+    /// `⏎` on a legend row: it counts under that row, by what the row
+    /// stands for.
+    Legend(LegendKey),
     /// `⏎` on a types row: a file of that class.
     Class(Class),
 }
@@ -60,6 +61,18 @@ enum Rule {
 pub struct Mask {
     rule: Rule,
     hidden: RefCell<HashMap<(u32, u16, u16), Rc<Hidden>>>,
+}
+
+/// Which of a folder's children a pool's tile holds, those with no tile
+/// of their own.
+#[derive(Debug, Clone, Copy)]
+enum Pool {
+    /// The `N files` tile under `--pool-files`: the files.
+    Files,
+    /// A `+N small` tile: the children.
+    Small,
+    /// A `+N small` tile beside a drawn `N files` tile: the folders.
+    Folders,
 }
 
 /// What a mask hides on one map.
@@ -95,10 +108,10 @@ impl Mask {
         Ok(Mask::new(Rule::Glob(Box::new(filters))))
     }
 
-    /// The mask of the legend row `label`.
+    /// The mask of the legend row that stands for `key`.
     #[must_use]
-    pub fn legend(label: String) -> Mask {
-        Mask::new(Rule::Legend(label))
+    pub fn legend(key: LegendKey) -> Mask {
+        Mask::new(Rule::Legend(key))
     }
 
     /// The mask of `class`.
@@ -138,7 +151,7 @@ impl Mask {
     pub fn keeps(&self, ctx: &Context<'_>, node: &Node) -> bool {
         match &self.rule {
             Rule::Glob(filters) => filters.excludes(ctx.view, node),
-            Rule::Legend(label) => !node.is_dir() && legend_label(ctx, node) == *label,
+            Rule::Legend(key) => key.holds(ctx, node),
             Rule::Class(class) => {
                 !node.is_dir()
                     && ctx
@@ -179,29 +192,29 @@ impl Mask {
         self.keeps(ctx, &node) || (node.is_dir() && self.below(ctx, &node, budget))
     }
 
-    /// Whether a pool of `dir` (its children with no tile of their own on
-    /// `map`, for [`DrawnKind::Files`] its files) shows, within `budget`:
-    /// each child read on the way counts, as each entry `below` reads
-    /// does, and a pool the budget runs out in shows, as a folder does
-    /// there.
+    /// Whether a pool of `dir` shows, within `budget`: the members of
+    /// `pool`, its children with no tile of their own on `map`. Each child
+    /// read on the way counts, as each entry `below` reads does, and a pool
+    /// the budget runs out in shows, as a folder does there.
     fn pool_shows(
         &self,
         ctx: &Context<'_>,
         map: &Map,
         dir: u32,
-        files_only: bool,
+        pool: Pool,
         budget: &mut usize,
     ) -> bool {
         let node = ctx.view.node(dir);
         // The children in id order, the files and then each folder, whose
-        // subtree is stepped over (the files alone for the files' tile):
-        // one read each, as they are reached.
-        let last = if files_only {
-            node.files_end
-        } else {
-            node.last_id
+        // subtree is stepped over (the files alone for the files' tile, the
+        // folders alone for a `+N small` tile beside it): one read each, as
+        // they are reached.
+        let (first, last) = match pool {
+            Pool::Files => (dir.checked_add(1), node.files_end),
+            Pool::Small => (dir.checked_add(1), node.last_id),
+            Pool::Folders => (node.files_end.checked_add(1), node.last_id),
         };
-        let mut next = dir.checked_add(1);
+        let mut next = first;
         while let Some(id) = next.filter(|&id| id <= last) {
             if *budget == 0 {
                 return true;
@@ -234,8 +247,21 @@ impl Mask {
                 DrawnKind::Leaf | DrawnKind::Box { open: false } => {
                     !self.tile_shows(ctx, tile.id, &mut budget)
                 }
-                DrawnKind::Small => !self.pool_shows(ctx, map, tile.id, false, &mut budget),
-                DrawnKind::Files => !self.pool_shows(ctx, map, tile.id, true, &mut budget),
+                DrawnKind::Small => {
+                    // Under `--pool-files` the folder's files are in its
+                    // files' tile where that is drawn, not in this pool.
+                    let files_drawn = map
+                        .block(tile.id)
+                        .iter()
+                        .any(|&i| map.tiles()[i].kind == DrawnKind::Files);
+                    let pool = if files_drawn {
+                        Pool::Folders
+                    } else {
+                        Pool::Small
+                    };
+                    !self.pool_shows(ctx, map, tile.id, pool, &mut budget)
+                }
+                DrawnKind::Files => !self.pool_shows(ctx, map, tile.id, Pool::Files, &mut budget),
                 DrawnKind::Box { open: true } | DrawnKind::Gutter => false,
             })
             .collect();
@@ -352,5 +378,118 @@ pub(crate) fn masked(
         fg,
         bg,
         ..Cell::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::fmt::Write as _;
+    use std::path::PathBuf;
+
+    use duscope_core::arena::Arena;
+    use duscope_core::interchange::import::{ImportFormat, import};
+    use duscope_core::query::ArenaView;
+    use duscope_core::rollup::{RollUp, roll_up};
+    use duscope_treemap::packs::Pack;
+    use duscope_treemap::paint::{ColorBy, DrawnKind, PaintOpts};
+
+    use super::Mask;
+    use crate::panes::tests::{classes, opts};
+    use crate::panes::{Context, ranks};
+    use crate::zoom::Map;
+
+    /// A root of two large folders, two files and forty small folders of
+    /// one small file each: under `--pool-files` the files one tile, the
+    /// small folders a `+N small` tile.
+    fn pooled_beside_files() -> (Arena, RollUp) {
+        let (mib, kib) = (1u64 << 20, 1u64 << 10);
+        let mut json = String::from(r#"[1,2,{"progname":"ncdu"},[{"name":"/scan"}"#);
+        let file =
+            |name: &str, size: u64| format!(r#"{{"name":"{name}","asize":{size},"dsize":{size}}}"#);
+        for (name, size) in [("f1.txt", 10 * mib), ("f2.log", 5 * mib)] {
+            let _ = write!(json, ",{}", file(name, size));
+        }
+        for (dir, name, size) in [("big1", "a.bin", 50 * mib), ("big2", "b.bin", 30 * mib)] {
+            let _ = write!(json, r#",[{{"name":"{dir}"}},{}]"#, file(name, size));
+        }
+        for i in 0..40 {
+            let _ = write!(
+                json,
+                r#",[{{"name":"t{i:02}"}},{}]"#,
+                file("x.bin", 4 * kib)
+            );
+        }
+        json.push_str("]]");
+        let mut arena = import(json.as_bytes(), Some(ImportFormat::Ncdu))
+            .unwrap()
+            .arena;
+        let rollup = roll_up(&mut arena);
+        (arena, rollup)
+    }
+
+    #[test]
+    fn p5_tui_02_a_small_pool_beside_the_files_tile_shows_only_for_its_own_members() {
+        let tree = pooled_beside_files();
+        let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/scan"));
+        let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+        let paint = PaintOpts {
+            pool_files: true,
+            ..opts(&mocha, &classes, ColorBy::Type)
+        };
+        let class_of = duscope_treemap::paint::classes_of(&view, &classes);
+        let ranks = ranks(&view, &paint);
+        let dominant = RefCell::default();
+        let ctx = Context {
+            view: &view,
+            opts: &paint,
+            class_of: &class_of,
+            dominant: &dominant,
+            ranks: &ranks,
+            root: "/scan",
+            root_parent: "/",
+        };
+        let map = Map::paint(&ctx, 0, 80, 20, false);
+        let tile = |kind| {
+            map.block(0)
+                .iter()
+                .copied()
+                .find(|&i| map.tiles()[i].kind == kind)
+                .unwrap_or_else(|| panic!("no {kind:?} tile in {:?}", map.tiles()))
+        };
+        let (small, files) = (tile(DrawnKind::Small), tile(DrawnKind::Files));
+        // A glob that matches one of the root's files: the files' tile
+        // shows, and the pool, which holds none of them, is hidden.
+        let hidden = Mask::glob("*.log").unwrap().hidden_tiles(&ctx, &map);
+        assert!(!hidden.tile(files));
+        assert!(hidden.tile(small), "the pool holds no file of the root's");
+        // One that matches a file in a small folder: the pool shows, the
+        // files' tile does not.
+        let hidden = Mask::glob("t07/*").unwrap().hidden_tiles(&ctx, &map);
+        assert!(!hidden.tile(small));
+        assert!(hidden.tile(files));
+        // Without `--pool-files` the root's files are tiles of their own or
+        // in the pool: a file the pool holds lights it.
+        let unpooled = opts(&mocha, &classes, ColorBy::Type);
+        let ranks = crate::panes::ranks(&view, &unpooled);
+        let ctx = Context {
+            opts: &unpooled,
+            ranks: &ranks,
+            ..ctx
+        };
+        let map = Map::paint(&ctx, 0, 80, 20, false);
+        assert!(
+            !map.block(0)
+                .iter()
+                .any(|&i| map.tiles()[i].kind == DrawnKind::Files)
+        );
+        let hidden = Mask::glob("*.log").unwrap().hidden_tiles(&ctx, &map);
+        let lit = map
+            .block(0)
+            .iter()
+            .copied()
+            .filter(|&i| !hidden.tile(i))
+            .count();
+        assert!(lit > 0, "f2.log's tile, or the pool it is in");
     }
 }

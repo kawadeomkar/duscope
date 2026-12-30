@@ -3,10 +3,11 @@
 //! rest, or all eight where there are eight. The rows are worked out when
 //! the viewer opens and when `c` or `p` change the colours. `⇥` focuses
 //! it: the arrows then pick a row, and `⏎` keeps that row's tiles on the
-//! map ([`crate::mask`]). A row counts files by [`legend_label`]. The
-//! viewer's first rows are tallied in the pass that classifies the scan
-//! ([`Tally`]), the rows of a colour mode or pack chosen later in a pass of
-//! their own ([`legend_rows`]).
+//! map ([`crate::mask`]). A row counts files by what it stands for, its
+//! [`Key`]: `⏎` filters by the key, not by the label shown. The viewer's
+//! first rows are tallied in the pass that classifies the scan ([`Tally`]),
+//! the rows of a colour mode or pack chosen later in a pass of their own
+//! ([`keyed_rows`]).
 
 use std::cmp::Reverse;
 
@@ -22,6 +23,10 @@ use crate::widgets::{Canvas, ListRow, border};
 
 /// The legend rows shown whole; with more, one fewer and `… n more`.
 const LEGEND_ROWS: usize = 8;
+/// Under `--color-by folder --pool-files`, the label of the row of the
+/// root's files: a name no folder can have, since a name holds no `/`, and
+/// short enough for the focused pane's 8 columns of name.
+pub const POOLED_LABEL: &str = "files ./";
 /// The bar of a legend row.
 const LEGEND_BAR: u16 = 8;
 
@@ -89,13 +94,21 @@ pub fn shown_rows(count: usize, room: usize) -> usize {
     }
 }
 
-/// The legend's title and rows for the colours `opts` paints with,
-/// largest first: the classes' bytes for `type`; the files' `LS_COLORS`
-/// colours (the class colour where it gives none) for `lscolors`; the root's
-/// tiles' bytes for `folder`; the bytes at each depth for `level` and at
-/// each age for `age`, a file below the `--depth` cap counted with the
-/// folder the map draws whole. One pass over the scan, but for `folder`.
+/// [`keyed_rows`] without the keys.
+#[cfg(test)]
 pub fn legend_rows(ctx: &Context<'_>) -> (&'static str, Vec<LegendRow>) {
+    let (title, rows) = keyed_rows(ctx);
+    (title, rows.into_iter().map(|(_, row)| row).collect())
+}
+
+/// The legend's title and rows for the colours `opts` paints with,
+/// largest first, each with the key it stands for: the classes' bytes for
+/// `type`; the files' `LS_COLORS` colours (the class colour where it gives
+/// none) for `lscolors`; the root's tiles' bytes for `folder`; the bytes at
+/// each depth for `level` and at each age for `age`, a file below the
+/// `--depth` cap counted with the folder the map draws whole. One pass over
+/// the scan, but for `folder`.
+pub fn keyed_rows(ctx: &Context<'_>) -> (&'static str, Vec<(Key, LegendRow)>) {
     let title = legend_title(ctx.opts);
     if matches!(ctx.opts.color_by, ColorBy::Folder) {
         return (title, largest_first(folder_rows(ctx)));
@@ -113,7 +126,7 @@ pub fn legend_rows(ctx: &Context<'_>) -> (&'static str, Vec<LegendRow>) {
         };
         tally.add(&node, class);
     }
-    (title, tally.rows())
+    (title, tally.keyed())
 }
 
 /// The legend's title for the colours `opts` paints with.
@@ -130,10 +143,10 @@ pub fn legend_title(opts: &PaintOpts<'_>) -> &'static str {
 
 /// The legend's rows, tallied as the scan's entries are read in id order,
 /// each with its class: the bytes of each row, in the order rows first
-/// appear, as [`legend_rows`] counts them. The viewer feeds it from the
+/// appear, as [`keyed_rows`] counts them. The viewer feeds it from the
 /// pass that classifies the scan, so that its first legend reads nothing
 /// more. Under `--color-by folder` it counts nothing: those rows are the
-/// root's tiles ([`legend_rows`]).
+/// root's tiles ([`keyed_rows`]).
 pub struct Tally<'t> {
     view: &'t dyn TreeView,
     opts: &'t PaintOpts<'t>,
@@ -186,16 +199,24 @@ impl<'t> Tally<'t> {
         }
     }
 
-    /// The rows counted, largest first, those of no bytes left out.
+    /// The rows counted, largest first, those of no bytes left out, each
+    /// with the key it stands for.
     #[must_use]
-    pub fn rows(self) -> Vec<LegendRow> {
+    pub fn keyed(self) -> Vec<(Key, LegendRow)> {
+        let opts = self.opts;
         largest_first(
             self.rows
                 .into_iter()
-                .map(|(key, bytes, color)| LegendRow {
-                    label: key.label(),
-                    bytes,
-                    color,
+                .map(|(key, bytes, color)| {
+                    let label = key.label(opts);
+                    (
+                        key,
+                        LegendRow {
+                            label,
+                            bytes,
+                            color,
+                        },
+                    )
                 })
                 .collect(),
         )
@@ -217,34 +238,74 @@ impl<'t> Tally<'t> {
 }
 
 /// `rows` with bytes, largest first; equal sizes keep their order.
-fn largest_first(rows: Vec<LegendRow>) -> Vec<LegendRow> {
-    let mut rows: Vec<LegendRow> = rows.into_iter().filter(|r| r.bytes > 0).collect();
-    rows.sort_by_key(|row| Reverse(row.bytes));
+fn largest_first(rows: Vec<(Key, LegendRow)>) -> Vec<(Key, LegendRow)> {
+    let mut rows: Vec<(Key, LegendRow)> = rows.into_iter().filter(|r| r.1.bytes > 0).collect();
+    rows.sort_by_key(|row| Reverse(row.1.bytes));
     rows
 }
 
-/// What a legend row stands for: the label it is shown with.
+/// What a legend row stands for, which `⏎` on it filters by: a reload
+/// keeps it, as it keeps a name where a rank may move.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Key {
+pub enum Key {
     /// A class (`type`, and `lscolors` where `LS_COLORS` gives no colour).
     Class(Class),
-    /// An `LS_COLORS` entry, as it is shown: `executable` or `*suffix`.
-    Ls(String),
+    /// `LS_COLORS`'s colour for an executable.
+    Executable,
+    /// `LS_COLORS`'s suffix at this place in its table.
+    Suffix(usize),
     /// A depth (`level`).
     Depth(u32),
     /// An age step (`age`).
     Age(usize),
+    /// A tile of the root's (`folder`): the entry of this name, as bytes.
+    Top(Vec<u8>),
+    /// The root's files pooled under `--pool-files` (`folder`).
+    Pooled,
 }
 
 impl Key {
-    /// The row's label.
-    fn label(&self) -> String {
+    /// The row's label, under the colours `opts` paints with.
+    fn label(&self, opts: &PaintOpts<'_>) -> String {
         const AGES: [&str; 5] = ["< 1 day", "< 1 week", "< 1 month", "< 1 year", "older"];
         match self {
             Key::Class(class) => class.as_str().to_owned(),
-            Key::Ls(label) => label.clone(),
+            Key::Executable => "executable".to_owned(),
+            Key::Suffix(at) => match &opts.color_by {
+                ColorBy::LsColors(table) => table
+                    .suffixes
+                    .get(*at)
+                    .map_or_else(String::new, |(suffix, _)| format!("*{suffix}")),
+                _ => String::new(),
+            },
             Key::Depth(depth) => format!("depth {depth}"),
             Key::Age(step) => AGES[*step].to_owned(),
+            Key::Top(name) => String::from_utf8_lossy(name).into_owned(),
+            Key::Pooled => POOLED_LABEL.to_owned(),
+        }
+    }
+
+    /// Whether file `node` counts under this key's row, by the colours
+    /// `ctx.opts` paints with; read without building a key or a label for
+    /// it. A folder counts under none.
+    #[must_use]
+    pub fn holds(&self, ctx: &Context<'_>, node: &Node) -> bool {
+        if node.is_dir() {
+            return false;
+        }
+        match self {
+            Key::Top(name) => {
+                top_tile(ctx, node).is_some_and(|top| *ctx.view.name(top.id) == **name)
+            }
+            Key::Pooled => top_tile(ctx, node).is_none(),
+            _ => entry(
+                ctx.view,
+                ctx.opts,
+                node,
+                || ctx.class(node),
+                || shown(ctx, node),
+            )
+            .is_some_and(|(key, _)| key == *self),
         }
     }
 }
@@ -252,7 +313,7 @@ impl Key {
 /// The legend row file `node` counts under, by the colours `opts` paints
 /// `view` with, given its `class` and the entry whose tile holds it
 /// (`shown`): the row's key and colour. `None` under `--color-by folder`,
-/// whose rows are the root's tiles ([`legend_label`]).
+/// whose rows are the root's tiles ([`Key::Top`], [`Key::Pooled`]).
 fn entry(
     view: &dyn TreeView,
     opts: &PaintOpts<'_>,
@@ -267,8 +328,8 @@ fn entry(
             (Key::Class(class), pack.class(class))
         }
         ColorBy::LsColors(table) => {
-            if let Some((label, color)) = ls_key(table, &view.name(node.id), node.mode) {
-                (Key::Ls(label), color)
+            if let Some((key, color)) = ls_key(table, &view.name(node.id), node.mode) {
+                (key, color)
             } else {
                 let class = class();
                 (Key::Class(class), pack.class(class))
@@ -299,46 +360,74 @@ fn climb(view: &dyn TreeView, cap: u32, node: &Node) -> Node {
     at
 }
 
-/// The label of the legend row file `node` counts under, by the colours
-/// `ctx.opts` paints with: under `--color-by folder` its top-level folder's
-/// name, or `files` for the root's files pooled under `--pool-files`.
-#[must_use]
-pub fn legend_label(ctx: &Context<'_>, node: &Node) -> String {
-    let shown = || match ctx.opts.depth.map(|d| d.max(1)) {
+/// The entry whose tile holds file `node` under the `--depth` cap of
+/// `ctx.opts`: the file, or the folder at the cap, drawn whole.
+fn shown(ctx: &Context<'_>, node: &Node) -> Node {
+    match ctx.opts.depth.map(|d| d.max(1)) {
         Some(cap) => climb(ctx.view, cap, node),
         None => *node,
-    };
-    if let Some((key, _)) = entry(ctx.view, ctx.opts, node, || ctx.class(node), shown) {
-        return key.label();
     }
+}
+
+/// The root's tile `node` is in under `--color-by folder`: its top-level
+/// entry, where that has a tile of its own; `None` for the root's files
+/// pooled under `--pool-files` (and for the root).
+fn top_tile(ctx: &Context<'_>, node: &Node) -> Option<Node> {
     let view = ctx.view;
     let mut top = *node;
     while top.depth > 1 {
         top = view.node(top.parent);
     }
-    if top.depth == 1 && ctx.ranks.by_id.contains_key(&top.id) {
-        String::from_utf8_lossy(&view.name(top.id)).into_owned()
-    } else {
-        "files".to_owned()
+    (top.depth == 1 && ctx.ranks.by_id.contains_key(&top.id)).then_some(top)
+}
+
+/// The key of the legend row file `node` counts under, by the colours
+/// `ctx.opts` paints with: under `--color-by folder` its top-level entry's
+/// name, or [`Key::Pooled`] for the root's files pooled under
+/// `--pool-files`.
+#[cfg(test)]
+#[must_use]
+pub fn legend_key(ctx: &Context<'_>, node: &Node) -> Key {
+    if let Some((key, _)) = entry(
+        ctx.view,
+        ctx.opts,
+        node,
+        || ctx.class(node),
+        || shown(ctx, node),
+    ) {
+        return key;
     }
+    match top_tile(ctx, node) {
+        Some(top) => Key::Top(ctx.view.name(top.id).into_owned()),
+        None => Key::Pooled,
+    }
+}
+
+/// The label of the legend row file `node` counts under ([`legend_key`]'s).
+#[cfg(test)]
+#[must_use]
+pub fn legend_label(ctx: &Context<'_>, node: &Node) -> String {
+    legend_key(ctx, node).label(ctx.opts)
 }
 
 /// The legend's rows under `--color-by folder`: the root's tiles in the
 /// order the map lays them out, each in its colour of the cycle, the
 /// root's files pooled under `--pool-files` as one more.
-fn folder_rows(ctx: &Context<'_>) -> Vec<LegendRow> {
+fn folder_rows(ctx: &Context<'_>) -> Vec<(Key, LegendRow)> {
     let (pack, view, size) = (ctx.opts.pack, ctx.view, ctx.opts.size);
     let root = view.node(0);
-    let mut ranked: Vec<(usize, LegendRow)> = Vec::new();
+    let mut ranked: Vec<(usize, Key, LegendRow)> = Vec::new();
     let mut pooled = 0u64;
     if root.is_dir() {
         for id in children(view, &root) {
             let node = view.node(id);
             if let Some(&rank) = ctx.ranks.by_id.get(&id) {
+                let name = view.name(id);
                 ranked.push((
                     rank,
+                    Key::Top(name.to_vec()),
                     LegendRow {
-                        label: String::from_utf8_lossy(&view.name(id)).into_owned(),
+                        label: String::from_utf8_lossy(&name).into_owned(),
                         bytes: node.counted(size),
                         color: pack.cycle[rank % pack.cycle.len()],
                     },
@@ -351,33 +440,40 @@ fn folder_rows(ctx: &Context<'_>) -> Vec<LegendRow> {
     if let Some(rank) = ctx.ranks.files {
         ranked.push((
             rank,
+            Key::Pooled,
             LegendRow {
-                label: "files".to_owned(),
+                label: POOLED_LABEL.to_owned(),
                 bytes: pooled,
                 color: pack.cycle[rank % pack.cycle.len()],
             },
         ));
     }
-    ranked.sort_by_key(|&(rank, _)| rank);
-    ranked.into_iter().map(|(_, row)| row).collect()
+    ranked.sort_by_key(|&(rank, ..)| rank);
+    ranked.into_iter().map(|(_, key, row)| (key, row)).collect()
 }
 
 /// The `LS_COLORS` entry that colours a file named `name` with `mode`, as
 /// [`LsColors::of`] picks it: `ex` for an executable, else the last suffix
-/// it ends with; with its colour.
-fn ls_key(table: &LsColors, name: &[u8], mode: Option<u32>) -> Option<(String, Color)> {
+/// the name ends with, its letters lowered; with its colour. Nothing is
+/// allocated: a mask asks it of each file.
+fn ls_key(table: &LsColors, name: &[u8], mode: Option<u32>) -> Option<(Key, Color)> {
     if let Some(color) = table.executable
         && mode.is_some_and(|m| m & 0o111 != 0)
     {
-        return Some(("executable".to_owned(), color));
+        return Some((Key::Executable, color));
     }
-    let name = name.to_ascii_lowercase();
+    let ends_with = |suffix: &[u8]| {
+        name.len() >= suffix.len()
+            && name[name.len() - suffix.len()..]
+                .iter()
+                .zip(suffix)
+                .all(|(n, s)| n.to_ascii_lowercase() == *s)
+    };
     table
         .suffixes
         .iter()
-        .rev()
-        .find(|(suffix, _)| name.ends_with(suffix.as_bytes()))
-        .map(|(suffix, color)| (format!("*{suffix}"), *color))
+        .rposition(|(suffix, _)| ends_with(suffix.as_bytes()))
+        .map(|at| (Key::Suffix(at), table.suffixes[at].1))
 }
 
 /// The places of the root's tiles as the map lays them out: its children,

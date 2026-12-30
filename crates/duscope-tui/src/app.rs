@@ -87,7 +87,7 @@ use crate::layout::{Panes, inner, layout};
 use crate::mark::{self, Answer, Freed, Toggled};
 use crate::mask::Mask;
 use crate::mouse::{Clicks, Press};
-use crate::panes::{self, Context, Facts, LegendRow, Ranks, Sources};
+use crate::panes::{self, Context, Facts, LegendKey, LegendRow, Ranks, Sources};
 use crate::path::Path as Selection;
 use crate::term::MIN_SIZE;
 use crate::views::{self, Focus, Rows, Sort, Tab, Viewing};
@@ -276,6 +276,9 @@ pub struct App<'a> {
     ranks: Ranks,
     /// The legend's title and rows.
     legend: (&'static str, Vec<LegendRow>),
+    /// What each of the legend's rows stands for, in their order: what `⏎`
+    /// on a row filters by.
+    legend_keys: Vec<LegendKey>,
     /// The selected path, the zoom and the maps painted for them.
     cursor: Cursor,
     /// The tab: the map or a table.
@@ -318,6 +321,10 @@ pub struct App<'a> {
     effects: Effects<'a>,
     /// The screen's size at the last frame, which the keys read.
     last: Cell<(u16, u16)>,
+    /// Whether the last frame drawn was below [`MIN_SIZE`]: one line asking
+    /// for more room, where only `q`, `Ctrl-C` and `?` act. False until a
+    /// frame is drawn.
+    small: Cell<bool>,
     /// What the facts read besides the view.
     sources: Sources<'a>,
     /// The facts read, by id: `explain` runs once for an entry.
@@ -460,8 +467,8 @@ impl<'a> App<'a> {
             .root_path()
             .parent()
             .map_or_else(|| root.clone(), |parent| root_label(parent, home));
-        let legend = if by_folder {
-            panes::legend_rows(&Context {
+        let (title, keyed) = if by_folder {
+            panes::keyed_rows(&Context {
                 view,
                 opts: &opts,
                 class_of: &class_of,
@@ -471,8 +478,9 @@ impl<'a> App<'a> {
                 root_parent: &root_parent,
             })
         } else {
-            (panes::legend_title(&opts), tally.rows())
+            (panes::legend_title(&opts), tally.keyed())
         };
+        let (legend_keys, rows) = keyed.into_iter().unzip();
         App {
             view,
             cursor: Cursor::new(Selection::largest(view, opts.size)),
@@ -494,6 +502,7 @@ impl<'a> App<'a> {
             ls_colors: None,
             effects: Effects::default(),
             last: Cell::new((0, 0)),
+            small: Cell::new(false),
             sources: Sources::of(view),
             facts: RefCell::new(HashMap::new()),
             summary,
@@ -503,7 +512,8 @@ impl<'a> App<'a> {
             class_of,
             dominant,
             ranks,
-            legend,
+            legend: (title, rows),
+            legend_keys,
             opts,
             depth,
             answer: false,
@@ -817,8 +827,10 @@ impl<'a> App<'a> {
     /// line asking for more room.
     pub fn draw(&self, area: Rect, buf: &mut Buffer) {
         self.last.set((area.width, area.height));
+        let small = area.width < MIN_SIZE.0 || area.height < MIN_SIZE.1;
+        self.small.set(small);
         let ascii = self.opts.glyphs == Glyphs::Ascii;
-        let cells = if area.width < MIN_SIZE.0 || area.height < MIN_SIZE.1 {
+        let cells = if small {
             let mut cells = CellBuffer::new(area.width, area.height.min(1));
             let by = if ascii { 'x' } else { '×' };
             let line = format!(
@@ -1012,7 +1024,7 @@ impl<'a> App<'a> {
                     &mut canvas,
                     siblings,
                     &ctx,
-                    self.selected(),
+                    (self.selected(), self.cursor.zoom().root()),
                     &viewing,
                     focus == Focus::Siblings,
                 );
@@ -1369,6 +1381,20 @@ impl<'a> App<'a> {
             }
             return Flow::Wait;
         }
+        // Below the size the frame needs, it shows one line asking for more
+        // room: `Ctrl-C` quits, and with no prompt or pane open, where they
+        // would be text, `q` quits and `?` opens or closes the help. Nothing
+        // else acts on what the screen does not show.
+        if self.small.get() {
+            let acts = match (key.code, ctrl) {
+                (KeyCode::Char('c'), true) => true,
+                (KeyCode::Char('q' | '?'), false) => self.pane.is_none() && self.prompt.is_none(),
+                _ => false,
+            };
+            if !acts {
+                return Flow::Wait;
+            }
+        }
         if self.pane.is_some() {
             return self.pane_key(key.code, ctrl);
         }
@@ -1392,11 +1418,7 @@ impl<'a> App<'a> {
         } else {
             self.act(action)
         };
-        if cleared && flow == Flow::Wait {
-            Flow::Redraw
-        } else {
-            flow
-        }
+        redrawn(flow, cleared)
     }
 
     /// Does what `action` asks.
@@ -1531,11 +1553,11 @@ impl<'a> App<'a> {
     /// The mark pane's keys: the answer, `⌫`, `⏎` to act on it, `Esc` to
     /// leave without moving anything; `Ctrl-C` quits as everywhere.
     fn pane_key(&mut self, code: KeyCode, ctrl: bool) -> Flow {
-        self.notice = None;
+        let cleared = self.notice.take().is_some();
         let Some(pane) = &mut self.pane else {
             return Flow::Wait;
         };
-        match (code, ctrl) {
+        let flow = match (code, ctrl) {
             (KeyCode::Char('c'), true) => Flow::Quit,
             (KeyCode::Esc, _) => {
                 self.pane = None;
@@ -1557,7 +1579,8 @@ impl<'a> App<'a> {
                 }
             }
             _ => Flow::Wait,
-        }
+        };
+        redrawn(flow, cleared)
     }
 
     /// `⏎` in the mark pane: on `yes`, the plan made again beside the
@@ -1624,9 +1647,10 @@ impl<'a> App<'a> {
     }
 
     /// The mouse: a left click, or the wheel, at the time `now`. Nothing
-    /// while a prompt, the mark pane or the help is open, and no drag.
+    /// while a prompt, the mark pane or the help is open or the last frame
+    /// was below [`MIN_SIZE`], and no drag.
     pub(crate) fn mouse(&mut self, event: MouseEvent, now: Instant) -> Flow {
-        if self.prompt.is_some() || self.pane.is_some() || self.help {
+        if self.prompt.is_some() || self.pane.is_some() || self.help || self.small.get() {
             return Flow::Wait;
         }
         let answer: fn(&mut Self, MouseEvent, Instant) -> Flow = match event.kind {
@@ -1642,11 +1666,7 @@ impl<'a> App<'a> {
         // As any key does, it clears what the last one left on the key line.
         let cleared = self.notice.take().is_some() | self.path_line.take().is_some();
         let flow = answer(self, event, now);
-        if cleared && flow == Flow::Wait {
-            Flow::Redraw
-        } else {
-            flow
-        }
+        redrawn(flow, cleared)
     }
 
     /// A click of `press` at column `x`, row `y`: the map's or a table's
@@ -1771,7 +1791,8 @@ impl<'a> App<'a> {
     /// off the rows, else whether the cursor moved.
     fn click_sibling(&mut self, pane: Rect, y: u16) -> Option<bool> {
         let (ctx, viewing) = fields!(self);
-        let id = panes::siblings_row(pane, &ctx, self.cursor.selected(), &viewing, y)?;
+        let at = (self.cursor.selected(), self.cursor.zoom().root());
+        let id = panes::siblings_row(pane, &ctx, at, &viewing, y)?;
         Some(self.go_to(id))
     }
 
@@ -1792,8 +1813,8 @@ impl<'a> App<'a> {
     /// The prompt's keys: text, `⌫` to delete, `⏎` to mask, `Esc` to leave
     /// the mask as it was. `Ctrl-C` quits as everywhere.
     fn prompt_key(&mut self, code: KeyCode, ctrl: bool) -> Flow {
-        self.notice = None;
-        match (code, ctrl) {
+        let cleared = self.notice.take().is_some();
+        let flow = match (code, ctrl) {
             (KeyCode::Char('c'), true) => Flow::Quit,
             (KeyCode::Esc, _) => {
                 self.prompt = None;
@@ -1813,15 +1834,16 @@ impl<'a> App<'a> {
                 Flow::Redraw
             }
             _ => Flow::Wait,
-        }
+        };
+        redrawn(flow, cleared)
     }
 
     /// A paste: in the filter prompt, its text up to the first line break,
     /// control characters left out, so that it never applies the filter
     /// itself; anywhere else (the mark pane included) nothing, since a paste
-    /// is never keys.
+    /// is never keys; nor below [`MIN_SIZE`], where the prompt is not drawn.
     fn paste(&mut self, pasted: &str) -> Flow {
-        if self.pane.is_some() {
+        if self.pane.is_some() || self.small.get() {
             return Flow::Wait;
         }
         let Some(text) = &mut self.prompt else {
@@ -1906,12 +1928,13 @@ impl<'a> App<'a> {
         if self.legend_shown() == 0 {
             return Flow::Wait;
         }
-        let Some(row) = self.legend.1.get(self.legend_row()) else {
+        let at = self.legend_row();
+        let (Some(row), Some(key)) = (self.legend.1.get(at), self.legend_keys.get(at)) else {
             return Flow::Wait;
         };
         let word = color_word(&self.opts.color_by);
         let text = format!("{word}: {}", row.label);
-        let mask = Mask::legend(row.label.clone());
+        let mask = Mask::legend(key.clone());
         self.set_mask(mask, text);
         Flow::Redraw
     }
@@ -1966,7 +1989,10 @@ impl<'a> App<'a> {
     /// Everything the colours went into: the legend and the maps (the
     /// pictures too, DEV-136).
     fn repaint(&mut self) {
-        self.legend = panes::legend_rows(&self.context());
+        let (title, keyed) = panes::keyed_rows(&self.context());
+        let (keys, rows) = keyed.into_iter().unzip();
+        self.legend = (title, rows);
+        self.legend_keys = keys;
         self.legend_at = 0;
         self.cursor.forget();
         self.forget_pictures();
@@ -2171,6 +2197,16 @@ impl<'a> App<'a> {
                 }
             }
         }
+    }
+}
+
+/// `flow`, or a redraw where it waits but the key or the click `cleared`
+/// what the last one left on the key line.
+fn redrawn(flow: Flow, cleared: bool) -> Flow {
+    if cleared && flow == Flow::Wait {
+        Flow::Redraw
+    } else {
+        flow
     }
 }
 

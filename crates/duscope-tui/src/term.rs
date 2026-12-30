@@ -2,7 +2,8 @@
 //! capture and bracketed paste (so that a paste arrives as one event, text
 //! for the filter prompt alone, never as keys), taken on entry and given back on every
 //! way out (a return, an error, a panic through the binary's hook, and
-//! `SIGTERM` or `SIGHUP`, after which the process ends by that signal); the
+//! `SIGTERM` or `SIGHUP`, after which the process ends by that signal, once
+//! what the viewer asked to run first has run ([`before_ending`])); the
 //! size the viewer checks before it starts; its events, a burst of resizes
 //! read as one; and the background probe.
 
@@ -13,7 +14,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, Once, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, Once, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -58,6 +59,13 @@ const ENDING: [libc::c_int; 2] = [SIGTERM, SIGHUP];
 /// How long a signal's restore may wait for a terminal that takes no
 /// output before the process ends anyway.
 const RESTORE_WAIT: Duration = Duration::from_secs(1);
+
+/// What a signal that ends the viewer runs before it gives the terminal
+/// back, and the time that may take ([`before_ending`]).
+type BeforeEnding = (Arc<dyn Fn() + Send + Sync>, Duration);
+
+/// What [`before_ending`] set last, if anything.
+static BEFORE_ENDING: Mutex<Option<BeforeEnding>> = Mutex::new(None);
 
 /// The terminal's background, as its answer to OSC 11 tells it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,20 +211,41 @@ fn answer_signals() {
     });
 }
 
-/// Gives the terminal back if the viewer holds it, then ends the process by
-/// `signal`, its default action. Stdout is taken first and held to the
-/// end: a restore already under way (a drop, the panic hook) finishes
-/// before the process ends, and no frame the viewer was drawing reaches
-/// the main screen after it. A terminal that takes no output, whose writes
-/// block, holds that up: [`RESTORE_WAIT`] later the process ends all the
-/// same.
+/// Has a `SIGTERM` or `SIGHUP` that ends the viewer run `hook` first,
+/// before it gives the terminal back, and allows it `within`: the process
+/// ends that long after the signal, plus the second the restore is allowed
+/// (`RESTORE_WAIT`), however far the hook and the restore have got. `None` takes back what an earlier call
+/// set; a signal then gives the terminal back at once. The binary stops
+/// `r`'s save this way, and waits for it.
+pub fn before_ending(hook: Option<(Arc<dyn Fn() + Send + Sync>, Duration)>) {
+    *BEFORE_ENDING.lock().unwrap_or_else(PoisonError::into_inner) = hook;
+}
+
+/// Runs what [`before_ending`] set, then gives the terminal back if the
+/// viewer holds it, and ends the process by `signal`, its default action.
+/// Stdout is taken after the hook and held to the end: a restore already
+/// under way (a drop, the panic hook) finishes before the process ends,
+/// and no frame the viewer was drawing reaches the main screen after it. A
+/// hook that overruns the time it was allowed, or a terminal that takes no
+/// output, whose writes block, holds that up: the hook's time and
+/// [`RESTORE_WAIT`] after the signal, the process ends all the same.
 fn end_by(signal: libc::c_int) {
+    let before = BEFORE_ENDING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let within = before
+        .as_ref()
+        .map_or(Duration::ZERO, |(_, within)| *within);
     let _ = thread::Builder::new()
         .name("duscope-signal-wait".to_owned())
         .spawn(move || {
-            thread::sleep(RESTORE_WAIT);
+            thread::sleep(within + RESTORE_WAIT);
             let _ = low_level::emulate_default_handler(signal);
         });
+    if let Some((hook, _)) = before {
+        hook();
+    }
     let _held = io::stdout().lock();
     restore();
     // Puts the default action back, unblocks the signal and raises it; it

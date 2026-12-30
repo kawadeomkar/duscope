@@ -207,7 +207,17 @@ fn read_again(
 /// ([`Stopped::Read`]), whether the read returned it or the index kept it
 /// and read the entry as empty: the viewer keeps it as its own failed read.
 /// A failed walk or write of the new scan reads nothing of the saved one.
-pub fn in_viewer(file: &Path, dir: &Path, shown: &Path) -> Result<PathBuf, Stopped> {
+///
+/// The save asks `gate` to begin: once the viewer is ending it does not,
+/// and the viewer's ending stops one under way through the flag its write
+/// looks at, then waits for it ([`super::view::SaveGate`]). Either way it
+/// fails as interrupted, which the viewer, ending, does not show.
+pub fn in_viewer(
+    file: &Path,
+    dir: &Path,
+    shown: &Path,
+    gate: &super::view::SaveGate,
+) -> Result<PathBuf, Stopped> {
     let index = Index::open(file).map_err(Stopped::Read)?;
     let parent = Parent::of(index)?;
     let mut walk = walk_args(&parent);
@@ -230,6 +240,13 @@ pub fn in_viewer(file: &Path, dir: &Path, shown: &Path) -> Result<PathBuf, Stopp
         None => read_again(&parent, &walk, &excludes, Mode::Auto, rescan::MAX_AGE_NS)?.0,
     };
     let id = scan::scan_id(&scanned)?;
+    let Some(_saving) = gate.begin(&scanned.stop) else {
+        return Err(Stopped::Failed(Failure::new(
+            Exit::Interrupted,
+            "interrupted",
+            "the viewer ended before the rescan was saved",
+        )));
+    };
     // The id it is saved under, a fresh one where `id` names a saved scan.
     let id = scan::write_index_in_viewer(&scanned, &walk, &excludes, &id, dir)?;
     Ok(index_path(dir, &id))
