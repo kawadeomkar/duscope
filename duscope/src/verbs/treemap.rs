@@ -348,7 +348,11 @@ pub fn draw(
     // gets the default; the viewer reads the terminal's through crossterm,
     // which its frames are drawn at.
     let (columns, rows) = duscope_walk::terminal_size().unwrap_or(DEFAULT_SIZE);
-    let classes = super::query::classes(args.walk.classes_extra.as_deref(), "[classes] extra")?;
+    let classes = super::query::classes(
+        args.walk.classes_extra.as_deref(),
+        "[classes] extra",
+        args.walk.classes_extra_at.as_deref(),
+    )?;
     let size = scan::size_kind(&args.walk);
     let opts = style.paint_opts(
         args.color_by,

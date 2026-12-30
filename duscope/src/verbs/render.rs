@@ -34,7 +34,11 @@ pub fn run(
 ) -> Result<(), Failure> {
     let (png, width, height) = checked(args, format, json_or_plain, output)?;
     let (pack, ls_colors) = treemap::picture(args.theme.as_ref(), args.configured_theme.as_ref())?;
-    let classes = super::query::classes(args.walk.classes_extra.as_deref(), "[classes] extra")?;
+    let classes = super::query::classes(
+        args.walk.classes_extra.as_deref(),
+        "[classes] extra",
+        args.walk.classes_extra_at.as_deref(),
+    )?;
     let source = source::source(&args.walk, &args.index, index_dir)?;
     let warnings = source.warnings(&args.walk);
     let size = scan::size_kind(&args.walk);

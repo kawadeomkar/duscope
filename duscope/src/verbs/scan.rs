@@ -1367,9 +1367,13 @@ fn options(
     for pattern in excludes {
         add(pattern, "--exclude")?;
     }
-    for pattern in &args.config_excludes {
-        add(pattern, "the configuration's [excludes]")
-            .map_err(|failure| super::mcp::unquoted(failure, super::mcp::CONFIGURATION))?;
+    for (k, pattern) in args.config_excludes.iter().enumerate() {
+        // The configuration's to fix, named by its place in the file.
+        let at = args.config_excludes_at.get(k).map(String::as_str);
+        add(pattern, "the configuration's [excludes]").map_err(|failure| {
+            let failure = failure.hint(crate::cli::CONFIG_HINT).of_configuration(at);
+            super::mcp::unquoted(failure, super::mcp::CONFIGURATION)
+        })?;
     }
     for file in &args.exclude_from {
         let text = read_once(file, "--exclude-from")?;
@@ -1401,9 +1405,30 @@ fn options(
     let exclude_caches = match args.caches_extra.as_deref() {
         _ if !args.exclude_caches => Vec::new(),
         None => Caches::vendored().compile(),
+        // The configuration's table, where it names one: its errors are
+        // the configuration's.
+        Some(file) if args.caches_extra_at.is_some() => {
+            let at = args.caches_extra_at.as_deref();
+            let text = read_once(file, "[caches] extra")
+                .map_err(|failure| failure.of_configuration(at))?;
+            caches_with(file, at, text)?.compile()
+        }
+        // A rescan's, which the saved scan names and no configuration does:
+        // its errors are the saved scan's, reported as the flags and the
+        // configuration in force ask.
         Some(file) => {
-            let text = read_once(file, "[caches] extra").map_err(caches_refused)?;
-            caches_with(file, text)?.compile()
+            let text = read_once(file, SAVED_CACHES_EXTRA)?;
+            let saved = |failure: Failure| {
+                Failure {
+                    message: failure
+                        .message
+                        .replacen("[caches] extra", SAVED_CACHES_EXTRA, 1),
+                    configured: false,
+                    ..failure
+                }
+                .hint(SAVED_TABLE_HINT)
+            };
+            caches_with(file, None, text).map_err(saved)?.compile()
         }
     };
     let skip_containers = if args.skip_containers {
@@ -1462,26 +1487,38 @@ fn options(
 /// (DEV-154), whose patterns, parsed, take about 45 MB at most.
 pub(super) const OPTION_FILE_CAP: u64 = 1 << 20;
 
-/// The cache rules: the vendored ones, with the `[caches] extra` table
-/// merged over them, the configuration's or on a rescan the saved scan's: a
-/// regular file of at most [`OPTION_FILE_CAP`] bytes, links followed.
+/// [`cache_rules_at`], with no place in the configuration: what the tests
+/// call.
+#[cfg(test)]
 pub(super) fn cache_rules(extra: Option<&Path>) -> Result<Caches, Failure> {
-    cache_rules_held(extra).map(|(caches, _)| caches)
+    cache_rules_at(extra, None)
 }
 
-/// [`cache_rules`], and what holds the rules a page of `caches` lists by:
+/// The cache rules: the vendored ones, with the `[caches] extra` table
+/// merged over them, the configuration's or on a rescan the saved scan's: a
+/// regular file of at most [`OPTION_FILE_CAP`] bytes, links followed. `at`
+/// says where the configuration names `extra` (`file:line`), for an error
+/// about it.
+pub(super) fn cache_rules_at(extra: Option<&Path>, at: Option<&str>) -> Result<Caches, Failure> {
+    cache_rules_held(extra, at).map(|(caches, _)| caches)
+}
+
+/// [`cache_rules_at`], and what holds the rules a page of `caches` lists by:
 /// the SHA-256 of the `[caches] extra` table's bytes as a scan records an
 /// option file's (`option_file_sha256`), or the table's text where its
 /// path names a descriptor, of which a scan records none; `None` for the
 /// vendored rules alone.
-pub(super) fn cache_rules_held(extra: Option<&Path>) -> Result<(Caches, Option<String>), Failure> {
+pub(super) fn cache_rules_held(
+    extra: Option<&Path>,
+    at: Option<&str>,
+) -> Result<(Caches, Option<String>), Failure> {
     let Some(file) = extra else {
         return Ok((Caches::vendored(), None));
     };
     // In an MCP tool call through descriptors, where the configuration led
     // (Config::load); from a shell by path.
     let bytes = duscope_core::live::read_regular(file, OPTION_FILE_CAP, true)
-        .map_err(|e| flag_file_refused(file, "[caches] extra", &e))?;
+        .map_err(|e| flag_file_refused(file, "[caches] extra", &e).of_configuration(at))?;
     let (caches_extra, caches_extra_raw) = rescan::path_text(file);
     let options = ScanOptions {
         clones: true,
@@ -1504,36 +1541,30 @@ pub(super) fn cache_rules_held(extra: Option<&Path>) -> Result<(Caches, Option<S
         .into_values()
         .next()
         .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
-    Ok((caches_with(file, bytes)?, Some(held)))
+    Ok((caches_with(file, at, bytes)?, Some(held)))
 }
 
 /// The vendored cache rules, with the `[caches] extra` table `file` held,
-/// `bytes`, merged over them.
-fn caches_with(file: &Path, bytes: Vec<u8>) -> Result<Caches, Failure> {
+/// `bytes`, merged over them; `at` is where the configuration names it.
+fn caches_with(file: &Path, at: Option<&str>, bytes: Vec<u8>) -> Result<Caches, Failure> {
     // What read_to_string said.
     let text = String::from_utf8(bytes).map_err(|_| {
-        caches_failure(&format!(
-            "{}: stream did not contain valid UTF-8",
-            file.display()
-        ))
+        caches_failure(
+            at,
+            &format!("{}: stream did not contain valid UTF-8", file.display()),
+        )
     })?;
     let user = Caches::parse(&text, &file.display().to_string())
-        .map_err(|e| caches_failure(&e.to_string()))?;
+        .map_err(|e| caches_failure(at, &e.to_string()))?;
     Ok(Caches::vendored().merged(user))
 }
 
-/// The `[caches] extra` table refused, `message` saying why.
-fn caches_failure(message: &str) -> Failure {
-    caches_refused(Failure::new(
-        Exit::Usage,
-        "usage",
-        format!("[caches] extra {message}"),
-    ))
-}
-
-/// `failure`, of the `[caches] extra` table: the configuration's to fix.
-fn caches_refused(failure: Failure) -> Failure {
-    let failure = failure.hint(crate::cli::CONFIG_HINT);
+/// The `[caches] extra` table refused, `message` saying why, `at` where the
+/// configuration names it: the configuration's to fix.
+fn caches_failure(at: Option<&str>, message: &str) -> Failure {
+    let failure = Failure::new(Exit::Usage, "usage", format!("[caches] extra {message}"))
+        .hint(crate::cli::CONFIG_HINT)
+        .of_configuration(at);
     super::mcp::unquoted(failure, CACHES_EXTRA)
 }
 
@@ -1613,7 +1644,7 @@ pub(super) fn option_file_sha256(
 /// [`OPTION_FILE_CAP`] bytes, links followed: a file that cannot be read,
 /// or is refused (a FIFO, a device, a directory, a longer file), is a usage
 /// error to the scan. A scan reads its `[caches] extra` table here too, so
-/// it is read as [`cache_rules`] reads it: in an MCP tool call through
+/// it is read as [`cache_rules_at`] reads it: in an MCP tool call through
 /// descriptors (though no tool call names a file a scan's options read);
 /// from a shell by path. What fills a command's [`PatternFiles`] for its
 /// scans and their checks.
@@ -1623,17 +1654,28 @@ fn read_flag_file(file: &Path, flag: &str) -> Result<Vec<u8>, Failure> {
 }
 
 /// The failure of `file`, which `flag` names (`[caches] extra` for the
-/// configuration's key), refused by its read (`e`): as any file the
-/// command line names ([`super::named_file_failure`]).
+/// configuration's key, [`SAVED_CACHES_EXTRA`] for a saved scan's),
+/// refused by its read (`e`): as any file the command line names
+/// ([`super::named_file_failure`]).
 pub(super) fn flag_file_refused(file: &Path, flag: &str, e: &io::Error) -> Failure {
     let message = format!("{flag} {}: {e}", file.display());
-    if flag.starts_with('[') {
+    if flag == SAVED_CACHES_EXTRA {
+        super::named_file_failure(super::Named::Saved(SAVED_TABLE_HINT), file, message, e)
+    } else if flag.starts_with('[') {
         let failure = super::named_file_failure(super::Named::Configuration, file, message, e);
         super::mcp::unquoted(failure, CACHES_EXTRA)
     } else {
         super::named_file_failure(super::Named::Flag(flag), file, message, e)
     }
 }
+
+/// The `[caches] extra` table a saved scan names, which a rescan reads
+/// again, as its errors call it.
+pub(super) const SAVED_CACHES_EXTRA: &str = "the saved scan's [caches] extra";
+
+/// What a rescan whose saved scan names a table it cannot use is told.
+const SAVED_TABLE_HINT: &str = "Put back the file the saved scan's [caches] extra names, or run \
+                                duscope scan --save to measure the tree with today's configuration";
 
 /// The failure a walk error is: a missing root is exit 3, an unreadable
 /// one exit 4, a cancelled walk 130.

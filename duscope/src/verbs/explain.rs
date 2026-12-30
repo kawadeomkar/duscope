@@ -57,7 +57,10 @@ pub fn run(args: &ExplainArgs, index_dir: Option<&Path>, output: &Output) -> Res
         Some(text) => super::source::selector(text, "--scan", "scan_id")?,
         None => ScanSelector::Latest,
     };
-    let caches = scan::cache_rules(args.caches_extra.as_deref())?;
+    let caches = scan::cache_rules_at(
+        args.caches_extra.as_deref(),
+        args.caches_extra_at.as_deref(),
+    )?;
     let env = |name: &str| std::env::var_os(name);
     let q = ExplainQuery {
         caches: &caches,

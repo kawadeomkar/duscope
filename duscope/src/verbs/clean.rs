@@ -117,7 +117,10 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
         return Err(no_scan(&first));
     };
     held_to_handles(handle_scan.as_deref(), &resolved.index)?;
-    let caches = scan::cache_rules(args.caches_extra.as_deref())?;
+    let caches = scan::cache_rules_at(
+        args.caches_extra.as_deref(),
+        args.caches_extra_at.as_deref(),
+    )?;
     let env = |name: &str| std::env::var_os(name);
     let q = ExplainQuery {
         caches: &caches,

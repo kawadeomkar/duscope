@@ -102,6 +102,10 @@ pub struct Failure {
     /// alone does not say ([`Failure::not_retryable`]); `None`, and the code
     /// says (`duscope_core::envelope::ERROR_TABLE`).
     pub retryable: Option<bool>,
+    /// Whether it is an error in the configuration file or a file it names
+    /// ([`Failure::of_configuration`]), which is reported as the flags and
+    /// the environment ask, never as the file's own `format` does.
+    pub configured: bool,
 }
 
 impl Failure {
@@ -115,7 +119,24 @@ impl Failure {
             reported: false,
             fixable_by: None,
             retryable: None,
+            configured: false,
         }
+    }
+
+    /// The failure, of a value of the configuration file on `at`
+    /// (`file:line`, [`duscope_core::config::Config::at`]): reported as the
+    /// flags ask, its message naming where the value is. A tool call's
+    /// reply names no place in the file, as it quotes none of it
+    /// ([`mcp::unquoted`]).
+    #[must_use]
+    pub fn of_configuration(mut self, at: Option<&str>) -> Failure {
+        self.configured = true;
+        if let Some(at) = at
+            && mcp::bound_roots().is_none()
+        {
+            self.message = format!("{} ({at})", self.message);
+        }
+        self
     }
 
     /// The failure with a hint.

@@ -128,6 +128,21 @@ pub struct Config {
     pub classes_extra: Option<PathBuf>,
     /// `[caches] extra`: a caches table merged over the vendored one.
     pub caches_extra: Option<PathBuf>,
+    /// The lines the three values above are on, for a message about one.
+    pub lines: Lines,
+}
+
+/// The line of each of the configuration's lists and files, for a message
+/// about one of them, which names `file:line` as one about a `[defaults]`
+/// key does ([`Config::at`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Lines {
+    /// The line of each `[excludes] patterns` pattern, in their order.
+    pub excludes: Vec<usize>,
+    /// The line of `[classes] extra`.
+    pub classes_extra: Option<usize>,
+    /// The line of `[caches] extra`.
+    pub caches_extra: Option<usize>,
 }
 
 /// The file as written.
@@ -163,13 +178,13 @@ struct DefaultsFile {
 #[serde(deny_unknown_fields)]
 struct ExcludesFile {
     #[serde(default)]
-    patterns: Vec<String>,
+    patterns: Vec<Spanned<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExtraFile {
-    extra: Option<PathBuf>,
+    extra: Option<Spanned<PathBuf>>,
 }
 
 /// The most read of the configuration, and of a file it names, in an MCP
@@ -321,12 +336,29 @@ impl Config {
                 dir
             }),
         };
+        let line = |span: std::ops::Range<usize>| line_of(text, &span);
+        let lines = Lines {
+            excludes: parsed
+                .excludes
+                .patterns
+                .iter()
+                .map(|p| line(p.span()))
+                .collect(),
+            classes_extra: parsed.classes.extra.as_ref().map(|e| line(e.span())),
+            caches_extra: parsed.caches.extra.as_ref().map(|e| line(e.span())),
+        };
         Ok(Config {
             file: Some(path.to_owned()),
             defaults,
-            excludes: parsed.excludes.patterns,
-            classes_extra: parsed.classes.extra.map(relative),
-            caches_extra: parsed.caches.extra.map(relative),
+            excludes: parsed
+                .excludes
+                .patterns
+                .into_iter()
+                .map(Spanned::into_inner)
+                .collect(),
+            classes_extra: parsed.classes.extra.map(|e| relative(e.into_inner())),
+            caches_extra: parsed.caches.extra.map(|e| relative(e.into_inner())),
+            lines,
         })
     }
 

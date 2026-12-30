@@ -433,8 +433,15 @@ fn show(
     index_dir: Option<&Path>,
     output: &Output,
 ) -> Result<(), Failure> {
-    let classes = super::query::classes(walk.classes_extra.as_deref(), "[classes] extra")?;
-    let caches = scan::cache_rules(walk.caches_extra.as_deref())?;
+    let classes = super::query::classes(
+        walk.classes_extra.as_deref(),
+        "[classes] extra",
+        walk.classes_extra_at.as_deref(),
+    )?;
+    let caches = scan::cache_rules_at(
+        walk.caches_extra.as_deref(),
+        walk.caches_extra_at.as_deref(),
+    )?;
     let size = scan::size_kind(walk);
     let now = scan::now(walk)?;
     // test-only: DUSCOPE_TEST_PANIC=1 panics once the first frame is drawn,

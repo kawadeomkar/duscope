@@ -605,6 +605,11 @@ pub(crate) enum Named<'a> {
     /// The verb, as the input it reads (`import FILE`): a file that could
     /// not be read, which a rerun does not read either.
     Input,
+    /// A saved scan, as a file it was taken with that a rescan reads again
+    /// (its `[caches] extra`): no flag or configuration of this command
+    /// names it, so a usage error with the hint given here, about the saved
+    /// scan, reported as the flags and the configuration in force ask.
+    Saved(&'a str),
 }
 
 /// The failure of a read of `file`, a file the command line or the
@@ -654,6 +659,9 @@ pub(crate) fn named_file_failure(
         }
         Named::Configuration | Named::DefaultConfiguration if absent || refused => {
             Failure::new(Exit::Usage, "usage", message).hint(crate::cli::CONFIG_HINT)
+        }
+        Named::Saved(hint) if absent || refused => {
+            Failure::new(Exit::Usage, "usage", message).hint(hint)
         }
         Named::Input if absent || refused => Failure::new(Exit::Runtime, "io_error", message)
             .hint("Check the file's path")

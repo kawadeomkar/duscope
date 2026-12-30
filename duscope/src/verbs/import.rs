@@ -294,8 +294,11 @@ fn walk(root: &Path, measure: Option<SizeMeasure>) -> WalkArgs {
         provider: None,
         test_now: None,
         config_excludes: Vec::new(),
+        config_excludes_at: Vec::new(),
         classes_extra: None,
+        classes_extra_at: None,
         caches_extra: None,
+        caches_extra_at: None,
     }
 }
 

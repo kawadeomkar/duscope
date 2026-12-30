@@ -433,6 +433,11 @@ pub struct ExplainArgs {
     /// cache rules.
     #[arg(skip)]
     pub caches_extra: Option<PathBuf>,
+
+    /// Where `caches_extra` is in the configuration file (`file:line`), for
+    /// an error about it.
+    #[arg(skip)]
+    pub caches_extra_at: Option<String>,
 }
 
 /// `clean`'s arguments: what to move to the Trash or delete, named by path
@@ -517,6 +522,11 @@ pub struct CleanArgs {
     /// cache rules.
     #[arg(skip)]
     pub caches_extra: Option<PathBuf>,
+
+    /// Where `caches_extra` is in the configuration file (`file:line`), for
+    /// an error about it.
+    #[arg(skip)]
+    pub caches_extra_at: Option<String>,
 }
 
 /// `scans`' arguments.
@@ -673,15 +683,30 @@ pub struct WalkArgs {
     #[arg(skip)]
     pub config_excludes: Vec<String>,
 
+    /// Where each of `config_excludes` is in the configuration file
+    /// (`file:line`), for an error about it.
+    #[arg(skip)]
+    pub config_excludes_at: Vec<String>,
+
     /// The configuration file's `[classes] extra`, merged over the vendored
     /// classes unless `--classes` names a table.
     #[arg(skip)]
     pub classes_extra: Option<PathBuf>,
 
+    /// Where `classes_extra` is in the configuration file (`file:line`), for
+    /// an error about it.
+    #[arg(skip)]
+    pub classes_extra_at: Option<String>,
+
     /// The configuration file's `[caches] extra`, merged over the vendored
     /// cache rules.
     #[arg(skip)]
     pub caches_extra: Option<PathBuf>,
+
+    /// Where `caches_extra` is in the configuration file (`file:line`), for
+    /// an error about it.
+    #[arg(skip)]
+    pub caches_extra_at: Option<String>,
 }
 
 /// The flags of the list verbs: what to show and how to filter it.
@@ -1426,6 +1451,10 @@ pub fn apply_config(cli: &mut Cli, matches: &ArgMatches, config: &Config) -> Res
     if let Some(age) = &d.max_age {
         timegrammar::parse_age(&age.value).map_err(|e| refused("max_age", age.line, &e))?;
     }
+    // Where the files the configuration names are in it, for an error
+    // about one.
+    let classes_extra_at = config.lines.classes_extra.map(|line| config.at(line));
+    let caches_extra_at = config.lines.caches_extra.map(|line| config.at(line));
     // Asked only of a verb that has --attrs: clap panics on an unknown id.
     let attrs_defaulted = || matches.value_source("attrs") == Some(ValueSource::DefaultValue);
     let walk_defaults = |walk: &mut WalkArgs| -> Result<(), Failure> {
@@ -1448,8 +1477,16 @@ pub fn apply_config(cli: &mut Cli, matches: &ArgMatches, config: &Config) -> Res
             walk.no_clones = true;
         }
         walk.config_excludes.clone_from(&config.excludes);
+        walk.config_excludes_at = config
+            .lines
+            .excludes
+            .iter()
+            .map(|&line| config.at(line))
+            .collect();
         walk.classes_extra.clone_from(&config.classes_extra);
+        walk.classes_extra_at.clone_from(&classes_extra_at);
         walk.caches_extra.clone_from(&config.caches_extra);
+        walk.caches_extra_at.clone_from(&caches_extra_at);
         Ok(())
     };
     let max_age_default = |max_age: &mut Option<String>| {
@@ -1539,10 +1576,12 @@ pub fn apply_config(cli: &mut Cli, matches: &ArgMatches, config: &Config) -> Res
         Some(Verb::Explain(args)) => {
             max_age_default(&mut args.max_age);
             args.caches_extra.clone_from(&config.caches_extra);
+            args.caches_extra_at.clone_from(&caches_extra_at);
         }
         Some(Verb::Clean(args)) => {
             max_age_default(&mut args.max_age);
             args.caches_extra.clone_from(&config.caches_extra);
+            args.caches_extra_at.clone_from(&caches_extra_at);
         }
         // A rescan takes the saved scan's options, not the file's; how old
         // a saved scan may be is the file's.

@@ -1937,3 +1937,135 @@ fn p5_cli_07a_a_prefix_two_saved_scans_share_names_the_argument() {
         );
     }
 }
+
+#[test]
+fn p5_cli_07a_a_bad_configured_pattern_answers_as_the_flags_ask() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    let dir = fs::canonicalize(env.tmp_dir()).unwrap();
+    let hint = "hint: Fix the configuration file, or run duscope with --config none";
+    // Each file asks for JSON; its errors answer as the flags ask, here
+    // --plain: the message on stderr, nothing on stdout, and each message
+    // names the file and the line of the value.
+    let config = |name: &str, table: &str| {
+        let file = dir.join(name);
+        fs::write(&file, format!("[defaults]\nformat = \"json\"\n\n{table}")).unwrap();
+        file
+    };
+    fs::write(dir.join("bad.toml"), "[[[bad\n").unwrap();
+    let excludes = config(
+        "excludes.toml",
+        "[excludes]\npatterns = [\n  \"keep\",\n  \"[abc\",\n]\n",
+    );
+    let classes = config("classes.toml", "[classes]\nextra = \"bad.toml\"\n");
+    let caches = config("caches.toml", "[caches]\nextra = \"bad.toml\"\n");
+    let missing = config("missing.toml", "[caches]\nextra = \"absent.toml\"\n");
+    for (verb, config, starts, line) in [
+        (
+            "top",
+            &excludes,
+            "duscope: the configuration's [excludes] \"[abc\": ",
+            7,
+        ),
+        ("by-type", &classes, "duscope: [classes] extra ", 5),
+        ("caches", &caches, "duscope: [caches] extra ", 5),
+        ("explain", &caches, "duscope: [caches] extra ", 5),
+        ("caches", &missing, "duscope: [caches] extra ", 5),
+    ] {
+        let out = run(&env, &[verb, s(&root), "--config", s(config), "--plain"]);
+        assert_eq!(out.status.code(), Some(2), "{verb}: {out:?}");
+        assert!(out.stdout.is_empty(), "{verb}: {out:?}");
+        let (message, given) = stderr_lines(&out);
+        assert!(message.starts_with(starts), "{verb}: {message}");
+        assert!(
+            message.ends_with(&format!(" ({}:{line})", config.display())),
+            "{verb}: {message}"
+        );
+        assert_eq!(given, hint, "{verb}");
+    }
+    // A configured file this user cannot read: its own code and hint, and
+    // still as the flags ask.
+    if !env.fixtures().unreadable_effective() {
+        duscope_testkit::skip("running as root, a mode-000 file is readable");
+        return;
+    }
+    let closed = dir.join("closed.toml");
+    fs::write(&closed, "").unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = config("unreadable.toml", "[caches]\nextra = \"closed.toml\"\n");
+    let out = run(
+        &env,
+        &["caches", s(&root), "--config", s(&unreadable), "--plain"],
+    );
+    assert_eq!(out.status.code(), Some(4), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let (message, given) = stderr_lines(&out);
+    assert!(
+        message.starts_with("duscope: [caches] extra ")
+            && message.ends_with(&format!(" ({}:5)", unreadable.display())),
+        "{message}"
+    );
+    assert!(given.starts_with("hint: Run chmod u+r "), "{given}");
+}
+
+/// A rescan reads the `[caches] extra` table its saved scan names, which no
+/// configuration in force names: one gone since is the saved scan's to
+/// settle, with a hint about the saved scan, and is reported as the flags
+/// and the configuration in force ask, JSON where it asks for JSON.
+#[test]
+fn p5_cli_07a_a_table_a_saved_scan_names_answers_as_the_saved_scans() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    let dir = fs::canonicalize(env.tmp_dir()).unwrap();
+    let table = dir.join("table.toml");
+    fs::write(
+        &table,
+        "[[rule]]\nname = \"drop\"\nmarkers = [\"marker\"]\nregenerable_by = \"unknown\"\n",
+    )
+    .unwrap();
+    let naming = dir.join("naming.toml");
+    fs::write(&naming, format!("[caches]\nextra = {:?}\n", s(&table))).unwrap();
+    let saved = run(
+        &env,
+        &[
+            "scan",
+            s(&root),
+            "--save",
+            "--exclude-caches",
+            "--config",
+            s(&naming),
+            "--json",
+        ],
+    );
+    assert!(saved.status.success(), "{saved:?}");
+    fs::remove_file(&table).unwrap();
+    let json = dir.join("json.toml");
+    fs::write(&json, "[defaults]\nformat = \"json\"\n").unwrap();
+    for config in [
+        &["--config", "none", "--json"][..],
+        &["--config", s(&json)][..],
+    ] {
+        let mut args = vec!["rescan", s(&root)];
+        args.extend(config);
+        let error = error(&run(&env, &args), 2);
+        assert_eq!(
+            fields(&error),
+            expect("usage", false, "agent"),
+            "{config:?}: {error}"
+        );
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.starts_with(&format!(
+                "the saved scan's [caches] extra {}: ",
+                table.display()
+            )),
+            "{config:?}: {message}"
+        );
+        assert_eq!(
+            error["hint"],
+            "Put back the file the saved scan's [caches] extra names, or run duscope scan --save \
+             to measure the tree with today's configuration",
+            "{config:?}"
+        );
+    }
+}

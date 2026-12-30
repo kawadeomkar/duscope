@@ -412,8 +412,11 @@ fn walk_args(parent: &Parent) -> WalkArgs {
         // The saved patterns hold the configuration's of the time; today's
         // are not the saved scan's.
         config_excludes: Vec::new(),
+        config_excludes_at: Vec::new(),
         classes_extra: None,
+        classes_extra_at: None,
         caches_extra: saved.caches_extra_path(),
+        caches_extra_at: None,
     }
 }
 

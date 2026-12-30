@@ -219,9 +219,9 @@ fn execute(mut cli: Cli, matches: &ArgMatches, capture: Option<&Capture>) -> u8 
             failure.exit.code()
         }
         // An error in the configuration file that the verb found where it
-        // used a value (a limit, a theme) is reported as one apply_config
-        // finds is.
-        Err(failure) if failure.hint.as_deref() == Some(cli::CONFIG_HINT) => {
+        // used a value (a limit, a theme, a pattern, a file it names) is
+        // reported as one apply_config finds is.
+        Err(failure) if failure.configured || failure.hint.as_deref() == Some(cli::CONFIG_HINT) => {
             report_configuration(&failure, &flags_alone, treemap, capture);
             failure.exit.code()
         }
