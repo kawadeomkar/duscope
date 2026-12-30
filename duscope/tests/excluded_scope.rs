@@ -153,7 +153,7 @@ fn p5_cli_02_a_list_names_the_first_20_excluded_directories_under_its_path() {
     assert_eq!(excluded(&top_out), all_out);
     assert_eq!(truncated(&top_out["warnings"]), None);
     // Each list verb (caches refuses --exclude-caches, whose directories
-    // it lists: below, by the scan's id).
+    // it lists, and a scan saved with it: below, by the scan's id).
     for verb in [
         &["tree"][..],
         &["stale", "--older-than", "1d"],
@@ -175,7 +175,7 @@ fn p5_cli_02_a_list_names_the_first_20_excluded_directories_under_its_path() {
             outside.as_os_str(),
         ],
     );
-    assert_eq!(excluded(&caches), all_out, "{caches}");
+    assert_eq!(caches["error"]["code"], "usage", "{caches}");
     // ndjson: the header carries the block, the trailer the warning.
     let out = env
         .cmd()
@@ -451,14 +451,9 @@ fn p5_cli_02_a_tool_names_no_excluded_directory_outside_the_roots() {
             call(1, "duscope_summary", &json!({"scan_id": id})),
             call(2, "duscope_explain", &json!({"scan_id": id})),
             call(3, "duscope_top", &json!({"scan_id": id})),
-            call(
-                4,
-                "duscope_caches",
-                &json!({"scan_id": id, "min_size": "0"}),
-            ),
         ],
     );
-    for id in 1..=4 {
+    for id in 1..=3 {
         let reply = replies
             .iter()
             .find(|r| r["id"] == id)

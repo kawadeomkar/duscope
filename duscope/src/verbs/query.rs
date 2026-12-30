@@ -729,6 +729,28 @@ pub fn caches(args: &CachesArgs, index_dir: Option<&Path>, output: &Output) -> R
     caches_written(args, index_dir, output, output.streams())
 }
 
+/// Refuses a saved scan taken with `--exclude-caches`, as the flag is
+/// refused: it holds none of the caches' bytes. Only `--scan` names one;
+/// the default source passes over a scan of other options.
+fn refuse_scan_without_caches(source: &Source) -> Result<(), Failure> {
+    let Source::Saved { index, .. } = source else {
+        return Ok(());
+    };
+    if !duscope_core::rescan::options(index).is_ok_and(|(options, _)| options.exclude_caches) {
+        return Ok(());
+    }
+    let id = source.scan_id().unwrap_or_default();
+    Err(Failure::new(
+        Exit::Usage,
+        "usage",
+        format!(
+            "scan {id} was taken with --exclude-caches, which leaves out the directories caches \
+             lists"
+        ),
+    )
+    .hint("Run duscope caches without --scan to scan the path afresh"))
+}
+
 /// `caches`, its rows streamed when `stream` ([`write_ranked`]).
 fn caches_written(
     args: &CachesArgs,
@@ -762,6 +784,7 @@ fn caches_written(
     limit(Some(&args.query), output)?;
     let (cursor, index) = cursor_of(args.cursor.as_deref(), &args.index)?;
     let source = source::source(&args.walk, &index, index_dir)?;
+    refuse_scan_without_caches(&source)?;
     let mut prepared = prepare(
         source,
         &args.walk,

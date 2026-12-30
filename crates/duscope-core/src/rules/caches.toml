@@ -2,102 +2,124 @@
 # `scan --exclude-caches` does not enter. Schema and rules: docs/rules.md.
 #
 # Each [[rule]] names a directory (`name`, a name or a glob) and what
-# confirms it is a cache: a marker file in one of its ancestors (`markers`,
-# any one of them), or an ancestor path its parent ends with (`under`), or a
-# valid CACHEDIR.TAG inside it (`cachedir_tag`). A name without its marker is
-# not reported unless `--loose`. `regenerable_by` comes from a fixed set:
-# "npm install", "cargo build", "pip install", "gradle build",
+# confirms it is a cache: a marker file (`markers`, any one of them) in its
+# parent or in any of its ancestors (`markers_in`), or an ancestor path its
+# parent ends with (`under`), or a valid CACHEDIR.TAG inside it
+# (`cachedir_tag`). A name a source folder takes too (`target`, `venv`,
+# `build`, `Pods`, `vendor`) is a cache only beside its marker, where its
+# tool puts it: `markers_in = "parent"`. A name only a tool gives is one
+# anywhere below its marker: `markers_in = "ancestors"`. A name without its
+# marker is not reported unless `--loose`. `regenerable_by` comes from a
+# fixed set: "npm install", "cargo build", "pip install", "gradle build",
 # "cmake --build", "pod install", "composer install", "xcodebuild",
 # "unknown".
 
 [[rule]]
 name = "node_modules"
 markers = ["package.json"]
+markers_in = "ancestors"
 regenerable_by = "npm install"
 
 [[rule]]
 name = ".next"
 markers = ["package.json"]
+markers_in = "ancestors"
 regenerable_by = "npm install"
 
 [[rule]]
 name = ".nuxt"
 markers = ["package.json"]
+markers_in = "ancestors"
 regenerable_by = "npm install"
 
 [[rule]]
 name = ".turbo"
 markers = ["package.json"]
+markers_in = "ancestors"
 regenerable_by = "npm install"
 
 [[rule]]
 name = ".parcel-cache"
 markers = ["package.json"]
+markers_in = "ancestors"
 regenerable_by = "npm install"
 
 [[rule]]
 name = "target"
 markers = ["Cargo.toml"]
+markers_in = "parent"
 regenerable_by = "cargo build"
 
 [[rule]]
 name = ".venv"
 markers = ["pyproject.toml", "setup.py", "requirements.txt"]
+markers_in = "ancestors"
 regenerable_by = "pip install"
 
 [[rule]]
 name = "venv"
 markers = ["pyproject.toml", "setup.py", "requirements.txt"]
+markers_in = "parent"
 regenerable_by = "pip install"
 
 [[rule]]
 name = "__pycache__"
 markers = ["pyproject.toml", "setup.py", "requirements.txt"]
+markers_in = "ancestors"
 regenerable_by = "pip install"
 
 [[rule]]
 name = ".mypy_cache"
 markers = ["pyproject.toml", "setup.py", "requirements.txt"]
+markers_in = "ancestors"
 regenerable_by = "pip install"
 
 [[rule]]
 name = ".pytest_cache"
 markers = ["pyproject.toml", "setup.py", "requirements.txt"]
+markers_in = "ancestors"
 regenerable_by = "pip install"
 
 [[rule]]
 name = ".ruff_cache"
 markers = ["pyproject.toml", "setup.py", "requirements.txt"]
+markers_in = "ancestors"
 regenerable_by = "pip install"
 
 [[rule]]
 name = ".tox"
 markers = ["pyproject.toml", "setup.py", "requirements.txt"]
+markers_in = "ancestors"
 regenerable_by = "pip install"
 
 [[rule]]
 name = "build"
 markers = ["build.gradle", "build.gradle.kts"]
+markers_in = "parent"
 regenerable_by = "gradle build"
 
 [[rule]]
 name = ".gradle"
 markers = ["build.gradle", "build.gradle.kts"]
+markers_in = "ancestors"
 regenerable_by = "gradle build"
 
 [[rule]]
 name = "build"
 markers = ["CMakeLists.txt"]
+markers_in = "parent"
 regenerable_by = "cmake --build"
 
 [[rule]]
 name = "Pods"
 markers = ["Podfile"]
+markers_in = "parent"
 regenerable_by = "pod install"
 
 [[rule]]
 name = "vendor"
 markers = ["composer.json"]
+markers_in = "parent"
 regenerable_by = "composer install"
 
 [[rule]]

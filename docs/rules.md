@@ -45,12 +45,15 @@ Each `[[rule]]` names a directory and what confirms that it is a cache:
 | Field | Meaning |
 | --- | --- |
 | `name` | the directory's name, or a glob over it (one path component) |
-| `markers` | file names, any one of which in an ancestor of the directory confirms it, and the nearest ancestor holding one is its project; the search stops at an ancestor of the rule's own name, which a marker beyond it confirms instead (a `target` inside a cargo project's `target` is part of that one); at scan time the scanner looks only in the directory's parent |
+| `markers` | file names, any one of which, where `markers_in` says, confirms the directory; the directory holding it is its project |
+| `markers_in` | where `markers` are looked for: `parent`, only in the directory's parent, where a tool puts its cache beside its marker; or `ancestors`, in every ancestor, the nearest holding one being its project, the search stopping at an ancestor of the rule's own name, which a marker beyond it confirms instead (a `node_modules` inside a project's `node_modules` is part of that one). Optional: a rule that does not say is `parent`. Only with `markers` |
 | `under` | a path that the directory's parent must end with (`Library/Developer/Xcode`) |
 | `cachedir_tag` | `true`: any directory holding a valid `CACHEDIR.TAG`, whatever its name; the rule takes no `name`, `markers` or `under` |
 | `regenerable_by` | what rebuilds it, from a fixed set |
 
 A named rule takes either `markers` or `under`. A name without its marker is not reported (precision over recall) unless `--loose` is given.
+
+A name that a source folder takes too is `parent` in the vendored table: `target` (`Cargo.toml`), `venv`, `build` (gradle's and CMake's), `Pods` and `vendor`. Each tool writes its cache beside its marker, while a project's own folders of those names lie deeper: the `cc` crate's `src/target` modules, a Java package `build`, CMake's `scripts/build`, Laravel's `resources/views/vendor` and `lang/vendor`, a Go module's checked-in `vendor`. None of those is a cache, and none is reported. The names only a tool gives are `ancestors`: `node_modules`, `__pycache__`, `.venv`, `.gradle` and the other tools' directories, found below their marker without one beside them.
 
 `regenerable_by` is one of `npm install`, `cargo build`, `pip install`, `gradle build`, `cmake --build`, `pod install`, `composer install`, `xcodebuild` or `unknown`. It is never free text, and anything else is an error.
 
@@ -60,7 +63,14 @@ A user table's rules are tried before the vendored ones, so a user rule can clai
 [[rule]]
 name = "node_modules"
 markers = ["package.json"]
+markers_in = "ancestors"
 regenerable_by = "npm install"
+
+[[rule]]
+name = "target"
+markers = ["Cargo.toml"]
+markers_in = "parent"
+regenerable_by = "cargo build"
 
 [[rule]]
 name = "DerivedData"
@@ -72,9 +82,11 @@ cachedir_tag = true
 regenerable_by = "unknown"
 ```
 
-**At scan time.** `scan --exclude-caches` passes each rule confirmed by `markers` to the scanner as a name and its markers. A rule confirmed by `under` is reported by `caches` but not excluded at scan time: the scanner checks a directory's parent listing, not its ancestors' path. The `CACHEDIR.TAG` rule is the scanner's own check: it reads the first 43 bytes of the tag.
+**At scan time.** `scan --exclude-caches` passes each rule confirmed by `markers` to the scanner as a name and its markers, which it looks for in the directory's parent listing. For a `parent` rule, `caches`, `explain`, `clean`'s plan and `scan --exclude-caches` therefore agree. A rule confirmed by `under` is reported by `caches` but not excluded at scan time: the scanner checks a directory's parent listing, not its ancestors' path. The `CACHEDIR.TAG` rule is the scanner's own check: it reads the first 43 bytes of the tag.
 
-So `caches` and `scan --exclude-caches` can disagree on a nested cache. Take `monorepo/tools/scratch/node_modules` with `package.json` in `monorepo/` and none in `scratch/`: `caches` reports it, because the marker is in an ancestor, but `scan --exclude-caches` enters it, because the marker is not in its parent.
+So `caches` and `scan --exclude-caches` can disagree on a nested cache of an `ancestors` rule. Take `monorepo/tools/scratch/node_modules` with `package.json` in `monorepo/` and none in `scratch/`: `caches` reports it, because the marker is in an ancestor, but `scan --exclude-caches` enters it, because the marker is not in its parent.
+
+A user rule whose cache its tool writes beside the marker needs no `markers_in`. One whose cache may lie deeper says `markers_in = "ancestors"`; give it only to a name that no source folder takes, since every folder of that name below the marker is then reported as a cache.
 
 ## Exclude patterns
 
