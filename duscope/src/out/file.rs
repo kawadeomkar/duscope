@@ -156,7 +156,8 @@ fn held(path: &Path) -> Result<File, Failure> {
                 "cannot write {}: not a descriptor duscope was started with",
                 path.display()
             ),
-        )),
+        )
+        .not_retryable()),
     }
 }
 
@@ -269,7 +270,8 @@ fn allowed(path: &Path, found: &Metadata, user: u32) -> Result<(), Failure> {
             Exit::Runtime,
             "io_error",
             format!("cannot write {}: it is a block device", path.display()),
-        ));
+        )
+        .not_retryable());
     }
     if kind.is_char_device() {
         not_a_disk(path, duscope_walk::raw_disk(found.rdev()))?;
@@ -282,16 +284,25 @@ fn allowed(path: &Path, found: &Metadata, user: u32) -> Result<(), Failure> {
 /// answer of [`duscope_walk::raw_disk`], says it is a raw disk, or is the
 /// failure to list `/dev`.
 fn not_a_disk(path: &Path, disk: io::Result<bool>) -> Result<(), Failure> {
-    let why = match disk {
+    let (why, again) = match disk {
         Ok(false) => return Ok(()),
-        Ok(true) => "it is a disk".to_owned(),
-        Err(e) => format!("cannot list /dev to tell whether it is a disk: {e}"),
+        Ok(true) => ("it is a disk".to_owned(), false),
+        // A later run may list it.
+        Err(e) => (
+            format!("cannot list /dev to tell whether it is a disk: {e}"),
+            true,
+        ),
     };
-    Err(Failure::new(
+    let failure = Failure::new(
         Exit::Runtime,
         "io_error",
         format!("cannot write {}: {why}", path.display()),
-    ))
+    );
+    Err(if again {
+        failure
+    } else {
+        failure.not_retryable()
+    })
 }
 
 /// Refuses `found`, a character device the open of `path` reached (a
@@ -317,7 +328,8 @@ fn not_a_linked_device(path: &Path, found: &Metadata) -> Result<(), Failure> {
         Exit::Runtime,
         "io_error",
         format!("cannot write {}: {why}", path.display()),
-    ))
+    )
+    .not_retryable())
 }
 
 /// Whether a character device that FILE reached may not be written: FILE's
@@ -397,7 +409,8 @@ fn not_another_users(path: &Path, found: &Metadata, user: u32) -> Result<(), Fai
         Exit::Runtime,
         "io_error",
         format!("cannot write {}: {why}", path.display()),
-    ))
+    )
+    .not_retryable())
 }
 
 /// What the rules read of `path`, after its open: an lstat of `path`, which
@@ -564,13 +577,19 @@ fn filled(
     out.flush()
 }
 
-/// The output's failure to write `path`.
+/// The output's failure to write `path`: one a rerun meets again, where
+/// `path` is a directory, is not retryable.
 fn failed(path: &Path, e: &io::Error) -> Failure {
-    Failure::new(
+    let failure = Failure::new(
         Exit::Runtime,
         "io_error",
         format!("cannot write {}: {e}", path.display()),
-    )
+    );
+    if e.kind() == io::ErrorKind::IsADirectory {
+        failure.not_retryable()
+    } else {
+        failure
+    }
 }
 
 #[cfg(test)]

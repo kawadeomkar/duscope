@@ -73,6 +73,7 @@ impl Key {
         let fail = |message: String| CoreError::HandleKey {
             file: file.display().to_string(),
             message,
+            malformed: false,
         };
         let found = match fs::symlink_metadata(&file) {
             Ok(found) => found,
@@ -88,10 +89,15 @@ impl Key {
     /// The key in `file`, which an `lstat` found as `found`: opened as a
     /// regular file alone, so that a FIFO put there since never holds the open.
     fn read(file: &Path, found: &fs::Metadata) -> Result<Key, CoreError> {
-        let fail = |message: String| CoreError::HandleKey {
+        let error = |message: String, malformed| CoreError::HandleKey {
             file: file.display().to_string(),
             message,
+            malformed,
         };
+        // What the file is, which a second read finds again.
+        let fail = |message: String| error(message, true);
+        // What reading it met, which a second read may not.
+        let unread = |e: std::io::Error| error(e.to_string(), false);
         // The key itself, not what a link leads to, and this user's alone.
         if !found.file_type().is_file() {
             return Err(fail("not a regular file".to_owned()));
@@ -109,11 +115,11 @@ impl Key {
                 mode & 0o7777
             )));
         }
-        let opened = duscope_walk::open_regular(file).map_err(|e| fail(e.to_string()))?;
+        let opened = duscope_walk::open_regular(file).map_err(unread)?;
         // The file opened is the one checked, not one swapped in since.
-        let opened_meta = opened.metadata().map_err(|e| fail(e.to_string()))?;
+        let opened_meta = opened.metadata().map_err(unread)?;
         if (opened_meta.dev(), opened_meta.ino()) != (found.dev(), found.ino()) {
-            return Err(fail("it changed while it was read".to_owned()));
+            return Err(error("it changed while it was read".to_owned(), false));
         }
         Key::bytes(&opened).map(Key).map_err(fail)
     }
@@ -280,6 +286,7 @@ fn decode(payload: &[u8]) -> Option<HandlePayload> {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
 
     use proptest::prelude::*;
 
@@ -427,5 +434,33 @@ mod tests {
         let err = Key::open(&home).unwrap_err().to_string();
         assert!(err.contains("not a regular file"), "{err}");
         assert!(!home.join("nowhere").exists());
+    }
+
+    /// P5-CLI-07A: a key file that is there but no key this user alone
+    /// holds is malformed, which a second read finds as it is; one that
+    /// cannot be made is not.
+    #[test]
+    fn p5_cli_07a_a_key_a_rerun_finds_as_it_is_is_malformed() {
+        let malformed = |home: &Path| match Key::open(home) {
+            Err(CoreError::HandleKey { malformed, .. }) => malformed,
+            other => panic!("{:?}", other.map(|_| ())),
+        };
+        let env = duscope_testkit::TestEnv::new();
+        let home = env.tmp_dir().join("duscope");
+        Key::open(&home).unwrap();
+        let file = home.join(KEY_FILE);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(malformed(&home));
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, b"short").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(malformed(&home));
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(malformed(&home));
+        // Where its folder is a file, no key can be made there.
+        let blocked = env.tmp_dir().join("blocked");
+        std::fs::write(&blocked, b"").unwrap();
+        assert!(!malformed(&blocked.join("duscope")));
     }
 }

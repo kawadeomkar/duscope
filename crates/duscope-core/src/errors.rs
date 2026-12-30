@@ -130,6 +130,10 @@ pub enum CoreError {
         file: String,
         /// What is wrong with it.
         message: String,
+        /// Whether the file is there but is no key this user alone holds,
+        /// which a second read finds as it is; else it could not be read
+        /// or made.
+        malformed: bool,
     },
     /// What is at a path is not what its handle names: another device and
     /// inode, or the same changed since the saved scan, so not the entry

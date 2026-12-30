@@ -360,10 +360,15 @@ pub(crate) fn unquoted(failure: Failure, what: &str) -> Failure {
         return failure;
     }
     log::debug!("a tool call cannot use {what}: {}", failure.message);
-    Failure::new(failure.exit, failure.code, format!("{what} cannot be used")).hint(
-        "Ask the person who runs the server to fix it: duscope, run from a shell, says what \
-         is wrong",
-    )
+    Failure {
+        message: format!("{what} cannot be used"),
+        hint: Some(
+            "Ask the person who runs the server to fix it: duscope, run from a shell, says what \
+             is wrong"
+                .to_owned(),
+        ),
+        ..failure
+    }
 }
 
 /// Runs a tool's verb in this process, as the shell command would.
@@ -453,13 +458,12 @@ impl Runner for VerbRunner {
     }
 
     fn refuse(&self, refusal: &Refusal) -> Outcome {
-        let exit = match refusal.code {
-            "usage" => Exit::Usage,
-            "scan_not_found" => Exit::NotFound,
-            _ => Exit::Runtime,
-        };
-        let failure =
-            Failure::new(exit, refusal.code, refusal.message.clone()).hint(refusal.hint.clone());
+        let failure = Failure::new(
+            Exit::of(refusal.code),
+            refusal.code,
+            refusal.message.clone(),
+        )
+        .hint(refusal.hint.clone());
         let written = crate::out::error_json(&failure);
         Outcome {
             json: written,

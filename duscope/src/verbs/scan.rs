@@ -1092,7 +1092,7 @@ pub(super) fn scan_by<E>(
     };
     let summary = walked.map_err(|e| walk_failure(&given, e))?;
     if let Some(e) = push_error {
-        return Err(Failure::new(Exit::Runtime, "io_error", e.to_string()));
+        return Err(super::source::core_failure(e));
     }
     // A root that is a directory nobody may list is a permission failure
     // (exit 4), one that fails otherwise (EIO, ELOOP) a runtime error; a

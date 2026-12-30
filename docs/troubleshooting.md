@@ -365,6 +365,39 @@ flag of this release is deprecated, so no command gives it.
 
 ## Errors
 
+Each code carries its exit status and, unless the occurrence says otherwise,
+these values of `retryable` and `fixable_by`; an occurrence may differ where its
+situation does, and the code's entry says where.
+
+| Code | Exit | `retryable` | `fixable_by` |
+| --- | --- | --- | --- |
+| [`usage`](#usage) | 2 | false | agent |
+| [`scan_not_found`](#scan_not_found) | 3 | false | agent |
+| [`invalid_cursor`](#invalid_cursor) | 2 | false | agent |
+| [`unknown_field`](#unknown_field) | 2 | false | agent |
+| [`attrs_not_collected`](#attrs_not_collected) | 1 | false | agent |
+| [`incompatible_scans`](#incompatible_scans) | 2 | false | agent |
+| [`confirmation_required`](#confirmation_required) | 1 | false | user |
+| [`expectation_mismatch`](#expectation_mismatch) | 1 | false | user |
+| [`refused_path`](#refused_path) | 1 | false | agent |
+| [`handle_invalid`](#handle_invalid) | 1 | false | agent |
+| [`handle_expired`](#handle_expired) | 1 | false | agent |
+| [`trash_unavailable`](#trash_unavailable) | 1 | false | user |
+| [`path_changed`](#path_changed) | 1 | true | agent |
+| [`untrusted_index`](#untrusted_index) | 1 | false | user |
+| [`not_compiled`](#not_compiled) | 2 | false | user |
+| [`not_available`](#not_available) | 2 | false | none |
+| [`deadline_exceeded`](#deadline_exceeded) | 1 | true | agent |
+| [`index_version_mismatch`](#index_version_mismatch) | 5 | false | user |
+| [`index_corrupt`](#index_corrupt) | 5 | false | user |
+| [`index_write_failed`](#index_write_failed) | 1 | true | user |
+| [`index_stale`](#index_stale) | 1 | false | agent |
+| [`sql_denied`](#sql_denied) | 1 | false | agent |
+| [`sql_timeout`](#sql_timeout) | 1 | true | user |
+| [`io_error`](#io_error) | 1 | true | user |
+| [`permission_denied`](#permission_denied) | 4 | false | user |
+| [`interrupted`](#interrupted) | 130 | true | agent |
+
 ### `usage`
 
 Exit 2. The command line is wrong: an unknown flag or verb, a missing or bad

@@ -2547,7 +2547,7 @@ fn p3_mcp_05_a_call_past_its_deadline_is_deadline_exceeded() {
             "hint": "Call duscope_scan again on a smaller directory, or run duscope scan in a \
                      terminal, where no deadline applies",
             "retryable": true,
-            "fixable_by": "user",
+            "fixable_by": "agent",
         })
     );
     assert_eq!(

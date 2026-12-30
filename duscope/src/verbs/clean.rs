@@ -277,14 +277,27 @@ fn plan_failure(items: &[CleanItem], error: CoreError, method: Method) -> Failur
             );
             stopped_failure(method)
         }
-        // Named by its path, an item has no handle to renew. In a race, its
-        // path is right by now and the same command plans it; where a file
-        // stands in a directory's place nothing is under it, and only what is
-        // there can be planned.
+        // Named by its path, an item has no handle to renew. In a race (it
+        // was replaced while the plan read it), its path is right by now and
+        // the same command plans it; where a file stands in a directory's
+        // place nothing is under it, the same command meets it again, and
+        // only what is there can be planned.
         error @ CoreError::PathChanged(_) if named_by_path(items, &error) => {
-            let hint = "Check the path, then run duscope clean on what is there now";
-            core_failure(error).hint(hint)
+            let raced = error
+                .to_string()
+                .ends_with(" was replaced while it was being planned");
+            let failure = core_failure(error)
+                .hint("Check the path, then run duscope clean on what is there now");
+            if raced {
+                failure
+            } else {
+                failure.not_retryable()
+            }
         }
+        // A handle names the entry the saved scan saw, which its path no
+        // longer holds: the same handle meets the same change however often
+        // it is run, and only a new one, of what is there now, plans it.
+        error @ CoreError::PathChanged(_) => core_failure(error).not_retryable(),
         error => core_failure(error),
     }
 }
@@ -639,7 +652,11 @@ fn refused_failure(plan: &Plan, verb: &str, moved: &str) -> Failure {
         message.push_str(": ");
         message.push_str(&places);
     }
-    Failure::new(Exit::Runtime, "refused_path", message).hint(refused_hint(verb))
+    // The person's to settle, as each refused item's own error is: one
+    // envelope says one thing.
+    Failure::new(Exit::Runtime, "refused_path", message)
+        .hint(refused_hint(verb))
+        .for_the_user()
 }
 
 /// What to do about a plan's refused items, which stopped the run: from a

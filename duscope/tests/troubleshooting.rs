@@ -432,6 +432,43 @@ fn p5_doc_02_every_entry_has_text_under_its_heading() {
     }
 }
 
+/// P5-CLI-07A: the table under "## Errors" gives each code, its exit status
+/// and the defaults of `retryable` and `fixable_by`, row for row as the code
+/// does (`duscope_core::envelope::ERROR_TABLE`).
+#[test]
+fn p5_cli_07a_the_documented_table_is_the_codes() {
+    let text = read(&docs().join("troubleshooting.md"));
+    let rows: Vec<Vec<String>> = section(&text, "Errors")
+        .into_iter()
+        .filter(|line| line.starts_with('|'))
+        // The header and the line under it.
+        .skip(2)
+        .map(|row| {
+            let cells: Vec<&str> = row.split('|').map(str::trim).collect();
+            // `[`code`](#code)`: the code in its backticks.
+            let code = cells[1].split('`').nth(1).unwrap_or(cells[1]);
+            [code, cells[2], cells[3], cells[4]]
+                .map(str::to_owned)
+                .to_vec()
+        })
+        .collect();
+    let code: Vec<Vec<String>> = duscope_core::envelope::ERROR_TABLE
+        .iter()
+        .map(|row| {
+            vec![
+                row.code.to_owned(),
+                row.exit.to_string(),
+                row.retryable.to_string(),
+                row.fixable_by.to_owned(),
+            ]
+        })
+        .collect();
+    assert_eq!(
+        rows, code,
+        "docs/troubleshooting.md's table of the error codes"
+    );
+}
+
 #[test]
 fn p5_doc_02_the_refusal_reasons_are_clean_s() {
     let text = read(&docs().join("troubleshooting.md"));

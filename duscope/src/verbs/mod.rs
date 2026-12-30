@@ -27,7 +27,7 @@ use std::fmt;
 
 use clap::CommandFactory;
 use duscope_core::envelope::{
-    ByTypeEntry, CacheEntry, CheckedEntry, DiffEntry, Fields as RowFields, ProjectEntry,
+    ByTypeEntry, CacheEntry, CheckedEntry, DiffEntry, ErrorCode, Fields as RowFields, ProjectEntry,
     PrunedEntry, SCHEMA_VERSION, SavedScanEntry, ScanErrorEntry, StaleEntry, Tool, TopEntry,
     TreeEntry, Warning,
 };
@@ -60,6 +60,20 @@ impl Exit {
     pub fn code(self) -> u8 {
         self as u8
     }
+
+    /// The exit code the error code `code` carries
+    /// (`duscope_core::envelope::ERROR_TABLE`): a runtime error for a string
+    /// that is no error code.
+    pub fn of(code: &str) -> Exit {
+        match ErrorCode::of(code).map(|row| row.exit) {
+            Some(2) => Exit::Usage,
+            Some(3) => Exit::NotFound,
+            Some(4) => Exit::Permission,
+            Some(5) => Exit::Index,
+            Some(130) => Exit::Interrupted,
+            _ => Exit::Runtime,
+        }
+    }
 }
 
 /// Why a verb failed: an exit code, the error code of the conventions
@@ -82,6 +96,10 @@ pub struct Failure {
     /// refusal a command could lift at a cost only the person may choose
     /// ([`Failure::for_the_user`]); `None`, and the code says.
     pub fixable_by: Option<&'static str>,
+    /// Whether the same command may succeed if run again, where its code
+    /// alone does not say ([`Failure::not_retryable`]); `None`, and the code
+    /// says (`duscope_core::envelope::ERROR_TABLE`).
+    pub retryable: Option<bool>,
 }
 
 impl Failure {
@@ -94,6 +112,7 @@ impl Failure {
             hint: None,
             reported: false,
             fixable_by: None,
+            retryable: None,
         }
     }
 
@@ -110,6 +129,22 @@ impl Failure {
     #[must_use]
     pub fn for_the_user(mut self) -> Failure {
         self.fixable_by = Some("user");
+        self
+    }
+
+    /// The failure, for the calling agent to settle (`fixable_by` `agent`),
+    /// whatever its code: its hint is a command the agent can run.
+    #[must_use]
+    pub fn for_the_agent(mut self) -> Failure {
+        self.fixable_by = Some("agent");
+        self
+    }
+
+    /// The failure, which the same command run again meets again
+    /// (`retryable` false), whatever its code.
+    #[must_use]
+    pub fn not_retryable(mut self) -> Failure {
+        self.retryable = Some(false);
         self
     }
 

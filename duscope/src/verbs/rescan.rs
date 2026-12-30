@@ -567,7 +567,9 @@ fn refused(mode: Mode, stop: Stop, parent: &Parent) -> Result<Option<Fallback>, 
              latest --under {} to see what changed",
             parent.id,
             parent.root.display()
-        ))),
+        ))
+        // Its hint is a command the agent can run.
+        .for_the_agent()),
         (Stop::NoHistory, _) => Ok(None),
         (Stop::Fallback(reason, detail), Mode::Incremental) => Err(Failure::new(
             Exit::Usage,
@@ -578,7 +580,8 @@ fn refused(mode: Mode, stop: Stop, parent: &Parent) -> Result<Option<Fallback>, 
                 reason.as_str()
             ),
         )
-        .hint("Run duscope rescan without --incremental to scan the whole tree again")),
+        .hint("Run duscope rescan without --incremental to scan the whole tree again")
+        .for_the_agent()),
         (Stop::Fallback(reason, detail), _) => {
             log::info!("full rescan ({}): {detail}", reason.as_str());
             Ok(Some(reason))

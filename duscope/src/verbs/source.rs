@@ -271,7 +271,10 @@ fn unread(path: &Path, error: Unread) -> Failure {
                 at.display()
             ),
         )
-        .hint("Name the path again as it is now"),
+        .hint("Name the path again as it is now")
+        // The path names what stands there now, which a second read reads
+        // again: the path itself must change.
+        .not_retryable(),
         Unread::Io { source, .. } => io_failure(path, &source),
     }
 }
@@ -1439,7 +1442,60 @@ pub fn core_failure(error: CoreError) -> Failure {
             Failure::new(Exit::Runtime, "untrusted_index", error.to_string())
                 .hint(duscope_core::index::LINKED_SCANS_HINT)
         }
-        other => Failure::new(Exit::Runtime, "io_error", other.to_string()),
+        // What a scan, an import or a rescan builds holds more than the
+        // arena's fields: the same tree overflows them again.
+        CoreError::ArenaFull(_) => Failure::new(Exit::Runtime, "io_error", error.to_string())
+            .hint("Run duscope scan on one folder of the tree at a time")
+            .not_retryable(),
+        CoreError::HandleKey {
+            ref file,
+            malformed,
+            ..
+        } => handle_key_failure(&error, file, malformed),
+        // Raised in a tool call alone: a directory that could not be listed,
+        // or the call's share of the descriptor limit held.
+        CoreError::PlanHold { .. } => Failure::new(Exit::Runtime, "io_error", error.to_string())
+            .hint("Call duscope_delete again with fewer items, or once the directory can be read"),
+        CoreError::ExportWrite(_) => Failure::new(Exit::Runtime, "io_error", error.to_string())
+            .hint("Run duscope export again once the output can be written"),
+        CoreError::ImportRead(_) => Failure::new(Exit::Runtime, "io_error", error.to_string())
+            .hint("Run duscope import again once the file can be read"),
+        CoreError::IndexWrite { .. } => {
+            Failure::new(Exit::Runtime, "index_write_failed", error.to_string())
+                .hint("Run the command again with --index-dir naming a writable directory")
+        }
+        CoreError::IndexWriteStopped => {
+            Failure::new(Exit::Interrupted, "interrupted", error.to_string())
+        }
+        CoreError::Config { .. } | CoreError::ConfigRead { .. } => crate::config_failure(&error),
+        // A rule table its verb reads, which names its file and line.
+        rules @ CoreError::Rules { .. } => Failure::new(Exit::Usage, "usage", rules.to_string())
+            .hint("Fix the table the message names, or run the command without it"),
+    }
+}
+
+/// The failure of `error`, the handle key `file` that could not be read
+/// or made; `malformed` where it is there but no key this user alone
+/// holds, which a rerun finds as it is.
+fn handle_key_failure(error: &CoreError, file: &str, malformed: bool) -> Failure {
+    let explain = if super::mcp::running_call().is_some() {
+        "call duscope_explain again"
+    } else {
+        "run duscope explain --json again"
+    };
+    let failure = Failure::new(Exit::Runtime, "io_error", error.to_string());
+    if malformed {
+        failure
+            .hint(format!(
+                "Remove {}, which duscope makes again, then {explain} for a fresh handle",
+                shell_quote(file)
+            ))
+            .not_retryable()
+    } else {
+        failure.hint(format!(
+            "Check that {} can be read and its folder written, then {explain}",
+            shell_quote(file)
+        ))
     }
 }
 
