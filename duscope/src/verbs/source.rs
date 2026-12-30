@@ -120,6 +120,17 @@ pub fn source(
         let resolved = resolve_saved(&selector, &q, |index| usable(walk, index, &files))
             .map_err(resolve_failure("--scan", "scan_id"))?;
         if let Some(r) = resolved {
+            // A scan named by its file is named by it again: the command run
+            // again reads it with no scan, where its id may name nothing in
+            // the index directory.
+            if !matches!(selector, ScanSelector::File(_)) {
+                let at = match &path {
+                    Some(path) => path.clone(),
+                    None if matches!(selector, ScanSelector::Latest) => cwd.clone(),
+                    None => r.index.root_path().to_owned(),
+                };
+                super::answering_from(r.index.meta().scan_id.as_str(), &at);
+            }
             let stale = r.stale.then(|| stale_index(&r.index, max_age));
             let unreadable = r
                 .index

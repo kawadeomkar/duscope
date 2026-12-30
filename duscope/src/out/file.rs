@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
-use crate::verbs::{Exit, Failure};
+use crate::verbs::{Exit, Failure, WriteTo, write_hint};
 
 /// The longest name a folder holds, in bytes: `NAME_MAX` on Linux. macOS's
 /// APFS counts 255 UTF-16 units, which a name of 255 bytes never exceeds, so
@@ -147,7 +147,8 @@ fn held(path: &Path) -> Result<File, Failure> {
     match HELD.get() {
         Some((named, opened)) if named == path => match opened {
             Ok(file) => file.try_clone().map_err(|e| failed(path, &e)),
-            Err(failure) => Err(failure.clone()),
+            // Its hint given now, for the verb that writes.
+            Err(failure) => Err(failure.clone().hint(write_hint(WriteTo::Writable))),
         },
         _ => Err(Failure::new(
             Exit::Runtime,
@@ -157,6 +158,7 @@ fn held(path: &Path) -> Result<File, Failure> {
                 path.display()
             ),
         )
+        .hint(write_hint(WriteTo::Own))
         .not_retryable()),
     }
 }
@@ -271,6 +273,7 @@ fn allowed(path: &Path, found: &Metadata, user: u32) -> Result<(), Failure> {
             "io_error",
             format!("cannot write {}: it is a block device", path.display()),
         )
+        .hint(write_hint(WriteTo::Own))
         .not_retryable());
     }
     if kind.is_char_device() {
@@ -297,7 +300,8 @@ fn not_a_disk(path: &Path, disk: io::Result<bool>) -> Result<(), Failure> {
         Exit::Runtime,
         "io_error",
         format!("cannot write {}: {why}", path.display()),
-    );
+    )
+    .hint(write_hint(WriteTo::Own));
     Err(if again {
         failure
     } else {
@@ -329,6 +333,7 @@ fn not_a_linked_device(path: &Path, found: &Metadata) -> Result<(), Failure> {
         "io_error",
         format!("cannot write {}: {why}", path.display()),
     )
+    .hint(write_hint(WriteTo::Own))
     .not_retryable())
 }
 
@@ -410,6 +415,7 @@ fn not_another_users(path: &Path, found: &Metadata, user: u32) -> Result<(), Fai
         "io_error",
         format!("cannot write {}: {why}", path.display()),
     )
+    .hint(write_hint(WriteTo::Own))
     .not_retryable())
 }
 
@@ -578,13 +584,15 @@ fn filled(
 }
 
 /// The output's failure to write `path`: one a rerun meets again, where
-/// `path` is a directory, is not retryable.
+/// `path` is a directory, is not retryable. Its hint says what to run to
+/// have the output in a file that can be written ([`write_hint`]).
 fn failed(path: &Path, e: &io::Error) -> Failure {
     let failure = Failure::new(
         Exit::Runtime,
         "io_error",
         format!("cannot write {}: {e}", path.display()),
-    );
+    )
+    .hint(write_hint(WriteTo::Writable));
     if e.kind() == io::ErrorKind::IsADirectory {
         failure.not_retryable()
     } else {

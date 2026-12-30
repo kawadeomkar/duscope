@@ -289,11 +289,64 @@ pub(crate) fn working_dir_for<'a>(
     }
 }
 
+thread_local! {
+    /// The saved scan the verb on this thread answers from, and the path
+    /// it answers at, as [`answering_from`] names them: what the hint of a
+    /// failed write of its output names ([`write_hint`]).
+    static ANSWERED_FROM: std::cell::RefCell<Option<(String, PathBuf)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Names the saved scan `id`, read at `path` (absolute), as the one the
+/// verb on this thread answers from: a scan it saved before its output, or
+/// one it read by an id, a prefix or `latest` (not by its file).
+pub(crate) fn answering_from(id: &str, path: &Path) {
+    ANSWERED_FROM.with(|from| *from.borrow_mut() = Some((id.to_owned(), path.to_owned())));
+}
+
+/// Where a failed write of the output is to go instead, for
+/// [`write_hint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteTo {
+    /// A file the command can write: stdout, or the `-o` file, failed as it
+    /// was written.
+    Writable,
+    /// A regular file of the user's own: the `-o` file is refused for what
+    /// it is (a device, a descriptor duscope was not started with, another
+    /// user's file).
+    Own,
+}
+
+/// The hint of an output that could not be written: from a shell, the verb
+/// on this thread again with `-o FILE`, `to` saying what FILE is; after a
+/// saved scan ([`answering_from`]), naming it with `--scan` and its path, so
+/// that the output is written from it with no scan run again. A tool call,
+/// whose output is its reply, is called again.
+pub(crate) fn write_hint(to: WriteTo) -> String {
+    let verb = running_verb();
+    if let Some(call) = run_again().strip_prefix("call ") {
+        return format!("Call {call} again");
+    }
+    let file = match to {
+        WriteTo::Writable => "a file you can write",
+        WriteTo::Own => "a regular file of your own",
+    };
+    ANSWERED_FROM.with(|from| match &*from.borrow() {
+        Some((id, path)) => format!(
+            "Run duscope {verb} {} --scan {id} -o FILE, with the command's other flags and FILE \
+             {file}, to write the output from the saved scan",
+            treemap::shell_quote(&path.to_string_lossy())
+        ),
+        None => format!("Run duscope {verb} again with -o FILE, FILE {file}"),
+    })
+}
+
 /// Runs the verb `cli` names, writing as `output` says, with the index
 /// directory `index_dir` resolved for the command ([`index_dir`]): no verb
 /// resolves it again.
 pub fn run(cli: Cli, index_dir: Option<&Path>, output: &Output) -> Result<(), Failure> {
     set_running_verb(cli.verb.as_ref());
+    ANSWERED_FROM.with(|from| from.borrow_mut().take());
     if let Some(does) = own_text(cli.verb.as_ref()) {
         refuse_output_flags(&cli.output, does)?;
     }
