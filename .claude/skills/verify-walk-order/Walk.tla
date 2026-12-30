@@ -4,7 +4,8 @@
 (*                                                                         *)
 (* Code: crates/duscope-walk/src/scheduler.rs (the work-stealing pool) and *)
 (* crates/duscope-walk/src/lib.rs (walk_with, Walk::run, read_dir,         *)
-(* send_chunk, split_off, stat, send, finish_part, deliver), at the sync   *)
+(* send_chunk, split_off, stat, send, finish_part, deliver, HardLinks),    *)
+(* at the sync                                                             *)
 (* commit that SKILL.md records. Each label is one atomic step of the      *)
 (* code, and its comment names the code it stands for.                     *)
 (*                                                                         *)
@@ -21,6 +22,8 @@ CONSTANTS
     Dirs,        \* the tree's directories, numbered; 0 is the root
     Chunks,      \* Chunks[d]: the batches reading d sends, in order (below)
     Skip,        \* directories listed but not entered (Batch::skipped)
+    Park,        \* links of folders with more than one hard link: no job when listed
+    Linked,      \* of those, the later links: listed at a Finished, never read
     AllowCancel  \* whether WalkOptions::cancel may be set during the walk
 
 (***************************************************************************)
@@ -38,7 +41,7 @@ Root == 0
 Workers == 0 .. (N - 1)
 MainId == N                                   \* walk_with's thread: the sink
 CtrlCSet == IF AllowCancel THEN {N + 1} ELSE {}  \* whoever sets cancel
-Entered == Dirs \ Skip
+Entered == (Dirs \ Skip) \ Linked
 Last(s) == s[Len(s)]
 
 \* Where each directory is listed: <<parent, chunk, 0>> for a chunk's own
@@ -47,6 +50,7 @@ Found(p, c, k) == IF k = 0 THEN Chunks[p][c].dirs ELSE Chunks[p][c].stats[k]
 Slots == UNION {UNION {{<<p, c, k>> : k \in 0 .. Len(Chunks[p][c].stats)}
                        : c \in 1 .. Len(Chunks[p])} : p \in Entered}
 ASSUME /\ Root \in Entered
+       /\ Linked \subseteq Park /\ Park \subseteq (Dirs \ Skip) \ {Root}
        /\ \A d \in Entered : Len(Chunks[d]) >= 1
        /\ \A d \in Dirs \ {Root} :
               Cardinality({s \in Slots : d \in Found(s[1], s[2], s[3])}) = 1
@@ -65,8 +69,11 @@ Job(k, d, c, i) == [kind |-> k, dir |-> d, ci |-> c, si |-> i]
 ReadJob(d) == Job("read", d, 0, 0)            \* Job::ReadDir
 StatJob(d, c, i) == Job("stat", d, c, i)      \* Job::Stat
 NoJob == Job("none", Root, 0, 0)
-\* adopt(): a ReadDir job for each subdirectory the walk enters, in order.
-ReadJobs(S) == LET e == SortedSeq(S \ Skip) IN [i \in 1 .. Len(e) |-> ReadJob(e[i])]
+\* adopt(): a ReadDir job for each subdirectory the walk enters, in order;
+\* a link of a folder with more than one hard link waits with no job.
+ReadJobs(S) == LET e == SortedSeq((S \ Skip) \ Park) IN [i \in 1 .. Len(e) |-> ReadJob(e[i])]
+\* walk_with at a Finished: a ReadDir job for each link the round enters.
+EnteredJobs(S) == LET e == SortedSeq(S \ Linked) IN [i \in 1 .. Len(e) |-> ReadJob(e[i])]
 
 Msg(k, d, es, cl) == [kind |-> k, dir |-> d, entries |-> es, closes |-> cl]
 BatchMsg(d, es, cl) == Msg("batch", d, es, cl)  \* Event::Batch
@@ -109,6 +116,8 @@ variables
     parts    = [x \in Dirs |-> 0],           \* Split::parts of each read; 0 before its split
     log      = << Ev("entry", Root) >>,      \* the sink; walk_with delivers the root first
     finishedSent = 0,                        \* Event::Finished sends, for FinishedOnce
+    parked   = {},                           \* HardLinks: the links that wait
+    rounds   = 0,                            \* walk_with's rounds of HardLinks::resolve
     result   = "running";                    \* walk_with's answer: "ok" or "cancelled"
 
 \* PoolShared::stop: store stop, then wake_workers.
@@ -268,6 +277,7 @@ W_run:                                            \* Walk::run
         goto W_loop;
     elsif job.kind = "stat" then                  \* Walk::stat: stat, adopt, send
         cur := job.dir;
+        parked := parked \cup (Chunks[job.dir][job.ci].stats[job.si] \cap Park);  \* Meet
         call Send(BatchMsg(job.dir, Chunks[job.dir][job.ci].stats[job.si], FALSE),
                   ReadJobs(Chunks[job.dir][job.ci].stats[job.si]));
         goto P_part;
@@ -289,6 +299,7 @@ R_chunk:                                          \* a flush: send_chunk unless 
         goto W_pend;
     else
         jobs := ReadJobs(Chunks[cur][ci].dirs);   \* adopt()
+        parked := parked \cup (Chunks[cur][ci].dirs \cap Park);  \* Meet
         si := 1;
         if Chunks[cur][ci].stats /= << >> then
             goto R_split;
@@ -320,6 +331,7 @@ R_split:                                          \* split_off(all = false): a s
     end if;
 R_end:                                            \* read_dir after the provider returns
     jobs := ReadJobs(Last(Chunks[cur]).dirs);     \* adopt()
+    parked := parked \cup (Last(Chunks[cur]).dirs \cap Park);  \* Meet
     si := 1;
     if Last(Chunks[cur]).stats /= << >> then
         goto R_split2;
@@ -377,7 +389,7 @@ W_exit:
 end process;
 
 fair process Main = MainId
-variables finished = FALSE;
+variables finished = FALSE, rejobs = << >>;
 begin
 M_inject:                                         \* pool.inject(Job::ReadDir(root))
     injector := Append(injector, ReadJob(Root));
@@ -387,8 +399,14 @@ M_recv:                                           \* events.recv_timeout(POLL)
     if chan /= << >> then
         if Head(chan).kind = "finished" then
             chan := Tail(chan);
-            finished := TRUE;
-            goto M_finish;                        \* Ok(Event::Finished) => break true
+            if parked \ Linked = {} then          \* decide() is None, or enters nothing
+                log := log \o SkippedEvents(SortedSeq(parked));
+                parked := {};
+                finished := TRUE;
+                goto M_finish;                    \* Ok(Event::Finished) => break true
+            else
+                goto M_resolve;
+            end if;
         else
             log := log \o Deliver(Head(chan));    \* deliver(batch)
             chan := Tail(chan);
@@ -401,6 +419,28 @@ M_cancel:
         goto M_finish;
     else
         goto M_recv;
+    end if;
+M_resolve:
+    \* HardLinks::resolve, then the listed links' Skipped and DirClosed (the
+    \* sink is main's own), then pending.fetch_add(entered.len()). resolve's
+    \* lock and the fetch_add are one step: with pending at 0 no worker holds
+    \* a job, so none can meet a link or touch pending until a job is
+    \* injected below. Every link that waits is decided at once here: the
+    \* code may leave some for a later round, which only adds rounds.
+    log := log \o SkippedEvents(SortedSeq(parked \cap Linked));
+    pending := pending + Cardinality(parked \ Linked);
+    rejobs := EnteredJobs(parked);
+    parked := {};
+    rounds := rounds + 1;
+M_reinject:                                       \* pool.inject(Job::ReadDir(handle))
+    injector := Append(injector, Head(rejobs));
+    rejobs := Tail(rejobs);
+    call WakeWorker();
+M_more:
+    if rejobs = << >> then
+        goto M_cancel;
+    else
+        goto M_reinject;
     end if;
 M_finish:                                         \* pool.finish(): shut_down
     StopPool();
@@ -423,14 +463,14 @@ end algorithm; *)
 \* BEGIN TRANSLATION
 CONSTANT defaultInitValue
 VARIABLES injector, deque, idle, token, stop, cancel, chan, chanOpen, pending, 
-          parts, log, finishedSent, result, pc, stack, wstart, woff, sbatch, 
-          sjobs, sk, job, stolen, second, ix, cur, ci, si, jobs, split, 
-          stopped, finished
+          parts, log, finishedSent, parked, rounds, result, pc, stack, wstart, 
+          woff, sbatch, sjobs, sk, job, stolen, second, ix, cur, ci, si, jobs, 
+          split, stopped, finished, rejobs
 
 vars == << injector, deque, idle, token, stop, cancel, chan, chanOpen, 
-           pending, parts, log, finishedSent, result, pc, stack, wstart, woff, 
-           sbatch, sjobs, sk, job, stolen, second, ix, cur, ci, si, jobs, 
-           split, stopped, finished >>
+           pending, parts, log, finishedSent, parked, rounds, result, pc, 
+           stack, wstart, woff, sbatch, sjobs, sk, job, stolen, second, ix, 
+           cur, ci, si, jobs, split, stopped, finished, rejobs >>
 
 ProcSet == (Workers) \cup {MainId} \cup (CtrlCSet)
 
@@ -447,6 +487,8 @@ Init == (* Global variables *)
         /\ parts = [x \in Dirs |-> 0]
         /\ log = << Ev("entry", Root) >>
         /\ finishedSent = 0
+        /\ parked = {}
+        /\ rounds = 0
         /\ result = "running"
         (* Procedure WakeWorker *)
         /\ wstart = [ self \in ProcSet |-> 0]
@@ -468,6 +510,7 @@ Init == (* Global variables *)
         /\ stopped = [self \in Workers |-> FALSE]
         (* Process Main *)
         /\ finished = FALSE
+        /\ rejobs = << >>
         /\ stack = [self \in ProcSet |-> << >>]
         /\ pc = [self \in ProcSet |-> CASE self \in Workers -> "W_loop"
                                         [] self = MainId -> "M_inject"
@@ -492,9 +535,9 @@ WW_first(self) == /\ pc[self] = "WW_first"
                                /\ idle' = idle
                   /\ UNCHANGED << injector, deque, token, stop, cancel, chan, 
                                   chanOpen, pending, parts, log, finishedSent, 
-                                  result, sbatch, sjobs, sk, job, stolen, 
-                                  second, ix, cur, ci, si, jobs, split, 
-                                  stopped, finished >>
+                                  parked, rounds, result, sbatch, sjobs, sk, 
+                                  job, stolen, second, ix, cur, ci, si, jobs, 
+                                  split, stopped, finished, rejobs >>
 
 WW_cas(self) == /\ pc[self] = "WW_cas"
                 /\ IF idle[(wstart[self] + woff[self]) % N]
@@ -512,9 +555,9 @@ WW_cas(self) == /\ pc[self] = "WW_cas"
                            /\ idle' = idle
                 /\ UNCHANGED << injector, deque, token, stop, cancel, chan, 
                                 chanOpen, pending, parts, log, finishedSent, 
-                                result, sbatch, sjobs, sk, job, stolen, second, 
-                                ix, cur, ci, si, jobs, split, stopped, 
-                                finished >>
+                                parked, rounds, result, sbatch, sjobs, sk, job, 
+                                stolen, second, ix, cur, ci, si, jobs, split, 
+                                stopped, finished, rejobs >>
 
 WW_unpark(self) == /\ pc[self] = "WW_unpark"
                    /\ token' = [token EXCEPT ![(wstart[self] + woff[self]) % N] = TRUE]
@@ -524,9 +567,9 @@ WW_unpark(self) == /\ pc[self] = "WW_unpark"
                    /\ stack' = [stack EXCEPT ![self] = Tail(stack[self])]
                    /\ UNCHANGED << injector, deque, idle, stop, cancel, chan, 
                                    chanOpen, pending, parts, log, finishedSent, 
-                                   result, sbatch, sjobs, sk, job, stolen, 
-                                   second, ix, cur, ci, si, jobs, split, 
-                                   stopped, finished >>
+                                   parked, rounds, result, sbatch, sjobs, sk, 
+                                   job, stolen, second, ix, cur, ci, si, jobs, 
+                                   split, stopped, finished, rejobs >>
 
 WakeWorker(self) == WW_first(self) \/ WW_cas(self) \/ WW_unpark(self)
 
@@ -550,9 +593,10 @@ SD_pending(self) == /\ pc[self] = "SD_pending"
                                /\ UNCHANGED << token, stop, chan, stack, 
                                                sbatch, sjobs, sk >>
                     /\ UNCHANGED << injector, deque, idle, cancel, chanOpen, 
-                                    parts, log, finishedSent, result, wstart, 
-                                    woff, job, stolen, second, ix, cur, ci, si, 
-                                    jobs, split, stopped, finished >>
+                                    parts, log, finishedSent, parked, rounds, 
+                                    result, wstart, woff, job, stolen, second, 
+                                    ix, cur, ci, si, jobs, split, stopped, 
+                                    finished, rejobs >>
 
 SD_send(self) == /\ pc[self] = "SD_send"
                  /\ ~chanOpen \/ Len(chan) < Cap
@@ -570,9 +614,10 @@ SD_send(self) == /\ pc[self] = "SD_send"
                             /\ UNCHANGED << token, stop, stack, sbatch, sjobs, 
                                             sk >>
                  /\ UNCHANGED << injector, deque, idle, cancel, chanOpen, 
-                                 pending, parts, log, finishedSent, result, 
-                                 wstart, woff, job, stolen, second, ix, cur, 
-                                 ci, si, jobs, split, stopped, finished >>
+                                 pending, parts, log, finishedSent, parked, 
+                                 rounds, result, wstart, woff, job, stolen, 
+                                 second, ix, cur, ci, si, jobs, split, stopped, 
+                                 finished, rejobs >>
 
 SD_push(self) == /\ pc[self] = "SD_push"
                  /\ deque' = [deque EXCEPT ![self] = Append(deque[self], sjobs[self][sk[self]])]
@@ -591,9 +636,9 @@ SD_push(self) == /\ pc[self] = "SD_push"
                             /\ UNCHANGED << stack, wstart, woff >>
                  /\ UNCHANGED << injector, idle, token, stop, cancel, chan, 
                                  chanOpen, pending, parts, log, finishedSent, 
-                                 result, sbatch, sjobs, job, stolen, second, 
-                                 ix, cur, ci, si, jobs, split, stopped, 
-                                 finished >>
+                                 parked, rounds, result, sbatch, sjobs, job, 
+                                 stolen, second, ix, cur, ci, si, jobs, split, 
+                                 stopped, finished, rejobs >>
 
 Send(self) == SD_pending(self) \/ SD_send(self) \/ SD_push(self)
 
@@ -605,9 +650,10 @@ W_loop(self) == /\ pc[self] = "W_loop"
                            /\ pc' = [pc EXCEPT ![self] = "W_injector"]
                 /\ UNCHANGED << injector, deque, idle, token, stop, cancel, 
                                 chan, chanOpen, pending, parts, log, 
-                                finishedSent, result, stack, wstart, woff, 
-                                sbatch, sjobs, sk, job, stolen, ix, cur, ci, 
-                                si, jobs, split, stopped, finished >>
+                                finishedSent, parked, rounds, result, stack, 
+                                wstart, woff, sbatch, sjobs, sk, job, stolen, 
+                                ix, cur, ci, si, jobs, split, stopped, 
+                                finished, rejobs >>
 
 W_injector(self) == /\ pc[self] = "W_injector"
                     /\ IF injector /= << >>
@@ -630,9 +676,9 @@ W_injector(self) == /\ pc[self] = "W_injector"
                                                job, stolen >>
                     /\ UNCHANGED << deque, idle, token, stop, cancel, chan, 
                                     chanOpen, pending, parts, log, 
-                                    finishedSent, result, sbatch, sjobs, sk, 
-                                    second, ix, cur, ci, si, jobs, split, 
-                                    stopped, finished >>
+                                    finishedSent, parked, rounds, result, 
+                                    sbatch, sjobs, sk, second, ix, cur, ci, si, 
+                                    jobs, split, stopped, finished, rejobs >>
 
 W_pop(self) == /\ pc[self] = "W_pop"
                /\ IF deque[self] /= << >>
@@ -648,9 +694,9 @@ W_pop(self) == /\ pc[self] = "W_pop"
                           /\ UNCHANGED << deque, job, stolen >>
                /\ UNCHANGED << injector, idle, token, stop, cancel, chan, 
                                chanOpen, pending, parts, log, finishedSent, 
-                               result, stack, wstart, woff, sbatch, sjobs, sk, 
-                               second, cur, ci, si, jobs, split, stopped, 
-                               finished >>
+                               parked, rounds, result, stack, wstart, woff, 
+                               sbatch, sjobs, sk, second, cur, ci, si, jobs, 
+                               split, stopped, finished, rejobs >>
 
 W_steal(self) == /\ pc[self] = "W_steal"
                  /\ IF deque[ix[self]] /= << >>
@@ -680,8 +726,9 @@ W_steal(self) == /\ pc[self] = "W_steal"
                                             stolen >>
                  /\ UNCHANGED << injector, idle, token, stop, cancel, chan, 
                                  chanOpen, pending, parts, log, finishedSent, 
-                                 result, sbatch, sjobs, sk, second, cur, ci, 
-                                 si, jobs, split, stopped, finished >>
+                                 parked, rounds, result, sbatch, sjobs, sk, 
+                                 second, cur, ci, si, jobs, split, stopped, 
+                                 finished, rejobs >>
 
 W_idle(self) == /\ pc[self] = "W_idle"
                 /\ idle' = [idle EXCEPT ![self] = TRUE]
@@ -689,9 +736,9 @@ W_idle(self) == /\ pc[self] = "W_idle"
                 /\ pc' = [pc EXCEPT ![self] = "W_injector"]
                 /\ UNCHANGED << injector, deque, token, stop, cancel, chan, 
                                 chanOpen, pending, parts, log, finishedSent, 
-                                result, stack, wstart, woff, sbatch, sjobs, sk, 
-                                job, stolen, ix, cur, ci, si, jobs, split, 
-                                stopped, finished >>
+                                parked, rounds, result, stack, wstart, woff, 
+                                sbatch, sjobs, sk, job, stolen, ix, cur, ci, 
+                                si, jobs, split, stopped, finished, rejobs >>
 
 W_park(self) == /\ pc[self] = "W_park"
                 /\ token[self]
@@ -699,18 +746,20 @@ W_park(self) == /\ pc[self] = "W_park"
                 /\ pc' = [pc EXCEPT ![self] = "W_unidle"]
                 /\ UNCHANGED << injector, deque, idle, stop, cancel, chan, 
                                 chanOpen, pending, parts, log, finishedSent, 
-                                result, stack, wstart, woff, sbatch, sjobs, sk, 
-                                job, stolen, second, ix, cur, ci, si, jobs, 
-                                split, stopped, finished >>
+                                parked, rounds, result, stack, wstart, woff, 
+                                sbatch, sjobs, sk, job, stolen, second, ix, 
+                                cur, ci, si, jobs, split, stopped, finished, 
+                                rejobs >>
 
 W_unidle(self) == /\ pc[self] = "W_unidle"
                   /\ idle' = [idle EXCEPT ![self] = FALSE]
                   /\ pc' = [pc EXCEPT ![self] = "W_loop"]
                   /\ UNCHANGED << injector, deque, token, stop, cancel, chan, 
                                   chanOpen, pending, parts, log, finishedSent, 
-                                  result, stack, wstart, woff, sbatch, sjobs, 
-                                  sk, job, stolen, second, ix, cur, ci, si, 
-                                  jobs, split, stopped, finished >>
+                                  parked, rounds, result, stack, wstart, woff, 
+                                  sbatch, sjobs, sk, job, stolen, second, ix, 
+                                  cur, ci, si, jobs, split, stopped, finished, 
+                                  rejobs >>
 
 W_found(self) == /\ pc[self] = "W_found"
                  /\ idle' = [idle EXCEPT ![self] = FALSE]
@@ -727,19 +776,20 @@ W_found(self) == /\ pc[self] = "W_found"
                             /\ UNCHANGED << stack, wstart, woff >>
                  /\ UNCHANGED << injector, deque, token, stop, cancel, chan, 
                                  chanOpen, pending, parts, log, finishedSent, 
-                                 result, sbatch, sjobs, sk, job, stolen, 
-                                 second, ix, cur, ci, si, jobs, split, stopped, 
-                                 finished >>
+                                 parked, rounds, result, sbatch, sjobs, sk, 
+                                 job, stolen, second, ix, cur, ci, si, jobs, 
+                                 split, stopped, finished, rejobs >>
 
 W_run(self) == /\ pc[self] = "W_run"
                /\ IF cancel
                      THEN /\ stop' = TRUE
                           /\ token' = [w \in Workers |-> TRUE]
                           /\ pc' = [pc EXCEPT ![self] = "W_loop"]
-                          /\ UNCHANGED << stack, sbatch, sjobs, sk, cur, ci, 
-                                          split, stopped >>
+                          /\ UNCHANGED << parked, stack, sbatch, sjobs, sk, 
+                                          cur, ci, split, stopped >>
                      ELSE /\ IF job[self].kind = "stat"
                                 THEN /\ cur' = [cur EXCEPT ![self] = job[self].dir]
+                                     /\ parked' = (parked \cup (Chunks[job[self].dir][job[self].ci].stats[job[self].si] \cap Park))
                                      /\ /\ sbatch' = [sbatch EXCEPT ![self] = BatchMsg(job[self].dir, Chunks[job[self].dir][job[self].ci].stats[job[self].si], FALSE)]
                                         /\ sjobs' = [sjobs EXCEPT ![self] = ReadJobs(Chunks[job[self].dir][job[self].ci].stats[job[self].si])]
                                         /\ stack' = [stack EXCEPT ![self] = << [ procedure |->  "Send",
@@ -762,20 +812,22 @@ W_run(self) == /\ pc[self] = "W_run"
                                                 /\ split' = [split EXCEPT ![self] = FALSE]
                                                 /\ stopped' = [stopped EXCEPT ![self] = FALSE]
                                                 /\ pc' = [pc EXCEPT ![self] = "R_chunk"]
-                                     /\ UNCHANGED << stack, sbatch, sjobs, sk >>
+                                     /\ UNCHANGED << parked, stack, sbatch, 
+                                                     sjobs, sk >>
                           /\ UNCHANGED << token, stop >>
                /\ UNCHANGED << injector, deque, idle, cancel, chan, chanOpen, 
-                               pending, parts, log, finishedSent, result, 
-                               wstart, woff, job, stolen, second, ix, si, jobs, 
-                               finished >>
+                               pending, parts, log, finishedSent, rounds, 
+                               result, wstart, woff, job, stolen, second, ix, 
+                               si, jobs, finished, rejobs >>
 
 R_chunk(self) == /\ pc[self] = "R_chunk"
                  /\ IF stopped[self] \/ cancel
                        THEN /\ stopped' = [stopped EXCEPT ![self] = TRUE]
                             /\ pc' = [pc EXCEPT ![self] = "W_pend"]
-                            /\ UNCHANGED << stack, sbatch, sjobs, sk, ci, si, 
-                                            jobs >>
+                            /\ UNCHANGED << parked, stack, sbatch, sjobs, sk, 
+                                            ci, si, jobs >>
                        ELSE /\ jobs' = [jobs EXCEPT ![self] = ReadJobs(Chunks[cur[self]][ci[self]].dirs)]
+                            /\ parked' = (parked \cup (Chunks[cur[self]][ci[self]].dirs \cap Park))
                             /\ si' = [si EXCEPT ![self] = 1]
                             /\ IF Chunks[cur[self]][ci[self]].stats /= << >>
                                   THEN /\ pc' = [pc EXCEPT ![self] = "R_split"]
@@ -807,8 +859,9 @@ R_chunk(self) == /\ pc[self] = "R_chunk"
                             /\ UNCHANGED stopped
                  /\ UNCHANGED << injector, deque, idle, token, stop, cancel, 
                                  chan, chanOpen, pending, parts, log, 
-                                 finishedSent, result, wstart, woff, job, 
-                                 stolen, second, ix, cur, split, finished >>
+                                 finishedSent, rounds, result, wstart, woff, 
+                                 job, stolen, second, ix, cur, split, finished, 
+                                 rejobs >>
 
 R_split(self) == /\ pc[self] = "R_split"
                  /\ parts' = [parts EXCEPT ![cur[self]] = IF split[self] THEN parts[cur[self]] + 1 ELSE 2]
@@ -844,11 +897,13 @@ R_split(self) == /\ pc[self] = "R_split"
                             /\ si' = si
                  /\ UNCHANGED << injector, deque, idle, token, stop, cancel, 
                                  chan, chanOpen, pending, log, finishedSent, 
-                                 result, wstart, woff, job, stolen, second, ix, 
-                                 cur, stopped, finished >>
+                                 parked, rounds, result, wstart, woff, job, 
+                                 stolen, second, ix, cur, stopped, finished, 
+                                 rejobs >>
 
 R_end(self) == /\ pc[self] = "R_end"
                /\ jobs' = [jobs EXCEPT ![self] = ReadJobs(Last(Chunks[cur[self]]).dirs)]
+               /\ parked' = (parked \cup (Last(Chunks[cur[self]]).dirs \cap Park))
                /\ si' = [si EXCEPT ![self] = 1]
                /\ IF Last(Chunks[cur[self]]).stats /= << >>
                      THEN /\ pc' = [pc EXCEPT ![self] = "R_split2"]
@@ -876,8 +931,9 @@ R_end(self) == /\ pc[self] = "R_end"
                                      /\ pc' = [pc EXCEPT ![self] = "SD_pending"]
                /\ UNCHANGED << injector, deque, idle, token, stop, cancel, 
                                chan, chanOpen, pending, parts, log, 
-                               finishedSent, result, wstart, woff, job, stolen, 
-                               second, ix, cur, ci, split, stopped, finished >>
+                               finishedSent, rounds, result, wstart, woff, job, 
+                               stolen, second, ix, cur, ci, split, stopped, 
+                               finished, rejobs >>
 
 R_split2(self) == /\ pc[self] = "R_split2"
                   /\ parts' = [parts EXCEPT ![cur[self]] = IF split[self] THEN parts[cur[self]] + 1 ELSE 2]
@@ -900,8 +956,9 @@ R_split2(self) == /\ pc[self] = "R_split2"
                              /\ si' = si
                   /\ UNCHANGED << injector, deque, idle, token, stop, cancel, 
                                   chan, chanOpen, pending, log, finishedSent, 
-                                  result, wstart, woff, job, stolen, second, 
-                                  ix, cur, ci, stopped, finished >>
+                                  parked, rounds, result, wstart, woff, job, 
+                                  stolen, second, ix, cur, ci, stopped, 
+                                  finished, rejobs >>
 
 P_part(self) == /\ pc[self] = "P_part"
                 /\ IF parts[cur[self]] = 1
@@ -911,9 +968,10 @@ P_part(self) == /\ pc[self] = "P_part"
                            /\ pc' = [pc EXCEPT ![self] = "W_pend"]
                 /\ UNCHANGED << injector, deque, idle, token, stop, cancel, 
                                 chan, chanOpen, pending, log, finishedSent, 
-                                result, stack, wstart, woff, sbatch, sjobs, sk, 
-                                job, stolen, second, ix, cur, ci, si, jobs, 
-                                split, stopped, finished >>
+                                parked, rounds, result, stack, wstart, woff, 
+                                sbatch, sjobs, sk, job, stolen, second, ix, 
+                                cur, ci, si, jobs, split, stopped, finished, 
+                                rejobs >>
 
 P_close(self) == /\ pc[self] = "P_close"
                  /\ ~chanOpen \/ Len(chan) < Cap
@@ -925,10 +983,10 @@ P_close(self) == /\ pc[self] = "P_close"
                             /\ chan' = chan
                  /\ pc' = [pc EXCEPT ![self] = "W_pend"]
                  /\ UNCHANGED << injector, deque, idle, cancel, chanOpen, 
-                                 pending, parts, log, finishedSent, result, 
-                                 stack, wstart, woff, sbatch, sjobs, sk, job, 
-                                 stolen, second, ix, cur, ci, si, jobs, split, 
-                                 stopped, finished >>
+                                 pending, parts, log, finishedSent, parked, 
+                                 rounds, result, stack, wstart, woff, sbatch, 
+                                 sjobs, sk, job, stolen, second, ix, cur, ci, 
+                                 si, jobs, split, stopped, finished, rejobs >>
 
 W_pend(self) == /\ pc[self] = "W_pend"
                 /\ IF pending = 1
@@ -938,9 +996,10 @@ W_pend(self) == /\ pc[self] = "W_pend"
                            /\ pc' = [pc EXCEPT ![self] = "W_loop"]
                 /\ UNCHANGED << injector, deque, idle, token, stop, cancel, 
                                 chan, chanOpen, parts, log, finishedSent, 
-                                result, stack, wstart, woff, sbatch, sjobs, sk, 
-                                job, stolen, second, ix, cur, ci, si, jobs, 
-                                split, stopped, finished >>
+                                parked, rounds, result, stack, wstart, woff, 
+                                sbatch, sjobs, sk, job, stolen, second, ix, 
+                                cur, ci, si, jobs, split, stopped, finished, 
+                                rejobs >>
 
 W_finished(self) == /\ pc[self] = "W_finished"
                     /\ ~chanOpen \/ Len(chan) < Cap
@@ -951,19 +1010,21 @@ W_finished(self) == /\ pc[self] = "W_finished"
                                /\ UNCHANGED << chan, finishedSent >>
                     /\ pc' = [pc EXCEPT ![self] = "W_loop"]
                     /\ UNCHANGED << injector, deque, idle, token, stop, cancel, 
-                                    chanOpen, pending, parts, log, result, 
-                                    stack, wstart, woff, sbatch, sjobs, sk, 
-                                    job, stolen, second, ix, cur, ci, si, jobs, 
-                                    split, stopped, finished >>
+                                    chanOpen, pending, parts, log, parked, 
+                                    rounds, result, stack, wstart, woff, 
+                                    sbatch, sjobs, sk, job, stolen, second, ix, 
+                                    cur, ci, si, jobs, split, stopped, 
+                                    finished, rejobs >>
 
 W_exit(self) == /\ pc[self] = "W_exit"
                 /\ TRUE
                 /\ pc' = [pc EXCEPT ![self] = "Done"]
                 /\ UNCHANGED << injector, deque, idle, token, stop, cancel, 
                                 chan, chanOpen, pending, parts, log, 
-                                finishedSent, result, stack, wstart, woff, 
-                                sbatch, sjobs, sk, job, stolen, second, ix, 
-                                cur, ci, si, jobs, split, stopped, finished >>
+                                finishedSent, parked, rounds, result, stack, 
+                                wstart, woff, sbatch, sjobs, sk, job, stolen, 
+                                second, ix, cur, ci, si, jobs, split, stopped, 
+                                finished, rejobs >>
 
 Worker(self) == W_loop(self) \/ W_injector(self) \/ W_pop(self)
                    \/ W_steal(self) \/ W_idle(self) \/ W_park(self)
@@ -983,30 +1044,36 @@ M_inject == /\ pc[MainId] = "M_inject"
             /\ woff' = [woff EXCEPT ![MainId] = 0]
             /\ pc' = [pc EXCEPT ![MainId] = "WW_first"]
             /\ UNCHANGED << deque, idle, token, stop, cancel, chan, chanOpen, 
-                            pending, parts, log, finishedSent, result, sbatch, 
-                            sjobs, sk, job, stolen, second, ix, cur, ci, si, 
-                            jobs, split, stopped, finished >>
+                            pending, parts, log, finishedSent, parked, rounds, 
+                            result, sbatch, sjobs, sk, job, stolen, second, ix, 
+                            cur, ci, si, jobs, split, stopped, finished, 
+                            rejobs >>
 
 M_recv == /\ pc[MainId] = "M_recv"
           /\ chan /= << >> \/ cancel \/ \E w \in Workers : pc[w] = "Done"
           /\ IF chan /= << >>
                 THEN /\ IF Head(chan).kind = "finished"
                            THEN /\ chan' = Tail(chan)
-                                /\ finished' = TRUE
-                                /\ pc' = [pc EXCEPT ![MainId] = "M_finish"]
-                                /\ log' = log
+                                /\ IF parked \ Linked = {}
+                                      THEN /\ log' = log \o SkippedEvents(SortedSeq(parked))
+                                           /\ parked' = {}
+                                           /\ finished' = TRUE
+                                           /\ pc' = [pc EXCEPT ![MainId] = "M_finish"]
+                                      ELSE /\ pc' = [pc EXCEPT ![MainId] = "M_resolve"]
+                                           /\ UNCHANGED << log, parked, 
+                                                           finished >>
                            ELSE /\ log' = log \o Deliver(Head(chan))
                                 /\ chan' = Tail(chan)
                                 /\ pc' = [pc EXCEPT ![MainId] = "M_cancel"]
-                                /\ UNCHANGED finished
+                                /\ UNCHANGED << parked, finished >>
                 ELSE /\ IF \E w \in Workers : pc[w] = "Done"
                            THEN /\ pc' = [pc EXCEPT ![MainId] = "M_finish"]
                            ELSE /\ pc' = [pc EXCEPT ![MainId] = "M_cancel"]
-                     /\ UNCHANGED << chan, log, finished >>
+                     /\ UNCHANGED << chan, log, parked, finished >>
           /\ UNCHANGED << injector, deque, idle, token, stop, cancel, chanOpen, 
-                          pending, parts, finishedSent, result, stack, wstart, 
-                          woff, sbatch, sjobs, sk, job, stolen, second, ix, 
-                          cur, ci, si, jobs, split, stopped >>
+                          pending, parts, finishedSent, rounds, result, stack, 
+                          wstart, woff, sbatch, sjobs, sk, job, stolen, second, 
+                          ix, cur, ci, si, jobs, split, stopped, rejobs >>
 
 M_cancel == /\ pc[MainId] = "M_cancel"
             /\ IF cancel
@@ -1014,48 +1081,91 @@ M_cancel == /\ pc[MainId] = "M_cancel"
                   ELSE /\ pc' = [pc EXCEPT ![MainId] = "M_recv"]
             /\ UNCHANGED << injector, deque, idle, token, stop, cancel, chan, 
                             chanOpen, pending, parts, log, finishedSent, 
-                            result, stack, wstart, woff, sbatch, sjobs, sk, 
-                            job, stolen, second, ix, cur, ci, si, jobs, split, 
-                            stopped, finished >>
+                            parked, rounds, result, stack, wstart, woff, 
+                            sbatch, sjobs, sk, job, stolen, second, ix, cur, 
+                            ci, si, jobs, split, stopped, finished, rejobs >>
+
+M_resolve == /\ pc[MainId] = "M_resolve"
+             /\ log' = log \o SkippedEvents(SortedSeq(parked \cap Linked))
+             /\ pending' = pending + Cardinality(parked \ Linked)
+             /\ rejobs' = EnteredJobs(parked)
+             /\ parked' = {}
+             /\ rounds' = rounds + 1
+             /\ pc' = [pc EXCEPT ![MainId] = "M_reinject"]
+             /\ UNCHANGED << injector, deque, idle, token, stop, cancel, chan, 
+                             chanOpen, parts, finishedSent, result, stack, 
+                             wstart, woff, sbatch, sjobs, sk, job, stolen, 
+                             second, ix, cur, ci, si, jobs, split, stopped, 
+                             finished >>
+
+M_reinject == /\ pc[MainId] = "M_reinject"
+              /\ injector' = Append(injector, Head(rejobs))
+              /\ rejobs' = Tail(rejobs)
+              /\ stack' = [stack EXCEPT ![MainId] = << [ procedure |->  "WakeWorker",
+                                                         pc        |->  "M_more",
+                                                         wstart    |->  wstart[MainId],
+                                                         woff      |->  woff[MainId] ] >>
+                                                     \o stack[MainId]]
+              /\ wstart' = [wstart EXCEPT ![MainId] = 0]
+              /\ woff' = [woff EXCEPT ![MainId] = 0]
+              /\ pc' = [pc EXCEPT ![MainId] = "WW_first"]
+              /\ UNCHANGED << deque, idle, token, stop, cancel, chan, chanOpen, 
+                              pending, parts, log, finishedSent, parked, 
+                              rounds, result, sbatch, sjobs, sk, job, stolen, 
+                              second, ix, cur, ci, si, jobs, split, stopped, 
+                              finished >>
+
+M_more == /\ pc[MainId] = "M_more"
+          /\ IF rejobs = << >>
+                THEN /\ pc' = [pc EXCEPT ![MainId] = "M_cancel"]
+                ELSE /\ pc' = [pc EXCEPT ![MainId] = "M_reinject"]
+          /\ UNCHANGED << injector, deque, idle, token, stop, cancel, chan, 
+                          chanOpen, pending, parts, log, finishedSent, parked, 
+                          rounds, result, stack, wstart, woff, sbatch, sjobs, 
+                          sk, job, stolen, second, ix, cur, ci, si, jobs, 
+                          split, stopped, finished, rejobs >>
 
 M_finish == /\ pc[MainId] = "M_finish"
             /\ stop' = TRUE
             /\ token' = [w \in Workers |-> TRUE]
             /\ pc' = [pc EXCEPT ![MainId] = "M_drop"]
             /\ UNCHANGED << injector, deque, idle, cancel, chan, chanOpen, 
-                            pending, parts, log, finishedSent, result, stack, 
-                            wstart, woff, sbatch, sjobs, sk, job, stolen, 
-                            second, ix, cur, ci, si, jobs, split, stopped, 
-                            finished >>
+                            pending, parts, log, finishedSent, parked, rounds, 
+                            result, stack, wstart, woff, sbatch, sjobs, sk, 
+                            job, stolen, second, ix, cur, ci, si, jobs, split, 
+                            stopped, finished, rejobs >>
 
 M_drop == /\ pc[MainId] = "M_drop"
           /\ chanOpen' = FALSE
           /\ chan' = << >>
           /\ pc' = [pc EXCEPT ![MainId] = "M_join"]
           /\ UNCHANGED << injector, deque, idle, token, stop, cancel, pending, 
-                          parts, log, finishedSent, result, stack, wstart, 
-                          woff, sbatch, sjobs, sk, job, stolen, second, ix, 
-                          cur, ci, si, jobs, split, stopped, finished >>
+                          parts, log, finishedSent, parked, rounds, result, 
+                          stack, wstart, woff, sbatch, sjobs, sk, job, stolen, 
+                          second, ix, cur, ci, si, jobs, split, stopped, 
+                          finished, rejobs >>
 
 M_join == /\ pc[MainId] = "M_join"
           /\ \A w \in Workers : pc[w] = "Done"
           /\ result' = (IF finished /\ ~cancel THEN "ok" ELSE "cancelled")
           /\ pc' = [pc EXCEPT ![MainId] = "Done"]
           /\ UNCHANGED << injector, deque, idle, token, stop, cancel, chan, 
-                          chanOpen, pending, parts, log, finishedSent, stack, 
-                          wstart, woff, sbatch, sjobs, sk, job, stolen, second, 
-                          ix, cur, ci, si, jobs, split, stopped, finished >>
+                          chanOpen, pending, parts, log, finishedSent, parked, 
+                          rounds, stack, wstart, woff, sbatch, sjobs, sk, job, 
+                          stolen, second, ix, cur, ci, si, jobs, split, 
+                          stopped, finished, rejobs >>
 
-Main == M_inject \/ M_recv \/ M_cancel \/ M_finish \/ M_drop \/ M_join
+Main == M_inject \/ M_recv \/ M_cancel \/ M_resolve \/ M_reinject \/ M_more
+           \/ M_finish \/ M_drop \/ M_join
 
 C_set(self) == /\ pc[self] = "C_set"
                /\ cancel' = TRUE
                /\ pc' = [pc EXCEPT ![self] = "Done"]
                /\ UNCHANGED << injector, deque, idle, token, stop, chan, 
                                chanOpen, pending, parts, log, finishedSent, 
-                               result, stack, wstart, woff, sbatch, sjobs, sk, 
-                               job, stolen, second, ix, cur, ci, si, jobs, 
-                               split, stopped, finished >>
+                               parked, rounds, result, stack, wstart, woff, 
+                               sbatch, sjobs, sk, job, stolen, second, ix, cur, 
+                               ci, si, jobs, split, stopped, finished, rejobs >>
 
 CtrlC(self) == C_set(self)
 
@@ -1084,6 +1194,8 @@ Termination == <>(\A self \in ProcSet: pc[self] = "Done")
 TypeOK == /\ Len(chan) <= Cap
           /\ pending \in Nat
           /\ \A x \in Dirs : parts[x] \in Nat
+          /\ parked \subseteq Park
+          /\ rounds \in Nat
 
 \* A directory's batches, Skipped and DirClosed come after its own entry.
 \* (walk_with delivers the root's entry before the pool starts: log's first.)
@@ -1101,8 +1213,9 @@ EntryOnce ==
     \A i, j \in 1 .. Len(log) :
         (i < j /\ log[i].ev = "entry") => log[j] /= log[i]
 
-\* Event::Finished is sent at most once.
-FinishedOnce == finishedSent <= 1
+\* Event::Finished is sent at most once a round: once, and once again after
+\* each round of hard-linked folders the walk reads.
+FinishedOnce == finishedSent <= rounds + 1
 
 \* A walk that returns Ok delivered every directory's close and every batch.
 Complete ==
