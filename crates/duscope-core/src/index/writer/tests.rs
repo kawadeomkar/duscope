@@ -1488,3 +1488,158 @@ fn p5_core_30_a_mode_refused_by_name_is_set_through_the_directory_or_it_goes() {
     assert_eq!(mode(&kept), 0o750);
     assert_eq!(mode(&scans), 0o700);
 }
+
+/// `MemProvider`'s tree on a filesystem that reports `old`'s change time
+/// before 1677 and its link count past `u32::MAX` (a FUSE, network or
+/// crafted one): the walk clamps them to `i64::MIN` and `u32::MAX`, the
+/// values an import holds for none.
+struct Clamped(MemProvider);
+
+impl Clamped {
+    fn clamped(entry: &mut duscope_walk::Entry) {
+        if entry.name.as_bytes() == b"old" {
+            entry.ctime_ns = i64::MIN;
+            entry.nlink = u32::MAX;
+        }
+    }
+}
+
+impl duscope_walk::Provider for Clamped {
+    fn read_dir(
+        &self,
+        dir: &duscope_walk::DirHandle,
+        opts: &WalkOptions,
+        out: &mut Vec<duscope_walk::Entry>,
+        errs: &mut Vec<duscope_walk::ScanError>,
+    ) -> std::io::Result<()> {
+        self.0.read_dir(dir, opts, out, errs)?;
+        out.iter_mut().for_each(Clamped::clamped);
+        Ok(())
+    }
+
+    fn volume(&self, path: &Path) -> std::io::Result<duscope_walk::VolumeInfo> {
+        self.0.volume(path)
+    }
+
+    fn root(&self, path: &Path, opts: &WalkOptions) -> std::io::Result<duscope_walk::Entry> {
+        let mut entry = self.0.root(path, opts)?;
+        Clamped::clamped(&mut entry);
+        Ok(entry)
+    }
+}
+
+/// A volume's place in its history.
+fn history_mark(event_id: u64) -> duscope_walk::FsEventsMark {
+    duscope_walk::FsEventsMark {
+        uuid: "5A1E0000-0000-0000-0000-000000000000".to_owned(),
+        event_id,
+        os_build: "25G332".to_owned(),
+    }
+}
+
+/// A history in which nothing changed since the scan.
+struct Quiet;
+
+impl crate::rescan::History for Quiet {
+    fn now(&self) -> Option<u64> {
+        Some(200)
+    }
+
+    fn replay(
+        &self,
+        _dev: u64,
+        _mark: &duscope_walk::FsEventsMark,
+        under: &Path,
+        _limit: Duration,
+    ) -> Result<duscope_walk::fsevents::Replay, duscope_walk::FsEventsError> {
+        Ok(duscope_walk::fsevents::Replay {
+            root: under.to_owned(),
+            history_done: true,
+            ..duscope_walk::fsevents::Replay::default()
+        })
+    }
+
+    fn mark(&self, _dev: u64, now: u64) -> Option<duscope_walk::FsEventsMark> {
+        Some(history_mark(now))
+    }
+
+    fn reusable(&self, _fs_type: &str) -> bool {
+        true
+    }
+}
+
+/// A scan stores the change time and the link count the walk read, a
+/// change time before 1677 and a link count past `u32::MAX` clamped to the
+/// values an import holds for none included, where an import's file holds
+/// none: its incremental rescan reads every row back, where a NULL in a
+/// scan's rows was `index_corrupt`, and stores them again.
+#[test]
+fn p5_core_32a_a_scan_holding_a_change_time_before_1677_rescans() {
+    use crate::rescan::{Checks, MAX_AGE_NS, merge, plan};
+
+    let env = duscope_testkit::TestEnv::new();
+    let mut tree = MemProvider::new("/t");
+    tree.file("new", 20)
+        .file("sub/old", 10)
+        .file("sub/kept", 30);
+    let provider = Clamped(tree);
+    let opts = WalkOptions::default();
+    // After the tree's times and the window in which they would be read
+    // again, so that the rescan takes `sub`'s rows from the saved scan.
+    let started = 1_800_000_000_000_000_000;
+    let saved = |id: &str| ScanMeta {
+        scan_id: ScanId::new(id.as_bytes(), started, [0; 8]),
+        started_at: started,
+        finished_at: started + 1,
+        error_count: 0,
+        ..meta(id)
+    };
+    let mut arena = Arena::new(Attrs::Basic);
+    walk_with(&provider, Path::new("/t"), &opts, |mut event| {
+        if let duscope_walk::ScanEvent::Volume(volume) = &mut event {
+            volume.fsevents = volume.entered().then(|| history_mark(100));
+        }
+        arena.push(event).unwrap();
+    })
+    .unwrap();
+    let rollup = roll_up(&mut arena);
+    let scan = IndexWriter::write(&arena, &rollup, &saved("clamped"), &env.index_dir()).unwrap();
+    // Its change time and link count, and its group's link count.
+    let old = |path: &Path| -> (i64, i64, i64) {
+        Connection::open(path)
+            .unwrap()
+            .query_row(
+                "SELECT ctime, f.nlink, h.nlink FROM files f JOIN hardlinks h \
+                 ON h.first_id = f.id WHERE name = CAST('old' AS BLOB)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+    };
+    let clamped = (i64::MIN, i64::from(u32::MAX), i64::from(u32::MAX));
+    assert_eq!(old(&index_path(&env.index_dir(), &scan)), clamped);
+    let index = crate::index::Index::open(&index_path(&env.index_dir(), &scan)).unwrap();
+    let checks = Checks {
+        now_ns: started + 3_600_000_000_000,
+        max_age_ns: MAX_AGE_NS,
+        tool_version: "0.0.0",
+        costs: None,
+    };
+    let planned = plan(&index, &checks, &Quiet, &provider).unwrap();
+    let mut merged = Arena::new(Attrs::Basic);
+    let outcome = merge(
+        &planned,
+        &index,
+        Path::new("/t"),
+        &opts,
+        &provider,
+        &Quiet,
+        &mut |event| merged.push(event).unwrap(),
+    )
+    .unwrap();
+    // The root alone is read again.
+    assert_eq!(outcome.rescanned_dirs, 1, "{outcome:?}");
+    let rollup = roll_up(&mut merged);
+    let again = IndexWriter::write(&merged, &rollup, &saved("merged"), &env.index_dir()).unwrap();
+    assert_eq!(old(&index_path(&env.index_dir(), &again)), clamped);
+}

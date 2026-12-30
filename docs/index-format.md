@@ -168,17 +168,17 @@ One row per directory, the root included.
 | `cum_du_compatible` | INTEGER | no | allocated bytes of the subtree, hard links counted once and clones not deduplicated: what `du` prints for it on APFS and ext4 in a run over the scan's root ([Accounting](#accounting)); 0 for a directory the excludes kept the scan out of |
 | `n_files` | INTEGER | no | entries in the subtree that are not directories |
 | `n_dirs` | INTEGER | no | directories in the subtree, itself excluded |
-| `mtime` | INTEGER | no | modification time |
-| `ctime` | INTEGER | no | inode change time, which moves on rename, link, chmod and chown |
+| `mtime` | INTEGER | no | modification time; 0 where the tree's source gave none (`scan_meta.times_absent`) |
+| `ctime` | INTEGER | yes | inode change time, which moves on rename, link, chmod and chown; NULL in an import, whose file gives none |
 | `max_mtime` | INTEGER | no | the newest `mtime` in the subtree, itself included |
 | `dev` | INTEGER | no | device id |
 | `flags` | INTEGER | no | [flag bits](#flags) |
 | `errors` | INTEGER | yes | the errno that kept the directory from being read (listed with no children); NULL when it was read whole |
 | `atime` | INTEGER | yes | the directory's own access time; NULL unless the scan collected `full` attributes |
 | `btime` | INTEGER | yes | its creation time; NULL unless collected and the filesystem has one |
-| `mode` | INTEGER | yes | its mode bits; NULL unless collected |
-| `uid` | INTEGER | yes | its owner's user id; NULL unless collected |
-| `gid` | INTEGER | yes | its group id; NULL unless collected |
+| `mode` | INTEGER | yes | its mode bits; NULL unless collected, or in an import, given by its file (ncdu's `-e`) |
+| `uid` | INTEGER | yes | its owner's user id; NULL unless collected or given, as `mode` |
+| `gid` | INTEGER | yes | its group id; NULL unless collected or given, as `mode` |
 
 ### `files`
 
@@ -193,14 +193,14 @@ sockets, FIFOs and devices.
 | `apparent` | INTEGER | no | apparent size; a symbolic link's is the length of its target |
 | `allocated` | INTEGER | no | allocated size, the inode's own even for a hard link counted elsewhere; 0 for devices and sockets |
 | `charged` | INTEGER | no | 1 when this row's `allocated` counts in `cum_allocated`; 0 for every hard link and clone but the charged one |
-| `mtime` | INTEGER | no | modification time |
-| `ctime` | INTEGER | no | inode change time |
+| `mtime` | INTEGER | no | modification time; 0 where the tree's source gave none (`scan_meta.times_absent`) |
+| `ctime` | INTEGER | yes | inode change time; NULL in an import, whose file gives none |
 | `atime` | INTEGER | yes | access time; NULL unless the scan ran with `--attrs full`; unreliable under `noatime` and `relatime` |
 | `btime` | INTEGER | yes | creation time; NULL unless `--attrs full`, and on a filesystem that keeps none (Linux reports it for ext4, XFS, btrfs, ZFS, F2FS, bcachefs, ntfs3, exFAT and FAT) |
-| `mode` | INTEGER | yes | `st_mode`, file type and permission bits; NULL unless `--attrs full` |
-| `uid` | INTEGER | yes | owner's user id; NULL unless `--attrs full` |
-| `gid` | INTEGER | yes | owner's group id; NULL unless `--attrs full` |
-| `nlink` | INTEGER | no | hard links to the inode |
+| `mode` | INTEGER | yes | `st_mode`, file type and permission bits; NULL unless `--attrs full`, or in an import, given by its file (ncdu's `-e`) |
+| `uid` | INTEGER | yes | owner's user id; NULL unless `--attrs full` or given, as `mode` |
+| `gid` | INTEGER | yes | owner's group id; NULL unless `--attrs full` or given, as `mode` |
+| `nlink` | INTEGER | yes | hard links to the inode; NULL in an import whose file marks a hard link without its count (ncdu 1's `hlnkc` alone) |
 | `kind` | TEXT | no | `file`, `symlink` or `other` (a socket, a pipe, a device, or a kind the system does not name) |
 | `flags` | INTEGER | no | [flag bits](#flags) |
 | `ext` | TEXT | no | the extension by-type classifies by: the last suffix of the name, lower-cased, at most 16 bytes of letters, digits, `+`, `~` and `-`, with `tar.gz`, `tar.bz2`, `tar.xz`, `tar.zst` and `tar.lz4` kept whole; empty for a dotfile, an undotted name and a trailing dot |
@@ -215,7 +215,7 @@ WITHOUT ROWID.
 | `dev` | INTEGER | no | device id |
 | `ino` | INTEGER | no | inode number |
 | `first_id` | INTEGER | no | the lowest id among its links: the one charged with its bytes, unless the inode is also a clone member (its row in `shared_members` has a `clone_first`), which is charged at its clone group's `first_id` instead |
-| `nlink` | INTEGER | no | links to the inode |
+| `nlink` | INTEGER | no | links to the inode; in an import whose file gives no count, the links it lists and at least 2, the fewest a hard link has |
 | `seen` | INTEGER | no | links the scan met; fewer than `nlink` when some lie outside the scan |
 
 ### `clones`
@@ -368,7 +368,7 @@ stays 0; bits 7 to 11, 13 and 14 are set on directories only, and bit 12 on file
 | `root_as_given` | BLOB | the root as it was typed |
 | `started_at` | INTEGER | when the scan started |
 | `finished_at` | INTEGER | when it finished |
-| `attrs` | TEXT | `basic`, or `full` when the scan collected `atime`, `btime`, `mode`, `uid` and `gid` |
+| `attrs` | TEXT | `basic`, or `full` when the scan collected `atime`, `btime`, `mode`, `uid` and `gid`; an import is `basic`, and holds the `mode`, `uid` and `gid` its file gives (ncdu's `-e`) |
 | `options` | TEXT | the scan's options as JSON: `clones`, `one_file_system`, `include_network`, `follow_symlinks`, `excludes`, `exclude_files` and `ignore_files` (absolute, as UTF-8, a byte that is not replaced by U+FFFD), `exclude_files_raw` and `ignore_files_raw` (present only when one of those paths is not UTF-8: in its place, its bytes in standard, padded base64, and null for one that is UTF-8), `exclude_caches`, `caches_extra` (the extra cache rules under `exclude_caches`, else null), `caches_extra_raw` (its bytes in base64, present only when they are not UTF-8), `skip_containers` (present, and true, only when the scan left the home's containers out), `threads`, `size_kind`; `rescan` scans with them again, reading each file by its bytes where they are given, and a key a file lacks reads as its default. Beside them, what the next incremental rescan checks the scan against, each written where it is known: `full_read_started_at` (written by an incremental rescan that read only what changed: when its tree was last read whole, Unix nanoseconds, carried on from its saved scan), `option_files` (each file the options name, by its path as the options spell it, with its `dev`, `ino` and `ctime` before the scan read it; the list verbs and `scan --reuse` check them too, and take no scan whose file changed for one of their options), `option_file_sha256` (the SHA-256 of each of those files' bytes, 64 lowercase hex digits, by the same paths: of the bytes the scan built its patterns from, read once, after the stamp. A file written again within the tick of its `ctime`, or on FAT and exFAT given its times back, keeps the stamp, not its bytes; the list verbs, `scan --reuse` and an incremental rescan take the scan only while each file holds them. A file named as a descriptor of the process, `/dev/stdin`, `/dev/fd/N` or `/proc/self/fd/N` or a link to one, has its stamp in `option_files` and no key here: another run's descriptor holds other bytes, so no list verb, `scan --reuse` or incremental rescan takes a scan whose options name one), and `path_ctimes` (macOS: the ctimes of the root and of each directory above it up to its volume's root, root first); a file without the first read the whole tree, and is measured from its own start, one without the last is not checked by it, and one with no stamp for a file its options name is not rescanned from the history |
 | `platform` | TEXT | the operating system and its kernel or Darwin version |
 | `scanning_uid` | INTEGER | the user id the scan ran as |
@@ -387,6 +387,19 @@ stays 0; bits 7 to 11, 13 and 14 are set on directories only, and bit 12 on file
 | `source` | TEXT | `scan`, or `import:ncdu`, `import:gdu` or `import:gpscan` for a tree `import` read from another tool's file; `latest` never names an import: a verb reads one where `--scan` names it |
 | `tool_version` | TEXT | the duscope version that wrote the file, `major.minor.patch` |
 | `sibling_order` | TEXT | how siblings are ordered: `bytewise` |
+| `times_absent` | INTEGER | 1 when the tree's source left out the modification time of an entry, as an ncdu export made without `-e` does for every entry, and a `.gpscan` whose elements lack `modified`: such an entry's `mtime` is 0, and every age question refuses the scan (`stale`, `--older-than`, `--newer-than`, `--since`, `--until`, `--sort mtime`: `attrs_not_collected`); 0 otherwise, as for every scan |
+| `size_measure` | TEXT | the one size the tree's source held, which `apparent` and `allocated` both hold: `apparent` for a `.gpscan` of GrandPerspective's logical measure, `allocated` for one of its physical measure (`size_kind` names the same); NULL where the source held both, as a scan and an ncdu or gdu import do |
+
+An import holds what its file held. No format it reads holds a change
+time, an access time or a creation time, so an import stores none
+(`ctime`, `atime` and `btime` NULL), and `--time ctime` refuses it
+(`attrs_not_collected`); `stale` judges its modification times alone and
+says so in a warning. The owners and modes are kept where the file gives
+them (ncdu's `-e`), and `export --format qdirstat`, which needs them,
+refuses an import without them. A link count the file does not give is
+NULL, a modification time it does not give is 0 and `times_absent` says
+so, and a `.gpscan`'s one size stands for both, as `size_measure` says (a
+`.gpscan` measured by tally, a count of files, is refused).
 
 Beside the keys the `options` row lists, a scan's options hold
 `exclude_dialect`, `glob`, where an exclude pattern ending in `/` may lie
@@ -500,8 +513,10 @@ duscope opens every index file the same way, trusted or not ([SECURITY.md](../SE
   ceiling and the heap limit alone hold a crafted one. A refusal at open, and
   one where the budget was cut, say what the file claims and what it holds.
 - **The shape.** Each table of this document that a file has must have the
-  columns listed for it, of the type and nullability listed, none with a
-  default and none generated, and the primary key the writer declares
+  columns listed for it, of the type and nullability listed (a column
+  listed as nullable may be declared `NOT NULL`, as the 3.0 files written
+  before `dirs.ctime`, `files.ctime` and `files.nlink` took NULL declare
+  them), none with a default and none generated, and the primary key the writer declares
   (`schema.sql`): `id` is the `INTEGER PRIMARY KEY`, the rowid, of `dirs`,
   `files` and `shared_members`. A column a file adds must be plain and
   nullable: without a default, not generated, in no key. duscope takes each
@@ -617,6 +632,19 @@ verb and no `scan --reuse`, and whose incremental rescan reads the tree whole.
 A scan saved by a build of `main` before it, whose options name a file,
 answers no list verb and no `scan --reuse`, and its incremental rescan reads
 the tree whole, once.
+
+An import holds only what its file held ([`scan_meta` keys](#scan_meta-keys)).
+`dirs.ctime`, `files.ctime` and `files.nlink` take NULL: an import stores
+no change time, where 2.x stored its modification time as one, and no link
+count its file does not give, where 2.x stored 2 for ncdu 1's `hlnkc`. Two
+`scan_meta` keys are new: `times_absent`, 1 for an import whose file left
+out a modification time, which every age question then refuses, and
+`size_measure`, the one size a `.gpscan` held, which it is now saved in
+(2.x saved a logical one as allocated bytes). An import keeps the owners
+and modes its file gives (ncdu's `-e`), its `attrs` still `basic`. A 3.0
+file saved by a build of `main` before them declares the three columns
+`NOT NULL` and lacks the two keys: it opens, as a scan whose source left
+nothing out and held both sizes.
 
 ### 2.2
 

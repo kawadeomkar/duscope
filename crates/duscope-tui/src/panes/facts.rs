@@ -250,7 +250,9 @@ impl Facts {
             if !index.entered(at) {
                 facts.not_entered = Some(not_entered(index, at, &node));
             }
-        } else if node.nlink > 1 {
+        } else if node.links().is_none_or(|n| n > 1) {
+            // A file of more than one link, or of a count the scan did not
+            // record (an import's hard link).
             facts.first_link = index
                 .first_link(at)
                 .filter(|&first| first != at)
@@ -341,13 +343,14 @@ fn item_rows(canvas: &Canvas<'_>, ctx: &Context<'_>, facts: &Facts, id: u32) -> 
     } else {
         let nlink = e
             .and_then(|e| e.nlink)
-            .unwrap_or(u64::from(node.nlink))
-            .max(1);
+            .or_else(|| node.links().map(u64::from));
+        // None where the scan recorded no count (an import's hard link).
+        let count = nlink.map_or_else(|| "count not recorded".to_owned(), thousands);
         match (&facts.first_link, nlink) {
-            (_, 1) => text("1".to_owned()),
-            (Some(first), n) => text(format!("{} · first {first}", thousands(n))),
-            (None, n) if facts.saved => text(format!("{} · this is the first", thousands(n))),
-            (None, n) => text(thousands(n)),
+            (_, Some(1)) => text("1".to_owned()),
+            (Some(first), _) => text(format!("{count} · first {first}")),
+            (None, _) if facts.saved => text(format!("{count} · this is the first")),
+            (None, _) => text(count),
         }
     };
     rows.push(Row::Fact("links", links));

@@ -5,7 +5,9 @@
 //! - **Sizes** are each entry's own (`asize` apparent, `dsize` on disk), a
 //!   directory's too, as ncdu writes them; ncdu adds them up on import.
 //! - **A hard-linked file** carries `ino`, `hlnkc` and `nlink`, and its full
-//!   sizes at every link: ncdu counts each inode once. A file with links
+//!   sizes at every link: ncdu counts each inode once; `nlink` is left out
+//!   where the scan recorded none (an import of a file that gave none, as
+//!   ncdu 1's does). A file with links
 //!   the scan did not group (on an overlay volume, whose inode numbers do
 //!   not identify a file) has none of the three, so ncdu counts each link,
 //!   as duscope does.
@@ -18,8 +20,10 @@
 //!   too), `kernfs`, or `frmlink` for the volume a macOS scan reaches
 //!   through its firmlinks; one it could not read has `read_error`.
 //! - **`dev`** is on the root and on each directory whose device differs
-//!   from its parent's; `mtime` (whole seconds) on every entry, and `uid`,
-//!   `gid` and `mode` where the scan collected them.
+//!   from its parent's; `mtime` (whole seconds) on every entry but in the
+//!   export of an import whose file held no times
+//!   ([`Index::times_absent`]), and `uid`, `gid` and `mode` where the scan
+//!   collected them.
 
 use std::fmt::Write as _;
 use std::io::Write;
@@ -55,6 +59,7 @@ pub fn write(
         "[1,2,{{\"progname\":\"duscope\",\"progver\":\"{}\",\"timestamp\":{}}},",
         opts.progver, opts.timestamp
     )?;
+    let times = !index.times_absent();
     // The open directories: their last id and device.
     let mut open: Vec<(u32, u64)> = Vec::new();
     let mut first = true;
@@ -68,7 +73,7 @@ pub fn write(
         }
         first = false;
         let parent_dev = open.last().map(|&(_, dev)| dev);
-        let info = info(row, parent_dev);
+        let info = info(row, parent_dev, times);
         match row.dir {
             // An excluded directory has nothing under it in the index;
             // one that had would still open its array.
@@ -88,8 +93,9 @@ pub fn write(
     Ok(())
 }
 
-/// A row's info object; `parent_dev` is the open directory's device.
-fn info(row: &Row, parent_dev: Option<u64>) -> Vec<u8> {
+/// A row's info object; `parent_dev` is the open directory's device;
+/// `times` whether the scan holds modification times.
+fn info(row: &Row, parent_dev: Option<u64>, times: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(96);
     out.extend_from_slice(b"{\"name\":");
     string(&mut out, &row.name);
@@ -104,14 +110,13 @@ fn info(row: &Row, parent_dev: Option<u64>) -> Vec<u8> {
     {
         let _ = write!(fields, ",\"dev\":{}", dir.dev);
     }
-    if row.nlink > 1
+    if row.nlink.is_none_or(|n| n > 1)
         && let Some((_, ino)) = row.inode
     {
-        let _ = write!(
-            fields,
-            ",\"ino\":{ino},\"hlnkc\":true,\"nlink\":{}",
-            row.nlink
-        );
+        let _ = write!(fields, ",\"ino\":{ino},\"hlnkc\":true");
+        if let Some(nlink) = row.nlink {
+            let _ = write!(fields, ",\"nlink\":{nlink}");
+        }
     }
     if matches!(row.kind, RowKind::Symlink | RowKind::Other) {
         fields.push_str(",\"notreg\":true");
@@ -130,7 +135,7 @@ fn info(row: &Row, parent_dev: Option<u64>) -> Vec<u8> {
         );
     }
     let mtime = seconds(row.mtime_ns);
-    if mtime >= 0 {
+    if times && mtime >= 0 {
         let _ = write!(fields, ",\"mtime\":{mtime}");
     }
     out.extend_from_slice(fields.as_bytes());

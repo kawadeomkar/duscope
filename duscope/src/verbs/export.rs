@@ -19,7 +19,6 @@ use duscope_core::CoreError;
 use duscope_core::index::IndexVolume;
 use duscope_core::interchange::{flat, gpscan, ncdu, qdirstat};
 use duscope_core::query::TreeView;
-use duscope_walk::Attrs;
 
 use super::source::{self, core_failure};
 use super::{Exit, Failure};
@@ -77,8 +76,13 @@ pub fn run(
         )
         .hint("Rerun duscope export with the directory that holds it, or --format ndjson"));
     }
-    // Before any output, so an -o file is left as it was.
-    if format == FormatArg::Qdirstat && index.attrs() != Attrs::Full {
+    // Before any output, so an -o file is left as it was. An import holds
+    // the owners and modes its file gave (ncdu's -e), and no rerun adds
+    // them.
+    if format == FormatArg::Qdirstat && !index.holds_modes() {
+        if index.imported() {
+            return Err(no_owners(index));
+        }
         return Err(core_failure(CoreError::AttrsNotCollected(
             "export --format qdirstat",
         )));
@@ -130,6 +134,26 @@ pub fn run(
         ));
     }
     Ok(())
+}
+
+/// `export --format qdirstat`'s refusal of an import whose file gave no
+/// owners and modes: an export with `ncdu -e` gives them, which no rerun of
+/// the import adds.
+fn no_owners(index: &duscope_core::index::Index) -> Failure {
+    Failure::new(
+        Exit::Runtime,
+        "attrs_not_collected",
+        format!(
+            "export --format qdirstat needs each entry's owner and mode, and saved scan {} holds \
+             none: it is an import ({}) of a file that gave none",
+            index.meta().scan_id,
+            index.meta().source
+        ),
+    )
+    .hint(
+        "Export the tree again with ncdu -e -o FILE and import that file, or scan it with \
+         duscope scan --save --attrs full",
+    )
 }
 
 /// The open of the `-o` file, held until the export is written, or the

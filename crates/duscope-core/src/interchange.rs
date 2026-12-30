@@ -91,8 +91,9 @@ pub struct Row {
     pub uid: Option<u32>,
     /// Its group, where collected.
     pub gid: Option<u32>,
-    /// Its link count.
-    pub nlink: u64,
+    /// Its link count; `None` where the scan recorded none (an import
+    /// whose file lists a hard link without its count).
+    pub nlink: Option<u64>,
     /// A hard-linked file's device and inode.
     pub inode: Option<(u64, u64)>,
     /// Why the scan listed it without entering it, as ncdu names it:
@@ -362,7 +363,7 @@ impl Facts<'_> {
             mode: row.get(10)?,
             uid: row.get(11)?,
             gid: row.get(12)?,
-            nlink: 1,
+            nlink: Some(1),
             inode: None,
             excluded,
             dir: Some(DirFacts {
@@ -418,7 +419,7 @@ impl Facts<'_> {
             mode: row.get(8)?,
             uid: row.get(9)?,
             gid: row.get(10)?,
-            nlink: unsigned(row.get(11)?),
+            nlink: row.get::<_, Option<i64>>(11)?.map(unsigned),
             inode: self.inodes.get(&id).copied(),
             excluded: None,
             dir: None,

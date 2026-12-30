@@ -6,15 +6,16 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 use std::fs;
+use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{MetadataExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
 use duscope_testkit::{TestEnv, golden, normalize};
 use rusqlite::Connection;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn run(env: &TestEnv, args: &[&str]) -> Output {
     env.cmd().args(args).output().unwrap()
@@ -341,6 +342,9 @@ fn p2_cli_03_what_cannot_be_imported() {
 /// P5-SEC-16: `format`'s file (`ncdu`, `gdu` or `gpscan`) of the tree at
 /// `root`, with a file named `name` beside a directory and its file; a
 /// `.gpscan` names its root by the volume's path and the folder's name.
+/// Each entry has its modification time, as ncdu's `-e` and gdu write
+/// it, and a `.gpscan` its `modified`: `reads_back` asks `stale`, which
+/// refuses an import of a file without them.
 fn export_of(format: &str, root: &str, name: &str) -> Vec<u8> {
     if format == "gpscan" {
         let (volume, folder) = match root.rfind('/') {
@@ -352,7 +356,7 @@ fn export_of(format: &str, root: &str, name: &str) -> Vec<u8> {
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <GrandPerspectiveScanDump appVersion="3.8.1" formatVersion="7">
 <ScanInfo volumePath="{volume}" scanTime="2037-01-01T00:00:00Z" fileSizeMeasure="physical">
-<Folder name="{folder}"><File name="{name}" size="10"/><Folder name="sub"><File name="inner" size="7"/></Folder></Folder>
+<Folder name="{folder}" modified="2037-01-01T00:00:00Z"><File name="{name}" size="10" modified="2037-01-01T00:00:00Z"/><Folder name="sub" modified="2037-01-01T00:00:00Z"><File name="inner" size="7" modified="2037-01-01T00:00:00Z"/></Folder></Folder>
 </ScanInfo>
 </GrandPerspectiveScanDump>
 "#
@@ -361,9 +365,9 @@ fn export_of(format: &str, root: &str, name: &str) -> Vec<u8> {
     }
     format!(
         r#"[1,2,{{"progname":"{format}","progver":"2.4","timestamp":2114380800}},
-[{{"name":"{root}","asize":4096,"dsize":4096}},
-{{"name":"{name}","asize":10,"dsize":4096}},
-[{{"name":"sub","asize":4096,"dsize":4096}},{{"name":"inner","asize":7,"dsize":4096}}]]]"#
+[{{"name":"{root}","asize":4096,"dsize":4096,"mtime":2114380800}},
+{{"name":"{name}","asize":10,"dsize":4096,"mtime":2114380800}},
+[{{"name":"sub","asize":4096,"dsize":4096,"mtime":2114380800}},{{"name":"inner","asize":7,"dsize":4096,"mtime":2114380800}}]]]"#
     )
     .into_bytes()
 }
@@ -962,4 +966,430 @@ fn p5_sec_17_a_refusal_for_a_limit_hints_at_a_file_not_gzipped_for_the_person() 
         "Rerun duscope import with --format naming the tool that wrote the file"
     );
     assert_eq!(error["fixable_by"], "agent", "{error}");
+}
+
+/// ncdu 1.19's export of a tree as `ncdu -0 -o FILE` writes it, its
+/// default: no `mtime`, `uid`, `gid` or `mode`; its root renamed.
+const NCDU_DEFAULT: &str = r#"[1,2,{"progname":"ncdu","progver":"1.19","timestamp":2114380800},
+[{"name":"/srv/tree","asize":4096,"dsize":4096,"dev":2049},
+{"name":"today.bin","asize":3000000,"dsize":3002368},
+{"name":"one","asize":10,"dsize":4096,"ino":9,"hlnkc":true},
+{"name":"two","asize":10,"dsize":4096,"ino":9,"hlnkc":true},
+[{"name":"sub","asize":4096,"dsize":4096},
+{"name":"fresh.dat","asize":1000000,"dsize":1003520},
+{"name":"old-2019.iso","asize":1500000,"dsize":1503232}]]]
+"#;
+
+/// The same tree as `ncdu -0 -e -o FILE` writes it, a day before the
+/// tests' clock but `old-2019.iso`.
+const NCDU_EXTENDED: &str = r#"[1,2,{"progname":"ncdu","progver":"1.19","timestamp":2114380800},
+[{"name":"/srv/tree","asize":4096,"dsize":4096,"dev":2049,"uid":1000,"gid":1000,"mode":16893,"mtime":2114294400},
+{"name":"today.bin","asize":3000000,"dsize":3002368,"uid":1000,"gid":1000,"mode":33204,"mtime":2114294400},
+{"name":"one","asize":10,"dsize":4096,"ino":9,"hlnkc":true,"uid":0,"gid":0,"mode":33188,"mtime":2114294400},
+{"name":"two","asize":10,"dsize":4096,"ino":9,"hlnkc":true,"uid":0,"gid":0,"mode":33188,"mtime":2114294400},
+[{"name":"sub","asize":4096,"dsize":4096,"uid":1000,"gid":1000,"mode":16893,"mtime":2114294400},
+{"name":"fresh.dat","asize":1000000,"dsize":1003520,"uid":1000,"gid":1000,"mode":33204,"mtime":2114294400},
+{"name":"old-2019.iso","asize":1500000,"dsize":1503232,"uid":1000,"gid":1000,"mode":33204,"mtime":1551441600}]]]
+"#;
+
+/// A `.gpscan` of a tree whose elements lack `modified`.
+const GPSCAN_UNDATED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<GrandPerspectiveScanDump appVersion="3.8.1" formatVersion="7">
+<ScanInfo volumePath="/srv" scanTime="2037-01-01T00:00:00Z" fileSizeMeasure="physical">
+<Folder name="tree"><File name="a" size="10"/><Folder name="sub"><File name="inner" size="7"/></Folder></Folder>
+</ScanInfo>
+</GrandPerspectiveScanDump>
+"#;
+
+/// `text` imported from a file named `name`; the saved scan's id.
+fn imported(env: &TestEnv, name: &str, text: &str) -> String {
+    let file = env.tmp_dir().join(name);
+    fs::write(&file, text).unwrap();
+    let out = json(&run(env, &["import", file.to_str().unwrap(), "--json"]));
+    out["scan"]["id"].as_str().unwrap().to_owned()
+}
+
+/// `out` is the failure `attrs_not_collected`, exit 1, whose message
+/// starts with `message` and whose hint holds `hint`.
+fn not_collected(out: &Output, message: &str, hint: &str) {
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "attrs_not_collected", "{error}");
+    let text = error["error"]["message"].as_str().unwrap();
+    assert!(text.starts_with(message), "{text}");
+    let hinted = error["error"]["hint"].as_str().unwrap();
+    assert!(hinted.contains(hint), "{hinted}");
+}
+
+/// ncdu writes no modification time without `-e`, nor a `.gpscan`
+/// without `modified`: every age question on such an import refuses,
+/// naming what it asked and `ncdu -e`, where it answered on times of 1970.
+/// A question of no age answers.
+#[test]
+fn p5_core_32a_every_age_question_refuses_an_import_without_times() {
+    let env = TestEnv::new();
+    let ncdu = imported(&env, "default.json", NCDU_DEFAULT);
+    let gpscan = imported(&env, "undated.gpscan", GPSCAN_UNDATED);
+    for id in [&ncdu, &gpscan] {
+        for (asked, args) in [
+            ("stale", &["stale"][..]),
+            ("stale", &["stale", "--older-than", "1d", "--min-size", "0"]),
+            ("--older-than", &["top", "--files", "--older-than", "30d"]),
+            ("--newer-than", &["top", "--newer-than", "1d"]),
+            ("--since", &["tree", "--since", "2026-01-01"]),
+            ("--until", &["by-type", "--until", "2026-01-01"]),
+            ("--sort mtime", &["top", "--files", "--sort", "mtime"]),
+            ("--older-than", &["caches", "--older-than", "30d"]),
+        ] {
+            let mut args = args.to_vec();
+            args.extend(["--scan", id, "--json"]);
+            not_collected(
+                &run(&env, &args),
+                &format!("{asked} needs modification times, and saved scan {id} holds none"),
+                "ncdu -e -o FILE",
+            );
+        }
+        for args in [&["top", "--files"][..], &["tree"], &["summary"]] {
+            let mut args = args.to_vec();
+            args.extend(["--scan", id, "--json"]);
+            assert_eq!(json(&run(&env, &args))["ok"], true, "{args:?}");
+        }
+    }
+}
+
+/// An import with times judges them, and no change time, which no file
+/// it reads holds: `stale` lists by the modification time alone and
+/// warns that it did; `--time ctime` refuses. Its ncdu export writes the
+/// times and owners it holds, and a default import's writes neither, and
+/// `scans --check` reads it.
+#[test]
+fn p5_core_32a_an_import_answers_on_what_it_holds() {
+    let env = TestEnv::new();
+    let id = imported(&env, "extended.json", NCDU_EXTENDED);
+    let out = json(&run(
+        &env,
+        &["stale", "--scan", &id, "--min-size", "0", "--json"],
+    ));
+    let names: Vec<&str> = out["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["/srv/tree/sub/old-2019.iso"], "{out}");
+    let warnings = out["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w["code"] == "attrs_not_collected"
+            && w["message"]
+                .as_str()
+                .unwrap()
+                .ends_with("stale judged the modification times alone")),
+        "{out}"
+    );
+    not_collected(
+        &run(
+            &env,
+            &[
+                "top",
+                "--files",
+                "--time",
+                "ctime",
+                "--older-than",
+                "1d",
+                "--scan",
+                &id,
+                "--json",
+            ],
+        ),
+        &format!("--time ctime needs change times, and saved scan {id} holds none"),
+        "--time mtime",
+    );
+    let old = json(&run(
+        &env,
+        &[
+            "top",
+            "--files",
+            "--older-than",
+            "30d",
+            "--scan",
+            &id,
+            "--json",
+        ],
+    ));
+    assert_eq!(old["entries"].as_array().unwrap().len(), 1, "{old}");
+    let export = |id: &str| {
+        String::from_utf8(ok(&run(
+            &env,
+            &["export", "--scan", id, "--format", "ncdu"],
+        )))
+        .unwrap()
+    };
+    let extended = export(&id);
+    assert!(
+        extended.contains(r#""mode":33204,"mtime":1551441600"#),
+        "{extended}"
+    );
+    // ncdu 1 marks the two links without a count: none is written back.
+    assert_eq!(
+        extended.matches(r#""ino":9,"hlnkc":true,"uid""#).count(),
+        2,
+        "{extended}"
+    );
+    let default = export(&imported(&env, "default.json", NCDU_DEFAULT));
+    assert!(
+        !default.contains("mtime") && !default.contains("mode"),
+        "{default}"
+    );
+    // `scans --check` reads the import's directories, which hold no change
+    // time, and counts them as changed: nothing proves them unchanged.
+    let out = run(&env, &["scans", "--check", &id, "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let check: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(check["entries"][0]["quick_check"], "ok", "{check}");
+    assert_eq!(check["entries"][0]["structurally_stale"], true, "{check}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("is stale: its tree changed"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `export --format qdirstat` needs each entry's owner and mode, which an
+/// import of ncdu's `-e` holds: of one without them it refuses, naming
+/// `ncdu -e` first, where it named `--attrs full`, which no import takes.
+#[test]
+fn p5_core_32a_qdirstat_export_of_an_import_needs_its_owners() {
+    let env = TestEnv::new();
+    let default = imported(&env, "default.json", NCDU_DEFAULT);
+    // The failure goes to stderr: stdout is the format's.
+    let out = run(
+        &env,
+        &["export", "--scan", &default, "--format", "qdirstat"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "export --format qdirstat needs each entry's owner and mode, and saved scan \
+             {default} holds none"
+        )) && stderr.contains("hint: Export the tree again with ncdu -e -o FILE"),
+        "{stderr}"
+    );
+    let extended = imported(&env, "extended.json", NCDU_EXTENDED);
+    let cache = String::from_utf8(ok(&run(
+        &env,
+        &["export", "--scan", &extended, "--format", "qdirstat"],
+    )))
+    .unwrap();
+    assert!(cache.contains("\t1000\t1000\t0664\t"), "{cache}");
+}
+
+/// A `.gpscan` is saved in the measure it names, which `scan_meta`
+/// records; one measured by tally is refused and nothing is saved.
+#[test]
+fn p5_core_32a_a_gpscan_is_saved_in_the_measure_it_names() {
+    let env = TestEnv::new();
+    let gpscan = GPSCAN_UNDATED;
+    for (measure, kind) in [("logical", "apparent"), ("physical", "allocated")] {
+        let text = gpscan.replace(
+            r#"fileSizeMeasure="physical""#,
+            &format!(r#"fileSizeMeasure="{measure}""#),
+        );
+        let id = imported(&env, &format!("{measure}.gpscan"), &text);
+        let db = index(&env, &id);
+        assert_eq!(meta(&db, "size_measure"), kind, "{measure}");
+        assert_eq!(meta(&db, "size_kind"), kind, "{measure}");
+    }
+    let before = saved_files(&env);
+    let file = env.tmp_dir().join("tally.gpscan");
+    fs::write(
+        &file,
+        gpscan.replace(
+            r#"fileSizeMeasure="physical""#,
+            r#"fileSizeMeasure="tally""#,
+        ),
+    )
+    .unwrap();
+    refused(
+        &import_json(&env, &file),
+        &file,
+        "the .gpscan measures its files by tally",
+    );
+    assert_eq!(saved_files(&env), before);
+}
+
+/// What an import does not hold is null in the rows: `stale`'s and
+/// `explain`'s `ctime` for every entry, and `nlink` for a hard link ncdu 1
+/// lists without its count, where they gave the modification time and 2.
+#[test]
+fn p5_core_32a_stale_and_explain_give_null_where_an_import_holds_none() {
+    let env = TestEnv::new();
+    let id = imported(&env, "extended.json", NCDU_EXTENDED);
+    let stale = json(&run(
+        &env,
+        &["stale", "--scan", &id, "--min-size", "0", "--json"],
+    ));
+    let row = &stale["entries"][0];
+    assert_eq!(row["path"], "/srv/tree/sub/old-2019.iso", "{stale}");
+    assert_eq!(row["mtime"], "2019-03-01T12:00:00Z", "{stale}");
+    assert!(
+        row["ctime"].is_null() && row.get("ctime").is_some(),
+        "{stale}"
+    );
+    assert_eq!(row["nlink"], 1, "{stale}");
+    let explain = |path: &str| json(&run(&env, &["explain", path, "--scan", &id, "--json"]));
+    let one = explain("/srv/tree/one");
+    let result = &one["result"];
+    assert!(
+        result["ctime"].is_null() && result.get("ctime").is_some(),
+        "{one}"
+    );
+    assert!(
+        result["nlink"].is_null() && result.get("nlink").is_some(),
+        "{one}"
+    );
+    assert_eq!(explain("/srv/tree/today.bin")["result"]["nlink"], 1);
+}
+
+/// ncdu `-e`'s export of `root` and the file `name` in it, as they are now.
+fn exported_now(root: &Path, name: &str) -> String {
+    let entry = |path: &Path, name: &str| {
+        let stat = fs::symlink_metadata(path).unwrap();
+        json!({
+            "name": name, "asize": stat.len(), "dsize": stat.blocks() * 512,
+            "uid": stat.uid(), "gid": stat.gid(), "mode": stat.mode(), "mtime": stat.mtime(),
+        })
+    };
+    let mut top = entry(root, root.to_str().unwrap());
+    top["dev"] = fs::symlink_metadata(root).unwrap().dev().into();
+    json!([
+        1,
+        2,
+        {"progname": "ncdu", "progver": "1.19", "timestamp": 2_114_380_800},
+        [top, entry(&root.join(name), name)],
+    ])
+    .to_string()
+}
+
+/// No import holds a change time, so `clean` cannot tell a file is the one
+/// the import's file listed, and does not take it to be: one whose size,
+/// blocks and modification time all match is priced from disk with a
+/// warning in a dry run, and `duscope_delete` refuses it, by the handle
+/// `explain` gave, as changed. Nothing moves.
+#[test]
+fn p5_core_32a_clean_takes_no_imported_file_for_the_one_listed() {
+    let env = TestEnv::new();
+    let root = env.tmp_dir().join("live");
+    let file = root.join("old.iso");
+    fs::create_dir(&root).unwrap();
+    fs::write(&file, vec![7u8; 1500]).unwrap();
+    // A whole second, as ncdu writes it.
+    fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_551_441_600))
+        .unwrap();
+    let id = imported(&env, "live.json", &exported_now(&root, "old.iso"));
+    let path = file.to_str().unwrap();
+    let out = run(&env, &["clean", path, "--scan", &id, "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["error"]["code"], "confirmation_required", "{value}");
+    assert_eq!(
+        value["warnings"][0]["code"], "changed_since_scan",
+        "{value}"
+    );
+    let item = &value["result"]["plan"]["items"][0];
+    assert_eq!(item["frees_kind"], "upper_bound", "{value}");
+    let facts = json(&run(&env, &["explain", path, "--scan", &id, "--json"]));
+    let delete = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            },
+            "name": "duscope_delete",
+            "arguments": {
+                "dry_run": true,
+                "items": [{
+                    "path": path,
+                    "handle": facts["result"]["handle"],
+                    "expect_bytes": facts["result"]["freeable_now_bytes"],
+                }],
+            },
+        },
+    });
+    let mut server = env
+        .cmd()
+        .args(["mcp", "--roots", root.to_str().unwrap(), "--allow-delete"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(server.stdin.take().unwrap(), "{delete}").unwrap();
+    let out = server.wait_with_output().unwrap();
+    let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let result = &response["result"];
+    assert_eq!(result["isError"], true, "{response}");
+    let error = &result["structuredContent"]["error"];
+    assert_eq!(error["code"], "path_changed", "{response}");
+    assert!(file.exists());
+}
+
+/// The gpscan export of an import whose file held no times writes no date,
+/// as that file did, where it wrote 1970: an import of the export holds no
+/// times either, and refuses an age question. That of an import with times
+/// writes them.
+#[test]
+fn p5_core_32a_a_gpscan_export_dates_nothing_its_import_did_not_hold() {
+    let env = TestEnv::new();
+    for (name, text, dated) in [
+        ("default.json", NCDU_DEFAULT, false),
+        ("extended.json", NCDU_EXTENDED, true),
+    ] {
+        let id = imported(&env, name, text);
+        let file = env.tmp_dir().join(format!("{name}.gpscan"));
+        let to = file.to_str().unwrap();
+        ok(&run(
+            &env,
+            &["export", "--scan", &id, "--format", "gpscan", "-o", to],
+        ));
+        let mut xml = String::new();
+        flate2::read::GzDecoder::new(fs::File::open(&file).unwrap())
+            .read_to_string(&mut xml)
+            .unwrap();
+        for attribute in [" created=\"", " modified=\""] {
+            assert_eq!(xml.contains(attribute), dated, "{xml}");
+        }
+        let again = json(&run(&env, &["import", to, "--json"]));
+        let again = again["scan"]["id"].as_str().unwrap();
+        let stale = run(
+            &env,
+            &["stale", "--scan", again, "--min-size", "0", "--json"],
+        );
+        if dated {
+            assert!(
+                xml.contains(r#"<File name="old-2019.iso" size="1503232" created="2019-03-01T12:00:00Z" modified="2019-03-01T12:00:00Z"/>"#),
+                "{xml}"
+            );
+            assert_eq!(json(&stale)["entries"][0]["mtime"], "2019-03-01T12:00:00Z");
+        } else {
+            not_collected(
+                &stale,
+                &format!("stale needs modification times, and saved scan {again} holds none"),
+                "ncdu -e -o FILE",
+            );
+        }
+    }
 }

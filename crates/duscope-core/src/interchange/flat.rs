@@ -4,9 +4,11 @@
 //! The fields, in order: `path` (absolute), `kind`, `depth` (below the
 //! exported entry), `allocated_bytes` and `apparent_bytes` (the entry's
 //! own), `charged` (whether its bytes are in the totals: false for a later
-//! hard link or a clone member charged elsewhere), `nlink`, `mtime` (RFC
-//! 3339), and for a directory `subtree_allocated_bytes` and
-//! `subtree_apparent_bytes` (null, or empty in CSV, for anything else).
+//! hard link or a clone member charged elsewhere), `nlink` (null, or empty
+//! in CSV, where the scan recorded none: an import whose file lists a hard
+//! link without its count), `mtime` (RFC 3339), and for a directory
+//! `subtree_allocated_bytes` and `subtree_apparent_bytes` (null, or empty
+//! in CSV, for anything else).
 //! NDJSON starts each row with `"type": "entry"`, as every line of
 //! `--format ndjson` names its kind (a failure that ends the rows is a line
 //! of `type` `error`), adds `path_raw` (base64) for a path that is not
@@ -62,7 +64,7 @@ struct FlatRow<'a> {
     allocated_bytes: u64,
     apparent_bytes: u64,
     charged: bool,
-    nlink: u64,
+    nlink: Option<u64>,
     mtime: String,
     subtree_allocated_bytes: Option<u64>,
     subtree_apparent_bytes: Option<u64>,
@@ -137,7 +139,7 @@ pub(crate) fn write_with(
                     row.allocated_bytes,
                     row.apparent_bytes,
                     row.charged,
-                    row.nlink,
+                    optional(row.nlink),
                     row.mtime,
                     optional(row.subtree_allocated_bytes),
                     optional(row.subtree_apparent_bytes),

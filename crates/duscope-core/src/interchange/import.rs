@@ -28,11 +28,18 @@
 //!   everything under it, so a gdu directory's own sizes are taken as 0 and
 //!   the roll-up adds the totals up from the entries; a `.gpscan` gives no
 //!   folder sizes.
-//! - **What the formats do not hold** takes a value of its own: an import
-//!   is a basic scan (no access or creation times); the change time is the
-//!   modification time; a `.gpscan`'s one size measure stands for both;
-//!   an unreadable directory's error is `EACCES`, as the formats do not say
-//!   which; a hard link without an inode number is a file of one link.
+//! - **What the formats do not hold** is not made up: an import is a basic
+//!   scan (no access or creation times), and holds the owners and modes
+//!   only where the file gives them (ncdu's `-e`); no format holds a change
+//!   time, so an import has none ([`CTIME_UNKNOWN`]); a hard link whose
+//!   file gives no link count has none ([`NLINK_UNKNOWN`]); a file that
+//!   leaves out an entry's modification time (ncdu's export without `-e`,
+//!   a `.gpscan` element without `modified`) makes the arena say so
+//!   ([`Arena::times_absent`]), the time reading 0; a `.gpscan`'s one size,
+//!   in the measure it names, stands for both ([`Imported::size_measure`]),
+//!   and a count of files (its tally) is refused. An unreadable
+//!   directory's error is `EACCES`, as the formats do not say which; a
+//!   hard link without an inode number is a file of one link.
 //! - **Names** must be names: not empty, not `.` or `..`, without `/` or a
 //!   NUL byte, at most 1 KiB, and unique in their directory. The root is
 //!   the path the file gives the tree, at most 4 KiB as the file gives it
@@ -54,12 +61,13 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::mem::size_of;
 
 use duscope_walk::{
-    Attrs, Boundary, DirId, Entry, Flags, Kind, NameRef, ScanError, ScanEvent, Share, Skip,
+    Attrs, Boundary, DirId, Entry, Flags, FullAttrs, Kind, NameRef, ScanError, ScanEvent, Share,
+    Skip,
 };
 use flate2::read::MultiGzDecoder;
 
 use crate::CoreError;
-use crate::arena::{Arena, EntryIdx};
+use crate::arena::{Arena, CTIME_UNKNOWN, EntryIdx, NLINK_UNKNOWN};
 use crate::index::reader::{NAME_BYTES, NAME_LENGTH};
 
 /// The most decompressed data a gzipped file may hold: 1 GiB.
@@ -70,7 +78,8 @@ pub const DECOMPRESSED_CAP: u64 = 1 << 30;
 /// the import holds 40 to 300 bytes for each until the scan is saved, by
 /// its shape, with glibc's allocator (up to about 420 with mimalloc, as the
 /// Linux archives allocate, where the index's sort runs in memory), and its
-/// name besides; so the cap alone let a file hold 80 million entries, which
+/// name besides, and 28 more where the file gives owners and modes (ncdu's
+/// `-e`, kept as a scan with `--attrs full` keeps them); so the cap alone let a file hold 80 million entries, which
 /// could cost 20 GiB. One for each 128 bytes holds
 /// it to 8,388,608, eight times the largest bench tree (a million
 /// entries). ncdu's exports take 53 to 60 bytes an entry, so a real one
@@ -248,6 +257,30 @@ pub struct Imported {
     pub excluded: u64,
     /// Directories the tool did not enter because they are other volumes.
     pub mounts_excluded: u64,
+    /// The one size the file held, which both of an entry's sizes hold: a
+    /// `.gpscan`'s, in the measure its `fileSizeMeasure` names; `None` where
+    /// the file holds both (ncdu's, gdu's).
+    pub size_measure: Option<SizeMeasure>,
+}
+
+/// The one size a `.gpscan` holds for each file, as its `fileSizeMeasure`
+/// names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizeMeasure {
+    /// `logical`: the file's length, its apparent size.
+    Apparent,
+    /// `physical`: the bytes it takes on disk, its allocated size.
+    Allocated,
+}
+
+impl SizeMeasure {
+    /// Its name in `scan_meta.size_measure` and `size_kind`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SizeMeasure::Apparent => "apparent",
+            SizeMeasure::Allocated => "allocated",
+        }
+    }
 }
 
 /// Reads the tree in `input`, the bytes of a regular file, as `format` or
@@ -444,12 +477,17 @@ pub(crate) struct Item {
     pub kind: Kind,
     pub apparent: u64,
     pub allocated: u64,
-    pub mtime_ns: i64,
+    /// Its modification time, where the file gives one.
+    pub mtime_ns: Option<i64>,
     /// Its device, where the file gives one; else its directory's.
     pub dev: Option<u64>,
     /// A hard-linked file's inode number.
     pub ino: Option<u64>,
+    /// Its link count: [`NLINK_UNKNOWN`] for a hard link whose file gives
+    /// none.
     pub nlink: u32,
+    /// Its owner, group and `st_mode`, where the file gives all three.
+    pub owner: Option<(u32, u32, u32)>,
     /// A directory the tool could not read, or a file it could not stat.
     pub unreadable: bool,
     /// A directory the tool listed but did not enter.
@@ -467,10 +505,11 @@ impl Item {
             kind,
             apparent: 0,
             allocated: 0,
-            mtime_ns: 0,
+            mtime_ns: None,
             dev: None,
             ino: None,
             nlink: 1,
+            owner: None,
             unreadable: false,
             skipped: None,
             left_out: false,
@@ -564,6 +603,11 @@ impl Builder {
     /// Opens a directory, the root first (named by its path): its entries
     /// follow, until [`Builder::close`].
     pub fn open(&mut self, item: &Item) -> Result<(), CoreError> {
+        // A root that comes with its owner and mode (ncdu's `-e`): the tree
+        // keeps every entry's, as a scan with `--attrs full` keeps them.
+        if self.arena.is_empty() && item.owner.is_some() {
+            self.arena = Arena::new(Attrs::Full);
+        }
         let dir = self.dir_entry(item)?;
         let dev = self.dev(item);
         self.open.push(Open {
@@ -642,6 +686,7 @@ impl Builder {
         } else {
             1
         };
+        let mtime_ns = self.mtime(item);
         self.push(ScanEvent::Entry(Entry {
             name: NameRef::new(&item.name),
             parent,
@@ -649,8 +694,8 @@ impl Builder {
             kind: item.kind,
             apparent: item.apparent,
             allocated: item.allocated,
-            mtime_ns: item.mtime_ns,
-            ctime_ns: item.mtime_ns,
+            mtime_ns,
+            ctime_ns: CTIME_UNKNOWN,
             nlink,
             dev,
             ino: item.ino.unwrap_or(0),
@@ -662,7 +707,7 @@ impl Builder {
             },
             boundary: Boundary::None,
             flags: Flags::empty(),
-            full: None,
+            full: full(item),
         }))
     }
 
@@ -671,6 +716,7 @@ impl Builder {
         self,
         format: ImportFormat,
         scanned_at: Option<i64>,
+        size_measure: Option<SizeMeasure>,
     ) -> Result<Imported, CoreError> {
         if !self.open.is_empty() {
             return Err(invalid("the file ends inside a directory"));
@@ -686,6 +732,19 @@ impl Builder {
             skipped_dirs: self.skipped_dirs,
             excluded: self.excluded,
             mounts_excluded: self.mounts_excluded,
+            size_measure,
+        })
+    }
+
+    /// `item`'s modification time, 0 where the file gives none, which the
+    /// arena then records ([`Arena::times_absent`]). An entry an exclude
+    /// pattern kept the tool from examining has none in any file.
+    fn mtime(&mut self, item: &Item) -> i64 {
+        item.mtime_ns.unwrap_or_else(|| {
+            if item.skipped != Some(Skip::Excluded) {
+                self.arena.set_times_absent();
+            }
+            0
         })
     }
 
@@ -717,6 +776,7 @@ impl Builder {
             (item.name.clone(), parent)
         };
         let dev = self.dev(item);
+        let mtime_ns = self.mtime(item);
         self.push(ScanEvent::Entry(Entry {
             name: NameRef::new(&name),
             parent,
@@ -724,8 +784,8 @@ impl Builder {
             kind: Kind::Dir,
             apparent: item.apparent,
             allocated: item.allocated,
-            mtime_ns: item.mtime_ns,
-            ctime_ns: item.mtime_ns,
+            mtime_ns,
+            ctime_ns: CTIME_UNKNOWN,
             nlink: 1,
             dev,
             ino: 0,
@@ -733,7 +793,7 @@ impl Builder {
             share: Share::None,
             boundary: Boundary::None,
             flags: Flags::empty(),
-            full: None,
+            full: full(item),
         }))?;
         Ok(dir)
     }
@@ -835,6 +895,19 @@ impl Builder {
         }
         self.arena.push(event)
     }
+}
+
+/// The owner and mode `item` comes with, as a scan's full attributes: no
+/// access or creation time, which no format an import reads holds (the
+/// index stores neither for an import).
+fn full(item: &Item) -> Option<FullAttrs> {
+    item.owner.map(|(uid, gid, mode)| FullAttrs {
+        atime_ns: 0,
+        btime_ns: None,
+        mode,
+        uid,
+        gid,
+    })
 }
 
 /// The root entry's name: the path's last component, or the path itself

@@ -415,6 +415,17 @@ pub struct Crossing {
     pub mnt_id: u64,
 }
 
+/// The change time an entry is pushed with when its source records none,
+/// as no format an import reads does: no file was changed 292 years before
+/// 1970. The index stores none (NULL) for it.
+pub const CTIME_UNKNOWN: i64 = i64::MIN;
+
+/// The link count a file is pushed with when its source says it is a hard
+/// link but not how many links it has (ncdu's `hlnkc` alone): above 1, so
+/// that its links count once, and never a real count, which an import
+/// holds below it. The index stores none (NULL) for it.
+pub const NLINK_UNKNOWN: u32 = u32::MAX;
+
 /// The scan in memory.
 #[derive(Debug, Clone)]
 pub struct Arena {
@@ -438,6 +449,9 @@ pub struct Arena {
     vanished: u64,
     root_dev: u64,
     root_mnt_id: u64,
+    /// The tree's source left out an entry's modification time: an import
+    /// of ncdu's export made without `-e` ([`Arena::times_absent`]).
+    times_absent: bool,
 }
 
 impl Arena {
@@ -462,6 +476,7 @@ impl Arena {
             vanished: 0,
             root_dev: 0,
             root_mnt_id: 0,
+            times_absent: false,
         }
     }
 
@@ -846,6 +861,21 @@ impl Arena {
     /// Entries that vanished between listing and reading.
     pub fn vanished(&self) -> u64 {
         self.vanished
+    }
+
+    /// Whether the tree's source left out the modification time of an
+    /// entry, which then reads as 0: an import of ncdu's export made
+    /// without `-e`, or of a `.gpscan` whose elements lack `modified`. A
+    /// walk always reads it. The index records it as
+    /// `scan_meta.times_absent`, and every age question refuses the scan.
+    pub fn times_absent(&self) -> bool {
+        self.times_absent
+    }
+
+    /// Records that the tree's source left out an entry's modification
+    /// time ([`Arena::times_absent`]).
+    pub fn set_times_absent(&mut self) {
+        self.times_absent = true;
     }
 
     /// The root's device and mount id.

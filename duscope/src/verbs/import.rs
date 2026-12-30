@@ -27,7 +27,7 @@ use std::time::Instant;
 use duscope_core::CoreError;
 use duscope_core::envelope::TopEntry;
 use duscope_core::index::index_path;
-use duscope_core::interchange::import::{self, ImportFormat, Origin};
+use duscope_core::interchange::import::{self, ImportFormat, Origin, SizeMeasure};
 use duscope_core::query::clock;
 use duscope_core::rescan::Baseline;
 use duscope_core::rollup::roll_up;
@@ -100,7 +100,7 @@ pub fn run(args: &ImportArgs, index_dir: Option<&Path>, output: &Output) -> Resu
         mounts_excluded: imported.mounts_excluded,
         ..WalkSummary::default()
     };
-    let walk = walk(&root);
+    let walk = walk(&root, imported.size_measure);
     let scanned = Scanned {
         arena,
         rollup,
@@ -249,14 +249,16 @@ fn origin(input: &impl AsFd) -> Origin {
 
 /// The options an import is saved with: a plain scan's of `root`, which
 /// no tool here ran.
-fn walk(root: &Path) -> WalkArgs {
+fn walk(root: &Path, measure: Option<SizeMeasure>) -> WalkArgs {
     WalkArgs {
         path: Some(root.to_owned()),
         threads: None,
         one_file_system: false,
         include_network: false,
         follow_symlinks: false,
-        size: None,
+        // A `.gpscan` of the logical measure holds apparent sizes: the
+        // scan is saved, and its output given, in them (`size_kind`).
+        size: (measure == Some(SizeMeasure::Apparent)).then_some(crate::cli::SizeKind::Apparent),
         apparent_size: false,
         attrs: AttrsArg::Basic,
         clones: false,

@@ -39,7 +39,7 @@ use duscope_walk::{Flags, Kind};
 use globset::{Glob, GlobBuilder};
 
 use crate::CoreError;
-use crate::arena::{Arena, DirRec, EntryIdx};
+use crate::arena::{Arena, CTIME_UNKNOWN, DirRec, EntryIdx, NLINK_UNKNOWN};
 use crate::index::Index;
 use crate::rollup::RollUp;
 
@@ -92,7 +92,8 @@ pub struct Node {
     pub mtime_ns: i64,
     /// The newest modification time in its subtree; its own for a file.
     pub max_mtime_ns: i64,
-    /// Its inode change time.
+    /// Its inode change time; [`CTIME_UNKNOWN`] where the scan recorded none
+    /// (an import), which [`Node::ctime`] reads as `None`.
     pub ctime_ns: i64,
     /// Its access time, when `--attrs full` collected it.
     pub atime_ns: Option<i64>,
@@ -100,7 +101,9 @@ pub struct Node {
     pub btime_ns: Option<i64>,
     /// Its mode bits, when collected.
     pub mode: Option<u32>,
-    /// A non-directory's link count.
+    /// A non-directory's link count; 0 for a directory, and where the scan
+    /// recorded none (an import whose file lists a hard link without its
+    /// count), which [`Node::links`] reads as `None`.
     pub nlink: u32,
     /// Whether its bytes count in its ancestors' totals (a later hard link
     /// or clone does not).
@@ -147,6 +150,18 @@ impl Node {
     /// Whether it is a directory.
     pub fn is_dir(&self) -> bool {
         self.kind == Kind::Dir
+    }
+
+    /// Its inode change time; `None` where the scan recorded none (an
+    /// import).
+    pub fn ctime(&self) -> Option<i64> {
+        (self.ctime_ns != CTIME_UNKNOWN).then_some(self.ctime_ns)
+    }
+
+    /// A non-directory's link count; `None` for a directory, and where the
+    /// scan recorded none.
+    pub fn links(&self) -> Option<u32> {
+        (!self.is_dir() && self.nlink != 0).then_some(self.nlink)
     }
 }
 
@@ -386,7 +401,12 @@ impl TreeView for ArenaView<'_> {
             atime_ns: full.map(|f| f.atime_ns),
             btime_ns: full.and_then(|f| f.btime_ns),
             mode: full.map(|f| f.mode),
-            nlink: view.nlink,
+            // A count the tree's source did not give reads as none.
+            nlink: if view.nlink == NLINK_UNKNOWN {
+                0
+            } else {
+                view.nlink
+            },
             charged: charges.charged(idx),
             linked_away: charges.linked_away(idx),
             flags: view.flags,
@@ -1023,7 +1043,7 @@ impl TimeField {
         match self {
             TimeField::Mtime => Some(node.max_mtime_ns),
             TimeField::Atime => node.atime_ns,
-            TimeField::Ctime => Some(node.ctime_ns),
+            TimeField::Ctime => node.ctime(),
             TimeField::Btime => node.btime_ns,
         }
     }

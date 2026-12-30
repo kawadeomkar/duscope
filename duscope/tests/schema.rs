@@ -82,7 +82,7 @@ fn p2_qry_08_golden_of_the_layout_with_a_saved_scans_rows() {
     // The root, sub/ and four files.
     assert_eq!(rows(&answer, "dirs"), 2);
     assert_eq!(rows(&answer, "files"), 4);
-    assert_eq!(rows(&answer, "scan_meta"), 25);
+    assert_eq!(rows(&answer, "scan_meta"), 27);
     let tables: Vec<&str> = answer["result"]["tables"]
         .as_array()
         .unwrap()

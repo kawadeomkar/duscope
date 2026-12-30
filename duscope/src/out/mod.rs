@@ -410,7 +410,7 @@ impl Row for StaleEntry {
             number(self.allocated_bytes),
             number(self.apparent_bytes),
             Cow::Borrowed(self.mtime.as_bytes()),
-            Cow::Borrowed(self.ctime.as_bytes()),
+            Cow::Borrowed(self.ctime.as_deref().unwrap_or("").as_bytes()),
             Cow::Borrowed(self.atime.as_deref().unwrap_or("").as_bytes()),
             Cow::Borrowed(self.kind.as_bytes()),
             Cow::Borrowed(&self.path_bytes),

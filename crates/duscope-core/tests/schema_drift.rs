@@ -178,6 +178,49 @@ fn not_subset(at: &str, old: &serde_json::Value, new: &serde_json::Value, out: &
     }
 }
 
+/// The fields a published minor gave as never null that the envelope
+/// widened to nullable before 1.0, each named by its schema file and JSON
+/// path, and each only from a type `T` to `[T, "null"]`: the rows of an
+/// import give null where its file held nothing, `stale`'s `ctime` and
+/// `nlink` and `explain`'s `ctime`, where 0.2 gave the modification time
+/// and a link count of 2 it made up. The one exception to the envelope
+/// changing additively only, approved on 2026-12-28, before the 1.0
+/// freeze; any other change still fails.
+const WIDENED_TO_NULLABLE: [(&str, &str); 3] = [
+    (
+        "stale.schema.json",
+        "/$defs/StaleEntry/properties/ctime/type",
+    ),
+    (
+        "stale.schema.json",
+        "/$defs/StaleEntry/properties/nlink/type",
+    ),
+    (
+        "explain.schema.json",
+        "/$defs/Explain/properties/ctime/type",
+    ),
+];
+
+/// The line [`not_subset`] writes for a widening [`WIDENED_TO_NULLABLE`]
+/// names in `file`, where `old` and `new` hold it as named: `T` became
+/// `[T, "null"]`.
+fn widened_to_nullable(
+    file: &str,
+    old: &serde_json::Value,
+    new: &serde_json::Value,
+) -> Vec<String> {
+    WIDENED_TO_NULLABLE
+        .iter()
+        .filter(|(name, _)| *name == file)
+        .filter_map(|(_, path)| {
+            let was = old.pointer(path)?;
+            let is = new.pointer(path)?;
+            (was.is_string() && *is == serde_json::json!([was, "null"]))
+                .then(|| format!("{path}: {was} became {is}"))
+        })
+        .collect()
+}
+
 #[test]
 fn p2_cli_01_every_published_minor_is_a_subset_of_the_current_schema() {
     let history = envelope_dir().join("history");
@@ -206,6 +249,8 @@ fn p2_cli_01_every_published_minor_is_a_subset_of_the_current_schema() {
             let new: serde_json::Value = serde_json::from_str(&text).unwrap();
             let mut lines = Vec::new();
             not_subset("", &old, &new, &mut lines);
+            let widened = widened_to_nullable(&name, &old, &new);
+            lines.retain(|line| !widened.contains(line));
             problems.extend(
                 lines
                     .into_iter()

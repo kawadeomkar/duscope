@@ -10,7 +10,8 @@
 //!   fewer bytes on disk than its length, as the format allows: a file with
 //!   more bytes on disk than its length is not representable.
 //! - **uid, gid and permissions** are mandatory in 2.0, so the export needs
-//!   a scan taken with `--attrs full` (`attrs_not_collected` otherwise);
+//!   a scan taken with `--attrs full`, or an import whose file gave them
+//!   (ncdu's `-e`), and refuses others (`attrs_not_collected`);
 //!   the mode also gives a special file's type (`BlockDev`, `CharDev`,
 //!   `FIFO`, `Socket`).
 //! - **Paths and names** are URL-encoded: every byte outside printable
@@ -23,8 +24,6 @@
 use std::fmt::Write as _;
 use std::io::Write;
 
-use duscope_walk::Attrs;
-
 use super::{Paths, Row, RowKind, seconds, walk};
 use crate::CoreError;
 use crate::index::Index;
@@ -33,8 +32,9 @@ use crate::index::Index;
 ///
 /// # Errors
 ///
-/// [`CoreError::AttrsNotCollected`] for a scan without `--attrs full`, and
-/// when the index cannot be read or `out` written.
+/// [`CoreError::AttrsNotCollected`] for a scan without the owners and
+/// modes ([`Index::holds_modes`]), and when the index cannot be read or
+/// `out` written.
 pub fn write(
     index: &Index,
     base: u32,
@@ -55,7 +55,7 @@ pub(crate) fn write_with(
     out: &mut dyn Write,
     paths: &mut Paths,
 ) -> Result<(), CoreError> {
-    if index.attrs() != Attrs::Full {
+    if !index.holds_modes() {
         return Err(CoreError::AttrsNotCollected("export --format qdirstat"));
     }
     write!(
@@ -96,8 +96,9 @@ pub(crate) fn write_with(
             if row.kind == RowKind::File && row.allocated < row.apparent {
                 let _ = write!(line, "\tblocks: {}", row.allocated / 512);
             }
-            if row.nlink > 1 {
-                let _ = write!(line, "\tlinks: {}", row.nlink);
+            // Optional: none where the scan recorded no count.
+            if let Some(nlink) = row.nlink.filter(|&n| n > 1) {
+                let _ = write!(line, "\tlinks: {nlink}");
             }
         }
         line.push('\n');

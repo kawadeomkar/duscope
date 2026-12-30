@@ -1086,7 +1086,10 @@ fn p5_sec_17_an_open_directory_keeps_8_bytes_for_each_entry_until_it_closes() {
     }
     assert!(tree.siblings.is_empty());
     assert_eq!(
-        tree.finish(ImportFormat::Ncdu, None).unwrap().arena.len(),
+        tree.finish(ImportFormat::Ncdu, None, None)
+            .unwrap()
+            .arena
+            .len(),
         5001
     );
 }
@@ -1422,4 +1425,344 @@ fn p5_sec_17_a_gpscan_element_name_with_a_prefix_takes_at_most_256_bytes() {
     let file = within(format!("<a><{n}></{n}></a>"));
     assert_eq!(refused(&file, None), why(2_000_002));
     assert_eq!(refused(&gzip(&file), None), why(2_000_002));
+}
+
+/// ncdu 1.19's export of a tree as `ncdu -0 -o FILE` writes it, its
+/// default, which holds no `uid`, `gid`, `mode` or `mtime`; its root
+/// renamed.
+const NCDU_DEFAULT: &[u8] = br#"[1,2,{"progname":"ncdu","progver":"1.19","timestamp":1798004502},
+[{"name":"/srv/tree","asize":4096,"dsize":4096,"dev":2049},
+{"name":"today.bin","asize":3000000,"dsize":3002368},
+{"name":"yesterday.log","asize":2000000,"dsize":2002944},
+[{"name":"sub","asize":4096,"dsize":4096},
+{"name":"fresh.dat","asize":1000000,"dsize":1003520},
+{"name":"old-2019.iso","asize":1500000,"dsize":1503232}]]]
+"#;
+
+/// The same tree as `ncdu -0 -e -o FILE` writes it.
+const NCDU_EXTENDED: &[u8] = br#"[1,2,{"progname":"ncdu","progver":"1.19","timestamp":1798004502},
+[{"name":"/srv/tree","asize":4096,"dsize":4096,"dev":2049,"uid":1000,"gid":1000,"mode":16893,"mtime":1798004502},
+{"name":"today.bin","asize":3000000,"dsize":3002368,"uid":1000,"gid":1000,"mode":33204,"mtime":1798004502},
+{"name":"yesterday.log","asize":2000000,"dsize":2002944,"uid":1000,"gid":1000,"mode":33204,"mtime":1797918102},
+[{"name":"sub","asize":4096,"dsize":4096,"uid":1000,"gid":1000,"mode":16893,"mtime":1798004502},
+{"name":"fresh.dat","asize":1000000,"dsize":1003520,"uid":1000,"gid":1000,"mode":33204,"mtime":1798004502},
+{"name":"old-2019.iso","asize":1500000,"dsize":1503232,"uid":1000,"gid":1000,"mode":33204,"mtime":1551441600}]]]
+"#;
+
+/// [`NCDU_EXTENDED`] with entries an exclude pattern kept ncdu from
+/// examining, which it writes without times in any export, and two links
+/// of one inode as ncdu 1 marks them, `hlnkc` without a count.
+fn ncdu_extended_with_links() -> Vec<u8> {
+    let text = std::str::from_utf8(NCDU_EXTENDED).unwrap();
+    text.replacen(
+        r#"{"name":"today.bin""#,
+        r#"{"name":"skipped.iso","excluded":"pattern"},
+{"name":"cache","excluded":"pattern","mode":16877},
+{"name":"one","asize":10,"dsize":4096,"ino":9,"hlnkc":true,"uid":0,"gid":0,"mode":33188,"mtime":1700000000},
+{"name":"two","asize":10,"dsize":4096,"ino":9,"hlnkc":true,"uid":0,"gid":0,"mode":33188,"mtime":1700000000},
+{"name":"counted","asize":10,"dsize":4096,"ino":8,"nlink":3,"uid":0,"gid":0,"mode":33188,"mtime":1700000000},
+{"name":"today.bin""#,
+        1,
+    )
+    .into_bytes()
+}
+
+/// The entry of `imported` named `name`.
+fn entry_named(imported: &Imported, name: &[u8]) -> crate::arena::EntryIdx {
+    (0..imported.arena.len())
+        .map(|i| crate::arena::EntryIdx::from_raw(u32::try_from(i).unwrap()))
+        .find(|&idx| imported.arena.entry(idx).name == name)
+        .unwrap_or_else(|| panic!("no entry {}", String::from_utf8_lossy(name)))
+}
+
+/// ncdu's default export holds no times and no owners, and the import
+/// says so, where it read each time as 1970; its `-e` export holds both,
+/// and the import keeps them. No format holds a change time: every
+/// entry's is unknown. An entry a pattern kept ncdu from examining has no
+/// time in any export, and makes no tree one that holds none.
+#[test]
+fn p5_core_32a_ncdu_default_export_holds_no_times_and_says_so() {
+    use crate::arena::CTIME_UNKNOWN;
+
+    let default = import(NCDU_DEFAULT, None).unwrap();
+    assert!(default.arena.times_absent());
+    assert_eq!(default.arena.attrs(), duscope_walk::Attrs::Basic);
+    for entry in default.arena.entries() {
+        assert_eq!(entry.mtime_ns, 0, "{:?}", entry.name);
+        assert_eq!(entry.ctime_ns, CTIME_UNKNOWN, "{:?}", entry.name);
+    }
+    for file in [NCDU_EXTENDED.to_vec(), ncdu_extended_with_links()] {
+        let extended = import(&file[..], None).unwrap();
+        assert!(!extended.arena.times_absent());
+        assert_eq!(extended.arena.attrs(), duscope_walk::Attrs::Full);
+        let old = entry_named(&extended, b"old-2019.iso");
+        assert_eq!(
+            extended.arena.entry(old).mtime_ns,
+            1_551_441_600_000_000_000
+        );
+        assert_eq!(extended.arena.entry(old).ctime_ns, CTIME_UNKNOWN);
+        let full = extended.arena.full(old).unwrap();
+        assert_eq!((full.uid, full.gid, full.mode), (1000, 1000, 33204));
+        let sub = extended.arena.full(entry_named(&extended, b"sub")).unwrap();
+        assert_eq!(sub.mode, 16893);
+    }
+    // A .gpscan element without `modified` makes the tree one that holds
+    // no times, as GPSCAN's empty folder does; with every one given, the
+    // tree holds them.
+    assert!(import(GPSCAN, None).unwrap().arena.times_absent());
+    let dated = std::str::from_utf8(GPSCAN).unwrap().replace(
+        r#"<Folder name="empty"/>"#,
+        r#"<Folder name="empty" modified="2027-01-15T08:00:00Z"/>"#,
+    );
+    let dated = import(dated.as_bytes(), None).unwrap();
+    assert!(!dated.arena.times_absent());
+    assert_eq!(dated.arena.attrs(), duscope_walk::Attrs::Basic);
+}
+
+/// A link count the file does not give is not made up: two links ncdu 1
+/// marks `hlnkc` alone count once, as a hard link's do, with no count;
+/// one ncdu 2 gives (`nlink`) is kept.
+#[test]
+fn p5_core_32a_a_hard_link_without_its_count_has_none() {
+    use crate::arena::NLINK_UNKNOWN;
+
+    let mut imported = import(&ncdu_extended_with_links()[..], None).unwrap();
+    for name in [&b"one"[..], b"two"] {
+        let link = imported.arena.entry(entry_named(&imported, name));
+        assert_eq!(link.nlink, NLINK_UNKNOWN, "{name:?}");
+    }
+    let counted = entry_named(&imported, b"counted");
+    assert_eq!(imported.arena.entry(counted).nlink, 3);
+    // `one` and `two` are one inode: its 10 bytes and 4,096 on disk count
+    // once.
+    let (apparent, allocated, files, _) = totals(&mut imported);
+    assert_eq!(files, 7);
+    assert_eq!(
+        apparent,
+        4096 * 2 + 10 + 10 + 3_000_000 + 2_000_000 + 1_000_000 + 1_500_000
+    );
+    assert_eq!(
+        allocated,
+        4096 * 2 + 4096 + 4096 + 3_002_368 + 2_002_944 + 1_003_520 + 1_503_232
+    );
+}
+
+/// GrandPerspective's dump of the tally measure (the shape of its own
+/// output: `size` 1 for each file), which counts files rather than bytes.
+const GPSCAN_TALLY: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>
+<GrandPerspectiveScanDump appVersion="3.8.2" formatVersion="7">
+<ScanInfo volumePath="/" volumeSize="994610155520" freeSpace="111553376256" scanTime="2026-12-22T10:00:00Z" fileSizeMeasure="tally">
+<Folder name="Users/someone/Movies" created="2026-01-01T00:00:00Z" modified="2026-12-01T00:00:00Z" accessed="2026-12-22T00:00:00Z">
+<File name="film-a.mov" size="1" created="2026-01-01T00:00:00Z" modified="2026-01-01T00:00:00Z" accessed="2026-12-01T00:00:00Z"/>
+<File name="film-b.mov" size="1" created="2026-01-01T00:00:00Z" modified="2026-01-01T00:00:00Z" accessed="2026-12-01T00:00:00Z"/>
+<Folder name="clips" created="2026-01-01T00:00:00Z" modified="2026-12-01T00:00:00Z" accessed="2026-12-22T00:00:00Z">
+<File name="c1.mov" size="1" created="2026-01-01T00:00:00Z" modified="2026-01-01T00:00:00Z" accessed="2026-12-01T00:00:00Z"/>
+</Folder>
+</Folder>
+</ScanInfo>
+</GrandPerspectiveScanDump>
+"#;
+
+/// A `.gpscan` is read in the measure its `fileSizeMeasure` names,
+/// physical where it names none, as GrandPerspective measures by default;
+/// a tally is refused, and so is a measure it does not name. ncdu's export
+/// holds both sizes.
+#[test]
+fn p5_core_32a_a_gpscan_is_read_in_the_measure_it_names() {
+    use super::SizeMeasure;
+
+    let with = |measure: &str| {
+        std::str::from_utf8(GPSCAN)
+            .unwrap()
+            .replace(r#" fileSizeMeasure="physical""#, measure)
+    };
+    for (attribute, measure) in [
+        (r#" fileSizeMeasure="physical""#, SizeMeasure::Allocated),
+        (r#" fileSizeMeasure="logical""#, SizeMeasure::Apparent),
+        ("", SizeMeasure::Allocated),
+    ] {
+        let file = with(attribute);
+        let mut imported = import(file.as_bytes(), None).unwrap();
+        assert_eq!(imported.size_measure, Some(measure), "{attribute:?}");
+        // The one size stands for both.
+        let (apparent, allocated, _, _) = totals(&mut imported);
+        assert_eq!((apparent, allocated), (8192 + 4096, 8192 + 4096));
+    }
+    assert_eq!(SizeMeasure::Apparent.as_str(), "apparent");
+    assert_eq!(SizeMeasure::Allocated.as_str(), "allocated");
+    for file in [GPSCAN_TALLY.to_vec(), gzip(GPSCAN_TALLY)] {
+        let why = refused(&file, None);
+        assert!(
+            why.starts_with("the .gpscan measures its files by tally")
+                && why.contains("logical or the physical file size measure"),
+            "{why}"
+        );
+    }
+    let why = refused(with(r#" fileSizeMeasure="bogus""#).as_bytes(), None);
+    assert_eq!(
+        why,
+        "the .gpscan's fileSizeMeasure \"bogus\" is none of logical, physical or tally"
+    );
+    assert_eq!(import(NCDU_DEFAULT, None).unwrap().size_measure, None);
+}
+
+/// `imported`, rolled up and saved under `dir` as `import:<format>` in
+/// `size_kind`, as `import` saves it; the saved scan, and a connection to
+/// its file.
+fn saved(
+    mut imported: Imported,
+    dir: &std::path::Path,
+    size_kind: &'static str,
+) -> (crate::index::reader::Index, rusqlite::Connection) {
+    use crate::index::reader::Index;
+    use crate::index::{IndexWriter, ScanId, ScanMeta, index_path};
+
+    let rollup = roll_up(&mut imported.arena);
+    let id = ScanId::new(&imported.root, 1, [0; 8]);
+    let meta = ScanMeta {
+        scan_id: id.clone(),
+        root: imported.root.clone(),
+        root_as_given: imported.root.clone(),
+        started_at: 1,
+        finished_at: 2,
+        options: "{}".to_owned(),
+        platform: "test".to_owned(),
+        scanning_uid: 501,
+        thread_count: 1,
+        size_kind,
+        volume_total: 1 << 40,
+        volume_free: 1 << 39,
+        unaccounted_bytes: None,
+        error_count: imported.entry_errors + imported.unreadable_dirs,
+        vanished_count: 0,
+        excluded_count: imported.excluded,
+        clones_unavailable: false,
+        incremental: false,
+        parent_scan_id: None,
+        source: imported.format.source().to_owned(),
+        tool_version: "0.0.0".to_owned(),
+    };
+    IndexWriter::write(&imported.arena, &rollup, &meta, dir).unwrap();
+    let file = index_path(dir, &id);
+    (
+        Index::open(&file).unwrap(),
+        rusqlite::Connection::open(&file).unwrap(),
+    )
+}
+
+/// The values of `sql`'s first column, as text (NULL as `None`).
+fn column(db: &rusqlite::Connection, sql: &str) -> Vec<Option<String>> {
+    db.prepare(sql)
+        .unwrap()
+        .query_map([], |row| {
+            Ok(match row.get_ref(0)? {
+                rusqlite::types::ValueRef::Null => None,
+                rusqlite::types::ValueRef::Integer(n) => Some(n.to_string()),
+                rusqlite::types::ValueRef::Text(t) => Some(String::from_utf8_lossy(t).into_owned()),
+                other => Some(format!("{other:?}")),
+            })
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// A saved import stores what its file held and nothing it did not: no
+/// change time, no access or creation time, no link count ncdu 1 left
+/// out, the owners and modes of ncdu's `-e`, and the two facts of
+/// `scan_meta`, which the reader reads back.
+#[test]
+fn p5_core_32a_a_saved_import_stores_what_its_file_held() {
+    use duscope_testkit::TestEnv;
+
+    use crate::query::TreeView;
+
+    let env = TestEnv::new();
+    let meta = |db: &rusqlite::Connection, key: &str| {
+        column(
+            db,
+            &format!("SELECT value FROM scan_meta WHERE key = '{key}'"),
+        )
+    };
+    // ncdu's -e export, with links ncdu 1 marks without their count.
+    let extended = import(&ncdu_extended_with_links()[..], None).unwrap();
+    let (index, db) = saved(extended, &env.tmp_dir().join("extended"), "allocated");
+    assert_eq!(meta(&db, "times_absent"), [Some("0".to_owned())]);
+    assert_eq!(meta(&db, "size_measure"), [None]);
+    assert_eq!(meta(&db, "attrs"), [Some("basic".to_owned())]);
+    for table in ["dirs", "files"] {
+        let sql = format!(
+            "SELECT COUNT(*) FROM {table} WHERE ctime IS NOT NULL OR atime IS NOT NULL OR btime IS NOT NULL"
+        );
+        assert_eq!(column(&db, &sql), [Some("0".to_owned())], "{table}");
+        // But the directory a pattern kept ncdu out of, which it never
+        // examined.
+        let sql = format!(
+            "SELECT COUNT(*) FROM {table} WHERE (mode IS NULL OR uid IS NULL OR gid IS NULL) \
+             AND name != CAST('cache' AS BLOB)"
+        );
+        assert_eq!(column(&db, &sql), [Some("0".to_owned())], "{table}");
+    }
+    let nlink = |name: &str| {
+        column(
+            &db,
+            &format!("SELECT nlink FROM files WHERE name = CAST('{name}' AS BLOB)"),
+        )
+    };
+    assert_eq!(nlink("one"), [None]);
+    assert_eq!(nlink("two"), [None]);
+    assert_eq!(nlink("counted"), [Some("3".to_owned())]);
+    assert_eq!(nlink("today.bin"), [Some("1".to_owned())]);
+    // The inode's row holds the links the tree lists, at least 2: a lower
+    // bound, never a count made up past it.
+    assert_eq!(
+        column(
+            &db,
+            "SELECT nlink || ' ' || seen FROM hardlinks ORDER BY ino"
+        ),
+        [Some("3 1".to_owned()), Some("2 2".to_owned())]
+    );
+    assert!(!index.times_absent() && !index.holds_ctimes() && index.holds_modes());
+    assert_eq!(index.size_measure(), None);
+    assert!(index.imported());
+    let one = (0..index.len())
+        .find(|&id| *index.name(id) == b"one"[..])
+        .unwrap();
+    let node = index.node(one);
+    assert_eq!(
+        (node.ctime(), node.links(), node.atime_ns),
+        (None, None, None)
+    );
+    assert_eq!(node.mode, Some(33188));
+    assert_eq!(index.node(0).ctime(), None);
+    crate::check::rows_keep_the_layout(&index).unwrap();
+    // ncdu's default export: no times, no owners.
+    let default = import(NCDU_DEFAULT, None).unwrap();
+    let (index, db) = saved(default, &env.tmp_dir().join("default"), "allocated");
+    assert_eq!(meta(&db, "times_absent"), [Some("1".to_owned())]);
+    assert!(index.times_absent() && !index.holds_modes());
+    assert_eq!(
+        column(
+            &db,
+            "SELECT COUNT(*) FROM files WHERE mode IS NOT NULL OR mtime != 0"
+        ),
+        [Some("0".to_owned())]
+    );
+    // A .gpscan of the logical measure, saved in it.
+    let logical = std::str::from_utf8(GPSCAN).unwrap().replace(
+        r#"fileSizeMeasure="physical""#,
+        r#"fileSizeMeasure="logical""#,
+    );
+    let imported = import(logical.as_bytes(), None).unwrap();
+    let kind = imported.size_measure.unwrap().as_str();
+    let (index, db) = saved(imported, &env.tmp_dir().join("logical"), kind);
+    assert_eq!(meta(&db, "size_measure"), [Some("apparent".to_owned())]);
+    assert_eq!(meta(&db, "size_kind"), [Some("apparent".to_owned())]);
+    assert_eq!(index.size_measure(), Some("apparent"));
+    let (index, _) = saved(
+        import(GPSCAN, None).unwrap(),
+        &env.tmp_dir().join("physical"),
+        "allocated",
+    );
+    assert_eq!(index.size_measure(), Some("allocated"));
 }

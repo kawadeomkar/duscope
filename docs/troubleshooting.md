@@ -301,8 +301,7 @@ What to do: the command in the hint, `duscope rescan` (for a tree read by
 
 ### `attrs_not_collected`
 
-The envelope's schema lists this code among the warnings, but duscope raises
-it as an error, exit 1. The command needs an attribute that only a scan with
+As an error, exit 1: the command needs an attribute that only a scan with
 `--attrs full` collects (the access or birth time, mode, owner or group), and
 the scan it read has the basic attributes: `stale --atime`, `--time atime` or
 `btime` with a time filter, `--fields` naming `atime`, `btime`, `mode`, `uid` or
@@ -310,6 +309,19 @@ the scan it read has the basic attributes: `stale --atime`, `--time atime` or
 
 What to do: run the command again with `--attrs full`. A verb given it reads
 only saved scans that have the full attributes, and scans when there is none.
+
+On a saved import, as an error, exit 1: the command needs what the import's
+file did not hold. Every age question (`stale`, `--older-than`,
+`--newer-than`, `--since`, `--until`, `--sort mtime`) needs modification
+times, which ncdu writes only under `-e`; `--time ctime` with a time filter
+needs change times, which no import holds; `export --format qdirstat` needs
+owners and modes, which ncdu writes only under `-e`. What to do: export the
+tree again with `ncdu -e -o FILE` and import that file, or scan the tree with
+`duscope scan --save`.
+
+As a warning, on `stale` over a saved import: the import holds no change
+times, so `stale` judged the modification times alone. What to do: scan the
+tree with `duscope scan --save` to judge its change times too.
 
 ### `deprecated_flag`
 

@@ -273,15 +273,17 @@ fn swept_from(index: &Index, leave_out: &[PathBuf]) -> Result<(Sweep, usize), Co
             continue;
         }
         let mtime: i64 = row.get(3).map_err(corrupt)?;
-        let ctime: i64 = row.get(4).map_err(corrupt)?;
-        let latest = mtime.max(ctime);
-        let during = touched.contains(&latest);
+        // An import records no change time: nothing proves its directory
+        // unchanged, and it counts as changed, as one not read does.
+        let ctime: Option<i64> = row.get(4).map_err(corrupt)?;
+        let latest = ctime.map(|ctime| mtime.max(ctime));
+        let during = latest.is_some_and(|latest| touched.contains(&latest));
         if during {
             log::debug!("{}: touched while the scan ran", ancestry.path().display());
         }
         chunk.push(
             ancestry.path(),
-            (unread_to.is_none() && !during).then_some(latest),
+            latest.filter(|_| unread_to.is_none() && !during),
         );
         most = most.max(ancestry.bytes() + chunk.bytes());
         if chunk.full() {

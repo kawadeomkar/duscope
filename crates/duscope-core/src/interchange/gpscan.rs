@@ -12,7 +12,10 @@
 //!   come before its folders, the order the index already has.
 //! - **Times** are RFC 3339 with a `Z`, whole seconds: `created` is the
 //!   creation time, or the modification time where the scan has none;
-//!   `accessed` is left out where the scan did not collect it.
+//!   `accessed` is left out where the scan did not collect it. The export
+//!   of an import whose file held no times ([`Index::times_absent`]) writes
+//!   none, as that file did: a date of 1970 would be read back as a real
+//!   one.
 //! - **Names** are UTF-8 (a name that is not is read lossily), with `&`,
 //!   `<` and `"` escaped, tab, line feed and carriage return written as a
 //!   space and other control characters as `?`, as GrandPerspective writes
@@ -79,6 +82,7 @@ pub fn write(
         iso8601(opts.scan_time_ns),
         if opts.apparent { "logical" } else { "physical" },
     )?;
+    let dated = !index.times_absent();
     let size = |row: &Row| match (row.dir, opts.apparent) {
         (Some(dir), true) => dir.cum_apparent,
         (Some(dir), false) => dir.cum_allocated,
@@ -110,7 +114,9 @@ pub fn write(
                 row.name.clone()
             };
             write!(gz, "<Folder name=\"{}\"", escape(&name))?;
-            times(&mut gz, row)?;
+            if dated {
+                times(&mut gz, row)?;
+            }
             gz.write_all(b">\n")?;
             open.push(dir.last_id);
             return Ok(());
@@ -129,10 +135,14 @@ pub fn write(
             escape(&row.name),
             size(row)
         )?;
-        if row.nlink > 1 {
+        // A link count the scan did not record is a hard link's all the
+        // same: the scan grouped its links.
+        if row.nlink.map_or(row.inode.is_some(), |n| n > 1) {
             write!(gz, " flags=\"{HARDLINKED}\"")?;
         }
-        times(&mut gz, row)?;
+        if dated {
+            times(&mut gz, row)?;
+        }
         gz.write_all(b"/>\n")?;
         Ok(())
     })?;

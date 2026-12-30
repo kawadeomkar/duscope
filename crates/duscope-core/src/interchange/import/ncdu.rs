@@ -7,13 +7,22 @@
 //! be UTF-8, and a tree nests as deep as the filesystem did. It keeps the
 //! open directories on a stack, never recursing, and holds one info object
 //! at a time. Keys it does not know are skipped, whatever their values.
+//!
+//! ncdu writes `uid`, `gid`, `mode` and `mtime` only when asked to (`-e`):
+//! an export without them holds no times ([`Arena::times_absent`]) and no
+//! owners, and the import holds none. ncdu 1 marks a hard link (`hlnkc`)
+//! without its link count, which the import then does not make up
+//! ([`NLINK_UNKNOWN`]).
+//!
+//! [`Arena::times_absent`]: crate::arena::Arena::times_absent
 
 use std::io::BufRead;
 
 use duscope_walk::{Kind, Skip};
 
 use super::{
-    Builder, ImportFormat, Imported, Item, SKIP_DEPTH_MAX, invalid, kind_of_mode, read_error,
+    Builder, ImportFormat, Imported, Item, NLINK_UNKNOWN, SKIP_DEPTH_MAX, invalid, kind_of_mode,
+    read_error,
 };
 use crate::CoreError;
 
@@ -88,7 +97,7 @@ pub(super) fn read(
     if p.white()?.is_some() {
         return Err(p.invalid("data follows the export"));
     }
-    tree.finish(format, scanned_at)
+    tree.finish(format, scanned_at, None)
 }
 
 /// What the metadata object says.
@@ -112,6 +121,8 @@ struct Info {
     notreg: bool,
     excluded: Option<Vec<u8>>,
     mode: Option<u64>,
+    uid: Option<u64>,
+    gid: Option<u64>,
     mtime: Option<i64>,
 }
 
@@ -153,13 +164,29 @@ impl Info {
         };
         let mtime_ns = self
             .mtime
-            .map_or(Some(0), |secs| secs.checked_mul(1_000_000_000))
-            .ok_or_else(|| invalid("an mtime is out of range"))?;
+            .map(|secs| {
+                secs.checked_mul(1_000_000_000)
+                    .ok_or_else(|| invalid("an mtime is out of range"))
+            })
+            .transpose()?;
         let nlink = match (self.ino, self.nlink) {
-            (Some(_), Some(n)) => u32::try_from(n).unwrap_or(u32::MAX),
-            // ncdu 1 marks a hard link without its count.
-            (Some(_), None) if self.hlnkc => 2,
+            (Some(_), Some(n)) => {
+                u32::try_from(n).map_or(NLINK_UNKNOWN - 1, |n| n.min(NLINK_UNKNOWN - 1))
+            }
+            // ncdu 1 marks a hard link without its count: one there is,
+            // more than 1, and the import does not say how many.
+            (Some(_), None) if self.hlnkc => NLINK_UNKNOWN,
             _ => 1,
+        };
+        // `-e` writes all three; `st_mode` fits 16 bits on every platform.
+        let owner = match (self.uid, self.gid, self.mode) {
+            (Some(uid), Some(gid), Some(mode)) if mode <= 0xffff => {
+                match (u32::try_from(uid), u32::try_from(gid)) {
+                    (Ok(uid), Ok(gid)) => Some((uid, gid, u32::try_from(mode).unwrap_or(0))),
+                    _ => None,
+                }
+            }
+            _ => None,
         };
         Ok(Item {
             name,
@@ -170,6 +197,7 @@ impl Info {
             dev: self.dev,
             ino: self.ino.filter(|_| nlink > 1),
             nlink,
+            owner,
             unreadable: self.read_error,
             skipped: skipped.filter(|_| kind == Kind::Dir),
             left_out,
@@ -274,6 +302,8 @@ impl<R: BufRead> Parser<R> {
                 b"ino" => info.ino = Some(p.unsigned()?),
                 b"nlink" => info.nlink = Some(p.unsigned()?),
                 b"mode" => info.mode = Some(p.unsigned()?),
+                b"uid" => info.uid = Some(p.unsigned()?),
+                b"gid" => info.gid = Some(p.unsigned()?),
                 b"mtime" => info.mtime = Some(p.signed()?),
                 b"hlnkc" => info.hlnkc = p.boolean()?,
                 b"read_error" => info.read_error = p.boolean()?,

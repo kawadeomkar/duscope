@@ -357,7 +357,11 @@ impl<'c> Terms<'c> {
         }
         if let Some(before) = cut.unchanged_before {
             let mark = binds.mark(before);
-            out.push(format!("f.mtime < {mark} AND f.ctime < {mark}"));
+            // An import records no change time: its modification time alone
+            // is judged.
+            out.push(format!(
+                "f.mtime < {mark} AND (f.ctime IS NULL OR f.ctime < {mark})"
+            ));
             if cut.atime {
                 out.push(format!("f.atime < {mark}"));
             }

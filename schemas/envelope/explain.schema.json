@@ -183,9 +183,12 @@
           "type": "string"
         },
         "ctime": {
-          "description": "Its inode change time.",
+          "description": "Its inode change time; null when the scan recorded none (an import,\nwhose file holds none).",
           "format": "date-time",
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "dir_count": {
           "description": "A directory's directories, itself included; null for a file.",
@@ -345,7 +348,7 @@
           ]
         },
         "nlink": {
-          "description": "A file's link count; null for a directory.",
+          "description": "A file's link count; null for a directory, and when the scan\nrecorded no count (an import whose file lists a hard link without\none).",
           "format": "uint64",
           "minimum": 0,
           "type": [
