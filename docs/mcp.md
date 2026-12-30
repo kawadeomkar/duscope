@@ -66,22 +66,24 @@ directories the client may reach, and it can be given several:
   `duscope import` is read as its root says, whatever the tool that made it
   measured: an import records no `--follow-symlinks`, so an export of a scan
   that followed links, imported again, is read as any scan of its root, the
-  trees its links led to included. No tool imports. An import whose root
-  holds `..`, as its file may give it, is invisible: by its name
-  `<root>/../elsewhere` lies under the root while it says `elsewhere`. A
+  trees its links led to included. No tool imports. An import's root is
+  saved without `.` or `..`, resolved by name (`<root>/a/../b` is saved as
+  `<root>/b`), and judged by that name. A
   `cursor` pages only a saved scan the roots show, by its whole id, as the
   server wrote it: any other cursor, whatever it names, a prefix of an id
   among them, is refused with `invalid_cursor`, the same refusal for each.
-  With no `scan_id`, or `latest`, a tool reads the newest saved scan that the
-  roots show and that holds the path, but the tools do not all weigh the
-  scan's options: `duscope_query` and `duscope_schema` take the newest
-  whatever options it was taken with (an import aside), and
-  `duscope_explain` the newest whatever its options, as `duscope explain`
-  does; every other tool chooses as its verb's `latest` chooses on the
-  command line, the newest taken with the options it would scan with. So
-  where a newer scan of a root was taken with other options (`--exclude`,
-  `-x`, `--attrs`, clones), the first three read it and the others an older
-  one: name the scan with `scan_id` for every tool to read the same one.
+  With no `scan_id`, or `latest`, every tool reads the same saved scan: the
+  newest that the roots show and that holds the path, whatever options it
+  was taken with (`--exclude`, `-x`, `--attrs`, clones), an import aside.
+  A scan that listed the path and left it out (an excluded directory) does
+  not hold it, and an older one is read. `duscope_query` and
+  `duscope_schema`, which read a whole scan, take it among the scans of a
+  root or of a directory under one; `duscope_stale` with `atime`, which
+  needs access times, among the scans taken with `--attrs full`. The tool
+  names the scan to its verb by its id, so where it was taken with other
+  options than the verb would scan with, the result is that scan's, as with
+  `--scan` on the command line, where `latest` takes only a scan with the
+  command's options.
 - A result read at a path names the excluded directories (`scan.excluded`) and
   the volumes (`scan.volumes`) within that path alone: no excluded directory
   outside a root, and of the volumes those the root lies on, each at its own

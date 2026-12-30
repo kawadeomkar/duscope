@@ -12,6 +12,10 @@
 //! than walking one, stops as `scan` does: Ctrl-C while it reads ends the
 //! process at once, Ctrl-C after it stops the write, and Ctrl-C once the
 //! index has its name leaves the save to finish.
+//!
+//! P5-MCP-05: SIGTERM and SIGHUP stop a save as Ctrl-C does, and the process
+//! then ends by them; under MCP the call is answered first. A temporary file
+//! a killed write left is removed by the next save, or the next server.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
@@ -66,7 +70,10 @@ fn scans(env: &TestEnv) -> Vec<String> {
 /// Waits until the write has started: its temporary file is there.
 fn wait_for_the_write(env: &TestEnv, child: &mut Child) {
     let started = Instant::now();
-    while !scans(env).iter().any(|name| name.contains(".db.tmp-")) {
+    while !scans(env)
+        .iter()
+        .any(|name| name.contains(".db.tmp-") && !name.ends_with(".lock"))
+    {
         if let Some(status) = child.try_wait().unwrap() {
             panic!("the process ended before its write began: {status}");
         }
@@ -541,4 +548,837 @@ fn p5_core_09_ctrl_c_after_import_s_rename_keeps_the_scan() {
     assert_eq!(entries[0]["id"], id, "{listed}");
     assert_eq!(entries[0]["source"], "import:ncdu", "{listed}");
     assert_eq!(entries[0]["file_count"], 300, "{listed}");
+}
+
+// P5-MCP-05: from the temporary file's creation to the rename, SIGINT,
+// SIGTERM and SIGHUP each stop the save, which removes its file; then
+// SIGINT exits 130, and SIGTERM and SIGHUP end the process as their default
+// action does (a shell's 143 and 129), for every verb that saves and for
+// `duscope_scan`, whose call is answered `interrupted` before the server
+// ends. And a write a kill cut short leaves its file no longer than the next
+// save, or the next server.
+
+/// The signals a save takes: `kill`'s name for each, and its number.
+const SIGNALS: [(&str, i32); 3] = [("INT", 2), ("TERM", 15), ("HUP", 1)];
+
+/// Sends `child`, which the test started, the signal `kill` names `name`.
+fn signal(child: &Child, name: &str) {
+    let sent = Command::new("kill")
+        .args([&format!("-{name}"), &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+}
+
+/// Whether `status` is the end the signal `name` (number `number`) asks
+/// for: exit 130 for SIGINT, else the signal itself.
+fn ended_by(status: ExitStatus, name: &str, number: i32) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    if name == "INT" {
+        status.code() == Some(130)
+    } else {
+        status.signal() == Some(number)
+    }
+}
+
+/// Runs `args` with the write held, sends the signal `name` once the write
+/// has begun, and checks the process ended as it asks, saying it was
+/// interrupted, with nothing of the write left: `before`, the names under
+/// `scans` the test saved first, are all there is. What stdout held.
+fn stopped_save(
+    env: &TestEnv,
+    args: &[&std::ffi::OsStr],
+    name: &str,
+    number: i32,
+    before: &[String],
+) -> Vec<u8> {
+    let mut child = env
+        .cmd()
+        .args(args)
+        .env("DUSCOPE_TEST_SLOW_WRITE_MS", HOLD_MS)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_the_write(env, &mut child);
+    signal(&child, name);
+    let signalled = Instant::now();
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        ended_by(out.status, name, number),
+        "SIG{name}: {:?}: {stderr}",
+        out.status
+    );
+    assert!(
+        signalled.elapsed() < PATIENCE,
+        "SIG{name}: the hold ran out"
+    );
+    interrupted_alone(&stderr);
+    assert_eq!(scans(env), before, "SIG{name}: no new .db, no .db.tmp-*");
+    out.stdout
+}
+
+#[test]
+fn p5_mcp_05_a_signal_during_scan_save_s_write_ends_it_and_leaves_nothing() {
+    for (name, number) in SIGNALS {
+        let env = TestEnv::new();
+        let root = tree(&env, 300);
+        let stdout = stopped_save(
+            &env,
+            &[
+                "scan".as_ref(),
+                root.as_os_str(),
+                "--save".as_ref(),
+                "--json".as_ref(),
+            ],
+            name,
+            number,
+            &[],
+        );
+        // The output stands: it was out before the write began.
+        let envelope: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(envelope["ok"], true, "SIG{name}: {envelope}");
+        assert_eq!(envelope["scan"]["file_count"], 300, "SIG{name}");
+    }
+}
+
+#[test]
+fn p5_mcp_05_a_signal_during_rescan_s_write_ends_it_and_leaves_nothing() {
+    for (name, number) in SIGNALS {
+        let env = TestEnv::new();
+        let root = tree(&env, 300);
+        let saved = env
+            .cmd()
+            .arg("scan")
+            .arg(&root)
+            .arg("--save")
+            .output()
+            .unwrap();
+        assert!(saved.status.success(), "{saved:?}");
+        let before = scans(&env);
+        assert_eq!(before.len(), 1, "{before:?}");
+        stopped_save(
+            &env,
+            &["rescan".as_ref(), root.as_os_str(), "--json".as_ref()],
+            name,
+            number,
+            &before,
+        );
+    }
+}
+
+#[test]
+fn p5_mcp_05_a_signal_during_import_s_write_ends_it_and_leaves_nothing() {
+    for (name, number) in SIGNALS {
+        let env = TestEnv::new();
+        let file = export_file(&env, 300);
+        let stdout = stopped_save(
+            &env,
+            &["import".as_ref(), file.as_os_str(), "--json".as_ref()],
+            name,
+            number,
+            &[],
+        );
+        let envelope: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(
+            envelope["query"]["command"], "import",
+            "SIG{name}: {envelope}"
+        );
+    }
+}
+
+/// A verb given a path no saved scan holds scans it, prints its rows, then
+/// saves the scan: the save stops as `scan --save`'s does.
+#[test]
+fn p5_mcp_05_a_signal_during_the_save_of_a_verb_given_a_path_ends_it_and_leaves_nothing() {
+    for (name, number) in SIGNALS {
+        let env = TestEnv::new();
+        let root = tree(&env, 300);
+        let stdout = stopped_save(
+            &env,
+            &["top".as_ref(), root.as_os_str(), "--json".as_ref()],
+            name,
+            number,
+            &[],
+        );
+        let envelope: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(envelope["ok"], true, "SIG{name}: {envelope}");
+    }
+}
+
+/// A signal while `duscope_scan`'s save is held: the call is answered
+/// `interrupted`, its save having removed its file, and then the server
+/// ends as the signal asks.
+#[test]
+fn p5_mcp_05_a_signal_during_duscope_scan_s_write_answers_the_call_then_ends_the_server() {
+    for (name, number) in SIGNALS {
+        let env = TestEnv::new();
+        let root = tree(&env, 300);
+        let mut server = Server::start(&env, &root, &[]);
+        server.send(&call(1, "duscope_scan", &json!({"root": root})));
+        wait_for_the_write(&env, &mut server.child);
+        signal(&server.child, name);
+        let (response, _) = server.response(1);
+        let result = &response["result"];
+        assert_eq!(result["isError"], true, "SIG{name}: {response}");
+        assert_eq!(
+            result["structuredContent"]["error"]["code"], "interrupted",
+            "SIG{name}: {response}"
+        );
+        let status = exited(&mut server.child);
+        assert!(ended_by(status, name, number), "SIG{name}: {status:?}");
+        assert_eq!(
+            scans(&env),
+            Vec::<String>::new(),
+            "SIG{name}: no .db, no .db.tmp-*"
+        );
+    }
+}
+
+/// The files of the writes in `env`'s index directory: their temporary
+/// files, and the lock files beside them.
+fn temporaries(env: &TestEnv) -> Vec<String> {
+    scans(env)
+        .into_iter()
+        .filter(|name| name.contains(".db.tmp-"))
+        .collect()
+}
+
+/// Whether `files`, sorted, are those of one write: its temporary file and
+/// its lock file, `<temporary>.lock`.
+fn one_write(files: &[String]) -> bool {
+    matches!(files, [temporary, lock] if *lock == format!("{temporary}.lock"))
+}
+
+#[test]
+fn p5_mcp_05_a_save_after_a_write_killed_before_its_rename_leaves_no_temporary() {
+    let env = TestEnv::new();
+    let root = tree(&env, 40);
+    let killed = env
+        .cmd()
+        .arg("scan")
+        .arg(&root)
+        .args(["--save", "--json"])
+        .env("DUSCOPE_TEST_KILL_BEFORE_RENAME", "1")
+        .output()
+        .unwrap();
+    assert!(!killed.status.success(), "{killed:?}");
+    assert!(one_write(&temporaries(&env)), "{:?}", scans(&env));
+    let saved = env
+        .cmd()
+        .arg("scan")
+        .arg(&root)
+        .args(["--save", "--json"])
+        .output()
+        .unwrap();
+    assert!(saved.status.success(), "{saved:?}");
+    assert_eq!(temporaries(&env), Vec::<String>::new(), "{:?}", scans(&env));
+    assert_eq!(scans(&env).len(), 1, "{:?}", scans(&env));
+}
+
+/// A server killed during `duscope_scan`'s write leaves its temporary file
+/// and its lock file; the next server removes them as it starts.
+#[test]
+fn p5_mcp_05_a_server_killed_during_a_write_leaves_no_temporary_once_the_next_has_started() {
+    let env = TestEnv::new();
+    let root = tree(&env, 40);
+    let mut server = Server::start(
+        &env,
+        &root,
+        &[
+            ("DUSCOPE_TEST_KILL_BEFORE_RENAME", "1"),
+            ("DUSCOPE_TEST_SLOW_WRITE_MS", "0"),
+        ],
+    );
+    server.send(&call(1, "duscope_scan", &json!({"root": root})));
+    let status = exited(&mut server.child);
+    assert!(!status.success(), "{status:?}");
+    assert!(one_write(&temporaries(&env)), "{:?}", scans(&env));
+    let mut server = Server::start(&env, &root, &[("DUSCOPE_TEST_SLOW_WRITE_MS", "0")]);
+    let (entries, _) = listed(&mut server, 1);
+    assert_eq!(entries, json!([]));
+    assert_eq!(temporaries(&env), Vec::<String>::new(), "{:?}", scans(&env));
+    server.finish();
+}
+
+// P5-MCP-05: a save makes a lock file beside its temporary file,
+// `<temporary>.lock`, which SQLite never opens, and holds an exclusive lock
+// on it from before the temporary file is made until after it is renamed or
+// removed. A sweep, a save's or `scans --prune`'s, keeps a write's files
+// while that lock is held, whatever the writer's process id or the files'
+// age says: a writer in another PID namespace, or on another system sharing
+// the index directory, is not taken for gone. Files no lock holds, a
+// temporary file without a lock file as an earlier duscope's writer leaves
+// one included, are judged by the writer's process id and their age alone,
+// and a sweep removes a write's temporary file first, then its lock file.
+// `DUSCOPE_TEST_LOCK_PAUSE_MS` holds a save between making its lock file and
+// locking it, and a sweep between its look at a lock file and removing that
+// write's files, so that a test can run the one in the other's window.
+
+/// `file`'s modification time set `age` back.
+fn age(file: &Path, age: Duration) {
+    std::fs::File::options()
+        .write(true)
+        .open(file)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - age)
+        .unwrap();
+}
+
+/// Whether `file` is there and a process holds a lock on it that a shared
+/// lock waits on.
+fn locked(file: &Path) -> bool {
+    std::fs::File::open(file).is_ok_and(|file| {
+        matches!(
+            file.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        )
+    })
+}
+
+/// The id of a process the test started, which has ended: no process here
+/// has it, as a writer's id in another PID namespace or on another system.
+fn gone_pid() -> u32 {
+    let mut gone = Command::new("true").spawn().unwrap();
+    let pid = gone.id();
+    gone.wait().unwrap();
+    pid
+}
+
+/// `scan --save` of `root`, run to its end.
+fn save(env: &TestEnv, root: &Path) -> std::process::Output {
+    env.cmd()
+        .arg("scan")
+        .arg(root)
+        .args(["--save", "--json"])
+        .output()
+        .unwrap()
+}
+
+/// The files of a write named `temporary` in `env`'s index directory: its
+/// temporary file and its lock file, made, as a writer gone or still at
+/// work would leave them, aged `age_of`.
+fn write_files(env: &TestEnv, temporary: &str, age_of: Duration) -> (PathBuf, PathBuf) {
+    let scans = env.index_dir().join("scans");
+    std::fs::create_dir_all(&scans).unwrap();
+    let file = scans.join(temporary);
+    let lock = scans.join(format!("{temporary}.lock"));
+    std::fs::write(&file, b"half an index").unwrap();
+    std::fs::write(&lock, b"").unwrap();
+    age(&file, age_of);
+    age(&lock, age_of);
+    (file, lock)
+}
+
+/// A lock on `file`, held until the result is dropped, as a writer holds
+/// its lock file's.
+fn hold_lock(file: &Path) -> std::fs::File {
+    let held = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(file)
+        .unwrap();
+    held.lock().unwrap();
+    held
+}
+
+/// `scans --prune --json` run to its end within [`PATIENCE`], and the rows
+/// it removed, as (kind, path).
+fn prune(env: &TestEnv) -> Vec<(String, String)> {
+    let mut child = env
+        .cmd()
+        .args(["scans", "--prune", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > PATIENCE {
+            let _ = child.kill();
+            panic!("scans --prune still running after {PATIENCE:?}");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    pruned_rows(&child.wait_with_output().unwrap())
+}
+
+/// The rows a `scans --prune --json` that succeeded removed, as (kind,
+/// path).
+fn pruned_rows(out: &std::process::Output) -> Vec<(String, String)> {
+    assert!(out.status.success(), "{out:?}");
+    let listed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    listed["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["kind"].as_str().unwrap().to_owned(),
+                row["path"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// A removed row of `scans --prune`'s: a write's file at `path`.
+fn removed(path: &Path) -> (String, String) {
+    ("temporary".to_owned(), path.to_str().unwrap().to_owned())
+}
+
+/// Two saves into one index directory, the first stopped in its write
+/// (SIGSTOP, as a suspended writer is) once it holds its lock file's lock,
+/// its files aged two days: the second's sweep keeps them by that lock
+/// alone, as the first's process id runs and their age says they are
+/// stray, and both scans are saved once the first goes on. The lock is on
+/// the lock file, never on the temporary file `SQLite` opens.
+#[test]
+fn p5_mcp_05_two_saves_into_one_index_directory_both_save_the_held_write_s_files_kept() {
+    let env = TestEnv::new();
+    let root = tree(&env, 40);
+    let mut held = env
+        .cmd()
+        .arg("scan")
+        .arg(&root)
+        .args(["--save", "--json"])
+        .env("DUSCOPE_TEST_SLOW_WRITE_MS", "2000")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_the_write(&env, &mut held);
+    let folder = env.index_dir().join("scans");
+    let started = Instant::now();
+    let (file, lock) = loop {
+        let names = temporaries(&env);
+        if one_write(&names) && locked(&folder.join(&names[1])) {
+            break (folder.join(&names[0]), folder.join(&names[1]));
+        }
+        if started.elapsed() > PATIENCE || held.try_wait().unwrap().is_some() {
+            let _ = held.kill();
+            panic!("the write held no lock on its lock file: {names:?}");
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    let temporary_locked = locked(&file);
+    signal(&held, "STOP");
+    age(&file, Duration::from_secs(2 * 86_400));
+    age(&lock, Duration::from_secs(2 * 86_400));
+    let other = save(&env, &root.join("d00"));
+    let kept = file.exists() && lock.exists();
+    signal(&held, "CONT");
+    let out = held.wait_with_output().unwrap();
+    assert!(!temporary_locked, "the write locked its temporary file");
+    assert!(other.status.success(), "{other:?}");
+    assert!(
+        kept,
+        "the second save's sweep removed the held write's files"
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(temporaries(&env), Vec::<String>::new());
+    let saved = scans(&env);
+    assert_eq!(saved.len(), 2, "{saved:?}");
+    assert!(
+        saved
+            .iter()
+            .all(|name| Path::new(name).extension().is_some_and(|ext| ext == "db")),
+        "{saved:?}"
+    );
+}
+
+/// A write's files named for a process id no process here has, two days
+/// old, kept while a process holds the lock of its lock file: by a save's
+/// sweep, and by `scans --prune`. Once the lock is let go, the next save
+/// removes both.
+#[test]
+fn p5_mcp_05_a_write_whose_lock_file_is_locked_is_kept_whatever_its_pid_and_age() {
+    let env = TestEnv::new();
+    let root = tree(&env, 40);
+    let first = save(&env, &root);
+    assert!(first.status.success(), "{first:?}");
+    let (file, lock) = write_files(
+        &env,
+        &format!("aaaaaaaaaaaa.db.tmp-{}", gone_pid()),
+        Duration::from_secs(2 * 86_400),
+    );
+    let held = hold_lock(&lock);
+    let saved = save(&env, &root);
+    let after_save = file.exists() && lock.exists();
+    let pruned = prune(&env);
+    let after_prune = file.exists() && lock.exists();
+    drop(held);
+    assert!(saved.status.success(), "{saved:?}");
+    assert!(
+        after_save,
+        "the save's sweep removed a locked write's files"
+    );
+    assert!(after_prune, "--prune removed a locked write's files");
+    assert_eq!(pruned, Vec::new());
+    let next = save(&env, &root);
+    assert!(next.status.success(), "{next:?}");
+    assert!(
+        !file.exists() && !lock.exists(),
+        "a write no lock holds, its writer gone, stays"
+    );
+}
+
+/// A temporary file with no lock file beside it, as an earlier duscope's
+/// writer leaves one, judged by its writer's process id and its age alone:
+/// one whose writer's id names no process here goes at the next save; one
+/// whose writer's id runs stays while it is a day old or younger, and goes
+/// once it is older.
+#[test]
+fn p5_mcp_05_a_temporary_without_its_lock_file_is_judged_by_its_writer_s_pid_and_age() {
+    let env = TestEnv::new();
+    let root = tree(&env, 40);
+    let first = save(&env, &root);
+    assert!(first.status.success(), "{first:?}");
+    let scans = env.index_dir().join("scans");
+    let gone = scans.join(format!("aaaaaaaaaaaa.db.tmp-{}", gone_pid()));
+    let running = scans.join(format!("bbbbbbbbbbbb.db.tmp-{}", std::process::id()));
+    std::fs::write(&gone, b"half an index").unwrap();
+    std::fs::write(&running, b"half an index").unwrap();
+    let saved = save(&env, &root);
+    assert!(saved.status.success(), "{saved:?}");
+    assert!(!gone.exists(), "a gone writer's file stays");
+    assert!(running.exists(), "the save removed a running writer's file");
+    age(&running, Duration::from_secs(25 * 3600));
+    let next = save(&env, &root);
+    assert!(next.status.success(), "{next:?}");
+    assert!(
+        !running.exists(),
+        "a file a day old, no lock holding it, stays"
+    );
+}
+
+/// A lock file with no temporary file beside it, as a writer killed before
+/// it made its temporary file, or after it removed it, leaves one: kept
+/// while a process holds its lock, and while its writer's id runs and it
+/// is a day old or younger, as a writer about to make its temporary file
+/// may not have its lock yet; else the next save removes it.
+#[test]
+fn p5_mcp_05_a_lock_file_without_its_temporary_goes_once_its_lock_is_free_and_its_writer_gone() {
+    let env = TestEnv::new();
+    let root = tree(&env, 40);
+    let first = save(&env, &root);
+    assert!(first.status.success(), "{first:?}");
+    let scans = env.index_dir().join("scans");
+    let gone = scans.join(format!("cccccccccccc.db.tmp-{}.lock", gone_pid()));
+    let running = scans.join(format!("dddddddddddd.db.tmp-{}.lock", std::process::id()));
+    std::fs::write(&gone, b"").unwrap();
+    std::fs::write(&running, b"").unwrap();
+    let held = hold_lock(&gone);
+    let saved = save(&env, &root);
+    let kept = gone.exists() && running.exists();
+    drop(held);
+    assert!(saved.status.success(), "{saved:?}");
+    assert!(
+        kept,
+        "the save removed a held or a running writer's lock file"
+    );
+    let next = save(&env, &root);
+    assert!(next.status.success(), "{next:?}");
+    assert!(
+        !gone.exists(),
+        "a gone writer's lock file, its lock free, stays"
+    );
+    assert!(
+        running.exists(),
+        "the save removed a running writer's lock file"
+    );
+    age(&running, Duration::from_secs(25 * 3600));
+    let last = save(&env, &root);
+    assert!(last.status.success(), "{last:?}");
+    assert!(
+        !running.exists(),
+        "a lock file a day old, its lock free, stays"
+    );
+}
+
+/// `scans --prune` of a write whose writer is gone and whose lock file's
+/// lock it takes: the temporary file goes first, then the lock file, each a
+/// row, so that no temporary file is left without the lock file that keeps
+/// it.
+#[test]
+fn p5_mcp_05_prune_removes_a_gone_writer_s_temporary_file_then_its_lock_file() {
+    let env = TestEnv::new();
+    let (file, lock) = write_files(
+        &env,
+        &format!("eeeeeeeeeeee.db.tmp-{}", gone_pid()),
+        Duration::ZERO,
+    );
+    assert_eq!(prune(&env), [removed(&file), removed(&lock)]);
+    assert!(!file.exists() && !lock.exists());
+}
+
+/// A FIFO, or a link to a file a process holds locked, at a lock file's
+/// name never holds a sweep and keeps nothing: a lock file is looked at as
+/// a regular file alone, no link followed and no FIFO opened. The temporary
+/// file beside each, its writer gone, goes; what is at the lock file's name
+/// stays, and so does the file the link leads to.
+#[test]
+fn p5_mcp_05_a_fifo_or_a_link_at_a_lock_file_s_name_neither_holds_a_sweep_nor_keeps_a_file() {
+    use std::os::unix::fs::FileTypeExt;
+    let env = TestEnv::new();
+    let scans = env.index_dir().join("scans");
+    std::fs::create_dir_all(&scans).unwrap();
+    let pid = gone_pid();
+    let by_fifo = scans.join(format!("111111111111.db.tmp-{pid}"));
+    let by_link = scans.join(format!("222222222222.db.tmp-{pid}"));
+    std::fs::write(&by_fifo, b"half an index").unwrap();
+    std::fs::write(&by_link, b"half an index").unwrap();
+    let fifo = scans.join(format!("111111111111.db.tmp-{pid}.lock"));
+    let made = env.command("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success(), "mkfifo {}", fifo.display());
+    let elsewhere = env.tmp_dir().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let target = elsewhere.join("locked");
+    std::fs::write(&target, b"").unwrap();
+    let held = hold_lock(&target);
+    let link = scans.join(format!("222222222222.db.tmp-{pid}.lock"));
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let pruned = prune(&env);
+    drop(held);
+    assert_eq!(pruned, [removed(&by_fifo), removed(&by_link)]);
+    assert!(
+        std::fs::symlink_metadata(&fifo)
+            .unwrap()
+            .file_type()
+            .is_fifo()
+    );
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert!(target.exists());
+}
+
+/// A process the test started, killed and reaped should the test end before
+/// it does, so that none is left running, or stopped.
+struct Started(Option<Child>);
+
+impl Started {
+    fn child(&mut self) -> &mut Child {
+        self.0.as_mut().unwrap()
+    }
+
+    /// Its output, once it has ended.
+    fn output(mut self) -> std::process::Output {
+        self.0.take().unwrap().wait_with_output().unwrap()
+    }
+}
+
+impl Drop for Started {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// How long `DUSCOPE_TEST_LOCK_PAUSE_MS` holds a save between making its
+/// lock file and locking it: far longer than the test takes to stop it
+/// there.
+const SAVE_PAUSE_MS: &str = "2000";
+
+/// How long it holds a sweep between its look at a lock file and its
+/// removal: longer than the save, stopped in its own pause and let go on as
+/// the sweep begins to wait, takes to try for its lock.
+const SWEEP_PAUSE_MS: &str = "4000";
+
+/// `scan --save` of `root`, held between making its lock file and locking
+/// it, and stopped there (`SIGSTOP`), as a writer the scheduler has not run
+/// yet is; and the lock file. Its write is held as well, for
+/// [`prune_during_the_write`].
+fn stopped_before_its_lock(env: &TestEnv, root: &Path) -> (Started, PathBuf) {
+    let mut writer = Started(Some(
+        env.cmd()
+            .arg("scan")
+            .arg(root)
+            .args(["--save", "--json"])
+            .env("DUSCOPE_TEST_LOCK_PAUSE_MS", SAVE_PAUSE_MS)
+            .env("DUSCOPE_TEST_SLOW_WRITE_MS", "2000")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    let started = Instant::now();
+    let lock = loop {
+        if let [lock] = temporaries(env).as_slice()
+            && lock.ends_with(".lock")
+        {
+            break env.index_dir().join("scans").join(lock);
+        }
+        assert!(
+            writer.child().try_wait().unwrap().is_none(),
+            "the save ended before it made its lock file"
+        );
+        assert!(
+            started.elapsed() < PATIENCE,
+            "no lock file: {:?}",
+            scans(env)
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
+    signal(writer.child(), "STOP");
+    (writer, lock)
+}
+
+/// What a sweep that cannot see the writer's process id found of a save
+/// under way ([`prune_during_the_write`]).
+struct DuringTheWrite {
+    /// The save's files once its write had begun.
+    files: Vec<String>,
+    /// Whether they were one write's, its lock file locked.
+    locked: bool,
+    /// The lock file's inode then.
+    lock_ino: Option<u64>,
+    /// What `scans --prune` removed then.
+    pruned: Vec<(String, String)>,
+}
+
+/// Lets the save `writer` go on until its write has begun, stops it there,
+/// and runs `scans --prune` with its files aged two days, as a sweep that
+/// cannot see its writer's process id runs: on another system, or in
+/// another PID namespace. Then lets it go on to its end.
+fn prune_during_the_write(env: &TestEnv, writer: &mut Started) -> DuringTheWrite {
+    use std::os::unix::fs::MetadataExt;
+    signal(writer.child(), "CONT");
+    wait_for_the_write(env, writer.child());
+    signal(writer.child(), "STOP");
+    let folder = env.index_dir().join("scans");
+    let files = temporaries(env);
+    let locked = one_write(&files) && locked(&folder.join(&files[1]));
+    let lock_ino = files
+        .get(1)
+        .and_then(|lock| std::fs::metadata(folder.join(lock)).ok())
+        .map(|meta| meta.ino());
+    for name in &files {
+        age(&folder.join(name), Duration::from_secs(2 * 86_400));
+    }
+    let pruned = prune(env);
+    signal(writer.child(), "CONT");
+    DuringTheWrite {
+        files,
+        locked,
+        lock_ino,
+        pruned,
+    }
+}
+
+/// A save whose lock file a sweep removed before the save had its lock,
+/// the sweep looking at it as one whose writer it cannot see: the save
+/// finds it gone once it has the lock, of the removed file, and makes it
+/// again, and locks that before it makes its temporary file. A sweep then
+/// keeps both.
+#[test]
+fn p5_mcp_05_a_lock_file_a_sweep_removed_before_its_lock_was_had_is_made_again() {
+    let env = TestEnv::new();
+    let root = tree(&env, 40);
+    let (mut writer, lock) = stopped_before_its_lock(&env, &root);
+    age(&lock, Duration::from_secs(2 * 86_400));
+    let first = prune(&env);
+    assert_eq!(
+        first,
+        [removed(&lock)],
+        "the sweep kept a lock file no lock held"
+    );
+    let during = prune_during_the_write(&env, &mut writer);
+    let out = writer.output();
+    assert!(
+        during.locked,
+        "the save made its temporary file without its lock file locked at its name: {:?}",
+        during.files
+    );
+    assert_eq!(
+        during.pruned,
+        Vec::new(),
+        "the sweep removed a live write's files"
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(temporaries(&env), Vec::<String>::new());
+    assert_eq!(scans(&env).len(), 1, "{:?}", scans(&env));
+}
+
+/// A sweep holds its look at a lock file, a shared lock, until it has
+/// removed that write's files: the save, let go on while the sweep waits
+/// between its look and its removal, finds its lock held through every
+/// try, removes its lock file and makes another, which it locks; the
+/// sweep's removal, of the file it looked at, then leaves the new one, and
+/// removes nothing. A sweep then keeps both of the save's files.
+#[test]
+fn p5_mcp_05_a_sweep_holds_its_look_at_a_lock_file_until_it_has_removed_the_files() {
+    use std::os::unix::fs::MetadataExt;
+    let env = TestEnv::new();
+    let root = tree(&env, 40);
+    let (mut writer, lock) = stopped_before_its_lock(&env, &root);
+    age(&lock, Duration::from_secs(2 * 86_400));
+    let looked_at = std::fs::metadata(&lock).unwrap().ino();
+    let mut sweep = Started(Some(
+        env.cmd()
+            .args(["scans", "--prune", "--json", "--debug"])
+            .env("DUSCOPE_TEST_LOCK_PAUSE_MS", SWEEP_PAUSE_MS)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    let stderr = sweep.child().stderr.take().unwrap();
+    let (lines, read) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            if lines.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let started = Instant::now();
+    loop {
+        let left = PATIENCE.saturating_sub(started.elapsed());
+        match read.recv_timeout(left) {
+            Ok(line) if line.contains("DUSCOPE_TEST_LOCK_PAUSE_MS") => break,
+            Ok(_) => {}
+            Err(e) => panic!("the sweep never waited between its look and its removal: {e}"),
+        }
+    }
+    signal(writer.child(), "CONT");
+    let swept = sweep.output();
+    assert_eq!(
+        pruned_rows(&swept),
+        Vec::new(),
+        "the sweep removed the lock file of a save that had its lock as the sweep waited"
+    );
+    let during = prune_during_the_write(&env, &mut writer);
+    let out = writer.output();
+    assert!(
+        during.locked,
+        "the save made its temporary file without its lock file locked at its name: {:?}",
+        during.files
+    );
+    assert_ne!(
+        during.lock_ino,
+        Some(looked_at),
+        "the save locked the lock file the sweep looked at"
+    );
+    assert_eq!(
+        during.pruned,
+        Vec::new(),
+        "the sweep removed a live write's files"
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(temporaries(&env), Vec::<String>::new());
+    assert_eq!(scans(&env).len(), 1, "{:?}", scans(&env));
 }

@@ -3528,3 +3528,228 @@ fn p5_mcp_06_a_max_chars_past_what_claude_code_takes_is_declared_as_that() {
         served.stderr
     );
 }
+
+// P5-MCP-05: with no `scan_id`, or `latest`, every tool reads the same saved
+// scan: the newest the roots show that holds the path, whatever options it
+// was taken with (an import aside), and not one that listed the path and
+// left it out.
+
+/// A root of its own, canonical, holding `keep/file` and `big/file`, saved
+/// twice: first as a scan would take it by default, then, newer, with
+/// `--exclude big`, which lists `big` and does not enter it. The root and
+/// the two ids, older first.
+fn two_scans(env: &TestEnv) -> (PathBuf, String, String) {
+    let root = env.work_dir().canonicalize().unwrap().join("two");
+    for dir in ["keep", "big"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+        std::fs::write(root.join(dir).join("file"), vec![0u8; 20_000]).unwrap();
+    }
+    let older = save_with(env, &root, &["--test-now", "2036-12-30T00:00:00Z"]);
+    let newer = save_with(
+        env,
+        &root,
+        &["--exclude", "big", "--test-now", "2036-12-31T00:00:00Z"],
+    );
+    (root, older, newer)
+}
+
+/// What `tool`, given `arguments` and a `path`, reads with no `scan_id` and
+/// with `latest`: at the root, which both scans hold, the newer, taken with
+/// other options than the tool's verb would scan with; at `big`, which the
+/// newer one listed and left out, the older.
+fn every_tool_reads_the_same_scan(tool: &str, arguments: &Value) {
+    let env = TestEnv::new();
+    let (root, older, newer) = two_scans(&env);
+    let with = |path: &Path, latest: bool| {
+        let mut arguments = arguments.clone();
+        arguments["path"] = json!(path);
+        if latest {
+            arguments["scan_id"] = json!("latest");
+        }
+        arguments
+    };
+    let big = root.join("big");
+    let served = serve(
+        &env,
+        &roots(&[&root]),
+        &[
+            call(1, tool, &with(&root, false)),
+            call(2, tool, &with(&root, true)),
+            call(3, tool, &with(&big, false)),
+            call(4, tool, &with(&big, true)),
+        ],
+    );
+    for (id, expected) in [(1, &newer), (2, &newer), (3, &older), (4, &older)] {
+        let result = served.result(id);
+        assert_eq!(result["isError"], false, "{tool} {id}: {result}");
+        assert_eq!(
+            result["structuredContent"]["scan"]["id"],
+            expected.as_str(),
+            "{tool} {id}: {result}"
+        );
+    }
+}
+
+#[test]
+fn p5_mcp_05_duscope_summary_reads_the_scan_every_tool_reads() {
+    every_tool_reads_the_same_scan("duscope_summary", &json!({}));
+}
+
+#[test]
+fn p5_mcp_05_duscope_top_reads_the_scan_every_tool_reads() {
+    every_tool_reads_the_same_scan("duscope_top", &json!({"files": true}));
+}
+
+#[test]
+fn p5_mcp_05_duscope_by_type_reads_the_scan_every_tool_reads() {
+    every_tool_reads_the_same_scan("duscope_by_type", &json!({}));
+}
+
+#[test]
+fn p5_mcp_05_duscope_caches_reads_the_scan_every_tool_reads() {
+    every_tool_reads_the_same_scan("duscope_caches", &json!({}));
+}
+
+#[test]
+fn p5_mcp_05_duscope_stale_reads_the_scan_every_tool_reads() {
+    every_tool_reads_the_same_scan("duscope_stale", &json!({}));
+}
+
+#[test]
+fn p5_mcp_05_duscope_explain_reads_the_scan_every_tool_reads() {
+    every_tool_reads_the_same_scan("duscope_explain", &json!({}));
+}
+
+#[test]
+fn p5_mcp_05_duscope_query_reads_the_scan_every_tool_reads() {
+    every_tool_reads_the_same_scan("duscope_query", &json!({"sql": "SELECT 1 AS one"}));
+}
+
+#[test]
+fn p5_mcp_05_duscope_schema_reads_the_scan_every_tool_reads() {
+    every_tool_reads_the_same_scan("duscope_schema", &json!({}));
+}
+
+/// A call that asks for access times reads the newest scan that holds them,
+/// one taken with `--attrs full`, though a newer scan of the root was taken
+/// without: the one scan every tool reads otherwise holds none.
+#[test]
+fn p5_mcp_05_duscope_stale_with_atime_reads_the_newest_scan_with_access_times() {
+    let env = TestEnv::new();
+    let base = small_tree(&env);
+    let root = base.join("root");
+    let full = save_with(
+        &env,
+        &root,
+        &["--attrs", "full", "--test-now", "2036-12-30T00:00:00Z"],
+    );
+    let basic = save_with(&env, &root, &["--test-now", "2036-12-31T00:00:00Z"]);
+    let atime = json!({"path": root, "atime": true, "older_than": "1h", "min_size": "1"});
+    let mut latest = atime.clone();
+    latest["scan_id"] = json!("latest");
+    let served = serve(
+        &env,
+        &roots(&[&root]),
+        &[
+            call(1, "duscope_stale", &atime),
+            call(2, "duscope_stale", &latest),
+            call(3, "duscope_stale", &json!({"path": root})),
+        ],
+    );
+    for (id, expected) in [(1, &full), (2, &full), (3, &basic)] {
+        let result = served.result(id);
+        assert_eq!(result["isError"], false, "{id}: {result}");
+        assert_eq!(
+            result["structuredContent"]["scan"]["id"],
+            expected.as_str(),
+            "{id}: {result}"
+        );
+    }
+}
+
+/// `duscope_scan` with `max_age` hands back a saved scan, which then counts
+/// as the newest the server handed out: the trim after the next save keeps
+/// it, where it had kept the eight saved last.
+#[test]
+fn p5_mcp_05_a_scan_max_age_hands_back_survives_the_next_save() {
+    let env = TestEnv::new();
+    let base = env.work_dir().canonicalize().unwrap().join("dirs");
+    let dirs: Vec<PathBuf> = (0..=8).map(|n| base.join(format!("d{n}"))).collect();
+    for dir in &dirs {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("file"), b"x").unwrap();
+    }
+    let mut calls: Vec<Value> = (1..=8)
+        .zip(&dirs)
+        .map(|(n, dir)| call(n, "duscope_scan", &json!({"root": dir})))
+        .collect();
+    calls.push(call(
+        9,
+        "duscope_scan",
+        &json!({"root": dirs[0], "max_age": "1h"}),
+    ));
+    calls.push(call(10, "duscope_scan", &json!({"root": dirs[8]})));
+    let served = serve(&env, &roots(&[&base]), &calls);
+    let id = |n: u64| {
+        let result = served.result(n);
+        assert_eq!(result["isError"], false, "{n}: {result}");
+        result["structuredContent"]["scan"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first = id(1);
+    assert_eq!(id(9), first, "max_age handed back the first scan");
+    let kept = saved_ids(&env);
+    assert_eq!(kept.len(), 8, "{kept:?}");
+    assert!(
+        kept.contains(&first),
+        "the scan handed back is kept: {kept:?}"
+    );
+    assert!(
+        !kept.contains(&id(2)),
+        "the oldest handed out goes: {kept:?}"
+    );
+}
+
+/// A miss through a tool counts no saved scan of an older index version:
+/// such a scan says nothing of its root, so the roots cannot place it, and
+/// the count would tell a client of scans outside them. From a shell the
+/// miss says how many the index directory holds.
+#[test]
+fn p5_mcp_05_a_tool_s_miss_counts_no_saved_scan_the_roots_cannot_place() {
+    let env = TestEnv::new();
+    let base = small_tree(&env);
+    let root = base.join("root");
+    let scans = env.index_dir().join("scans");
+    std::fs::create_dir_all(&scans).unwrap();
+    let older = scans.join("f17ed0000200.db");
+    let fixtures =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/duscope-core/tests/fixtures/index");
+    std::fs::copy(fixtures.join("v2.0.db"), &older).unwrap();
+    std::fs::set_permissions(&older, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let shell: Value =
+        serde_json::from_str(&cli_json(&env, &args(&[&"summary", &root, &"--no-scan"]))).unwrap();
+    let message = shell["error"]["message"].as_str().unwrap();
+    assert!(
+        message.ends_with(
+            " (the index directory holds 1 saved scan of an older index version, which this \
+             duscope cannot read)"
+        ),
+        "{message}"
+    );
+    let served = serve(
+        &env,
+        &roots(&[&root]),
+        &[
+            call(1, "duscope_summary", &json!({"path": root})),
+            call(2, "duscope_top", &json!({"path": root})),
+        ],
+    );
+    for id in 1..=2 {
+        let error = &served.result(id)["structuredContent"]["error"];
+        assert_eq!(error["code"], "scan_not_found", "{error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(!message.contains("older index version"), "{message}");
+    }
+}

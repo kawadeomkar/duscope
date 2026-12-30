@@ -760,10 +760,11 @@ setups on Linux; some volumes on macOS, an SMB share among them), the file
 is given its name by a hard link, which never replaces either, and its
 temporary name is then removed. A crash or a kill between the two leaves
 the temporary name beside the saved scan, a second name of the same file:
-`duscope scans --prune` removes it once its writer has exited or a day has
-passed. A filesystem with neither such a rename nor hard links refuses the
-save, naming both errors; give `--index-dir` a directory on another
-filesystem.
+`duscope scans --prune`, and the next save, remove it once its writer has
+exited, at once where its process id names no process here, else after a
+day ([Saves that share an index directory](#saves-that-share-an-index-directory)).
+A filesystem with neither such a rename nor hard links refuses the save,
+naming both errors; give `--index-dir` a directory on another filesystem.
 
 ### `scans --prune` after the clock is set back
 
@@ -785,6 +786,58 @@ file while it is built. On an NFS mount whose locks fail (an NFSv3 server
 or client with no lock service running), every save fails with SQLite's
 locking error. Mount the share with working locks, or give `--index-dir` a
 local directory. On macOS the file is built without locks.
+
+### A save stopped by a signal
+
+From the creation of a save's temporary file to its rename (a rescan the
+interactive viewer runs aside), `SIGINT`, `SIGTERM` and `SIGHUP` stop the
+save, which removes its file; then `SIGINT`
+exits 130, and `SIGTERM` and `SIGHUP` end the process as their default
+action does (a shell reports 143 and 129). The MCP server answers the call
+whose save stopped `interrupted`, then ends the same way. `SIGKILL`, any
+other signal, or a crash leaves the temporary file and its lock file, and
+the system lets go of the save's lock. Every save first removes such
+files, as `duscope scans --prune` does, and the MCP server does so as it
+starts ([Saves that share an index directory](#saves-that-share-an-index-directory)).
+
+### Saves that share an index directory
+
+Before it makes its temporary file, a save makes a lock file beside it,
+named as the temporary file with `.lock` after, and takes an exclusive lock
+(`flock`) on it; it removes the lock file only once the temporary file is
+renamed or removed. SQLite never opens the lock file, so the lock covers
+nothing SQLite reads or writes, on a local disk as on NFS or SMB. The
+system lets go of the lock when the save's process ends, however it ends.
+Every save, `duscope scans --prune`, and the MCP server as it starts keep a
+write's files while that lock is held, whatever their age or the writer's
+process id; a lock refused with `EACCES`, as a Linux SMB (CIFS) mount
+refuses one another holds, counts as held. A writer in another PID
+namespace, or on another system sharing the index directory, whose process
+id names no process here, and one stopped for more than a day, keep their
+files. Files whose lock is free go once their writer's process id names no
+process here or they are more than a day old, the temporary file first and
+then its lock file. A temporary
+file with no lock file beside it, as an earlier duscope leaves one, and a
+lock file with no temporary file, as a save killed as it began or ended
+leaves one, are judged the same way. A sweep looks at a lock file under a
+shared lock, which it holds until it has removed that write's files. The
+save tries for its own lock 100 times, a millisecond apart, never waiting
+for the lock itself. A lock file a sweep removed before its lock was had,
+or whose lock a sweep's look still holds after those tries, the save makes
+again, three times at most, and it makes its temporary file only once its
+lock file is locked at its name. Where it does not get the lock, as on a
+filesystem that takes no locks, it goes on, and its files are judged by the
+writer's process id and their age alone.
+
+Some locks hold only on the system that takes them: those of an NFS mount
+with `nolock`, or with `local_lock=flock` or `local_lock=all`, of a CIFS
+mount with `nobrl`, of a macOS mount with `locallocks`, and of a FUSE
+filesystem without lock support. A save on another system sharing such
+a directory does not see the lock, takes a writer whose process id names
+no process there for gone, and removes its files, which fails that write
+with `index_write_failed`. Mount
+the share with locks every system sees, or give each system its own
+`--index-dir`.
 
 ## Output
 

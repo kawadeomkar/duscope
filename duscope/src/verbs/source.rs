@@ -137,7 +137,8 @@ pub fn source(
         }
     }
     if index_args.no_scan {
-        // `latest` takes only a scan with this command's scan options, and
+        // Only `latest` misses here: a scan `--scan` names is found or fails
+        // above. It takes only a scan with this command's scan options, and
         // the files of patterns they name unchanged since it read them; one
         // `--scan` names is read whatever they were.
         let shown = path.as_deref().unwrap_or(&cwd).display().to_string();
@@ -146,26 +147,15 @@ pub fn source(
         } else {
             ""
         };
-        let (message, hint) = match selector {
-            ScanSelector::Latest => (
-                format!(
-                    "no saved scan holds {shown} that was taken with this command's scan \
-                     options{files}, and --no-scan forbids scanning it{}",
-                    older_skipped(index_dir)
-                ),
-                format!(
-                    "Run duscope scans {shown} to list its saved scans and name one with --scan, \
-                     or drop --no-scan"
-                ),
-            ),
-            _ => (
-                format!(
-                    "no saved scan holds {shown}, and --no-scan forbids scanning it{}",
-                    older_skipped(index_dir)
-                ),
-                format!("Run duscope scan --save {shown}, or drop --no-scan"),
-            ),
-        };
+        let message = format!(
+            "no saved scan holds {shown} that was taken with this command's scan \
+             options{files}, and --no-scan forbids scanning it{}",
+            older_skipped(index_dir)
+        );
+        let hint = format!(
+            "Run duscope scans {shown} to list its saved scans and name one with --scan, or \
+             drop --no-scan"
+        );
         return Err(Failure::new(Exit::NotFound, "scan_not_found", message).hint(hint));
     }
     let scanned = scan::scan_reading(walk, &[], &files)?;
@@ -310,13 +300,20 @@ pub fn scanned(index: &Index) -> bool {
     index.meta().source == "scan"
 }
 
-/// What the message of a lookup that found no saved scan adds where it
-/// skipped saved scans in `index_dir` of an older index version, which
-/// this duscope cannot read (an earlier release saved them): how many, in
-/// parentheses after the message; else nothing. The lookup itself passes
-/// over every file it cannot read, so this one reads each again, as only
-/// a failure does.
+/// What the message of a lookup that found no saved scan adds where
+/// `index_dir` holds saved scans of an older index version, which this
+/// duscope cannot read (an earlier release saved them): how many the
+/// directory holds, in parentheses after the message; else nothing. The
+/// count is the directory's, not the lookup's: a scan this duscope cannot
+/// read says nothing of its root, so whether it could have held the path is
+/// not known. The lookup itself passes over every file it cannot read, so
+/// this one reads each again, as only a failure does. Under an MCP tool call
+/// nothing: the roots cannot place such a scan, and a count of them would
+/// tell a client of scans of any tree, outside the roots too.
 pub(super) fn older_skipped(index_dir: Option<&Path>) -> String {
+    if super::mcp::bound_roots().is_some() {
+        return String::new();
+    }
     let count = index_dir
         .and_then(|dir| index_files(dir).ok())
         .unwrap_or_default()
@@ -330,11 +327,12 @@ pub(super) fn older_skipped(index_dir: Option<&Path>) -> String {
         .count();
     match count {
         0 => String::new(),
-        1 => " (1 saved scan of an older index version was skipped: this duscope cannot read it)"
+        1 => " (the index directory holds 1 saved scan of an older index version, which this \
+              duscope cannot read)"
             .to_owned(),
         n => format!(
-            " ({n} saved scans of an older index version were skipped: this duscope cannot \
-             read them)"
+            " (the index directory holds {n} saved scans of an older index version, which this \
+             duscope cannot read)"
         ),
     }
 }

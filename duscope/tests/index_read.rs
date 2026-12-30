@@ -1288,8 +1288,8 @@ fn p5_walk_14_a_lookup_that_skipped_older_scans_says_so() {
         assert_eq!(envelope["error"]["code"], "scan_not_found", "{envelope}");
         envelope["error"]["message"].as_str().unwrap().to_owned()
     };
-    let two =
-        " (2 saved scans of an older index version were skipped: this duscope cannot read them)";
+    let two = " (the index directory holds 2 saved scans of an older index version, which this \
+               duscope cannot read)";
     // `--no-scan`'s message as it says what was not found, then the count.
     for verb in ["summary", "top"] {
         let message = refused(&[verb, path, "--no-scan", "--json"], None);
@@ -1311,8 +1311,8 @@ fn p5_walk_14_a_lookup_that_skipped_older_scans_says_so() {
     assert_eq!(
         refused(&["rescan", path, "--json"], None),
         format!(
-            "no saved scan holds {path} (1 saved scan of an older index version was skipped: \
-             this duscope cannot read it)"
+            "no saved scan holds {path} (the index directory holds 1 saved scan of an older \
+             index version, which this duscope cannot read)"
         )
     );
     fs::remove_file(&older[1]).unwrap();

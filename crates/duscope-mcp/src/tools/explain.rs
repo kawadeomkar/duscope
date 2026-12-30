@@ -1,10 +1,12 @@
 //! `duscope_explain`: the facts about one file or directory (`explain`),
 //! from a saved scan, or the path as it is now.
 
+use duscope_walk::Attrs;
 use serde_json::{Map, Value};
 
 use super::{
-    Annotations, CommandLine, Context, Invocation, READ_ONLY, Tool, entry_argument, scan_argument,
+    Annotations, CommandLine, Context, Invocation, READ_ONLY, Tool, chosen, entry_argument,
+    scan_argument,
 };
 use crate::roots::Refusal;
 
@@ -44,8 +46,8 @@ impl Tool for Explain {
         // where it leads is never read.
         let path = entry_argument(arguments, "path", scan.as_ref(), context.roots)?;
         let mut line = CommandLine::new(arguments);
-        if let Some(scan) = scan {
-            line.push("--scan").push(scan.selector);
+        if let Some(selector) = chosen(scan, &path, context, Attrs::Basic) {
+            line.push("--scan").push(selector);
         }
         line.push(path);
         Ok(line.invocation("explain"))

@@ -68,6 +68,8 @@ fn knobs(env: &TestEnv) -> Vec<(&'static str, String)> {
         ("DUSCOPE_TEST_KILL_BEFORE_RENAME", "1".to_owned()),
         // The index write's first long statement waits.
         ("DUSCOPE_TEST_SLOW_WRITE_MS", SLOW_WRITE_MS.to_string()),
+        // A save waits before it locks its lock file (and a sweep before it removes).
+        ("DUSCOPE_TEST_LOCK_PAUSE_MS", SLOW_WRITE_MS.to_string()),
         // The Full Disk Access probe meets macOS's refusal, on any platform.
         ("DUSCOPE_TEST_TCC", "denied".to_owned()),
         // `clean`'s Trash takes only what a Trash of the test's own can.

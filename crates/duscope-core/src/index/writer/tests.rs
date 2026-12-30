@@ -481,7 +481,9 @@ fn p5_core_07_a_write_stopped_under_way_interrupts_its_statement_and_leaves_noth
     let seen = RefCell::new(None);
     let create = |db: &Connection, ddl: &str| {
         // The rows are in, under the name the write will rename.
-        *seen.borrow_mut() = Some(left(&dir));
+        let mut names = left(&dir);
+        names.sort();
+        *seen.borrow_mut() = Some(names);
         stop.store(true, Ordering::Relaxed);
         let built = db.execute_batch(ddl);
         let code = built
@@ -497,7 +499,10 @@ fn p5_core_07_a_write_stopped_under_way_interrupts_its_statement_and_leaves_noth
     let pid = std::process::id();
     assert_eq!(
         seen.into_inner(),
-        Some(vec![format!("{}.db.tmp-{pid}", meta.scan_id)])
+        Some(vec![
+            format!("{}.db.tmp-{pid}", meta.scan_id),
+            format!("{}.db.tmp-{pid}.lock", meta.scan_id)
+        ])
     );
     assert_eq!(left(&dir), Vec::<String>::new(), "no .db, no .db.tmp-*");
 }
@@ -557,6 +562,52 @@ fn p5_core_07_a_write_never_stopped_is_whole() {
         .query_row("PRAGMA integrity_check", [], |r| r.get(0))
         .unwrap();
     assert_eq!(ok, "ok");
+}
+
+/// `EACCES`, with which a Linux CIFS (SMB) mount refuses a lock another
+/// holds: 13 on Linux and on macOS.
+fn refused() -> Result<(), fs::TryLockError> {
+    Err(fs::TryLockError::Error(std::io::Error::from_raw_os_error(
+        13,
+    )))
+}
+
+/// A lock refused with `EACCES` is one another holds, for a sweep's look
+/// and for a save alike (`tried`): the save tries for it again as it does
+/// for one refused with `EWOULDBLOCK`, and takes it once it is free, or
+/// finds it held after its tries. Any other error says neither.
+#[test]
+fn p5_mcp_05_a_lock_refused_with_eacces_is_held_by_another_and_tried_again() {
+    use super::{HOLD_TRIES, Tried, lock, tried};
+    assert!(matches!(tried(refused()), Tried::Held));
+    assert!(matches!(
+        tried(Err(fs::TryLockError::WouldBlock)),
+        Tried::Held
+    ));
+    assert!(matches!(tried(Ok(())), Tried::Taken));
+    assert!(matches!(
+        tried(Err(fs::TryLockError::Error(std::io::Error::from(
+            std::io::ErrorKind::Unsupported
+        )))),
+        Tried::Failed(_)
+    ));
+    let env = duscope_testkit::TestEnv::new();
+    let path = env.tmp_dir().join("lock");
+    let file = fs::File::create(&path).unwrap();
+    let mut tries = 0;
+    let found = lock(&file, |_| {
+        tries += 1;
+        if tries < 5 { refused() } else { Ok(()) }
+    });
+    assert!(matches!(found, Tried::Taken), "{found:?}");
+    assert_eq!(tries, 5);
+    let mut tries = 0;
+    let found = lock(&file, |_| {
+        tries += 1;
+        refused()
+    });
+    assert!(matches!(found, Tried::Held), "{found:?}");
+    assert_eq!(tries, HOLD_TRIES);
 }
 
 /// The writer sets the page size the reader holds a file to, 4 KiB, rather

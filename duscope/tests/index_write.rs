@@ -131,10 +131,11 @@ fn p2_idx_02_a_kill_between_write_and_rename_leaves_no_db() {
     assert!(!names.iter().any(is_db), "{names:?}");
     assert_eq!(
         names.len(),
-        1,
-        "the temporary file stays for scans --prune: {names:?}"
+        2,
+        "the temporary file and its lock file stay for scans --prune: {names:?}"
     );
     assert!(names[0].contains(".db.tmp-"), "{names:?}");
+    assert_eq!(names[1], format!("{}.lock", names[0]), "{names:?}");
 }
 
 #[test]

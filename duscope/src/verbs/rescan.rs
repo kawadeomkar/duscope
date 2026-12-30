@@ -231,7 +231,7 @@ pub fn in_viewer(file: &Path, dir: &Path, shown: &Path) -> Result<PathBuf, Stopp
     };
     let id = scan::scan_id(&scanned)?;
     // The id it is saved under, a fresh one where `id` names a saved scan.
-    let id = scan::write_index(&scanned, &walk, &excludes, &id, dir)?;
+    let id = scan::write_index_in_viewer(&scanned, &walk, &excludes, &id, dir)?;
     Ok(index_path(dir, &id))
 }
 
