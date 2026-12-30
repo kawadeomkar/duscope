@@ -906,3 +906,315 @@ fn p5_sec_19_diff_of_two_roots_takes_each_scans_ties_together() {
         );
     }
 }
+
+/// The stream of a walk of the tree `entries` names below [`CHAIN_ROOT`]:
+/// each a path and its kind and bytes, every directory before what it
+/// holds.
+fn stream(entries: &[(&str, duscope_walk::Kind, u64)]) -> Vec<duscope_walk::ScanEvent> {
+    let mut dirs: std::collections::HashMap<&str, u32> = [("", 0)].into();
+    let mut events = vec![chain_entry(b"t", 0, Some(0), 0)];
+    for &(path, kind, bytes) in entries {
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let dir = (kind == duscope_walk::Kind::Dir).then(|| {
+            let id = u32::try_from(dirs.len()).unwrap();
+            dirs.insert(path, id);
+            id
+        });
+        let mut event = chain_entry(name.as_bytes(), dirs[parent], dir, bytes);
+        if let duscope_walk::ScanEvent::Entry(entry) = &mut event {
+            entry.kind = kind;
+        }
+        events.push(event);
+    }
+    events
+}
+
+/// The tree [`p5_core_33_saved_scans_diff_as_their_trees_in_memory_do`]
+/// compares from: every change a walk meets (a file grown, shrunk, added
+/// or removed, a directory added or removed whole, a file become a
+/// directory and the reverse, another kind of file) beside entries that
+/// did not change, files before subdirectories in each directory.
+fn changed_trees() -> (Vec<duscope_walk::ScanEvent>, Vec<duscope_walk::ScanEvent>) {
+    use duscope_walk::Kind::{Dir, File, Symlink};
+    let old = [
+        ("a.txt", File, 3 * MIB),
+        ("gone.txt", File, 2 * MIB),
+        ("grow.bin", File, MIB),
+        ("k1", File, MIB),
+        ("link", File, 10),
+        ("shrink.bin", File, 5 * MIB),
+        ("small.bin", File, 1_000),
+        ("k2", Dir, 0),
+        ("k2/x.bin", File, 4 * MIB),
+        ("olddir", Dir, 0),
+        ("olddir/1.bin", File, MIB),
+        ("olddir/2.bin", File, MIB),
+        ("sub", Dir, 0),
+        ("sub/same.bin", File, 2 * MIB),
+        ("sub/deep", Dir, 0),
+        ("sub/deep/f.bin", File, MIB),
+        ("sub/deep/g.bin", File, 3 * MIB),
+    ];
+    let new = [
+        ("a.txt", File, 3 * MIB),
+        ("grow.bin", File, 3 * MIB),
+        ("k2", File, MIB),
+        ("link", Symlink, 10),
+        ("shrink.bin", File, 2 * MIB),
+        ("small.bin", File, 2_000),
+        ("tiny.txt", File, 100),
+        ("k1", Dir, 0),
+        ("k1/in.bin", File, 2 * MIB),
+        ("newdir", Dir, 0),
+        ("newdir/n.bin", File, 7 * MIB),
+        ("newdir/m", Dir, 0),
+        ("newdir/m/o.bin", File, MIB),
+        ("sub", Dir, 0),
+        ("sub/same.bin", File, 2 * MIB),
+        ("sub/deep", Dir, 0),
+        ("sub/deep/f.bin", File, 6 * MIB),
+        ("sub/deep/g.bin", File, 3 * MIB),
+    ];
+    (stream(&old), stream(&new))
+}
+
+/// A tree in memory of `events`, as [`crate::query::tests::written`] saves it.
+fn in_memory(events: Vec<duscope_walk::ScanEvent>) -> (Arena, RollUp) {
+    let mut arena = Arena::new(Attrs::Basic);
+    for event in events {
+        arena.push(event).unwrap();
+    }
+    let rollup = roll_up(&mut arena);
+    (arena, rollup)
+}
+
+/// P5-CORE-33: `diff` of two saved scans, as the verb reads them (each a
+/// [`Subtree`] of its index at the root), lists what it lists of the same
+/// two trees in memory, row for row and in the same order, whatever the
+/// query: with and without `--min-delta`, a limit, `--depth` and either
+/// size. Its rows are pinned too.
+#[test]
+fn p5_core_33_saved_scans_diff_as_their_trees_in_memory_do() {
+    let env = TestEnv::new();
+    let scans = env.tmp_dir().join("scans");
+    let (old_events, new_events) = changed_trees();
+    written(&scans.join("old"), old_events.clone());
+    written(&scans.join("new"), new_events.clone());
+    let (old_index, new_index) = (opened(&scans, "old"), opened(&scans, "new"));
+    let (old_saved, new_saved) = (Subtree::new(&old_index, 0), Subtree::new(&new_index, 0));
+    let ((oa, or), (na, nr)) = (in_memory(old_events), in_memory(new_events));
+    let old_memory = ArenaView::new(&oa, &or, PathBuf::from(CHAIN_ROOT));
+    let new_memory = ArenaView::new(&na, &nr, PathBuf::from(CHAIN_ROOT));
+    let queries = [
+        query(),
+        DiffQuery {
+            min_delta: 0,
+            ..query()
+        },
+        DiffQuery {
+            limit: Some(3),
+            ..query()
+        },
+        DiffQuery {
+            depth: Some(1),
+            min_delta: 0,
+            ..query()
+        },
+        DiffQuery {
+            size: SizeKind::Allocated,
+            min_delta: 0,
+            limit: Some(4),
+            depth: None,
+        },
+    ];
+    for q in &queries {
+        let saved = diff(&old_saved, &new_saved, q);
+        assert_eq!(saved, diff(&old_memory, &new_memory, q), "{q:?}");
+        assert_eq!(old_index.failure(), None);
+        assert_eq!(new_index.failure(), None);
+    }
+    let (page, totals) = diff(&old_saved, &new_saved, &queries[0]);
+    let listed: Vec<(String, &str, Option<u64>)> = page
+        .entries
+        .iter()
+        .map(|e| (rows_path(e), e.change, e.collapsed_count))
+        .collect();
+    let row = |path: &str, change, count| (path.to_owned(), change, count);
+    assert_eq!(
+        listed,
+        [
+            row("newdir", "added", Some(4)),
+            row("sub/deep/f.bin", "grown", None),
+            row("k2", "kind_changed", None),
+            row("shrink.bin", "shrunk", None),
+            row("gone.txt", "removed", None),
+            row("grow.bin", "grown", None),
+            row("olddir", "removed", Some(3)),
+            row("k1", "kind_changed", None),
+            row("tiny.txt", "added", None),
+            row("link", "kind_changed", None),
+        ]
+    );
+    assert_eq!(
+        (
+            totals.added_count,
+            totals.removed_count,
+            totals.changed_count
+        ),
+        (8, 7, 5)
+    );
+}
+
+/// A row's path below [`CHAIN_ROOT`].
+fn rows_path(entry: &DiffEntry) -> String {
+    let below = entry.path.strip_prefix(CHAIN_ROOT).unwrap_or(&entry.path);
+    below.trim_start_matches('/').to_owned()
+}
+
+/// A view that counts, for each entry, the reads of its node and of its
+/// name, and gives the saved scan it reads ([`TreeView::as_index`]) as the
+/// view it wraps does, so that a walk holds each entry to the layout
+/// through it.
+struct Counted<'a, V: crate::query::TreeView + ?Sized> {
+    view: &'a V,
+    nodes: std::cell::RefCell<Vec<u32>>,
+    names: std::cell::RefCell<Vec<u32>>,
+}
+
+impl<'a, V: crate::query::TreeView + ?Sized> Counted<'a, V> {
+    fn new(view: &'a V) -> Counted<'a, V> {
+        let len = view.len() as usize;
+        Counted {
+            view,
+            nodes: std::cell::RefCell::new(vec![0; len]),
+            names: std::cell::RefCell::new(vec![0; len]),
+        }
+    }
+}
+
+impl<V: crate::query::TreeView + ?Sized> crate::query::TreeView for Counted<'_, V> {
+    fn len(&self) -> u32 {
+        self.view.len()
+    }
+
+    fn node(&self, id: u32) -> crate::query::Node {
+        self.nodes.borrow_mut()[id as usize] += 1;
+        self.view.node(id)
+    }
+
+    fn root_path(&self) -> &std::path::Path {
+        self.view.root_path()
+    }
+
+    fn full_attrs(&self) -> bool {
+        self.view.full_attrs()
+    }
+
+    fn name(&self, id: u32) -> std::borrow::Cow<'_, [u8]> {
+        self.names.borrow_mut()[id as usize] += 1;
+        self.view.name(id)
+    }
+
+    fn as_index(&self) -> Option<(&crate::index::Index, u32)> {
+        self.view.as_index()
+    }
+}
+
+/// P5-CORE-33: `diff` of two saved scans of an unchanged tree, as the
+/// verb reads them, reads each entry's node once and each name below the
+/// root once, in both scans: listing a directory's children reads what
+/// comparing them and walking below them needs, and none is read again.
+/// The root's node is read once more, for the totals' net bytes. Before
+/// P5-CORE-33, a file's node was read twice (to hold it to the layout,
+/// then to compare it) and a directory's four times.
+#[test]
+fn p5_core_33_diff_reads_each_entrys_node_and_name_once() {
+    let env = TestEnv::new();
+    let scans = env.tmp_dir().join("scans");
+    let (events, _) = changed_trees();
+    written(&scans.join("old"), events.clone());
+    written(&scans.join("new"), events);
+    let (old_index, new_index) = (opened(&scans, "old"), opened(&scans, "new"));
+    let (old_saved, new_saved) = (Subtree::new(&old_index, 0), Subtree::new(&new_index, 0));
+    let (old, new) = (Counted::new(&old_saved), Counted::new(&new_saved));
+    let (page, totals) = diff(&old, &new, &query());
+    assert_eq!(page.total_count, 0);
+    assert_eq!(totals, DiffTotals::default());
+    for view in [&old, &new] {
+        let nodes = view.nodes.borrow();
+        let names = view.names.borrow();
+        assert_eq!(nodes.len(), 18);
+        assert_eq!(nodes[0], 2, "the root's node");
+        assert!(
+            nodes[1..].iter().all(|&n| n == 1),
+            "node reads by id: {nodes:?}"
+        );
+        assert_eq!(names[0], 0, "the root's name");
+        assert!(
+            names[1..].iter().all(|&n| n == 1),
+            "name reads by id: {names:?}"
+        );
+    }
+}
+
+/// P5-CORE-33: a saved scan whose rows break the layout a walk holds them
+/// to fails `diff` with the first row it reads that does not hold, worded
+/// as before: a file that names another directory its parent, a
+/// directory that does, and a directory whose subtree ends past the
+/// root's; in the old scan or the new.
+#[test]
+fn p5_core_33_a_row_out_of_the_layout_fails_the_diff_as_before() {
+    let env = TestEnv::new();
+    let (events, _) = changed_trees();
+    // Ids, as the writer lays the tree out: 0 the root, 1-7 its files
+    // (a.txt, gone.txt, grow.bin, k1, link, shrink.bin, small.bin), 8 k2,
+    // 9 k2/x.bin, 10 olddir, 11-12 its files, 13 sub, 14 sub/same.bin,
+    // 15 sub/deep, 16-17 its files.
+    let damages = [
+        (
+            "UPDATE files SET parent_id = 8 WHERE id = 14",
+            "dirs row 13: its files_end takes in id 14 as a file, which is not a file whose \
+             parent_id is 13",
+        ),
+        (
+            "UPDATE dirs SET parent_id = 10 WHERE id = 15",
+            "dirs row 13: its last_id takes in id 15 as a directory, which is not a directory \
+             whose parent_id is 13",
+        ),
+        (
+            "UPDATE dirs SET last_id = 16 WHERE id = 0",
+            "dirs row 13: its parent_id 0 and last_id 17 put it outside the subtree of the entry \
+             0, which ends at 16",
+        ),
+    ];
+    for (at, (damage, reported)) in damages.iter().enumerate() {
+        for damaged in ["old", "new"] {
+            let scans = env.tmp_dir().join(format!("scans-{at}-{damaged}"));
+            written(&scans.join("old"), events.clone());
+            written(&scans.join("new"), events.clone());
+            let file = crate::index::index_path(
+                &scans.join(damaged),
+                &crate::index::ScanId::new(b"chain", 1, [0; 8]),
+            );
+            rusqlite::Connection::open(&file)
+                .unwrap()
+                .execute(damage, [])
+                .unwrap();
+            let (old_index, new_index) = (opened(&scans, "old"), opened(&scans, "new"));
+            let old = Subtree::new(&old_index, 0);
+            let new = Subtree::new(&new_index, 0);
+            diff(&old, &new, &query());
+            let (failed, held) = if damaged == "old" {
+                (&old_index, &new_index)
+            } else {
+                (&new_index, &old_index)
+            };
+            assert_eq!(
+                failed.failure().as_deref(),
+                Some(*reported),
+                "{damage}, {damaged}"
+            );
+            assert_eq!(held.failure(), None, "{damage}, {damaged}");
+        }
+    }
+}

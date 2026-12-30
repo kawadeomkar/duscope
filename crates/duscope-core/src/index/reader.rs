@@ -84,7 +84,7 @@ use duscope_walk::{Attrs, Flags, Kind};
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
 use rusqlite::trace::{StmtRef, TraceEvent, TraceEventCodes};
-use rusqlite::types::{Value, ValueRef};
+use rusqlite::types::{FromSql, FromSqlResult, Value, ValueRef};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, PrepFlags, Row, Statement};
 use unicode_normalization::UnicodeNormalization;
 
@@ -350,6 +350,12 @@ const DIR_COLUMNS: &str = "id, last_id, files_end, parent_id, depth, cum_apparen
 const FILE_COLUMNS: &str = "f.id, f.parent_id, f.apparent, f.allocated, f.charged, f.mtime, \
      f.ctime, f.atime, f.btime, f.mode, f.nlink, f.kind, f.flags, d.depth, f.name";
 
+/// [`FILE_COLUMNS`] from `files AS f` alone, `NULL` in place of the
+/// parent's depth, which [`Index::read_block`] takes from the block's rows
+/// of `dirs`, or looks up.
+const BLOCK_FILE_COLUMNS: &str = "f.id, f.parent_id, f.apparent, f.allocated, f.charged, \
+     f.mtime, f.ctime, f.atime, f.btime, f.mode, f.nlink, f.kind, f.flags, NULL, f.name";
+
 /// Consecutive entries, from `start`: each one's node and name.
 #[derive(Debug)]
 struct Block {
@@ -360,6 +366,38 @@ struct Block {
     /// of a scan 3% more instructions.
     bytes: u32,
     entries: Vec<(Node, Vec<u8>)>,
+}
+
+/// The statements a walk over a saved scan keeps from one read to the next
+/// ([`Index::load`]): a block's rows of `dirs` and of `files`, and the
+/// depth of a file's parent before the block ([`Index::read_block`]), and
+/// an entry's row read alone ([`Index::read_one`]), each prepared at its
+/// first use. Each read runs its statement afresh, reset and bound again,
+/// so that the step budget ([`Budget`]) holds each run alone, as it holds
+/// a statement prepared for one read; the walk prepares each statement
+/// once, where a read without them prepares its own.
+#[derive(Debug, Default)]
+pub(crate) struct Held<'a> {
+    dirs: Option<Statement<'a>>,
+    files: Option<Statement<'a>>,
+    depth: Option<Statement<'a>>,
+    dir: Option<Statement<'a>>,
+    file: Option<Statement<'a>>,
+}
+
+/// The statement of `sql` for one read on `db`: the one `held` keeps,
+/// prepared there at its first use; or, for a read that keeps none, one
+/// prepared into `fresh` for this read alone.
+fn kept<'s, 'a>(
+    db: &'a Connection,
+    held: Option<&'s mut Option<Statement<'a>>>,
+    fresh: &'s mut Option<Statement<'a>>,
+    sql: impl FnOnce() -> String,
+) -> rusqlite::Result<&'s mut Statement<'a>> {
+    Ok(match held.unwrap_or(fresh) {
+        Some(stmt) => stmt,
+        empty => empty.insert(db.prepare(&sql())?),
+    })
 }
 
 /// What a scan could not read: a directory's id, the entry's name (none
@@ -1448,6 +1486,26 @@ impl Index {
     /// holds would otherwise cost a query each, and a crafted `n_entries`
     /// leaves billions of them.
     fn entry<T>(&self, id: u32, f: impl FnOnce(&(Node, Vec<u8>)) -> T) -> Option<T> {
+        self.entry_through(id, None, f)
+    }
+
+    /// Reads entry `id` into the caches as [`Index::entry`] would, through
+    /// the statements `held` keeps, so that a read of it that follows finds
+    /// it there: the reads a walk of the scan's entries makes, each block
+    /// and entry read alone with the statement it prepared for the one
+    /// before, where [`TreeView::node`] prepares one for each read.
+    pub(crate) fn load<'a>(&'a self, id: u32, held: &mut Held<'a>) {
+        let _ = self.entry_through(id, Some(held), |_| ());
+    }
+
+    /// [`Index::entry`], its block or entry read through the statements
+    /// `held` keeps, where it keeps them.
+    fn entry_through<'a, T>(
+        &'a self,
+        id: u32,
+        mut held: Option<&mut Held<'a>>,
+        f: impl FnOnce(&(Node, Vec<u8>)) -> T,
+    ) -> Option<T> {
         if self.failed() {
             return None;
         }
@@ -1458,10 +1516,15 @@ impl Index {
         let start = id - id % BLOCK;
         let mut blocks = self.blocks.borrow_mut();
         if let Some(at) = blocks.iter().position(|b| b.start == start) {
-            let block = blocks.remove(at);
-            let found = block.entries.get((id - start) as usize).map(f);
-            blocks.insert(0, block);
-            return found;
+            // Moved first, as the block used last; a walk's reads find it
+            // there, and leave the others where they are.
+            if let Some(used) = blocks.get_mut(..=at) {
+                used.rotate_right(1);
+            }
+            return blocks
+                .first()
+                .and_then(|block| block.entries.get((id - start) as usize))
+                .map(f);
         }
         if let Some(entry) = self.singles.borrow().get(&id) {
             return Some(f(entry));
@@ -1481,7 +1544,7 @@ impl Index {
         };
         if alone {
             drop(blocks);
-            match self.read_one(id) {
+            match self.read_one(id, held.as_deref_mut()) {
                 Ok(entry) => {
                     let found = f(&entry);
                     let mut singles = self.singles.borrow_mut();
@@ -1501,7 +1564,7 @@ impl Index {
                 }
             }
         }
-        let block = match self.read_block(start) {
+        let block = match self.read_block(start, held) {
             Ok(block) => block,
             Err(e) => {
                 drop(blocks);
@@ -1521,41 +1584,91 @@ impl Index {
     }
 
     /// Entry `id` alone, from whichever table holds it, its name within
-    /// [`NAME_BYTES`].
-    fn read_one(&self, id: u32) -> rusqlite::Result<(Node, Vec<u8>)> {
-        let dir = self
-            .db
-            .prepare(&format!("SELECT {DIR_COLUMNS} FROM dirs WHERE id = ?1"))?
-            .query_row([id], |row| {
-                Ok((
-                    dir_from_row(id, row, self.len)?,
-                    name_of("dirs", id, row.get(14)?)?,
-                ))
-            })
-            .optional()?;
+    /// [`NAME_BYTES`]; through `held`'s statements, where it keeps them.
+    fn read_one<'a>(
+        &'a self,
+        id: u32,
+        mut held: Option<&mut Held<'a>>,
+    ) -> rusqlite::Result<(Node, Vec<u8>)> {
+        let mut fresh = None;
+        let dir = kept(
+            &self.db,
+            held.as_deref_mut().map(|held| &mut held.dir),
+            &mut fresh,
+            || format!("SELECT {DIR_COLUMNS} FROM dirs WHERE id = ?1"),
+        )?
+        .query_row([id], |row| {
+            Ok((
+                dir_from_row(id, row, self.len)?,
+                name_of("dirs", id, row.get(14)?)?,
+            ))
+        })
+        .optional()?;
         if let Some(entry) = dir {
             return Ok(entry);
         }
-        self.db
-            .prepare(&format!(
-                "SELECT {FILE_COLUMNS} FROM files AS f LEFT JOIN dirs AS d ON d.id = f.parent_id \
-                 WHERE f.id = ?1"
-            ))?
-            .query_row([id], |row| {
-                Ok((file_from_row(id, row)?, name_of("files", id, row.get(14)?)?))
-            })
-            .map_err(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => missing(id, self.len),
-                e => e,
-            })
+        let mut fresh = None;
+        kept(
+            &self.db,
+            held.map(|held| &mut held.file),
+            &mut fresh,
+            || {
+                format!(
+                    "SELECT {FILE_COLUMNS} FROM files AS f LEFT JOIN dirs AS d \
+                     ON d.id = f.parent_id WHERE f.id = ?1"
+                )
+            },
+        )?
+        .query_row([id], |row| {
+            Ok((
+                file_from_row(id, row, |row| Ok((row.get(13)?, None)))?,
+                name_of("files", id, row.get(14)?)?,
+            ))
+        })
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => missing(id, self.len),
+            e => e,
+        })
     }
 
     /// The block of ids from `start`, every id in it found in one table or
     /// the other, each name within [`NAME_BYTES`] and together within
-    /// [`BLOCK_BYTES`].
-    fn read_block(&self, start: u32) -> rusqlite::Result<Block> {
+    /// [`BLOCK_BYTES`]; through `held`'s statements, where it keeps them.
+    ///
+    /// Its files are read apart from `dirs`: each takes its parent's depth
+    /// from the block's rows of `dirs` where the layout places the parent,
+    /// in the block before it, and from a lookup of the parent's row where
+    /// it lies before the block (one directory's in a sound layout, looked
+    /// up once). Where a file's parent's depth cannot be read so, the block
+    /// is read again with each file's row joined to its parent's, as an
+    /// entry read alone takes it, so that a damaged row is refused as that
+    /// read refuses it, with its message.
+    fn read_block<'a>(
+        &'a self,
+        start: u32,
+        mut held: Option<&mut Held<'a>>,
+    ) -> rusqlite::Result<Block> {
+        let mut apart = true;
+        match self.read_block_as(start, held.as_deref_mut(), &mut apart) {
+            Err(_) if !apart => self.read_block_as(start, held, &mut apart),
+            read => read,
+        }
+    }
+
+    /// [`Index::read_block`]'s read of the block from `start`, its files
+    /// read apart from `dirs` where `apart` holds, and else each joined to
+    /// its parent's row; `apart` cleared, and the read failed, where a
+    /// file's parent's depth could not be read apart.
+    fn read_block_as<'a>(
+        &'a self,
+        start: u32,
+        mut held: Option<&mut Held<'a>>,
+        apart: &mut bool,
+    ) -> rusqlite::Result<Block> {
         let end = start.saturating_add(BLOCK).min(self.len);
         let mut slots: Vec<Option<(Node, Vec<u8>)>> = (start..end).map(|_| None).collect();
+        // The depth of each directory of the block, by its id's place in it.
+        let mut depths: Vec<Option<u32>> = vec![None; slots.len()];
         let mut bytes = 0usize;
         let mut put = |id: u32, entry: (Node, Vec<u8>)| {
             bytes = bytes.saturating_add(entry.1.len());
@@ -1573,23 +1686,73 @@ impl Index {
             }
             Ok(())
         };
-        let mut dirs = self.db.prepare(&format!(
-            "SELECT {DIR_COLUMNS} FROM dirs WHERE id >= ?1 AND id < ?2"
-        ))?;
+        let mut fresh = None;
+        let dirs = kept(
+            &self.db,
+            held.as_deref_mut().map(|held| &mut held.dirs),
+            &mut fresh,
+            || format!("SELECT {DIR_COLUMNS} FROM dirs WHERE id >= ?1 AND id < ?2"),
+        )?;
         let mut rows = dirs.query([start, end])?;
         while let Some(row) = rows.next()? {
             let id: u32 = row.get(0)?;
             let node = dir_from_row(id, row, self.len)?;
+            if let Some(depth) = id
+                .checked_sub(start)
+                .and_then(|i| depths.get_mut(i as usize))
+            {
+                *depth = Some(node.depth);
+            }
             put(id, (node, name_of("dirs", id, row.get(14)?)?))?;
         }
-        let mut files = self.db.prepare(&format!(
-            "SELECT {FILE_COLUMNS} FROM files AS f LEFT JOIN dirs AS d ON d.id = f.parent_id \
-             WHERE f.id >= ?1 AND f.id < ?2"
-        ))?;
+        drop(rows);
+        let joined = !*apart;
+        // The statements of the files read apart, which the walk keeps;
+        // the block read again joined prepares its own.
+        let (held_files, mut held_depth) = match held.filter(|_| !joined) {
+            Some(held) => (Some(&mut held.files), Some(&mut held.depth)),
+            None => (None, None),
+        };
+        let mut fresh = None;
+        let files = kept(&self.db, held_files, &mut fresh, || {
+            if joined {
+                format!(
+                    "SELECT {FILE_COLUMNS} FROM files AS f LEFT JOIN dirs AS d \
+                     ON d.id = f.parent_id WHERE f.id >= ?1 AND f.id < ?2"
+                )
+            } else {
+                format!(
+                    "SELECT {BLOCK_FILE_COLUMNS} FROM files AS f WHERE f.id >= ?1 AND f.id < ?2"
+                )
+            }
+        })?;
+        // The parent looked up last, before the block, and its depth.
+        let mut looked: Option<(u32, Option<u32>)> = None;
         let mut rows = files.query([start, end])?;
         while let Some(row) = rows.next()? {
             let id: u32 = row.get(0)?;
-            let node = file_from_row(id, row)?;
+            let node = if joined {
+                file_from_row(id, row, |row| Ok((row.get(13)?, None)))?
+            } else {
+                file_from_row(id, row, |row| {
+                    let read = row.get::<_, u32>(1).and_then(|parent| {
+                        let inside = parent.checked_sub(start).map(|i| depths.get(i as usize));
+                        match (inside.flatten(), looked) {
+                            (Some(&depth), _) => Ok((depth, Some(parent))),
+                            (None, Some((before, depth))) if before == parent => {
+                                Ok((depth, Some(parent)))
+                            }
+                            (None, _) => {
+                                let depth = self.depth_of(parent, held_depth.as_deref_mut())?;
+                                looked = Some((parent, depth));
+                                Ok((depth, Some(parent)))
+                            }
+                        }
+                    });
+                    *apart &= read.is_ok();
+                    read
+                })?
+            };
             put(id, (node, name_of("files", id, row.get(14)?)?))?;
         }
         if let Some(gap) = slots.iter().position(Option::is_none) {
@@ -1604,6 +1767,24 @@ impl Index {
             bytes: u32::try_from(bytes).unwrap_or(u32::MAX),
             entries,
         })
+    }
+
+    /// The depth of directory `parent` from its row of `dirs`, the parent
+    /// of a file [`Index::read_block`] reads in a block after it: `None`
+    /// where it has no row, as the join of an entry read alone gives;
+    /// through `held`'s statement, where it keeps one.
+    fn depth_of<'a>(
+        &'a self,
+        parent: u32,
+        held: Option<&mut Option<Statement<'a>>>,
+    ) -> rusqlite::Result<Option<u32>> {
+        let mut fresh = None;
+        Ok(kept(&self.db, held, &mut fresh, || {
+            "SELECT depth FROM dirs WHERE id = ?1".to_owned()
+        })?
+        .query_row([parent], |row| row.get::<_, Option<u32>>(0))
+        .optional()?
+        .flatten())
     }
 
     /// A directory's subdirectories ([`TreeView::child_dirs`]), `held`
@@ -2277,24 +2458,60 @@ fn dir_from_row(id: u32, row: &Row<'_>, len: u32) -> rusqlite::Result<Node> {
     })
 }
 
+/// The kind a `files` row's text names, as [`file_from_row`] reads it:
+/// matched where the row holds it, with no copy of the text. A value that
+/// is not text, or not UTF-8, fails as a `String`'s read of it does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KindText {
+    File,
+    Symlink,
+    Dir,
+    /// Any other text, read as [`Kind::Unknown`].
+    Other,
+}
+
+impl FromSql for KindText {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<KindText> {
+        Ok(match value.as_str()? {
+            "file" => KindText::File,
+            "symlink" => KindText::Symlink,
+            "dir" => KindText::Dir,
+            _ => KindText::Other,
+        })
+    }
+}
+
 /// A non-directory's node from its `files` row and its parent's depth, as
-/// [`Index::read_block`] selects them (`id` first); a row whose parent is
-/// not before it fails, as a directory's does ([`dir_ids`]), and so does a
-/// row of kind `dir`: `files` holds no directory, and a node read as one
-/// would be listed, sized and walked as a directory with no row of `dirs`.
-fn file_from_row(id: u32, row: &Row<'_>) -> rusqlite::Result<Node> {
+/// [`Index::read_block`] selects them (`id` first), each column read once;
+/// the depth as `parent_depth` reads it from the row: its joined column, or
+/// apart, with the `parent_id` that read took from the row (none where it
+/// took none). A row whose parent is not before it fails, as a directory's
+/// does ([`dir_ids`]), and so does a row of kind `dir`: `files` holds no
+/// directory, and a node read as one would be listed, sized and walked as
+/// a directory with no row of `dirs`.
+fn file_from_row(
+    id: u32,
+    row: &Row<'_>,
+    parent_depth: impl FnOnce(&Row<'_>) -> rusqlite::Result<(Option<u32>, Option<u32>)>,
+) -> rusqlite::Result<Node> {
     let flags: u32 = row.get(12)?;
-    let kind: String = row.get(11)?;
-    let parent_depth: Option<u32> = row.get(13)?;
-    let parent: u32 = row.get(1)?;
+    let kind: KindText = row.get(11)?;
+    let (parent_depth, parent) = parent_depth(row)?;
+    let parent: u32 = match parent {
+        Some(parent) => parent,
+        None => row.get(1)?,
+    };
     file_ids(id, parent)?;
-    if kind == "dir" {
+    if kind == KindText::Dir {
         return Err(misplaced(
             "files",
             id,
             "its kind is dir, and files holds no directory",
         ));
     }
+    let allocated = unsigned(row.get(3)?);
+    let apparent = unsigned(row.get(2)?);
+    let mtime_ns = row.get(5)?;
     Ok(Node {
         id,
         parent,
@@ -2305,17 +2522,17 @@ fn file_from_row(id: u32, row: &Row<'_>) -> rusqlite::Result<Node> {
         } else {
             parent_depth.map_or(0, |d| d.saturating_add(1))
         },
-        kind: match kind.as_str() {
-            "file" => Kind::File,
-            "symlink" => Kind::Symlink,
-            _ => Kind::Unknown,
+        kind: match kind {
+            KindText::File => Kind::File,
+            KindText::Symlink => Kind::Symlink,
+            KindText::Dir | KindText::Other => Kind::Unknown,
         },
-        allocated: unsigned(row.get(3)?),
-        apparent: unsigned(row.get(2)?),
+        allocated,
+        apparent,
         file_count: 1,
         dir_count: 0,
-        mtime_ns: row.get(5)?,
-        max_mtime_ns: row.get(5)?,
+        mtime_ns,
+        max_mtime_ns: mtime_ns,
         ctime_ns: ctime_of(row.get(6)?),
         atime_ns: row.get(7)?,
         btime_ns: row.get(8)?,

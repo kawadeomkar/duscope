@@ -5245,3 +5245,286 @@ fn p5_sec_24_a_page_with_a_row_out_of_its_range_or_order_is_refused() {
         Some("files row 1: a read in id order gave it after row 1")
     );
 }
+
+/// P5-CORE-33: a diff of two saved scans of a tree as deep as the bench
+/// tree T2, each opened with the least budget a file earns (2^20 steps a
+/// run, the figures of a file whose blocks hold a few pages), answers as it
+/// does with the budget the file's pages earn: each block and entry the walk
+/// reads is a run of its own, so the budget holds each, while the walk's
+/// runs together take more than one would be allowed.
+#[test]
+fn p5_core_33_a_diff_reads_every_block_within_the_step_budget() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let env = TestEnv::new();
+    let dir = env.tmp_dir();
+    let tree = |grown: u64| {
+        let mut tree = MemProvider::new("/t");
+        for top in 0..60u64 {
+            let mut at = format!("d{top:02}");
+            for level in 0..8u64 {
+                for f in 0..150u64 {
+                    let size = top * 1_000 + level * 150 + f;
+                    let size = if f == 7 { size + grown } else { size };
+                    tree.file(format!("{at}/f{f:03}"), size);
+                }
+                at = format!("{at}/l{level}");
+            }
+        }
+        tree
+    };
+    let old = small_index(&dir, &tree(0), "000000000001", 0);
+    let new = small_index(&dir, &tree(1 << 20), "000000000002", DAY);
+    let q = query::DiffQuery {
+        min_delta: 1,
+        depth: None,
+        size: query::SizeKind::Apparent,
+        limit: Some(25),
+    };
+    let answer = |old: &Index, new: &Index| {
+        let (page, totals) = query::diff(&Subtree::new(old, 0), &Subtree::new(new, 0), &q);
+        assert!(old.failure().is_none(), "{:?}", old.failure());
+        assert!(new.failure().is_none(), "{:?}", new.failure());
+        (json(page.entries), json(totals))
+    };
+    let earned = answer(&Index::open(&old).unwrap(), &Index::open(&new).unwrap());
+    assert_eq!(earned.1["changed_count"], 480, "{}", earned.1);
+    let least = Figures::new(1, Some(0));
+    let (old_least, new_least) = (
+        Index::open_on(&old, Some(&least)).unwrap(),
+        Index::open_on(&new, Some(&least)).unwrap(),
+    );
+    assert_eq!(old_least.budget.limit.load(Relaxed), 1 << 20);
+    assert_eq!(answer(&old_least, &new_least), earned);
+    for index in [&old_least, &new_least] {
+        assert!(
+            index.budget.steps.load(Relaxed) > 1 << 20,
+            "the walk's runs together take more than one run may: {}",
+            index.budget.steps.load(Relaxed)
+        );
+    }
+}
+
+/// P5-CORE-33: a directory's files that run on past the end of a block
+/// (256 ids) take their depth from it, though its row lies in the block
+/// before: every node of the index, read in id order as a walk reads it,
+/// is the arena's.
+#[test]
+fn p5_core_33_a_blocks_files_take_their_depth_from_a_directory_before_it() {
+    let env = TestEnv::new();
+    let dir = env.tmp_dir();
+    let mut tree = MemProvider::new("/t");
+    for f in 0..700u64 {
+        tree.file(format!("a/b/f{f:03}"), f);
+    }
+    for f in 0..300u64 {
+        tree.file(format!("a/b/c/d/g{f:03}"), f);
+    }
+    tree.file("z", 1);
+    let file = small_index(&dir, &tree, "000000000001", 0);
+    let mut arena = Arena::new(Attrs::Basic);
+    walk_with(&tree, Path::new("/t"), &WalkOptions::default(), |e| {
+        arena.push(e).unwrap();
+    })
+    .unwrap();
+    let rollup = roll_up(&mut arena);
+    let arena_view = ArenaView::new(&arena, &rollup, PathBuf::from("/t"));
+    let index = Index::open(&file).unwrap();
+    // The files of a/b (id 3) fill ids 4 to 703: past the first block,
+    // whose last id is 255, and the second, and into the third.
+    assert_eq!(index.node(3).files_end, 703);
+    assert_same_views(&arena_view, &index);
+    assert_eq!(index.node(256).depth, 3);
+    assert_eq!(index.node(703).depth, 3);
+    assert!(index.failure().is_none(), "{:?}", index.failure());
+}
+
+/// P5-CORE-33: a paged read of a subtree's directories whose first page
+/// (1,024 rows) ends at the id just before the subtree's last reads that
+/// last directory too.
+#[test]
+fn p5_core_33_dirs_in_reads_the_last_directory_after_a_full_page() {
+    let env = TestEnv::new();
+    let dir = env.tmp_dir();
+    let mut tree = MemProvider::new("/t");
+    for d in 0..1_024u64 {
+        tree.dir(format!("d{d:04}"));
+    }
+    let index = Index::open(&small_index(&dir, &tree, "000000000001", 0)).unwrap();
+    let last = index.node(0).last_id;
+    assert_eq!(last, 1_024);
+    let ids: Vec<u32> = index.dirs_in(0, last).map(|row| row.id).collect();
+    assert!(index.failure().is_none(), "{:?}", index.failure());
+    assert_eq!(ids, (0..=last).collect::<Vec<u32>>());
+}
+
+/// P5-CORE-33: a paged read of a subtree's files by name whose first page
+/// (1,024 rows) ends at the id just before the subtree's last, a file of
+/// those names, reads that last file too.
+#[test]
+fn p5_core_33_files_named_reads_the_last_file_after_a_full_page() {
+    let env = TestEnv::new();
+    let dir = env.tmp_dir();
+    let mut tree = MemProvider::new("/t");
+    for d in 0..5u64 {
+        for f in 0..205u64 {
+            tree.file(format!("d{d}/n{f:03}"), 1);
+        }
+    }
+    let index = Index::open(&small_index(&dir, &tree, "000000000001", 0)).unwrap();
+    let last = index.node(0).last_id;
+    assert_eq!(last, 1_030);
+    let names: Vec<String> = (0..205).map(|f| format!("n{f:03}")).collect();
+    let names: Vec<&[u8]> = names.iter().map(String::as_bytes).collect();
+    let rows: Vec<u32> = index
+        .files_named(0, last, &names)
+        .unwrap()
+        .map(|row| row.id)
+        .collect();
+    assert!(index.failure().is_none(), "{:?}", index.failure());
+    assert_eq!(rows.len(), 1_025);
+    assert_eq!(rows[1_023], last - 1);
+    assert_eq!(rows.last(), Some(&last));
+}
+
+/// P5-CORE-33: a block's files read apart from `dirs` take every column
+/// an entry read alone takes, in its place, but their parent's depth.
+#[test]
+fn p5_core_33_b_a_blocks_file_columns_are_an_entrys_but_the_depth() {
+    let columns = |list: &str| -> Vec<String> {
+        list.split(',')
+            .map(|column| column.trim().to_owned())
+            .collect()
+    };
+    let alone = columns(super::FILE_COLUMNS);
+    let block = columns(super::BLOCK_FILE_COLUMNS);
+    assert_eq!(alone.len(), block.len());
+    for (n, (alone, block)) in alone.iter().zip(&block).enumerate() {
+        if n == 13 {
+            assert_eq!((alone.as_str(), block.as_str()), ("d.depth", "NULL"));
+        } else {
+            assert_eq!(alone, block, "column {n}");
+        }
+    }
+}
+
+/// P5-CORE-33: a block whose files take their parent's depth from a row
+/// before the block, its depth damaged, is refused as a read of one of
+/// those files alone refuses it, with the same message: the block's files
+/// are read again, each joined to its parent's row.
+#[test]
+fn p5_core_33_b_a_damaged_depth_before_the_block_is_refused_as_an_entry_alone_is() {
+    let env = TestEnv::new();
+    let dir = env.tmp_dir();
+    let mut tree = MemProvider::new("/t");
+    for f in 0..300u64 {
+        tree.file(format!("a/b/f{f:03}"), f);
+    }
+    let file = small_index(&dir, &tree, "000000000001", 0);
+    let db = Connection::open(&file).unwrap();
+    db.execute_batch("UPDATE dirs SET depth = -1 WHERE id = 2")
+        .unwrap();
+    drop(db);
+    let index = Index::open(&file).unwrap();
+    // a/b (id 2) holds ids 3 to 302: the second block's files are its.
+    assert_eq!(index.len(), 303);
+    let alone = index.read_one(300, None).unwrap_err().to_string();
+    assert!(alone.contains("13"), "the joined column's: {alone}");
+    let block = index.read_block(256, None).unwrap_err().to_string();
+    assert_eq!(block, alone);
+    let mut held = super::Held::default();
+    let block = index
+        .read_block(256, Some(&mut held))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(block, alone);
+}
+
+/// P5-CORE-33: a file whose `parent_id` is not below its own id (itself,
+/// a file after it, a directory after it in its block or in a later one,
+/// an id past every entry), in a block whose files are read apart from
+/// `dirs`, is refused as a read of it alone refuses it, with the same
+/// message: the parent a read apart takes from the row is held to the
+/// layout as the joined read's is.
+#[test]
+fn p5_core_33_b_a_parent_not_below_its_file_is_refused_in_a_block_read_apart() {
+    let env = TestEnv::new();
+    let dir = env.tmp_dir();
+    let mut tree = MemProvider::new("/t");
+    for f in 0..300u64 {
+        tree.file(format!("a/b/f{f:03}"), f);
+    }
+    tree.file("c/g", 1);
+    // The root is 0, a 1, a/b 2, a/b's files 3 to 302, c 303 and c/g 304:
+    // block 0 holds a/b and the files whose depth comes from it in the
+    // block, block 256 the files whose parent lies before it, and c.
+    let cases: [(u32, i64); 7] = [
+        (10, 10),
+        (10, 11),
+        (10, 303),
+        (300, 300),
+        (300, 302),
+        (300, 303),
+        (300, i64::from(u32::MAX)),
+    ];
+    for (n, (id, parent)) in cases.into_iter().enumerate() {
+        let file = small_index(&dir, &tree, &format!("{:012}", n + 1), 0);
+        let db = Connection::open(&file).unwrap();
+        db.execute(
+            "UPDATE files SET parent_id = ?1 WHERE id = ?2",
+            (parent, id),
+        )
+        .unwrap();
+        drop(db);
+        let index = Index::open(&file).unwrap();
+        assert_eq!(index.len(), 305);
+        let start = id / 256 * 256;
+        let alone = index.read_one(id, None).unwrap_err().to_string();
+        assert!(
+            alone.contains(&format!(
+                "files row {id}: its parent_id {parent} is not below"
+            )),
+            "{alone}"
+        );
+        let block = index.read_block(start, None).unwrap_err().to_string();
+        assert_eq!(block, alone, "parent {parent} of {id}");
+        let mut held = super::Held::default();
+        let block = index
+            .read_block(start, Some(&mut held))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(block, alone, "parent {parent} of {id}, held");
+    }
+}
+
+/// P5-CORE-33: a `files` row's kind, read without a copy of its text,
+/// reads as its text names it, and a value that is not text, or not
+/// UTF-8, fails with the error a `String`'s read of it gives.
+#[test]
+fn p5_core_33_c_a_kind_reads_as_its_text_and_fails_as_a_strings_read() {
+    use super::KindText;
+    let db = Connection::open_in_memory().unwrap();
+    let read = |sql: &str| {
+        db.query_row(&format!("SELECT {sql} AS kind"), [], |row| {
+            Ok((row.get::<_, KindText>(0), row.get::<_, String>(0)))
+        })
+        .unwrap()
+    };
+    for (sql, kind) in [
+        ("'file'", KindText::File),
+        ("'symlink'", KindText::Symlink),
+        ("'dir'", KindText::Dir),
+        ("'fifo'", KindText::Other),
+        ("''", KindText::Other),
+        ("'File'", KindText::Other),
+    ] {
+        assert_eq!(read(sql).0.unwrap(), kind, "{sql}");
+    }
+    for sql in ["7", "1.5", "NULL", "x'66696c65'", "CAST(x'ff' AS TEXT)"] {
+        let (kind, text) = read(sql);
+        assert_eq!(
+            kind.unwrap_err().to_string(),
+            text.unwrap_err().to_string(),
+            "{sql}"
+        );
+    }
+}
