@@ -3912,3 +3912,80 @@ fn p5_core_31_a_plan_whose_read_of_an_items_members_is_cut_short_fails() {
         other => panic!("{first}: {other:?}"),
     }
 }
+
+/// P5-WALK-19: an item that is, or holds, a folder with more than one hard
+/// link (as Time Machine links a folder on an HFS+ disk) is refused as
+/// `hard_linked_folder`, for the Trash and for a deletion: the folder's
+/// other links keep it, so a move frees nothing of it, and a deletion,
+/// which empties a folder before it unlinks it, would empty it under every
+/// link. A folder of one link beside them is planned as before. Each item
+/// is planned alone, as the links of one folder overlap. Linking a folder
+/// takes an HFS+ volume; on an image the user attached (mounted without
+/// owners) it needs no root.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "links folders on an HFS+ image; DUSCOPE_TEST_PLATFORM=1"]
+fn p5_walk_19_macos_a_hard_linked_folder_is_refused() {
+    /// Detaches the image mounted at its path.
+    struct Detach<'a>(&'a TestEnv, PathBuf);
+    impl Drop for Detach<'_> {
+        fn drop(&mut self) {
+            self.0.hdiutil(&[&"detach", &"-force", &self.1]);
+        }
+    }
+    if std::env::var_os("DUSCOPE_TEST_PLATFORM").is_none_or(|v| v != "1") {
+        eprintln!("skipped: needs DUSCOPE_TEST_PLATFORM=1");
+        return;
+    }
+    let env = TestEnv::new();
+    let work = fs::canonicalize(env.tmp_dir()).unwrap().join("hfs");
+    let mount = work.join("mnt");
+    fs::create_dir_all(&mount).unwrap();
+    let image = work.join("hfs.dmg");
+    env.hdiutil(&[
+        &"create",
+        &"-ov",
+        &"-size",
+        &"64m",
+        &"-fs",
+        &"Journaled HFS+",
+        &"-volname",
+        &"DUSCOPE",
+        &image,
+    ]);
+    env.hdiutil(&[&"attach", &"-nobrowse", &"-mountpoint", &mount, &image]);
+    let attached = Detach(&env, mount.clone());
+    let root = mount.join("backups");
+    let folder = root.join("b1/data");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("f"), vec![1u8; 100 * 1024]).unwrap();
+    for later in ["b2", "b3"] {
+        fs::create_dir_all(root.join(later)).unwrap();
+        fs::hard_link(&folder, root.join(later).join("data")).unwrap();
+    }
+    fs::create_dir_all(root.join("plain")).unwrap();
+    fs::write(root.join("plain/g"), vec![2u8; 10 * 1024]).unwrap();
+    let index = scan_of(&env, &root);
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    for method in [Method::Trash, Method::Permanent] {
+        // The link read, its parent, and a later link.
+        for path in [folder.clone(), root.join("b1"), root.join("b3/data")] {
+            let plan = clean_plan(&[item(path.clone())], &index, &q, method).unwrap();
+            let planned = &plan.plan.items[0];
+            assert_eq!(
+                planned.reason,
+                Some("hard_linked_folder"),
+                "{method:?} {}",
+                path.display()
+            );
+            assert_eq!(plan.acting_count(), 0, "{method:?} {}", path.display());
+            assert_eq!(plan.plan.total_frees_bytes, 0);
+        }
+        let plan = clean_plan(&[item(root.join("plain"))], &index, &q, method).unwrap();
+        assert_eq!(plan.plan.items[0].reason, None, "{method:?}");
+        assert_eq!(plan.acting_count(), 1, "{method:?}");
+        assert_eq!(plan.plan.total_frees_bytes, blocks(&root.join("plain/g")));
+    }
+    drop(attached);
+}

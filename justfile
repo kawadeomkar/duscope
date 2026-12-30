@@ -177,6 +177,7 @@ platform-tests:
       platform::macos::trash::tests::p5_sec_10_macos_a_home_that_is_a_link_keeps_the_items_of_its_volume
       clean::tests::p5_sec_10_macos_a_plan_finds_a_mount_in_the_item_it_read_not_where_its_path_leads
       clean::tests::p5_sec_10_macos_the_mount_guard_names_the_item_alone_under_a_tool_call
+      clean::tests::p5_walk_19_macos_a_hard_linked_folder_is_refused
       p5_sec_10_macos_an_item_on_a_volume_without_ids_is_left_to_finder
       p5_cli_02_macos_a_scan_of_slash_names_the_data_volume_below_private
       p5_walk_06_linux_an_untriggered_automount_is_not_entered
@@ -220,11 +221,11 @@ platform-tests:
     )
     cargo_test() { DUSCOPE_TEST_PLATFORM=1 cargo test --release --workspace --locked "$@"; }
     debug_test() { DUSCOPE_TEST_PLATFORM=1 cargo test -p duscope --test incremental --locked "$@"; }
-    # Each platform builds its own share of the lists: fifty-three in release and five in debug
+    # Each platform builds its own share of the lists: fifty-four in release and five in debug
     # on macOS, forty-five in release on Linux. A renamed test must not drop out unnoticed. A
     # build that fails says so (cargo's errors are above), not that the tests were not found.
     case "$(uname -s)" in
-      Darwin) expected=53 debug_expected=5 ;;
+      Darwin) expected=54 debug_expected=5 ;;
       *) expected=45 debug_expected=0 ;;
     esac
     listed=$(cargo_test --quiet -- --ignored --exact --list "${tests[@]}") \
