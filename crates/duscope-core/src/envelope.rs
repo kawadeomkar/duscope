@@ -85,7 +85,7 @@ pub mod values {
     /// `attrs`.
     pub const ATTRS: [&str; 2] = ["basic", "full"];
     /// Why the scan did not enter a volume or directory.
-    pub const SKIP_REASONS: [&str; 8] = [
+    pub const SKIP_REASONS: [&str; 9] = [
         "firmlinked",
         "kernel",
         "network",
@@ -94,6 +94,7 @@ pub mod values {
         "excluded",
         "excluded_cache",
         "skipped_containers",
+        "later_link",
     ];
     /// Why a directory was excluded.
     pub const EXCLUDE_REASONS: [&str; 3] = ["excluded", "excluded_cache", "skipped_containers"];
@@ -2090,6 +2091,7 @@ mod tests {
             Skip::Excluded,
             Skip::ExcludedCache,
             Skip::Containers,
+            Skip::LaterLink,
         ];
         let names: Vec<&str> = skips.iter().map(|s| s.as_str()).collect();
         assert_eq!(names, values::SKIP_REASONS);

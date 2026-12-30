@@ -169,7 +169,10 @@ pub enum Kind {
 pub enum Share {
     /// Nothing is shared.
     None,
-    /// A non-directory with more than one link.
+    /// A non-directory with more than one link, or a directory with more
+    /// than one hard link where the platform reports a directory's own link
+    /// count (macOS, `ATTR_DIR_LINKCOUNT`: HFS+ folders Time Machine
+    /// linked). A directory's `nlink` is then that count.
     Hardlink,
     /// A member of the clone group with this id (APFS, under `--clones`).
     Clone(u64),
@@ -346,7 +349,10 @@ pub struct Entry {
     pub mtime_ns: i64,
     /// Last inode change time, Unix nanoseconds.
     pub ctime_ns: i64,
-    /// Hard-link count.
+    /// Hard-link count. A directory's says how many links it has only
+    /// where its `share` is [`Share::Hardlink`]; elsewhere it is what the
+    /// platform reports (`st_nlink`: on most filesystems 2 and one for each
+    /// subdirectory; `ATTR_DIR_LINKCOUNT` on macOS: 1).
     pub nlink: u32,
     /// Device id. On macOS it is the volume's own device
     /// (`FSOPT_RETURN_REALDEV`), which inside a volume group differs from
@@ -529,10 +535,13 @@ impl Normalization {
 /// arrive after the entry of the directory itself, and its `DirClosed`
 /// arrives after its entries, so the sink always knows an entry's parent.
 /// A directory the walk does not enter gets `Skipped`, then its `DirClosed`,
-/// after its entry. One `Error` may come after its directory's `DirClosed`:
-/// a subdirectory that could not be read for `ELOOP`, `ENAMETOOLONG` or
-/// `EIO` is an error of its parent, known only once the subdirectory is
-/// read; it arrives before the subdirectory's own `DirClosed`.
+/// after its entry; for a later link of a folder with more than one hard
+/// link ([`Skip::LaterLink`]) they can come after its parent's `DirClosed`,
+/// once the walk knows which link it enters. One `Error` may come after its
+/// directory's `DirClosed`: a subdirectory that could not be read for
+/// `ELOOP`, `ENAMETOOLONG` or `EIO` is an error of its parent, known only
+/// once the subdirectory is read; it arrives before the subdirectory's own
+/// `DirClosed`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScanEvent {
     /// An entry.
@@ -601,6 +610,11 @@ pub enum Skip {
     /// `~/Library/Containers` or `~/Library/Group Containers`, under
     /// `--skip-containers`.
     Containers,
+    /// Another link of a folder with more than one hard link (HFS+, as
+    /// Time Machine makes them), which the walk enters through its first
+    /// link it would enter, in the order of the scan (pre-order, siblings
+    /// by their names' bytes): the folder is read and counted once.
+    LaterLink,
 }
 
 impl Skip {
@@ -616,6 +630,7 @@ impl Skip {
             Skip::Excluded => "excluded",
             Skip::ExcludedCache => "excluded_cache",
             Skip::Containers => "skipped_containers",
+            Skip::LaterLink => "later_link",
         }
     }
 }

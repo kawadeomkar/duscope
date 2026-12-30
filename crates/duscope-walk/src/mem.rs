@@ -33,6 +33,9 @@ pub struct MemProvider {
     /// normalisation.
     case_sensitive: bool,
     normalization: Normalization,
+    /// Each hard link to a directory ([`MemProvider::dir_link`]): its full
+    /// path's bytes, and the full path of the directory it links.
+    dir_links: HashMap<Vec<u8>, PathBuf>,
 }
 
 #[derive(Debug)]
@@ -53,6 +56,8 @@ struct Node {
     target: Option<PathBuf>,
     /// A cloud placeholder whose content is not on the disk.
     dataless: bool,
+    /// A directory's hard links, where it has more than one.
+    links: u32,
 }
 
 impl MemProvider {
@@ -63,6 +68,7 @@ impl MemProvider {
             nodes: HashMap::new(),
             case_sensitive: true,
             normalization: Normalization::None,
+            dir_links: HashMap::new(),
         };
         let root = tree.root.clone();
         tree.insert(root, Kind::Dir, 0);
@@ -123,6 +129,53 @@ impl MemProvider {
         self
     }
 
+    /// Adds a hard link at `link` to the directory at `folder`, as HFS+
+    /// makes them for Time Machine: one directory under both paths, of one
+    /// inode, whose every link reports the folder's link count, with
+    /// [`Share::Hardlink`], as the macOS provider reads one. A link may lie
+    /// in a linked directory, or link one.
+    ///
+    /// # Panics
+    ///
+    /// If no directory was added at `folder`.
+    pub fn dir_link(
+        &mut self,
+        link: impl AsRef<Path>,
+        folder: impl AsRef<Path>,
+    ) -> &mut MemProvider {
+        let folder = self.resolve(&normal(&self.root.join(folder.as_ref())));
+        let link = normal(&self.root.join(link.as_ref()));
+        let node = self
+            .nodes
+            .get_mut(key(&folder))
+            .filter(|node| node.kind == Kind::Dir)
+            .unwrap_or_else(|| panic!("MemProvider: no directory at {}", folder.display()));
+        node.links = node.links.max(1) + 1;
+        let parent = link.parent().unwrap_or(&link).to_owned();
+        self.add(&parent, Kind::Dir, 0);
+        let parent = self.resolve(&parent);
+        if let (Some(parent), Some(name)) = (self.nodes.get_mut(key(&parent)), link.file_name()) {
+            parent.children.push(NameRef::from(name));
+        }
+        let name = link.file_name().unwrap_or(link.as_os_str());
+        self.dir_links
+            .insert(parent.join(name).into_os_string().into_vec(), folder);
+        self
+    }
+
+    /// `path` as the tree holds it: each directory link on it replaced by
+    /// the directory it links.
+    fn resolve(&self, path: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for component in path.components() {
+            out.push(component);
+            if let Some(folder) = self.dir_links.get(key(&out)) {
+                out.clone_from(folder);
+            }
+        }
+        out
+    }
+
     /// Gives the directory at `path` a valid `CACHEDIR.TAG`, which
     /// [`cachedir_tag`](Provider::cachedir_tag) reports.
     ///
@@ -177,7 +230,7 @@ impl MemProvider {
     }
 
     fn add(&mut self, relative: &Path, kind: Kind, size: u64) -> &mut MemProvider {
-        let path = normal(&self.root.join(relative));
+        let path = self.resolve(&normal(&self.root.join(relative)));
         let mut missing: Vec<&Path> = path
             .ancestors()
             .skip(1)
@@ -213,12 +266,13 @@ impl MemProvider {
                 tagged: false,
                 target: None,
                 dataless: false,
+                links: 1,
             },
         );
     }
 
     fn node_mut(&mut self, relative: &Path) -> &mut Node {
-        let path = normal(&self.root.join(relative));
+        let path = self.resolve(&normal(&self.root.join(relative)));
         self.nodes
             .get_mut(key(&path))
             .unwrap_or_else(|| panic!("MemProvider: nothing at {}", path.display()))
@@ -253,6 +307,7 @@ fn key(path: &Path) -> &[u8] {
 impl Node {
     fn entry(&self, name: NameRef, opts: &WalkOptions) -> Entry {
         let (nlink, mode) = match self.kind {
+            Kind::Dir if self.links > 1 => (self.links, 0o040_755),
             Kind::Dir => (2, 0o040_755),
             Kind::Symlink => (1, 0o120_777),
             _ => (1, 0o100_644),
@@ -274,7 +329,11 @@ impl Node {
             dev: DEV,
             ino: self.ino,
             mnt_id: DEV,
-            share: Share::None,
+            share: if self.kind == Kind::Dir && self.links > 1 {
+                Share::Hardlink
+            } else {
+                Share::None
+            },
             boundary: Boundary::None,
             flags: if self.dataless {
                 Flags::DATALESS
@@ -300,7 +359,7 @@ impl Provider for MemProvider {
         out: &mut Vec<Entry>,
         errs: &mut Vec<ScanError>,
     ) -> io::Result<()> {
-        let path = normal(&dir.path());
+        let path = self.resolve(&normal(&dir.path()));
         let node = self
             .nodes
             .get(key(&path))
@@ -310,7 +369,7 @@ impl Provider for MemProvider {
             return Err(io::Error::from_raw_os_error(errno));
         }
         for name in &node.children {
-            let child = &self.nodes[key(&path.join(name.as_os_str()))];
+            let child = &self.nodes[key(&self.resolve(&path.join(name.as_os_str())))];
             match child.stat_errno {
                 Some(errno) => errs.push(ScanError {
                     dir: dir.id(),
@@ -346,7 +405,7 @@ impl Provider for MemProvider {
     fn root(&self, path: &Path, opts: &WalkOptions) -> io::Result<Entry> {
         let node = self
             .nodes
-            .get(key(&normal(path)))
+            .get(key(&self.resolve(&normal(path))))
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         let name = path.file_name().unwrap_or(path.as_os_str());
         Ok(node.entry(NameRef::from(name), opts))
@@ -354,7 +413,7 @@ impl Provider for MemProvider {
 
     fn cachedir_tag(&self, dir: &Path) -> bool {
         self.nodes
-            .get(key(&normal(dir)))
+            .get(key(&self.resolve(&normal(dir))))
             .is_some_and(|node| node.tagged)
     }
 

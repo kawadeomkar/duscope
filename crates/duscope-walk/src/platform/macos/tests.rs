@@ -2265,3 +2265,92 @@ fn p5_walk_19_macos_an_hfs_folder_holds_no_blocks_as_du_counts() {
     drop(parent);
     drop(detach);
 }
+
+/// P5-WALK-19: on HFS+, a folder with three hard links (as Time Machine
+/// links a folder that did not change) is read once, through its first
+/// link in the scan's order; the others are listed, and the walk's total
+/// is `du`'s, on every run. On an image the user attached (mounted without
+/// owners) linking a folder needs no root.
+#[test]
+#[ignore = "links folders on an HFS+ image; DUSCOPE_TEST_PLATFORM=1"]
+fn p5_walk_19_macos_a_hard_linked_folder_is_read_once() {
+    if std::env::var_os("DUSCOPE_TEST_PLATFORM").is_none_or(|v| v != "1") {
+        eprintln!("skipped: needs DUSCOPE_TEST_PLATFORM=1");
+        return;
+    }
+    let env = TestEnv::new();
+    let work = std::fs::canonicalize(env.tmp_dir()).unwrap().join("hfs");
+    let mount = work.join("mnt");
+    let detach = hfs_image(&env, &work, &mount);
+    let root = mount.join("backups");
+    let folder = root.join("b1/data");
+    std::fs::create_dir_all(folder.join("sub")).unwrap();
+    std::fs::write(folder.join("f"), vec![1u8; 2000 * 1024]).unwrap();
+    std::fs::write(folder.join("sub/g"), vec![1u8; 100 * 1024]).unwrap();
+    for later in ["b2", "b3"] {
+        std::fs::create_dir_all(root.join(later)).unwrap();
+        std::fs::hard_link(&folder, root.join(later).join("data")).unwrap();
+    }
+    let opts = WalkOptions::default();
+    let mut first = None;
+    for threads in 1..=4 {
+        for _ in 0..3 {
+            let opts = WalkOptions {
+                threads,
+                ..opts.clone()
+            };
+            let provider = MacProvider::new();
+            let mut dirs: BTreeMap<crate::DirId, PathBuf> = BTreeMap::new();
+            let mut entries: BTreeMap<PathBuf, Entry> = BTreeMap::new();
+            let mut listed = Vec::new();
+            walk_with(&provider, &root, &opts, |event| match event {
+                ScanEvent::Entry(entry) => {
+                    let path = if entry.dir == Some(crate::DirId::ROOT) {
+                        root.clone()
+                    } else {
+                        dirs[&entry.parent].join(entry.name.as_os_str())
+                    };
+                    if let Some(id) = entry.dir {
+                        dirs.insert(id, path.clone());
+                    }
+                    entries.insert(path, entry);
+                }
+                ScanEvent::Skipped { dir, reason, .. } => {
+                    listed.push((dirs[&dir].clone(), reason.as_str()));
+                }
+                _ => {}
+            })
+            .unwrap();
+            listed.sort();
+            for link in ["b1/data", "b2/data", "b3/data"] {
+                let entry = &entries[&root.join(link)];
+                assert_eq!((entry.nlink, entry.share), (3, Share::Hardlink), "{link}");
+            }
+            assert_eq!(
+                listed,
+                [
+                    (root.join("b2/data"), "later_link"),
+                    (root.join("b3/data"), "later_link")
+                ]
+            );
+            assert!(entries.contains_key(&folder.join("sub/g")));
+            assert!(
+                !entries
+                    .keys()
+                    .any(|path| path.starts_with(root.join("b2/data/sub")))
+            );
+            let total: u64 = entries
+                .iter()
+                .filter(|(path, _)| !listed.iter().any(|(link, _)| link == *path))
+                .map(|(_, entry)| entry.allocated)
+                .sum();
+            assert_eq!(total, du_bytes(&env, &root), "{threads} threads");
+            let paths: Vec<PathBuf> = entries.into_keys().collect();
+            match &first {
+                None => first = Some(paths),
+                Some(first) => assert_eq!(&paths, first, "{threads} threads"),
+            }
+        }
+    }
+    drop(detach);
+}

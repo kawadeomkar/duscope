@@ -365,6 +365,11 @@ impl Record<'_> {
         if mount_point {
             entry.boundary = Boundary::Mount;
         }
+        // A folder's own link count: above 1 for an HFS+ folder with hard
+        // links (Time Machine's), which the walk enters through one link.
+        if folder && self.has(DIR_GROUP, libc::ATTR_DIR_LINKCOUNT) && self.links > 1 {
+            entry.share = Share::Hardlink;
+        }
         Ok(entry)
     }
 }

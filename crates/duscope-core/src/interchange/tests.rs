@@ -1004,3 +1004,56 @@ fn p5_core_26a_frmlnk_is_read_and_written_as_ncdu_spells_it() {
         );
     }
 }
+
+/// P5-WALK-19: a folder with more than one hard link exports once, under
+/// the link the scan read; a later link, which the scan listed without
+/// entering, exports as a folder that holds nothing (a row's bytes are its
+/// own).
+#[test]
+fn p5_walk_19_a_linked_folder_exports_once() {
+    let env = TestEnv::new();
+    let mut tree = MemProvider::new(ROOT);
+    tree.file("a/data/f", 100)
+        .file("a/data/sub/g", 200)
+        .dir_link("b/data", "a/data");
+    let file = small_index(&env.tmp_dir(), &tree, "abcdef012345", 1);
+    let index = Index::open(&file).unwrap();
+    let rows: Vec<(String, String, u64)> = exported(&index, "ndjson")
+        .lines()
+        .map(|line| {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            (
+                row["path"].as_str().unwrap().to_owned(),
+                row["kind"].as_str().unwrap().to_owned(),
+                row["apparent_bytes"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    let row = |path: &str, kind: &str, bytes: u64| (path.to_owned(), kind.to_owned(), bytes);
+    assert_eq!(
+        rows,
+        [
+            row("/t", "dir", 0),
+            row("/t/a", "dir", 0),
+            row("/t/a/data", "dir", 0),
+            row("/t/a/data/f", "file", 100),
+            row("/t/a/data/sub", "dir", 0),
+            row("/t/a/data/sub/g", "file", 200),
+            row("/t/b", "dir", 0),
+            row("/t/b/data", "dir", 0),
+        ]
+    );
+    // The subtrees' bytes: the folder's under its first link alone.
+    let csv = exported(&index, "csv");
+    let subtree = |path: &str| {
+        let line = csv
+            .lines()
+            .find(|line| line.starts_with(&format!("{path},")))
+            .unwrap_or_else(|| panic!("{path}: {csv}"));
+        line.rsplitn(3, ',').take(2).collect::<Vec<_>>().join(",")
+    };
+    assert_eq!(subtree("/t"), "300,8192");
+    assert_eq!(subtree("/t/a/data"), "300,8192");
+    assert_eq!(subtree("/t/b"), "0,0");
+    assert_eq!(subtree("/t/b/data"), "0,0");
+}

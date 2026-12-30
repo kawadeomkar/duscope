@@ -1644,11 +1644,12 @@ fn walked_by(
                 return;
             }
             // A walk that stays on its volume lists a mount without entering
-            // it; nothing else here is skipped, but by a rule of a scan.
+            // it; nothing else here is skipped, but by a rule of a scan, and
+            // a later link of a folder it read through another.
             ScanEvent::Skipped { reason, .. } => {
                 mount |= !matches!(
                     reason,
-                    Skip::Excluded | Skip::ExcludedCache | Skip::Containers
+                    Skip::Excluded | Skip::ExcludedCache | Skip::Containers | Skip::LaterLink
                 );
                 return;
             }
