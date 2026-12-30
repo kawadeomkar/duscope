@@ -260,6 +260,37 @@ are those the saved scan left out.
 What to do: the command in the hint (`duscope summary --scan ID PATH --json`)
 lists every one under the path.
 
+### `compared_in_part`
+
+`diff` compared two scans that do not hold the same entries, and counted apart
+what only one of them holds rather than list it as changes. A directory one
+scan read and the other did not is no row, and nothing below it is compared:
+one an exclude pattern, a cache rule (`--exclude-caches`) or
+`--skip-containers` kept a scan out of, the mount point of a filesystem it did
+not enter (`-x`, a network or a kernel filesystem), an automount point it did
+not mount, or a directory it could not read. Against an import, so is what the
+import's file cannot hold: a `.gpscan` leaves out entries of no bytes and the
+later links of a hard-linked file, and gives a folder no bytes of its own, so
+those, and the bytes each directory of the other scan takes itself, are
+counted apart; a name it wrote with a space or a `?` for a control character
+is the same entry, and an entry of a kind the file cannot hold (in a `.gpscan`,
+or in an ncdu or gdu file without its mode) is compared by its size. The
+message names each cause, the scan it was in and how many entries, then the
+bytes counted apart in each scan. `count` is the entries counted apart, each
+directory once however much it holds.
+
+`added_bytes`, `removed_bytes` and `net_bytes` leave out what is counted apart,
+so `net_bytes` is then no longer the new total less the old: it is the change
+in what both scans hold, each total less what is counted apart in it. One case
+is not exact: when the link that holds a hard-linked file's bytes is in a
+directory only one scan read, the other scan charges the bytes to another link,
+outside that directory, so `net_bytes` moves by the file's bytes with no row.
+
+What to do: compare two scans saved with the same options and by the same user
+(`duscope scan --save`), and a scan with a scan rather than an import. The
+scans' `scan.excluded` and `duscope explain --errors SCAN` name the directories
+each scan did not read.
+
 ### `spilled`
 
 The JSON envelope was longer than `--max-chars` (24,000 characters by default,

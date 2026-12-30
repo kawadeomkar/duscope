@@ -4,8 +4,11 @@
 
 use std::path::{Path, PathBuf};
 
-use duscope_core::envelope::{DiffEntry, DiffTotals, Envelope, QueryBlock, SCHEMA_VERSION, Tool};
+use duscope_core::envelope::{
+    DiffEntry, DiffTotals, Envelope, QueryBlock, SCHEMA_VERSION, Tool, Warning,
+};
 use duscope_core::index::Index;
+use duscope_core::query::diff::{Apart, Cause, LeftOut};
 use duscope_core::query::{
     self, DEFAULT_MIN_DELTA, DiffQuery, DiffRows, Page, ScanQuery, ScanSelector, SizeKind, Subtree,
     TreeView, clock,
@@ -35,9 +38,7 @@ fn written(
     stream: bool,
 ) -> Result<(), Failure> {
     let compared = compare(args, index_dir, output)?;
-    let (old_view, new_view) = compared.views();
-    let (rows, totals) = query::diff_rows(&old_view, &new_view, &compared.q);
-    drop((old_view, new_view));
+    let (rows, totals) = compared.rows();
     write(&compared, &rows, totals, output, stream)
 }
 
@@ -52,6 +53,9 @@ struct Compared {
     /// The index directory the scans were looked for in.
     dir: PathBuf,
     q: DiffQuery,
+    /// What each scan did not read that its entries do not say: the
+    /// old's, the new's ([`query::diff::left_out`]).
+    left_out: (LeftOut, LeftOut),
 }
 
 impl Compared {
@@ -61,6 +65,14 @@ impl Compared {
             Subtree::new(&self.old, self.bases.0),
             Subtree::new(&self.new, self.bases.1),
         )
+    }
+
+    /// The changes, with what the two scans do not both hold counted
+    /// apart, and the totals.
+    fn rows(&self) -> (DiffRows, DiffTotals) {
+        let (old_view, new_view) = self.views();
+        let left_out = (&self.left_out.0, &self.left_out.1);
+        query::diff::diff_rows_apart(&old_view, &new_view, &self.q, left_out)
     }
 }
 
@@ -111,6 +123,11 @@ fn compare(
         None if old.root_path() == new.root_path() => (0, 0),
         None => return Err(incompatible(&old, &new, None)),
     };
+    // Each scan's, once, whatever the walk meets.
+    let left_out = (
+        query::diff::left_out(&old, bases.0),
+        query::diff::left_out(&new, bases.1),
+    );
     let size = match args.size {
         Some(cli::SizeKind::Apparent) => SizeKind::Apparent,
         _ => SizeKind::Allocated,
@@ -128,6 +145,7 @@ fn compare(
         under,
         dir,
         q,
+        left_out,
     })
 }
 
@@ -139,6 +157,11 @@ trait Changes {
     fn row(&self, old: &dyn TreeView, new: &dyn TreeView, at: usize) -> DiffEntry;
     /// The page with no row built: its count and truncation.
     fn head(&self) -> Page<DiffEntry>;
+    /// What the rows leave out, counted apart; nothing, for rows that do
+    /// not say.
+    fn apart(&self) -> Apart {
+        Apart::default()
+    }
 }
 
 impl Changes for DiffRows {
@@ -157,6 +180,10 @@ impl Changes for DiffRows {
             next: None,
             truncated: self.truncated,
         }
+    }
+
+    fn apart(&self) -> Apart {
+        self.apart.clone()
     }
 }
 
@@ -183,6 +210,7 @@ fn write<C: Changes>(
         under,
         dir,
         q,
+        left_out: _,
     } = compared;
     let stream = stream && output.streams();
     let (old_view, new_view) = compared.views();
@@ -205,8 +233,10 @@ fn write<C: Changes>(
         page.entries.len()
     } as u64;
     let block = read_block(new, &[bases.1], q.size, Some(LISTED_EXCLUDED));
+    let sources = (old.meta().source.as_str(), new.meta().source.as_str());
     let warnings = source::excluded_truncated(&block, Some(&path))
         .into_iter()
+        .chain(compared_in_part(&rows.apart(), sources))
         .collect();
     let ids = (
         query::short_id(dir, &totals.old_scan),
@@ -366,6 +396,98 @@ fn incompatible(old: &Index, new: &Index, under: Option<&Path>) -> Failure {
     };
     Failure::new(Exit::Usage, "incompatible_scans", message)
         .hint("Rerun duscope diff with --under naming a path both scans hold")
+}
+
+/// `compared_in_part`, when the walk counted apart what the two scans do
+/// not both hold ([`Apart`]): each cause, with the scan whose it is and how
+/// many entries, then the bytes counted apart in each scan. `sources` are
+/// the scans' `scan_meta.source`, the old's and the new's, which name the
+/// format of an import's file.
+fn compared_in_part(apart: &Apart, sources: (&str, &str)) -> Option<Warning> {
+    if apart.is_empty() {
+        return None;
+    }
+    let mut causes = Vec::new();
+    let mut imported = false;
+    let mut scanned = false;
+    for (in_old, cause, n) in apart.causes() {
+        let (side, other) = if in_old {
+            ("old", "new")
+        } else {
+            ("new", "old")
+        };
+        // The file the scan that left it out was imported from.
+        let file = match (if in_old { sources.0 } else { sources.1 }).strip_prefix("import:") {
+            Some("gpscan") => ".gpscan".to_owned(),
+            Some(format) => format.to_owned(),
+            None => "imported".to_owned(),
+        };
+        let dirs = || counted(n, "directory", "directories");
+        let text = match cause {
+            Cause::Excluded => format!("{} an exclude pattern kept the {side} scan out of", dirs()),
+            Cause::ExcludedCache => format!("{} a cache rule kept the {side} scan out of", dirs()),
+            Cause::SkippedContainers => {
+                format!("{} --skip-containers kept the {side} scan out of", dirs())
+            }
+            Cause::NotEntered => format!(
+                "{} the {side} scan did not enter",
+                counted(n, "mounted filesystem", "mounted filesystems")
+            ),
+            Cause::Automount => format!(
+                "{} the {side} scan did not mount",
+                counted(n, "automount point", "automount points")
+            ),
+            Cause::Unreadable => format!("{} the {side} scan could not read", dirs()),
+            Cause::NotHeld => format!(
+                "{} of the {other} scan that the {side} scan's {file} file cannot hold (no bytes, \
+                 or a later hard link)",
+                counted(n, "entry", "entries")
+            ),
+            Cause::OwnBytes => format!(
+                "the bytes {} of the {other} scan take themselves, which the {side} scan's {file} \
+                 file does not hold",
+                dirs()
+            ),
+        };
+        if matches!(cause, Cause::NotHeld | Cause::OwnBytes) {
+            imported = true;
+        } else {
+            scanned = true;
+        }
+        causes.push(text);
+    }
+    let several = causes.len() > 1;
+    if let Some(last) = causes.last_mut().filter(|_| several) {
+        last.insert_str(0, "and ");
+    }
+    let hint = match (scanned, imported) {
+        (true, false) => {
+            "Compare two scans saved with the same options and by the same user (duscope scan \
+             --save)"
+        }
+        (false, _) => "Compare two scans saved with duscope scan --save, rather than an import",
+        (true, true) => {
+            "Compare two scans saved with the same options and by the same user (duscope scan \
+             --save), rather than an import"
+        }
+    };
+    Some(Warning {
+        code: "compared_in_part",
+        message: format!(
+            "the totals leave out what the two scans do not both hold: {}; {} bytes of the old \
+             scan and {} of the new are counted apart",
+            causes.join(", "),
+            thousands(apart.old_bytes),
+            thousands(apart.new_bytes)
+        ),
+        count: Some(apart.count()),
+        hint: Some(hint.to_owned()),
+    })
+}
+
+/// `n` and what it counts, one or more.
+fn counted(n: u64, one: &str, more: &str) -> String {
+    format!("{} {}", thousands(n), if n == 1 { one } else { more })
 }
 
 /// The one line for people: bytes come and gone, the net, the entries,
