@@ -22,9 +22,10 @@ const DOCUMENTS: [&str; 2] = ["limits.md", "troubleshooting.md"];
 
 /// The reasons no volume carries, a directory's: an exclude pattern's and
 /// `--skip-containers`'s, which leave a mount point among the directories
-/// `scan.excluded` names, and macOS's way into the Data volume, which the
-/// walk gives no volume row (`Walker::decide`).
-const DIRECTORY_REASONS: [&str; 3] = ["excluded", "skipped_containers", "firmlinked"];
+/// `scan.excluded` names, macOS's way into the Data volume, which the walk
+/// gives no volume row (`Walker::decide`), and a later link of a folder
+/// with more than one hard link, which the walk lists without entering.
+const DIRECTORY_REASONS: [&str; 4] = ["excluded", "skipped_containers", "firmlinked", "later_link"];
 
 fn docs() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs")
