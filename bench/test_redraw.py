@@ -174,8 +174,8 @@ class Gates(unittest.TestCase):
 
     def test_p4_test_01_the_gates_hold_at_their_limits_and_fail_above_them(self):
         names = [gate["name"] for gate in redraw.gates(1.0, 1.0)]
-        self.assertEqual(names, ["redraw_p95_ms_at_120x40", "redraw_recompute_max_ms"])
-        self.assertEqual([gate["limit"] for gate in redraw.gates(1.0, 1.0)], [16.0, 1000.0])
+        self.assertEqual(names, ["redraw_p95_ms_at_120x40", "redraw_recompute_max_ms", "redraw_filter_max_ms"])
+        self.assertEqual([gate["limit"] for gate in redraw.gates(1.0, 1.0)], [16.0, 1000.0, 1500.0])
         self.assertTrue(redraw.gates(16.0, 1000.0)[0]["holds"])
         self.assertTrue(redraw.gates(16.0, 1000.0)[1]["holds"])
         self.assertFalse(redraw.gates(16.001, 1.0)[0]["holds"])
@@ -184,37 +184,59 @@ class Gates(unittest.TestCase):
         self.assertIsNone(redraw.gates(None, None)[0]["holds"])
         self.assertIsNone(redraw.gates(None, None)[1]["holds"])
 
-    def test_p4_test_01_the_gates_are_judged_on_t2_alone(self):
+    def test_p4_test_01_the_budget_is_judged_on_t2_and_the_ceiling_on_t2_and_t3(self):
         t1 = {"name": "T1", "navigation_p95_ms": 30.0, "recompute_max_ms": 2000.0}
         t2 = {"name": "T2", "navigation_p95_ms": 3.0, "recompute_max_ms": 700.0}
         t3 = {"name": "T3", "navigation_p95_ms": 0.3, "recompute_max_ms": 409.0}
-        for measured in ([t2], [t3, t2], [t1, t2, t3]):
+        for measured in ([t2, t3], [t3, t2], [t1, t2, t3]):
             tree, lines = redraw.judged(measured)
-            self.assertEqual(tree, "T2")
-            self.assertEqual([gate["value"] for gate in lines], [3.0, 700.0])
+            self.assertEqual(tree, "T2,T3")
+            self.assertEqual([gate["value"] for gate in lines], [3.0, 700.0, None])
+            self.assertEqual([gate["trees"] for gate in lines], [["T2"], ["T2", "T3"], []])
             self.assertEqual(
                 redraw.verdicts(tree, lines),
-                ["gate redraw_p95_ms_at_120x40 <= 16: 3.0 (holds)", "gate redraw_recompute_max_ms <= 1000: 700.0 (holds)"],
+                [
+                    "gate redraw_p95_ms_at_120x40 <= 16: 3.0 (holds) on T2",
+                    "gate redraw_recompute_max_ms <= 1000: 700.0 (holds) on T2 and T3",
+                    "gate redraw_filter_max_ms <= 1500: not judged, the filter kind reported no figure",
+                ],
             )
+        tree, lines = redraw.judged([t1, t2])
+        self.assertEqual(tree, "T2")
+        self.assertEqual([gate["value"] for gate in lines], [3.0, 700.0, None])
+        self.assertEqual(
+            redraw.verdicts(tree, lines),
+            [
+                "gate redraw_p95_ms_at_120x40 <= 16: 3.0 (holds) on T2",
+                "gate redraw_recompute_max_ms <= 1000: 700.0 (holds) on T2",
+                "gate redraw_filter_max_ms <= 1500: not judged, the filter kind reported no figure",
+            ],
+        )
         # T3's sub-millisecond moves, or T1's frames, are not the budget's: a
-        # run without T2 judges nothing, rather than holding or failing.
-        for measured in ([t3], [t1], [t1, t3], []):
+        # run without T2 judges no navigation, and without T2 or T3 nothing,
+        # rather than holding or failing.
+        for measured in ([t1], []):
             tree, lines = redraw.judged(measured)
             self.assertIsNone(tree)
-            self.assertEqual([gate["value"] for gate in lines], [None, None])
-            self.assertEqual([gate["holds"] for gate in lines], [None, None])
+            self.assertEqual([gate["value"] for gate in lines], [None, None, None])
+            self.assertEqual([gate["holds"] for gate in lines], [None, None, None])
             self.assertEqual(
                 redraw.verdicts(tree, lines),
                 [
                     "gate redraw_p95_ms_at_120x40 <= 16: not judged, T2 was not measured",
-                    "gate redraw_recompute_max_ms <= 1000: not judged, T2 was not measured",
+                    "gate redraw_recompute_max_ms <= 1000: not judged, neither T2 nor T3 was measured",
+                    "gate redraw_filter_max_ms <= 1500: not judged, T2 was not measured",
                 ],
             )
         # T2 measured, a gate without its frames.
         tree, lines = redraw.judged([{"name": "T2", "navigation_p95_ms": None, "recompute_max_ms": 1200.0}])
         self.assertEqual(
             redraw.verdicts(tree, lines),
-            ["gate redraw_p95_ms_at_120x40 <= 16: None (not measured)", "gate redraw_recompute_max_ms <= 1000: 1200.0 (FAILS)"],
+            [
+                "gate redraw_p95_ms_at_120x40 <= 16: None (not measured) on T2",
+                "gate redraw_recompute_max_ms <= 1000: 1200.0 (FAILS) on T2",
+                "gate redraw_filter_max_ms <= 1500: not judged, the filter kind reported no figure",
+            ],
         )
 
     def test_p4_test_01_no_number_of_rounds_hides_a_first_zoom(self):
@@ -240,6 +262,65 @@ class Gates(unittest.TestCase):
         self.assertEqual(summary["recompute_max_ms"], 1200.0)
         self.assertEqual(summary["first_frames"], 1)
         self.assertEqual(summary["first_max_ms"], 21.7)
+
+
+class Ceiling(unittest.TestCase):
+    def test_p5_tui_01_t3s_recompute_frames_decide_the_ceiling_line(self):
+        # T3's resize, a folder of a million files laid out again, is a
+        # recompute frame as T2's are: the slower of the two is the line's
+        # value, and the navigation line stays T2's.
+        t2 = {"name": "T2", "navigation_p95_ms": 3.0, "recompute_max_ms": 700.0}
+        for t3_nav in (0.3, 40.0):
+            t3 = {"name": "T3", "navigation_p95_ms": t3_nav, "recompute_max_ms": 1250.0}
+            tree, lines = redraw.judged([t2, t3])
+            self.assertEqual(tree, "T2,T3")
+            self.assertEqual([gate["value"] for gate in lines], [3.0, 1250.0, None])
+            self.assertEqual([gate["holds"] for gate in lines], [True, False, None])
+            self.assertEqual(
+                redraw.verdicts(tree, lines)[1],
+                "gate redraw_recompute_max_ms <= 1000: 1250.0 (FAILS) on T2 and T3",
+            )
+        # T3's frames not measured: T2's decide it, and the line names T2
+        # alone.
+        tree, lines = redraw.judged([t2, {"name": "T3", "navigation_p95_ms": None, "recompute_max_ms": None}])
+        self.assertEqual([gate["value"] for gate in lines], [3.0, 700.0, None])
+        self.assertEqual([gate["trees"] for gate in lines], [["T2"], ["T2"], []])
+        self.assertEqual(redraw.verdicts(tree, lines)[1], "gate redraw_recompute_max_ms <= 1000: 700.0 (holds) on T2")
+
+    def test_p5_tui_01_a_run_of_t3_alone_judges_the_ceiling(self):
+        t1 = {"name": "T1", "navigation_p95_ms": 30.0, "recompute_max_ms": 2000.0}
+        t3 = {"name": "T3", "navigation_p95_ms": 0.3, "recompute_max_ms": 409.0}
+        for measured in ([t3], [t1, t3]):
+            tree, lines = redraw.judged(measured)
+            self.assertEqual(tree, "T3")
+            self.assertEqual([gate["value"] for gate in lines], [None, 409.0, None])
+            self.assertEqual([gate["holds"] for gate in lines], [None, True, None])
+            self.assertEqual([gate["trees"] for gate in lines], [[], ["T3"], []])
+            self.assertEqual(
+                redraw.verdicts(tree, lines),
+                [
+                    "gate redraw_p95_ms_at_120x40 <= 16: not judged, T2 was not measured",
+                    "gate redraw_recompute_max_ms <= 1000: 409.0 (holds) on T3",
+                    "gate redraw_filter_max_ms <= 1500: not judged, T2 was not measured",
+                ],
+            )
+
+    def test_p5_tui_01_each_gate_line_keeps_what_the_nightly_reads(self):
+        # The publish job reads each line's name, op, limit, value and holds;
+        # the trees are a field more.
+        import json
+
+        t2 = {"name": "T2", "navigation_p95_ms": 3.0, "recompute_max_ms": 700.0}
+        t3 = {"name": "T3", "navigation_p95_ms": 0.3, "recompute_max_ms": 1250.0}
+        for measured in ([t2, t3], [t3], []):
+            _, lines = redraw.judged(measured)
+            self.assertEqual(
+                [gate["name"] for gate in lines], ["redraw_p95_ms_at_120x40", "redraw_recompute_max_ms", "redraw_filter_max_ms"]
+            )
+            for gate in lines:
+                self.assertEqual(set(gate), {"name", "op", "limit", "value", "holds", "trees"})
+                self.assertEqual(gate["op"], "<=")
+            self.assertEqual(json.loads(json.dumps(lines)), lines)
 
 
 class Resize(unittest.TestCase):
