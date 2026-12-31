@@ -1102,7 +1102,7 @@ impl TestEnv {
         let above = target.parent().and_then(|dir| fs::metadata(dir).ok());
         !target.starts_with("/dev/")
             && meta.is_dir()
-            && above.is_some_and(|a| a.dev() == meta.dev())
+            && above.is_some_and(|a| !mktree::mount_point(meta.dev(), a.dev()))
     }
 
     /// Whether `hdiutil info` (that of `tools`) lists `image` attached at the

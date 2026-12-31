@@ -7,7 +7,8 @@
 //!   record.toml    the build record (manifest hash, skipped cases)
 //!   holders/<pid>  processes holding the test modes (unreadable directories),
 //!                  each file locked by its process while it holds the tree
-//!   .lock/         the lock serialising builds and test-mode changes
+//!   .build-lock    the file whose lock (flock) serialises builds and
+//!                  test-mode changes
 //!   .mktree        the marker that lets a rebuild replace what is here
 //! ```
 //!
@@ -27,7 +28,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use crate::build::{abs, build_tree};
 use crate::plan::Plan;
@@ -36,6 +37,10 @@ use crate::{Error, Result};
 
 /// How long to wait for another process's build before giving up.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(900);
+
+/// The build lock's file in the output directory. An earlier mktree locked
+/// a directory, `.lock/`, which this one neither reads nor needs.
+const LOCK: &str = ".build-lock";
 
 /// The file that marks a directory as a mktree output directory.
 const MARKER: &str = ".mktree";
@@ -135,9 +140,9 @@ impl OutDir {
         }
     }
 
-    fn lock(&self) -> Result<DirLock> {
+    fn lock(&self) -> Result<BuildLock> {
         fs::create_dir_all(&self.path).map_err(|err| io_err("create", &self.path, &err))?;
-        DirLock::acquire(self.path.join(".lock"))
+        BuildLock::acquire(&self.path.join(LOCK), LOCK_TIMEOUT)
     }
 
     /// Makes sure a build may replace what the directory holds: it is the
@@ -153,9 +158,9 @@ impl OutDir {
         }
         let entries =
             fs::read_dir(&self.path).map_err(|err| io_err("read_dir", &self.path, &err))?;
-        let empty = entries.flatten().all(|e| {
-            e.file_name() == MARKER || e.file_name() == ".lock" || e.file_name() == ".lock-takeover"
-        });
+        let empty = entries
+            .flatten()
+            .all(|e| e.file_name() == MARKER || e.file_name() == LOCK);
         if !self.reserved && !empty && !matches!(self.record(), Ok(Some(_))) {
             return Err(Error::new(format!(
                 "{} is not a mktree output directory (it holds no {MARKER} and no \
@@ -396,17 +401,25 @@ pub fn disarm(root: &Path, plan: &Plan) -> Result<()> {
     Ok(())
 }
 
+/// Whether a directory whose device is `dev`, below one whose device is
+/// `above` (the tree's, or its parent's), is a mount point: the one answer
+/// every remover of test trees and the test kit give. A directory on another
+/// device is a mount, a test's that a failed `umount` or `hdiutil detach` left
+/// behind, which can be the system's own (a second mount of `devtmpfs` is the
+/// machine's `/dev`), or a btrfs subvolume, which has a device number of its
+/// own. A bind mount of the same device is not one.
+pub fn mount_point<D: PartialEq + Copy>(dev: D, above: D) -> bool {
+    dev != above
+}
+
 /// Removes a tree, giving the owner `rwx` first on each directory that
 /// denies it (an armed fixture tree, a test's unreadable directory).
 ///
-/// The removal never leaves the device `path` is on. A directory on another
-/// one is a mount: a test's that a failed `umount` or `hdiutil detach` left
-/// behind, which can be the system's own (a second mount of `devtmpfs` is
-/// the machine's `/dev`), and `rm -rf` would delete what it holds. It is
-/// left in place with the directories that lead to it, everything else is
-/// removed, and the error names each directory left. A bind mount of the
-/// same device is entered like any directory; a btrfs subvolume, which has
-/// a device number of its own, is left.
+/// The removal never leaves the device `path` is on: `rm -rf` would delete
+/// what a mount holds. A directory that is a [`mount_point`] is left in place
+/// with the directories that lead to it, everything else is removed, and the
+/// error names each directory left. A bind mount of the same device is
+/// entered like any directory.
 pub fn remove_tree(path: &Path) -> Result<()> {
     remove_tree_on(path, &|_, meta| meta.dev())
 }
@@ -469,10 +482,10 @@ fn remove_dir_on(
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => return Err(io_err("stat", &path, &err)),
         };
-        if device(&path, &meta) == dev {
-            remove_dir_on(&path, &meta, dev, device, left)?;
-        } else {
+        if mount_point(device(&path, &meta), dev) {
             left.push(path);
+        } else {
+            remove_dir_on(&path, &meta, dev, device, left)?;
         }
     }
     if left.len() == kept {
@@ -504,82 +517,47 @@ fn alive(pid: &str) -> bool {
             .is_ok_and(|s| s.success())
 }
 
-/// A lock directory holding the owner's pid; a lock whose owner died is
-/// taken over.
-struct DirLock {
-    path: PathBuf,
+/// The build lock: its file, which this process keeps open and locked
+/// (`flock`) while it builds or changes the test modes. The lock is the open
+/// file's, not the process's, so two threads of one process, each opening
+/// the file, wait for each other as two processes do. It ends with the
+/// process, however it ends: a lock left by a process that is gone holds
+/// nothing, whatever its pid has come to name since. The file stays, for the
+/// next lock.
+struct BuildLock {
+    _file: File,
 }
 
-impl DirLock {
-    fn acquire(path: PathBuf) -> Result<DirLock> {
-        let deadline = Instant::now() + LOCK_TIMEOUT;
+impl BuildLock {
+    /// Locks the file at `path`, made if it is missing, waiting up to
+    /// `timeout` while another holds it. It is opened to read, so a process
+    /// may lock the file another account made (root's, before a test run as
+    /// the user).
+    fn acquire(path: &Path, timeout: Duration) -> Result<BuildLock> {
+        let file = match File::open(path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                File::options().append(true).create(true).open(path)
+            }
+            opened => opened,
+        }
+        .map_err(|err| io_err("open", path, &err))?;
+        let deadline = Instant::now() + timeout;
         loop {
-            match fs::create_dir(&path) {
-                Ok(()) => {
-                    let pid = path.join("pid");
-                    fs::write(&pid, std::process::id().to_string())
-                        .map_err(|err| io_err("write", &pid, &err))?;
-                    return Ok(DirLock { path });
-                }
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    if DirLock::stale(&path) && DirLock::take_over(&path) {
-                        continue;
-                    }
-                    if Instant::now() > deadline {
-                        return Err(Error::new(format!(
-                            "timed out waiting for {} (remove it if no build is running)",
-                            path.display()
-                        )));
-                    }
+            match file.try_lock() {
+                Ok(()) => return Ok(BuildLock { _file: file }),
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                Err(err) => return Err(io_err("create", &path, &err)),
+                Err(TryLockError::WouldBlock) => {
+                    return Err(Error::new(format!(
+                        "timed out waiting for {}, which another build or test process \
+                         holds locked",
+                        path.display()
+                    )));
+                }
+                Err(TryLockError::Error(err)) => return Err(io_err("lock", path, &err)),
             }
         }
-    }
-
-    fn stale(path: &Path) -> bool {
-        match fs::read_to_string(path.join("pid")) {
-            Ok(pid) => !alive(pid.trim()),
-            // Created but the pid not yet written: stale only if old.
-            Err(_) => older_than(path, Duration::from_secs(10)),
-        }
-    }
-
-    /// Removes the stale lock at `path`, under a second lock beside it, if
-    /// it is still stale there; returns whether it was removed. Two waiters
-    /// that both found the owner dead would otherwise both remove the lock,
-    /// the second one removing the lock the first had just taken. A takeover
-    /// lasts a moment, so a takeover lock left by a waiter that died is
-    /// removed once it is old.
-    fn take_over(path: &Path) -> bool {
-        let mut name = path.file_name().unwrap_or_default().to_owned();
-        name.push("-takeover");
-        let guard = path.with_file_name(name);
-        if fs::create_dir(&guard).is_ok() {
-            let removed = DirLock::stale(path) && fs::remove_dir_all(path).is_ok();
-            let _ = fs::remove_dir(&guard);
-            return removed;
-        }
-        if older_than(&guard, Duration::from_secs(10)) {
-            let _ = fs::remove_dir(&guard);
-        }
-        false
-    }
-}
-
-/// Whether `path` was last modified more than `age` ago.
-fn older_than(path: &Path, age: Duration) -> bool {
-    fs::symlink_metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| SystemTime::now().duration_since(t).ok())
-        .is_some_and(|elapsed| elapsed > age)
-}
-
-impl Drop for DirLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
     }
 }
 
@@ -934,28 +912,45 @@ entries = [
         assert_eq!(second.unreadable_effective, first.unreadable_effective);
     }
 
+    /// A build lock held is never taken over: another acquirer, in this
+    /// process or another, waits for it, past its own timeout, and takes it
+    /// once it is let go.
     #[test]
-    fn p0_test_01_lock_takeover_spares_a_live_lock() {
+    fn p0_test_01_a_held_file_lock_is_never_taken_over() {
         let temp = tempfile::tempdir().unwrap();
-        let lock = temp.path().join(".lock");
-        let me = std::process::id().to_string();
+        let lock = temp.path().join(LOCK);
+        let held = BuildLock::acquire(&lock, Duration::ZERO).unwrap();
+        let started = Instant::now();
+        let err = BuildLock::acquire(&lock, Duration::from_millis(300))
+            .err()
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert!(err.to_string().contains("timed out waiting for"), "{err}");
+        // The waiter's attempts leave the lock with its holder.
+        let probe = File::open(&lock).unwrap();
+        assert!(matches!(probe.try_lock(), Err(TryLockError::WouldBlock)));
+        drop(held);
+        let _held = BuildLock::acquire(&lock, Duration::from_secs(5)).unwrap();
+        assert!(matches!(probe.try_lock(), Err(TryLockError::WouldBlock)));
+    }
 
-        // A waiter that found the lock stale, too late: another waiter has
-        // taken it over since, and its owner is alive.
-        fs::create_dir(&lock).unwrap();
-        fs::write(lock.join("pid"), &me).unwrap();
-        assert!(!DirLock::take_over(&lock));
-        assert_eq!(fs::read_to_string(lock.join("pid")).unwrap(), me);
-
-        // A lock whose owner has died is removed, once.
-        let mut dead = Command::new("true").spawn().unwrap();
-        dead.wait().unwrap();
-        fs::write(lock.join("pid"), dead.id().to_string()).unwrap();
-        assert!(DirLock::take_over(&lock));
-        assert!(!lock.exists());
-        assert!(!DirLock::take_over(&lock));
-        let _held = DirLock::acquire(lock.clone()).unwrap();
-        assert_eq!(fs::read_to_string(lock.join("pid")).unwrap(), me);
+    /// A build lock left by a process that is gone holds no build, whatever
+    /// its pid names now: here pid 1, a process of another user that never
+    /// ends, as a reused pid would be. The lock ended with its process.
+    #[test]
+    fn p5_test_08a_a_lock_left_by_a_process_that_is_gone_does_not_hold_the_build() {
+        let temp = tempfile::tempdir().unwrap();
+        let lock = temp.path().join(LOCK);
+        fs::write(&lock, "1\n").unwrap();
+        assert!(alive("1"));
+        let started = Instant::now();
+        let held = BuildLock::acquire(&lock, Duration::from_secs(5));
+        assert!(
+            held.is_ok(),
+            "{:?} after {:?}",
+            held.err(),
+            started.elapsed()
+        );
     }
 
     /// A directory on another device than the tree's, as a mount left by a

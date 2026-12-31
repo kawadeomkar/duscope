@@ -242,7 +242,7 @@ fn entry(parent: &OwnedFd, name: &CStr, path: &Path, tree: &Stat, hooks: Hooks<'
             Err(e) => Entry::Kept(format!("{}: {}", path.display(), io::Error::from(e))),
         };
     }
-    if stat.st_dev != tree.st_dev || (hooks.mounted)(path) {
+    if mktree::mount_point(stat.st_dev, tree.st_dev) || (hooks.mounted)(path) {
         return Entry::Kept(format!(
             "{}: on another device than the tree (a mount), left in place",
             path.display()

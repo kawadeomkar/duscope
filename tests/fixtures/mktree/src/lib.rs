@@ -32,7 +32,7 @@ pub mod time;
 
 pub use inspect::{Report, listing, verify};
 pub use manifest::Manifest;
-pub use out::{OutDir, remove_tree};
+pub use out::{OutDir, mount_point, remove_tree};
 pub use plan::{Entry, Kind, Plan};
 pub use record::{CaseRecord, Record, Status};
 
