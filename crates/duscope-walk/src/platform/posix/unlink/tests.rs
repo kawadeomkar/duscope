@@ -812,6 +812,44 @@ fn p5_core_03_linux_a_mount_under_the_directory_is_never_crossed() {
     }
 }
 
+/// A directory that is the root of a mount of its own device, `mount
+/// --bind item item` made after a plan read it, still has the plan's
+/// device and inode, and is never entered: it fails as a mount point, and
+/// nothing in it is removed.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "makes a bind mount; root; DUSCOPE_TEST_PLATFORM=1"]
+fn p5_test_08b_linux_a_directory_bound_on_itself_is_never_entered() {
+    let env = TestEnv::new();
+    if std::env::var_os("DUSCOPE_TEST_PLATFORM").is_none_or(|v| v != "1")
+        || crate::effective_uid() != 0
+    {
+        eprintln!("skipped: run as root with DUSCOPE_TEST_PLATFORM=1");
+        return;
+    }
+    let root = tree(&env);
+    let item = root.join("item");
+    let planned = ident(&item);
+    let before = freeable(&item);
+    mount(&env, &["--bind", path(&item), path(&item)]);
+    let _unbind = Unmount(&env, item.clone());
+    assert_eq!(ident(&item), planned);
+    let parent = CheckedDir::open(&root).unwrap();
+    let mut freed = 0;
+    let err = remove_dir_checked(&parent, OsStr::new("item"), planned, &mut freed).unwrap_err();
+    assert!(
+        matches!(&err, RemoveError::Mount { path } if *path == item),
+        "{err:?}"
+    );
+    assert_eq!(freed, 0);
+    assert_eq!(freeable(&item), before);
+    assert_eq!(
+        fs::read(item.join("sub/deep/c.bin")).unwrap(),
+        vec![3u8; 70_000]
+    );
+    outside_intact(&root);
+}
+
 /// A btrfs subvolume under the directory, not mounted on its own: another
 /// device, never entered, and no mount's root, however the kernel tells
 /// one (`Subvolume`); a subvolume mounted on its own is a mount point

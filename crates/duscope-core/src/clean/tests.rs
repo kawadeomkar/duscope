@@ -3456,6 +3456,141 @@ fn p5_test_08b_a_tool_calls_plan_reads_the_scans_rules_within_their_budget() {
     }
 }
 
+/// Whether the test may mount: run as root, with `DUSCOPE_TEST_PLATFORM=1`.
+#[cfg(target_os = "linux")]
+fn may_mount() -> bool {
+    if std::env::var_os("DUSCOPE_TEST_PLATFORM").is_none_or(|v| v != "1")
+        || duscope_walk::effective_uid() != 0
+    {
+        eprintln!("skipped: run as root with DUSCOPE_TEST_PLATFORM=1");
+        return false;
+    }
+    true
+}
+
+/// A filesystem mounted by `mount args… at`, unmounted with whatever is
+/// mounted under it, wherever that has gone, when dropped.
+#[cfg(target_os = "linux")]
+struct Mounted<'a>(&'a TestEnv, PathBuf);
+
+#[cfg(target_os = "linux")]
+impl<'a> Mounted<'a> {
+    fn new(env: &'a TestEnv, args: &[&OsStr], at: &Path) -> Mounted<'a> {
+        let out = env.command("mount").args(args).arg(at).output().unwrap();
+        assert!(
+            out.status.success(),
+            "mount {args:?} {}: {}",
+            at.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Mounted(env, at.to_owned())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Mounted<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.command("umount").arg("-R").arg(&self.1).output();
+    }
+}
+
+/// The act reads the mount table again before it moves a folder to the
+/// Trash: a directory bound in a planned folder after its plan keeps the
+/// folder where it is, and the item fails `refused_path`, the person's to
+/// fix and not to retry; a folder put in the planned one's place since,
+/// holding such a mount, fails `path_changed`, the plan's folder being
+/// gone. The tree lies on a tmpfs of the test's own, which holds no home
+/// Trash: a move that went ahead would go to the tmpfs's own Trash, never
+/// to a home's.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "mounts a tmpfs and bind mounts; root; DUSCOPE_TEST_PLATFORM=1"]
+fn p5_test_08b_linux_a_mount_made_in_a_folder_after_its_plan_keeps_it_out_of_the_trash() {
+    let env = TestEnv::new();
+    if !may_mount() {
+        return;
+    }
+    let base = fs::canonicalize(env.tmp_dir()).unwrap();
+    let (volume, outside) = (base.join("volume"), base.join("outside"));
+    fs::create_dir_all(&volume).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("bound.bin"), vec![3u8; 2000]).unwrap();
+    let tmpfs = [OsStr::new("-t"), OsStr::new("tmpfs"), OsStr::new("tmpfs")];
+    let _volume = Mounted::new(&env, &tmpfs, &volume);
+    let root = volume.join("root");
+    for name in ["kept", "replaced"] {
+        fs::create_dir_all(root.join(name).join("m")).unwrap();
+        fs::write(root.join(name).join("a.bin"), vec![1u8; 3000]).unwrap();
+    }
+    let index = scan_of(&env, &root);
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    let items = [item(root.join("kept")), item(root.join("replaced"))];
+    let mut plan = clean_plan(&items, &index, &q, Method::Trash).unwrap();
+    assert!(
+        plan.plan.items.iter().all(|i| i.action == "trash"),
+        "{:?}",
+        plan.plan.items
+    );
+    // Since the plan: a directory bound in `kept`, and `replaced` moved
+    // away for a folder of its name holding the same.
+    let bind = OsStr::new("--bind");
+    let _kept = Mounted::new(&env, &[bind, outside.as_os_str()], &root.join("kept/m"));
+    fs::rename(root.join("replaced"), root.join("away")).unwrap();
+    fs::create_dir_all(root.join("replaced/m")).unwrap();
+    let _replaced = Mounted::new(&env, &[bind, outside.as_os_str()], &root.join("replaced/m"));
+    let outcome = clean_execute(&mut plan);
+    assert_eq!((outcome.trashed_count, outcome.failed_count), (0, 2));
+    let errors: Vec<_> = plan
+        .plan
+        .items
+        .iter()
+        .map(|i| i.error.as_ref().unwrap())
+        .collect();
+    let refused = errors[0];
+    assert_eq!(
+        (refused.code, refused.retryable, refused.fixable_by),
+        ("refused_path", false, "user"),
+        "{errors:?}"
+    );
+    assert_eq!(errors[1].code, "path_changed", "{errors:?}");
+    // Nothing moved: everything where it was, and no Trash on the tmpfs.
+    for file in [
+        "kept/a.bin",
+        "kept/m/bound.bin",
+        "away/a.bin",
+        "replaced/m/bound.bin",
+    ] {
+        assert!(root.join(file).is_file(), "{file}");
+    }
+    assert!(fs::symlink_metadata(volume.join(".Trash-0")).is_err());
+}
+
+/// A plan's walk of a folder lists a mount in it without entering it, and
+/// says so: the walk of a folder with a tmpfs mounted in it, holding a 4 MiB
+/// file, tells of a mount, and counts nothing of the tmpfs.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "mounts a tmpfs; root; DUSCOPE_TEST_PLATFORM=1"]
+fn p5_test_08b_linux_a_plans_walk_tells_of_a_mount_it_does_not_enter() {
+    let env = TestEnv::new();
+    if !may_mount() {
+        return;
+    }
+    let dir = fs::canonicalize(env.tmp_dir()).unwrap().join("d");
+    fs::create_dir_all(dir.join("m")).unwrap();
+    fs::write(dir.join("a.bin"), vec![1u8; 3000]).unwrap();
+    let tmpfs = [OsStr::new("-t"), OsStr::new("tmpfs"), OsStr::new("tmpfs")];
+    let _tmpfs = Mounted::new(&env, &tmpfs, &dir.join("m"));
+    fs::write(dir.join("m/big.bin"), vec![2u8; 4 << 20]).unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let walk = walked(&dir, &std::collections::HashSet::new(), &stop, None);
+    assert!(walk.mount, "{walk:?}");
+    assert!(!walk.failed, "{walk:?}");
+    assert_eq!(walk.tally.files, 1, "{walk:?}");
+    assert!(walk.allocated < 1 << 20, "{walk:?}");
+}
+
 /// The directories at the bottom of the chain of
 /// [`p5_core_35_a_plan_under_the_scans_excludes_holds_no_path_for_each_directory_it_has_yet_to_read`],
 /// and its levels.
