@@ -430,7 +430,7 @@ mod tests {
     use duscope_testkit::TestEnv;
     use duscope_walk::{Attrs, WalkOptions, walk};
 
-    use super::{CHUNK, CHUNK_BYTES, Pending, TOUCHED_MARGIN_NS, sweep, swept};
+    use super::{CHUNK, CHUNK_BYTES, Pending, TOUCHED_MARGIN_NS, checked, sweep, swept_from};
     use crate::ancestry::Ancestry;
     use crate::arena::Arena;
     use crate::index::{Index, IndexWriter, ScanId, ScanMeta, index_path};
@@ -671,8 +671,9 @@ mod tests {
 
     /// Makes the saved scan at `file` a chain of `d` directories (ids 0 to
     /// `d - 1`, each the only child of the one before, named `d1`, `d2`
-    /// ...), no files, rows in the writer's layout: the tree a scan that
-    /// deep writes.
+    /// ...), no files, rows in the writer's layout and keeping every
+    /// promise [`checked`] holds them to (no bytes, each newest time the
+    /// directories' one time): the tree a scan that deep writes.
     fn chain(file: &Path, d: u32) {
         let db = rusqlite::Connection::open(file).unwrap();
         db.execute_batch(&format!(
@@ -685,8 +686,9 @@ mod tests {
                mtime, ctime, max_mtime, dev, flags, errors) \
              SELECT i, {d} - 1, i, CASE WHEN i = 0 THEN NULL ELSE i - 1 END, i, \
                CASE WHEN i = 0 THEN (SELECT name FROM r) ELSE CAST('d' || i AS BLOB) END, \
-               0, 0, 0, ({d} - i) * 4096, ({d} - i) * 4096, 0, {d} - 1 - i, \
-               (SELECT mtime FROM r), (SELECT ctime FROM r), 0, (SELECT dev FROM r), 0, NULL \
+               0, 0, 0, 0, 0, 0, {d} - 1 - i, \
+               (SELECT mtime FROM r), (SELECT ctime FROM r), (SELECT mtime FROM r), \
+               (SELECT dev FROM r), 0, NULL \
              FROM k; \
              UPDATE scan_meta SET value = {d} WHERE key = 'n_entries';"
         ))
@@ -694,13 +696,15 @@ mod tests {
     }
 
     /// `scans --check` of a chain of 10,000 directories holds one path and
-    /// a chunk, not every ancestor's path: the paths
-    /// it holds at once take no more than the path it is at, the chunk's
-    /// buffer (its bytes and the deepest path, doubled at most as it
-    /// grows), and an entry a level and a directory of the chunk, where
-    /// every ancestor's path, 300 MB here, once took 450 MB.
-    /// The root reads as the scan found it; the chain, which is not on
-    /// disk, as changed.
+    /// a chunk, not every ancestor's path: the paths its sweep holds at
+    /// once take no more than the path it is at, the chunk's buffer (its
+    /// bytes and the deepest path, doubled at most as it grows), and an
+    /// entry a level and a directory of the chunk, where every ancestor's
+    /// path, 300 MB here, once took 450 MB. The root reads as the scan
+    /// found it; the chain, which is not on disk, as changed. The count is
+    /// the sweep's own, of paths; what the pass over the rows before it
+    /// holds is measured from outside, with the rest
+    /// ([`p5_sec_11_a_deep_chains_check_is_measured_from_outside`]).
     #[test]
     fn p5_sec_11_a_deep_chain_is_checked_within_a_fixed_allocation() {
         let env = TestEnv::new();
@@ -711,7 +715,9 @@ mod tests {
         let d = 10_000u32;
         chain(&file, d);
         let index = Index::open(&file).unwrap();
-        let (found, held) = swept(&index, &[]).unwrap();
+        let found = checked(&index, &[]).unwrap();
+        let (swept, held) = swept_from(&index, &[]).unwrap();
+        assert_eq!(swept, found);
         assert_eq!(found.dir_count, u64::from(d));
         assert_eq!(found.changed_count, u64::from(d) - 1);
         assert_eq!(found.first_changed.as_deref(), Some(&*root.join("d1")));
@@ -728,14 +734,17 @@ mod tests {
     /// The index the sweep's child process reads.
     const SWEEP_INDEX: &str = "DUSCOPE_TEST_SWEEP_INDEX";
 
-    /// P5-SEC-11: the same chain's sweep, its memory measured from
-    /// outside the code it measures, where the test above
-    /// takes the sweep's own count: in a child process that does nothing
-    /// else, the most it holds resident grows by less than 32 MiB across
-    /// the sweep, where every ancestor's path held at once, about 300 MB
-    /// here, would raise it by that.
+    /// P5-SEC-11: the same chain's `scans --check`, its memory measured
+    /// from outside the code it measures, where the test above takes the
+    /// sweep's own count: in a child process that does nothing else, the
+    /// most it holds resident grows by less than 32 MiB across
+    /// [`checked`], the pass over the rows and the sweep. It grows by
+    /// about 140 bytes a level on a long chain, and a debug build's whole
+    /// `scans --check` of this one by about 2.5 MiB (2.1 to 2.7 in four
+    /// runs on Linux), where every ancestor's path held at once, about
+    /// 300 MB here, would raise it past that.
     #[test]
-    fn p5_sec_11_a_deep_chains_sweep_is_measured_from_outside() {
+    fn p5_sec_11_a_deep_chains_check_is_measured_from_outside() {
         if duscope_walk::peak_resident().is_none() {
             duscope_testkit::skip("this platform does not say how much memory a process held");
             return;
@@ -746,11 +755,70 @@ mod tests {
         let file = index.file().to_owned();
         drop(index);
         chain(&file, 10_000);
-        let child = "check::tests::p5_sec_11_the_sweep_in_a_child_process";
+        check_in_a_child(&env, &file);
+    }
+
+    /// Makes the saved scan at `file`, of an empty directory, hold `g`
+    /// hard-link groups of two links each in its root, as a scan writes
+    /// them: each later link names its group's first, which `hardlinks`
+    /// holds, and the totals count each group once.
+    fn hard_link_groups(file: &Path, g: u32) {
+        let db = rusqlite::Connection::open(file).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TEMP TABLE r AS SELECT * FROM dirs WHERE id = 0; \
+             WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < 2 * {g}) \
+             INSERT INTO files (id, parent_id, name, apparent, allocated, charged, mtime, ctime, \
+               nlink, kind, flags, ext) \
+             SELECT i, 0, CAST('f' || i AS BLOB), 100, 4096, i % 2, (SELECT mtime FROM r), \
+               (SELECT ctime FROM r), 2, 'file', CASE WHEN i % 2 = 0 THEN {later} ELSE 0 END, '' \
+             FROM k; \
+             WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < 2 * {g}) \
+             INSERT INTO shared_members (id, link_first, clone_first) \
+             SELECT i, i - 1 + i % 2, NULL FROM k; \
+             WITH RECURSIVE k(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM k WHERE n < {g}) \
+             INSERT INTO hardlinks (dev, ino, first_id, nlink, seen) \
+             SELECT (SELECT dev FROM r), 1000000 + n, 2 * n - 1, 2, 2 FROM k; \
+             INSERT INTO type_stats (ext, n, allocated, apparent) \
+             VALUES ('', {g}, {g} * 4096, {g} * 100); \
+             UPDATE dirs SET last_id = 2 * {g}, files_end = 2 * {g}, n_files = 2 * {g}, \
+               cum_apparent = apparent + {g} * 100, cum_allocated = allocated + {g} * 4096, \
+               cum_du_compatible = allocated + {g} * 4096 WHERE id = 0; \
+             UPDATE scan_meta SET value = 2 * {g} + 1 WHERE key = 'n_entries';",
+            later = crate::index::LATER_LINK,
+        ))
+        .unwrap();
+    }
+
+    /// `scans --check` of 100,000 hard-link groups, measured from outside
+    /// as the chain's is: the most the child holds resident grows by less
+    /// than 32 MiB across [`checked`], which holds a map entry a group:
+    /// about 55 bytes a group at the map's peak on 1,000,000 groups, and
+    /// about 5 MiB (4.9 to 5.4 in three runs) for a debug build's whole
+    /// `scans --check` of these (measured on Linux).
+    #[test]
+    fn p5_test_08a_hard_link_groups_check_is_measured_from_outside() {
+        if duscope_walk::peak_resident().is_none() {
+            duscope_testkit::skip("this platform does not say how much memory a process held");
+            return;
+        }
+        let env = TestEnv::new();
+        let root = env.work_dir().join("empty");
+        fs::create_dir(&root).unwrap();
+        let index = save(&root, &env.tmp_dir());
+        let file = index.file().to_owned();
+        drop(index);
+        hard_link_groups(&file, 100_000);
+        check_in_a_child(&env, &file);
+    }
+
+    /// Runs [`checked`] on the saved scan at `file` in a child process
+    /// that does nothing else ([`p5_sec_11_the_check_in_a_child_process`]).
+    fn check_in_a_child(env: &TestEnv, file: &Path) {
+        let child = "check::tests::p5_sec_11_the_check_in_a_child_process";
         let out = env
             .command(std::env::current_exe().unwrap())
             .args(["--exact", child, "--ignored", "--test-threads", "1"])
-            .env(SWEEP_INDEX, &file)
+            .env(SWEEP_INDEX, file)
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -766,27 +834,31 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "run in a child process by p5_sec_11_a_deep_chains_sweep_is_measured_from_outside"]
-    fn p5_sec_11_the_sweep_in_a_child_process() {
+    #[ignore = "run in a child process by the tests measured from outside"]
+    fn p5_sec_11_the_check_in_a_child_process() {
         // `--ignored` runs (the platform job) reach it without its parent.
         let Some(file) = std::env::var_os(SWEEP_INDEX).map(PathBuf::from) else {
             return;
         };
         let index = Index::open(&file).unwrap();
         let before = duscope_walk::peak_resident().unwrap();
-        let found = sweep(&index, &[]).unwrap();
+        let found = checked(&index, &[]).unwrap();
         let grew = duscope_walk::peak_resident()
             .unwrap()
             .saturating_sub(before);
-        assert_eq!(found.dir_count, 10_000);
-        assert!(grew < 32 << 20, "the sweep raised the peak by {grew} bytes");
+        let dirs: i64 = index
+            .db()
+            .query_row("SELECT count(*) FROM dirs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(found.dir_count, dirs.cast_unsigned());
+        assert!(grew < 32 << 20, "the check raised the peak by {grew} bytes");
     }
 
-    /// A directory's name in the sweep is read to 1 KiB and refused one byte
-    /// past it, as the reader refuses it: the sweep fails
+    /// A directory's name in `scans --check` is read to 1 KiB and refused
+    /// one byte past it, as the reader refuses it: the check fails
     /// `index_corrupt` with nothing read from the tree.
     #[test]
-    fn p5_sec_11_the_sweep_reads_a_name_to_1_kib_and_refuses_one_past_it() {
+    fn p5_sec_11_the_check_reads_a_name_to_1_kib_and_refuses_one_past_it() {
         let env = TestEnv::new();
         let root = tree(&env);
         for len in [1024usize, 1025] {
@@ -807,7 +879,7 @@ mod tests {
             .unwrap();
             drop(db);
             let index = Index::open(&file).unwrap();
-            match sweep(&index, &[]) {
+            match checked(&index, &[]) {
                 Ok(found) => {
                     assert_eq!(len, 1024);
                     assert_eq!((found.dir_count, found.changed_count), (8, 1));
