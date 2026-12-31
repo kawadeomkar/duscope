@@ -146,6 +146,8 @@ fn p4_test_01_the_redraw_measurement_runs_end_to_end() {
             ("focus", "navigation"),
             ("views", "navigation"),
             ("views", "recompute"),
+            ("filter", "navigation"),
+            ("filter", "recompute"),
             ("resize", "recompute"),
         ]
     );
@@ -185,6 +187,7 @@ fn p4_test_01_the_redraw_measurement_runs_end_to_end() {
             ("repaint", 4),
             ("focus", 2),
             ("views", 12),
+            ("filter", 20),
             ("resize", 4),
         ]
     );

@@ -611,6 +611,7 @@ frames:
 | `repaint` | `c p` | the legend and every cell of the map again, each time | recompute |
 | `focus` | `⇥` | the panes' borders | navigation |
 | `views` | `2 1 3 1 4 1` | each table's rows the first time, kept after, and the map again | recompute (first-time) the first time, then navigation |
+| `filter` | `/ ⏎`, then `⌫ ⌫ ⌫ ⌫ ⏎ ⏎ ⏎ ⏎`, from four folders down the map's largest path, with a glob that keeps nothing (`*.zzz`, typed once before the rounds) | what the filter keeps, worked out again each round; then the lists up to the top row, none built under the filter yet, and the way back down | recompute (first-time) for the filter's `⏎`, navigation for the rest |
 | `resize` | two sizes, 100x30 and 120x40 | every layout again, at another size | recompute |
 
 On T3 (`--trees T3`), one folder of a million empty files, the map draws no tile and there is no

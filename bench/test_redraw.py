@@ -368,5 +368,74 @@ class Resize(unittest.TestCase):
                 viewer.close()
 
 
+class Filter(unittest.TestCase):
+    """The kind with a filter on: a glob that keeps nothing, set again in
+    every round, then up the path and back down."""
+
+    def keys(self) -> Tuple[Sequence[bytes], Sequence[bytes]]:
+        found = [(setup, keys) for kind, setup, keys in redraw.KEYS if kind == "filter"]
+        self.assertEqual(len(found), 1)
+        return found[0]
+
+    def test_p5_tui_03_the_filter_kind_sets_its_glob_then_climbs_four_folders_and_back(self):
+        setup, keys = self.keys()
+        typed = tuple(bytes([c]) for c in redraw.KEEPS_NOTHING.encode())
+        # Onto the map's top row, four folders down its largest path, and
+        # the glob typed and applied once: never measured.
+        self.assertEqual(tuple(setup), tuple(redraw.TO_TOP) + (b"\r",) * 4 + (b"/",) + typed + (b"\r",))
+        # Each round: the prompt, holding the glob, applied again; up four
+        # folders, then down the same path.
+        self.assertEqual(tuple(keys), (b"/", b"\r") + (b"\x7f",) * 4 + (b"\r",) * 4)
+        self.assertEqual(redraw.KEEPS_NOTHING, "*.zzz")
+        # T3, one folder, keeps its own kinds; every other tree has this one.
+        self.assertNotIn("filter", [kind for kind, _, _ in redraw.kinds("T3")])
+        self.assertIn("filter", [kind for kind, _, _ in redraw.kinds("T2")])
+        viewer = Scripted([(0.001, 100)] * (len(setup) + len(keys)))
+        presses = redraw.measure_keys(viewer, "filter", setup, keys, 1)
+        self.assertEqual(viewer.pressed, list(setup) + list(keys))
+        self.assertEqual([p.key for p in presses], ["/", "enter"] + ["backspace"] * 4 + ["enter"] * 4)
+
+    def test_p5_tui_03_the_filters_frame_is_first_time_and_the_climbs_navigation(self):
+        _, keys = self.keys()
+        # The filter's frame works out what it keeps; the climb's lists are
+        # new under it, the way down finds them kept.
+        one: List[Optional[Tuple[float, int]]] = [(0.001, 100), (0.6, 5000)] + [(0.3, 900)] * 4 + [(0.001, 900)] * 4
+        presses = redraw.measure_keys(Scripted(one * 3), "filter", (), keys, 3)
+        self.assertEqual([p.first for p in presses], ([False, True] + [False] * 8) * 3)
+        rows = redraw.rows_of("T2", "filter", presses)
+        self.assertEqual([(r["class"], r["samples"]) for r in rows], [("navigation", 27), ("recompute", 3)])
+        self.assertEqual(rows[1]["keys"], ["enter"] * 3)
+        self.assertEqual(rows[1]["first"], 3)
+        self.assertEqual(rows[1]["max_ms"], 600.0)
+        # A slow climb counts against the budget, as any navigation does.
+        self.assertEqual(rows[0]["over_limit"], 12)
+        self.assertGreater(redraw.navigation_p95(rows), redraw.BUDGET_MS)
+
+    def test_p5_tui_03_keys_typed_in_the_prompt_are_navigation_and_its_enter_is_first_time(self):
+        firsts = redraw.Firsts()
+        # `/` opens the prompt and what is typed echoes in small frames;
+        # its ⏎ is the filter's frame; a ⏎ after it opens a folder.
+        for key, first in ((b"/", False), (b"*", False), (b"l", False), (b"z", False), (b"\r", True), (b"\r", False)):
+            self.assertEqual(firsts.press(key, True), first, key)
+        # Text typed in the prompt moves no zoom along the top row, and
+        # zooms no folder.
+        self.assertEqual(firsts.place, 0)
+        self.assertEqual(firsts.built, set())
+        # Esc leaves the prompt: the ⏎ after it opens a folder.
+        self.assertFalse(firsts.press(b"/", True))
+        self.assertFalse(firsts.press(b"\x1b", True))
+        self.assertFalse(firsts.press(b"\r", True))
+        # A filter's ⏎ that drew nothing in time is no first-time frame, and
+        # leaves the prompt as the viewer does.
+        self.assertFalse(firsts.press(b"/", True))
+        self.assertFalse(firsts.press(b"\r", False))
+        self.assertFalse(firsts.press(b"\r", True))
+        # Every other kind's keys keep their classes: `l` and `z` still
+        # count where the zoom is.
+        self.assertFalse(firsts.press(b"l", True))
+        self.assertTrue(firsts.press(b"z", True))
+        self.assertEqual(firsts.place, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
