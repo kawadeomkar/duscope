@@ -297,6 +297,22 @@ fn dhash(width: usize, height: usize, pixels: &[u8]) -> String {
     hex
 }
 
+/// The first row of the summary line under a 640 × 400 picture: below the
+/// map's 368 rows, a quarter of a line (3 rows), then the legend's line
+/// (13 rows). The summary names the saved scan's id and time, which each
+/// saved scan changes.
+const SUMMARY_TOP: usize = 384;
+
+/// `pixels` with the summary line blanked to the band's colour, as [`mask`]
+/// takes the saved scan's id and time out of an SVG.
+fn blank_summary(width: usize, pixels: &mut [u8]) {
+    let summary = &mut pixels[SUMMARY_TOP * 3 * width..];
+    let band: [u8; 3] = summary[..3].try_into().unwrap();
+    for rgb in summary.chunks_exact_mut(3) {
+        rgb.copy_from_slice(&band);
+    }
+}
+
 /// Compares `hash` with the golden `name`, within 16 bits of 256.
 fn hash_golden(name: &str, hash: &str) {
     let path = golden_dir().join(name);
@@ -341,8 +357,9 @@ fn p2_map_02_golden_pngs_by_their_perceptual_hash() {
         let out = run(&env, &args);
         ok(&out);
         assert!(String::from_utf8_lossy(&out.stderr).contains("rendered 640×400 png"));
-        let (width, height, pixels) = decode(&fs::read(&file).unwrap());
+        let (width, height, mut pixels) = decode(&fs::read(&file).unwrap());
         assert_eq!((width, height), (640, 400));
+        blank_summary(width, &mut pixels);
         hash_golden(
             &format!("render_png_{name}@{os}.snap"),
             &dhash(width, height, &pixels),
