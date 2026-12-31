@@ -2387,6 +2387,9 @@ thread_local! {
     /// directory below its root, in place of 1, so a test can run out of
     /// ids without numbering four billion directories.
     pub(crate) static FIRST_DIR: Cell<u32> = const { Cell::new(1) };
+    /// P5-WALK-19: the work of the hard-linked folders' rounds of the walks
+    /// on this thread: the folders each round looks at, and their links.
+    pub(crate) static RESOLVE_STEPS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Walks `root` with `threads` workers and `left` directory ids, the
@@ -2750,4 +2753,477 @@ fn p5_core_17_a_link_into_the_tree_reads_its_target_beside_the_tree() {
         );
     }
     assert_eq!(found.len(), 8, "{found:?}");
+}
+
+/// What a walk of a tree with linked folders found: each entry's path and
+/// size, each directory it listed without entering and why, and the
+/// directories it read (`replay` checks each closes once).
+#[derive(Debug, PartialEq, Eq)]
+struct LinkWalk {
+    entries: Vec<(PathBuf, Kind, u64)>,
+    skipped: Vec<(PathBuf, &'static str)>,
+    read: Vec<PathBuf>,
+    /// The bytes of the files the walk reached, each file counted once by
+    /// device and inode, and of the directories but the links it listed.
+    bytes: u64,
+}
+
+fn link_walk(tree: &MemProvider, opts: &WalkOptions) -> LinkWalk {
+    link_walk_at(tree, tree.root_path(), opts)
+}
+
+/// [`link_walk`] of `root`, a directory of `tree`.
+fn link_walk_at(tree: &MemProvider, root: &Path, opts: &WalkOptions) -> LinkWalk {
+    let (result, events) = walk_events(tree, root, opts);
+    let summary = result.unwrap();
+    let (paths, dirs) = replay(root, &events);
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+    let mut by_dir: HashMap<DirId, (PathBuf, u64)> = HashMap::new();
+    let mut read = Vec::new();
+    let mut skipped = Vec::new();
+    let mut bytes = 0;
+    let mut paths = paths.into_iter();
+    for event in &events {
+        match event {
+            ScanEvent::Entry(entry) => {
+                let path = paths.next().unwrap();
+                if let Some(id) = entry.dir {
+                    by_dir.insert(id, (path.clone(), entry.apparent));
+                } else if seen.insert((entry.dev, entry.ino)) {
+                    bytes += entry.apparent;
+                }
+                entries.push((path, entry.kind, entry.apparent));
+            }
+            ScanEvent::Skipped { dir, reason, .. } => {
+                skipped.push((dirs[dir].clone(), reason.as_str()));
+            }
+            ScanEvent::DirClosed { dir, .. } => read.push(dirs[dir].clone()),
+            _ => {}
+        }
+    }
+    let listed: HashSet<&PathBuf> = skipped.iter().map(|(path, _)| path).collect();
+    bytes += by_dir
+        .values()
+        .filter(|(path, _)| !listed.contains(path))
+        .map(|(_, apparent)| apparent)
+        .sum::<u64>();
+    // A directory listed is closed without being read.
+    read.retain(|path| !listed.contains(path));
+    assert_eq!(summary.skipped_dirs, skipped.len() as u64);
+    entries.sort_by(|a, b| (&a.0, a.2).cmp(&(&b.0, b.2)));
+    skipped.sort();
+    read.sort();
+    LinkWalk {
+        entries,
+        skipped,
+        read,
+        bytes,
+    }
+}
+
+/// A Time Machine tree on HFS+: the folder `data` with three links, the
+/// first in the scan's order deep in the tree (so a walk meets it last),
+/// and the others near the root.
+fn linked_tree() -> MemProvider {
+    let mut tree = MemProvider::new("/tm");
+    tree.file("a/1/2/3/data/f1", 100)
+        .file("a/1/2/3/data/sub/f2", 200)
+        .file("b/own", 7)
+        .dir_link("b/data", "a/1/2/3/data")
+        .dir_link("c/data", "a/1/2/3/data");
+    tree
+}
+
+#[test]
+fn p5_walk_19_a_folder_with_three_links_is_read_once_through_its_first() {
+    let tree = linked_tree();
+    let walked = link_walk(&tree, &WalkOptions::default());
+    let at = |path: &str| PathBuf::from(format!("/tm/{path}"));
+    assert_eq!(
+        walked.skipped,
+        [(at("b/data"), "later_link"), (at("c/data"), "later_link")]
+    );
+    // The folder is read through its first link, once.
+    let data = at("a/1/2/3/data");
+    assert!(walked.read.contains(&data), "{:?}", walked.read);
+    for later in ["b/data", "c/data"] {
+        assert!(!walked.read.contains(&at(later)));
+        assert!(
+            !walked
+                .entries
+                .iter()
+                .any(|(path, ..)| path.starts_with(at(later)) && path != &at(later))
+        );
+    }
+    // Each file once, under the first link: 100 + 200 + 7 bytes, and each
+    // directory's own bytes but the later links'.
+    let files: Vec<&PathBuf> = walked
+        .entries
+        .iter()
+        .filter(|(_, kind, _)| *kind == Kind::File)
+        .map(|(path, ..)| path)
+        .collect();
+    assert_eq!(
+        files,
+        [&data.join("f1"), &data.join("sub/f2"), &at("b/own")]
+    );
+    assert_eq!(walked.bytes, 307);
+    assert_eq!(Skip::LaterLink.as_str(), "later_link");
+}
+
+/// The same tree gives the same walk, whatever the threads: the same link
+/// read, the same links listed, the same entries and bytes.
+#[test]
+fn p5_walk_19_the_link_read_is_the_same_on_every_run_at_every_thread_count() {
+    let mut tree = linked_tree();
+    // A second linked folder inside the first, also linked from outside it
+    // nearer the root: its first link lies below the first folder's first.
+    tree.file("a/1/2/3/data/g/f3", 300)
+        .dir_link("d/g", "a/1/2/3/data/g");
+    let first = link_walk(
+        &tree,
+        &WalkOptions {
+            threads: 1,
+            ..WalkOptions::default()
+        },
+    );
+    let at = |path: &str| PathBuf::from(format!("/tm/{path}"));
+    assert_eq!(
+        first.skipped,
+        [
+            (at("b/data"), "later_link"),
+            (at("c/data"), "later_link"),
+            (at("d/g"), "later_link")
+        ]
+    );
+    assert_eq!(first.bytes, 607);
+    for threads in 1..=8 {
+        for run in 0..50 {
+            let walked = link_walk(
+                &tree,
+                &WalkOptions {
+                    threads,
+                    ..WalkOptions::default()
+                },
+            );
+            assert_eq!(walked, first, "{threads} threads, run {run}");
+        }
+    }
+}
+
+/// A folder linked inside a linked folder: the inner one's links are met
+/// only once the outer one is read, and its first link is still the one
+/// read, below the outer folder's first link.
+#[test]
+fn p5_walk_19_a_linked_folder_inside_a_linked_folder_is_read_once() {
+    let mut tree = MemProvider::new("/tm");
+    tree.file("b1/x/inner/f", 10)
+        .file("b1/x/other", 20)
+        .dir_link("b2/x", "b1/x")
+        .dir_link("b0/inner", "b1/x/inner")
+        .dir_link("b3/inner", "b1/x/inner");
+    for threads in [1, 4] {
+        let walked = link_walk(
+            &tree,
+            &WalkOptions {
+                threads,
+                ..WalkOptions::default()
+            },
+        );
+        let at = |path: &str| PathBuf::from(format!("/tm/{path}"));
+        // b0/inner comes before b1/x/inner in the scan's order.
+        assert_eq!(
+            walked.skipped,
+            [
+                (at("b1/x/inner"), "later_link"),
+                (at("b2/x"), "later_link"),
+                (at("b3/inner"), "later_link")
+            ],
+            "{threads} threads"
+        );
+        assert!(walked.read.contains(&at("b0/inner")));
+        assert!(walked.read.contains(&at("b1/x")));
+        assert_eq!(walked.bytes, 30, "{threads} threads");
+    }
+}
+
+/// A link the walk would not enter is never the one read: with the first
+/// link excluded, the second is read and counted.
+#[test]
+fn p5_walk_19_an_excluded_first_link_leaves_the_folder_to_the_next() {
+    let tree = linked_tree();
+    let first = globset::GlobBuilder::new("a/1/2/3/data")
+        .literal_separator(true)
+        .build()
+        .unwrap();
+    let opts = WalkOptions {
+        excludes: crate::glob::Set::new([&first], crate::glob::Limits::Shell).unwrap(),
+        ..WalkOptions::default()
+    };
+    for threads in [1, 4] {
+        let walked = link_walk(
+            &tree,
+            &WalkOptions {
+                threads,
+                ..opts.clone()
+            },
+        );
+        let at = |path: &str| PathBuf::from(format!("/tm/{path}"));
+        assert_eq!(
+            walked.skipped,
+            [
+                (at("a/1/2/3/data"), "excluded"),
+                (at("c/data"), "later_link")
+            ],
+            "{threads} threads"
+        );
+        assert!(walked.read.contains(&at("b/data")));
+        assert!(
+            walked
+                .entries
+                .iter()
+                .any(|(path, ..)| path == &at("b/data/sub/f2"))
+        );
+        // The excluded link's bytes are those of a directory listed, the
+        // folder's are counted under b/data.
+        assert_eq!(
+            walked
+                .entries
+                .iter()
+                .filter(|(_, kind, _)| *kind == Kind::File)
+                .map(|(.., size)| size)
+                .sum::<u64>(),
+            307
+        );
+    }
+}
+
+/// One Time Machine backup scanned alone: each of its folders has its
+/// other link in another backup, outside the root, so each takes a round of
+/// its own. A round costs what it decides, a few steps for its folder, not a
+/// look at every link that still waits (n²/2 steps in all). The steps are
+/// those `HardLinks::resolve` counts, its own loops over what it decides;
+/// the time of the walk as a whole is
+/// `p5_walk_19_a_lone_backup_walks_in_time_linear_in_its_folders`'s.
+#[test]
+fn p5_walk_19_each_round_costs_what_it_decides() {
+    let n = 2_000;
+    let mut tree = MemProvider::new("/tm");
+    for i in 0..n {
+        tree.file(format!("snap1/d{i:05}/f"), 10)
+            .dir_link(format!("snap2/d{i:05}"), format!("snap1/d{i:05}"));
+    }
+    RESOLVE_STEPS.with(|steps| steps.set(0));
+    let walked = link_walk_at(&tree, Path::new("/tm/snap2"), &WalkOptions::default());
+    let steps = RESOLVE_STEPS.with(Cell::get);
+    assert!(walked.skipped.is_empty());
+    assert_eq!(walked.read.len(), n + 1);
+    assert_eq!(walked.bytes, 10 * n as u64);
+    assert!(steps <= 3 * n, "{steps} steps for {n} folders");
+}
+
+/// A lone backup's walk grows with its folders, not with their square:
+/// in a release build 40,000 folders linked outside the root take about
+/// ten times as long as 4,000, where a look at every waiting link in each
+/// round, however cheap, makes it forty times or more. Timing, so ignored;
+/// run it with `--release -- --ignored --nocapture`.
+#[test]
+#[ignore = "a timing; run in a release build by name"]
+fn p5_walk_19_a_lone_backup_walks_in_time_linear_in_its_folders() {
+    let time = |n: usize| {
+        let mut tree = MemProvider::new("/tm");
+        for i in 0..n {
+            tree.file(format!("snap1/d{i:05}/f"), 10)
+                .dir_link(format!("snap2/d{i:05}"), format!("snap1/d{i:05}"));
+        }
+        (0..3)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                let (result, events) =
+                    walk_events(&tree, Path::new("/tm/snap2"), &WalkOptions::default());
+                let took = started.elapsed();
+                result.unwrap();
+                let closed = events
+                    .iter()
+                    .filter(|event| matches!(event, ScanEvent::DirClosed { .. }))
+                    .count();
+                assert_eq!(closed, n + 1);
+                took
+            })
+            .min()
+            .unwrap()
+    };
+    let small = time(4_000);
+    let large = time(40_000);
+    let ratio = large.as_secs_f64() / small.as_secs_f64();
+    eprintln!("a lone backup: 4,000 folders {small:?}, 40,000 {large:?}, {ratio:.1} times");
+    assert!(
+        ratio < 20.0,
+        "40,000 folders take {ratio:.1} times as long as 4,000"
+    );
+}
+
+/// Has `links` meet the link `path` (the names below the root, `/` between
+/// them) of the folder with inode `ino` and `nlink` links, as directory
+/// `id`: whether it is listed at once.
+fn meet_at(links: &HardLinks, path: &str, ino: u64, nlink: u32, id: u32) -> bool {
+    let mut names: Vec<&str> = path.split('/').collect();
+    let name = names.pop().unwrap();
+    let mut dir = Arc::new(DirHandle::detached("/tm", 0));
+    for below in names {
+        dir = Arc::new(DirHandle::below(dir, below));
+    }
+    let mut entry = MemProvider::new("/tm")
+        .root(Path::new("/tm"), &WalkOptions::default())
+        .unwrap();
+    entry.name = NameRef::from(name);
+    (entry.dev, entry.ino, entry.nlink) = (7, ino, nlink);
+    entry.share = Share::Hardlink;
+    let mut handle = DirHandle::below(Arc::clone(&dir), name);
+    handle.id = DirId::new(id);
+    links.meet(&dir, &entry, handle)
+}
+
+/// A round's links by id, each list in order: those read, those listed.
+fn round_ids(round: Option<Round>) -> Option<(Vec<u32>, Vec<u32>)> {
+    round.map(|round| {
+        let mut entered: Vec<u32> = round.entered.iter().map(|dir| dir.id().get()).collect();
+        let mut listed: Vec<u32> = round.listed.iter().map(|id| id.get()).collect();
+        entered.sort_unstable();
+        listed.sort_unstable();
+        (entered, listed)
+    })
+}
+
+/// A folder all of whose links waited is not decided once a link met since
+/// gives it more links (one made after the others were listed): it waits
+/// until the new ones are met too, and is read then through its first.
+#[test]
+fn p5_walk_19_a_folder_whose_link_count_rises_waits_for_its_new_links() {
+    let links = HardLinks::new();
+    // g, first in the order, has its other link elsewhere.
+    assert!(!meet_at(&links, "a", 20, 2, 1));
+    // f's two links wait, then a third says it has four.
+    assert!(!meet_at(&links, "x/f", 10, 2, 2));
+    assert!(!meet_at(&links, "y/f", 10, 2, 3));
+    assert!(!meet_at(&links, "z/f", 10, 4, 4));
+    // The round decides g alone.
+    assert_eq!(round_ids(links.resolve()), Some((vec![1], vec![])));
+    // h, then f's fourth link, the first of f's in the order: both decided.
+    assert!(!meet_at(&links, "b", 30, 2, 5));
+    assert!(!meet_at(&links, "c/f", 10, 4, 6));
+    assert_eq!(
+        round_ids(links.resolve()),
+        Some((vec![5, 6], vec![2, 3, 4]))
+    );
+    assert!(links.resolve().is_none());
+}
+
+/// A round takes every link of the folders it decides out of those that
+/// wait, so the next round's first link is a folder's not yet decided, and
+/// the walk reads each folder whose link still waits.
+#[test]
+fn p5_walk_19_a_round_leaves_only_undecided_folders_waiting() {
+    let links = HardLinks::new();
+    // f's two links are a and c; g has one of its two at b.
+    assert!(!meet_at(&links, "a", 10, 2, 1));
+    assert!(!meet_at(&links, "b", 20, 2, 2));
+    assert!(!meet_at(&links, "c", 10, 2, 3));
+    assert_eq!(round_ids(links.resolve()), Some((vec![1], vec![3])));
+    {
+        let state = links.state.lock().unwrap();
+        let waiting: Vec<(&[u8], DevIno)> = state
+            .waiting
+            .iter()
+            .map(|(key, &ident)| (key.as_slice(), ident))
+            .collect();
+        assert_eq!(waiting, [(&b"b\0"[..], (7, 20))]);
+        assert!(state.decided.contains(&(7, 10)));
+        assert!(
+            state
+                .folders
+                .keys()
+                .all(|ident| !state.decided.contains(ident))
+        );
+    }
+    assert_eq!(round_ids(links.resolve()), Some((vec![2], vec![])));
+    assert!(links.resolve().is_none());
+    // The same in a walk: r/a and r/c are one folder, and r/d has its other
+    // link outside the root, so it is read in the round after.
+    let mut tree = MemProvider::new("/tm");
+    tree.file("r/a/f", 1)
+        .dir_link("r/c", "r/a")
+        .file("o/d/g", 2)
+        .dir_link("r/d", "o/d");
+    let at = |path: &str| PathBuf::from(format!("/tm/r/{path}"));
+    for threads in [1, 4] {
+        let opts = WalkOptions {
+            threads,
+            ..WalkOptions::default()
+        };
+        let walked = link_walk_at(&tree, Path::new("/tm/r"), &opts);
+        assert_eq!(
+            walked.skipped,
+            [(at("c"), "later_link")],
+            "{threads} threads"
+        );
+        assert_eq!(walked.read, [at(""), at("a"), at("d")], "{threads} threads");
+        assert!(walked.entries.iter().any(|(path, ..)| path == &at("d/g")));
+    }
+}
+
+/// Under `--follow-symlinks` a symbolic link to a folder with more than
+/// one hard link is a way to it, not one of its links: the folder is not
+/// taken to have all its links met while one lies unread, in a folder that
+/// waits before them, and is read through its first link in the scan's
+/// order, the symbolic link among them.
+#[test]
+fn p5_walk_19_a_followed_link_is_not_one_of_a_folders_hard_links() {
+    let mut tree = MemProvider::new("/tm");
+    // r/a has its other link outside the root: it waits until it is first.
+    // r/a/x, inside it, has its other link at r/z/x, and r/m leads to it.
+    tree.file("r/a/x/f", 10)
+        .dir_link("r/z/x", "r/a/x")
+        .dir_link("o/a", "r/a")
+        .link("r/m", "a/x");
+    let at = |path: &str| PathBuf::from(format!("/tm/r/{path}"));
+    for threads in [1, 4, 8] {
+        let opts = WalkOptions {
+            threads,
+            follow_symlinks: true,
+            ..WalkOptions::default()
+        };
+        let walked = link_walk_at(&tree, Path::new("/tm/r"), &opts);
+        assert_eq!(
+            walked.skipped,
+            [(at("m"), "later_link"), (at("z/x"), "later_link")],
+            "{threads} threads"
+        );
+        assert!(walked.read.contains(&at("a/x")), "{threads} threads");
+        assert!(walked.entries.iter().any(|(path, ..)| path == &at("a/x/f")));
+    }
+}
+
+/// A directory whose links the platform does not report, or reports as
+/// one, is read where it lies, as before: only a folder marked
+/// `Share::Hardlink` with a link count above 1 waits.
+#[test]
+fn p5_walk_19_a_directory_with_one_link_changes_nothing() {
+    let mut tree = MemProvider::new("/t");
+    tree.file("a/f", 1).file("b/c/f", 2).dir("d");
+    let walked = link_walk(&tree, &WalkOptions::default());
+    assert!(walked.skipped.is_empty());
+    let dirs: Vec<PathBuf> = ["/t", "/t/a", "/t/b", "/t/b/c", "/t/d"]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+    assert_eq!(walked.read, dirs);
+    // Every directory here reports 2 links (`st_nlink` on Linux), and none
+    // is a link of another.
+    let (_, events) = walk_events(&tree, tree.root_path(), &WalkOptions::default());
+    assert!(events.iter().all(|event| !matches!(
+        event,
+        ScanEvent::Entry(entry) if entry.kind == Kind::Dir && (entry.nlink != 2 || entry.share != Share::None)
+    )));
 }

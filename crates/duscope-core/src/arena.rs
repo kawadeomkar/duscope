@@ -508,6 +508,16 @@ impl Arena {
                 ) {
                     self.dirs.slot(dir.index()).flags |= DirRec::EXCLUDED;
                 }
+                // A later link of a folder with more than one hard link holds
+                // no bytes: the folder's, its own among them, are counted at
+                // the link the walk read.
+                if reason == Skip::LaterLink {
+                    let entry = self.dirs.slot(dir.index()).entry;
+                    if let Some(rec) = self.entries.get_mut(entry as usize) {
+                        rec.apparent = 0;
+                        rec.allocated = 0;
+                    }
+                }
             }
         }
         Ok(())

@@ -1,0 +1,17 @@
+# walk_with breaks at the first Event::Finished, as before hard-linked
+# folders waited (Ok(Event::Finished) => break true), with links still
+# waiting: they are never read or listed, and the walk returns Ok without
+# their batches or their DirClosed.
+# config: linked
+# expect: Invariant Complete is violated
+--- Walk.tla
++++ Walk.tla
+@@ -399,7 +399,7 @@
+     if chan /= << >> then
+         if Head(chan).kind = "finished" then
+             chan := Tail(chan);
+-            if parked \ Linked = {} then          \* decide() is None, or enters nothing
++            if TRUE then
+                 log := log \o SkippedEvents(SortedSeq(parked));
+                 parked := {};
+                 finished := TRUE;

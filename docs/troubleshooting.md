@@ -110,7 +110,10 @@ directory's: `excluded` and `skipped_containers` mark a directory an exclude
 pattern or `--skip-containers` kept the scan out of, a mount point among them,
 which `scan.excluded` names instead; `firmlinked` marks, on macOS, the way into
 the Data volume a scan does not take (its mount point, or its firmlinks), left
-out so that nothing counts twice.
+out so that nothing counts twice; `later_link` marks, on macOS, a later link of
+a folder with more than one hard link (HFS+, as Time Machine makes), which the
+scan lists without entering, its folder read through its first link
+([limits.md](limits.md#a-folder-with-several-hard-links-hfs-macos)).
 
 On Linux `count` also takes in each automount point the kernel had not mounted
 yet, which the scan listed and did not enter, since entering it would have
@@ -724,6 +727,11 @@ so. Each item the plan refuses gives its `reason`:
 - `root`: the item is the saved scan's root, or `/`.
 - `outside_root`: the item is not under the saved scan's root.
 - `read_only_volume`: the item's volume is mounted read-only.
+- `hard_linked_folder`: the item is, or holds, a folder with more than one hard
+  link (HFS+, as Time Machine makes): its other links keep the folder, so a
+  move to the Trash frees nothing of it, and `--permanent`, which empties a
+  folder before it removes it, would empty it under every link
+  ([limits.md](limits.md#a-folder-with-several-hard-links-hfs-macos)).
 - `expectation_mismatch`: under `duscope_delete`, the item frees other than the
   client expected ([`expectation_mismatch`](#expectation_mismatch)).
 

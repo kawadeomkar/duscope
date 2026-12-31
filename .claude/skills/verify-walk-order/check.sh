@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Model-checks duscope's parallel walk (Walk.tla beside this script) with TLC.
 #
-#   check.sh                      the safety configs: fast, cancel, block, three (stops at the first failure)
+#   check.sh                      the safety configs: fast, cancel, block, three, linked (stops at the first failure)
 #   check.sh ends threewide       the configs named (these two take minutes each)
 #   check.sh --mutants            each mutant in mutants/ must still fail as its header says
 #                                 (header lines: "# config:", "# expect:" regex, optional "# tlc:" flags)
@@ -17,7 +17,7 @@ ver=1.7.4
 # sha256 of https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
 want_sha=936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
 jar=${DUSCOPE_TLA_JAR:-${XDG_CACHE_HOME:-$HOME/.cache}/duscope-formal/tla2tools-$ver.jar}
-configs_all="fast cancel block three"
+configs_all="fast cancel block three linked"
 
 if [ ! -f "$jar" ]; then
     echo "check.sh: TLC is not installed. Fetch it once, then run this again:" >&2

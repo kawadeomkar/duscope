@@ -122,6 +122,14 @@ The item is not under the saved scan's root.
 .B read_only_volume
 The item's volume is mounted read\-only.
 .TP
+.B hard_linked_folder
+The item is, or holds, a folder with more than one hard link (HFS+, as
+Time Machine makes): its other links keep the folder, so a move to the
+Trash frees nothing of it, and
+.BR \-\-permanent ,
+which empties a folder before it removes it, would empty it under every
+link.
+.TP
 .B expectation_mismatch
 Only under
 .BR "duscope mcp" :

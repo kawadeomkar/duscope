@@ -6,12 +6,14 @@
 # expect: Invariant EntryOnce is violated
 --- Walk.tla
 +++ Walk.tla
-@@ -317,15 +317,15 @@
+@@ -330,16 +330,16 @@
          goto R_end;
      end if;
  R_end:                                            \* read_dir after the provider returns
 -    jobs := ReadJobs(Last(Chunks[cur]).dirs);     \* adopt()
+-    parked := parked \cup (Last(Chunks[cur]).dirs \cap Park);  \* Meet
 +    jobs := ReadJobs(UNION {Chunks[cur][k].dirs : k \in 1 .. Len(Chunks[cur])});     \* adopt()
++    parked := parked \cup (UNION {Chunks[cur][k].dirs : k \in 1 .. Len(Chunks[cur])} \cap Park);  \* Meet
      si := 1;
      if Last(Chunks[cur]).stats /= << >> then
          goto R_split2;
@@ -25,7 +27,7 @@
          goto W_pend;                              \* dir.release_fd()
      end if;
  R_split2:                                         \* split_off(all = true): a stat job
-@@ -336,7 +336,7 @@
+@@ -350,7 +350,7 @@
          si := si + 1;
          goto R_split2;
      else

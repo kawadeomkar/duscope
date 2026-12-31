@@ -687,3 +687,59 @@ fn p5_core_17_an_excluded_directory_counts_none_of_its_own_bytes() {
         assert_eq!((own.apparent, own.allocated), (4096, 4096), "{name}");
     }
 }
+
+/// P5-WALK-19: a later link of a folder with more than one hard link, which
+/// the walk listed without entering, holds no bytes, its own neither: the
+/// folder's are counted once, at the link the walk read.
+#[test]
+fn p5_walk_19_a_later_link_holds_no_bytes() {
+    use duscope_walk::Skip;
+    let node = |path: &[&str], dir: bool, size: u64| Node {
+        path: path.iter().map(|name| name.as_bytes().to_vec()).collect(),
+        dir,
+        apparent: size,
+        allocated: size,
+        mtime: 1,
+    };
+    let (first, later) = (DirId::new(1), DirId::new(2));
+    let mut arena = Arena::new(Attrs::Basic);
+    for event in [
+        ScanEvent::Entry(entry(
+            &node(&[], true, 4096),
+            DirId::ROOT,
+            Some(DirId::ROOT),
+        )),
+        ScanEvent::Entry(entry(&node(&["a"], true, 4096), DirId::ROOT, Some(first))),
+        ScanEvent::Entry(entry(&node(&["b"], true, 4096), DirId::ROOT, Some(later))),
+        ScanEvent::DirClosed {
+            dir: DirId::ROOT,
+            errno: None,
+        },
+        ScanEvent::Entry(entry(&node(&["a", "f"], false, 100), first, None)),
+        ScanEvent::DirClosed {
+            dir: first,
+            errno: None,
+        },
+        ScanEvent::Skipped {
+            dir: later,
+            reason: Skip::LaterLink,
+            automount: false,
+        },
+        ScanEvent::DirClosed {
+            dir: later,
+            errno: None,
+        },
+    ] {
+        arena.push(event).unwrap();
+    }
+    roll_up(&mut arena);
+    let root = *arena.dir(DirId::ROOT);
+    assert_eq!((root.cum_apparent, root.cum_allocated), (8292, 8292));
+    assert_eq!((root.n_files, root.n_dirs), (1, 2));
+    let read = *arena.dir(first);
+    assert_eq!((read.cum_apparent, read.cum_allocated), (4196, 4196));
+    let listed = *arena.dir(later);
+    assert_eq!((listed.cum_apparent, listed.cum_allocated), (0, 0));
+    let own = arena.entry(EntryIdx::from_raw(listed.entry));
+    assert_eq!((own.apparent, own.allocated), (0, 0));
+}

@@ -7,7 +7,7 @@ use std::io;
 use std::os::fd::AsFd;
 
 use super::ffi::AttrBuf;
-use super::{stat, volume};
+use super::{bulk, stat, volume};
 use crate::platform::posix::{self, unlink::HeldRoot};
 use crate::{DirHandle, Entry, NameRef, VolumeInfo, WalkOptions};
 
@@ -17,8 +17,12 @@ use crate::{DirHandle, Entry, NameRef, VolumeInfo, WalkOptions};
 /// fallback provider ([`WalkOptions::fallback`]), whose entries carry
 /// `stat`'s device, the root is read with `stat` too (`fstat`, or `fstatat`
 /// by name): on the System volume that device is the volume group's, where
-/// `fgetattrlist` gives the volume's own.
+/// `fgetattrlist` gives the volume's own. It is read on the thread that
+/// starts the walk, which first forgets the volumes it learnt of in walks
+/// before ([`bulk::forget_volumes`]), as `MacProvider::root` does for a
+/// root read by path.
 pub(crate) fn held_entry(held: &HeldRoot, opts: &WalkOptions) -> io::Result<Entry> {
+    bulk::forget_volumes();
     let name = NameRef::from(held.name());
     if opts.fallback {
         let stat = match held.dir_fd() {

@@ -85,7 +85,7 @@ pub mod values {
     /// `attrs`.
     pub const ATTRS: [&str; 2] = ["basic", "full"];
     /// Why the scan did not enter a volume or directory.
-    pub const SKIP_REASONS: [&str; 8] = [
+    pub const SKIP_REASONS: [&str; 9] = [
         "firmlinked",
         "kernel",
         "network",
@@ -94,6 +94,7 @@ pub mod values {
         "excluded",
         "excluded_cache",
         "skipped_containers",
+        "later_link",
     ];
     /// Why a directory was excluded.
     pub const EXCLUDE_REASONS: [&str; 3] = ["excluded", "excluded_cache", "skipped_containers"];
@@ -137,7 +138,7 @@ pub mod values {
     /// The platforms a column of the index is filled on, macOS first.
     pub const PLATFORMS: [&str; 2] = ["macos", "linux"];
     /// Why `clean` refuses an item.
-    pub const REFUSALS: [&str; 7] = [
+    pub const REFUSALS: [&str; 8] = [
         "symlink",
         "mount_point",
         "firmlink",
@@ -145,6 +146,7 @@ pub mod values {
         "outside_root",
         "read_only_volume",
         "expectation_mismatch",
+        "hard_linked_folder",
     ];
     /// What `clean`'s plan does with an item.
     pub const ACTIONS: [&str; 3] = ["trash", "permanent", "refused"];
@@ -2090,6 +2092,7 @@ mod tests {
             Skip::Excluded,
             Skip::ExcludedCache,
             Skip::Containers,
+            Skip::LaterLink,
         ];
         let names: Vec<&str> = skips.iter().map(|s| s.as_str()).collect();
         assert_eq!(names, values::SKIP_REASONS);

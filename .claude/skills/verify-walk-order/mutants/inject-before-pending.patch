@@ -1,0 +1,24 @@
+# walk_with injects the links a round enters before it counts them
+# (pending.fetch_add moved below pool.inject): a worker ends an injected
+# read before it is counted, and pending goes below 0, or reaches 0 early
+# and Event::Finished goes out again before the round's reads end.
+# config: linked
+# expect: Invariant (TypeOK|FinishedOnce|Complete) is violated
+--- Walk.tla
++++ Walk.tla
+@@ -428,7 +428,6 @@
+     \* injected below. Every link that waits is decided at once here: the
+     \* code may leave some for a later round, which only adds rounds.
+     log := log \o SkippedEvents(SortedSeq(parked \cap Linked));
+-    pending := pending + Cardinality(parked \ Linked);
+     rejobs := EnteredJobs(parked);
+     parked := {};
+     rounds := rounds + 1;
+@@ -437,6 +436,7 @@
+     rejobs := Tail(rejobs);
+     call WakeWorker();
+ M_more:
++    pending := pending + 1;
+     if rejobs = << >> then
+         goto M_cancel;
+     else

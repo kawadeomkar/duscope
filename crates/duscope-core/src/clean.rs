@@ -95,8 +95,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use duscope_walk::{
-    CheckedDir, DirId, Entry, EntryStat, Flags, HeldRoot, Kind, RemoveError, ScanEvent, Skip,
-    TrashError, WalkOptions,
+    CheckedDir, DirId, Entry, EntryStat, Flags, HeldRoot, Kind, RemoveError, ScanEvent, Share,
+    Skip, TrashError, WalkOptions,
 };
 
 use crate::CoreError;
@@ -890,6 +890,16 @@ fn judged(
             None => (Some("mount_point"), from, walk),
         });
     }
+    // A folder with more than one hard link, the item or one under it: its
+    // other links keep it, so the Trash frees nothing of it, and a deletion,
+    // which empties it before it unlinks it, would empty it under every
+    // link. Refused by either method, its figures moving nothing.
+    if reason.is_none() && walk.as_ref().is_some_and(|w| w.linked) {
+        return Ok(match id {
+            Some(_) => (Some("hard_linked_folder"), Priced::Scan, None),
+            None => (Some("hard_linked_folder"), from, walk),
+        });
+    }
     Ok((reason, from, walk))
 }
 
@@ -1316,6 +1326,9 @@ struct Walked {
     /// Whether it met a mount under the directory, which it does not enter:
     /// another volume, or a bind mount where the system tells one.
     mount: bool,
+    /// Whether it met a folder with more than one hard link, the directory
+    /// itself or one under it, as Time Machine makes on an HFS+ disk.
+    linked: bool,
     /// The most directories it kept at once, to find the unentered ones and
     /// leave out what lies under them.
     #[cfg(test)]
@@ -1364,6 +1377,7 @@ fn measured(
         tally,
         failed: true,
         mount: false,
+        linked: false,
         #[cfg(test)]
         kept_peak: 0,
     })
@@ -1614,7 +1628,7 @@ fn walked_by(
     let mut allocated = 0u64;
     let mut under_unentered = 0u64;
     let mut failed = false;
-    let mut mount = false;
+    let (mut mount, mut linked) = (false, false);
     let mut tally = Tally::new();
     // What the subdirectories of each directory that leads to an unentered
     // one lead to, and the directories under an unentered one, each kept
@@ -1644,16 +1658,20 @@ fn walked_by(
                 return;
             }
             // A walk that stays on its volume lists a mount without entering
-            // it; nothing else here is skipped, but by a rule of a scan.
+            // it; nothing else here is skipped, but by a rule of a scan, and
+            // a later link of a folder it read through another.
             ScanEvent::Skipped { reason, .. } => {
                 mount |= !matches!(
                     reason,
-                    Skip::Excluded | Skip::ExcludedCache | Skip::Containers
+                    Skip::Excluded | Skip::ExcludedCache | Skip::Containers | Skip::LaterLink
                 );
                 return;
             }
             _ => return,
         };
+        // Every link of a folder with more than one is met as an entry, the
+        // walk's root among them, whether the walk reads it or lists it.
+        linked |= entry.kind == Kind::Dir && entry.share == Share::Hardlink;
         let counted =
             entry.kind == Kind::Dir || entry.nlink <= 1 || seen.insert((entry.dev, entry.ino));
         if counted {
@@ -1715,6 +1733,7 @@ fn walked_by(
         tally,
         failed: failed || walk.is_err(),
         mount,
+        linked,
         #[cfg(test)]
         kept_peak,
     }

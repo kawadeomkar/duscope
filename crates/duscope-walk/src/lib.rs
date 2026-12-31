@@ -30,7 +30,7 @@ mod scheduler;
 mod tests;
 
 use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet, hash_map};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
@@ -1788,6 +1788,8 @@ struct Walk<'a, P: ?Sized> {
     containers: Vec<(u64, u64)>,
     /// The directories met through links, under `--follow-symlinks`.
     linked: Option<LinkedDirs>,
+    /// The folders with more than one hard link, read through one link.
+    hard_links: HardLinks,
     /// What the walk counts: [`WalkOptions::counters`], or nothing when it
     /// asks for listing times alone and the provider cannot tell them apart.
     counters: Counters,
@@ -1837,6 +1839,166 @@ impl LinkedDirs {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert((dev, ino))
+    }
+}
+
+/// The folders with more than one hard link (HFS+'s, which Time Machine
+/// makes) whose links the walk has met. The walk reads such a folder through
+/// one link, its first in the scan's order that the walk would enter, and
+/// lists every other link without entering it ([`Skip::LaterLink`]). The
+/// scan's order is pre-order with siblings by the bytes of their names, the
+/// order the roll-up numbers entries in, through the tree where a link not
+/// entered holds nothing.
+///
+/// The workers meet links in no fixed order, so a folder is decided only
+/// when no link the walk has not met yet can come before the first it has.
+/// Until then each link met waits, unread. When the walk has nothing else
+/// to read, every link it has not met lies below a waiting one, which comes
+/// before it: so the first waiting link is its folder's first, and so is
+/// the first of each folder all of whose links wait (as many as its link
+/// count). Those folders are decided, their first links read and their
+/// others listed; a link of a decided folder met later is listed at once,
+/// and the walk goes on until no link waits. Which link is read, which are
+/// listed, and so every total, depend on the tree alone, whatever the
+/// threads (with `--follow-symlinks`, on the paths that reached followed
+/// directories too). A round decides one folder at least; a tree whose
+/// linked folders have all their links inside it takes one round for each
+/// level at which they nest, and a folder whose other links lie outside the
+/// scan's root takes a round of its own. Without such folders none waits.
+///
+/// A round costs what it decides: the waiting links are kept in the scan's
+/// order, and each folder's count of them as they come, so a round looks
+/// up the first link and the folders made whole since the last round, and
+/// touches no other.
+struct HardLinks {
+    state: Mutex<LinkState>,
+}
+
+#[derive(Default)]
+struct LinkState {
+    /// The folders decided, by device and inode.
+    decided: HashSet<DevIno>,
+    /// The links that wait, in the scan's order: each one's place (the
+    /// names on its path below the root, each ended by a NUL, which sorts a
+    /// directory before what it holds) and its folder.
+    waiting: BTreeMap<Vec<u8>, DevIno>,
+    /// The folders not yet decided whose links wait.
+    folders: HashMap<DevIno, Folder>,
+    /// The folders all of whose links wait, since the last round.
+    whole: Vec<DevIno>,
+}
+
+/// A folder not yet decided, and its links that wait.
+struct Folder {
+    /// Its link count, the most its links' entries gave.
+    links: u32,
+    /// Its links met by their own names: not through a symbolic link
+    /// followed, nor below one, which reach a link already counted, or a
+    /// folder by a path that is none of its links.
+    named: u32,
+    /// Whether it is in [`LinkState::whole`].
+    whole: bool,
+    /// Its waiting links, each with its place in the scan's order.
+    met: Vec<(Vec<u8>, DirHandle)>,
+}
+
+/// What a round decided: the links the walk reads, and those it lists.
+#[derive(Default)]
+struct Round {
+    entered: Vec<DirHandle>,
+    listed: Vec<DirId>,
+}
+
+impl HardLinks {
+    fn new() -> HardLinks {
+        HardLinks {
+            state: Mutex::default(),
+        }
+    }
+
+    /// Takes `handle`, the link `name` of `dir` to a folder with
+    /// `entry.nlink` links that the walk would enter: `true` when its folder
+    /// is decided already, and the link is listed; otherwise it waits.
+    fn meet(&self, dir: &DirHandle, entry: &Entry, handle: DirHandle) -> bool {
+        let ident = (entry.dev, entry.ino);
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = &mut *guard;
+        if state.decided.contains(&ident) {
+            return true;
+        }
+        let mut key = dir.rel();
+        for byte in &mut key {
+            if *byte == b'/' {
+                *byte = 0;
+            }
+        }
+        if !key.is_empty() {
+            key.push(0);
+        }
+        key.extend_from_slice(entry.name.as_bytes());
+        key.push(0);
+        state.waiting.insert(key.clone(), ident);
+        let folder = state.folders.entry(ident).or_insert_with(|| Folder {
+            links: 0,
+            named: 0,
+            whole: false,
+            met: Vec::new(),
+        });
+        folder.links = folder.links.max(entry.nlink);
+        if !handle.linked {
+            folder.named += 1;
+        }
+        folder.met.push((key, handle));
+        if !folder.whole && folder.named >= folder.links {
+            folder.whole = true;
+            state.whole.push(ident);
+        }
+        false
+    }
+
+    /// Decides, once the walk has nothing else to read, the folders that no
+    /// link it has not met can change: the first waiting link's, and each
+    /// whose links all wait. `None` when no link waits.
+    fn resolve(&self) -> Option<Round> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = &mut *guard;
+        let (_, &first) = state.waiting.first_key_value()?;
+        let mut decide = vec![first];
+        for ident in std::mem::take(&mut state.whole) {
+            // A link met since may have raised the folder's count.
+            if let Some(folder) = state.folders.get_mut(&ident) {
+                folder.whole = folder.named >= folder.links;
+                if folder.whole && ident != first {
+                    decide.push(ident);
+                }
+            }
+        }
+        #[cfg(test)]
+        tests::RESOLVE_STEPS.with(|steps| steps.set(steps.get() + decide.len()));
+        let mut round = Round::default();
+        for ident in decide {
+            let Some(folder) = state.folders.remove(&ident) else {
+                continue;
+            };
+            state.decided.insert(ident);
+            #[cfg(test)]
+            tests::RESOLVE_STEPS.with(|steps| steps.set(steps.get() + folder.met.len()));
+            let read = folder
+                .met
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| a.0.cmp(&b.0))
+                .map_or(0, |(i, _)| i);
+            for (i, (key, handle)) in folder.met.into_iter().enumerate() {
+                state.waiting.remove(&key);
+                if i == read {
+                    round.entered.push(handle);
+                } else {
+                    round.listed.push(handle.id());
+                }
+            }
+        }
+        Some(round)
     }
 }
 
@@ -2008,6 +2170,7 @@ pub fn walk_with<P: Provider + ?Sized>(
         excludes: Excludes::new(opts),
         containers: containers(provider, opts),
         linked: opts.follow_symlinks.then(LinkedDirs::new),
+        hard_links: HardLinks::new(),
         counters,
         slots: (counters != Counters::Off)
             .then(|| (0..threads).map(|_| CachePadded::default()).collect()),
@@ -2023,7 +2186,33 @@ pub fn walk_with<P: Provider + ?Sized>(
         let finished = loop {
             match pool.events.recv_timeout(POLL) {
                 Ok(Event::Batch(batch)) => deliver(batch, &mut summary, &mut sink),
-                Ok(Event::Finished) => break true,
+                // Nothing is left to read: the folders whose links wait are
+                // decided, their later links listed and their first ones
+                // read, and the walk goes on.
+                Ok(Event::Finished) => {
+                    let Some(round) = state.hard_links.resolve() else {
+                        break true;
+                    };
+                    summary.skipped_dirs += round.listed.len() as u64;
+                    for dir in round.listed {
+                        sink(ScanEvent::Skipped {
+                            dir,
+                            reason: Skip::LaterLink,
+                            automount: false,
+                        });
+                        sink(ScanEvent::DirClosed { dir, errno: None });
+                    }
+                    if round.entered.is_empty() {
+                        break true;
+                    }
+                    // Counted before they can be taken, as `send` counts.
+                    state
+                        .pending
+                        .fetch_add(round.entered.len(), Ordering::AcqRel);
+                    for handle in round.entered {
+                        pool.inject(Job::ReadDir(Arc::new(handle)));
+                    }
+                }
                 Err(RecvTimeoutError::Timeout) if !pool.any_finished() => {}
                 // A worker that exits in a running pool has panicked; `finish` resumes it.
                 Err(_) => break false,
@@ -2542,11 +2731,11 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
                     adopted.skipped.push((id, reason, automount));
                     continue;
                 }
-                let parent_fd = if target.is_none() {
-                    dir.kept_fd()
-                } else {
-                    None
-                };
+                // A folder with other hard links (HFS+) is read through one
+                // link ([`HardLinks`]); a link that waits keeps no
+                // descriptor open, and opens below a kept one.
+                let hard_linked = entry.share == Share::Hardlink && entry.nlink > 1;
+                let parent_fd = dir.kept_fd().filter(|_| target.is_none() && !hard_linked);
                 let on_automounter = if crossing(dir, entry) {
                     self.automounter_at(entry.mnt_id)
                 } else {
@@ -2555,7 +2744,11 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
                 let mut handle = self.child(dir, id, target, entry, parent_fd);
                 handle.automount = self.mounts_on_open(dir, entry, on_automounter, &automounts);
                 handle.on_automounter = on_automounter;
-                jobs.push(Job::ReadDir(Arc::new(handle)));
+                if !hard_linked {
+                    jobs.push(Job::ReadDir(Arc::new(handle)));
+                } else if self.hard_links.meet(dir, entry, handle) {
+                    adopted.skipped.push((id, Skip::LaterLink, false));
+                }
             }
         }
         if !left_out.is_empty() {

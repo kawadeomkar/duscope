@@ -391,6 +391,7 @@
                 "outside_root",
                 "read_only_volume",
                 "expectation_mismatch",
+                "hard_linked_folder",
                 null
               ]
             },
@@ -721,6 +722,7 @@
                 "excluded",
                 "excluded_cache",
                 "skipped_containers",
+                "later_link",
                 null
               ]
             },

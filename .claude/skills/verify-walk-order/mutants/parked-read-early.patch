@@ -1,0 +1,17 @@
+# adopt gives a link that waits a ReadDir job as well (the hard_linked
+# test dropped before `jobs.push`): the link is read at once, and again
+# when a Finished decides it, so its folder's entries come twice and it
+# closes twice.
+# config: linked
+# expect: Invariant (ClosedLast|EntryOnce) is violated
+--- Walk.tla
++++ Walk.tla
+@@ -71,7 +71,7 @@
+ NoJob == Job("none", Root, 0, 0)
+ \* adopt(): a ReadDir job for each subdirectory the walk enters, in order;
+ \* a link of a folder with more than one hard link waits with no job.
+-ReadJobs(S) == LET e == SortedSeq((S \ Skip) \ Park) IN [i \in 1 .. Len(e) |-> ReadJob(e[i])]
++ReadJobs(S) == LET e == SortedSeq((S \ Skip) \ Linked) IN [i \in 1 .. Len(e) |-> ReadJob(e[i])]
+ \* walk_with at a Finished: a ReadDir job for each link the round enters.
+ EnteredJobs(S) == LET e == SortedSeq(S \ Linked) IN [i \in 1 .. Len(e) |-> ReadJob(e[i])]
+ 
