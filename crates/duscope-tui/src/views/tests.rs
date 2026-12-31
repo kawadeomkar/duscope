@@ -3163,6 +3163,277 @@ fn p4_tui_09_the_viewer_opens_on_one_pass_over_t2() {
     );
 }
 
+// The colour modes, the packs and a resize paint the map again from what
+// its layouts read, rather than read the scan again.
+
+/// An `LS_COLORS` table for the tests below: a suffix, then an empty one,
+/// which every name ends with and which wins over the first (the last
+/// match does), then suffixes that win over it, one that cannot match (its
+/// letters are not lowered), and an `ex=` colour.
+fn ls_table() -> LsColors {
+    let rgb = |r, g, b| Color::Rgb(r, g, b);
+    LsColors {
+        executable: Some(rgb(9, 9, 9)),
+        suffixes: vec![
+            (".rs".to_owned(), rgb(2, 2, 2)),
+            (String::new(), rgb(1, 1, 1)),
+            (".tar.gz".to_owned(), rgb(3, 3, 3)),
+            (".MP4".to_owned(), rgb(4, 4, 4)),
+            (".mp4".to_owned(), rgb(5, 5, 5)),
+            (".db".to_owned(), rgb(6, 6, 6)),
+        ],
+    }
+}
+
+/// The keys `c` and `p` go through: `c` past every colour mode, `p` to the
+/// next pack, and `c` past every mode in it.
+fn c_and_p() -> Vec<char> {
+    let mut keys = vec!['c'; 5];
+    keys.push('p');
+    keys.extend(['c'; 5]);
+    keys.push('p');
+    keys
+}
+
+/// The colour mode after `c` from `color_by`, as the viewer cycles them.
+fn next_mode(color_by: &ColorBy, table: &LsColors) -> ColorBy {
+    match color_by {
+        ColorBy::Type => ColorBy::Folder,
+        ColorBy::Folder => ColorBy::Level,
+        ColorBy::Level => ColorBy::Age,
+        ColorBy::Age => ColorBy::LsColors(table.clone()),
+        ColorBy::LsColors(_) => ColorBy::Type,
+    }
+}
+
+/// Whether the map `app` shows is the one painted reading the scan for
+/// all of it, its children one by one, in the colours `paint` gives: its
+/// cells and its tiles.
+fn is_map_read_alone(
+    app: &App<'_>,
+    view: &dyn TreeView,
+    paint: &duscope_treemap::paint::PaintOpts<'_>,
+    labels: bool,
+) -> bool {
+    use std::collections::HashMap;
+
+    use crate::panes::{Context, ranks};
+
+    let shown = app.map();
+    let class_of = duscope_treemap::paint::classes_of(view, paint.classes);
+    let (dominant, ranks) = (RefCell::new(HashMap::new()), ranks(view, paint));
+    let ctx = Context {
+        view,
+        opts: paint,
+        class_of: &class_of,
+        dominant: &dominant,
+        ranks: &ranks,
+        root: "/",
+        root_parent: "/",
+    };
+    let (w, h) = (shown.cells.width(), shown.cells.height());
+    let read = Map::paint(&ctx, shown.root(), w, h, labels);
+    shown.cells == read.cells && shown.tiles() == read.tiles()
+}
+
+/// A root of `n` files that weigh nothing, as T3 is: the map pools them all.
+fn weightless(n: usize) -> (Arena, RollUp) {
+    let mut json = String::from(r#"[1,2,{"progname":"ncdu"},[{"name":"/empty"}"#);
+    for i in 0..n {
+        let _ = write!(json, r#",{{"name":"e{i:06}","asize":0,"dsize":0}}"#);
+    }
+    json.push_str("]]");
+    let mut arena = import(json.as_bytes(), Some(ImportFormat::Ncdu))
+        .unwrap()
+        .arena;
+    let rollup = roll_up(&mut arena);
+    (arena, rollup)
+}
+
+#[test]
+fn p5_tui_01_the_map_after_c_and_p_is_the_map_of_a_viewer_opened_so() {
+    // After each `c` and `p`, painted from what the layouts read before,
+    // the map is the one painted reading the scan for all of it, and the
+    // screen the one a viewer opened in that mode and pack draws, cell for
+    // cell but the key line (where `p` names the pack). At 80×24 and
+    // 120×40, with and without `--pool-files` and `t`'s labels, and zoomed
+    // to a folder.
+    let packs = [
+        Pack::named("mocha").unwrap(),
+        Pack::named("dracula").unwrap(),
+    ];
+    let (classes, table) = (classes(), ls_table());
+    let tree = nested(4, 3, 3);
+    let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/nested"));
+    let without_key_line = |terminal: &Terminal<TestBackend>| {
+        let text = text_of(terminal.backend().buffer());
+        let buffer = terminal.backend().buffer();
+        let h = buffer.area.height;
+        let cells: Vec<_> = (0..h - 1)
+            .flat_map(|y| (0..buffer.area.width).map(move |x| (x, y)))
+            .map(|(x, y)| buffer[(x, y)].clone())
+            .collect();
+        (text, cells)
+    };
+    for (w, h) in [(80, 24), (120, 40)] {
+        for (pool_files, labels, zoomed) in [
+            (false, false, false),
+            (true, true, false),
+            (false, true, true),
+        ] {
+            let opened = |pack: usize, color_by: ColorBy| {
+                let mut paint = opts(&packs[pack], &classes, color_by);
+                paint.pool_files = pool_files;
+                paint.now = 2_000_000_000 * 1_000_000_000;
+                paint
+            };
+            let mut app = App::new(
+                &view,
+                opened(0, ColorBy::Type),
+                Depth::TrueColor,
+                None,
+                String::new(),
+                None,
+            );
+            app.with_packs(&packs);
+            app.with_ls_colors(table.clone());
+            let mut terminal = first_frame(&app, w, h);
+            let set_up = |app: &mut App<'_>, terminal: &mut Terminal<TestBackend>| {
+                if labels {
+                    press(app, terminal, &char('t'));
+                }
+                if zoomed {
+                    press(app, terminal, &char('z'));
+                    assert_ne!(app.cursor().zoom().root(), 0);
+                }
+            };
+            set_up(&mut app, &mut terminal);
+            let (mut color_by, mut pack) = (ColorBy::Type, 0);
+            for (i, c) in c_and_p().into_iter().enumerate() {
+                press(&mut app, &mut terminal, &char(c));
+                if c == 'c' {
+                    color_by = next_mode(&color_by, &table);
+                } else {
+                    pack = (pack + 1) % packs.len();
+                }
+                let mut fresh = App::new(
+                    &view,
+                    opened(pack, color_by.clone()),
+                    Depth::TrueColor,
+                    None,
+                    String::new(),
+                    None,
+                );
+                fresh.with_ls_colors(table.clone());
+                let mut drawn = first_frame(&fresh, w, h);
+                set_up(&mut fresh, &mut drawn);
+                assert!(
+                    is_map_read_alone(&app, &view, &opened(pack, color_by.clone()), labels),
+                    "{w}x{h} pool {pool_files} labels {labels} zoomed {zoomed}, key {i} `{c}`: \
+                     {color_by:?} in {}: the map read alone",
+                    packs[pack].name
+                );
+                let (got, got_cells) = without_key_line(&terminal);
+                let (want, want_cells) = without_key_line(&drawn);
+                assert!(
+                    got_cells == want_cells,
+                    "{w}x{h} pool {pool_files} labels {labels} zoomed {zoomed}, key {i} `{c}`: \
+                     {color_by:?} in {}\n{got}\nwanted\n{want}",
+                    packs[pack].name
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn p5_tui_01_a_second_resize_reads_no_entry_it_read_before() {
+    use duscope_core::query::children;
+
+    // A resize lays the map out again from the children its layouts read
+    // before: the second resize reads what a frame that changes nothing
+    // reads, where it read every child of the folder the map opens again,
+    // and draws the map painted reading the scan for all of it, and the
+    // screen a viewer opened at that size draws. A folder of 20,000 files
+    // beside a larger file, and a root of 20,000 files that weigh nothing
+    // (as T3 is), all pooled; with and without `t`'s labels, which name
+    // the pool `+20000 small`.
+    const N: usize = 20_000;
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let (wide, weightless) = (wide(N), weightless(N));
+    let views = [
+        ArenaView::new(&wide.0, &wide.1, PathBuf::from("/wide")),
+        ArenaView::new(&weightless.0, &weightless.1, PathBuf::from("/empty")),
+    ];
+    for (view, labels) in views.iter().flat_map(|v| [(v, false), (v, true)]) {
+        let counted = Counted {
+            view,
+            nodes: std::cell::Cell::new(0),
+            names: std::cell::Cell::new(0),
+        };
+        let biggest = (0..view.len())
+            .filter(|&id| view.node(id).is_dir())
+            .map(|id| children(view, &view.node(id)).count())
+            .max()
+            .unwrap();
+        assert!(biggest >= N, "{}", view.root_path().display());
+        let viewer = |view| {
+            App::new(
+                view,
+                opts(&mocha, &classes, ColorBy::Type),
+                Depth::TrueColor,
+                None,
+                String::new(),
+                None,
+            )
+        };
+        let mut app = viewer(&counted);
+        let mut terminal = first_frame(&app, 120, 40);
+        if labels {
+            press(&mut app, &mut terminal, &char('t'));
+        }
+        for (round, (w, h)) in [(100, 30), (120, 40), (100, 30)].into_iter().enumerate() {
+            counted.take();
+            assert_eq!(app.on(&Event::Resize(w, h)), Flow::Redraw);
+            let terminal = first_frame(&app, w, h);
+            let (nodes, names) = counted.take();
+            let _ = first_frame(&app, w, h);
+            let (again_nodes, again_names) = counted.take();
+            let what = format!(
+                "{} labels {labels} at {w}x{h}, resize {round}",
+                view.root_path().display()
+            );
+            let mut fresh = viewer(view);
+            let mut drawn = first_frame(&fresh, w, h);
+            if labels {
+                press(&mut fresh, &mut drawn, &char('t'));
+            }
+            let paint = opts(&mocha, &classes, ColorBy::Type);
+            assert!(
+                is_map_read_alone(&app, view, &paint, labels),
+                "{what}: the map read alone"
+            );
+            assert_eq!(
+                text_of(terminal.backend().buffer()),
+                text_of(drawn.backend().buffer()),
+                "{what}"
+            );
+            assert!(
+                terminal.backend().buffer() == drawn.backend().buffer(),
+                "{what}: the cells"
+            );
+            if round == 0 {
+                continue;
+            }
+            assert!(
+                nodes <= again_nodes && names <= again_names,
+                "{what}: {nodes} entries and {names} names read, a frame that changes nothing \
+                 reads {again_nodes} and {again_names}; the largest folder holds {biggest}"
+            );
+        }
+    }
+}
+
 // ------------------------------------------------------------ P5-TUI-04
 
 /// Row `y` of `canvas` as text.

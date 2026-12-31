@@ -13,9 +13,13 @@
 //! cursor redraws only the marks on it, and zooming back out finds the
 //! outer map where it was left. A resize, which changes every layout,
 //! forgets them all; so must anything that changes how the map is painted
-//! (the colour mode, the pack). With `--treemap pixels` the pictures are
-//! kept the same way ([`Layouts`] of them), fewer, since each holds its
-//! pixels: the scan root's and those of the three roots visited last.
+//! (the colour mode, the pack). What the maps read is kept whatever their
+//! size and colours ([`Kept`]): each folder's children as its block weighs
+//! them, and the tiles' entries and names, so a map painted again after a
+//! resize, a colour mode or a pack reads none of them again. With
+//! `--treemap pixels` the pictures are kept the same way ([`Layouts`] of
+//! them), fewer, since each holds its pixels: the scan root's and those of
+//! the three roots visited last.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -23,7 +27,9 @@ use std::rc::Rc;
 use duscope_core::query::{Subtree, TreeView};
 use duscope_treemap::Rect;
 use duscope_treemap::cells::CellBuffer;
-use duscope_treemap::paint::{Base, Drawn, DrawnKind, Worked, classes_of, paint_viewer_worked};
+use duscope_treemap::paint::{
+    Base, Drawn, DrawnKind, Kept, Worked, classes_of, paint_viewer_kept, paint_viewer_worked,
+};
 
 use crate::panes::Context;
 
@@ -139,11 +145,50 @@ pub struct Map {
 
 impl Map {
     /// The map of `root` (a folder, or the scan's root) at `w`×`h` cells,
-    /// as `ctx` paints it, with `t`'s labels when `labelled`.
+    /// as `ctx` paints it, with `t`'s labels when `labelled`, reading the
+    /// scan for all of it.
+    #[cfg(test)]
     #[must_use]
     pub fn paint(ctx: &Context<'_>, root: u32, w: u16, h: u16, labelled: bool) -> Map {
+        Map::painted(ctx, root, (w, h), labelled, None)
+    }
+
+    /// The map of `root` as [`Map::paint`] paints it, reading what `kept`
+    /// holds of the maps painted before, at any size and in any colours,
+    /// rather than the scan, and keeping there what it reads.
+    #[must_use]
+    pub fn paint_kept(
+        ctx: &Context<'_>,
+        root: u32,
+        (w, h): (u16, u16),
+        labelled: bool,
+        kept: &Kept,
+    ) -> Map {
+        Map::painted(ctx, root, (w, h), labelled, Some(kept))
+    }
+
+    /// [`Map::paint`], through `kept` where it is given.
+    fn painted(
+        ctx: &Context<'_>,
+        root: u32,
+        (w, h): (u16, u16),
+        labelled: bool,
+        kept: Option<&Kept>,
+    ) -> Map {
         let view = ctx.view;
         let base = base(ctx, root);
+        let paint = |view: &dyn TreeView, worked| match kept {
+            Some(kept) => paint_viewer_kept(
+                view,
+                ctx.opts,
+                (w, h),
+                worked,
+                base,
+                labelled,
+                kept.at(root),
+            ),
+            None => paint_viewer_worked(view, ctx.opts, w, h, worked, base, labelled),
+        };
         // The folders' dominant classes the viewer worked out, by the
         // scan's ids: a zoomed map's are its root's and below.
         let known = ctx.dominant.borrow();
@@ -153,7 +198,7 @@ impl Map {
                 class_of: ctx.class_of,
                 dominant: &dominant,
             };
-            paint_viewer_worked(view, ctx.opts, w, h, worked, base, labelled)
+            paint(view, worked)
         } else {
             let node = view.node(root);
             let sub = Subtree::new(view, root);
@@ -169,7 +214,7 @@ impl Map {
                 class_of,
                 dominant: &dominant,
             };
-            paint_viewer_worked(&sub, ctx.opts, w, h, worked, base, labelled)
+            paint(&sub, worked)
         };
         let area = Rect::new(0, 0, cells.width(), cells.height() * 2);
         Map::of(root, cells, area, drawn)

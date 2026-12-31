@@ -47,9 +47,11 @@
 //! would: its top-level folder's, its depth's, the newest file's age.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
-use duscope_core::query::{Node, SizeKind, TreeView, children, classify, ids};
+use duscope_core::query::{Node, SizeKind, TreeView, children, classify, failed, ids};
 use duscope_core::rules::{Class, Classes};
 
 use crate::cells::{Cell, CellBuffer, Color, lay_out};
@@ -173,6 +175,9 @@ struct Painter<'v, 'o, 'c, V: TreeView + ?Sized> {
     /// The depth in the scan of the map's root, below the scan's root when
     /// the viewer zooms: added to a tile's depth for its `level` colour.
     depth_base: u32,
+    /// What the viewer keeps of the maps it painted: read before the scan,
+    /// and filled with what is read.
+    kept: Option<KeptAt<'c>>,
 }
 
 /// Which tiles of a map are labelled.
@@ -278,7 +283,13 @@ impl std::fmt::Debug for Worked<'_> {
 pub fn paint(view: &(impl TreeView + ?Sized), opts: &PaintOpts<'_>, w: u16, h: u16) -> CellBuffer {
     let h = h.min(u16::MAX / 2);
     let mut buffer = CellBuffer::new(w, h);
-    paint_into(view, opts, h, &mut buffer, None, None, Labels::Static);
+    paint_into(
+        view,
+        opts,
+        h,
+        &mut buffer,
+        Painted::of(None, None, Labels::Static),
+    );
     buffer
 }
 
@@ -302,9 +313,7 @@ pub fn paint_unlabelled(
         opts,
         h,
         &mut buffer,
-        Some(unknown(class_of)),
-        None,
-        Labels::None,
+        Painted::of(Some(unknown(class_of)), None, Labels::None),
     );
     buffer
 }
@@ -331,9 +340,7 @@ pub fn paint_viewer(
         opts,
         h,
         &mut buffer,
-        Some(unknown(class_of)),
-        Some(base),
-        Labels::None,
+        Painted::of(Some(unknown(class_of)), Some(base), Labels::None),
     );
     (buffer, drawn)
 }
@@ -356,9 +363,7 @@ pub fn paint_viewer_labelled(
         opts,
         h,
         &mut buffer,
-        Some(unknown(class_of)),
-        Some(base),
-        Labels::Tiles,
+        Painted::of(Some(unknown(class_of)), Some(base), Labels::Tiles),
     );
     (buffer, drawn)
 }
@@ -376,6 +381,36 @@ pub fn paint_viewer_worked(
     base: Base,
     labelled: bool,
 ) -> (CellBuffer, Vec<Drawn>) {
+    paint_viewer_with(view, opts, (w, h), worked, base, labelled, None)
+}
+
+/// Paints the viewer's map as [`paint_viewer_worked`] does, reading what
+/// `kept` holds of the maps painted before rather than the scan, and
+/// keeping there what it reads ([`Kept`]): painted again at another size,
+/// or in other colours, the map reads no entry it read before.
+#[must_use]
+pub fn paint_viewer_kept(
+    view: &(impl TreeView + ?Sized),
+    opts: &PaintOpts<'_>,
+    (w, h): (u16, u16),
+    worked: Worked<'_>,
+    base: Base,
+    labelled: bool,
+    kept: KeptAt<'_>,
+) -> (CellBuffer, Vec<Drawn>) {
+    paint_viewer_with(view, opts, (w, h), worked, base, labelled, Some(kept))
+}
+
+/// [`paint_viewer_worked`], through `kept` where it is given.
+fn paint_viewer_with(
+    view: &(impl TreeView + ?Sized),
+    opts: &PaintOpts<'_>,
+    (w, h): (u16, u16),
+    worked: Worked<'_>,
+    base: Base,
+    labelled: bool,
+    kept: Option<KeptAt<'_>>,
+) -> (CellBuffer, Vec<Drawn>) {
     let h = h.min(u16::MAX / 2);
     let mut buffer = CellBuffer::new(w, h);
     let labels = if labelled {
@@ -383,8 +418,237 @@ pub fn paint_viewer_worked(
     } else {
         Labels::None
     };
-    let drawn = paint_into(view, opts, h, &mut buffer, Some(worked), Some(base), labels);
+    let drawn = paint_into(
+        view,
+        opts,
+        h,
+        &mut buffer,
+        Painted {
+            worked: Some(worked),
+            base: Some(base),
+            labels,
+            kept,
+        },
+    );
     (buffer, drawn)
+}
+
+/// What the viewer keeps of the maps it painted, whatever their root, size
+/// and colours, for the next it paints: each folder's children as its
+/// block weighs them, which a layout at any size starts from, and the
+/// entries and names the paints read besides (the tiles drawn, the titles,
+/// the labels). None of it depends on the size or the colours, and the
+/// scan does not change under the viewer. A folder's children are kept
+/// once whatever map they are painted in, by the scan's ids; the entries
+/// by the map's, as each map's view reads them.
+///
+/// Kept within bounds: [`KEPT_CHILDREN`] children's weights in all (a block
+/// of more is read again for each layout, and one that does not fit has
+/// the others forgotten), and [`KEPT_READS`] entries and names (forgotten
+/// when there are more, and read again). After a failed read of a saved
+/// scan nothing kept is read, as nothing read before is.
+#[derive(Debug, Default)]
+pub struct Kept {
+    /// Each folder's children as its block weighs them, by its id in the
+    /// scan, theirs too.
+    blocks: RefCell<HashMap<u32, Rc<Weighed>>>,
+    /// How many children's weights `blocks` holds.
+    weighed: std::cell::Cell<usize>,
+    /// The entries read besides the children weighed, by the map's root
+    /// and their id in the map.
+    nodes: RefCell<HashMap<(u32, u32), Node>>,
+    /// The names read, by their id in the scan.
+    names: RefCell<HashMap<u32, Rc<[u8]>>>,
+}
+
+/// The children's weights [`Kept`] holds at most, of all the folders: 64
+/// MiB, a folder of four million files.
+pub const KEPT_CHILDREN: usize = 1 << 22;
+
+/// The entries, and the names, [`Kept`] holds at most: more tiles than a
+/// map of a few hundred columns draws.
+pub const KEPT_READS: usize = 1 << 14;
+
+impl Kept {
+    /// What it keeps for the map of the scan's entry `root`, whose view's
+    /// id 0 is that entry.
+    #[must_use]
+    pub fn at(&self, root: u32) -> KeptAt<'_> {
+        KeptAt { kept: self, root }
+    }
+
+    /// How many children's weights it holds, of all the folders.
+    #[must_use]
+    pub fn weighed(&self) -> usize {
+        self.weighed.get()
+    }
+
+    /// The bytes it holds, near enough: the weights, the entries and the
+    /// names.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        let names: usize = self.names.borrow().values().map(|n| n.len() + 24).sum();
+        self.weighed() * std::mem::size_of::<(u64, u32)>()
+            + self.nodes.borrow().len() * (std::mem::size_of::<Node>() + 8)
+            + names
+    }
+}
+
+/// What [`Kept`] holds for the map of one root ([`Kept::at`]).
+#[derive(Debug, Clone, Copy)]
+pub struct KeptAt<'k> {
+    kept: &'k Kept,
+    /// The map's root, its id in the scan.
+    root: u32,
+}
+
+impl KeptAt<'_> {
+    /// The children of `dir` in `view` (the map's) as its block weighs
+    /// them: kept from a paint before, or read now and kept.
+    fn weighed(
+        self,
+        view: &(impl TreeView + ?Sized),
+        dir: &Node,
+        opts: &PaintOpts<'_>,
+    ) -> Rc<Weighed> {
+        let at = dir.id + self.root;
+        if let Some(weighed) = self.kept.blocks.borrow().get(&at) {
+            return Rc::clone(weighed);
+        }
+        let weighed = Rc::new(Weighed::read(view, dir, opts, self.root));
+        let n = weighed.entries.len();
+        if n <= KEPT_CHILDREN {
+            let mut blocks = self.kept.blocks.borrow_mut();
+            if self.kept.weighed.get() + n > KEPT_CHILDREN {
+                blocks.clear();
+                self.kept.weighed.set(0);
+            }
+            blocks.insert(at, Rc::clone(&weighed));
+            self.kept.weighed.set(self.kept.weighed.get() + n);
+        }
+        weighed
+    }
+
+    /// Entry `id` of `view` (the map's): kept from a paint before, or read
+    /// now and kept.
+    fn node(self, view: &(impl TreeView + ?Sized), id: u32) -> Node {
+        if let Some(&node) = self.kept.nodes.borrow().get(&(self.root, id)) {
+            return node;
+        }
+        let node = view.node(id);
+        let mut nodes = self.kept.nodes.borrow_mut();
+        if nodes.len() >= KEPT_READS {
+            nodes.clear();
+        }
+        nodes.insert((self.root, id), node);
+        node
+    }
+
+    /// The name of entry `id` of `view` (the map's): kept from a paint
+    /// before, or read now and kept.
+    fn name(self, view: &(impl TreeView + ?Sized), id: u32) -> Rc<[u8]> {
+        let at = id + self.root;
+        if let Some(name) = self.kept.names.borrow().get(&at) {
+            return Rc::clone(name);
+        }
+        let name: Rc<[u8]> = Rc::from(view.name(id).as_ref());
+        let mut names = self.kept.names.borrow_mut();
+        if names.len() >= KEPT_READS {
+            names.clear();
+        }
+        names.insert(at, Rc::clone(&name));
+        name
+    }
+}
+
+/// A folder's children as its block weighs them, in their order: those
+/// that weigh something, each with its weight and its id in the scan; how
+/// many weigh nothing, which every layout pools; and under `--pool-files`
+/// its files as one item, their bytes, number and newest modification
+/// time.
+#[derive(Debug, Default)]
+struct Weighed {
+    entries: Vec<(u64, u32)>,
+    weightless: usize,
+    files: Option<(u64, u64, i64)>,
+}
+
+impl Weighed {
+    /// The children of `dir` in `view`, weighed as `opts` weighs them, the
+    /// view's id 0 the scan's `root`.
+    fn read(
+        view: &(impl TreeView + ?Sized),
+        dir: &Node,
+        opts: &PaintOpts<'_>,
+        root: u32,
+    ) -> Weighed {
+        let size = opts.size;
+        let mut weighed = Weighed::default();
+        let mut files = (0u64, 0u64, i64::MIN);
+        for id in children(view, dir) {
+            let node = view.node(id);
+            if opts.pool_files && !node.is_dir() {
+                files.0 = files.0.saturating_add(node.counted(size));
+                files.1 += 1;
+                files.2 = files.2.max(node.max_mtime_ns);
+                continue;
+            }
+            match node.counted(size) {
+                0 => weighed.weightless += 1,
+                weight => weighed.entries.push((weight, id + root)),
+            }
+        }
+        if files.1 > 0 {
+            weighed.files = Some(files);
+        }
+        weighed
+    }
+
+    /// The items to place in `dir`'s block, by the ids of the view whose id
+    /// 0 is the scan's `root`, and their weights as the layout takes them:
+    /// the same tiles, in the same order, and the same pool as the children
+    /// read one by one give. The layout sorts the weights, keeping the
+    /// order of equal ones, and pools every child that weighs nothing
+    /// whatever its place, so one item stands in for all of those, last,
+    /// and [`Weighed::pooled`] counts them back.
+    fn items(&self, dir: u32, root: u32) -> (Vec<Item>, Vec<(u64, usize)>) {
+        let mut items: Vec<Item> = self
+            .entries
+            .iter()
+            .map(|&(_, id)| Item::Entry(id - root))
+            .collect();
+        let mut weights: Vec<(u64, usize)> = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, &(weight, _))| (weight, i))
+            .collect();
+        let mut weightless = self.weightless;
+        if let Some((bytes, count, newest)) = self.files {
+            if bytes == 0 {
+                weightless += 1;
+            } else {
+                weights.push((bytes, items.len()));
+                items.push(Item::Files(dir, count, newest));
+            }
+        }
+        if weightless > 0 {
+            weights.push((0, items.len()));
+        }
+        (items, weights)
+    }
+
+    /// How many children the pool of `stood_in` items holds, the item
+    /// standing in for those that weigh nothing among them.
+    fn pooled(&self, stood_in: usize) -> usize {
+        let weightless =
+            self.weightless + usize::from(self.files.is_some_and(|(bytes, ..)| bytes == 0));
+        if weightless > 0 {
+            stood_in - 1 + weightless
+        } else {
+            stood_in
+        }
+    }
 }
 
 /// `class_of`, with no folder's dominant classes known.
@@ -395,19 +659,48 @@ fn unknown(class_of: &[Class]) -> Worked<'_> {
     }
 }
 
+/// How a map is painted besides its colours: each entry's class given
+/// (`worked`) or worked out by the painter, with a `base` the viewer's map,
+/// whose tiles the painter returns, the tiles labelled as `labels` says,
+/// and what the viewer keeps of the maps of its root ([`Kept`]).
+#[derive(Clone, Copy)]
+struct Painted<'c> {
+    worked: Option<Worked<'c>>,
+    base: Option<Base>,
+    labels: Labels,
+    kept: Option<KeptAt<'c>>,
+}
+
+impl<'c> Painted<'c> {
+    /// A map painted with nothing kept.
+    fn of(worked: Option<Worked<'c>>, base: Option<Base>, labels: Labels) -> Painted<'c> {
+        Painted {
+            worked,
+            base,
+            labels,
+            kept: None,
+        }
+    }
+}
+
 /// Paints the map into the top `h` rows of `buffer` (at most 32767), as
-/// wide as the buffer, each entry's class given (`worked`) or worked out
-/// here, its tiles labelled as `labels` says; with a `base`, the viewer's
-/// map, whose tiles it returns.
+/// wide as the buffer, as `how` says.
 fn paint_into(
     view: &(impl TreeView + ?Sized),
     opts: &PaintOpts<'_>,
     h: u16,
     buffer: &mut CellBuffer,
-    worked: Option<Worked<'_>>,
-    base: Option<Base>,
-    labels: Labels,
+    how: Painted<'_>,
 ) -> Vec<Drawn> {
+    let Painted {
+        worked,
+        base,
+        labels,
+        kept,
+    } = how;
+    // After a failed read of a saved scan, nothing kept is read: the scan
+    // reads as empty from then on, as it would without it.
+    let kept = kept.filter(|_| !failed(view));
     let (w, h) = (buffer.width(), h.min(u16::MAX / 2).min(buffer.height()));
     let h_units = h * 2;
     let mut painter = Painter {
@@ -431,9 +724,10 @@ fn paint_into(
         labels,
         drawn: base.map(|_| Vec::new()),
         depth_base: base.map_or(0, |b| b.depth),
+        kept,
     };
     if !view.is_empty() && w > 0 && h > 0 {
-        let root = view.node(0);
+        let root = painter.node(0);
         let area = Rect::new(0, 0, w, h_units);
         // Below the scan's root every tile is inside one top-level folder.
         let folder = base
@@ -587,27 +881,15 @@ impl<V: TreeView + ?Sized> Painter<'_, '_, '_, V> {
         if area.w == 0 || area.h == 0 {
             return;
         }
-        let size = self.opts.size;
-        let mut items: Vec<Item> = Vec::new();
-        let mut weights: Vec<(u64, usize)> = Vec::new();
-        // Under --pool-files: the files' bytes, their number, the newest's
-        // modification time.
-        let mut pooled_files = (0u64, 0u64, i64::MIN);
-        for id in children(self.view, dir) {
-            let node = self.view.node(id);
-            if self.opts.pool_files && !node.is_dir() {
-                pooled_files.0 = pooled_files.0.saturating_add(node.counted(size));
-                pooled_files.1 += 1;
-                pooled_files.2 = pooled_files.2.max(node.max_mtime_ns);
-                continue;
-            }
-            weights.push((node.counted(size), items.len()));
-            items.push(Item::Entry(id));
-        }
-        if pooled_files.1 > 0 {
-            weights.push((pooled_files.0, items.len()));
-            items.push(Item::Files(dir.id, pooled_files.1, pooled_files.2));
-        }
+        // The children as kept, or read one by one.
+        let (items, weights, weighed) = if let Some(kept) = self.kept {
+            let weighed = kept.weighed(self.view, dir, self.opts);
+            let (items, weights) = weighed.items(dir.id, kept.root);
+            (items, weights, Some(weighed))
+        } else {
+            let (items, weights) = self.children(dir);
+            (items, weights, None)
+        };
         let laid = layout(
             &weights,
             area,
@@ -621,7 +903,7 @@ impl<V: TreeView + ?Sized> Painter<'_, '_, '_, V> {
             let tint = order % 2 == 1;
             match items[tile.id] {
                 Item::Entry(id) => {
-                    let node = self.view.node(id);
+                    let node = self.node(id);
                     let folder = folder.or(places.then_some(order));
                     let kind = if node.is_dir() {
                         let open = self.opts.depth.is_none_or(|cap| node.depth < cap.max(1));
@@ -665,9 +947,54 @@ impl<V: TreeView + ?Sized> Painter<'_, '_, '_, V> {
         if let Some(small) = laid.small {
             let color = self.opts.pack.class(Class::Other);
             self.fill(small.rect, color, clamp_depth(depth + 1));
-            let label = format!("+{} small", small.ids.len());
+            let pooled = weighed.map_or(small.ids.len(), |w| w.pooled(small.ids.len()));
+            let label = format!("+{pooled} small");
             self.label(small.rect, &label, None, color, Class::Other);
             self.record(dir.id, dir.id, small.rect, DrawnKind::Small);
+        }
+    }
+
+    /// The items to place in `dir`'s block, read one by one, and their
+    /// weights: its children, under `--pool-files` its folders and one item
+    /// for its files.
+    fn children(&self, dir: &Node) -> (Vec<Item>, Vec<(u64, usize)>) {
+        let size = self.opts.size;
+        let mut items: Vec<Item> = Vec::new();
+        let mut weights: Vec<(u64, usize)> = Vec::new();
+        // Under --pool-files: the files' bytes, their number, the newest's
+        // modification time.
+        let mut pooled_files = (0u64, 0u64, i64::MIN);
+        for id in children(self.view, dir) {
+            let node = self.view.node(id);
+            if self.opts.pool_files && !node.is_dir() {
+                pooled_files.0 = pooled_files.0.saturating_add(node.counted(size));
+                pooled_files.1 += 1;
+                pooled_files.2 = pooled_files.2.max(node.max_mtime_ns);
+                continue;
+            }
+            weights.push((node.counted(size), items.len()));
+            items.push(Item::Entry(id));
+        }
+        if pooled_files.1 > 0 {
+            weights.push((pooled_files.0, items.len()));
+            items.push(Item::Files(dir.id, pooled_files.1, pooled_files.2));
+        }
+        (items, weights)
+    }
+
+    /// Entry `id`: kept from a paint before, or read now.
+    fn node(&self, id: u32) -> Node {
+        match self.kept {
+            Some(kept) => kept.node(self.view, id),
+            None => self.view.node(id),
+        }
+    }
+
+    /// The name of entry `id`: kept from a paint before, or read now.
+    fn name(&self, id: u32) -> Cow<'_, [u8]> {
+        match self.kept {
+            Some(kept) => Cow::Owned(kept.name(self.view, id).to_vec()),
+            None => self.view.name(id),
         }
     }
 
@@ -771,20 +1098,20 @@ impl<V: TreeView + ?Sized> Painter<'_, '_, '_, V> {
                 .copied()
                 .unwrap_or(Class::Other)
         };
-        let base = tile_color(
-            self.view,
+        let base = color_of(
             self.opts,
             node,
             class,
             depth + self.depth_base,
             folder,
+            || self.name(node.id),
         );
         let color = self.tinted(base, order % 2 == 1);
         self.fill(rect, color, clamp_depth(depth));
         if !labelled || self.labels == Labels::None {
             return;
         }
-        let mut name = String::from_utf8_lossy(&self.view.name(node.id)).into_owned();
+        let mut name = String::from_utf8_lossy(&self.name(node.id)).into_owned();
         if node.is_dir() {
             name.push('/');
         }
@@ -860,7 +1187,7 @@ impl<V: TreeView + ?Sized> Painter<'_, '_, '_, V> {
     /// on the base colour, the name alone (then truncated with `…`) when
     /// the whole title does not fit in the width less 6.
     fn title(&mut self, node: &Node, x: u16, top: u16, cols: u16) {
-        let name = String::from_utf8_lossy(&self.view.name(node.id)).into_owned();
+        let name = String::from_utf8_lossy(&self.name(node.id)).into_owned();
         let room = usize::from(cols.saturating_sub(6));
         let dot = match self.opts.glyphs {
             Glyphs::Unicode => "·",
@@ -1075,6 +1402,19 @@ pub fn tile_color(
     depth: u32,
     folder: Option<usize>,
 ) -> Color {
+    color_of(opts, node, class, depth, folder, || view.name(node.id))
+}
+
+/// [`tile_color`], the name of `node` read from `name` where the colours
+/// need it (`lscolors`, a file's).
+fn color_of<'n>(
+    opts: &PaintOpts<'_>,
+    node: &Node,
+    class: Class,
+    depth: u32,
+    folder: Option<usize>,
+    name: impl FnOnce() -> Cow<'n, [u8]>,
+) -> Color {
     let pack = opts.pack;
     match &opts.color_by {
         ColorBy::Type => pack.class(class),
@@ -1083,7 +1423,7 @@ pub fn tile_color(
         ColorBy::Age => pack.age[age_step(opts.now, node.max_mtime_ns)],
         ColorBy::LsColors(_) if node.is_dir() => pack.class(class),
         ColorBy::LsColors(table) => table
-            .of(&view.name(node.id), node.mode)
+            .of(&name(), node.mode)
             .unwrap_or_else(|| pack.class(class)),
     }
 }
@@ -1331,9 +1671,7 @@ pub fn frame(
         opts,
         map_rows,
         &mut buffer,
-        None,
-        None,
-        Labels::Static,
+        Painted::of(None, None, Labels::Static),
     );
     // The legend: `■ code 61%` per class, the swatch in its colour.
     let mut x = 2u16;
