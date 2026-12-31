@@ -103,14 +103,10 @@ fn p4_test_01_the_redraw_measurement_runs_end_to_end() {
     let lines: Vec<(&str, f64)> = gates
         .iter()
         .map(|gate| {
-            if gate["name"] == "redraw_filter_max_ms" {
-                // No kind measures the filter's first frame yet: not judged.
-                assert!(gate["value"].is_null(), "{gate}");
-                assert!(gate["holds"].is_null(), "{gate}");
-            } else {
-                assert!(gate["value"].is_number(), "{gate}");
-                assert!(gate["holds"].is_boolean(), "{gate}");
-            }
+            // The filter kind measures the filter's frames on T2, so its
+            // line is judged as the others are.
+            assert!(gate["value"].is_number(), "{gate}");
+            assert!(gate["holds"].is_boolean(), "{gate}");
             (
                 gate["name"].as_str().unwrap(),
                 gate["limit"].as_f64().unwrap(),

@@ -611,7 +611,7 @@ frames:
 | `repaint` | `c p` | the legend and every cell of the map again, each time | recompute |
 | `focus` | `⇥` | the panes' borders | navigation |
 | `views` | `2 1 3 1 4 1` | each table's rows the first time, kept after, and the map again | recompute (first-time) the first time, then navigation |
-| `filter` | `/ ⏎`, then `⌫ ⌫ ⌫ ⌫ ⏎ ⏎ ⏎ ⏎`, from four folders down the map's largest path, with a glob that keeps nothing (`*.zzz`, typed once before the rounds) | what the filter keeps, worked out again each round; then the lists up to the top row, none built under the filter yet, and the way back down | recompute (first-time) for the filter's `⏎`, navigation for the rest |
+| `filter` | `/ ⏎`, then `⌫ ⌫ ⌫ ⌫ ⏎ ⏎ ⏎ ⏎`, from four folders down the map's largest path, with a glob that keeps nothing (`*.zzz`, typed once before the rounds) | what the filter keeps, decided again each round in one pass over the scan; then the lists up to the top row, none built under the filter yet, and the way back down | a filter's frame (first-time, held to the filter's ceiling) for the filter's `⏎`, navigation for the rest |
 | `resize` | two sizes, 100x30 and 120x40 | every layout again, at another size | recompute |
 
 On T3 (`--trees T3`), one folder of a million empty files, the map draws no tile and there is no
@@ -645,12 +645,20 @@ failing is no failure of the run). The viewer runs without `LS_COLORS`, so the f
   Miller 1968 and Card, Robertson and Mackinlay 1991; RAIL has users losing focus beyond it), and
   the viewer shows no sign of progress while it works. It is a design limit like the query budgets,
   not a figure taken from a run; it can be tightened from the nightly's numbers as the size and
-  build budgets were.
-- `redraw_filter_max_ms <= 1500`: set by the filter's first frame on T2, and judged once the filter
-  kind is measured; until then it is null, and the run says the filter kind reported no figure.
+  build budgets were. A filter's frames are not in it.
+- `redraw_filter_max_ms <= 1500`: the slowest of T2's filter's frames, the first frame under a
+  filter just set, the `filter` kind's `⏎`. The viewer decides a filter once, when it is set, in one
+  pass over every entry of the scan, so that each frame after it under the filter draws from what
+  the pass kept and is a frame of navigation, held to the budget above. On T2's million entries
+  that pass takes about a second on the Linux bench machine, too close to the recompute ceiling to
+  be held to it, so the filter's frame has a ceiling of its own; it can be tightened from the
+  nightly's numbers as the other one can. The ceiling covers whichever frame first shows the
+  filtered map: the prompt's `⏎` from the map or the list, and at 120x40 from every tab, but in a
+  smaller window, with the filter set from the largest-files or types tab, the next `1`. It is read
+  from T2 alone, the only tree the `filter` kind is measured on.
 
 The result file (`<date>-<platform>-redraw.json` in `--results-dir`, or `--out`) holds the usual
-header, `trees` (each tree's two figures, the frames over each limit, and how many first-time frames
+header, `trees` (each tree's figures, the frames over each limit, and how many first-time frames
 there were and the slowest), `gates`, one row per tree, kind and class (`limit_ms`, `samples`,
 `no_frame`, `first`, `over_limit`, p50, p95, mean, min, max and the times in milliseconds, the key
 of each time, the mean bytes of a frame), and `sessions`, each press of each kind in order as `[key,

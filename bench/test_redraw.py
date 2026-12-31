@@ -9,7 +9,7 @@ import stat
 import sys
 import tempfile
 import unittest
-from typing import List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -435,6 +435,60 @@ class Filter(unittest.TestCase):
         self.assertFalse(firsts.press(b"l", True))
         self.assertTrue(firsts.press(b"z", True))
         self.assertEqual(firsts.place, 1)
+
+    def summary(self, filter_ms: float, climb_ms: float) -> Dict[str, Any]:
+        """T2's summary with a round of the filter kind, its frame at
+        `filter_ms` and the climb's at `climb_ms`, beside a repaint."""
+        presses = frames("/") + frames("enter", ms=filter_ms, first=True) + frames("backspace", "backspace", ms=climb_ms)
+        rows = redraw.rows_of("T2", "filter", presses) + redraw.rows_of("T2", "repaint", frames("c", "p", ms=700.0))
+        return {"name": "T2", **redraw.tree_summary(rows)}
+
+    def test_p5_tui_03_a_filters_frame_of_1499_ms_holds_the_filters_ceiling(self):
+        t2 = self.summary(1499.0, 2.0)
+        # Over the recompute ceiling, under the filter's own, and not in
+        # the recompute line: the repaint's 700 ms decides that one.
+        self.assertEqual(redraw.FILTER_CEILING_MS, 1500.0)
+        self.assertEqual((t2["filter_max_ms"], t2["filter_over_ceiling"]), (1499.0, 0))
+        self.assertEqual((t2["recompute_max_ms"], t2["recompute_over_ceiling"]), (700.0, 0))
+        rows = redraw.rows_of("T2", "filter", frames("enter", ms=1499.0, first=True))
+        self.assertEqual([(r["class"], r["limit_ms"], r["over_limit"]) for r in rows], [("recompute", 1500.0, 0)])
+        tree, lines = redraw.judged([t2])
+        self.assertEqual([(g["value"], g["holds"]) for g in lines], [(2.0, True), (700.0, True), (1499.0, True)])
+        self.assertEqual(
+            redraw.verdicts(tree, lines)[2],
+            "gate redraw_filter_max_ms <= 1500: 1499.0 (holds) on T2",
+        )
+
+    def test_p5_tui_03_a_filters_frame_of_1501_ms_fails_the_filters_ceiling(self):
+        t2 = self.summary(1501.0, 2.0)
+        self.assertEqual((t2["filter_max_ms"], t2["filter_over_ceiling"]), (1501.0, 1))
+        self.assertEqual((t2["recompute_max_ms"], t2["recompute_over_ceiling"]), (700.0, 0))
+        tree, lines = redraw.judged([t2])
+        self.assertEqual([(g["value"], g["holds"]) for g in lines], [(2.0, True), (700.0, True), (1501.0, False)])
+        self.assertEqual(
+            redraw.verdicts(tree, lines)[2],
+            "gate redraw_filter_max_ms <= 1500: 1501.0 (FAILS) on T2",
+        )
+        rows = redraw.rows_of("T2", "filter", frames("enter", ms=1501.0, first=True))
+        self.assertEqual([(r["class"], r["limit_ms"], r["over_limit"]) for r in rows], [("recompute", 1500.0, 1)])
+        # Every other kind's first-time frames keep the recompute ceiling.
+        rows = redraw.rows_of("T2", "zoom", frames("z", ms=1001.0, first=True))
+        self.assertEqual([(r["limit_ms"], r["over_limit"]) for r in rows], [(1000.0, 1)])
+        self.assertEqual(redraw.tree_summary(rows)["recompute_max_ms"], 1001.0)
+        self.assertIsNone(redraw.tree_summary(rows)["filter_max_ms"])
+
+    def test_p5_tui_03_a_frame_after_the_filters_of_17_ms_fails_the_budget(self):
+        # Every frame after the filter's own is navigation: 17 ms is over
+        # the budget, however quick the filter's frame was.
+        t2 = self.summary(400.0, 17.0)
+        self.assertEqual((t2["filter_max_ms"], t2["filter_over_ceiling"]), (400.0, 0))
+        self.assertEqual((t2["navigation_p95_ms"], t2["navigation_over_budget"]), (17.0, 2))
+        _, lines = redraw.judged([t2])
+        self.assertEqual([(g["name"], g["holds"]) for g in lines], [
+            ("redraw_p95_ms_at_120x40", False),
+            ("redraw_recompute_max_ms", True),
+            ("redraw_filter_max_ms", True),
+        ])
 
 
 if __name__ == "__main__":
