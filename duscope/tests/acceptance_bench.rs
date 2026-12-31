@@ -85,18 +85,44 @@ fn p5_bench_01_python_unit_tests() {
 }
 
 /// `bench/run.sh acceptance` on the scaled trees under `scratch`, with a
-/// stand-in diskus as the one competitor.
+/// stand-in diskus as the one competitor, and duscope behind a stand-in
+/// that decides T3's incremental rescan.
 fn acceptance(env: &TestEnv, scratch: &Path) -> Output {
     let diskus = scratch.join("diskus");
     script(
         &diskus,
         "#!/bin/sh\n[ \"$1\" = --version ] && { echo 'diskus 0.9.0'; exit 0; }\nexec du -sk \"$1\" > /dev/null\n",
     );
+    // T3's change is a file in its root, its one directory, and only T3's
+    // is (`changed_dirs`). The binary refuses that rescan as reading too
+    // much once macOS's change history holds the change, which a busy
+    // machine's history can record after the harness's pause, and the
+    // rescan then reads nothing and is measured: the stand-in answers as
+    // the binary does once the history holds it, so T3 is not measured
+    // whatever the history's pace. On Linux the binary refuses every
+    // incremental rescan before any change, and the stand-in never answers.
+    let real = env.cmd().get_program().to_str().unwrap().to_owned();
+    assert!(!real.contains('\''), "{real}");
+    let duscope = scratch.join("duscope");
+    script(
+        &duscope,
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = rescan ] && [ -e \"$2/.duscope-bench-rescan\" ]; then\n\
+             \x20 case \" $* \" in *\" --incremental \"*)\n\
+             \x20   echo '{{\"error\":{{\"code\":\"not_available\",\"message\":\"an incremental \
+             rescan of this saved scan is not possible (too_many_changes): the stand-in for T3\"}}}}'\n\
+             \x20   exit 2 ;;\n\
+             \x20 esac\n\
+             fi\n\
+             exec '{real}' \"$@\"\n"
+        ),
+    );
     let stub = root().join("bench/testdata/hyperfine_stub.py");
     env.command(root().join("bench/run.sh"))
         .arg("acceptance")
         .arg("--duscope")
-        .arg(env.cmd().get_program())
+        .arg(&duscope)
         .args(["--platform", platform(), "--scale", SCALE, "--jobs", "1"])
         .args(["--competitors", "diskus", "--cold-cmd", "true"])
         .arg("--tool-path")
@@ -143,6 +169,19 @@ fn check_rescans(result: &Value) {
         }
     }
     assert_eq!(rescans[2]["status"], "not measured", "{}", rescans[2]);
+    // On macOS T3 is refused as reading too much: by the binary before any
+    // change, while the history still holds the tree's making, or by the
+    // stand-in after the change ([`acceptance`]).
+    if platform() == "macos" {
+        assert!(
+            rescans[2]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("(too_many_changes)"),
+            "{}",
+            rescans[2]
+        );
+    }
     for failure in result["failures"].as_array().unwrap() {
         let failure = failure.as_str().unwrap();
         assert!(
@@ -157,8 +196,10 @@ fn check_rescans(result: &Value) {
 /// file named for this platform (a scaled run's name says so), whose
 /// targets it judges as it ends. Linux keeps no change history: each tree
 /// says so in the binary's words. T3's one directory is every directory it
-/// has, so no platform reads it incrementally. The trees match their stamps
-/// after the rescans' changes.
+/// has, so no platform reads it incrementally: the stand-in in front of the
+/// binary decides T3's status as the binary does once the change history
+/// holds the change ([`acceptance`]). The trees match their stamps after
+/// the rescans' changes.
 #[test]
 fn p5_bench_01_the_acceptance_run_writes_one_file_for_this_platform() {
     let env = TestEnv::new();
