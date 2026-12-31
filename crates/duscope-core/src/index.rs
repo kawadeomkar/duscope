@@ -112,4 +112,7 @@ pub fn schema_parts() -> (&'static str, &'static str) {
 }
 
 #[cfg(test)]
+mod roundtrip;
+
+#[cfg(test)]
 mod tests;

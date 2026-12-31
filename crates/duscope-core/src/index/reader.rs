@@ -1867,6 +1867,34 @@ impl Index {
     }
 }
 
+/// The reads behind [`TreeView::node`], each taken on its own, for the round
+/// trip of a saved scan (`index::roundtrip`), which holds every entry to
+/// the scan as each of them reads it: the caches choose one by the order of
+/// the reads, so a test of the node alone reaches only some of them.
+#[cfg(test)]
+impl Index {
+    /// Entry `id` read alone, each file joined to its parent's row, as a
+    /// read that misses the caches takes it.
+    pub(crate) fn read_alone(&self, id: u32) -> rusqlite::Result<(Node, Vec<u8>)> {
+        self.read_one(id, None)
+    }
+
+    /// The entries of the block from `start` (a multiple of 256), its files
+    /// read apart from `dirs`, as a walk over the ids reads them; or, with
+    /// `joined`, each file joined to its parent's row, as the block is read
+    /// again where a parent's depth cannot be read apart.
+    pub(crate) fn read_in_block(
+        &self,
+        start: u32,
+        joined: bool,
+    ) -> rusqlite::Result<Vec<(Node, Vec<u8>)>> {
+        let mut apart = !joined;
+        let block = self.read_block_as(start, None, &mut apart)?;
+        assert_eq!(apart, !joined, "the block from {start} was read joined");
+        Ok(block.entries)
+    }
+}
+
 impl TreeView for Index {
     fn len(&self) -> u32 {
         self.len

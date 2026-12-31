@@ -1,0 +1,13 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c0fc1ab2b288b1551f4bdfa0f5db8a7f1a13a4c430e2bf472c2982c41d3f9b80 # shrinks to scene = Scene { full: true, file_root: true, root: 0, volumes: 0 }, picks = [], meta = (0, 0, 0, 0, 0, 0, None, false, false, false, 0, false), source = Scan
+cc df5e3f87a670a1eb8fce0b4ca719aff3d2cc8465b98e9cc89f005c837753fafe # shrinks to scene = Scene { full: false, file_root: false, root: 0, volumes: 0 }, picks = [(0, 11, 0, 0, 0)], meta = (0, 0, 0, 0, 0, 0, None, false, false, false, 0, false), source = Scan
+cc 5b116a96c4743bc23eb81206369c6b30f43be23adae9884d2d04334b31df192c # shrinks to scene = Scene { full: false, file_root: false, root: 0, volumes: 0 }, picks = [(0, 178, 0, 0, 0)], meta = (0, 0, 0, 0, 0, 0, None, false, false, false, 0, false), source = Scan
+cc 0f42ddb7a3bc4aebbb3d46c8c2c6bc24afbb238be14c03ed39b07a20d9e694f6 # shrinks to scene = Scene { full: true, file_root: false, root: 0, volumes: 0 }, picks = [(0, 44, 8, 0, 0)], meta = (0, 0, 0, 0, 0, 0, None, false, false, false, 0, false), source = Import { gpscan: false, no_links: false, times_absent: false }
+cc 1492eb4ba212d5eb57eab22bae945805655823a41d9cb4dad9e18a7aab905cb7 # shrinks to scene = Scene { full: false, file_root: false, root: 0, volumes: 0 }, picks = [(0, 170, 0, 0, 0), (24743, 168, 0, 0, 0)], meta = (0, 0, 0, 0, 0, 0, None, false, false, false, 0, false), source = Scan
+cc 074e940adf8dfb39d56b8b0a0675c08ae9cf3be27349d594ae82c0ca3e917c17 # shrinks to scene = Scene { full: false, file_root: true, root: 0, volumes: 0 }, picks = [(0, 172, 113, 1, 0)], meta = (0, 0, 0, 0, 0, 0, None, false, false, false, 0, false), source = Import { gpscan: true, no_links: false, times_absent: false }
+cc 6d89828c347f183dc2f8f6dcad4cb4ebb705692f1d28ef0052b61273dd88dfe9 # shrinks to scene = Scene { full: false, file_root: false, root: 0, volumes: 0 }, picks = [(0, 168, 0, 0, 0), (35869, 58, 0, 0, 0), (42908, 167, 0, 0, 0)], meta = (0, 0, 0, 0, 0, 0, None, false, false, false, 0, false), source = Scan
