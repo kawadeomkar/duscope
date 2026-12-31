@@ -29,7 +29,7 @@ use duscope_core::query::{SortKey, children, sort_siblings};
 use ratatui_core::layout::Rect;
 
 use crate::mark::{Freed, Marks};
-use crate::mask::{Mask, WALK_BUDGET};
+use crate::mask::Mask;
 use crate::panes::Context;
 use crate::widgets::Canvas;
 
@@ -197,21 +197,18 @@ impl Viewing<'_> {
 
     /// The children of `dir`, read in id order, the order the index keeps
     /// them in, so that whatever the sort a block of entries is read once:
-    /// each one's size, and whether the mask keeps it, within one budget
-    /// for the list. Then sorted: by size from what was read; in another
-    /// sort as `sort_siblings` sorts them, by their names, which reads them
-    /// again in the same order.
+    /// each one's size, and whether the mask shows it, which the mask has
+    /// worked out for every entry once ([`Mask::shows`]). Then sorted: by
+    /// size from what was read; in another sort as `sort_siblings` sorts
+    /// them, by their names, which reads them again in the same order.
     fn list(&self, ctx: &Context<'_>, dir: u32) -> Children {
         let (view, size) = (ctx.view, ctx.opts.size);
         let node = view.node(dir);
-        let mut budget = WALK_BUDGET;
         let mut read: Vec<(u32, u64)> = if node.is_dir() {
             children(view, &node)
                 .filter_map(|id| {
                     let kid = view.node(id);
-                    let shows = self
-                        .mask
-                        .is_none_or(|mask| mask.shows(ctx, &kid, &mut budget));
+                    let shows = self.mask.is_none_or(|mask| mask.shows(ctx, &kid));
                     shows.then(|| (id, kid.size(size)))
                 })
                 .collect()

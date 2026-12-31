@@ -1,0 +1,4 @@
+### Fixed
+
+- In the viewer, under a filter (a glob typed after `/`, or a legend row), each list or map not drawn under it yet read up to 262,144 entries below its rows to decide which of them hold something the filter keeps, so every move up or down to a new folder took up to most of a second on a scan of a million entries. A filter is now decided once, when it is set, in one pass over the scan, and every frame after it under the filter reads only its own rows and tiles: setting a filter takes about a second on a scan of a million entries, and a move under it a few milliseconds.
+- Under a filter, a folder holding more entries than the viewer read for one list or map showed whatever it held, and so did a `+N small` tile holding more. The filter now keeps exactly what the man page says, what matches or lies in a folder that does, and the folders that hold it, whatever their size.
