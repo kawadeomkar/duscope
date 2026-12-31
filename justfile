@@ -280,6 +280,28 @@ stress:
     [[ $found -eq $expected ]] || { echo "stress: $found of this platform's $expected race loops found; update the list" >&2; exit 1; }
     stress -- --ignored --exact --nocapture "${tests[@]}"
 
+# The index round trip's deeper run (the verify-index-roundtrip skill): its tests in `just
+# check`, then the three it ignores, which save 1,500 generated scans of up to 120 entries,
+# every tree of up to five, and a chain of 300 directories with 600 files at its end, and read
+# each back through every way the verbs read an index. In
+# debug, as `just check` builds them. A deeper test runs only when it is listed, and a renamed
+# one must not drop out unnoticed.
+verify-index:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tests=(
+      index::roundtrip::p5_test_11_deeper_a_saved_index_reads_back_as_the_scan_that_wrote_it
+      index::roundtrip::p5_test_11_deeper_every_tree_of_up_to_five_entries_reads_back
+      index::roundtrip::p5_test_11_deeper_deep_and_wide_trees_read_back
+    )
+    run() { cargo test --locked -p duscope-core --lib "$@"; }
+    listed=$(run --quiet -- --ignored --exact --list "${tests[@]}") \
+      || { echo "verify-index: the tests did not build" >&2; exit 1; }
+    found=$(grep -c ': test$' <<<"$listed" || true)
+    [[ $found -eq ${#tests[@]} ]] || { echo "verify-index: $found of the ${#tests[@]} deeper tests found; update the list" >&2; exit 1; }
+    run -- index::roundtrip::p5_test_11_
+    run -- --ignored --exact "${tests[@]}"
+
 fmt:
     cargo fmt --all --check
 
