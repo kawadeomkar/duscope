@@ -3370,6 +3370,92 @@ fn log_rules(ignore: &Path) -> [String; 2] {
     ]
 }
 
+/// Under a tool call ([`crate::live::checked`]) a plan reads the scan's
+/// rules within their budget: its patterns while there are at most 1,024
+/// of them holding at most 64 KiB, its `--ignore-from` files while they
+/// hold at most 1 MiB together. Within it, a log the scan left out is left
+/// out again, and the folder holding it is priced from the scan and a walk;
+/// past it, the rules are dropped, and the log makes the folder read as
+/// changed since the scan. From a shell the same rules are read whatever
+/// their size.
+#[test]
+fn p5_test_08b_a_tool_calls_plan_reads_the_scans_rules_within_their_budget() {
+    let env = TestEnv::new();
+    let base = fs::canonicalize(env.tmp_dir()).unwrap();
+    let top = base.join("top");
+    fs::create_dir_all(top.join("d")).unwrap();
+    fs::write(top.join("d/a.bin"), vec![1u8; 3000]).unwrap();
+    fs::write(top.join("d/x.log"), b"log").unwrap();
+    // `*.log`, then patterns of folders, which leave out no file: counted
+    // in the budget, compiled into nothing, so that only the budget tells.
+    let patterns = |folders: usize, text: usize| -> String {
+        let mut all = vec!["*.log".to_owned()];
+        all.extend((0..folders).map(|i| format!("never-{i}/")));
+        if text > 0 {
+            all.push(format!("{}/", "n".repeat(text - 6)));
+        }
+        let held: usize = all.iter().map(String::len).sum();
+        assert!(text == 0 || held == text, "{held}");
+        serde_json::json!({ "excludes": all }).to_string()
+    };
+    // Ignore files of these sizes, each leaving out `*.log`, the rest
+    // comments.
+    let ignoring = |sizes: &[usize]| -> String {
+        let files: Vec<String> = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, &bytes)| {
+                let mut text = b"*.log\n".to_vec();
+                while text.len() < bytes {
+                    text.extend_from_slice(b"# a comment, which holds no pattern\n");
+                }
+                text.truncate(bytes);
+                let path = base.join(format!("ignore-{bytes}-{i}"));
+                fs::write(&path, text).unwrap();
+                path.to_str().unwrap().to_owned()
+            })
+            .collect();
+        serde_json::json!({ "ignore_files": files }).to_string()
+    };
+    let cases = [
+        ("a pattern", patterns(0, 0), true),
+        ("1,024 patterns", patterns(1023, 0), true),
+        ("1,025 patterns", patterns(1024, 0), false),
+        ("64 KiB of patterns", patterns(0, 64 << 10), true),
+        (
+            "a byte past 64 KiB of patterns",
+            patterns(0, (64 << 10) + 1),
+            false,
+        ),
+        ("an ignore file", ignoring(&[6]), true),
+        ("1 MiB of ignore files", ignoring(&[1 << 19, 1 << 19]), true),
+        (
+            "a byte past 1 MiB of ignore files",
+            ignoring(&[1 << 19, (1 << 19) + 1]),
+            false,
+        ),
+    ];
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    for (n, (case, options, within)) in cases.iter().enumerate() {
+        let index = logs_left_out(&top, &base.join(format!("scan-{n}")), options);
+        let plan = || clean_plan(&[item(top.join("d"))], &index, &q, Method::Trash).unwrap();
+        assert_eq!(
+            plan().priced,
+            [super::Priced::Partly],
+            "{case}: from a shell"
+        );
+        let call = crate::live::checked(plan);
+        let want = if *within {
+            super::Priced::Partly
+        } else {
+            super::Priced::Changed
+        };
+        assert_eq!(call.priced, [want], "{case}: in a tool call");
+        assert_eq!(call.changed_count(), usize::from(!*within), "{case}");
+    }
+}
+
 /// The directories at the bottom of the chain of
 /// [`p5_core_35_a_plan_under_the_scans_excludes_holds_no_path_for_each_directory_it_has_yet_to_read`],
 /// and its levels.
