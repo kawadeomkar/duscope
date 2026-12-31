@@ -550,7 +550,10 @@ open_checked: .metadata(), OpenOptions::new, fs::symlink_metadata
   which): an lstat, then an open O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_NOCTTY and an
   fstat of the descriptor, so a FIFO, a device or a symbolic link is refused,
   the first unopened, and nothing waits. Reads no contents here; the
-  descriptor is SQLite's file on macOS and the read budget's source.
+  descriptor is SQLite's file on macOS and the read budget's source. Also,
+  through duscope_walk::open_regular, the lock file of a save's temporary
+  file in the index directory's `scans` (duscope/src/verbs/scans.rs
+  Stray::look): opened only to take a shared lock on it, never read.
 
 ## crates/duscope-walk/src/platform/posix/identity.rs
 
@@ -677,7 +680,7 @@ open_to_write_no_wait: OpenOptions::new
 
 ## crates/duscope-walk/src/platform/posix/place.rs
 
-exclusive_rename: libc::SYS_renameat2
+exclusive_rename: libc::SYS_renameat2, libc::renameatx_np
   A save's temporary file given its scan's name, <id>.db, in the index
   directory's `scans`, through the descriptor CheckedDir::open reached from
   `/` without following a link, each name checked to be one name there
@@ -688,6 +691,16 @@ exclusive_rename: libc::SYS_renameat2
   descriptor instead (link_no_replace, a linkat that never replaces either
   and follows no link). Called by crates/duscope-core/src/index/writer.rs
   place alone.
+link_no_replace: libc::linkat
+  The fallback of exclusive_rename where the filesystem refuses its flag (NFS,
+  9p, some FUSE and overlay setups on Linux; some filesystems on macOS): a
+  save's temporary file given its scan's name, <id>.db, as a second link in
+  the index directory's `scans`, through the descriptor CheckedDir::open
+  reached from `/` without following a link, each name checked to be one
+  name there. linkat never replaces an entry at the new name and, with flags
+  0, never follows a link at the old one; the caller removes the temporary
+  name after. Called by crates/duscope-core/src/index/writer.rs place alone,
+  which write_between gives duscope_walk::link_no_replace.
 make_private: libc::fchmodat
   A directory a save has just made in or above the index directory, which an
   lstat found to be a directory of this user's whose mode the umask narrowed
@@ -1013,8 +1026,10 @@ stray_temporaries: fs::read_dir
   The index directory's `scans`: regular files (by the entry's own lstat, so
   no link) named as the index writer names its temporary files,
   <id>.db.tmp-<pid> with a scan id and a decimal pid, whose process is gone or
-  that are older than a day; nothing else there is taken. Listed by path, and
-  removed as old_spills' are.
+  that are older than a day, and on whose lock file no process holds the
+  index writer's lock (a shared lock taken at once, through
+  duscope_walk::open_regular); nothing else there is taken. Listed by path,
+  and removed as old_spills' are.
 
 ## duscope/src/verbs/schema.rs
 
