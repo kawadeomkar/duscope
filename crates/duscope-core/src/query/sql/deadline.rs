@@ -370,20 +370,67 @@ mod tests {
         assert!(statements.ended(Instant::now() + LATER));
     }
 
+    /// [`ENDLESS`], whose first row calls `started()`.
+    const ENDLESS_COUNTED: &str = "WITH RECURSIVE c(x) AS (SELECT started() UNION ALL \
+                                   SELECT x + 1 FROM c) SELECT count(*) FROM c";
+
     /// An interrupt that comes between two statements, which `SQLite`
-    /// forgets as the second starts, comes again.
+    /// forgets as the second starts, comes again. The second starts once
+    /// the first interrupt has landed between them, and says when it
+    /// started. One that could start only after the last interrupt
+    /// [`Statements::run`] sends, at the deadline and [`GRACE`], on a
+    /// runner that kept its thread off the processor that long, is ended
+    /// by the wait for it, and the test fails at once, saying so, where
+    /// the statement would have run on until the test gave up.
     #[test]
     fn p5_sec_23_an_interrupt_between_statements_comes_again() {
         let statements = Statements::default();
+        let deadline = Instant::now() + SOON;
         let (sent, got) = mpsc::channel();
-        let ran = run(&statements, SOON, move || {
-            let db = Connection::open_in_memory().unwrap();
-            let _running = running(&db);
-            thread::sleep(SOON * 2);
-            sent.send(db.query_row(ENDLESS, [], |row| row.get::<_, i64>(0)))
+        let (started, starts) = mpsc::channel();
+        let ran = statements
+            .run(deadline, move || {
+                let db = Connection::open_in_memory().unwrap();
+                let flags = FunctionFlags::SQLITE_UTF8;
+                db.create_scalar_function("started", 0, flags, move |_| {
+                    started.send(Instant::now()).ok();
+                    Ok(1)
+                })
                 .unwrap();
-        });
+                let interrupt = INTERRUPT.with(|own| own.borrow().clone()).unwrap();
+                let _running = running(&db);
+                while !interrupt.fired() && Instant::now() < deadline + GRACE {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                sent.send(db.query_row(ENDLESS_COUNTED, [], |row| row.get::<_, i64>(0)))
+                    .unwrap();
+            })
+            .unwrap();
         assert_eq!(ran, Err(Unanswered::Ran));
+        if !statements.left().is_empty() {
+            // It ran past every interrupt `run` sends: end it before
+            // failing.
+            let ended = statements.ended(Instant::now() + LATER);
+            let late = starts
+                .recv_timeout(SOON)
+                .map(|at| at.saturating_duration_since(deadline));
+            let ended = if ended { "" } else { ", and has not ended" };
+            match late {
+                Ok(late) if late > GRACE => panic!(
+                    "starved: the statement started {late:?} past its deadline, after the last \
+                     interrupt `run` sends at {GRACE:?}: its thread was kept off the processor \
+                     that long{ended}"
+                ),
+                Ok(late) => panic!(
+                    "the interrupt did not come again: the statement started {late:?} past its \
+                     deadline and ran past the last interrupt `run` sends at {GRACE:?}{ended}"
+                ),
+                Err(none) => panic!(
+                    "the statement ran past the last interrupt `run` sends at {GRACE:?} before \
+                     its first row ({none}){ended}"
+                ),
+            }
+        }
         let endless = got.recv_timeout(LATER).unwrap();
         assert!(interrupted(&endless), "{endless:?}");
     }
