@@ -839,7 +839,7 @@ fn p1_walk_07_firmlinks_carry_the_firmlink_boundary() {
 }
 
 #[test]
-fn p1_walk_07_a_scan_of_slash_skips_the_data_volume_mount() {
+fn p1_walk_07_every_root_enters_the_data_volume_mount() {
     if super::data_volume().is_none() || !Path::new("/System/Volumes/Data").exists() {
         duscope_testkit::skip("this system has no Data volume at /System/Volumes/Data");
         return;
@@ -931,8 +931,10 @@ fn differs(root: &str, folder: &str, one_file_system: bool, follow_symlinks: boo
 
 #[test]
 fn p4_tui_06_the_data_volumes_way_in_differs_between_slash_and_a_folder_that_holds_it() {
-    // A scan of / keeps the firmlinks and skips the mount point; a folder
-    // that holds the mount point enters it, and skips the firmlinks.
+    // A scan of / keeps the firmlinks and enters the mount point too, where
+    // it lists the directories the firmlinks lead to without entering them;
+    // a folder that holds the mount point enters it whole, and skips the
+    // firmlinks below it.
     for folder in ["/System", "/System/Volumes", "/System/Volumes/Data"] {
         assert!(differs("/", folder, false, false), "{folder}");
     }
@@ -980,7 +982,7 @@ fn p4_tui_06_a_folder_whose_ways_in_are_decided_alike_walks_as_its_root_does() {
 }
 
 #[test]
-fn p4_tui_06_under_x_only_the_mount_point_itself_differs() {
+fn p4_tui_06_under_x_slash_differs_from_the_mount_point_and_the_folders_above_it() {
     // -x keeps the firmlinks in, whatever the root, and the mount point out
     // of every walk that meets it but one of /, which enters it and lists
     // the directories the firmlinks lead to below it.
