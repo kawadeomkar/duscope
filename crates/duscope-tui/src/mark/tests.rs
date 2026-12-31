@@ -2055,6 +2055,41 @@ fn p5_sec_20_a_plan_given_up_on_after_its_read_failed_keeps_that_read() {
 }
 
 #[test]
+fn p5_tui_01_the_legend_shows_no_row_after_a_failed_read() {
+    use duscope_treemap::cells::Color;
+    use duscope_treemap::paint::LsColors;
+
+    // The legend's rows of every mode are tallied as the viewer opens (and
+    // `lscolors`' and `folder`'s when first shown): after a failed read,
+    // each mode's legend is as empty as the map, not the rows tallied
+    // before.
+    let env = TestEnv::new();
+    let (_root, index) = on_disk(&env);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let mut app = viewer_of(&index, &mocha, &classes);
+    app.with_ls_colors(LsColors {
+        executable: None,
+        suffixes: vec![(".bin".to_owned(), Color::Rgb(1, 2, 3))],
+    });
+    let mut terminal = first_frame(&app, 120, 40);
+    for _ in 0..5 {
+        assert_eq!(press(&mut app, &mut terminal, &char('c')), Flow::Redraw);
+        let (title, rows) = app.legend();
+        assert!(!rows.is_empty(), "{title}: no row before the failed read");
+    }
+    fail_a_read(&index);
+    for _ in 0..5 {
+        assert_eq!(press(&mut app, &mut terminal, &char('c')), Flow::Redraw);
+        let (title, rows) = app.legend();
+        assert!(
+            rows.is_empty(),
+            "{title}: {} rows after the failed read",
+            rows.len()
+        );
+    }
+}
+
+#[test]
 fn p5_core_19_yes_makes_the_plan_again_and_a_mark_grown_meanwhile_moves_nothing() {
     let env = TestEnv::new();
     let (root, index) = on_disk(&env);

@@ -22,7 +22,9 @@
 //! sorts the siblings and the list; `t` labels the map's tiles; `c` and
 //! `p` cycle the colour mode and the pack, forgetting the maps kept (the
 //! pictures too with `--treemap pixels`, and the rest of the viewer's work
-//! stays); `/` and `⏎` on a legend or types row mask the map
+//! stays: what the maps read, and the legend's rows of every mode, tallied
+//! as the viewer opened, `lscolors`' when it first shows that mode); `/`
+//! and `⏎` on a legend or types row mask the map
 //! ([`crate::mask`]), and with a mask on the map is drawn in cells.
 //! `?` lists the key map over the panes; `y` copies the selection's path
 //! with OSC 52 where the terminal takes it, the path on the key line
@@ -276,6 +278,9 @@ pub struct App<'a> {
     ranks: Ranks,
     /// The legend's title and rows.
     legend: (&'static str, Vec<LegendRow>),
+    /// Every colour mode's legend rows, tallied when the viewer opened,
+    /// which `c` and `p` colour.
+    tallies: panes::Tallies,
     /// What each of the legend's rows stands for, in their order: what `⏎`
     /// on a row filters by.
     legend_keys: Vec<LegendKey>,
@@ -450,15 +455,13 @@ impl<'a> App<'a> {
     ) -> App<'a> {
         // One pass over the scan: each entry's class, each folder's
         // dominant classes, which the map's folders drawn as one tile are
-        // painted with, and the legend's rows (but for `--color-by folder`,
-        // whose rows are the root's tiles).
-        let by_folder = matches!(opts.color_by, ColorBy::Folder);
+        // painted with, and every colour mode's legend rows (but for
+        // `--color-by folder`'s, the root's tiles).
         let mut tally = panes::Tally::new(view, &opts);
         let classified = classify_scan(view, opts.classes, opts.size, |node, class| {
-            if !by_folder {
-                tally.add(node, class);
-            }
+            tally.add(node, class);
         });
+        let tallies = tally.tallies();
         let class_of = classified.class_of;
         let dominant = RefCell::new(classified.dominant);
         let ranks = panes::ranks(view, &opts);
@@ -467,19 +470,15 @@ impl<'a> App<'a> {
             .root_path()
             .parent()
             .map_or_else(|| root.clone(), |parent| root_label(parent, home));
-        let (title, keyed) = if by_folder {
-            panes::keyed_rows(&Context {
-                view,
-                opts: &opts,
-                class_of: &class_of,
-                dominant: &dominant,
-                ranks: &ranks,
-                root: &root,
-                root_parent: &root_parent,
-            })
-        } else {
-            (panes::legend_title(&opts), tally.keyed())
-        };
+        let (title, keyed) = tallies.keyed(&Context {
+            view,
+            opts: &opts,
+            class_of: &class_of,
+            dominant: &dominant,
+            ranks: &ranks,
+            root: &root,
+            root_parent: &root_parent,
+        });
         let (legend_keys, rows) = keyed.into_iter().unzip();
         App {
             view,
@@ -513,6 +512,7 @@ impl<'a> App<'a> {
             dominant,
             ranks,
             legend: (title, rows),
+            tallies,
             legend_keys,
             opts,
             depth,
@@ -1986,10 +1986,11 @@ impl<'a> App<'a> {
         Flow::Redraw
     }
 
-    /// Everything the colours went into: the legend and the maps (the
-    /// pictures too, DEV-136).
+    /// Everything the colours went into: the legend, from the rows tallied
+    /// when the viewer opened, and the maps (the pictures too, DEV-136),
+    /// which paint again from what their layouts read.
     fn repaint(&mut self) {
-        let (title, keyed) = panes::keyed_rows(&self.context());
+        let (title, keyed) = self.tallies.keyed(&self.context());
         let (keys, rows) = keyed.into_iter().unzip();
         self.legend = (title, rows);
         self.legend_keys = keys;
