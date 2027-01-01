@@ -492,8 +492,11 @@ fn next_line(root: Option<&str>, dot: &str, width: u16) -> String {
 /// characters no shell treats specially, single-quoted otherwise, each
 /// single quote in it as `'"'"'` (the quoted part closed, the quote in
 /// double quotes, the next part opened), so that the word holds a backslash
-/// only where `text` does, and a display that escapes backslashes shows the
-/// command as it pastes.
+/// only where `text` does. The word pastes as it is, as the JSON `next`
+/// gives it. A line drawn for people escapes it again as names are shown, a
+/// backslash as `\\` and a control or reordering character as `\x` and its
+/// code: for a `text` holding one of those the line shows a command that
+/// pastes as another path (README.md says so).
 pub(super) fn shell_quote(text: &str) -> String {
     let plain = !text.is_empty()
         && text
