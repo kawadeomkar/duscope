@@ -30,7 +30,6 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
 use duscope_walk::{Attrs, DirId, Kind, Skip};
@@ -917,44 +916,13 @@ fn answers(w: &Want<'_>, index: &Index, out: &mut Vec<String>) {
             continue;
         }
         let (saved, live) = (Subtree::new(index, id), Subtree::new(&arena, id));
-        // Each side's answer, or its panic, is compared.
-        let answer = |view: &dyn TreeView| {
-            panic::catch_unwind(AssertUnwindSafe(|| {
-                summary(query::summary(view, &unentered))
-            }))
-            .map_err(|e| panic_text(&*e))
-        };
-        let (got, want) = (answer(&saved), answer(&live));
-        // Delete this when the sums saturate.
-        let past = |view: &dyn TreeView| {
-            let mut sums: BTreeMap<u64, [u64; 3]> = BTreeMap::new();
-            view.volume_roots(0)
-                .iter()
-                .enumerate()
-                .filter(|&(i, r)| i == 0 || !unentered.contains(&r.dev))
-                .any(|(_, r)| {
-                    let sum = sums.entry(r.dev).or_default();
-                    match [
-                        sum[0].checked_add(r.allocated),
-                        sum[1].checked_add(r.apparent),
-                        sum[2].checked_add(r.du_compatible),
-                    ] {
-                        [Some(allocated), Some(apparent), Some(du)] => {
-                            *sum = [allocated, apparent, du];
-                            false
-                        }
-                        _ => true,
-                    }
-                })
-        };
-        let held = match (&got, &want) {
-            (Err(_), Ok(_)) => past(&saved),
-            (Ok(_), Err(_)) => past(&live),
-            _ => false,
-        };
-        if !held {
-            same(out, &format!("summary of {id}"), got, want);
-        }
+        let answer = |view: &dyn TreeView| summary(query::summary(view, &unentered));
+        same(
+            out,
+            &format!("summary of {id}"),
+            answer(&saved),
+            answer(&live),
+        );
         for size in [SizeKind::Allocated, SizeKind::Apparent] {
             let q = super::by_type_query(&classes, size);
             by_types(
@@ -1335,15 +1303,6 @@ fn summary(bytes: query::SummaryBytes) -> String {
         "allocated {allocated}, apparent {apparent}, du {du_compatible}, dataless {dataless}, \
          volumes {volumes:?}, subvolumes {subvolumes:?}"
     )
-}
-
-/// What a caught panic says.
-fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|s| (*s).to_owned())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_default()
 }
 
 /// The files held out of `by-type` until by-type reads modes on every

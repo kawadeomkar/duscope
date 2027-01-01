@@ -174,7 +174,8 @@ pub fn subvolume_shares(
 }
 
 /// Each volume's share of `roots` (the root first), one per device; the
-/// roots on an `unentered` device start nothing.
+/// roots on an `unentered` device start nothing. A device's sum stays at
+/// 2^64 - 1 where it would pass it, as a directory's totals do.
 pub fn shares(roots: &[VolumeRoot], unentered: &[u64]) -> Vec<VolumeBytes> {
     let roots: Vec<&VolumeRoot> = roots
         .iter()
@@ -189,9 +190,9 @@ pub fn shares(roots: &[VolumeRoot], unentered: &[u64]) -> Vec<VolumeBytes> {
         if let Some((_, own)) = open.pop() {
             match volumes.iter_mut().find(|v| v.dev == own.dev) {
                 Some(v) => {
-                    v.allocated += own.allocated;
-                    v.apparent += own.apparent;
-                    v.du_compatible += own.du_compatible;
+                    v.allocated = v.allocated.saturating_add(own.allocated);
+                    v.apparent = v.apparent.saturating_add(own.apparent);
+                    v.du_compatible = v.du_compatible.saturating_add(own.du_compatible);
                 }
                 None => volumes.push(own),
             }
@@ -260,8 +261,9 @@ pub struct VolumeUse<'a> {
 /// the bytes found on it and on every volume that reports the same
 /// filesystem (the volumes of one APFS container, which a scan records with
 /// one reading of the container's size and free space, or bind mounts of
-/// one filesystem, report them alike). A volume without a record of what
-/// is used gives its size less its free space, the reserve counted used.
+/// one filesystem, report them alike), their sum stopping at 2^64 - 1. A
+/// volume without a record of what is used gives its size less its free
+/// space, the reserve counted used.
 /// `None` where `root` is no entered volume's mount
 /// point, the sizes are unknown, or the mount is a btrfs subvolume's, whose
 /// size and free space are the whole filesystem's.
@@ -290,8 +292,7 @@ pub fn unaccounted(root: &Path, volumes: &[VolumeUse<'_>]) -> Option<u64> {
                 && v.total == mount.total
                 && v.free == mount.free
         })
-        .map(|v| v.found)
-        .sum();
+        .fold(0, |sum: u64, v| sum.saturating_add(v.found));
     Some(used.saturating_sub(found))
 }
 
@@ -526,5 +527,52 @@ mod subvolume_tests {
         assert_eq!(referenced("zfs", 1_000, 400), Some(600));
         assert_eq!(referenced("zfs", 0, 0), None, "sizes unknown");
         assert_eq!(referenced("btrfs", 1_000, 400), None, "the filesystem's");
+    }
+}
+
+#[cfg(test)]
+mod sum_tests {
+    use std::path::Path;
+
+    use super::{VolumeBytes, VolumeRoot, VolumeUse, shares, unaccounted};
+
+    /// The sums saturate at the largest size: two roots on one device whose
+    /// bytes add past 2^64 - 1 give that device 2^64 - 1, and so do the
+    /// bytes found on two volumes of one container.
+    #[test]
+    fn p5_core_21_volume_sums_saturate_at_the_largest_size() {
+        let half = 1 << 63;
+        let root = |id, last, dev, n| VolumeRoot {
+            id,
+            last,
+            dev,
+            allocated: n,
+            apparent: n,
+            du_compatible: n,
+        };
+        let roots = [
+            root(0, 9, 1, u64::MAX),
+            root(1, 4, 2, half),
+            root(5, 9, 2, half),
+        ];
+        let on = |dev, n| VolumeBytes {
+            dev,
+            allocated: n,
+            apparent: n,
+            du_compatible: n,
+        };
+        assert_eq!(shares(&roots, &[]), [on(2, u64::MAX), on(1, 0)]);
+        let volume = |at| VolumeUse {
+            mount_point: Path::new(at),
+            fs_type: "apfs",
+            total: Some(u64::MAX),
+            free: Some(0),
+            used: None,
+            entered: true,
+            options: &[],
+            found: half,
+        };
+        let both = [volume("/"), volume("/System/Volumes/Data")];
+        assert_eq!(unaccounted(Path::new("/"), &both), Some(0));
     }
 }
