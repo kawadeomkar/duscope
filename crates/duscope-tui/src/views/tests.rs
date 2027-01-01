@@ -574,7 +574,7 @@ fn pooled(n: usize) -> (Arena, RollUp) {
 }
 
 #[test]
-fn p4_tui_05_a_pool_larger_than_the_walk_budget_is_read_within_it() {
+fn p4_tui_05_a_pool_larger_than_the_walk_budget_is_read_once() {
     use std::cell::RefCell;
     use std::collections::HashMap;
 
@@ -586,10 +586,11 @@ fn p4_tui_05_a_pool_larger_than_the_walk_budget_is_read_within_it() {
 
     let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
     let paint = opts(&mocha, &classes, ColorBy::Type);
-    // A pool within the budget is read whole: none of its files is an
-    // archive, so it is painted out. One past it is read as far as the
-    // budget goes, and shows, as a folder the budget runs out in does.
-    for (n, shows) in [(5_000, false), (WALK_BUDGET + 40_000, true)] {
+    // A pool within the budget and one past it are read whole, by the
+    // mask's one pass over the scan: none of their files is an archive,
+    // so both are painted out. A second map under the mask reads its own
+    // tiles' entries alone.
+    for n in [5_000, WALK_BUDGET + 40_000] {
         let tree = pooled(n);
         let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/pool"));
         let counting = Counting {
@@ -618,17 +619,16 @@ fn p4_tui_05_a_pool_larger_than_the_walk_budget_is_read_within_it() {
             view: &counting,
             ..ctx
         };
-        let hidden = Mask::class(Class::Archives).hidden_tiles(&counted, &map);
-        // The tiles' own entries, and at most the budget besides.
+        let mask = Mask::class(Class::Archives);
+        let hidden = mask.hidden_tiles(&counted, &map);
         let read = counting.read();
-        assert!(
-            read <= WALK_BUDGET + map.tiles().len() + 1,
-            "{n} files: {read} read"
-        );
-        if !shows {
-            assert!(read > n, "{n} files: {read} read");
-        }
-        assert_eq!(!hidden.tile(pool), shows, "{n} files");
+        assert_eq!(read, n + 2, "{n} files: {read} read");
+        assert!(hidden.tile(pool), "{n} files");
+        counting.read.borrow_mut().fill(false);
+        let other = Map::paint(&ctx, 0, 60, 16, false);
+        let _ = mask.hidden_tiles(&counted, &other);
+        let read = counting.read();
+        assert!(read <= other.tiles().len() + 1, "{n} files: {read} read");
     }
     // Under `--pool-files` the files' tile reads the folder's files alone:
     // an archive in a folder beside them, too small for a tile of its own,
@@ -853,10 +853,9 @@ fn p4_tui_05_a_mask_reads_a_list_and_the_largest_files_within_one_budget() {
     use crate::mask::WALK_BUDGET;
 
     // A hundred folders of 4,100 files, none of which the mask keeps: the
-    // list of the root reads below its folders within one budget, not one
-    // for each, and the folders it does not read to their end show; the
-    // largest files are ranked from the first entries the budget allows,
-    // and the title says so.
+    // filter's frame reads the scan once, and the list of the root shows
+    // none of its folders; the largest files are ranked from the first
+    // entries the budget allows, and the title says so.
     const FILES: usize = 4_100;
     let tree = folders(100, FILES);
     let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/many"));
@@ -883,11 +882,13 @@ fn p4_tui_05_a_mask_reads_a_list_and_the_largest_files_within_one_budget() {
     counting.read.borrow_mut().fill(false);
     press(&mut app, &mut terminal, &key(KeyCode::Enter));
     let read = counting.read();
-    assert!(read <= WALK_BUDGET + 5_000, "the list read {read} entries");
-    let left_out = WALK_BUDGET / FILES;
-    let more = format!("… {} more", 100 - left_out - 9);
+    assert_eq!(read, 100 * (FILES + 1) + 1, "the list read {read} entries");
     let text = text_of(terminal.backend().buffer());
-    assert!(text.contains(&more), "{more}:\n{text}");
+    let first = row(terminal.backend().buffer(), 5);
+    assert!(
+        !first.starts_with("│d") && !text.contains("more"),
+        "the list shows a folder:\n{text}"
+    );
     // The largest files.
     counting.read.borrow_mut().fill(false);
     press(&mut app, &mut terminal, &char('3'));
@@ -2656,23 +2657,22 @@ fn p4_tui_08_a_click_on_a_pool_the_mask_hides_whole_moves_nowhere() {
 
     use crate::mask::WALK_BUDGET;
 
-    // `big/` holds more children than the mask reads for a map, so its
-    // pool shows under `/*.zip`, which keeps none of them (the budget runs
-    // out in it): a click on it finds no child the mask keeps there and
-    // leaves the cursor where it is, where it would land on the largest
-    // child pooled.
+    // `big/` holds more children than the largest files are ranked from,
+    // none of which `/*.zip` keeps, so its pool is masked out: a click on
+    // it lands on `big/`, the tile drawn under it, as on any tile the mask
+    // hides, not on the largest child pooled.
     let n = WALK_BUDGET + 1_000;
     let tree = wide(n);
     let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/wide"));
     let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
     let (mut app, terminal, _, cell) = masked_pool(&view, &mocha, &classes, "*.zip");
-    // The pool is painted, not masked out.
+    // The pool is masked out.
     let base = Shown::Rgb(0x1e, 0x1e, 0x2e);
-    assert_ne!(terminal.backend().buffer()[cell].bg, base, "the pool shows");
+    assert_eq!(terminal.backend().buffer()[cell].bg, base, "the pool shows");
     let before = app.selected();
     assert_eq!(before, id_of(&view, "huge"));
-    assert_eq!(app.mouse(left_click(cell), Instant::now()), Flow::Wait);
-    assert_eq!(app.selected(), before);
+    assert_eq!(app.mouse(left_click(cell), Instant::now()), Flow::Redraw);
+    assert_eq!(app.selected(), id_of(&view, "big"));
 }
 
 // P4-TUI-09: the viewer opens on one pass over the scan.
@@ -4277,5 +4277,182 @@ fn p5_tui_02_a_reload_keeps_a_folder_row_s_filter_on_that_folder() {
             .collect();
         assert_eq!(kept, [b"inner.bin".to_vec()]);
         *mask = mask.fresh();
+    }
+}
+
+#[test]
+fn p5_tui_03_after_the_filter_s_frame_a_climb_reads_no_more_than_unfiltered() {
+    // Folders in folders four deep, as T2's are: a climb from the bottom to
+    // the top and back, its lists all built afresh, once with no filter and
+    // once under a glob that keeps nothing. The filter's own frame reads the
+    // scan once; after it no frame of the climb reads more entries than the
+    // same frame with no filter: what the filter keeps is not worked out
+    // again for any list, however much lies below its rows.
+    let tree = nested(8, 4, 6);
+    let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/nested"));
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let climb = |filtered: bool| {
+        let reads = Reads::new(&view);
+        let mut app = App::new(
+            &reads,
+            opts(&mocha, &classes, ColorBy::Type),
+            Depth::TrueColor,
+            None,
+            String::new(),
+            None,
+        );
+        let mut terminal = first_frame(&app, 120, 40);
+        for _ in 0..3 {
+            press(&mut app, &mut terminal, &key(KeyCode::Enter));
+        }
+        for c in "/*.zzz".chars() {
+            press(&mut app, &mut terminal, &char(c));
+        }
+        reads.take();
+        press(&mut app, &mut terminal, &key(KeyCode::Enter));
+        let (filter, _) = reads.take();
+        if !filtered {
+            // `Esc` clears the filter, and the lists built so far go with
+            // it, as they go when a filter is set.
+            press(&mut app, &mut terminal, &key(KeyCode::Esc));
+        }
+        reads.take();
+        let mut frames = Vec::new();
+        for code in [KeyCode::Backspace; 3]
+            .into_iter()
+            .chain([KeyCode::Enter; 3])
+        {
+            assert_eq!(press(&mut app, &mut terminal, &key(code)), Flow::Redraw);
+            frames.push((app.selected(), reads.take().0));
+        }
+        (filter, frames)
+    };
+    let (_, plain) = climb(false);
+    let (filter, masked) = climb(true);
+    let entries = usize::try_from(view.len()).unwrap();
+    assert!(filter <= 3 * entries, "the filter's frame read {filter}");
+    for (i, (masked, plain)) in masked.iter().zip(&plain).enumerate() {
+        assert_eq!(masked.0, plain.0, "frame {i}: the cursor differs");
+        assert!(
+            masked.1 <= plain.1,
+            "frame {i}: {} read under the filter, {} with none ({entries} entries)",
+            masked.1,
+            plain.1
+        );
+    }
+}
+
+/// Root `/v`: `top.bin`, and four folders `d0`..`d3`, each of four files
+/// and a folder `deep`; the one `.zip` is `d{zip_at}/deep/x.zip`.
+fn zip_tree(zip_at: usize) -> (Arena, RollUp) {
+    let file = |name: &str, kib: u64| {
+        format!(
+            r#",{{"name":"{name}","asize":{0},"dsize":{0}}}"#,
+            kib * 1024
+        )
+    };
+    let mut json = String::from(r#"[1,2,{"progname":"ncdu"},[{"name":"/v"}"#);
+    json.push_str(&file("top.bin", 900));
+    for d in 0..4u64 {
+        let _ = write!(json, r#",[{{"name":"d{d}"}}"#);
+        for (i, ext) in (0u64..).zip(["pdf", "txt", "mp4", "rs"]) {
+            json.push_str(&file(&format!("f{i}.{ext}"), (d + 1) * 100 + i * 37));
+        }
+        json.push_str(r#",[{"name":"deep"}"#);
+        let name = if usize::try_from(d).unwrap() == zip_at {
+            "x.zip"
+        } else {
+            "x.bin"
+        };
+        json.push_str(&file(name, 300 + d * 11));
+        json.push_str(&file("y.db", 120));
+        json.push_str("]]");
+    }
+    json.push_str("]]");
+    let mut arena = import(json.as_bytes(), Some(ImportFormat::Ncdu))
+        .unwrap()
+        .arena;
+    let rollup = roll_up(&mut arena);
+    (arena, rollup)
+}
+
+/// `/`, `glob` and `⏎`, each a frame.
+fn set_filter(app: &mut App<'_>, terminal: &mut Terminal<TestBackend>, glob: &str) {
+    for c in format!("/{glob}").chars() {
+        press(app, terminal, &char(c));
+    }
+    press(app, terminal, &key(KeyCode::Enter));
+}
+
+/// The rows where two screens differ in any cell, symbol or colour, the
+/// rows holding `skip` left out.
+fn differing_rows(a: &Buffer, b: &Buffer, skip: &str) -> Vec<String> {
+    assert_eq!(a.area, b.area);
+    let mut out = Vec::new();
+    for y in 0..a.area.height {
+        if row(a, y).contains(skip) || row(b, y).contains(skip) {
+            continue;
+        }
+        if (0..a.area.width).any(|x| a[(x, y)] != b[(x, y)]) {
+            out.push(format!("row {y}:\n  {}\n  {}", row(a, y), row(b, y)));
+        }
+    }
+    out
+}
+
+/// A viewer of `view` on `tab`, zoomed into the folder under the cursor
+/// or not, with the filter `*.zip` set.
+fn filtered<'a>(
+    view: &'a ArenaView<'a>,
+    pack: &'a Pack,
+    classes: &'a duscope_core::rules::Classes,
+    tab: char,
+    zoomed: bool,
+) -> (App<'a>, Terminal<TestBackend>) {
+    let mut app = viewer(view, pack, classes);
+    let mut terminal = first_frame(&app, 120, 40);
+    press(&mut app, &mut terminal, &char(tab));
+    if zoomed {
+        press(&mut app, &mut terminal, &char('z'));
+    }
+    set_filter(&mut app, &mut terminal, "*.zip");
+    (app, terminal)
+}
+
+#[test]
+fn p5_tui_03_a_reload_under_a_filter_shows_the_new_scan_s_verdicts() {
+    // A reload keeps the filter and gets a new scan, its ids laid out
+    // anew: the `.zip` moves from `d1` to `d2`. Under the filter kept, the
+    // map and the list, zoomed or not, are what a viewer that set the
+    // filter on the new scan shows, and not what the old scan showed.
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let (before, after) = (zip_tree(1), zip_tree(2));
+    let old = ArenaView::new(&before.0, &before.1, PathBuf::from("/v"));
+    let new = ArenaView::new(&after.0, &after.1, PathBuf::from("/v"));
+    for tab in ['1', '2'] {
+        for zoomed in [false, true] {
+            let (mut app, _) = filtered(&old, &mocha, &classes, tab, zoomed);
+            let carried = app.carry();
+            let mut app = viewer(&new, &mocha, &classes);
+            app.restore(carried);
+            let reloaded = first_frame(&app, 120, 40);
+            let (_, set) = filtered(&new, &mocha, &classes, tab, zoomed);
+            let (_, was) = filtered(&old, &mocha, &classes, tab, zoomed);
+            let (reloaded, set, was) = (
+                reloaded.backend().buffer(),
+                set.backend().buffer(),
+                was.backend().buffer(),
+            );
+            let apart = differing_rows(reloaded, set, "rescanned");
+            assert!(
+                apart.is_empty(),
+                "view {tab}, zoomed {zoomed}: {}",
+                apart.join("\n")
+            );
+            assert!(
+                !differing_rows(was, set, "rescanned").is_empty(),
+                "view {tab}, zoomed {zoomed}: the two scans show alike"
+            );
+        }
     }
 }

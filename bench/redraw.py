@@ -7,7 +7,8 @@ frames that recompute the map or build something for the first time to 1 s.
 The viewer runs on a pseudo-terminal of 120 columns by 40 rows, on a saved scan
 of the tree, as the nightly job's other measurements read it. Each kind of
 redraw (a cursor move, a descent and an ascent, a zoom in and out, the colour
-mode, the tables of the views, a resize) is a cycle of keys, or for the resize
+mode, the tables of the views, a filter and a climb under it, a resize) is a
+cycle of keys, or for the resize
 a change of the terminal's size, the viewer answers in a fresh session; the
 time of one redraw is from the key's write to the last byte of the frame it
 caused, read from the pseudo-terminal and not parsed, so the terminal's own
@@ -19,7 +20,8 @@ Each frame has a class. `navigation` is what the budget of a frame is for: a
 move, a descent, a focus change, a table already built, a zoom into a folder
 already laid out. `recompute` is the rest: a colour or pack change and a resize,
 which redo the whole map each time, and the first-time frames, a folder's first
-zoom and a table's first frame, which build what later frames reuse.
+zoom, a table's first frame and a filter's frame, which build what later frames
+reuse.
 
 The result file (`<date>-<platform>-redraw.json` in `--results-dir`) holds the
 usual header, one row per tree, kind and class, `sessions` (every press in order,
@@ -80,8 +82,9 @@ BUDGET_MS = 16.0
 # keeps the user's flow of thought with no sign of progress, and the viewer shows
 # none (bench/README.md, "The redraw budget"), milliseconds.
 CEILING_MS = 1000.0
-# The ceiling of the filter's first frame on T2, milliseconds: its line is null
-# and not judged until the filter kind is measured.
+# The ceiling of a filter's frame on T2, the first frame under a filter just
+# set, which decides what the filter keeps across the whole scan once, so that
+# every frame after it under the filter is navigation: milliseconds.
 FILTER_CEILING_MS = 1500.0
 # How long a press waits for the first byte of a frame before the key is taken
 # to have changed nothing (`--frame-wait`). A frame that works the whole map out
@@ -104,6 +107,12 @@ OPEN_WAIT_S = 120.0
 # root (nine presses are past T2's depth; at the root one does nothing), and ⏎
 # onto the largest top-level folder.
 TO_TOP: Sequence[bytes] = (b"\x7f",) * 9 + (b"\r",)
+# A glob no file of the trees matches: a filter that keeps nothing, which no
+# early match ends the viewer's work on.
+KEEPS_NOTHING = "*.zzz"
+# Four folders down the map's largest path from its top row: the filter kind
+# climbs from there to the top row and comes back.
+FOUR_DOWN: Sequence[bytes] = (b"\r",) * 4
 
 # Each kind: keys to press first, and its keys, pressed in turn and repeated
 # for `--rounds` cycles, in a session of their own. Keys that change nothing
@@ -126,6 +135,17 @@ KEYS: Sequence[Tuple[str, Sequence[bytes], Sequence[bytes]]] = (
     # The three tables in place of the map, and the map again: a table's
     # first frame builds its rows (a first-time frame), later ones reuse them.
     ("views", (), (b"2", b"1", b"3", b"1", b"4", b"1")),
+    # A filter that keeps nothing, then up four folders to the top row and
+    # down again: the filter's frame works out what it keeps (a first-time
+    # frame); each list up the path is one the viewer has not built under it
+    # (navigation), the way down finds them kept. The setup types the glob
+    # once; each round applies it again from the prompt, which holds it, so
+    # that every round's lists are new whatever the tree's depth.
+    (
+        "filter",
+        tuple(TO_TOP) + FOUR_DOWN + (b"/",) + tuple(bytes([c]) for c in KEEPS_NOTHING.encode()) + (b"\r",),
+        (b"/", b"\r") + (b"\x7f",) * 4 + tuple(FOUR_DOWN),
+    ),
 )
 
 # The kinds of a tree whose shape the ones above do not fit, by its name. T3 is
@@ -146,6 +166,9 @@ RESIZES: Sequence[Tuple[int, int]] = ((100, 30), (COLUMNS, ROWS))
 RECOMPUTE_KINDS = ("repaint", "resize")
 # The classes of frame, in the order of a kind's rows, and each one's limit.
 LIMITS_MS: Dict[str, float] = {"navigation": BUDGET_MS, "recompute": CEILING_MS}
+# The kind whose first-time frames are a filter's frames, held to the
+# filter's ceiling in place of the recompute ceiling.
+FILTER_KIND = "filter"
 # The keys that show a table.
 TABLES: Sequence[bytes] = (b"2", b"3", b"4")
 # The keys a key line names in words.
@@ -169,14 +192,26 @@ class Firsts:
     viewer then keeps for the session. A table's first frame, and a zoom into a
     folder not zoomed before: the zoom kind only moves right along the map's
     top row, so the moves that drew a frame count which folder the cursor is
-    on, and a place is never reached twice."""
+    on, and a place is never reached twice. And the frame of a filter, `⏎` in
+    the prompt `/` opens, which works out what the filter keeps; the keys
+    typed in the prompt only echo there, and are navigation."""
 
     def __init__(self) -> None:
         self.built: set = set()
         self.place = 0
+        self.prompt = False
 
     def press(self, key: bytes, drew: bool) -> bool:
         """Takes a press in turn; whether its frame is a first-time one."""
+        if self.prompt:
+            # `⏎` applies the filter and `Esc` leaves the prompt, whether or
+            # not a frame came in time; any other key is text.
+            if key in (b"\r", b"\x1b"):
+                self.prompt = False
+            return drew and key == b"\r"
+        if key == b"/":
+            self.prompt = True
+            return False
         if not drew:
             return False
         if key == b"l":
@@ -357,10 +392,16 @@ def frame_class(kind: str, first: bool) -> str:
     return "recompute" if first or kind in RECOMPUTE_KINDS else "navigation"
 
 
+def limit_of(kind: str, klass: str) -> float:
+    """The limit a frame of `kind` in `klass` is held to: the class's, but
+    the filter's ceiling for the filter kind's first-time frames."""
+    return FILTER_CEILING_MS if kind == FILTER_KIND and klass == "recompute" else LIMITS_MS[klass]
+
+
 def row(tree: str, kind: str, klass: str, presses: Sequence[Press]) -> Dict[str, Any]:
     """A row of the result file: one class of frame of one kind on one tree."""
     frames = [p for p in presses if p.ms is not None]
-    limit = LIMITS_MS[klass]
+    limit = limit_of(kind, klass)
     out: Dict[str, Any] = {
         "tree": tree,
         "kind": kind,
@@ -396,21 +437,34 @@ def navigation_p95(rows: Sequence[Dict[str, Any]]) -> Optional[float]:
     return max(found) if found else None
 
 
+def filter_row(r: Dict[str, Any]) -> bool:
+    """Whether `r` holds a filter's frames: the filter kind's recompute row."""
+    return r.get("kind") == FILTER_KIND and r["class"] == "recompute"
+
+
 def recompute_max(rows: Sequence[Dict[str, Any]]) -> Optional[float]:
-    """The slowest frame of the recompute rows."""
-    found = [r["max_ms"] for r in rows if r["class"] == "recompute" and "max_ms" in r]
+    """The slowest frame of the recompute rows, a filter's frames apart."""
+    found = [r["max_ms"] for r in rows if r["class"] == "recompute" and not filter_row(r) and "max_ms" in r]
+    return max(found) if found else None
+
+
+def filter_max(rows: Sequence[Dict[str, Any]]) -> Optional[float]:
+    """The slowest of a filter's frames."""
+    found = [r["max_ms"] for r in rows if filter_row(r) and "max_ms" in r]
     return max(found) if found else None
 
 
 def tree_summary(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    """A tree's two figures and the counts beside them: the frames over each
+    """A tree's figures and the counts beside them: the frames over each
     limit, and the first-time frames, which the recompute rows hold."""
     firsts = [t for r in rows if r["first"] for t in r["times_ms"]]
     return {
         "navigation_p95_ms": navigation_p95(rows),
         "navigation_over_budget": sum(r["over_limit"] for r in rows if r["class"] == "navigation"),
         "recompute_max_ms": recompute_max(rows),
-        "recompute_over_ceiling": sum(r["over_limit"] for r in rows if r["class"] == "recompute"),
+        "recompute_over_ceiling": sum(r["over_limit"] for r in rows if r["class"] == "recompute" and not filter_row(r)),
+        "filter_max_ms": filter_max(rows),
+        "filter_over_ceiling": sum(r["over_limit"] for r in rows if filter_row(r)),
         "first_frames": len(firsts),
         "first_max_ms": max(firsts) if firsts else None,
     }

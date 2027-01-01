@@ -103,14 +103,10 @@ fn p4_test_01_the_redraw_measurement_runs_end_to_end() {
     let lines: Vec<(&str, f64)> = gates
         .iter()
         .map(|gate| {
-            if gate["name"] == "redraw_filter_max_ms" {
-                // No kind measures the filter's first frame yet: not judged.
-                assert!(gate["value"].is_null(), "{gate}");
-                assert!(gate["holds"].is_null(), "{gate}");
-            } else {
-                assert!(gate["value"].is_number(), "{gate}");
-                assert!(gate["holds"].is_boolean(), "{gate}");
-            }
+            // The filter kind measures the filter's frames on T2, so its
+            // line is judged as the others are.
+            assert!(gate["value"].is_number(), "{gate}");
+            assert!(gate["holds"].is_boolean(), "{gate}");
             (
                 gate["name"].as_str().unwrap(),
                 gate["limit"].as_f64().unwrap(),
@@ -146,6 +142,8 @@ fn p4_test_01_the_redraw_measurement_runs_end_to_end() {
             ("focus", "navigation"),
             ("views", "navigation"),
             ("views", "recompute"),
+            ("filter", "navigation"),
+            ("filter", "recompute"),
             ("resize", "recompute"),
         ]
     );
@@ -185,6 +183,7 @@ fn p4_test_01_the_redraw_measurement_runs_end_to_end() {
             ("repaint", 4),
             ("focus", 2),
             ("views", 12),
+            ("filter", 20),
             ("resize", 4),
         ]
     );
@@ -284,4 +283,192 @@ fn p4_test_01_the_nightly_job_measures_the_redraw_on_both_runners() {
     assert!(workflow.contains("caffeinate -is bench/run.sh redraw"));
     // The publish job takes every bench-* artifact to bench-results.
     assert!(workflow.contains("pattern: bench-*"));
+}
+
+/// The `if:` the redraw step runs under on each bench runner: every night
+/// unless the run was cancelled or is a thread-count sweep.
+const REDRAW_RUNS_IF: &str = "${{ !cancelled() && env.SWEEP != 'true' }}";
+
+/// The steps of each job of a workflow, by the job's id: each step's lines,
+/// from its `- ` on. A comment is no line of the workflow: a step commented
+/// out is gone, and so is a commented line of a step's script.
+fn job_steps(workflow: &str) -> Vec<(String, Vec<Vec<String>>)> {
+    let mut jobs: Vec<(String, Vec<Vec<String>>)> = Vec::new();
+    let (mut in_jobs, mut in_steps) = (false, false);
+    for line in workflow.lines() {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        if !line.starts_with(' ') {
+            in_jobs = line.trim_end() == "jobs:";
+            continue;
+        }
+        if !in_jobs {
+            continue;
+        }
+        if let Some(id) = line
+            .strip_prefix("  ")
+            .filter(|rest| !rest.starts_with(' '))
+            .and_then(|rest| rest.trim_end().strip_suffix(':'))
+        {
+            jobs.push((id.to_owned(), Vec::new()));
+            in_steps = false;
+            continue;
+        }
+        let Some((_, steps)) = jobs.last_mut() else {
+            continue;
+        };
+        if line.starts_with("    ") && !line.starts_with("     ") {
+            in_steps = line.trim_end() == "    steps:";
+            continue;
+        }
+        if !in_steps {
+            continue;
+        }
+        if line.starts_with("      - ") {
+            steps.push(vec![line.to_owned()]);
+        } else if let Some(step) = steps.last_mut() {
+            step.push(line.to_owned());
+        }
+    }
+    jobs
+}
+
+/// The value of a step's key `key` written on one line (`name`, `if`), the
+/// first line's `- ` read as the step's indent.
+fn step_key<'s>(step: &'s [String], key: &str) -> Option<&'s str> {
+    let head = format!("{key}:");
+    step.iter().find_map(|line| {
+        let line = line
+            .trim_start()
+            .strip_prefix("- ")
+            .unwrap_or(line.trim_start());
+        line.strip_prefix(&head).map(str::trim)
+    })
+}
+
+/// A step's `run: |` script: the lines below that key, indented further.
+fn step_script(step: &[String]) -> String {
+    let mut lines = step.iter();
+    let Some(run) = lines.by_ref().find(|line| line.trim() == "run: |") else {
+        return String::new();
+    };
+    let indent = run.len() - run.trim_start().len();
+    let mut script = String::new();
+    for line in lines.take_while(|line| line.len() - line.trim_start().len() > indent) {
+        script.push_str(line.trim());
+        script.push('\n');
+    }
+    script
+}
+
+/// Whether `job` of `workflow` measures the redraw every night: one step
+/// named `Redraw measurements`, run under [`REDRAW_RUNS_IF`], whose script
+/// runs `bench/run.sh redraw` on T2 and T3.
+fn redraw_step_runs(workflow: &str, job: &str) -> Result<(), String> {
+    let jobs = job_steps(workflow);
+    let (_, steps) = jobs
+        .iter()
+        .find(|(id, _)| id == job)
+        .ok_or_else(|| format!("no job `{job}`"))?;
+    let named: Vec<&Vec<String>> = steps
+        .iter()
+        .filter(|step| step_key(step, "name") == Some("Redraw measurements"))
+        .collect();
+    let [step] = named.as_slice() else {
+        return Err(format!(
+            "job `{job}`: {} steps named `Redraw measurements`, not one",
+            named.len()
+        ));
+    };
+    match step_key(step, "if") {
+        Some(REDRAW_RUNS_IF) => {}
+        other => return Err(format!("job `{job}`: the redraw step runs if {other:?}")),
+    }
+    let script = step_script(step);
+    if !script.contains("bench/run.sh redraw ") || !script.contains("--trees T2,T3 ") {
+        return Err(format!(
+            "job `{job}`: the redraw step's script does not measure T2 and T3:\n{script}"
+        ));
+    }
+    Ok(())
+}
+
+/// A change to a step: its lines (the `- name:` line first) in, their
+/// stand-ins out.
+type StepChange<'a> = &'a dyn Fn(&[&str]) -> Vec<String>;
+
+/// `workflow` with the redraw step of `job` changed by `change`.
+fn with_redraw_step(workflow: &str, job: &str, change: StepChange<'_>) -> String {
+    let lines: Vec<&str> = workflow.lines().collect();
+    let head = lines
+        .iter()
+        .position(|line| *line == format!("  {job}:"))
+        .unwrap_or_else(|| panic!("no job `{job}`"));
+    let start = head
+        + lines[head..]
+            .iter()
+            .position(|line| line.trim() == "- name: Redraw measurements")
+            .unwrap_or_else(|| panic!("job `{job}`: no redraw step"));
+    let end = start
+        + 1
+        + lines[start + 1..]
+            .iter()
+            .position(|line| {
+                line.starts_with("      - ") || (!line.is_empty() && !line.starts_with("       "))
+            })
+            .unwrap_or(lines.len() - start - 1);
+    let mut out: Vec<String> = lines[..start].iter().map(|l| (*l).to_owned()).collect();
+    out.extend(change(&lines[start..end]));
+    out.extend(lines[end..].iter().map(|l| (*l).to_owned()));
+    out.join("\n") + "\n"
+}
+
+#[test]
+fn p5_tui_03_each_bench_runner_runs_the_redraw_step_every_night() {
+    let workflow =
+        fs::read_to_string(repo_root().join(".github/workflows/nightly-bench.yml")).unwrap();
+    let runners = ["bench-macos", "bench-linux"];
+    for job in runners {
+        redraw_step_runs(&workflow, job).unwrap_or_else(|e| panic!("{e}"));
+    }
+    // What the check refuses, on either runner: the step deleted, commented
+    // out, or under an `if:` that never runs. The other runner's step is
+    // left as it is, and still passes.
+    let deleted = |_: &[&str]| Vec::new();
+    let commented = |step: &[&str]| {
+        step.iter()
+            .map(|line| format!("      # {}", line.trim_start()))
+            .collect()
+    };
+    let never = |step: &[&str]| {
+        step.iter()
+            .map(|line| {
+                if line.trim_start().starts_with("if: ") {
+                    "        if: false".to_owned()
+                } else {
+                    (*line).to_owned()
+                }
+            })
+            .collect()
+    };
+    let changes: [(&str, StepChange<'_>); 3] = [
+        ("deleted", &deleted),
+        ("commented out", &commented),
+        ("if: false", &never),
+    ];
+    for job in runners {
+        for (what, change) in changes {
+            let broken = with_redraw_step(&workflow, job, change);
+            assert_ne!(broken, workflow, "{what} in {job}: nothing changed");
+            assert!(
+                redraw_step_runs(&broken, job).is_err(),
+                "the redraw step {what} in {job} passes"
+            );
+            for other in runners.iter().filter(|other| **other != job) {
+                redraw_step_runs(&broken, other)
+                    .unwrap_or_else(|e| panic!("{what} in {job} broke {other}: {e}"));
+            }
+        }
+    }
 }
