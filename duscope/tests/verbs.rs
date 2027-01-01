@@ -2,6 +2,9 @@
 //! fixture tree under the manifest's `DUSCOPE_TEST_NOW`, `stale --atime` on
 //! a basic scan, `--strict`, and a closed pipe under long output. The
 //! cut-through example is a query test (`duscope-core`, `query/tests.rs`).
+//! P5-CORE-21: on macOS, where only the first read after a change moves a
+//! file's access time, `stale --atime` leaves out a file read since its
+//! change (a platform test).
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
@@ -447,4 +450,222 @@ fn p1_cli_03_by_type_rows_follow_the_sort_they_report() {
             "{flags:?}: the fixture has classes to order"
         );
     }
+}
+
+/// On macOS, where only the first read after a change moves a file's access
+/// time, a file read since its last change and read again now keeps the
+/// access time of that earlier read, and `stale --atime` leaves it out,
+/// keeping the file no read followed; the warning names the rule it kept to.
+/// A file whose access and modification times are equal keeps them through a
+/// read, so it shows no read and is left out too. The tree lies on the volume of the test's temporary directory, mounted
+/// as macOS mounts it (no `strictatime`). Its files' change times are now,
+/// so the stale query asks from two hours later on the scan's own arena and
+/// saved index, where a release build's clock is the real one; the verb is
+/// asked for its volumes and its warning, which need no file to be stale.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "reads access times on the system's volume; DUSCOPE_TEST_PLATFORM=1"]
+#[allow(clippy::too_many_lines)] // one volume, asked on both views and through the verbs
+fn p5_core_21_macos_stale_atime_never_lists_a_file_read_since_its_change() {
+    use std::os::unix::fs::MetadataExt;
+    use std::time::{Duration, SystemTime};
+
+    use duscope_core::query::{ArenaView, Filters, SizeKind, SortKey, StaleQuery, TreeView};
+
+    if std::env::var_os("DUSCOPE_TEST_PLATFORM").is_none_or(|v| v != "1") {
+        eprintln!("skipped: set DUSCOPE_TEST_PLATFORM=1");
+        return;
+    }
+    let env = TestEnv::new();
+    let tree = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+    fs::create_dir_all(&tree).unwrap();
+    // 2020-01-01 and 2020-06-01, UTC.
+    let (january, june) = (1_577_836_800u64, 1_590_969_600u64);
+    let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+    // read-since.bin: written in January, read in June. unread.bin: read in
+    // January, written in June, and not read since. read-at-equal-times.bin:
+    // both times January, read again below.
+    for (name, atime, mtime) in [
+        ("read-since.bin", june, january),
+        ("unread.bin", january, june),
+        ("read-at-equal-times.bin", january, january),
+    ] {
+        let path = tree.join(name);
+        fs::write(&path, vec![0u8; 1 << 20]).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(
+                fs::FileTimes::new()
+                    .set_accessed(at(atime))
+                    .set_modified(at(mtime)),
+            )
+            .unwrap();
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    fs::read(tree.join("read-since.bin")).unwrap();
+    let atime = fs::metadata(tree.join("read-since.bin")).unwrap().atime();
+    assert_eq!(
+        atime,
+        i64::try_from(june).unwrap(),
+        "the read moved the access time of a file read since its change: is {} mounted strictatime?",
+        tree.display()
+    );
+    // A read moves only an access time earlier than the modification time.
+    fs::read(tree.join("read-at-equal-times.bin")).unwrap();
+    let equal = fs::metadata(tree.join("read-at-equal-times.bin")).unwrap();
+    assert_eq!(
+        (equal.atime(), equal.atime_nsec()),
+        (equal.mtime(), equal.mtime_nsec()),
+        "the read moved an access time equal to the modification time"
+    );
+    let opts = duscope_walk::WalkOptions {
+        attrs: duscope_walk::Attrs::Full,
+        ..duscope_walk::WalkOptions::default()
+    };
+    let provider = duscope_walk::provider(&opts).unwrap();
+    let mut arena = duscope_core::arena::Arena::new(duscope_walk::Attrs::Full);
+    duscope_walk::walk_with(provider.as_ref(), &tree, &opts, |event| {
+        arena.push(event).unwrap();
+    })
+    .unwrap();
+    let rollup = duscope_core::rollup::roll_up(&mut arena);
+    let first_read: Vec<u64> = arena
+        .volumes()
+        .iter()
+        .filter(|v| v.atime_updates == Some(duscope_walk::AtimeUpdates::FirstRead))
+        .map(|v| v.dev)
+        .collect();
+    assert_eq!(first_read.len(), 1, "{:?}", arena.volumes());
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let hour = timegrammar::parse_age("1h").unwrap();
+    let ask = |first_read: Vec<u64>| StaleQuery {
+        now: i64::try_from(now).unwrap() + 2 * hour,
+        older_than: hour,
+        atime: true,
+        first_read,
+        min_size: 0,
+        filters: Filters::default(),
+        sort: SortKey::Size,
+        reverse: false,
+        limit: Some(10),
+        size: SizeKind::Allocated,
+        after: None,
+    };
+    let names = |view: &dyn TreeView, q: &StaleQuery| {
+        let mut names: Vec<String> = duscope_core::query::stale(view, q)
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        names.sort();
+        names
+    };
+    let meta = duscope_core::index::ScanMeta {
+        scan_id: duscope_core::index::ScanId::new(b"atime", 1, [0; 8]),
+        root: tree.as_os_str().as_encoded_bytes().to_vec(),
+        root_as_given: tree.as_os_str().as_encoded_bytes().to_vec(),
+        started_at: 1,
+        finished_at: 2,
+        options: "{}".to_owned(),
+        platform: "test".to_owned(),
+        scanning_uid: 501,
+        thread_count: 1,
+        size_kind: "allocated",
+        volume_total: 0,
+        volume_free: 0,
+        unaccounted_bytes: None,
+        error_count: 0,
+        vanished_count: 0,
+        excluded_count: 0,
+        clones_unavailable: true,
+        incremental: false,
+        parent_scan_id: None,
+        source: "scan".to_owned(),
+        tool_version: "0.0.0".to_owned(),
+    };
+    let dir = env.tmp_dir().join("scans");
+    fs::create_dir_all(&dir).unwrap();
+    let id = duscope_core::index::IndexWriter::write(&arena, &rollup, &meta, &dir).unwrap();
+    let index =
+        duscope_core::index::Index::open(&duscope_core::index::index_path(&dir, &id)).unwrap();
+    let live = ArenaView::new(&arena, &rollup, tree.clone());
+    for view in [&live as &dyn TreeView, &index] {
+        // Judged as a volume whose every read moves the access times, both.
+        assert_eq!(
+            names(view, &ask(Vec::new())),
+            ["read-at-equal-times.bin", "read-since.bin", "unread.bin"]
+        );
+        assert_eq!(names(view, &ask(first_read.clone())), ["unread.bin"]);
+    }
+    // The verb says how the volume moves access times, and the rule.
+    let (_, out) = json(
+        &env,
+        &[
+            "stale",
+            tree.to_str().unwrap(),
+            "--atime",
+            "--attrs",
+            "full",
+            "--min-size",
+            "0",
+            "--older-than",
+            "1h",
+        ],
+    );
+    let volumes = out["scan"]["volumes"].as_array().unwrap();
+    assert_eq!(volumes.len(), 1, "{out}");
+    assert_eq!(volumes[0]["atime_updates"], "first_read", "{out}");
+    let warning = out["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["code"] == "atime_unreliable")
+        .unwrap_or_else(|| panic!("no atime_unreliable: {out}"));
+    let message = warning["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("only the first read after a change moves the access times on ")
+            && message.ends_with(
+                ", so stale kept a file there only when no read followed its last change"
+            ),
+        "{message}"
+    );
+    // `top --time atime` with a bound warns of the same volume, saying what
+    // a listing shows there.
+    let (_, out) = json(
+        &env,
+        &[
+            "top",
+            tree.to_str().unwrap(),
+            "--files",
+            "--time",
+            "atime",
+            "--older-than",
+            "1h",
+            "--attrs",
+            "full",
+        ],
+    );
+    let listed = out["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["code"] == "atime_unreliable")
+        .unwrap_or_else(|| panic!("no atime_unreliable: {out}"));
+    assert!(
+        listed["message"]
+            .as_str()
+            .unwrap()
+            .ends_with(", so a file read again since shows that first read"),
+        "{out}"
+    );
+    assert_eq!(
+        listed["hint"],
+        "Run the query with --time mtime, which judges files by their modification times"
+    );
 }

@@ -1644,8 +1644,8 @@ looked for.
 
 And one reply that is not a refusal: `duscope_stale` with `atime` over a saved
 scan taken above a root warns `atime_unreliable` of the volumes that scan
-entered that are mounted `noatime`, `relatime` or `lazytime`, naming the one
-mount point where there is one. It judges every volume the scan entered, not
+entered whose reads do not always move access times (each by its
+`scan_volumes.atime_updates`), naming the one mount point where there is one. It judges every volume the scan entered, not
 those within the path read, so the mount point it names may lie outside the
 roots, where `scan.volumes` in the same reply leaves that volume out.
 

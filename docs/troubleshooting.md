@@ -229,13 +229,33 @@ then run `duscope stale` again.
 
 ### `atime_unreliable`
 
-`stale --atime` judges files by when they were last read, and a volume the scan
-entered is mounted `noatime`, `relatime` or `lazytime`, under which reading a
-file does not always update its access time: a file read recently can look
-untouched. `count` says how many such volumes.
+`stale --atime`, or `top` or `tree` under `--time atime` with a bound, judged
+files by when they were last read, and on a volume the scan entered a read does
+not always move a file's access time, so a file read recently can look
+untouched. Each volume says how reads move its access times
+([`scan_volumes.atime_updates`](index-format.md#scan_volumes)), and the warning
+follows it:
+
+- mounted `noatime`, or read-only: no read moves them;
+- mounted `relatime` (Linux): a read moves them at most once a day, which
+  matters only for an age under two days, so the warning comes only then;
+- macOS without `strictatime`: only the first read after a change moves them.
+  `stale --atime` keeps a file there only when no read followed its last
+  change (its access time is earlier than its modification time), and the
+  message names that rule; a file read since its change is left out, however
+  long ago the read was. A read never moves an access time equal to the
+  modification time, so a file whose two times are equal (after `touch`, or
+  unzipped from an archive that stores one time) is left out too, read or not;
+- `strictatime`, and on Linux a mount with no access-time option: every read
+  moves them, and no warning comes.
+
+A scan saved before the volumes recorded this warns where a volume is mounted
+`noatime`, `relatime` or `lazytime`. `count` says how many volumes the warning
+is about.
 
 What to do: `duscope stale` without `--atime`, which judges files by their
-modification and change times.
+modification and change times; for `top` and `tree`, `--time mtime`. To have
+every read counted, mount the volume `strictatime`.
 
 ### `tz_unavailable`
 

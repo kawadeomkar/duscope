@@ -40,4 +40,11 @@ Preconditions:
   the clock allows; a test that needs a young file moves the clock instead.
 - `--atime` reads access times that only a scan with `--attrs full` records; on a `basic` scan
   `atime` is null.
-- Same on both platforms; only `pct_of_root` and totals differ with the folders' own blocks.
+- `--atime` judges each file by how reads move access times on its volume
+  (`scan.volumes[].atime_updates`). On macOS (`first_read`) it keeps a file only when its access
+  time is earlier than its modification time, so a file given a later access time with
+  `touch -a`, or equal times with `touch`, stays out, and an `atime_unreliable` warning names
+  that rule. On Linux the tree's
+  volume is usually `daily` (`relatime`), which warns only under `--older-than 2d`.
+- Same on both platforms but `--atime`; only `pct_of_root` and totals differ with the folders'
+  own blocks.

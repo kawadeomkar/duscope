@@ -178,7 +178,7 @@ One row per directory, the root included.
 | `dev` | INTEGER | no | device id |
 | `flags` | INTEGER | no | [flag bits](#flags) |
 | `errors` | INTEGER | yes | the errno that kept the directory from being read (listed with no children); NULL when it was read whole |
-| `atime` | INTEGER | yes | the directory's own access time; NULL unless the scan collected `full` attributes |
+| `atime` | INTEGER | yes | the directory's own access time; NULL unless the scan collected `full` attributes; how far it shows the last read, its volume's `scan_volumes.atime_updates` says |
 | `btime` | INTEGER | yes | its creation time; NULL unless collected and the filesystem has one |
 | `mode` | INTEGER | yes | its mode bits; NULL unless collected, or in an import, given by its file (ncdu's `-e`) |
 | `uid` | INTEGER | yes | its owner's user id; NULL unless collected or given, as `mode` |
@@ -199,7 +199,7 @@ sockets, FIFOs and devices.
 | `charged` | INTEGER | no | 1 when this row's `allocated` counts in `cum_allocated`; 0 for every hard link and clone but the charged one |
 | `mtime` | INTEGER | no | modification time; 0 where the tree's source gave none (`scan_meta.times_absent`) |
 | `ctime` | INTEGER | yes | inode change time; NULL in an import, whose file gives none |
-| `atime` | INTEGER | yes | access time; NULL unless the scan ran with `--attrs full`; unreliable under `noatime` and `relatime` |
+| `atime` | INTEGER | yes | access time; NULL unless the scan ran with `--attrs full`; how far it shows the last read, its volume's `scan_volumes.atime_updates` says |
 | `btime` | INTEGER | yes | creation time; NULL unless `--attrs full`, and on a filesystem that keeps none (Linux reports it for ext4, XFS, btrfs, ZFS, F2FS, bcachefs, ntfs3, exFAT and FAT) |
 | `mode` | INTEGER | yes | `st_mode`, file type and permission bits; NULL unless `--attrs full`, or in an import, given by its file (ncdu's `-e`) |
 | `uid` | INTEGER | yes | owner's user id; NULL unless `--attrs full` or given, as `mode` |

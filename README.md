@@ -450,8 +450,11 @@ On Linux:
   [limits](docs/limits.md#a-btrfs-subvolume-is-a-mount-point-to-clean-linux)).
 - **Names that are not UTF-8** keep their bytes in `path_raw` and `name_raw`
   ([limits](docs/limits.md#paths-that-are-not-utf-8-linux)).
-- **Access times.** Linux mounts with `relatime` by default, under which
-  `stale --atime` can take a file read lately for one left untouched
+- **Access times.** Linux mounts with `relatime` by default, under which a
+  read moves a file's access time at most once a day, and macOS moves it only
+  at the first read after a change, where `stale --atime` keeps a file only
+  when no read followed its last change. Each volume says which in
+  `scan_volumes.atime_updates`, and `atime_unreliable` follows it
   ([`atime_unreliable`](docs/troubleshooting.md#atime_unreliable)).
 - **The Trash** is the freedesktop one, `~/.local/share/Trash` or the volume's
   own; on overlayfs, NFS, 9p and FUSE it has limits of its own

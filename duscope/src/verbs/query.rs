@@ -18,7 +18,7 @@ use duscope_core::query::{
     TopRows, TreeQuery, TreeRows, TreeView, query_hash, timegrammar,
 };
 use duscope_core::rules::Classes;
-use duscope_walk::VolumeInfo;
+use duscope_walk::{AtimeUpdates, VolumeInfo};
 
 use super::next::{self, Hinted};
 use super::scan;
@@ -285,7 +285,7 @@ fn top_asked(
     cursor: Option<&Given>,
     output: &Output,
 ) -> Result<TopAsked, Failure> {
-    let prepared = prepare_at(
+    let mut prepared = prepare_at(
         source,
         walk,
         query,
@@ -294,6 +294,7 @@ fn top_asked(
         Owns::default(),
         cursor.and_then(|given| given.now),
     )?;
+    listed_atime(&mut prepared);
     let depth = query.and_then(|q| q.depth);
     // The depth the rows were listed at: --depth 0 lists depth 1.
     let listed = if files {
@@ -511,7 +512,7 @@ fn tree_written(
     }
     limit(Some(&args.query), output)?;
     let source = source::source(&args.walk, &args.index, index_dir)?;
-    let prepared = prepare(
+    let mut prepared = prepare(
         source,
         &args.walk,
         Some(&args.query),
@@ -519,6 +520,7 @@ fn tree_written(
         DepthUse::Lists,
         Owns::default(),
     )?;
+    listed_atime(&mut prepared);
     let q = TreeQuery {
         depth: args.query.depth,
         min_pct: args.min_pct.unwrap_or(0.0),
@@ -717,6 +719,7 @@ fn stale_written(
         now: prepared.now,
         older_than,
         atime: args.atime,
+        first_read: prepared.source.first_read(),
         min_size,
         filters: prepared.filters.clone(),
         sort: prepared.sort,
@@ -741,7 +744,7 @@ fn stale_written(
         }),
     );
     if args.atime {
-        warnings.extend(prepared.source.atime_unreliable());
+        warnings.extend(prepared.source.atime_unreliable(older_than, Judged::Stale));
     }
     if let Source::Saved { index, .. } = &prepared.source
         && !index.holds_ctimes()
@@ -1453,49 +1456,146 @@ fn scan_age_hint(source: &Source) -> Option<String> {
     ))
 }
 
-/// `atime_unreliable`: the volumes the scan entered that are mounted
-/// `noatime`, `relatime` or `lazytime`, whose access times lag reads.
-pub(super) fn atime_unreliable(volumes: &[VolumeInfo]) -> Option<Warning> {
+/// What judged files by their access times: `stale --atime`, or `top`
+/// and `tree` under `--time atime` with a bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Judged {
+    Stale,
+    Listed,
+}
+
+/// A volume the scan entered, as `atime_unreliable` weighs it.
+pub(super) struct Entered {
+    pub(super) mount_point: String,
+    pub(super) read_only: bool,
+    pub(super) options: Vec<String>,
+    pub(super) atime_updates: Option<AtimeUpdates>,
+}
+
+/// The age under which a volume whose reads move its access times at most
+/// once a day can miss a read: two days, in nanoseconds.
+const DAILY_LAG: i64 = 2 * 86_400 * 1_000_000_000;
+
+/// `atime_unreliable` from the volumes `volumes` of a fresh scan that it
+/// entered ([`lagging_atime`]).
+pub(super) fn atime_unreliable(
+    volumes: &[VolumeInfo],
+    age: i64,
+    judged: Judged,
+) -> Option<Warning> {
     lagging_atime(
-        volumes
-            .iter()
-            .filter(|v| v.entered())
-            .map(|v| (v.mount_point.display().to_string(), v.options.clone())),
+        volumes.iter().filter(|v| v.entered()).map(|v| Entered {
+            mount_point: v.mount_point.display().to_string(),
+            read_only: v.read_only,
+            options: v.options.clone(),
+            atime_updates: v.atime_updates,
+        }),
+        age,
+        judged,
     )
 }
 
-/// `atime_unreliable` from the volumes a scan entered: each one's mount
-/// point and mount options.
+/// `atime_unreliable`: the volumes the scan entered whose access times
+/// may not show a read in the `age` (nanoseconds) the files were judged
+/// over, each by how reads move them there. None on a volume where every
+/// read moves them; on one where a read moves them at most once a day,
+/// only for an age under two days; on one where only the first read after
+/// a change moves them, `stale` kept a file only when no read followed its
+/// last change, which the message says; and on one where no read moves
+/// them. A volume of a scan saved before that was recorded warns where it
+/// is mounted `noatime`, `relatime` or `lazytime`.
 pub(super) fn lagging_atime(
-    entered: impl Iterator<Item = (String, Vec<String>)>,
+    entered: impl Iterator<Item = Entered>,
+    age: i64,
+    judged: Judged,
 ) -> Option<Warning> {
-    let lagging: Vec<(String, String)> = entered
-        .filter_map(|(mount_point, options)| {
-            let option = options
-                .into_iter()
-                .find(|o| matches!(o.as_str(), "noatime" | "relatime" | "lazytime"))?;
-            Some((mount_point, option))
+    let lagging: Vec<(String, Option<AtimeUpdates>)> = entered
+        .filter_map(|v| {
+            let at = &v.mount_point;
+            let message = match v.atime_updates {
+                Some(AtimeUpdates::EveryRead) => return None,
+                Some(AtimeUpdates::Daily) if age >= DAILY_LAG => return None,
+                Some(AtimeUpdates::Daily) => format!(
+                    "{at} is mounted relatime, so a read moves its access times at most once a day"
+                ),
+                Some(AtimeUpdates::FirstRead) => match judged {
+                    Judged::Stale => format!(
+                        "only the first read after a change moves the access times on {at}, so \
+                         stale kept a file there only when no read followed its last change"
+                    ),
+                    Judged::Listed => format!(
+                        "only the first read after a change moves the access times on {at}, so a \
+                         file read again since shows that first read"
+                    ),
+                },
+                Some(AtimeUpdates::Never) => format!(
+                    "{at} is mounted {}, so reads never move its access times",
+                    if v.read_only { "read-only" } else { "noatime" }
+                ),
+                None => {
+                    let option = v
+                        .options
+                        .iter()
+                        .find(|o| matches!(o.as_str(), "noatime" | "relatime" | "lazytime"))?;
+                    format!("{at} is mounted {option}, so its access times lag reads")
+                }
+            };
+            Some((message, v.atime_updates))
         })
         .collect();
     let message = match lagging.as_slice() {
         [] => return None,
-        [(mount_point, option)] => {
-            format!("{mount_point} is mounted {option}, so its access times lag reads")
+        [(message, _)] => message.clone(),
+        more => {
+            let first_read = more
+                .iter()
+                .filter(|(_, fact)| *fact == Some(AtimeUpdates::FirstRead))
+                .count();
+            let kept = if judged == Judged::Stale && first_read > 0 {
+                format!(
+                    "; on {first_read} of them stale kept a file only when no read followed its \
+                     last change"
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "{} volumes the scan entered do not move access times on every read{kept}",
+                more.len()
+            )
         }
-        more => format!(
-            "{} volumes the scan entered are mounted noatime, relatime or lazytime, so their access times lag reads",
-            more.len()
-        ),
+    };
+    let hint = match judged {
+        Judged::Stale => {
+            "Run duscope stale without --atime, which judges files by their modification and \
+             change times"
+        }
+        Judged::Listed => {
+            "Run the query with --time mtime, which judges files by their modification times"
+        }
     };
     Some(Warning {
         code: "atime_unreliable",
         message,
         count: Some(lagging.len() as u64),
-        hint: Some(
-            "Run duscope stale without --atime, which judges files by their modification and change times"
-                .to_owned(),
-        ),
+        hint: Some(hint.to_owned()),
     })
+}
+
+/// `atime_unreliable` for `top` and `tree` judging files by their access
+/// times (`--time atime` with a bound), over the age of the latest bound:
+/// among the warnings the flags raise.
+fn listed_atime(prepared: &mut Prepared) {
+    let filters = &prepared.filters;
+    if filters.time != TimeField::Atime {
+        return;
+    }
+    let Some(bound) = filters.after.max(filters.before) else {
+        return;
+    };
+    let age = prepared.now.saturating_sub(bound);
+    let warning = prepared.source.atime_unreliable(age, Judged::Listed);
+    prepared.warnings.extend(warning);
 }
 
 #[cfg(test)]
@@ -1506,8 +1606,9 @@ mod tests {
     use duscope_core::query::{
         self, ByTypeQuery, CachesQuery, Page, StaleQuery, TreeQuery, TreeView, timegrammar,
     };
-    use duscope_walk::{Normalization, Skip, VolumeClass, VolumeInfo};
+    use duscope_walk::{AtimeUpdates, Normalization, Skip, VolumeClass, VolumeInfo};
 
+    use super::Judged::{Listed, Stale};
     use super::{
         DepthUse, Owns, Ranked, atime_unreliable, by_type_written, caches_written, classes,
         prepare, reused, scan, scan_age, source, stale_written, top_asked, top_written,
@@ -1518,6 +1619,7 @@ mod tests {
     use crate::verbs::Failure;
 
     const HOUR: i64 = 3_600_000_000_000;
+    const DAY: i64 = 24 * HOUR;
 
     #[test]
     fn p5_cli_09_the_help_states_the_row_limits() {
@@ -1728,6 +1830,7 @@ mod tests {
                     now: prepared.now,
                     older_than: 0,
                     atime: false,
+                    first_read: Vec::new(),
                     min_size: 0,
                     filters: prepared.filters.clone(),
                     sort: prepared.sort,
@@ -2348,6 +2451,9 @@ mod tests {
 
     #[test]
     fn p1_cli_03_atime_unreliable_reads_every_entered_volume() {
+        // Over a day, each volume's options deciding (a scan saved before
+        // the volumes said how reads move their access times).
+        let atime_unreliable = |volumes: &[VolumeInfo]| atime_unreliable(volumes, DAY, Stale);
         let strict = volume("/", &["rw", "strictatime"], None);
         assert!(atime_unreliable(std::slice::from_ref(&strict)).is_none());
         // A second, noatime volume the scan entered warns, though the
@@ -2367,5 +2473,111 @@ mod tests {
         assert_eq!(still_one.count, Some(1));
         let two = atime_unreliable(&[data, volume("/home", &["relatime"], None)]).unwrap();
         assert_eq!(two.count, Some(2));
+        // A relatime volume that says so warns only under two days.
+        let daily = VolumeInfo {
+            atime_updates: Some(AtimeUpdates::Daily),
+            ..volume("/home", &["relatime"], None)
+        };
+        let under = super::atime_unreliable(std::slice::from_ref(&daily), 2 * DAY - 1, Stale);
+        assert_eq!(under.unwrap().count, Some(1));
+        assert!(super::atime_unreliable(&[daily], 2 * DAY, Stale).is_none());
+    }
+
+    #[test]
+    fn p5_core_21_atime_unreliable_follows_each_volumes_fact() {
+        let with = |at: &str, fact, read_only| VolumeInfo {
+            atime_updates: Some(fact),
+            read_only,
+            ..volume(at, &[], None)
+        };
+        let message = |volumes: &[VolumeInfo], age, judged| {
+            atime_unreliable(volumes, age, judged).map(|w| (w.message, w.count))
+        };
+        let every = with("/", AtimeUpdates::EveryRead, false);
+        let daily = with("/home", AtimeUpdates::Daily, false);
+        let first = with("/Users", AtimeUpdates::FirstRead, false);
+        let noatime = with("/data", AtimeUpdates::Never, false);
+        let read_only = with("/media/cd", AtimeUpdates::Never, true);
+        // Every read moves them: never a warning, at any age.
+        assert_eq!(message(std::slice::from_ref(&every), 0, Stale), None);
+        assert_eq!(message(std::slice::from_ref(&every), 0, Listed), None);
+        // At most once a day: only under two days.
+        assert_eq!(
+            message(std::slice::from_ref(&daily), DAY, Stale),
+            Some((
+                "/home is mounted relatime, so a read moves its access times at most once a day"
+                    .to_owned(),
+                Some(1)
+            ))
+        );
+        assert_eq!(message(std::slice::from_ref(&daily), 2 * DAY, Stale), None);
+        assert_eq!(
+            message(std::slice::from_ref(&daily), 30 * DAY, Listed),
+            None
+        );
+        // The first read after a change: at any age, naming the rule stale
+        // kept to, or what a listing shows.
+        assert_eq!(
+            message(std::slice::from_ref(&first), 30 * DAY, Stale),
+            Some((
+                "only the first read after a change moves the access times on /Users, so stale \
+                 kept a file there only when no read followed its last change"
+                    .to_owned(),
+                Some(1)
+            ))
+        );
+        assert_eq!(
+            message(std::slice::from_ref(&first), 30 * DAY, Listed),
+            Some((
+                "only the first read after a change moves the access times on /Users, so a file \
+                 read again since shows that first read"
+                    .to_owned(),
+                Some(1)
+            ))
+        );
+        // No read moves them: noatime, or a read-only volume.
+        assert_eq!(
+            message(std::slice::from_ref(&noatime), 30 * DAY, Stale),
+            Some((
+                "/data is mounted noatime, so reads never move its access times".to_owned(),
+                Some(1)
+            ))
+        );
+        assert_eq!(
+            message(std::slice::from_ref(&read_only), 30 * DAY, Listed),
+            Some((
+                "/media/cd is mounted read-only, so reads never move its access times".to_owned(),
+                Some(1)
+            ))
+        );
+        // More than one: counted, and stale says on how many it kept to
+        // the narrower rule.
+        let all = [every, daily, first, noatime];
+        assert_eq!(
+            message(&all, DAY, Stale),
+            Some((
+                "3 volumes the scan entered do not move access times on every read; on 1 of them \
+                 stale kept a file only when no read followed its last change"
+                    .to_owned(),
+                Some(3)
+            ))
+        );
+        assert_eq!(
+            message(&all, 2 * DAY, Listed),
+            Some((
+                "2 volumes the scan entered do not move access times on every read".to_owned(),
+                Some(2)
+            ))
+        );
+        let hint = |judged| atime_unreliable(&all, DAY, judged).unwrap().hint.unwrap();
+        assert_eq!(
+            hint(Stale),
+            "Run duscope stale without --atime, which judges files by their modification and \
+             change times"
+        );
+        assert_eq!(
+            hint(Listed),
+            "Run the query with --time mtime, which judges files by their modification times"
+        );
     }
 }

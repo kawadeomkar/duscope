@@ -1065,6 +1065,7 @@ fn p2_qry_10_filters_that_read_paths_stay_off_the_index() {
             before: Some(2),
             unchanged_before: None,
             atime: false,
+            first_read: Vec::new(),
         }
     );
     let glob = query::globs(["*.log"]).unwrap();
