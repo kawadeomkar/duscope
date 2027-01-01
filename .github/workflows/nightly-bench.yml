@@ -399,8 +399,9 @@ jobs:
           STATUS: ${{ steps.rescan.outputs.status }}
       # P4-TEST-01: the viewer's redraw at 120x40 on T2, and in T3's folder of a
       # million files (bench/README.md, "The redraw budget"). The result goes to
-      # bench-results beside the harness's; Gate 4 -> 5 reads its two lines, from
-      # T2. A gate failing is no failure of the run; the publish job warns of it.
+      # bench-results beside the harness's; Gate 4 -> 5 reads its two lines, the
+      # navigation budget from T2 and the recompute ceiling from T2's and T3's
+      # frames. A gate failing is no failure of the run; the publish job warns of it.
       - name: Redraw measurements
         id: redraw
         if: ${{ !cancelled() && env.SWEEP != 'true' }}
@@ -666,8 +667,9 @@ jobs:
           STATUS: ${{ steps.rescan.outputs.status }}
       # P4-TEST-01: the viewer's redraw at 120x40 on T2, and in T3's folder of a
       # million files (bench/README.md, "The redraw budget"). The result goes to
-      # bench-results beside the harness's; Gate 4 -> 5 reads its two lines, from
-      # T2. A gate failing is no failure of the run; the publish job warns of it.
+      # bench-results beside the harness's; Gate 4 -> 5 reads its two lines, the
+      # navigation budget from T2 and the recompute ceiling from T2's and T3's
+      # frames. A gate failing is no failure of the run; the publish job warns of it.
       - name: Redraw measurements
         id: redraw
         if: ${{ !cancelled() && env.SWEEP != 'true' }}

@@ -42,7 +42,7 @@ for release binaries, and rustup with the stable toolchain for the competitors b
 | `index` | measure a saved scan's write, queries and size, and the D34 comparison ([Index measurements](#index-measurements)) |
 | `save` | time `scan --save` end to end and the write per entry, T4's through `import` ([The main path](#the-main-path)) |
 | `rescan` | time the rescan by phase at shares of the directories changed ([The rescan by phase](#the-rescan-by-phase)) |
-| `redraw` | measure the viewer's redraw at 120x40 on T2 ([The redraw budget](#the-redraw-budget)) |
+| `redraw` | measure the viewer's redraw at 120x40 on T2 and T3 ([The redraw budget](#the-redraw-budget)) |
 | `acceptance` | the 1.0 acceptance run on this machine: the harness, the index measurements and the rescans, in one file ([The 1.0 acceptance run](#the-10-acceptance-run)) |
 | `judge [FILE...]` | each goal-1 and goal-2 target against the 1.0 files, and their summary ([Judging it](#judging-it)) |
 | `crosscheck CURRENT BASELINE...` | a hosted runner's ratios against bench-linux's latest nightly ([The Linux cross-check](#the-linux-cross-check)) |
@@ -589,7 +589,7 @@ nightlies exist, and is then held to its p50 plus 10%, as the budgets are (DEV-2
 ## The redraw budget
 
 `bench/run.sh redraw --duscope target/release/duscope` measures the two numbers Gate 4 → 5 asks
-for (P4-TEST-01): how long the viewer takes to redraw at 120x40 on T2, from a saved scan. The viewer
+for (P4-TEST-01): how long the viewer takes to redraw at 120x40 on T2 and T3, from a saved scan. The viewer
 runs on a pseudo-terminal of that size, in a true-colour terminal's environment; what it writes is
 read and dropped, not parsed, so the terminal's own drawing is not in the time. One redraw is from
 the write of a key (or the change of the terminal's size) to the last byte of the frame it caused,
@@ -615,8 +615,9 @@ frames:
 
 On T3 (`--trees T3`), one folder of a million empty files, the map draws no tile and there is no
 folder under the root, so its kinds are `move` (`⇥`, then `j k` in the siblings pane, along the
-folder's whole list) and `page` (`⇥`, then `PgDn PgUp`), both navigation, and `resize`. The gates
-are read from T2 whatever else is measured, and a run without T2 judges none.
+folder's whole list) and `page` (`⇥`, then `PgDn PgUp`), both navigation, and `resize`. Its
+recompute frames count toward the ceiling as T2's do; its moves are not the navigation budget's,
+and a run of T3 alone judges the ceiling only.
 
 **Why two classes.** A frame the viewer can draw from what it has kept is a frame of navigation,
 and 16 ms is one frame at 60 Hz. A frame that works the whole map out, or builds a table, is a wait
@@ -628,17 +629,24 @@ initial and screen-change frames separately from slow rendering ("No frames in y
 ever take longer than 700ms to render"), the browser reports each long task, and Interaction to
 Next Paint reports nearly a page's worst interaction.
 
-**The two lines.** `gates`, read from T2 (`gates_tree`); without T2, `gates_tree` and the values
-are null and the run says each line is not judged (a gate failing is no failure of the run):
+**The lines.** `gates`, each line with the trees its figure was found in (`trees`), and
+`gates_tree`, the trees measured (`T2`, `T3` or `T2,T3`, null with neither). A line with no figure
+found has a null value, and the run says it is not judged and which tree it lacks, or why (a gate
+failing is no failure of the run). The viewer runs without `LS_COLORS`, so the first `c` into
+`lscolors`, which counts that table's rows in a pass of its own, is in no kind's frames:
 
-- `redraw_p95_ms_at_120x40 <= 16`: the largest p95 of the navigation rows.
-- `redraw_recompute_max_ms <= 1000`: the slowest frame of the recompute rows, the first-time
-  frames and both sizes of `resize` among them. 1 s is the published limit for a response that
+- `redraw_p95_ms_at_120x40 <= 16`: the largest p95 of T2's navigation rows. T3's moves, a fraction
+  of a millisecond each in its siblings pane, are not what the budget is for.
+- `redraw_recompute_max_ms <= 1000`: the slowest frame of T2's and T3's recompute rows, the
+  first-time frames and both sizes of `resize` among them: T3's resize lays out a folder of a
+  million files, a wait as long as any of T2's. 1 s is the published limit for a response that
   keeps the user's flow of thought with no sign of progress (Nielsen's 0.1 s / 1 s / 10 s, after
   Miller 1968 and Card, Robertson and Mackinlay 1991; RAIL has users losing focus beyond it), and
   the viewer shows no sign of progress while it works. It is a design limit like the query budgets,
   not a figure taken from a run; it can be tightened from the nightly's numbers as the size and
   build budgets were.
+- `redraw_filter_max_ms <= 1500`: set by the filter's first frame on T2, and judged once the filter
+  kind is measured; until then it is null, and the run says the filter kind reported no figure.
 
 The result file (`<date>-<platform>-redraw.json` in `--results-dir`, or `--out`) holds the usual
 header, `trees` (each tree's two figures, the frames over each limit, and how many first-time frames

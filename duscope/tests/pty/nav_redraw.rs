@@ -103,8 +103,14 @@ fn p4_test_01_the_redraw_measurement_runs_end_to_end() {
     let lines: Vec<(&str, f64)> = gates
         .iter()
         .map(|gate| {
-            assert!(gate["value"].is_number(), "{gate}");
-            assert!(gate["holds"].is_boolean(), "{gate}");
+            if gate["name"] == "redraw_filter_max_ms" {
+                // No kind measures the filter's first frame yet: not judged.
+                assert!(gate["value"].is_null(), "{gate}");
+                assert!(gate["holds"].is_null(), "{gate}");
+            } else {
+                assert!(gate["value"].is_number(), "{gate}");
+                assert!(gate["holds"].is_boolean(), "{gate}");
+            }
             (
                 gate["name"].as_str().unwrap(),
                 gate["limit"].as_f64().unwrap(),
@@ -115,7 +121,8 @@ fn p4_test_01_the_redraw_measurement_runs_end_to_end() {
         lines,
         [
             ("redraw_p95_ms_at_120x40", 16.0),
-            ("redraw_recompute_max_ms", 1000.0)
+            ("redraw_recompute_max_ms", 1000.0),
+            ("redraw_filter_max_ms", 1500.0)
         ]
     );
     let rows = result["results"].as_array().unwrap();

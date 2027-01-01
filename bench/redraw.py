@@ -24,10 +24,15 @@ zoom and a table's first frame, which build what later frames reuse.
 The result file (`<date>-<platform>-redraw.json` in `--results-dir`) holds the
 usual header, one row per tree, kind and class, `sessions` (every press in order,
 those that drew nothing too), and `gates`, the two lines of plan/SPEC.md's Gate
-4 → 5, read from T2 and not judged when T2 was not measured: the worst 95th
-percentile of the navigation rows against the 16 ms, and the slowest recompute
-frame against the 1 s, a maximum so that no percentile can hide a frame that
-happens a few times a session. A gate failing is no failure of the run; a part
+4 → 5: the worst 95th percentile of T2's navigation rows against the 16 ms, and
+the slowest recompute frame of T2 and T3 against the 1 s, a maximum so that no
+percentile can hide a frame that happens a few times a session. A third line
+holds the filter's first frame on T2 to 1.5 s; it is null and not judged until
+the filter kind reports a figure. Each line names the trees its figure was
+found in (`trees`), `gates_tree` the trees measured; a line whose trees were
+not measured is not judged. The viewer runs without `LS_COLORS`, so the first
+`c` into `lscolors`, which counts that table, is not among the frames. A gate
+failing is no failure of the run; a part
 that cannot be measured is recorded in `failures`, the rest is still measured,
 and the command then exits 1.
 
@@ -38,8 +43,9 @@ it must not risk rebuilding it. Nothing else needs it.
 T3, one folder of a million empty files, has kinds of its own (`TREE_KEYS`):
 its map draws no tile, so the cursor moves in the siblings pane, through the
 folder's million entries, and there is no folder under the root to zoom into;
-the resize is measured as on every tree. The gates are read from T2 all the
-same: a run of T3 alone judges none.
+the resize is measured as on every tree. Its recompute frames count toward the
+ceiling as T2's do; its sub-millisecond moves are not the navigation budget's,
+which is read from T2 alone. A run of T3 alone judges the ceiling only.
 
 Standard library only; runs on Python 3.9 and later, on Linux and macOS.
 """
@@ -74,10 +80,15 @@ BUDGET_MS = 16.0
 # keeps the user's flow of thought with no sign of progress, and the viewer shows
 # none (bench/README.md, "The redraw budget"), milliseconds.
 CEILING_MS = 1000.0
+# The ceiling of the filter's first frame on T2, milliseconds: its line is null
+# and not judged until the filter kind is measured.
+FILTER_CEILING_MS = 1500.0
 # How long a press waits for the first byte of a frame before the key is taken
-# to have changed nothing (`--frame-wait`). A full repaint of T2 took about 0.8 s
-# on an Apple M5 Pro: a frame slower than this wait would be read by the next
-# press and counted against it, so the default leaves room for a slower machine.
+# to have changed nothing (`--frame-wait`). A frame that works the whole map out
+# took about 0.8 s on T2 on an Apple M5 Pro, as a repaint did before the viewer
+# kept what its maps read: a frame slower than this wait would be read by the
+# next press and counted against it, so the default leaves room for a slower
+# machine.
 FRAME_WAIT_S = 5.0
 # Silence that ends a frame: the viewer writes a frame without a pause, so
 # this much silence after its first byte means the frame is over.
@@ -106,8 +117,9 @@ KEYS: Sequence[Tuple[str, Sequence[bytes], Sequence[bytes]]] = (
     # for the new root the first time it is seen (a first-time frame), kept
     # after (navigation).
     ("zoom", TO_TOP, (b"z", b"Z", b"l")),
-    # The colour mode and the theme pack: the legend and the map's every cell
-    # worked out again, each time.
+    # The colour mode and the theme pack: the legend coloured from the rows
+    # the viewer tallied as it opened, and the map's every cell painted again
+    # from what its layouts read, each time.
     ("repaint", (), (b"c", b"p")),
     # Focus cycling: the borders of the panes.
     ("focus", (), (b"\t",)),
@@ -409,35 +421,80 @@ def _gate(name: str, limit: float, value: Optional[float]) -> Dict[str, object]:
     return {"name": name, "op": "<=", "limit": limit, "value": value, "holds": None if value is None else value <= limit}
 
 
-def gates(navigation_p95_ms: Optional[float], recompute_max_ms: Optional[float]) -> List[Dict[str, object]]:
+def gates(
+    navigation_p95_ms: Optional[float], recompute_max_ms: Optional[float], filter_max_ms: Optional[float] = None
+) -> List[Dict[str, object]]:
     """The gate lines the numbers decide."""
     return [
         _gate("redraw_p95_ms_at_120x40", BUDGET_MS, navigation_p95_ms),
         _gate("redraw_recompute_max_ms", CEILING_MS, recompute_max_ms),
+        _gate("redraw_filter_max_ms", FILTER_CEILING_MS, filter_max_ms),
     ]
 
 
+# The trees each gate line is read from, in this order: the navigation budget
+# from T2 alone (T3's sub-millisecond moves in the siblings pane, T1's frames,
+# are not the budget's), the recompute ceiling from T2's and T3's frames, the
+# slowest of either (T3's resize lays out a folder of a million files), the
+# filter's first frame from T2 alone.
+GATE_TREES = {"redraw_p95_ms_at_120x40": ("T2",), "redraw_recompute_max_ms": ("T2", "T3"), "redraw_filter_max_ms": ("T2",)}
+# The gate lines whose figure is one kind's, and that kind: a tree that
+# reported no figure for one did not measure that kind, and the line is not
+# judged.
+OWN_KIND = {"redraw_filter_max_ms": "filter"}
+
+
 def judged(per_tree: Sequence[Dict[str, Any]]) -> Tuple[Optional[str], List[Dict[str, object]]]:
-    """The tree the gates are read from and the gate lines: T2's figures, or
-    no tree and lines of no value when T2 was not measured, whatever else was
-    (T1's and T3's frames are not the budget's)."""
-    t2 = next((t for t in per_tree if t["name"] == "T2"), None)
-    if t2 is None:
-        return None, gates(None, None)
-    return "T2", gates(t2.get("navigation_p95_ms"), t2.get("recompute_max_ms"))
+    """The trees the gates are read from, joined by commas, and the gate
+    lines, each with the trees its figure was found in (`trees`, of those of
+    `GATE_TREES`; a figure missing or null is not found): the navigation line
+    T2's 95th percentile, the ceiling the slowest recompute frame of T2 and
+    T3, the filter line T2's filter kind. A line with no figure found has no
+    value; with neither T2 nor T3 measured, no tree."""
+    measured = {t["name"]: t for t in per_tree}
+    figures = {
+        "redraw_p95_ms_at_120x40": "navigation_p95_ms",
+        "redraw_recompute_max_ms": "recompute_max_ms",
+        "redraw_filter_max_ms": "filter_max_ms",
+    }
+    values: Dict[str, Optional[float]] = {}
+    read: Dict[str, List[str]] = {}
+    for name, trees in GATE_TREES.items():
+        found = {tree: measured[tree].get(figures[name]) for tree in trees if tree in measured}
+        found = {tree: v for tree, v in found.items() if v is not None}
+        read[name] = list(found)
+        values[name] = max(found.values()) if found else None
+    lines = gates(values["redraw_p95_ms_at_120x40"], values["redraw_recompute_max_ms"], values["redraw_filter_max_ms"])
+    for line in lines:
+        line["trees"] = read[str(line["name"])]
+    trees = [tree for tree in ("T2", "T3") if tree in measured]
+    return (",".join(trees) or None), lines
 
 
 def verdicts(gates_tree: Optional[str], gate_lines: Sequence[Dict[str, object]]) -> List[str]:
-    """What the run says of each gate: its value and whether it holds, or
-    that it is not judged when T2 was not measured."""
+    """What the run says of each gate: its value, whether it holds and the
+    trees it was read from; or that it is not judged and which trees were
+    not measured, or for a line of `OWN_KIND` that its kind reported no
+    figure; or, for another line whose trees were measured without its
+    frames, that it was not measured on them. `gates_tree` names the trees
+    measured; the lines' own `trees` those each figure was found in."""
     said = []
     for gate in gate_lines:
         head = f"gate {gate['name']} {gate['op']} {gate['limit']:g}"
-        if gates_tree is None:
-            said.append(f"{head}: not judged, T2 was not measured")
+        trees = [str(t) for t in gate.get("trees") or []]  # type: ignore[attr-defined]
+        if gates_tree is None or not trees:
+            wanted = GATE_TREES.get(str(gate["name"]), ("T2",))
+            who = f"{wanted[0]} was not" if len(wanted) == 1 else "neither " + " nor ".join(wanted) + " was"
+            seen = [tree for tree in wanted if tree in (gates_tree or "").split(",")]
+            if seen and str(gate["name"]) in OWN_KIND:
+                said.append(f"{head}: not judged, the {OWN_KIND[str(gate['name'])]} kind reported no figure")
+            elif seen:
+                said.append(f"{head}: None (not measured) on {' and '.join(seen)}")
+            else:
+                said.append(f"{head}: not judged, {who} measured")
         else:
             verdict = {True: "holds", False: "FAILS", None: "not measured"}[gate["holds"]]
-            said.append(f"{head}: {gate['value']} ({verdict})")
+            said.append(f"{head}: {gate['value']} ({verdict}) on {' and '.join(trees)}")
     return said
 
 

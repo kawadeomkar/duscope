@@ -3163,6 +3163,628 @@ fn p4_tui_09_the_viewer_opens_on_one_pass_over_t2() {
     );
 }
 
+// The colour modes, the packs and a resize paint the map again from what
+// its layouts read, and the legend from the rows the opening pass tallied
+// (`lscolors`' for `LS_COLORS` counted when that mode is first shown):
+// none of them reads the scan again.
+
+/// An `LS_COLORS` table for the tests below: a suffix, then an empty one,
+/// which every name ends with and which wins over the first (the last
+/// match does), then suffixes that win over it, one that cannot match (its
+/// letters are not lowered), and an `ex=` colour.
+fn ls_table() -> LsColors {
+    let rgb = |r, g, b| Color::Rgb(r, g, b);
+    LsColors {
+        executable: Some(rgb(9, 9, 9)),
+        suffixes: vec![
+            (".rs".to_owned(), rgb(2, 2, 2)),
+            (String::new(), rgb(1, 1, 1)),
+            (".tar.gz".to_owned(), rgb(3, 3, 3)),
+            (".MP4".to_owned(), rgb(4, 4, 4)),
+            (".mp4".to_owned(), rgb(5, 5, 5)),
+            (".db".to_owned(), rgb(6, 6, 6)),
+        ],
+    }
+}
+
+/// The keys `c` and `p` go through: `c` past every colour mode, `p` to the
+/// next pack, and `c` past every mode in it.
+fn c_and_p() -> Vec<char> {
+    let mut keys = vec!['c'; 5];
+    keys.push('p');
+    keys.extend(['c'; 5]);
+    keys.push('p');
+    keys
+}
+
+/// The colour mode after `c` from `color_by`, as the viewer cycles them.
+fn next_mode(color_by: &ColorBy, table: &LsColors) -> ColorBy {
+    match color_by {
+        ColorBy::Type => ColorBy::Folder,
+        ColorBy::Folder => ColorBy::Level,
+        ColorBy::Level => ColorBy::Age,
+        ColorBy::Age => ColorBy::LsColors(table.clone()),
+        ColorBy::LsColors(_) => ColorBy::Type,
+    }
+}
+
+/// Whether the map `app` shows is the one painted reading the scan for
+/// all of it, its children one by one, in the colours `paint` gives: its
+/// cells and its tiles.
+fn is_map_read_alone(
+    app: &App<'_>,
+    view: &dyn TreeView,
+    paint: &duscope_treemap::paint::PaintOpts<'_>,
+    labels: bool,
+) -> bool {
+    use std::collections::HashMap;
+
+    use crate::panes::{Context, ranks};
+
+    let shown = app.map();
+    let class_of = duscope_treemap::paint::classes_of(view, paint.classes);
+    let (dominant, ranks) = (RefCell::new(HashMap::new()), ranks(view, paint));
+    let ctx = Context {
+        view,
+        opts: paint,
+        class_of: &class_of,
+        dominant: &dominant,
+        ranks: &ranks,
+        root: "/",
+        root_parent: "/",
+    };
+    let (w, h) = (shown.cells.width(), shown.cells.height());
+    let read = Map::paint(&ctx, shown.root(), w, h, labels);
+    shown.cells == read.cells && shown.tiles() == read.tiles()
+}
+
+/// A root of `n` files that weigh nothing, as T3 is: the map pools them all.
+fn weightless(n: usize) -> (Arena, RollUp) {
+    let mut json = String::from(r#"[1,2,{"progname":"ncdu"},[{"name":"/empty"}"#);
+    for i in 0..n {
+        let _ = write!(json, r#",{{"name":"e{i:06}","asize":0,"dsize":0}}"#);
+    }
+    json.push_str("]]");
+    let mut arena = import(json.as_bytes(), Some(ImportFormat::Ncdu))
+        .unwrap()
+        .arena;
+    let rollup = roll_up(&mut arena);
+    (arena, rollup)
+}
+
+#[test]
+fn p5_tui_01_c_and_p_read_no_more_than_a_frame_that_changes_nothing() {
+    use duscope_core::query::children;
+
+    // Each `c` and `p` frame reads what a second draw in the same state
+    // reads (the rows the panes show), and the first `c` into `folder` the
+    // names of the root's tiles besides, its legend's rows: before, each
+    // read every entry again for the legend, and the children of every
+    // folder the map opens to lay it out again. `LS_COLORS` is given as the viewer opens,
+    // as the binary gives it, and the first `c` into `lscolors` counts its
+    // rows, a pass over the scan, once.
+    let tree = nested(6, 4, 3);
+    let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/nested"));
+    let entries = u64::from(view.len());
+    let root_children = u64::try_from(children(&view, &view.node(0)).count()).unwrap();
+    let packs = [
+        Pack::named("mocha").unwrap(),
+        Pack::named("dracula").unwrap(),
+    ];
+    let classes = classes();
+    let counted = Counted {
+        view: &view,
+        nodes: std::cell::Cell::new(0),
+        names: std::cell::Cell::new(0),
+    };
+    let mut paint = opts(&packs[0], &classes, ColorBy::Type);
+    paint.now = 2_000_000_000 * 1_000_000_000;
+    let mut app = App::new(&counted, paint, Depth::TrueColor, None, String::new(), None);
+    app.with_packs(&packs);
+    app.with_ls_colors(ls_table());
+    for (w, h) in [(120, 40), (80, 24)] {
+        let mut terminal = first_frame(&app, w, h);
+        let (mut folder_read, mut lscolors_read) = (false, false);
+        for (i, c) in c_and_p().into_iter().enumerate() {
+            counted.take();
+            assert_eq!(press(&mut app, &mut terminal, &char(c)), Flow::Redraw);
+            let (nodes, names) = counted.take();
+            terminal
+                .draw(|f| app.draw(f.area(), f.buffer_mut()))
+                .unwrap();
+            let (again_nodes, again_names) = counted.take();
+            let into_folder = c == 'c' && app.legend().0 == "by top folder";
+            let into_lscolors = c == 'c' && app.legend().0 == "by LS_COLORS";
+            // The names of the root's tiles, read once for the folder
+            // legend; the scan, read once for the `LS_COLORS` one.
+            let (allowed, allowed_names) = if into_folder && !folder_read {
+                folder_read = true;
+                (0, root_children)
+            } else if into_lscolors && !lscolors_read {
+                lscolors_read = true;
+                (entries, entries)
+            } else {
+                (0, 0)
+            };
+            let what = format!(
+                "{w}x{h}, key {i} `{c}` ({}): {entries} entries",
+                app.legend().0
+            );
+            assert!(
+                nodes <= again_nodes + allowed,
+                "{what}: {nodes} entries read, a frame that changes nothing reads {again_nodes}"
+            );
+            assert!(
+                names <= again_names + allowed_names,
+                "{what}: {names} names read, a frame that changes nothing reads {again_names}"
+            );
+        }
+    }
+}
+
+/// `c` in `app`, then the frame it leaves drawn again: the entries and the
+/// names each read, and the legend's title after it.
+fn c_then_again(
+    app: &mut App<'_>,
+    terminal: &mut Terminal<TestBackend>,
+    counted: &Counted<'_>,
+) -> ((u64, u64), (u64, u64), &'static str) {
+    counted.take();
+    assert_eq!(press(app, terminal, &char('c')), Flow::Redraw);
+    let read = counted.take();
+    terminal
+        .draw(|f| app.draw(f.area(), f.buffer_mut()))
+        .unwrap();
+    (read, counted.take(), app.legend().0)
+}
+
+#[test]
+fn p5_tui_01_lscolors_rows_are_counted_when_that_mode_is_first_shown() {
+    // `LS_COLORS` given as the viewer opens, as the binary gives it, costs
+    // the start nothing: it reads what a start without it reads. The first
+    // `c` into `lscolors` counts the table's rows, a pass over the scan;
+    // the next reads no more than a frame that changes nothing. Under
+    // `--color-by lscolors` the pass the viewer opens with counts them.
+    use duscope_core::query::children;
+
+    let tree = nested(6, 4, 3);
+    let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/nested"));
+    let entries = u64::from(view.len());
+    let root_children = u64::try_from(children(&view, &view.node(0)).count()).unwrap();
+    let (mocha, classes, table) = (Pack::named("mocha").unwrap(), classes(), ls_table());
+    let counted = Counted {
+        view: &view,
+        nodes: std::cell::Cell::new(0),
+        names: std::cell::Cell::new(0),
+    };
+    let start = |color_by: ColorBy, table: Option<&LsColors>| {
+        let mut paint = opts(&mocha, &classes, color_by);
+        paint.now = 2_000_000_000 * 1_000_000_000;
+        let mut app = App::new(&counted, paint, Depth::TrueColor, None, String::new(), None);
+        if let Some(table) = table {
+            app.with_ls_colors(table.clone());
+        }
+        (app, counted.take())
+    };
+    for color_by in [ColorBy::Type, ColorBy::Folder, ColorBy::Level, ColorBy::Age] {
+        let (_, without) = start(color_by.clone(), None);
+        let (mut app, with) = start(color_by.clone(), Some(&table));
+        assert_eq!(
+            with, without,
+            "{color_by:?}: a start with `LS_COLORS` reads what a start without it reads"
+        );
+        let mut terminal = first_frame(&app, 120, 40);
+        let mut shown = 0;
+        for i in 0..10 {
+            let ((nodes, names), (again_nodes, again_names), title) =
+                c_then_again(&mut app, &mut terminal, &counted);
+            if title != "by LS_COLORS" {
+                continue;
+            }
+            shown += 1;
+            let what = format!("{color_by:?}, `c` {i}, `lscolors` shown {shown}");
+            // The first time, one pass over the scan; then nothing new.
+            let allowed = if shown == 1 { entries } else { 0 };
+            assert!(
+                shown > 1 || nodes >= entries,
+                "{what}: {nodes} entries read"
+            );
+            assert!(
+                nodes <= again_nodes + allowed && names <= again_names + allowed,
+                "{what}: {nodes} entries and {names} names read, a frame that changes \
+                 nothing reads {again_nodes} and {again_names}"
+            );
+        }
+        assert_eq!(shown, 2, "{color_by:?}");
+    }
+    // Opened in `lscolors`: the pass the viewer opens with counts its rows,
+    // reading each file's name for them, and `c` round to it again reads
+    // no more than a frame that changes nothing.
+    let (_, without) = start(ColorBy::Type, None);
+    let (mut app, (nodes, names)) = start(ColorBy::LsColors(table.clone()), Some(&table));
+    assert_eq!(nodes, without.0, "opened in `lscolors`: one pass");
+    assert!(
+        names <= without.1 + entries,
+        "opened in `lscolors`: {names} names read"
+    );
+    let mut terminal = first_frame(&app, 120, 40);
+    for i in 0..5 {
+        let ((nodes, names), (again_nodes, again_names), title) =
+            c_then_again(&mut app, &mut terminal, &counted);
+        // The names of the root's tiles, read once for the folder legend.
+        let allowed_names = if title == "by top folder" {
+            root_children
+        } else {
+            0
+        };
+        assert!(
+            nodes <= again_nodes && names <= again_names + allowed_names,
+            "opened in `lscolors`, `c` {i} ({title}): {nodes} entries and {names} names read"
+        );
+    }
+    assert_eq!(app.legend().0, "by LS_COLORS");
+}
+
+#[test]
+fn p5_tui_01_the_first_c_into_folder_reads_no_child_of_the_root_again() {
+    // `folder`'s rows are the root's tiles with bytes, which the pass the
+    // viewer opens with notes: the first `c` into `folder` reads their
+    // names alone, so on a root of 20,000 files that weigh nothing (as T3
+    // is) no more than a frame that changes nothing reads, where it read
+    // every child of the root again; and the next, the same. With and
+    // without `--pool-files`.
+    const N: usize = 20_000;
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let tree = weightless(N);
+    let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/empty"));
+    let counted = Counted {
+        view: &view,
+        nodes: std::cell::Cell::new(0),
+        names: std::cell::Cell::new(0),
+    };
+    for pool_files in [false, true] {
+        let mut paint = opts(&mocha, &classes, ColorBy::Type);
+        paint.pool_files = pool_files;
+        let mut app = App::new(&counted, paint, Depth::TrueColor, None, String::new(), None);
+        let mut terminal = first_frame(&app, 120, 40);
+        let mut shown = 0;
+        for i in 0..10 {
+            let ((nodes, names), (again_nodes, again_names), title) =
+                c_then_again(&mut app, &mut terminal, &counted);
+            if title != "by top folder" {
+                continue;
+            }
+            shown += 1;
+            assert!(
+                nodes <= again_nodes && names <= again_names,
+                "pool {pool_files}, `c` {i}, `folder` shown {shown}: {nodes} entries and \
+                 {names} names read, a frame that changes nothing reads {again_nodes} and \
+                 {again_names}"
+            );
+        }
+        assert!(
+            shown >= 2,
+            "pool {pool_files}: `folder` shown {shown} times"
+        );
+    }
+}
+
+// Each mode and pack, against a viewer opened so and against the entries read one by one.
+#[allow(clippy::too_many_lines)]
+#[test]
+fn p5_tui_01_the_legend_after_c_and_p_is_the_legend_read_alone() {
+    use std::cell::RefCell;
+
+    use duscope_treemap::paint::tile_color;
+
+    use crate::panes::{Context, LegendRow, legend_key, legend_rows, ranks};
+
+    // After each `c` and `p` the legend is the one a viewer opened in that
+    // mode and pack shows, and the one read entry by entry: each file's
+    // row its key (`legend_key`, `LS_COLORS`' suffixes tried one by one),
+    // in the colour the map gives its tile, the largest first; `folder`'s
+    // the root's tiles read alone. With and without a `--depth` cap, and
+    // with and without `--pool-files`.
+    let packs = [
+        Pack::named("mocha").unwrap(),
+        Pack::named("dracula").unwrap(),
+    ];
+    let (classes, table) = (classes(), ls_table());
+    let (nested, tied) = (nested(4, 3, 3), tied());
+    let views = [
+        ArenaView::new(&nested.0, &nested.1, PathBuf::from("/nested")),
+        ArenaView::new(&tied.0, &tied.1, PathBuf::from("/tied")),
+    ];
+    for view in &views {
+        for (depth, pool_files) in [
+            (None, false),
+            (None, true),
+            (Some(2), false),
+            (Some(2), true),
+        ] {
+            let opened = |pack: usize, color_by: ColorBy| {
+                let mut paint = opts(&packs[pack], &classes, color_by);
+                paint.depth = depth;
+                paint.pool_files = pool_files;
+                paint.now = 2_000_000_000 * 1_000_000_000;
+                paint
+            };
+            let mut app = App::new(
+                view,
+                opened(0, ColorBy::Type),
+                Depth::TrueColor,
+                None,
+                String::new(),
+                None,
+            );
+            app.with_packs(&packs);
+            app.with_ls_colors(table.clone());
+            let (mut color_by, mut pack) = (ColorBy::Type, 0);
+            for (i, c) in c_and_p().into_iter().enumerate() {
+                let _ = app.on(&char(c));
+                if c == 'c' {
+                    color_by = next_mode(&color_by, &table);
+                } else {
+                    pack = (pack + 1) % packs.len();
+                }
+                let paint = opened(pack, color_by.clone());
+                let what = format!(
+                    "{} {depth:?} pool {pool_files} key {i} `{c}`: {color_by:?} in {}",
+                    view.root_path().display(),
+                    packs[pack].name
+                );
+                let mut fresh = App::new(
+                    view,
+                    paint.clone(),
+                    Depth::TrueColor,
+                    None,
+                    String::new(),
+                    None,
+                );
+                fresh.with_ls_colors(table.clone());
+                assert_eq!(app.legend(), fresh.legend(), "{what}: the viewer opened so");
+                let class_of = duscope_treemap::paint::classes_of(view, &classes);
+                let (dominant, ranks) = (RefCell::default(), ranks(view, &paint));
+                let ctx = Context {
+                    view,
+                    opts: &paint,
+                    class_of: &class_of,
+                    dominant: &dominant,
+                    ranks: &ranks,
+                    root: "/",
+                    root_parent: "/",
+                };
+                assert_eq!(*app.legend(), legend_rows(&ctx), "{what}: read alone");
+                if color_by == ColorBy::Folder {
+                    continue;
+                }
+                let mut read: Vec<(crate::panes::LegendKey, LegendRow)> = Vec::new();
+                for node in (0..view.len())
+                    .map(|id| view.node(id))
+                    .filter(|n| !n.is_dir())
+                {
+                    let key = legend_key(&ctx, &node);
+                    let mut shown = node;
+                    while depth.is_some_and(|cap| shown.depth > cap) {
+                        shown = view.node(shown.parent);
+                    }
+                    let tile = match color_by {
+                        ColorBy::Level | ColorBy::Age => shown,
+                        _ => node,
+                    };
+                    let class = class_of[node.id as usize];
+                    let color = tile_color(view, &paint, &tile, class, shown.depth, None);
+                    let bytes = node.counted(paint.size);
+                    match read.iter_mut().find(|row| row.0 == key) {
+                        Some(row) => {
+                            assert_eq!(row.1.color, color, "{what}: {key:?}");
+                            row.1.bytes += bytes;
+                        }
+                        None => read.push((
+                            key,
+                            LegendRow {
+                                label: String::new(),
+                                bytes,
+                                color,
+                            },
+                        )),
+                    }
+                }
+                read.retain(|row| row.1.bytes > 0);
+                read.sort_by_key(|row| std::cmp::Reverse(row.1.bytes));
+                let shown: Vec<(u64, Color)> =
+                    app.legend().1.iter().map(|r| (r.bytes, r.color)).collect();
+                let read: Vec<(u64, Color)> = read.iter().map(|r| (r.1.bytes, r.1.color)).collect();
+                assert_eq!(shown, read, "{what}: entry by entry");
+            }
+        }
+    }
+}
+
+#[test]
+fn p5_tui_01_the_map_after_c_and_p_is_the_map_of_a_viewer_opened_so() {
+    // After each `c` and `p`, painted from what the layouts read before,
+    // the map is the one painted reading the scan for all of it, and the
+    // screen the one a viewer opened in that mode and pack draws, cell for
+    // cell but the key line (where `p` names the pack). At 80×24 and
+    // 120×40, with and without `--pool-files` and `t`'s labels, and zoomed
+    // to a folder.
+    let packs = [
+        Pack::named("mocha").unwrap(),
+        Pack::named("dracula").unwrap(),
+    ];
+    let (classes, table) = (classes(), ls_table());
+    let tree = nested(4, 3, 3);
+    let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/nested"));
+    let without_key_line = |terminal: &Terminal<TestBackend>| {
+        let text = text_of(terminal.backend().buffer());
+        let buffer = terminal.backend().buffer();
+        let h = buffer.area.height;
+        let cells: Vec<_> = (0..h - 1)
+            .flat_map(|y| (0..buffer.area.width).map(move |x| (x, y)))
+            .map(|(x, y)| buffer[(x, y)].clone())
+            .collect();
+        (text, cells)
+    };
+    for (w, h) in [(80, 24), (120, 40)] {
+        for (pool_files, labels, zoomed) in [
+            (false, false, false),
+            (true, true, false),
+            (false, true, true),
+        ] {
+            let opened = |pack: usize, color_by: ColorBy| {
+                let mut paint = opts(&packs[pack], &classes, color_by);
+                paint.pool_files = pool_files;
+                paint.now = 2_000_000_000 * 1_000_000_000;
+                paint
+            };
+            let mut app = App::new(
+                &view,
+                opened(0, ColorBy::Type),
+                Depth::TrueColor,
+                None,
+                String::new(),
+                None,
+            );
+            app.with_packs(&packs);
+            app.with_ls_colors(table.clone());
+            let mut terminal = first_frame(&app, w, h);
+            let set_up = |app: &mut App<'_>, terminal: &mut Terminal<TestBackend>| {
+                if labels {
+                    press(app, terminal, &char('t'));
+                }
+                if zoomed {
+                    press(app, terminal, &char('z'));
+                    assert_ne!(app.cursor().zoom().root(), 0);
+                }
+            };
+            set_up(&mut app, &mut terminal);
+            let (mut color_by, mut pack) = (ColorBy::Type, 0);
+            for (i, c) in c_and_p().into_iter().enumerate() {
+                press(&mut app, &mut terminal, &char(c));
+                if c == 'c' {
+                    color_by = next_mode(&color_by, &table);
+                } else {
+                    pack = (pack + 1) % packs.len();
+                }
+                let mut fresh = App::new(
+                    &view,
+                    opened(pack, color_by.clone()),
+                    Depth::TrueColor,
+                    None,
+                    String::new(),
+                    None,
+                );
+                fresh.with_ls_colors(table.clone());
+                let mut drawn = first_frame(&fresh, w, h);
+                set_up(&mut fresh, &mut drawn);
+                assert!(
+                    is_map_read_alone(&app, &view, &opened(pack, color_by.clone()), labels),
+                    "{w}x{h} pool {pool_files} labels {labels} zoomed {zoomed}, key {i} `{c}`: \
+                     {color_by:?} in {}: the map read alone",
+                    packs[pack].name
+                );
+                let (got, got_cells) = without_key_line(&terminal);
+                let (want, want_cells) = without_key_line(&drawn);
+                assert!(
+                    got_cells == want_cells,
+                    "{w}x{h} pool {pool_files} labels {labels} zoomed {zoomed}, key {i} `{c}`: \
+                     {color_by:?} in {}\n{got}\nwanted\n{want}",
+                    packs[pack].name
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn p5_tui_01_a_second_resize_reads_no_entry_it_read_before() {
+    use duscope_core::query::children;
+
+    // A resize lays the map out again from the children its layouts read
+    // before: the second resize reads what a frame that changes nothing
+    // reads, where it read every child of the folder the map opens again,
+    // and draws the map painted reading the scan for all of it, and the
+    // screen a viewer opened at that size draws. A folder of 20,000 files
+    // beside a larger file, and a root of 20,000 files that weigh nothing
+    // (as T3 is), all pooled; with and without `t`'s labels, which name
+    // the pool `+20000 small`.
+    const N: usize = 20_000;
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let (wide, weightless) = (wide(N), weightless(N));
+    let views = [
+        ArenaView::new(&wide.0, &wide.1, PathBuf::from("/wide")),
+        ArenaView::new(&weightless.0, &weightless.1, PathBuf::from("/empty")),
+    ];
+    for (view, labels) in views.iter().flat_map(|v| [(v, false), (v, true)]) {
+        let counted = Counted {
+            view,
+            nodes: std::cell::Cell::new(0),
+            names: std::cell::Cell::new(0),
+        };
+        let biggest = (0..view.len())
+            .filter(|&id| view.node(id).is_dir())
+            .map(|id| children(view, &view.node(id)).count())
+            .max()
+            .unwrap();
+        assert!(biggest >= N, "{}", view.root_path().display());
+        let viewer = |view| {
+            App::new(
+                view,
+                opts(&mocha, &classes, ColorBy::Type),
+                Depth::TrueColor,
+                None,
+                String::new(),
+                None,
+            )
+        };
+        let mut app = viewer(&counted);
+        let mut terminal = first_frame(&app, 120, 40);
+        if labels {
+            press(&mut app, &mut terminal, &char('t'));
+        }
+        for (round, (w, h)) in [(100, 30), (120, 40), (100, 30)].into_iter().enumerate() {
+            counted.take();
+            assert_eq!(app.on(&Event::Resize(w, h)), Flow::Redraw);
+            let terminal = first_frame(&app, w, h);
+            let (nodes, names) = counted.take();
+            let _ = first_frame(&app, w, h);
+            let (again_nodes, again_names) = counted.take();
+            let what = format!(
+                "{} labels {labels} at {w}x{h}, resize {round}",
+                view.root_path().display()
+            );
+            let mut fresh = viewer(view);
+            let mut drawn = first_frame(&fresh, w, h);
+            if labels {
+                press(&mut fresh, &mut drawn, &char('t'));
+            }
+            let paint = opts(&mocha, &classes, ColorBy::Type);
+            assert!(
+                is_map_read_alone(&app, view, &paint, labels),
+                "{what}: the map read alone"
+            );
+            assert_eq!(
+                text_of(terminal.backend().buffer()),
+                text_of(drawn.backend().buffer()),
+                "{what}"
+            );
+            assert!(
+                terminal.backend().buffer() == drawn.backend().buffer(),
+                "{what}: the cells"
+            );
+            if round == 0 {
+                continue;
+            }
+            assert!(
+                nodes <= again_nodes && names <= again_names,
+                "{what}: {nodes} entries and {names} names read, a frame that changes nothing \
+                 reads {again_nodes} and {again_names}; the largest folder holds {biggest}"
+            );
+        }
+    }
+}
+
 // ------------------------------------------------------------ P5-TUI-04
 
 /// Row `y` of `canvas` as text.

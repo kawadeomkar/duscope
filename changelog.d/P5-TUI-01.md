@@ -1,0 +1,4 @@
+### Fixed
+
+- In the viewer, `c` and `p` on a large scan redrew only after reading every entry of the scan again for the legend, and the children of every folder the map opens to lay it out again: close to a second each on a scan of a million entries. The legend rows of every colour mode are now tallied in the pass the viewer opens with, and the map is painted again from what its layouts read, so neither key reads the scan; the first `c` into `folder` reads the names of the root's tiles once, for that legend. With `LS_COLORS` set, the first `c` into `lscolors` counts that mode's rows in a pass of its own, once; the viewer opens no slower for it.
+- A resize redrew the map only after reading again every child of each folder it opens, close to a second on a folder of a million files. The map keeps each folder's children as its layout weighs them, whatever the size, so a resize reads none of them again.

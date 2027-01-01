@@ -40,7 +40,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use duscope_treemap::Rect;
-use duscope_treemap::paint::{DrawnKind, Glyphs, compact};
+use duscope_treemap::paint::{DrawnKind, Glyphs, Kept, compact};
 use ratatui_core::layout::Rect as Area;
 
 use crate::mouse;
@@ -477,6 +477,8 @@ pub struct Cursor {
     zoom: Zoom,
     /// The maps painted, one per root at the map's size.
     layouts: RefCell<Layouts>,
+    /// What the maps painted read, whatever their root, size and colours.
+    kept: Kept,
     /// The map's size at the last frame, which the keys move on.
     size: Cell<(u16, u16)>,
     /// With `--treemap pixels`, the picture's tiles at the last frame: the
@@ -515,13 +517,14 @@ impl Cursor {
         let (w, h) = self.size.get();
         let root = self.zoom.root();
         let labels = self.labels.get();
-        self.layouts
-            .borrow_mut()
-            .get(root, w, h, || Map::paint(ctx, root, w, h, labels))
+        self.layouts.borrow_mut().get(root, w, h, || {
+            Map::paint_kept(ctx, root, (w, h), labels, &self.kept)
+        })
     }
 
     /// Forgets the maps kept: the colours or the labels changed. The
     /// picture's tiles, kept with the pictures, are forgotten with them.
+    /// What the maps read is kept: none of it depends on the colours.
     pub fn forget(&self) {
         self.layouts.borrow_mut().clear();
         *self.shown.borrow_mut() = None;
