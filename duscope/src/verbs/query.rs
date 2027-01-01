@@ -77,8 +77,15 @@ enum DepthUse {
 }
 
 /// The rows of `scan`: the root's largest entries, as `top` lists them by
-/// default; on a terminal, or with `--treemap always`, the treemap.
-pub fn scan(args: &ScanArgs, index_dir: Option<&Path>, output: &Output) -> Result<(), Failure> {
+/// default; on a terminal, or with `--treemap always`, the treemap. With
+/// `--save`, the scan is saved in `save_in`, the index directory; `--reuse`
+/// looks in `index_dir`, which may be none.
+pub fn scan(
+    args: &ScanArgs,
+    index_dir: Option<&Path>,
+    save_in: Option<&Path>,
+    output: &Output,
+) -> Result<(), Failure> {
     if output.format != Format::Treemap && output.fields_first::<TopEntry>("scan")? {
         return Ok(());
     }
@@ -116,7 +123,9 @@ pub fn scan(args: &ScanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
     let scanned = scan::scan_reading(&args.walk, &args.exclude, &files)?;
     // The id is chosen before anything is written, so the output can carry
     // it; the index is written only after the output is out.
-    let id = args.save.then(|| scan::scan_id(&scanned)).transpose()?;
+    let id = save_in
+        .map(|dir| scan::scan_id(&scanned).map(|id| (id, dir)))
+        .transpose()?;
     let scanned = if let Some(style) = &style {
         super::treemap::draw(&scanned, args, output, style)?;
         scanned
@@ -128,15 +137,12 @@ pub fn scan(args: &ScanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
         };
         let (mut envelope, footer, fresh) =
             top_envelope(fresh, &args.walk, None, "scan", false, true, None, output)?;
-        if let Some(id) = &id {
+        if let Some((id, _)) = &id {
             source::saved_as(&mut envelope, id.to_string());
         }
-        let file = id.as_ref().and_then(|id| {
-            index_dir
-                .map(Path::to_owned)
-                .or_else(|| duscope_core::index::default_dir(|name| std::env::var_os(name)))
-                .map(|dir| duscope_core::index::index_path(&dir, id))
-        });
+        let file = id
+            .as_ref()
+            .map(|(id, dir)| duscope_core::index::index_path(dir, id));
         envelope.next = next::list(&envelope, file.as_deref());
         output.list(&envelope, &footer)?;
         match fresh {
@@ -145,15 +151,7 @@ pub fn scan(args: &ScanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
         }
     };
     match &id {
-        Some(id) => scan::save(
-            &scanned,
-            &args.walk,
-            &args.exclude,
-            id,
-            index_dir,
-            output,
-            true,
-        ),
+        Some((id, dir)) => scan::save(&scanned, &args.walk, &args.exclude, id, dir, output, true),
         None => Ok(()),
     }
 }

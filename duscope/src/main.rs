@@ -169,15 +169,12 @@ fn execute(mut cli: Cli, matches: &ArgMatches, capture: Option<&Capture>) -> u8 
         configured: None,
         ..cli.output.clone()
     };
-    // A spilled envelope goes beside the saved scans, where scans --prune
-    // finds it.
-    output.spill_dir = cli
-        .global
-        .index_dir
-        .clone()
-        .or_else(|| duscope_core::index::default_dir(|name| std::env::var_os(name)))
-        .map(|dir| dir.join("out"));
-    match verbs::run(cli, &output) {
+    // The index directory, resolved once: the verb reads and saves there,
+    // and a spilled envelope goes beside the saved scans, where scans
+    // --prune finds it.
+    let index_dir = verbs::index_dir(cli.global.index_dir.take(), |name| std::env::var_os(name));
+    output.spill_dir = index_dir.as_ref().map(|dir| dir.join("out"));
+    match verbs::run(cli, index_dir.as_deref(), &output) {
         Ok(()) => Exit::Success.code(),
         // Ctrl-C is the user's own doing: one line on stderr, no envelope.
         // A verb run for an MCP tool call was stopped by the call's

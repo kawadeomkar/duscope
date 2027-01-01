@@ -463,9 +463,33 @@ NULL, or another's value (`?1` after `:root_id`); where SQLite numbers the
 parameters past ten (eleven names, or `?10` and one more), the message gives
 SQLite's words, "too many SQL variables".
 
+A command that needs an index directory gives it when there is none, before it
+walks or reads anything: "no index directory: neither HOME nor XDG_CACHE_HOME
+names an absolute directory". Each command resolves the directory once, before
+its verb runs, as [index-format.md](index-format.md) says; there is none when
+`--index-dir`, `DUSCOPE_INDEX_DIR` and the configuration name none, and
+neither `XDG_CACHE_HOME` nor `HOME` is an absolute path.
+
+- These need one: `scans`; `mcp`, which then does not start; `rescan`;
+  `diff` where either side is `latest` or an id prefix; `clean`, for its
+  `--from` handles, whose key is in the index directory, and for its plan,
+  unless `--scan` names an index file `--trust` names; `explain --errors` with
+  `latest` or an id prefix; on any verb, `--scan` with an id prefix or with
+  `latest` (`view latest` too), and `--no-scan` without `--scan`; and the saves
+  asked for, `scan --save`, `scan -i --save` and `import`.
+- These need none: `scan` without `--save`; `explain PATH`, which answers from
+  the path itself, with no handle; `schema` without `--scan`; an index file
+  `--scan` or `--errors` names that `--trust` names, and `diff` of two such
+  files; `agent`, `man` and `completions`.
+- A verb that saves the scan it runs as well as answering (`top`, `tree`,
+  `by-type`, `stale`, `caches`, `summary`, `render`, `view`, `export`,
+  `query`) answers, and saves nothing.
+
 What to do: correct the command; `duscope VERB --help` lists the verb's flags.
 For the viewer, run it in a terminal of at least 80×24, or use `duscope top`
-or `duscope tree` for text.
+or `duscope tree` for text. With no index directory, give `--index-dir` (or
+`DUSCOPE_INDEX_DIR`, or the configuration's `index_dir`) the directory, or set
+`HOME` to an absolute path.
 
 ### `scan_not_found`
 
@@ -482,8 +506,6 @@ is a symbolic link to nothing"), or the saved scan asked for cannot be found:
   under `--no-scan`; for `rescan`, `explain --errors` and `scans --check`; for
   `diff`'s `latest`, which looks for the path `--under` names, else the working
   directory; and for `clean`'s first item.
-- There is no index directory to look in (neither `HOME` nor `XDG_CACHE_HOME`
-  is set), for `rescan`, `diff` or an id prefix given to `--scan`.
 
 A file where a directory on the way to the path should be counts as nothing
 there. A path spelled with `..` is answered as the path it names, the system
@@ -628,9 +650,8 @@ again itself.
 ### `index_write_failed`
 
 Exit 1, and running the command again may succeed. A scan could not be saved:
-the index directory cannot be written (permissions, a full disk), or there is
-none, since neither `HOME` nor `XDG_CACHE_HOME` is set. What came before it
-depends on the verb:
+the index directory cannot be written (permissions, a full disk). What came
+before it depends on the verb:
 
 - `scan --save`, `rescan`, `import`, and a list verb, `summary` or `render`
   that scanned because no saved scan held the path, save after they print: the
@@ -642,10 +663,10 @@ depends on the verb:
   `--json`), and two lines on stderr otherwise; an `-o` file is left as it
   was. `view` saves before it takes the terminal, and the error goes to
   stderr.
-- With no index directory, `scan --save` fails this way after printing, and
-  `import` before it reads the file (under `--json`, the error envelope);
-  `rescan` fails `scan_not_found`, with no saved scan to renew; and a verb that
-  scans when no saved scan holds the path saves nothing, with no error.
+- With no index directory there is nothing to write: `scan --save`,
+  `scan -i --save`, `rescan` and `import` give [`usage`](#usage) instead,
+  before they walk or read anything, and a verb that scans when no saved scan
+  holds the path saves nothing, with no error.
 
 Under `duscope mcp` the error replaces the result, so a client never holds an
 id that names nothing.

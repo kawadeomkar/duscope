@@ -115,19 +115,7 @@ pub fn run(args: &ScansArgs, index_dir: Option<&Path>, output: &Output) -> Resul
     if listed {
         return Ok(());
     }
-    let dir = match index_dir {
-        Some(dir) => dir.to_owned(),
-        None => {
-            duscope_core::index::default_dir(|name| std::env::var_os(name)).ok_or_else(|| {
-                Failure::new(
-                    Exit::Usage,
-                    "usage",
-                    "no index directory: neither HOME nor XDG_CACHE_HOME is set",
-                )
-                .hint("Run duscope scans with --index-dir naming the directory")
-            })?
-        }
-    };
+    let dir = super::needed(index_dir)?.to_owned();
     let dir = std::path::absolute(&dir).unwrap_or(dir);
     let now = match &args.test_now {
         Some(text) => timegrammar::parse_date(text)

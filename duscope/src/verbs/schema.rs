@@ -46,6 +46,17 @@ pub fn run(args: &SchemaArgs, index_dir: Option<&Path>, output: &Output) -> Resu
     if let Some(name) = args.envelope.as_deref().filter(|name| !name.is_empty()) {
         return envelope(name, output);
     }
+    // A saved scan --scan names by id, or `latest` named, needs the index
+    // directory: refused before the path is read. The list of envelopes
+    // reads no scan.
+    let asked = match (&args.scan, &args.envelope) {
+        (Some(text), None) => {
+            let selector = super::source::selector(text, "--scan", "scan_id")?;
+            let dir = super::source::looked_in(&selector, index_dir)?;
+            Some((selector, dir))
+        }
+        _ => None,
+    };
     let cwd = std::env::current_dir().map_err(|e| {
         Failure::new(
             Exit::Runtime,
@@ -70,7 +81,7 @@ pub fn run(args: &SchemaArgs, index_dir: Option<&Path>, output: &Output) -> Resu
     let index = if args.envelope.is_some() {
         None
     } else {
-        saved(args, index_dir, &cwd, &path)?
+        saved(asked, index_dir, &args.trust, &cwd, &path)?
     };
     let tables = layout::tables(index.as_ref()).map_err(core_failure)?;
     let scan = index.as_ref().map(|i| saved_block(i, SizeKind::Allocated));
@@ -170,44 +181,30 @@ fn pretty(text: &str) -> Result<String, Failure> {
         })
 }
 
-/// The saved scan whose rows `schema` counts: the one `--scan` names, or
-/// the newest that holds the path; `None` when none does, or there is no
-/// index directory to look in.
+/// The saved scan whose rows `schema` counts: the one `--scan` names
+/// (`asked`, the selector and the directory it is looked for in), or the
+/// newest under `index_dir` that holds the path; `None` when none does, or
+/// there is no index directory to look in.
 fn saved(
-    args: &SchemaArgs,
+    asked: Option<(ScanSelector, &Path)>,
     index_dir: Option<&Path>,
+    trust: &[PathBuf],
     cwd: &Path,
     path: &Path,
 ) -> Result<Option<Index>, Failure> {
-    let selector = match &args.scan {
-        Some(text) => super::source::selector(text, "--scan", "scan_id")?,
-        None => ScanSelector::Latest,
-    };
-    let dir: Option<PathBuf> = index_dir
-        .map(Path::to_owned)
-        .or_else(|| duscope_core::index::default_dir(|name| std::env::var_os(name)));
-    let dir = match (dir, &selector) {
-        (Some(dir), _) => dir,
-        // Outside every index directory: --trust must name it.
-        (None, ScanSelector::File(_)) => PathBuf::new(),
-        (None, ScanSelector::Prefix(_)) => {
-            return Err(Failure::new(
-                Exit::NotFound,
-                "scan_not_found",
-                "no index directory to look for the scan in: neither HOME nor XDG_CACHE_HOME is set",
-            )
-            .hint("Run duscope schema with --index-dir naming the directory the scans are in"));
-        }
-        (None, ScanSelector::Latest) => return Ok(None),
+    let (selector, dir) = match (asked, index_dir) {
+        (Some(asked), _) => asked,
+        (None, Some(dir)) => (ScanSelector::Latest, dir),
+        (None, None) => return Ok(None),
     };
     let q = ScanQuery {
-        index_dir: &dir,
+        index_dir: dir,
         path: matches!(selector, ScanSelector::Latest).then_some(path),
         cwd,
         // The layout does not age: no saved scan is stale to it.
         max_age_ns: i64::MAX,
         now: clock::now(),
-        trust: &args.trust,
+        trust,
     };
     let resolved = super::source::resolve_saved(&selector, &q, scanned)
         .map_err(super::source::resolve_failure("--scan", "scan_id"))?;
