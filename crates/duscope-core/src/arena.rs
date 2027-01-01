@@ -426,6 +426,13 @@ pub const CTIME_UNKNOWN: i64 = i64::MIN;
 /// holds below it. The index stores none (NULL) for it.
 pub const NLINK_UNKNOWN: u32 = u32::MAX;
 
+/// The largest allocated size an entry holds: the largest whole number of
+/// 512-byte blocks below 2^63, so that a saved scan, which stores a size as
+/// a signed 64-bit integer, reads it back as the scan holds it. An entry
+/// pushed with more (only FUSE or a damaged filesystem reports it, as a
+/// signed `st_size` keeps an apparent size below 2^63 too) holds this.
+pub const ALLOCATED_MAX: u64 = (1 << 63) - 512;
+
 /// The scan in memory.
 #[derive(Debug, Clone)]
 pub struct Arena {
@@ -571,7 +578,7 @@ impl Arena {
         };
         self.entries.push(EntryRec {
             apparent: entry.apparent,
-            allocated: entry.allocated,
+            allocated: entry.allocated.min(ALLOCATED_MAX),
             mtime_ns: entry.mtime_ns,
             ctime_ns: entry.ctime_ns,
             name_at,

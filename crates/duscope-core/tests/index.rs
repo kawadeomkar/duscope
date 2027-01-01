@@ -404,3 +404,30 @@ fn p5_walk_14_the_v3_0_fixture_opens_and_answers_top() {
     assert!(index.failure().is_none());
     assert!(index.quick_check().unwrap().is_empty());
 }
+
+/// A 3.0 file saved before `scan_volumes.atime_updates` was added, as
+/// `v3.0.sql` was, opens under this reader: its volume reads no access-time
+/// fact, and everything else it holds as before.
+#[test]
+fn p5_core_21_a_3_0_file_without_the_new_columns_opens_and_reads_null() {
+    let env = TestEnv::new();
+    let file = v3_0(&env.tmp_dir());
+    let columns: Vec<String> = rusqlite::Connection::open(&file)
+        .unwrap()
+        .prepare("SELECT name FROM pragma_table_info('scan_volumes')")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(!columns.iter().any(|c| c == "atime_updates"), "{columns:?}");
+    let index = Index::open(&file).unwrap();
+    assert_eq!(index.version(), "3.0");
+    let volumes = index.volumes();
+    assert_eq!(volumes.len(), 1);
+    assert_eq!(volumes[0].atime_updates, None);
+    assert_eq!(volumes[0].used_bytes, Some(USED));
+    assert_eq!(query::summary(&index, &[]).volumes.len(), 1);
+    assert!(index.failure().is_none());
+    assert!(index.quick_check().unwrap().is_empty());
+}

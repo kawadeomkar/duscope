@@ -20,9 +20,9 @@ use std::path::{Path, PathBuf};
 
 use duscope_walk::glob::{Limits, Matcher, Set};
 use duscope_walk::{
-    Attrs, Boundary, CONTAINERS, CacheRule, DirHandle, DirId, Entry, Flags, FsEventsMark,
-    FullAttrs, Kind, NameRef, Normalization, Provider, ScanError, Share, Skip, VolumeClass,
-    VolumeInfo, WalkOptions,
+    AtimeUpdates, Attrs, Boundary, CONTAINERS, CacheRule, DirHandle, DirId, Entry, Flags,
+    FsEventsMark, FullAttrs, Kind, NameRef, Normalization, Provider, ScanError, Share, Skip,
+    VolumeClass, VolumeInfo, WalkOptions,
 };
 
 /// One entry's picks: which open directory holds it, what it is, the
@@ -68,8 +68,8 @@ pub(crate) const ENDINGS: [(&[u8], &str); 12] = [
 
 /// The largest apparent size a file has: a signed `st_size` stays below
 /// 2^63 (`docs/index-format.md`); three huge files pass 2^64 - 1 in a sum.
-/// The format bounds no file's allocated size, and a huge file's passes
-/// 2^63.
+/// A huge file's allocated size, as the provider reports it, passes 2^63,
+/// and the scan bounds it below ([`crate::arena::ALLOCATED_MAX`]).
 pub(crate) const SIZE_MAX: u64 = i64::MAX.unsigned_abs();
 
 /// The root's device and mount id.
@@ -564,9 +564,24 @@ fn volume(
                 "x-gvfs-show".to_owned(),
             ],
         },
+        // Each of the facts, or none read; a provider decides it from the
+        // options, which the index keeps apart from it.
+        atime_updates: [
+            None,
+            Some(AtimeUpdates::EveryRead),
+            Some(AtimeUpdates::Daily),
+            Some(AtimeUpdates::FirstRead),
+            Some(AtimeUpdates::Never),
+        ][usize::try_from((bits >> 11) % 5).unwrap_or(0)],
         total_bytes: if read { bits | 1 << 63 } else { 0 },
         free_bytes: if read { bits >> 3 } else { 0 },
-        used_bytes: read.then_some(bits.rotate_left(9)),
+        // Unread, the used bytes may still be read as 0, as macOS's record
+        // of a mount with no blocks gives them.
+        used_bytes: if read {
+            Some(bits.rotate_left(9))
+        } else {
+            (bits & 1 << 14 != 0).then_some(0)
+        },
         space: (bits & 512 != 0).then(|| "disk3".to_owned()),
         reason: None,
         fsevents: (bits & 1024 != 0).then(|| FsEventsMark {

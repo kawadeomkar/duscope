@@ -30,7 +30,6 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 
 use duscope_walk::{Attrs, DirId, Kind, Skip};
@@ -614,6 +613,7 @@ fn left_out(w: &Want<'_>, index: &Index, out: &mut Vec<String>) {
             free_bytes,
             used_bytes,
             options,
+            atime_updates,
         } = got;
         let what = |field: &str| format!("volume {i}: {field}");
         same(out, &what("dev"), dev, v.dev);
@@ -632,12 +632,29 @@ fn left_out(w: &Want<'_>, index: &Index, out: &mut Vec<String>) {
             reason.as_deref(),
             v.reason.map(reason_text),
         );
-        // The scan writes both sizes, 0 where it read none: the format
-        // keeps the column nullable for none at all.
-        same(out, &what("total_bytes"), total_bytes, Some(v.total_bytes));
-        same(out, &what("free_bytes"), free_bytes, Some(v.free_bytes));
-        same(out, &what("used_bytes"), used_bytes, v.used_bytes);
+        // A volume whose sizes the walk did not read, which says so with a
+        // size of 0, has none of the three.
+        let read = v.total_bytes > 0;
+        same(
+            out,
+            &what("total_bytes"),
+            total_bytes,
+            read.then_some(v.total_bytes),
+        );
+        same(
+            out,
+            &what("free_bytes"),
+            free_bytes,
+            read.then_some(v.free_bytes),
+        );
+        same(
+            out,
+            &what("used_bytes"),
+            used_bytes,
+            v.used_bytes.filter(|_| read),
+        );
         same(out, &what("options"), options, v.options.clone());
+        same(out, &what("atime_updates"), atime_updates, v.atime_updates);
     }
     // The directories the excludes kept out, as the scan holds them.
     let mut excluded: Vec<(u32, &str)> = s
@@ -802,8 +819,9 @@ fn tallies(w: &Want<'_>, index: &Index, out: &mut Vec<String>) {
             .clone()
             .filter(|&d| {
                 d == id
-                    || w.dir(d)
-                        .is_some_and(|_| w.devs[&d] != w.devs[&s.parent_id(d)])
+                    || w.dir(d).is_some_and(|_| {
+                        w.devs[&d] != w.devs[&s.parent_id(d)] || w.dir_flags(d) & 64 != 0
+                    })
             })
             .filter_map(root_of)
             .collect();
@@ -894,47 +912,17 @@ fn answers(w: &Want<'_>, index: &Index, out: &mut Vec<String>) {
         .map(|v| v.dev)
         .collect();
     for id in 0..s.len() {
-        let Some(facts) = w.dir(id) else { continue };
-        let (saved, live) = (Subtree::new(index, id), Subtree::new(&arena, id));
-        let held_out = held_out_bind_mounts(w, id, facts.rec.last_id);
-        // Each side's answer, or its panic, is compared.
-        let answer = |view: &dyn TreeView| {
-            panic::catch_unwind(AssertUnwindSafe(|| {
-                summary(query::summary(view, &unentered), &held_out)
-            }))
-            .map_err(|e| panic_text(&*e))
-        };
-        let (got, want) = (answer(&saved), answer(&live));
-        // Delete this when the sums saturate.
-        let past = |view: &dyn TreeView| {
-            let mut sums: BTreeMap<u64, [u64; 3]> = BTreeMap::new();
-            view.volume_roots(0)
-                .iter()
-                .enumerate()
-                .filter(|&(i, r)| i == 0 || !unentered.contains(&r.dev))
-                .any(|(_, r)| {
-                    let sum = sums.entry(r.dev).or_default();
-                    match [
-                        sum[0].checked_add(r.allocated),
-                        sum[1].checked_add(r.apparent),
-                        sum[2].checked_add(r.du_compatible),
-                    ] {
-                        [Some(allocated), Some(apparent), Some(du)] => {
-                            *sum = [allocated, apparent, du];
-                            false
-                        }
-                        _ => true,
-                    }
-                })
-        };
-        let held = match (&got, &want) {
-            (Err(_), Ok(_)) => past(&saved),
-            (Ok(_), Err(_)) => past(&live),
-            _ => false,
-        };
-        if !held {
-            same(out, &format!("summary of {id}"), got, want);
+        if w.dir(id).is_none() {
+            continue;
         }
+        let (saved, live) = (Subtree::new(index, id), Subtree::new(&arena, id));
+        let answer = |view: &dyn TreeView| summary(query::summary(view, &unentered));
+        same(
+            out,
+            &format!("summary of {id}"),
+            answer(&saved),
+            answer(&live),
+        );
         for size in [SizeKind::Allocated, SizeKind::Apparent] {
             let q = super::by_type_query(&classes, size);
             by_types(
@@ -947,9 +935,8 @@ fn answers(w: &Want<'_>, index: &Index, out: &mut Vec<String>) {
         }
     }
     whole(index, &arena, &unexecuted, &classes, out);
-    let bounded = Reading::allocated_as_zero(&arena, held_out_allocated_past_signed(w));
-    ranked(index, &bounded, out);
-    plans(w, index, &arena, &bounded, out);
+    ranked(index, &arena, out);
+    plans(w, index, &arena, out);
 }
 
 /// `by-type`'s rows of `q` read back from `saved`, held to the scan's
@@ -1104,12 +1091,9 @@ const PAGES: usize = 24;
 /// modification times and a time before which they fall); by path and
 /// reversed, which both rank with a walk, ties by path (two pages: each
 /// ranks every file again); and the directories at the verb's depth and
-/// deeper, cut through and not. Where the scan holds a file whose
-/// allocated size passes 2^63 - 1, the files ranked by allocated bytes are
-/// asked from a byte up and held to `bounded`
-/// ([`held_out_allocated_past_signed`]).
+/// deeper, cut through and not.
 #[allow(clippy::too_many_lines)] // one list of the queries asked
-fn ranked(index: &Index, bounded: &Reading<'_>, out: &mut Vec<String>) {
+fn ranked(index: &Index, arena: &ArenaView<'_>, out: &mut Vec<String>) {
     let files = |limit| TopQuery {
         files: true,
         limit: Some(limit),
@@ -1226,18 +1210,7 @@ fn ranked(index: &Index, bounded: &Reading<'_>, out: &mut Vec<String>) {
             ),
         ];
         for (how, q, pages) in asks {
-            let mut q = TopQuery { size, ..q };
-            let live: &dyn TreeView = if size == SizeKind::Allocated
-                && !bounded.held.is_empty()
-                && q.files
-                && q.sort == SortKey::Size
-                && !q.reverse
-            {
-                q.filters.min_size = Some(q.filters.min_size.unwrap_or(0).max(1));
-                bounded
-            } else {
-                bounded.view
-            };
+            let q = TopQuery { size, ..q };
             let (mut saved_after, mut live_after) = (None, None);
             for page in 0..pages {
                 let saved = query::top(
@@ -1248,7 +1221,7 @@ fn ranked(index: &Index, bounded: &Reading<'_>, out: &mut Vec<String>) {
                     },
                 );
                 let live = query::top(
-                    live,
+                    arena,
                     &TopQuery {
                         after: live_after,
                         ..q.clone()
@@ -1274,40 +1247,20 @@ fn ranked(index: &Index, bounded: &Reading<'_>, out: &mut Vec<String>) {
 /// directory asks them, at a limit that cuts through runs of equal sizes:
 /// by the subtree's range, by a walk of the size index, and by its
 /// directories at the depths kept, of any depth and of the directory's own
-/// files alone; held to the scan's arena's ranking. Where the subtree
-/// holds a file whose allocated size passes 2^63 - 1, its files by
-/// allocated bytes are read from a byte up and held to `bounded`
-/// ([`held_out_allocated_past_signed`]).
-fn plans(
-    w: &Want<'_>,
-    index: &Index,
-    arena: &ArenaView<'_>,
-    bounded: &Reading<'_>,
-    out: &mut Vec<String>,
-) {
+/// files alone; held to the scan's arena's ranking.
+fn plans(w: &Want<'_>, index: &Index, arena: &ArenaView<'_>, out: &mut Vec<String>) {
     for id in 0..w.s.len() {
-        let Some(facts) = w.dir(id) else { continue };
-        if id != 0 && arena.node(id).files_end == id {
+        if w.dir(id).is_none() || (id != 0 && arena.node(id).files_end == id) {
             continue;
         }
-        let unbounded = bounded.held.range(id..=facts.rec.last_id).next().is_some();
         for size in [SizeKind::Allocated, SizeKind::Apparent] {
-            let held = unbounded && size == SizeKind::Allocated;
-            let live = if held {
-                Subtree::new(bounded as &dyn TreeView, id)
-            } else {
-                Subtree::new(arena as &dyn TreeView, id)
-            };
+            let live = Subtree::new(arena as &dyn TreeView, id);
             for depth in [None, Some(1)] {
                 let q = TopQuery {
                     files: true,
                     depth,
                     limit: Some(2),
                     size,
-                    filters: query::Filters {
-                        min_size: held.then_some(1),
-                        ..query::Filters::default()
-                    },
                     ..TopQuery::default()
                 };
                 let rows = query::top_rows(&live, &q);
@@ -1335,35 +1288,21 @@ fn plans(
 /// device, so their order is no part of the answer. (A bind mount of a
 /// device met before another volume puts the other first in a saved
 /// scan's list, and last in the arena's: the verb lists the volumes in the
-/// order the scan met them.) Without what `held_out` names
-/// ([`held_out_bind_mounts`]).
-fn summary(bytes: query::SummaryBytes, held_out: &BindHeldOut) -> String {
+/// order the scan met them.)
+fn summary(bytes: query::SummaryBytes) -> String {
     let query::SummaryBytes {
         allocated,
         apparent,
         du_compatible,
         dataless,
         mut volumes,
-        mut subvolumes,
+        subvolumes,
     } = bytes;
     volumes.sort_by_key(|v| v.dev);
-    volumes.retain(|v| !held_out.devices.contains(&v.dev));
-    if held_out.subvolumes {
-        subvolumes.clear();
-    }
     format!(
         "allocated {allocated}, apparent {apparent}, du {du_compatible}, dataless {dataless}, \
          volumes {volumes:?}, subvolumes {subvolumes:?}"
     )
-}
-
-/// What a caught panic says.
-fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(|s| (*s).to_owned())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_default()
 }
 
 /// The files held out of `by-type` until by-type reads modes on every
@@ -1393,32 +1332,12 @@ fn held_out_import_executables(w: &Want<'_>, index: &Index) -> BTreeSet<u32> {
         .collect()
 }
 
-/// The files held out of `top`'s ranking by allocated bytes until a file's
-/// allocated size is bounded below 2^63, whose bound makes
-/// [`super::p5_test_11_a_saved_scan_ranks_a_file_allocated_past_2_63_bytes_last`]
-/// fail: then delete that test, this function and
-/// [`Reading::allocated_as_zero`]. The format bounds a file's apparent size
-/// (a signed `st_size`) and not its allocated size; a saved scan ranks its
-/// files in SQL, where an allocated size past 2^63 - 1 reads as less than
-/// 0, so such a file ranks last, and the scan's arena ranks it first. Those
-/// files, by id. In a scan that holds one, the rankings by allocated bytes
-/// leave out the empty files too, which every other scan compares.
-fn held_out_allocated_past_signed(w: &Want<'_>) -> BTreeSet<u32> {
-    (0..w.s.len())
-        .filter(|&id| {
-            let view = w.s.view(id);
-            view.dir.is_none() && i64::try_from(view.allocated).is_err()
-        })
-        .collect()
-}
-
 /// The scan's arena with the files `held` read as a saved scan reads them
 /// where a pinned test shows it reading them otherwise; every other fact
 /// as the arena reads it.
 struct Reading<'a> {
     view: &'a ArenaView<'a>,
     held: BTreeSet<u32>,
-    allocated_as_zero: bool,
 }
 
 impl<'a> Reading<'a> {
@@ -1426,22 +1345,7 @@ impl<'a> Reading<'a> {
     /// holds modes reads them from `type_stats`
     /// ([`held_out_import_executables`]).
     fn without_execute_bits(view: &'a ArenaView<'a>, held: BTreeSet<u32>) -> Self {
-        Reading {
-            view,
-            held,
-            allocated_as_zero: false,
-        }
-    }
-
-    /// The held files of no allocated size, so that a ranking from a byte
-    /// up leaves them out, as a saved scan's does
-    /// ([`held_out_allocated_past_signed`]).
-    fn allocated_as_zero(view: &'a ArenaView<'a>, held: BTreeSet<u32>) -> Self {
-        Reading {
-            view,
-            held,
-            allocated_as_zero: true,
-        }
+        Reading { view, held }
     }
 }
 
@@ -1453,11 +1357,7 @@ impl TreeView for Reading<'_> {
     fn node(&self, id: u32) -> Node {
         let mut node = self.view.node(id);
         if self.held.contains(&id) {
-            if self.allocated_as_zero {
-                node.allocated = 0;
-            } else {
-                node.mode = node.mode.map(|mode| mode & !0o111);
-            }
+            node.mode = node.mode.map(|mode| mode & !0o111);
         }
         node
     }
@@ -1481,69 +1381,6 @@ impl TreeView for Reading<'_> {
     fn child_dirs(&self, dir: u32) -> Vec<(u32, u32)> {
         self.view.child_dirs(dir)
     }
-}
-
-/// The bind mounts held out of `summary` until a volume starts at a mount
-/// root, whose fix makes
-/// [`super::p5_test_11_a_saved_scans_subvolume_share_counts_a_bind_mount_on_its_own_device`]
-/// fail: then delete that test, this function and [`BindHeldOut`]. A saved
-/// scan finds where a volume starts where `dirs.dev` changes, so a mount of
-/// the device its parent is on (a bind mount, its `mount_root` bit set)
-/// starts none, as it does in the scan. `summary` of a subvolume that holds
-/// one counts the mount's bytes in the subvolume's share, and the scan
-/// counts them out; and where the bytes below `id` pass 2^64 - 1, so that
-/// its totals stop there, the share of the mount's device differs too, as
-/// each side takes its shares from totals that stopped. What `summary` of
-/// `id`, to `last`, holds out: the subvolumes' shares where a subvolume at
-/// or below `id` holds such a mount, and the shares of the devices such
-/// mounts are on where the totals stop.
-fn held_out_bind_mounts(w: &Want<'_>, id: u32, last: u32) -> BindHeldOut {
-    let s = w.s;
-    let binds: Vec<u32> = (id + 1..=last)
-        .filter(|&d| {
-            w.dir(d)
-                .is_some_and(|f| w.crossings.contains_key(&f.view.idx))
-                && w.devs[&d] == w.devs[&s.parent_id(d)]
-        })
-        .collect();
-    let in_subvolume = |d: u32| {
-        let mut a = s.parent_id(d);
-        loop {
-            if w.dir_flags(a) & 128 != 0 {
-                break true;
-            }
-            if a <= id {
-                break false;
-            }
-            a = s.parent_id(a);
-        }
-    };
-    let stopped = !binds.is_empty() && {
-        let (allocated, apparent) = (id..=last).fold((0, 0), |(al, ap), d| {
-            let view = s.view(d);
-            (
-                al + u128::from(view.allocated),
-                ap + u128::from(view.apparent),
-            )
-        });
-        allocated.max(apparent) > u128::from(u64::MAX)
-    };
-    BindHeldOut {
-        subvolumes: binds.iter().any(|&d| in_subvolume(d)),
-        devices: binds
-            .iter()
-            .filter(|_| stopped)
-            .map(|d| w.devs[d])
-            .collect(),
-    }
-}
-
-/// What [`held_out_bind_mounts`] holds out of `summary` of a directory.
-struct BindHeldOut {
-    /// The subvolumes' shares.
-    subvolumes: bool,
-    /// The shares of these devices.
-    devices: BTreeSet<u64>,
 }
 
 /// The mounts held out of [`Index::entered`] and of the export's

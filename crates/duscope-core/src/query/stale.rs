@@ -1,6 +1,13 @@
 //! `stale`: large files nobody has changed since a cutoff, measured from
 //! now (not from the scan): `mtime` and `ctime` both before it, and with
-//! `--atime` the access time too, which needs `--attrs full`.
+//! `--atime` the access time too, which needs `--attrs full`. On a volume
+//! where only the first read after a change moves the access time
+//! ([`duscope_walk::AtimeUpdates::FirstRead`]), a file read since its last
+//! change shows that first read, however often it was read after: `--atime`
+//! keeps a file there only when its access time is earlier than its
+//! modification time. A read never moves an access time equal to the
+//! modification time, so a file whose two times are equal is left out, read
+//! or not: a miss on the safe side.
 
 use crate::CoreError;
 use crate::envelope::{StaleEntry, name_fields, path_fields};
@@ -23,6 +30,11 @@ pub struct StaleQuery {
     pub older_than: i64,
     /// `--atime`: the access time must be older too.
     pub atime: bool,
+    /// The devices of the volumes where only the first read after a change
+    /// moves the access time: with `atime`, a file on one is kept only
+    /// when no read followed its last change (its access time is earlier
+    /// than its modification time; equal times are left out).
+    pub first_read: Vec<u64>,
     /// `--min-size`.
     pub min_size: u64,
     /// The shared filters.
@@ -48,6 +60,9 @@ impl StaleQuery {
         cut.min_size = cut.min_size.max(self.min_size);
         cut.unchanged_before = Some(self.now.saturating_sub(self.older_than));
         cut.atime = self.atime;
+        if self.atime {
+            cut.first_read.clone_from(&self.first_read);
+        }
         Some(cut)
     }
 }
@@ -121,6 +136,17 @@ pub fn stale(
     Ok(stale_rows(view, q)?.page(view))
 }
 
+/// The device the entry `id` lies on: that of the innermost of `roots`
+/// (in id order, each holding the ids to its last) that holds it.
+fn device_of(roots: &[super::VolumeRoot], id: u32) -> u64 {
+    let before = roots.partition_point(|r| r.id <= id);
+    roots[..before]
+        .iter()
+        .rev()
+        .find(|r| r.last >= id)
+        .map_or(0, |r| r.dev)
+}
+
 /// [`stale`]'s rows, ranked and not yet built.
 pub fn stale_rows(view: &(impl TreeView + ?Sized), q: &StaleQuery) -> Result<StaleRows, CoreError> {
     if !view.full_attrs() {
@@ -145,12 +171,22 @@ pub fn stale_rows(view: &(impl TreeView + ?Sized), q: &StaleQuery) -> Result<Sta
         .flatten()
         .zip(q.limit)
         .and_then(|(cut, limit)| ranked_page(view, cut, limit, after));
+    // The volumes each file may lie on, where a fact of its volume decides.
+    let roots = if q.atime && !q.first_read.is_empty() {
+        view.volume_roots(0)
+    } else {
+        Vec::new()
+    };
     let candidates = ids(view, 0, root.last_id).filter(|&id| {
         let node = view.node(id);
         !node.is_dir()
             && node.mtime_ns < cutoff
             && node.ctime().is_none_or(|ctime| ctime < cutoff)
-            && (!q.atime || node.atime_ns.is_some_and(|atime| atime < cutoff))
+            && (!q.atime
+                || node.atime_ns.is_some_and(|atime| {
+                    atime < cutoff
+                        && (atime < node.mtime_ns || !q.first_read.contains(&device_of(&roots, id)))
+                }))
             && node.size(q.size) >= q.min_size
             && q.filters.keeps(view, &node, q.size)
     });

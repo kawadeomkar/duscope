@@ -212,6 +212,8 @@ platform-tests:
       rescan::incremental::tests::mounts::linux::p5_core_20_linux_a_volume_the_scan_did_not_enter_is_read_where_it_was_unmounted
       rescan::incremental::tests::mounts::linux::p5_core_20_linux_a_bind_mount_gone_from_below_the_root_is_read_where_it_was
       p5_cli_11_linux_a_root_through_a_bind_mount_checks_fresh
+      p5_core_21_macos_stale_atime_never_lists_a_file_read_since_its_change
+      p5_core_21_linux_relatime_and_strict_mounts_answer_as_before
       tests::p5_test_01_macos_an_image_left_attached_in_a_test_directory_is_kept
     )
     # The FSEvents equality tests, from a debug build (above); macOS only.
@@ -224,12 +226,12 @@ platform-tests:
     )
     cargo_test() { DUSCOPE_TEST_PLATFORM=1 cargo test --release --workspace --locked "$@"; }
     debug_test() { DUSCOPE_TEST_PLATFORM=1 cargo test -p duscope --test incremental --locked "$@"; }
-    # Each platform builds its own share of the lists: fifty-four in release and five in debug
-    # on macOS, forty-eight in release on Linux. A renamed test must not drop out unnoticed. A
+    # Each platform builds its own share of the lists: fifty-five in release and five in debug
+    # on macOS, forty-nine in release on Linux. A renamed test must not drop out unnoticed. A
     # build that fails says so (cargo's errors are above), not that the tests were not found.
     case "$(uname -s)" in
-      Darwin) expected=54 debug_expected=5 ;;
-      *) expected=48 debug_expected=0 ;;
+      Darwin) expected=55 debug_expected=5 ;;
+      *) expected=49 debug_expected=0 ;;
     esac
     listed=$(cargo_test --quiet -- --ignored --exact --list "${tests[@]}") \
       || { echo "platform-tests: the tests did not build" >&2; exit 1; }

@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use duscope_walk::AtimeUpdates;
 use rusqlite::Connection;
 use rusqlite::types::Value;
 
@@ -35,6 +36,7 @@ pub(super) const TABLES: [(&str, &[&str], &str); 9] = [
             "free_bytes",
             "options",
             "used_bytes",
+            "atime_updates",
         ],
         "rowid",
     ),
@@ -212,6 +214,7 @@ fn volume_rows(w: &Want<'_>) -> Vec<Row> {
                 case_sensitive,
                 normalization,
                 options,
+                atime_updates,
                 total_bytes,
                 free_bytes,
                 used_bytes,
@@ -220,6 +223,10 @@ fn volume_rows(w: &Want<'_>) -> Vec<Row> {
                 fsevents,
             } = v;
             let mark = fsevents.as_ref();
+            // A volume holds at least a block: a size of 0 is one the walk
+            // did not read, and all three sizes are unknown then.
+            let read = *total_bytes > 0;
+            let size = |bytes: Option<u64>| opt_int(bytes.filter(|_| read).map(bits));
             vec![
                 ("dev", int(bits(*dev))),
                 ("mnt_id", int(bits(*mnt_id))),
@@ -245,10 +252,21 @@ fn volume_rows(w: &Want<'_>) -> Vec<Row> {
                 ("fsevents_uuid", mark.map_or(Value::Null, |m| text(&m.uuid))),
                 ("fsevents_event_id", opt_int(mark.map(|m| bits(m.event_id)))),
                 ("os_build", mark.map_or(Value::Null, |m| text(&m.os_build))),
-                ("total_bytes", int(bits(*total_bytes))),
-                ("free_bytes", int(bits(*free_bytes))),
+                ("total_bytes", size(Some(*total_bytes))),
+                ("free_bytes", size(Some(*free_bytes))),
                 ("options", text(&options.join(","))),
-                ("used_bytes", opt_int(used_bytes.map(bits))),
+                ("used_bytes", size(*used_bytes)),
+                (
+                    "atime_updates",
+                    atime_updates.map_or(Value::Null, |fact| {
+                        text(match fact {
+                            AtimeUpdates::EveryRead => "every_read",
+                            AtimeUpdates::Daily => "daily",
+                            AtimeUpdates::FirstRead => "first_read",
+                            AtimeUpdates::Never => "never",
+                        })
+                    }),
+                ),
             ]
         })
         .collect()

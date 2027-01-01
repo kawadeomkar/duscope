@@ -48,8 +48,8 @@ use crossbeam_utils::CachePadded;
 
 pub use counters::{WalkPhases, WorkerCounts};
 pub use entry::{
-    Boundary, DirId, Entry, EntryStat, Extents, Flags, FsEventsMark, FullAttrs, Kind, MountPoint,
-    NameRef, Normalization, ScanEvent, Share, Skip, VolumeClass, VolumeInfo,
+    AtimeUpdates, Boundary, DirId, Entry, EntryStat, Extents, Flags, FsEventsMark, FullAttrs, Kind,
+    MountPoint, NameRef, Normalization, ScanEvent, Share, Skip, VolumeClass, VolumeInfo,
 };
 pub use errors::{FsEventsError, RemoveError, ScanError, TrashError, WalkError};
 pub use excludes::{

@@ -50,7 +50,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use duscope_walk::{Attrs, Boundary, CheckedDir, DirId, FullAttrs, Skip};
+use duscope_walk::{AtimeUpdates, Attrs, Boundary, CheckedDir, DirId, FullAttrs, Skip};
 use rusqlite::{Connection, ErrorCode, OpenFlags, Statement, Transaction, params};
 
 use super::reader::{self, OPEN_DEADLINE};
@@ -1224,14 +1224,18 @@ fn nlink(nlink: u32, scanned: bool) -> Option<u32> {
 
 /// `scan_volumes`: every volume the walk met, each entered one with its
 /// place in its `FSEvents` history where the platform keeps one (macOS),
-/// and what its filesystem uses where the platform read it.
+/// what its filesystem uses where the platform read it, and how reads move
+/// its access times where its options were read. A volume whose sizes the
+/// walk did not read ([`duscope_walk::VolumeInfo::sizes_read`]) has all three NULL,
+/// unknown, never a size of 0.
 fn volume_rows(tx: &Transaction<'_>, arena: &Arena) -> rusqlite::Result<()> {
     let mut row = tx.prepare(
         "INSERT INTO scan_volumes VALUES \
-         (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+         (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
     )?;
     for v in arena.volumes() {
         let mark = v.fsevents.as_ref();
+        let read = v.sizes_read();
         row.execute(params![
             signed(v.dev),
             signed(v.mnt_id),
@@ -1245,10 +1249,11 @@ fn volume_rows(tx: &Transaction<'_>, arena: &Arena) -> rusqlite::Result<()> {
             mark.map(|m| m.uuid.as_str()),
             mark.map(|m| signed(m.event_id)),
             mark.map(|m| m.os_build.as_str()),
-            signed(v.total_bytes),
-            signed(v.free_bytes),
+            read.then(|| signed(v.total_bytes)),
+            read.then(|| signed(v.free_bytes)),
             v.options.join(","),
-            v.used_bytes.map(signed),
+            v.used_bytes.filter(|_| read).map(signed),
+            v.atime_updates.map(AtimeUpdates::as_str),
         ])?;
     }
     Ok(())

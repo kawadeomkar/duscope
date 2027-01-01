@@ -57,7 +57,9 @@ run before merging a change to the writer, the reader, the schema or the importe
 | `p5_test_11_the_round_trip_names_every_column_of_the_schema` | the schema's tables and columns against the check's list | 1 |
 | `p5_test_11_equal_files_rank_by_path_on_every_page` | 20 files, most of one size, in nested directories whose path order is not their id order: `top --files` at each limit, page by page, and each plan | 1 |
 | `p5_test_11_a_saved_import_with_modes_reads_back` | a fixed ncdu import with modes: files without an extension, with an execute bit and without, beside files of four other classes | 1 |
-| `p5_test_11_a_saved_imports_allocated_by_type_puts_an_executable_without_an_extension_in_other`, `p5_test_11_a_saved_scans_subvolume_share_counts_a_bind_mount_on_its_own_device`, `p5_test_11_a_saved_import_reads_a_mount_its_file_left_unentered_as_entered`, `p5_test_11_a_saved_scan_ranks_a_file_allocated_past_2_63_bytes_last` | the four answers held out, pinned (see "Held out until fixed") | 1 each |
+| `p5_core_21_a_saved_scans_subvolume_share_counts_a_bind_mount_out` | a subvolume mounted on its own, holding a bind mount on its device: the volume roots and the subvolume's share, in the saved scan as in the scan | 1 |
+| `p5_core_21_a_files_allocated_size_is_bounded_below_2_63` | a file its provider reports 2^64 - 4,096 allocated bytes of, beside one of 4,096: its size and its rank, in the saved scan as in the scan | 1 |
+| `p5_test_11_a_saved_imports_allocated_by_type_puts_an_executable_without_an_extension_in_other`, `p5_test_11_a_saved_import_reads_a_mount_its_file_left_unentered_as_entered` | the two answers held out, pinned (see "Held out until fixed") | 1 each |
 | `p5_test_11_deeper_a_saved_index_reads_back_as_the_scan_that_wrote_it` | proptest: up to 120 entries (`just verify-index`) | 1,500 |
 | `p5_test_11_deeper_every_tree_of_up_to_five_entries_reads_back` | every tree of up to 5 entries of the same 5 kinds (`just verify-index`) | 13,901 trees |
 | `p5_test_11_deeper_deep_and_wide_trees_read_back` | a chain of 300 directories, past the reader's block of 256 ids, and 600 files in the last (`just verify-index`) | 1 |
@@ -113,12 +115,13 @@ Each of these is compared as the format states it, not skipped:
 | an import's change time, access and creation times | not held | `ctime`, `atime`, `btime` NULL; a node reads no change time | "An import holds what its file held" |
 | an import's link count its file left out | not held | `nlink` NULL, read as 0; `hardlinks.nlink` the links it lists, at least 2 | `files.nlink` |
 | an import's owners and modes | as its file gives them | kept, its `attrs` still `basic` | `scan_meta.attrs` |
-| a volume whose sizes the scan did not read | sizes 0 | `used_bytes` NULL; `total_bytes` and `free_bytes` 0, as read | `scan_volumes.used_bytes` ("NULL where the scan read no sizes for it") |
+| a volume whose sizes the scan did not read | sizes 0 (`total_bytes` 0 says so) | `total_bytes`, `free_bytes` and `used_bytes` NULL | docs/index-format.md, `scan_volumes`, the `total_bytes` row ("NULL where the scan read no sizes for it") |
 | a node's flags | every storage flag | bits 0 to 7; the index's bits (256 and up) read as `upper_bound`, `unreadable`, `automount`, `linked_away` | the flags table |
 | `Index::volumes` | every volume field | no `mnt_id`, case or normalization facts, no FSEvents mark; those are held in the file's columns | `scan_volumes` |
 
 The tallies are held to the format's definitions rather than to `ArenaView`, which finds a volume's start by
-the walk's crossings: the two agree except for a bind mount on its parent's device (the second answer below).
+the walk's crossings: the two agree, a volume starting where `dirs.dev` changes or at a mount root (`mount_root`,
+bit 6), a bind mount on its parent's device among them.
 
 ## Held out until fixed
 
@@ -135,29 +138,12 @@ answer out, as the test's doc says.
    the scan's with those files alone read without their execute bits (`reads::Reading::without_execute_bits`),
    so every other file's class is still compared; every other `by-type` query is compared as it is. Pinned by
    `p5_test_11_a_saved_imports_allocated_by_type_puts_an_executable_without_an_extension_in_other`.
-2. **A bind mount in a saved scan**, until a volume starts at a mount root: a saved scan finds a volume's start
-   where `dirs.dev` changes, so a mount on its parent's device (`mount_root` set) starts none; `summary` of a
-   subvolume that holds one counts the mount's bytes in the subvolume's share, where the scan counts them out,
-   and where the bytes below a directory pass 2^64 - 1, so that its totals stop there, the share of the
-   mount's device differs too. Held out by `reads::held_out_bind_mounts` (`reads::BindHeldOut`): the
-   subvolumes' shares where a subvolume at or below the directory holds such a mount, and the share of the
-   mount's device where the totals stop; the rest of `summary` is compared. Pinned by
-   `p5_test_11_a_saved_scans_subvolume_share_counts_a_bind_mount_on_its_own_device`.
-3. **A mount an import's file left unentered**, until an import saves the mounts its file left unentered:
+2. **A mount an import's file left unentered**, until an import saves the mounts its file left unentered:
    ncdu's file marks a mount the tool did not enter (`excluded` `otherfs`, `kernfs` or `frmlnk`), the importer
    reads it so, and the saved import keeps no mark for it: `Index::entered` says it was entered, and the export
    drops the mark. Held out by `reads::held_out_import_unentered_mount`, for an import's skipped mounts alone,
    in both: `Index::entered`, and the export's `excluded`, whose expectation for an import is the importer's
    skip. Pinned by `p5_test_11_a_saved_import_reads_a_mount_its_file_left_unentered_as_entered`.
-4. **A file's allocated size past 2^63 - 1**, until a file's allocated size is bounded below 2^63: the format
-   bounds a file's apparent size (a signed `st_size`) and not its allocated size, which the walk takes from the
-   platform's block count. A saved scan ranks its files in SQL, where such a size reads as less than 0, so
-   `top --files` of a saved scan ranks the file last, below the empty files, and the scan ranks it first. Held
-   out by `reads::held_out_allocated_past_signed`, in the rankings by allocated bytes alone: where the scan
-   holds such a file, its files by allocated bytes are asked from a byte up on both sides and the scan's side
-   reads those files as empty (`reads::Reading::allocated_as_zero`), so the rest of each ranking is compared.
-   Pinned by `p5_test_11_a_saved_scan_ranks_a_file_allocated_past_2_63_bytes_last`.
-
 ## Coverage record
 
 **Writers of an index.** Every production save goes through `IndexWriter::write_until`

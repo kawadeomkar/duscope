@@ -34,7 +34,8 @@ CREATE TABLE scan_volumes (
     total_bytes       INTEGER,
     free_bytes        INTEGER,
     options           TEXT,
-    used_bytes        INTEGER
+    used_bytes        INTEGER,
+    atime_updates     TEXT
 );
 
 -- Directories, with their own sizes and their subtree totals.

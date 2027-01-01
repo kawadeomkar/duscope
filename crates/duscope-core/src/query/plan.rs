@@ -128,6 +128,11 @@ pub struct Cut {
     /// With `unchanged_before`, the access time before it too; a file
     /// without one is left out.
     pub atime: bool,
+    /// With `atime`, the devices of the volumes where only the first read
+    /// after a change moves the access time: a file on one is kept only
+    /// when its access time is earlier than its modification time (equal
+    /// times are left out). A file's device is its directory's.
+    pub first_read: Vec<u64>,
 }
 
 impl Cut {
@@ -150,6 +155,7 @@ impl Cut {
             before: filters.before,
             unchanged_before: None,
             atime: false,
+            first_read: Vec::new(),
         })
     }
 
@@ -374,6 +380,18 @@ impl<'c> Terms<'c> {
             ));
             if cut.atime {
                 out.push(format!("f.atime < {mark}"));
+                if !cut.first_read.is_empty() {
+                    let devices: Vec<String> = cut
+                        .first_read
+                        .iter()
+                        .map(|&dev| binds.mark(dev.cast_signed()))
+                        .collect();
+                    out.push(format!(
+                        "(f.atime < f.mtime OR (SELECT p.dev FROM dirs AS p \
+                         WHERE p.id = f.parent_id) NOT IN ({}))",
+                        devices.join(", ")
+                    ));
+                }
             }
         }
     }

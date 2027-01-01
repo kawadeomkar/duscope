@@ -2,7 +2,10 @@
 //! `du`: `explain --clones` sizing a reflink's shared extents on btrfs and
 //! XFS, `summary`'s sidebar of btrfs subvolumes, and `clean` refusing an
 //! item on a read-only squashfs image; P5-CORE-03: `clean --permanent`
-//! stopping at a btrfs subvolume, with a hint of its own. Platform tests:
+//! stopping at a btrfs subvolume, with a hint of its own; P5-CORE-21:
+//! `stale --atime` on `strictatime`, `relatime` and `noatime` mounts, each
+//! read by its own rule as before, and `atime_unreliable` by each volume's
+//! fact. Platform tests:
 //! they mount images as root, so they are ignored by default and run with
 //! `DUSCOPE_TEST_PLATFORM=1` (`just platform-tests`; CI's platform job runs
 //! them under sudo). A filesystem that cannot be mounted fails a test in CI
@@ -458,4 +461,242 @@ fn p5_core_03_linux_a_subvolume_is_left_to_btrfs_subvolume_delete_and_a_mount_to
     );
     assert_eq!(fs::read(own.join("d.bin")).unwrap().len(), 1000);
     drop(mounted);
+}
+
+/// `stale --atime` on tmpfs mounts `strictatime`, `relatime` and `noatime`
+/// answers as it did before volumes said how reads move their access times:
+/// each file by the access time its mount left it, none of them held to
+/// the rule of a volume where only the first read after a change moves it.
+/// In each, `read-now.bin`, whose access time is later than its change, is
+/// read after the cutoff, which only `strictatime` records (`relatime`
+/// moves it at most once a day); `unread.bin`, read since its change long
+/// ago, is not read again, and is stale on all three. The files' change
+/// times are now, so the query asks, on the scan's arena, from an hour past
+/// a cutoff between the change and the read, where a release build's clock
+/// is the real one; the verb is asked for each volume's fact and its
+/// warning, which need no file to be stale.
+#[test]
+#[ignore = "mounts tmpfs as root; DUSCOPE_TEST_PLATFORM=1"]
+#[allow(clippy::too_many_lines)] // three mounts, asked on the arena and through the verbs
+fn p5_core_21_linux_relatime_and_strict_mounts_answer_as_before() {
+    use std::time::{Duration, SystemTime};
+
+    use duscope_core::query::{ArenaView, Filters, SizeKind, SortKey, StaleQuery};
+
+    let env = TestEnv::new();
+    if !as_root(&env) {
+        return;
+    }
+    let work = fs::canonicalize(env.tmp_dir()).unwrap().join("atime");
+    let mut mounted = Mounted {
+        env: &env,
+        points: Vec::new(),
+    };
+    let mounts = ["strictatime", "relatime", "noatime"];
+    for option in mounts {
+        let point = work.join(option);
+        fs::create_dir_all(&point).unwrap();
+        run(
+            &env,
+            "mount",
+            &[
+                &"-t",
+                &"tmpfs",
+                &"-o",
+                &format!("size=4m,{option}"),
+                &"tmpfs",
+                &point,
+            ],
+        );
+        mounted.points.push(point);
+    }
+    let epoch = |t: SystemTime| t.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+    // 2020-01-01 and 2020-06-01, UTC.
+    let (january, june) = (
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_577_836_800),
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_590_969_600),
+    );
+    let changed = SystemTime::now();
+    for option in mounts {
+        for (name, atime) in [
+            ("read-now.bin", changed + Duration::from_millis(900)),
+            ("unread.bin", june),
+        ] {
+            let path = work.join(option).join(name);
+            fs::write(&path, vec![0u8; 1 << 16]).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(
+                    fs::FileTimes::new()
+                        .set_accessed(atime)
+                        .set_modified(january),
+                )
+                .unwrap();
+        }
+    }
+    let cutoff = SystemTime::now() + Duration::from_secs(1);
+    std::thread::sleep(Duration::from_secs(2));
+    for option in mounts {
+        fs::read(work.join(option).join("read-now.bin")).unwrap();
+    }
+    let opts = duscope_walk::WalkOptions {
+        attrs: duscope_walk::Attrs::Full,
+        ..duscope_walk::WalkOptions::default()
+    };
+    let provider = duscope_walk::provider(&opts).unwrap();
+    let mut arena = duscope_core::arena::Arena::new(duscope_walk::Attrs::Full);
+    duscope_walk::walk_with(provider.as_ref(), &work, &opts, |event| {
+        arena.push(event).unwrap();
+    })
+    .unwrap();
+    let rollup = duscope_core::rollup::roll_up(&mut arena);
+    let mut facts: Vec<(String, Option<&str>)> = arena
+        .volumes()
+        .iter()
+        .filter(|v| v.mount_point.starts_with(&work))
+        .map(|v| {
+            (
+                v.mount_point
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                v.atime_updates.map(duscope_walk::AtimeUpdates::as_str),
+            )
+        })
+        .collect();
+    facts.sort();
+    assert_eq!(
+        facts,
+        [
+            ("noatime".to_owned(), Some("never")),
+            ("relatime".to_owned(), Some("daily")),
+            ("strictatime".to_owned(), Some("every_read")),
+        ]
+    );
+    let first_read: Vec<u64> = arena
+        .volumes()
+        .iter()
+        .filter(|v| v.atime_updates == Some(duscope_walk::AtimeUpdates::FirstRead))
+        .map(|v| v.dev)
+        .collect();
+    let hour = i64::try_from(Duration::from_secs(3600).as_nanos()).unwrap();
+    let q = StaleQuery {
+        now: i64::try_from(epoch(cutoff).as_nanos()).unwrap() + hour,
+        older_than: hour,
+        atime: true,
+        first_read,
+        min_size: 0,
+        filters: Filters::default(),
+        sort: SortKey::Size,
+        reverse: false,
+        limit: None,
+        size: SizeKind::Allocated,
+        after: None,
+    };
+    let live = ArenaView::new(&arena, &rollup, work.clone());
+    let mut stale: Vec<String> = duscope_core::query::stale(&live, &q)
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|e| {
+            e.path
+                .strip_prefix(&format!("{}/", work.display()))
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    stale.sort();
+    assert_eq!(
+        stale,
+        [
+            "noatime/read-now.bin",
+            "noatime/unread.bin",
+            "relatime/read-now.bin",
+            "relatime/unread.bin",
+            "strictatime/unread.bin",
+        ]
+    );
+    // The verb's facts and warnings, each mount on its own.
+    let warned = |option: &str, age: &str| -> (Value, Option<String>) {
+        let point = work.join(option);
+        let out = ok(&duscope(
+            &env,
+            &[
+                &"stale",
+                &point,
+                &"--atime",
+                &"--attrs",
+                &"full",
+                &"--min-size",
+                &"0",
+                &"--older-than",
+                &age,
+                &"--json",
+                &"--no-save",
+            ],
+        ));
+        let fact = out["scan"]["volumes"][0]["atime_updates"].clone();
+        let message = out["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["code"] == "atime_unreliable")
+            .map(|w| w["message"].as_str().unwrap().to_owned());
+        (fact, message)
+    };
+    let at = |option: &str| work.join(option).display().to_string();
+    assert_eq!(
+        warned("strictatime", "1h"),
+        (Value::from("every_read"), None)
+    );
+    assert_eq!(
+        warned("relatime", "1h"),
+        (
+            Value::from("daily"),
+            Some(format!(
+                "{} is mounted relatime, so a read moves its access times at most once a day",
+                at("relatime")
+            ))
+        )
+    );
+    assert_eq!(warned("relatime", "2d"), (Value::from("daily"), None));
+    assert_eq!(
+        warned("noatime", "1h"),
+        (
+            Value::from("never"),
+            Some(format!(
+                "{} is mounted noatime, so reads never move its access times",
+                at("noatime")
+            ))
+        )
+    );
+    // `tree --time atime` with a bound warns of a relatime volume alike.
+    let listed = ok(&duscope(
+        &env,
+        &[
+            &"tree",
+            &work.join("relatime"),
+            &"--time",
+            &"atime",
+            &"--older-than",
+            &"1h",
+            &"--attrs",
+            &"full",
+            &"--json",
+            &"--no-save",
+        ],
+    ));
+    let warning = listed["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["code"] == "atime_unreliable")
+        .unwrap_or_else(|| panic!("no atime_unreliable: {listed}"));
+    assert_eq!(
+        warning["hint"],
+        "Run the query with --time mtime, which judges files by their modification times"
+    );
 }

@@ -2551,3 +2551,130 @@ fn p5_core_23_a_deep_page_reads_the_paths_of_its_own_ties() {
     }
     assert!(index.failure().is_none());
 }
+
+/// `stale --atime` keeps a file on a volume where only the first read
+/// after a change moves the access time (`first_read`) only when no read
+/// followed its last change, and judges each file by its own volume: `/r`
+/// moves access times on every read and `/r/m`, mounted on its own, only
+/// on the first read after a change. Each holds a file written three years
+/// ago and read two years ago, one not read since it was written, and one
+/// read yesterday; the cutoff is a year ago. `/r/m` also holds a file
+/// read while its access and modification times were equal, which no read
+/// moves: it shows no read, and is left out. A fresh scan and its saved
+/// index, by the walk and by the index's ranking, keep the same files.
+#[test]
+#[allow(clippy::too_many_lines)] // one tree, asked on both views and both paths
+fn p5_core_21_stale_atime_on_a_first_read_volume_keeps_only_files_unread_since_their_change() {
+    let env = TestEnv::new();
+    let year = 365 * 86_400_000_000_000i64;
+    let now = 60 * year;
+    let written = now - 3 * year;
+    let file = |name: &str, parent, dev, atime_ns| Entry {
+        mtime_ns: written,
+        ctime_ns: written,
+        dev,
+        mnt_id: dev,
+        full: Some(duscope_walk::FullAttrs {
+            atime_ns,
+            btime_ns: None,
+            mode: 0o100_644,
+            uid: 501,
+            gid: 20,
+        }),
+        ..entry(name, parent, Kind::File)
+    };
+    let dir = |name: &str, parent, id, dev| Entry {
+        dir: Some(DirId::new(id)),
+        dev,
+        mnt_id: dev,
+        full: Some(duscope_walk::FullAttrs {
+            atime_ns: written,
+            btime_ns: None,
+            mode: 0o040_755,
+            uid: 501,
+            gid: 20,
+        }),
+        ..entry(name, parent, Kind::Dir)
+    };
+    let mut arena = Arena::new(Attrs::Full);
+    for e in [
+        dir("r", 0, 0, 7),
+        file("read-since", 0, 7, now - 2 * year),
+        file("unread-since", 0, 7, written),
+        file("read-yesterday", 0, 7, now - year / 365),
+        Entry {
+            boundary: Boundary::Mount,
+            flags: Flags::MOUNT_ROOT,
+            ..dir("m", 0, 1, 9)
+        },
+        file("read-since", 1, 9, now - 2 * year),
+        file("unread-since", 1, 9, written - 1),
+        file("read-at-equal-times", 1, 9, written),
+        file("read-yesterday", 1, 9, now - year / 365),
+    ] {
+        arena.push(ScanEvent::Entry(e)).unwrap();
+    }
+    let rollup = roll_up(&mut arena);
+    let dir = env.index_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let id =
+        IndexWriter::write(&arena, &rollup, &crate::index::writer::totals::meta(), &dir).unwrap();
+    let index = crate::index::Index::open(&index_path(&dir, &id)).unwrap();
+    let live = ArenaView::new(&arena, &rollup, PathBuf::from("/r"));
+    let ask = |first_read: Vec<u64>, limit| StaleQuery {
+        now,
+        older_than: year,
+        atime: true,
+        first_read,
+        min_size: 0,
+        filters: Filters::default(),
+        sort: SortKey::Size,
+        reverse: false,
+        limit,
+        size: SizeKind::Allocated,
+        after: None,
+    };
+    let kept = |view: &dyn TreeView, q: &StaleQuery| {
+        let mut paths: Vec<String> = stale(view, q)
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        paths.sort();
+        paths
+    };
+    let every = [
+        "/r/m/read-at-equal-times",
+        "/r/m/read-since",
+        "/r/m/unread-since",
+        "/r/read-since",
+        "/r/unread-since",
+    ];
+    let judged = ["/r/m/unread-since", "/r/read-since", "/r/unread-since"];
+    for view in [&live as &dyn TreeView, &index] {
+        for limit in [None, Some(10)] {
+            assert_eq!(kept(view, &ask(Vec::new(), limit)), every, "{limit:?}");
+            assert_eq!(kept(view, &ask(vec![9], limit)), judged, "{limit:?}");
+            // A device the scan did not enter decides nothing.
+            assert_eq!(kept(view, &ask(vec![8], limit)), every, "{limit:?}");
+        }
+    }
+    // The index's own ranking keeps the same files, in the plan's SQL.
+    let q = ask(vec![9], Some(10));
+    let ranked = super::ranked_page(&index, q.cut().unwrap(), 10, None).unwrap();
+    let mut paths: Vec<String> = ranked
+        .ids
+        .iter()
+        .map(|&id| String::from_utf8(super::abs_path(&index, id)).unwrap())
+        .collect();
+    paths.sort();
+    assert_eq!(paths, judged);
+    // Without --atime the volumes' facts decide nothing.
+    let q = StaleQuery {
+        atime: false,
+        ..ask(vec![9], None)
+    };
+    assert_eq!(kept(&index, &q).len(), 7);
+    assert!(index.failure().is_none());
+}

@@ -26,7 +26,7 @@ use duscope_core::rescan;
 use duscope_core::resolve::resolve_path;
 use duscope_core::{CoreError, TimedOut};
 use duscope_mcp::roots::Visibility;
-use duscope_walk::{Attrs, EntryStat, HeldRoot};
+use duscope_walk::{AtimeUpdates, Attrs, EntryStat, HeldRoot};
 
 use super::scan::{self, Scanned};
 use super::treemap::shell_quote;
@@ -1533,20 +1533,52 @@ impl Source {
         }
     }
 
-    /// `atime_unreliable`, for `stale --atime`.
-    pub fn atime_unreliable(&self) -> Option<Warning> {
+    /// `atime_unreliable`, for files judged by their access times over
+    /// `age` nanoseconds, as `judged` judged them.
+    pub fn atime_unreliable(&self, age: i64, judged: super::query::Judged) -> Option<Warning> {
         match self {
             Source::Fresh { scanned, .. } => {
-                super::query::atime_unreliable(scanned.arena.volumes())
+                super::query::atime_unreliable(scanned.arena.volumes(), age, judged)
             }
-            Source::Saved { index, .. } => super::query::lagging_atime(
-                index
-                    .volumes()
-                    .iter()
-                    .filter(|v| v.entered)
-                    .map(|v| (lossy(&v.mount_point), v.options.clone())),
-            ),
+            Source::Saved { index, .. } => {
+                super::query::lagging_atime(
+                    index.volumes().into_iter().filter(|v| v.entered).map(|v| {
+                        super::query::Entered {
+                            mount_point: lossy(&v.mount_point),
+                            read_only: v.read_only,
+                            options: v.options,
+                            atime_updates: v.atime_updates,
+                        }
+                    }),
+                    age,
+                    judged,
+                )
+            }
         }
+    }
+
+    /// The devices of the volumes the scan entered where only the first
+    /// read after a change moves the access times, for `stale --atime`.
+    pub fn first_read(&self) -> Vec<u64> {
+        let first_read = Some(AtimeUpdates::FirstRead);
+        let mut devices: Vec<u64> = match self {
+            Source::Fresh { scanned, .. } => scanned
+                .arena
+                .volumes()
+                .iter()
+                .filter(|v| v.entered() && v.atime_updates == first_read)
+                .map(|v| v.dev)
+                .collect(),
+            Source::Saved { index, .. } => index
+                .volumes()
+                .iter()
+                .filter(|v| v.entered && v.atime_updates == first_read)
+                .map(|v| v.dev)
+                .collect(),
+        };
+        devices.sort_unstable();
+        devices.dedup();
+        devices
     }
 }
 
@@ -1799,6 +1831,7 @@ fn volume_entry(v: &IndexVolume) -> VolumeEntry {
         read_only: v.read_only,
         total_bytes: v.total_bytes.unwrap_or(0),
         free_bytes: v.free_bytes.unwrap_or(0),
+        atime_updates: v.atime_updates.map(AtimeUpdates::as_str),
         used_bytes: v.used_bytes,
         dev: v.dev,
         options: v.options.clone(),

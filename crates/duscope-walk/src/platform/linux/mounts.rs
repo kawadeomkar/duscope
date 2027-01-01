@@ -13,7 +13,10 @@ use std::sync::{Mutex, PoisonError};
 use super::statx;
 use crate::platform::posix;
 use crate::platform::posix::unlink::CheckedDir;
-use crate::{DirHandle, Entry, Kind, MountPoint, NameRef, Normalization, VolumeClass, VolumeInfo};
+use crate::{
+    AtimeUpdates, DirHandle, Entry, Kind, MountPoint, NameRef, Normalization, VolumeClass,
+    VolumeInfo,
+};
 
 /// One line of `/proc/self/mountinfo`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +121,23 @@ pub(super) fn class(fs_type: &str) -> VolumeClass {
         }
         "squashfs" | "iso9660" | "erofs" | "cramfs" | "udf" => VolumeClass::ReadOnlyImage,
         _ => VolumeClass::Local,
+    }
+}
+
+/// How reads move the access times of a mount with `options` (the
+/// mount's own words, then its superblock's): never on a read-only mount
+/// or under `noatime`, at most daily under `relatime`, and on every read
+/// otherwise, `strictatime` and a mount with no access-time word alike.
+/// `lazytime` decides nothing: it delays writing an access time to the
+/// disk, and `statx` reads the time a read set.
+pub(super) fn atime_updates(options: &[String]) -> AtimeUpdates {
+    let has = |option: &str| options.iter().any(|o| o == option);
+    if has("ro") || has("noatime") {
+        AtimeUpdates::Never
+    } else if has("relatime") {
+        AtimeUpdates::Daily
+    } else {
+        AtimeUpdates::EveryRead
     }
 }
 
@@ -652,6 +672,7 @@ fn describe(dev: u64, mount: Mount, sizes: Sizes) -> VolumeInfo {
         } else {
             Normalization::None
         },
+        atime_updates: Some(atime_updates(&mount.options)),
         options: mount.options,
         fs_type,
         total_bytes: sizes.total,
@@ -671,8 +692,8 @@ mod tests {
     use duscope_testkit::TestEnv;
 
     use super::{
-        Mount, Mounts, Sizes, Table, case_sensitive, is_mount_point, nearest_under,
-        parse_mountinfo, subvolume_of, vfs_sizes,
+        Mount, Mounts, Sizes, Table, atime_updates, case_sensitive, describe, is_mount_point,
+        nearest_under, parse_mountinfo, subvolume_of, vfs_sizes,
     };
     use crate::DirHandle;
 
@@ -919,6 +940,53 @@ mod tests {
         assert_eq!(case_sensitive("ntfs3", &[]), Some(true));
         assert_eq!(case_sensitive("ntfs3", &["nocase".to_owned()]), Some(false));
         assert_eq!(case_sensitive("hfsplus", &[]), None, "HFSX is sensitive");
+    }
+
+    #[test]
+    fn p5_core_21_each_volume_says_how_reads_move_its_access_times() {
+        use crate::AtimeUpdates::{Daily, EveryRead, Never};
+        // Each mount's own options, then its superblock's, as mountinfo
+        // lists them: the kernel shows `strictatime` as no word at all.
+        let table = parse_mountinfo(
+            b"\
+1 0 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n\
+2 1 8:2 / /strict rw,nosuid - ext4 /dev/sda2 rw\n\
+3 1 8:3 / /noatime rw,noatime - ext4 /dev/sda3 rw\n\
+4 1 8:4 / /ro ro,relatime - ext4 /dev/sda4 ro\n\
+5 1 8:5 / /sb-ro rw,relatime - ext4 /dev/sda5 ro\n\
+6 1 8:6 / /lazy rw,nosuid - ext4 /dev/sda6 rw,lazytime\n\
+7 1 8:7 / /lazy-rel rw,relatime - ext4 /dev/sda7 rw,lazytime\n\
+8 1 0:9 / /said rw,strictatime - tmpfs tmpfs rw\n",
+        );
+        let fact = |path| {
+            let m = mount(&table, path);
+            describe(1, m, Sizes::default()).atime_updates
+        };
+        assert_eq!(fact("/"), Some(Daily));
+        assert_eq!(fact("/strict"), Some(EveryRead));
+        assert_eq!(fact("/noatime"), Some(Never));
+        assert_eq!(fact("/ro"), Some(Never), "read-only mount");
+        assert_eq!(fact("/sb-ro"), Some(Never), "read-only superblock");
+        // `lazytime` decides nothing alone.
+        assert_eq!(fact("/lazy"), Some(EveryRead));
+        assert_eq!(fact("/lazy-rel"), Some(Daily));
+        assert_eq!(fact("/said"), Some(EveryRead));
+        assert_eq!(atime_updates(&[]), EveryRead);
+        // Every volume the provider reads carries it, as its options say.
+        let env = TestEnv::new();
+        let tmp = env.tmp_dir().canonicalize().unwrap();
+        let provider = super::super::LinuxProvider::new();
+        for path in [tmp.as_path(), Path::new("/")] {
+            let volume = crate::Provider::volume(&provider, path).unwrap();
+            assert_eq!(
+                volume.atime_updates,
+                Some(atime_updates(&volume.options)),
+                "{volume:?}"
+            );
+            let listed =
+                crate::Provider::mount_info(&provider, &volume.mount_point, volume.dev).unwrap();
+            assert_eq!(listed.atime_updates, volume.atime_updates, "{listed:?}");
+        }
     }
 
     /// P5-CORE-10: `clean`'s mount points, by what an entry is, whether its

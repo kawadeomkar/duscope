@@ -162,7 +162,8 @@ not be read whole, whatever its figure. An entry that changed since the saved sc
 (`path_changed`): scan it again, then explain it again. A call
 is a dry run unless `dry_run` is `false`, and one refused item stops the whole call. The tool is marked
 `_meta["anthropic/requiresUserInteraction"]: true`; a client that honours it asks before every
-call.
+call. Rows `duscope_stale` found with `atime` are not yet a list to delete: read its
+`atime_unreliable` warning first, which says where a read may not have moved a file's access time.
 
 A handle is opaque: the `path` beside it is what the person approving the call reads, so it must
 be the path the handle names, byte for byte, as `duscope_explain` printed it (`query.path`). An
