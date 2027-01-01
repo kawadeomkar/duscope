@@ -44,6 +44,7 @@ dirs
   21|mode|INTEGER|0||0
   22|uid|INTEGER|0||0
   23|gid|INTEGER|0||0
+  24|vanished|INTEGER|0||0
 files
   0|id|INTEGER|0||1
   1|parent_id|INTEGER|1||0

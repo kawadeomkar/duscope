@@ -597,10 +597,8 @@ impl Normalization {
 /// A directory the walk does not enter gets `Skipped`, then its `DirClosed`,
 /// after its entry; for a later link of a folder with more than one hard
 /// link ([`Skip::LaterLink`]) they can come after its parent's `DirClosed`,
-/// once the walk knows which link it enters. One `Error` may come after its
-/// directory's `DirClosed`: a subdirectory that could not be read for
-/// `ELOOP`, `ENAMETOOLONG` or `EIO` is an error of its parent, known only
-/// once the subdirectory is read; it arrives before the subdirectory's own
+/// once the walk knows which link it enters. An `Error` arrives with the
+/// entries of the directory its `dir` names, before that directory's
 /// `DirClosed`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScanEvent {

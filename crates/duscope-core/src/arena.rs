@@ -454,6 +454,9 @@ pub struct Arena {
     errors: Vec<ScanError>,
     volumes: Vec<VolumeInfo>,
     vanished: u64,
+    /// Each directory's part of `vanished`, for the directories that have
+    /// one.
+    vanished_in: HashMap<DirId, u64>,
     root_dev: u64,
     root_mnt_id: u64,
     /// The tree's source left out an entry's modification time: an import
@@ -481,6 +484,7 @@ impl Arena {
             errors: Vec::new(),
             volumes: Vec::new(),
             vanished: 0,
+            vanished_in: HashMap::new(),
             root_dev: 0,
             root_mnt_id: 0,
             times_absent: false,
@@ -497,7 +501,10 @@ impl Arena {
                     self.dirs.slot(dir.index()).flags |= DirRec::UNREADABLE;
                 }
             }
-            ScanEvent::Vanished { .. } => self.vanished += 1,
+            ScanEvent::Vanished { dir, .. } => {
+                self.vanished += 1;
+                *self.vanished_in.entry(dir).or_default() += 1;
+            }
             ScanEvent::Volume(volume) => self.push_volume(volume),
             ScanEvent::Error(error) => self.errors.push(error),
             ScanEvent::Skipped {
@@ -878,6 +885,15 @@ impl Arena {
     /// Entries that vanished between listing and reading.
     pub fn vanished(&self) -> u64 {
         self.vanished
+    }
+
+    /// The entries that vanished of the directory `dir`: those it listed
+    /// that were gone before the walk read them, and itself, once, when it
+    /// was gone before the walk read it ([`ScanEvent::Vanished`]'s `dir`).
+    /// Its own, not its subtree's: [`Arena::vanished`] is their sum over
+    /// every directory.
+    pub fn vanished_in(&self, dir: DirId) -> u64 {
+        self.vanished_in.get(&dir).copied().unwrap_or(0)
     }
 
     /// Whether the tree's source left out the modification time of an

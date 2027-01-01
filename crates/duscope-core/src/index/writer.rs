@@ -1290,7 +1290,7 @@ fn entry_rows(
 ) -> rusqlite::Result<()> {
     let mut dir_row = tx.prepare(
         "INSERT INTO dirs VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, \
-         ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+         ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
     )?;
     let mut file_row = tx.prepare(
         "INSERT INTO files VALUES \
@@ -1350,6 +1350,7 @@ fn entry_rows(
                     errors: arena.unreadable().get(&dir).copied(),
                     full: arena.full(idx),
                     times: scanned,
+                    vanished: scanned.then(|| arena.vanished_in(dir)),
                 },
             )?;
             continue;
@@ -1452,6 +1453,10 @@ struct DirRow<'a> {
     /// Whether `full` holds the access and creation times: an import's
     /// holds the owner and mode alone.
     times: bool,
+    /// The entries of the directory that vanished
+    /// ([`Arena::vanished_in`]); none for an import, whose file keeps no
+    /// count.
+    vanished: Option<u64>,
 }
 
 fn insert_dir(stmt: &mut Statement<'_>, r: &DirRow<'_>) -> rusqlite::Result<usize> {
@@ -1480,6 +1485,7 @@ fn insert_dir(stmt: &mut Statement<'_>, r: &DirRow<'_>) -> rusqlite::Result<usiz
         r.full.map(|f| f.mode),
         r.full.map(|f| f.uid),
         r.full.map(|f| f.gid),
+        r.vanished.map(signed),
     ])
 }
 

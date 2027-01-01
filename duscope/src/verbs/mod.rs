@@ -206,6 +206,27 @@ pub(crate) fn set_running_verb(verb: Option<&Verb>) {
     VERB.with(|running| running.set(verb.map_or("scan", verb_name)));
 }
 
+thread_local! {
+    /// The configuration's `index_dir` as the command on this thread read
+    /// it ([`set_configured_index_dir`]).
+    static CONFIGURED_INDEX_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Records `dir`, the configuration's `index_dir` (`None` where it names
+/// none), for the command on this thread, once the file is read: the
+/// directory a command without `--index-dir` or `DUSCOPE_INDEX_DIR`
+/// reads, so that a hint naming a scan saved there needs neither.
+pub(crate) fn set_configured_index_dir(dir: Option<PathBuf>) {
+    CONFIGURED_INDEX_DIR.with(|configured| configured.replace(dir));
+}
+
+/// The configuration's `index_dir` for the command on this thread
+/// ([`set_configured_index_dir`]).
+pub(crate) fn configured_index_dir() -> Option<PathBuf> {
+    CONFIGURED_INDEX_DIR.with(|configured| configured.borrow().clone())
+}
+
 /// How a hint tells its reader to run the verb on this thread again: `run
 /// duscope VERB` from a shell; under an MCP tool call, which takes no
 /// command line, `call duscope_TOOL`.

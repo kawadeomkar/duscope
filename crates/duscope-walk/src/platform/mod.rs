@@ -665,6 +665,48 @@ fn tcc_denied() -> bool {
     cfg!(debug_assertions) && std::env::var_os("DUSCOPE_TEST_TCC").is_some_and(|v| v == "denied")
 }
 
+/// The folders of a home that macOS's privacy protections (TCC) refuse to
+/// a process without Full Disk Access, which the probe opens: a heuristic,
+/// since Full Disk Access has no API.
+pub(crate) const TCC_PROBES: [&str; 2] = ["Library/Mail", "Library/Safari"];
+
+/// The folders of `home` the privacy protections keep from a process
+/// without Full Disk Access ([`TCC_PROBES`]) that lie below `root`, each
+/// relative to it, by any path the system gives it ([`below`]): on macOS,
+/// and elsewhere only where a test run asked for the refusal
+/// ([`tcc_denied`]).
+pub(crate) fn privacy_protected_below(
+    root: &std::path::Path,
+    home: &std::path::Path,
+) -> Vec<std::path::PathBuf> {
+    if cfg!(target_os = "macos") || tcc_denied() {
+        TCC_PROBES
+            .iter()
+            .flat_map(|rel| below(root, &home.join(rel)))
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// `path` relative to `root`, both absolute and resolved, by each path the
+/// system gives it that lies at or below `root`: on macOS a directory of
+/// the Data volume has two.
+#[cfg(target_os = "macos")]
+fn below(root: &std::path::Path, path: &std::path::Path) -> Vec<std::path::PathBuf> {
+    macos::below(root, path)
+}
+
+/// `path` relative to `root`, both absolute and resolved, where it lies at
+/// or below `root`: a directory has one path on this platform.
+#[cfg(not(target_os = "macos"))]
+fn below(root: &std::path::Path, path: &std::path::Path) -> Vec<std::path::PathBuf> {
+    path.strip_prefix(root)
+        .map(std::path::Path::to_path_buf)
+        .into_iter()
+        .collect()
+}
+
 /// Whether this process lacks Full Disk Access, by the probe of `home`.
 #[cfg(target_os = "macos")]
 pub(crate) fn full_disk_access_missing(home: &std::path::Path) -> bool {

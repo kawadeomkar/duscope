@@ -30,6 +30,7 @@ use duscope_walk::{
 };
 use globset::{Glob, GlobBuilder};
 
+use super::treemap::shell_quote;
 use super::{Exit, Failure};
 use crate::cli::{AttrsArg, ProviderArg, ScanArgs, WalkArgs};
 use crate::out::{Output, iso8601, thousands};
@@ -185,7 +186,7 @@ pub fn scan_block(
             AttrsArg::Full => "full",
         },
         thread_count: summary.threads as u64,
-        fs_type: arena.volumes().first().map(|v| v.fs_type.clone()),
+        fs_type: root_volume(arena, view.root_path()).map(|v| v.fs_type.clone()),
         device_confined: walk_args.one_file_system,
         total_allocated_bytes: root.allocated,
         total_apparent_bytes: root.apparent,
@@ -219,6 +220,28 @@ pub fn scan_block(
         excluded,
         excluded_unlisted,
     }
+}
+
+/// The volume the scan's root, `root`, lies on, of the volumes the walk
+/// met ([`holds_root`]). `None` where the walk could not read it, which it
+/// logs: a volume it met below the root is another filesystem, entered or
+/// not, and names nothing of the root's.
+pub fn root_volume<'a>(arena: &'a Arena, root: &Path) -> Option<&'a duscope_walk::VolumeInfo> {
+    let (dev, _) = arena.root_volume();
+    arena
+        .volumes()
+        .iter()
+        .find(|v| holds_root(v.dev, &v.mount_point, dev, root))
+}
+
+/// Whether the volume on device `dev` mounted at `mount` is the one a root
+/// at `root`, on device `root_dev`, lies on: the root's device, mounted at
+/// the root or anywhere but below it (above it, or, for macOS's Data
+/// volume, at `/System/Volumes/Data` for a root reached through a
+/// firmlink). One mounted below the root is a mount the walk met there,
+/// though it shares the root's device (a bind mount of its filesystem).
+pub fn holds_root(dev: u64, mount: &Path, root_dev: u64, root: &Path) -> bool {
+    dev == root_dev && (mount == root || !mount.starts_with(root))
 }
 
 /// The directories the excludes kept the scan out of, path bytewise: the
@@ -459,7 +482,7 @@ fn write_index_with(
     armed: bool,
 ) -> Result<ScanId, Failure> {
     super::scans::sweep_temporaries(dir);
-    let root_volume = scanned.arena.volumes().first();
+    let root_volume = root_volume(&scanned.arena, &scanned.root);
     let meta = ScanMeta {
         scan_id: id.clone(),
         root: scanned.root.as_os_str().as_bytes().to_vec(),
@@ -683,12 +706,29 @@ pub(super) fn scan_options(walk: &WalkArgs, excludes: &[String]) -> ScanOptions 
     }
 }
 
-/// The scan's warnings.
+/// The scan's warnings, of a scan that is not saved ([`warnings_saved`]):
+/// the tests' shorthand.
+#[cfg(test)]
 pub fn warnings(scanned: &Scanned) -> Vec<Warning> {
+    warnings_saved(scanned, None)
+}
+
+/// The scan's warnings; `saved` names the saved scan it is, or is saved as
+/// once the output is out (`scan --save`, `rescan`): its id and index file.
+/// Where a warning's hint names the command that takes the scan again, a
+/// saved scan's is a rescan of it, another's a scan saved ([`Retake`]).
+pub fn warnings_saved(scanned: &Scanned, saved: Option<(&str, &Path)>) -> Vec<Warning> {
     let summary = &scanned.summary;
     let view = scanned.view();
+    let retake = || Retake::of(&scanned.root, saved.filter(|_| scanned.source == "scan"));
+    let partial = PartialRead {
+        dirs: summary.unreadable_dirs,
+        entries: summary.entry_errors,
+        protected: None,
+    }
+    .over(&view, retake);
     let mut warnings = quality_warnings(
-        summary.unreadable_dirs,
+        partial,
         Mounts {
             volumes: summary.mounts_excluded,
             automount_points: view.automount_points(0),
@@ -701,7 +741,7 @@ pub fn warnings(scanned: &Scanned) -> Vec<Warning> {
     warnings.extend(upper_bound(view.node(0).upper_bound));
     warnings.extend(dataless_present(view.dataless(0)));
     if scanned.full_disk_access_missing {
-        warnings.push(full_disk_access_missing());
+        warnings.push(full_disk_access_missing(&retake()));
     }
     warnings
 }
@@ -727,16 +767,30 @@ pub fn dataless_present(dataless: Dataless) -> Option<Warning> {
 /// probe's folders, so a scan of the home misses what they protect. The
 /// grant belongs to the app that started duscope (the terminal), or, over
 /// MCP, to the app that runs the server, which the warning names when the
-/// process's ancestors tell it.
-pub fn full_disk_access_missing() -> Warning {
-    let mcp = SERVING_MCP.load(Ordering::Relaxed);
-    let app = duscope_walk::host_app();
-    let (holder, grantee) = match (&app, mcp) {
-        (Some(app), true) => (
-            format!("{app}, the app running this MCP server,"),
-            app.clone(),
+/// process's ancestors tell it. Its hint names the command that takes the
+/// scan again once the grant is made (`retake`).
+pub fn full_disk_access_missing(retake: &Retake) -> Warning {
+    let (holder, _) = host_app();
+    Warning {
+        code: "full_disk_access_missing",
+        message: format!(
+            "{holder} has no Full Disk Access: macOS refused to open ~/Library/Mail and \
+             ~/Library/Safari, so the folders it protects are left out of the totals"
         ),
-        (Some(app), false) => (format!("{app}, the app running duscope,"), app.clone()),
+        count: None,
+        hint: Some(full_disk_access_hint(retake)),
+    }
+}
+
+/// The app whose Full Disk Access a scan has, as a warning names it (the
+/// holder, with what it is) and as its hint asks for the grant (the
+/// grantee): the app that started duscope (the terminal), or, over MCP,
+/// the app that runs the server.
+fn host_app() -> (String, String) {
+    let mcp = SERVING_MCP.load(Ordering::Relaxed);
+    match (duscope_walk::host_app(), mcp) {
+        (Some(app), true) => (format!("{app}, the app running this MCP server,"), app),
+        (Some(app), false) => (format!("{app}, the app running duscope,"), app),
         (None, true) => (
             "the app running this MCP server".to_owned(),
             "the app that starts duscope mcp".to_owned(),
@@ -745,24 +799,174 @@ pub fn full_disk_access_missing() -> Warning {
             "the terminal running duscope".to_owned(),
             "your terminal app".to_owned(),
         ),
-    };
-    let rerun = if mcp {
-        "restart it, and call duscope_scan again"
-    } else {
-        "then rerun duscope scan"
-    };
-    Warning {
-        code: "full_disk_access_missing",
-        message: format!(
-            "{holder} has no Full Disk Access: macOS refused to open ~/Library/Mail and \
-             ~/Library/Safari, so the folders it protects are left out of the totals"
-        ),
-        count: None,
-        hint: Some(format!(
-            "Grant {grantee} Full Disk Access in System Settings > Privacy & Security > Full \
-             Disk Access, {rerun}"
-        )),
     }
+}
+
+/// The Full Disk Access hint: grant it, then take the scan again so that
+/// the next read takes the new scan (`retake`). Over MCP, `duscope_scan`
+/// saves the scan it runs, which the next tool call reads.
+fn full_disk_access_hint(retake: &Retake) -> String {
+    let (_, grantee) = host_app();
+    let rerun = if SERVING_MCP.load(Ordering::Relaxed) {
+        "restart it, and call duscope_scan again".to_owned()
+    } else {
+        format!("then run {}", retake.command())
+    };
+    format!(
+        "Grant {grantee} Full Disk Access in System Settings > Privacy & Security > Full Disk \
+         Access, {rerun}"
+    )
+}
+
+/// The command a hint names to take a scan again once what kept it from
+/// reading is fixed, so that the next read of the path takes the new scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Retake {
+    /// A saved scan of `root`, the one `id` names in the index file `file`:
+    /// `duscope rescan --full --scan <id> <root>`, which takes that scan
+    /// again with its options, into its index directory, named as every
+    /// hint names a saved scan ([`super::next::command`]: `--index-dir`
+    /// where a command without it would not find the scan). A whole read: a
+    /// rescan that reads only what changed takes from the saved scan each
+    /// folder whose times have not moved, and a grant of access moves none.
+    Rescan {
+        /// The scan's root.
+        root: PathBuf,
+        /// Its id.
+        id: String,
+        /// Its index file.
+        file: PathBuf,
+    },
+    /// A scan of the root not saved, or a tree `import` read, which no
+    /// rescan takes again: `duscope scan --save <root>`, which a later read
+    /// takes over any older saved scan of it.
+    Save(PathBuf),
+}
+
+impl Retake {
+    /// How a scan of `root` is taken again: a rescan of the saved scan
+    /// `saved` names (its id and index file), else a scan saved.
+    pub fn of(root: &Path, saved: Option<(&str, &Path)>) -> Retake {
+        match saved {
+            Some((id, file)) => Retake::Rescan {
+                root: root.to_owned(),
+                id: id.to_owned(),
+                file: file.to_owned(),
+            },
+            None => Retake::Save(root.to_owned()),
+        }
+    }
+
+    /// The command, its words quoted for a shell.
+    fn command(&self) -> String {
+        match self {
+            Retake::Rescan { root, id, file } => format!(
+                "{} {}",
+                super::next::command("rescan", None, &["--full"], id, file),
+                shell_quote(&root.to_string_lossy())
+            ),
+            Retake::Save(root) => format!(
+                "duscope scan --save {}",
+                shell_quote(&root.to_string_lossy())
+            ),
+        }
+    }
+}
+
+/// What a scan could not read under the path read, for `partial_read` and
+/// `--strict`: the directories it could not read, and the entries the
+/// directories it read listed but it could not examine (a mode that lets a
+/// folder be listed but not searched, an `ELOOP`, an `EIO`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PartialRead {
+    /// The directories it could not read.
+    pub dirs: u64,
+    /// The entries it could not examine.
+    pub entries: u64,
+    /// Where one of the directories is a folder of the home that macOS's
+    /// privacy protections keep from a process without Full Disk Access
+    /// ([`PartialRead::over`]): how the scan is taken again once the grant
+    /// is made, which `partial_read`'s hint then names.
+    pub protected: Option<Retake>,
+}
+
+/// Directories alone, of a caller that counts no entries.
+impl From<u64> for PartialRead {
+    fn from(dirs: u64) -> PartialRead {
+        PartialRead {
+            dirs,
+            ..PartialRead::default()
+        }
+    }
+}
+
+impl PartialRead {
+    /// Everything the scan could not read, directories and entries.
+    pub fn count(&self) -> u64 {
+        self.dirs.saturating_add(self.entries)
+    }
+
+    /// What the scan could not read, each kind with a count named: the
+    /// directories alone, the entries alone, or both.
+    pub fn said(&self) -> String {
+        let dirs = format!("{} directories could not be read", thousands(self.dirs));
+        let entries = format!("{} entries could not be examined", thousands(self.entries));
+        match (self.dirs, self.entries) {
+            (_, 0) => dirs,
+            (0, _) => entries,
+            _ => format!("{dirs} and {entries}"),
+        }
+    }
+
+    /// With [`PartialRead::protected`] set, to `retake`, where a folder the
+    /// privacy protections keep ([`duscope_walk::privacy_protected_below`])
+    /// lies under the path `view` reads and could not be read. Each is found
+    /// from the path down by its subdirectories' names, only where a
+    /// directory could not be read.
+    #[must_use]
+    pub fn over(mut self, view: &dyn TreeView, retake: impl FnOnce() -> Retake) -> PartialRead {
+        if self.dirs > 0
+            && protected_below(view.root_path())
+                .iter()
+                .any(|rel| unread_at(view, rel))
+        {
+            self.protected = Some(retake());
+        }
+        self
+    }
+}
+
+/// The folders of the home that macOS's privacy protections keep from a
+/// process without Full Disk Access that lie below `root`, each relative to
+/// it, by either path the walk knows for it; the home resolved as the probe
+/// resolves it.
+fn protected_below(root: &Path) -> Vec<PathBuf> {
+    let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) else {
+        return Vec::new();
+    };
+    let cwd = std::env::current_dir().unwrap_or_default();
+    duscope_walk::privacy_protected_below(root, &resolve_path(&cwd, Path::new(&home)).real)
+}
+
+/// Whether the directory at `rel`, relative to the path `view` reads, is in
+/// the scan and could not be read.
+fn unread_at(view: &dyn TreeView, rel: &Path) -> bool {
+    let mut at = 0;
+    for part in rel.components() {
+        let std::path::Component::Normal(name) = part else {
+            return false;
+        };
+        let child = view
+            .child_dirs(at)
+            .into_iter()
+            .map(|(id, _)| id)
+            .find(|&id| *view.name(id) == *name.as_bytes());
+        match child {
+            Some(id) => at = id,
+            None => return false,
+        }
+    }
+    view.node(at).unreadable
 }
 
 /// `clones_unavailable`, when `--clones` was asked of a filesystem without
@@ -780,8 +984,9 @@ pub fn clones_unavailable(unavailable: bool) -> Option<Warning> {
     })
 }
 
-/// `partial_read`'s hint. A list verb, which takes `--strict`, also offers
-/// it ([`offer_strict`]).
+/// `partial_read`'s hint, unless a folder the privacy protections keep is
+/// among those unread ([`PartialRead::protected`]). A list verb, which
+/// takes `--strict`, also offers it ([`offer_strict`]).
 const PARTIAL_READ_HINT: &str = "Rerun duscope as a user who can read them";
 
 /// What a scan did not enter for a mount's reason, for `mounts_excluded`.
@@ -795,19 +1000,26 @@ pub struct Mounts {
 }
 
 /// What a scan says of its own totals, in a fresh scan or a saved one:
-/// directories it could not read, mounts it did not enter, and entries
-/// that vanished while it read them.
-pub fn quality_warnings(unreadable_dirs: u64, mounts: Mounts, vanished: u64) -> Vec<Warning> {
+/// what it could not read (`partial`), mounts it did not enter, and entries
+/// that vanished while it read them, each counted under the path read.
+pub fn quality_warnings(
+    partial: impl Into<PartialRead>,
+    mounts: Mounts,
+    vanished: u64,
+) -> Vec<Warning> {
+    let partial = partial.into();
     let mut warnings = Vec::new();
-    if unreadable_dirs > 0 {
+    if partial.count() > 0 {
         warnings.push(Warning {
             code: "partial_read",
-            message: format!(
-                "{} directories could not be read; the totals are a lower bound",
-                thousands(unreadable_dirs)
+            message: format!("{}; the totals are a lower bound", partial.said()),
+            count: Some(partial.count()),
+            hint: Some(
+                partial
+                    .protected
+                    .as_ref()
+                    .map_or_else(|| PARTIAL_READ_HINT.to_owned(), full_disk_access_hint),
             ),
-            count: Some(unreadable_dirs),
-            hint: Some(PARTIAL_READ_HINT.to_owned()),
         });
     }
     let mounts_excluded = mounts.volumes + mounts.automount_points;
@@ -851,9 +1063,12 @@ pub fn quality_warnings(unreadable_dirs: u64, mounts: Mounts, vanished: u64) -> 
 
 /// The warnings of a list verb (`top`, `tree`, `by-type`, `stale`,
 /// `caches`), the verbs that take `--strict`: `partial_read`'s hint offers
-/// it too.
+/// it too, unless it is the Full Disk Access one.
 pub fn offer_strict(warnings: &mut [Warning]) {
-    for warning in warnings.iter_mut().filter(|w| w.code == "partial_read") {
+    for warning in warnings
+        .iter_mut()
+        .filter(|w| w.code == "partial_read" && w.hint.as_deref() == Some(PARTIAL_READ_HINT))
+    {
         warning.hint = Some(format!(
             "{PARTIAL_READ_HINT}, or with --strict to fail instead"
         ));
@@ -1902,7 +2117,7 @@ pub(super) mod tests {
     use duscope_core::CoreError;
     use duscope_core::arena::Arena;
     use duscope_core::index::{Index, ScanId, index_path};
-    use duscope_core::query::SizeKind;
+    use duscope_core::query::{SizeKind, TreeView as _};
     use duscope_core::rollup::roll_up;
     use duscope_walk::{Attrs, DirId, MemProvider, ScanEvent, WalkOptions, walk_with};
 
@@ -2991,5 +3206,346 @@ pub(super) mod tests {
                 drop(scan);
             }
         });
+    }
+
+    /// A scan of `tree`, rooted at `/t`, as [`scanned`] makes one.
+    fn scanned_of(tree: &MemProvider) -> Scanned {
+        let mut arena = Arena::new(Attrs::Basic);
+        let summary = walk_with(tree, Path::new("/t"), &WalkOptions::default(), |event| {
+            arena.push(event).unwrap();
+        })
+        .unwrap();
+        let rollup = roll_up(&mut arena);
+        Scanned {
+            arena,
+            rollup,
+            summary,
+            elapsed: Duration::ZERO,
+            root: "/t".into(),
+            root_as_given: "/t".into(),
+            clones_asked: false,
+            started_ns: 0,
+            finished_ns: 0,
+            parent: None,
+            incremental: None,
+            volatile: None,
+            fallback: None,
+            source: "scan",
+            full_disk_access_missing: false,
+            stop: std::sync::Arc::default(),
+            baseline: duscope_core::rescan::Baseline::default(),
+        }
+    }
+
+    /// A tree where one entry of `x` and one of `x/deep` vanished, and none
+    /// under `y`.
+    fn vanishing() -> MemProvider {
+        /// `ENOENT`, 2 on Linux and macOS alike.
+        const ENOENT: i32 = 2;
+        let mut tree = MemProvider::new("/t");
+        tree.file("x/kept", 10)
+            .file("x/gone", 10)
+            .unstatable("x/gone", ENOENT)
+            .file("x/deep/gone", 10)
+            .unstatable("x/deep/gone", ENOENT)
+            .file("y/a", 10);
+        tree
+    }
+
+    /// `scanned` saved under `dir`; then, read at each of `rels`, the count
+    /// of its `vanished` warning and of its scan block's `vanished_count`.
+    fn vanished_at(
+        scanned: &Scanned,
+        dir: &Path,
+        alter: &str,
+        rels: &[&[&[u8]]],
+    ) -> Vec<(Option<u64>, u64)> {
+        let Some(Verb::Scan(args)) = Cli::try_parse_from(["duscope", "scan", "/t"]).unwrap().verb
+        else {
+            panic!("not scan");
+        };
+        let id = ScanId::new(b"/t", 0, [0; 8]);
+        write_index(scanned, &args.walk, &[], &id, dir).unwrap();
+        let file = index_path(dir, &id);
+        if !alter.is_empty() {
+            rusqlite::Connection::open(&file)
+                .unwrap()
+                .execute_batch(alter)
+                .unwrap();
+        }
+        rels.iter()
+            .map(|rel| {
+                let index = Index::open(&file).unwrap();
+                let base = index.lookup(rel.iter().copied()).unwrap();
+                let source = Source::Saved {
+                    index: Box::new(index),
+                    base,
+                    unreadable: 0,
+                    stale: None,
+                };
+                let warned = source
+                    .warnings(&args.walk)
+                    .into_iter()
+                    .find(|w| w.code == "vanished")
+                    .and_then(|w| w.count);
+                let block = source.scan_block(&args.walk, SizeKind::Allocated, None);
+                (warned, block.vanished_count)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn p5_core_34_vanished_counts_the_path_read() {
+        let scanned = scanned_of(&vanishing());
+        // A scan run now answers as before: the whole tree is the path.
+        let warned = warnings(&scanned)
+            .into_iter()
+            .find(|w| w.code == "vanished")
+            .and_then(|w| w.count);
+        assert_eq!(warned, Some(2));
+        // Saved, and read at its root, at a path holding an entry that
+        // vanished and at one beside them: the warning counts the path's,
+        // the scan block the whole scan's. A file holds none: the one beside
+        // those that vanished, and the one beside them.
+        let dir = tempfile::tempdir().unwrap();
+        let read = vanished_at(
+            &scanned,
+            dir.path(),
+            "",
+            &[
+                &[],
+                &[b"x"],
+                &[b"x", b"deep"],
+                &[b"y"],
+                &[b"x", b"kept"],
+                &[b"y", b"a"],
+            ],
+        );
+        assert_eq!(
+            read,
+            [
+                (Some(2), 2),
+                (Some(2), 2),
+                (Some(1), 2),
+                (None, 2),
+                (None, 2),
+                (None, 2)
+            ]
+        );
+    }
+
+    #[test]
+    fn p5_core_34_a_saved_scan_keeps_each_folders_vanished_count() {
+        let scanned = scanned_of(&vanishing());
+        let Some(Verb::Scan(args)) = Cli::try_parse_from(["duscope", "scan", "/t"]).unwrap().verb
+        else {
+            panic!("not scan");
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let id = ScanId::new(b"/t", 0, [0; 8]);
+        write_index(&scanned, &args.walk, &[], &id, dir.path()).unwrap();
+        let file = index_path(dir.path(), &id);
+        let rows = |file: &Path| {
+            let db = rusqlite::Connection::open(file).unwrap();
+            let mut stmt = db
+                .prepare("SELECT name, vanished FROM dirs WHERE id > 0 ORDER BY id")
+                .unwrap();
+            let rows: Vec<(Vec<u8>, Option<i64>)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            rows
+        };
+        // Each folder its own count, 0 where nothing vanished.
+        assert_eq!(
+            rows(&file),
+            [
+                (b"x".to_vec(), Some(1)),
+                (b"deep".to_vec(), Some(1)),
+                (b"y".to_vec(), Some(0))
+            ]
+        );
+        let index = Index::open(&file).unwrap();
+        let under = |rel: &[&[u8]]| {
+            let id = index.lookup(rel.iter().copied()).unwrap();
+            index.vanished_under(id, index.node(id).last_id)
+        };
+        assert_eq!(under(&[]), Some(2));
+        assert_eq!(under(&[b"x"]), Some(2));
+        assert_eq!(under(&[b"x", b"deep"]), Some(1));
+        assert_eq!(under(&[b"y"]), Some(0));
+        // A file's range holds no folder, and nothing that vanished.
+        assert_eq!(under(&[b"x", b"kept"]), Some(0));
+        // An import keeps no count: NULL in every row, none vanished.
+        let mut imported = scanned_of(&{
+            let mut tree = MemProvider::new("/t");
+            tree.file("x/kept", 10);
+            tree
+        });
+        imported.source = "import:ncdu";
+        let dir = tempfile::tempdir().unwrap();
+        write_index(&imported, &args.walk, &[], &id, dir.path()).unwrap();
+        let file = index_path(dir.path(), &id);
+        assert_eq!(rows(&file), [(b"x".to_vec(), None)]);
+        let index = Index::open(&file).unwrap();
+        assert_eq!(index.vanished_under(0, index.node(0).last_id), Some(0));
+    }
+
+    /// `tree`, whose root `/t` is on a volume that cannot be read, with a
+    /// filesystem mounted at `/t/m`: another device's (`dev` 99), or one on
+    /// the root's own device (`dev` `None`), as a bind mount of the root's
+    /// filesystem is.
+    struct RootVolumeUnread<'a> {
+        tree: &'a MemProvider,
+        dev: Option<u64>,
+    }
+
+    impl duscope_walk::Provider for RootVolumeUnread<'_> {
+        fn read_dir(
+            &self,
+            dir: &duscope_walk::DirHandle,
+            opts: &WalkOptions,
+            out: &mut Vec<duscope_walk::Entry>,
+            errs: &mut Vec<duscope_walk::ScanError>,
+        ) -> std::io::Result<()> {
+            let start = out.len();
+            self.tree.read_dir(dir, opts, out, errs)?;
+            let at = dir.path();
+            for entry in &mut out[start..] {
+                let mount = at == Path::new("/t") && entry.name.as_bytes() == b"m";
+                if mount {
+                    entry.boundary = duscope_walk::Boundary::Mount;
+                }
+                if mount || at.starts_with("/t/m") {
+                    entry.mnt_id = 99;
+                    entry.dev = self.dev.unwrap_or(entry.dev);
+                }
+            }
+            Ok(())
+        }
+
+        fn volume(&self, path: &Path) -> std::io::Result<duscope_walk::VolumeInfo> {
+            if path == Path::new("/t") {
+                return Err(std::io::Error::from_raw_os_error(5));
+            }
+            let mut volume = self.tree.volume(path)?;
+            volume.mount_point = path.to_owned();
+            volume.mnt_id = 99;
+            volume.dev = self.dev.unwrap_or(volume.dev);
+            volume.fs_type = "below".to_owned();
+            Ok(volume)
+        }
+
+        fn root(&self, path: &Path, opts: &WalkOptions) -> std::io::Result<duscope_walk::Entry> {
+            self.tree.root(path, opts)
+        }
+    }
+
+    #[test]
+    fn p5_core_34_fs_type_is_null_when_the_roots_volume_cannot_be_read() {
+        let mut tree = MemProvider::new("/t");
+        tree.file("a", 10).file("m/b", 10);
+        // A mount of another device, entered; one of the root's own device,
+        // entered, and not entered under -x.
+        for (dev, x) in [(Some(99), false), (None, false), (None, true)] {
+            let provider = RootVolumeUnread { tree: &tree, dev };
+            let opts = WalkOptions {
+                one_file_system: x,
+                ..WalkOptions::default()
+            };
+            let mut arena = Arena::new(Attrs::Basic);
+            let summary = walk_with(&provider, Path::new("/t"), &opts, |event| {
+                arena.push(event).unwrap();
+            })
+            .unwrap();
+            let rollup = roll_up(&mut arena);
+            let mut scanned = scanned_of(&tree);
+            scanned.arena = arena;
+            scanned.rollup = rollup;
+            scanned.summary = summary;
+            let case = format!("dev {dev:?}, -x {x}");
+            // The walk met the mount, and recorded no volume for the root.
+            let met: Vec<&Path> = scanned
+                .arena
+                .volumes()
+                .iter()
+                .map(|v| v.mount_point.as_path())
+                .collect();
+            assert_eq!(met, [Path::new("/t/m")], "{case}");
+            let argv: &[&str] = if x {
+                &["duscope", "scan", "-x", "/t"]
+            } else {
+                &["duscope", "scan", "/t"]
+            };
+            let Some(Verb::Scan(parsed)) = Cli::try_parse_from(argv).unwrap().verb else {
+                panic!("not scan");
+            };
+            let block = scan_block(&scanned, &parsed.walk, SizeKind::Allocated, None);
+            assert_eq!(block.fs_type, None, "{case}");
+            assert_eq!(block.volumes.len(), 1, "{case}");
+            // Saved: no filesystem, nor the sizes of one, for the root.
+            let dir = tempfile::tempdir().unwrap();
+            let id = ScanId::new(b"/t", 0, [0; 8]);
+            write_index(&scanned, &parsed.walk, &[], &id, dir.path()).unwrap();
+            let index = Index::open(&index_path(dir.path(), &id)).unwrap();
+            assert_eq!(
+                (index.meta().volume_total, index.meta().volume_free),
+                (0, 0),
+                "{case}"
+            );
+            let saved = Source::Saved {
+                index: Box::new(index),
+                base: 0,
+                unreadable: 0,
+                stale: None,
+            };
+            let block = saved.scan_block(&parsed.walk, SizeKind::Allocated, None);
+            assert_eq!(block.fs_type, None, "{case}");
+        }
+        // The root's volume read, beside the mount: the root's own.
+        let provider = RootVolumeUnread {
+            tree: &tree,
+            dev: None,
+        };
+        let mut arena = Arena::new(Attrs::Basic);
+        walk_with(
+            &provider,
+            Path::new("/t/m"),
+            &WalkOptions::default(),
+            |event| {
+                arena.push(event).unwrap();
+            },
+        )
+        .unwrap();
+        let below = super::root_volume(&arena, Path::new("/t/m")).map(|v| v.fs_type.as_str());
+        assert_eq!(below, Some("below"));
+        let read = scanned_of(&tree);
+        let root = super::root_volume(&read.arena, Path::new("/t")).map(|v| v.fs_type.as_str());
+        assert_eq!(root, Some("mem"));
+    }
+
+    #[test]
+    fn p5_core_34_without_the_folder_column_a_saved_scan_warns_the_whole_scans_count() {
+        // A 3.0 file saved before the column: read below its root, the
+        // count falls back to the whole scan's, as before the column.
+        let scanned = scanned_of(&vanishing());
+        let dir = tempfile::tempdir().unwrap();
+        let read = vanished_at(
+            &scanned,
+            dir.path(),
+            "ALTER TABLE dirs DROP COLUMN vanished;",
+            &[&[], &[b"x", b"deep"], &[b"y"]],
+        );
+        assert_eq!(read, [(Some(2), 2), (Some(2), 2), (Some(2), 2)]);
+        // And so where the file holds NULL throughout the path read.
+        let dir = tempfile::tempdir().unwrap();
+        let read = vanished_at(
+            &scanned,
+            dir.path(),
+            "UPDATE dirs SET vanished = NULL WHERE name = X'79';",
+            &[&[b"y"], &[b"x"]],
+        );
+        assert_eq!(read, [(Some(2), 2), (Some(2), 2)]);
     }
 }

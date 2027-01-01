@@ -248,8 +248,8 @@ fn meaning(exit: Exit) -> &'static str {
         Exit::Usage => "a usage error, an unknown flag or a bad value: fix the command",
         Exit::NotFound => "the path, or the saved scan asked for, does not exist",
         Exit::Permission => {
-            "permission denied on a path or a file the command names, or unreadable \
-             directories under `--strict`"
+            "permission denied on a path or a file the command names, or a partial read \
+             under `--strict`"
         }
         Exit::Index => {
             "a saved scan is damaged, or of an index version this duscope cannot read: \

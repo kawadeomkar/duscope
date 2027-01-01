@@ -431,3 +431,28 @@ fn p5_core_21_a_3_0_file_without_the_new_columns_opens_and_reads_null() {
     assert!(index.failure().is_none());
     assert!(index.quick_check().unwrap().is_empty());
 }
+
+/// The 3.0 file `v3.0.sql` holds, saved before `dirs.vanished`, opens and
+/// keeps no folder's count of the entries that vanished: a read falls back
+/// to the scan's own `vanished_count`.
+#[test]
+fn p5_core_34_a_3_0_file_without_the_folder_column_opens_and_falls_back() {
+    let env = TestEnv::new();
+    let file = v3_0(&env.tmp_dir());
+    // The file has no such column.
+    let db = rusqlite::Connection::open(&file).unwrap();
+    let columns: Vec<String> = db
+        .prepare("SELECT name FROM pragma_table_info('dirs')")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(!columns.iter().any(|c| c == "vanished"), "{columns:?}");
+    drop(db);
+    let index = Index::open(&file).unwrap();
+    let last = index.node(0).last_id;
+    assert_eq!(index.vanished_under(0, last), None);
+    assert_eq!(index.meta().vanished_count, 0);
+    assert!(index.failure().is_none());
+}

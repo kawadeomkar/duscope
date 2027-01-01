@@ -63,7 +63,8 @@ CREATE TABLE dirs (
     btime             INTEGER,
     mode              INTEGER,
     uid               INTEGER,
-    gid               INTEGER
+    gid               INTEGER,
+    vanished          INTEGER
 );
 
 -- Every entry that is not a directory.

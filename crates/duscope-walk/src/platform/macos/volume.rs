@@ -12,6 +12,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt as _};
 use std::path::{Component, Path, PathBuf};
 
 use super::{DATA_MOUNT, Firmlink, bulk, ffi, firmlinks};
+use crate::platform::TCC_PROBES;
 use crate::platform::posix::{self, unlink};
 use crate::{AtimeUpdates, MountPoint, Normalization, VolumeClass, VolumeInfo, WalkOptions};
 
@@ -368,10 +369,26 @@ fn data_paths(table: &[Firmlink], path: &Path) -> Option<(Option<PathBuf>, PathB
     Some((Some(path.to_owned()), data.components().collect()))
 }
 
-/// The folders of a home that the privacy protections (TCC) refuse to a
-/// process without Full Disk Access, which the probe opens: a heuristic,
-/// since Full Disk Access has no API.
-const TCC_PROBES: [&str; 2] = ["Library/Mail", "Library/Safari"];
+/// `path` relative to `root`, both absolute and resolved, by each of its
+/// paths that lies at or below `root`: on the Data volume, through its
+/// firmlink and under the volume's mount point ([`data_paths`]); elsewhere
+/// its one path.
+pub(in crate::platform) fn below(root: &Path, path: &Path) -> Vec<PathBuf> {
+    below_by(firmlinks(), root, path)
+}
+
+/// [`below`], by the firmlinks of `table`.
+fn below_by(table: &[Firmlink], root: &Path, path: &Path) -> Vec<PathBuf> {
+    let paths = match data_paths(table, path) {
+        Some((through, data)) => through.into_iter().chain([data]).collect(),
+        None => vec![path.to_owned()],
+    };
+    paths
+        .iter()
+        .filter_map(|path| path.strip_prefix(root).ok())
+        .map(Path::to_path_buf)
+        .collect()
+}
 
 /// Whether this process lacks Full Disk Access: opening each of
 /// [`TCC_PROBES`] under `home` failed with `EPERM`, the privacy protections'
@@ -861,5 +878,68 @@ mod tests {
             assert!(reaches(root, false), "{root}");
             assert!(!reaches(root, true), "{root} -x");
         }
+    }
+
+    #[test]
+    fn p5_core_34_a_protected_folder_is_found_below_a_root_by_either_path() {
+        let table: Vec<super::Firmlink> = [b"/Users\tUsers".as_slice(), b"/private\tprivate"]
+            .into_iter()
+            .filter_map(super::Firmlink::parse)
+            .collect();
+        let below = |root: &str, path: &str| -> Vec<PathBuf> {
+            super::below_by(&table, Path::new(root), Path::new(path))
+        };
+        let mail = "/Users/a/Library/Mail";
+        let data_mail = "/System/Volumes/Data/Users/a/Library/Mail";
+        // The home by either path holds the folder by either path, at the
+        // same place below it.
+        for root in ["/Users/a", "/System/Volumes/Data/Users/a"] {
+            for path in [mail, data_mail] {
+                assert_eq!(
+                    below(root, path),
+                    [PathBuf::from("Library/Mail")],
+                    "{root} {path}"
+                );
+            }
+        }
+        // A root above both paths holds it at each.
+        assert_eq!(
+            below("/", mail),
+            [
+                PathBuf::from("Users/a/Library/Mail"),
+                PathBuf::from("System/Volumes/Data/Users/a/Library/Mail")
+            ]
+        );
+        assert_eq!(
+            below("/System/Volumes", data_mail),
+            [PathBuf::from("Data/Users/a/Library/Mail")]
+        );
+        // The folder itself is its own root.
+        assert_eq!(below(data_mail, mail), [PathBuf::new()]);
+        // Roots that hold neither path, and a path no firmlink leads to.
+        for root in ["/Users/b", "/System/Volumes/Data/Users/a/Documents", "/opt"] {
+            for path in [mail, data_mail] {
+                assert!(below(root, path).is_empty(), "{root} {path}");
+            }
+        }
+        assert_eq!(below("/opt", "/opt/a"), [PathBuf::from("a")]);
+        assert!(below("/System/Volumes/Data/opt", "/opt/a").is_empty());
+        // By the system's own table: the home given by its Data volume path
+        // holds both folders of the home given through the firmlink. Paths
+        // alone: nothing is read but the table.
+        if super::firmlinks().is_empty() {
+            duscope_testkit::skip("this system has no firmlinks");
+            return;
+        }
+        assert_eq!(
+            crate::privacy_protected_below(
+                Path::new("/System/Volumes/Data/Users/a"),
+                Path::new("/Users/a")
+            ),
+            [
+                PathBuf::from("Library/Mail"),
+                PathBuf::from("Library/Safari")
+            ]
+        );
     }
 }
