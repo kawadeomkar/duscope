@@ -66,9 +66,9 @@ use std::time::{Duration, Instant};
 
 use duscope_walk::fsevents::{self, REPLAY_TIMEOUT, Replay};
 use duscope_walk::{
-    Attrs, Boundary, DirHandle, DirId, Entry, Flags, Flush, FsEventsError, FsEventsMark, FullAttrs,
-    Kind, MountPoint, NameRef, Provider, ScanError, ScanEvent, Share, Skip, VolumeClass,
-    VolumeInfo, WalkError, WalkOptions, WalkSummary, stamp_dirs,
+    AtimeUpdates, Attrs, Boundary, DirHandle, DirId, Entry, Flags, Flush, FsEventsError,
+    FsEventsMark, FullAttrs, Kind, MountPoint, NameRef, Provider, ScanError, ScanEvent, Share,
+    Skip, VolumeClass, VolumeInfo, WalkError, WalkOptions, WalkSummary, stamp_dirs,
 };
 use rusqlite::{Connection, Row, Statement};
 
@@ -1294,6 +1294,7 @@ struct SavedVolume {
     free_bytes: Option<u64>,
     used_bytes: Option<u64>,
     options: Vec<String>,
+    atime_updates: Option<AtimeUpdates>,
 }
 
 /// The saved scan's directories and volumes, read once.
@@ -1317,8 +1318,11 @@ impl Saved {
         let corrupt = |e: rusqlite::Error| index.corrupt(&e);
         let db = index.db();
         let dirs = load_dirs(db, index.len(), index.kept("dirs")).map_err(corrupt)?;
-        let volumes =
-            long_values(db, || load_volumes(db, index.kept("scan_volumes"))).map_err(corrupt)?;
+        let atime_updates = index.column_or_null("scan_volumes", "atime_updates");
+        let volumes = long_values(db, || {
+            load_volumes(db, index.kept("scan_volumes"), atime_updates)
+        })
+        .map_err(corrupt)?;
         let mut children: HashMap<u32, HashMap<Box<[u8]>, usize>> = HashMap::new();
         for (at, dir) in dirs.iter().enumerate().skip(1) {
             children
@@ -1488,13 +1492,18 @@ fn load_dirs(db: &Connection, len: u32, mut kept: Kept) -> rusqlite::Result<Vec<
 }
 
 /// The volumes the saved scan met, holding no more than the file does
-/// (`kept`): read under the longer limit (`long_values`).
-fn load_volumes(db: &Connection, mut kept: Kept) -> rusqlite::Result<Vec<SavedVolume>> {
-    let mut stmt = db.prepare(
+/// (`kept`): read under the longer limit (`long_values`). `atime_updates`
+/// names the column, or is `NULL` for a file saved before it.
+fn load_volumes(
+    db: &Connection,
+    mut kept: Kept,
+    atime_updates: &str,
+) -> rusqlite::Result<Vec<SavedVolume>> {
+    let mut stmt = db.prepare(&format!(
         "SELECT dev, mnt_id, mount_point, fs_type, read_only, entered, reason, case_sensitive, \
          normalization, fsevents_uuid, fsevents_event_id, os_build, total_bytes, free_bytes, \
-         options, used_bytes FROM scan_volumes ORDER BY rowid",
-    )?;
+         options, used_bytes, {atime_updates} FROM scan_volumes ORDER BY rowid",
+    ))?;
     let rows = stmt.query_map([], |row| {
         let uuid: Option<String> = row.get(9)?;
         let event_id: Option<i64> = row.get(10)?;
@@ -1512,6 +1521,7 @@ fn load_volumes(db: &Connection, mut kept: Kept) -> rusqlite::Result<Vec<SavedVo
         let fs_type: String = row.get(3)?;
         let reason: Option<String> = row.get(6)?;
         let normalization: String = row.get(8)?;
+        let atime_updates: Option<String> = row.get(16)?;
         let texts = mark
             .as_ref()
             .map_or(0, |mark| mark.uuid.len() + mark.os_build.len());
@@ -1521,7 +1531,8 @@ fn load_volumes(db: &Connection, mut kept: Kept) -> rusqlite::Result<Vec<SavedVo
                 + fs_type.len()
                 + reason.as_ref().map_or(0, String::len)
                 + normalization.len()
-                + options.as_ref().map_or(0, String::len),
+                + options.as_ref().map_or(0, String::len)
+                + atime_updates.as_ref().map_or(0, String::len),
         )?;
         Ok(SavedVolume {
             dev: unsigned(row.get(0)?),
@@ -1541,6 +1552,7 @@ fn load_volumes(db: &Connection, mut kept: Kept) -> rusqlite::Result<Vec<SavedVo
                 .filter(|o| !o.is_empty())
                 .map(|o| o.split(',').map(str::to_owned).collect())
                 .unwrap_or_default(),
+            atime_updates: atime_updates.as_deref().and_then(AtimeUpdates::named),
         })
     })?;
     rows.collect()
@@ -2454,6 +2466,7 @@ impl<'a, 's> Grafting<'a, 's> {
                 duscope_walk::Normalization::None
             },
             options: saved.options.clone(),
+            atime_updates: saved.atime_updates,
             total_bytes: saved.total_bytes.unwrap_or(0),
             free_bytes: saved.free_bytes.unwrap_or(0),
             used_bytes: saved.used_bytes,

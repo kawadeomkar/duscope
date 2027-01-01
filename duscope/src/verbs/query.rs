@@ -2336,6 +2336,7 @@ mod tests {
             case_sensitive: Some(true),
             normalization: Normalization::None,
             options: options.iter().map(|&o| o.to_owned()).collect(),
+            atime_updates: None,
             total_bytes: 0,
             free_bytes: 0,
             used_bytes: None,

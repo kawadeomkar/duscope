@@ -361,9 +361,11 @@ impl Record<'_> {
                 gid: self.gid,
             }),
         });
-        // Read by name, a mount point is the mounted volume's root.
+        // Read by name, a mount point is the mounted volume's root, marked
+        // as Linux marks one.
         if mount_point {
             entry.boundary = Boundary::Mount;
+            entry.flags |= Flags::MOUNT_ROOT;
         }
         // A folder's own link count: above 1 for an HFS+ folder with hard
         // links (Time Machine's), which the walk enters through one link.

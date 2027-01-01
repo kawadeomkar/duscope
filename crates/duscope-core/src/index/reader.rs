@@ -80,7 +80,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::Duration;
 
-use duscope_walk::{Attrs, Flags, Kind};
+use duscope_walk::{AtimeUpdates, Attrs, Flags, Kind};
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
 use rusqlite::trace::{StmtRef, TraceEvent, TraceEventCodes};
@@ -428,7 +428,17 @@ pub struct IndexVolume {
     pub used_bytes: Option<u64>,
     /// Its mount options.
     pub options: Vec<String>,
+    /// How reads move its access times; `None` where the scan did not read
+    /// it, a file saved before the format recorded it among them, and a
+    /// value this build does not know.
+    pub atime_updates: Option<AtimeUpdates>,
 }
+
+/// The columns the 3.0 format gained after its first files were written,
+/// each by its table: a 3.0 file saved before one has no such column, and
+/// the reader takes each of its rows as NULL there. Any other column the
+/// writer declares is one a 3.0 file has.
+pub(crate) const ADDED_WITHIN_3_0: [(&str, &str); 1] = [("scan_volumes", "atime_updates")];
 
 /// A saved scan, open for reading.
 #[derive(Debug)]
@@ -454,6 +464,9 @@ pub struct Index {
     root: PathBuf,
     /// Whether the file has a size index the plans can name.
     sizes_indexed: bool,
+    /// The columns of [`ADDED_WITHIN_3_0`] the file lacks, saved before
+    /// the format added them.
+    absent: Vec<(&'static str, &'static str)>,
     /// Whether the file has a `dirs_parent_name` a search reads
     /// ([`has_parent_index`]); without one, a directory's subdirectories
     /// are read from sibling to sibling.
@@ -665,6 +678,7 @@ impl Index {
         };
         Ok(Index {
             sizes_indexed: has_size_index(&db).map_err(|e| corrupt(read_error(&e)))?,
+            absent: absent_columns(&tables),
             parents_indexed: has_parent_index(&db).map_err(|e| corrupt(read_error(&e)))?,
             db,
             held,
@@ -829,20 +843,23 @@ impl Index {
     pub fn volumes(&self) -> Vec<IndexVolume> {
         let read = || -> rusqlite::Result<Vec<IndexVolume>> {
             let mut kept = self.kept("scan_volumes");
-            let mut stmt = self.db.prepare(
+            let mut stmt = self.db.prepare(&format!(
                 "SELECT mount_point, fs_type, read_only, entered, reason, total_bytes, \
-                 free_bytes, options, dev, used_bytes FROM scan_volumes ORDER BY rowid",
-            )?;
+                 free_bytes, options, dev, used_bytes, {} FROM scan_volumes ORDER BY rowid",
+                self.column_or_null("scan_volumes", "atime_updates")
+            ))?;
             let rows = stmt.query_map([], |row| {
                 let mount_point: Vec<u8> = row.get(0)?;
                 let fs_type: String = row.get(1)?;
                 let reason: Option<String> = row.get(4)?;
                 let options: Option<String> = row.get(7)?;
+                let atime_updates: Option<String> = row.get(10)?;
                 kept.row(
                     mount_point.len()
                         + fs_type.len()
                         + reason.as_ref().map_or(0, String::len)
-                        + options.as_ref().map_or(0, String::len),
+                        + options.as_ref().map_or(0, String::len)
+                        + atime_updates.as_ref().map_or(0, String::len),
                 )?;
                 Ok(IndexVolume {
                     dev: unsigned(row.get(8)?),
@@ -858,6 +875,7 @@ impl Index {
                         .filter(|o| !o.is_empty())
                         .map(|o| o.split(',').map(str::to_owned).collect())
                         .unwrap_or_default(),
+                    atime_updates: atime_updates.as_deref().and_then(AtimeUpdates::named),
                 })
             })?;
             rows.collect()
@@ -866,6 +884,16 @@ impl Index {
             self.fail(&e);
             Vec::new()
         })
+    }
+
+    /// `column` of `table`, to name in a statement's result: `NULL` where
+    /// the file was saved before the format added it ([`ADDED_WITHIN_3_0`]).
+    pub(crate) fn column_or_null(&self, table: &str, column: &'static str) -> &'static str {
+        if self.absent.contains(&(table, column)) {
+            "NULL"
+        } else {
+            column
+        }
     }
 
     /// The directories the excludes kept the scan out of: each one's id and
@@ -4211,7 +4239,8 @@ fn index_version(db: &Connection, found: &[Shape]) -> Result<String, String> {
 
 /// Holds each table of `found` that [`SCHEMA`] has to the shape the writer
 /// gives it: why not, if one departs from it. Each column of the writer's
-/// is there as it declares it, never generated; `id`,
+/// is there as it declares it, never generated, but for one the format
+/// added within 3.0 ([`ADDED_WITHIN_3_0`]), which an older 3.0 file lacks; `id`,
 /// where it is the key, is the rowid (`INTEGER PRIMARY KEY`, so no key
 /// index of its own); an added column is plain and nullable, as the
 /// format's minor rule allows. A table `SQLite` does not have
@@ -4250,6 +4279,9 @@ fn departure(table: &Shape, written: &Shape) -> Result<(), String> {
     }
     for w in &written.columns {
         let Some(c) = column(&w.name) else {
+            if added_within_3_0(t, &w.name) {
+                continue;
+            }
             return Err(format!("{t} has no column {}", w.name));
         };
         if c.hidden != 0 {
@@ -4283,6 +4315,28 @@ fn departure(table: &Shape, written: &Shape) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Whether `table.column` is one of [`ADDED_WITHIN_3_0`].
+fn added_within_3_0(table: &str, column: &str) -> bool {
+    ADDED_WITHIN_3_0
+        .iter()
+        .any(|&(t, c)| t.eq_ignore_ascii_case(table) && c.eq_ignore_ascii_case(column))
+}
+
+/// The columns of [`ADDED_WITHIN_3_0`] that the tables `found` lack.
+fn absent_columns(found: &[Shape]) -> Vec<(&'static str, &'static str)> {
+    ADDED_WITHIN_3_0
+        .into_iter()
+        .filter(|&(table, column)| {
+            !found.iter().any(|t| {
+                t.name.eq_ignore_ascii_case(table)
+                    && t.columns
+                        .iter()
+                        .any(|c| c.name.eq_ignore_ascii_case(column))
+            })
+        })
+        .collect()
 }
 
 /// The subdirectories of a directory (`?1`) through `dirs_parent_name`:

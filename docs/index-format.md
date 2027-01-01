@@ -144,10 +144,11 @@ disks.
 | `fsevents_uuid` | TEXT | yes | macOS: the UUID of the volume's FSEvents database, upper-case and hyphenated, for incremental rescans; NULL on Linux, for a volume the scan did not enter, and where macOS keeps no history of the volume (logging turned off with `.fseventsd/no_log`, a disk image attached with `-nobrowse`) |
 | `fsevents_event_id` | INTEGER | yes | macOS: the system's latest FSEvents event id, read before the scan read anything, so every later change has a larger id; NULL where `fsevents_uuid` is |
 | `os_build` | TEXT | yes | macOS: the build of the system the event id was read under (`kern.osversion`), since an upgrade can discard the history; NULL where `fsevents_uuid` is |
-| `total_bytes` | INTEGER | yes | the volume's size when the scan met it; on macOS, the size of its APFS container, which each volume of the container reports, as the scan read it when it first met one of them |
-| `free_bytes` | INTEGER | yes | the bytes free on it for an unprivileged user, read as `total_bytes` is |
-| `options` | TEXT | yes | its mount options, comma-separated (`rw,noatime`), which tell whether access times are kept |
-| `used_bytes` | INTEGER | yes | the bytes its filesystem counts as used, read as `total_bytes` is: its blocks less all its free blocks (`f_blocks − f_bfree`, `df`'s used column), so that the blocks held back for root (ext4's 5 % by default) count free, where `free_bytes` leaves them out; on macOS, for an APFS volume, its container's, the container's size less its free space; NULL where the scan read no sizes for it |
+| `total_bytes` | INTEGER | yes | the volume's size when the scan met it; on macOS, the size of its APFS container, which each volume of the container reports, as the scan read it when it first met one of them; NULL where the scan read no sizes for it (a network or kernel mount it did not enter, or one the system reports no blocks for), as `free_bytes` and `used_bytes` are then |
+| `free_bytes` | INTEGER | yes | the bytes free on it for an unprivileged user, read as `total_bytes` is; NULL where `total_bytes` is |
+| `options` | TEXT | yes | its mount options, comma-separated (`rw,noatime`), in `mount(8)`'s words; on macOS, `strictatime` for a volume mounted so, which no other macOS tool shows by that name |
+| `used_bytes` | INTEGER | yes | the bytes its filesystem counts as used, read as `total_bytes` is: its blocks less all its free blocks (`f_blocks − f_bfree`, `df`'s used column), so that the blocks held back for root (ext4's 5 % by default) count free, where `free_bytes` leaves them out; on macOS, for an APFS volume, its container's, the container's size less its free space; NULL where `total_bytes` is |
+| `atime_updates` | TEXT | yes | how reads move the access times of its files (`files.atime`, `dirs.atime`), from its mount options: `every_read` (`strictatime`, and on Linux a mount with no access-time option), `daily` (Linux `relatime`: a read moves it when it is older than the last change or a day old), `first_read` (macOS without `strictatime`: only the first read after a change moves it) or `never` (`noatime`, and a read-only volume); `lazytime` decides nothing alone, since it delays only the writing of the time to the disk. NULL where the scan did not read the options, and in a scan saved before it was recorded ([3.0](#30)) |
 
 ### `dirs`
 
@@ -315,7 +316,7 @@ stays 0; bits 7 to 11, 13 and 14 are set on directories only, and bit 12 on file
 | 3 | 8 | purgeable | macOS | the system may delete the file to free space |
 | 4 | 16 | may_share | macOS | the file may share blocks with another, though no clone id says with which |
 | 5 | 32 | shares_all | macOS | every block of the file is shared with a clone |
-| 6 | 64 | mount_root | Linux | the entry is the root of a mount: a directory, or a file mounted on its own (a bind mount) |
+| 6 | 64 | mount_root | macOS, Linux | the entry is the root of a mount: a directory, or on Linux a file mounted on its own (a bind mount); a volume starts at a directory with it set, or whose `dev` differs from its parent's |
 | 7 | 128 | subvolume | Linux | the directory is a btrfs subvolume or a ZFS dataset |
 | 8 | 256 | firmlink | macOS | the directory is a firmlink into the Data volume |
 | 9 | 512 | upper_bound | macOS | the directory's totals are an upper bound: a file under it may share blocks with another that no clone id names |
@@ -645,6 +646,16 @@ and modes its file gives (ncdu's `-e`), its `attrs` still `basic`. A 3.0
 file saved by a build of `main` before them declares the three columns
 `NOT NULL` and lacks the two keys: it opens, as a scan whose source left
 nothing out and held both sizes.
+
+`scan_volumes.atime_updates` is new: how reads move each volume's access
+times, which `stale --atime` and `atime_unreliable` read. A volume whose sizes
+the scan did not read holds NULL `total_bytes`, `free_bytes` and `used_bytes`,
+where a scan saved before wrote 0 for the first two. On macOS a mount point
+carries bit 6 (`mount_root`), as on Linux, and `options` names `strictatime`.
+A scan saved by a build of `main` before them has no `atime_updates` column,
+which reads as NULL, holds 0 sizes for an unread volume, and, on macOS, lacks
+`strictatime` and bit 6; a volume still starts at each of its mount points,
+on a device of its own.
 
 ### 2.2
 

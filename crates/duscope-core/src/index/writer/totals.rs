@@ -263,6 +263,7 @@ fn overlay() -> VolumeInfo {
         case_sensitive: Some(true),
         normalization: Normalization::None,
         options: Vec::new(),
+        atime_updates: None,
         total_bytes: 0,
         free_bytes: 0,
         used_bytes: None,

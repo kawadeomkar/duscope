@@ -398,13 +398,19 @@ pub struct VolumeInfo {
     pub case_sensitive: Option<bool>,
     /// Whether names compare normalisation-insensitively (APFS, HFS+).
     pub normalization: Normalization,
-    /// The mount options (`noatime`, `relatime`, …), for the
-    /// `atime_unreliable` warning.
+    /// The mount options in `mount(8)`'s words (`rw`, `noatime`,
+    /// `relatime`, …).
     pub options: Vec<String>,
+    /// How reads move the volume's access times, from its mount options;
+    /// `None` where the options were not read (a provider that reads no
+    /// real filesystem).
+    pub atime_updates: Option<AtimeUpdates>,
     /// The volume's size in bytes. For a volume the walk did not enter,
     /// what the platform has without asking a server or a kernel table:
     /// the kernel's cached sizes on macOS, `statvfs` of a local mount on
-    /// Linux, and 0 for network and kernel mounts on both.
+    /// Linux, and 0 for network and kernel mounts on both. 0 means the
+    /// sizes were not read: a volume holds at least a block, and the index
+    /// saves all three sizes as NULL then.
     pub total_bytes: u64,
     /// Bytes free for an unprivileged user, read as `total_bytes` is.
     pub free_bytes: u64,
@@ -415,7 +421,7 @@ pub struct VolumeInfo {
     /// their container's size and free space, the container's: its size
     /// less its free space. `None` where the sizes were not read
     /// (`total_bytes` 0), and from a provider that reads no real
-    /// filesystem.
+    /// filesystem, which may still give a size and free space.
     pub used_bytes: Option<u64>,
     /// The space the volume shares with other volumes, named alike for
     /// each of them: on macOS its APFS container (`disk3`), whose volumes
@@ -468,6 +474,60 @@ impl VolumeInfo {
     #[must_use]
     pub fn entered(&self) -> bool {
         self.reason.is_none()
+    }
+
+    /// Whether the walk read the volume's sizes: a volume holds at least a
+    /// block, so a size of 0 is one not read.
+    #[must_use]
+    pub fn sizes_read(&self) -> bool {
+        self.total_bytes > 0
+    }
+}
+
+/// How reads move a volume's access times, as its mount options say: what
+/// `stale --atime` can conclude from a file's access time there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AtimeUpdates {
+    /// Every read moves it (`strictatime`; on Linux, a mount with no
+    /// access-time option).
+    EveryRead,
+    /// A read moves it when it is a day old or older, or not later than the
+    /// modification or change time (Linux's `relatime`): it lags reads by
+    /// under a day.
+    Daily,
+    /// Only the first read after a change moves it (macOS mounted without
+    /// `strictatime` or `noatime`): a read moves an access time earlier
+    /// than the modification time, so one not earlier says a read may have
+    /// followed the change, and nothing of reads since.
+    FirstRead,
+    /// No read moves it (`noatime`, or a volume mounted read-only).
+    Never,
+}
+
+impl AtimeUpdates {
+    /// The value as the index and the envelope spell it.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AtimeUpdates::EveryRead => "every_read",
+            AtimeUpdates::Daily => "daily",
+            AtimeUpdates::FirstRead => "first_read",
+            AtimeUpdates::Never => "never",
+        }
+    }
+
+    /// The value [`AtimeUpdates::as_str`] spells `text`; `None` for any
+    /// other text.
+    #[must_use]
+    pub fn named(text: &str) -> Option<AtimeUpdates> {
+        [
+            AtimeUpdates::EveryRead,
+            AtimeUpdates::Daily,
+            AtimeUpdates::FirstRead,
+            AtimeUpdates::Never,
+        ]
+        .into_iter()
+        .find(|v| v.as_str() == text)
     }
 }
 

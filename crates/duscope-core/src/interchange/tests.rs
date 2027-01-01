@@ -970,7 +970,8 @@ fn p5_core_26a_frmlnk_is_read_and_written_as_ncdu_spells_it() {
         .execute(
             "INSERT INTO scan_volumes SELECT dev + 1, mnt_id + 1, CAST(?1 AS BLOB), fs_type, \
              read_only, 0, 'firmlinked', case_sensitive, normalization, NULL, NULL, os_build, \
-             total_bytes, free_bytes, options, used_bytes FROM scan_volumes WHERE entered = 1",
+             total_bytes, free_bytes, options, used_bytes, atime_updates FROM scan_volumes \
+             WHERE entered = 1",
             ["/t/Data"],
         )
         .unwrap();

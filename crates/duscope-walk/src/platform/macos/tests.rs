@@ -2356,3 +2356,95 @@ fn p5_walk_19_macos_a_hard_linked_folder_is_read_once() {
     }
     drop(detach);
 }
+
+#[test]
+fn p5_core_21_each_volume_says_how_reads_move_its_access_times() {
+    use super::volume::{atime_updates, options};
+    use crate::AtimeUpdates;
+    let flag = |value: libc::c_int| value.cast_unsigned();
+    // `MNT_STRICTATIME` of <sys/mount.h>.
+    let strict = 0x8000_0000;
+    // macOS's default: only the first read after a change moves it.
+    assert_eq!(
+        atime_updates(flag(libc::MNT_LOCAL)),
+        AtimeUpdates::FirstRead
+    );
+    assert_eq!(atime_updates(strict), AtimeUpdates::EveryRead);
+    assert!(options(strict).contains(&"strictatime".to_owned()));
+    assert!(!options(flag(libc::MNT_LOCAL)).contains(&"strictatime".to_owned()));
+    assert_eq!(atime_updates(flag(libc::MNT_NOATIME)), AtimeUpdates::Never);
+    // Read-only: no read moves it, whatever else the flags say.
+    assert_eq!(
+        atime_updates(flag(libc::MNT_RDONLY) | strict),
+        AtimeUpdates::Never
+    );
+    // Every volume record carries it, from the provider and from the
+    // kernel's record of its mounts alike, and says what its flags say.
+    let said = |volume: &crate::VolumeInfo| {
+        let fact = volume.atime_updates.expect("the fact is read");
+        assert_eq!(
+            fact == AtimeUpdates::Never,
+            volume.read_only || volume.options.iter().any(|o| o == "noatime"),
+            "{volume:?}"
+        );
+        assert_eq!(
+            fact == AtimeUpdates::EveryRead,
+            !volume.read_only && volume.options.iter().any(|o| o == "strictatime"),
+            "{volume:?}"
+        );
+    };
+    let env = TestEnv::new();
+    let tmp = env.tmp_dir().canonicalize().unwrap();
+    for volume in [volume_of(&tmp), volume_of(Path::new("/"))] {
+        said(&volume);
+        // The provider leaves the device for the walk to fill in.
+        let dev = bulk::dev(lstat(&volume.mount_point).st_dev);
+        said(&super::volume::mount_info(&volume.mount_point, dev).unwrap());
+    }
+}
+
+#[test]
+fn p5_core_21_macos_classes_9p_virtiofs_and_tmpfs_as_linux_does() {
+    use super::volume::class;
+    use crate::VolumeClass;
+    // As linux/mounts.rs classes them.
+    assert_eq!(class("9p"), VolumeClass::Network);
+    assert_eq!(class("virtiofs"), VolumeClass::Network);
+    assert_eq!(class("tmpfs"), VolumeClass::Memory);
+    // Xsan's shared storage, as Linux classes cluster filesystems; a nullfs
+    // mount, which shows another directory, as the local volume it shows.
+    assert_eq!(class("acfs"), VolumeClass::Network);
+    assert_eq!(class("nullfs"), VolumeClass::Local);
+}
+
+#[test]
+fn p5_core_21_macos_a_mount_point_is_a_mount_root() {
+    // A record read by name of a directory the system calls a mount point.
+    let request = Request::single(&WalkOptions::default());
+    let record = Packed::dir(b"mnt", libc::DIR_MNTSTATUS_MNTPOINT).bytes(&request);
+    let Decoded::Entry(mnt) = bulk::parse(&record, &request).unwrap().decode(&request) else {
+        panic!("not an entry");
+    };
+    assert_eq!(mnt.boundary, Boundary::Mount);
+    assert!(mnt.flags.contains(Flags::MOUNT_ROOT), "{:?}", mnt.flags);
+    let record = Packed::dir(b"sub", 0).bytes(&request);
+    let Decoded::Entry(sub) = bulk::parse(&record, &request).unwrap().decode(&request) else {
+        panic!("not an entry");
+    };
+    assert!(!sub.flags.contains(Flags::MOUNT_ROOT), "{:?}", sub.flags);
+    // And as the walk reads /: devfs is mounted on /dev, which a bulk read
+    // reads again by name; a directory beside it is no mount.
+    let slash = read_one("/", 0);
+    let dev = slash.iter().find(|e| e.name.as_bytes() == b"dev").unwrap();
+    assert_eq!(dev.boundary, Boundary::Mount);
+    assert!(dev.flags.contains(Flags::MOUNT_ROOT), "{:?}", dev.flags);
+    let system = slash
+        .iter()
+        .find(|e| e.name.as_bytes() == b"System")
+        .unwrap();
+    assert!(
+        !system.flags.contains(Flags::MOUNT_ROOT),
+        "{:?}",
+        system.flags
+    );
+}

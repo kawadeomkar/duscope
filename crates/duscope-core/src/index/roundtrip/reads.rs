@@ -614,6 +614,7 @@ fn left_out(w: &Want<'_>, index: &Index, out: &mut Vec<String>) {
             free_bytes,
             used_bytes,
             options,
+            atime_updates,
         } = got;
         let what = |field: &str| format!("volume {i}: {field}");
         same(out, &what("dev"), dev, v.dev);
@@ -632,12 +633,29 @@ fn left_out(w: &Want<'_>, index: &Index, out: &mut Vec<String>) {
             reason.as_deref(),
             v.reason.map(reason_text),
         );
-        // The scan writes both sizes, 0 where it read none: the format
-        // keeps the column nullable for none at all.
-        same(out, &what("total_bytes"), total_bytes, Some(v.total_bytes));
-        same(out, &what("free_bytes"), free_bytes, Some(v.free_bytes));
-        same(out, &what("used_bytes"), used_bytes, v.used_bytes);
+        // A volume whose sizes the walk did not read, which says so with a
+        // size of 0, has none of the three.
+        let read = v.total_bytes > 0;
+        same(
+            out,
+            &what("total_bytes"),
+            total_bytes,
+            read.then_some(v.total_bytes),
+        );
+        same(
+            out,
+            &what("free_bytes"),
+            free_bytes,
+            read.then_some(v.free_bytes),
+        );
+        same(
+            out,
+            &what("used_bytes"),
+            used_bytes,
+            v.used_bytes.filter(|_| read),
+        );
         same(out, &what("options"), options, v.options.clone());
+        same(out, &what("atime_updates"), atime_updates, v.atime_updates);
     }
     // The directories the excludes kept out, as the scan holds them.
     let mut excluded: Vec<(u32, &str)> = s

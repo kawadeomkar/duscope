@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::{DATA_MOUNT, Firmlink, bulk, ffi, firmlinks};
 use crate::platform::posix::{self, unlink};
-use crate::{MountPoint, Normalization, VolumeClass, VolumeInfo, WalkOptions};
+use crate::{AtimeUpdates, MountPoint, Normalization, VolumeClass, VolumeInfo, WalkOptions};
 
 /// The volume holding `path`. Free bytes are `f_bavail × f_bsize`, what an
 /// unprivileged user can still write; used ones `(f_blocks − f_bfree) ×
@@ -216,6 +216,7 @@ fn describe(fs: &libc::statfs, dev: u64) -> VolumeInfo {
             Normalization::None
         },
         options: options(fs.f_flags),
+        atime_updates: Some(atime_updates(fs.f_flags)),
         fs_type,
         total_bytes: fs.f_blocks.saturating_mul(block),
         free_bytes: fs.f_bavail.saturating_mul(block),
@@ -244,17 +245,45 @@ fn container(from: &[u8]) -> Option<String> {
     Some(format!("disk{}", String::from_utf8_lossy(&name[..digits])))
 }
 
-/// The platform matrix's class of a macOS filesystem type.
+/// The platform matrix's class of a macOS filesystem type, as Linux's
+/// table classes the types both systems mount: 9p and virtiofs (a virtual
+/// machine's host folders) network, tmpfs memory. Xsan's `acfs`, storage
+/// that other machines share, is network, as Linux classes cluster
+/// filesystems (GPFS, Lustre, Ceph). `nullfs`, which shows another
+/// directory at a second place, is local: Linux classes a bind mount by
+/// the filesystem it shows, and a `nullfs` mount names none.
 pub(super) fn class(fs_type: &str) -> VolumeClass {
     match fs_type {
         "devfs" => VolumeClass::Kernel,
-        "autofs" | "nfs" | "smbfs" | "afpfs" | "webdav" | "ftp" | "cifs" => VolumeClass::Network,
+        "autofs" | "nfs" | "smbfs" | "afpfs" | "webdav" | "ftp" | "cifs" | "9p" | "virtiofs"
+        | "acfs" => VolumeClass::Network,
         t if t.starts_with("fuse") || t.starts_with("macfuse") || t.starts_with("osxfuse") => {
             VolumeClass::Network
         }
+        "tmpfs" => VolumeClass::Memory,
         "msdos" | "exfat" | "hfs" | "ntfs" | "lifs" => VolumeClass::Foreign,
         "cd9660" | "udf" => VolumeClass::ReadOnlyImage,
         _ => VolumeClass::Local,
+    }
+}
+
+/// `MNT_STRICTATIME` of `<sys/mount.h>`, which the `libc` crate does not
+/// declare: every read updates the access time.
+const MNT_STRICTATIME: u32 = 0x8000_0000;
+
+/// How reads move the access times of a volume mounted with `flags`: never
+/// on a read-only volume or under `MNT_NOATIME`, on every read under
+/// `MNT_STRICTATIME`, and otherwise only on the first read after a change,
+/// macOS's default (a read moves the access time only when it is earlier
+/// than the modification time: equal times never move, and a later change
+/// time does not count).
+pub(super) fn atime_updates(flags: u32) -> AtimeUpdates {
+    if flags & (flag(libc::MNT_RDONLY) | flag(libc::MNT_NOATIME)) != 0 {
+        AtimeUpdates::Never
+    } else if flags & MNT_STRICTATIME != 0 {
+        AtimeUpdates::EveryRead
+    } else {
+        AtimeUpdates::FirstRead
     }
 }
 
@@ -264,20 +293,21 @@ fn flag(value: libc::c_int) -> u32 {
 }
 
 /// The mount options `f_flags` holds, in `mount(8)`'s words.
-fn options(flags: u32) -> Vec<String> {
+pub(super) fn options(flags: u32) -> Vec<String> {
     let mut options = vec![if flags & flag(libc::MNT_RDONLY) != 0 {
         "ro"
     } else {
         "rw"
     }];
     for (bit, name) in [
-        (libc::MNT_NOATIME, "noatime"),
-        (libc::MNT_NOSUID, "nosuid"),
-        (libc::MNT_NODEV, "nodev"),
-        (libc::MNT_NOEXEC, "noexec"),
-        (libc::MNT_LOCAL, "local"),
+        (flag(libc::MNT_NOATIME), "noatime"),
+        (MNT_STRICTATIME, "strictatime"),
+        (flag(libc::MNT_NOSUID), "nosuid"),
+        (flag(libc::MNT_NODEV), "nodev"),
+        (flag(libc::MNT_NOEXEC), "noexec"),
+        (flag(libc::MNT_LOCAL), "local"),
     ] {
-        if flags & flag(bit) != 0 {
+        if flags & bit != 0 {
             options.push(name);
         }
     }

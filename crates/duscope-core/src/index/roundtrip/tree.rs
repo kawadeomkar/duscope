@@ -20,9 +20,9 @@ use std::path::{Path, PathBuf};
 
 use duscope_walk::glob::{Limits, Matcher, Set};
 use duscope_walk::{
-    Attrs, Boundary, CONTAINERS, CacheRule, DirHandle, DirId, Entry, Flags, FsEventsMark,
-    FullAttrs, Kind, NameRef, Normalization, Provider, ScanError, Share, Skip, VolumeClass,
-    VolumeInfo, WalkOptions,
+    AtimeUpdates, Attrs, Boundary, CONTAINERS, CacheRule, DirHandle, DirId, Entry, Flags,
+    FsEventsMark, FullAttrs, Kind, NameRef, Normalization, Provider, ScanError, Share, Skip,
+    VolumeClass, VolumeInfo, WalkOptions,
 };
 
 /// One entry's picks: which open directory holds it, what it is, the
@@ -564,9 +564,24 @@ fn volume(
                 "x-gvfs-show".to_owned(),
             ],
         },
+        // Each of the facts, or none read; a provider decides it from the
+        // options, which the index keeps apart from it.
+        atime_updates: [
+            None,
+            Some(AtimeUpdates::EveryRead),
+            Some(AtimeUpdates::Daily),
+            Some(AtimeUpdates::FirstRead),
+            Some(AtimeUpdates::Never),
+        ][usize::try_from((bits >> 11) % 5).unwrap_or(0)],
         total_bytes: if read { bits | 1 << 63 } else { 0 },
         free_bytes: if read { bits >> 3 } else { 0 },
-        used_bytes: read.then_some(bits.rotate_left(9)),
+        // Unread, the used bytes may still be read as 0, as macOS's record
+        // of a mount with no blocks gives them.
+        used_bytes: if read {
+            Some(bits.rotate_left(9))
+        } else {
+            (bits & 1 << 14 != 0).then_some(0)
+        },
         space: (bits & 512 != 0).then(|| "disk3".to_owned()),
         reason: None,
         fsevents: (bits & 1024 != 0).then(|| FsEventsMark {

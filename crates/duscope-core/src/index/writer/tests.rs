@@ -1643,3 +1643,80 @@ fn p5_core_32a_a_scan_holding_a_change_time_before_1677_rescans() {
     let again = IndexWriter::write(&merged, &rollup, &saved("merged"), &env.index_dir()).unwrap();
     assert_eq!(old(&index_path(&env.index_dir(), &again)), clamped);
 }
+
+/// A volume whose sizes the scan did not read (`total_bytes` 0: a network
+/// mount it did not enter) is saved with NULL sizes, unknown, beside the
+/// root's volume, whose sizes it read; each reads back as it was saved.
+#[test]
+fn p5_core_21_an_unread_volume_saves_null_sizes() {
+    let mut tree = MemProvider::new("/t");
+    tree.file("x", 1);
+    let mut arena = Arena::new(Attrs::Basic);
+    walk_with(&tree, Path::new("/t"), &WalkOptions::default(), |event| {
+        arena.push(event).unwrap();
+    })
+    .unwrap();
+    let read = arena.volumes()[0].clone();
+    arena
+        .push(duscope_walk::ScanEvent::Volume(duscope_walk::VolumeInfo {
+            dev: read.dev + 1,
+            mnt_id: read.mnt_id + 1,
+            mount_point: PathBuf::from("/t/nfs"),
+            fs_type: "nfs".to_owned(),
+            class: duscope_walk::VolumeClass::Network,
+            total_bytes: 0,
+            free_bytes: 0,
+            used_bytes: Some(0),
+            reason: Some(duscope_walk::Skip::Network),
+            ..read.clone()
+        }))
+        .unwrap();
+    let rollup = roll_up(&mut arena);
+    let env = duscope_testkit::TestEnv::new();
+    let dir = env.index_dir();
+    fs::create_dir_all(&dir).unwrap();
+    let id = IndexWriter::write(&arena, &rollup, &meta("unread"), &dir).unwrap();
+    let file = index_path(&dir, &id);
+    let rows: Vec<(String, Value, Value, Value)> = Connection::open(&file)
+        .unwrap()
+        .prepare(
+            "SELECT fs_type, total_bytes, free_bytes, used_bytes FROM scan_volumes ORDER BY dev",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let int = |v: u64| Value::Integer(i64::try_from(v).unwrap());
+    assert_eq!(
+        rows,
+        [
+            (
+                read.fs_type.clone(),
+                int(read.total_bytes),
+                int(read.free_bytes),
+                read.used_bytes.map_or(Value::Null, int),
+            ),
+            ("nfs".to_owned(), Value::Null, Value::Null, Value::Null),
+        ]
+    );
+    let index = reader::Index::open(&file).unwrap();
+    let sizes: Vec<(Option<u64>, Option<u64>, Option<u64>)> = index
+        .volumes()
+        .iter()
+        .map(|v| (v.total_bytes, v.free_bytes, v.used_bytes))
+        .collect();
+    assert_eq!(
+        sizes,
+        [
+            (
+                Some(read.total_bytes),
+                Some(read.free_bytes),
+                read.used_bytes
+            ),
+            (None, None, None),
+        ]
+    );
+}

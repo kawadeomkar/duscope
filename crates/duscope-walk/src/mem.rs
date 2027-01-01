@@ -393,6 +393,7 @@ impl Provider for MemProvider {
             case_sensitive: Some(self.case_sensitive),
             normalization: self.normalization,
             options: Vec::new(),
+            atime_updates: None,
             total_bytes: 1 << 40,
             free_bytes: 1 << 39,
             used_bytes: None,

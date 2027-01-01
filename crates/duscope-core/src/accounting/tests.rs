@@ -347,6 +347,7 @@ fn p1_core_03_links_on_an_overlay_are_not_deduplicated() {
         case_sensitive: Some(true),
         normalization: Normalization::None,
         options: Vec::new(),
+        atime_updates: None,
         total_bytes: 0,
         free_bytes: 0,
         used_bytes: None,

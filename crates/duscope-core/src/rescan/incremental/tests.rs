@@ -925,6 +925,7 @@ fn saved_on(devs: &[u64], chain: bool) -> Saved {
             free_bytes: None,
             used_bytes: None,
             options: Vec::new(),
+            atime_updates: None,
         })
         .collect();
     Saved {
@@ -2330,6 +2331,51 @@ fn p5_walk_14_a_rescan_reads_the_used_bytes_a_saved_scan_holds() {
             .collect()
     };
     assert_eq!(used(&index), [Some(4096)]);
+}
+
+/// A rescan reads each volume's access-time fact from the saved scan, and
+/// none from a 3.0 file saved before `scan_volumes.atime_updates` was
+/// added, which it reads as the rest of the file.
+#[test]
+fn p5_core_21_a_rescan_reads_each_volumes_access_time_fact_or_none() {
+    let env = TestEnv::new();
+    let mut tree = duscope_walk::MemProvider::new("/t");
+    tree.file("x", 1);
+    let mut arena = Arena::new(Attrs::Basic);
+    walk_with(&tree, tree.root_path(), &WalkOptions::default(), |e| {
+        let e = match e {
+            ScanEvent::Volume(mut v) => {
+                v.atime_updates = Some(duscope_walk::AtimeUpdates::FirstRead);
+                ScanEvent::Volume(v)
+            }
+            e => e,
+        };
+        arena.push(e).unwrap();
+    })
+    .unwrap();
+    let dir = env.tmp_dir().join("scans");
+    let meta = meta(tree.root_path(), "atime", 1, "{}", 0);
+    let index = write(arena, &meta, &dir);
+    let facts = |index: &Index| -> Vec<Option<duscope_walk::AtimeUpdates>> {
+        Saved::load(index)
+            .unwrap()
+            .volumes
+            .iter()
+            .map(|v| v.atime_updates)
+            .collect()
+    };
+    assert_eq!(facts(&index), [Some(duscope_walk::AtimeUpdates::FirstRead)]);
+    let dirs = Saved::load(&index).unwrap().dirs.len();
+    drop(index);
+    let file = index_path(&dir, &meta.scan_id);
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute_batch("ALTER TABLE scan_volumes DROP COLUMN atime_updates")
+        .unwrap();
+    let index = Index::open(&file).unwrap();
+    assert_eq!(facts(&index), [None]);
+    assert_eq!(Saved::load(&index).unwrap().dirs.len(), dirs);
+    assert!(index.failure().is_none());
 }
 
 /// P5-CORE-31: a saved scan of a tree whose `keep/` the history leaves

@@ -113,7 +113,7 @@ Each of these is compared as the format states it, not skipped:
 | an import's change time, access and creation times | not held | `ctime`, `atime`, `btime` NULL; a node reads no change time | "An import holds what its file held" |
 | an import's link count its file left out | not held | `nlink` NULL, read as 0; `hardlinks.nlink` the links it lists, at least 2 | `files.nlink` |
 | an import's owners and modes | as its file gives them | kept, its `attrs` still `basic` | `scan_meta.attrs` |
-| a volume whose sizes the scan did not read | sizes 0 | `used_bytes` NULL; `total_bytes` and `free_bytes` 0, as read | `scan_volumes.used_bytes` ("NULL where the scan read no sizes for it") |
+| a volume whose sizes the scan did not read | sizes 0 (`total_bytes` 0 says so) | `total_bytes`, `free_bytes` and `used_bytes` NULL | docs/index-format.md, `scan_volumes`, the `total_bytes` row ("NULL where the scan read no sizes for it") |
 | a node's flags | every storage flag | bits 0 to 7; the index's bits (256 and up) read as `upper_bound`, `unreadable`, `automount`, `linked_away` | the flags table |
 | `Index::volumes` | every volume field | no `mnt_id`, case or normalization facts, no FSEvents mark; those are held in the file's columns | `scan_volumes` |
 
