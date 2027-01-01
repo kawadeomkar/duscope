@@ -17,7 +17,20 @@ which entries it may hold), and a pre-release (`v1.0.0-rc.1`) may come before a 
 1. **`main` is green and measured.** The last CI run on `main` passed on all three runners, and
    the latest nightly harness result on the `bench-results` branch is at most 72 hours old and
    within the phase's gate: bench-linux's, while bench-macos is paused
-   ([runners.md](runners.md#paused)). No issue labelled `fuzz` is open: nightly-fuzz.yml files
+   ([runners.md](runners.md#paused)). The scheduled CI run (daily at 09:41 UTC) ran on the
+   release commit and passed its `macos-26` legs: `checks`, `platform`, `pixels`,
+   `mcp-conformance` and `size (macos-26)`, which no other event runs. A tag waits for the
+   schedule to reach its commit. The schedule runs `main`'s head alone, so nothing merges onto
+   `main` between the release commit and that run: a release commit that `main` has moved past
+   never gets those legs, and the release is tagged on another release commit, made on the
+   newer head. A leg cancelled with no runner acquired is run again
+   (`gh run rerun <id> --failed`), and a leg that fails holds the tag. The latest
+   nightly-fuzz.yml run passed its stress legs, `stress (ubuntu-24.04)` and
+   `stress (macos-26)`, which run the race loops of `just stress`: a failing loop files no
+   issue, so `verify-tag` cannot see it, and a red leg holds the tag until the failure is
+   fixed, or handled in private as a vulnerability
+   ([SECURITY.md](../SECURITY.md#reporting-a-vulnerability)). No issue labelled `fuzz` is
+   open: nightly-fuzz.yml files
    one for each target that fails, and `verify-tag` refuses every tag while one is, a patch's
    and a pre-release's too. Close it once its failure is fixed, or once the failure is handled
    in private as a vulnerability ([SECURITY.md](../SECURITY.md#reporting-a-vulnerability)).
@@ -30,6 +43,8 @@ which entries it may hold), and a pre-release (`v1.0.0-rc.1`) may come before a 
 
    ```sh
    gh run list --workflow ci.yml --branch main --limit 1
+   gh run list --workflow ci.yml --branch main --event schedule --limit 1   # on the release commit
+   gh run list --workflow nightly-fuzz.yml --limit 1                        # its stress legs
    gh run list --workflow nightly-bench.yml --branch main --limit 3
    gh issue list --label fuzz --state open
    gh label list --search fuzz            # the label `fuzz` is there
@@ -53,6 +68,13 @@ which entries it may hold), and a pre-release (`v1.0.0-rc.1`) may come before a 
    git grep -h 'const INDEX_VERSION' vPREVIOUS -- crates/duscope-core/src
    git grep -h 'const INDEX_VERSION' -- crates/duscope-core/src
    ```
+
+   The first release commit of 1.0.0 (its first pre-release's, when one comes first) also
+   moves the envelope's `schema_version` to "1.0", which no release before it moves: it sets
+   `SCHEMA_VERSION` (crates/duscope-core/src/envelope.rs) to "1.0", updates the goldens and
+   tests that print the version, and copies each file of `schemas/envelope/` into
+   `schemas/envelope/history/1.0/`, which the tests ask for once the version is 1.0
+   ([schemas/README.md](../schemas/README.md)).
 
    Then assemble the changelog, bump the versions and commit:
 
@@ -171,7 +193,7 @@ which entries it may hold), and a pre-release (`v1.0.0-rc.1`) may come before a 
    ```
 
    Each binary archive, each `.deb`, the shell installer and `sha256.sum` carry an attestation
-   made by `release.yml` at the tag (v0.4.1 and earlier: the archives and `.deb`s alone), and
+   made by `release.yml` at the tag (v0.4.x and earlier: the archives and `.deb`s alone), and
    `sha256.sum` lists the archives, `source.tar.gz` and the `.deb`s.
    `source.tar.gz`, cargo-dist's source archive, carries none, so the loop leaves it out.
    `--repo` alone would accept an attestation made by any workflow run of the repository, a
