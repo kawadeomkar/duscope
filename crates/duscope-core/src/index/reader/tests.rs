@@ -1450,6 +1450,143 @@ fn p5_sec_11_a_page_loop_is_stopped_within_its_budget() {
     assert!(took < std::time::Duration::from_secs(30), "{took:?}");
 }
 
+/// A connection of the test's own under the step budget an index
+/// connection runs under ([`super::Budget`]): the limit an empty file
+/// earns (2^20 steps a run), or `limit` where one is given.
+fn budgeted(limit: Option<u64>) -> (Connection, std::sync::Arc<super::Budget>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut db = Connection::open_in_memory().unwrap();
+    let budget = std::sync::Arc::new(super::Budget::default());
+    super::Budget::install(&budget, &mut db, &Figures::new(0, None)).unwrap();
+    assert_eq!(budget.limit.load(Relaxed), 1 << 20);
+    if let Some(limit) = limit {
+        budget.limit.store(limit, Relaxed);
+    }
+    (db, budget)
+}
+
+/// The numbers from 1 to `?1` that `?2` divides: a count that keeps one
+/// number in `?2`, so that its rows come `?2` times the steps of one
+/// number apart.
+const SPACED: &str = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) \
+                      SELECT i FROM n WHERE i % ?2 = 0";
+
+/// Reads `rows` to their end, running `between` after each row: how many
+/// were read, and the error that stopped the read, if one did.
+fn read_through(
+    rows: &mut rusqlite::Rows<'_>,
+    mut between: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<()>,
+) -> (u64, Option<rusqlite::Error>) {
+    let mut read = 0;
+    loop {
+        match rows.next() {
+            Ok(Some(row)) => {
+                read += 1;
+                if let Err(e) = between(row) {
+                    return (read, Some(e));
+                }
+            }
+            Ok(None) => return (read, None),
+            Err(e) => return (read, Some(e)),
+        }
+    }
+}
+
+/// A run's steps are added up at each of its rows, and the run is stopped
+/// once their total passes the limit, wherever the total lands: a run
+/// whose rows come a few counting calls apart steps over the limit between
+/// two rows, and is stopped there, with the limit an empty file earns and
+/// with one no total of whole counting calls can land on; so is one whose
+/// rows come a call apart. Each is stopped within the calls of the row
+/// that passed the limit, and one more.
+#[test]
+fn p5_test_08b_a_run_whose_steps_pass_the_limit_between_two_rows_is_stopped() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let call = u64::from(super::BUDGET_STEPS.unsigned_abs());
+    for (limit, every) in [(None, 250), (Some((1 << 20) + call / 2), 250), (None, 20)] {
+        let (db, budget) = budgeted(limit);
+        let limit = budget.limit.load(Relaxed);
+        let mut stmt = db.prepare(SPACED).unwrap();
+        let mut rows = stmt.query([4_000_000, every]).unwrap();
+        let (read, error) = read_through(&mut rows, |_| Ok(()));
+        let steps = budget.steps.load(Relaxed);
+        let Some(error) = error else {
+            panic!("limit {limit}, every {every}: all {read} rows read, {steps} steps");
+        };
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::OperationInterrupted),
+            "{error}"
+        );
+        assert!(budget.spent.load(Relaxed));
+        let said = budget.explain(error.to_string());
+        assert!(
+            said.starts_with(&format!("a read ran past {limit} steps")),
+            "{said}"
+        );
+        // The rows came as far apart as asked: three calls or more each
+        // for 250 numbers a row, a call or less for 20.
+        let apart = steps / read;
+        if every == 250 {
+            assert!(apart >= 2 * call, "{apart} steps a row");
+        } else {
+            assert!(apart <= call, "{apart} steps a row");
+        }
+        // Stopped at the first count after the row that passed the limit.
+        assert!(
+            steps > limit && steps <= limit + apart + 2 * call,
+            "limit {limit}: {steps} steps, {apart} a row"
+        );
+    }
+}
+
+/// Each run's steps are its own, kept by statement while other runs come
+/// and go: a statement whose rows come a few counting calls apart, read
+/// with another statement run to its end between each two, is stopped by
+/// its own steps, before it has read its rows. Not all of them count:
+/// SQLite makes a counting call on its way out of a step that returned a
+/// row, after the row's trace, and the budget charges that call to the
+/// next row's statement, the lookup between, whose end drops it. So a
+/// lookup between the rows lets a statement run past the limit before it
+/// is stopped, the further the closer its rows: a block's `files` rows,
+/// with a directory's depth looked up between them (`Index::read_block`,
+/// `depth_of`), come under a call apart, and most of their steps go
+/// uncounted. This pins what holds today, for rows several calls apart.
+#[test]
+fn p5_test_08b_a_run_with_other_runs_between_its_rows_is_stopped_by_its_own_steps() {
+    use std::sync::atomic::Ordering::Relaxed;
+    for between in [false, true] {
+        let (db, budget) = budgeted(None);
+        db.execute_batch(
+            "CREATE TABLE dirs (id INTEGER PRIMARY KEY, depth INTEGER); \
+             INSERT INTO dirs VALUES (0, 0), (1, 1);",
+        )
+        .unwrap();
+        let mut outer = db.prepare(SPACED).unwrap();
+        let mut depth = db.prepare("SELECT depth FROM dirs WHERE id = ?1").unwrap();
+        let mut rows = outer.query([4_000_000, 250]).unwrap();
+        let (read, error) = read_through(&mut rows, |row| {
+            if between {
+                let i: i64 = row.get(0)?;
+                depth.query_row([i % 2], |row| row.get::<_, Option<u32>>(0))?;
+            }
+            Ok(())
+        });
+        let Some(error) = error else {
+            panic!("between {between}: all {read} rows read");
+        };
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::OperationInterrupted),
+            "between {between}: {error}"
+        );
+        assert!(budget.spent.load(Relaxed), "between {between}");
+        // Stopped about where the limit falls, 2^20 steps at three calls
+        // or more a row: some 340 rows, not the 16,000 there are.
+        assert!(read < 1_000, "between {between}: {read} rows read");
+    }
+}
+
 /// Makes the index at `file` claim `length` bytes it does not hold:
 /// its length set past its end without writing,
 /// a hole, and the page count in its header to match.
@@ -2170,6 +2307,39 @@ fn p5_sec_11_a_read_that_keeps_every_row_holds_no_more_than_the_file() {
     }
 }
 
+/// Each text of a volume's row counts toward the bytes a read of the
+/// volumes keeps, whatever the others hold: a row whose mount point, type,
+/// reason or options alone holds 1,000 bytes, the others empty or NULL,
+/// takes more than a file of 500 bytes holds, and the read keeps none and
+/// fails; within 2,000 bytes, it keeps the row.
+#[test]
+fn p5_test_08b_every_text_of_a_volume_row_counts_toward_what_its_read_keeps() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let env = TestEnv::new();
+    let dir = env.tmp_dir();
+    let long = "x".repeat(1000);
+    for (column, value) in [
+        ("mount_point", format!("CAST('{long}' AS BLOB)")),
+        ("fs_type", format!("'{long}'")),
+        ("reason", format!("'{long}'")),
+        ("options", format!("'{long}'")),
+    ] {
+        let sql = format!(
+            "UPDATE scan_volumes SET mount_point = x'', fs_type = '', reason = NULL, \
+             options = NULL; UPDATE scan_volumes SET {column} = {value};"
+        );
+        let file = layout(&dir.join(column), &sql);
+        let index = Index::open(&file).unwrap();
+        index.budget.bytes.store(500, Relaxed);
+        assert_eq!(index.volumes(), [], "{column}");
+        assert!(index.failure().is_some(), "{column}");
+        let index = Index::open(&file).unwrap();
+        index.budget.bytes.store(2_000, Relaxed);
+        assert_eq!(index.volumes().len(), 1, "{column}");
+        assert_eq!(index.failure(), None, "{column}");
+    }
+}
+
 /// A small index whose ids are known, under `dir`: `/t` holding `root.txt`
 /// (1), `a` (2) holding `b` (3) holding `f` (4), and `c` (5); then changed
 /// by `sql`, as whoever made a damaged or hostile file could.
@@ -2756,6 +2926,54 @@ fn p5_sec_11_a_parent_index_counts_where_a_search_reads_it() {
         assert!(copy.failure().is_none(), "{name}: {:?}", copy.failure());
     }
     assert!(index.failure().is_none(), "{:?}", index.failure());
+}
+
+/// A `dirs_parent_name` whose first key is `id` plans as a search of
+/// `dirs` through it on `id` alone (`id>?`): the plan starts as a search
+/// through the index does, but no `parent_id` narrows it, so each
+/// directory a walk entered would read every directory after it. It is not
+/// counted a parent index, and every read answers as on the file duscope
+/// wrote.
+#[test]
+fn p5_test_08b_a_parent_index_searched_on_id_alone_is_not_counted() {
+    let env = TestEnv::new();
+    let mut tree = MemProvider::new("/t");
+    for i in 0..40 {
+        tree.file(format!("wide/d{i:02}/f"), 4096);
+    }
+    tree.file("a/b/c/d/e/f", 1 << 20)
+        .file("a/x", 5)
+        .dir("a/empty")
+        .file("z", 1);
+    let file = small_index(&env.tmp_dir(), &tree, "abcdef012345", 1);
+    let index = Index::open(&file).unwrap();
+    assert!(index.parents_indexed);
+    let expected = answers(&index, false);
+    for (name, columns) in [("on-id", "id"), ("on-id-then-parent", "id, parent_id")] {
+        let sql = format!(
+            "DROP INDEX dirs_parent_name; CREATE INDEX dirs_parent_name ON dirs ({columns});"
+        );
+        let copy = changed_copy(&file, name, &sql);
+        let plan: String = copy
+            .db()
+            .query_row(
+                &format!("EXPLAIN QUERY PLAN {}", super::CHILD_DIRS),
+                [0],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.to_ascii_lowercase()
+                .starts_with("search dirs using index dirs_parent_name (id>?)"),
+            "{name}: {plan}"
+        );
+        assert!(!copy.parents_indexed, "{name}");
+        for id in 0..index.len() {
+            assert_eq!(copy.child_dirs(id), index.child_dirs(id), "{name}: {id}");
+        }
+        assert_eq!(answers(&copy, false), expected, "{name}");
+        assert!(copy.failure().is_none(), "{name}: {:?}", copy.failure());
+    }
 }
 
 /// `dirs_parent_name` is read as `SQLite` finds it, not checked against the

@@ -153,8 +153,11 @@ platform-tests:
       p5_core_03_linux_a_subvolume_is_left_to_btrfs_subvolume_delete_and_a_mount_to_umount
       platform::posix::unlink::tests::p5_core_03_linux_a_mount_under_the_directory_is_never_crossed
       platform::posix::unlink::tests::p5_core_03_linux_a_subvolume_under_the_directory_is_told_from_a_mount
+      platform::posix::unlink::tests::p5_test_08b_linux_a_directory_bound_on_itself_is_never_entered
       platform::posix::unlink::tests::p5_core_03_macos_a_mounted_image_under_the_directory_is_never_crossed
       p5_core_04_linux_a_folder_holding_a_mount_stays_out_of_the_trash
+      clean::tests::p5_test_08b_linux_a_mount_made_in_a_folder_after_its_plan_keeps_it_out_of_the_trash
+      clean::tests::p5_test_08b_linux_a_plans_walk_tells_of_a_mount_it_does_not_enter
       clean::p5_core_04_macos_a_folder_holding_a_mounted_image_stays_out_of_the_trash
       clean::tests::p5_core_04_macos_a_change_under_a_future_change_time_is_seen
       platform::macos::trash::tests::p5_core_06_macos_an_image_answers_by_code
@@ -222,11 +225,11 @@ platform-tests:
     cargo_test() { DUSCOPE_TEST_PLATFORM=1 cargo test --release --workspace --locked "$@"; }
     debug_test() { DUSCOPE_TEST_PLATFORM=1 cargo test -p duscope --test incremental --locked "$@"; }
     # Each platform builds its own share of the lists: fifty-four in release and five in debug
-    # on macOS, forty-five in release on Linux. A renamed test must not drop out unnoticed. A
+    # on macOS, forty-eight in release on Linux. A renamed test must not drop out unnoticed. A
     # build that fails says so (cargo's errors are above), not that the tests were not found.
     case "$(uname -s)" in
       Darwin) expected=54 debug_expected=5 ;;
-      *) expected=45 debug_expected=0 ;;
+      *) expected=48 debug_expected=0 ;;
     esac
     listed=$(cargo_test --quiet -- --ignored --exact --list "${tests[@]}") \
       || { echo "platform-tests: the tests did not build" >&2; exit 1; }

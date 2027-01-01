@@ -99,6 +99,28 @@ fn p2_core_01_explain_hands_out_a_handle_that_verifies() {
     assert_eq!(explained["result"]["handle"], Value::Null);
 }
 
+/// A handle holds for fifteen minutes from when `explain` gave it, to the
+/// nanosecond: 900 seconds on, it verifies, expiring then; a nanosecond
+/// later, it has expired.
+#[test]
+fn p5_test_08b_a_handle_holds_for_fifteen_minutes_to_the_nanosecond() {
+    const FIFTEEN_MINUTES: i64 = 900 * 1_000_000_000;
+    let env = TestEnv::new();
+    let file = env.tmp_dir().join("loose.txt");
+    fs::write(&file, b"x").unwrap();
+    let explained = json(&run(&env, &["explain", file.to_str().unwrap(), "--json"]));
+    let token = explained["result"]["handle"].as_str().unwrap();
+    let key_file = env.index_dir().join(KEY_FILE);
+    let key = Key::from_bytes(fs::read(&key_file).unwrap().try_into().unwrap());
+    let now = timegrammar::parse_date(env.test_now()).unwrap().ns;
+    let payload = Handle::verify(&key, token, now + FIFTEEN_MINUTES).unwrap();
+    assert_eq!(payload.expires_at, now + FIFTEEN_MINUTES);
+    assert!(matches!(
+        Handle::verify(&key, token, now + FIFTEEN_MINUTES + 1),
+        Err(CoreError::HandleExpired)
+    ));
+}
+
 /// The key is the index directory's, whichever names it (`--index-dir`,
 /// `DUSCOPE_INDEX_DIR`): a handle verifies only for a `clean` that uses the
 /// index directory whose key signed it.
