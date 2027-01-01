@@ -211,15 +211,13 @@ fn p5_cli_03_a_save_after_the_output_leaves_the_output_standing() {
     let root = root.to_str().unwrap();
     let dir = unwritable(&env);
     printed_then_failed(&run(&env, &dir, &["scan", root, "--save", "--json"]));
-    printed_then_failed(&run(&env, &dir, &["top", root, "--json"]));
-    printed_then_failed(&run(&env, &dir, &["summary", root, "--json"]));
-    // `render` writes its picture, then fails.
-    let out = run(&env, &dir, &["render", root, "--format", "svg"]);
-    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
-    let svg = String::from_utf8_lossy(&out.stdout);
-    assert!(svg.trim_end().ends_with("</svg>"), "{svg}");
-    let err = stderr(&out);
-    assert!(err.contains("duscope: cannot write the index"), "{err}");
+    // A verb that saves its scan as a bonus saves it before its output now
+    // (P5-CLI-07B): a save that fails for want of anything but room or
+    // leave (here `scans` is a file) is the verb's failure, with nothing
+    // printed first.
+    failed_with_envelope(&run(&env, &dir, &["top", root, "--json"]), HINT);
+    failed_with_envelope(&run(&env, &dir, &["summary", root, "--json"]), HINT);
+    failed_on_stderr(&run(&env, &dir, &["render", root, "--format", "svg"]), HINT);
     // A rescan of a scan saved elsewhere, and an import of its export,
     // saved where nothing can be.
     let saved = env

@@ -90,13 +90,16 @@ fn compare(
     let (old_named, new_named) = (["<OLD>", "old"], ["<NEW>", "new"]);
     let old = selected(&args.old, old_named, index_dir)?;
     let new = selected(&args.new, new_named, index_dir)?;
-    let cwd = std::env::current_dir().map_err(|e| {
-        Failure::new(
-            Exit::Runtime,
-            "io_error",
-            format!("cannot read the working directory: {e}"),
-        )
-    })?;
+    // The working directory where `--under` relative, or either scan asked
+    // for, reads it.
+    let no_path = args.under.is_none();
+    let cwd = super::working_dir_for(
+        args.under
+            .as_deref()
+            .into_iter()
+            .chain(source::selector_paths(&old.0, &args.trust, no_path))
+            .chain(source::selector_paths(&new.0, &args.trust, no_path)),
+    )?;
     let under = args
         .under
         .as_deref()

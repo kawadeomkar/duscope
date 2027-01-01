@@ -81,10 +81,10 @@ pub fn run(args: &ViewArgs, index_dir: Option<&Path>, output: &Output) -> Result
     treemap::viewer_style(args.theme.as_ref(), output.color, None)?;
     let (walk, index) = named_scan(&args.walk, &args.index, index_dir);
     let source = source::source(&walk, &index, index_dir)?;
+    // A scan run for the viewer was saved ([`source::source`]) before the
+    // terminal is taken, so nothing the viewer meets can lose it; one not
+    // saved is shown all the same, `index_not_saved` in its frame.
     source.check()?;
-    // A scan run for the viewer is saved before the terminal is taken, so
-    // nothing the viewer meets can lose it.
-    source.finish(&walk, output)?;
     let look = Look {
         theme: args.theme.as_ref(),
         color_by: args.color_by,
@@ -161,6 +161,7 @@ pub fn scan(
     let source = Source::Fresh {
         scanned: Box::new(scanned),
         save: None,
+        not_saved: None,
     };
     show(
         source,
@@ -887,6 +888,7 @@ fn shown_of(landing: Landing, root: &Path) -> Result<Shown, Failure> {
             source: Source::Fresh {
                 scanned,
                 save: None,
+                not_saved: None,
             },
             file: None,
         }),

@@ -1,0 +1,14 @@
+### Added
+
+- A new warning, `index_not_saved`: a verb that saves the scan it runs as well as answering (`top`, `tree`, `by-type`, `stale`, `caches`, `summary`, `render`, `view`, `export` and `query`, when no saved scan holds the path) answers from the scan, exit 0 with `scan.id` null, where the index directory has no room or no leave for the save (a full volume, a spent quota, a read-only volume, a directory it may not write: `ENOSPC`, `EDQUOT`, `EROFS`, `EACCES`, `EPERM`) or there is no index directory. The warning names the directory and the cause, and its hint says to give `--index-dir` a writable directory or to add `--no-save`. The viewer opens such a scan, saying so in its frame and on stderr. The schemas in schemas/envelope/ list the code.
+
+### Changed
+
+- A verb that saves the scan it runs as a bonus saves it before it prints, as `query`, `export` and `view` did already: the list verbs, `summary` and `render` used to print first and then fail `index_write_failed`, exit 1, leaving an output whose scan id named no file. A save that fails for another reason (a `scans` that is not a directory, an I/O error, a quota SQLite reports as `disk I/O error`) is now the verb's `index_write_failed` before anything is printed: the error envelope under `--json`. `scan --save`, `scan -i --save`, `rescan`, `import` and the MCP server's `duscope_scan` still fail `index_write_failed` for every cause. Ctrl-C once such a verb's scan is saved changes nothing: the output goes on to its end, exit 0, and the scan stays saved, where a Ctrl-C while the output was written used to exit 130 with nothing saved.
+- An output that cannot be written (stdout on a full disk, an `-o FILE` refused or that fails) says what to run in its hint: the verb again with `-o FILE`, or, after the verb saved its scan or read a saved one by its id, a prefix or `latest`, `duscope VERB PATH --scan ID -o FILE`, which writes the output from that scan with no scan run again. A scan read from its file (`--scan FILE`) is read again by the command run again.
+- An empty `index_dir` in the configuration file is refused, `usage` (exit 2), at its line, reported as the flags ask; it used to name the configuration file's own directory, so that saved scans went beside `config.toml`. An empty `DUSCOPE_INDEX_DIR` is still unset.
+
+### Fixed
+
+- A command whose paths are all absolute no longer fails when its working directory was removed: duscope reads the working directory only where a relative path, index file or file of patterns, or a missing path the verb reads it for, needs it. One that needs it fails `io_error`, not retryable, with the hint "cd to an existing directory, or give an absolute path".
+- `duscope agent`'s briefing and skill said exit 4 is permission denied on the root; it is permission denied on a path or a file the command names, as the manual page and docs/troubleshooting.md say.

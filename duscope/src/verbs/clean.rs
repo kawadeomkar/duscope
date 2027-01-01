@@ -91,11 +91,12 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
         &args.trust,
         index_dir,
     )?;
+    let cwd = super::working_dir_for(args.paths.iter().map(PathBuf::as_path))?;
     let mut items: Vec<CleanItem> = args
         .paths
         .iter()
         .map(|path| CleanItem {
-            path: unresolved_last(&lookup.cwd, path),
+            path: unresolved_last(&cwd, path),
             handle: None,
         })
         .collect();

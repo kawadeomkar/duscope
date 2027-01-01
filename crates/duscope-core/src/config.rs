@@ -312,6 +312,21 @@ impl Config {
         let dir = path.parent().unwrap_or(Path::new(""));
         let relative = |p: PathBuf| if p.is_absolute() { p } else { dir.join(p) };
         let d = parsed.defaults;
+        // An empty `index_dir` names no directory: refused, at its line,
+        // rather than read as the file's own directory.
+        let index_dir = match d.index_dir.map(|s| setting(text, s)) {
+            Some(dir) if dir.value.as_os_str().is_empty() => {
+                return Err(CoreError::Config {
+                    file,
+                    line: dir.line,
+                    message: EMPTY_INDEX_DIR.to_owned(),
+                });
+            }
+            index_dir => index_dir.map(|mut dir| {
+                dir.value = relative(dir.value);
+                dir
+            }),
+        };
         let defaults = Defaults {
             threads: d.threads.map(|s| setting(text, s)),
             // A name stays a name; a path (it has a separator) is relative to
@@ -330,11 +345,7 @@ impl Config {
             attrs: d.attrs.map(|s| setting(text, s)),
             clones: d.clones.map(|s| setting(text, s)),
             max_age: d.max_age.map(|s| setting(text, s)),
-            index_dir: d.index_dir.map(|s| {
-                let mut dir = setting(text, s);
-                dir.value = relative(dir.value);
-                dir
-            }),
+            index_dir,
         };
         let line = |span: std::ops::Range<usize>| line_of(text, &span);
         let lines = Lines {
@@ -382,6 +393,11 @@ fn absent(e: &io::Error) -> bool {
         io::ErrorKind::NotFound | io::ErrorKind::IsADirectory | io::ErrorKind::InvalidInput
     )
 }
+
+/// The message of a configuration whose `index_dir` is empty, which names
+/// no directory: refused, at the key's line, rather than read as the
+/// configuration file's own directory.
+pub const EMPTY_INDEX_DIR: &str = "[defaults] index_dir is empty, which names no directory";
 
 /// A value of the file with the line its key is on.
 fn setting<T>(text: &str, spanned: Spanned<T>) -> Setting<T> {

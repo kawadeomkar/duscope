@@ -102,7 +102,7 @@ pub fn run(
             thousands(tiles)
         ));
     }
-    source.finish(&args.walk, output)
+    Ok(())
 }
 
 /// Whether the picture is a PNG, and its width and height: the format

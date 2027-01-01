@@ -1377,6 +1377,7 @@ impl Output {
                 "io_error",
                 format!("cannot write the output: {e}"),
             )
+            .hint(crate::verbs::write_hint(crate::verbs::WriteTo::Writable))
         })
     }
 
@@ -1559,6 +1560,34 @@ mod tests {
             .unwrap()
             .format,
             Format::Treemap
+        );
+    }
+
+    #[test]
+    fn p5_cli_07b_a_failed_write_of_a_captured_output_says_what_to_run() {
+        let mut output =
+            Output::decide_with(&OutputArgs::default(), None, &EnvVars::default(), false).unwrap();
+        output.capture = Some(std::rc::Rc::default());
+        let failure = output
+            .stdout(|_| Err(std::io::Error::from_raw_os_error(28)))
+            .unwrap_err();
+        assert_eq!(failure.code, "io_error");
+        assert!(
+            failure.message.starts_with("cannot write the output: "),
+            "{}",
+            failure.message
+        );
+        let hint = failure.hint.unwrap();
+        assert!(hint.contains(" again with -o FILE, "), "{hint}");
+        crate::verbs::answering_from("3f9a00c1", std::path::Path::new("/data/tree"));
+        let hint = output
+            .stdout(|_| Err(std::io::Error::from_raw_os_error(28)))
+            .unwrap_err()
+            .hint
+            .unwrap();
+        assert!(
+            hint.contains(" /data/tree --scan 3f9a00c1 -o FILE, "),
+            "{hint}"
         );
     }
 

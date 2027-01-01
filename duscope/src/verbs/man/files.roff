@@ -32,7 +32,9 @@ patterns every scan leaves out;
 and
 .B [caches] extra
 name tables merged over the built\-in ones. Relative paths are the file's
-directory's. A
+directory's; an empty
+.B index_dir
+names none, and is refused. A
 .I .duscope.toml
 inside a scanned tree is never read.
 .TP

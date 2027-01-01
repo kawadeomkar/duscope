@@ -224,7 +224,7 @@ pub(crate) fn run_again() -> String {
 /// The message of every refusal for want of an index directory
 /// ([`no_index_dir`]). A `HOME` or `XDG_CACHE_HOME` that is relative names
 /// none, as one that is unset or empty.
-const NO_INDEX_DIR: &str =
+pub(crate) const NO_INDEX_DIR: &str =
     "no index directory: neither HOME nor XDG_CACHE_HOME names an absolute directory";
 
 /// The index directory, resolved once for the command, before its verb
@@ -257,11 +257,96 @@ pub(crate) fn needed(index_dir: Option<&Path>) -> Result<&Path, Failure> {
     index_dir.ok_or_else(|| no_index_dir(running_verb()))
 }
 
+/// The working directory, which a relative path needs, or a verb that
+/// reads it where no path is given. One that cannot be read (removed, or a
+/// directory above it no longer searchable) is `io_error`, which the same
+/// command run from there meets again.
+pub(crate) fn working_dir() -> Result<PathBuf, Failure> {
+    std::env::current_dir().map_err(|e| {
+        Failure::new(
+            Exit::Runtime,
+            "io_error",
+            format!("cannot read the working directory: {e}"),
+        )
+        .hint("cd to an existing directory, or give an absolute path")
+        .not_retryable()
+    })
+}
+
+/// The working directory ([`working_dir`]) where one of `paths`, each a
+/// path the command joins to it, is relative; else the empty path, which
+/// an absolute path joined to it stays: a command whose paths are all
+/// absolute reads no working directory, so one that is gone stops none of
+/// them. A verb that reads the working directory where no path is given
+/// passes `.` for it.
+pub(crate) fn working_dir_for<'a>(
+    paths: impl IntoIterator<Item = &'a Path>,
+) -> Result<PathBuf, Failure> {
+    if paths.into_iter().any(Path::is_relative) {
+        working_dir()
+    } else {
+        Ok(PathBuf::new())
+    }
+}
+
+thread_local! {
+    /// The saved scan the verb on this thread answers from, and the path
+    /// it answers at, as [`answering_from`] names them: what the hint of a
+    /// failed write of its output names ([`write_hint`]).
+    static ANSWERED_FROM: std::cell::RefCell<Option<(String, PathBuf)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Names the saved scan `id`, read at `path` (absolute), as the one the
+/// verb on this thread answers from: a scan it saved before its output, or
+/// one it read by an id, a prefix or `latest` (not by its file).
+pub(crate) fn answering_from(id: &str, path: &Path) {
+    ANSWERED_FROM.with(|from| *from.borrow_mut() = Some((id.to_owned(), path.to_owned())));
+}
+
+/// Where a failed write of the output is to go instead, for
+/// [`write_hint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteTo {
+    /// A file the command can write: stdout, or the `-o` file, failed as it
+    /// was written.
+    Writable,
+    /// A regular file of the user's own: the `-o` file is refused for what
+    /// it is (a device, a descriptor duscope was not started with, another
+    /// user's file).
+    Own,
+}
+
+/// The hint of an output that could not be written: from a shell, the verb
+/// on this thread again with `-o FILE`, `to` saying what FILE is; after a
+/// saved scan ([`answering_from`]), naming it with `--scan` and its path, so
+/// that the output is written from it with no scan run again. A tool call,
+/// whose output is its reply, is called again.
+pub(crate) fn write_hint(to: WriteTo) -> String {
+    let verb = running_verb();
+    if let Some(call) = run_again().strip_prefix("call ") {
+        return format!("Call {call} again");
+    }
+    let file = match to {
+        WriteTo::Writable => "a file you can write",
+        WriteTo::Own => "a regular file of your own",
+    };
+    ANSWERED_FROM.with(|from| match &*from.borrow() {
+        Some((id, path)) => format!(
+            "Run duscope {verb} {} --scan {id} -o FILE, with the command's other flags and FILE \
+             {file}, to write the output from the saved scan",
+            treemap::shell_quote(&path.to_string_lossy())
+        ),
+        None => format!("Run duscope {verb} again with -o FILE, FILE {file}"),
+    })
+}
+
 /// Runs the verb `cli` names, writing as `output` says, with the index
 /// directory `index_dir` resolved for the command ([`index_dir`]): no verb
 /// resolves it again.
 pub fn run(cli: Cli, index_dir: Option<&Path>, output: &Output) -> Result<(), Failure> {
     set_running_verb(cli.verb.as_ref());
+    ANSWERED_FROM.with(|from| from.borrow_mut().take());
     if let Some(does) = own_text(cli.verb.as_ref()) {
         refuse_output_flags(&cli.output, does)?;
     }

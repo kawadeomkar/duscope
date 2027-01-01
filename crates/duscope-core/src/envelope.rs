@@ -23,7 +23,7 @@ pub const SCHEMA_VERSION: &str = "0.2";
 
 /// The warning codes of the conventions appendix, the only values of
 /// [`Warning::code`].
-pub const WARNING_CODES: [&str; 18] = [
+pub const WARNING_CODES: [&str; 19] = [
     "partial_read",
     "mounts_excluded",
     "stale_index",
@@ -42,6 +42,7 @@ pub const WARNING_CODES: [&str; 18] = [
     "changed_since_scan",
     "excluded_truncated",
     "compared_in_part",
+    "index_not_saved",
 ];
 
 /// An error code of the conventions appendix, with the exit code it

@@ -36,7 +36,7 @@ use serde::Serialize;
 
 use super::Format;
 use super::table::{printable, quoted};
-use crate::verbs::{Exit, Failure};
+use crate::verbs::{Exit, Failure, WriteTo, write_hint};
 
 /// The environment the decisions read, captured once.
 // One field per variable the decisions read.
@@ -273,7 +273,9 @@ pub fn emit(write: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> Result<(), 
     quiet_on_broken_pipe(written)
 }
 
-/// A write's result: success, also when the reader went away.
+/// A write's result: success, also when the reader went away. A write that
+/// failed otherwise (a full disk, a quota) says what to run to have the
+/// output in a file ([`write_hint`]).
 pub fn quiet_on_broken_pipe(result: io::Result<()>) -> Result<(), Failure> {
     match result {
         Ok(()) => Ok(()),
@@ -282,7 +284,8 @@ pub fn quiet_on_broken_pipe(result: io::Result<()>) -> Result<(), Failure> {
             Exit::Runtime,
             "io_error",
             format!("cannot write the output: {e}"),
-        )),
+        )
+        .hint(write_hint(WriteTo::Writable))),
     }
 }
 
@@ -297,6 +300,33 @@ mod tests {
         EnvVars, Format, decide, error_envelope, json, plain, quiet_on_broken_pipe, record,
     };
     use crate::verbs::{Exit, Failure};
+
+    #[test]
+    fn p5_cli_07b_a_failed_write_of_stdout_says_what_to_run() {
+        let full = || Err(io::Error::from_raw_os_error(28));
+        // Nothing saved: the verb again, with -o.
+        let failure = quiet_on_broken_pipe(full()).unwrap_err();
+        assert_eq!(failure.code, "io_error");
+        assert!(
+            failure.message.starts_with("cannot write the output: "),
+            "{}",
+            failure.message
+        );
+        let hint = failure.hint.unwrap();
+        assert!(hint.starts_with("Run duscope "), "{hint}");
+        assert!(hint.contains(" again with -o FILE, "), "{hint}");
+        // After a saved scan: the verb on it, by id and path, with -o.
+        crate::verbs::answering_from("3f9a00c1", std::path::Path::new("/data/the tree"));
+        let hint = quiet_on_broken_pipe(full()).unwrap_err().hint.unwrap();
+        assert!(
+            hint.contains(" '/data/the tree' --scan 3f9a00c1 -o FILE, "),
+            "{hint}"
+        );
+        assert!(
+            hint.ends_with("to write the output from the saved scan"),
+            "{hint}"
+        );
+    }
 
     fn env(vars: &[(&str, &str)]) -> EnvVars {
         let map: HashMap<String, OsString> = vars

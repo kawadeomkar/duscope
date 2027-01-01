@@ -57,13 +57,15 @@ pub fn run(args: &SchemaArgs, index_dir: Option<&Path>, output: &Output) -> Resu
         }
         _ => None,
     };
-    let cwd = std::env::current_dir().map_err(|e| {
-        Failure::new(
-            Exit::Runtime,
-            "io_error",
-            format!("cannot read the working directory: {e}"),
-        )
-    })?;
+    // The working directory where it is read: no path given (it is the
+    // path), a relative one, or the scan `--scan` names.
+    let cwd = super::working_dir_for(
+        std::iter::once(args.path.as_deref().unwrap_or(Path::new("."))).chain(
+            asked.iter().flat_map(|(selector, _)| {
+                super::source::selector_paths(selector, &args.trust, false)
+            }),
+        ),
+    )?;
     let path = args
         .path
         .as_deref()

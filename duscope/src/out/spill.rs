@@ -229,6 +229,7 @@ impl Overflow<'_> {
                         "io_error",
                         format!("cannot write the output: {e}"),
                     )
+                    .hint(crate::verbs::write_hint(crate::verbs::WriteTo::Writable))
                 }))
             }
         }

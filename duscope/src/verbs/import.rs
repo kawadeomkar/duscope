@@ -117,6 +117,7 @@ pub fn run(args: &ImportArgs, index_dir: Option<&Path>, output: &Output) -> Resu
     let fresh = Source::Fresh {
         scanned: Box::new(scanned),
         save: None,
+        not_saved: None,
     };
     let (mut envelope, footer, fresh) =
         top_envelope(fresh, &walk, None, "import", false, true, None, output)?;
@@ -168,13 +169,6 @@ fn read(
     shown: &str,
     format: Option<ImportFormat>,
 ) -> Result<(import::Imported, PathBuf), Failure> {
-    let cannot = |e: io::Error| {
-        Failure::new(
-            Exit::Runtime,
-            "io_error",
-            format!("cannot read {shown}: {e}"),
-        )
-    };
     let (input, origin): (Box<dyn Read>, Origin) = if file.as_os_str() == "-" {
         let stdin = io::stdin();
         let origin = origin(&stdin);
@@ -205,11 +199,7 @@ fn read(
     };
     let mut imported = import::import_from(input, format, origin).map_err(refused)?;
     let root = PathBuf::from(OsString::from_vec(std::mem::take(&mut imported.root)));
-    let root = if root.is_absolute() {
-        root
-    } else {
-        std::env::current_dir().map_err(cannot)?.join(root)
-    };
+    let root = super::working_dir_for([root.as_path()])?.join(&root);
     let root = normal(&root);
     import::check_root(root.as_os_str().as_bytes()).map_err(refused)?;
     Ok((imported, root))

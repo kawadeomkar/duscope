@@ -285,6 +285,10 @@ fn config_failure_of(error: &CoreError, named: verbs::Named<'_>) -> Failure {
         CoreError::ConfigRead { file, source } => {
             verbs::named_file_failure(named, Path::new(file), error.to_string(), source)
         }
+        CoreError::Config { message, .. } if message == duscope_core::config::EMPTY_INDEX_DIR => {
+            Failure::new(Exit::Usage, "usage", error.to_string())
+                .hint("Remove index_dir from the configuration file, or give it a directory")
+        }
         _ => Failure::new(Exit::Usage, "usage", error.to_string()).hint(cli::CONFIG_HINT),
     }
 }

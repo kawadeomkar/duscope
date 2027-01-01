@@ -133,8 +133,7 @@ pub fn run(args: &SummaryArgs, index_dir: Option<&Path>, output: &Output) -> Res
     };
     source.check()?;
     let lines = people(&envelope.result, output, size);
-    output.object(&envelope, &plain(&envelope.result), &lines)?;
-    source.finish(&args.walk, output)
+    output.object(&envelope, &plain(&envelope.result), &lines)
 }
 
 /// `summary`'s hints: the largest entries, the classes and the caches

@@ -291,6 +291,76 @@ fn p5_cli_07c_with_no_index_directory_a_bonus_saver_answers() {
     assert_eq!(listing(Path::new(root)), tree_before);
 }
 
+/// P5-CLI-07B, on 07C's bonus savers above: with no index directory each
+/// answers with `index_not_saved`, which says why, and `scan.id` null;
+/// `render` and `export` say so on stderr. Under `--no-save` nothing is
+/// said of it.
+#[test]
+fn p5_cli_07b_with_no_index_directory_a_bonus_saver_warns() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    let root = s(&root);
+    let message = format!("the scan was not saved: {MESSAGE}");
+    let hint = |verb: &str| {
+        format!(
+            "Run duscope {verb} with --index-dir naming a directory to save the scan, or with \
+             --no-save"
+        )
+    };
+    let lines: Vec<(&str, Vec<&str>)> = vec![
+        ("top", vec!["top", root, "--json"]),
+        ("tree", vec!["tree", root, "--json"]),
+        ("by-type", vec!["by-type", root, "--json"]),
+        ("stale", vec!["stale", root, "--json"]),
+        ("caches", vec!["caches", root, "--json"]),
+        ("summary", vec!["summary", root, "--json"]),
+        (
+            "query",
+            vec![
+                "query",
+                "--sql",
+                "SELECT count(*) AS n FROM files",
+                root,
+                "--json",
+            ],
+        ),
+    ];
+    for (verb, line) in &lines {
+        let envelope = answered(&env, line);
+        assert!(envelope["scan"]["id"].is_null(), "{line:?}: {envelope}");
+        let warnings = envelope["warnings"].as_array().unwrap();
+        let warning = warnings
+            .iter()
+            .find(|w| w["code"] == "index_not_saved")
+            .unwrap_or_else(|| panic!("{line:?}: {envelope}"));
+        assert_eq!(warning["message"], message.as_str(), "{line:?}: {envelope}");
+        assert_eq!(warning["hint"], hint(verb), "{line:?}: {envelope}");
+        let mut quiet = line.clone();
+        quiet.push("--no-save");
+        let envelope = answered(&env, &quiet);
+        let codes: Vec<&str> = envelope["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["code"].as_str().unwrap())
+            .collect();
+        assert!(!codes.contains(&"index_not_saved"), "{quiet:?}: {envelope}");
+    }
+    for (verb, format) in [("render", "svg"), ("export", "ncdu")] {
+        let out = run_bare(&env, &[verb, root, "--format", format]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let err = text(&out.stderr);
+        assert!(
+            err.contains(&format!("warning: {message}")),
+            "{verb}: {err}"
+        );
+        assert!(
+            err.contains(&format!("hint: {}", hint(verb))),
+            "{verb}: {err}"
+        );
+    }
+}
+
 #[test]
 fn p5_cli_07c_a_needs_none_verb_runs_with_no_index_directory() {
     let env = TestEnv::new();

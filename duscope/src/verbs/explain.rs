@@ -38,21 +38,10 @@ pub fn run(args: &ExplainArgs, index_dir: Option<&Path>, output: &Output) -> Res
         index_dir,
     )?;
     if let Some(selector) = &args.errors {
-        if output.fields_first::<ScanErrorEntry>("explain --errors")? {
-            return Ok(());
-        }
-        let selector = lookup.named(super::source::selector(selector, "--errors", "errors")?)?;
-        let Some(resolved) = lookup.resolve(&selector, ["--errors", "errors"], None)? else {
-            return Err(Failure::new(
-                Exit::NotFound,
-                "scan_not_found",
-                format!("no saved scan holds {}", lookup.cwd.display()),
-            )
-            .hint("Run duscope scans to list the saved scans"));
-        };
-        return errors(&resolved.index, output);
+        return errors_named(selector, &lookup, output);
     }
-    let path = unresolved_last(&lookup.cwd, args.path.as_deref().unwrap_or(Path::new(".")));
+    let given = args.path.as_deref().unwrap_or(Path::new("."));
+    let path = unresolved_last(&super::working_dir_for([given])?, given);
     let selector = match &args.scan {
         Some(text) => lookup.named(super::source::selector(text, "--scan", "scan_id")?)?,
         None => ScanSelector::Latest,
@@ -420,6 +409,24 @@ fn plain(e: &Explain) -> Vec<(&'static str, Vec<u8>)> {
         ),
         ("confidence", e.confidence.as_bytes().to_vec()),
     ]
+}
+
+/// `--errors SELECTOR`: [`errors`] of the saved scan `text` names, `latest`
+/// the one of the working directory.
+fn errors_named(text: &str, lookup: &Lookup, output: &Output) -> Result<(), Failure> {
+    if output.fields_first::<ScanErrorEntry>("explain --errors")? {
+        return Ok(());
+    }
+    let selector = lookup.named(super::source::selector(text, "--errors", "errors")?)?;
+    let Some(resolved) = lookup.resolve(&selector, ["--errors", "errors"], None)? else {
+        return Err(Failure::new(
+            Exit::NotFound,
+            "scan_not_found",
+            format!("no saved scan holds {}", super::working_dir()?.display()),
+        )
+        .hint("Run duscope scans to list the saved scans"));
+    };
+    errors(&resolved.index, output)
 }
 
 /// `--errors`: the directories a saved scan listed but could not read, and

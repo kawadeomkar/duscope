@@ -964,7 +964,8 @@
                 "tz_unavailable",
                 "changed_since_scan",
                 "excluded_truncated",
-                "compared_in_part"
+                "compared_in_part",
+                "index_not_saved"
               ]
             },
             {
