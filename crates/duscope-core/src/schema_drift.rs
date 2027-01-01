@@ -16,7 +16,7 @@
 //! Derived schemas use the serialize contract (`SchemaSettings::for_serialize`):
 //! a fixture describes what duscope prints, so a nullable field is required and
 //! may be null, never absent. `$id` comes from the file name, because one type
-//! may back more than one file (a verb's envelope and its MCP tool output).
+//! may back more than one file (`scan`, `rescan`, `import` and `top` share one).
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -35,8 +35,8 @@ use crate::envelope::{
 
 /// Each envelope schema file: its path under `schemas/`, and the schema derived
 /// from its type now: one file per verb, the error envelope, the stub
-/// `--max-chars` prints, and a line of `--format ndjson`. MCP tool output files need no entry here: each is
-/// checked against its verb's envelope (`tool_output_schemas`).
+/// `--max-chars` prints, and a line of `--format ndjson`. An MCP tool declares
+/// no output schema: its `structuredContent` is its verb's envelope.
 fn derived_schemas() -> Vec<(&'static str, Value)> {
     vec![
         ("envelope/scan.schema.json", derive::<Envelope<TopEntry>>()),
@@ -128,44 +128,6 @@ enum ScansRow {
     Saved(SavedScanEntry),
     Pruned(PrunedEntry),
     Checked(CheckedEntry),
-}
-
-/// The envelope file an MCP tool output file must equal, apart from `$id`. A
-/// tool's `structuredContent` is byte-identical to `duscope <verb> --json`
-/// (P3-MCP-03), and the verb is the tool's name without `duscope_`, with `-`
-/// for `_`: `mcp/duscope_by_type.output.json` is the `by-type` envelope.
-fn tool_envelope(file: &str) -> Option<String> {
-    let tool = file.strip_prefix("mcp/")?.strip_suffix(".output.json")?;
-    let verb = tool.strip_prefix("duscope_")?.replace('_', "-");
-    Some(format!("envelope/{verb}.schema.json"))
-}
-
-/// Each MCP tool output file among `files` with the schema derived for its
-/// verb's envelope, and a problem for each whose envelope has no type, so a
-/// tool package adds its output file without touching this module.
-fn tool_output_schemas(
-    files: &[String],
-    envelopes: &[(&str, Value)],
-) -> (Vec<(String, Value)>, Vec<String>) {
-    let mut schemas = Vec::new();
-    let mut problems = Vec::new();
-    for file in files.iter().filter(|f| f.starts_with("mcp/")) {
-        let envelope = tool_envelope(file);
-        match envelopes
-            .iter()
-            .find(|(name, _)| Some(*name) == envelope.as_deref())
-        {
-            Some((_, derived)) => schemas.push((file.clone(), derived.clone())),
-            None => problems.push(match envelope {
-                Some(envelope) => format!(
-                    "schemas/{file}: its verb's envelope, schemas/{envelope}, has no type in \
-                     derived_schemas()"
-                ),
-                None => format!("schemas/{file}: not named mcp/duscope_<tool>.output.json"),
-            }),
-        }
-    }
-    (schemas, problems)
 }
 
 /// The `schemas/` directory at the repository root.
@@ -285,39 +247,31 @@ fn drift(name: &str, file_text: &str, derived: &Value) -> Vec<String> {
 
 #[test]
 fn p0_repo_05_derived_schemas_equal_their_files() {
-    let envelopes = derived_schemas();
-    let (tool_outputs, mut problems) = tool_output_schemas(&files_derived_from_types(), &envelopes);
-    let all = envelopes
-        .into_iter()
-        .map(|(name, derived)| (name.to_owned(), derived))
-        .chain(tool_outputs);
-    for (name, derived) in all {
-        let path = schemas_dir().join(&name);
+    let mut problems = Vec::new();
+    for (name, derived) in derived_schemas() {
+        let path = schemas_dir().join(name);
         match fs::read_to_string(&path) {
-            Ok(text) => problems.extend(drift(&name, &text, &derived)),
+            Ok(text) => problems.extend(drift(name, &text, &derived)),
             Err(e) => problems.push(format!("{}: {e}", path.display())),
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
-/// The schema files that must come from a type: each verb's envelope and each
-/// MCP tool's output. MCP input schemas are hand-written against the clap
-/// definitions (`schemas/mcp/MAPPING.md`), and `history/` keeps published
-/// versions, which no current type derives.
+/// The schema files that must come from a type: each verb's envelope. MCP
+/// input schemas are hand-written against the clap definitions
+/// (`schemas/mcp/MAPPING.md`), and `history/` keeps published versions, which
+/// no current type derives.
 fn files_derived_from_types() -> Vec<String> {
-    let mut files = Vec::new();
-    for (dir, suffix) in [("envelope", ".schema.json"), ("mcp", ".output.json")] {
-        let Ok(entries) = fs::read_dir(schemas_dir().join(dir)) else {
-            continue;
-        };
-        for entry in entries {
-            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-            if name.ends_with(suffix) {
-                files.push(format!("{dir}/{name}"));
-            }
-        }
-    }
+    let mut files: Vec<String> = fs::read_dir(schemas_dir().join("envelope"))
+        .map(|entries| {
+            entries
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".schema.json"))
+                .map(|name| format!("envelope/{name}"))
+                .collect()
+        })
+        .unwrap_or_default();
     files.sort();
     files
 }
@@ -340,65 +294,6 @@ fn p0_repo_05_every_derived_file_has_its_type() {
         unregistered.is_empty(),
         "these schema files have no type in derived_schemas(), so no drift test covers them: \
          {unregistered:?}"
-    );
-    let (_, problems) = tool_output_schemas(&files, &envelopes);
-    assert!(problems.is_empty(), "{}", problems.join("\n"));
-}
-
-#[test]
-fn p0_repo_05_tool_outputs_take_their_verbs_envelope() {
-    assert_eq!(
-        tool_envelope("mcp/duscope_by_type.output.json").as_deref(),
-        Some("envelope/by-type.schema.json")
-    );
-    assert_eq!(
-        tool_envelope("mcp/duscope_top.output.json").as_deref(),
-        Some("envelope/top.schema.json")
-    );
-    assert_eq!(tool_envelope("mcp/duscope_top.input.json"), None);
-    assert_eq!(tool_envelope("mcp/top.output.json"), None);
-
-    let envelopes = [("envelope/top.schema.json", derive::<Sample>())];
-    let files = [
-        "envelope/top.schema.json",
-        "mcp/duscope_top.output.json",
-        "mcp/duscope_stale.output.json",
-        "mcp/top.output.json",
-    ]
-    .map(str::to_owned);
-    let (schemas, problems) = tool_output_schemas(&files, &envelopes);
-    assert_eq!(
-        schemas,
-        [("mcp/duscope_top.output.json".to_owned(), derive::<Sample>())]
-    );
-    assert_eq!(
-        problems,
-        [
-            "schemas/mcp/duscope_stale.output.json: its verb's envelope, \
-             schemas/envelope/stale.schema.json, has no type in derived_schemas()",
-            "schemas/mcp/top.output.json: not named mcp/duscope_<tool>.output.json",
-        ]
-    );
-
-    // An output file is its envelope's schema under its own `$id`.
-    let mut file = derive::<Sample>();
-    file["$id"] = Value::from("duscope_top.output.json");
-    assert_eq!(
-        drift(
-            "mcp/duscope_top.output.json",
-            &file.to_string(),
-            &derive::<Sample>()
-        ),
-        Vec::<String>::new()
-    );
-    assert!(
-        !drift(
-            "mcp/duscope_top.output.json",
-            &file.to_string(),
-            &derive::<SampleWithAField>()
-        )
-        .is_empty(),
-        "an output file that lags its envelope's type fails"
     );
 }
 
