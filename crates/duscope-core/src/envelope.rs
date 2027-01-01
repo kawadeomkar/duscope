@@ -150,6 +150,8 @@ pub mod values {
         "skipped_containers",
         "later_link",
     ];
+    /// How reads move a volume's access times (`atime_updates`).
+    pub const ATIME_UPDATES: [&str; 4] = ["every_read", "daily", "first_read", "never"];
     /// Why a directory was excluded.
     pub const EXCLUDE_REASONS: [&str; 3] = ["excluded", "excluded_cache", "skipped_containers"];
     /// A row's `flags`.
@@ -454,6 +456,11 @@ pub struct VolumeEntry {
     pub total_bytes: u64,
     /// Bytes an unprivileged user can still write.
     pub free_bytes: u64,
+    /// How reads move its access times: `every_read`, `daily` (at most once
+    /// a day), `first_read` (only the first read after a change moves them)
+    /// or `never`; null where the scan did not record it.
+    #[cfg_attr(test, schemars(extend("anyOf" = known(nullable(&values::ATIME_UPDATES)))))]
+    pub atime_updates: Option<&'static str>,
     /// The bytes its filesystem counts as used, the blocks held back for
     /// root counted free; `None` where the scan did not record it.
     #[serde(skip)]
@@ -2230,5 +2237,22 @@ mod tests {
         written.sort_unstable();
         listed.sort_unstable();
         assert_eq!(written, listed);
+    }
+
+    #[test]
+    fn p5_core_21_the_access_time_values_are_the_ones_the_walk_writes() {
+        use duscope_walk::AtimeUpdates;
+        let facts = [
+            AtimeUpdates::EveryRead,
+            AtimeUpdates::Daily,
+            AtimeUpdates::FirstRead,
+            AtimeUpdates::Never,
+        ];
+        let names: Vec<&str> = facts.iter().map(|f| f.as_str()).collect();
+        assert_eq!(names, values::ATIME_UPDATES);
+        for fact in facts {
+            assert_eq!(AtimeUpdates::named(fact.as_str()), Some(fact));
+        }
+        assert_eq!(AtimeUpdates::named("weekly"), None);
     }
 }

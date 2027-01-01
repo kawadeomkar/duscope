@@ -382,6 +382,28 @@
     "VolumeEntry": {
       "description": "A volume the scan met.",
       "properties": {
+        "atime_updates": {
+          "anyOf": [
+            {
+              "enum": [
+                "every_read",
+                "daily",
+                "first_read",
+                "never",
+                null
+              ]
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "How reads move its access times: `every_read`, `daily` (at most once\na day), `first_read` (only the first read after a change moves them)\nor `never`; null where the scan did not record it.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "x-since": "0.5"
+        },
         "entered": {
           "description": "Whether the scan entered it.",
           "type": "boolean"
@@ -444,7 +466,8 @@
         "reason",
         "read_only",
         "total_bytes",
-        "free_bytes"
+        "free_bytes",
+        "atime_updates"
       ],
       "type": "object"
     },

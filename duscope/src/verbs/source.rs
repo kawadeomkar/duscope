@@ -1831,6 +1831,7 @@ fn volume_entry(v: &IndexVolume) -> VolumeEntry {
         read_only: v.read_only,
         total_bytes: v.total_bytes.unwrap_or(0),
         free_bytes: v.free_bytes.unwrap_or(0),
+        atime_updates: v.atime_updates.map(AtimeUpdates::as_str),
         used_bytes: v.used_bytes,
         dev: v.dev,
         options: v.options.clone(),

@@ -25,8 +25,8 @@ use duscope_core::rollup::{RollUp, roll_up};
 use duscope_core::rules::Caches;
 use duscope_walk::glob::{Limits, Set, nesting};
 use duscope_walk::{
-    Attrs, Counters, DirId, HeldRoot, IgnoreRules, NameRef, ScanEvent, Skip, WalkError,
-    WalkOptions, WalkPhases, WalkSummary, walk,
+    AtimeUpdates, Attrs, Counters, DirId, HeldRoot, IgnoreRules, NameRef, ScanEvent, Skip,
+    WalkError, WalkOptions, WalkPhases, WalkSummary, walk,
 };
 use globset::{Glob, GlobBuilder};
 
@@ -209,6 +209,7 @@ pub fn scan_block(
                 read_only: v.read_only,
                 total_bytes: v.total_bytes,
                 free_bytes: v.free_bytes,
+                atime_updates: v.atime_updates.map(AtimeUpdates::as_str),
                 used_bytes: v.used_bytes,
                 dev: v.dev,
                 options: v.options.clone(),
