@@ -19,7 +19,9 @@ pub struct OutputArgs {
 
     /// One tab-separated record per line, sizes in bytes (--format plain)
     ///
-    /// No trailer: rows cut short by a failed read (exit 5) end with no mark
+    /// Each field is escaped as names are shown: a backslash as \\, a control character as \x and
+    /// its two hex digits (a tab as \x09), so no field holds a tab, a newline or NUL; --json gives
+    /// the exact bytes. No trailer: rows cut short by a failed read (exit 5) end with no mark
     #[arg(long, global = true)]
     pub plain: bool,
 
@@ -46,6 +48,10 @@ pub struct OutputArgs {
     pub bytes: bool,
 
     /// End each --plain record with NUL instead of a newline
+    ///
+    /// The fields are escaped as names are shown, as under --plain (a backslash as \\, a tab as
+    /// \x09), so a name that holds either reaches xargs -0 as another name; --json gives the exact
+    /// bytes
     #[arg(short = '0', long, global = true)]
     pub null: bool,
 

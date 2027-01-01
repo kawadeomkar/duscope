@@ -1,6 +1,6 @@
 //! P5-DOC-03A: what the published texts say the code does, held to the code:
-//! the exact pins of the library crates, and the two limits
-//! `[defaults] max_age` sets.
+//! the exact pins of the library crates, the help of `--plain` and `-0`, and
+//! the two limits `[defaults] max_age` sets.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
@@ -80,6 +80,40 @@ fn p5_doc_03a_the_binary_pins_its_libraries_exactly() {
             "{}",
             lib.display()
         );
+    }
+}
+
+/// `--plain` and `-0` say that each field is escaped as names are shown, and
+/// that `--json` gives the exact bytes: `-0` is no `find -print0`.
+#[test]
+fn p5_doc_03a_plain_and_null_help_say_fields_are_escaped() {
+    let env = TestEnv::new();
+    let out = env.cmd().arg("--help").output().unwrap();
+    assert!(out.status.success());
+    let help = String::from_utf8(out.stdout).unwrap();
+    // The paragraphs of a flag's long help, up to the next flag.
+    let flag = |name: &str| -> String {
+        let start = help
+            .lines()
+            .position(|line| line.trim() == name)
+            .unwrap_or_else(|| panic!("no {name} in the help"));
+        help.lines()
+            .skip(start + 1)
+            .take_while(|line| !line.trim_start().starts_with('-'))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    for (name, help) in [
+        ("--plain", flag("--plain")),
+        ("-0, --null", flag("-0, --null")),
+    ] {
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for words in ["escaped as names are shown", r"\\", r"\x09", "--json gives"] {
+            assert!(
+                help.contains(words),
+                "{name}'s help lacks {words:?}: {help}"
+            );
+        }
     }
 }
 
