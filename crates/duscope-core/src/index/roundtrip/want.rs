@@ -226,6 +226,13 @@ impl<'a> Want<'a> {
         (!self.imported || nlink != NLINK_UNKNOWN).then_some(nlink)
     }
 
+    /// `dirs.vanished` of the directory `dir`: the entries of its that the
+    /// scan saw vanish, as the arena counted them; NULL for an import,
+    /// whose file keeps no such count.
+    pub(super) fn vanished(&self, dir: DirId) -> Option<u64> {
+        (!self.imported).then(|| self.s.arena.vanished_in(dir))
+    }
+
     /// `atime` and `btime` as stored: those `--attrs full` read, none for
     /// an import, which holds neither.
     pub(super) fn times(&self, full: Option<FullAttrs>) -> (Option<i64>, Option<i64>) {

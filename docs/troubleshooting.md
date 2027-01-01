@@ -138,10 +138,13 @@ scan again with the flag the table gives.
 
 Entries disappeared between the scan listing their directory and reading them:
 something (a build, a package manager, a browser's cache) was changing the tree
-while it was read. `count` says how many, for the whole scan: a saved scan does
-not record where they were, so a verb that reads part of it gives the whole
-scan's count. A directory that disappeared after its parent listed it keeps its
-row, empty, and counts both among the directories and among the vanished. So
+while it was read. `count` says how many under the path read: a saved scan
+records each directory's count, so a verb that reads part of it counts those
+within it. A saved scan that keeps no such count, one saved by a build before
+index format 3.0 kept it, gives the whole scan's. The scan block's
+`vanished_count` is always the whole scan's. A directory that disappeared after
+its parent listed it keeps its row, empty, and counts both among the
+directories and among the vanished. So
 does one that something else took the place of after the listing (another
 directory, a symbolic link, a filesystem mounted on it after the listing),
 which the scan does not read ([SECURITY.md](../SECURITY.md#4-the-scanned-tree)).

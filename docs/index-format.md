@@ -183,6 +183,7 @@ One row per directory, the root included.
 | `mode` | INTEGER | yes | its mode bits; NULL unless collected, or in an import, given by its file (ncdu's `-e`) |
 | `uid` | INTEGER | yes | its owner's user id; NULL unless collected or given, as `mode` |
 | `gid` | INTEGER | yes | its group id; NULL unless collected or given, as `mode` |
+| `vanished` | INTEGER | yes | entries the directory listed that were gone before the scan could read them (`ENOENT`, `ESTALE`), the directory itself counted once when it went; 0 when none were; NULL in an import, and in a 3.0 file saved by a build of `main` before it |
 
 ### `files`
 
@@ -659,6 +660,13 @@ A scan saved by a build of `main` before them has no `atime_updates` column,
 which reads as NULL, holds 0 sizes for an unread volume, and, on macOS, lacks
 `strictatime` and bit 6; a volume still starts at each of its mount points,
 on a device of its own.
+
+`dirs` has a column more, `vanished`: each directory's count of the entries
+that were gone before the scan could read them, whose sum is
+`scan_meta.vanished_count`, so that a read below the root counts those
+within it. An import writes NULL, its file keeping no such count. A 3.0
+file saved by a build of `main` before the column lacks it: it opens, and a
+read below its root counts the whole scan's, as before.
 
 ### 2.2
 

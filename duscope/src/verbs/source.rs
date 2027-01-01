@@ -1544,8 +1544,16 @@ impl Source {
                         scanned(index).then(|| (index.meta().scan_id.as_str(), index.file()));
                     scan::Retake::of(index.root_path(), saved)
                 });
-                let mut warnings =
-                    scan::quality_warnings(partial, mounts, index.meta().vanished_count);
+                // The entries that vanished under the path: the whole scan's
+                // at its root; below it, the folders' count, where the file
+                // keeps one.
+                let vanished = match *base {
+                    0 => index.meta().vanished_count,
+                    base => index
+                        .vanished_under(base, index.node(base).last_id)
+                        .unwrap_or(index.meta().vanished_count),
+                };
+                let mut warnings = scan::quality_warnings(partial, mounts, vanished);
                 warnings.extend(scan::clones_unavailable(
                     walk.clones && index.meta().clones_unavailable,
                 ));

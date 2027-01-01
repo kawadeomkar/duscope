@@ -438,7 +438,8 @@ pub struct IndexVolume {
 /// each by its table: a 3.0 file saved before one has no such column, and
 /// the reader takes each of its rows as NULL there. Any other column the
 /// writer declares is one a 3.0 file has.
-pub(crate) const ADDED_WITHIN_3_0: [(&str, &str); 1] = [("scan_volumes", "atime_updates")];
+pub(crate) const ADDED_WITHIN_3_0: [(&str, &str); 2] =
+    [("scan_volumes", "atime_updates"), ("dirs", "vanished")];
 
 /// A saved scan, open for reading.
 #[derive(Debug)]
@@ -778,6 +779,14 @@ impl Index {
         self.sizes_indexed
     }
 
+    /// Whether the file has `table.column`: not where it is one of the
+    /// columns added within 3.0 ([`ADDED_WITHIN_3_0`]) and the file, saved
+    /// by a build of `main` before it, lacks it. A read that names such a
+    /// column reads it only where the file has it.
+    pub(crate) fn holds_added(&self, table: &str, column: &str) -> bool {
+        !self.absent.contains(&(table, column))
+    }
+
     /// The index version the file records.
     pub fn version(&self) -> &str {
         &self.version
@@ -949,6 +958,46 @@ impl Index {
                     0
                 },
                 unsigned,
+            )
+    }
+
+    /// The entries that vanished in the directories with ids from `first`
+    /// to `last` (`dirs.vanished`): those they listed that were gone before
+    /// the scan read them, and each directory that was itself gone, the
+    /// whole scan's or a subtree's. A range that holds no directory, a
+    /// file's, holds none that vanished: 0. `None` where the file keeps no
+    /// folder's count in the range: a 3.0 file saved by a build of `main`
+    /// before the column, or one that holds NULL throughout the range; the
+    /// scan's own `vanished_count` is then all there is. A scan that counted
+    /// none (`vanished_count` 0, as every import's is) answers 0 unread.
+    pub fn vanished_under(&self, first: u32, last: u32) -> Option<u64> {
+        if !self.holds_added("dirs", "vanished") {
+            return None;
+        }
+        if self.meta.vanished_count == 0 {
+            return Some(0);
+        }
+        self.db
+            .query_row(
+                "SELECT count(*), count(vanished), sum(vanished) FROM dirs \
+                 WHERE id BETWEEN ?1 AND ?2",
+                [first, last],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                    ))
+                },
+            )
+            .map_or_else(
+                |e| {
+                    self.fail(&e);
+                    None
+                },
+                |(dirs, counted, sum)| {
+                    (dirs == 0 || counted > 0).then(|| unsigned(sum.unwrap_or(0)))
+                },
             )
     }
 
@@ -4263,6 +4312,7 @@ fn held_to_layout(found: &[Shape]) -> Result<(), String> {
 }
 
 /// Why `table` departs from `written`, its shape as the writer declares it.
+/// A column of [`ADDED_WITHIN_3_0`] may be missing.
 fn departure(table: &Shape, written: &Shape) -> Result<(), String> {
     let t = &written.name;
     let column = |name: &str| {

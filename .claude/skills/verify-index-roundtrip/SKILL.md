@@ -91,7 +91,7 @@ columns in the schema's order. A difference names the table, the row's key, the 
 | names and paths | `TreeView::name`, `TreeView::path`, `Index::lookup`, `Index::below_root` | the arena's name bytes and paths |
 | children | `TreeView::child_dirs`, `Index::dirs_in` (`DirRow`), `Index::files_named` (`FileRow`) | the arena's directories and files |
 | range reads | `interchange::walk` over the whole scan (`Row`, `DirFacts`), which holds each row to its range (crates/duscope-core/src/index/reader/range.rs) | each entry, and each directory's totals |
-| volumes and what was left out | `Index::volumes` (`IndexVolume`), `excluded`, `entered`, `unreadable_dirs`, `errors_under`, `scan_errors` | the tree's volumes, the arena's skips and errors |
+| volumes and what was left out | `Index::volumes` (`IndexVolume`), `excluded`, `entered`, `unreadable_dirs`, `errors_under`, `scan_errors`, `vanished_under` | the tree's volumes, the arena's skips, errors and each directory's vanished entries |
 | per-entry lookups | `Index::first_link`, `Index::dir_dev`, `TreeView::owner`, `Index::rows` | the roll-up's links, the devices, owners, row counts |
 | subtree tallies | `TreeView::volume_roots`, `subvolume_roots`, `automount_points`, `dataless` (`VolumeRoot`) | the format's definitions: where `dirs.dev` changes, bit 7, bit 14, bit 2 |
 | answers of each directory | `query::summary` and `query::by_type` (allocated and apparent bytes) of every directory's `Subtree` | the same query over `ArenaView` |

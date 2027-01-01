@@ -2095,7 +2095,7 @@ pub(super) mod tests {
     use duscope_core::CoreError;
     use duscope_core::arena::Arena;
     use duscope_core::index::{Index, ScanId, index_path};
-    use duscope_core::query::SizeKind;
+    use duscope_core::query::{SizeKind, TreeView as _};
     use duscope_core::rollup::roll_up;
     use duscope_walk::{Attrs, DirId, MemProvider, ScanEvent, WalkOptions, walk_with};
 
@@ -3186,4 +3186,211 @@ pub(super) mod tests {
         });
     }
 
+    /// A scan of `tree`, rooted at `/t`, as [`scanned`] makes one.
+    fn scanned_of(tree: &MemProvider) -> Scanned {
+        let mut arena = Arena::new(Attrs::Basic);
+        let summary = walk_with(tree, Path::new("/t"), &WalkOptions::default(), |event| {
+            arena.push(event).unwrap();
+        })
+        .unwrap();
+        let rollup = roll_up(&mut arena);
+        Scanned {
+            arena,
+            rollup,
+            summary,
+            elapsed: Duration::ZERO,
+            root: "/t".into(),
+            root_as_given: "/t".into(),
+            clones_asked: false,
+            started_ns: 0,
+            finished_ns: 0,
+            parent: None,
+            incremental: None,
+            volatile: None,
+            fallback: None,
+            source: "scan",
+            full_disk_access_missing: false,
+            stop: std::sync::Arc::default(),
+            baseline: duscope_core::rescan::Baseline::default(),
+        }
+    }
+
+    /// A tree where one entry of `x` and one of `x/deep` vanished, and none
+    /// under `y`.
+    fn vanishing() -> MemProvider {
+        /// `ENOENT`, 2 on Linux and macOS alike.
+        const ENOENT: i32 = 2;
+        let mut tree = MemProvider::new("/t");
+        tree.file("x/kept", 10)
+            .file("x/gone", 10)
+            .unstatable("x/gone", ENOENT)
+            .file("x/deep/gone", 10)
+            .unstatable("x/deep/gone", ENOENT)
+            .file("y/a", 10);
+        tree
+    }
+
+    /// `scanned` saved under `dir`; then, read at each of `rels`, the count
+    /// of its `vanished` warning and of its scan block's `vanished_count`.
+    fn vanished_at(
+        scanned: &Scanned,
+        dir: &Path,
+        alter: &str,
+        rels: &[&[&[u8]]],
+    ) -> Vec<(Option<u64>, u64)> {
+        let Some(Verb::Scan(args)) = Cli::try_parse_from(["duscope", "scan", "/t"]).unwrap().verb
+        else {
+            panic!("not scan");
+        };
+        let id = ScanId::new(b"/t", 0, [0; 8]);
+        write_index(scanned, &args.walk, &[], &id, dir).unwrap();
+        let file = index_path(dir, &id);
+        if !alter.is_empty() {
+            rusqlite::Connection::open(&file)
+                .unwrap()
+                .execute_batch(alter)
+                .unwrap();
+        }
+        rels.iter()
+            .map(|rel| {
+                let index = Index::open(&file).unwrap();
+                let base = index.lookup(rel.iter().copied()).unwrap();
+                let source = Source::Saved {
+                    index: Box::new(index),
+                    base,
+                    unreadable: 0,
+                    stale: None,
+                };
+                let warned = source
+                    .warnings(&args.walk)
+                    .into_iter()
+                    .find(|w| w.code == "vanished")
+                    .and_then(|w| w.count);
+                let block = source.scan_block(&args.walk, SizeKind::Allocated, None);
+                (warned, block.vanished_count)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn p5_core_34_vanished_counts_the_path_read() {
+        let scanned = scanned_of(&vanishing());
+        // A scan run now answers as before: the whole tree is the path.
+        let warned = warnings(&scanned)
+            .into_iter()
+            .find(|w| w.code == "vanished")
+            .and_then(|w| w.count);
+        assert_eq!(warned, Some(2));
+        // Saved, and read at its root, at a path holding an entry that
+        // vanished and at one beside them: the warning counts the path's,
+        // the scan block the whole scan's. A file holds none: the one beside
+        // those that vanished, and the one beside them.
+        let dir = tempfile::tempdir().unwrap();
+        let read = vanished_at(
+            &scanned,
+            dir.path(),
+            "",
+            &[
+                &[],
+                &[b"x"],
+                &[b"x", b"deep"],
+                &[b"y"],
+                &[b"x", b"kept"],
+                &[b"y", b"a"],
+            ],
+        );
+        assert_eq!(
+            read,
+            [
+                (Some(2), 2),
+                (Some(2), 2),
+                (Some(1), 2),
+                (None, 2),
+                (None, 2),
+                (None, 2)
+            ]
+        );
+    }
+
+    #[test]
+    fn p5_core_34_a_saved_scan_keeps_each_folders_vanished_count() {
+        let scanned = scanned_of(&vanishing());
+        let Some(Verb::Scan(args)) = Cli::try_parse_from(["duscope", "scan", "/t"]).unwrap().verb
+        else {
+            panic!("not scan");
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let id = ScanId::new(b"/t", 0, [0; 8]);
+        write_index(&scanned, &args.walk, &[], &id, dir.path()).unwrap();
+        let file = index_path(dir.path(), &id);
+        let rows = |file: &Path| {
+            let db = rusqlite::Connection::open(file).unwrap();
+            let mut stmt = db
+                .prepare("SELECT name, vanished FROM dirs WHERE id > 0 ORDER BY id")
+                .unwrap();
+            let rows: Vec<(Vec<u8>, Option<i64>)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            rows
+        };
+        // Each folder its own count, 0 where nothing vanished.
+        assert_eq!(
+            rows(&file),
+            [
+                (b"x".to_vec(), Some(1)),
+                (b"deep".to_vec(), Some(1)),
+                (b"y".to_vec(), Some(0))
+            ]
+        );
+        let index = Index::open(&file).unwrap();
+        let under = |rel: &[&[u8]]| {
+            let id = index.lookup(rel.iter().copied()).unwrap();
+            index.vanished_under(id, index.node(id).last_id)
+        };
+        assert_eq!(under(&[]), Some(2));
+        assert_eq!(under(&[b"x"]), Some(2));
+        assert_eq!(under(&[b"x", b"deep"]), Some(1));
+        assert_eq!(under(&[b"y"]), Some(0));
+        // A file's range holds no folder, and nothing that vanished.
+        assert_eq!(under(&[b"x", b"kept"]), Some(0));
+        // An import keeps no count: NULL in every row, none vanished.
+        let mut imported = scanned_of(&{
+            let mut tree = MemProvider::new("/t");
+            tree.file("x/kept", 10);
+            tree
+        });
+        imported.source = "import:ncdu";
+        let dir = tempfile::tempdir().unwrap();
+        write_index(&imported, &args.walk, &[], &id, dir.path()).unwrap();
+        let file = index_path(dir.path(), &id);
+        assert_eq!(rows(&file), [(b"x".to_vec(), None)]);
+        let index = Index::open(&file).unwrap();
+        assert_eq!(index.vanished_under(0, index.node(0).last_id), Some(0));
+    }
+
+    #[test]
+    fn p5_core_34_without_the_folder_column_a_saved_scan_warns_the_whole_scans_count() {
+        // A 3.0 file saved before the column: read below its root, the
+        // count falls back to the whole scan's, as before the column.
+        let scanned = scanned_of(&vanishing());
+        let dir = tempfile::tempdir().unwrap();
+        let read = vanished_at(
+            &scanned,
+            dir.path(),
+            "ALTER TABLE dirs DROP COLUMN vanished;",
+            &[&[], &[b"x", b"deep"], &[b"y"]],
+        );
+        assert_eq!(read, [(Some(2), 2), (Some(2), 2), (Some(2), 2)]);
+        // And so where the file holds NULL throughout the path read.
+        let dir = tempfile::tempdir().unwrap();
+        let read = vanished_at(
+            &scanned,
+            dir.path(),
+            "UPDATE dirs SET vanished = NULL WHERE name = X'79';",
+            &[&[b"y"], &[b"x"]],
+        );
+        assert_eq!(read, [(Some(2), 2), (Some(2), 2)]);
+    }
 }

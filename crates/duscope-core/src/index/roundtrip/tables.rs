@@ -67,6 +67,7 @@ pub(super) const TABLES: [(&str, &[&str], &str); 9] = [
             "mode",
             "uid",
             "gid",
+            "vanished",
         ],
         "id",
     ),
@@ -320,6 +321,7 @@ fn entry_rows(w: &Want<'_>) -> (Vec<Row>, Vec<Row>, Vec<Row>) {
                 ("mode", opt_int(full.map(|f| f.mode))),
                 ("uid", opt_int(full.map(|f| f.uid))),
                 ("gid", opt_int(full.map(|f| f.gid))),
+                ("vanished", opt_int(w.vanished(facts.dir).map(bits))),
             ]);
             continue;
         }

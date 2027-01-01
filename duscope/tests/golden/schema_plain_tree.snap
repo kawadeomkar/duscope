@@ -41,6 +41,7 @@ dirs	btime	INTEGER	true	["macos","linux"]	5
 dirs	mode	INTEGER	true	["macos","linux"]	5
 dirs	uid	INTEGER	true	["macos","linux"]	5
 dirs	gid	INTEGER	true	["macos","linux"]	5
+dirs	vanished	INTEGER	true	["macos","linux"]	5
 files	id	INTEGER	false	["macos","linux"]	5
 files	parent_id	INTEGER	false	["macos","linux"]	5
 files	name	BLOB	false	["macos","linux"]	5

@@ -16,7 +16,7 @@
 //! ([`interchange::walk`]); the volumes and what the scan left out
 //! ([`Index::volumes`], [`Index::excluded`], [`Index::entered`],
 //! [`Index::unreadable_dirs`], [`Index::errors_under`],
-//! [`Index::scan_errors`]); the per-entry lookups ([`Index::first_link`],
+//! [`Index::scan_errors`], [`Index::vanished_under`]); the per-entry lookups ([`Index::first_link`],
 //! [`Index::dir_dev`], [`TreeView::owner`]); the subtree tallies
 //! ([`TreeView::volume_roots`], [`TreeView::subvolume_roots`],
 //! [`TreeView::automount_points`], [`TreeView::dataless`]); the table
@@ -692,6 +692,11 @@ fn left_out(w: &Want<'_>, index: &Index, out: &mut Vec<String>) {
             .map(|((d, name), &errno)| (*d, Some(name.clone()), errno)),
     );
     errors.sort();
+    // The entries each directory saw vanish, by its id, where it saw any.
+    let vanished_in: BTreeMap<u32, u64> = (0..s.len())
+        .filter_map(|id| w.dir(id).map(|f| (id, s.arena.vanished_in(f.dir))))
+        .filter(|&(_, n)| n > 0)
+        .collect();
     match index.scan_errors() {
         Ok(mut got) => {
             got.sort();
@@ -730,6 +735,15 @@ fn left_out(w: &Want<'_>, index: &Index, out: &mut Vec<String>) {
             &format!("errors_under {id}"),
             index.errors_under(id, last),
             under + entries,
+        );
+        // Each directory's own count, summed over the subtree; a scan that
+        // counted none answers 0, as an import does, whose rows hold NULL.
+        let vanished: u64 = vanished_in.range(id..=last).map(|(_, n)| n).sum();
+        same(
+            out,
+            &format!("vanished_under {id}"),
+            index.vanished_under(id, last),
+            Some(vanished),
         );
     }
 }
