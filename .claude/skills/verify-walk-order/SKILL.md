@@ -23,14 +23,17 @@ job to finish, at one particular moment. TLC tries every order of the model's at
 
 ## Does the change touch the verified code?
 
-Last confirmed against: the commit P5-WALK-19 squash-merges as, 2026-12-30, its three files below read on
-that pull request's branch. P5-WALK-19 added the rounds of folders with more than one hard link
-(`HardLinks`: `adopt` parks such a link with no job, and `walk_with`, at each `Event::Finished`, decides
-the links that wait, lists the later ones and injects a read of each first one); the model mirrors them
-(`Park`, `Linked`, `parked`, `rounds`, `M_resolve`, `M_reinject`, tree E and the `linked` config), and
-`scheduler.rs` is unchanged. A change to these files that merged after that branch's base and before it is
-not covered: read its diff too. Run, with
-`base=$(git log -1 --format=%h --grep='^P5-WALK-19: ' origin/main)`:
+Last confirmed against: the commit `P5-CORE-34: …` squash-merges as, 2027-01-01, its three files below read on
+that pull request's branch, whose base is 4f17b794. That change leaves the model as it was: it logs a root whose
+volume cannot be read (`unread_volume`), adds a function that names the folders macOS's privacy protections
+keep, and says in ScanEvent's doc where an `Error` arrives; no send, push, pop, steal, counter or check moves,
+`deliver` keeps its order, and the lines the table cites stand. Before it, P5-WALK-19 added the rounds of
+folders with more than one hard link (`HardLinks`: `adopt` parks such a link with no job, and `walk_with`, at
+each `Event::Finished`, decides the links that wait, lists the later ones and injects a read of each first one);
+the model mirrors them (`Park`, `Linked`, `parked`, `rounds`, `M_resolve`, `M_reinject`, tree E and the `linked`
+config), and `scheduler.rs` is unchanged. A change to these files that merged after that branch's base and
+before it is not covered: read its diff too. Run, with
+`base=$(git log -1 --format=%h --grep='^P5-CORE-34: ' origin/main)`:
 
     git diff --stat "$base" -- crates/duscope-walk/src/scheduler.rs crates/duscope-walk/src/lib.rs crates/duscope-walk/src/entry.rs
 
@@ -269,8 +272,11 @@ Left out entirely:
   `walk_with` then answers `TooManyDirectories`, not `Ok`, as it checks `out_of_ids` beside `cancel`
   (lib.rs:2231-2233, since P5-WALK-08). The model has no ids, so its `ok` is the code's answer when they
   never run out, which takes about 4.3 billion directories in one walk;
-- the `dir` field of an `Error`: ScanEvent's doc allows one Error after its directory's DirClosed, and the
-  model checks batches by the directory they belong to;
+- an `Error` as an event of its own: each names in its `dir` the directory whose read listed the entry, and
+  travels in that directory's batch (the providers' `read_dir`, `follow_links` and `Walk::stat` fill the
+  batch's errors), which `deliver` hands over as its entries, then its errors, then its close. So an `Error`
+  arrives with the entries of the directory its `dir` names, before that directory's `DirClosed`, as
+  ScanEvent's doc says, and the model's batches, which `ClosedLast` and `Complete` check, stand for it;
 - symbolic links followed, excludes beyond "listed but not entered", mounts and volumes, counters and timers;
 - `Arena::push` itself, and every layer above `walk()`.
 
@@ -278,14 +284,20 @@ Linux and macOS share this code (none of it is under `platform/`), so one model 
 
 ## Last result
 
+2027-01-01, on P5-CORE-34's branch, with TLC 1.7.4 on Temurin 21 (arm64), 8 TLC workers, on a busy host (load
+average 30 to 45), hence times above the table's:
+- **Every config passes:** `fast` 4,545,662 states in 104 s; `cancel` 14,434,173 in 416 s; `block` 987,054 in
+  36 s; `three` 11,554,897 in 150 s; `linked` 673,435 in 92 s, `WalkEnds` included. The state counts are those of
+  2026-12-29: Walk.tla is unchanged, so `--mutants` was not run again.
+
+Earlier:
+
 2026-12-29, on P5-WALK-19's branch, with TLC 1.7.4 on Temurin 21 (arm64), 8 TLC workers, load average 3:
 - **Every config passes:** `fast` 4,545,662 states in 29 s; `cancel` 14,434,173 in 81 s; `block` 987,054 in
   11 s; `three` 11,554,897 in 44 s; `linked` 673,435 in 26 s, `WalkEnds` included. Trees A to D keep their
   state counts: with no link that waits, the new steps never run.
 - **`--mutants`:** all 14 killed. `chunk-entries-resent` was remade for `R_end`'s new line; the three new
   ones fail `linked` as their headers say.
-
-Earlier:
 
 2026-12-10, against 7ff5d3b8 (P5-WALK-08, #348), with TLC 1.7.4 on Temurin 21 (arm64), on a busy host
 (load average 10 to 14), hence times above the table's:

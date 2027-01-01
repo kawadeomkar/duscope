@@ -501,7 +501,9 @@ impl<'a> Excludes<'a> {
     /// Why `entry`, at `rel` below the root, is left out by what can be
     /// told without reading anything, if it is. `listing` is every name its
     /// directory listed, for the cache rules' markers. A directory the walk
-    /// would enter is then a cache if it is [`tagged`](Self::tagged).
+    /// would enter is then a cache if it holds a `CACHEDIR.TAG`, which the
+    /// walk asks of the provider
+    /// ([`Provider::cachedir_tag`](crate::Provider::cachedir_tag)).
     pub(crate) fn excluded(
         &self,
         rel: &[u8],
