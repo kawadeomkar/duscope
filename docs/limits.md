@@ -337,8 +337,10 @@ scan's id and `ROOT` its root, then shows what changed: without `--under`,
 `duscope scans --check` compares each directory's modification and change times
 with the scan's. An entry added, removed or renamed in a directory, or a change
 to the directory itself (its mode, owner or links), makes the scan stale
-(`index_stale`), and so does a directory changed while the scan ran, whatever it
-reads now. A file written in place under an unchanged directory does not.
+(`index_stale`), and so does a directory changed while the scan ran, or in the
+two seconds before it began or after it ended (the coarsest times a filesystem
+keeps, and a clock a little off), whatever it reads now. A file written in
+place under an unchanged directory does not.
 
 The index directory and everything under it are left out, since every save
 writes there: by its own path, and where the scan's root is another path to it
@@ -379,12 +381,29 @@ Two cases still count twice, where GNU `du -L` counts once:
 ### The whole tree is held in memory
 
 A scan holds every entry in memory until the walk is over and the index is
-written: a 48-byte record per entry and another per directory, beside every
-name and the smaller tables. Nothing streams entries into the index during the
-walk, so a tree too large for the machine's memory cannot be scanned in one
-piece. Scan its parts one at a time, or leave large subtrees out of the scan
-with `duscope scan --exclude` or `-x`. (On the list verbs, `--exclude` leaves
-rows out of the answer, not directories out of the scan.)
+written: a 48-byte record per entry and another per directory, beside every name
+and the smaller tables. On the benchmark trees
+([bench/README.md](../bench/README.md): 500,000 and 1,000,000 entries, their
+names short), a scan's peak memory was 88 to 103 bytes per entry, and 115 to 131
+with `--attrs full`; one that saved its scan peaked at 87 to 116, and 116 to 144
+with `--attrs full` (a release build on Linux x86_64 with glibc's allocator,
+three runs of each, within 4% of one another). The Linux archives and `.deb`
+packages allocate with mimalloc on musl, and the macOS binaries with the
+system's allocator: neither was measured here, and each allocator keeps memory
+its own way, so their peaks may differ from these. Longer names take more.
+Nothing streams entries into the index during the walk, so a tree too large for
+the machine's memory cannot be scanned in one piece. Scan its parts one at a
+time, or leave large subtrees out of the scan with `duscope scan --exclude` or
+`-x`. (On the list verbs, `--exclude` leaves rows out of the answer, not
+directories out of the scan.)
+
+### A saved scan's size on disk
+
+A saved scan's file took 62 to 92 bytes per entry on the same trees, and 85
+to 116 with `--attrs full`. While the file is written, SQLite may sort its
+indexes' keys through temporary files, which need room in `SQLITE_TMPDIR`,
+`TMPDIR` or `/var/tmp` ([index-format.md](index-format.md#indexes) says
+which, and what they hold).
 
 ### At most 4 GiB of names
 
@@ -393,6 +412,29 @@ The names of a scan's entries are stored together, and their total cannot pass
 makes the scan fail with `io_error` ("the scan is too large for the arena: the
 names fill 4 GiB") once its walk is over, and nothing is saved. With names of 20
 bytes on average, the names fill 4 GiB at about 200 million entries.
+
+### Open folders and the descriptor limit
+
+A scan raises the process's soft limit on open files to its hard limit, or to
+65,536 when the hard limit is higher, or to 10,240 where the system refuses
+that (macOS refuses more than its per-process maximum), and keeps at most
+1,024 folders open while their subfolders are read, or half the soft limit
+when that is less; a folder opened past that is not kept, and its subfolders
+are opened by their paths. An open refused because the process or the system
+has no descriptor left waits for one to free up, about 2 seconds in all; past
+that the folder is recorded as unreadable, with that error (`EMFILE` or
+`ENFILE`), and the scan warns `partial_read`. A folder may be opened again to
+read its entries in batches of up to 1,024 (on Linux those past its first
+1,024): where such an open fails so, the batch's entries are recorded as
+unreadable, not the folder.
+
+### Apparent sizes count each folder's own size
+
+A directory's `apparent_bytes`, and the totals `--size apparent` shows,
+hold each folder's own size beside its contents', as Apple's `du -A` and
+GNU `du --apparent-size` before coreutils 9.2 count it. GNU coreutils 9.2
+and later (Ubuntu 24.04 has 9.4) count a directory as 0, so their totals are
+less than duscope's by the folders' own sizes, 4 KiB or more each on ext4.
 
 ### Fixed limits on input
 
@@ -413,11 +455,24 @@ of the cap and a level for each 256 KiB, past which it is refused with
 is not a regular file, an import is held to the same, compressed or not:
 1 GiB read, and that tree. A regular file `import` reads that is not
 compressed is held to its size alone, and a tree past those limits imports
-from one. A scan has no such limit: nothing caps its depth, nor its entries
-short of what the arena holds (above), and the time a chain of very deep
-directories takes grows with its depth on Linux, as `du -s`'s does, and
-faster than its depth on macOS, whose kernel takes longer to open a
-directory the deeper it lies.
+from one. A scan has no such limit: nothing stops it at a depth, nor short
+of the entries the arena holds (above). It records a depth of at most
+65,535: a directory deeper than that, past any path the systems can name,
+is saved at depth 65,535 ([index-format.md](index-format.md#dirs)). The
+time a chain of very deep directories takes grows with its depth on Linux,
+as `du -s`'s does, and faster than its depth on macOS, whose kernel takes
+longer to open a directory the deeper it lies.
+
+A time is kept as signed nanoseconds since 1970 in 64 bits, which hold
+1677-09-21T00:12:43Z to 2262-04-11T23:47:16Z. A time outside them, which a
+filesystem or an imported file can hold, is saved as the nearer of the two,
+as a scan reads it and as `import` reads it.
+
+`clean` reads each item through the folder that holds it, and takes that
+folder's path only up to 4,096 bytes: an item in a folder with a longer path
+fails the whole plan before anything moves, with `io_error` (exit 1, not
+retryable: "a path past the 4096 bytes a checked read descends"), its hint
+naming the limits. The item's own name may take the path past 4,096 bytes.
 
 A name in a file `import` reads takes at most 1 KiB, and the tree's root at
 most 4 KiB of path, as the file gives it and once a relative one is joined to
@@ -775,13 +830,15 @@ enter them) and its own metadata are not found. A scan reads the
 container's figures once, when it meets the first of its volumes, and gives
 every volume of the container that reading.
 
-A scan saved by an earlier version counts the volume's size less its free
-space as used: on Linux the blocks held back for root are among its bytes
-not found (67 MiB of the 1 GiB ext4 volume above). On macOS it read each
-volume of a container when it met it, and where a write came between two
-of those readings, its "not found" counts the bytes found on the later
-volume (the Data volume, in a scan of `/`) as not found. Scan again for the
-figure as described here.
+A scan saved before `index_version` 3.0 counted the volume's size less its
+free space as used: on Linux the blocks held back for root were among its
+bytes not found (67 MiB of the 1 GiB ext4 volume above). On macOS it read
+each volume of a container when it met it, and where a write came between
+two of those readings, its "not found" counted the bytes found on the later
+volume (the Data volume, in a scan of `/`) as not found. duscope no longer
+reads such a scan: it refuses one named by `--scan` with a hint to scan
+again (`index_version_mismatch`, exit 5), and `latest` passes over it
+([index-format.md](index-format.md#30)).
 
 ## Saved scans
 
@@ -837,8 +894,10 @@ From the creation of a save's temporary file to its rename, `SIGINT`,
 exits 130, and `SIGTERM` and `SIGHUP` end the process as their default
 action does (a shell reports 143 and 129). The MCP server answers the call
 whose save stopped `interrupted`, then ends the same way. `SIGKILL`, any
-other signal, or a crash leaves the temporary file and its lock file, and
-the system lets go of the save's lock. Every save first removes such
+other signal, or a crash leaves the temporary file,
+`scans/<id>.db.tmp-<pid>` in the index directory, and its lock file beside
+it, the same name ending in `.lock`, and the system lets go of the save's
+lock. Every save first removes such
 files, as `duscope scans --prune` does, and the MCP server does so as it
 starts ([Saves that share an index directory](#saves-that-share-an-index-directory)).
 
@@ -963,7 +1022,10 @@ from the saved scan. A read that fails after rows were written (the file
 damaged, or overwritten while it is read: `index_corrupt`, exit 5) ends the rows
 there: those already written were read whole, and the row whose read failed is
 not written, nor any after it. `ndjson` then has no `end` line: an `error`
-line, the error envelope, follows on stdout in its place. `--plain` has no trailer, so nothing on
+line, the error envelope, follows on stdout in its place. Under `-o FILE` the
+rows go to FILE and that `error` line to stdout: a regular file is written
+whole or not at all, so it is left as it was, but a FIFO or a terminal has
+had the rows as they came, and gets no `end` line and no `error` line. `--plain` has no trailer, so nothing on
 stdout marks the cut: the output ends with the last row read, the error goes to
 stderr, and the exit status is the only sign a script can test. The warnings
 are lost too: `ndjson` carries them only in its `end` line, and `--plain` writes
@@ -1083,7 +1145,8 @@ A volume that cannot name a folder by its id therefore has no Trash for
 duscope: the item stays where it is (`trash_unavailable`). FAT32, exFAT and UDF
 cannot; APFS and HFS+ can (measured on macOS 27.2). Network volumes (SMB, NFS,
 WebDAV) were not measured and probably cannot; one that does not say whether it
-can fails the item with `io_error`, and the item stays. Move such an item to the
+can is taken as one that cannot (`trash_unavailable`), and only a failure to ask
+the volume fails the item with `io_error`. Either way the item stays. Move such an item to the
 Trash in Finder instead, where its volume has one, or delete it for good with
 `duscope clean --permanent`.
 
