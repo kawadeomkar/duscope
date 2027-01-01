@@ -1,4 +1,8 @@
 .SH "EXIT STATUS"
+Under each status, the error codes a run that ends with it answers with,
+as the JSON envelope's
+.B error.code
+gives them.
 .TP
 .B 0
 Success, partial reads included; also when the reader of stdout goes away
@@ -9,30 +13,45 @@ A runtime error, such as a filter needing
 .B \-\-attrs full
 on a scan without it; also a saved scan whose tree
 .B scans \-\-check
-finds changed since.
+finds changed since, and a file
+.B import
+names that is missing, or that it cannot read for a reason other than its
+permissions (4).
+Codes: attrs_not_collected, confirmation_required, deadline_exceeded,
+expectation_mismatch, handle_expired, handle_invalid, index_stale,
+index_write_failed, io_error, path_changed, refused_path, sql_denied,
+sql_timeout, trash_unavailable, untrusted_index.
 .TP
 .B 2
-A usage error: an unknown flag, a bad value, a cursor or field the verb
-cannot take, two saved scans
+A usage error: an unknown flag, a bad value, a file a flag or the
+configuration names that does not exist or is no regular file, a cursor or
+field the verb cannot take, two saved scans
 .B diff
 cannot compare, or what this build or platform cannot do, such as
 .B \-\-treemap pixels
 without the
 .B pixels
 feature.
+Codes: incompatible_scans, invalid_cursor, not_available, not_compiled,
+unknown_field, usage.
 .TP
 .B 3
 The path, or a saved scan asked for, does not exist.
+Codes: scan_not_found.
 .TP
 .B 4
-Permission denied on the root, or unreadable directories under
+Permission denied on a path or a file the command names, or unreadable
+directories under
 .BR \-\-strict .
+Codes: permission_denied.
 .TP
 .B 5
 A saved index is corrupt, or was written in an index version this duscope
 cannot read.
+Codes: index_corrupt, index_version_mismatch.
 .TP
 .B 130
 Interrupted (Ctrl\-C): while the tree is read, by a walk or from the file
 .B import
 names, or while the scan is saved, which then saves nothing.
+Codes: interrupted.

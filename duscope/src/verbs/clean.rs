@@ -102,18 +102,25 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
     let handle_scan = handles(args, lookup.dir.as_deref(), &mut items)?;
     item_figures_given(args)?;
     let first = items[0].path.clone();
-    let (selector, path) = match (&args.scan, handle_scan.as_deref()) {
-        (Some(text), _) => (ScanSelector::parse(text).map_err(core_failure)?, None),
-        (None, Some(id)) if args.paths.is_empty() => {
-            (ScanSelector::parse(id).map_err(core_failure)?, None)
-        }
-        (None, _) => (ScanSelector::Latest, Some(first.as_path())),
+    let scan = ["--scan", "scan_id"];
+    let handle = ["the handle's scan id"; 2];
+    let (selector, named, path) = match (&args.scan, handle_scan.as_deref()) {
+        (Some(text), _) => (super::source::selector(text, scan[0], scan[1])?, scan, None),
+        (None, Some(id)) if args.paths.is_empty() => (
+            super::source::selector(id, handle[0], handle[1])?,
+            handle,
+            None,
+        ),
+        (None, _) => (ScanSelector::Latest, scan, Some(first.as_path())),
     };
-    let Some(resolved) = lookup.resolve(&selector, path)? else {
+    let Some(resolved) = lookup.resolve(&selector, named, path)? else {
         return Err(no_scan(&first));
     };
     held_to_handles(handle_scan.as_deref(), &resolved.index)?;
-    let caches = scan::cache_rules(args.caches_extra.as_deref())?;
+    let caches = scan::cache_rules_at(
+        args.caches_extra.as_deref(),
+        args.caches_extra_at.as_deref(),
+    )?;
     let env = |name: &str| std::env::var_os(name);
     let q = ExplainQuery {
         caches: &caches,
@@ -277,14 +284,32 @@ fn plan_failure(items: &[CleanItem], error: CoreError, method: Method) -> Failur
             );
             stopped_failure(method)
         }
-        // Named by its path, an item has no handle to renew. In a race, its
-        // path is right by now and the same command plans it; where a file
-        // stands in a directory's place nothing is under it, and only what is
-        // there can be planned.
+        // Named by its path, an item has no handle to renew. In a race (it
+        // was replaced while the plan read it), its path is right by now and
+        // the same command plans it; where a file stands in a directory's
+        // place nothing is under it, the same command meets it again, and
+        // only what is there can be planned.
         error @ CoreError::PathChanged(_) if named_by_path(items, &error) => {
-            let hint = "Check the path, then run duscope clean on what is there now";
-            core_failure(error).hint(hint)
+            let raced = error
+                .to_string()
+                .ends_with(" was replaced while it was being planned");
+            let failure = core_failure(error)
+                .hint("Check the path, then run duscope clean on what is there now");
+            if raced {
+                failure
+            } else {
+                failure.not_retryable()
+            }
         }
+        // A handle names the entry the saved scan saw, which its path no
+        // longer holds: the same handle meets the same change however often
+        // it is run, and only a new one, of what is there now, plans it.
+        error @ CoreError::PathChanged(_) => core_failure(error).not_retryable(),
+        // Nothing at an item's path, the plan's one `ScanNotFound`
+        // (`clean_plan`): missing as any path a command names is, though no
+        // run of clean goes without one.
+        CoreError::ScanNotFound(message) => Failure::new(Exit::NotFound, "scan_not_found", message)
+            .hint(format!("Check the path, then {} again", super::run_again())),
         error => core_failure(error),
     }
 }
@@ -639,7 +664,11 @@ fn refused_failure(plan: &Plan, verb: &str, moved: &str) -> Failure {
         message.push_str(": ");
         message.push_str(&places);
     }
-    Failure::new(Exit::Runtime, "refused_path", message).hint(refused_hint(verb))
+    // The person's to settle, as each refused item's own error is: one
+    // envelope says one thing.
+    Failure::new(Exit::Runtime, "refused_path", message)
+        .hint(refused_hint(verb))
+        .for_the_user()
 }
 
 /// What to do about a plan's refused items, which stopped the run: from a

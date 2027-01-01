@@ -412,8 +412,11 @@ fn walk_args(parent: &Parent) -> WalkArgs {
         // The saved patterns hold the configuration's of the time; today's
         // are not the saved scan's.
         config_excludes: Vec::new(),
+        config_excludes_at: Vec::new(),
         classes_extra: None,
+        classes_extra_at: None,
         caches_extra: saved.caches_extra_path(),
+        caches_extra_at: None,
     }
 }
 
@@ -567,7 +570,9 @@ fn refused(mode: Mode, stop: Stop, parent: &Parent) -> Result<Option<Fallback>, 
              latest --under {} to see what changed",
             parent.id,
             parent.root.display()
-        ))),
+        ))
+        // Its hint is a command the agent can run.
+        .for_the_agent()),
         (Stop::NoHistory, _) => Ok(None),
         (Stop::Fallback(reason, detail), Mode::Incremental) => Err(Failure::new(
             Exit::Usage,
@@ -578,7 +583,8 @@ fn refused(mode: Mode, stop: Stop, parent: &Parent) -> Result<Option<Fallback>, 
                 reason.as_str()
             ),
         )
-        .hint("Run duscope rescan without --incremental to scan the whole tree again")),
+        .hint("Run duscope rescan without --incremental to scan the whole tree again")
+        .for_the_agent()),
         (Stop::Fallback(reason, detail), _) => {
             log::info!("full rescan ({}): {detail}", reason.as_str());
             Ok(Some(reason))
@@ -616,7 +622,7 @@ fn parent(args: &RescanArgs, dir: &Path) -> Result<Parent, Failure> {
         .as_deref()
         .map_or_else(|| cwd.clone(), |p| resolve_path(&cwd, p).real);
     let selector = match &args.scan {
-        Some(text) => ScanSelector::parse(text).map_err(core_failure)?,
+        Some(text) => super::source::selector(text, "--scan", "scan_id")?,
         None => ScanSelector::Latest,
     };
     let q = ScanQuery {
@@ -629,7 +635,8 @@ fn parent(args: &RescanArgs, dir: &Path) -> Result<Parent, Failure> {
         now: clock::now(),
         trust: &args.trust,
     };
-    let resolved = resolve_scan(&selector, &q, scanned).map_err(core_failure)?;
+    let resolved = resolve_scan(&selector, &q, scanned)
+        .map_err(super::source::resolve_failure("--scan", "scan_id"))?;
     let index = resolved.map(|r| r.index).ok_or_else(|| {
         Failure::new(
             Exit::NotFound,

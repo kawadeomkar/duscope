@@ -58,8 +58,7 @@ use duscope_core::envelope::{
 };
 use duscope_core::index::{Index, ScanId, ScanMeta, older_major};
 use duscope_core::query::{
-    Node, ScanQuery, ScanSelector, TreeView, clock, index_files, resolve_scan, shortest_prefix,
-    timegrammar,
+    Node, ScanQuery, TreeView, clock, index_files, resolve_scan, shortest_prefix, timegrammar,
 };
 use duscope_mcp::roots::Visibility;
 use duscope_walk::{Attrs, CheckedDir, RemoveError};
@@ -1094,7 +1093,7 @@ fn check(
     now: i64,
     output: &Output,
 ) -> Result<(), Failure> {
-    let selector = ScanSelector::parse(selector).map_err(core_failure)?;
+    let selector = super::source::selector(selector, "--check", "check")?;
     let cwd = std::env::current_dir().map_err(|e| {
         Failure::new(
             Exit::Runtime,
@@ -1110,7 +1109,9 @@ fn check(
         now,
         trust,
     };
-    let Some(resolved) = resolve_scan(&selector, &q, scanned).map_err(core_failure)? else {
+    let Some(resolved) = resolve_scan(&selector, &q, scanned)
+        .map_err(super::source::resolve_failure("--check", "check"))?
+    else {
         return Err(Failure::new(
             Exit::NotFound,
             "scan_not_found",

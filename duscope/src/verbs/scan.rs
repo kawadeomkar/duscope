@@ -1090,29 +1090,31 @@ pub(super) fn scan_by<E>(
         Ok(walked) => walked,
         Err(gave_up) => return Ok(Err(gave_up)),
     };
-    let summary = walked.map_err(|e| walk_failure(&given, e))?;
+    let summary = walked.map_err(|e| match e {
+        // A tool call holds its root without following a link, so a root
+        // that is one is read as one by every call: the path itself must
+        // change. A held root gone since, or one a shell resolved, may read
+        // otherwise next time.
+        WalkError::RootChanged { .. }
+            if super::mcp::bound_roots().is_some()
+                && opts.held_root.as_ref().is_some_and(|held| {
+                    held.stat()
+                        .is_ok_and(|stat| stat.kind == duscope_walk::Kind::Symlink)
+                }) =>
+        {
+            root_changed(&given).not_retryable()
+        }
+        e => walk_failure(&given, e),
+    })?;
     if let Some(e) = push_error {
-        return Err(Failure::new(Exit::Runtime, "io_error", e.to_string()));
+        return Err(super::source::core_failure(e));
     }
     // A root that is a directory nobody may list is a permission failure
     // (exit 4), one that fails otherwise (EIO, ELOOP) a runtime error; a
     // directory below it that cannot be read is a partial read.
     if let Some(&errno) = arena.unreadable().get(&DirId::ROOT) {
         let error = io::Error::from_raw_os_error(errno);
-        return Err(if error.kind() == io::ErrorKind::PermissionDenied {
-            Failure::new(
-                Exit::Permission,
-                "permission_denied",
-                format!("permission denied reading {}", given.display()),
-            )
-            .hint("Run duscope scan on a directory you can read")
-        } else {
-            Failure::new(
-                Exit::Runtime,
-                "io_error",
-                format!("cannot read {}: {error}", given.display()),
-            )
-        });
+        return Err(super::source::path_failure(&given, &error));
     }
     let rolled = Instant::now();
     let rollup = roll_up(&mut arena);
@@ -1365,9 +1367,13 @@ fn options(
     for pattern in excludes {
         add(pattern, "--exclude")?;
     }
-    for pattern in &args.config_excludes {
-        add(pattern, "the configuration's [excludes]")
-            .map_err(|failure| super::mcp::unquoted(failure, super::mcp::CONFIGURATION))?;
+    for (k, pattern) in args.config_excludes.iter().enumerate() {
+        // The configuration's to fix, named by its place in the file.
+        let at = args.config_excludes_at.get(k).map(String::as_str);
+        add(pattern, "the configuration's [excludes]").map_err(|failure| {
+            let failure = failure.hint(crate::cli::CONFIG_HINT).of_configuration(at);
+            super::mcp::unquoted(failure, super::mcp::CONFIGURATION)
+        })?;
     }
     for file in &args.exclude_from {
         let text = read_once(file, "--exclude-from")?;
@@ -1399,9 +1405,30 @@ fn options(
     let exclude_caches = match args.caches_extra.as_deref() {
         _ if !args.exclude_caches => Vec::new(),
         None => Caches::vendored().compile(),
+        // The configuration's table, where it names one: its errors are
+        // the configuration's.
+        Some(file) if args.caches_extra_at.is_some() => {
+            let at = args.caches_extra_at.as_deref();
+            let text = read_once(file, "[caches] extra")
+                .map_err(|failure| failure.of_configuration(at))?;
+            caches_with(file, at, text)?.compile()
+        }
+        // A rescan's, which the saved scan names and no configuration does:
+        // its errors are the saved scan's, reported as the flags and the
+        // configuration in force ask.
         Some(file) => {
-            let text = read_once(file, "[caches] extra").map_err(caches_refused)?;
-            caches_with(file, text)?.compile()
+            let text = read_once(file, SAVED_CACHES_EXTRA)?;
+            let saved = |failure: Failure| {
+                Failure {
+                    message: failure
+                        .message
+                        .replacen("[caches] extra", SAVED_CACHES_EXTRA, 1),
+                    configured: false,
+                    ..failure
+                }
+                .hint(SAVED_TABLE_HINT)
+            };
+            caches_with(file, None, text).map_err(saved)?.compile()
         }
     };
     let skip_containers = if args.skip_containers {
@@ -1460,26 +1487,38 @@ fn options(
 /// (DEV-154), whose patterns, parsed, take about 45 MB at most.
 pub(super) const OPTION_FILE_CAP: u64 = 1 << 20;
 
-/// The cache rules: the vendored ones, with the `[caches] extra` table
-/// merged over them, the configuration's or on a rescan the saved scan's: a
-/// regular file of at most [`OPTION_FILE_CAP`] bytes, links followed.
+/// [`cache_rules_at`], with no place in the configuration: what the tests
+/// call.
+#[cfg(test)]
 pub(super) fn cache_rules(extra: Option<&Path>) -> Result<Caches, Failure> {
-    cache_rules_held(extra).map(|(caches, _)| caches)
+    cache_rules_at(extra, None)
 }
 
-/// [`cache_rules`], and what holds the rules a page of `caches` lists by:
+/// The cache rules: the vendored ones, with the `[caches] extra` table
+/// merged over them, the configuration's or on a rescan the saved scan's: a
+/// regular file of at most [`OPTION_FILE_CAP`] bytes, links followed. `at`
+/// says where the configuration names `extra` (`file:line`), for an error
+/// about it.
+pub(super) fn cache_rules_at(extra: Option<&Path>, at: Option<&str>) -> Result<Caches, Failure> {
+    cache_rules_held(extra, at).map(|(caches, _)| caches)
+}
+
+/// [`cache_rules_at`], and what holds the rules a page of `caches` lists by:
 /// the SHA-256 of the `[caches] extra` table's bytes as a scan records an
 /// option file's (`option_file_sha256`), or the table's text where its
 /// path names a descriptor, of which a scan records none; `None` for the
 /// vendored rules alone.
-pub(super) fn cache_rules_held(extra: Option<&Path>) -> Result<(Caches, Option<String>), Failure> {
+pub(super) fn cache_rules_held(
+    extra: Option<&Path>,
+    at: Option<&str>,
+) -> Result<(Caches, Option<String>), Failure> {
     let Some(file) = extra else {
         return Ok((Caches::vendored(), None));
     };
     // In an MCP tool call through descriptors, where the configuration led
     // (Config::load); from a shell by path.
     let bytes = duscope_core::live::read_regular(file, OPTION_FILE_CAP, true)
-        .map_err(|e| caches_failure(&format!("{}: {e}", file.display())))?;
+        .map_err(|e| flag_file_refused(file, "[caches] extra", &e).of_configuration(at))?;
     let (caches_extra, caches_extra_raw) = rescan::path_text(file);
     let options = ScanOptions {
         clones: true,
@@ -1502,38 +1541,36 @@ pub(super) fn cache_rules_held(extra: Option<&Path>) -> Result<(Caches, Option<S
         .into_values()
         .next()
         .unwrap_or_else(|| String::from_utf8_lossy(&bytes).into_owned());
-    Ok((caches_with(file, bytes)?, Some(held)))
+    Ok((caches_with(file, at, bytes)?, Some(held)))
 }
 
 /// The vendored cache rules, with the `[caches] extra` table `file` held,
-/// `bytes`, merged over them.
-fn caches_with(file: &Path, bytes: Vec<u8>) -> Result<Caches, Failure> {
+/// `bytes`, merged over them; `at` is where the configuration names it.
+fn caches_with(file: &Path, at: Option<&str>, bytes: Vec<u8>) -> Result<Caches, Failure> {
     // What read_to_string said.
     let text = String::from_utf8(bytes).map_err(|_| {
-        caches_failure(&format!(
-            "{}: stream did not contain valid UTF-8",
-            file.display()
-        ))
+        caches_failure(
+            at,
+            &format!("{}: stream did not contain valid UTF-8", file.display()),
+        )
     })?;
     let user = Caches::parse(&text, &file.display().to_string())
-        .map_err(|e| caches_failure(&e.to_string()))?;
+        .map_err(|e| caches_failure(at, &e.to_string()))?;
     Ok(Caches::vendored().merged(user))
 }
 
-/// The `[caches] extra` table refused, `message` saying why.
-fn caches_failure(message: &str) -> Failure {
-    caches_refused(Failure::new(
-        Exit::Usage,
-        "usage",
-        format!("[caches] extra {message}"),
-    ))
+/// The `[caches] extra` table refused, `message` saying why, `at` where the
+/// configuration names it: the configuration's to fix.
+fn caches_failure(at: Option<&str>, message: &str) -> Failure {
+    let failure = Failure::new(Exit::Usage, "usage", format!("[caches] extra {message}"))
+        .hint(crate::cli::CONFIG_HINT)
+        .of_configuration(at);
+    super::mcp::unquoted(failure, CACHES_EXTRA)
 }
 
-/// `failure`, of the `[caches] extra` table: the configuration's to fix.
-fn caches_refused(failure: Failure) -> Failure {
-    let failure = failure.hint("Fix the configuration file, or run duscope with --config none");
-    super::mcp::unquoted(failure, "the file the configuration's [caches] extra names")
-}
+/// The file the configuration's `[caches] extra` names, as a tool call's
+/// reply calls it.
+const CACHES_EXTRA: &str = "the file the configuration's [caches] extra names";
 
 /// An `--exclude` pattern as the walk matches it, against paths relative to
 /// the root, and whether it leaves out directories only. A pattern is a
@@ -1607,7 +1644,7 @@ pub(super) fn option_file_sha256(
 /// [`OPTION_FILE_CAP`] bytes, links followed: a file that cannot be read,
 /// or is refused (a FIFO, a device, a directory, a longer file), is a usage
 /// error to the scan. A scan reads its `[caches] extra` table here too, so
-/// it is read as [`cache_rules`] reads it: in an MCP tool call through
+/// it is read as [`cache_rules_at`] reads it: in an MCP tool call through
 /// descriptors (though no tool call names a file a scan's options read);
 /// from a shell by path. What fills a command's [`PatternFiles`] for its
 /// scans and their checks.
@@ -1616,39 +1653,35 @@ fn read_flag_file(file: &Path, flag: &str) -> Result<Vec<u8>, Failure> {
         .map_err(|e| flag_file_refused(file, flag, &e))
 }
 
-/// The usage error of `file`, which `flag` names, refused by its read
-/// (`e`).
+/// The failure of `file`, which `flag` names (`[caches] extra` for the
+/// configuration's key, [`SAVED_CACHES_EXTRA`] for a saved scan's),
+/// refused by its read (`e`): as any file the command line names
+/// ([`super::named_file_failure`]).
 pub(super) fn flag_file_refused(file: &Path, flag: &str, e: &io::Error) -> Failure {
-    Failure::new(
-        Exit::Usage,
-        "usage",
-        format!("{flag} {}: {e}", file.display()),
-    )
+    let message = format!("{flag} {}: {e}", file.display());
+    if flag == SAVED_CACHES_EXTRA {
+        super::named_file_failure(super::Named::Saved(SAVED_TABLE_HINT), file, message, e)
+    } else if flag.starts_with('[') {
+        let failure = super::named_file_failure(super::Named::Configuration, file, message, e);
+        super::mcp::unquoted(failure, CACHES_EXTRA)
+    } else {
+        super::named_file_failure(super::Named::Flag(flag), file, message, e)
+    }
 }
+
+/// The `[caches] extra` table a saved scan names, which a rescan reads
+/// again, as its errors call it.
+pub(super) const SAVED_CACHES_EXTRA: &str = "the saved scan's [caches] extra";
+
+/// What a rescan whose saved scan names a table it cannot use is told.
+const SAVED_TABLE_HINT: &str = "Put back the file the saved scan's [caches] extra names, or run \
+                                duscope scan --save to measure the tree with today's configuration";
 
 /// The failure a walk error is: a missing root is exit 3, an unreadable
 /// one exit 4, a cancelled walk 130.
 fn walk_failure(root: &Path, error: WalkError) -> Failure {
     match error {
-        WalkError::Root { source, .. } => match source.kind() {
-            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Failure::new(
-                Exit::NotFound,
-                "scan_not_found",
-                format!("{} does not exist", root.display()),
-            )
-            .hint("Check the path, or run duscope scan in the directory to measure"),
-            io::ErrorKind::PermissionDenied => Failure::new(
-                Exit::Permission,
-                "permission_denied",
-                format!("permission denied reading {}", root.display()),
-            )
-            .hint("Run duscope scan on a directory you can read"),
-            _ => Failure::new(
-                Exit::Runtime,
-                "io_error",
-                format!("cannot read {}: {source}", root.display()),
-            ),
-        },
+        WalkError::Root { source, .. } => super::source::path_failure(root, &source),
         WalkError::Cancelled => {
             Failure::new(Exit::Interrupted, "interrupted", "the scan was interrupted")
         }
@@ -1761,14 +1794,7 @@ fn walk_root(cwd: &Path, given: &Path) -> Result<(PathBuf, Option<Arc<HeldRoot>>
             Some(held) => Some(Arc::new(held)),
             // `/`, which no link can stand in for.
             None if root.parent().is_none() => None,
-            None => {
-                return Err(Failure::new(
-                    Exit::NotFound,
-                    "scan_not_found",
-                    format!("{} does not exist", root.display()),
-                )
-                .hint("Check the path, or run duscope scan in the directory to measure"));
-            }
+            None => return Err(super::source::missing_path(&root)),
         };
         return Ok((root, held));
     }
@@ -1801,8 +1827,10 @@ fn hold_root(root: &Path, given: &Path) -> Result<Option<Arc<HeldRoot>>, Failure
         Ok(Some(held)) => Ok(Some(Arc::new(held))),
         Ok(None) if root.parent().is_none() => Ok(None),
         Ok(None) => Err(unheld(io::ErrorKind::NotFound.into())),
+        // A link on the way, or in the root's place: answered for where
+        // it leads, as the stat that follows it found it.
         Err(duscope_core::live::Unread::Changed { .. }) => match std::fs::metadata(root) {
-            Err(e) => Err(unheld(e)),
+            Err(e) => Err(super::source::followed_failure(given, &e)),
             Ok(_) => Err(root_changed(given)),
         },
         Err(duscope_core::live::Unread::Io { source, .. }) => Err(unheld(source)),
@@ -1824,23 +1852,28 @@ fn root_changed(root: &Path) -> Failure {
     .hint("Name the directory again as it is now")
 }
 
-/// The failure of a root that is still a symbolic link once resolved: one
-/// that leads nowhere (exit 3) or into a loop (a runtime error), where
-/// scanning the link itself would report a few bytes as a success.
+/// The failure of a root that is still a symbolic link once resolved,
+/// where scanning the link itself would report a few bytes as a success:
+/// answered as the path it leads to is ([`super::source::followed_failure`]).
+/// One that leads nowhere is missing (exit 3), as is one that leads under
+/// a file; one that leads under a directory this user cannot search is
+/// denied (exit 4); one that loops, a runtime error. A root too long for a
+/// lookup by path (past macOS's 1,024 bytes, or Linux's 4,095) is answered
+/// as a shorter one where it is a symbolic link
+/// ([`super::source::long_root_link`]).
 fn unresolved_link(root: &Path, given: &Path) -> Result<(), Failure> {
-    let is_link = std::fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink());
+    let entry = std::fs::symlink_metadata(root);
+    if let Err(e) = &entry
+        && e.kind() == io::ErrorKind::InvalidFilename
+    {
+        return super::source::long_root_link(root, given, e);
+    }
+    let is_link = entry.is_ok_and(|m| m.file_type().is_symlink());
     match std::fs::metadata(root) {
-        Err(e) if is_link && e.kind() == io::ErrorKind::NotFound => Err(Failure::new(
-            Exit::NotFound,
-            "scan_not_found",
+        Err(e) if is_link && e.kind() == io::ErrorKind::NotFound => Err(super::source::missing(
             format!("{} is a symbolic link to nothing", given.display()),
-        )
-        .hint("Check where the link points, or scan the directory it should lead to")),
-        Err(e) if is_link => Err(Failure::new(
-            Exit::Runtime,
-            "io_error",
-            format!("cannot follow {}: {e}", given.display()),
         )),
+        Err(e) if is_link => Err(super::source::followed_failure(given, &e)),
         _ => Ok(()),
     }
 }

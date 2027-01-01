@@ -248,32 +248,20 @@ pub fn record(out: &mut dyn Write, fields: &[Cow<'_, [u8]>], null: bool) -> io::
 
 /// The error envelope of a failure.
 pub fn error_envelope(failure: &Failure) -> ErrorEnvelope {
-    // Whether running the command again may succeed, and who can fix it.
-    let (retryable, fixable_by) = match failure.code {
-        "io_error" | "deadline_exceeded" | "sql_timeout" | "index_write_failed" => (true, "user"),
-        "permission_denied"
-        | "confirmation_required"
-        | "expectation_mismatch"
-        | "trash_unavailable"
-        | "untrusted_index"
-        | "not_compiled"
-        | "index_corrupt"
-        | "index_version_mismatch" => (false, "user"),
-        "not_available" => (false, "none"),
-        _ => (false, "agent"),
-    };
-    let fixable_by = failure.fixable_by.unwrap_or(fixable_by);
+    // Whether running the command again may succeed, and who can fix it:
+    // the code's defaults, unless the occurrence says otherwise.
+    let mut error = ErrorObject::new(failure.code, failure.message.clone(), failure.hint.clone());
+    if let Some(retryable) = failure.retryable {
+        error.retryable = retryable;
+    }
+    if let Some(fixable_by) = failure.fixable_by {
+        error.fixable_by = fixable_by;
+    }
     ErrorEnvelope {
         ok: false,
         schema_version: SCHEMA_VERSION,
         tool: Tool::CURRENT,
-        error: ErrorObject {
-            code: failure.code,
-            message: failure.message.clone(),
-            hint: failure.hint.clone(),
-            retryable,
-            fixable_by,
-        },
+        error,
     }
 }
 
@@ -397,6 +385,31 @@ mod tests {
         .unwrap();
         assert_eq!(json["error"]["hint"], serde_json::Value::Null);
         assert_eq!(json["error"]["fixable_by"], "user");
+    }
+
+    #[test]
+    fn p5_cli_07a_the_error_object_takes_the_tables_defaults_unless_the_occurrence_differs() {
+        for row in duscope_core::envelope::ERROR_TABLE {
+            let bare = Failure::new(Exit::of(row.code), row.code, "m");
+            assert_eq!(bare.exit.code(), row.exit, "{}", row.code);
+            let error = error_envelope(&bare).error;
+            assert_eq!(
+                (error.retryable, error.fixable_by),
+                (row.retryable, row.fixable_by),
+                "{}",
+                row.code
+            );
+            // Each override wins, the other field keeping its default.
+            let error = error_envelope(&bare.clone().not_retryable()).error;
+            assert_eq!((error.retryable, error.fixable_by), (false, row.fixable_by));
+            let error = error_envelope(&bare.clone().for_the_user()).error;
+            assert_eq!((error.retryable, error.fixable_by), (row.retryable, "user"));
+            let error = error_envelope(&bare.for_the_agent()).error;
+            assert_eq!(
+                (error.retryable, error.fixable_by),
+                (row.retryable, "agent")
+            );
+        }
     }
 
     #[test]

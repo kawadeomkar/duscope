@@ -550,19 +550,44 @@ fn tree_written(
 }
 
 /// The file classes: the vendored ones, with the table `file` names (from
-/// `label`, a flag or a configuration key) merged over them.
-pub fn classes(file: Option<&Path>, label: &str) -> Result<Classes, Failure> {
+/// `label`, a flag or a configuration key, which the configuration holds on
+/// `at`, `file:line`) merged over them.
+pub fn classes(file: Option<&Path>, label: &str, at: Option<&str>) -> Result<Classes, Failure> {
     let Some(file) = file else {
         return Ok(Classes::vendored());
     };
-    let what = if label.starts_with('[') {
+    let configured = label.starts_with('[');
+    let what = if configured {
         format!("the file the configuration's {label} names")
     } else {
         format!("the file {label} names")
     };
+    // The configuration's to fix, named by its place in the file, as every
+    // error in the configuration is.
+    let placed = |failure: Failure| {
+        let failure = if configured {
+            failure.of_configuration(at)
+        } else {
+            failure
+        };
+        super::mcp::unquoted(failure, &what)
+    };
     let refused = |message: String| {
         let failure = Failure::new(Exit::Usage, "usage", message);
-        super::mcp::unquoted(failure, &what)
+        if configured {
+            placed(failure.hint(crate::cli::CONFIG_HINT))
+        } else {
+            placed(failure)
+        }
+    };
+    let named = if configured {
+        super::Named::Configuration
+    } else {
+        super::Named::Flag(label)
+    };
+    let unread = |e: std::io::Error| {
+        let message = format!("{label} {}: {e}", file.display());
+        placed(super::named_file_failure(named, file, message, &e))
     };
     // In an MCP tool call through descriptors, a regular file of at most
     // CHECKED_CAP bytes, where the configuration led (Config::load); from a
@@ -580,7 +605,7 @@ pub fn classes(file: Option<&Path>, label: &str) -> Result<Classes, Failure> {
     } else {
         std::fs::read_to_string(file)
     }
-    .map_err(|e| refused(format!("{label} {}: {e}", file.display())))?;
+    .map_err(unread)?;
     let user = Classes::parse(&text, &file.display().to_string())
         .map_err(|e| refused(format!("{label} {e}")))?;
     Ok(Classes::vendored().merged(user))
@@ -603,12 +628,12 @@ fn by_type_written(
     stream: bool,
 ) -> Result<(), Failure> {
     // --classes, else the configuration's [classes] extra.
-    let label = if args.classes == args.walk.classes_extra {
-        "[classes] extra"
+    let (label, at) = if args.classes == args.walk.classes_extra {
+        ("[classes] extra", args.walk.classes_extra_at.as_deref())
     } else {
-        "--classes"
+        ("--classes", None)
     };
-    let classes = classes(args.classes.as_deref(), label)?;
+    let classes = classes(args.classes.as_deref(), label, at)?;
     if output.fields_first::<ByTypeEntry>("by-type")? {
         return Ok(());
     }
@@ -799,7 +824,10 @@ fn caches_written(
         )
         .hint("Run duscope caches without --exclude-caches"));
     }
-    let (rules, rules_held) = scan::cache_rules_held(args.walk.caches_extra.as_deref())?;
+    let (rules, rules_held) = scan::cache_rules_held(
+        args.walk.caches_extra.as_deref(),
+        args.walk.caches_extra_at.as_deref(),
+    )?;
     let listed = if args.by_project {
         output.fields_first::<ProjectEntry>("caches --by-project")?
     } else {
@@ -2156,7 +2184,7 @@ mod tests {
                 fail_written(prepared, &args.walk, "tree", &rows, output, stream, fail_at)
             }
             Some(Verb::ByType(args)) => {
-                let classes = classes(None, "--classes")?;
+                let classes = classes(None, "--classes", None)?;
                 let source = source::source(&args.walk, &args.index, Some(dir))?;
                 let filters = DepthUse::Filters;
                 let query = Some(&args.query);

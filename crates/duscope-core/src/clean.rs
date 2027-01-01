@@ -435,9 +435,10 @@ pub fn plan_acts(plan: &CleanPlan, skip_refused: bool) -> bool {
 }
 
 /// The plan for `items` against `index`, the saved scan whose root they
-/// should lie under, acting by `method`. A path that does not exist, or
-/// whose device and inode are not those of its handle, fails the plan
-/// ([`CoreError::ScanNotFound`], [`CoreError::PathChanged`]), as does an
+/// should lie under, acting by `method`. A path that does not exist, that
+/// cannot be read, or whose device and inode are not those of its handle,
+/// fails the plan ([`CoreError::ScanNotFound`], [`CoreError::PathUnreadable`],
+/// [`CoreError::PathChanged`]), as does an
 /// item from a handle that has changed since the scan
 /// ([`CoreError::PathChanged`]) and an item named twice or inside another
 /// ([`CoreError::CleanOverlap`]): each fails the whole list, before
@@ -537,16 +538,13 @@ fn rechecked(
 /// The error of the item at `path` that the plan made again after the
 /// answer refuses, for `reason`: it is not `moved`.
 fn refused_now(path: &str, reason: &str, moved: &str) -> ErrorObject {
-    error_object(
-        "refused_path",
+    refused_object(
         format!(
             "{path} is refused now ({}), as the plan was made again after the answer, so it was \
              not {moved}",
             reason.replace('_', " ")
         ),
         Some("Run duscope clean again to plan what is there now"),
-        false,
-        "user",
     )
 }
 
@@ -751,7 +749,9 @@ fn read_item(item: &CleanItem, method: Method) -> Result<Found, CoreError> {
 }
 
 /// The entry at `item`'s path, and the directory holding it, with no link
-/// followed on the way.
+/// followed on the way: nothing there is [`CoreError::ScanNotFound`]; a
+/// stat refused or failed otherwise, [`CoreError::PathUnreadable`], which
+/// answers as any path the command names does.
 fn read_entry(item: &CleanItem) -> Result<InDir, CoreError> {
     match crate::live::stat_in_dir(&item.path) {
         Ok(Some(found)) => Ok(found),
@@ -765,10 +765,10 @@ fn read_entry(item: &CleanItem) -> Result<InDir, CoreError> {
             item.path.display(),
             at.display()
         ))),
-        Err(Unread::Io { source, .. }) => Err(CoreError::ScanNotFound(format!(
-            "cannot stat {}: {source}",
-            item.path.display()
-        ))),
+        Err(Unread::Io { source, .. }) => Err(CoreError::PathUnreadable {
+            path: item.path.clone(),
+            source,
+        }),
     }
 }
 
@@ -2202,17 +2202,13 @@ fn trash_error(path: &str, error: TrashError) -> ErrorObject {
             } else {
                 "Rerun duscope clean with --permanent to delete it: its volume has no Trash"
             }),
-            false,
-            "user",
         ),
         TrashError::ByPathOnly(message) => error_object(
             "trash_unavailable",
             message,
             Some(if tool { BY_HAND_FOR_A_TOOL } else { BY_HAND }),
-            false,
-            "user",
         ),
-        TrashError::Failed(message) => error_object("io_error", message, None, false, "user"),
+        TrashError::Failed(message) => failed_object(message, None),
     }
 }
 
@@ -2242,8 +2238,7 @@ fn no_mount_in(dir: &Path, ident: (u64, u64)) -> Result<(), ErrorObject> {
     };
     match point {
         Ok(None) => Ok(()),
-        Ok(Some(_)) if crate::live::is_checked() => Err(error_object(
-            "refused_path",
+        Ok(Some(_)) if crate::live::is_checked() => Err(refused_object(
             format!(
                 "a volume is mounted at {} or in it, and a move to the Trash would take it \
                  along, so it was not moved",
@@ -2253,11 +2248,8 @@ fn no_mount_in(dir: &Path, ident: (u64, u64)) -> Result<(), ErrorObject> {
                 "Run umount on the volume mounted in {} first, then duscope clean again",
                 dir.display()
             )),
-            false,
-            "user",
         )),
-        Ok(Some(point)) => Err(error_object(
-            "refused_path",
+        Ok(Some(point)) => Err(refused_object(
             format!(
                 "{} is a mount point in {}, and a move to the Trash would take its volume along, \
                  so it was not moved",
@@ -2268,19 +2260,14 @@ fn no_mount_in(dir: &Path, ident: (u64, u64)) -> Result<(), ErrorObject> {
                 "Run umount {} first, then duscope clean again",
                 point.display()
             )),
-            false,
-            "user",
         )),
-        Err(e) => Err(error_object(
-            "refused_path",
+        Err(e) => Err(refused_object(
             format!(
                 "cannot tell whether a volume is mounted in {} ({e}), and a move to the Trash \
                  would take one along, so it was not moved",
                 dir.display()
             ),
             Some(UNKNOWN_MOUNTS),
-            false,
-            "user",
         )),
     }
 }
@@ -2335,12 +2322,9 @@ fn removal_error(item: &Path, error: &RemoveError) -> ErrorObject {
                 "path_changed",
                 message,
                 Some("Run duscope clean again to plan what is there now"),
-                true,
-                "agent",
             )
         }
-        RemoveError::Mount { path } => error_object(
-            "refused_path",
+        RemoveError::Mount { path } => refused_object(
             format!(
                 "{} is a mount point or another volume, which clean never crosses: it and the \
                  directories above it in {} were left",
@@ -2351,12 +2335,9 @@ fn removal_error(item: &Path, error: &RemoveError) -> ErrorObject {
                 "Run umount {} first, then duscope clean again",
                 path.display()
             )),
-            false,
-            "user",
         ),
         // Not mounted on its own: no umount applies.
-        RemoveError::Subvolume { path } => error_object(
-            "refused_path",
+        RemoveError::Subvolume { path } => refused_object(
             format!(
                 "{} is a btrfs subvolume, which clean never crosses: it and the directories \
                  above it in {} were left",
@@ -2367,11 +2348,8 @@ fn removal_error(item: &Path, error: &RemoveError) -> ErrorObject {
                 "Run btrfs subvolume delete {} first, then duscope clean again",
                 path.display()
             )),
-            false,
-            "user",
         ),
-        RemoveError::MountUnknown { path, .. } => error_object(
-            "refused_path",
+        RemoveError::MountUnknown { path, .. } => refused_object(
             if path == item {
                 format!("{error}, so nothing in it was deleted")
             } else {
@@ -2381,16 +2359,10 @@ fn removal_error(item: &Path, error: &RemoveError) -> ErrorObject {
                 )
             },
             Some(UNKNOWN_MOUNTS),
-            false,
-            "user",
         ),
-        RemoveError::Io { path, source } => error_object(
-            "io_error",
-            format!("cannot delete {}: {source}", path.display()),
-            None,
-            false,
-            "user",
-        ),
+        RemoveError::Io { path, source } => {
+            failed_object(format!("cannot delete {}: {source}", path.display()), None)
+        }
     }
 }
 
@@ -2400,25 +2372,33 @@ fn changed(path: &str) -> ErrorObject {
         "path_changed",
         format!("{path} is not what the plan saw: it has gone or been replaced"),
         Some("Run duscope clean again to plan what is there now"),
-        true,
-        "agent",
     )
 }
 
-/// An error object for an item.
-fn error_object(
-    code: &'static str,
-    message: impl Into<String>,
-    hint: Option<&str>,
-    retryable: bool,
-    fixable_by: &'static str,
-) -> ErrorObject {
+/// An error object for an item, its advice fields the code's defaults
+/// ([`crate::envelope::ERROR_TABLE`]).
+fn error_object(code: &'static str, message: impl Into<String>, hint: Option<&str>) -> ErrorObject {
+    ErrorObject::new(code, message.into(), hint.map(str::to_owned))
+}
+
+/// [`error_object`] for an item `refused_path` refuses: the person's to
+/// settle, unlike a path a command names outside what it may read (the
+/// code's default, `agent`), since what is refused is theirs, a volume
+/// mounted in it or a figure they approved.
+fn refused_object(message: impl Into<String>, hint: Option<&str>) -> ErrorObject {
     ErrorObject {
-        code,
-        message: message.into(),
-        hint: hint.map(str::to_owned),
-        retryable,
-        fixable_by,
+        fixable_by: "user",
+        ..error_object("refused_path", message, hint)
+    }
+}
+
+/// [`error_object`] for an item the system would not move or delete
+/// (`io_error`): the same answer again, as nothing that would change it is
+/// known.
+fn failed_object(message: impl Into<String>, hint: Option<&str>) -> ErrorObject {
+    ErrorObject {
+        retryable: false,
+        ..error_object("io_error", message, hint)
     }
 }
 

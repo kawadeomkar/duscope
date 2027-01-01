@@ -27,7 +27,7 @@ message on stderr, then a `hint:` line:
 
 ```text
 duscope: /srv/data does not exist
-hint: Check the path, or run duscope scan in the directory to measure
+hint: Check the path, or run duscope scan without one
 ```
 
 In JSON, stdout gets `"ok": false` and an `error` object: `code`, `message`,
@@ -44,7 +44,7 @@ statuses:
 | 1 | a runtime error |
 | 2 | a usage error |
 | 3 | the path, or a saved scan asked for, does not exist |
-| 4 | permission denied on the root, or unreadable directories under `--strict` |
+| 4 | permission denied on a path or a file the command names, or unreadable directories under `--strict` |
 | 5 | a saved scan is damaged, or written in an index version this duscope cannot read |
 | 130 | interrupted (Ctrl-C) |
 
@@ -365,12 +365,85 @@ flag of this release is deprecated, so no command gives it.
 
 ## Errors
 
+Each code carries its exit status and, unless the occurrence says otherwise,
+these values of `retryable` and `fixable_by`; an occurrence may differ where its
+situation does, and the code's entry says where.
+
+| Code | Exit | `retryable` | `fixable_by` |
+| --- | --- | --- | --- |
+| [`usage`](#usage) | 2 | false | agent |
+| [`scan_not_found`](#scan_not_found) | 3 | false | agent |
+| [`invalid_cursor`](#invalid_cursor) | 2 | false | agent |
+| [`unknown_field`](#unknown_field) | 2 | false | agent |
+| [`attrs_not_collected`](#attrs_not_collected) | 1 | false | agent |
+| [`incompatible_scans`](#incompatible_scans) | 2 | false | agent |
+| [`confirmation_required`](#confirmation_required) | 1 | false | user |
+| [`expectation_mismatch`](#expectation_mismatch) | 1 | false | user |
+| [`refused_path`](#refused_path) | 1 | false | agent |
+| [`handle_invalid`](#handle_invalid) | 1 | false | agent |
+| [`handle_expired`](#handle_expired) | 1 | false | agent |
+| [`trash_unavailable`](#trash_unavailable) | 1 | false | user |
+| [`path_changed`](#path_changed) | 1 | true | agent |
+| [`untrusted_index`](#untrusted_index) | 1 | false | user |
+| [`not_compiled`](#not_compiled) | 2 | false | user |
+| [`not_available`](#not_available) | 2 | false | none |
+| [`deadline_exceeded`](#deadline_exceeded) | 1 | true | agent |
+| [`index_version_mismatch`](#index_version_mismatch) | 5 | false | user |
+| [`index_corrupt`](#index_corrupt) | 5 | false | user |
+| [`index_write_failed`](#index_write_failed) | 1 | true | user |
+| [`index_stale`](#index_stale) | 1 | false | agent |
+| [`sql_denied`](#sql_denied) | 1 | false | agent |
+| [`sql_timeout`](#sql_timeout) | 1 | true | user |
+| [`io_error`](#io_error) | 1 | true | user |
+| [`permission_denied`](#permission_denied) | 4 | false | user |
+| [`interrupted`](#interrupted) | 130 | true | agent |
+
 ### `usage`
 
 Exit 2. The command line is wrong: an unknown flag or verb, a missing or bad
 value (`m` in a duration, which could be minutes or months), flags that
 conflict (`--limit` beside `--all`, for one), or a `--limit` above 100
-without `-o FILE` or `--format ndjson`. The message says which.
+without `-o FILE` or `--format ndjson`. The message says which: a required
+argument not given is named (`<NEW>`, `--sql`), and a value that names no saved
+scan, or an id prefix that more than one saved scan's id starts with, is named
+by the argument it was given to (`--scan`, `--errors`, `--check`, `<OLD>`,
+`<NEW>`).
+
+A file a flag names (`--exclude-from`, `--ignore-from`, `--classes`), the
+configuration file `--config` names, or a table the configuration names
+(`[classes] extra`, `[caches] extra`) gives it too where duscope cannot use
+it: it does not exist, its name is too long, a loop of symbolic links stands
+in its place or on the way to it, it is a directory, or its text is not what
+the flag reads. A file `--exclude-from`, `--ignore-from` or `[caches] extra`
+names gives it as well where it is a FIFO or too large, and so, under
+`duscope mcp`, do the configuration file and each table it names. A socket, or
+a device that cannot be read, gives it from every flag, from `--config` and
+from each table the configuration names, on the command line and under
+`duscope mcp` alike. The hint names the flag, or the configuration. One this
+user cannot read is [`permission_denied`](#permission_denied); `import`'s file
+is [`io_error`](#io_error), and an index file `--scan` names
+[`scan_not_found`](#scan_not_found).
+
+Under `duscope mcp`, a configuration file within the roots, which a client
+may have written, must name tables that can be followed within them
+([limits.md](limits.md#what-a-tool-reads-of-the-tree-it-reads-through-descriptors)):
+one that cannot, whatever the reason (it leads out of the roots, or a
+directory on the way is closed to this user), fails every call with `usage`,
+"duscope's configuration file cannot be used", where a shell answers for the
+reason. A table the server's own configuration names, outside the roots,
+answers with the code a shell gives, its message naming the table's role.
+
+An error in the configuration file, in a `[defaults]` key, an `[excludes]`
+pattern or a table it names, names the file and the line of the value, and is
+reported as the flags and the environment ask, never as the file's own
+`format` asks.
+
+`rescan` reads again the `[caches] extra` table its saved scan was taken with,
+which the configuration in force may not name. Where that table is gone, or is
+no longer one duscope can use, the message names "the saved scan's
+`[caches] extra`", and the hint says to put the file back or to save a scan
+with today's configuration (`duscope scan --save`); it is reported as the
+flags and the configuration in force ask.
 
 `duscope view` and `duscope scan -i` give it too, before any scan, when the
 viewer cannot start: stdout is not a terminal (a pipe, a file, `-o`); the
@@ -396,11 +469,13 @@ or `duscope tree` for text.
 
 ### `scan_not_found`
 
-Exit 3. The path does not exist (or is a symbolic link that leads nowhere), or
-the saved scan asked for cannot be found:
+Exit 3. The path does not exist (or is a symbolic link that leads nowhere: "…
+is a symbolic link to nothing"), or the saved scan asked for cannot be found:
 
 - `--scan` names no saved scan: no saved scan's id starts with the prefix (one
-  that several share is `usage`), or no index file is at the path.
+  that several share is `usage`), or no index file is at the path (nothing is
+  there, or a directory, a socket or a device is; one this user cannot reach is
+  [`permission_denied`](#permission_denied)).
 - The path is not in the scan `--scan` names: "PATH is not in scan ID, whose
   root is ROOT".
 - No saved scan holds the path, or the working directory when none is given:
@@ -410,28 +485,72 @@ the saved scan asked for cannot be found:
 - There is no index directory to look in (neither `HOME` nor `XDG_CACHE_HOME`
   is set), for `rescan`, `diff` or an id prefix given to `--scan`.
 
-What to do: check the path; `duscope scans` lists the saved scans with their
-ids and roots. For `diff OLD latest`, give `--under` the scanned root (or run
+A file where a directory on the way to the path should be counts as nothing
+there. A path spelled with `..` is answered as the path it names, the system
+resolving `..`: nothing there is `scan_not_found`, and a directory on the way
+this user cannot search, the one `..` leaves included, is
+[`permission_denied`](#permission_denied). `explain` resolves `..` in the
+path's directory first, as far as that directory can be resolved, and answers
+for the path that results, which it names: `closed/../missing`, whose
+directory resolves without searching `closed`, is `scan_not_found` from
+`explain`, where the other verbs, which ask the system for the path as given,
+answer `permission_denied`. A path longer than a
+lookup by path takes (1,024 bytes on macOS, 4,096 on Linux), whose directory
+is at most 4,096 bytes long, is read a directory at a time, each symbolic link
+on the way followed as a lookup by path follows it, and `..` taken back up the
+directories read once the one it leaves is found searchable, and is answered
+as a shorter path is, from every verb: a directory on the way gone, or a file
+in its place, counts as nothing there, and a directory on the way this user
+cannot search is [`permission_denied`](#permission_denied). Where the path
+ends at a symbolic link, `explain` and `schema`, which speak of the link
+itself, answer for the link, never for where it leads. This holds for the path
+a root that is a symbolic link leads to (one that leads to a file or a
+directory is the exception on macOS, and on Linux at exactly 4,096 bytes,
+under [`path_changed`](#path_changed)), and
+for each item `clean` and `duscope_delete` are given, by path or by handle. Under a tool call, `duscope_scan` and `duscope_explain`, which read the
+path a directory at a time, answer it as [`path_changed`](#path_changed)
+instead: a file stands where a directory the path names was.
+
+What to do: check the path, or run the verb without one (its hint says so;
+`clean`'s, which needs a path, says to run `clean` again once it is right);
+`duscope scans` lists the saved scans with their ids and roots. For `diff OLD latest`, give `--under` the scanned root (or run
 it inside the tree). Under `duscope mcp`, where no saved scan holds
 `duscope_delete`'s first item, its hint names `duscope_scan`, the tool that
 saves a scan, in place of `--save` and `--scan`.
 
 ### `permission_denied`
 
-Exit 4. The directory to scan cannot be listed by this user; or a list verb was
-given `--strict` and directories under the path could not be read
-([`partial_read`](#partial_read)); or, through `duscope mcp`, `duscope_delete`'s
-plan could not hold open a directory it was given, which this user may search
-but not list.
+Exit 4. A path the command names cannot be read by this user, whichever verb
+or tool reads it: the directory to scan cannot be listed, or the path cannot
+be looked up because a directory above it is closed to this user, which holds
+for a root that is a symbolic link and for each item `clean` and
+`duscope_delete` are given; or a file the command names cannot be read, or
+cannot be looked up for the same reason: a file a flag names
+(`--exclude-from`, `--ignore-from`, `--classes`, `--trust`), the index file
+`--scan` names (and `scans --check`, `diff` and `rescan`), the configuration
+file, a table it names, or the file `import` reads. Or a list verb was given
+`--strict` and directories under the path could not be read
+([`partial_read`](#partial_read)); or, through `duscope mcp`,
+`duscope_delete`'s plan could not hold open a directory it was given, which
+this user may search but not list. `duscope mcp` itself gives it, before it
+serves, for a `--roots` directory this user cannot reach; one that does not
+exist is [`usage`](#usage).
 
-What to do: scan a directory you can read, or scan as a user who can read it;
-without `--strict` the list verbs answer with the readable part.
+What to do: name a path you can read, or run duscope as a user who can read
+it; the hint names the verb, or under `duscope mcp` the tool. For a file the
+hint tells two cases apart: where the file itself is closed to this user, it
+gives the `chmod u+r` that lets its owner read it; where a directory above the
+file cannot be searched, it names that directory and the `chmod u+x` that
+opens it. For the configuration's default file, which nothing on the command
+line names, it adds that `--config none` leaves the file unread. Without
+`--strict` the list verbs answer with the readable part.
 
 ### `io_error`
 
-Exit 1, and running the command again may succeed. Reading or writing failed in
-a way the other codes do not name: the root cannot be read for a reason other
-than permission (an I/O error, a loop of links), the working directory cannot be
+Exit 1. Reading or writing failed in a way the other codes do not name, and
+running the command again may succeed, except where this entry says it will
+not (`retryable` false): the root cannot be read for a reason other than
+permission (an I/O error, a loop of links), the working directory cannot be
 read, a move to the Trash failed for a reason other than a volume without one
 (on macOS, no permission, a locked file, or a path too long for the Trash), what
 was moved to the Trash could not be shown to be the item, and on Linux could not
@@ -441,6 +560,20 @@ name just before the move, and is there; for macOS see
 the envelope could not be written to its spill file, or the scan was too large
 to hold ([limits.md](limits.md#at-most-4-gib-of-names)). The message names what
 failed.
+
+These fail the same way again, so they are not retryable: a scan too large to
+hold; a path with a name longer than the system takes (past 255 bytes), or
+whose directory is longer than 4,096 bytes, from every verb, the hint naming
+those limits; a path that a loop of symbolic links stands in or on the way to,
+from every verb; a path that is there but longer than a lookup by path takes
+(1,024 bytes on macOS), from `schema`, and from `explain` where no saved scan
+holds the path, both of which look it up by path, and from every verb where it
+is spelled with `..`, where the walk verbs read the same path without `..` a
+directory at a time; a file `import` names that does not exist, is a directory, a socket or
+a device that cannot be read, has a name too long, or stands behind a loop of
+symbolic links; a `handle.key` in the index directory that is not a key duscope wrote; and an
+`-o FILE` that is a directory, a descriptor duscope was not started with, a
+block device, a disk, a linked device, or another user's file.
 An `-o FILE` that cannot be written fails this way too, and is left as it was;
 [Writing `-o FILE`](#writing--o-file) lists the cases, and a message that names
 `.FILE.<…>.part` says that file could not be made.
@@ -448,8 +581,10 @@ A spill refuses an index directory whose `out` is a symbolic link, even one to
 nothing, before it writes or changes anything: it writes to the index
 directory's own folder alone.
 
-What to do: fix what the message names, then run the command again. For a
-linked `out`, remove the link; duscope makes `out` again. Where it says to look
+What to do: fix what the message names, then run the command again; the hint
+says how. For a scan too large to hold, scan one folder of the tree at a time.
+For a `handle.key` duscope did not write, remove it (duscope makes it again),
+then run `duscope explain --json` again for a fresh handle. For a linked `out`, remove the link; duscope makes `out` again. Where it says to look
 in the Trash, put back in Finder, or in your file manager on Linux, what you did
 not mean to move, then run `duscope clean` again for the item.
 
@@ -487,7 +622,8 @@ and the server ends once it has answered. A call that is
 cancelled gets no answer, and one past its deadline gets
 [`deadline_exceeded`](#deadline_exceeded).
 
-What to do: run the command again.
+What to do: run the command again; it is retryable, and an agent may run it
+again itself.
 
 ### `index_write_failed`
 
@@ -688,6 +824,10 @@ never refuses it: `--incremental` replays the history even where reading the
 whole tree would be quicker, which `rescan` without it does
 (`fallback_reason: replay_slower`).
 
+No one can make it available here (`fixable_by` none), except for
+`rescan --incremental`, where the agent can run the command another way
+(`fixable_by` agent), as below.
+
 What to do: `duscope rescan` without `--incremental` reads the whole tree, and
 `duscope diff OLD latest --under ROOT`, with `OLD` the saved scan's id and
 `ROOT` its root, shows what changed.
@@ -746,6 +886,10 @@ index directory whose `scans` or `out` is a symbolic link, before it removes
 anything: it removes saved scans, temporary files and spills from the index
 directory's own folders alone. `agent --skill` refuses a folder below `--dir`,
 or a skill file, that is a symbolic link, before it writes anything.
+
+A refusal of `clean`'s, in its plan or while acting, is the person's to settle
+(`fixable_by` user), in the envelope and in each item's error alike; one of
+`duscope mcp`'s `--roots` rule is the client's (`fixable_by` agent).
 
 What to do: `--skip-refused` acts on the other items. `duscope_delete` takes no
 such parameter: its message names the refused items by their place in `items`,
@@ -881,6 +1025,34 @@ copy-up is done by then, so the same `clean` run again on the item's path
 moves it; a handle still names the inode it had, and needs a new one, as
 below.
 
+Under `duscope mcp`, `duscope_scan` and `duscope_explain` answer it too: for a
+path that changed while they read it, and for a path where a file or a
+symbolic link stands in the place of a directory it names. On the command
+line a file there is [`scan_not_found`](#scan_not_found), as nothing is at the
+path, and a link there is followed.
+
+A root that is a symbolic link whose path is longer than a lookup by path
+takes (past 1,024 bytes on macOS, exactly 4,096 bytes on Linux) and that leads
+to a file or a directory answers it too, from every walk verb: a scan follows
+no link it cannot look up by path, so nothing is scanned. One that leads
+nowhere, under a directory this user cannot search, or into a loop of links
+answers as a shorter root link does.
+
+It is retryable where the same command may pass when run again: an item named
+by its path that was replaced while the plan read it, or that failed this way
+while `clean` acted, and a path that changed while it was read. It is not
+retryable where the same command meets the same thing again. A handle's
+`path_changed` (another entry at its path, the same one changed since the
+saved scan, or a file where a directory on the way was) is answered on every
+run with that handle, which names what the saved scan saw: it needs a new
+handle, from a scan of what is there now and `explain` again. And a path that
+a symbolic link or a file stands in now, where a directory was, is read the
+same way again, so the path itself must change: under `duscope mcp` a root
+that is a symbolic link, which `duscope_scan` reads as the link without
+following it, whether it leads to a directory, to nothing or to a loop of
+links; and a root link too long to look up by path (past 1,024 bytes on
+macOS, exactly 4,096 bytes on Linux), which a scan never follows. Name the directory the link leads to instead.
+
 What to do: for an item named by path, check the path, then run `duscope clean`
 on what is there now: again on the same path where the change has passed, or on
 the file that stands in a directory's place. For a handle, rescan the tree that
@@ -901,6 +1073,9 @@ deadline at most, with a busy loop on every core of a Linux x86_64 host), but
 one inside a function's call runs to the call's end, which can take several
 minutes, up to about eight on arm64 macOS and fifteen on Linux x86_64, so even
 a scan can be answered this way.
+
+It is retryable, and the client may fix it itself, with a smaller directory or
+once the earlier statement has ended.
 
 What to do: call the tool again on a smaller directory, or run the command in a
 terminal, where no deadline applies but `duscope query`'s `--timeout`. For a

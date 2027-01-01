@@ -44,36 +44,89 @@ pub const WARNING_CODES: [&str; 18] = [
     "compared_in_part",
 ];
 
-/// The error codes of the conventions appendix, the only values of
-/// [`ErrorObject::code`], each with the exit code it carries.
-pub const ERROR_CODES: [(&str, u8); 26] = [
-    ("usage", 2),
-    ("scan_not_found", 3),
-    ("invalid_cursor", 2),
-    ("unknown_field", 2),
-    ("attrs_not_collected", 1),
-    ("incompatible_scans", 2),
-    ("confirmation_required", 1),
-    ("expectation_mismatch", 1),
-    ("refused_path", 1),
-    ("handle_invalid", 1),
-    ("handle_expired", 1),
-    ("trash_unavailable", 1),
-    ("path_changed", 1),
-    ("untrusted_index", 1),
-    ("not_compiled", 2),
-    ("not_available", 2),
-    ("deadline_exceeded", 1),
-    ("index_version_mismatch", 5),
-    ("index_corrupt", 5),
-    ("index_write_failed", 1),
-    ("index_stale", 1),
-    ("sql_denied", 1),
-    ("sql_timeout", 1),
-    ("io_error", 1),
-    ("permission_denied", 4),
-    ("interrupted", 130),
+/// An error code of the conventions appendix, with the exit code it
+/// carries and the defaults of the error object's advice fields: whether
+/// running the same command again may succeed, and who can fix it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ErrorCode {
+    /// The code.
+    pub code: &'static str,
+    /// The exit code a failure with it ends the process with.
+    pub exit: u8,
+    /// `retryable`, unless the occurrence says otherwise.
+    pub retryable: bool,
+    /// `fixable_by` (`user`, `agent` or `none`), unless the occurrence says
+    /// otherwise.
+    pub fixable_by: &'static str,
+}
+
+impl ErrorCode {
+    /// The row of `code`; `None` for a string that is no error code.
+    pub fn of(code: &str) -> Option<&'static ErrorCode> {
+        ERROR_TABLE.iter().find(|row| row.code == code)
+    }
+}
+
+/// A row of [`ERROR_TABLE`].
+const fn row(code: &'static str, exit: u8, retryable: bool, fixable_by: &'static str) -> ErrorCode {
+    ErrorCode {
+        code,
+        exit,
+        retryable,
+        fixable_by,
+    }
+}
+
+/// The error codes of the conventions appendix, each with its exit code and
+/// the defaults of `retryable` and `fixable_by`: the one table every error
+/// object takes them from, which `docs/troubleshooting.md` lists. An
+/// occurrence may differ where its situation does (a file `-o` names that
+/// is a directory is not retryable, though `io_error` is), and the code's
+/// entry in `docs/troubleshooting.md` says where.
+pub const ERROR_TABLE: [ErrorCode; 26] = [
+    row("usage", 2, false, "agent"),
+    row("scan_not_found", 3, false, "agent"),
+    row("invalid_cursor", 2, false, "agent"),
+    row("unknown_field", 2, false, "agent"),
+    row("attrs_not_collected", 1, false, "agent"),
+    row("incompatible_scans", 2, false, "agent"),
+    row("confirmation_required", 1, false, "user"),
+    row("expectation_mismatch", 1, false, "user"),
+    row("refused_path", 1, false, "agent"),
+    row("handle_invalid", 1, false, "agent"),
+    row("handle_expired", 1, false, "agent"),
+    row("trash_unavailable", 1, false, "user"),
+    // A second read reads what is there now.
+    row("path_changed", 1, true, "agent"),
+    row("untrusted_index", 1, false, "user"),
+    row("not_compiled", 2, false, "user"),
+    row("not_available", 2, false, "none"),
+    // Its hints tell the calling agent what to do.
+    row("deadline_exceeded", 1, true, "agent"),
+    row("index_version_mismatch", 5, false, "user"),
+    row("index_corrupt", 5, false, "user"),
+    row("index_write_failed", 1, true, "user"),
+    row("index_stale", 1, false, "agent"),
+    row("sql_denied", 1, false, "agent"),
+    row("sql_timeout", 1, true, "user"),
+    row("io_error", 1, true, "user"),
+    row("permission_denied", 4, false, "user"),
+    // Ctrl-C, or a tool call's cancellation: the command run again runs.
+    row("interrupted", 130, true, "agent"),
 ];
+
+/// The error codes of the conventions appendix, the only values of
+/// [`ErrorObject::code`], each with the exit code it carries: the first two
+/// columns of [`ERROR_TABLE`].
+pub const ERROR_CODES: [(&str, u8); 26] = {
+    let mut codes = [("", 0); 26];
+    let mut at = 0;
+    while at < ERROR_TABLE.len() {
+        codes[at] = (ERROR_TABLE[at].code, ERROR_TABLE[at].exit);
+        at += 1;
+    }
+    codes
+};
 
 /// The values of the envelope's enumerated fields, as its schemas list
 /// them.
@@ -475,6 +528,23 @@ pub struct ErrorObject {
     /// Who can fix it: `user`, `agent` or `none`.
     #[cfg_attr(test, schemars(extend("enum" = values::FIXABLE_BY)))]
     pub fixable_by: &'static str,
+}
+
+impl ErrorObject {
+    /// The error object of `code`, its advice fields the code's defaults
+    /// ([`ERROR_TABLE`]); a caller whose occurrence differs sets them after.
+    /// A string that is no error code gets those of `usage`, which no test
+    /// lets reach a user ([`ERROR_CODES`] lists every code a schema takes).
+    pub fn new(code: &'static str, message: String, hint: Option<String>) -> ErrorObject {
+        let row = ErrorCode::of(code).unwrap_or(&ERROR_TABLE[0]);
+        ErrorObject {
+            code,
+            message,
+            hint,
+            retryable: row.retryable,
+            fixable_by: row.fixable_by,
+        }
+    }
 }
 
 /// A row of `top`.
@@ -1874,6 +1944,33 @@ pub struct Spill {
 #[cfg(test)]
 mod tests {
     use super::{base64, name_fields, values};
+
+    #[test]
+    fn p5_cli_07a_one_table_gives_every_code_its_exit_and_fields() {
+        use super::{ERROR_CODES, ERROR_TABLE, ErrorCode, ErrorObject};
+        assert_eq!(ERROR_TABLE.len(), ERROR_CODES.len());
+        for &(code, exit) in &ERROR_CODES {
+            let rows: Vec<&ErrorCode> = ERROR_TABLE.iter().filter(|r| r.code == code).collect();
+            assert_eq!(rows.len(), 1, "{code}");
+            assert_eq!(rows[0].exit, exit, "{code}");
+            assert!(values::FIXABLE_BY.contains(&rows[0].fixable_by), "{code}");
+            assert_eq!(ErrorCode::of(code), Some(rows[0]), "{code}");
+            // The error object of a code takes the row's defaults.
+            let object = ErrorObject::new(code, "m".to_owned(), None);
+            assert_eq!(
+                (object.retryable, object.fixable_by),
+                (rows[0].retryable, rows[0].fixable_by),
+                "{code}"
+            );
+        }
+        assert_eq!(ErrorCode::of("nope"), None);
+        // The three whose defaults their meaning set: each may be run again,
+        // and each hint is the agent's to follow.
+        let pair = |code| ErrorCode::of(code).map(|r| (r.retryable, r.fixable_by));
+        for code in ["interrupted", "path_changed", "deadline_exceeded"] {
+            assert_eq!(pair(code), Some((true, "agent")), "{code}");
+        }
+    }
 
     #[test]
     fn p1_cli_02_base64_matches_rfc_4648() {

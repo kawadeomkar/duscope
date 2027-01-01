@@ -12,7 +12,7 @@ mod verbs;
 
 use std::cell::RefCell;
 use std::ffi::OsString;
-use std::io;
+use std::path::Path;
 use std::process::ExitCode;
 use std::rc::Rc;
 
@@ -65,8 +65,10 @@ fn main() -> ExitCode {
         _ => log::filter(cli.global.verbosity(), |name| std::env::var(name).ok()),
     });
     // mcp's stdout carries the protocol alone: a failure to start goes to
-    // stderr.
+    // stderr. A configuration file that cannot be read says to run mcp
+    // again, as execute names every other verb.
     if let Some(Verb::Mcp(args)) = &cli.verb {
+        verbs::set_running_verb(cli.verb.as_ref());
         let served = verbs::own_text(cli.verb.as_ref())
             .map_or(Ok(()), |does| verbs::refuse_output_flags(&cli.output, does))
             .and_then(|()| {
@@ -116,9 +118,11 @@ fn execute(mut cli: Cli, matches: &ArgMatches, capture: Option<&Capture>) -> u8 
         Some(Verb::Scan(args)) => Some(args.treemap.unwrap_or(TreemapWhen::Auto)),
         Some(_) => None,
     };
+    // A configuration file that cannot be read says to run this verb again.
+    verbs::set_running_verb(cli.verb.as_ref());
     let source = ConfigSource::locate(cli.global.config.as_deref(), |name| std::env::var_os(name));
     let configured = Config::load(&source)
-        .map_err(|e| config_failure(&e))
+        .map_err(|e| config_source_failure(&e, &source))
         .and_then(|config| cli::apply_config(&mut cli, matches, &config))
         .map_err(|failure| verbs::mcp::unquoted(failure, verbs::mcp::CONFIGURATION));
     if let Err(failure) = configured {
@@ -215,9 +219,9 @@ fn execute(mut cli: Cli, matches: &ArgMatches, capture: Option<&Capture>) -> u8 
             failure.exit.code()
         }
         // An error in the configuration file that the verb found where it
-        // used a value (a limit, a theme) is reported as one apply_config
-        // finds is.
-        Err(failure) if failure.hint.as_deref() == Some(cli::CONFIG_HINT) => {
+        // used a value (a limit, a theme, a pattern, a file it names) is
+        // reported as one apply_config finds is.
+        Err(failure) if failure.configured || failure.hint.as_deref() == Some(cli::CONFIG_HINT) => {
             report_configuration(&failure, &flags_alone, treemap, capture);
             failure.exit.code()
         }
@@ -259,17 +263,33 @@ fn report_undecided(failure: &Failure, capture: Option<&Capture>) {
     }
 }
 
-/// A configuration file that cannot be used: one that is not there is a
-/// usage error (the flag or variable named it), one that cannot be read
-/// otherwise a runtime error, and one with a bad key or value a usage error.
+/// A configuration file that cannot be used: one that cannot be read
+/// answers as any file the command line names does
+/// ([`verbs::named_file_failure`]), and one with a bad key or value is a
+/// usage error.
 pub(crate) fn config_failure(error: &CoreError) -> Failure {
-    let failure = match error {
-        CoreError::ConfigRead { source, .. } if source.kind() != io::ErrorKind::NotFound => {
-            Failure::new(Exit::Runtime, "io_error", error.to_string())
-        }
-        _ => Failure::new(Exit::Usage, "usage", error.to_string()),
+    config_failure_of(error, verbs::Named::Configuration)
+}
+
+/// [`config_failure`] of the configuration `source` locates: its default
+/// file, which nothing on the command line names, may be left unread with
+/// `--config none`, as its hint then says.
+pub(crate) fn config_source_failure(error: &CoreError, source: &ConfigSource) -> Failure {
+    let named = match source {
+        ConfigSource::Default(_) => verbs::Named::DefaultConfiguration,
+        _ => verbs::Named::Configuration,
     };
-    failure.hint(cli::CONFIG_HINT)
+    config_failure_of(error, named)
+}
+
+/// [`config_failure`], the file read named as `named` says.
+fn config_failure_of(error: &CoreError, named: verbs::Named<'_>) -> Failure {
+    match error {
+        CoreError::ConfigRead { file, source } => {
+            verbs::named_file_failure(named, Path::new(file), error.to_string(), source)
+        }
+        _ => Failure::new(Exit::Usage, "usage", error.to_string()).hint(cli::CONFIG_HINT),
+    }
 }
 
 /// A `--format` the verb does not take: beside `--json` or `--plain`,
@@ -387,9 +407,10 @@ fn refused(error: &clap::Error, args: &[OsString]) -> ExitCode {
     ExitCode::from(failure.exit.code())
 }
 
-/// The usage error of a command line clap refused: its first line. A
-/// `--cursor` given to a verb that has none, since it does not page, is
-/// `invalid_cursor`, as any cursor a verb cannot take is.
+/// The usage error of a command line clap refused: its first line, and
+/// for required arguments not given, their names, which clap lists below
+/// it. A `--cursor` given to a verb that has none, since it does not page,
+/// is `invalid_cursor`, as any cursor a verb cannot take is.
 fn usage_failure(error: &clap::Error) -> Failure {
     if let Some(verb) = unpaged(error) {
         return Failure::new(
@@ -406,6 +427,14 @@ fn usage_failure(error: &clap::Error) -> Failure {
         .unwrap_or_default()
         .trim_start_matches("error: ")
         .to_owned();
+    let message = match (error.kind(), error.get(ContextKind::InvalidArg)) {
+        (ErrorKind::MissingRequiredArgument, Some(ContextValue::Strings(missing)))
+            if !missing.is_empty() =>
+        {
+            format!("{message} {}", missing.join(", "))
+        }
+        _ => message,
+    };
     Failure::new(Exit::Usage, "usage", message)
         .hint("Run duscope --help for the verbs and their flags")
 }

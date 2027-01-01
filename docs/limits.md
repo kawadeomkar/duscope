@@ -175,7 +175,7 @@ bit as no flag at all and opens the directory to read it. So on those systems a
 directory on the way that may be searched but not read (mode `0711`, another
 user's) stops each of them below it: a `scan` or `rescan` of a root below it
 fails (`permission_denied`) and saves nothing, `clean` cannot plan an item
-there (`scan_not_found`, "cannot stat"), to the Trash or with `--permanent`,
+there (`permission_denied`), to the Trash or with `--permanent`,
 `scans --prune` fails with `io_error`, and neither removes anything; and a tool
 call reads nothing below it: the call fails, or leaves the fact it would have
 read unread.

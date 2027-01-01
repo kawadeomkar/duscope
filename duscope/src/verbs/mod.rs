@@ -22,12 +22,13 @@ mod treemap;
 mod view;
 
 pub use scan::report_interrupt;
+pub(crate) use source::{Named, named_file_failure};
 
 use std::fmt;
 
 use clap::CommandFactory;
 use duscope_core::envelope::{
-    ByTypeEntry, CacheEntry, CheckedEntry, DiffEntry, Fields as RowFields, ProjectEntry,
+    ByTypeEntry, CacheEntry, CheckedEntry, DiffEntry, ErrorCode, Fields as RowFields, ProjectEntry,
     PrunedEntry, SCHEMA_VERSION, SavedScanEntry, ScanErrorEntry, StaleEntry, Tool, TopEntry,
     TreeEntry, Warning,
 };
@@ -47,7 +48,8 @@ pub enum Exit {
     Usage = 2,
     /// The path (or scan) does not exist.
     NotFound = 3,
-    /// Permission denied on the root, or partial reads under `--strict`.
+    /// Permission denied on a path or a file the command names, or partial
+    /// reads under `--strict`.
     Permission = 4,
     /// A saved scan of another index version, or a damaged one.
     Index = 5,
@@ -59,6 +61,20 @@ impl Exit {
     /// The process exit status.
     pub fn code(self) -> u8 {
         self as u8
+    }
+
+    /// The exit code the error code `code` carries
+    /// (`duscope_core::envelope::ERROR_TABLE`): a runtime error for a string
+    /// that is no error code.
+    pub fn of(code: &str) -> Exit {
+        match ErrorCode::of(code).map(|row| row.exit) {
+            Some(2) => Exit::Usage,
+            Some(3) => Exit::NotFound,
+            Some(4) => Exit::Permission,
+            Some(5) => Exit::Index,
+            Some(130) => Exit::Interrupted,
+            _ => Exit::Runtime,
+        }
     }
 }
 
@@ -82,6 +98,14 @@ pub struct Failure {
     /// refusal a command could lift at a cost only the person may choose
     /// ([`Failure::for_the_user`]); `None`, and the code says.
     pub fixable_by: Option<&'static str>,
+    /// Whether the same command may succeed if run again, where its code
+    /// alone does not say ([`Failure::not_retryable`]); `None`, and the code
+    /// says (`duscope_core::envelope::ERROR_TABLE`).
+    pub retryable: Option<bool>,
+    /// Whether it is an error in the configuration file or a file it names
+    /// ([`Failure::of_configuration`]), which is reported as the flags and
+    /// the environment ask, never as the file's own `format` does.
+    pub configured: bool,
 }
 
 impl Failure {
@@ -94,7 +118,25 @@ impl Failure {
             hint: None,
             reported: false,
             fixable_by: None,
+            retryable: None,
+            configured: false,
         }
+    }
+
+    /// The failure, of a value of the configuration file on `at`
+    /// (`file:line`, [`duscope_core::config::Config::at`]): reported as the
+    /// flags ask, its message naming where the value is. A tool call's
+    /// reply names no place in the file, as it quotes none of it
+    /// ([`mcp::unquoted`]).
+    #[must_use]
+    pub fn of_configuration(mut self, at: Option<&str>) -> Failure {
+        self.configured = true;
+        if let Some(at) = at
+            && mcp::bound_roots().is_none()
+        {
+            self.message = format!("{} ({at})", self.message);
+        }
+        self
     }
 
     /// The failure with a hint.
@@ -113,6 +155,22 @@ impl Failure {
         self
     }
 
+    /// The failure, for the calling agent to settle (`fixable_by` `agent`),
+    /// whatever its code: its hint is a command the agent can run.
+    #[must_use]
+    pub fn for_the_agent(mut self) -> Failure {
+        self.fixable_by = Some("agent");
+        self
+    }
+
+    /// The failure, which the same command run again meets again
+    /// (`retryable` false), whatever its code.
+    #[must_use]
+    pub fn not_retryable(mut self) -> Failure {
+        self.retryable = Some(false);
+        self
+    }
+
     /// The failure, written already in the verb's answer.
     #[must_use]
     pub fn reported(mut self) -> Failure {
@@ -127,8 +185,43 @@ impl fmt::Display for Failure {
     }
 }
 
+thread_local! {
+    /// The verb that runs on this thread, as [`set_running_verb`] names it:
+    /// what a hint given deep in a verb names.
+    static VERB: std::cell::Cell<&'static str> = const { std::cell::Cell::new("scan") };
+}
+
+/// The verb that runs on this thread, as the command line names it
+/// (`scan` for the form without one).
+pub(crate) fn running_verb() -> &'static str {
+    VERB.with(std::cell::Cell::get)
+}
+
+/// Names `verb` (`None`, the form without one: `scan`) as the verb that
+/// runs on this thread ([`running_verb`]): before the configuration is
+/// read, whose failure's hint names it too, and again by [`run`].
+pub(crate) fn set_running_verb(verb: Option<&Verb>) {
+    VERB.with(|running| running.set(verb.map_or("scan", verb_name)));
+}
+
+/// How a hint tells its reader to run the verb on this thread again: `run
+/// duscope VERB` from a shell; under an MCP tool call, which takes no
+/// command line, `call duscope_TOOL`.
+pub(crate) fn run_again() -> String {
+    let verb = running_verb();
+    if mcp::running_call().is_some() {
+        match verb {
+            "clean" => "call duscope_delete".to_owned(),
+            verb => format!("call duscope_{}", verb.replace('-', "_")),
+        }
+    } else {
+        format!("run duscope {verb}")
+    }
+}
+
 /// Runs the verb `cli` names, writing as `output` says.
 pub fn run(cli: Cli, output: &Output) -> Result<(), Failure> {
+    set_running_verb(cli.verb.as_ref());
     if let Some(does) = own_text(cli.verb.as_ref()) {
         refuse_output_flags(&cli.output, does)?;
     }

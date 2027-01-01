@@ -75,10 +75,19 @@ pub fn log_level_deprecated() -> Warning {
 pub fn serve(args: &McpArgs, global: &GlobalArgs, output: &OutputArgs) -> Result<(), Failure> {
     // Read before anything else, as main reads it for every other verb.
     let source = ConfigSource::locate(global.config.as_deref(), |name| std::env::var_os(name));
-    let config = Config::load(&source).map_err(|e| crate::config_failure(&e))?;
+    let config = Config::load(&source).map_err(|e| crate::config_source_failure(&e, &source))?;
+    // A directory this user may not reach is refused as any path is; one
+    // that is not there, or not a directory, is the command line's.
     let roots = Roots::new(&args.roots).map_err(|e| {
-        Failure::new(Exit::Usage, "usage", e.to_string())
-            .hint("Run duscope mcp with --roots naming directories there are")
+        if e.source.kind() == std::io::ErrorKind::PermissionDenied {
+            Failure::new(Exit::Permission, "permission_denied", e.to_string()).hint(
+                "Run duscope mcp with --roots naming directories you can read, or as a user who \
+                 can read them",
+            )
+        } else {
+            Failure::new(Exit::Usage, "usage", e.to_string())
+                .hint("Run duscope mcp with --roots naming directories there are")
+        }
     })?;
     let index_dir = index_dir(global.index_dir.clone(), &config, |name| {
         std::env::var_os(name)
@@ -360,10 +369,15 @@ pub(crate) fn unquoted(failure: Failure, what: &str) -> Failure {
         return failure;
     }
     log::debug!("a tool call cannot use {what}: {}", failure.message);
-    Failure::new(failure.exit, failure.code, format!("{what} cannot be used")).hint(
-        "Ask the person who runs the server to fix it: duscope, run from a shell, says what \
-         is wrong",
-    )
+    Failure {
+        message: format!("{what} cannot be used"),
+        hint: Some(
+            "Ask the person who runs the server to fix it: duscope, run from a shell, says what \
+             is wrong"
+                .to_owned(),
+        ),
+        ..failure
+    }
 }
 
 /// Runs a tool's verb in this process, as the shell command would.
@@ -453,13 +467,12 @@ impl Runner for VerbRunner {
     }
 
     fn refuse(&self, refusal: &Refusal) -> Outcome {
-        let exit = match refusal.code {
-            "usage" => Exit::Usage,
-            "scan_not_found" => Exit::NotFound,
-            _ => Exit::Runtime,
-        };
-        let failure =
-            Failure::new(exit, refusal.code, refusal.message.clone()).hint(refusal.hint.clone());
+        let failure = Failure::new(
+            Exit::of(refusal.code),
+            refusal.code,
+            refusal.message.clone(),
+        )
+        .hint(refusal.hint.clone());
         let written = crate::out::error_json(&failure);
         Outcome {
             json: written,

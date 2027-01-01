@@ -37,7 +37,13 @@ pub enum ScanSelector {
 }
 
 impl ScanSelector {
-    /// Reads `--scan`'s value.
+    /// Reads a selector: `--scan`'s value, or another argument that names
+    /// a saved scan. The error names no argument: the caller, which knows
+    /// which one `text` came from, names it.
+    ///
+    /// # Errors
+    ///
+    /// [`CoreError::Selector`] when `text` is none of the three.
     pub fn parse(text: &str) -> Result<ScanSelector, CoreError> {
         if text == "latest" {
             return Ok(ScanSelector::Latest);
@@ -50,8 +56,8 @@ impl ScanSelector {
             return Ok(ScanSelector::Prefix(text.to_owned()));
         }
         Err(CoreError::Selector(format!(
-            "--scan {text:?} is not latest, a scan id or at least {MIN_PREFIX} of its leading \
-             hex digits, or a path containing / or ."
+            "{text:?} is not latest, a scan id or at least {MIN_PREFIX} of its leading hex \
+             digits, or a path containing / or ."
         )))
     }
 }
@@ -195,7 +201,8 @@ pub struct Resolved {
 /// with the same options as the verb would scan with), and is `Ok(None)`
 /// when none contains the path, which a verb then scans. A prefix or an
 /// index path that names nothing, or a path outside the scan it names, is
-/// [`CoreError::ScanNotFound`]; a prefix more than one scan has is
+/// [`CoreError::ScanNotFound`]; an index path the system refuses to look
+/// up, [`CoreError::IndexUnreadable`]; a prefix more than one scan has is
 /// [`CoreError::Selector`].
 pub fn resolve_scan(
     selector: &ScanSelector,
@@ -220,7 +227,8 @@ pub fn resolve_scan(
                 ))),
                 [(_, file)] => named(Index::open(file)?),
                 more => Err(CoreError::Selector(format!(
-                    "{} saved scans have ids starting {prefix}: {}",
+                    "{:?} starts the ids of {} saved scans: {}",
+                    prefix.as_str(),
                     more.len(),
                     more.iter()
                         .map(|(id, _)| id.as_str())
@@ -231,11 +239,24 @@ pub fn resolve_scan(
         }
         ScanSelector::File(file) => {
             let file = q.cwd.join(file);
-            if !file.is_file() {
-                return Err(CoreError::ScanNotFound(format!(
-                    "no index file at {}",
-                    file.display()
-                )));
+            match std::fs::metadata(&file) {
+                Ok(found) if found.is_file() => {}
+                // A directory above it this user may not search: whether a
+                // file is there cannot be told, and the system refused it,
+                // as it refuses an index file whose own mode is closed.
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Err(CoreError::IndexUnreadable {
+                        file: file.display().to_string(),
+                        message: format!("cannot read the index {}: {e}", file.display()),
+                        kind: e.kind(),
+                    });
+                }
+                _ => {
+                    return Err(CoreError::ScanNotFound(format!(
+                        "no index file at {}",
+                        file.display()
+                    )));
+                }
             }
             // The resolved path is the one checked, so the one opened: a
             // link on the way cannot be turned elsewhere in between.

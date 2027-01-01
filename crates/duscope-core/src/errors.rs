@@ -84,6 +84,15 @@ pub enum CoreError {
     /// No saved scan answers `--scan`.
     #[error("{0}")]
     ScanNotFound(String),
+    /// The path a command names is there, but cannot be read: a `stat` of
+    /// it failed other than for its absence.
+    #[error("cannot read {}: {source}", path.display())]
+    PathUnreadable {
+        /// The path.
+        path: std::path::PathBuf,
+        /// Why.
+        source: std::io::Error,
+    },
     /// `--scan` was given something that is not a scan selector, or an id
     /// prefix more than one scan has.
     #[error("{0}")]
@@ -130,6 +139,10 @@ pub enum CoreError {
         file: String,
         /// What is wrong with it.
         message: String,
+        /// Whether the file is there but is no key this user alone holds,
+        /// which a second read finds as it is; else it could not be read
+        /// or made.
+        malformed: bool,
     },
     /// What is at a path is not what its handle names: another device and
     /// inode, or the same changed since the saved scan, so not the entry

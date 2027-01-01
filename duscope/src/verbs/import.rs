@@ -188,7 +188,7 @@ fn read(
         let origin = origin(&stdin);
         (Box::new(stdin.lock()), origin)
     } else {
-        let opened = File::open(file).map_err(cannot)?;
+        let opened = File::open(file).map_err(|e| unread(file, shown, &e))?;
         let origin = origin(&opened);
         (Box::new(opened), origin)
     };
@@ -196,7 +196,7 @@ fn read(
         CoreError::ImportInvalid(why) => {
             core_failure(CoreError::ImportInvalid(format!("{shown}: {why}")))
         }
-        CoreError::ImportRead(e) => cannot(e),
+        CoreError::ImportRead(e) => unread(file, shown, &e),
         e => core_failure(e),
     };
     // The hint to name the format fits where the import told it from the
@@ -221,6 +221,18 @@ fn read(
     let root = normal(&root);
     import::check_root(root.as_os_str().as_bytes()).map_err(refused)?;
     Ok((imported, root))
+}
+
+/// The failure of a read of `file`, shown as `shown`, that failed with `e`:
+/// as any file the command line names ([`super::named_file_failure`]), one
+/// that is not there not retryable.
+fn unread(file: &Path, shown: &str, e: &io::Error) -> Failure {
+    super::named_file_failure(
+        super::Named::Input,
+        file,
+        format!("cannot read {shown}: {e}"),
+        e,
+    )
 }
 
 /// `path`, absolute, without `.` or `..` components: a `..` takes off the
@@ -282,8 +294,11 @@ fn walk(root: &Path, measure: Option<SizeMeasure>) -> WalkArgs {
         provider: None,
         test_now: None,
         config_excludes: Vec::new(),
+        config_excludes_at: Vec::new(),
         classes_extra: None,
+        classes_extra_at: None,
         caches_extra: None,
+        caches_extra_at: None,
     }
 }
 
