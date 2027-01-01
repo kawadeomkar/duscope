@@ -237,8 +237,20 @@ The answer comes from a saved scan that finished longer ago than `--max-age`
 otherwise): it is the tree as it was then. Every verb that reads a saved scan in
 place of scanning can give it: the list verbs, `summary`, `explain`, `clean`,
 `query`, `export`, `render` and `view`. They read the newest saved scan that
-holds the path (the list verbs, one taken with the options they would scan
-with), however old: `--max-age` decides only the warning.
+holds the path, however old: `--max-age` decides only the warning. A verb that
+would scan in its place (all but `explain` and `clean`, which read the newest
+whatever its options) takes only a scan taken with the options it would scan
+with, the files of patterns they name unchanged since (`--threads` and `--size`
+do not count, and a scan taken with `--attrs full` answers a verb without it).
+So a scan saved by `scan --exclude` answers those verbs only where `--scan`
+gives its id or its file, or where `[excludes]` in `config.toml` holds the same
+patterns: on the list verbs, `--exclude` leaves rows out of the answer, not
+directories out of the scan.
+
+`max_age` under `[defaults]` is `rescan`'s `--max-age` too: a saved scan whose
+tree was last read whole longer ago than that makes an incremental rescan read
+the tree whole (`fallback_reason` `index_too_old`,
+[limits.md](limits.md#fsevents-history-is-advisory-macos-rescans)).
 
 What to do: `duscope rescan PATH` measures the tree again with the saved scan's
 options (on macOS reading only what changed, where it can), or
@@ -846,7 +858,7 @@ the tree again, `duscope scan --save PATH`.
 Exit 5. The saved scan was written in an index format whose major version this
 duscope does not read: it reads `index_version` 3.x
 ([index-format.md](index-format.md)), and the file is of another major version,
-written by an older or a newer duscope. v0.4.1 and the releases before it save
+written by an older or a newer duscope. v0.4.x and the releases before it save
 2.x scans.
 
 What to do: scan the tree again with this duscope, or read the file with the

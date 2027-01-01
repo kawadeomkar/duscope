@@ -1,7 +1,7 @@
 //! The interactive viewer behind `duscope view` and `duscope scan -i`.
 //!
 //! This crate is an implementation detail of the `duscope` binary and promises
-//! no API stability before 1.0.
+//! no API stability at any version.
 //!
 //! [`Tui`] holds the terminal (raw mode, the alternate screen, mouse
 //! capture) and gives it back when dropped; [`restore`] gives it back from a

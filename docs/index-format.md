@@ -163,11 +163,11 @@ One row per directory, the root included.
 | `last_id` | INTEGER | no | the last id of its subtree; equal to `files_end` when it has no subdirectory |
 | `files_end` | INTEGER | no | the id of its last own file; equal to `id` when it has none |
 | `parent_id` | INTEGER | yes | the id of the directory it is in; NULL for the root |
-| `depth` | INTEGER | no | levels below the root; the root is 0 |
+| `depth` | INTEGER | no | levels below the root; the root is 0. At most 65,535: a directory deeper than that, past any path the systems can name, stores 65,535, so the depth filters cannot tell the deepest directories apart |
 | `name` | BLOB | no | its name; for the root, the root's path (`scan_meta.root`) |
 | `apparent` | INTEGER | no | the directory's own apparent size, not its contents' |
 | `allocated` | INTEGER | no | the directory's own allocated size, not its contents' |
-| `cum_apparent` | INTEGER | no | apparent bytes of the subtree, itself included, a hard-linked file counted once (as GNU `du --apparent-size`); 0 for a directory the excludes kept the scan out of ([Accounting](#accounting)) |
+| `cum_apparent` | INTEGER | no | apparent bytes of the subtree, itself included, a hard-linked file counted once and each directory at its own `apparent` (as GNU `du --apparent-size` before coreutils 9.2 counts; 9.2 and later, Ubuntu 24.04's 9.4 among them, count a directory as 0); 0 for a directory the excludes kept the scan out of ([Accounting](#accounting)) |
 | `cum_allocated` | INTEGER | no | allocated bytes of the subtree, itself included, each hard link and clone group counted once, at its charged member; 0 for a directory the excludes kept the scan out of |
 | `cum_du_compatible` | INTEGER | no | allocated bytes of the subtree, hard links counted once and clones not deduplicated: what `du` prints for it on APFS and ext4 in a run over the scan's root ([Accounting](#accounting)); 0 for a directory the excludes kept the scan out of |
 | `n_files` | INTEGER | no | entries in the subtree that are not directories |
@@ -177,7 +177,7 @@ One row per directory, the root included.
 | `max_mtime` | INTEGER | no | the newest `mtime` in the subtree, itself included |
 | `dev` | INTEGER | no | device id |
 | `flags` | INTEGER | no | [flag bits](#flags) |
-| `errors` | INTEGER | yes | the errno that kept the directory from being read (listed with no children); NULL when it was read whole |
+| `errors` | INTEGER | yes | the errno that kept the directory from being read whole, numbered as the system that wrote the file numbers it: the directory is listed with no children, or with those read before the error; NULL when no error did, so also for a directory the scan did not enter, and for one that went before or while it was read (`vanished`) |
 | `atime` | INTEGER | yes | the directory's own access time; NULL unless the scan collected `full` attributes; how far it shows the last read, its volume's `scan_volumes.atime_updates` says |
 | `btime` | INTEGER | yes | its creation time; NULL unless collected and the filesystem has one |
 | `mode` | INTEGER | yes | its mode bits; NULL unless collected, or in an import, given by its file (ncdu's `-e`) |
@@ -249,14 +249,14 @@ inside a subtree from those outside it.
 ### `scan_errors`
 
 One row per entry a directory listed but the scan could not read; a directory
-that could not be read at all has its errno in `dirs.errors` instead. WITHOUT
+that could not be read whole has its errno in `dirs.errors` instead. WITHOUT
 ROWID.
 
 | Column | Type | NULL | Meaning |
 | --- | --- | --- | --- |
 | `dir_id` | INTEGER | no | the id of the directory that listed it |
 | `name` | BLOB | no | the entry's name |
-| `errno` | INTEGER | no | the error |
+| `errno` | INTEGER | no | the error, its errno as the system that wrote the file numbers it |
 
 ### `type_stats`
 
@@ -345,11 +345,15 @@ stays 0; bits 7 to 11, 13 and 14 are set on directories only, and bit 12 on file
   makes its directories' totals an upper bound.
 - **`du` compatibility.** `cum_du_compatible` counts hard links once and
   clones at every member, which is what `du` reports on both APFS and ext4.
-  `cum_apparent` counts hard links once, as GNU `du --apparent-size` does. A
-  hard-linked file counts at its charged link, so a directory's figure is its
-  line in one `du` run over the scan's root (where `du` meets the links in the
-  same order), not what `du -s` counts for the directory alone: a directory
-  that holds only later links of a file counts nothing for it.
+  `cum_apparent` counts hard links once and each directory at its own size,
+  as Apple's `du -A` and GNU `du --apparent-size` before coreutils 9.2 do
+  (Apple's rounds each entry up to 512 bytes; duscope and GNU's count bytes);
+  GNU coreutils 9.2 and later, Ubuntu 24.04's 9.4 among them, count a
+  directory's apparent size as 0. A hard-linked file counts at its charged
+  link, so a directory's figure is its line in one `du` run over the scan's
+  root (where `du` meets the links in the same order), not what `du -s` counts
+  for the directory alone: a directory that holds only later links of a file
+  counts nothing for it.
 - **Excluded directories.** A directory the excludes kept the scan out of
   (flag bit 10, 11 or 13) keeps its own `apparent` and `allocated` on its row
   and counts in no total, as `du --exclude` leaves it out whole: its `cum_*`
@@ -357,8 +361,9 @@ stays 0; bits 7 to 11, 13 and 14 are set on directories only, and bit 12 on file
   that holds it frees those blocks all the same, so `explain`'s
   `freeable_now_bytes` and `clean`'s plan add them back (`allocated` less
   `cum_allocated` of each such row under it). That is the rule of
-  `index_version` 2.2 and later; a 2.0 or 2.1 file that a release wrote
-  counts the directory's own size in its totals ([2.2](#22)). A directory
+  `index_version` 2.2 and later; a 2.0 or 2.1 file that a release wrote,
+  which duscope refuses since 3.0, counted the directory's own size in its
+  totals ([2.2](#22)). A directory
   listed and not entered for any other reason (a mount under `-x`, a
   network or kernel filesystem, an automount point) counts its own size, as
   BSD `du -x` counts a mount point.
@@ -615,7 +620,7 @@ first read them; in a 2.x file each was read when the scan met it, and
 where they differ `unaccounted_bytes` counts the bytes found on the later
 ones (the Data volume of a scan of `/`) as not found.
 
-A reader of 2.x (v0.4.1 and the releases before it) refuses a 3.0 file,
+A reader of 2.x (v0.4.x and the releases before it) refuses a 3.0 file,
 and duscope refuses a 2.x file named by `--scan`, each with the hint to
 scan again (`index_version_mismatch`, exit 5): the releases before 3.0
 cannot read what this one saves, and the scans they saved are scanned
@@ -670,34 +675,39 @@ read below its root counts the whole scan's, as before.
 
 ### 2.2
 
+Written by builds of `main` between v0.4.1 and 3.0; no release wrote it.
+
 A directory the excludes kept the scan out of (flag bit 10, 11 or 13)
-counts nothing in its totals: its `cum_apparent`,
-`cum_allocated` and `cum_du_compatible` are 0, and its parents' leave it
-out, as `du --exclude` leaves it out whole. Its row keeps its own
-`apparent` and `allocated`.
+counted nothing in its totals from 2.2 on: its `cum_apparent`,
+`cum_allocated` and `cum_du_compatible` were 0, and its parents' left it
+out, as `du --exclude` leaves it out whole. Its row kept its own
+`apparent` and `allocated`. 3.0 keeps the rule ([Accounting](#accounting)).
 
-In a 2.0 or 2.1 file that a release wrote, such a directory counts its
+In a 2.0 or 2.1 file that a release wrote, such a directory counted its
 own size in those totals. Builds of `main` before 2.2 may have written
-2.1 files that count nothing, so a 2.0 or 2.1 file does not say which it
-holds. duscope holds a 2.2 file to counting nothing from
+2.1 files that counted nothing, so a 2.0 or 2.1 file did not say which it
+held. The builds that wrote 2.2 held a 2.2 file to counting nothing from
 its first row, and a 2.0 or 2.1 file to one of the two throughout,
-settled by the first excluded directory whose totals differ under the two
-([What duscope opens](#what-duscope-opens)). `explain`'s
-`freeable_now_bytes` and `clean`'s plan add an excluded directory's own
-blocks back where a total leaves them out, so either prices alike.
+settled by the first excluded directory whose totals differed under the
+two. Their `explain`'s `freeable_now_bytes` and `clean`'s plan added an
+excluded directory's own blocks back where a total left them out, so
+either priced alike.
 
-Four keys of `options` are new, each written where it applies
+Four keys of `options` were new, each written where it applies
 ([`scan_meta` keys](#scan_meta-keys)): `exclude_dialect`, how the scan read
 an exclude pattern ending in `/`, and `full_read_started_at`,
 `option_files` and `path_ctimes`, what the next incremental rescan checks
-the scan against.
+the scan against. 3.0 keeps them.
 
-A reader of 2.0 or 2.1 opens a 2.2 file and reads its totals as stored:
-each excluded directory's own size is left out of them. The four keys are
-options it does not know, so v0.4.0's `scan --reuse` and list verbs take a
-scan that holds one for a scan of other options. Builds of `main` before
-2.2 may have written the keys in files marked 2.1, where duscope reads them
-as in a 2.2 file.
+A reader of 2.0 or 2.1 opened a 2.2 file and read its totals as stored:
+each excluded directory's own size was left out of them. The four keys were
+options it did not know, so v0.4.0's `scan --reuse` and list verbs took a
+scan that held one for a scan of other options. Builds of `main` before
+2.2 may have written the keys in files marked 2.1, where the builds that
+wrote 2.2 read them as in a 2.2 file.
+
+duscope refuses every 2.x file since 3.0 ([3.0](#30)), so what this entry
+says of reading one is how the builds and releases before it read them.
 
 ### 2.1
 

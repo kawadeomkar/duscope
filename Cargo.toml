@@ -16,11 +16,13 @@ include = ["/src", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
 
 [workspace.dependencies]
 # The workspace crates, in publish order: each depends only on crates above it.
-duscope-walk = { path = "crates/duscope-walk", version = "0.4.1" }
-duscope-core = { path = "crates/duscope-core", version = "0.4.1" }
-duscope-treemap = { path = "crates/duscope-treemap", version = "0.4.1" }
-duscope-tui = { path = "crates/duscope-tui", version = "0.4.1" }
-duscope-mcp = { path = "crates/duscope-mcp", version = "0.4.1" }
+# Pinned with `=`: they promise no API at any version, so a crates.io build of
+# the binary takes the libraries released with it.
+duscope-walk = { path = "crates/duscope-walk", version = "=0.4.1" }
+duscope-core = { path = "crates/duscope-core", version = "=0.4.1" }
+duscope-treemap = { path = "crates/duscope-treemap", version = "=0.4.1" }
+duscope-tui = { path = "crates/duscope-tui", version = "=0.4.1" }
+duscope-mcp = { path = "crates/duscope-mcp", version = "=0.4.1" }
 
 # Unpublished workspace members: the test environment and the fixture-tree generator.
 duscope-testkit = { path = "crates/duscope-testkit" }

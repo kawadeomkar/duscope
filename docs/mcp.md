@@ -54,7 +54,10 @@ directories the client may reach, and it can be given several:
   answers from the saved scan, and schema with `scan_not_found`. Once
   `duscope_scan` or `duscope_delete` holds the directory it measures, it reads
   that directory, whatever the path leads to after. The other tools read the
-  saved scan at the path as it was resolved.
+  saved scan at the path as it was resolved, and `duscope_caches` reads one
+  thing of the tree too: the first 43 bytes of each `CACHEDIR.TAG` the scan
+  found, as the file is now, opened through each directory on the way with no
+  link followed; a tag it cannot read so confirms no cache.
 - A saved scan of a directory under a root is visible as it is; one of a
   directory above a root is read at that root; any other is invisible, whether
   named by id or not. So is a scan taken with `--follow-symlinks`, wherever
@@ -302,6 +305,12 @@ server's log, on stderr. Those answers are written only if the output comes free
 of a second: when the client has stopped reading and a write to it waits, they are lost, a
 request whose answer could not be written gets none and nor does any after it, and the last
 line the client reads may end part way, the rest of the write it was.
+
+This holds for a build that aborts on a panic, as every release does. The build that
+`cargo install duscope` makes unwinds instead: there a panic in a tool's verb is answered with an
+internal error (`-32603`) that says the verb panicked, not that the server is stopping, with the
+same words for a call that had begun to change something, and the server goes on to the next
+request.
 
 The log holds warnings by default; `-q` keeps errors alone, `-v` adds what the server does, and
 `--debug` every message read and written; without one of them, `DUSCOPE_LOG` or `RUST_LOG` sets

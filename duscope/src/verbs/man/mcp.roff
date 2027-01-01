@@ -137,6 +137,10 @@ If duscope panics, the server answers the running call and every one
 waiting with an internal error (\-32603) before it ends, if its output
 comes free within a moment: a client that has stopped reading loses those
 answers.
+A build made by cargo install unwinds on a panic instead of
+aborting: there a verb's panic is answered with an internal error (\-32603)
+that does not say the server is stopping, and the server goes on to the next
+request.
 .SS Registering
 Each client takes one command:
 .PP

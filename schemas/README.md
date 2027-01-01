@@ -95,7 +95,12 @@ kind:
   `query`; `diff`'s also names both scans, `old_scan` and `new_scan`, as its
   `diff` block does.
 - `listing`: `scans`'s first line, with its `query`.
-- `entry`: a row, as it stands in `entries` (`export`'s rows too).
+- `entry`: a row, as it stands in its verb's `entries`. `export --format
+  ndjson` writes `entry` lines too, with no `scan` or `end` line, but its rows
+  are the flat rows its CSV holds: `path`, `kind`, `depth`, `allocated_bytes`,
+  `apparent_bytes`, `charged`, `nlink`, `mtime`, `subtree_allocated_bytes` and
+  `subtree_apparent_bytes`, with `path_raw` for a path that is not UTF-8. No
+  schema describes them: the `entry` branch asks only for `type`.
 - `end`: a list's last line: `returned_count`, `total_count` and `warnings`;
   `diff`'s also carries its `diff` block's totals (`added_bytes`,
   `removed_bytes`, `net_bytes`, `added_count`, `removed_count`,

@@ -9,8 +9,8 @@
 //! - have an `$id` equal to its file name
 //! - name every property with `[A-Za-z0-9_.-]{1,64}`, the pattern MCP clients
 //!   enforce; Claude Code silently drops a tool whose schema breaks it
-//! - sit where the layout puts it: `envelope/**/<verb>.schema.json`,
-//!   `mcp/<tool>.input.json` or `mcp/<tool>.output.json`
+//! - sit where the layout puts it: `envelope/**/<verb>.schema.json` or
+//!   `mcp/<tool>.input.json` (a tool declares no output schema)
 //!
 //! These tests read files only; they never run the duscope binary.
 
@@ -108,7 +108,7 @@ fn in_layout(name: &str) -> bool {
     let parts: Vec<&str> = name.split('/').collect();
     match parts.as_slice() {
         ["envelope", .., file] => file.ends_with(".schema.json"),
-        ["mcp", file] => file.ends_with(".input.json") || file.ends_with(".output.json"),
+        ["mcp", file] => file.ends_with(".input.json"),
         _ => false,
     }
 }
@@ -120,9 +120,7 @@ fn problems(name: &str, text: &str) -> Vec<String> {
     let mut problem = |what: String| problems.push(format!("schemas/{name}: {what}"));
     if !in_layout(name) {
         problem(
-            "not in the layout: envelope/**/<verb>.schema.json, mcp/<tool>.input.json or \
-             mcp/<tool>.output.json"
-                .to_owned(),
+            "not in the layout: envelope/**/<verb>.schema.json or mcp/<tool>.input.json".to_owned(),
         );
     }
     let schema: Value = match serde_json::from_str(text) {

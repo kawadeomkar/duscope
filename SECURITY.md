@@ -34,11 +34,21 @@ The runs' public logs, and the issue the nightly run files, name the target and 
 failure. The input and the log are kept only in an artifact encrypted to the maintainer, for 90
 days, with one exception: when a change makes a target fail on an input an earlier night saved
 in its corpus, that input stays in the corpus cache, in plain text. Every pull request's run can
-read it there, an outside contributor's once the maintainer approves the run, until a passing
-night saves a newer corpus and GitHub evicts the old entry, a week later. Anyone can encrypt a
+read it there, an outside contributor's once the maintainer approves the run. The corpus only
+grows: each night starts from the newest one saved, nothing removes an input from it, and a
+passing night saves the whole directory under a new key, so the input stays in every later
+corpus. The exposure ends when the release that fixes the failure is out, not when GitHub
+evicts an entry. Anyone can encrypt a
 bundle to the maintainer, and a pull request's run can upload one of its own making, so the
 maintainer opens a pull request's bundle only at a commit of it they have reviewed, and as data
 alone ([CONTRIBUTING.md](CONTRIBUTING.md#opening-a-bundle)).
+
+A race loop that fails in the nightly stress job (`stress (ubuntu-24.04)` and
+`stress (macos-26)` in nightly-fuzz.yml, which run `just stress`) may be a vulnerability as
+well, and is handled the same way. Its log is the tests' output, which says no more than the
+loops in the repository do; no issue is filed for it, and a red stress job holds the tag of the
+next release, unless that is a patch ([docs/RELEASING.md](docs/RELEASING.md), step 1 and
+[Patch releases](docs/RELEASING.md#patch-releases)).
 
 ## Supported versions
 

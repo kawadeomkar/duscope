@@ -38,8 +38,9 @@ are both first-class, with one binary, one set of commands and one JSON format.
 
 GitHub Releases and crates.io carry each release from v0.1.0 (v0.0.1 was the
 pre-release placeholder). The other channels open with the release each one
-names. On macOS, duscope needs macOS 11 (Big Sur) or later, on Apple silicon or
-Intel.
+names. On macOS, duscope supports macOS 14 (Sonoma) and later, on Apple silicon
+(Intel best-effort). The binary itself needs macOS 11 (Big Sur) or later: it
+runs on 11 to 13, outside that support.
 
 ### GitHub Releases
 
@@ -55,7 +56,7 @@ curl --proto '=https' --tlsv1.2 -LsSf https://github.com/kawadeomkar/duscope/rel
 The installer checks the archive it downloads against its SHA-256 only where
 `sha256sum` is installed (older macOS releases and some minimal Linux images
 lack it); elsewhere it says it skipped the check, and installs. Each archive and
-each `.deb` carries a build attestation, and from the release after v0.4.1 the
+each `.deb` carries a build attestation; in releases later than v0.4.x the
 installer and `sha256.sum` do too. To check that a downloaded file was built by
 this repository's release workflow at the release's tag (its version in place of
 X.Y.Z):
@@ -104,10 +105,13 @@ cargo install duscope --locked
 
 It needs Rust 1.89 or later and a C compiler, which builds the SQLite duscope
 bundles. Cargo builds it with its default release settings: duscope's release
-profile (link-time optimisation, symbols stripped) applies only to builds
-inside this repository, so the binary is larger than the prebuilt ones. Cargo
-installs no man page or completions: `duscope man` and `duscope completions`
-print them.
+profile (link-time optimisation, symbols stripped, a panic that aborts) applies
+only to builds inside this repository, so the binary is larger than the prebuilt
+ones, 18.4 MB on Linux x86_64 where this repository's build of the same source
+is 9.6 MB, and unwinds on a panic. In that build a panic in a tool's verb is
+answered as an internal error (`-32603`) and the MCP server goes on to the next
+request ([docs/mcp.md](docs/mcp.md#if-the-server-stops)). Cargo installs no man
+page or completions: `duscope man` and `duscope completions` print them.
 
 The `pixels` feature adds `--treemap pixels`: the map drawn in pixels on a
 terminal that shows images through Kitty graphics, Sixel or iTerm2's inline
@@ -120,8 +124,9 @@ cargo install duscope --locked --features pixels
 
 Inside tmux the map stays in cells, with a warning: asking the terminal
 through tmux would mean running `tmux set -p allow-passthrough on`, which
-changes the pane's settings for every program after duscope, and duscope
-runs no other program.
+changes the pane's settings for every program after duscope. The only programs
+duscope starts ask the file manager to show an entry when `o` is pressed in the
+viewer: `open -R` on macOS, `dbus-send` on Linux ([SECURITY.md](SECURITY.md)).
 
 ### From source
 
@@ -142,10 +147,12 @@ The first command scans the tree and saves the scan in the index directory
 (`$XDG_CACHE_HOME/duscope`, else `~/Library/Caches/duscope` on macOS and
 `~/.cache/duscope` elsewhere; `--index-dir` names another); the summary line
 names it. The commands after it answer from that saved scan, as every
-command does when a saved scan holds its path: an answer then takes
-milliseconds, however large the tree. `--no-save` scans without saving, `--scan`
-names another saved scan, and `scan` (or `duscope` alone) scans afresh, unless
-`--reuse AGE` lets it print a saved scan younger than that.
+command does when a saved scan holds its path, one taken with the options it
+would scan with (`explain` and `clean` read the newest that holds it, whatever
+its options): an answer then takes milliseconds, however large the tree.
+`--no-save` scans without saving, `--scan` names another saved scan, and
+`scan` (or `duscope` alone) scans afresh, unless `--reuse AGE` lets it print a
+saved scan younger than that.
 
 The output below is from the fixture tree duscope's tests build (`just
 fixtures`), a made-up home directory, on macOS (APFS); a terminal shows it in
@@ -239,6 +246,14 @@ start with `61` and four when they start with `20` or `fe`, as no control
 character's two do. A field read so is the text `--json` gives;
 the exact bytes of a name that is not UTF-8 are in `--json` alone, as
 `name_raw` and `path_raw`.
+
+The commands duscope suggests are escaped as names are where people read them:
+the treemap's `next:` line, and the `hint:` lines on stderr under a warning or
+an error, such as `clean`'s when no saved scan holds its path. For a path that
+holds a backslash or a character shown as its escape, such a line pastes as
+another path: `'/tmp/a\\b'` for `/tmp/a\b`. The commands the JSON gives, in
+`next` and in a warning's or an error's `hint`, hold no such escapes once the
+JSON is decoded (by `jq -r`, say).
 
 The envelope is one JSON object: `"ok": true`, the scan and the query, and the
 rows in `entries`, here picked out with jq:
@@ -392,7 +407,7 @@ adds `duscope_delete`, which can only move entries to the Trash.
 
 - It never follows a symbolic link, unless given `--follow-symlinks`.
 - It never reads a file's contents, only names and metadata, with three exceptions: the 43-byte signature of a `CACHEDIR.TAG` (for `caches` and `--exclude-caches`); for `explain`, the files git reads to tell whether it tracks or ignores a path (the ignore files, the configuration and the repository's index); and the system's own description of the disk's layout, `/usr/share/firmlinks` on macOS and `/proc/self/mountinfo` on Linux.
-- It never writes inside the tree it scans.
+- It never writes inside the tree it scans, apart from its own index directory, the temporary directory and a file `-o` names, where the tree holds them. A saved scan of `~` goes under `~/Library/Caches/duscope` on macOS or `~/.cache/duscope` on Linux, unless `--index-dir`, `DUSCOPE_INDEX_DIR`, the configuration's `index_dir` or `XDG_CACHE_HOME` puts the index elsewhere. The temporary directory holds a save's sort files and, while `query` or `export` runs, the index of a scan it ran and did not save, so a scan of `/`, `/tmp`, `/var` or macOS's `/private/var/folders` can write inside its tree ([SECURITY.md](SECURITY.md#3-index-files)).
 - It never deletes without being told: `clean` is a dry run unless given `--yes` (or `yes` typed at its question), moves files to the Trash unless given `--permanent`, and refuses a symbolic link, a mount point and the scanned tree's root.
 - It never reads an index file from outside its index directory unless `--trust` names it: an index file may come from anyone ([SECURITY.md](SECURITY.md)).
 - It never opens a network connection: no telemetry, no update checks.

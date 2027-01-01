@@ -8,7 +8,7 @@
 //! from dua-core (`scheduler.rs`); the providers are duscope's own.
 //!
 //! This crate is an implementation detail of the `duscope` binary and promises
-//! no API stability before 1.0.
+//! no API stability at any version.
 
 // Denied rather than forbidden so that `src/platform/` alone can opt back in
 // for its FFI; every other crate forbids `unsafe` outright.
