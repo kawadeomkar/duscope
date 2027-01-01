@@ -904,6 +904,21 @@ value() {
     refuse "mcp --allow-delete could move what lies under $2, on the startup volume, to the Trash"
   fi
 }
+# $1 as duscope reads a path, by its components, in $item: a doubled / is one,
+# and a trailing / or /. names what is before it, so a.bin/, a.bin/. and
+# a.bin// are a.bin, which [ -e ] reads as no file (ENOTDIR) where a.bin is
+# one. / stays itself.
+lexical() {
+  item=$1
+  while :; do
+    case $item in
+      *//*) item=${item%%//*}/${item#*//} ;;
+      ?*/) item=${item%/} ;;
+      ?*/.) item=${item%/.} ;;
+      *) return 0 ;;
+    esac
+  done
+}
 # $1, a path of the verb, or of the top level (where clap reads no verb while
 # a path that takes more values is open).
 positional() {
@@ -918,8 +933,9 @@ positional() {
     verbn=$((verbn + 1))
   fi
   [ "$mode" = check ] || return 0
-  if [ -n "$acts" ] && { [ -e "$1" ] || [ -L "$1" ]; }; then
-    if on_startup "$(dirname -- "$1")" || { [ ! -L "$1" ] && on_startup "$1"; }; then
+  lexical "$1"
+  if [ -n "$acts" ] && { [ -e "$item" ] || [ -L "$item" ]; }; then
+    if on_startup "$(dirname -- "$item")" || { [ ! -L "$item" ] && on_startup "$item"; }; then
       refuse "clean could move $1, which lies on the startup volume, to the Trash"
     fi
   fi
@@ -1771,6 +1787,114 @@ complete -c duscope -n \"__fish_duscope_using_subcommand view\" -s h -l help -d 
             guarded.refuses(&args);
         } else {
             guarded.runs(&args);
+        }
+    }
+
+    /// `clean <spelling> --yes`, in the working directory where `a.bin` is a
+    /// file on the startup volume, is refused: duscope reads a path by its
+    /// components, so a trailing `/` or `/.` or a doubled `/` names `a.bin`
+    /// itself, which `[ -e ]` reads as no file (ENOTDIR).
+    fn refuses_spelling(spelling: &str) {
+        let env = TestEnv::new();
+        let guarded = Guarded::new(&env, &[device(&env)]);
+        let file = env.work_dir().join("a.bin");
+        fs::write(&file, b"kept").unwrap();
+        let said = guarded.refuses(&["clean", spelling, "--yes", "--json"]);
+        assert!(
+            said.contains(&format!("clean could move {spelling}, which")),
+            "{said}"
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"kept");
+    }
+
+    #[test]
+    fn p5_test_08a_a_file_named_with_a_trailing_slash_is_refused() {
+        refuses_spelling("a.bin/");
+    }
+
+    #[test]
+    fn p5_test_08a_a_file_named_with_a_trailing_slash_and_dot_is_refused() {
+        refuses_spelling("a.bin/.");
+    }
+
+    #[test]
+    fn p5_test_08a_a_file_named_with_a_doubled_slash_is_refused() {
+        refuses_spelling("a.bin//");
+    }
+
+    #[test]
+    fn p5_test_08a_a_file_named_from_dot_with_a_trailing_slash_is_refused() {
+        refuses_spelling("./a.bin/");
+    }
+
+    /// The guard reads each spelling of an item as the duscope it guards
+    /// does: in front of this build's binary, a plan (`--json --no-input`,
+    /// never `--yes`) names `a.bin` for every spelling of it and no item for
+    /// one of a path that is not there; in front of a program that records
+    /// what it is given, the same spelling with `--yes` is refused exactly
+    /// where the plan names an item. The startup volume stands for the
+    /// environment's device, so a refusal means the guard read the item.
+    #[test]
+    fn p5_test_08a_the_guard_reads_each_spelling_as_the_binary_it_guards_does() {
+        let env = TestEnv::new();
+        let work = env.work_dir();
+        let file = work.join("a.bin");
+        fs::write(&file, b"kept").unwrap();
+        let saved = crate::output(env.cmd().arg("scan").arg(&work).arg("--save")).unwrap();
+        assert!(
+            saved.status.success(),
+            "{}",
+            String::from_utf8_lossy(&saved.stderr)
+        );
+        if let Err(why) = grammar() {
+            panic!("the grammar of this build's duscope: {why}");
+        }
+        let real = install_with(
+            &env.root().join("real-guard"),
+            &crate::built_bin(),
+            &[device(&env)],
+            grammar(),
+        )
+        .unwrap();
+        let recorded = Guarded::new(&env, &[device(&env)]);
+        let named = format!(
+            "\"path\":\"{}\"",
+            fs::canonicalize(&file).unwrap().display()
+        );
+        let rows: [(&str, bool); 8] = [
+            ("a.bin", true),
+            ("a.bin/", true),
+            ("a.bin/.", true),
+            ("a.bin//", true),
+            ("./a.bin/", true),
+            ("./a.bin", true),
+            ("gone.bin", false),
+            ("gone.bin/", false),
+        ];
+        for (spelling, moves) in rows {
+            let out = crate::output(env.command(&real).current_dir(&work).args([
+                "clean",
+                spelling,
+                "--json",
+                "--no-input",
+            ]))
+            .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_ne!(out.status.code(), Some(REFUSED), "{spelling}: {stderr}");
+            assert_eq!(
+                stdout.contains(&named) && stdout.contains("\"action\":\"trash\""),
+                moves,
+                "{spelling}: {stdout}{stderr}"
+            );
+            assert_eq!(stdout.matches("\"action\":").count(), usize::from(moves));
+            assert_eq!(fs::read(&file).unwrap(), b"kept", "{spelling}");
+            let args = ["clean", spelling, "--yes", "--json"];
+            if moves {
+                recorded.refuses_in(&work, &args);
+            } else {
+                recorded.runs_in(&work, &args);
+            }
         }
     }
 }

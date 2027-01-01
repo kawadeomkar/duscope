@@ -181,4 +181,20 @@ mod tests {
         // C0 and DEL (33), C1 (32), the 19 others, and the backslash.
         assert_eq!(escapes, 33 + 32 + 19 + 1);
     }
+
+    /// The treemap draws a name in the same escapes, over every code point:
+    /// a character the command line shows as its escape takes as many
+    /// columns as the escape has characters, and any other takes at most
+    /// the two of a wide glyph.
+    #[test]
+    fn p5_test_08a_the_treemap_and_the_command_line_escape_the_same_characters() {
+        for c in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+            let text = c.to_string();
+            let columns = duscope_treemap::columns(&text, false);
+            match printable(&text) {
+                Cow::Owned(shown) => assert_eq!(columns, shown.chars().count(), "{c:?}"),
+                Cow::Borrowed(_) => assert!(columns <= 2, "{c:?}: {columns} columns"),
+            }
+        }
+    }
 }

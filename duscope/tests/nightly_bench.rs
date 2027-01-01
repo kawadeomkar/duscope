@@ -1442,14 +1442,18 @@ fn p0_bench_02_macos_cold_runs_read_a_disk_image_the_cold_command_remounts() {
         volume.join("trees").to_str().unwrap()
     );
     assert_eq!(after("--cold-competitors"), "dua,du");
+    // The script's path is the step's `$PWD`, which bash may spell through
+    // a symbolic link where the test's root does not, or the other way: the
+    // same file.
+    let cold = after("--cold-cmd");
+    let operands = format!(" --remount {} {}", image.display(), volume.display());
+    let script = cold
+        .strip_suffix(&operands)
+        .unwrap_or_else(|| panic!("{cold:?} does not end in {operands:?}"));
     assert_eq!(
-        after("--cold-cmd"),
-        format!(
-            "{}/bench/drop-caches.sh --remount {} {}",
-            root().display(),
-            image.display(),
-            volume.display()
-        )
+        fs::canonicalize(script).unwrap(),
+        fs::canonicalize(root().join("bench/drop-caches.sh")).unwrap(),
+        "{cold:?}"
     );
 
     // A later night finds it, attached or not.

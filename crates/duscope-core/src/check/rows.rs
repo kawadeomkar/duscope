@@ -13,7 +13,17 @@
 //! innermost directory whose subtree holds its id. Each open directory
 //! adds up its subtree as the rows go by; when its subtree ends, what it
 //! added up is held to what it stores, and added to its parent's. What it
-//! holds at once is the depth of the tree, and one entry an extension.
+//! holds at once is a record for each open directory, so the depth of the
+//! tree; an entry for each hard-link or clone group a later member names;
+//! and one entry an extension. Measured on Linux, as a debug build's whole
+//! `scans --check` raised its peak resident memory over a check of an empty
+//! scan: about 140 bytes a level on a chain of 100,000 directories (139
+//! to 145 in three runs) and 144 on one of 1,000,000, and about 55 bytes a
+//! group on 1,000,000 hard-link groups, the groups' table caught as it
+//! doubles. Tests in `check.rs` hold the check to under 32 MiB of growth
+//! on 10,000 levels and on 100,000 groups, measured from a child process;
+//! the whole verb grew by about 2.5 MiB (2.1 to 2.7 in four runs) and
+//! about 5 MiB (4.9 to 5.4 in three runs) on those.
 //!
 //! A directory the excludes kept the scan out of (flag bit 10 or 11)
 //! counts nothing in the totals, its own and every total above it, as

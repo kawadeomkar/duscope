@@ -2,7 +2,10 @@
 //! the index of a small tree written once per process. Whatever the input,
 //! the sandbox answers within its row limit or refuses it (`sql_denied`,
 //! `sql_timeout`, or a statement SQLite cannot prepare), never panics, and
-//! never changes the file.
+//! never changes the file. A statement answered at its deadline has ended
+//! soon after: one that ran on would hold its memory and a core, and every
+//! later input would be answered that an earlier statement is still ending,
+//! untested.
 
 #![no_main]
 
@@ -11,18 +14,22 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
-use duscope_core::CoreError;
 use duscope_core::arena::Arena;
 use duscope_core::index::{Index, IndexWriter, ScanId, ScanMeta, index_path};
 use duscope_core::query::{SqlQuery, sql};
 use duscope_core::rollup::roll_up;
+use duscope_core::{CoreError, TimedOut};
 use duscope_walk::{Attrs, MemProvider, WalkOptions, walk_with};
 use libfuzzer_sys::fuzz_target;
 
 /// The rows an answer may hold.
 const MAX_ROWS: usize = 100;
+
+/// How long after its answer a statement answered at its deadline may take
+/// to end: well within libFuzzer's 30 s for an input (`just fuzz`).
+const ENDED_WITHIN: Duration = Duration::from_secs(20);
 
 /// The index file, with its length and modification time as written.
 struct Fixture {
@@ -106,7 +113,15 @@ fuzz_target!(|data: &[u8]| {
                     .all(|row| row.len() == answer.columns.len())
             );
         }
-        Err(CoreError::SqlDenied(_) | CoreError::SqlTimeout(_) | CoreError::SqlInvalid(_)) => {}
+        Err(CoreError::SqlTimeout(TimedOut::Ran(_))) => assert!(
+            sql::settled(Instant::now() + ENDED_WITHIN),
+            "{statement:?}: answered at its deadline, it had not ended {ENDED_WITHIN:?} later"
+        ),
+        // One caller, and every statement before ended: none can be behind.
+        Err(CoreError::SqlTimeout(TimedOut::Behind(_))) => {
+            panic!("{statement:?}: an earlier statement had not ended")
+        }
+        Err(CoreError::SqlDenied(_) | CoreError::SqlInvalid(_)) => {}
         Err(other) => panic!("{statement:?}: {other}"),
     }
     let after = fs::metadata(&fixture.file).expect("the index is still there");

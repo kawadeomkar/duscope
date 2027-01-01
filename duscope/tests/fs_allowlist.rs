@@ -27,14 +27,14 @@
 //! - the calls outside `std` that take a path, or a name in a directory open
 //!   on a descriptor: rusqlite's `Connection::open` and `open_with_flags`;
 //!   the libc calls that open, make, rename or remove an entry (`open`,
-//!   `openat`, `mkdirat`, `unlinkat`, `renameat`, and the `renameat2` and
-//!   `openat2` system calls) and those that read its metadata or ask about it
-//!   (`access`, `faccessat`, `lstat`, `fstatat`, `statfs`, `statvfs`,
-//!   `pathconf`, `getattrlist`, `getattrlistat`, `readlinkat`, and the
-//!   `statx` and `name_to_handle_at` system calls), which only
-//!   `duscope-walk`'s platform modules make; macOS's `fsgetpath`, which
-//!   takes an entry's id and which they declare themselves; and macOS's move
-//!   to the Trash, `NSFileManager`'s
+//!   `openat`, `mkdirat`, `linkat`, `unlinkat`, `renameat`, macOS's
+//!   `renameatx_np`, and the `renameat2` and `openat2` system calls) and
+//!   those that read its metadata or ask about it (`access`, `faccessat`,
+//!   `lstat`, `fstatat`, `statfs`, `statvfs`, `pathconf`, `getattrlist`,
+//!   `getattrlistat`, `readlinkat`, and the `statx` and `name_to_handle_at`
+//!   system calls), which only `duscope-walk`'s platform modules make;
+//!   macOS's `fsgetpath`, which takes an entry's id and which they declare
+//!   themselves; and macOS's move to the Trash, `NSFileManager`'s
 //!   `trashItemAtURL:resultingItemURL:error:`.
 //!
 //! Left out: `Path::is_file`, `is_dir` and `is_symlink`, a `stat` each, are
@@ -92,12 +92,14 @@ const METHOD_TYPES: [&str; 3] = ["Path", "PathBuf", "DirEntry"];
 /// The libc calls that take a path, or a name in a directory open on a
 /// descriptor: those that open, make, rename or remove an entry, and those
 /// that read its metadata or ask about it.
-const LIBC: [&str; 16] = [
+const LIBC: [&str; 18] = [
     "open",
     "openat",
     "mkdirat",
+    "linkat",
     "unlinkat",
     "renameat",
+    "renameatx_np",
     "access",
     "faccessat",
     "lstat",

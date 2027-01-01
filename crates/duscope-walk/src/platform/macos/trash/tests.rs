@@ -24,8 +24,8 @@ use objc2_foundation::{NSCocoaErrorDomain, NSInteger};
 use super::{
     Answer, BEFORE, BY_ID_LONGEST, COCOA_ERROR_DOMAIN, Check, Home, Kept, MOVES, RECORD_FOR,
     RecordFor, STARTUP, TRASH_FOR, Unnamed, VOLFS, account_home, classify, dir_by_id, entry_id,
-    ffi, foundation_trash_for, longest, move_held, move_item, nofollow, provider_keeps, read_home,
-    same_place, trash, url_text, volume, without_nofollow, worded,
+    ffi, foundation_trash_for, has_ids, longest, move_held, move_item, nofollow, provider_keeps,
+    read_home, same_place, trash, url_text, volume, without_nofollow, worded,
 };
 use crate::TrashError;
 use crate::platform::posix::system::effective_uid;
@@ -385,6 +385,24 @@ fn p5_sec_10_only_a_volume_without_ids_is_refused_as_one() {
     let gone = CheckedDir::open(&gone).unwrap();
     fs::remove_dir(base.join("gone")).unwrap();
     assert!(matches!(dir_by_id(&gone), Err(Unnamed::Changed)));
+}
+
+/// A volume that says it cannot find a folder by its id gives no name by
+/// id, so an item of it is refused as `ByPathOnly` ([`move_held`]), which
+/// clean reports as `trash_unavailable`: devfs (`/dev`), whose capabilities
+/// leave `VOL_CAP_FMT_PATH_FROM_ID` out and mark it known, as FAT32, exFAT
+/// and UDF do. Read only: nothing is handed to Foundation. Beside it, the
+/// test's own volume can. A volume that does not say (the bit left out of
+/// the known ones) has no stand-in here.
+#[test]
+fn p5_test_08a_a_volume_that_says_it_has_no_ids_gives_no_name_by_id() {
+    let dev = CheckedDir::open(Path::new("/dev")).unwrap();
+    assert!(!has_ids(&dev).unwrap());
+    assert!(matches!(dir_by_id(&dev), Ok(None)));
+    let env = TestEnv::new();
+    let own = CheckedDir::open(&fs::canonicalize(env.tmp_dir()).unwrap()).unwrap();
+    assert!(has_ids(&own).unwrap());
+    named(&own);
 }
 
 #[test]

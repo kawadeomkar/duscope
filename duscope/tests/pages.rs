@@ -689,6 +689,11 @@ fn p5_core_23_a_cursor_that_names_its_scan_otherwise_is_refused() {
         "latest".to_owned(),
         root.clone(),
     ] {
+        // An id of digits alone is its own uppercase: that cursor names
+        // the scan by its whole id, and is rightly taken.
+        if scan == id {
+            continue;
+        }
         let edited = wire.replace(&named, &format!("\"scan\":{}", serde_json::json!(scan)));
         let forged = encode(edited.as_bytes());
         // With `--scan` and without: the cursor is refused before either is read.

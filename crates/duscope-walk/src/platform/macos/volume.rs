@@ -799,4 +799,37 @@ mod tests {
             &WalkOptions::default()
         ));
     }
+
+    /// A Data volume path no firmlink leads to is reached from / under -x
+    /// too: a walk of /, which holds every firmlink, enters the volume's
+    /// mount point whatever -x says, for what lies outside them. From
+    /// /System or /System/Volumes, which hold the mount point and not every
+    /// firmlink, -x keeps it out.
+    #[test]
+    fn p5_test_08a_slash_reaches_a_data_volume_path_outside_every_firmlink_under_x() {
+        let table: Vec<super::Firmlink> = [
+            b"/Users\tUsers".as_slice(),
+            b"/private\tprivate",
+            b"/System/Library/Caches\tSystem/Library/Caches",
+        ]
+        .into_iter()
+        .filter_map(super::Firmlink::parse)
+        .collect();
+        let reaches = |root: &str, one_file_system: bool| {
+            let path = Path::new("/System/Volumes/Data/sw/x");
+            reaches_by(&table, Path::new(root), path, one_file_system)
+        };
+        for one_file_system in [false, true] {
+            assert!(reaches("/", one_file_system), "-x {one_file_system}");
+            assert!(
+                reaches("/System/Volumes/Data", one_file_system),
+                "-x {one_file_system}"
+            );
+            assert!(!reaches("/Users", one_file_system), "-x {one_file_system}");
+        }
+        for root in ["/System", "/System/Volumes"] {
+            assert!(reaches(root, false), "{root}");
+            assert!(!reaches(root, true), "{root} -x");
+        }
+    }
 }
