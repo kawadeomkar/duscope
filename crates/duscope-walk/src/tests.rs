@@ -3227,3 +3227,123 @@ fn p5_walk_19_a_directory_with_one_link_changes_nothing() {
         ScanEvent::Entry(entry) if entry.kind == Kind::Dir && (entry.nlink != 2 || entry.share != Share::None)
     )));
 }
+
+/// Reads `inner`, but cannot read the volume of `root`.
+struct NoRootVolume<'a> {
+    inner: &'a MemProvider,
+    root: PathBuf,
+}
+
+impl Provider for NoRootVolume<'_> {
+    fn read_dir(
+        &self,
+        dir: &DirHandle,
+        opts: &WalkOptions,
+        out: &mut Vec<Entry>,
+        errs: &mut Vec<ScanError>,
+    ) -> io::Result<()> {
+        self.inner.read_dir(dir, opts, out, errs)
+    }
+
+    fn volume(&self, path: &Path) -> io::Result<VolumeInfo> {
+        if path == self.root {
+            return Err(io::Error::from_raw_os_error(5));
+        }
+        self.inner.volume(path)
+    }
+
+    fn root(&self, path: &Path, opts: &WalkOptions) -> io::Result<Entry> {
+        self.inner.root(path, opts)
+    }
+}
+
+/// The warnings logged, each with the thread that logged it.
+static LOGGED: Mutex<Vec<(ThreadId, String)>> = Mutex::new(Vec::new());
+
+/// Keeps every warning logged in [`LOGGED`].
+struct Recorder;
+
+impl log::Log for Recorder {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Warn
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            LOGGED
+                .lock()
+                .unwrap()
+                .push((thread::current().id(), record.args().to_string()));
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// The warnings `work` logs on this thread: the recorder is installed for
+/// the rest of the process the first time.
+fn warnings_of(work: impl FnOnce()) -> Vec<String> {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        log::set_logger(&Recorder).unwrap();
+        log::set_max_level(log::LevelFilter::Warn);
+    });
+    let here = thread::current().id();
+    let taken = |logged: &mut Vec<(ThreadId, String)>| {
+        let (mine, others) = std::mem::take(logged)
+            .into_iter()
+            .partition(|(thread, _)| *thread == here);
+        *logged = others;
+        mine.into_iter().map(|(_, line)| line).collect::<Vec<_>>()
+    };
+    taken(&mut LOGGED.lock().unwrap());
+    work();
+    taken(&mut LOGGED.lock().unwrap())
+}
+
+/// A root whose volume cannot be read: the walk records no volume for it,
+/// which leaves the scan's `fs_type` null, says so on the log, naming the
+/// root and the error, and delivers every other event as it would.
+#[test]
+fn p5_core_34_a_root_whose_volume_cannot_be_read_says_so() {
+    let mut tree = MemProvider::new("/t");
+    tree.file("a/f", 10).file("b", 20);
+    let opts = WalkOptions::default();
+    let failing = NoRootVolume {
+        inner: &tree,
+        root: PathBuf::from("/t"),
+    };
+    let mut walked = None;
+    let logged = warnings_of(|| walked = Some(walk_events(&failing, Path::new("/t"), &opts)));
+    let (summary, events) = walked.unwrap();
+    summary.unwrap();
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(
+        logged[0].starts_with("cannot read the volume /t is on: ")
+            && logged[0].contains("(os error 5)"),
+        "{}",
+        logged[0]
+    );
+    assert!(!events.iter().any(|e| matches!(e, ScanEvent::Volume(_))));
+    // The same walk with the volume read: the one event more is its volume.
+    // In any order the workers deliver them.
+    let (_, read) = walk_events(&tree, Path::new("/t"), &opts);
+    let sorted = |events: Vec<&ScanEvent>| {
+        let mut shown: Vec<String> = events.iter().map(|e| format!("{e:?}")).collect();
+        shown.sort();
+        shown
+    };
+    let volumes = read
+        .iter()
+        .filter(|e| matches!(e, ScanEvent::Volume(_)))
+        .count();
+    assert_eq!(volumes, 1);
+    assert_eq!(
+        sorted(
+            read.iter()
+                .filter(|e| !matches!(e, ScanEvent::Volume(_)))
+                .collect()
+        ),
+        sorted(events.iter().collect())
+    );
+}
