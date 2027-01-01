@@ -6,4 +6,5 @@
 
 ### Fixed
 
+- A scan whose root's volume could not be read said nothing, and its `fs_type`, and the saved scan's volume sizes, came from the first filesystem mounted below the root, if it met one; it now says why on stderr (`cannot read the volume PATH is on: …`), goes on, and leaves `fs_type` null.
 - The `next` hints named a scan saved in the index directory the configuration's `index_dir` names with `--index-dir`, which a command without the flag reads already; they now leave the flag out, as they do for `DUSCOPE_INDEX_DIR`.

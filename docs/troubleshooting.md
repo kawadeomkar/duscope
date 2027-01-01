@@ -1233,6 +1233,11 @@ Some lines on stderr carry no code:
   line. Under `duscope mcp` the line reaches only the server's log, never the
   client. To get a handle, rescan the tree (`duscope rescan`), then run
   `explain --json` again.
+- `duscope: warn: cannot read the volume PATH is on: …; the scan records no
+  volume for it`: the filesystem of the path given to scan could not be read
+  (the call that describes it failed, with the error after the colon). The scan
+  goes on and its totals stand, but it names no filesystem for the path:
+  `scan.fs_type` is null.
 - `duscope: warn: building the indexes failed (…): building the file again with
   the sort in memory`: while a save built the index file, SQLite could not
   make or write its temporary sort file (the temporary directory full, or none

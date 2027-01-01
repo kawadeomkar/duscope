@@ -2052,9 +2052,8 @@ fn held_root_entry(
 }
 
 /// The volume of the walk's root, whose entry has the device and mount id
-/// `ident`: read through the descriptors of a held root
-/// ([`WalkOptions::held_root`]), by path otherwise; `None` where it cannot
-/// be read.
+/// `ident`: read through a held root's descriptors ([`WalkOptions::held_root`]),
+/// else by path; `None`, logged ([`unread_volume`]), where it cannot be read.
 fn root_volume<P: Provider + ?Sized>(
     provider: &P,
     root: &Path,
@@ -2065,6 +2064,7 @@ fn root_volume<P: Provider + ?Sized>(
         Some(held) => platform::held_volume(held),
         None => provider.volume(root),
     }
+    .map_err(|e| unread_volume(root, &e))
     .ok()?;
     // The root's own identity, as every other volume row takes its entry's:
     // on macOS a volume's statfs device can be its volume group's, shared by
@@ -3110,4 +3110,14 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
 /// the tests.
 pub fn privacy_protected_below(root: &Path, home: &Path) -> Vec<PathBuf> {
     platform::privacy_protected_below(root, home)
+}
+
+/// Says on the log that the volume of the walk's root, `root`, could not be
+/// read, and why (`error`), since no event does: the walk goes on, and
+/// records no volume for the root ([`root_volume`]).
+fn unread_volume(root: &Path, error: &io::Error) {
+    log::warn!(
+        "cannot read the volume {} is on: {error}; the scan records no volume for it",
+        root.display()
+    );
 }

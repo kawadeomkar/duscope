@@ -1820,7 +1820,7 @@ pub(super) fn read_block(
             Attrs::Full => "full",
         },
         thread_count: meta.thread_count,
-        fs_type: volumes.first().map(|v| v.fs_type.clone()),
+        fs_type: root_volume(index, &volumes, root_path).map(|v| v.fs_type.clone()),
         device_confined: options.one_file_system,
         total_allocated_bytes: root.allocated,
         total_apparent_bytes: root.apparent,
@@ -1990,6 +1990,24 @@ pub fn saved_as<T>(envelope: &mut Envelope<T>, fresh: &Source, id: &ScanId, dir:
             warning.hint.clone_from(&renewed.hint);
         }
     }
+}
+
+/// The volume the saved scan's root, at `root`, lies on, of its `volumes`
+/// ([`scan::holds_root`]): `None` where the scan recorded none for it.
+fn root_volume<'a>(
+    index: &Index,
+    volumes: &'a [IndexVolume],
+    root: &Path,
+) -> Option<&'a IndexVolume> {
+    let dev = index.dir_dev(0)?;
+    volumes.iter().find(|v| {
+        scan::holds_root(
+            v.dev,
+            Path::new(OsStr::from_bytes(&v.mount_point)),
+            dev,
+            root,
+        )
+    })
 }
 
 /// A volume's skip reason as the envelope spells it.

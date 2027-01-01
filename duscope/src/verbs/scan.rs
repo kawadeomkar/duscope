@@ -186,7 +186,7 @@ pub fn scan_block(
             AttrsArg::Full => "full",
         },
         thread_count: summary.threads as u64,
-        fs_type: arena.volumes().first().map(|v| v.fs_type.clone()),
+        fs_type: root_volume(arena, view.root_path()).map(|v| v.fs_type.clone()),
         device_confined: walk_args.one_file_system,
         total_allocated_bytes: root.allocated,
         total_apparent_bytes: root.apparent,
@@ -220,6 +220,28 @@ pub fn scan_block(
         excluded,
         excluded_unlisted,
     }
+}
+
+/// The volume the scan's root, `root`, lies on, of the volumes the walk
+/// met ([`holds_root`]). `None` where the walk could not read it, which it
+/// logs: a volume it met below the root is another filesystem, entered or
+/// not, and names nothing of the root's.
+pub fn root_volume<'a>(arena: &'a Arena, root: &Path) -> Option<&'a duscope_walk::VolumeInfo> {
+    let (dev, _) = arena.root_volume();
+    arena
+        .volumes()
+        .iter()
+        .find(|v| holds_root(v.dev, &v.mount_point, dev, root))
+}
+
+/// Whether the volume on device `dev` mounted at `mount` is the one a root
+/// at `root`, on device `root_dev`, lies on: the root's device, mounted at
+/// the root or anywhere but below it (above it, or, for macOS's Data
+/// volume, at `/System/Volumes/Data` for a root reached through a
+/// firmlink). One mounted below the root is a mount the walk met there,
+/// though it shares the root's device (a bind mount of its filesystem).
+pub fn holds_root(dev: u64, mount: &Path, root_dev: u64, root: &Path) -> bool {
+    dev == root_dev && (mount == root || !mount.starts_with(root))
 }
 
 /// The directories the excludes kept the scan out of, path bytewise: the
@@ -460,7 +482,7 @@ fn write_index_with(
     armed: bool,
 ) -> Result<ScanId, Failure> {
     super::scans::sweep_temporaries(dir);
-    let root_volume = scanned.arena.volumes().first();
+    let root_volume = root_volume(&scanned.arena, &scanned.root);
     let meta = ScanMeta {
         scan_id: id.clone(),
         root: scanned.root.as_os_str().as_bytes().to_vec(),
@@ -3368,6 +3390,139 @@ pub(super) mod tests {
         assert_eq!(rows(&file), [(b"x".to_vec(), None)]);
         let index = Index::open(&file).unwrap();
         assert_eq!(index.vanished_under(0, index.node(0).last_id), Some(0));
+    }
+
+    /// `tree`, whose root `/t` is on a volume that cannot be read, with a
+    /// filesystem mounted at `/t/m`: another device's (`dev` 99), or one on
+    /// the root's own device (`dev` `None`), as a bind mount of the root's
+    /// filesystem is.
+    struct RootVolumeUnread<'a> {
+        tree: &'a MemProvider,
+        dev: Option<u64>,
+    }
+
+    impl duscope_walk::Provider for RootVolumeUnread<'_> {
+        fn read_dir(
+            &self,
+            dir: &duscope_walk::DirHandle,
+            opts: &WalkOptions,
+            out: &mut Vec<duscope_walk::Entry>,
+            errs: &mut Vec<duscope_walk::ScanError>,
+        ) -> std::io::Result<()> {
+            let start = out.len();
+            self.tree.read_dir(dir, opts, out, errs)?;
+            let at = dir.path();
+            for entry in &mut out[start..] {
+                let mount = at == Path::new("/t") && entry.name.as_bytes() == b"m";
+                if mount {
+                    entry.boundary = duscope_walk::Boundary::Mount;
+                }
+                if mount || at.starts_with("/t/m") {
+                    entry.mnt_id = 99;
+                    entry.dev = self.dev.unwrap_or(entry.dev);
+                }
+            }
+            Ok(())
+        }
+
+        fn volume(&self, path: &Path) -> std::io::Result<duscope_walk::VolumeInfo> {
+            if path == Path::new("/t") {
+                return Err(std::io::Error::from_raw_os_error(5));
+            }
+            let mut volume = self.tree.volume(path)?;
+            volume.mount_point = path.to_owned();
+            volume.mnt_id = 99;
+            volume.dev = self.dev.unwrap_or(volume.dev);
+            volume.fs_type = "below".to_owned();
+            Ok(volume)
+        }
+
+        fn root(&self, path: &Path, opts: &WalkOptions) -> std::io::Result<duscope_walk::Entry> {
+            self.tree.root(path, opts)
+        }
+    }
+
+    #[test]
+    fn p5_core_34_fs_type_is_null_when_the_roots_volume_cannot_be_read() {
+        let mut tree = MemProvider::new("/t");
+        tree.file("a", 10).file("m/b", 10);
+        // A mount of another device, entered; one of the root's own device,
+        // entered, and not entered under -x.
+        for (dev, x) in [(Some(99), false), (None, false), (None, true)] {
+            let provider = RootVolumeUnread { tree: &tree, dev };
+            let opts = WalkOptions {
+                one_file_system: x,
+                ..WalkOptions::default()
+            };
+            let mut arena = Arena::new(Attrs::Basic);
+            let summary = walk_with(&provider, Path::new("/t"), &opts, |event| {
+                arena.push(event).unwrap();
+            })
+            .unwrap();
+            let rollup = roll_up(&mut arena);
+            let mut scanned = scanned_of(&tree);
+            scanned.arena = arena;
+            scanned.rollup = rollup;
+            scanned.summary = summary;
+            let case = format!("dev {dev:?}, -x {x}");
+            // The walk met the mount, and recorded no volume for the root.
+            let met: Vec<&Path> = scanned
+                .arena
+                .volumes()
+                .iter()
+                .map(|v| v.mount_point.as_path())
+                .collect();
+            assert_eq!(met, [Path::new("/t/m")], "{case}");
+            let argv: &[&str] = if x {
+                &["duscope", "scan", "-x", "/t"]
+            } else {
+                &["duscope", "scan", "/t"]
+            };
+            let Some(Verb::Scan(parsed)) = Cli::try_parse_from(argv).unwrap().verb else {
+                panic!("not scan");
+            };
+            let block = scan_block(&scanned, &parsed.walk, SizeKind::Allocated, None);
+            assert_eq!(block.fs_type, None, "{case}");
+            assert_eq!(block.volumes.len(), 1, "{case}");
+            // Saved: no filesystem, nor the sizes of one, for the root.
+            let dir = tempfile::tempdir().unwrap();
+            let id = ScanId::new(b"/t", 0, [0; 8]);
+            write_index(&scanned, &parsed.walk, &[], &id, dir.path()).unwrap();
+            let index = Index::open(&index_path(dir.path(), &id)).unwrap();
+            assert_eq!(
+                (index.meta().volume_total, index.meta().volume_free),
+                (0, 0),
+                "{case}"
+            );
+            let saved = Source::Saved {
+                index: Box::new(index),
+                base: 0,
+                unreadable: 0,
+                stale: None,
+            };
+            let block = saved.scan_block(&parsed.walk, SizeKind::Allocated, None);
+            assert_eq!(block.fs_type, None, "{case}");
+        }
+        // The root's volume read, beside the mount: the root's own.
+        let provider = RootVolumeUnread {
+            tree: &tree,
+            dev: None,
+        };
+        let mut arena = Arena::new(Attrs::Basic);
+        walk_with(
+            &provider,
+            Path::new("/t/m"),
+            &WalkOptions::default(),
+            |event| {
+                arena.push(event).unwrap();
+            },
+        )
+        .unwrap();
+        let below = super::root_volume(&arena, Path::new("/t/m")).map(|v| v.fs_type.as_str());
+        assert_eq!(below, Some("below"));
+        let read = scanned_of(&tree);
+        let root = super::root_volume(&read.arena, Path::new("/t")).map(|v| v.fs_type.as_str());
+        assert_eq!(root, Some("mem"));
     }
 
     #[test]
