@@ -763,7 +763,22 @@ fn tighter(a: Limits, b: Limits) -> Limits {
 pub(crate) fn line_of(text: &str, span: &Range<usize>) -> usize {
     // Bytes, not a str slice: a span need not fall on a char boundary.
     let before = &text.as_bytes()[..span.start.min(text.len())];
+    #[cfg(test)]
+    scanned(before.len());
     before.split(|&b| b == b'\n').count()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The bytes this thread's lookups of a line have read for newlines:
+    /// what a test bounds the work of a parse's lines by.
+    pub(crate) static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `bytes` read for newlines in [`SCANNED`].
+#[cfg(test)]
+fn scanned(bytes: usize) {
+    SCANNED.with(|n| n.set(n.get().saturating_add(bytes)));
 }
 
 /// A TOML parse error, with the line it points at.
