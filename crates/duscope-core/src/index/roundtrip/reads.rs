@@ -965,9 +965,8 @@ fn answers(w: &Want<'_>, index: &Index, out: &mut Vec<String>) {
         }
     }
     whole(index, &arena, &unexecuted, &classes, out);
-    let bounded = Reading::allocated_as_zero(&arena, held_out_allocated_past_signed(w));
-    ranked(index, &bounded, out);
-    plans(w, index, &arena, &bounded, out);
+    ranked(index, &arena, out);
+    plans(w, index, &arena, out);
 }
 
 /// `by-type`'s rows of `q` read back from `saved`, held to the scan's
@@ -1122,12 +1121,9 @@ const PAGES: usize = 24;
 /// modification times and a time before which they fall); by path and
 /// reversed, which both rank with a walk, ties by path (two pages: each
 /// ranks every file again); and the directories at the verb's depth and
-/// deeper, cut through and not. Where the scan holds a file whose
-/// allocated size passes 2^63 - 1, the files ranked by allocated bytes are
-/// asked from a byte up and held to `bounded`
-/// ([`held_out_allocated_past_signed`]).
+/// deeper, cut through and not.
 #[allow(clippy::too_many_lines)] // one list of the queries asked
-fn ranked(index: &Index, bounded: &Reading<'_>, out: &mut Vec<String>) {
+fn ranked(index: &Index, arena: &ArenaView<'_>, out: &mut Vec<String>) {
     let files = |limit| TopQuery {
         files: true,
         limit: Some(limit),
@@ -1244,18 +1240,7 @@ fn ranked(index: &Index, bounded: &Reading<'_>, out: &mut Vec<String>) {
             ),
         ];
         for (how, q, pages) in asks {
-            let mut q = TopQuery { size, ..q };
-            let live: &dyn TreeView = if size == SizeKind::Allocated
-                && !bounded.held.is_empty()
-                && q.files
-                && q.sort == SortKey::Size
-                && !q.reverse
-            {
-                q.filters.min_size = Some(q.filters.min_size.unwrap_or(0).max(1));
-                bounded
-            } else {
-                bounded.view
-            };
+            let q = TopQuery { size, ..q };
             let (mut saved_after, mut live_after) = (None, None);
             for page in 0..pages {
                 let saved = query::top(
@@ -1266,7 +1251,7 @@ fn ranked(index: &Index, bounded: &Reading<'_>, out: &mut Vec<String>) {
                     },
                 );
                 let live = query::top(
-                    live,
+                    arena,
                     &TopQuery {
                         after: live_after,
                         ..q.clone()
@@ -1292,40 +1277,20 @@ fn ranked(index: &Index, bounded: &Reading<'_>, out: &mut Vec<String>) {
 /// directory asks them, at a limit that cuts through runs of equal sizes:
 /// by the subtree's range, by a walk of the size index, and by its
 /// directories at the depths kept, of any depth and of the directory's own
-/// files alone; held to the scan's arena's ranking. Where the subtree
-/// holds a file whose allocated size passes 2^63 - 1, its files by
-/// allocated bytes are read from a byte up and held to `bounded`
-/// ([`held_out_allocated_past_signed`]).
-fn plans(
-    w: &Want<'_>,
-    index: &Index,
-    arena: &ArenaView<'_>,
-    bounded: &Reading<'_>,
-    out: &mut Vec<String>,
-) {
+/// files alone; held to the scan's arena's ranking.
+fn plans(w: &Want<'_>, index: &Index, arena: &ArenaView<'_>, out: &mut Vec<String>) {
     for id in 0..w.s.len() {
-        let Some(facts) = w.dir(id) else { continue };
-        if id != 0 && arena.node(id).files_end == id {
+        if w.dir(id).is_none() || (id != 0 && arena.node(id).files_end == id) {
             continue;
         }
-        let unbounded = bounded.held.range(id..=facts.rec.last_id).next().is_some();
         for size in [SizeKind::Allocated, SizeKind::Apparent] {
-            let held = unbounded && size == SizeKind::Allocated;
-            let live = if held {
-                Subtree::new(bounded as &dyn TreeView, id)
-            } else {
-                Subtree::new(arena as &dyn TreeView, id)
-            };
+            let live = Subtree::new(arena as &dyn TreeView, id);
             for depth in [None, Some(1)] {
                 let q = TopQuery {
                     files: true,
                     depth,
                     limit: Some(2),
                     size,
-                    filters: query::Filters {
-                        min_size: held.then_some(1),
-                        ..query::Filters::default()
-                    },
                     ..TopQuery::default()
                 };
                 let rows = query::top_rows(&live, &q);
@@ -1411,32 +1376,12 @@ fn held_out_import_executables(w: &Want<'_>, index: &Index) -> BTreeSet<u32> {
         .collect()
 }
 
-/// The files held out of `top`'s ranking by allocated bytes until a file's
-/// allocated size is bounded below 2^63, whose bound makes
-/// [`super::p5_test_11_a_saved_scan_ranks_a_file_allocated_past_2_63_bytes_last`]
-/// fail: then delete that test, this function and
-/// [`Reading::allocated_as_zero`]. The format bounds a file's apparent size
-/// (a signed `st_size`) and not its allocated size; a saved scan ranks its
-/// files in SQL, where an allocated size past 2^63 - 1 reads as less than
-/// 0, so such a file ranks last, and the scan's arena ranks it first. Those
-/// files, by id. In a scan that holds one, the rankings by allocated bytes
-/// leave out the empty files too, which every other scan compares.
-fn held_out_allocated_past_signed(w: &Want<'_>) -> BTreeSet<u32> {
-    (0..w.s.len())
-        .filter(|&id| {
-            let view = w.s.view(id);
-            view.dir.is_none() && i64::try_from(view.allocated).is_err()
-        })
-        .collect()
-}
-
 /// The scan's arena with the files `held` read as a saved scan reads them
 /// where a pinned test shows it reading them otherwise; every other fact
 /// as the arena reads it.
 struct Reading<'a> {
     view: &'a ArenaView<'a>,
     held: BTreeSet<u32>,
-    allocated_as_zero: bool,
 }
 
 impl<'a> Reading<'a> {
@@ -1444,22 +1389,7 @@ impl<'a> Reading<'a> {
     /// holds modes reads them from `type_stats`
     /// ([`held_out_import_executables`]).
     fn without_execute_bits(view: &'a ArenaView<'a>, held: BTreeSet<u32>) -> Self {
-        Reading {
-            view,
-            held,
-            allocated_as_zero: false,
-        }
-    }
-
-    /// The held files of no allocated size, so that a ranking from a byte
-    /// up leaves them out, as a saved scan's does
-    /// ([`held_out_allocated_past_signed`]).
-    fn allocated_as_zero(view: &'a ArenaView<'a>, held: BTreeSet<u32>) -> Self {
-        Reading {
-            view,
-            held,
-            allocated_as_zero: true,
-        }
+        Reading { view, held }
     }
 }
 
@@ -1471,11 +1401,7 @@ impl TreeView for Reading<'_> {
     fn node(&self, id: u32) -> Node {
         let mut node = self.view.node(id);
         if self.held.contains(&id) {
-            if self.allocated_as_zero {
-                node.allocated = 0;
-            } else {
-                node.mode = node.mode.map(|mode| mode & !0o111);
-            }
+            node.mode = node.mode.map(|mode| mode & !0o111);
         }
         node
     }

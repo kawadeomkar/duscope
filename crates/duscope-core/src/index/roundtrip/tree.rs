@@ -68,8 +68,8 @@ pub(crate) const ENDINGS: [(&[u8], &str); 12] = [
 
 /// The largest apparent size a file has: a signed `st_size` stays below
 /// 2^63 (`docs/index-format.md`); three huge files pass 2^64 - 1 in a sum.
-/// The format bounds no file's allocated size, and a huge file's passes
-/// 2^63.
+/// A huge file's allocated size, as the provider reports it, passes 2^63,
+/// and the scan bounds it below ([`crate::arena::ALLOCATED_MAX`]).
 pub(crate) const SIZE_MAX: u64 = i64::MAX.unsigned_abs();
 
 /// The root's device and mount id.

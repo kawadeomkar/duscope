@@ -57,7 +57,8 @@ run before merging a change to the writer, the reader, the schema or the importe
 | `p5_test_11_the_round_trip_names_every_column_of_the_schema` | the schema's tables and columns against the check's list | 1 |
 | `p5_test_11_equal_files_rank_by_path_on_every_page` | 20 files, most of one size, in nested directories whose path order is not their id order: `top --files` at each limit, page by page, and each plan | 1 |
 | `p5_test_11_a_saved_import_with_modes_reads_back` | a fixed ncdu import with modes: files without an extension, with an execute bit and without, beside files of four other classes | 1 |
-| `p5_test_11_a_saved_imports_allocated_by_type_puts_an_executable_without_an_extension_in_other`, `p5_test_11_a_saved_scans_subvolume_share_counts_a_bind_mount_on_its_own_device`, `p5_test_11_a_saved_import_reads_a_mount_its_file_left_unentered_as_entered`, `p5_test_11_a_saved_scan_ranks_a_file_allocated_past_2_63_bytes_last` | the four answers held out, pinned (see "Held out until fixed") | 1 each |
+| `p5_core_21_a_files_allocated_size_is_bounded_below_2_63` | a file its provider reports 2^64 - 4,096 allocated bytes of, beside one of 4,096: its size and its rank, in the saved scan as in the scan | 1 |
+| `p5_test_11_a_saved_imports_allocated_by_type_puts_an_executable_without_an_extension_in_other`, `p5_test_11_a_saved_scans_subvolume_share_counts_a_bind_mount_on_its_own_device`, `p5_test_11_a_saved_import_reads_a_mount_its_file_left_unentered_as_entered` | the three answers held out, pinned (see "Held out until fixed") | 1 each |
 | `p5_test_11_deeper_a_saved_index_reads_back_as_the_scan_that_wrote_it` | proptest: up to 120 entries (`just verify-index`) | 1,500 |
 | `p5_test_11_deeper_every_tree_of_up_to_five_entries_reads_back` | every tree of up to 5 entries of the same 5 kinds (`just verify-index`) | 13,901 trees |
 | `p5_test_11_deeper_deep_and_wide_trees_read_back` | a chain of 300 directories, past the reader's block of 256 ids, and 600 files in the last (`just verify-index`) | 1 |
@@ -149,15 +150,6 @@ answer out, as the test's doc says.
    drops the mark. Held out by `reads::held_out_import_unentered_mount`, for an import's skipped mounts alone,
    in both: `Index::entered`, and the export's `excluded`, whose expectation for an import is the importer's
    skip. Pinned by `p5_test_11_a_saved_import_reads_a_mount_its_file_left_unentered_as_entered`.
-4. **A file's allocated size past 2^63 - 1**, until a file's allocated size is bounded below 2^63: the format
-   bounds a file's apparent size (a signed `st_size`) and not its allocated size, which the walk takes from the
-   platform's block count. A saved scan ranks its files in SQL, where such a size reads as less than 0, so
-   `top --files` of a saved scan ranks the file last, below the empty files, and the scan ranks it first. Held
-   out by `reads::held_out_allocated_past_signed`, in the rankings by allocated bytes alone: where the scan
-   holds such a file, its files by allocated bytes are asked from a byte up on both sides and the scan's side
-   reads those files as empty (`reads::Reading::allocated_as_zero`), so the rest of each ranking is compared.
-   Pinned by `p5_test_11_a_saved_scan_ranks_a_file_allocated_past_2_63_bytes_last`.
-
 ## Coverage record
 
 **Writers of an index.** Every production save goes through `IndexWriter::write_until`

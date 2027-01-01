@@ -100,7 +100,10 @@ duscope query ~ --sql "SELECT path(id), human_size(allocated) FROM files
   sparse files that large make, stays at 2⁶⁴ − 1, and the bytes the
   [accounting](#accounting) takes off for later links and clones come off
   that; no warning says so. One file's `apparent`, a signed `st_size`, stays
-  below 2⁶³.
+  below 2⁶³, and so does its `allocated`: a size past 2⁶³ − 512, which only
+  FUSE or a damaged filesystem reports, is stored as 2⁶³ − 512, the largest
+  whole number of 512-byte blocks below 2⁶³, and the scan's answers use that
+  figure too.
 - **Times** are signed nanoseconds since the Unix epoch, UTC.
 - **Names and paths** are the bytes the filesystem returned, stored as BLOBs:
   Linux names need not be UTF-8.

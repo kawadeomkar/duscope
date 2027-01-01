@@ -20,17 +20,14 @@
 //! an importer reads it: the scan exported as ncdu's JSON or a `.gpscan`
 //! and read back by the importer ([`Source::Import`]).
 //!
-//! Four answers are held out until their fixes land, each only where it
+//! Three answers are held out until their fixes land, each only where it
 //! shows, and pinned by a test that fails once it is fixed: `by-type` of a
 //! saved import that holds modes, until by-type reads modes on every path
 //! (`reads::held_out_import_executables`); `summary` of a saved scan that
 //! holds a bind mount, until a volume starts at a mount root
-//! (`reads::held_out_bind_mounts`); whether a saved import entered a mount
-//! its file says the tool left unentered, until an import saves the mounts
-//! its file left unentered (`reads::held_out_import_unentered_mount`); and
-//! `top`'s ranking by allocated bytes of a file past 2^63 - 1 of them, until
-//! a file's allocated size is bounded below 2^63
-//! (`reads::held_out_allocated_past_signed`).
+//! (`reads::held_out_bind_mounts`); and whether a saved import entered a
+//! mount its file says the tool left unentered, until an import saves the
+//! mounts its file left unentered (`reads::held_out_import_unentered_mount`).
 //!
 //! `just check` runs a bounded part, in a few seconds; `just verify-index`
 //! runs the deeper part, the ignored tests named `p5_test_11_deeper_*`.
@@ -692,15 +689,18 @@ fn p5_test_11_a_saved_scan_ranks_a_file_allocated_past_2_63_bytes_last() {
     );
     let index = Index::open(&s.file).unwrap();
     let live = ArenaView::new(&s.arena, &s.rollup, s.root());
-    let sizes: Vec<u64> = [1, 2].map(|id| index.node(id).allocated).to_vec();
-    assert_eq!(sizes, [u64::MAX - 4095, 4096]);
-    let q = TopQuery {
-        files: true,
-        limit: Some(2),
-        ..TopQuery::default()
-    };
-    assert_eq!(query::top_rows(&index, &q).ids, [2, 1]);
-    assert_eq!(query::top_rows(&live, &q).ids, [1, 2]);
+    let max = crate::arena::ALLOCATED_MAX;
+    assert_eq!(max, (1 << 63) - 512);
+    for view in [&index as &dyn TreeView, &live] {
+        let sizes: Vec<u64> = [1, 2].map(|id| view.node(id).allocated).to_vec();
+        assert_eq!(sizes, [max, 4096]);
+        let q = TopQuery {
+            files: true,
+            limit: Some(2),
+            ..TopQuery::default()
+        };
+        assert_eq!(query::top_rows(view, &q).ids, [1, 2]);
+    }
 }
 
 /// Files of equal sizes in nested directories, where their order by path
