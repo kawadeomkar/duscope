@@ -27,7 +27,7 @@ use serde::Deserialize;
 use toml::Spanned;
 
 use crate::CoreError;
-use crate::rules::line_of;
+use crate::rules::{LineStarts, line_of};
 
 /// The value of `--config` or `DUSCOPE_CONFIG` that reads no file.
 pub const NONE: &str = "none";
@@ -309,12 +309,15 @@ impl Config {
             line: e.span().map_or(1, |span| line_of(text, &span)),
             message: e.message().to_owned(),
         })?;
+        // Each value's line, from one pass over the text: a lookup from its
+        // start for each of many patterns would be quadratic in the file.
+        let starts = LineStarts::new(text);
         let dir = path.parent().unwrap_or(Path::new(""));
         let relative = |p: PathBuf| if p.is_absolute() { p } else { dir.join(p) };
         let d = parsed.defaults;
         // An empty `index_dir` names no directory: refused, at its line,
         // rather than read as the file's own directory.
-        let index_dir = match d.index_dir.map(|s| setting(text, s)) {
+        let index_dir = match d.index_dir.map(|s| setting(&starts, s)) {
             Some(dir) if dir.value.as_os_str().is_empty() => {
                 return Err(CoreError::Config {
                     file,
@@ -328,26 +331,26 @@ impl Config {
             }),
         };
         let defaults = Defaults {
-            threads: d.threads.map(|s| setting(text, s)),
+            threads: d.threads.map(|s| setting(&starts, s)),
             // A name stays a name; a path (it has a separator) is relative to
             // the file.
             theme: d.theme.map(|s| {
-                let mut theme = setting(text, s);
+                let mut theme = setting(&starts, s);
                 if theme.value.contains('/') {
                     theme.value = relative(PathBuf::from(&theme.value)).display().to_string();
                 }
                 theme
             }),
-            color_by: d.color_by.map(|s| setting(text, s)),
-            format: d.format.map(|s| setting(text, s)),
-            limit: d.limit.map(|s| setting(text, s)),
-            size: d.size.map(|s| setting(text, s)),
-            attrs: d.attrs.map(|s| setting(text, s)),
-            clones: d.clones.map(|s| setting(text, s)),
-            max_age: d.max_age.map(|s| setting(text, s)),
+            color_by: d.color_by.map(|s| setting(&starts, s)),
+            format: d.format.map(|s| setting(&starts, s)),
+            limit: d.limit.map(|s| setting(&starts, s)),
+            size: d.size.map(|s| setting(&starts, s)),
+            attrs: d.attrs.map(|s| setting(&starts, s)),
+            clones: d.clones.map(|s| setting(&starts, s)),
+            max_age: d.max_age.map(|s| setting(&starts, s)),
             index_dir,
         };
-        let line = |span: std::ops::Range<usize>| line_of(text, &span);
+        let line = |span: std::ops::Range<usize>| starts.line(&span);
         let lines = Lines {
             excludes: parsed
                 .excludes
@@ -400,8 +403,8 @@ fn absent(e: &io::Error) -> bool {
 pub const EMPTY_INDEX_DIR: &str = "[defaults] index_dir is empty, which names no directory";
 
 /// A value of the file with the line its key is on.
-fn setting<T>(text: &str, spanned: Spanned<T>) -> Setting<T> {
-    let line = line_of(text, &spanned.span());
+fn setting<T>(starts: &LineStarts, spanned: Spanned<T>) -> Setting<T> {
+    let line = starts.line(&spanned.span());
     Setting {
         value: spanned.into_inner(),
         line,
