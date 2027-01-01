@@ -58,16 +58,18 @@ which entries it may hold), and a pre-release (`v1.0.0-rc.1`) may come before a 
 
    ```sh
    scripts/changelog.py assemble X.Y.Z          # dates the section, deletes the fragments
-   # set version = "X.Y.Z" in [workspace.package] and in the workspace crates'
-   # entries of [workspace.dependencies] (Cargo.toml), and the two versions in
-   # server.json, then:
+   # set version = "X.Y.Z" in [workspace.package] and version = "=X.Y.Z" in the
+   # workspace crates' entries of [workspace.dependencies] (Cargo.toml), and the
+   # two versions in server.json, then:
    cargo update --workspace
    cargo update --workspace --manifest-path fuzz/Cargo.toml   # fuzz/ is a workspace of its own
    git commit -am "REL: vX.Y.Z"
    ```
 
    `fuzz/Cargo.lock` names the workspace crates too, at their versions; without the second
-   update it keeps the previous release's, which `cargo fuzz` rewrites on every run.
+   update it keeps the previous release's, which `cargo fuzz` rewrites on every run. The binary
+   takes its library crates at `=X.Y.Z`, never a range: they promise no API at any version, so
+   `cargo install duscope` builds with the libraries released beside it, `--locked` or not.
 
    `X.Y.Z` is the tag's version: `X.Y.Z-rc.N` for a pre-release
    ([Pre-releases](#pre-releases)). For a patch, `assemble` warns when the section would hold

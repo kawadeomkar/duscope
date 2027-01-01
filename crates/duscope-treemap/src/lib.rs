@@ -2,7 +2,7 @@
 //! the map in pixels behind the `pixels` feature.
 //!
 //! This crate is an implementation detail of the `duscope` binary and promises
-//! no API stability before 1.0.
+//! no API stability at any version.
 //!
 //! Layouts work in half-cell units: a unit is one column wide and half a row
 //! tall, so a unit is close to square on a terminal and an 80×18 canvas is
