@@ -20,14 +20,13 @@
 //! an importer reads it: the scan exported as ncdu's JSON or a `.gpscan`
 //! and read back by the importer ([`Source::Import`]).
 //!
-//! Three answers are held out until their fixes land, each only where it
+//! Two answers are held out until their fixes land, each only where it
 //! shows, and pinned by a test that fails once it is fixed: `by-type` of a
 //! saved import that holds modes, until by-type reads modes on every path
-//! (`reads::held_out_import_executables`); `summary` of a saved scan that
-//! holds a bind mount, until a volume starts at a mount root
-//! (`reads::held_out_bind_mounts`); and whether a saved import entered a
-//! mount its file says the tool left unentered, until an import saves the
-//! mounts its file left unentered (`reads::held_out_import_unentered_mount`).
+//! (`reads::held_out_import_executables`); and whether a saved import
+//! entered a mount its file says the tool left unentered, until an import
+//! saves the mounts its file left unentered
+//! (`reads::held_out_import_unentered_mount`).
 //!
 //! `just check` runs a bounded part, in a few seconds; `just verify-index`
 //! runs the deeper part, the ignored tests named `p5_test_11_deeper_*`.
@@ -627,17 +626,13 @@ fn p5_test_11_a_saved_imports_allocated_by_type_puts_an_executable_without_an_ex
     );
 }
 
-/// Pinned until a volume starts at a mount root, when this test fails: then
-/// delete it and `reads::held_out_bind_mounts` with `reads::BindHeldOut`,
-/// which hold it out of the round trip. A saved scan finds a volume's start
-/// where `dirs.dev` changes, so a bind mount, of the device its parent is
-/// on, starts none; `summary` of a subvolume that holds one counts the
-/// mount in the subvolume's share, where the scan counts it out on its own
-/// device. The tree: `/r/d0`, a
-/// subvolume mounted on its own, and `/r/d0/d1`, a bind mount on the same
-/// device.
+/// A saved scan starts a volume where the scan does, at a mount root on
+/// its parent's device too, so that `summary` of a subvolume that holds a
+/// bind mount counts the mount out of the subvolume's share, as the scan
+/// does. The tree: `/r/d0`, a subvolume mounted on its own, and
+/// `/r/d0/d1`, a bind mount on the same device.
 #[test]
-fn p5_test_11_a_saved_scans_subvolume_share_counts_a_bind_mount_on_its_own_device() {
+fn p5_core_21_a_saved_scans_subvolume_share_counts_a_bind_mount_out() {
     let env = TestEnv::new();
     let (mut scene, meta) = PLAIN;
     scene.volumes = 0;
@@ -662,21 +657,25 @@ fn p5_test_11_a_saved_scans_subvolume_share_counts_a_bind_mount_on_its_own_devic
     };
     let (d0, d1) = (live.node(1).allocated, live.node(2).allocated);
     assert!(d1 > 0 && d0 > d1, "{d0} {d1}");
-    assert_eq!(shares(&index), (vec![0, 1], vec![(1, d0)]));
+    assert!(
+        index
+            .node(2)
+            .flags
+            .contains(duscope_walk::Flags::MOUNT_ROOT),
+        "the bind mount is a mount root"
+    );
+    assert_eq!(index.dir_dev(2), index.dir_dev(1), "on its parent's device");
     assert_eq!(shares(&live), (vec![0, 1, 2], vec![(1, d0 - d1)]));
+    assert_eq!(shares(&index), shares(&live));
 }
 
-/// Pinned until a file's allocated size is bounded below 2^63, when this
-/// test fails: then delete it and `reads::held_out_allocated_past_signed`
-/// with `reads::Reading::allocated_as_zero`, which hold it out of the round
-/// trip. The format bounds a file's apparent size below 2^63 (a signed
-/// `st_size`) and not its allocated size; a saved scan ranks its files in
-/// SQL, where an allocated size past 2^63 - 1 reads as less than 0, so its
-/// `top --files`, which asks with a limit, ranks such a file last, and the
-/// scan ranks it first. The
-/// tree: a file of 2^64 - 4,096 allocated bytes and one of 4,096.
+/// A file's allocated size, which only FUSE or a damaged filesystem
+/// reports past 2^63 - 1, is bounded below 2^63 as the scan takes it in, so
+/// that the scan and its saved index hold the same size and rank the file
+/// first alike. The tree: a file of 2^64 - 4,096 allocated bytes, as the
+/// provider reports it, and one of 4,096.
 #[test]
-fn p5_test_11_a_saved_scan_ranks_a_file_allocated_past_2_63_bytes_last() {
+fn p5_core_21_a_files_allocated_size_is_bounded_below_2_63() {
     let env = TestEnv::new();
     let (mut scene, meta) = PLAIN;
     scene.volumes = 0;

@@ -1985,9 +1985,12 @@ impl TreeView for Index {
         }
     }
 
-    /// From `dirs.dev`: a directory on another device than its parent's.
-    /// A file is its own one root, on its directory's device.
+    /// From `dirs.dev` and `dirs.flags`: a directory on another device than
+    /// its parent's, or flagged `mount_root` (bit 6), a bind mount of its
+    /// parent's device among them. A file is its own one root, on its
+    /// directory's device.
     fn volume_roots(&self, dir: u32) -> Vec<crate::query::VolumeRoot> {
+        const _: () = assert!(Flags::MOUNT_ROOT.bits() == 64);
         self.hold_subtree(dir);
         let node = self.node(dir);
         if !node.is_dir() {
@@ -2001,7 +2004,8 @@ impl TreeView for Index {
             let mut stmt = self.db.prepare(
                 "SELECT d.id, d.last_id, d.dev, d.cum_allocated, d.cum_apparent, \
                  d.cum_du_compatible FROM dirs AS d LEFT JOIN dirs AS p ON p.id = d.parent_id \
-                 WHERE d.id BETWEEN ?1 AND ?2 AND (d.id = ?1 OR p.dev IS NOT d.dev) ORDER BY d.id",
+                 WHERE d.id BETWEEN ?1 AND ?2 AND (d.id = ?1 OR p.dev IS NOT d.dev \
+                 OR d.flags & 64 != 0) ORDER BY d.id",
             )?;
             stmt.query_map([dir, last], |row| {
                 kept.row(0)?;

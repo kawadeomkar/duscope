@@ -820,8 +820,9 @@ fn tallies(w: &Want<'_>, index: &Index, out: &mut Vec<String>) {
             .clone()
             .filter(|&d| {
                 d == id
-                    || w.dir(d)
-                        .is_some_and(|_| w.devs[&d] != w.devs[&s.parent_id(d)])
+                    || w.dir(d).is_some_and(|_| {
+                        w.devs[&d] != w.devs[&s.parent_id(d)] || w.dir_flags(d) & 64 != 0
+                    })
             })
             .filter_map(root_of)
             .collect();
@@ -912,13 +913,14 @@ fn answers(w: &Want<'_>, index: &Index, out: &mut Vec<String>) {
         .map(|v| v.dev)
         .collect();
     for id in 0..s.len() {
-        let Some(facts) = w.dir(id) else { continue };
+        if w.dir(id).is_none() {
+            continue;
+        }
         let (saved, live) = (Subtree::new(index, id), Subtree::new(&arena, id));
-        let held_out = held_out_bind_mounts(w, id, facts.rec.last_id);
         // Each side's answer, or its panic, is compared.
         let answer = |view: &dyn TreeView| {
             panic::catch_unwind(AssertUnwindSafe(|| {
-                summary(query::summary(view, &unentered), &held_out)
+                summary(query::summary(view, &unentered))
             }))
             .map_err(|e| panic_text(&*e))
         };
@@ -1318,22 +1320,17 @@ fn plans(w: &Want<'_>, index: &Index, arena: &ArenaView<'_>, out: &mut Vec<Strin
 /// device, so their order is no part of the answer. (A bind mount of a
 /// device met before another volume puts the other first in a saved
 /// scan's list, and last in the arena's: the verb lists the volumes in the
-/// order the scan met them.) Without what `held_out` names
-/// ([`held_out_bind_mounts`]).
-fn summary(bytes: query::SummaryBytes, held_out: &BindHeldOut) -> String {
+/// order the scan met them.)
+fn summary(bytes: query::SummaryBytes) -> String {
     let query::SummaryBytes {
         allocated,
         apparent,
         du_compatible,
         dataless,
         mut volumes,
-        mut subvolumes,
+        subvolumes,
     } = bytes;
     volumes.sort_by_key(|v| v.dev);
-    volumes.retain(|v| !held_out.devices.contains(&v.dev));
-    if held_out.subvolumes {
-        subvolumes.clear();
-    }
     format!(
         "allocated {allocated}, apparent {apparent}, du {du_compatible}, dataless {dataless}, \
          volumes {volumes:?}, subvolumes {subvolumes:?}"
@@ -1425,69 +1422,6 @@ impl TreeView for Reading<'_> {
     fn child_dirs(&self, dir: u32) -> Vec<(u32, u32)> {
         self.view.child_dirs(dir)
     }
-}
-
-/// The bind mounts held out of `summary` until a volume starts at a mount
-/// root, whose fix makes
-/// [`super::p5_test_11_a_saved_scans_subvolume_share_counts_a_bind_mount_on_its_own_device`]
-/// fail: then delete that test, this function and [`BindHeldOut`]. A saved
-/// scan finds where a volume starts where `dirs.dev` changes, so a mount of
-/// the device its parent is on (a bind mount, its `mount_root` bit set)
-/// starts none, as it does in the scan. `summary` of a subvolume that holds
-/// one counts the mount's bytes in the subvolume's share, and the scan
-/// counts them out; and where the bytes below `id` pass 2^64 - 1, so that
-/// its totals stop there, the share of the mount's device differs too, as
-/// each side takes its shares from totals that stopped. What `summary` of
-/// `id`, to `last`, holds out: the subvolumes' shares where a subvolume at
-/// or below `id` holds such a mount, and the shares of the devices such
-/// mounts are on where the totals stop.
-fn held_out_bind_mounts(w: &Want<'_>, id: u32, last: u32) -> BindHeldOut {
-    let s = w.s;
-    let binds: Vec<u32> = (id + 1..=last)
-        .filter(|&d| {
-            w.dir(d)
-                .is_some_and(|f| w.crossings.contains_key(&f.view.idx))
-                && w.devs[&d] == w.devs[&s.parent_id(d)]
-        })
-        .collect();
-    let in_subvolume = |d: u32| {
-        let mut a = s.parent_id(d);
-        loop {
-            if w.dir_flags(a) & 128 != 0 {
-                break true;
-            }
-            if a <= id {
-                break false;
-            }
-            a = s.parent_id(a);
-        }
-    };
-    let stopped = !binds.is_empty() && {
-        let (allocated, apparent) = (id..=last).fold((0, 0), |(al, ap), d| {
-            let view = s.view(d);
-            (
-                al + u128::from(view.allocated),
-                ap + u128::from(view.apparent),
-            )
-        });
-        allocated.max(apparent) > u128::from(u64::MAX)
-    };
-    BindHeldOut {
-        subvolumes: binds.iter().any(|&d| in_subvolume(d)),
-        devices: binds
-            .iter()
-            .filter(|_| stopped)
-            .map(|d| w.devs[d])
-            .collect(),
-    }
-}
-
-/// What [`held_out_bind_mounts`] holds out of `summary` of a directory.
-struct BindHeldOut {
-    /// The subvolumes' shares.
-    subvolumes: bool,
-    /// The shares of these devices.
-    devices: BTreeSet<u64>,
 }
 
 /// The mounts held out of [`Index::entered`] and of the export's
