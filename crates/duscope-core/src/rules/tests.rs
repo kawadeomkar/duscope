@@ -716,6 +716,69 @@ mod last_components {
     }
 }
 
+/// P5-CLI-07D: the line a text's line starts give a span is the one
+/// `line_of` counts.
+mod line_starts {
+    use proptest::prelude::*;
+
+    use super::super::{LineStarts, line_of};
+
+    /// Pieces of a TOML file: line ends of both kinds, a lone CR, comments,
+    /// multi-line arrays and strings, non-ASCII text, empty lines.
+    const PIECES: [&str; 14] = [
+        "\n",
+        "\r\n",
+        "\r",
+        "",
+        "# a comment\n",
+        "[excludes]\n",
+        "patterns = [\n  \"*.tmp\",\r\n  # between\n  \"build/\"]\n",
+        "patterns = [\"a\", \"b\"]",
+        "'''\nnode_modules/'''",
+        "\"\"\"\r\nx\r\n\"\"\"",
+        "é",
+        "日本",
+        "\n\n\n",
+        "threads = 2",
+    ];
+
+    /// A text of pieces and of any characters.
+    fn text() -> impl Strategy<Value = String> {
+        let piece = prop_oneof![
+            prop::sample::select(&PIECES[..]).prop_map(str::to_owned),
+            any::<char>().prop_map(String::from),
+        ];
+        prop::collection::vec(piece, 0..48).prop_map(|pieces| pieces.concat())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn p5_cli_07d_an_index_line_is_line_of_s_line(
+            text in text(),
+            at in prop::collection::vec(any::<prop::sample::Index>(), 0..16),
+            past in 1_usize..4,
+            len in 0_usize..8,
+        ) {
+            let starts = LineStarts::new(&text);
+            // Any byte, on a char boundary or not; the end; past the end.
+            let mut spans: Vec<usize> = at.iter().map(|i| i.index(text.len() + 1)).collect();
+            spans.extend([0, text.len(), text.len() + past]);
+            for start in spans {
+                let span = start..start + len;
+                prop_assert_eq!(
+                    starts.line(&span),
+                    line_of(&text, &span),
+                    "{:?} at {}",
+                    text,
+                    start
+                );
+            }
+        }
+    }
+}
+
 /// P5-SEC-08: a tool call stopped (cancelled, past its deadline, or its
 /// client gone) matches no more of a table's globs, whose answer has gone:
 /// no directory rule and no cache rule. A call still running, or a shell,

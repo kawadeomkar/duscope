@@ -173,6 +173,73 @@ fn p2_core_02_an_unknown_key_or_a_wrong_type_names_its_line() {
 }
 
 #[test]
+fn p5_cli_07d_each_exclude_reports_its_own_line() {
+    // CRLF line ends, a comment and blank lines between the patterns, a
+    // multi-line string, a non-ASCII pattern; the lines counted by hand.
+    let text = [
+        "# duscope",                    // 1
+        "[defaults]",                   // 2
+        "threads = 2",                  // 3
+        "",                             // 4
+        "[excludes]",                   // 5
+        "patterns = [\"*.tmp\",",       // 6
+        "    \"build/\", \".cache/\",", // 7
+        "    # a comment between them", // 8
+        "    '''",                      // 9: the string starts here
+        "node_modules/''',",            // 10
+        "",                             // 11
+        "    \"日本/*.log\"]",          // 12
+        "",                             // 13
+        "[classes]",                    // 14
+        "extra = \"classes.toml\"",     // 15
+        "[caches]",                     // 16
+        "extra = \"caches.toml\"",      // 17
+    ]
+    .join("\r\n");
+    let config = Config::parse(&text, Path::new("/c/config.toml")).unwrap();
+    assert_eq!(
+        config.excludes,
+        ["*.tmp", "build/", ".cache/", "node_modules/", "日本/*.log"]
+    );
+    assert_eq!(config.lines.excludes, [6, 7, 7, 9, 12]);
+    assert_eq!(config.lines.classes_extra, Some(15));
+    assert_eq!(config.lines.caches_extra, Some(17));
+    assert_eq!(config.defaults.threads, Some(Setting { value: 2, line: 3 }));
+}
+
+#[test]
+fn p5_cli_07d_the_configuration_s_lines_come_from_one_pass() {
+    // Every key of [defaults], then 30,000 patterns, one a line: finding
+    // their lines reads the text for newlines about once, where a lookup
+    // from the start of the text for each would read it 15,000 times over.
+    const PATTERNS: usize = 30_000;
+    let mut text = "[defaults]\nthreads = 2\ntheme = \"mocha\"\ncolor_by = \"age\"\n\
+                    format = \"json\"\nlimit = 40\nsize = \"apparent\"\nattrs = \"full\"\n\
+                    clones = false\nmax_age = \"3d\"\nindex_dir = \"indexes\"\n\n\
+                    [excludes]\npatterns = [\n"
+        .to_owned();
+    let first = text.matches('\n').count() + 1;
+    text.push_str(&"\"x\",\n".repeat(PATTERNS));
+    text.push_str("]\n[classes]\nextra = \"classes.toml\"\n[caches]\nextra = \"caches.toml\"\n");
+    let before = crate::rules::SCANNED.with(std::cell::Cell::get);
+    let config = Config::parse(&text, Path::new("/c/config.toml")).unwrap();
+    let scanned = crate::rules::SCANNED.with(std::cell::Cell::get) - before;
+    assert!(
+        scanned <= 2 * text.len(),
+        "the lines read {scanned} bytes of a {}-byte text",
+        text.len()
+    );
+    let lines: Vec<usize> = (first..first + PATTERNS).collect();
+    assert_eq!(config.lines.excludes, lines);
+    let after = first + PATTERNS;
+    assert_eq!(config.lines.classes_extra, Some(after + 2));
+    assert_eq!(config.lines.caches_extra, Some(after + 4));
+    let d = &config.defaults;
+    assert_eq!(d.threads.as_ref().map(|s| s.line), Some(2));
+    assert_eq!(d.index_dir.as_ref().map(|s| s.line), Some(11));
+}
+
+#[test]
 fn p5_cli_12a_a_relative_home_is_no_base_directory() {
     // The configuration file: an XDG_CONFIG_HOME or a HOME that is not an
     // absolute path is passed over, as an empty one is.

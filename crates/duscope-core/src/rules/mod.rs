@@ -763,7 +763,50 @@ fn tighter(a: Limits, b: Limits) -> Limits {
 pub(crate) fn line_of(text: &str, span: &Range<usize>) -> usize {
     // Bytes, not a str slice: a span need not fall on a char boundary.
     let before = &text.as_bytes()[..span.start.min(text.len())];
+    #[cfg(test)]
+    scanned(before.len());
     before.split(|&b| b == b'\n').count()
+}
+
+/// Where each line of a text starts, found in one pass over it: the line of
+/// each of many spans by a binary search, where [`line_of`] reads the text
+/// from its start for each.
+pub(crate) struct LineStarts(Vec<usize>);
+
+impl LineStarts {
+    /// The offset after each `\n` of `text`, in order.
+    pub(crate) fn new(text: &str) -> LineStarts {
+        let bytes = text.as_bytes();
+        #[cfg(test)]
+        scanned(bytes.len());
+        let starts = bytes.iter().enumerate();
+        LineStarts(
+            starts
+                .filter_map(|(at, &b)| (b == b'\n').then_some(at + 1))
+                .collect(),
+        )
+    }
+
+    /// The 1-based line of the start of `span`, as [`line_of`] gives it:
+    /// the first line, and one more for each later line that starts at or
+    /// before the span. No line starts past the text's end, so a span past
+    /// it is on the last line.
+    pub(crate) fn line(&self, span: &Range<usize>) -> usize {
+        self.0.partition_point(|&start| start <= span.start) + 1
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The bytes this thread's lookups of a line have read for newlines:
+    /// what a test bounds the work of a parse's lines by.
+    pub(crate) static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `bytes` read for newlines in [`SCANNED`].
+#[cfg(test)]
+fn scanned(bytes: usize) {
+    SCANNED.with(|n| n.set(n.get().saturating_add(bytes)));
 }
 
 /// A TOML parse error, with the line it points at.
