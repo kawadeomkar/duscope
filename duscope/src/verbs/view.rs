@@ -128,8 +128,14 @@ fn scan_facts(block: &ScanBlock, unaccounted: Option<u64>, times: (i64, i64)) ->
     }
 }
 
-/// `scan -i`: the scan, saved with `--save`, then the viewer on it.
-pub fn scan(args: &ScanArgs, index_dir: Option<&Path>, output: &Output) -> Result<(), Failure> {
+/// `scan -i`: the scan, saved with `--save` in `save_in`, the index
+/// directory, then the viewer on it.
+pub fn scan(
+    args: &ScanArgs,
+    index_dir: Option<&Path>,
+    save_in: Option<&Path>,
+    output: &Output,
+) -> Result<(), Failure> {
     refused(output)?;
     // The map's flags as scan refuses them (`--treemap pixels`, a bad
     // theme), before the scan.
@@ -137,23 +143,12 @@ pub fn scan(args: &ScanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
     let scanned = scan::scan(&args.walk, &args.exclude)?;
     // Where scan::save wrote it, which `explain`, `D` and `r` read.
     let mut file = None;
-    if args.save {
+    if let Some(dir) = save_in {
         let id = scan::scan_id(&scanned)?;
         // The id it is saved under, a fresh one where `id` names a saved
         // scan by then.
-        let id = scan::save_under(
-            &scanned,
-            &args.walk,
-            &args.exclude,
-            &id,
-            index_dir,
-            output,
-            true,
-        )?;
-        file = index_dir
-            .map(Path::to_owned)
-            .or_else(|| duscope_core::index::default_dir(|name| std::env::var_os(name)))
-            .map(|dir| index_path(&dir, &id));
+        let id = scan::save_under(&scanned, &args.walk, &args.exclude, &id, dir, output, true)?;
+        file = Some(index_path(dir, &id));
     }
     let look = Look {
         theme: args.theme.as_ref(),
@@ -227,16 +222,13 @@ fn named_scan(
 ) -> (WalkArgs, IndexArgs) {
     let (mut walk, mut index) = (walk.clone(), index.clone());
     let saved = |prefix: &str| {
-        index_dir
-            .map(Path::to_owned)
-            .or_else(|| duscope_core::index::default_dir(|name| std::env::var_os(name)))
-            .is_some_and(|dir| {
-                // Saved scans that cannot be listed (a linked `scans`): the
-                // argument is taken as a scan, whose read then says why.
-                query::index_files(&dir).map_or(true, |files| {
-                    files.iter().any(|(id, _)| id.as_str().starts_with(prefix))
-                })
+        index_dir.is_some_and(|dir| {
+            // Saved scans that cannot be listed (a linked `scans`): the
+            // argument is taken as a scan, whose read then says why.
+            query::index_files(dir).map_or(true, |files| {
+                files.iter().any(|(id, _)| id.as_str().starts_with(prefix))
             })
+        })
     };
     if index.scan.is_none()
         && let Some(arg) = walk.path.as_ref().and_then(|p| p.to_str())
@@ -820,10 +812,7 @@ fn start_rescan(shown: &Shown, shared: &Shared<'_>) -> Result<(), String> {
         },
         None => Job::Walked(Box::new(shared.walk.clone()), shared.excludes.to_vec()),
     };
-    let dir = shared
-        .index_dir
-        .map(Path::to_owned)
-        .or_else(|| duscope_core::index::default_dir(|name| std::env::var_os(name)));
+    let dir = shared.index_dir.map(Path::to_owned);
     let tx = shared.tx.clone();
     thread::Builder::new()
         .name("rescan".to_owned())
@@ -854,18 +843,14 @@ enum Job {
 
 impl Job {
     /// The rescan, or why it stopped: a read of the saved scan shown that
-    /// failed is told apart from any other failure.
+    /// failed is told apart from any other failure. A rescan of a saved
+    /// scan saves the new one, in the index directory `dir`: with none (the
+    /// scan shown is an index file `--trust` named), it is refused as
+    /// `rescan` is, before the walk.
     fn run(self, dir: Option<&Path>) -> Result<Landing, rescan::Stopped> {
         match self {
             Job::Saved { file, root, gate } => {
-                let dir = dir.ok_or_else(|| {
-                    Failure::new(
-                        Exit::NotFound,
-                        "scan_not_found",
-                        "no index directory to save the rescan in: neither HOME nor \
-                         XDG_CACHE_HOME is set",
-                    )
-                })?;
+                let dir = dir.ok_or_else(|| super::no_index_dir("view"))?;
                 rescan::in_viewer(&file, dir, &root, &gate).map(Landing::Saved)
             }
             Job::Walked(walk, excludes) => {

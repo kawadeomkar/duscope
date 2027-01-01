@@ -43,7 +43,7 @@ use std::time::Duration;
 
 use duscope_core::config::{Config, ConfigSource};
 use duscope_core::envelope::Warning;
-use duscope_core::{index, live};
+use duscope_core::live;
 use duscope_mcp::discover::ServerConfig;
 use duscope_mcp::roots::{Refusal, Roots};
 use duscope_mcp::server::{Server, Tools};
@@ -76,6 +76,11 @@ pub fn serve(args: &McpArgs, global: &GlobalArgs, output: &OutputArgs) -> Result
     // Read before anything else, as main reads it for every other verb.
     let source = ConfigSource::locate(global.config.as_deref(), |name| std::env::var_os(name));
     let config = Config::load(&source).map_err(|e| crate::config_source_failure(&e, &source))?;
+    // Every tool's verb runs with this one: without it, the server does
+    // not start, before its roots are read.
+    let index_dir = index_dir(global.index_dir.clone(), &config, |name| {
+        std::env::var_os(name)
+    })?;
     // A directory this user may not reach is refused as any path is; one
     // that is not there, or not a directory, is the command line's.
     let roots = Roots::new(&args.roots).map_err(|e| {
@@ -88,9 +93,6 @@ pub fn serve(args: &McpArgs, global: &GlobalArgs, output: &OutputArgs) -> Result
             Failure::new(Exit::Usage, "usage", e.to_string())
                 .hint("Run duscope mcp with --roots naming directories there are")
         }
-    })?;
-    let index_dir = index_dir(global.index_dir.clone(), &config, |name| {
-        std::env::var_os(name)
     })?;
     let max_chars = served_max_chars(output.max_chars);
     super::scans::trim_served(&index_dir);
@@ -266,31 +268,23 @@ fn served_max_chars(given: Option<usize>) -> Option<usize> {
 }
 
 /// The index directory the server reads and saves into, as every verb
-/// chooses it (`cli::apply_config`): `given`, which is `--index-dir` or
-/// `DUSCOPE_INDEX_DIR`, then the configuration's `index_dir`, then the
-/// default under `env`'s `XDG_CACHE_HOME` or `HOME`.
+/// has it resolved (`cli::apply_config`, [`super::index_dir`]): `given`,
+/// which is `--index-dir` or `DUSCOPE_INDEX_DIR`, then the configuration's
+/// `index_dir`, then the default under `env`'s `XDG_CACHE_HOME` or `HOME`.
+/// With none, the refusal of every verb that needs one.
 fn index_dir(
     given: Option<PathBuf>,
     config: &Config,
     env: impl Fn(&str) -> Option<OsString>,
 ) -> Result<PathBuf, Failure> {
-    given
-        .or_else(|| {
-            config
-                .defaults
-                .index_dir
-                .as_ref()
-                .map(|dir| dir.value.clone())
-        })
-        .or_else(|| index::default_dir(env))
-        .ok_or_else(|| {
-            Failure::new(
-                Exit::Usage,
-                "usage",
-                "there is no index directory: HOME and XDG_CACHE_HOME are unset",
-            )
-            .hint("Run duscope mcp with --index-dir DIR")
-        })
+    let given = given.or_else(|| {
+        config
+            .defaults
+            .index_dir
+            .as_ref()
+            .map(|dir| dir.value.clone())
+    });
+    super::index_dir(given, env).ok_or_else(|| super::no_index_dir("mcp"))
 }
 
 /// The tools the server offers.

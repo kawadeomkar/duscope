@@ -68,7 +68,7 @@ pub enum Source {
 }
 
 /// The source `walk`'s path and `index_args` ask for, from the saved scans
-/// under `index_dir` (or the default directory).
+/// under `index_dir`, the command's ([`super::index_dir`]).
 pub fn source(
     walk: &WalkArgs,
     index_args: &IndexArgs,
@@ -81,9 +81,15 @@ pub fn source(
         Some(text) => selector(text, "--scan", "scan_id")?,
         None => ScanSelector::Latest,
     };
-    let dir = index_dir
-        .map(Path::to_owned)
-        .or_else(|| duscope_core::index::default_dir(|name| std::env::var_os(name)));
+    // A scan named by id, `latest` named, and `--no-scan`, which reads
+    // nothing but a saved scan, need the index directory: refused before
+    // anything is read. An index file needs none, though without one it is
+    // outside it, so --trust must name it; latest unasked finds nothing
+    // without one, and the verb scans.
+    let looked = match index_dir {
+        None if index_args.scan.is_none() && !index_args.no_scan => None,
+        _ => Some(looked_in(&selector, index_dir)?),
+    };
     let now = scan::now(walk)?;
     let cwd = std::env::current_dir().map_err(|e| {
         Failure::new(
@@ -96,25 +102,9 @@ pub fn source(
     // The command's files of patterns, read once whether each saved scan's
     // check or the scan run reads them first.
     let files = scan::PatternFiles::default();
-    // An index file needs no index directory, though without one it is
-    // outside it, so --trust must name it; a prefix needs one, and latest
-    // without one has nothing to find.
-    let index_dir = match (&dir, &selector) {
-        (Some(dir), _) => Some(dir.as_path()),
-        (None, ScanSelector::File(_)) => Some(Path::new("")),
-        (None, ScanSelector::Prefix(_)) => {
-            return Err(Failure::new(
-                Exit::NotFound,
-                "scan_not_found",
-                "no index directory to look for the scan in: neither HOME nor XDG_CACHE_HOME is set",
-            )
-            .hint("Run duscope with --index-dir naming the directory the scans are in"));
-        }
-        (None, ScanSelector::Latest) => None,
-    };
-    if let Some(index_dir) = index_dir {
+    if let Some(looked) = looked {
         let q = ScanQuery {
-            index_dir,
+            index_dir: looked,
             path: path.as_deref(),
             cwd: &cwd,
             max_age_ns,
@@ -150,7 +140,7 @@ pub fn source(
         let message = format!(
             "no saved scan holds {shown} that was taken with this command's scan \
              options{files}, and --no-scan forbids scanning it{}",
-            older_skipped(index_dir)
+            older_skipped(looked)
         );
         let hint = format!(
             "Run duscope scans {shown} to list its saved scans and name one with --scan, or \
@@ -159,14 +149,33 @@ pub fn source(
         return Err(Failure::new(Exit::NotFound, "scan_not_found", message).hint(hint));
     }
     let scanned = scan::scan_reading(walk, &[], &files)?;
-    let save = match (dir, index_args.no_save) {
-        (Some(dir), false) => Some((scan::scan_id(&scanned)?, dir)),
+    let save = match (index_dir, index_args.no_save) {
+        (Some(dir), false) => Some((scan::scan_id(&scanned)?, dir.to_owned())),
         _ => None,
     };
     Ok(Source::Fresh {
         scanned: Box::new(scanned),
         save,
     })
+}
+
+/// The index directory the saved scan `selector` names is looked for in:
+/// `index_dir`. With none, an index file is outside every index directory,
+/// so only `--trust` lets it be read (`""`, which no file is inside), and a
+/// verb whose index files are all named needs none; an id prefix or
+/// `latest`, which only an index directory can answer, is the refusal of a
+/// verb that needs one ([`super::no_index_dir`]).
+pub(super) fn looked_in<'a>(
+    selector: &ScanSelector,
+    index_dir: Option<&'a Path>,
+) -> Result<&'a Path, Failure> {
+    match (index_dir, selector) {
+        (Some(dir), _) => Ok(dir),
+        (None, ScanSelector::File(_)) => Ok(Path::new("")),
+        (None, ScanSelector::Prefix(_) | ScanSelector::Latest) => {
+            Err(super::no_index_dir(super::running_verb()))
+        }
+    }
 }
 
 /// `given`, a path the command line named, as the verb reads it: absolute,
@@ -860,10 +869,7 @@ pub fn reusable_reading(
 ) -> Result<Option<Source>, Failure> {
     let age_ns = timegrammar::parse_age(age)
         .map_err(|e| Failure::new(Exit::Usage, "usage", format!("--reuse {e}")))?;
-    let Some(dir) = index_dir
-        .map(Path::to_owned)
-        .or_else(|| duscope_core::index::default_dir(|name| std::env::var_os(name)))
-    else {
+    let Some(dir) = index_dir else {
         return Ok(None);
     };
     let now = scan::now(walk)?;
@@ -876,7 +882,7 @@ pub fn reusable_reading(
     })?;
     let path = real_path(&cwd, walk.path.as_deref().unwrap_or(Path::new(".")));
     let q = ScanQuery {
-        index_dir: &dir,
+        index_dir: dir,
         path: Some(&path),
         cwd: &cwd,
         max_age_ns: age_ns,
@@ -1074,7 +1080,8 @@ pub(super) struct Lookup {
     max_age_ns: i64,
     now: i64,
     pub(super) cwd: PathBuf,
-    /// The index directory, when one can be found.
+    /// The command's index directory ([`super::index_dir`]), if it has
+    /// one.
     pub(super) dir: Option<PathBuf>,
     /// `--trust`.
     trust: Vec<PathBuf>,
@@ -1104,23 +1111,30 @@ impl Lookup {
                 format!("cannot read the working directory: {e}"),
             )
         })?;
-        let dir = index_dir
-            .map(Path::to_owned)
-            .or_else(|| duscope_core::index::default_dir(|name| std::env::var_os(name)));
         Ok(Lookup {
             max_age,
             max_age_ns,
             now,
             cwd,
-            dir,
+            dir: index_dir.map(Path::to_owned),
             trust: trust.to_vec(),
         })
     }
 
+    /// `selector`, which the command names (`--scan`, `--errors`, a
+    /// handle's scan id), where it can be looked for: with no index
+    /// directory, an id prefix or `latest` is refused ([`looked_in`])
+    /// before anything is read, and an index file is not.
+    pub(super) fn named(&self, selector: ScanSelector) -> Result<ScanSelector, Failure> {
+        looked_in(&selector, self.dir.as_deref())?;
+        Ok(selector)
+    }
+
     /// The saved scan `selector` names for `path`: `None` when latest finds
-    /// none. Without an index directory latest has nothing to find and a
-    /// prefix nowhere to look; an index file needs none, though without one
-    /// it is outside it, so --trust must name it.
+    /// none. Without an index directory, latest the command did not name
+    /// has nothing to find; one it named, or a prefix, is refused
+    /// ([`Lookup::named`]); an index file needs none, though without one it
+    /// is outside it, so --trust must name it.
     pub(super) fn resolve(
         &self,
         selector: &ScanSelector,
@@ -1128,18 +1142,8 @@ impl Lookup {
         path: Option<&Path>,
     ) -> Result<Option<Resolved>, Failure> {
         let dir = match (&self.dir, selector) {
-            (Some(dir), _) => dir.as_path(),
-            (None, ScanSelector::File(_)) => Path::new(""),
             (None, ScanSelector::Latest) => return Ok(None),
-            (None, ScanSelector::Prefix(_)) => {
-                return Err(Failure::new(
-                    Exit::NotFound,
-                    "scan_not_found",
-                    "no index directory to look for the scan in: neither HOME nor \
-                     XDG_CACHE_HOME is set",
-                )
-                .hint("Run duscope with --index-dir naming the directory the scans are in"));
-            }
+            (dir, selector) => looked_in(selector, dir.as_deref())?,
         };
         let q = ScanQuery {
             index_dir: dir,
@@ -1408,7 +1412,7 @@ impl Source {
             save: Some((id, dir)),
         } = self
         {
-            scan::save(scanned, walk, &[], id, Some(dir), output, false)
+            scan::save(scanned, walk, &[], id, dir, output, false)
                 .map_err(|failure| scan::save_hint(failure, SAVE_HINT))?;
         }
         Ok(())

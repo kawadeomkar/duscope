@@ -82,17 +82,9 @@ pub fn run(args: &RescanArgs, index_dir: Option<&Path>, output: &Output) -> Resu
             .map_err(|e| Failure::new(Exit::Usage, "usage", format!("--max-age {e}")))?,
         None => rescan::MAX_AGE_NS,
     };
-    let dir = index_dir
-        .map(Path::to_owned)
-        .or_else(|| duscope_core::index::default_dir(|name| std::env::var_os(name)))
-        .ok_or_else(|| {
-            Failure::new(
-                Exit::NotFound,
-                "scan_not_found",
-                "no index directory to look for the saved scan in: neither HOME nor XDG_CACHE_HOME is set",
-            )
-            .hint("Run duscope rescan with --index-dir naming the directory the scans are in")
-        })?;
+    // A rescan saves what it reads, whichever scan it renews: before it
+    // reads one, it needs the index directory.
+    let dir = super::needed(index_dir)?.to_owned();
     let parent = parent(args, &dir)?;
     let walk = walk_args(&parent);
     let excludes = parent.options.excludes.clone();
@@ -119,7 +111,7 @@ pub fn run(args: &RescanArgs, index_dir: Option<&Path>, output: &Output) -> Resu
     };
     // --index-dir also says where a rescan looks for the saved scan, so the
     // hint names it by its file, which is read wherever the new one goes.
-    scan::save(&scanned, &walk, &excludes, &id, Some(&dir), output, true).map_err(|failure| {
+    scan::save(&scanned, &walk, &excludes, &id, &dir, output, true).map_err(|failure| {
         let file = shell_quote(&parent.index.file().to_string_lossy());
         scan::save_hint(
             failure,

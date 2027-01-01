@@ -24,7 +24,9 @@ mod view;
 pub use scan::report_interrupt;
 pub(crate) use source::{Named, named_file_failure};
 
+use std::ffi::OsString;
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 use clap::CommandFactory;
 use duscope_core::envelope::{
@@ -219,8 +221,46 @@ pub(crate) fn run_again() -> String {
     }
 }
 
-/// Runs the verb `cli` names, writing as `output` says.
-pub fn run(cli: Cli, output: &Output) -> Result<(), Failure> {
+/// The message of every refusal for want of an index directory
+/// ([`no_index_dir`]). A `HOME` or `XDG_CACHE_HOME` that is relative names
+/// none, as one that is unset or empty.
+const NO_INDEX_DIR: &str =
+    "no index directory: neither HOME nor XDG_CACHE_HOME names an absolute directory";
+
+/// The index directory, resolved once for the command, before its verb
+/// runs: `given` (`--index-dir`, which holds `DUSCOPE_INDEX_DIR`, then the
+/// configuration's `index_dir`, when the flag is not given), else the
+/// default under `env`'s `XDG_CACHE_HOME` or `HOME`
+/// ([`duscope_core::index::default_dir`]). `None` when nothing names one:
+/// a verb that needs one then refuses ([`needed`]), and one that saves
+/// only as a bonus saves nothing.
+pub fn index_dir(
+    given: Option<PathBuf>,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Option<PathBuf> {
+    given.or_else(|| duscope_core::index::default_dir(env))
+}
+
+/// The refusal of `verb`, which needs an index directory and has none:
+/// `usage`, before any walk, read or save. The hint is a fix to the
+/// command, so `usage`'s defaults hold.
+pub fn no_index_dir(verb: &str) -> Failure {
+    Failure::new(Exit::Usage, "usage", NO_INDEX_DIR).hint(format!(
+        "Run duscope {verb} with --index-dir naming the directory"
+    ))
+}
+
+/// `index_dir`, for the verb on this thread, which needs one: to look a
+/// saved scan up, to save one it was asked to save, or for the key of the
+/// handles. [`no_index_dir`] where there is none.
+pub(crate) fn needed(index_dir: Option<&Path>) -> Result<&Path, Failure> {
+    index_dir.ok_or_else(|| no_index_dir(running_verb()))
+}
+
+/// Runs the verb `cli` names, writing as `output` says, with the index
+/// directory `index_dir` resolved for the command ([`index_dir`]): no verb
+/// resolves it again.
+pub fn run(cli: Cli, index_dir: Option<&Path>, output: &Output) -> Result<(), Failure> {
     set_running_verb(cli.verb.as_ref());
     if let Some(does) = own_text(cli.verb.as_ref()) {
         refuse_output_flags(&cli.output, does)?;
@@ -232,7 +272,6 @@ pub fn run(cli: Cli, output: &Output) -> Result<(), Failure> {
             (None, _) => return Err(no_rows(&cli, fields)),
         }
     }
-    let index_dir = cli.global.index_dir.as_deref();
     match cli.verb {
         None => scan::run(&cli.scan, index_dir, output)
             .map_err(|failure| mistyped(cli.scan.walk.path.as_deref(), failure)),

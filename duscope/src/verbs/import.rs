@@ -61,17 +61,9 @@ pub fn run(args: &ImportArgs, index_dir: Option<&Path>, output: &Output) -> Resu
     if output.fields_first::<TopEntry>("import")? {
         return Ok(());
     }
-    let dir = index_dir
-        .map(Path::to_owned)
-        .or_else(|| duscope_core::index::default_dir(|name| std::env::var_os(name)))
-        .ok_or_else(|| {
-            Failure::new(
-                Exit::Runtime,
-                "index_write_failed",
-                "no index directory to save the import in: neither HOME nor XDG_CACHE_HOME is set",
-            )
-            .hint("Run duscope import with --index-dir naming a writable directory")
-        })?;
+    // An import is saved, as `scan --save` is: before the file is read, it
+    // needs the index directory.
+    let dir = super::needed(index_dir)?.to_owned();
     let started = Instant::now();
     let shown = args.file.display().to_string();
     // Ctrl-C while the file is read ends the process at once, as during a
@@ -139,7 +131,7 @@ pub fn run(args: &ImportArgs, index_dir: Option<&Path>, output: &Output) -> Resu
     let Source::Fresh { scanned, .. } = fresh else {
         return Ok(());
     };
-    scan::save(&scanned, &walk, &[], &id, Some(&dir), output, true).map_err(|failure| {
+    scan::save(&scanned, &walk, &[], &id, &dir, output, true).map_err(|failure| {
         scan::save_hint(
             failure,
             "Run duscope import again with --index-dir naming a writable directory",

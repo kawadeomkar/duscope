@@ -179,11 +179,23 @@ fn p5_cli_03_import_with_no_index_directory_answers_the_error_envelope() {
             .output()
             .unwrap()
     };
-    let hint = "Run duscope import with --index-dir naming a writable directory";
-    let message = failed_with_envelope(&import("--json"), hint);
+    // An import is saved: with no index directory, a usage error, before
+    // the file is read.
+    let hint = "Run duscope import with --index-dir naming the directory";
+    let out = import("--json");
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    let json = envelope(&out);
+    assert_eq!(json["ok"], false, "{json}");
+    let error = &json["error"];
+    assert_eq!(error["code"], "usage", "{error}");
+    assert_eq!(error["hint"], hint, "{error}");
+    assert_eq!(error["retryable"], false, "{error}");
+    let message = error["message"].as_str().unwrap();
     assert!(message.starts_with("no index directory"), "{message}");
+    assert!(!stderr(&out).contains(message), "{}", stderr(&out));
+    assert!(!stderr(&out).contains(hint), "{}", stderr(&out));
     let out = import("--plain");
-    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
     assert!(
         stderr(&out).contains("duscope: no index directory"),

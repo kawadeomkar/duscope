@@ -104,14 +104,24 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
     let first = items[0].path.clone();
     let scan = ["--scan", "scan_id"];
     let handle = ["the handle's scan id"; 2];
+    // A plan is made from a saved scan: any but an index file --scan names
+    // is in the index directory, refused without one before anything is
+    // read.
     let (selector, named, path) = match (&args.scan, handle_scan.as_deref()) {
-        (Some(text), _) => (super::source::selector(text, scan[0], scan[1])?, scan, None),
+        (Some(text), _) => (
+            lookup.named(super::source::selector(text, scan[0], scan[1])?)?,
+            scan,
+            None,
+        ),
         (None, Some(id)) if args.paths.is_empty() => (
             super::source::selector(id, handle[0], handle[1])?,
             handle,
             None,
         ),
-        (None, _) => (ScanSelector::Latest, scan, Some(first.as_path())),
+        (None, _) => {
+            super::needed(lookup.dir.as_deref())?;
+            (ScanSelector::Latest, scan, Some(first.as_path()))
+        }
     };
     let Some(resolved) = lookup.resolve(&selector, named, path)? else {
         return Err(no_scan(&first));
@@ -781,16 +791,8 @@ fn handles(
     if args.from.is_empty() {
         return Ok(None);
     }
-    let Some(dir) = dir else {
-        return Err(Failure::new(
-            Exit::Runtime,
-            "handle_invalid",
-            "no index directory holds the key handles are signed with: neither HOME nor \
-             XDG_CACHE_HOME is set",
-        )
-        .hint("Run duscope with --index-dir naming the directory explain used"));
-    };
-    let key = Key::open(dir).map_err(core_failure)?;
+    // The key is in the index directory: refused without one.
+    let key = Key::open(super::needed(dir)?).map_err(core_failure)?;
     let mut scan: Option<String> = None;
     for token in &args.from {
         // The clock, not --test-now: a handle holds fifteen minutes.
