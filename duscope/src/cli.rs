@@ -792,7 +792,7 @@ pub struct QueryArgs {
     #[arg(long, conflicts_with = "limit")]
     pub all: bool,
 
-    /// Treat unreadable directories as a failure (exit 4)
+    /// Treat a partial read, a directory or an entry it could not read, as a failure (exit 4)
     #[arg(long)]
     pub strict: bool,
 }

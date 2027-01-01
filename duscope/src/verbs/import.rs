@@ -121,7 +121,7 @@ pub fn run(args: &ImportArgs, index_dir: Option<&Path>, output: &Output) -> Resu
     };
     let (mut envelope, footer, fresh) =
         top_envelope(fresh, &walk, None, "import", false, true, None, output)?;
-    saved_as(&mut envelope, id.to_string());
+    saved_as(&mut envelope, &fresh, &id, &dir);
     let file = index_path(&dir, &id);
     envelope.next = next::list(&envelope, Some(&file));
     let footer = format!(

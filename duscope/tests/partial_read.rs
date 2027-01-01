@@ -339,6 +339,20 @@ fn plain_dir(dir: &Path) -> String {
     dir
 }
 
+/// `top <root>`, refused, with the configuration naming `dir` as the index
+/// directory and neither `--index-dir` nor `DUSCOPE_INDEX_DIR` given.
+fn top_configured(env: &TestEnv, root: &str, dir: &str) -> Value {
+    let config = env.work_dir().join("config.toml");
+    fs::write(&config, format!("[defaults]\nindex_dir = \"{dir}\"\n")).unwrap();
+    ok(&env
+        .cmd()
+        .args(["top", root, "--json", "--config", config.to_str().unwrap()])
+        .envs(DENIED)
+        .env_remove("DUSCOPE_INDEX_DIR")
+        .output()
+        .unwrap())
+}
+
 #[test]
 fn p5_core_34_the_full_disk_access_hint_names_a_command_that_replaces_the_saved_scan() {
     let env = TestEnv::new();
@@ -381,6 +395,18 @@ fn p5_core_34_the_full_disk_access_hint_names_a_command_that_replaces_the_saved_
     let hint = fda(&there);
     assert!(
         hint.ends_with(&rescans(&id_of(&there), Some(&other), shown)),
+        "{hint}"
+    );
+    // Saved in the index directory the configuration names, with neither
+    // --index-dir nor DUSCOPE_INDEX_DIR given: a command without the flag
+    // reads it, so the rescan is not told where.
+    let configured = plain_dir(&env.work_dir().join("configured"));
+    let kept = top_configured(&env, shown, &configured);
+    let saved_in = Path::new(&configured).join(format!("scans/{}.db", id_of(&kept)));
+    assert!(saved_in.is_file(), "{kept}");
+    let hint = fda(&kept);
+    assert!(
+        hint.ends_with(&rescans(&id_of(&kept), None, shown)),
         "{hint}"
     );
     // A save the index directory refused: nothing saved, and a scan saved.

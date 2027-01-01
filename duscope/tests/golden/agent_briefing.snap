@@ -117,7 +117,7 @@ say. For the modification time alone, use `top --files --older-than`.
 | 1 | a runtime error: read `error.code` and `error.hint` |
 | 2 | a usage error, an unknown flag or a bad value: fix the command |
 | 3 | the path, or the saved scan asked for, does not exist |
-| 4 | permission denied on a path or a file the command names, or unreadable directories under `--strict` |
+| 4 | permission denied on a path or a file the command names, or a partial read under `--strict` |
 | 5 | a saved scan is damaged, or of an index version this duscope cannot read: scan again |
 | 130 | interrupted (SIGINT) |
 

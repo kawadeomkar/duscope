@@ -1388,6 +1388,18 @@ impl Source {
         }
     }
 
+    /// What the scan could not read under the path, for `partial_read` and
+    /// `--strict`: the directories, and the entries they listed but it could
+    /// not examine ([`Source::errors_under`] is the two together).
+    pub fn partial_read(&self) -> scan::PartialRead {
+        let dirs = self.unreadable_dirs();
+        scan::PartialRead {
+            dirs,
+            entries: self.errors_under().saturating_sub(dirs),
+            protected: None,
+        }
+    }
+
     /// Fails with `index_corrupt` when a read of a saved scan failed after
     /// the file opened: the rows would be missing or empty.
     pub fn check(&self) -> Result<(), Failure> {
@@ -1492,9 +1504,17 @@ impl Source {
     pub fn warnings(&self, walk: &WalkArgs) -> Vec<Warning> {
         match self {
             Source::Fresh {
-                scanned, not_saved, ..
+                scanned,
+                save,
+                not_saved,
             } => {
-                let mut warnings = scan::warnings(scanned);
+                // Saved before the output, or not at all: a hint that takes
+                // the scan again names the scan saved, or saves one.
+                let file = save
+                    .as_ref()
+                    .map(|(id, dir)| (id.as_str(), index_path(dir, id)));
+                let saved = file.as_ref().map(|(id, file)| (*id, file.as_path()));
+                let mut warnings = scan::warnings_saved(scanned, saved);
                 warnings.extend(not_saved.clone());
                 warnings
             }
@@ -1517,11 +1537,15 @@ impl Source {
                     volumes: mounts_excluded,
                     automount_points: view.automount_points(0),
                 };
-                let mut warnings = scan::quality_warnings(
-                    self.unreadable_dirs(),
-                    mounts,
-                    index.meta().vanished_count,
-                );
+                // A rescan of the whole tree takes the saved scan again; a
+                // tree `import` read is scanned and saved.
+                let partial = self.partial_read().over(&*view, || {
+                    let saved =
+                        scanned(index).then(|| (index.meta().scan_id.as_str(), index.file()));
+                    scan::Retake::of(index.root_path(), saved)
+                });
+                let mut warnings =
+                    scan::quality_warnings(partial, mounts, index.meta().vanished_count);
                 warnings.extend(scan::clones_unavailable(
                     walk.clones && index.meta().clones_unavailable,
                 ));
@@ -1931,17 +1955,31 @@ pub fn excluded_truncated(block: &ScanBlock, path: Option<&str>) -> Option<Warni
     })
 }
 
-/// Names `id` in `envelope`, the rows of a scan run for the verb that it
-/// saves once they are out (`scan --save`, `import`, `rescan`): `scan.id`,
-/// and the hint of `excluded_truncated`, which names the scan to read.
-pub fn saved_as<T>(envelope: &mut Envelope<T>, id: String) {
-    envelope.scan.id = Some(id);
+/// Names `id` in `envelope`, the rows of the scan run for the verb,
+/// `fresh`, that it saves once they are out, in the index directory `dir`
+/// (`scan --save`, `import`, `rescan`): `scan.id`; the hint of
+/// `excluded_truncated`, which names the scan to read; and the hints that
+/// name the command that takes the scan again ([`scan::Retake`]), which
+/// name the scan saved.
+pub fn saved_as<T>(envelope: &mut Envelope<T>, fresh: &Source, id: &ScanId, dir: &Path) {
+    envelope.scan.id = Some(id.to_string());
     let renewed = excluded_truncated(&envelope.scan, Some(&envelope.query.path));
+    let retaken = match fresh {
+        Source::Fresh { scanned, .. } => {
+            scan::warnings_saved(scanned, Some((id.as_str(), &index_path(dir, id))))
+        }
+        Source::Saved { .. } => Vec::new(),
+    };
     for warning in &mut envelope.warnings {
         if warning.code == "excluded_truncated"
             && let Some(renewed) = &renewed
         {
             warning.clone_from(renewed);
+        }
+        if matches!(warning.code, "partial_read" | "full_disk_access_missing")
+            && let Some(renewed) = retaken.iter().find(|r| r.code == warning.code)
+        {
+            warning.hint.clone_from(&renewed.hint);
         }
     }
 }

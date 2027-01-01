@@ -3095,3 +3095,19 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
             .map(DirId::new)
     }
 }
+
+/// The folders of `home` that macOS's privacy protections keep from a
+/// process without Full Disk Access, those [`full_disk_access_missing`]
+/// probes (`~/Library/Mail` and `~/Library/Safari`), that lie below `root`:
+/// each as its path relative to `root`, `root` and `home` absolute and
+/// resolved. A scan by such a process lists them and cannot read them, as
+/// it cannot read a folder its mode closes. On macOS a folder of the Data
+/// volume has two paths, as [`reaches`] says, and resolving a path keeps
+/// the one given, so a folder is found below `root` by either: a root
+/// given as `/System/Volumes/Data/Users/a` holds `/Users/a`'s
+/// `Library/Mail`. None on Linux, which has no such protection. A debug
+/// build under `DUSCOPE_TEST_TCC=denied` names them on every platform, for
+/// the tests.
+pub fn privacy_protected_below(root: &Path, home: &Path) -> Vec<PathBuf> {
+    platform::privacy_protected_below(root, home)
+}

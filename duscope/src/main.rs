@@ -123,7 +123,18 @@ fn execute(mut cli: Cli, matches: &ArgMatches, capture: Option<&Capture>) -> u8 
     let source = ConfigSource::locate(cli.global.config.as_deref(), |name| std::env::var_os(name));
     let configured = Config::load(&source)
         .map_err(|e| config_source_failure(&e, &source))
-        .and_then(|config| cli::apply_config(&mut cli, matches, &config))
+        .and_then(|config| {
+            // The directory a command without --index-dir reads: a hint
+            // naming a scan saved there leaves the flag out.
+            verbs::set_configured_index_dir(
+                config
+                    .defaults
+                    .index_dir
+                    .as_ref()
+                    .map(|dir| dir.value.clone()),
+            );
+            cli::apply_config(&mut cli, matches, &config)
+        })
         .map_err(|failure| verbs::mcp::unquoted(failure, verbs::mcp::CONFIGURATION));
     if let Err(failure) = configured {
         // Reported as the flags ask: apply_config sets the file's format

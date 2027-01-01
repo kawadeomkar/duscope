@@ -6,6 +6,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, IsTerminal};
+use std::path::Path;
 
 use duscope_core::envelope::Warning;
 use duscope_core::query::{self, ByTypeQuery, Filters, TreeView, timegrammar};
@@ -343,6 +344,7 @@ pub fn draw(
     args: &ScanArgs,
     output: &Output,
     style: &Style,
+    saved: Option<(&str, &Path)>,
 ) -> Result<(), Failure> {
     // The static map reads stdout's size, so a pipe under --treemap always
     // gets the default; the viewer reads the terminal's through crossterm,
@@ -381,7 +383,7 @@ pub fn draw(
         Glyphs::Unicode => "·",
         Glyphs::Ascii => "-",
     };
-    let warnings = scan::warnings(scanned);
+    let warnings = scan::warnings_saved(scanned, saved);
     let footer = Footer {
         legend: legend(&view, &classes, size),
         summary: scan::footer(&block, scanned, output).replace('·', dot),

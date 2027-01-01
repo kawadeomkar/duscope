@@ -195,7 +195,11 @@ fn p5_walk_03_a_refused_probe_warns_full_disk_access_missing() {
         hint.starts_with("Grant ") && hint.contains("System Settings"),
         "{hint}"
     );
-    assert!(hint.ends_with("then rerun duscope scan"), "{hint}");
+    let saves = format!(
+        "then run duscope scan --save {}",
+        fs::canonicalize(&home).unwrap().display()
+    );
+    assert!(hint.ends_with(&saves), "{hint}");
     assert!(!message.contains("MCP"), "{message}");
     // A root inside the home that does not hold Library: no probe.
     let documents = json(

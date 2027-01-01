@@ -30,6 +30,7 @@ use duscope_walk::{
 };
 use globset::{Glob, GlobBuilder};
 
+use super::treemap::shell_quote;
 use super::{Exit, Failure};
 use crate::cli::{AttrsArg, ProviderArg, ScanArgs, WalkArgs};
 use crate::out::{Output, iso8601, thousands};
@@ -683,12 +684,29 @@ pub(super) fn scan_options(walk: &WalkArgs, excludes: &[String]) -> ScanOptions 
     }
 }
 
-/// The scan's warnings.
+/// The scan's warnings, of a scan that is not saved ([`warnings_saved`]):
+/// the tests' shorthand.
+#[cfg(test)]
 pub fn warnings(scanned: &Scanned) -> Vec<Warning> {
+    warnings_saved(scanned, None)
+}
+
+/// The scan's warnings; `saved` names the saved scan it is, or is saved as
+/// once the output is out (`scan --save`, `rescan`): its id and index file.
+/// Where a warning's hint names the command that takes the scan again, a
+/// saved scan's is a rescan of it, another's a scan saved ([`Retake`]).
+pub fn warnings_saved(scanned: &Scanned, saved: Option<(&str, &Path)>) -> Vec<Warning> {
     let summary = &scanned.summary;
     let view = scanned.view();
+    let retake = || Retake::of(&scanned.root, saved.filter(|_| scanned.source == "scan"));
+    let partial = PartialRead {
+        dirs: summary.unreadable_dirs,
+        entries: summary.entry_errors,
+        protected: None,
+    }
+    .over(&view, retake);
     let mut warnings = quality_warnings(
-        summary.unreadable_dirs,
+        partial,
         Mounts {
             volumes: summary.mounts_excluded,
             automount_points: view.automount_points(0),
@@ -701,7 +719,7 @@ pub fn warnings(scanned: &Scanned) -> Vec<Warning> {
     warnings.extend(upper_bound(view.node(0).upper_bound));
     warnings.extend(dataless_present(view.dataless(0)));
     if scanned.full_disk_access_missing {
-        warnings.push(full_disk_access_missing());
+        warnings.push(full_disk_access_missing(&retake()));
     }
     warnings
 }
@@ -727,16 +745,30 @@ pub fn dataless_present(dataless: Dataless) -> Option<Warning> {
 /// probe's folders, so a scan of the home misses what they protect. The
 /// grant belongs to the app that started duscope (the terminal), or, over
 /// MCP, to the app that runs the server, which the warning names when the
-/// process's ancestors tell it.
-pub fn full_disk_access_missing() -> Warning {
-    let mcp = SERVING_MCP.load(Ordering::Relaxed);
-    let app = duscope_walk::host_app();
-    let (holder, grantee) = match (&app, mcp) {
-        (Some(app), true) => (
-            format!("{app}, the app running this MCP server,"),
-            app.clone(),
+/// process's ancestors tell it. Its hint names the command that takes the
+/// scan again once the grant is made (`retake`).
+pub fn full_disk_access_missing(retake: &Retake) -> Warning {
+    let (holder, _) = host_app();
+    Warning {
+        code: "full_disk_access_missing",
+        message: format!(
+            "{holder} has no Full Disk Access: macOS refused to open ~/Library/Mail and \
+             ~/Library/Safari, so the folders it protects are left out of the totals"
         ),
-        (Some(app), false) => (format!("{app}, the app running duscope,"), app.clone()),
+        count: None,
+        hint: Some(full_disk_access_hint(retake)),
+    }
+}
+
+/// The app whose Full Disk Access a scan has, as a warning names it (the
+/// holder, with what it is) and as its hint asks for the grant (the
+/// grantee): the app that started duscope (the terminal), or, over MCP,
+/// the app that runs the server.
+fn host_app() -> (String, String) {
+    let mcp = SERVING_MCP.load(Ordering::Relaxed);
+    match (duscope_walk::host_app(), mcp) {
+        (Some(app), true) => (format!("{app}, the app running this MCP server,"), app),
+        (Some(app), false) => (format!("{app}, the app running duscope,"), app),
         (None, true) => (
             "the app running this MCP server".to_owned(),
             "the app that starts duscope mcp".to_owned(),
@@ -745,24 +777,174 @@ pub fn full_disk_access_missing() -> Warning {
             "the terminal running duscope".to_owned(),
             "your terminal app".to_owned(),
         ),
-    };
-    let rerun = if mcp {
-        "restart it, and call duscope_scan again"
-    } else {
-        "then rerun duscope scan"
-    };
-    Warning {
-        code: "full_disk_access_missing",
-        message: format!(
-            "{holder} has no Full Disk Access: macOS refused to open ~/Library/Mail and \
-             ~/Library/Safari, so the folders it protects are left out of the totals"
-        ),
-        count: None,
-        hint: Some(format!(
-            "Grant {grantee} Full Disk Access in System Settings > Privacy & Security > Full \
-             Disk Access, {rerun}"
-        )),
     }
+}
+
+/// The Full Disk Access hint: grant it, then take the scan again so that
+/// the next read takes the new scan (`retake`). Over MCP, `duscope_scan`
+/// saves the scan it runs, which the next tool call reads.
+fn full_disk_access_hint(retake: &Retake) -> String {
+    let (_, grantee) = host_app();
+    let rerun = if SERVING_MCP.load(Ordering::Relaxed) {
+        "restart it, and call duscope_scan again".to_owned()
+    } else {
+        format!("then run {}", retake.command())
+    };
+    format!(
+        "Grant {grantee} Full Disk Access in System Settings > Privacy & Security > Full Disk \
+         Access, {rerun}"
+    )
+}
+
+/// The command a hint names to take a scan again once what kept it from
+/// reading is fixed, so that the next read of the path takes the new scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Retake {
+    /// A saved scan of `root`, the one `id` names in the index file `file`:
+    /// `duscope rescan --full --scan <id> <root>`, which takes that scan
+    /// again with its options, into its index directory, named as every
+    /// hint names a saved scan ([`super::next::command`]: `--index-dir`
+    /// where a command without it would not find the scan). A whole read: a
+    /// rescan that reads only what changed takes from the saved scan each
+    /// folder whose times have not moved, and a grant of access moves none.
+    Rescan {
+        /// The scan's root.
+        root: PathBuf,
+        /// Its id.
+        id: String,
+        /// Its index file.
+        file: PathBuf,
+    },
+    /// A scan of the root not saved, or a tree `import` read, which no
+    /// rescan takes again: `duscope scan --save <root>`, which a later read
+    /// takes over any older saved scan of it.
+    Save(PathBuf),
+}
+
+impl Retake {
+    /// How a scan of `root` is taken again: a rescan of the saved scan
+    /// `saved` names (its id and index file), else a scan saved.
+    pub fn of(root: &Path, saved: Option<(&str, &Path)>) -> Retake {
+        match saved {
+            Some((id, file)) => Retake::Rescan {
+                root: root.to_owned(),
+                id: id.to_owned(),
+                file: file.to_owned(),
+            },
+            None => Retake::Save(root.to_owned()),
+        }
+    }
+
+    /// The command, its words quoted for a shell.
+    fn command(&self) -> String {
+        match self {
+            Retake::Rescan { root, id, file } => format!(
+                "{} {}",
+                super::next::command("rescan", None, &["--full"], id, file),
+                shell_quote(&root.to_string_lossy())
+            ),
+            Retake::Save(root) => format!(
+                "duscope scan --save {}",
+                shell_quote(&root.to_string_lossy())
+            ),
+        }
+    }
+}
+
+/// What a scan could not read under the path read, for `partial_read` and
+/// `--strict`: the directories it could not read, and the entries the
+/// directories it read listed but it could not examine (a mode that lets a
+/// folder be listed but not searched, an `ELOOP`, an `EIO`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PartialRead {
+    /// The directories it could not read.
+    pub dirs: u64,
+    /// The entries it could not examine.
+    pub entries: u64,
+    /// Where one of the directories is a folder of the home that macOS's
+    /// privacy protections keep from a process without Full Disk Access
+    /// ([`PartialRead::over`]): how the scan is taken again once the grant
+    /// is made, which `partial_read`'s hint then names.
+    pub protected: Option<Retake>,
+}
+
+/// Directories alone, of a caller that counts no entries.
+impl From<u64> for PartialRead {
+    fn from(dirs: u64) -> PartialRead {
+        PartialRead {
+            dirs,
+            ..PartialRead::default()
+        }
+    }
+}
+
+impl PartialRead {
+    /// Everything the scan could not read, directories and entries.
+    pub fn count(&self) -> u64 {
+        self.dirs.saturating_add(self.entries)
+    }
+
+    /// What the scan could not read, each kind with a count named: the
+    /// directories alone, the entries alone, or both.
+    pub fn said(&self) -> String {
+        let dirs = format!("{} directories could not be read", thousands(self.dirs));
+        let entries = format!("{} entries could not be examined", thousands(self.entries));
+        match (self.dirs, self.entries) {
+            (_, 0) => dirs,
+            (0, _) => entries,
+            _ => format!("{dirs} and {entries}"),
+        }
+    }
+
+    /// With [`PartialRead::protected`] set, to `retake`, where a folder the
+    /// privacy protections keep ([`duscope_walk::privacy_protected_below`])
+    /// lies under the path `view` reads and could not be read. Each is found
+    /// from the path down by its subdirectories' names, only where a
+    /// directory could not be read.
+    #[must_use]
+    pub fn over(mut self, view: &dyn TreeView, retake: impl FnOnce() -> Retake) -> PartialRead {
+        if self.dirs > 0
+            && protected_below(view.root_path())
+                .iter()
+                .any(|rel| unread_at(view, rel))
+        {
+            self.protected = Some(retake());
+        }
+        self
+    }
+}
+
+/// The folders of the home that macOS's privacy protections keep from a
+/// process without Full Disk Access that lie below `root`, each relative to
+/// it, by either path the walk knows for it; the home resolved as the probe
+/// resolves it.
+fn protected_below(root: &Path) -> Vec<PathBuf> {
+    let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) else {
+        return Vec::new();
+    };
+    let cwd = std::env::current_dir().unwrap_or_default();
+    duscope_walk::privacy_protected_below(root, &resolve_path(&cwd, Path::new(&home)).real)
+}
+
+/// Whether the directory at `rel`, relative to the path `view` reads, is in
+/// the scan and could not be read.
+fn unread_at(view: &dyn TreeView, rel: &Path) -> bool {
+    let mut at = 0;
+    for part in rel.components() {
+        let std::path::Component::Normal(name) = part else {
+            return false;
+        };
+        let child = view
+            .child_dirs(at)
+            .into_iter()
+            .map(|(id, _)| id)
+            .find(|&id| *view.name(id) == *name.as_bytes());
+        match child {
+            Some(id) => at = id,
+            None => return false,
+        }
+    }
+    view.node(at).unreadable
 }
 
 /// `clones_unavailable`, when `--clones` was asked of a filesystem without
@@ -780,8 +962,9 @@ pub fn clones_unavailable(unavailable: bool) -> Option<Warning> {
     })
 }
 
-/// `partial_read`'s hint. A list verb, which takes `--strict`, also offers
-/// it ([`offer_strict`]).
+/// `partial_read`'s hint, unless a folder the privacy protections keep is
+/// among those unread ([`PartialRead::protected`]). A list verb, which
+/// takes `--strict`, also offers it ([`offer_strict`]).
 const PARTIAL_READ_HINT: &str = "Rerun duscope as a user who can read them";
 
 /// What a scan did not enter for a mount's reason, for `mounts_excluded`.
@@ -795,19 +978,26 @@ pub struct Mounts {
 }
 
 /// What a scan says of its own totals, in a fresh scan or a saved one:
-/// directories it could not read, mounts it did not enter, and entries
-/// that vanished while it read them.
-pub fn quality_warnings(unreadable_dirs: u64, mounts: Mounts, vanished: u64) -> Vec<Warning> {
+/// what it could not read (`partial`), mounts it did not enter, and entries
+/// that vanished while it read them, each counted under the path read.
+pub fn quality_warnings(
+    partial: impl Into<PartialRead>,
+    mounts: Mounts,
+    vanished: u64,
+) -> Vec<Warning> {
+    let partial = partial.into();
     let mut warnings = Vec::new();
-    if unreadable_dirs > 0 {
+    if partial.count() > 0 {
         warnings.push(Warning {
             code: "partial_read",
-            message: format!(
-                "{} directories could not be read; the totals are a lower bound",
-                thousands(unreadable_dirs)
+            message: format!("{}; the totals are a lower bound", partial.said()),
+            count: Some(partial.count()),
+            hint: Some(
+                partial
+                    .protected
+                    .as_ref()
+                    .map_or_else(|| PARTIAL_READ_HINT.to_owned(), full_disk_access_hint),
             ),
-            count: Some(unreadable_dirs),
-            hint: Some(PARTIAL_READ_HINT.to_owned()),
         });
     }
     let mounts_excluded = mounts.volumes + mounts.automount_points;
@@ -851,9 +1041,12 @@ pub fn quality_warnings(unreadable_dirs: u64, mounts: Mounts, vanished: u64) -> 
 
 /// The warnings of a list verb (`top`, `tree`, `by-type`, `stale`,
 /// `caches`), the verbs that take `--strict`: `partial_read`'s hint offers
-/// it too.
+/// it too, unless it is the Full Disk Access one.
 pub fn offer_strict(warnings: &mut [Warning]) {
-    for warning in warnings.iter_mut().filter(|w| w.code == "partial_read") {
+    for warning in warnings
+        .iter_mut()
+        .filter(|w| w.code == "partial_read" && w.hint.as_deref() == Some(PARTIAL_READ_HINT))
+    {
         warning.hint = Some(format!(
             "{PARTIAL_READ_HINT}, or with --strict to fail instead"
         ));
@@ -2992,4 +3185,5 @@ pub(super) mod tests {
             }
         });
     }
+
 }

@@ -44,7 +44,7 @@ statuses:
 | 1 | a runtime error |
 | 2 | a usage error |
 | 3 | the path, or a saved scan asked for, does not exist |
-| 4 | permission denied on a path or a file the command names, or unreadable directories under `--strict` |
+| 4 | permission denied on a path or a file the command names, or a partial read under `--strict` |
 | 5 | a saved scan is damaged, or written in an index version this duscope cannot read |
 | 130 | interrupted (Ctrl-C) |
 
@@ -52,14 +52,23 @@ statuses:
 
 ### `partial_read`
 
-Directories under the path could not be read, so the totals leave out what they
-hold: they are a lower bound. `count` says how many. A directory is unreadable
+Directories under the path could not be read, or entries the directories it
+read listed could not be examined, so the totals leave out what they hold: they
+are a lower bound. `count` says how many, directories and entries together,
+under the path read: a saved scan read at a path below its root counts those
+within it. The message names each kind it counts. A directory is unreadable
 when its permissions keep the user out, when macOS's privacy protections refuse
 it (see [`full_disk_access_missing`](#full_disk_access_missing)), when it is
 one of the macOS folders that refuse every process
 ([limits.md](limits.md#folders-no-process-may-read-macos)), or when reading it
 fails otherwise (an I/O error, for one). Each such directory is in the rows with
-the flag `unreadable` and the sizes of its own entry.
+the flag `unreadable` and the sizes of its own entry. An entry cannot be
+examined when its directory can be listed but not searched (read permission
+without execute, as mode 0644 gives a directory), or when reading it fails (a
+loop of symbolic links under `--follow-symlinks`, a name too long, an I/O
+error); it is in no row, and its directory's totals leave it out. Where
+`~/Library/Mail` or `~/Library/Safari` is among the directories, the hint is
+the one [`full_disk_access_missing`](#full_disk_access_missing) gives.
 
 `clean` gives the same code for an item its plan could not read whole while it
 measured it: what that item frees is unknown (`frees_bytes` is null), so no
@@ -82,7 +91,8 @@ What to do:
   Access the warning `full_disk_access_missing` asks for.
 - To fail rather than answer with a lower bound, give `--strict` to a list verb
   (`top`, `tree`, `by-type`, `stale`, `caches`): it exits 4
-  (`permission_denied`) when a directory under the path could not be read.
+  (`permission_denied`) when anything under the path could not be read, the
+  directories and entries `partial_read` counts.
   Only those verbs take it, so only their hint offers it; `scan` and the other
   verbs take no `--strict`.
 - For `clean`, make what is under the item readable, then run `duscope clean`
@@ -157,14 +167,31 @@ Full Disk Access has no API. Before a scan whose walk reaches your `~/Library`
 (a scan of the home, of a directory above it such as `/`, or of `~/Library`, by
 any of their paths), duscope tries to open both folders, and it warns when the
 privacy protections refuse both. The warning comes with the scan that ran the
-probe; a saved scan keeps the unreadable folders, not the warning. What the
-probe cannot tell is in
+probe; a saved scan keeps the unreadable folders, not the warning, and a verb
+that reads it later gives the same hint in its `partial_read`. What the probe
+cannot tell is in
 [limits.md](limits.md#full-disk-access-is-a-heuristic-macos).
 
 What to do: open System Settings > Privacy & Security > Full Disk Access, turn
 it on for the app the message names (add it with `+` if it is not listed), quit
-and reopen that app if macOS asks, then scan again. For an MCP client, restart
-the client, then call `duscope_scan` again.
+and reopen that app if macOS asks, then run the command the hint names, whose
+scan the next read of the path takes:
+
+- `duscope rescan --full --scan ID PATH` where the scan was saved: the saved
+  scan the verb read, the one a list verb saves before it answers, or the one
+  `scan --save` or `rescan` saved. The rescan takes that scan again, with its
+  options, into its index directory; the hint adds `--index-dir DIR` where the
+  scan is in another index directory than a command without the flag reads. A
+  rescan that reads only what changed would keep the two folders unread, since
+  the grant changes nothing on disk.
+- `duscope scan --save PATH` where nothing was saved: under `--no-save`, where
+  the index directory refused the save
+  ([`index_not_saved`](#index_not_saved)), or for a tree `import` read, which
+  no rescan takes again. A later read takes the new scan over any older saved
+  scan of the path.
+
+For an MCP client, restart the client, then call `duscope_scan` again, which
+saves its scan.
 
 ### `dataless_present`
 
@@ -604,8 +631,8 @@ cannot be looked up for the same reason: a file a flag names
 (`--exclude-from`, `--ignore-from`, `--classes`, `--trust`), the index file
 `--scan` names (and `scans --check`, `diff` and `rescan`), the configuration
 file, a table it names, or the file `import` reads. Or a list verb was given
-`--strict` and directories under the path could not be read
-([`partial_read`](#partial_read)); or, through `duscope mcp`,
+`--strict` and something under the path could not be read, a directory or an
+entry ([`partial_read`](#partial_read)); or, through `duscope mcp`,
 `duscope_delete`'s plan could not hold open a directory it was given, which
 this user may search but not list. `duscope mcp` itself gives it, before it
 serves, for a `--roots` directory this user cannot reach; one that does not

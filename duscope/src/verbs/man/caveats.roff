@@ -94,9 +94,19 @@ duscope tries to open those two folders, and warns
 .B full_disk_access_missing
 when both are refused, naming the app when it can tell it.
 When either folder is missing or opens there is no warning, and the
-warning comes with the scan that probed, not with a saved scan read later.
+warning comes with the scan that probed, not with a saved scan read later,
+whose
+.B partial_read
+gives the same hint.
 The grant is given in System Settings, Privacy & Security, Full Disk
-Access; what the probe cannot tell is in
+Access; then the hint's command takes the scan again, and the next read
+of the path takes the new one:
+.B duscope rescan \-\-full
+for a saved scan (a rescan of what changed alone would keep the folders
+unread, since the grant changes nothing on disk), or
+.B duscope scan \-\-save
+after a scan not saved.
+What the probe cannot tell is in
 .IR docs/limits.md ,
 and what to do in
 .IR docs/troubleshooting.md .

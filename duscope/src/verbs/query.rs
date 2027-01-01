@@ -126,8 +126,13 @@ pub fn scan(
     let id = save_in
         .map(|dir| scan::scan_id(&scanned).map(|id| (id, dir)))
         .transpose()?;
+    // The hints that take the scan again name the scan saved.
+    let file = id
+        .as_ref()
+        .map(|(id, dir)| (id.as_str(), duscope_core::index::index_path(dir, id)));
+    let saved = file.as_ref().map(|(id, file)| (*id, file.as_path()));
     let scanned = if let Some(style) = &style {
-        super::treemap::draw(&scanned, args, output, style)?;
+        super::treemap::draw(&scanned, args, output, style, saved)?;
         scanned
     } else {
         // scan saves its own scan below, with its excludes and its line.
@@ -138,13 +143,10 @@ pub fn scan(
         };
         let (mut envelope, footer, fresh) =
             top_envelope(fresh, &args.walk, None, "scan", false, true, None, output)?;
-        if let Some((id, _)) = &id {
-            source::saved_as(&mut envelope, id.to_string());
+        if let Some((id, dir)) = &id {
+            source::saved_as(&mut envelope, &fresh, id, dir);
         }
-        let file = id
-            .as_ref()
-            .map(|(id, dir)| duscope_core::index::index_path(dir, id));
-        envelope.next = next::list(&envelope, file.as_deref());
+        envelope.next = next::list(&envelope, saved.map(|(_, file)| file));
         output.list(&envelope, &footer)?;
         match fresh {
             Source::Fresh { scanned, .. } => *scanned,
@@ -1025,7 +1027,8 @@ fn check_seen(after: Option<&After>, total: u64) -> Result<(), Failure> {
 }
 
 /// Scans' common preparation: the size kind, now, the filters, the limit
-/// and the sort; `--strict` turns unreadable directories into exit 4.
+/// and the sort; `--strict` turns a partial read (directories it could not
+/// read, entries it could not examine) into exit 4.
 fn prepare(
     source: Source,
     walk: &WalkArgs,
@@ -1049,16 +1052,16 @@ fn prepare_at(
     owns: Owns,
     asked: Option<i64>,
 ) -> Result<Prepared, Failure> {
-    let unreadable = source.unreadable_dirs();
-    if args.is_some_and(|a| a.strict) && unreadable > 0 {
-        return Err(Failure::new(
-            Exit::Permission,
-            "permission_denied",
-            format!(
-                "{unreadable} directories could not be read, and --strict asks for all of them"
-            ),
-        )
-        .hint("Run without --strict to accept totals that leave them out"));
+    if args.is_some_and(|a| a.strict) {
+        let partial = source.partial_read();
+        if partial.count() > 0 {
+            return Err(Failure::new(
+                Exit::Permission,
+                "permission_denied",
+                format!("{}, and --strict asks for all of them", partial.said()),
+            )
+            .hint("Run without --strict to accept totals that leave them out"));
+        }
     }
     let now = match asked {
         Some(now) => now,

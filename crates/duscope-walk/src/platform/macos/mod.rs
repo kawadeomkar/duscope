@@ -17,7 +17,7 @@ mod volume;
 
 pub(super) use stat::from_stat;
 pub(super) use volume::{
-    fd_path, full_disk_access_missing, host_app, mount_info, mount_point_under, mounts,
+    below, fd_path, full_disk_access_missing, host_app, mount_info, mount_point_under, mounts,
     of as volume, reaches,
 };
 
