@@ -1079,14 +1079,22 @@ not "tokens at equal completion". Beside the mean it decides on, the summary giv
 rests on: each arm's median and range, the reduction with each task left out in turn, and Claude
 Code's price of a completed run (`cost_usd`, which weighs cache reads as an account pays for them,
 where the token sum counts them like fresh input). Arms of unequal size (a run still left for
-`--resume`) compare as completion rates, the margin taken at their mean size. The same rule
-revises D27 when json wins and confirms `plain` otherwise, read from the runs whose every duscope
-call passed no format (`default_format_runs`, from each run's `duscope.formats`), json cells
-against plain cells, with and without the skill: an agent's own `--json` or `--plain` wins over
-the cell's format, so a run that passed one measured that format. The D27 line gives every run of
-the cells and then the runs it read; when either format has no such run, D27 is undecided. A run
-that passes `--jq` to duscope counts as reaching for it, and one such run revisits D36. When no
-run completed anything the decisions are `undecided`.
+`--resume`) compare as completion rates, the margin taken at their mean size. A run that passes
+`--jq` to duscope counts as reaching for it, and one such run revisits D36. When no run completed
+anything the decisions are `undecided`.
+
+D27 is decided by the same rule, json against plain: it is revised when json wins, and `plain` is
+confirmed otherwise. It is read from the runs without the skill alone, since the skill tells the
+agent to ask for `--json` and a run with it says little of a default. Every run of those two cells
+counts, whatever format it passed: an agent that leaves the default pays for it in that default's
+cell. The tokens compared are the mean of the tasks' means, over the tasks both cells completed at
+least once. While every run completes, that is the mean of the runs; when a run fails, its task
+still weighs as much as the others. The D27 line gives every run of both formats' cells, then the
+runs it read with the tokens so compared, each task it could not compare, with the cell that never
+completed it (`tasks_not_compared`), and the least and the most the difference comes to with one
+task left out. When either cell has no run without the skill, D27 is undecided. The table's
+`no format` column (`default_format_runs`, from each run's `duscope.formats`) counts the runs whose
+every duscope call passed no format; no decision reads it.
 
 The decisions hold for the pinned model, `claude-sonnet-5-5`, which the summary's first line, the
 two decision lines and the spread's line name; when both arms complete 58 of 60 runs or more, the
