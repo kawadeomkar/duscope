@@ -1,0 +1,17 @@
+# rename_checked (unlink.rs) no longer compares what checked() reads
+# with the plan's entry: another entry that took the item's name after
+# check_entry is moved to the Trash, though clean had just read that it was
+# another, and is moved back or answered for after the move.
+# config: file
+# expect: Invariant MovesOnlyCompared is violated
+--- Clean.tla
++++ Clean.tla
+@@ -388,7 +388,7 @@
+     \* reads the entry again: the last compare before the rename.
+     with s = StatAt(fdP, "b") do
+         seen := s.obj;
+-        if s.err # "ok" \/ s.ident # plan.ident then
++        if s.err # "ok" then
+             outcome := "changed";
+             goto Finish;
+         elsif ~NoReplace then

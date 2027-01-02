@@ -86,7 +86,8 @@ InitLinks ==
      <<"MR", "c", "MF">>}
     \cup (IF ItemKind = "dir" THEN {<<"B", "c", "C">>, <<"B", "d", "D">>} ELSE {})
 InitMounts ==
-    IF Unlisted THEN {[at |-> "D", root |-> "MR", id |-> 3, listed |-> FALSE, late |-> FALSE]}
+    IF Unlisted THEN {[at |-> "D", root |-> "MR", id |-> 3, listed |-> FALSE,
+                       late |-> FALSE, missed |-> FALSE]}
     ELSE {}
 
 (* --algorithm clean
@@ -97,7 +98,7 @@ InitMounts ==
 
 variables
     links = InitLinks,      \* each folder's entries: <<folder, name, object>>
-    mounts = InitMounts,    \* [at, root, id, listed, late]: root mounted on at
+    mounts = InitMounts,    \* [at, root, id, listed, late, missed]: root mounted on at
     budget = Budget,        \* the other program's steps left
     plan = [ident |-> None, kind |-> None],  \* what the plan saw at /a/b
     outcome = "running",    \* clean's answer for the item
@@ -106,6 +107,7 @@ variables
     fbSlot = NoSlot,         \* the fallback's name, between its lstat and its renameat
     fbChanged = FALSE,      \* the other program changed that name in between
     \* What clean did, for the properties.
+    seen = None,            \* what its last compare before the move or the removal read at the item's name
     removed = {},           \* objects clean removed (unlinkat, rmdir, renamed over)
     topRemoved = {},        \* those removed at the item's own name
     across = FALSE,         \* clean removed an entry of a folder it reached through a mount
@@ -204,8 +206,8 @@ define
     PrefixOf(q, r) == Len(q) <= Len(r) /\ SubSeq(r, 1, Len(q)) = q
     \* mount_point_under (linux/mounts.rs, macos/volume.rs): the mount
     \* table read now, a mount point it lists at the path q or under it.
-    TableAt(q) == q # None /\ \E m \in mounts : /\ m.listed /\ PathOf(m.at) # None
-                                              /\ PrefixOf(q, PathOf(m.at))
+    Lists(m, q) == q # None /\ m.listed /\ PathOf(m.at) # None /\ PrefixOf(q, PathOf(m.at))
+    TableAt(q) == \E m \in mounts : Lists(m, q)
     Step(d, n, follow) ==
         LET o == IF d = None THEN None ELSE Look(d, n)
         IN IF o = None THEN None
@@ -329,6 +331,7 @@ N_open:
 N_stat:
     \* holding.stat(name) is the plan's (dev, ino) (no_mount_in)
     with s = StatAt(fdN, "b") do
+        seen := s.obj;
         if s.err # "ok" \/ s.ident # plan.ident then
             outcome := "changed";
             goto Finish;
@@ -339,8 +342,16 @@ N_path:
     \* fd_path(holding), the folder's path now, joined with the name ...
     npath := FdPath(fdN, "b");
 N_table:
-    \* ... then the mount table read (mount_point_under), for that path.
+    \* ... then the mount table read (mount_point_under), for that path. For
+    \* the properties: a mount in the item, which N_stat found at its name,
+    \* is missed when the item is not at that path now, since a folder on it
+    \* was renamed in between.
     readDone := TRUE;
+    mounts := {[m EXCEPT !.missed = /\ m.listed
+                                    /\ Ident(seen) = plan.ident
+                                    /\ m.at \in Under(seen)
+                                    /\ ~Lists(m, npath)] : m \in mounts};
+    seen := None;
     if TableAt(npath) then
         outcome := "refused";
         goto Finish;
@@ -374,8 +385,9 @@ L_check:
 L_rc_check:
     \* move_to (linux/trash.rs) makes the .trashinfo for the name tried
     \* and calls rename_checked (unlink.rs), whose checked()
-    \* reads the entry again.
+    \* reads the entry again: the last compare before the rename.
     with s = StatAt(fdP, "b") do
+        seen := s.obj;
         if s.err # "ok" \/ s.ident # plan.ident then
             outcome := "changed";
             goto Finish;
@@ -529,7 +541,9 @@ M_entry:
     \* changed. With both read as the code reads them (M_ident through the
     \* path, a failed read here going on with that inode as the id), the
     \* macos and macos-dir configs still pass: M_check judges by the id.
+    \* The last compare before the move.
     with s = StatAt(fdP, "b") do
+        seen := s.obj;
         if s.err # "ok" \/ s.ident[2] # plan.ident[2] then
             outcome := "changed";
             goto Finish;
@@ -591,8 +605,9 @@ D_check:
     \* unlink_checked or remove_dir_checked (unlink.rs): what checked() reads
     \* is the plan's (dev, ino); then its kind (stat.dir); a directory is no
     \* mount's root (stat.mount) and on its folder's device (stat.dev), or
-    \* not_crossed answers.
+    \* not_crossed answers. The last compare of what the name leads to.
     with s = StatAt(fdP, "b") do
+        seen := s.obj;
         if s.err # "ok" \/ s.ident # plan.ident then
             outcome := "changed";
             goto Finish;
@@ -631,7 +646,10 @@ D_unlink:
 D_open_b:
     \* remove_dir_checked's open_child (unlink.rs), stat_fd and the compare,
     \* and where statx did not say, MountCheck::check: the two descriptors'
-    \* mount ids on Linux; nothing more on macOS.
+    \* mount ids on Linux; nothing more on macOS. Between the compare and that
+    \* check, macOS reads the folder's link count through its descriptor
+    \* (one_link), and a folder with more than one is refused: the tree holds
+    \* none, and the other program makes none, so that decides nothing here.
     with r = OpenDir(fdP, "b") do
         if r.err # "ok" \/ Ident(r.fd.obj) # plan.ident then
             outcome := "changed";
@@ -680,8 +698,8 @@ E_stat:
     end with;
 E_open:
     \* empty's open_with(OPEN_DIR) (unlink.rs), stat_fd and the compare with
-    \* what was just read, MountCheck::check where statx did not say; then
-    \* its names (E_list).
+    \* what was just read, one_link (as in D_open_b), MountCheck::check where
+    \* statx did not say; then its names (E_list).
     with r = OpenDir(levels[Len(levels)].fd, cur) do
         if r.err = "ENOENT" then
             goto E_next;
@@ -800,7 +818,8 @@ A_step:
                 await /\ Linked(at) /\ ~Covered(at)
                       /\ ~\E m \in mounts : m.id = 2;
                 mounts := mounts \cup {[at |-> at, root |-> "MR", id |-> 2,
-                                        listed |-> TRUE, late |-> readDone]};
+                                        listed |-> TRUE, late |-> readDone,
+                                        missed |-> FALSE]};
             end with;
         or
             \* root's bind mount of a directory on itself, after the plan and
@@ -809,7 +828,8 @@ A_step:
                 await /\ pc["clean"] \in ActStart
                       /\ Linked(b) /\ ~Covered(b) /\ ~\E m \in mounts : m.id = 4;
                 mounts := mounts \cup {[at |-> b, root |-> b, id |-> 4,
-                                        listed |-> TRUE, late |-> readDone]};
+                                        listed |-> TRUE, late |-> readDone,
+                                        missed |-> FALSE]};
             end with;
         or
             \* umount(2)
@@ -832,7 +852,7 @@ end process;
 end algorithm; *)
 \* BEGIN TRANSLATION
 VARIABLES links, mounts, budget, plan, outcome, readDone, bHeld, fbSlot, 
-          fbChanged, removed, topRemoved, across, wayLink, trashed, 
+          fbChanged, seen, removed, topRemoved, across, wayLink, trashed, 
           mountsMoved, fbExcused, cleanDone, pc
 
 (* define statement *)
@@ -924,8 +944,8 @@ FdPath(fd, n) == LET q == PathOf(fd.obj) IN IF q = None THEN None ELSE Append(q,
 PrefixOf(q, r) == Len(q) <= Len(r) /\ SubSeq(r, 1, Len(q)) = q
 
 
-TableAt(q) == q # None /\ \E m \in mounts : /\ m.listed /\ PathOf(m.at) # None
-                                          /\ PrefixOf(q, PathOf(m.at))
+Lists(m, q) == q # None /\ m.listed /\ PathOf(m.at) # None /\ PrefixOf(q, PathOf(m.at))
+TableAt(q) == \E m \in mounts : Lists(m, q)
 Step(d, n, follow) ==
     LET o == IF d = None THEN None ELSE Look(d, n)
     IN IF o = None THEN None
@@ -950,7 +970,7 @@ CanMove(o, p, q) == /\ ~Covered(o)
 VARIABLES round, pfd, fdN, fdP, st, tn, id, path, npath, moved, levels, cur
 
 vars == << links, mounts, budget, plan, outcome, readDone, bHeld, fbSlot, 
-           fbChanged, removed, topRemoved, across, wayLink, trashed, 
+           fbChanged, seen, removed, topRemoved, across, wayLink, trashed, 
            mountsMoved, fbExcused, cleanDone, pc, round, pfd, fdN, fdP, st, 
            tn, id, path, npath, moved, levels, cur >>
 
@@ -966,6 +986,7 @@ Init == (* Global variables *)
         /\ bHeld = FALSE
         /\ fbSlot = NoSlot
         /\ fbChanged = FALSE
+        /\ seen = None
         /\ removed = {}
         /\ topRemoved = {}
         /\ across = FALSE
@@ -1012,10 +1033,10 @@ P_read == /\ pc["clean"] = "P_read"
                                              /\ pc' = [pc EXCEPT !["clean"] = "P_table"]
                                              /\ UNCHANGED outcome
           /\ UNCHANGED << links, mounts, budget, readDone, bHeld, fbSlot, 
-                          fbChanged, removed, topRemoved, across, wayLink, 
-                          trashed, mountsMoved, fbExcused, cleanDone, round, 
-                          fdN, fdP, st, tn, id, path, npath, moved, levels, 
-                          cur >>
+                          fbChanged, seen, removed, topRemoved, across, 
+                          wayLink, trashed, mountsMoved, fbExcused, cleanDone, 
+                          round, fdN, fdP, st, tn, id, path, npath, moved, 
+                          levels, cur >>
 
 P_table == /\ pc["clean"] = "P_table"
            /\ IF Method = "trash" /\ plan.kind = "dir" /\ TableAt(FdPath(pfd, "b"))
@@ -1024,10 +1045,10 @@ P_table == /\ pc["clean"] = "P_table"
                  ELSE /\ pc' = [pc EXCEPT !["clean"] = "P_walk"]
                       /\ UNCHANGED outcome
            /\ UNCHANGED << links, mounts, budget, plan, readDone, bHeld, 
-                           fbSlot, fbChanged, removed, topRemoved, across, 
-                           wayLink, trashed, mountsMoved, fbExcused, cleanDone, 
-                           round, pfd, fdN, fdP, st, tn, id, path, npath, 
-                           moved, levels, cur >>
+                           fbSlot, fbChanged, seen, removed, topRemoved, 
+                           across, wayLink, trashed, mountsMoved, fbExcused, 
+                           cleanDone, round, pfd, fdN, fdP, st, tn, id, path, 
+                           npath, moved, levels, cur >>
 
 P_walk == /\ pc["clean"] = "P_walk"
           /\ LET r == PlanLook IN
@@ -1052,9 +1073,10 @@ P_walk == /\ pc["clean"] = "P_walk"
                                              /\ round' = round
                                   /\ UNCHANGED outcome
           /\ UNCHANGED << links, mounts, budget, plan, readDone, bHeld, fbSlot, 
-                          fbChanged, removed, topRemoved, across, wayLink, 
-                          trashed, mountsMoved, fbExcused, cleanDone, pfd, fdN, 
-                          fdP, st, tn, id, path, npath, moved, levels, cur >>
+                          fbChanged, seen, removed, topRemoved, across, 
+                          wayLink, trashed, mountsMoved, fbExcused, cleanDone, 
+                          pfd, fdN, fdP, st, tn, id, path, npath, moved, 
+                          levels, cur >>
 
 N_open == /\ pc["clean"] = "N_open"
           /\ LET r == WayOpen IN
@@ -1067,17 +1089,19 @@ N_open == /\ pc["clean"] = "N_open"
                           /\ pc' = [pc EXCEPT !["clean"] = "N_stat"]
                           /\ UNCHANGED outcome
           /\ UNCHANGED << links, mounts, budget, plan, readDone, bHeld, fbSlot, 
-                          fbChanged, removed, topRemoved, across, trashed, 
-                          mountsMoved, fbExcused, cleanDone, round, pfd, fdP, 
-                          st, tn, id, path, npath, moved, levels, cur >>
+                          fbChanged, seen, removed, topRemoved, across, 
+                          trashed, mountsMoved, fbExcused, cleanDone, round, 
+                          pfd, fdP, st, tn, id, path, npath, moved, levels, 
+                          cur >>
 
 N_stat == /\ pc["clean"] = "N_stat"
           /\ LET s == StatAt(fdN, "b") IN
-               IF s.err # "ok" \/ s.ident # plan.ident
-                  THEN /\ outcome' = "changed"
-                       /\ pc' = [pc EXCEPT !["clean"] = "Finish"]
-                  ELSE /\ pc' = [pc EXCEPT !["clean"] = "N_path"]
-                       /\ UNCHANGED outcome
+               /\ seen' = s.obj
+               /\ IF s.err # "ok" \/ s.ident # plan.ident
+                     THEN /\ outcome' = "changed"
+                          /\ pc' = [pc EXCEPT !["clean"] = "Finish"]
+                     ELSE /\ pc' = [pc EXCEPT !["clean"] = "N_path"]
+                          /\ UNCHANGED outcome
           /\ UNCHANGED << links, mounts, budget, plan, readDone, bHeld, fbSlot, 
                           fbChanged, removed, topRemoved, across, wayLink, 
                           trashed, mountsMoved, fbExcused, cleanDone, round, 
@@ -1088,13 +1112,18 @@ N_path == /\ pc["clean"] = "N_path"
           /\ npath' = FdPath(fdN, "b")
           /\ pc' = [pc EXCEPT !["clean"] = "N_table"]
           /\ UNCHANGED << links, mounts, budget, plan, outcome, readDone, 
-                          bHeld, fbSlot, fbChanged, removed, topRemoved, 
+                          bHeld, fbSlot, fbChanged, seen, removed, topRemoved, 
                           across, wayLink, trashed, mountsMoved, fbExcused, 
                           cleanDone, round, pfd, fdN, fdP, st, tn, id, path, 
                           moved, levels, cur >>
 
 N_table == /\ pc["clean"] = "N_table"
            /\ readDone' = TRUE
+           /\ mounts' = {[m EXCEPT !.missed = /\ m.listed
+                                              /\ Ident(seen) = plan.ident
+                                              /\ m.at \in Under(seen)
+                                              /\ ~Lists(m, npath)] : m \in mounts}
+           /\ seen' = None
            /\ IF TableAt(npath)
                  THEN /\ outcome' = "refused"
                       /\ pc' = [pc EXCEPT !["clean"] = "Finish"]
@@ -1102,11 +1131,10 @@ N_table == /\ pc["clean"] = "N_table"
                             THEN /\ pc' = [pc EXCEPT !["clean"] = "L_open"]
                             ELSE /\ pc' = [pc EXCEPT !["clean"] = "M_open"]
                       /\ UNCHANGED outcome
-           /\ UNCHANGED << links, mounts, budget, plan, bHeld, fbSlot, 
-                           fbChanged, removed, topRemoved, across, wayLink, 
-                           trashed, mountsMoved, fbExcused, cleanDone, round, 
-                           pfd, fdN, fdP, st, tn, id, path, npath, moved, 
-                           levels, cur >>
+           /\ UNCHANGED << links, budget, plan, bHeld, fbSlot, fbChanged, 
+                           removed, topRemoved, across, wayLink, trashed, 
+                           mountsMoved, fbExcused, cleanDone, round, pfd, fdN, 
+                           fdP, st, tn, id, path, npath, moved, levels, cur >>
 
 L_open == /\ pc["clean"] = "L_open"
           /\ LET r == WayOpen IN
@@ -1119,9 +1147,10 @@ L_open == /\ pc["clean"] = "L_open"
                           /\ pc' = [pc EXCEPT !["clean"] = "L_check"]
                           /\ UNCHANGED outcome
           /\ UNCHANGED << links, mounts, budget, plan, readDone, bHeld, fbSlot, 
-                          fbChanged, removed, topRemoved, across, trashed, 
-                          mountsMoved, fbExcused, cleanDone, round, pfd, fdN, 
-                          st, tn, id, path, npath, moved, levels, cur >>
+                          fbChanged, seen, removed, topRemoved, across, 
+                          trashed, mountsMoved, fbExcused, cleanDone, round, 
+                          pfd, fdN, st, tn, id, path, npath, moved, levels, 
+                          cur >>
 
 L_check == /\ pc["clean"] = "L_check"
            /\ LET s == StatAt(fdP, "b") IN
@@ -1131,20 +1160,21 @@ L_check == /\ pc["clean"] = "L_check"
                    ELSE /\ pc' = [pc EXCEPT !["clean"] = "L_rc_check"]
                         /\ UNCHANGED outcome
            /\ UNCHANGED << links, mounts, budget, plan, readDone, bHeld, 
-                           fbSlot, fbChanged, removed, topRemoved, across, 
-                           wayLink, trashed, mountsMoved, fbExcused, cleanDone, 
-                           round, pfd, fdN, fdP, st, tn, id, path, npath, 
-                           moved, levels, cur >>
+                           fbSlot, fbChanged, seen, removed, topRemoved, 
+                           across, wayLink, trashed, mountsMoved, fbExcused, 
+                           cleanDone, round, pfd, fdN, fdP, st, tn, id, path, 
+                           npath, moved, levels, cur >>
 
 L_rc_check == /\ pc["clean"] = "L_rc_check"
               /\ LET s == StatAt(fdP, "b") IN
-                   IF s.err # "ok" \/ s.ident # plan.ident
-                      THEN /\ outcome' = "changed"
-                           /\ pc' = [pc EXCEPT !["clean"] = "Finish"]
-                      ELSE /\ IF ~NoReplace
-                                 THEN /\ pc' = [pc EXCEPT !["clean"] = "L_fb_lstat"]
-                                 ELSE /\ pc' = [pc EXCEPT !["clean"] = "L_rename"]
-                           /\ UNCHANGED outcome
+                   /\ seen' = s.obj
+                   /\ IF s.err # "ok" \/ s.ident # plan.ident
+                         THEN /\ outcome' = "changed"
+                              /\ pc' = [pc EXCEPT !["clean"] = "Finish"]
+                         ELSE /\ IF ~NoReplace
+                                    THEN /\ pc' = [pc EXCEPT !["clean"] = "L_fb_lstat"]
+                                    ELSE /\ pc' = [pc EXCEPT !["clean"] = "L_rename"]
+                              /\ UNCHANGED outcome
               /\ UNCHANGED << links, mounts, budget, plan, readDone, bHeld, 
                               fbSlot, fbChanged, removed, topRemoved, across, 
                               wayLink, trashed, mountsMoved, fbExcused, 
@@ -1181,9 +1211,9 @@ L_rename == /\ pc["clean"] = "L_rename"
                                                  /\ UNCHANGED outcome
                                       /\ tn' = tn
             /\ UNCHANGED << mounts, budget, plan, readDone, bHeld, fbSlot, 
-                            fbChanged, removed, topRemoved, across, wayLink, 
-                            fbExcused, cleanDone, round, pfd, fdN, fdP, st, id, 
-                            path, npath, moved, levels, cur >>
+                            fbChanged, seen, removed, topRemoved, across, 
+                            wayLink, fbExcused, cleanDone, round, pfd, fdN, 
+                            fdP, st, id, path, npath, moved, levels, cur >>
 
 L_fb_lstat == /\ pc["clean"] = "L_fb_lstat"
               /\ IF EntryOf("T", TName[tn]) # None
@@ -1200,10 +1230,10 @@ L_fb_lstat == /\ pc["clean"] = "L_fb_lstat"
                          /\ pc' = [pc EXCEPT !["clean"] = "L_fb_rename"]
                          /\ UNCHANGED << outcome, tn >>
               /\ UNCHANGED << links, mounts, budget, plan, readDone, bHeld, 
-                              removed, topRemoved, across, wayLink, trashed, 
-                              mountsMoved, fbExcused, cleanDone, round, pfd, 
-                              fdN, fdP, st, id, path, npath, moved, levels, 
-                              cur >>
+                              seen, removed, topRemoved, across, wayLink, 
+                              trashed, mountsMoved, fbExcused, cleanDone, 
+                              round, pfd, fdN, fdP, st, id, path, npath, moved, 
+                              levels, cur >>
 
 L_fb_rename == /\ pc["clean"] = "L_fb_rename"
                /\ LET o == EntryOf(fdP.obj, "b") IN
@@ -1229,7 +1259,7 @@ L_fb_rename == /\ pc["clean"] = "L_fb_rename"
                                             /\ pc' = [pc EXCEPT !["clean"] = "L_after"]
                                             /\ UNCHANGED outcome
                /\ UNCHANGED << mounts, budget, plan, readDone, bHeld, 
-                               fbChanged, topRemoved, across, wayLink, 
+                               fbChanged, seen, topRemoved, across, wayLink, 
                                cleanDone, round, pfd, fdN, fdP, st, tn, id, 
                                path, npath, moved, levels, cur >>
 
@@ -1243,10 +1273,10 @@ L_after == /\ pc["clean"] = "L_after"
                               ELSE /\ pc' = [pc EXCEPT !["clean"] = "L_back"]
                         /\ UNCHANGED outcome
            /\ UNCHANGED << links, mounts, budget, plan, readDone, bHeld, 
-                           fbSlot, fbChanged, removed, topRemoved, across, 
-                           wayLink, trashed, mountsMoved, fbExcused, cleanDone, 
-                           round, pfd, fdN, fdP, st, tn, id, path, npath, 
-                           moved, levels, cur >>
+                           fbSlot, fbChanged, seen, removed, topRemoved, 
+                           across, wayLink, trashed, mountsMoved, fbExcused, 
+                           cleanDone, round, pfd, fdN, fdP, st, tn, id, path, 
+                           npath, moved, levels, cur >>
 
 L_back == /\ pc["clean"] = "L_back"
           /\ LET o == EntryOf("T", TName[tn]) IN
@@ -1261,9 +1291,9 @@ L_back == /\ pc["clean"] = "L_back"
                          /\ outcome' = "changed"
                          /\ pc' = [pc EXCEPT !["clean"] = "Finish"]
           /\ UNCHANGED << mounts, budget, plan, readDone, bHeld, fbSlot, 
-                          fbChanged, removed, topRemoved, across, wayLink, 
-                          fbExcused, cleanDone, round, pfd, fdN, fdP, st, tn, 
-                          id, path, npath, moved, levels, cur >>
+                          fbChanged, seen, removed, topRemoved, across, 
+                          wayLink, fbExcused, cleanDone, round, pfd, fdN, fdP, 
+                          st, tn, id, path, npath, moved, levels, cur >>
 
 L_back_lstat == /\ pc["clean"] = "L_back_lstat"
                 /\ IF EntryOf(fdP.obj, "b") # None
@@ -1275,10 +1305,10 @@ L_back_lstat == /\ pc["clean"] = "L_back_lstat"
                            /\ pc' = [pc EXCEPT !["clean"] = "L_back_rename"]
                            /\ UNCHANGED outcome
                 /\ UNCHANGED << links, mounts, budget, plan, readDone, bHeld, 
-                                removed, topRemoved, across, wayLink, trashed, 
-                                mountsMoved, fbExcused, cleanDone, round, pfd, 
-                                fdN, fdP, st, tn, id, path, npath, moved, 
-                                levels, cur >>
+                                seen, removed, topRemoved, across, wayLink, 
+                                trashed, mountsMoved, fbExcused, cleanDone, 
+                                round, pfd, fdN, fdP, st, tn, id, path, npath, 
+                                moved, levels, cur >>
 
 L_back_rename == /\ pc["clean"] = "L_back_rename"
                  /\ LET o == EntryOf("T", TName[tn]) IN
@@ -1297,7 +1327,7 @@ L_back_rename == /\ pc["clean"] = "L_back_rename"
                                    /\ outcome' = "changed"
                                    /\ pc' = [pc EXCEPT !["clean"] = "Finish"]
                  /\ UNCHANGED << mounts, budget, plan, readDone, bHeld, 
-                                 fbChanged, topRemoved, across, wayLink, 
+                                 fbChanged, seen, topRemoved, across, wayLink, 
                                  cleanDone, round, pfd, fdN, fdP, st, tn, id, 
                                  path, npath, moved, levels, cur >>
 
@@ -1312,9 +1342,10 @@ M_open == /\ pc["clean"] = "M_open"
                           /\ pc' = [pc EXCEPT !["clean"] = "M_ident"]
                           /\ UNCHANGED outcome
           /\ UNCHANGED << links, mounts, budget, plan, readDone, bHeld, fbSlot, 
-                          fbChanged, removed, topRemoved, across, trashed, 
-                          mountsMoved, fbExcused, cleanDone, round, pfd, fdN, 
-                          st, tn, id, path, npath, moved, levels, cur >>
+                          fbChanged, seen, removed, topRemoved, across, 
+                          trashed, mountsMoved, fbExcused, cleanDone, round, 
+                          pfd, fdN, st, tn, id, path, npath, moved, levels, 
+                          cur >>
 
 M_ident == /\ pc["clean"] = "M_ident"
            /\ LET s == StatAt(fdP, "b") IN
@@ -1324,20 +1355,21 @@ M_ident == /\ pc["clean"] = "M_ident"
                    ELSE /\ pc' = [pc EXCEPT !["clean"] = "M_entry"]
                         /\ UNCHANGED outcome
            /\ UNCHANGED << links, mounts, budget, plan, readDone, bHeld, 
-                           fbSlot, fbChanged, removed, topRemoved, across, 
-                           wayLink, trashed, mountsMoved, fbExcused, cleanDone, 
-                           round, pfd, fdN, fdP, st, tn, id, path, npath, 
-                           moved, levels, cur >>
+                           fbSlot, fbChanged, seen, removed, topRemoved, 
+                           across, wayLink, trashed, mountsMoved, fbExcused, 
+                           cleanDone, round, pfd, fdN, fdP, st, tn, id, path, 
+                           npath, moved, levels, cur >>
 
 M_entry == /\ pc["clean"] = "M_entry"
            /\ LET s == StatAt(fdP, "b") IN
-                IF s.err # "ok" \/ s.ident[2] # plan.ident[2]
-                   THEN /\ outcome' = "changed"
-                        /\ pc' = [pc EXCEPT !["clean"] = "Finish"]
-                        /\ id' = id
-                   ELSE /\ id' = s.obj
-                        /\ pc' = [pc EXCEPT !["clean"] = "M_resolve"]
-                        /\ UNCHANGED outcome
+                /\ seen' = s.obj
+                /\ IF s.err # "ok" \/ s.ident[2] # plan.ident[2]
+                      THEN /\ outcome' = "changed"
+                           /\ pc' = [pc EXCEPT !["clean"] = "Finish"]
+                           /\ id' = id
+                      ELSE /\ id' = s.obj
+                           /\ pc' = [pc EXCEPT !["clean"] = "M_resolve"]
+                           /\ UNCHANGED outcome
            /\ UNCHANGED << links, mounts, budget, plan, readDone, bHeld, 
                            fbSlot, fbChanged, removed, topRemoved, across, 
                            wayLink, trashed, mountsMoved, fbExcused, cleanDone, 
@@ -1348,10 +1380,10 @@ M_resolve == /\ pc["clean"] = "M_resolve"
              /\ path' = PathOf(fdP.obj)
              /\ pc' = [pc EXCEPT !["clean"] = "M_move"]
              /\ UNCHANGED << links, mounts, budget, plan, outcome, readDone, 
-                             bHeld, fbSlot, fbChanged, removed, topRemoved, 
-                             across, wayLink, trashed, mountsMoved, fbExcused, 
-                             cleanDone, round, pfd, fdN, fdP, st, tn, id, 
-                             npath, moved, levels, cur >>
+                             bHeld, fbSlot, fbChanged, seen, removed, 
+                             topRemoved, across, wayLink, trashed, mountsMoved, 
+                             fbExcused, cleanDone, round, pfd, fdN, fdP, st, 
+                             tn, id, npath, moved, levels, cur >>
 
 M_move == /\ pc["clean"] = "M_move"
           /\ LET d == IF path = None THEN None ELSE Resolve(path, MacFollow) IN
@@ -1372,9 +1404,9 @@ M_move == /\ pc["clean"] = "M_move"
                                     /\ pc' = [pc EXCEPT !["clean"] = "M_check"]
                                     /\ UNCHANGED outcome
           /\ UNCHANGED << mounts, budget, plan, readDone, bHeld, fbSlot, 
-                          fbChanged, removed, topRemoved, across, wayLink, 
-                          fbExcused, cleanDone, round, pfd, fdN, fdP, st, tn, 
-                          id, path, npath, levels, cur >>
+                          fbChanged, seen, removed, topRemoved, across, 
+                          wayLink, fbExcused, cleanDone, round, pfd, fdN, fdP, 
+                          st, tn, id, path, npath, levels, cur >>
 
 M_check == /\ pc["clean"] = "M_check"
            /\ IF moved = id \/ Ident(moved) = plan.ident
@@ -1382,10 +1414,10 @@ M_check == /\ pc["clean"] = "M_check"
                  ELSE /\ outcome' = "unshown"
            /\ pc' = [pc EXCEPT !["clean"] = "Finish"]
            /\ UNCHANGED << links, mounts, budget, plan, readDone, bHeld, 
-                           fbSlot, fbChanged, removed, topRemoved, across, 
-                           wayLink, trashed, mountsMoved, fbExcused, cleanDone, 
-                           round, pfd, fdN, fdP, st, tn, id, path, npath, 
-                           moved, levels, cur >>
+                           fbSlot, fbChanged, seen, removed, topRemoved, 
+                           across, wayLink, trashed, mountsMoved, fbExcused, 
+                           cleanDone, round, pfd, fdN, fdP, st, tn, id, path, 
+                           npath, moved, levels, cur >>
 
 D_open == /\ pc["clean"] = "D_open"
           /\ LET r == WayOpen IN
@@ -1398,34 +1430,36 @@ D_open == /\ pc["clean"] = "D_open"
                           /\ pc' = [pc EXCEPT !["clean"] = "D_check"]
                           /\ UNCHANGED outcome
           /\ UNCHANGED << links, mounts, budget, plan, readDone, bHeld, fbSlot, 
-                          fbChanged, removed, topRemoved, across, trashed, 
-                          mountsMoved, fbExcused, cleanDone, round, pfd, fdN, 
-                          st, tn, id, path, npath, moved, levels, cur >>
+                          fbChanged, seen, removed, topRemoved, across, 
+                          trashed, mountsMoved, fbExcused, cleanDone, round, 
+                          pfd, fdN, st, tn, id, path, npath, moved, levels, 
+                          cur >>
 
 D_check == /\ pc["clean"] = "D_check"
            /\ LET s == StatAt(fdP, "b") IN
-                IF s.err # "ok" \/ s.ident # plan.ident
-                   THEN /\ outcome' = "changed"
-                        /\ pc' = [pc EXCEPT !["clean"] = "Finish"]
-                        /\ st' = st
-                   ELSE /\ IF plan.kind # "dir"
-                              THEN /\ IF s.kind = "dir"
-                                         THEN /\ outcome' = "changed"
-                                              /\ pc' = [pc EXCEPT !["clean"] = "Finish"]
-                                         ELSE /\ pc' = [pc EXCEPT !["clean"] = "D_unlink"]
-                                              /\ UNCHANGED outcome
-                                   /\ st' = st
-                              ELSE /\ IF s.kind # "dir"
-                                         THEN /\ outcome' = "changed"
-                                              /\ pc' = [pc EXCEPT !["clean"] = "Finish"]
-                                              /\ st' = st
-                                         ELSE /\ IF s.mount = "yes" \/ s.dev # Dev(fdP.obj)
-                                                    THEN /\ outcome' = "refused"
-                                                         /\ pc' = [pc EXCEPT !["clean"] = "Finish"]
-                                                         /\ st' = st
-                                                    ELSE /\ st' = s
-                                                         /\ pc' = [pc EXCEPT !["clean"] = "D_open_b"]
-                                                         /\ UNCHANGED outcome
+                /\ seen' = s.obj
+                /\ IF s.err # "ok" \/ s.ident # plan.ident
+                      THEN /\ outcome' = "changed"
+                           /\ pc' = [pc EXCEPT !["clean"] = "Finish"]
+                           /\ st' = st
+                      ELSE /\ IF plan.kind # "dir"
+                                 THEN /\ IF s.kind = "dir"
+                                            THEN /\ outcome' = "changed"
+                                                 /\ pc' = [pc EXCEPT !["clean"] = "Finish"]
+                                            ELSE /\ pc' = [pc EXCEPT !["clean"] = "D_unlink"]
+                                                 /\ UNCHANGED outcome
+                                      /\ st' = st
+                                 ELSE /\ IF s.kind # "dir"
+                                            THEN /\ outcome' = "changed"
+                                                 /\ pc' = [pc EXCEPT !["clean"] = "Finish"]
+                                                 /\ st' = st
+                                            ELSE /\ IF s.mount = "yes" \/ s.dev # Dev(fdP.obj)
+                                                       THEN /\ outcome' = "refused"
+                                                            /\ pc' = [pc EXCEPT !["clean"] = "Finish"]
+                                                            /\ st' = st
+                                                       ELSE /\ st' = s
+                                                            /\ pc' = [pc EXCEPT !["clean"] = "D_open_b"]
+                                                            /\ UNCHANGED outcome
            /\ UNCHANGED << links, mounts, budget, plan, readDone, bHeld, 
                            fbSlot, fbChanged, removed, topRemoved, across, 
                            wayLink, trashed, mountsMoved, fbExcused, cleanDone, 
@@ -1444,9 +1478,9 @@ D_unlink == /\ pc["clean"] = "D_unlink"
                          /\ outcome' = "deleted"
                          /\ pc' = [pc EXCEPT !["clean"] = "Finish"]
             /\ UNCHANGED << mounts, budget, plan, readDone, bHeld, fbSlot, 
-                            fbChanged, across, wayLink, trashed, mountsMoved, 
-                            fbExcused, cleanDone, round, pfd, fdN, fdP, st, tn, 
-                            id, path, npath, moved, levels, cur >>
+                            fbChanged, seen, across, wayLink, trashed, 
+                            mountsMoved, fbExcused, cleanDone, round, pfd, fdN, 
+                            fdP, st, tn, id, path, npath, moved, levels, cur >>
 
 D_open_b == /\ pc["clean"] = "D_open_b"
             /\ LET r == OpenDir(fdP, "b") IN
@@ -1463,9 +1497,10 @@ D_open_b == /\ pc["clean"] = "D_open_b"
                                     /\ pc' = [pc EXCEPT !["clean"] = "E_list"]
                                     /\ UNCHANGED outcome
             /\ UNCHANGED << links, mounts, budget, plan, readDone, fbSlot, 
-                            fbChanged, removed, topRemoved, across, wayLink, 
-                            trashed, mountsMoved, fbExcused, cleanDone, round, 
-                            pfd, fdN, fdP, st, tn, id, path, npath, moved, cur >>
+                            fbChanged, seen, removed, topRemoved, across, 
+                            wayLink, trashed, mountsMoved, fbExcused, 
+                            cleanDone, round, pfd, fdN, fdP, st, tn, id, path, 
+                            npath, moved, cur >>
 
 E_list == /\ pc["clean"] = "E_list"
           /\ levels' = [levels EXCEPT ![Len(levels)].names = LET ns == {l[2] : l \in {k \in links : k[1] = levels[Len(levels)].fd.obj}}
@@ -1473,7 +1508,7 @@ E_list == /\ pc["clean"] = "E_list"
                                                                     \A i, j \in 1 .. Cardinality(ns) : i < j => q[i] # q[j]]
           /\ pc' = [pc EXCEPT !["clean"] = "E_next"]
           /\ UNCHANGED << links, mounts, budget, plan, outcome, readDone, 
-                          bHeld, fbSlot, fbChanged, removed, topRemoved, 
+                          bHeld, fbSlot, fbChanged, seen, removed, topRemoved, 
                           across, wayLink, trashed, mountsMoved, fbExcused, 
                           cleanDone, round, pfd, fdN, fdP, st, tn, id, path, 
                           npath, moved, cur >>
@@ -1486,7 +1521,7 @@ E_next == /\ pc["clean"] = "E_next"
                      /\ levels' = [levels EXCEPT ![Len(levels)].names = Tail(levels[Len(levels)].names)]
                      /\ pc' = [pc EXCEPT !["clean"] = "E_stat"]
           /\ UNCHANGED << links, mounts, budget, plan, outcome, readDone, 
-                          bHeld, fbSlot, fbChanged, removed, topRemoved, 
+                          bHeld, fbSlot, fbChanged, seen, removed, topRemoved, 
                           across, wayLink, trashed, mountsMoved, fbExcused, 
                           cleanDone, round, pfd, fdN, fdP, st, tn, id, path, 
                           npath, moved >>
@@ -1507,10 +1542,10 @@ E_stat == /\ pc["clean"] = "E_stat"
                              ELSE /\ pc' = [pc EXCEPT !["clean"] = "E_unlink"]
                                   /\ UNCHANGED << outcome, st >>
           /\ UNCHANGED << links, mounts, budget, plan, readDone, bHeld, fbSlot, 
-                          fbChanged, removed, topRemoved, across, wayLink, 
-                          trashed, mountsMoved, fbExcused, cleanDone, round, 
-                          pfd, fdN, fdP, tn, id, path, npath, moved, levels, 
-                          cur >>
+                          fbChanged, seen, removed, topRemoved, across, 
+                          wayLink, trashed, mountsMoved, fbExcused, cleanDone, 
+                          round, pfd, fdN, fdP, tn, id, path, npath, moved, 
+                          levels, cur >>
 
 E_open == /\ pc["clean"] = "E_open"
           /\ LET r == OpenDir(levels[Len(levels)].fd, cur) IN
@@ -1530,9 +1565,10 @@ E_open == /\ pc["clean"] = "E_open"
                                              /\ pc' = [pc EXCEPT !["clean"] = "E_list"]
                                              /\ UNCHANGED outcome
           /\ UNCHANGED << links, mounts, budget, plan, readDone, bHeld, fbSlot, 
-                          fbChanged, removed, topRemoved, across, wayLink, 
-                          trashed, mountsMoved, fbExcused, cleanDone, round, 
-                          pfd, fdN, fdP, st, tn, id, path, npath, moved, cur >>
+                          fbChanged, seen, removed, topRemoved, across, 
+                          wayLink, trashed, mountsMoved, fbExcused, cleanDone, 
+                          round, pfd, fdN, fdP, st, tn, id, path, npath, moved, 
+                          cur >>
 
 E_unlink == /\ pc["clean"] = "E_unlink"
             /\ LET o == EntryOf(levels[Len(levels)].fd.obj, cur) IN
@@ -1549,7 +1585,7 @@ E_unlink == /\ pc["clean"] = "E_unlink"
                                     /\ pc' = [pc EXCEPT !["clean"] = "E_next"]
                                     /\ UNCHANGED outcome
             /\ UNCHANGED << mounts, budget, plan, readDone, bHeld, fbSlot, 
-                            fbChanged, topRemoved, wayLink, trashed, 
+                            fbChanged, seen, topRemoved, wayLink, trashed, 
                             mountsMoved, fbExcused, cleanDone, round, pfd, fdN, 
                             fdP, st, tn, id, path, npath, moved, levels, cur >>
 
@@ -1577,9 +1613,9 @@ E_up == /\ pc["clean"] = "E_up"
                                                   /\ pc' = [pc EXCEPT !["clean"] = "E_next"]
                                                   /\ UNCHANGED outcome
         /\ UNCHANGED << mounts, budget, plan, readDone, bHeld, fbSlot, 
-                        fbChanged, topRemoved, wayLink, trashed, mountsMoved, 
-                        fbExcused, cleanDone, round, pfd, fdN, fdP, st, tn, id, 
-                        path, npath, moved, cur >>
+                        fbChanged, seen, topRemoved, wayLink, trashed, 
+                        mountsMoved, fbExcused, cleanDone, round, pfd, fdN, 
+                        fdP, st, tn, id, path, npath, moved, cur >>
 
 D_rmdir == /\ pc["clean"] = "D_rmdir"
            /\ LET o == EntryOf(fdP.obj, "b") IN
@@ -1600,15 +1636,15 @@ D_rmdir == /\ pc["clean"] = "D_rmdir"
                                       /\ outcome' = "deleted"
                                       /\ pc' = [pc EXCEPT !["clean"] = "Finish"]
            /\ UNCHANGED << mounts, budget, plan, readDone, fbSlot, fbChanged, 
-                           across, wayLink, trashed, mountsMoved, fbExcused, 
-                           cleanDone, round, pfd, fdN, fdP, st, tn, id, path, 
-                           npath, moved, cur >>
+                           seen, across, wayLink, trashed, mountsMoved, 
+                           fbExcused, cleanDone, round, pfd, fdN, fdP, st, tn, 
+                           id, path, npath, moved, cur >>
 
 Finish == /\ pc["clean"] = "Finish"
           /\ cleanDone' = TRUE
           /\ pc' = [pc EXCEPT !["clean"] = "Done"]
           /\ UNCHANGED << links, mounts, budget, plan, outcome, readDone, 
-                          bHeld, fbSlot, fbChanged, removed, topRemoved, 
+                          bHeld, fbSlot, fbChanged, seen, removed, topRemoved, 
                           across, wayLink, trashed, mountsMoved, fbExcused, 
                           round, pfd, fdN, fdP, st, tn, id, path, npath, moved, 
                           levels, cur >>
@@ -1656,13 +1692,15 @@ A_step == /\ pc["adv"] = "A_step"
                                 /\ /\ Linked(at) /\ ~Covered(at)
                                    /\ ~\E m \in mounts : m.id = 2
                                 /\ mounts' = (mounts \cup {[at |-> at, root |-> "MR", id |-> 2,
-                                                            listed |-> TRUE, late |-> readDone]})
+                                                            listed |-> TRUE, late |-> readDone,
+                                                            missed |-> FALSE]})
                            /\ UNCHANGED <<links, fbChanged>>
                         \/ /\ \E b \in Binds:
                                 /\ /\ pc["clean"] \in ActStart
                                    /\ Linked(b) /\ ~Covered(b) /\ ~\E m \in mounts : m.id = 4
                                 /\ mounts' = (mounts \cup {[at |-> b, root |-> b, id |-> 4,
-                                                            listed |-> TRUE, late |-> readDone]})
+                                                            listed |-> TRUE, late |-> readDone,
+                                                            missed |-> FALSE]})
                            /\ UNCHANGED <<links, fbChanged>>
                         \/ /\ \E m \in {k \in mounts : k.id \in {2, 4}}:
                                 mounts' = mounts \ {m}
@@ -1678,10 +1716,10 @@ A_step == /\ pc["adv"] = "A_step"
                      /\ pc' = [pc EXCEPT !["adv"] = "A_step"]
                 ELSE /\ pc' = [pc EXCEPT !["adv"] = "Done"]
                      /\ UNCHANGED << links, mounts, budget, fbChanged >>
-          /\ UNCHANGED << plan, outcome, readDone, bHeld, fbSlot, removed, 
-                          topRemoved, across, wayLink, trashed, mountsMoved, 
-                          fbExcused, cleanDone, round, pfd, fdN, fdP, st, tn, 
-                          id, path, npath, moved, levels, cur >>
+          /\ UNCHANGED << plan, outcome, readDone, bHeld, fbSlot, seen, 
+                          removed, topRemoved, across, wayLink, trashed, 
+                          mountsMoved, fbExcused, cleanDone, round, pfd, fdN, 
+                          fdP, st, tn, id, path, npath, moved, levels, cur >>
 
 Adv == A_step
 
@@ -1705,10 +1743,14 @@ Termination == <>(\A self \in ProcSet: pc[self] = "Done")
 \* What the documents allow (StatedLimits): an entry that took the item's
 \* name and stays in the Trash with an answer that says to look there
 \* ("could not be moved back" on Linux, not found where the move put it on
-\* macOS), and an entry the rename_noreplace fallback renamed over, made at
-\* that name between its lstat and its rename.
+\* macOS), an entry the rename_noreplace fallback renamed over, made at
+\* that name between its lstat and its rename, and an entry --permanent
+\* removes by the item's name, which took that name after the check.
 Reported == StatedLimits /\ outcome \in {"stranded", "unshown"}
 Excused == IF StatedLimits THEN fbExcused ELSE {}
+
+\* o took the item's name after clean's last compare of what was there.
+TookName(o) == seen # None /\ o # seen
 
 \* What clean moved into the Trash and is there now, but for an entry that
 \* was there before clean ran.
@@ -1717,8 +1759,17 @@ InTrash == {o \in trashed : \E l \in links : l[1] = "T" /\ l[3] = o} \ {"Old"}
 \* Clean removes at the item's name, and leaves in the Trash, only an entry
 \* with the plan's (device, inode).
 OnlyPlanned ==
-    /\ \A o \in topRemoved : Ident(o) = plan.ident
+    /\ \A o \in topRemoved : Ident(o) = plan.ident \/ (StatedLimits /\ TookName(o))
     /\ cleanDone => \A o \in InTrash : Ident(o) = plan.ident \/ Reported
+
+\* No entry that fails a compare is moved to the Trash, whatever clean answers
+\* and whether or not it moves the entry back: one that is not the plan's
+\* moves only when it took the item's name after clean's last compare before
+\* the move. macOS, which moves nothing back, is judged once clean has ended,
+\* which says the same: what was moved stays in trashed.
+MovesOnlyCompared ==
+    Platform = "linux" \/ cleanDone =>
+        \A o \in trashed : Ident(o) = plan.ident \/ TookName(o)
 
 \* Nothing else is removed: none of the user's other entries, the Trash's
 \* or a volume's, and a move to the Trash removes nothing.
@@ -1733,8 +1784,13 @@ NeverAcross == ~across
 NoLinkFollowed == ~wayLink
 
 \* A move to the Trash takes no mounted volume with it, but one mounted
-\* after the act read the mount table.
-NoMountTrashed == \A m \in mountsMoved : StatedLimits /\ m.late
+\* after the act read the mount table, or one that read missed.
+NoMountTrashed == \A m \in mountsMoved : StatedLimits /\ (m.late \/ m.missed)
+
+\* NoMountTrashed for limits/mount-missed.cfg, which shows the second of the
+\* two: a volume mounted after the read, which limits/mount-late.cfg shows
+\* with fewer steps, stays allowed.
+NoMountMissed == \A m \in mountsMoved : m.late \/ (StatedLimits /\ m.missed)
 
 \* An item refused, gone or replaced is left where it is, but where the
 \* answer says to look in the Trash.

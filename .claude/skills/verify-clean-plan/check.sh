@@ -23,7 +23,7 @@ ver=1.7.4
 # sha256 of https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
 want_sha=936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
 jar=${DUSCOPE_TLA_JAR:-${XDG_CACHE_HOME:-$HOME/.cache}/duscope-formal/tla2tools-$ver.jar}
-configs_all="fast unlisted mounts permanent permanent-old permanent-file fallback file macos macos-dir macos-permanent"
+configs_all="fast unlisted mounts mounts-renamed permanent permanent-old permanent-name permanent-file fallback file macos macos-dir macos-permanent"
 
 if [ ! -f "$jar" ]; then
     echo "check.sh: TLC is not installed. Fetch it once, then run this again:" >&2

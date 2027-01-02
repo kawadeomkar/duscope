@@ -1,0 +1,31 @@
+# move_held (macos/trash.rs) no longer compares what it reads at the
+# item's name with the plan's entry, neither ident(&url) nor entry_id's
+# inode, and looks for the plan's entry after the move: another entry that
+# has the item's name goes to the Trash, and the answer says to look there.
+# config: macos
+# expect: Invariant MovesOnlyCompared is violated
+--- Clean.tla
++++ Clean.tla
+@@ -529,7 +529,7 @@
+     \* the /.vol path, as the move does (the folder's id to its path, then that
+     \* path); the model reads the name through the held folder (see M_entry).
+     with s = StatAt(fdP, "b") do
+-        if s.err # "ok" \/ s.ident # plan.ident then
++        if s.err # "ok" then
+             outcome := "changed";
+             goto Finish;
+         end if;
+@@ -544,11 +544,11 @@
+     \* The last compare before the move.
+     with s = StatAt(fdP, "b") do
+         seen := s.obj;
+-        if s.err # "ok" \/ s.ident[2] # plan.ident[2] then
++        if s.err # "ok" then
+             outcome := "changed";
+             goto Finish;
+         else
+-            id := s.obj;
++            id := "B";
+         end if;
+     end with;
+ M_resolve:

@@ -6,10 +6,10 @@
 # expect: Invariant OnlyPlanned is violated
 --- Clean.tla
 +++ Clean.tla
-@@ -521,7 +521,7 @@
-     \* path, a failed read here going on with that inode as the id), the
-     \* macos and macos-dir configs still pass: M_check judges by the id.
+@@ -544,7 +544,7 @@
+     \* The last compare before the move.
      with s = StatAt(fdP, "b") do
+         seen := s.obj;
 -        if s.err # "ok" \/ s.ident[2] # plan.ident[2] then
 +        if s.err # "ok" then
              outcome := "changed";
