@@ -20,7 +20,8 @@
 //! one that others can read is refused, since whoever reads it can forge
 //! handles.
 //! [`Handle::verify`] checks the MAC, in constant time, before it reads
-//! the payload, then the expiry: [`CoreError::HandleInvalid`],
+//! the payload, then the expiry, which may be neither past nor further
+//! ahead than a handle holds: [`CoreError::HandleInvalid`],
 //! [`CoreError::HandleExpired`].
 
 use std::fmt::Write as _;
@@ -37,6 +38,10 @@ use crate::query::cursor::{base64url, from_base64url};
 
 /// How long a handle holds: fifteen minutes, in nanoseconds.
 pub const LIFETIME_NS: i64 = 15 * 60 * 1_000_000_000;
+
+/// How far beyond its lifetime a handle's expiry may lie when it is checked:
+/// 60 seconds, for a clock set back a little since the handle was made.
+const CLOCK_MARGIN_NS: i64 = 60 * 1_000_000_000;
 
 /// The key file's name, in the index directory.
 pub const KEY_FILE: &str = "handle.key";
@@ -245,8 +250,12 @@ impl Handle {
     /// # Errors
     ///
     /// [`CoreError::HandleInvalid`] for a token `key` did not sign, or that
-    /// is not a handle; [`CoreError::HandleExpired`] for one past its
-    /// expiry.
+    /// is not a handle, and for one whose expiry lies more than
+    /// [`LIFETIME_NS`] and 60 seconds past `now`, the 60 seconds a margin
+    /// for a clock set back a little since: no handle is made to hold that
+    /// long, so the clock was ahead when it was made, or has gone back
+    /// since, and the handle's age is not known;
+    /// [`CoreError::HandleExpired`] for one past its expiry.
     pub fn verify(key: &Key, token: &str, now: i64) -> Result<HandlePayload, CoreError> {
         let invalid =
             || CoreError::HandleInvalid("the handle is not one this duscope issued".to_owned());
@@ -259,6 +268,13 @@ impl Handle {
         let decoded = decode(payload).ok_or_else(invalid)?;
         if now > decoded.expires_at {
             return Err(CoreError::HandleExpired);
+        }
+        if decoded.expires_at > now.saturating_add(LIFETIME_NS + CLOCK_MARGIN_NS) {
+            return Err(CoreError::HandleInvalid(
+                "the handle expires later than any handle made by now can: the clock has been \
+                 set back since it was made"
+                    .to_owned(),
+            ));
         }
         Ok(decoded)
     }
@@ -335,6 +351,30 @@ mod tests {
                 Handle::verify(&key, &bad, now),
                 Err(CoreError::HandleInvalid(_))
             ));
+        }
+    }
+
+    /// A handle holds fifteen minutes from when it is made, so one that
+    /// expires later than that from now was made by a clock ahead of this
+    /// one: how old it is cannot be told. A minute is let pass.
+    #[test]
+    fn p5_core_28a_a_handle_that_expires_too_far_ahead_is_refused() {
+        let key = Key::from_bytes([7; 32]);
+        let token = Handle::issue(&key, &payload());
+        let expires = payload().expires_at;
+        let minute = 60 * 1_000_000_000;
+        // The edge, fifteen minutes and one before the expiry, and the
+        // nanosecond before it.
+        let edge = expires - LIFETIME_NS - minute;
+        assert_eq!(Handle::verify(&key, &token, edge).unwrap(), payload());
+        for now in [edge - 1, edge - LIFETIME_NS, 0, i64::MIN] {
+            assert!(
+                matches!(
+                    Handle::verify(&key, &token, now),
+                    Err(CoreError::HandleInvalid(_))
+                ),
+                "{now}"
+            );
         }
     }
 
@@ -417,7 +457,7 @@ mod tests {
         // The same key again: what one signed, the next opening verifies.
         let token = Handle::issue(&key, &payload());
         let again = Key::open(&home).unwrap();
-        assert!(Handle::verify(&again, &token, 0).is_ok());
+        assert!(Handle::verify(&again, &token, payload().expires_at).is_ok());
         // No staged file is left beside it.
         assert_eq!(std::fs::read_dir(&home).unwrap().count(), 1);
         // A key others may read is refused, as is one of the wrong length.

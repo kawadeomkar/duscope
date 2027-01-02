@@ -1161,7 +1161,10 @@ hint names no flag: it leaves the entry to the person.
 
 Exit 1. The `--from` handle is not one this duscope issued: it is garbled, or
 the key that signed it (`handle.key` in the index directory) was removed or is
-another index directory's.
+another index directory's. Or it expires later than a handle made now would, by
+more than the minute left for a clock set back a little: the clock was ahead
+when the handle was made, or has been set back since, and how old the handle is
+cannot be told.
 
 What to do: run `duscope explain --json` on the path again for a fresh handle.
 

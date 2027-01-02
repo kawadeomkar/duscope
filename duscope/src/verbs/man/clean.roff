@@ -227,7 +227,9 @@ Before anything moves,
 .B clean
 fails with
 .B handle_invalid
-for a handle this duscope did not sign,
+for a handle this duscope did not sign, or one that expires later than a
+handle made now would, by more than the minute left for a clock set back a
+little since,
 .B handle_expired
 for one past its fifteen minutes, and
 .B path_changed

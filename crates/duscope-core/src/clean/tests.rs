@@ -4352,3 +4352,30 @@ fn p5_core_28a_two_spellings_of_one_file_are_one_item() {
         assert!(one("dir/a-third.bin", "dir/A-THIRD.bin").ends_with(" are one file"));
     }
 }
+
+/// The flags of an item's row say what may refuse it, a firmlink or a mount
+/// point: a row whose flags cannot be read fails the plan, and is not read
+/// as one with none.
+#[test]
+fn p5_core_28a_a_row_whose_flags_cannot_be_read_fails_the_plan() {
+    let env = TestEnv::new();
+    let (root, index) = saved(&env);
+    // The entry read before the damage, and kept: the plan finds the item,
+    // and reads its flags from the file.
+    let id = index.lookup([&b"dir"[..]]).unwrap();
+    let db = rusqlite::Connection::open(index.file()).unwrap();
+    let changed = db
+        .execute("UPDATE dirs SET flags = -1 WHERE id = ?1", [id])
+        .unwrap();
+    assert_eq!(changed, 1);
+    db.close().unwrap();
+    index.db().execute_batch("PRAGMA shrink_memory").unwrap();
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    for method in [Method::Trash, Method::Permanent] {
+        match clean_plan(&[item(root.join("dir"))], &index, &q, method) {
+            Err(CoreError::IndexCorrupt { .. }) => {}
+            other => panic!("{method:?}: {other:?}"),
+        }
+    }
+}

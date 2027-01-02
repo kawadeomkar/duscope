@@ -2489,3 +2489,110 @@ fn p5_core_28a_one_file_by_two_paths_is_named_twice() {
         assert!(file.exists(), "{}", other.display());
     }
 }
+
+/// An item under a folder this user cannot search is `permission_denied`,
+/// exit 4, as any path a command names: through a link above that folder,
+/// or one that leads into it, with the scan named or found, and where no
+/// scan holds it.
+#[test]
+fn p5_core_28a_an_item_that_cannot_be_read_says_so() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    if !env.fixtures().unreadable_effective() {
+        duscope_testkit::skip("running as root, the mode-000 directory is readable");
+        return;
+    }
+    let shut = root.join("shut");
+    fs::create_dir_all(shut.join("sub")).unwrap();
+    fs::write(shut.join("sub/c.bin"), vec![5u8; 4000]).unwrap();
+    let way = root.parent().unwrap().join("way");
+    symlink(&root, &way).unwrap();
+    let into = root.parent().unwrap().join("into");
+    symlink("way/shut/sub", &into).unwrap();
+    let item = shut.join("sub/c.bin");
+    let shut_by = |mode: u32| {
+        fs::set_permissions(&shut, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let denied = |args: &[&str]| {
+        let mut asked = vec!["clean", "--json"];
+        asked.extend_from_slice(args);
+        let out = run(&env, &asked);
+        assert_eq!(out.status.code(), Some(4), "{args:?}: {out:?}");
+        let value = json(&out);
+        assert_eq!(value["error"]["code"], "permission_denied", "{args:?}");
+        assert_eq!(
+            value["error"]["message"],
+            format!("permission denied reading {}", item.display()),
+            "{args:?}"
+        );
+    };
+    shut_by(0o000);
+    denied(&[s(&item)]);
+    denied(&[s(&into.join("c.bin"))]);
+    shut_by(0o755);
+    let id = save(&env, &root);
+    shut_by(0o000);
+    let through = way.join("shut/sub/c.bin");
+    for path in [&item, &through, &into.join("c.bin")] {
+        denied(&[s(path)]);
+        denied(&[s(path), "--scan", &id]);
+        denied(&[s(&root.join("a.bin")), s(path)]);
+    }
+    shut_by(0o755);
+    assert!(item.exists());
+}
+
+/// A handle that expires later than one made now would is refused: signed
+/// by this duscope's own key, by a clock ahead of this one.
+#[test]
+fn p5_core_28a_a_handle_from_a_clock_ahead_is_invalid() {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    use duscope_core::handle::{Handle, HandlePayload, Key, LIFETIME_NS};
+    use duscope_core::query::timegrammar;
+
+    let env = TestEnv::new();
+    let root = tree(&env);
+    let id = save(&env, &root);
+    let file = root.join("a.bin");
+    let now = timegrammar::parse_date(env.test_now()).unwrap().ns;
+    // Makes the key.
+    handle(&env, &file);
+    let key = Key::open(&env.index_dir()).unwrap();
+    let meta = fs::symlink_metadata(&file).unwrap();
+    let signed = |ahead: i64| {
+        let payload = HandlePayload {
+            path: file.as_os_str().as_bytes().to_vec(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            allocated: on_disk(&file),
+            scan_id: id.clone(),
+            expires_at: now + LIFETIME_NS + ahead,
+        };
+        Handle::issue(&key, &payload)
+    };
+    let hour = 60 * 60 * 1_000_000_000;
+    let out = run(
+        &env,
+        &[
+            "clean",
+            "--from",
+            &signed(hour),
+            "--yes",
+            "--permanent",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(json(&out)["error"]["code"], "handle_invalid");
+    assert!(file.exists());
+    // Within the minute a clock may have gone back.
+    let half_a_minute = 30 * 1_000_000_000;
+    let value = failed(
+        &run(&env, &["clean", "--from", &signed(half_a_minute), "--json"]),
+        1,
+        "confirmation_required",
+    );
+    assert_eq!(actions(&value), ["trash:"]);
+}

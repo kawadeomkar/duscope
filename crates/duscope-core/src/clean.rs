@@ -87,7 +87,7 @@
 //! read, and the walk that prices it is the plan's own.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -98,6 +98,7 @@ use duscope_walk::{
     CheckedDir, DirId, Entry, EntryStat, Flags, HeldRoot, Kind, RemoveError, ScanEvent, Share,
     Skip, TrashError, WalkOptions,
 };
+use rusqlite::OptionalExtension as _;
 use unicode_normalization::UnicodeNormalization as _;
 
 use crate::CoreError;
@@ -927,7 +928,7 @@ fn judged(
     method: Method,
     stop: &Arc<AtomicBool>,
 ) -> Result<(Option<&'static str>, Priced, Option<Walked>), CoreError> {
-    let reason = refusal(&item.path, found, index, id, under_root);
+    let reason = refusal(&item.path, found, index, (id, under_root))?;
     let is_dir = found.stat.kind == Kind::Dir;
     let (from, walk) = match id {
         // Made since the scan: a directory with what is under it, not its
@@ -1810,6 +1811,128 @@ fn walked_by(
     }
 }
 
+/// The way to a folder, walked from `/` one name at a time, each link
+/// followed where it is met, as the system looks a path up. Whatever moves a
+/// folder passed on it takes the end along, or leaves the path that names
+/// the end leading nowhere.
+struct Way {
+    /// The last folder passed, by a path with no link and no `..` in it.
+    at: PathBuf,
+    /// The names not passed, the next one last: none where the end is there.
+    left: Vec<OsString>,
+    /// The device and inode of each folder from `/` to `at`. `..` takes the
+    /// last one off: what it left holds nothing of the way.
+    folders: Vec<(u64, u64)>,
+    /// Those of the folders a link was met in, and of those that hold them.
+    before_links: HashSet<(u64, u64)>,
+    /// How many links were followed.
+    links: usize,
+    /// How it ended.
+    end: End,
+}
+
+/// How a [`Way`] ends.
+enum End {
+    /// At the folder the path names.
+    There,
+    /// At a folder this user may not search: the end may lie in it.
+    Closed,
+    /// Nothing is there, or no folder, or more links than the system
+    /// follows.
+    Nowhere,
+    /// A read failed otherwise.
+    Unread(std::io::Error),
+}
+
+impl End {
+    /// How a way ends whose next name could not be read.
+    fn of(source: std::io::Error) -> End {
+        match source.kind() {
+            std::io::ErrorKind::PermissionDenied => End::Closed,
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => End::Nowhere,
+            _ => End::Unread(source),
+        }
+    }
+}
+
+/// The names of `path`, the first one last: `/` where it is absolute, and
+/// `..` where it is spelled with it.
+fn names(path: &Path) -> impl Iterator<Item = OsString> + '_ {
+    let names = path.components().rev();
+    names.map(|name| name.as_os_str().to_owned())
+}
+
+impl Way {
+    /// The way to `path`, absolute.
+    fn to(path: &Path) -> Way {
+        let mut way = Way {
+            at: PathBuf::from("/"),
+            left: names(path).collect(),
+            folders: Vec::new(),
+            before_links: HashSet::new(),
+            links: 0,
+            end: End::There,
+        };
+        while let Some(name) = way.left.pop() {
+            if let Err(end) = way.step(&name) {
+                way.left.push(name);
+                way.end = end;
+                break;
+            }
+        }
+        way
+    }
+
+    /// Goes on by `name`, or says how the way ends before it.
+    fn step(&mut self, name: &OsStr) -> Result<(), End> {
+        match name.as_bytes() {
+            b"/" => self.folders.clear(),
+            b"." => return Ok(()),
+            b".." => {
+                // `/` is its own parent.
+                if self.at.pop() {
+                    self.folders.pop();
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        let next = self.at.join(name);
+        match crate::live::stat_in_dir(&next) {
+            Ok(Some((stat, _))) if stat.kind == Kind::Dir => {
+                self.at = next;
+                self.folders.push(stat.ident());
+                Ok(())
+            }
+            Ok(Some((stat, Some(dir)))) if stat.kind == Kind::Symlink => {
+                self.before_links.extend(&self.folders);
+                if self.links == CheckedDir::LINK_LIMIT {
+                    return Err(End::Nowhere);
+                }
+                self.links += 1;
+                let target = dir.read_link(name).map_err(End::of)?;
+                self.left.extend(names(&target));
+                Ok(())
+            }
+            Ok(_) => Err(End::Nowhere),
+            // A folder passed just now that is no longer one.
+            Err(Unread::Changed { .. }) => Err(End::Closed),
+            Err(Unread::Io { source, .. }) => Err(End::of(source)),
+        }
+    }
+}
+
+/// `dir`, absolute, with every link on the way to it, and it too, followed
+/// as far as this user may, and the names after that as they are: so that a
+/// read of an entry in `dir` fails as the folder that stops it does, not for
+/// a link before it.
+#[must_use]
+pub fn reached(dir: &Path) -> PathBuf {
+    let Way { mut at, left, .. } = crate::live::descent(|| Way::to(dir));
+    at.extend(left.iter().rev());
+    at
+}
+
 /// Why `path` is refused, the first that applies; `None` when it is not.
 /// `id` is its entry in `index`, and `under_root` whether the scan's root
 /// holds it. For the Trash, a directory that holds a mount point is refused
@@ -1817,49 +1940,56 @@ fn walked_by(
 /// a move renames it with every volume mounted in it, which then stays
 /// mounted in the Trash and goes when the Trash is emptied. A deletion
 /// never crosses a mount, and stops at one ([`clean_execute`]).
+///
+/// # Errors
+///
+/// [`CoreError::IndexCorrupt`] when the scan's row of it cannot be read:
+/// its flags may be what refuses it.
 fn refusal(
     path: &Path,
     found: &Found,
     index: &Index,
-    id: Option<u32>,
-    under_root: bool,
-) -> Option<&'static str> {
+    (id, under_root): (Option<u32>, bool),
+) -> Result<Option<&'static str>, CoreError> {
     if found.stat.kind == Kind::Symlink {
-        return Some("symlink");
+        return Ok(Some("symlink"));
     }
-    let flags: u32 = match id {
-        Some(id) if index.node(id).is_dir() => index
+    // None for an entry that is not a directory, which no row of dirs is.
+    let flags: Option<u32> = match id {
+        Some(id) => index
             .db()
             .query_row("SELECT flags FROM dirs WHERE id = ?1", [id], |row| {
                 row.get(0)
             })
-            .unwrap_or(0),
-        _ => 0,
+            .optional()
+            .map_err(|e| index.corrupt(&e))?,
+        None => None,
     };
+    let flags = flags.unwrap_or(0);
     // Before the mount point: a firmlink leads into the Data volume, so its
     // device is not its parent's either.
     if duscope_walk::is_firmlink(path) || flags & FIRMLINK != 0 {
-        return Some("firmlink");
+        return Ok(Some("firmlink"));
     }
     // As the system tells a mount point: on Linux a directory on another
     // device than its parent, or the root of a mount, and not a file whose
     // device alone is another, as overlayfs reports a merged directory's.
     if found.mount_point || flags & Flags::MOUNT_ROOT.bits() != 0 {
-        return Some("mount_point");
+        return Ok(Some("mount_point"));
     }
     if path.parent().is_none() || id == Some(0) {
-        return Some("root");
+        return Ok(Some("root"));
     }
     if found.holds_mount {
-        return Some("mount_point");
+        return Ok(Some("mount_point"));
     }
     if found.read_only {
-        return Some("read_only_volume");
+        return Ok(Some("read_only_volume"));
     }
     if !under_root {
-        return Some("outside_root");
+        return Ok(Some("outside_root"));
     }
-    None
+    Ok(None)
 }
 
 /// What each item the plan moves frees: its bytes, with those of the

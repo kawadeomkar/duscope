@@ -63,7 +63,7 @@ use std::thread;
 use duscope_core::CoreError;
 use duscope_core::clean::{
     CleanItem, CleanOutcome, Drift, Method, Plan, UNEXPECTED, clean_execute_until,
-    clean_plan_until, clean_recheck_until,
+    clean_plan_until, clean_recheck_until, reached,
 };
 use duscope_core::envelope::{
     CleanEnvelope, CleanQuery, CleanResult, ErrorObject, PlanItem, SCHEMA_VERSION, ScanBlock, Tool,
@@ -71,12 +71,14 @@ use duscope_core::envelope::{
 };
 use duscope_core::handle::{Handle, Key};
 use duscope_core::index::Index;
+use duscope_core::live::Unread;
 use duscope_core::query::{ExplainQuery, ScanSelector, SizeKind, TreeView, clock};
 
 use super::explain::unresolved_last;
 use super::next::{self, Hints};
 use super::source::{
-    LISTED_EXCLUDED, Lookup, core_failure, excluded_truncated, read_block, scanned, stale_index,
+    LISTED_EXCLUDED, Lookup, core_failure, excluded_truncated, path_failure, read_block, scanned,
+    stale_index,
 };
 use super::treemap::shell_quote;
 use super::{Exit, Failure, scan};
@@ -96,7 +98,7 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
         .paths
         .iter()
         .map(|path| CleanItem {
-            path: unresolved_last(&cwd, path),
+            path: resolved_as_far(unresolved_last(&cwd, path)),
             handle: None,
         })
         .collect();
@@ -125,7 +127,12 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
         }
     };
     let Some(resolved) = lookup.resolve(&selector, named, path)? else {
-        return Err(no_scan(&first));
+        // One that cannot be read says so, as any path a command names
+        // does: no scan may hold it because none could.
+        return Err(match duscope_core::live::stat(&first) {
+            Err(Unread::Io { source, .. }) => path_failure(&first, &source),
+            _ => no_scan(&first),
+        });
     };
     held_to_handles(handle_scan.as_deref(), &resolved.index)?;
     let caches = scan::cache_rules_at(
@@ -248,6 +255,19 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
     match failure {
         Some(failure) => Err(failure.reported()),
         None => Ok(()),
+    }
+}
+
+/// `path`, which [`unresolved_last`] leaves as it was given where the folder
+/// that holds it cannot be resolved (under one this user cannot search,
+/// say), with the links above it followed as far as they can be
+/// ([`reached`]): the read of it then fails as the folder that stops it does,
+/// and not for a link on the way there. As bound for an MCP tool call, no
+/// link of it is followed again.
+fn resolved_as_far(path: PathBuf) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) if super::mcp::bound_roots().is_none() => reached(dir).join(name),
+        _ => path,
     }
 }
 
