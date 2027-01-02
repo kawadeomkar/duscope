@@ -205,7 +205,7 @@ fn save_first(
     walk: &WalkArgs,
     dir: &Path,
 ) -> Result<Result<ScanId, String>, Failure> {
-    let id = scan::scan_id(scanned)?;
+    let id = scan::scan_id(scanned, dir)?;
     match scan::write_index(scanned, walk, &[], &id, dir) {
         Ok(saved) => {
             // An MCP tool's scan is the server's to remove; a person's
@@ -1696,10 +1696,10 @@ impl Source {
                 save: None,
                 ..
             } => {
-                let id = scan::scan_id(&scanned)?;
                 let dir = scratch_dir(&std::env::temp_dir(), verb, draw)?;
                 let scratch = Scratch(Some(dir.clone()));
                 // On a failure below, `scratch` goes, and its directory.
+                let id = scan::scan_id(&scanned, &dir)?;
                 let id = scan::write_index(&scanned, walk, excludes, &id, &dir)
                     .map_err(|failure| scan::save_hint(failure, SCRATCH_HINT))?;
                 let index = Index::open(&index_path(&dir, &id)).map_err(core_failure)?;

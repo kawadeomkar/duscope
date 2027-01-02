@@ -144,7 +144,7 @@ pub fn scan(
     // Where scan::save wrote it, which `explain`, `D` and `r` read.
     let mut file = None;
     if let Some(dir) = save_in {
-        let id = scan::scan_id(&scanned)?;
+        let id = scan::scan_id(&scanned, dir)?;
         // The id it is saved under, a fresh one where `id` names a saved
         // scan by then.
         let id = scan::save_under(&scanned, &args.walk, &args.exclude, &id, dir, output, true)?;

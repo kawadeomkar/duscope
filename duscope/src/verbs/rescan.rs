@@ -89,7 +89,7 @@ pub fn run(args: &RescanArgs, index_dir: Option<&Path>, output: &Output) -> Resu
     let walk = walk_args(&parent);
     let excludes = parent.options.excludes.clone();
     let (scanned, fallback, took) = read_again(&parent, &walk, &excludes, mode, max_age_ns)?;
-    let id = scan::scan_id(&scanned)?;
+    let id = scan::scan_id(&scanned, &dir)?;
     let read_again = scanned.incremental;
     let fresh = Source::Fresh {
         scanned: Box::new(scanned),
@@ -232,7 +232,7 @@ pub fn in_viewer(
         }
         None => read_again(&parent, &walk, &excludes, Mode::Auto, rescan::MAX_AGE_NS)?.0,
     };
-    let id = scan::scan_id(&scanned)?;
+    let id = scan::scan_id(&scanned, dir)?;
     let Some(_saving) = gate.begin(&scanned.stop) else {
         return Err(Stopped::Failed(Failure::new(
             Exit::Interrupted,

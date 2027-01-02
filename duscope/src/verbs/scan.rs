@@ -17,7 +17,7 @@ use duscope_core::CoreError;
 use duscope_core::arena::Arena;
 use duscope_core::config::{CHECKED_GLOB_TEXT, CHECKED_GLOBS, CHECKED_THREADS};
 use duscope_core::envelope::{ExcludedEntry, ScanBlock, VolumeEntry, Warning};
-use duscope_core::index::{IndexWriter, ScanId, ScanMeta, index_path, random_bytes};
+use duscope_core::index::{IndexWriter, ScanId, ScanMeta, index_path, salt, test_turn};
 use duscope_core::query::{self, ArenaView, Dataless, SizeKind, TreeView, clock, timegrammar};
 use duscope_core::rescan::{self, Baseline, ScanOptions};
 use duscope_core::resolve::{ResolvedPath, resolve_path};
@@ -312,21 +312,20 @@ fn excluded(arena: &Arena, root: &Path, listed: Option<usize>) -> (Vec<ExcludedE
     (rows, unlisted)
 }
 
-/// The id a saved scan will have, chosen before its output is written so the
-/// output can carry it.
-pub fn scan_id(scanned: &Scanned) -> Result<ScanId, Failure> {
-    let random = random_bytes().map_err(|e| {
+/// The id `scanned` will have saved under `dir`, chosen before its output is
+/// written so the output can carry it. It comes from the root's path, the
+/// scan's start and a salt ([`salt`]), so even under the test clock, where
+/// no byte of it is random, it differs between two checkouts.
+pub fn scan_id(scanned: &Scanned, dir: &Path) -> Result<ScanId, Failure> {
+    let root = scanned.root.as_os_str().as_bytes();
+    let salt = salt(dir, root, scanned.started_ns).map_err(|e| {
         Failure::new(
             Exit::Runtime,
             "io_error",
             format!("cannot read random bytes for the scan id: {e}"),
         )
     })?;
-    Ok(ScanId::new(
-        scanned.root.as_os_str().as_bytes(),
-        scanned.started_ns,
-        random,
-    ))
+    Ok(ScanId::new(root, scanned.started_ns, salt))
 }
 
 /// `--save`: the scan's index, written under the index directory once the
@@ -483,12 +482,20 @@ fn write_index_with(
 ) -> Result<ScanId, Failure> {
     super::scans::sweep_temporaries(dir);
     let root_volume = root_volume(&scanned.arena, &scanned.root);
+    // The test clock stands still, so a scan timed on it is recorded after
+    // the ones saved at that instant before it. A time that is given is
+    // kept: --test-now's, and an import's.
+    let later = if scanned.source == "scan" && walk.test_now.is_none() {
+        test_turn(dir, scanned.started_ns)
+    } else {
+        0
+    };
     let meta = ScanMeta {
         scan_id: id.clone(),
         root: scanned.root.as_os_str().as_bytes().to_vec(),
         root_as_given: scanned.root_as_given.as_os_str().as_bytes().to_vec(),
-        started_at: scanned.started_ns,
-        finished_at: scanned.finished_ns,
+        started_at: scanned.started_ns + later,
+        finished_at: scanned.finished_ns + later,
         options: written_options(walk, excludes, &scanned.baseline),
         platform: duscope_walk::system(),
         scanning_uid: duscope_walk::effective_uid(),

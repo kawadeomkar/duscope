@@ -247,7 +247,7 @@ fn write_between(
         between,
         rename: &duscope_walk::rename_no_replace,
         link: &duscope_walk::link_no_replace,
-        draw: &super::random_bytes,
+        draw: &|| super::salt(dir, &meta.root, meta.started_at),
         chmod: &duscope_walk::make_private,
     };
     write_with(arena, rollup, meta, dir, stop, &seams)
@@ -265,7 +265,7 @@ struct Seams<'a> {
     /// Links a file in `scans` to another name there, never replacing what
     /// is there ([`duscope_walk::link_no_replace`]).
     link: &'a dyn Fn(&CheckedDir, &OsStr, &OsStr) -> io::Result<()>,
-    /// The random bytes of a fresh scan id ([`super::random_bytes`]).
+    /// The salt of a fresh scan id ([`super::salt`]).
     draw: &'a dyn Fn() -> io::Result<[u8; 8]>,
     /// Gives a directory the save made the mode 0700 by its name
     /// ([`duscope_walk::make_private`]).
