@@ -2537,6 +2537,33 @@ mod tests {
         assert!(scan_age(now, now, window, "180d").is_none());
     }
 
+    #[test]
+    fn p5_core_24b_a_scan_under_an_hour_old_says_its_minutes() {
+        let now = 2_114_380_800_000_000_000;
+        let (minute, second) = (HOUR / 60, HOUR / 3_600);
+        let hour = timegrammar::parse_age("1h").unwrap();
+        let young = scan_age(now, now - 17 * minute - 30 * second, hour, "1h").unwrap();
+        assert_eq!(
+            young.message,
+            "the scan is 17 min old, more than a tenth of the 1h window"
+        );
+        let none = timegrammar::parse_age("0h").unwrap();
+        let new = scan_age(now, now - 20 * second, none, "0h").unwrap();
+        assert_eq!(
+            new.message,
+            "the scan is under a minute old, more than a tenth of the 0h window"
+        );
+        // From an hour on, whole hours, as before: 60 minutes are the first.
+        for (minutes, said) in [(59, "59 min"), (60, "1 h"), (61, "1 h")] {
+            let old = scan_age(now, now - minutes * minute, hour, "1h").unwrap();
+            assert_eq!(
+                old.message,
+                format!("the scan is {said} old, more than a tenth of the 1h window"),
+                "{minutes} minutes"
+            );
+        }
+    }
+
     fn volume(mount_point: &str, options: &[&str], reason: Option<Skip>) -> VolumeInfo {
         VolumeInfo {
             dev: 1,

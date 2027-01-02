@@ -169,4 +169,118 @@ mod tests {
         assert!(parse_date("2037-13-01").is_err());
         assert!(parse_date("yesterday").is_err());
     }
+
+    /// 2026-12-23T09:00:00Z, Unix nanoseconds.
+    const NINE: i64 = 1_798_016_400_000_000_000;
+
+    #[test]
+    fn p5_core_24b_a_date_is_a_day_alone_or_a_time_with_its_offset() {
+        let utc = || (TimeZone::UTC, false);
+        // A day alone is its local midnight, as before.
+        let day = parse_date_with("2026-12-23", utc).unwrap();
+        assert_eq!(day.ns, NINE - 9 * HOUR_NS);
+        // RFC 3339, with the lower-case and space spellings it allows, a
+        // fraction of up to nine digits and any offset up to 23:59; each
+        // carries its own offset and never asks for the local zone.
+        for (text, ns) in [
+            ("2026-12-23T09:00:00Z", NINE),
+            ("2026-12-23t09:00:00z", NINE),
+            ("2026-12-23 09:00:00Z", NINE),
+            ("2026-12-23T11:00:00+02:00", NINE),
+            ("2026-12-23T08:30:00-00:30", NINE),
+            ("2026-12-23T09:00:00-00:00", NINE),
+            ("2026-12-23T09:00:00.5Z", NINE + 500_000_000),
+            ("2026-12-23T09:00:00.123456789Z", NINE + 123_456_789),
+            ("2026-12-24T08:59:00+23:59", NINE),
+        ] {
+            let date = parse_date_with(text, || unreachable!());
+            assert_eq!(
+                date.map(|d| (d.ns, d.tz_unavailable)),
+                Ok((ns, false)),
+                "{text}"
+            );
+        }
+        // Anything else is refused, a time of day without an offset first:
+        // it is never read as its day's midnight.
+        for text in [
+            "2026-12-23T09:00",
+            "2026-12-23 09:00",
+            "2026-12-23T09:00:00",
+            "2026-12-23T23:59:59",
+            "2026-12-23T09:00Z",
+            "2026-12-23T09Z",
+            "2026-12-23T",
+            "2026-12-23x",
+            "20261223",
+            "20261223T090000Z",
+            "+002026-12-23",
+            "26-12-23",
+            "2026-12-23T09:00:00+0200",
+            "2026-12-23T09:00:00+02",
+            "2026-12-23T09:00:00+24:00",
+            "2026-12-23T09:00:00+02:60",
+            "2026-12-23T09:00:00Z[UTC]",
+            "2026-12-23T09:00:00,5Z",
+            "2026-12-23T09:00:00.Z",
+            "2026-12-23T09:00:00.1234567890Z",
+            "2026-12-23T09:00:00\u{e9}",
+            "2026-12-23T09:00:0\u{e9}Z",
+            "2026-12-32",
+            "2026-02-30T09:00:00Z",
+            "2026-12-23T24:00:00Z",
+            "2026-12-23T09:60:00Z",
+        ] {
+            assert_eq!(
+                parse_date_with(text, utc),
+                Err(format!(
+                    "{text:?} is not a date: use RFC 3339 or YYYY-MM-DD"
+                )),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn p5_core_24b_a_date_past_the_range_says_so_in_the_grammars_words() {
+        let zone = |hours: i32| TimeZone::fixed(Offset::from_seconds(hours * 3_600).unwrap());
+        for (text, hours) in [
+            ("9999-12-31", 0),
+            ("9999-12-30", -23),
+            ("9999-12-31T00:00:00Z", 0),
+            ("9999-12-30T23:00:00+00:30", 0),
+        ] {
+            assert_eq!(
+                parse_date_with(text, || (zone(hours), false)),
+                Err(format!(
+                    "{text:?} is later than the last instant duscope reads, 9999-12-30T22:00:00Z"
+                )),
+                "{text}"
+            );
+        }
+        // The last day is read at midnight in every zone a system has.
+        for hours in [-12, 0, 14] {
+            assert!(parse_date_with("9999-12-30", || (zone(hours), false)).is_ok());
+        }
+        assert!(parse_date_with("9999-12-30T22:00:00Z", || unreachable!()).is_ok());
+    }
+
+    #[test]
+    fn p5_core_24b_an_age_names_the_whole_units_it_takes() {
+        assert_eq!(
+            parse_age("30m"),
+            Err(
+                "\"30m\": m is ambiguous; use a whole number of h, d, w or y \
+                 (the smallest unit is an hour; a month is 30d)"
+                    .to_owned()
+            )
+        );
+        for bad in ["0.5h", "1.5d"] {
+            assert_eq!(
+                parse_age(bad),
+                Err(format!(
+                    "{bad:?} is not an age: use a whole number of h, d, w or y (180d)"
+                ))
+            );
+        }
+    }
 }
