@@ -1503,6 +1503,23 @@ impl<K: Ord, T> Best<K, T> {
         self.offered
     }
 
+    /// The worst key kept, once `limit` rows are.
+    pub(crate) fn worst(&self) -> Option<&K> {
+        let full = self.kept.len() >= self.limit;
+        self.kept.peek().filter(|_| full).map(|worst| &worst.key)
+    }
+
+    /// How many rows tie with the worst kept, beside those kept.
+    pub(crate) fn tied(&self) -> usize {
+        self.ties.len()
+    }
+
+    /// How many rows it holds.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        self.kept.len() + self.ties.len()
+    }
+
     /// Offers `row`, which sorts by `key`, then by its path, then by
     /// `seq`, the order of rows whose keys and paths are equal.
     pub(crate) fn offer(&mut self, key: K, seq: u64, row: T) {

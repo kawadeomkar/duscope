@@ -26,7 +26,6 @@
 //! page through its cursor; and each directory's largest files by each of
 //! the plans ([`Index::largest_files`]).
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -916,7 +915,6 @@ fn roots(roots: &[VolumeRoot]) -> Vec<(u32, u32, u64, u64, u64, u64)> {
 fn answers(w: &Want<'_>, index: &Index, out: &mut Vec<String>) {
     let s = w.s;
     let arena = ArenaView::new(&s.arena, &s.rollup, s.root());
-    let unexecuted = Reading::without_execute_bits(&arena, held_out_import_executables(w, index));
     let classes = Classes::vendored();
     let unentered: Vec<u64> = s
         .arena
@@ -943,55 +941,37 @@ fn answers(w: &Want<'_>, index: &Index, out: &mut Vec<String>) {
                 out,
                 &format!("by-type of {id} in {size:?} bytes"),
                 &q,
-                [&saved, &live, &Subtree::new(&unexecuted, id)],
-                !unexecuted.held.is_empty(),
+                [&saved, &live],
             );
         }
     }
-    whole(index, &arena, &unexecuted, &classes, out);
+    whole(index, &arena, &classes, out);
     ranked(index, &arena, out);
     plans(w, index, &arena, out);
 }
 
 /// `by-type`'s rows of `q` read back from `saved`, held to the scan's
-/// (`live`). Where `held` (an import that holds modes), `q` is one that a
-/// saved scan answers from `type_stats` (allocated bytes, no filter, not by
-/// the newest file) and the two differ, held instead to those of the scan
-/// read as `type_stats` reads it until by-type reads modes on every path
-/// ([`held_out_import_executables`]): the held-out files, and no other,
-/// read without their execute bits.
+/// (`live`).
 fn by_types(
     out: &mut Vec<String>,
     what: &str,
     q: &ByTypeQuery<'_>,
-    [saved, live, unexecuted]: [&dyn TreeView; 3],
-    held: bool,
+    [saved, live]: [&dyn TreeView; 2],
 ) {
     let rows = |view: &dyn TreeView| query::by_type(view, q).entries;
-    let (got, want) = (rows(saved), rows(live));
-    let from_tables =
-        q.size == SizeKind::Allocated && q.filters.is_empty() && q.sort != SortKey::Mtime;
-    if held && from_tables && got != want {
-        same(out, &format!("{what}, held out"), got, rows(unexecuted));
-    } else {
-        same(out, what, got, want);
-    }
+    same(out, what, rows(saved), rows(live));
 }
 
 /// `by-type` and `tree` of the whole scan, asked in ways that take other
 /// paths through the saved scan or order the rows otherwise: `by-type` by
 /// file count reversed with one class, by newest file with one example, by
 /// name, and with a filter, each of which walks a saved scan's nodes where
-/// the default query reads `type_stats`; `tree` to depth 1 with a limit,
+/// the default query reads `type_stats`, and without examples, whose
+/// tallies come from `type_stats` with no pass down the files to check
+/// them against; `tree` to depth 1 with a limit,
 /// to depth 4 by file count reversed, by path with a filter and a share
 /// below which rows are left out, and by newest file with a limit.
-fn whole(
-    index: &Index,
-    arena: &ArenaView<'_>,
-    unexecuted: &Reading<'_>,
-    classes: &Classes,
-    out: &mut Vec<String>,
-) {
+fn whole(index: &Index, arena: &ArenaView<'_>, classes: &Classes, out: &mut Vec<String>) {
     let min_size = || query::Filters {
         min_size: Some(1),
         ..query::Filters::default()
@@ -1030,14 +1010,20 @@ fn whole(
                     ..by_type()
                 },
             ),
+            (
+                "without examples",
+                ByTypeQuery {
+                    examples: 0,
+                    ..by_type()
+                },
+            ),
         ];
         for (how, q) in &asks {
             by_types(
                 out,
                 &format!("by-type {how} in {size:?} bytes"),
                 q,
-                [index, arena, unexecuted],
-                !unexecuted.held.is_empty(),
+                [index, arena],
             );
         }
         let tree = || TreeQuery {
@@ -1317,84 +1303,6 @@ fn summary(bytes: query::SummaryBytes) -> String {
         "allocated {allocated}, apparent {apparent}, du {du_compatible}, dataless {dataless}, \
          volumes {volumes:?}, subvolumes {subvolumes:?}"
     )
-}
-
-/// The files held out of `by-type` until by-type reads modes on every
-/// path, whose fix makes
-/// [`super::p5_test_11_a_saved_imports_allocated_by_type_puts_an_executable_without_an_extension_in_other`]
-/// fail: then delete that test, this function and
-/// [`Reading::without_execute_bits`]. A saved import that holds modes
-/// (ncdu's `-e`; its `attrs` is `basic`) counts a file without an extension
-/// and with an execute bit as `other` where it reads `type_stats`
-/// (allocated bytes, no filter, not by the newest file), and as `binaries`
-/// where it walks the nodes, as the import itself does. Those files, by id;
-/// none in a scan, or in an import without modes.
-fn held_out_import_executables(w: &Want<'_>, index: &Index) -> BTreeSet<u32> {
-    if !(index.imported() && index.holds_modes()) {
-        return BTreeSet::new();
-    }
-    (0..w.s.len())
-        .filter(|&id| {
-            let view = w.s.view(id);
-            view.dir.is_none()
-                && super::want::ext(view.name).is_empty()
-                && w.s
-                    .arena
-                    .full(view.idx)
-                    .is_some_and(|f| f.mode & 0o111 != 0)
-        })
-        .collect()
-}
-
-/// The scan's arena with the files `held` read as a saved scan reads them
-/// where a pinned test shows it reading them otherwise; every other fact
-/// as the arena reads it.
-struct Reading<'a> {
-    view: &'a ArenaView<'a>,
-    held: BTreeSet<u32>,
-}
-
-impl<'a> Reading<'a> {
-    /// The held files without their execute bits, as a saved import that
-    /// holds modes reads them from `type_stats`
-    /// ([`held_out_import_executables`]).
-    fn without_execute_bits(view: &'a ArenaView<'a>, held: BTreeSet<u32>) -> Self {
-        Reading { view, held }
-    }
-}
-
-impl TreeView for Reading<'_> {
-    fn len(&self) -> u32 {
-        self.view.len()
-    }
-
-    fn node(&self, id: u32) -> Node {
-        let mut node = self.view.node(id);
-        if self.held.contains(&id) {
-            node.mode = node.mode.map(|mode| mode & !0o111);
-        }
-        node
-    }
-
-    fn root_path(&self) -> &Path {
-        self.view.root_path()
-    }
-
-    fn full_attrs(&self) -> bool {
-        self.view.full_attrs()
-    }
-
-    fn name(&self, id: u32) -> Cow<'_, [u8]> {
-        self.view.name(id)
-    }
-
-    fn path(&self, id: u32) -> Vec<u8> {
-        self.view.path(id)
-    }
-
-    fn child_dirs(&self, dir: u32) -> Vec<(u32, u32)> {
-        self.view.child_dirs(dir)
-    }
 }
 
 /// The mounts held out of [`Index::entered`] and of the export's

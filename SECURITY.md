@@ -259,8 +259,10 @@ applies:
   for one read as 64 MiB, and 7 minutes, the ceiling, from 2 GiB on; under load from other work
   the review measured 57 to 67 million steps a second, 9 to 10 minutes at the ceiling. A verb's
   reads grow with what it walks: on a small scan `stale` made 14 and `summary` 16, and on the
-  bench scan T2 (1 million entries) `summary` 18, `by-type` 32, `top` 96 and `caches` 262, so a
+  bench scan T2 (1 million entries) `summary` 18, `by-type` 62, `top` 96 and `caches` 262, so a
   file of T2's size (92 MB) could keep `top` half an hour and `caches` more than an hour.
+  `by-type`'s can grow with the files of one size too: it made 758 over 40,000 of them in 40
+  directories, each inside the last.
   A seek also copies whole an index key too long for its page, in one step the budget does not
   count, up to SQLite's heap limit: a file holding 64 MiB of data behind one such key in
   `dirs_parent_name` makes every seek that meets it copy 64 MiB, and `top --depth 3` over its
@@ -872,10 +874,11 @@ virtual tables and crafted pages.
     because each page's rows are held to the ids it asked for, in id order, so that the next page
     starts past it; a file whose pages lead back to earlier ones gives a page rows out of that
     range or order, and the read fails `index_corrupt` at the first such row its statement returns,
-    or ends without them where the statement leaves those rows out. The pages a file holds are
-    its page count, but where its blocks on disk (`st_blocks`) hold fewer than an eighth of them,
-    the data it holds are asked (`lseek`'s `SEEK_DATA` and `SEEK_HOLE`): a file whose data fill
-    fewer than half the pages it claims is
+    or ends without them where the statement leaves those rows out. `by-type`'s seeks through the
+    files of one size end the same way: each row must lie past every row read before it. The
+    pages a file holds are its page count, but where its blocks on disk (`st_blocks`) hold
+    fewer than an eighth of them, the data it holds are asked (`lseek`'s `SEEK_DATA` and
+    `SEEK_HOLE`): a file whose data fill fewer than half the pages it claims is
     refused as it opens, `index_corrupt`, and one whose data fill more is read with the larger of 8
     for each page its blocks hold and the pages its data fill. A file whose blocks hold an eighth of
     its claim or more is not asked, and is read with its claim, up to 8 times the pages its blocks

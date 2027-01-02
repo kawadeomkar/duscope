@@ -799,7 +799,7 @@ impl<P: Places + ?Sized> Tie<'_, P> {
 /// (a `/` follows it), or `None` where the path ends at the directory.
 /// `None` where a name is empty or holds a `/`, or both are one name and
 /// both paths go on below it: one name each does not decide.
-fn parted(a: Option<(&[u8], bool)>, b: Option<(&[u8], bool)>) -> Option<Ordering> {
+pub(super) fn parted(a: Option<(&[u8], bool)>, b: Option<(&[u8], bool)>) -> Option<Ordering> {
     let plain = |name: &[u8]| !name.is_empty() && !name.contains(&b'/');
     match (a, b) {
         (None, None) => Some(Ordering::Equal),

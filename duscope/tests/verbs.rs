@@ -973,3 +973,42 @@ fn p5_core_24a_max_depth_filters_and_depth_lists() {
     let (_, tree) = json(&env, &["tree", root, "--depth", "1"]);
     assert_eq!(tree["query"]["depth"], 1);
 }
+
+/// A class's examples of one size rank by path, as every list ranks its
+/// ties: `a/y.bin` before `z.bin`, in whichever order the two were made,
+/// from a scan run now and from the scan it saved, of the tree and of the
+/// directory that holds them.
+#[test]
+fn p5_core_24a_by_types_examples_of_one_size_rank_by_path() {
+    let env = TestEnv::new();
+    for (i, first) in ["z.bin", "a/y.bin"].into_iter().enumerate() {
+        let root = env.work_dir().join(format!("order{i}"));
+        let sub = root.join("s");
+        fs::create_dir_all(sub.join("a")).unwrap();
+        let second = if first == "z.bin" { "a/y.bin" } else { "z.bin" };
+        for name in [first, second] {
+            fs::write(sub.join(name), vec![1_u8; 20_000]).unwrap();
+        }
+        let root = fs::canonicalize(&root).unwrap();
+        let top = root.to_str().unwrap();
+        json(&env, &["scan", top, "--save"]);
+        for path in [root.clone(), root.join("s")] {
+            let path = path.to_str().unwrap();
+            // A scan run now, and the saved scan read back.
+            for run in ["--no-save", "--no-scan"] {
+                let (_, value) = json(&env, &["by-type", path, "--examples", "1", run]);
+                let class = value["entries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|e| e["file_count"] == 2)
+                    .unwrap_or_else(|| panic!("{value}"));
+                let example = class["largest"][0]["path"].as_str().unwrap();
+                assert!(
+                    example.ends_with("/s/a/y.bin"),
+                    "{first} first, {path}, {run}: {example}"
+                );
+            }
+        }
+    }
+}
