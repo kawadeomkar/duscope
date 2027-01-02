@@ -790,7 +790,7 @@ class Decision(unittest.TestCase):
     def test_p3_agt_03_json_must_beat_plain_to_revise_the_default(self):
         runs = [run_record(s, f, f == "json" or i == 0, 100) for s in (True, False) for f in ("json", "plain") for i in range(6)]
         self.assertEqual(agent_eval.decide(runs, self.CONFIG)["format"]["decision"],
-                         "revise: json beat plain (higher completion, 10 runs ahead with a margin of 3)")
+                         "revise: json beat plain (higher completion, 5 runs ahead with a margin of 3)")
         runs = [run_record(s, f, True, 100 if f == "json" else 90) for s in (True, False) for f in ("json", "plain") for i in range(3)]
         self.assertTrue(agent_eval.decide(runs, self.CONFIG)["format"]["decision"].startswith("confirmed: json did not beat plain"))
 
@@ -830,26 +830,89 @@ class Decision(unittest.TestCase):
         self.assertIn("leaving one task out, n/a (one task)", line)
         self.assertTrue(line.endswith("cost of a completed run n/a"), line)
 
-    def test_p5_bench_08_d27_is_read_from_the_runs_that_took_the_default(self):
-        default, passed = {"default": 2}, {"json": 1, "default": 1}
-        # The json cells' runs that passed --json are cheap, those that took
-        # the default as dear as plain's: pooled, json is 45% cheaper.
+    def failed(self, runs):
+        return [dict(r, completed=False, failure="wrong answer") for r in runs]
+
+    def test_p5_bench_10_d27_reads_every_run_without_the_skill(self):
+        default = {"default": 2}
+        # A run counts for its cell whatever it passed: the cell's own format
+        # (json's cheap runs) or another (plain's that left the default).
         runs = (self.task_runs("a", False, [100, 100, 100], 0.1, "json", default)
-                + self.task_runs("b", False, [10, 10, 10], 0.1, "json", passed)
+                + self.task_runs("b", False, [10, 10, 10], 0.1, "json", {"json": 1, "default": 1})
                 + self.task_runs("a", False, [100, 100, 100], 0.1, "plain", default)
-                + self.task_runs("b", False, [100, 100, 100], 0.1, "plain", passed))
-        fm = agent_eval.decide(runs, self.CONFIG)["format"]
-        self.assertEqual(fm["decision"], "confirmed: json did not beat plain "
-                                         "(completion 0 runs apart, within the margin of 3; only 0.0% fewer tokens)")
-        self.assertEqual((fm["json_default"]["runs"], fm["plain_default"]["runs"]), (3, 3))
-        self.assertEqual((fm["json"]["runs"], fm["json"]["tokens_mean"]), (6, 55))
-        line = agent_eval.checklist_lines(agent_eval.decide(runs, self.CONFIG))[1]
-        self.assertTrue(line.endswith("; read from the runs that passed no format: json 3/3 (100.0%), 100 tokens; "
-                                      "plain 3/3 (100.0%), 100 tokens"), line)
-        # No run of a format's cells took the default: nothing to read.
-        runs = [r for r in runs if not (r["format"] == "plain" and r["task"] == "a")]
+                + self.task_runs("b", False, [100, 100, 100], 0.1, "plain", {"json": 1, "default": 1}))
+        # The runs with the skill would turn the verdict round: none is read.
+        runs += (self.task_runs("a", True, [900, 900, 900], 0.1, "json", default)
+                 + self.task_runs("a", True, [100, 100, 100], 0.1, "plain", default))
+        d = agent_eval.decide(runs, self.CONFIG)
+        fm = d["format"]
+        self.assertEqual(fm["decision"], "revise: json beat plain "
+                                         "(completion 0 runs apart, within the margin of 3; 45.0% fewer tokens)")
+        self.assertEqual((fm["json_without_skill"]["runs"], fm["plain_without_skill"]["runs"]), (6, 6))
+        # The cells' own figures, and the count of runs that passed no format, stay.
+        self.assertEqual((fm["json"]["runs"], fm["json"]["tokens_mean"], fm["json"]["default_format_runs"]), (9, 336.7, 6))
+        line = agent_eval.checklist_lines(d)[1]
+        self.assertTrue(line.endswith(
+            "; read from the runs without the skill: json 6/6 (100.0%), 55 tokens; plain 6/6 (100.0%), 100 tokens; "
+            "leaving one task out, 0.0% fewer (without b) to 90.0% fewer (without a)"), line)
+
+    def test_p5_bench_10_a_failed_run_does_not_shift_the_tokens_to_other_tasks(self):
+        # Task a is dear, and dearer in plain.
+        json_runs = self.task_runs("a", False, [200, 200, 200], 0.1) + self.task_runs("b", False, [100, 100, 100], 0.1)
+        dear = self.task_runs("a", False, [400, 400, 400], 0.1, "plain")
+        cheap = self.task_runs("b", False, [100, 100, 100], 0.1, "plain")
+        fm = agent_eval.decide(json_runs + dear + cheap, self.CONFIG)["format"]
+        self.assertEqual(fm["decision"], "revise: json beat plain "
+                                         "(completion 0 runs apart, within the margin of 3; 40.0% fewer tokens)")
+        self.assertEqual(fm["tasks_not_compared"], {})
+        # Two of plain's dear runs fail: the mean of its runs falls from 250
+        # to 175, and json's 150 would be 14.3% fewer. Task by task it is
+        # what every run gave.
+        runs = json_runs + self.failed(dear[:2]) + dear[2:] + cheap
+        d = agent_eval.decide(runs, self.CONFIG)
+        self.assertEqual(d["format"]["plain_without_skill"]["tokens_mean"], 175)
+        self.assertEqual(d["format"]["decision"], "revise: json beat plain "
+                                                  "(completion 2 runs apart, within the margin of 3; 40.0% fewer tokens)")
+        line = agent_eval.checklist_lines(d)[1]
+        self.assertTrue(line.endswith(
+            "; read from the runs without the skill: json 6/6 (100.0%), 150 tokens; plain 4/6 (66.7%), 250 tokens; "
+            "leaving one task out, 0.0% fewer (without a) to 50.0% fewer (without b)"), line)
+        # A task that one cell never completed has nothing to be compared
+        # with: it is left out, and the line says which cell.
+        runs += (self.task_runs("c", False, [9000], 0.1) + self.failed(self.task_runs("c", False, [1], 0.1, "plain"))
+                 + self.failed(self.task_runs("d", False, [1], 0.1)) + self.task_runs("d", False, [9000], 0.1, "plain")
+                 + self.failed(self.task_runs("e", False, [1], 0.1) + self.task_runs("e", False, [1], 0.1, "plain"))
+                 + self.task_runs("f", False, [None], 0.1) + self.task_runs("f", False, [9000], 0.1, "plain"))
+        d = agent_eval.decide(runs, self.CONFIG)
+        self.assertEqual(d["format"]["decision"], "revise: json beat plain "
+                                                  "(completion 2 runs apart, within the margin of 3; 40.0% fewer tokens)")
+        self.assertEqual(d["format"]["tasks_not_compared"], {
+            "c": {"plain": "never completed"}, "d": {"json": "never completed"},
+            "e": {"json": "never completed", "plain": "never completed"}, "f": {"json": "no token count"}})
+        line = agent_eval.checklist_lines(d)[1]
+        self.assertTrue(line.endswith(
+            "; read from the runs without the skill: json 8/10 (80.0%), 150 tokens; plain 6/10 (60.0%), 250 tokens; "
+            "tokens not compared on c (plain: never completed), d (json: never completed), "
+            "e (json: never completed, plain: never completed), f (json: no token count); "
+            "leaving one task out, 0.0% fewer (without a) to 50.0% fewer (without b)"), line)
+
+    def test_p5_bench_10_without_a_run_of_one_format_d27_is_undecided(self):
+        with_skill = self.task_runs("a", True, [100], 0.1) + self.task_runs("a", True, [100], 0.1, "plain")
+        for lacking, held in (("json", "plain"), ("plain", "json")):
+            runs = with_skill + self.task_runs("a", False, [100], 0.1, held)
+            outage = [dict(r, failure="infrastructure") for r in self.failed(self.task_runs("a", False, [100], 0.1, lacking))]
+            for more in ([], outage):
+                d = agent_eval.decide(runs + more, self.CONFIG)
+                self.assertEqual(d["format"]["decision"], "undecided: no run of the %s cell without the skill" % lacking)
+                shown = {lacking: "no runs", held: "1/1 (100.0%)"}
+                line = agent_eval.checklist_lines(d)[1]
+                self.assertTrue(line.endswith(
+                    "; read from the runs without the skill: json %s, n/a tokens; plain %s, n/a tokens; "
+                    "leaving one task out, n/a" % (shown["json"], shown["plain"])), line)
+        # Cells that lack a format altogether measured nothing of it.
+        runs = self.task_runs("a", True, [100], 0.1) + self.task_runs("a", False, [100], 0.1)
         self.assertEqual(agent_eval.decide(runs, self.CONFIG)["format"]["decision"],
-                         "undecided: no run of the plain cells passed no format")
+                         "not measured: the cells lack json or plain")
 
     def test_p5_bench_08_the_summary_keeps_held_out_tasks_apart(self):
         tasks = [{"id": "a", "held_out": False}, {"id": "h", "held_out": True}]
@@ -936,16 +999,73 @@ class Committed(unittest.TestCase):
         # The verdict is the one the file records.
         self.assertEqual(self.summary["checklist"][0], self.result["summary"]["checklist"][0])
 
-    def test_p5_bench_08_the_committed_result_reads_d27_from_the_runs_that_took_the_default(self):
+    def test_p5_bench_10_the_committed_result_keeps_plain_at_12_6_percent(self):
         fm = self.summary["decisions"]["format"]
-        self.assertEqual((fm["json_default"]["runs"], fm["plain_default"]["runs"]), (10, 19))
+        self.assertEqual((fm["json_without_skill"]["runs"], fm["plain_without_skill"]["runs"]), (30, 30))
         self.assertEqual(fm["decision"], "confirmed: json did not beat plain "
-                                         "(completion 0 runs apart, within the margin of 3; only 12.7% fewer tokens)")
-        self.assertTrue(self.summary["checklist"][1].endswith(
-            "; read from the runs that passed no format: json 10/10 (100.0%), 108,850 tokens; "
-            "plain 19/19 (100.0%), 124,718 tokens"), self.summary["checklist"][1])
+                                         "(completion 0 runs apart, within the margin of 3; only 12.6% fewer tokens)")
+        # Every run completed: the mean of the tasks' means is that of the runs.
+        self.assertEqual(fm["criterion"]["spread"]["tokens_mean"],
+                         [fm["json_without_skill"]["tokens_mean"], fm["plain_without_skill"]["tokens_mean"]])
+        self.assertEqual(
+            self.summary["checklist"][1],
+            "Decision gate **non-TTY default `plain`** (D27; P3-AGT-03, model `claude-sonnet-5-5`): confirmed/revised: "
+            "confirmed: json did not beat plain (completion 0 runs apart, within the margin of 3; only 12.6% fewer "
+            "tokens); json 60/60 (100.0%), 121,027 tokens, 10 of 60 runs passed no format; plain 60/60 (100.0%), "
+            "129,790 tokens, 19 of 60 runs passed no format; read from the runs without the skill: json 30/30 "
+            "(100.0%), 137,272 tokens; plain 30/30 (100.0%), 156,994 tokens; leaving one task out, 7.8% more "
+            "(without largest-files) to 18.2% fewer (without sql-own-files)",
+        )
         # The file's own line read every run of the cells.
         self.assertIn("only 6.8% fewer tokens", self.result["summary"]["checklist"][1])
+
+    def test_p5_bench_10_the_skill_decision_is_as_it_was(self):
+        sk = self.summary["decisions"]["skill"]
+        self.assertEqual(sk["decision"], "recommended")
+        # The mean of the runs, and each task left out of it, as before D27
+        # was read task by task.
+        self.assertEqual(sk["criterion"], {
+            "verdict": "better",
+            "reason": "completion 0 runs apart, within the margin of 3; 29.5% fewer tokens",
+            "spread": {
+                "tokens_mean": [103683.7, 147132.8],
+                "reduction_mean": 0.2953,
+                "tokens_median": [104765.5, 133621.0],
+                "reduction_median": 0.216,
+                "tokens_range": [[55290, 240985], [49202, 392140]],
+                "tasks_compared": 10,
+                "leave_one_task_out": {
+                    "largest-dir": 0.3059, "largest-files": 0.2062, "cache-savings": 0.3065, "stale-large": 0.2727,
+                    "tar-gz-total": 0.3142, "explain-dir": 0.3231, "diff-growth": 0.3041, "same-name": 0.2821,
+                    "cleanup-plan": 0.3138, "sql-own-files": 0.317,
+                },
+                "cost_mean_usd": [0.070651, 0.074459],
+                "cost_reduction": 0.0511,
+                "cost_usd": [4.2391, 4.4675],
+            },
+        })
+        self.assertEqual(
+            self.summary["checklist"][0],
+            "Decision gate **skill recommendation** (P3-AGT-03, model `claude-sonnet-5-5`): completion with/without "
+            "60/60 (100.0%) / 60/60 (100.0%), higher with a margin of 3 runs ; tokens 103,684 / 147,133 (mean per "
+            "completed run) ; decision: recommended (completion 0 runs apart, within the margin of 3; 29.5% fewer "
+            "tokens); both arms completed 58 of 60 or more: the eval measured tokens alone",
+        )
+        self.assertEqual(
+            self.summary["checklist"][3],
+            "Skill recommendation, the spread (P3-AGT-03, model `claude-sonnet-5-5`): tokens of a completed run "
+            "with/without the skill, mean 103,684 / 147,133 (29.5% fewer), median 104,766 / 133,621 (21.6% fewer), "
+            "range 55,290 to 240,985 / 49,202 to 392,140; leaving one task out, 20.6% (without largest-files) to "
+            "32.3% (without explain-dir); cost of a completed run $0.0707 / $0.0745 (5.1% less), $4.24 / $4.47 in all",
+        )
+        # With failed runs too it is the mean of the runs, not task by task.
+        r = self.result
+        runs = [dict(x, completed=False, failure="wrong answer")
+                if (x["task"], x["cell"]) == ("largest-files", "no-skill-plain") and x["repeat"] < 2 else x
+                for x in r["runs"]]
+        sk = agent_eval.decide(runs, r["config"])["skill"]
+        self.assertEqual(sk["criterion"]["spread"]["tokens_mean"], [103683.7, 139322.7])
+        self.assertEqual(sk["criterion"]["reason"], "completion 2 runs apart, within the margin of 3; 25.6% fewer tokens")
 
     def test_p5_bench_08_a_file_without_the_hashes_is_read_and_called_unidentified(self):
         self.assertNotIn("sha256", self.result["duscope"])

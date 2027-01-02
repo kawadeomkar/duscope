@@ -41,7 +41,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 if sys.version_info < (3, 9):  # pragma: no cover - the message is the point
     sys.exit("eval: Python 3.9 or later is needed")
@@ -802,11 +802,41 @@ def spread(treated: Dict[str, Any], baseline: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def task_by_task(treated: Dict[str, Any], baseline: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Two arms' stats with their tokens read task by task, for `criterion`:
+    `tokens_mean` is the mean of the tasks' means, over the tasks both arms
+    have tokens of. A failed run takes its tokens out of its own arm alone,
+    so by the mean of the runs an arm whose dear runs fail looks cheaper.
+    Without a task in common the mean is None. Every other figure stays
+    that of the arm's runs."""
+    shared = [t for t in treated["tokens_by_task"] if t in baseline["tokens_by_task"]]
+
+    def arm(s: Dict[str, Any]) -> Dict[str, Any]:
+        means = {t: s["tokens_by_task"][t][1] / s["tokens_by_task"][t][0] for t in shared}
+        return dict(s, tokens_mean=round(statistics.mean(means.values()), 1) if means else None,
+                    tokens_by_task={t: [1, mean] for t, mean in means.items()})
+
+    return arm(treated), arm(baseline)
+
+
+def not_compared(arms: Dict[str, List[Dict[str, Any]]]) -> Dict[str, Dict[str, str]]:
+    """The tasks `task_by_task` cannot compare, each with the arms it has no
+    tokens of and why: {task: {arm: reason}}. `arms` holds each arm's runs."""
+    out: Dict[str, Dict[str, str]] = {}
+    for task in dict.fromkeys(str(r.get("task", "")) for runs in arms.values() for r in runs):
+        for arm, runs in arms.items():
+            done = [r for r in runs if str(r.get("task", "")) == task and r["completed"]]
+            if all(r["tokens"]["total"] is None for r in done):
+                out.setdefault(task, {})[arm] = "no token count" if done else "never completed"
+    return out
+
+
 def criterion(treated: Dict[str, Any], baseline: Dict[str, Any], min_reduction: float, margin: int) -> Dict[str, Any]:
     """The row's criterion for `treated` against `baseline`: better when it
     completed at least `margin` runs more, not better when as many fewer.
     Within the margin the arms count as equal, and it is better with at
-    least `min_reduction` fewer tokens (the mean of a completed run). Arms
+    least `min_reduction` fewer tokens (`tokens_mean`: the mean of a
+    completed run, or of the tasks' means from `task_by_task`). Arms
     of unequal size (a run left for --resume) compare as rates, the margin
     taken at their mean size. Undecided when either has no runs or neither
     completed anything. Beside the verdict, `spread` gives what the mean
@@ -858,19 +888,19 @@ def decide(runs: List[Dict[str, Any]], config: Dict[str, Any]) -> Dict[str, Any]
 
     json_runs = stats([r for r in runs if r["format"] == "json"])
     plain_runs = stats([r for r in runs if r["format"] == "plain"])
-    # D27 is the format duscope gives an agent that asks for none. An agent's
-    # own --json or --plain outranks the cell's, so a run that passed one
-    # measured that format, not the cell's: the decision reads the runs whose
-    # every call took the cell's format (both arms, though the skill, which
-    # says to ask for --json, leaves few).
-    json_default = stats([r for r in runs if r["format"] == "json" and took_default(r)])
-    plain_default = stats([r for r in runs if r["format"] == "plain" and took_default(r)])
-    fmt = criterion(json_default, plain_default, least, margin)
+    # D27 is the format duscope gives an agent that asks for none, so it is
+    # read from the cells without the skill, which tells the agent to ask
+    # for --json. Every run of them counts: an agent that leaves the default
+    # for another format pays for it in that default's cell.
+    no_skill = {f: [r for r in runs if r["format"] == f and not r["skill"]] for f in ("json", "plain")}
+    json_without, plain_without = stats(no_skill["json"]), stats(no_skill["plain"])
+    fmt = criterion(*task_by_task(json_without, plain_without), least, margin)
+    compared = json_without["runs"] and plain_without["runs"]
     if not json_runs["runs"] or not plain_runs["runs"]:
         fmt_decision = "not measured: the cells lack json or plain"
-    elif not json_default["runs"] or not plain_default["runs"]:
-        fmt_decision = "undecided: no run of the %s cells passed no format" % (
-            "json" if not json_default["runs"] else "plain")
+    elif not compared:
+        fmt_decision = "undecided: no run of the %s cell without the skill" % (
+            "json" if not json_without["runs"] else "plain")
     elif fmt["verdict"] == "better":
         fmt_decision = "revise: json beat plain (%s)" % fmt["reason"]
     elif fmt["verdict"] == "not better":
@@ -890,7 +920,8 @@ def decide(runs: List[Dict[str, Any]], config: Dict[str, Any]) -> Dict[str, Any]
         "model": config["model"]["id"],
         "margin_runs": margin,
         "skill": {"with": with_skill, "without": without, "criterion": skill, "decision": skill_decision},
-        "format": {"json": json_runs, "plain": plain_runs, "json_default": json_default, "plain_default": plain_default,
+        "format": {"json": json_runs, "plain": plain_runs, "json_without_skill": json_without,
+                   "plain_without_skill": plain_without, "tasks_not_compared": not_compared(no_skill) if compared else {},
                    "criterion": fmt, "decision": fmt_decision},
         "jq": {"runs": len(runs), "flag_runs": flagged, "pipe_runs": piped, "threshold": threshold, "decision": jq_decision},
     }
@@ -931,18 +962,22 @@ def _cost(figures: Dict[str, Any], totals: bool = True) -> str:
     return text
 
 
+def _each_left_out(figures: Dict[str, Any], say: Callable[[float], str]) -> str:
+    """The reductions with one task left out, from the least to the most,
+    each as `say` writes it and with its task."""
+    each = figures["leave_one_task_out"]
+    if not each:
+        return "n/a (one task)" if figures["tasks_compared"] == 1 else "n/a"
+    ends = min(each.items(), key=lambda kv: kv[1]), max(each.items(), key=lambda kv: kv[1])
+    return " to ".join("%s (without %s)" % (say(cut), task) for task, cut in ends)
+
+
 def spread_line(skill: Dict[str, Any], model: str) -> str:
     """The skill recommendation's spread, a line for the checklist: what the
     mean of the decision rests on."""
     figures = skill["criterion"].get("spread") or spread(skill["with"], skill["without"])
     (low_a, high_a), (low_b, high_b) = figures["tokens_range"]
-    left_out = figures["leave_one_task_out"]
-    if left_out:
-        low = min(left_out.items(), key=lambda kv: kv[1])
-        high = max(left_out.items(), key=lambda kv: kv[1])
-        each = "%.1f%% (without %s) to %.1f%% (without %s)" % (low[1] * 100, low[0], high[1] * 100, high[0])
-    else:
-        each = "n/a (one task)" if figures["tasks_compared"] == 1 else "n/a"
+    each = _each_left_out(figures, lambda cut: "%.1f%%" % (cut * 100))
     return (
         "Skill recommendation, the spread (P3-AGT-03, %s): tokens of a completed run with/without the skill, "
         "mean %s / %s (%s), median %s / %s (%s), range %s to %s / %s to %s; leaving one task out, %s; "
@@ -995,10 +1030,16 @@ def checklist_lines(decisions: Dict[str, Any], held: Optional[Dict[str, Any]] = 
                                          no_format(fm["json"]), _completion(fm["plain"]), tokens(fm["plain"]),
                                          no_format(fm["plain"]))
     )
-    if "json_default" in fm:
-        format_line += "; read from the runs that passed no format: json %s, %s tokens; plain %s, %s tokens" % (
-            _completion(fm["json_default"]), tokens(fm["json_default"]),
-            _completion(fm["plain_default"]), tokens(fm["plain_default"]))
+    # What the decision read: its tokens are the mean of the tasks' means.
+    read = fm["criterion"]["spread"]
+    format_line += "; read from the runs without the skill: json %s, %s tokens; plain %s, %s tokens" % (
+        _completion(fm["json_without_skill"]), _tokens(read["tokens_mean"][0]),
+        _completion(fm["plain_without_skill"]), _tokens(read["tokens_mean"][1]))
+    if fm["tasks_not_compared"]:
+        format_line += "; tokens not compared on " + ", ".join(
+            "%s (%s)" % (task, ", ".join("%s: %s" % why for why in arms.items()))
+            for task, arms in fm["tasks_not_compared"].items())
+    format_line += "; leaving one task out, " + _each_left_out(read, _less)
     lines = [
         skill_line,
         format_line,
@@ -1065,7 +1106,7 @@ def format_summary(result: Dict[str, Any], reread: bool = False) -> str:
     d = result["config"]["decision"]
     lines.append(
         "criterion: higher completion by %s runs, or within that margin %.0f%% fewer tokens (the mean of a "
-        "completed run)" % (d.get("completion_margin_runs", "-"), 100 * float(d["min_token_reduction"]))
+        "completed run; for D27, of the tasks' means)" % (d.get("completion_margin_runs", "-"), 100 * float(d["min_token_reduction"]))
     )
     if reread:
         lines.append("the decisions are this harness's reading of the runs; the file's own summary differs "
