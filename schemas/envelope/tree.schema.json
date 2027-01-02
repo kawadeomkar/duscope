@@ -54,7 +54,7 @@
           "type": "array"
         },
         "limit": {
-          "description": "`--limit`; null when every row is returned (`--format ndjson`).",
+          "description": "`--limit`, or a page's default; null when every row is returned\n(`--all`, or `--format ndjson` without `--limit`).",
           "format": "uint64",
           "minimum": 0,
           "type": [

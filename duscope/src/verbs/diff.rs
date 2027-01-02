@@ -19,11 +19,7 @@ use super::next::Hints;
 use super::source::{self, LISTED_EXCLUDED, core_failure, read_block, scanned};
 use super::{Exit, Failure};
 use crate::cli::{self, DiffArgs};
-use crate::out::{Format, Output, thousands};
-
-/// `--limit`'s default, and its cap without `-o` or `--all`.
-const DEFAULT_LIMIT: usize = 25;
-const MAX_LIMIT: usize = 100;
+use crate::out::{Output, thousands};
 
 /// `diff`.
 pub fn run(args: &DiffArgs, index_dir: Option<&Path>, output: &Output) -> Result<(), Failure> {
@@ -83,7 +79,8 @@ fn compare(
     index_dir: Option<&Path>,
     output: &Output,
 ) -> Result<Compared, Failure> {
-    let limit = row_limit(args, output)?;
+    // The rows to return, as every list verb counts them.
+    let limit = super::query::limit(args.limit, args.configured_limit.as_ref(), args.all, output)?;
     // Each side is looked for before either is read: `latest` or an id
     // prefix needs the index directory, and two index files --trust names
     // need none.
@@ -297,30 +294,6 @@ fn write<C: Changes>(
         },
         &footer,
     )
-}
-
-/// The rows to return: `--limit`, else the configuration file's `limit`,
-/// else 25, and 100 at most unless `-o` names a file; every row with
-/// `--all` or `ndjson`, which has no default limit for the file's to stand
-/// in for. A limit past 100 is refused naming the flag or the file's line.
-fn row_limit(args: &DiffArgs, output: &Output) -> Result<Option<usize>, Failure> {
-    if output.format == Format::Ndjson || args.all {
-        return Ok(None);
-    }
-    let too_many = |asked: usize| asked > MAX_LIMIT && output.file.is_none();
-    let more = |asked: usize| format!("{asked} is more than the {MAX_LIMIT} rows a list returns");
-    match (args.limit, args.configured_limit.as_ref()) {
-        (Some(asked), _) if too_many(asked) => Err(Failure::new(
-            Exit::Usage,
-            "usage",
-            format!("--limit {}", more(asked)),
-        )
-        .hint("Rerun duscope with --format ndjson or --all to stream every row, or -o FILE")),
-        (Some(asked), _) => Ok(Some(asked)),
-        (None, Some(set)) if too_many(set.value) => Err(set.refused(&more(set.value))),
-        (None, Some(set)) => Ok(Some(set.value)),
-        (None, None) => Ok(Some(DEFAULT_LIMIT)),
-    }
 }
 
 /// The selector `text`, the argument `argument` names (on the command

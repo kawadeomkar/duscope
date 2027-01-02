@@ -713,7 +713,8 @@ pub struct WalkArgs {
 #[derive(Debug, Clone, Args)]
 #[command(next_help_heading = "Filters")]
 pub struct QueryArgs {
-    /// Rows to show: 25 by default, at most 100 unless -o FILE (--all for every row)
+    /// Rows to show: 25 by default, at most 100 unless -o FILE (--all for every row);
+    /// --format ndjson streams every row, or any N
     #[arg(long, value_name = "N")]
     pub limit: Option<usize>,
 
@@ -1048,7 +1049,8 @@ pub struct DiffArgs {
     #[arg(long, visible_alias = "max-depth", value_name = "N")]
     pub depth: Option<u32>,
 
-    /// Rows to show: 25 by default, at most 100 unless -o FILE (--all for every row)
+    /// Rows to show: 25 by default, at most 100 unless -o FILE (--all for every row);
+    /// --format ndjson streams every row, or any N
     ///
     /// diff does not page: past the limit, --all or -o FILE gives the rest
     #[arg(long, value_name = "N")]

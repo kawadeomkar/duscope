@@ -106,7 +106,7 @@ pub enum FormatArg {
     Plain,
     /// The JSON envelope
     Json,
-    /// One JSON object per line, every row
+    /// One JSON object per line, every row unless --limit
     Ndjson,
     /// ncdu's JSON (export, import)
     Ncdu,

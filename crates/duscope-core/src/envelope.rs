@@ -483,7 +483,8 @@ pub struct QueryBlock {
     pub path: String,
     /// `--depth`; null when not limited.
     pub depth: Option<u32>,
-    /// `--limit`; null when every row is returned (`--format ndjson`).
+    /// `--limit`, or a page's default; null when every row is returned
+    /// (`--all`, or `--format ndjson` without `--limit`).
     pub limit: Option<u64>,
     /// The sort key and direction (`allocated_desc`).
     pub sort: String,
@@ -739,8 +740,9 @@ pub struct StaleEntry {
 
 /// A line of `--format ndjson`, its kind in `type`: a list's scan first,
 /// then each row, then the counts; a one-object answer as its one line; a
-/// failure as the last line. A list streams every row, so it has no cursor.
-/// No row has a field named `type`: it is the line's.
+/// failure as the last line. A list streams every row, or as many as
+/// `--limit` says, and has no cursor. No row has a field named `type`: it is
+/// the line's.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "lowercase")]

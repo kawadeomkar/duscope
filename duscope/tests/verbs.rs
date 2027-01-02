@@ -669,3 +669,142 @@ fn p5_core_21_macos_stale_atime_never_lists_a_file_read_since_its_change() {
         "Run the query with --time mtime, which judges files by their modification times"
     );
 }
+
+/// `duscope ARGS --json`, refused as a usage error (exit 2): its error.
+fn usage_error(env: &TestEnv, args: &[&str]) -> serde_json::Value {
+    let out = duscope(env).args(args).arg("--json").output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(envelope["error"]["code"], "usage", "{args:?}: {envelope}");
+    envelope["error"].clone()
+}
+
+/// `duscope ARGS --format ndjson`: its rows, and its last line.
+fn streamed(env: &TestEnv, args: &[&str]) -> (Vec<serde_json::Value>, serde_json::Value) {
+    let out = duscope(env)
+        .args(args)
+        .args(["--format", "ndjson"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<serde_json::Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let end = lines.last().unwrap().clone();
+    assert_eq!(end["type"], "end", "{args:?}: {end}");
+    let rows = lines.into_iter().filter(|l| l["type"] == "entry").collect();
+    (rows, end)
+}
+
+/// A tree of its own under `name`: six directories, `d0` to `d5`, each
+/// with a file, of sizes that differ.
+fn six_dirs(env: &TestEnv, name: &str) -> std::path::PathBuf {
+    let root = env.work_dir().join(name);
+    for i in 0..6_usize {
+        let dir = root.join(format!("d{i}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f"), vec![1_u8; (i + 1) * 10_000]).unwrap();
+    }
+    fs::canonicalize(root).unwrap()
+}
+
+/// A `--limit` typed holds for a stream, as for a page, and past 100 too:
+/// only the cap is lifted; the configuration file's limit, which stands in
+/// for the default of a page, does not cut a stream, which has none.
+#[test]
+fn p5_core_24a_a_typed_limit_holds_for_a_stream() {
+    let env = TestEnv::new();
+    let root = six_dirs(&env, "tree");
+    let root = root.to_str().unwrap();
+    let (rows, end) = streamed(&env, &["top", root, "--limit", "3"]);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(end["returned_count"], 3);
+    assert_eq!(end["total_count"], 6);
+    let (rows, _) = streamed(&env, &["top", root, "--limit", "500"]);
+    assert_eq!(rows.len(), 6);
+    let dir = env.xdg_config_home().join("duscope");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("config.toml"), "[defaults]\nlimit = 2\n").unwrap();
+    let (rows, _) = streamed(&env, &["top", root]);
+    assert_eq!(rows.len(), 6, "the configured limit cut the stream");
+    let (_, page) = json(&env, &["top", root]);
+    assert_eq!(page["entries"].as_array().unwrap().len(), 2);
+    let (rows, _) = streamed(&env, &["top", root, "--limit", "4"]);
+    assert_eq!(rows.len(), 4);
+}
+
+/// The hint of a `--limit` past a page's 100 works as it says: a stream and
+/// a file take that many rows, and `--all`, which does not go with
+/// `--limit`, every row in its place.
+#[test]
+fn p5_core_24a_the_hint_of_a_limit_past_100_works_as_it_says() {
+    let env = TestEnv::new();
+    let root = six_dirs(&env, "tree");
+    let root = root.to_str().unwrap();
+    for verb in ["top", "tree", "by-type", "stale", "caches"] {
+        let error = usage_error(&env, &[verb, root, "--limit", "101"]);
+        assert_eq!(
+            error["hint"],
+            "Rerun duscope with --format ndjson or -o FILE to take that many rows, or with --all \
+             in place of --limit for every row",
+            "{verb}"
+        );
+    }
+    let file = env.work_dir().join("rows");
+    let ways: [&[&str]; 3] = [
+        &["--limit", "101", "--format", "ndjson"],
+        &["--limit", "101", "-o", file.to_str().unwrap()],
+        &["--all"],
+    ];
+    for way in ways {
+        duscope(&env).args(["top", root]).args(way).assert().code(0);
+    }
+    usage_error(&env, &["top", root, "--limit", "101", "--all"]);
+}
+
+/// `diff` counts its rows as the other lists do: a typed limit holds for a
+/// stream, and the configuration file's does not cut one.
+#[test]
+fn p5_core_24a_diff_takes_the_lists_limit() {
+    let env = TestEnv::new();
+    let root = six_dirs(&env, "tree");
+    let save = || {
+        let (_, saved) = json(&env, &["scan", root.to_str().unwrap(), "--save"]);
+        saved["scan"]["id"].as_str().unwrap().to_owned()
+    };
+    let old = save();
+    for i in 0..6 {
+        fs::write(root.join(format!("d{i}/g")), vec![2_u8; 50_000]).unwrap();
+    }
+    let new = save();
+    let (rows, end) = streamed(&env, &["diff", &old, &new, "--limit", "1"]);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(end["returned_count"], 1);
+    let (all, _) = streamed(&env, &["diff", &old, &new]);
+    assert!(all.len() > 1, "{all:?}");
+    let dir = env.xdg_config_home().join("duscope");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("config.toml"), "[defaults]\nlimit = 1\n").unwrap();
+    let (rows, _) = streamed(&env, &["diff", &old, &new]);
+    assert_eq!(rows.len(), all.len(), "the configured limit cut the stream");
+    let (_, page) = json(&env, &["diff", &old, &new]);
+    assert_eq!(page["entries"].as_array().unwrap().len(), 1);
+    let error = usage_error(&env, &["diff", &old, &new, "--limit", "101"]);
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("--limit 101 ")
+    );
+}

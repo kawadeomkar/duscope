@@ -25,13 +25,13 @@ use super::scan;
 use super::source::{self, Source, core_failure};
 use super::{Exit, Failure};
 use crate::cli::{
-    ByTypeArgs, CachesArgs, IndexArgs, KindArg, QueryArgs, ScanArgs, SortKey, StaleArgs,
-    TimeField as TimeArg, TopArgs, TreeArgs, WalkArgs,
+    ByTypeArgs, CachesArgs, Configured, IndexArgs, KindArg, QueryArgs, ScanArgs, SortKey,
+    StaleArgs, TimeField as TimeArg, TopArgs, TreeArgs, WalkArgs,
 };
 use crate::out::{Format, Output, Row};
 
-/// `--limit`'s default, and its cap without `--format ndjson` (which
-/// streams every row).
+/// `--limit`'s default, and its cap unless `-o FILE` or `--format ndjson`
+/// takes the rows.
 const DEFAULT_LIMIT: usize = 25;
 const MAX_LIMIT: usize = 100;
 
@@ -198,7 +198,7 @@ fn top_written(
     if output.fields_first::<TopEntry>("top")? {
         return Ok(());
     }
-    limit(Some(&args.query), output)?;
+    query_limit(Some(&args.query), output)?;
     let (cursor, index) = cursor_of(args.cursor.as_deref(), &args.index)?;
     let source = source::source(&args.walk, &index, index_dir)?;
     let asked = top_asked(
@@ -512,7 +512,7 @@ fn tree_written(
     if output.fields_first::<TreeEntry>("tree")? {
         return Ok(());
     }
-    limit(Some(&args.query), output)?;
+    query_limit(Some(&args.query), output)?;
     let source = source::source(&args.walk, &args.index, index_dir)?;
     let mut prepared = prepare(
         source,
@@ -635,7 +635,7 @@ fn by_type_written(
     if output.fields_first::<ByTypeEntry>("by-type")? {
         return Ok(());
     }
-    limit(Some(&args.query), output)?;
+    query_limit(Some(&args.query), output)?;
     let source = source::source(&args.walk, &args.index, index_dir)?;
     let prepared = prepare(
         source,
@@ -690,7 +690,7 @@ fn stale_written(
         .unwrap_or(DEFAULT_STALE_AGE);
     let older_than = timegrammar::parse_age(older)
         .map_err(|e| Failure::new(Exit::Usage, "usage", format!("--older-than {e}")))?;
-    limit(Some(&args.query), output)?;
+    query_limit(Some(&args.query), output)?;
     let (cursor, index) = cursor_of(args.cursor.as_deref(), &args.index)?;
     let source = source::source(&args.walk, &index, index_dir)?;
     let mut prepared = prepare_at(
@@ -838,7 +838,7 @@ fn caches_written(
             "caches --by-project does not page: --cursor pages top, stale and caches".to_owned(),
         )));
     }
-    limit(Some(&args.query), output)?;
+    query_limit(Some(&args.query), output)?;
     let (cursor, index) = cursor_of(args.cursor.as_deref(), &args.index)?;
     let source = source::source(&args.walk, &index, index_dir)?;
     refuse_scan_without_caches(&source)?;
@@ -1089,7 +1089,7 @@ fn prepare_at(
             hint: Some("Install the tzdata package, or give dates in RFC 3339".to_owned()),
         });
     }
-    let limit = limit(args, output)?;
+    let limit = query_limit(args, output)?;
     Ok(Prepared {
         size: scan::size_kind(walk),
         now,
@@ -1161,28 +1161,47 @@ fn import_ages(
     Ok(())
 }
 
-/// The rows a list returns: `--limit`, else the configuration file's
-/// `limit`, else 25, at most 100 unless `-o FILE` takes them; every row
-/// under `--all` or `--format ndjson`, which has no default limit for the
-/// file's to stand in for. A limit above 100 is otherwise a usage error,
-/// raised before the scan, that names the flag or the file's line.
-fn limit(args: Option<&QueryArgs>, output: &Output) -> Result<Option<usize>, Failure> {
-    if output.format == Format::Ndjson || args.is_some_and(|a| a.all) {
-        return Ok(None);
-    }
-    let too_many = |asked: usize| asked > MAX_LIMIT && output.file.is_none();
-    let more = |asked: usize| format!("{asked} is more than the {MAX_LIMIT} rows a list returns");
-    match (
+/// [`limit`] of a list verb's flags; a verb without them (`scan`) takes
+/// the default.
+fn query_limit(args: Option<&QueryArgs>, output: &Output) -> Result<Option<usize>, Failure> {
+    limit(
         args.and_then(|a| a.limit),
         args.and_then(|a| a.configured_limit.as_ref()),
-    ) {
+        args.is_some_and(|a| a.all),
+        output,
+    )
+}
+
+/// The rows a list returns: every row under `--all`; else `typed`, the
+/// `--limit` typed, which holds for a stream too; else every row of a
+/// stream (`--format ndjson`), which has no default limit for the
+/// configuration file's to stand in for; else `configured`, the file's
+/// `limit`, else 25. A limit is at most 100 unless `-o FILE` or a stream
+/// takes the rows: past it, a usage error raised before the scan, that
+/// names the flag or the file's line.
+pub(super) fn limit(
+    typed: Option<usize>,
+    configured: Option<&Configured<usize>>,
+    all: bool,
+    output: &Output,
+) -> Result<Option<usize>, Failure> {
+    let stream = output.format == Format::Ndjson;
+    if all || (stream && typed.is_none()) {
+        return Ok(None);
+    }
+    let too_many = |asked: usize| asked > MAX_LIMIT && output.file.is_none() && !stream;
+    let more = |asked: usize| format!("{asked} is more than the {MAX_LIMIT} rows a list returns");
+    match (typed, configured) {
         // A file takes any number of rows.
         (Some(asked), _) if too_many(asked) => Err(Failure::new(
             Exit::Usage,
             "usage",
             format!("--limit {}", more(asked)),
         )
-        .hint("Rerun duscope with --format ndjson or --all to stream every row, or -o FILE")),
+        .hint(
+            "Rerun duscope with --format ndjson or -o FILE to take that many rows, or with --all \
+             in place of --limit for every row",
+        )),
         (Some(asked), _) => Ok(Some(asked)),
         (None, Some(set)) if too_many(set.value) => Err(set.refused(&more(set.value))),
         (None, Some(set)) => Ok(Some(set.value)),

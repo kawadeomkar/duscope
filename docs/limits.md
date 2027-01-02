@@ -960,31 +960,27 @@ the share with locks every system sees, or give each system its own
 
 ## Output
 
-### `--limit` does not apply to `--format ndjson`
-
-Under `--format ndjson` the list verbs (`top`, `tree`, `by-type`, `stale`,
-`caches`) and `diff` write every row, as `--all` does: `--limit` is not read,
-so `--limit 2` writes all of them. Read only the lines needed, or leave out
-`--format ndjson` for a page of `--limit` rows.
-
 ### Pages of a list
 
-`top`, `stale` and `caches` on a saved scan page their rows: an answer that
-`--limit` cut short carries `next_cursor`, and the same command with `--cursor`
-and that text asks the next page. A cursor pages the query its first page asked,
-on the scan it names: the verb, the path, the depth, the sort, the size kind and
-the filters, and for `caches` the contents of the `[caches] extra` table. A
-relative time (`--older-than 10d`, `--newer-than`, `stale`'s age) is measured
-from the instant the first page was asked, and a bare `--since` or `--until`
-date is the midnight it was in that page's zone, so the pages join into the list
-the first page counted, with no row skipped or repeated, however long after it
-each is asked. A cursor of another query, of another scan, one edited, or one an
-earlier duscope wrote is refused with `invalid_cursor`: ask the first page
-again, without `--cursor`.
+`top`, `stale` and `caches` on a saved scan page their rows: a `--json` answer
+that `--limit` cut short carries `next_cursor`, and the same command with
+`--cursor` and that text asks the next page. A cursor pages the query its first
+page asked, on the scan it names: the verb, the path, the depth, the sort, the
+size kind and the filters, and for `caches` the contents of the `[caches] extra`
+table. A relative time (`--older-than 10d`, `--newer-than`, `stale`'s age) is
+measured from the instant the first page was asked, and a bare `--since` or
+`--until` date is the midnight it was in that page's zone, so the pages join
+into the list the first page counted, with no row skipped or repeated, however
+long after it each is asked. A cursor of another query, of another scan, one
+edited, or one an earlier duscope wrote is refused with `invalid_cursor`: ask
+the first page again, without `--cursor`.
 
 An answer can be cut short with no cursor:
 
 - `--limit 0` counts: it returns `total_count` and no row, and no cursor;
+- only `--json` carries a cursor: the table and `--plain` do not, nor does a
+  stream cut short by `--format ndjson --limit N`, whose last line says
+  `returned_count` and `total_count`;
 - `scan`, `rescan` and `import` list at most 25 rows and never page, saved or
   not: a saved scan's `next` names `top --scan ID`, which pages its rows;
 - `top`, `stale` or `caches` with `--no-save`, where no saved scan held the
@@ -992,7 +988,7 @@ An answer can be cut short with no cursor:
 - `tree`, `by-type`, `diff` and `caches --by-project` do not page.
 
 Page a saved scan with `top`, `stale` or `caches` and `--cursor`, or ask for
-every row with `--all` or `--format ndjson`.
+every row with `--all`, or with `--format ndjson` and no `--limit`.
 
 ### A page deep in a list
 
