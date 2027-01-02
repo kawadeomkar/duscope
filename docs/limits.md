@@ -40,6 +40,16 @@ either way. A scan of `t/b` itself counts the file there. A file's own
 `summary` counts it in full, and `explain` says what deleting a path frees,
 links that keep the data elsewhere left out.
 
+### `stale` and `top --files` list each hard link at the file's full size
+
+`stale` and `top --files` list files by name, and a file with several hard
+links has several: each link the scan found is a row of its own, at the file's
+full size. The rows of one file so add up to more than it takes on disk: two
+links of a file of 1 GiB are two rows of 1 GiB, where `summary` counts 1 GiB
+once. In `--json` each link but the one the scan charged is flagged
+`uncharged`, and `explain` on a path says what deleting it frees, links that
+keep the data elsewhere left out.
+
 ### A folder with several hard links (HFS+, macOS)
 
 HFS+ lets a folder have more than one hard link, and Time Machine's backups on
@@ -1079,6 +1089,39 @@ mounted elsewhere is not named: macOS's Data volume holds `/usr/local`, below
 alone. Naming it would take a pass over every directory under the path, on
 every list verb. `summary` gives each volume's share of the path's bytes there
 (`result.volumes`), the Data volume's among them.
+
+### `by-type`'s classes leave out directories' own bytes
+
+`by-type` puts each file, symbolic link and other entry that is not a
+directory in one class. A directory's own bytes, which hold its list of names,
+are in none, and no class holds directories, so the classes add up to less
+than the path's total by them. On ext4 a directory takes 4 KiB or more, so a
+tree of 100,000 directories has at least 390 MiB in no class. On APFS a
+directory takes no blocks, and the classes add up to the total, except with
+`--size apparent`, where each directory's length counts in the total and in no
+class.
+
+### `top`'s filters judge the row cut-through lists
+
+`top` lists a directory that holds a child directory of 80% or more of its
+bytes as that child, up to three levels down (cut-through; the row's `via`
+names the directories passed). The filters judge the row listed, never a
+directory passed: the path, name, depth, size and times they read are the
+child's. So a directory that matches them is left out when the one it is listed
+as does not, and one that does not match is listed when its child does. With a
+directory `big` of 100 MiB whose child `big/data` holds 85 MiB:
+
+```
+$ duscope top --min-size 90M                    # big is listed as big/data: left out
+$ duscope top --min-size 90M --no-cut-through   # big, 100 MiB
+```
+
+`--no-cut-through` lists and judges each directory itself.
+
+Only `--exclude` judges the directories above a row too: it leaves out a
+directory with everything in it. With the same tree, `top --exclude big` lists
+neither `big` nor `big/data`, while `top --exclude big/data` lists `big` as
+itself, since cut-through never enters a directory `--exclude` leaves out.
 
 ## Deleting
 
