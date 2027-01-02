@@ -122,7 +122,10 @@ fn run(env: &TestEnv, args: &[&dyn AsRef<OsStr>]) -> [(Option<i32>, String); 2] 
         .unwrap();
     let status = terminal.wait_exit().unwrap();
     let screen = terminal.screen();
-    let shown = screen.full_text();
+    // A line naming a path as long as TMPDIR makes it may be wider than the
+    // terminal: read the lines as duscope wrote them, the rows a wrap split
+    // joined, so a name is found whole.
+    let shown = screen.logical_text();
     assert_eq!(screen.title(), "", "a title was set:\n{shown}");
     assert_eq!(screen.bells(), 0, "a bell rang:\n{shown}");
     assert!(
