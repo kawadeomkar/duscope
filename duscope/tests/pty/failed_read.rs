@@ -58,22 +58,22 @@ fn viewer_with(env: &TestEnv, args: &[&Path], cols: u16, envs: &[(&str, &str)]) 
 
 fn wait(terminal: &mut Terminal, what: &str) {
     terminal
-        .wait_until(|screen| screen.text().contains(what))
-        .unwrap_or_else(|e| panic!("{what}: {e}:\n{}", terminal.screen().text()));
+        .wait_until(|screen| screen.logical_text().contains(what))
+        .unwrap_or_else(|e| panic!("{what}: {e}:\n{}", terminal.screen().logical_text()));
 }
 
 /// Waits for any of `what` on the screen, and returns the screen.
 fn wait_any(terminal: &mut Terminal, what: &[&str]) -> String {
     terminal
-        .wait_until(|screen| what.iter().any(|w| screen.text().contains(w)))
-        .unwrap_or_else(|e| panic!("{what:?}: {e}:\n{}", terminal.screen().text()));
-    terminal.screen().text()
+        .wait_until(|screen| what.iter().any(|w| screen.logical_text().contains(w)))
+        .unwrap_or_else(|e| panic!("{what:?}: {e}:\n{}", terminal.screen().logical_text()));
+    terminal.screen().logical_text()
 }
 
 fn wait_gone(terminal: &mut Terminal, what: &str) {
     terminal
-        .wait_until(|screen| !screen.text().contains(what))
-        .unwrap_or_else(|e| panic!("still {what}: {e}:\n{}", terminal.screen().text()));
+        .wait_until(|screen| !screen.logical_text().contains(what))
+        .unwrap_or_else(|e| panic!("still {what}: {e}:\n{}", terminal.screen().logical_text()));
 }
 
 /// `tree` in the work directory, saved as a scan of `tree`, whose size
@@ -230,8 +230,8 @@ fn p5_sec_20_y_and_o_refuse_after_a_damaged_page() {
     // the command lines it would start is never called.
     terminal.send(Key::Char('o')).unwrap();
     terminal
-        .wait_until(|screen| screen.text().contains(UNREADABLE) || opened.exists())
-        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().text()));
+        .wait_until(|screen| screen.logical_text().contains(UNREADABLE) || opened.exists())
+        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().logical_text()));
     let screen = settled(&mut terminal);
     assert!(
         !opened.exists(),
@@ -255,8 +255,8 @@ fn p5_sec_20_y_and_o_refuse_after_a_damaged_page() {
 fn settled(terminal: &mut Terminal) -> String {
     terminal
         .wait_stable(Duration::from_millis(500))
-        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().text()))
-        .text()
+        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().logical_text()))
+        .logical_text()
 }
 
 /// The key line of `screen`: the row that ends the keys with `q quit`.
@@ -274,7 +274,7 @@ fn p5_sec_20_the_key_line_names_a_damaged_page_before_any_key_that_plans() {
     // At 80 columns, where the keys leave the message a few words.
     let mut terminal = viewer(&env, &root.join("proj"), 80, &[]);
     wait(&mut terminal, "treemap · ");
-    assert!(!terminal.screen().text().contains("cannot read"));
+    assert!(!terminal.screen().logical_text().contains("cannot read"));
     // The largest tab reads the damaged page: from that frame on, with no
     // key that marks, plans, copies or shows a path, the key line says the
     // read failed, on that tab, back on the map, and after a move.
@@ -291,8 +291,8 @@ fn p5_sec_20_the_key_line_names_a_damaged_page_before_any_key_that_plans() {
         }
         wait(&mut terminal, tab);
         terminal
-            .wait_until(|screen| key_line(&screen.text()).contains("cannot read"))
-            .unwrap_or_else(|e| panic!("{key:?}: {e}:\n{}", terminal.screen().text()));
+            .wait_until(|screen| key_line(&screen.logical_text()).contains("cannot read"))
+            .unwrap_or_else(|e| panic!("{key:?}: {e}:\n{}", terminal.screen().logical_text()));
     }
     // Read once the frames have stopped, not in the middle of one.
     let screen = settled(&mut terminal);
@@ -433,21 +433,21 @@ fn p5_sec_20_a_failed_rescan_after_a_failed_read_says_so() {
     terminal.send(Key::Char('3')).unwrap();
     wait(&mut terminal, "largest · ");
     terminal
-        .wait_until(|screen| key_line(&screen.text()).contains("cannot read"))
-        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().text()));
+        .wait_until(|screen| key_line(&screen.logical_text()).contains("cannot read"))
+        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().logical_text()));
     // The tree goes, so the rescan `r` starts, the remedy for a damaged
     // scan, fails: the key line says so, as it does where no read failed,
     // until the next key.
     fs::remove_dir_all(&root).unwrap();
     terminal.send(Key::Char('r')).unwrap();
     terminal
-        .wait_until(|screen| key_line(&screen.text()).contains("rescan failed"))
-        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().text()));
+        .wait_until(|screen| key_line(&screen.logical_text()).contains("rescan failed"))
+        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().logical_text()));
     terminal.send(Key::Char('1')).unwrap();
     wait(&mut terminal, "treemap · ");
     terminal
-        .wait_until(|screen| key_line(&screen.text()).contains("cannot read"))
-        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().text()));
+        .wait_until(|screen| key_line(&screen.logical_text()).contains("cannot read"))
+        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().logical_text()));
     let screen = settled(&mut terminal);
     assert!(!key_line(&screen).contains("rescan failed"), "{screen}");
     terminal.send(Key::Char('q')).unwrap();
@@ -536,8 +536,8 @@ fn p5_sec_20_a_failed_read_the_rescan_meets_stands_as_the_viewers() {
     damage_root_page(&file, "scan_meta");
     terminal.send(Key::Char('r')).unwrap();
     terminal
-        .wait_until(|screen| key_line(&screen.text()).contains("rescan failed"))
-        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().text()));
+        .wait_until(|screen| key_line(&screen.logical_text()).contains("rescan failed"))
+        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().logical_text()));
     let screen = settled(&mut terminal);
     assert!(
         key_line(&screen).contains("rescan failed: cannot read the index"),
@@ -563,8 +563,8 @@ fn p5_sec_20_a_failed_read_the_rescan_meets_stands_as_the_viewers() {
 /// been read.
 fn gone_from_key_line(terminal: &mut Terminal, what: &str) {
     terminal
-        .wait_until(|screen| !key_line(&screen.text()).contains(what))
-        .unwrap_or_else(|e| panic!("still {what}: {e}:\n{}", terminal.screen().text()));
+        .wait_until(|screen| !key_line(&screen.logical_text()).contains(what))
+        .unwrap_or_else(|e| panic!("still {what}: {e}:\n{}", terminal.screen().logical_text()));
 }
 
 /// After the session: `y` wrote nothing to the clipboard, and `o` started
@@ -598,8 +598,8 @@ fn p5_sec_20_a_rescan_that_cannot_save_its_scan_keeps_no_failed_read() {
     wait(&mut terminal, "treemap · ");
     terminal.send(Key::Char('r')).unwrap();
     terminal
-        .wait_until(|screen| key_line(&screen.text()).contains("rescan failed"))
-        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().text()));
+        .wait_until(|screen| key_line(&screen.logical_text()).contains("rescan failed"))
+        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().logical_text()));
     let screen = settled(&mut terminal);
     assert!(
         key_line(&screen).contains("rescan failed: cannot write the index"),
@@ -685,8 +685,8 @@ fn p5_sec_20_a_plan_given_up_on_still_keeps_the_read_it_failed() {
     terminal.send(Key::Esc).unwrap();
     wait_gone(&mut terminal, "mark pane");
     terminal
-        .wait_until(|screen| key_line(&screen.text()).contains(UNREADABLE))
-        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().text()));
+        .wait_until(|screen| key_line(&screen.logical_text()).contains(UNREADABLE))
+        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().logical_text()));
     terminal.send(Key::Char('y')).unwrap();
     terminal.send(Key::Char('o')).unwrap();
     terminal.send(Key::Char('q')).unwrap();
@@ -772,8 +772,8 @@ fn p5_sec_20_a_read_of_the_options_the_rescan_meets_stands_as_the_viewers() {
     wait(&mut terminal, "treemap · ");
     terminal.send(Key::Char('r')).unwrap();
     terminal
-        .wait_until(|screen| key_line(&screen.text()).contains("rescan failed"))
-        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().text()));
+        .wait_until(|screen| key_line(&screen.logical_text()).contains("rescan failed"))
+        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().logical_text()));
     let screen = settled(&mut terminal);
     assert!(
         key_line(&screen).contains("rescan failed: cannot read the index"),

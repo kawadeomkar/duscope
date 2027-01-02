@@ -12,6 +12,8 @@ use std::time::Duration;
 use duscope_testkit::{TestEnv, duscope_bin};
 use termlens::{Key, Terminal};
 
+use crate::printed;
+
 /// `duscope <args> <tree>` in a 160×45 pseudo-terminal, run by the shell,
 /// which prints its exit status after it.
 fn run(env: &TestEnv, args: &str, tree: &Path) -> Terminal {
@@ -50,14 +52,14 @@ fn p4_tui_04_the_viewer_names_the_owner_and_i_shows_the_facts() {
         let mut terminal = run(&env, args, &tree);
         // The viewer opens on the largest file, its owner in the mode row.
         terminal
-            .wait_until(|screen| screen.text().contains(&owner))
-            .unwrap_or_else(|e| panic!("{args}: {e}:\n{}", terminal.screen().text()));
+            .wait_until(|screen| screen.logical_text().contains(&owner))
+            .unwrap_or_else(|e| panic!("{args}: {e}:\n{}", terminal.screen().logical_text()));
         terminal.send(Key::Char('i')).unwrap();
         // The scan's threads are the list's last row: the frame is whole.
         terminal
-            .wait_until(|screen| screen.text().contains("threads "))
-            .unwrap_or_else(|e| panic!("{args}: {e}:\n{}", terminal.screen().text()));
-        let text = terminal.screen().text();
+            .wait_until(|screen| screen.logical_text().contains("threads "))
+            .unwrap_or_else(|e| panic!("{args}: {e}:\n{}", terminal.screen().logical_text()));
+        let text = terminal.screen().logical_text();
         // `--attrs full`: the times in place of the hint.
         assert!(text.contains("accessed"), "{args}:\n{text}");
         assert!(!text.contains("rerun with --attrs full"), "{args}:\n{text}");
@@ -71,7 +73,7 @@ fn p4_tui_04_the_viewer_names_the_owner_and_i_shows_the_facts() {
         assert!(text.contains("freeable "), "{args}:\n{text}");
         terminal.send(Key::Char('q')).unwrap();
         terminal.wait_exit().unwrap();
-        let text = terminal.screen().full_text();
+        let text = printed(&terminal.screen());
         assert!(text.contains("exit=0"), "{args}:\n{text}");
     }
 }

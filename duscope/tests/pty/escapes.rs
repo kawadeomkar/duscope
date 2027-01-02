@@ -16,6 +16,8 @@ use std::time::Duration;
 use duscope_testkit::{TestEnv, duscope_bin};
 use termlens::{Key, Terminal};
 
+use crate::printed;
+
 /// A name holding a CSI (a colour), an operating system command (the
 /// window's title, ended by BEL), U+009B (C1's CSI, as UTF-8) with an
 /// erase, DEL, a right-to-left override (U+202E: `cod.exe` reads `exe.doc`),
@@ -100,7 +102,7 @@ fn on_a_terminal(
         .unwrap();
     if let Some(reply) = reply {
         terminal
-            .wait_until(|screen| screen.full_text().contains("Type yes"))
+            .wait_until(|screen| printed(screen).contains("Type yes"))
             .unwrap();
         terminal.send_str(reply).unwrap();
         terminal.send(Key::Enter).unwrap();

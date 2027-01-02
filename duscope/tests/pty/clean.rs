@@ -18,6 +18,8 @@ use std::time::Duration;
 use duscope_testkit::{TestEnv, duscope_bin};
 use termlens::{Key, Terminal};
 
+use crate::printed;
+
 /// `duscope clean <path>` in a pseudo-terminal, run by `/bin/sh`, which
 /// prints its exit status.
 fn clean(env: &TestEnv, path: &Path) -> Terminal {
@@ -63,12 +65,12 @@ fn saved_file(env: &TestEnv) -> PathBuf {
 /// the terminal shows.
 fn answer(terminal: &mut Terminal, answer: &str) -> (i32, String) {
     terminal
-        .wait_until(|screen| screen.full_text().contains("Type yes"))
+        .wait_until(|screen| printed(screen).contains("Type yes"))
         .unwrap();
     terminal.send_str(answer).unwrap();
     terminal.send(Key::Enter).unwrap();
     terminal.wait_exit().unwrap();
-    let text = terminal.screen().full_text();
+    let text = printed(&terminal.screen());
     let status = text
         .lines()
         .find_map(|l| l.trim().strip_prefix("exit="))
@@ -280,14 +282,14 @@ fn p5_core_04_macos_a_folder_holding_a_mounted_image_stays_out_of_the_trash() {
     // table, read again before the move, stops it.
     let mut terminal = clean(&env, &late);
     terminal
-        .wait_until(|screen| screen.full_text().contains("Type yes"))
+        .wait_until(|screen| printed(screen).contains("Type yes"))
         .unwrap();
     images.attach(&work.join("late.dmg"), &late.join("m"));
     fs::write(late.join("m/on-late.bin"), vec![4u8; 1000]).unwrap();
     terminal.send_str("yes").unwrap();
     terminal.send(Key::Enter).unwrap();
     terminal.wait_exit().unwrap();
-    let text = terminal.screen().full_text();
+    let text = printed(&terminal.screen());
     assert!(text.contains("exit=1"), "{text}");
     assert!(text.contains("1 not moved"), "{text}");
     // Nothing went to the outer image's Trash; the folders, the mounts and
@@ -370,7 +372,7 @@ fn frees(env: &TestEnv, dir: &Path) -> u64 {
 /// The exit status a terminal's `/bin/sh` printed, once it has exited.
 fn exited(terminal: &mut Terminal) -> (i32, String) {
     terminal.wait_exit().unwrap();
-    let text = terminal.screen().full_text();
+    let text = printed(&terminal.screen());
     let status = text
         .lines()
         .find_map(|l| l.trim().strip_prefix("exit="))
@@ -381,7 +383,7 @@ fn exited(terminal: &mut Terminal) -> (i32, String) {
 /// Waits for the question, runs `change`, then answers `yes`.
 fn yes_after(terminal: &mut Terminal, change: impl FnOnce()) -> (i32, String) {
     terminal
-        .wait_until(|screen| screen.full_text().contains("Type yes"))
+        .wait_until(|screen| printed(screen).contains("Type yes"))
         .unwrap();
     change();
     terminal.send_str("yes").unwrap();

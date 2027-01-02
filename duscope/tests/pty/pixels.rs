@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 use duscope_testkit::{TestEnv, duscope_bin};
 use termlens::{Graphics, GraphicsProtocol, Key, Screen, Terminal};
 
+use crate::printed;
+
 /// The fixture case drawn.
 const CASE: &str = "extensions";
 
@@ -72,7 +74,7 @@ impl Mock {
             .unwrap();
         let status = terminal.wait_exit().unwrap();
         let screen = terminal.screen();
-        assert!(status.success(), "{}", screen.full_text());
+        assert!(status.success(), "{}", printed(&screen));
         screen
     }
 }
@@ -84,12 +86,12 @@ fn assert_footer_under_the_map(screen: &Screen) {
     assert!(
         next.starts_with("next: duscope top"),
         "row 28 is {next:?}:\n{}",
-        screen.full_text()
+        printed(screen)
     );
     assert!(
         screen.row_text(26).contains(" allocated"),
         "{}",
-        screen.full_text()
+        printed(screen)
     );
 }
 
@@ -98,12 +100,7 @@ fn p4_tui_07_a_kitty_terminal_gets_the_map_in_pixels() {
     let env = TestEnv::new();
     let screen = Mock::new(Graphics::Kitty).scan(&env);
     let seen = screen.graphics();
-    assert_eq!(
-        (seen.kitty(), seen.sixel()),
-        (1, 0),
-        "{}",
-        screen.full_text()
-    );
+    assert_eq!((seen.kitty(), seen.sixel()), (1, 0), "{}", printed(&screen));
     let image = seen.last().unwrap();
     assert_eq!(image.protocol(), GraphicsProtocol::Kitty);
     // The picture of the 100×25-cell map, from the top-left corner.
@@ -133,12 +130,7 @@ fn p4_tui_07_a_sixel_terminal_gets_the_map_in_pixels() {
     let env = TestEnv::new();
     let screen = Mock::new(Graphics::Sixel).scan(&env);
     let seen = screen.graphics();
-    assert_eq!(
-        (seen.kitty(), seen.sixel()),
-        (0, 1),
-        "{}",
-        screen.full_text()
-    );
+    assert_eq!((seen.kitty(), seen.sixel()), (0, 1), "{}", printed(&screen));
     let image = seen.last().unwrap();
     assert_eq!(image.size(), Some((1000, 500)));
     assert_eq!(image.at(), (0, 0));
@@ -162,7 +154,7 @@ fn p4_tui_07_iterm2_is_known_by_its_environment() {
         .iter()
         .find(|shape| shape.starts_with("^[]1337;File=inline=1;"))
         .map(str::to_owned);
-    let inline = inline.unwrap_or_else(|| panic!("no iTerm2 image:\n{}", screen.full_text()));
+    let inline = inline.unwrap_or_else(|| panic!("no iTerm2 image:\n{}", printed(&screen)));
     assert!(
         inline.contains(";width=1000px;height=500px;"),
         "{inline:.120}"
@@ -195,7 +187,7 @@ fn p4_tui_07_a_terminal_without_images_gets_the_cell_map() {
         ),
     ] {
         let screen = mock.scan(&env);
-        let text = screen.full_text();
+        let text = printed(&screen);
         assert!(screen.graphics().is_empty(), "{why}:\n{text}");
         // The warning, wrapped at the terminal's width.
         let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -247,7 +239,7 @@ fn p4_tui_07_inside_tmux_the_map_stays_in_cells_and_no_tmux_runs() {
             .unwrap();
         let status = terminal.wait_exit().unwrap();
         let screen = terminal.screen();
-        let text = screen.full_text();
+        let text = printed(&screen);
         assert!(status.success(), "{name}={value}:\n{text}");
         assert!(
             !ran.exists(),
@@ -296,7 +288,7 @@ fn p4_tui_07_a_silent_terminal_costs_the_probe_wait_and_keeps_its_modes() {
     let took = start.elapsed();
     assert!(took < Duration::from_secs(20), "{took:?}");
     let screen = terminal.screen();
-    let text = screen.full_text();
+    let text = printed(&screen);
     assert!(text.contains("exit=0"), "{text}");
     assert!(screen.graphics().is_empty(), "{text}");
     assert!(text.contains("next: duscope top"), "{text}");
@@ -333,7 +325,7 @@ fn p4_tui_07_the_viewer_draws_its_map_in_pixels() {
     assert!(width >= 700 && height >= 300, "{width}×{height}");
     terminal.send(Key::Char('q')).unwrap();
     terminal.wait_exit().unwrap();
-    let text = terminal.screen().full_text();
+    let text = printed(&terminal.screen());
     assert!(text.contains("exit=0"), "{text}");
     assert!(!terminal.screen().alternate_screen(), "{text}");
 }
@@ -363,7 +355,7 @@ fn p4_tui_03_a_zoom_draws_the_zoomed_folder_in_pixels() {
     terminal.wait_until(|s| s.graphics().kitty() == 3).unwrap();
     terminal.send(Key::Char('q')).unwrap();
     terminal.wait_exit().unwrap();
-    let text = terminal.screen().full_text();
+    let text = printed(&terminal.screen());
     assert!(text.contains("exit=0"), "{text}");
 }
 
@@ -412,6 +404,6 @@ fn p4_tui_03_in_pixels_the_cursor_is_drawn_into_the_picture() {
     assert_ne!(first, third);
     terminal.send(Key::Char('q')).unwrap();
     terminal.wait_exit().unwrap();
-    let text = terminal.screen().full_text();
+    let text = printed(&terminal.screen());
     assert!(text.contains("exit=0"), "{text}");
 }

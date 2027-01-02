@@ -17,6 +17,8 @@ use std::time::Duration;
 use duscope_testkit::{TestEnv, duscope_bin};
 use termlens::{Key, Screen, Terminal};
 
+use crate::printed;
+
 /// `duscope view <tree>` in a `cols`×`rows` pseudo-terminal, run by the
 /// shell, which prints its exit status after it.
 fn viewer(env: &TestEnv, tree: &Path, cols: u16, rows: u16) -> Terminal {
@@ -57,16 +59,16 @@ fn held_viewer(env: &TestEnv, tree: &Path, gate: &Path) -> Terminal {
 
 fn wait(terminal: &mut Terminal, what: &str) {
     terminal
-        .wait_until(|screen| screen.text().contains(what))
-        .unwrap_or_else(|e| panic!("{what}: {e}:\n{}", terminal.screen().text()));
+        .wait_until(|screen| screen.logical_text().contains(what))
+        .unwrap_or_else(|e| panic!("{what}: {e}:\n{}", terminal.screen().logical_text()));
 }
 
 /// Waits for `what` to leave the screen: `Esc` has been read, not joined to
 /// the next key as an Alt sequence.
 fn wait_gone(terminal: &mut Terminal, what: &str) {
     terminal
-        .wait_until(|screen| !screen.text().contains(what))
-        .unwrap_or_else(|e| panic!("still {what}: {e}:\n{}", terminal.screen().text()));
+        .wait_until(|screen| !screen.logical_text().contains(what))
+        .unwrap_or_else(|e| panic!("still {what}: {e}:\n{}", terminal.screen().logical_text()));
 }
 
 fn send(terminal: &mut Terminal, text: &str) {
@@ -160,9 +162,9 @@ fn p4_tui_06_the_pane_prints_the_plan_exactly_as_clean_does() {
         .spawn("/bin/sh")
         .unwrap();
     clean
-        .wait_until(|screen| screen.full_text().contains("Type yes"))
+        .wait_until(|screen| printed(screen).contains("Type yes"))
         .unwrap();
-    let printed = clean.screen().full_text();
+    let printed = printed(&clean.screen());
     send(&mut clean, "no");
     clean.send(Key::Enter).unwrap();
     clean.wait_exit().unwrap();
@@ -182,7 +184,7 @@ fn p4_tui_06_the_pane_prints_the_plan_exactly_as_clean_does() {
     terminal.send(Key::Char('D')).unwrap();
     wait(&mut terminal, "mark pane · 2 marked");
     wait(&mut terminal, "Type yes to move them to the Trash");
-    let shown = terminal.screen().text();
+    let shown = terminal.screen().logical_text();
     let pane = rows(&shown);
     let mut in_pane: Vec<&String> = pane
         .iter()
@@ -230,7 +232,7 @@ fn p4_tui_06_anything_but_yes_in_the_pane_moves_nothing() {
     assert!(root.join("a.bin").exists() && root.join("c.bin").exists());
     terminal.send(Key::Char('q')).unwrap();
     wait(&mut terminal, "exit=0");
-    let text = terminal.screen().full_text();
+    let text = printed(&terminal.screen());
     assert!(!text.contains("moved"), "{text}");
 }
 
@@ -265,7 +267,7 @@ fn p4_tui_06_a_paste_holding_yes_moves_nothing() {
     assert!(root.join("a.bin").exists());
     terminal.send(Key::Char('q')).unwrap();
     wait(&mut terminal, "exit=0");
-    let text = terminal.screen().full_text();
+    let text = printed(&terminal.screen());
     assert!(!text.contains("moved"), "{text}");
 }
 
@@ -288,9 +290,9 @@ fn p4_tui_06_a_refused_item_stops_the_plan_and_moves_nothing() {
     wait(&mut terminal, "refused: symlink");
     wait(&mut terminal, "1 of the 1 items cannot be moved");
     assert!(
-        !terminal.screen().text().contains("Type yes"),
+        !terminal.screen().logical_text().contains("Type yes"),
         "{}",
-        terminal.screen().text()
+        terminal.screen().logical_text()
     );
     send(&mut terminal, "yes");
     terminal.send(Key::Enter).unwrap();
@@ -335,9 +337,9 @@ fn p4_tui_06_no_yes_moves_what_a_marks_folder_leads_to_now() {
     terminal.send(Key::Char('D')).unwrap();
     wait(&mut terminal, "the folder of a mark leads elsewhere now");
     assert!(
-        !terminal.screen().text().contains("Type yes"),
+        !terminal.screen().logical_text().contains("Type yes"),
         "{}",
-        terminal.screen().text()
+        terminal.screen().logical_text()
     );
     send(&mut terminal, "yes");
     terminal.send(Key::Enter).unwrap();
@@ -348,7 +350,7 @@ fn p4_tui_06_no_yes_moves_what_a_marks_folder_leads_to_now() {
     assert!(root.join("dir.old/b.bin").exists());
     terminal.send(Key::Char('q')).unwrap();
     wait(&mut terminal, "exit=0");
-    let text = terminal.screen().full_text();
+    let text = printed(&terminal.screen());
     assert!(!text.contains("moved 1 item"), "{text}");
 }
 
@@ -384,7 +386,7 @@ fn confirm_and_check(env: &TestEnv, root: &Path, trashed: &dyn Fn(&str) -> PathB
     terminal.wait_until(freed_on_map).unwrap_or_else(|e| {
         panic!(
             "no freed tile on the map: {e}:\n{}",
-            terminal.screen().text()
+            terminal.screen().logical_text()
         )
     });
     assert!(!a.exists() && !c.exists());
@@ -394,7 +396,7 @@ fn confirm_and_check(env: &TestEnv, root: &Path, trashed: &dyn Fn(&str) -> PathB
     assert!(root.join("b.bin").exists());
     terminal.send(Key::Char('q')).unwrap();
     wait(&mut terminal, "exit=0");
-    let text = terminal.screen().full_text();
+    let text = printed(&terminal.screen());
     assert!(
         text.contains("moved 2 items to the Trash") && text.contains("(not yet freed)"),
         "{text}"
@@ -518,7 +520,7 @@ fn p4_tui_06_r_shows_what_changed_keeping_the_view_and_the_selection() {
     // Still the list view, the new file in it; the cursor on `big.bin`.
     wait(&mut terminal, "list · ");
     wait(&mut terminal, "fresh-new.bin");
-    let text = terminal.screen().text();
+    let text = terminal.screen().logical_text();
     assert!(text.contains("big.bin"), "{text}");
     terminal.send(Key::Char('q')).unwrap();
     wait(&mut terminal, "exit=0");
@@ -578,7 +580,7 @@ fn p4_tui_06_r_below_the_saved_root_scans_that_folder_alone() {
     // mark kept on `big.bin` and none dropped.
     wait(&mut terminal, "list · ");
     wait(&mut terminal, "fresh-new.bin");
-    let text = terminal.screen().text();
+    let text = terminal.screen().logical_text();
     assert!(text.contains("big.bin") && text.contains('✕'), "{text}");
     assert!(!text.contains("dropped"), "{text}");
     terminal.send(Key::Char('q')).unwrap();
@@ -666,7 +668,7 @@ fn p4_tui_06_r_below_the_saved_root_says_when_the_folder_has_gone() {
     // The failure is said on the key line, and the viewer goes on over the
     // scan it was showing: nothing was written.
     wait(&mut terminal, "rescan failed");
-    let text = terminal.screen().text();
+    let text = terminal.screen().logical_text();
     assert!(text.contains("big.bin"), "{text}");
     terminal.send(Key::Char('q')).unwrap();
     wait(&mut terminal, "exit=0");
@@ -906,7 +908,7 @@ fn p5_core_19_yes_measures_again_and_a_mark_grown_meanwhile_moves_nothing() {
         &mut terminal,
         "while the question waited, what the plan frees went from",
     );
-    assert!(!terminal.screen().text().contains("moved 1 item"));
+    assert!(!terminal.screen().logical_text().contains("moved 1 item"));
     assert_eq!(fs::metadata(&a).unwrap().len(), (512 + 1024) * 1024);
     terminal.send(Key::Esc).unwrap();
     wait_gone(&mut terminal, "mark pane");
@@ -926,7 +928,7 @@ fn p5_core_19_yes_measures_again_and_a_mark_grown_meanwhile_moves_nothing() {
     wait(&mut terminal, "1 marked");
     terminal.send(Key::Char('q')).unwrap();
     wait(&mut terminal, "exit=0");
-    assert!(!terminal.screen().full_text().contains("moved 1 item"));
+    assert!(!printed(&terminal.screen()).contains("moved 1 item"));
     assert_eq!(fs::metadata(&a).unwrap().len(), (512 + 1024) * 1024);
 }
 
@@ -1005,7 +1007,7 @@ fn p5_core_19_a_read_that_fails_as_yes_measures_again_moves_nothing_and_stands()
     terminal.send(Key::Enter).unwrap();
     wait(&mut terminal, "cannot read the saved scan: ");
     wait(&mut terminal, "nothing was moved");
-    let screen = terminal.screen().text();
+    let screen = terminal.screen().logical_text();
     assert!(!screen.contains("to the Trash, "), "{screen}");
     assert!(!screen.contains("failed: "), "{screen}");
     assert!(!screen.contains("Type yes"), "{screen}");
@@ -1017,6 +1019,6 @@ fn p5_core_19_a_read_that_fails_as_yes_measures_again_moves_nothing_and_stands()
     wait(&mut terminal, "cannot read the saved scan: ");
     terminal.send(Key::Char('q')).unwrap();
     wait(&mut terminal, "exit=5");
-    assert!(!terminal.screen().full_text().contains("to the Trash, "));
+    assert!(!printed(&terminal.screen()).contains("to the Trash, "));
     assert!(proj.join("big.bin").exists());
 }

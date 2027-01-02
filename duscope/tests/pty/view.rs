@@ -15,6 +15,8 @@ use duscope_testkit::{TestEnv, duscope_bin};
 use duscope_treemap::packs::Pack;
 use termlens::{Key, Screen, Terminal};
 
+use crate::printed;
+
 /// The fixture case the viewer opens.
 const CASE: &str = "extensions";
 
@@ -45,7 +47,7 @@ fn viewer(env: &TestEnv, cols: u16, rows: u16, extra: &[(&str, &str)]) -> Termin
 fn up(screen: &Screen) -> bool {
     screen.alternate_screen()
         && !screen.mouse_modes().is_empty()
-        && !screen.text().trim().is_empty()
+        && !screen.logical_text().trim().is_empty()
 }
 
 /// Waits for the shell to print the viewer's exit status and the modes, and
@@ -53,7 +55,7 @@ fn up(screen: &Screen) -> bool {
 fn exited(terminal: &mut Terminal) -> i32 {
     terminal.wait_exit().unwrap();
     let screen = terminal.screen();
-    let text = screen.full_text();
+    let text = printed(&screen);
     let status = text
         .lines()
         .find_map(|l| l.trim().strip_prefix("exit="))
@@ -67,7 +69,7 @@ fn exited(terminal: &mut Terminal) -> i32 {
 /// and `echo`, not `-icanon` and `-echo`).
 fn assert_restored(terminal: &Terminal) {
     let screen = terminal.screen();
-    let text = screen.full_text();
+    let text = printed(&screen);
     assert!(
         !screen.alternate_screen(),
         "still on the alternate screen:\n{text}"
@@ -122,7 +124,7 @@ fn p4_tui_01_a_panic_restores_the_terminal_before_its_message() {
     assert_restored(&terminal);
     // The message was printed after the restore, so it is on the main
     // screen, where people can read it.
-    let text = terminal.screen().full_text();
+    let text = printed(&terminal.screen());
     assert!(text.contains("panicked"), "{text}");
 }
 
@@ -164,7 +166,7 @@ fn p4_tui_01_a_terminal_below_80x24_is_refused() {
         let mut terminal = viewer(&env, cols, rows, &[]);
         assert_eq!(exited(&mut terminal), 2, "{cols}×{rows}");
         let screen = terminal.screen();
-        let text = screen.full_text();
+        let text = printed(&screen);
         assert!(!text.contains("exit=0"), "{text}");
         assert!(text.contains("80×24"), "{text}");
         assert!(text.contains("hint: "), "{text}");
@@ -323,7 +325,7 @@ fn p4_tui_01_view_opens_a_saved_scan_by_its_id() {
     // scan, fails as the path it is.
     let mut terminal = viewer_of(&env, "cafe");
     let status = exited(&mut terminal);
-    let text = terminal.screen().full_text();
+    let text = printed(&terminal.screen());
     assert_eq!(status, 3, "{text}");
     assert!(
         text.contains("cafe") && !text.contains("scan_not_found"),
@@ -408,7 +410,7 @@ fn p4_tui_01_a_key_sent_as_resizes_land_is_answered() {
         };
         terminal.send(Key::Char(key)).unwrap();
         terminal
-            .wait_until_for(|s| s.text().contains(title), Duration::from_secs(5))
+            .wait_until_for(|s| s.logical_text().contains(title), Duration::from_secs(5))
             .unwrap_or_else(|e| panic!("round {round}: `{key}` unanswered: {e}"));
     }
     terminal.send(Key::Char('q')).unwrap();
@@ -502,7 +504,7 @@ fn held_rescan(env: &TestEnv) -> (Terminal, Vec<String>) {
             began.elapsed() < PATIENCE,
             "the rescan's save never began: {:?}\n{}",
             saved_names(env),
-            terminal.screen().full_text()
+            printed(&terminal.screen())
         );
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -521,7 +523,7 @@ fn p5_tui_02_q_and_ctrl_c_during_r_s_save_stop_it_and_leave_nothing() {
         assert_restored(&terminal);
         // Neither the temporary nor its lock is left, and no new scan.
         assert_eq!(saved_names(&env), before, "{key:?}");
-        let text = terminal.screen().full_text();
+        let text = printed(&terminal.screen());
         assert!(!text.contains("interrupted"), "{key:?}: {text}");
     }
 }
@@ -614,12 +616,12 @@ fn resized(terminal: &mut Terminal, cols: u16, rows: u16) {
     terminal
         .wait_until(|s| {
             if cols < 80 || rows < 24 {
-                s.text().contains(&small)
+                s.logical_text().contains(&small)
             } else {
                 frame_at(s, cols, rows)
             }
         })
-        .unwrap_or_else(|e| panic!("{cols}×{rows}: {e}:\n{}", terminal.screen().text()));
+        .unwrap_or_else(|e| panic!("{cols}×{rows}: {e}:\n{}", terminal.screen().logical_text()));
 }
 
 /// `duscope view` of a saved tree of three files, `a.bin` the largest, in
@@ -665,25 +667,28 @@ fn p5_tui_02_below_80_by_24_marks_and_the_mark_pane_take_no_key() {
     terminal.send(Key::Char('d')).unwrap();
     terminal.send(Key::Char('D')).unwrap();
     resized(&mut terminal, 100, 30);
-    let text = terminal.screen().text();
+    let text = terminal.screen().logical_text();
     assert!(!text.contains("marked"), "{text}");
     assert!(!text.contains("Type yes"), "{text}");
     // The pane opened at full size, then `yes⏎` typed into it while it
     // cannot be seen: nothing moves, and the pane still asks.
     terminal.send(Key::Char('d')).unwrap();
     terminal
-        .wait_until(|s| s.text().contains("1 marked"))
+        .wait_until(|s| s.logical_text().contains("1 marked"))
         .unwrap();
     terminal.send(Key::Char('D')).unwrap();
     terminal
-        .wait_until(|s| s.text().contains("Type yes to move them to the Trash: ▌"))
-        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().text()));
+        .wait_until(|s| {
+            s.logical_text()
+                .contains("Type yes to move them to the Trash: ▌")
+        })
+        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().logical_text()));
     resized(&mut terminal, 70, 20);
     for key in [Key::Char('y'), Key::Char('e'), Key::Char('s'), Key::Enter] {
         terminal.send(key).unwrap();
     }
     resized(&mut terminal, 100, 30);
-    let text = terminal.screen().text();
+    let text = terminal.screen().logical_text();
     assert!(
         text.contains("Type yes to move them to the Trash: ▌"),
         "{text}"
@@ -691,13 +696,13 @@ fn p5_tui_02_below_80_by_24_marks_and_the_mark_pane_take_no_key() {
     assert!(root.join("a.bin").exists());
     terminal.send(Key::Esc).unwrap();
     terminal
-        .wait_until(|s| !s.text().contains("Type yes"))
+        .wait_until(|s| !s.logical_text().contains("Type yes"))
         .unwrap();
     terminal.send(Key::Char('q')).unwrap();
     assert_eq!(exited(&mut terminal), 0);
     assert_restored(&terminal);
     assert!(root.join("a.bin").exists());
-    let text = terminal.screen().full_text();
+    let text = printed(&terminal.screen());
     assert!(!text.contains("moved"), "{text}");
 }
 
@@ -748,7 +753,7 @@ fn at_the_zoom_root(terminal: &mut Terminal) {
         terminal.send(Key::Char('0')).unwrap();
         terminal
             .wait_until(unzoomed)
-            .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().text()));
+            .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().logical_text()));
     }
     terminal.send(Key::Char('z')).unwrap();
     terminal
@@ -756,11 +761,11 @@ fn at_the_zoom_root(terminal: &mut Terminal) {
             s.row_text(1).trim_end().ends_with("big › x.bin")
                 && s.row_text(2).contains("/zoomed/big · ")
         })
-        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().text()));
+        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().logical_text()));
     terminal.send(Key::Backspace).unwrap();
     terminal
         .wait_until(|s| s.row_text(1).trim_end().ends_with("zoomed › big"))
-        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().text()));
+        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().logical_text()));
 }
 
 #[test]
@@ -777,7 +782,7 @@ fn p5_tui_02_a_siblings_click_at_the_zoom_root_keeps_the_cursor_under_it() {
             row.rfind("╭─ in ")
                 .map(|at| (y, u16::try_from(row[..at].chars().count()).unwrap()))
         })
-        .unwrap_or_else(|| panic!("no siblings pane:\n{}", screen.text()));
+        .unwrap_or_else(|| panic!("no siblings pane:\n{}", screen.logical_text()));
     let rows: Vec<(u16, String)> = (top + 1..40)
         .map(|y| (y, screen.row_text(y)))
         .take_while(|(_, row)| {
@@ -792,7 +797,7 @@ fn p5_tui_02_a_siblings_click_at_the_zoom_root_keeps_the_cursor_under_it() {
                 .any(char::is_alphanumeric)
         })
         .collect();
-    assert!(!rows.is_empty(), "{}", screen.text());
+    assert!(!rows.is_empty(), "{}", screen.logical_text());
     for (y, text) in rows {
         // A single click, then a double click, on the same row.
         for clicks in [1, 2] {
@@ -804,11 +809,11 @@ fn p5_tui_02_a_siblings_click_at_the_zoom_root_keeps_the_cursor_under_it() {
             // and `1` switch the view and back, a frame drawn for each.
             terminal.send(Key::Char('2')).unwrap();
             terminal
-                .wait_until(|s| s.text().contains("list · "))
+                .wait_until(|s| s.logical_text().contains("list · "))
                 .unwrap();
             terminal.send(Key::Char('1')).unwrap();
             terminal
-                .wait_until(|s| s.text().contains("treemap · ") && frame_at(s, 120, 40))
+                .wait_until(|s| s.logical_text().contains("treemap · ") && frame_at(s, 120, 40))
                 .unwrap();
             // The breadcrumbs end in the cursor, the map's frame names the
             // zoom's root: both under `big`.
@@ -816,12 +821,12 @@ fn p5_tui_02_a_siblings_click_at_the_zoom_root_keeps_the_cursor_under_it() {
             assert!(
                 screen.row_text(1).contains("zoomed › big"),
                 "{clicks} click(s) on {text:?}: the cursor left the zoom's root:\n{}",
-                screen.text()
+                screen.logical_text()
             );
             assert!(
                 screen.row_text(2).contains("/zoomed/big"),
                 "{clicks} click(s) on {text:?}:\n{}",
-                screen.text()
+                screen.logical_text()
             );
         }
     }

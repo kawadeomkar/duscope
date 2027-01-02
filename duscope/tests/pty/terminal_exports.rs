@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use duscope_testkit::{TestEnv, duscope_bin};
 use termlens::{ExitStatus, Terminal};
 
+use crate::printed;
+
 const FORMATS: [&str; 5] = ["csv", "ncdu", "ndjson", "qdirstat", "gpscan"];
 
 /// A file name with an escape that turns a terminal's text red.
@@ -60,7 +62,7 @@ fn on_a_terminal(
         .spawn(duscope_bin())
         .unwrap();
     let status = terminal.wait_exit().unwrap();
-    (status, terminal.screen().full_text())
+    (status, printed(&terminal.screen()))
 }
 
 /// The export through a pipe, as the program that reads it gets it.
