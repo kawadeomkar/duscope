@@ -17,9 +17,11 @@ mod units;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::io::{IsTerminal, Write};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use duscope_core::envelope::{
     ByTypeEntry, CacheEntry, CheckedEntry, CleanEnvelope, DiffEntry, DiffEnvelope, DiffTotals,
@@ -1445,17 +1447,86 @@ pub fn interactive() -> bool {
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
+/// How long a terminal must have given no line before a question is asked on
+/// it. A paste longer than the terminal holds (some 1 KB on macOS, 4 KB and
+/// more on Linux) waits in the program that draws the terminal, which writes
+/// on as what it wrote is read or discarded: this is longer than one takes to,
+/// so that none of it is left to answer the question.
+const QUIET: Duration = Duration::from_millis(250);
+
+/// How long a terminal may go on giving lines before the question is given
+/// up.
+const QUIET_BY: Duration = Duration::from_secs(1);
+
+/// How long between two discards while the terminal is waited on, at most: a
+/// paste with no end of line in it is seen only as room made for more of it.
+const DISCARD_EVERY: Duration = Duration::from_millis(5);
+
+/// How long after an answer a line still came with it: a paste's next one,
+/// not a person's.
+const BEHIND: Duration = Duration::from_millis(100);
+
+/// Discards what the terminal open on `fd` received, and what it goes on to
+/// receive until it has given no line for [`QUIET`]: whether it came to that
+/// within [`QUIET_BY`].
+fn quieted(fd: BorrowedFd<'_>) -> std::io::Result<bool> {
+    let start = Instant::now();
+    let mut last_line = start;
+    loop {
+        if duscope_walk::terminal_line_within(fd, DISCARD_EVERY)? {
+            last_line = Instant::now();
+        }
+        duscope_walk::discard_terminal_input(fd)?;
+        if last_line.elapsed() >= QUIET {
+            return Ok(true);
+        }
+        if start.elapsed() >= QUIET_BY {
+            return Ok(false);
+        }
+    }
+}
+
 /// Asks `question` on stderr and reads the answer, one line of stdin;
-/// `None` at the end of the input or when it cannot be read.
+/// `None` at the end of the input or when it cannot be read. On a terminal
+/// what was typed or pasted before the question is discarded first, until the
+/// terminal is quiet ([`quieted`]): it answers something else. Where it
+/// cannot be, or the terminal goes on giving lines, nothing is asked, since
+/// what comes could be taken for an answer; and an answer with another line
+/// right behind it ([`BEHIND`]) is none, but part of a paste.
 pub fn ask(question: &str) -> Option<String> {
+    let stdin = std::io::stdin();
+    let terminal = stdin.is_terminal();
+    if terminal {
+        match quieted(stdin.as_fd()) {
+            Ok(true) => {}
+            Ok(false) => {
+                log::warn!("the terminal goes on receiving input: the question is not asked");
+                return None;
+            }
+            Err(e) => {
+                log::warn!(
+                    "what was typed before the question cannot be discarded ({e}): not asked"
+                );
+                return None;
+            }
+        }
+    }
     {
         let mut err = std::io::stderr().lock();
         let _ = write!(err, "{question}");
         let _ = err.flush();
     }
     let mut line = String::new();
-    match std::io::stdin().read_line(&mut line) {
+    match stdin.read_line(&mut line) {
         Ok(0) | Err(_) => None,
+        // Where that cannot be told, it is taken for one.
+        Ok(_)
+            if terminal
+                && duscope_walk::terminal_line_within(stdin.as_fd(), BEHIND).unwrap_or(true) =>
+        {
+            log::warn!("more input came right behind the answer: it is taken for a paste");
+            None
+        }
         Ok(_) => Some(line.trim_end_matches(['\n', '\r']).to_owned()),
     }
 }

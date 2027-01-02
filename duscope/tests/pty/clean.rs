@@ -502,3 +502,161 @@ fn p5_core_19_linux_the_trash_counts_what_it_moved_not_the_plan_shown() {
     let trashed = env.xdg_data_home().join("Trash/files/dl");
     assert_eq!(fs::read(trashed.join("c.bin")).unwrap(), vec![9u8; 5000]);
 }
+
+/// `duscope clean --permanent <dir>` in a pseudo-terminal, started once the
+/// file returned exists, the shell before it ready.
+fn waiting(env: &TestEnv, dir: &Path) -> (Terminal, PathBuf) {
+    let go = env.work_dir().join("go");
+    let _ = fs::remove_file(&go);
+    let script = format!(
+        "echo ready; while [ ! -e '{}' ]; do sleep 0.05; done; '{}' clean --permanent '{}'; \
+         echo \"exit=$?\"",
+        go.display(),
+        duscope_bin().display(),
+        dir.display()
+    );
+    let mut terminal = Terminal::builder()
+        .size(300, 40)
+        .timeout(Duration::from_secs(60))
+        .env_clear()
+        .envs(env.vars())
+        .current_dir(env.work_dir())
+        .args(["-c", &script])
+        .spawn("/bin/sh")
+        .unwrap();
+    terminal
+        .wait_until(|screen| screen.logical_text().contains("ready"))
+        .unwrap();
+    (terminal, go)
+}
+
+/// [`waiting`], started only once `typed` has reached the terminal and the
+/// terminal has echoed it: typed ahead of the question, before the plan is
+/// shown.
+fn typed_ahead(env: &TestEnv, dir: &Path, typed: &str) -> Terminal {
+    let (mut terminal, go) = waiting(env, dir);
+    terminal.send_str(typed).unwrap();
+    let echoed = typed.trim_end().to_owned();
+    terminal
+        .wait_until(move |screen| {
+            let text = screen.logical_text();
+            text.lines().any(|line| line.trim() == echoed)
+        })
+        .unwrap();
+    fs::write(&go, b"").unwrap();
+    terminal
+}
+
+/// What was typed before the question answers something else: a whole
+/// `yes`, or the start of one, left waiting in the terminal when the plan is
+/// shown, deletes nothing. The question waits for an answer of its own.
+#[test]
+fn p5_core_28a_a_yes_typed_before_the_question_answers_nothing() {
+    let env = TestEnv::new();
+    let tree = saved_folders(&env, &["whole", "start", "then"], 20_000);
+    for (name, typed, answer, acts) in [
+        ("whole", "yes\n", "no", false),
+        // Joined to what was typed ahead, the answer would read `yes`.
+        ("start", "ye", "s", false),
+        // An answer to the question is still one.
+        ("then", "no\n", "yes", true),
+    ] {
+        let dir = tree.join(name);
+        let mut terminal = typed_ahead(&env, &dir, typed);
+        terminal
+            .wait_until(|screen| screen.logical_text().contains("Type yes"))
+            .unwrap();
+        // It waits: nothing typed before it ends the run.
+        assert!(
+            terminal.wait_exit_for(Duration::from_secs(1)).is_err(),
+            "{name}: answered by what was typed before it:\n{}",
+            terminal.screen().logical_text()
+        );
+        assert!(dir.join("a.bin").exists(), "{name}");
+        terminal.send_str(answer).unwrap();
+        terminal.send(Key::Enter).unwrap();
+        terminal.wait_exit().unwrap();
+        let text = terminal.screen().logical_text();
+        if acts {
+            assert!(text.contains("exit=0"), "{name}: {text}");
+            assert!(text.contains("deleted 1 item, "), "{name}: {text}");
+            assert!(fs::symlink_metadata(&dir).is_err(), "{name}");
+        } else {
+            assert!(text.contains("exit=1"), "{name}: {text}");
+            assert!(text.contains("the answer was not yes"), "{name}: {text}");
+            assert_eq!(fs::read(dir.join("a.bin")).unwrap(), vec![7u8; 20_000]);
+        }
+    }
+}
+
+/// A paste longer than the terminal holds comes on as what came is
+/// discarded: none of it answers the question, which waits for an answer of
+/// its own. Every line of it is a `yes`.
+#[test]
+fn p5_core_28a_a_paste_longer_than_the_terminal_holds_answers_nothing() {
+    let env = TestEnv::new();
+    let tree = saved_folders(&env, &["no", "yes"], 20_000);
+    for (answer, acts) in [("no", false), ("yes", true)] {
+        let dir = tree.join(answer);
+        let (mut terminal, go) = waiting(&env, &dir);
+        // Once the terminal is full, whoever pastes waits for room in it.
+        let start = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            fs::write(&go, b"").unwrap();
+        });
+        terminal.send_str(&"yes\n".repeat(25_000)).unwrap();
+        start.join().unwrap();
+        terminal
+            .wait_until(|screen| screen.logical_text().contains("Type yes"))
+            .unwrap();
+        assert!(
+            terminal.wait_exit_for(Duration::from_secs(1)).is_err(),
+            "answered by the paste:\n{}",
+            terminal.screen().logical_text()
+        );
+        assert!(dir.join("a.bin").exists());
+        terminal.send_str(answer).unwrap();
+        terminal.send(Key::Enter).unwrap();
+        terminal.wait_exit().unwrap();
+        let text = terminal.screen().logical_text();
+        assert_eq!(text.contains("deleted 1 item, "), acts, "{text}");
+        assert_eq!(dir.exists(), !acts, "{text}");
+    }
+}
+
+/// Input that goes on and on is never taken for an answer: the question is
+/// not asked, and nothing moves.
+#[test]
+fn p5_core_28a_a_terminal_that_is_never_quiet_is_not_asked() {
+    let env = TestEnv::new();
+    let dir = saved_folders(&env, &["dl"], 20_000).join("dl");
+    let (mut terminal, go) = waiting(&env, &dir);
+    fs::write(&go, b"").unwrap();
+    while terminal.wait_exit_for(Duration::from_millis(40)).is_err() {
+        // The child may have ended since.
+        let _ = terminal.send_str("yes\n");
+    }
+    let text = terminal.screen().logical_text();
+    assert!(text.contains("the question is not asked"), "{text}");
+    assert!(!text.contains("Type yes"), "{text}");
+    assert!(text.contains("exit=1"), "{text}");
+    assert_eq!(fs::read(dir.join("a.bin")).unwrap(), vec![7u8; 20_000]);
+}
+
+/// A `yes` with another line right behind it is part of a paste, not an
+/// answer.
+#[test]
+fn p5_core_28a_a_yes_with_a_line_right_behind_it_is_no_answer() {
+    let env = TestEnv::new();
+    let dir = saved_folders(&env, &["dl"], 20_000).join("dl");
+    let mut terminal = clean_with(&env, &["--permanent", dir.to_str().unwrap()]);
+    terminal
+        .wait_until(|screen| screen.logical_text().contains("Type yes"))
+        .unwrap();
+    terminal.send_str("yes\nmore\n").unwrap();
+    terminal.wait_exit().unwrap();
+    let text = terminal.screen().logical_text();
+    assert!(text.contains("exit=1"), "{text}");
+    assert!(text.contains("the answer was not yes"), "{text}");
+    assert_eq!(fs::read(dir.join("a.bin")).unwrap(), vec![7u8; 20_000]);
+}

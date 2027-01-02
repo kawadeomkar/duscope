@@ -374,6 +374,25 @@ pub(crate) fn terminal_size() -> Option<(u16, u16)> {
     posix::winsize::terminal_size()
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use posix::typeahead::{discard_terminal_input, terminal_line_within};
+
+/// Discards what a terminal received before now: not known how here, so a
+/// question is never answered by it.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn discard_terminal_input(_: std::os::fd::BorrowedFd<'_>) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Whether a terminal has a line to read: not known how here either.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn terminal_line_within(
+    _: std::os::fd::BorrowedFd<'_>,
+    _: std::time::Duration,
+) -> std::io::Result<bool> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 /// The operating system and its kernel release.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn system() -> String {

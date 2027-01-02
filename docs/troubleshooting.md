@@ -1013,9 +1013,15 @@ later), or `--treemap always` for the map in cells.
 Exit 1. `clean` without `--yes` is a plan, and it says so with this code:
 nothing was moved or deleted. On a terminal, unless `--json`, `--plain` or
 `--no-input` is given, it shows the plan and asks for `yes` once; another answer
-ends here too.
+ends here too. What was typed or pasted before the question is no answer to it:
+it is discarded, until the terminal has been quiet for a moment. So, on a
+terminal in its usual line mode, is a `yes` with another line right behind it,
+which a paste has and a person's answer does not. A terminal that goes on
+receiving input for a second is not asked at all: a warning says so, and nothing
+moves.
 
-What to do: review the plan, then run the same command with `--yes`.
+What to do: review the plan, then run the same command with `--yes`, or answer
+the question once it is shown.
 
 ### `refused_path`
 

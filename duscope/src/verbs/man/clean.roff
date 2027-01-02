@@ -57,6 +57,12 @@ shows the plan and asks once, unless
 is given; only
 .BR yes ,
 typed in full, acts.
+What was typed or pasted before the question is discarded, until the
+terminal has been quiet for a moment: it answers nothing.
+Nor does a
+.B yes
+with another line right behind it, as in a paste, on a terminal in its usual
+line mode; and a terminal that goes on receiving input is not asked.
 Otherwise, and after any other answer, it prints the plan and exits 1 with
 .BR confirmation_required .
 .B \-\-expect\-bytes

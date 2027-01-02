@@ -66,7 +66,9 @@ Preconditions:
   deletes the item for good; never anywhere else.
 - `clean` without `--yes` and off a terminal answers `confirmation_required` and moves nothing.
   `clean-typed` needs a terminal and a typed `yes`, which acts as `--yes` does: the skill does
-  not drive it (`view-drive.py` runs the viewer alone); it stays to the PTY tests.
+  not drive it (`view-drive.py` runs the viewer alone); it stays to the PTY tests. What comes
+  before the question is no answer; nor, on a terminal in its usual line mode, is a `yes` with
+  another line right behind it.
 - On Linux an item on another filesystem than `$ROOT/xdg/data` is refused by the guard too
   (`trash_unavailable`): the run root and its tree are on one filesystem, so this tree's items
   move.
