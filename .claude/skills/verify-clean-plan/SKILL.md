@@ -79,8 +79,8 @@ functions in the table below. The change touches the model if it does any of the
   folder) or what it does when the comparison fails;
 - drops or adds `O_NOFOLLOW` (unlink.rs's `ON_THE_WAY`, posix/mod.rs's `OPEN_DIR`), `RENAME_NOREPLACE`, the
   fallback's `lstat`, the move back, or the look after the move;
-- changes which refusals the plan makes (`refusal`, `judged`, `walked_by`'s `mount` and `linked`) or when
-  `no_mount_in` runs.
+- changes which refusals the plan makes (`refusal` and the `Kept` it is given, `judged`, `walked_by`'s
+  `mount`, `holds` and `linked`) or when `no_mount_in` runs.
 
 Changes elsewhere in those files leave the model alone: the rows and figures of the plan, `--expect-bytes`,
 the messages and hints, the `.trashinfo` contents, iCloud's and the volume's refusals on macOS, the index;
@@ -88,9 +88,9 @@ and in posix/mod.rs, live.rs, ffi.rs and nofollow.rs, everything but the calls t
 
 | Model (Clean.tla) | Code at that commit |
 |---|---|
-| `P_read` | clean.rs `read_item` (`read_entry`, through live.rs `stat_in_dir`; `CheckedDir::mount_point`; `entry_key`, which reads the item's name again through `CheckedDir::lookup` and its folder through `CheckedDir::ident`, only to tell two items apart in `overlap`), `refusal` (a link, then a mount point); in the second round `rechecked` (the path's `live::stat`, then the plan made again, each compared with `shown.idents`; the act keeps the answered plan's device and inode, as `rechecked` starts from a clone of `shown` and `clean_execute_until` acts on its `idents`) |
+| `P_read` | clean.rs `read_item` (`read_entry`, through live.rs `stat_in_dir`; `CheckedDir::mount_point`; `entry_key`, which reads the item's name again through `CheckedDir::lookup` and its folder through `CheckedDir::ident`, only to tell two items apart in `overlap`), `refusal` (a link, then a mount point; the home and the index directory, `Kept`, which the model's tree does not hold: "Scope"); in the second round `rechecked` (the path's `live::stat`, then the plan made again, each compared with `shown.idents`; the act keeps the answered plan's device and inode, as `rechecked` starts from a clone of `shown` and `clean_execute_until` acts on its `idents`) |
 | `P_table` | clean.rs `read_item`'s `holds_mount` (`CheckedDir::mount_point_under`), `refusal`'s arm for it |
-| `P_walk` | clean.rs `hold` and `hold_as` (live.rs `hold_in`, then the held folder's device and inode compared with the plan's), `walk_options` (`one_file_system`), `walked_by`'s `Skipped` arm (`mount`, which a later link of a folder, `Skip::LaterLink`, does not set), `judged` (a mount met refuses the item for the Trash; a folder with more than one hard link met, `walked_by`'s `linked`, refuses it by either method, `hard_linked_folder`, which the model's tree never holds: "Scope") |
+| `P_walk` | clean.rs `hold` and `hold_as` (live.rs `hold_in`, then the held folder's device and inode compared with the plan's), `walk_options` (`one_file_system`), `walked_by`'s `Skipped` arm (`mount`, which a later link of a folder, `Skip::LaterLink`, does not set), `judged` (a mount met refuses the item for the Trash; the home, an index directory or a folder on the way to one met, `walked_by`'s `holds`, which compares the device and inode the walk read of each folder with `Kept` and makes no call of its own, refuses it by either method, `home` or `index_dir`; so does a folder with more than one hard link, its `linked`, `hard_linked_folder`; the model's tree holds neither: "Scope") |
 | `WayOpen` (in `N_open`, `L_open`, `M_open`, `D_open`) | unlink.rs `CheckedDir::open` and `open_with_top`, both through `CheckedDir::walk`, which opens each directory with `ON_THE_WAY` (one for Linux, one for macOS) through posix/mod.rs `open_with` |
 | `N_open`, `N_stat`, `N_path`, `N_table` | clean.rs `trash` (a folder's `no_mount_in`, before `move_to_trash`), `no_mount_in`: `CheckedDir::open`, `holding.stat(name)`, `holding.mount_point_under(name)` (unlink.rs `CheckedDir::mount_point_under`): `fd_path` (linux/mounts.rs, macos/volume.rs), then the table (`mount_point_under`, in the same two files) |
 | `L_open`, `L_check` | linux/trash.rs `trash_to`: `CheckedDir::open_with_top`, then `unlink::check_entry` (unlink.rs) |
@@ -358,6 +358,11 @@ file, and the volume's root is a folder. It assumes the following:
   `no_mount_in`, speaks alone for what is mounted in it. `rechecked` runs the same steps again. The plan's
   refusals here are those it reads now; those it takes from the saved scan, for an entry the scan holds, are
   left out with the index.
+- **The home and the index directory.** The tree holds neither, so the plan's refusal of an item that is one,
+  holds one or lies in the index directory never decides here: `refusal`'s, of the item itself and of the
+  folders above it, and `judged`'s, of what the plan's walk met under it (`walked_by`'s `holds`). Both compare
+  with `Kept`, which reads the way to each of those folders once a plan (`Way`), before any item's walk. They
+  refuse a whole item before anything acts, so they take interleavings away and add none.
 - **Folders with more than one hard link** (HFS+, macOS). The tree holds none, and the other program makes
   none. So the plan's refusal of an item that is or holds one (`judged`'s `hard_linked_folder`, from
   `walked_by`'s `linked`) never decides here, and the window docs/limits.md states for `--permanent` (a

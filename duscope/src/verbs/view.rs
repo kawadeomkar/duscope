@@ -57,7 +57,7 @@ use duscope_tui::{
 use super::scan::Scanned;
 use super::source::{Source, core_failure, scanned};
 use super::treemap::shell_quote;
-use super::{Exit, Failure, next, rescan, scan, source, treemap};
+use super::{Exit, Failure, clean, next, rescan, scan, source, treemap};
 use crate::cli::{ColorBy, IndexArgs, MinTile, ScanArgs, TreemapWhen, ViewArgs, WalkArgs};
 use crate::out::{Format, Output, stderr_line, thousands};
 
@@ -774,6 +774,7 @@ fn unanswered(shared: &Shared<'_>) -> Option<PathBuf> {
 /// walked. Its answer is read by [`next_input`].
 fn start_plan(job: PlanJob, shared: &Shared<'_>) -> Result<(), String> {
     let tx = shared.plan_tx.clone();
+    let index_dir = shared.index_dir.map(Path::to_owned);
     let gate = test_plan_gate();
     thread::Builder::new()
         .name("plan".to_owned())
@@ -785,7 +786,7 @@ fn start_plan(job: PlanJob, shared: &Shared<'_>) -> Result<(), String> {
             }
             // The viewer may have closed; nothing is waiting then.
             let _: Result<(), mpsc::SendError<Planned>> =
-                tx.send(job.run(&|name| std::env::var_os(name)));
+                tx.send(job.run(&clean::plan_env(index_dir.as_deref())));
         })
         .map_err(|e| format!("cannot start it: {e}"))?;
     shared.planning.set(shared.planning.get() + 1);

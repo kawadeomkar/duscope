@@ -52,7 +52,7 @@
 //! reports what went and what was not reached, and exits 130
 //! (`interrupted`).
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -62,8 +62,8 @@ use std::thread;
 
 use duscope_core::CoreError;
 use duscope_core::clean::{
-    CleanItem, CleanOutcome, Drift, Method, Plan, UNEXPECTED, clean_execute_until,
-    clean_plan_until, clean_recheck_until, reached,
+    CleanItem, CleanOutcome, Drift, KeptBy, KeptUnread, Method, Plan, UNEXPECTED,
+    clean_execute_until, clean_plan_until, clean_recheck_until, reached,
 };
 use duscope_core::envelope::{
     CleanEnvelope, CleanQuery, CleanResult, ErrorObject, PlanItem, SCHEMA_VERSION, ScanBlock, Tool,
@@ -139,7 +139,7 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
         args.caches_extra.as_deref(),
         args.caches_extra_at.as_deref(),
     )?;
-    let env = |name: &str| std::env::var_os(name);
+    let env = plan_env(lookup.dir.as_deref());
     let q = ExplainQuery {
         caches: &caches,
         env: &env,
@@ -169,6 +169,7 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
         .into_iter()
         .chain(changed_since_scan(&resolved.index, plan.changed_count()))
         .chain(unread_items(plan.unread_count()))
+        .chain(working_dir_in_plan(&plan))
         .chain(excluded_truncated(&scan_block, None))
         .collect();
 
@@ -258,6 +259,17 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
     }
 }
 
+/// The variables a plan reads, `clean`'s and the viewer's alike: the
+/// process's own, but `DUSCOPE_INDEX_DIR`, which names the command's index
+/// directory, `index_dir`, whatever named it (`--index-dir`, the variable, the
+/// configuration): the plan keeps it where it is.
+pub(super) fn plan_env(index_dir: Option<&Path>) -> impl Fn(&str) -> Option<OsString> {
+    move |name| match (name, index_dir) {
+        ("DUSCOPE_INDEX_DIR", Some(dir)) => Some(dir.as_os_str().to_owned()),
+        _ => std::env::var_os(name),
+    }
+}
+
 /// `path`, which [`unresolved_last`] leaves as it was given where the folder
 /// that holds it cannot be resolved (under one this user cannot search,
 /// say), with the links above it followed as far as they can be
@@ -308,8 +320,50 @@ fn rechecked(
         .map_err(|e| plan_failure(items, e, shown.method()))
 }
 
+/// The failure of a plan that could not read a folder on the way to one it
+/// never moves, which `error` and `kept` say: what names that folder is the
+/// person's to set. A folder whose full path is too long is the right one, so
+/// its path is what must change, and the same command fails until it does.
+fn kept_failure(error: &CoreError, kept: &KeptUnread) -> Failure {
+    let again = super::run_again();
+    let failure = Failure::new(Exit::Runtime, "io_error", error.to_string()).for_the_user();
+    if kept.too_long {
+        let (folder, change) = match kept.by {
+            KeptBy::Home => ("home", "move it to a shorter path"),
+            KeptBy::CacheHome => (
+                "default index directory",
+                "set XDG_CACHE_HOME to a folder with a shorter path",
+            ),
+            KeptBy::IndexDir => (
+                "index directory",
+                "name one with a shorter path, with --index-dir, DUSCOPE_INDEX_DIR or the \
+                 configuration's index_dir",
+            ),
+            KeptBy::Scan => ("saved scan", "move it to a shorter path"),
+        };
+        return failure.not_retryable().hint(format!(
+            "The {folder}'s full path is longer than the 4,096 bytes clean can follow: {change}, \
+             then {again} again"
+        ));
+    }
+    failure.hint(match kept.by {
+        KeptBy::Home => format!("Set HOME to the home folder, then {again} again"),
+        KeptBy::CacheHome => {
+            format!("Set XDG_CACHE_HOME to a folder that can be read, then {again} again")
+        }
+        KeptBy::IndexDir => format!(
+            "Name an index directory that can be read, with --index-dir, DUSCOPE_INDEX_DIR or \
+             the configuration's index_dir, then {again} again"
+        ),
+        KeptBy::Scan => format!("Check the folder, then {again} again"),
+    })
+}
+
 /// The failure of a plan of `items` that could not be made.
 fn plan_failure(items: &[CleanItem], error: CoreError, method: Method) -> Failure {
+    if let Some(kept) = KeptUnread::of(&error) {
+        return kept_failure(&error, kept);
+    }
     match error {
         CoreError::PlanStopped => {
             log::info!(
@@ -970,6 +1024,36 @@ fn unread_items(unread: usize) -> Option<Warning> {
         ),
         count: Some(unread as u64),
         hint: Some("Make what is under it readable, then run duscope clean again".to_owned()),
+    })
+}
+
+/// The plan acts on the working directory, or on one it lies in: it goes
+/// too, and the shell that ran the command, which is in it, is left in a
+/// folder that is in the Trash or gone; under an MCP tool call that is the
+/// server's. None when the plan takes neither, or when the working directory
+/// cannot be read: it is gone already.
+fn working_dir_in_plan(plan: &Plan) -> Option<Warning> {
+    let cwd = std::env::current_dir().ok()?;
+    let item = plan.taking(&cwd)?;
+    let goes = match plan.method() {
+        Method::Trash => "moves to the Trash",
+        Method::Permanent => "is deleted",
+    };
+    Some(Warning {
+        code: "working_dir_in_plan",
+        message: format!(
+            "{} is or holds the working directory, which {goes} with it",
+            item.path
+        ),
+        count: None,
+        hint: Some(
+            if super::mcp::running_call().is_some() {
+                "Start duscope mcp in a folder outside it first"
+            } else {
+                "Run cd to change to a folder outside it first"
+            }
+            .to_owned(),
+        ),
     })
 }
 

@@ -52,6 +52,12 @@ rules match, below the scan's root as the scan matched them, and counts it
 on top of the scan's figures, as an upper bound.
 A file of patterns changed since the scan leaves nothing out.
 .PP
+A plan that acts on the working directory, or on a directory that holds
+it, warns
+.RB ( working_dir_in_plan ):
+the shell that ran the command would be left in a directory that is in the
+Trash, or gone.
+.PP
 When stdin and stderr are a terminal and the output is for people,
 .B clean
 shows the plan and asks once, unless
@@ -126,6 +132,19 @@ The item is the saved scan's root, or
 .TP
 .B outside_root
 The item is not under the saved scan's root.
+.TP
+.B home
+The item is the home
+.RI ( $HOME ,
+a relative one from the working directory), a directory that holds it, by
+this name or another, or one that holds a symbolic link on the way to it.
+.TP
+.B index_dir
+The same of the index directory (see FILES), or something in it:
+.B duscope scans \-\-prune
+removes saved scans.
+The default index directory is refused too when another is in use, and so
+is the one the plan's saved scan is in.
 .TP
 .B read_only_volume
 The item's volume is mounted read\-only.

@@ -23,7 +23,7 @@ pub const SCHEMA_VERSION: &str = "0.2";
 
 /// The warning codes of the conventions appendix, the only values of
 /// [`Warning::code`].
-pub const WARNING_CODES: [&str; 19] = [
+pub const WARNING_CODES: [&str; 20] = [
     "partial_read",
     "mounts_excluded",
     "stale_index",
@@ -43,6 +43,7 @@ pub const WARNING_CODES: [&str; 19] = [
     "excluded_truncated",
     "compared_in_part",
     "index_not_saved",
+    "working_dir_in_plan",
 ];
 
 /// An error code of the conventions appendix, with the exit code it
@@ -194,7 +195,7 @@ pub mod values {
     /// The platforms a column of the index is filled on, macOS first.
     pub const PLATFORMS: [&str; 2] = ["macos", "linux"];
     /// Why `clean` refuses an item.
-    pub const REFUSALS: [&str; 8] = [
+    pub const REFUSALS: [&str; 10] = [
         "symlink",
         "mount_point",
         "firmlink",
@@ -203,6 +204,8 @@ pub mod values {
         "read_only_volume",
         "expectation_mismatch",
         "hard_linked_folder",
+        "home",
+        "index_dir",
     ];
     /// What `clean`'s plan does with an item.
     pub const ACTIONS: [&str; 3] = ["trash", "permanent", "refused"];

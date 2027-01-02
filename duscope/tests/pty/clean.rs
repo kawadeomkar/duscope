@@ -660,3 +660,68 @@ fn p5_core_28a_a_yes_with_a_line_right_behind_it_is_no_answer() {
     assert!(text.contains("the answer was not yes"), "{text}");
     assert_eq!(fs::read(dir.join("a.bin")).unwrap(), vec![7u8; 20_000]);
 }
+
+/// The viewer's plan keeps the command's index directory, as `clean`'s does,
+/// whatever names it: `--index-dir`, and the configuration.
+#[test]
+fn p5_core_28a_the_viewers_plan_keeps_the_index_directory() {
+    let env = TestEnv::new();
+    let config = env.xdg_config_home().join("duscope/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    for named_by in ["flag", "config"] {
+        let tree = fs::canonicalize(env.tmp_dir()).unwrap().join(named_by);
+        let index = tree.join("holds/index");
+        fs::create_dir_all(&index).unwrap();
+        fs::write(tree.join("holds/a.bin"), vec![7u8; 50_000]).unwrap();
+        let (flag, set) = match named_by {
+            "flag" => (format!("--index-dir '{}'", index.display()), String::new()),
+            _ => (
+                String::new(),
+                format!("[defaults]\nindex_dir = \"{}\"\n", index.display()),
+            ),
+        };
+        fs::write(&config, set).unwrap();
+        // A copy of the scan, so that nothing but the command's own setting
+        // names the index directory: one that holds the plan's scan is kept
+        // for that.
+        let copy = env.work_dir().join(format!("{named_by}.db"));
+        let script = format!(
+            "'{0}' scan '{1}' --save {flag} >/dev/null; cp '{2}'/scans/*.db '{3}'; \
+             '{0}' view --scan '{3}' --trust '{3}' {flag}; echo \"exit=$?\"",
+            duscope_bin().display(),
+            tree.display(),
+            index.display(),
+            copy.display()
+        );
+        // The variable would name another, before the configuration.
+        let vars = env.vars().into_iter();
+        let mut terminal = Terminal::builder()
+            .size(120, 40)
+            .timeout(Duration::from_secs(60))
+            .env_clear()
+            .envs(vars.filter(|(name, _)| name != "DUSCOPE_INDEX_DIR"))
+            .current_dir(env.work_dir())
+            .args(["-c", &script])
+            .spawn("/bin/sh")
+            .unwrap();
+        let shows = |terminal: &mut Terminal, what: &str, shown: bool| {
+            terminal
+                .wait_until(|screen| screen.logical_text().contains(what) == shown)
+                .unwrap_or_else(|e| panic!("{named_by}: {what}, {shown}: {e}"));
+        };
+        // From the largest file to the folder that holds it and the index
+        // directory.
+        shows(&mut terminal, "holds › a.bin", true);
+        terminal.send(Key::Backspace).unwrap();
+        shows(&mut terminal, "› a.bin", false);
+        terminal.send(Key::Char('d')).unwrap();
+        shows(&mut terminal, "1 marked", true);
+        terminal.send(Key::Char('D')).unwrap();
+        shows(&mut terminal, "refused: index dir", true);
+        terminal.send(Key::Esc).unwrap();
+        shows(&mut terminal, "refused: index dir", false);
+        terminal.send(Key::Char('q')).unwrap();
+        terminal.wait_exit().unwrap();
+        assert!(index.join("scans").exists(), "{named_by}");
+    }
+}

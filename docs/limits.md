@@ -1301,7 +1301,31 @@ moves iCloud Drive inside it (`~/Library/Mobile Documents`) to the account's
 Trash, out of iCloud. The home folder, under a scan of `/` or `/Users`, is given
 the account's Trash too (measured), but it holds that Trash, and the system
 cannot move a folder into a folder inside it: `clean` of it fails, and nothing
-moves (not run). `clean` refuses only the saved scan's root and `/` as items.
+moves (not run). `clean` refuses the home and what holds it (`home`), and the
+index directory, what holds it and what is in it (`index_dir`). `~/Library` is
+refused on the second count where duscope keeps its saved scans in the default
+place, `~/Library/Caches/duscope`; where `--index-dir`, `DUSCOPE_INDEX_DIR` or
+`XDG_CACHE_HOME` puts them elsewhere and no default index directory was made, it
+is not. Nothing else is refused for what it means to the person.
+
+### A home that `clean` cannot tell is in an item
+
+`clean` refuses an item that is the home or an index directory, or that holds
+one, or a link on the way to one, under any name its plan can read. The index
+directories are the one the command uses, the default one, and the one that
+holds the saved scan the plan is made from. `clean` cannot tell one that lies in
+a folder you may not read, or that the item holds under another device number
+(an overlay's layers, a disk image, a network mount of this machine): that one
+goes with the item, and so does a saved scan whose file alone is a bind mount of
+a file in the item, unless the plan is made from it. So on Linux, where a bind
+mount gives a folder a second name, an item that holds the folder the home is
+mounted from is refused for what the plan's walk of it meets, and a folder that
+walk cannot read hides it. The home is the one `HOME` names: with `HOME` unset
+or empty `clean` knows of none, and keeps none.
+
+`clean` cannot follow a path longer than 4,096 bytes. Where the full path of the
+home or of an index directory, its links followed, is longer, every plan fails
+(`io_error`) and nothing moves, until the folder has a shorter path.
 
 ### The Trash on NFS, 9p and FUSE (Linux)
 

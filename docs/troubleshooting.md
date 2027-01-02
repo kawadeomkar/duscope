@@ -395,6 +395,18 @@ fails instead ([`path_changed`](#path_changed)).
 What to do: review the plan. The hint's command (`duscope rescan`) measures the
 tree again, so that the next plan starts from it.
 
+### `working_dir_in_plan`
+
+The plan of a `clean` acts on the directory the command runs in, or on one that
+holds it, and the message names that item. The run goes on, and its exit status
+is what it would have been: with `--yes`, or `yes` at the prompt, the directory
+goes, and the shell that ran the command is left in one that is in the Trash, or
+gone, where most commands then fail. A plan that refuses the item does not warn.
+Under `duscope mcp` the working directory is the server's.
+
+What to do: `cd` to a directory outside the item first, and name the item by its
+path from there. For a server, start it in a directory outside the item.
+
 ### `index_untouched`
 
 `clean` moved items to the Trash or deleted them, or the interactive viewer
@@ -725,6 +737,13 @@ absolute runs from a working directory that was removed; one that needs it says
 "cannot read the working directory", and its hint says to `cd` to an existing
 directory or give an absolute path.
 
+`clean` finds the home and the index directories before it plans, to keep them
+([`refused_path`](#refused_path)). A folder on the way to one that cannot be
+read, for another reason than that it is not there or not yours to search (a
+disk that fails, a name too long), fails the plan: the message names that folder
+and what names it (`HOME`, `XDG_CACHE_HOME`, `--index-dir`, `DUSCOPE_INDEX_DIR`
+or the configuration), and the hint says what to set.
+
 An output that cannot be written, stdout (a full disk, a quota) or `-o FILE`,
 says what to run in its hint: the verb again with `-o FILE` naming a file you
 can write; after a verb saved the scan it ran, or read a saved one by its id, a
@@ -1040,6 +1059,19 @@ so. Each item the plan refuses gives its `reason`:
   ([limits.md](limits.md#overlayfs-what-the-trash-cannot-take-linux)).
 - `root`: the item is the saved scan's root, or `/`.
 - `outside_root`: the item is not under the saved scan's root.
+- `home`: the item is the home (`HOME`, a relative one from the working
+  directory), or a directory that holds it, under this name or another (a bind
+  mount), or that holds a symbolic link on the way to it. A home behind a folder
+  you may not search may be there, and counts
+  ([limits.md](limits.md#a-home-that-clean-cannot-tell-is-in-an-item)).
+- `index_dir`: the same of the index directory; and something in it: the saved
+  scans, the key of the handles and the spilled answers are there. The default
+  index directory is refused too when `--index-dir`, `DUSCOPE_INDEX_DIR` or the
+  configuration names another, and so is the one that holds the saved scan the
+  plan is made from. So `~/Library/Caches` (on Linux `~/.cache`) is refused once
+  duscope has saved a scan there. A saved scan copied to a folder called `scans`
+  with no `handle.key` beside that folder is refused, and so is the folder, but
+  not the other files there.
 - `read_only_volume`: the item's volume is mounted read-only.
 - `hard_linked_folder`: the item is, or holds, a folder with more than one hard
   link (HFS+, as Time Machine makes): its other links keep the folder, so a

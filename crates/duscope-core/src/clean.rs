@@ -34,19 +34,19 @@
 //! measurement, so no expectation is met by it.
 //!
 //! An item is refused, with its `reason`, when it is a symbolic link, a
-//! firmlink, a mount point, the scan's root (or `/`), on a read-only volume,
-//! or outside the scan's root. For the Trash a directory that holds a mount
-//! point, at any depth, is refused as one (`mount_point`), and so is one
-//! whose mounts the system cannot tell: a move renames the directory with
-//! every volume mounted in it, which stays mounted in the Trash and is
-//! emptied with it. The mount table says so, read for the plan and again
-//! just before each move, and so does the walk that compares a directory
-//! with its rows, which meets a mount it does not enter (a mount point
-//! spelled otherwise than the table has it). A deletion never crosses a
-//! mount, and stops at one. A refusal is a fact of the plan; whether it
-//! stops the run (`--skip-refused`) and whether the plan is acted on
-//! (`--yes`, the prompt) is the binary's to decide, which calls
-//! [`clean_execute`] only then.
+//! firmlink, a mount point, the scan's root (or `/`), the home or a directory
+//! that holds it, an index directory, one that holds it or anything in it, on
+//! a read-only volume, or outside the scan's root. For the Trash a directory
+//! that holds a mount point, at any depth, is refused as one (`mount_point`),
+//! and so is one whose mounts the system cannot tell: a move renames the
+//! directory with every volume mounted in it, which stays mounted in the Trash
+//! and is emptied with it. The mount table says so, read for the plan and
+//! again just before each move, and so does the walk that compares a directory
+//! with its rows, which meets a mount it does not enter (a mount point spelled
+//! otherwise than the table has it). A deletion never crosses a mount, and
+//! stops at one. A refusal is a fact of the plan; whether it stops the run
+//! (`--skip-refused`) and whether the plan is acted on (`--yes`, the prompt)
+//! is the binary's to decide, which calls [`clean_execute`] only then.
 //!
 //! A mount point is what [`CheckedDir::mount_point`] says is one. On
 //! Linux that is a directory on another device than its parent, or the
@@ -103,10 +103,11 @@ use unicode_normalization::UnicodeNormalization as _;
 
 use crate::CoreError;
 use crate::envelope::{CleanPlan, ErrorObject, Explain, PlanItem, name_fields, path_fields};
-use crate::index::Index;
+use crate::handle::KEY_FILE;
 use crate::index::reader::range::{Ascending, Held, Pass, dir_at, file_at, sum};
 use crate::index::reader::{Placed, layout_error, misplaced};
 use crate::index::writer::{AUTOMOUNT, EXCLUDED, EXCLUDED_CACHE, FIRMLINK};
+use crate::index::{Index, default_dir};
 use crate::live::{InDir, Unread};
 use crate::query::explain::excluded_bytes;
 use crate::query::{ExplainQuery, TreeView, explain, explain_stat, kind_name};
@@ -227,6 +228,21 @@ impl Plan {
     /// Whether the plan may act ([`plan_acts`]).
     pub fn acts(&self, skip_refused: bool) -> bool {
         plan_acts(&self.plan, skip_refused)
+    }
+
+    /// The item the plan acts on that takes `dir` along, an absolute path of
+    /// a directory: `dir` itself or one on the way to it, each link followed
+    /// where it is met, by device and inode, so by any path. One at most, as
+    /// no item lies inside another. What cannot be read of the way is left
+    /// out.
+    pub fn taking(&self, dir: &Path) -> Option<&PlanItem> {
+        let idents = crate::live::descent(|| Way::to(dir)).kept();
+        self.plan
+            .items
+            .iter()
+            .zip(&self.idents)
+            .find(|(item, ident)| item.action != "refused" && idents.contains(ident))
+            .map(|(item, _)| item)
     }
 
     /// The items an act stopped before it reached
@@ -593,6 +609,9 @@ fn planned(
     let mut linked = HashSet::new();
     // What the scan's excludes left out, which no row holds.
     let rules = LeftOut::of(index);
+    // Read once, after the scan has been asked for the first item: a plan
+    // given up on from there has met a scan that cannot be read, and says so.
+    let mut kept: Option<Kept> = None;
     for (item, found) in items.iter().zip(&mut founds) {
         if stop.load(Ordering::Relaxed) {
             return Err(CoreError::PlanStopped);
@@ -605,7 +624,12 @@ fn planned(
             .as_ref()
             .zip(id)
             .map(|(rules, id)| (Arc::clone(rules), index.path(id)));
-        let (reason, from, walk) = judged(item, found, index, (id, under_root), method, stop)?;
+        let kept = match &mut kept {
+            Some(kept) => &*kept,
+            none => none.insert(Kept::of(index, q.env).map_err(stopped)?),
+        };
+        let (reason, from, walk) =
+            judged(item, found, index, (id, under_root), kept, method, stop)?;
         if from == Priced::Changed && item.handle.is_some() {
             return Err(CoreError::PathChanged(format!(
                 "{} has changed since the saved scan its handle was read from: it is not what \
@@ -925,42 +949,45 @@ fn judged(
     found: &Found,
     index: &Index,
     (id, under_root): (Option<u32>, bool),
+    kept: &Kept,
     method: Method,
     stop: &Arc<AtomicBool>,
 ) -> Result<(Option<&'static str>, Priced, Option<Walked>), CoreError> {
-    let reason = refusal(&item.path, found, index, (id, under_root))?;
+    let reason = refusal(&item.path, found, index, (id, under_root), kept)?;
     let is_dir = found.stat.kind == Kind::Dir;
     let (from, walk) = match id {
         // Made since the scan: a directory with what is under it, not its
         // inode alone.
-        None if under_root && is_dir => {
-            (Priced::Unscanned, Some(measured(item, found, None, stop)?))
-        }
+        None if under_root && is_dir => (
+            Priced::Unscanned,
+            Some(measured(item, found, None, kept, stop)?),
+        ),
         None => (Priced::Unscanned, None),
         // A refused item moves nothing: the scan's figures stand.
         Some(_) if reason.is_some() => (Priced::Scan, None),
-        Some(id) => compared(index, id, item, found, stop)?,
+        Some(id) => compared(index, id, item, found, kept, stop)?,
     };
-    // A mount the walk met under it, which the mount table missed: by
-    // another spelling of its path, say. Refused as one the table lists,
-    // its figures moving nothing.
-    if method == Method::Trash && reason.is_none() && walk.as_ref().is_some_and(|w| w.mount) {
-        return Ok(match id {
-            Some(_) => (Some("mount_point"), Priced::Scan, None),
-            None => (Some("mount_point"), from, walk),
-        });
-    }
-    // A folder with more than one hard link, the item or one under it: its
-    // other links keep it, so the Trash frees nothing of it, and a deletion,
-    // which empties it before it unlinks it, would empty it under every
-    // link. Refused by either method, its figures moving nothing.
-    if reason.is_none() && walk.as_ref().is_some_and(|w| w.linked) {
-        return Ok(match id {
-            Some(_) => (Some("hard_linked_folder"), Priced::Scan, None),
-            None => (Some("hard_linked_folder"), from, walk),
-        });
-    }
-    Ok((reason, from, walk))
+    // Refused for what the walk met: its figures move nothing, and the scan's
+    // stand where it has a row.
+    let refused = |reason| match id {
+        Some(_) => (reason, Priced::Scan, None),
+        None => (reason, from, walk),
+    };
+    Ok(match walk.filter(|_| reason.is_none()) {
+        // A mount the mount table missed: by another spelling of its path,
+        // say. Refused as one the table lists.
+        Some(met) if method == Method::Trash && met.mount => refused(Some("mount_point")),
+        // A folder no plan moves, under another name than those on the way
+        // to it: a bind mount's source, say. Refused as an item on the way
+        // is.
+        Some(met) if met.holds.is_some() => refused(met.holds),
+        // A folder with more than one hard link, the item or one under it:
+        // its other links keep it, so the Trash frees nothing of it, and a
+        // deletion, which empties it before it unlinks it, would empty it
+        // under every link. Refused by either method.
+        Some(met) if met.linked => refused(Some("hard_linked_folder")),
+        _ => (reason, from, walk),
+    })
 }
 
 /// Adds to each item the bytes a walk found under the directories the scan
@@ -995,6 +1022,7 @@ fn compared(
     id: u32,
     item: &CleanItem,
     found: &Found,
+    kept: &Kept,
     stop: &Arc<AtomicBool>,
 ) -> Result<(Priced, Option<Walked>), CoreError> {
     let stat = &found.stat;
@@ -1002,7 +1030,7 @@ fn compared(
     let node = index.node(id);
     if node.is_dir() != is_dir {
         let walk = is_dir
-            .then(|| measured(item, found, None, stop))
+            .then(|| measured(item, found, None, kept, stop))
             .transpose()?;
         return Ok((Priced::Changed, walk));
     }
@@ -1023,13 +1051,14 @@ fn compared(
         return Ok((if same { Priced::Scan } else { Priced::Changed }, None));
     }
     if !index.entered(id) {
-        return Ok((Priced::Unscanned, Some(measured(item, found, None, stop)?)));
+        let walk = measured(item, found, None, kept, stop)?;
+        return Ok((Priced::Unscanned, Some(walk)));
     }
     // Its rows are read as one range: held to the layout first.
     index.held_subtree(id)?;
     let skipped = unentered(index, id, node.last_id)?;
     let ways = (!skipped.is_empty()).then(|| Ways::in_scan(index, id, &skipped));
-    let walk = measured(item, found, ways.as_ref(), stop)?;
+    let walk = measured(item, found, ways.as_ref(), kept, stop)?;
     if walk.tally != rows(index, id, node.last_id, &skipped)? {
         return Ok((Priced::Changed, Some(walk)));
     }
@@ -1046,7 +1075,8 @@ fn compared(
     if walk.failed || walk.unentered > 0 {
         Ok((Priced::Partly, Some(walk)))
     } else {
-        // Priced from the scan: the walk is kept for the mounts it met.
+        // Priced from the scan: the walk is kept for what it met that
+        // refuses the item.
         Ok((Priced::Scan, Some(walk)))
     }
 }
@@ -1401,6 +1431,9 @@ struct Walked {
     /// Whether it met a folder with more than one hard link, the directory
     /// itself or one under it, as Time Machine makes on an HFS+ disk.
     linked: bool,
+    /// Why no plan moves a folder it met, the directory itself or one under
+    /// it ([`Kept::holds`]); `None` where it met none such.
+    holds: Option<&'static str>,
     /// The most directories it kept at once, to find the unentered ones and
     /// leave out what lies under them.
     #[cfg(test)]
@@ -1426,11 +1459,12 @@ fn measured(
     item: &CleanItem,
     found: &Found,
     ways: Option<&Ways<'_>>,
+    kept: &Kept,
     stop: &Arc<AtomicBool>,
 ) -> Result<Walked, CoreError> {
     if let Some(held) = hold(item, found)? {
         let rules = found.left_out.as_ref();
-        return Ok(walked_by(&item.path, ways, rules, stop, Some(&held)));
+        return Ok(walked_by(&item.path, ways, rules, kept, stop, Some(&held)));
     }
     let stat = &found.stat;
     let allocated = stat.blocks.saturating_mul(512);
@@ -1450,6 +1484,7 @@ fn measured(
         failed: true,
         mount: false,
         linked: false,
+        holds: None,
         #[cfg(test)]
         kept_peak: 0,
     })
@@ -1688,10 +1723,12 @@ fn cut(path: &mut Vec<u8>, name: &[u8]) {
 /// root, which every file's is matched below: the walk keeps a name and a
 /// parent of each directory it has met and not yet closed, and of each
 /// above one, and builds a file's path only to match it ([`Rels`]).
+#[allow(clippy::too_many_lines)] // one walk, what each event adds to the answer
 fn walked_by(
     path: &Path,
     ways: Option<&Ways<'_>>,
     rules: Option<&(Arc<LeftOut>, Vec<u8>)>,
+    kept: &Kept,
     stop: &Arc<AtomicBool>,
     held: Option<&Arc<HeldRoot>>,
 ) -> Walked {
@@ -1700,7 +1737,7 @@ fn walked_by(
     let mut allocated = 0u64;
     let mut under_unentered = 0u64;
     let mut failed = false;
-    let (mut mount, mut linked) = (false, false);
+    let (mut mount, mut linked, mut holds) = (false, false, None);
     let mut tally = Tally::new();
     // What the subdirectories of each directory that leads to an unentered
     // one lead to, and the directories under an unentered one, each kept
@@ -1744,6 +1781,12 @@ fn walked_by(
         // Every link of a folder with more than one is met as an entry, the
         // walk's root among them, whether the walk reads it or lists it.
         linked |= entry.kind == Kind::Dir && entry.share == Share::Hardlink;
+        // Before what the scan left out is passed over: a deletion takes
+        // that too. The home is the reason wherever it is met, in whatever
+        // order the walk reads.
+        if entry.kind == Kind::Dir && holds != Some("home") {
+            holds = kept.holds((entry.dev, entry.ino)).or(holds);
+        }
         let counted =
             entry.kind == Kind::Dir || entry.nlink <= 1 || seen.insert((entry.dev, entry.ino));
         if counted {
@@ -1806,9 +1849,235 @@ fn walked_by(
         failed: failed || walk.is_err(),
         mount,
         linked,
+        holds,
         #[cfg(test)]
         kept_peak,
     }
+}
+
+/// What no plan moves: the person's home and the index directories, each by
+/// the device and inode of every folder that takes it along ([`Way`]),
+/// itself among them, so that an item is refused by whatever path it is
+/// named, and one that holds such a folder under another name (the source of
+/// a bind mount) where the walk that measures it meets it.
+#[derive(Default)]
+struct Kept {
+    /// The home, `HOME`, and each folder on the way to it.
+    home: HashSet<(u64, u64)>,
+    /// The index directories, each folder on the way to one, and the file of
+    /// the saved scan the plan is made from.
+    index: HashSet<(u64, u64)>,
+    /// The index directories alone, each with its own folders
+    /// ([`INDEX_FOLDERS`]): what lies in one is its saved scans, the key of
+    /// its handles, its spilled answers and its marks.
+    index_dirs: HashSet<(u64, u64)>,
+}
+
+/// The folders duscope makes in an index directory.
+const INDEX_FOLDERS: [&str; 3] = ["scans", "out", "mcp"];
+
+impl Kept {
+    /// What a plan against `index` keeps, its variables read by `env`, each
+    /// where it is there: the home; the default index directory
+    /// ([`default_dir`]), whichever the command uses; the one
+    /// `DUSCOPE_INDEX_DIR` names; and the folder `scans` that holds the saved
+    /// scan, with that scan's file. The folder above it is an index directory
+    /// where it holds a key ([`KEY_FILE`]), and is otherwise one that someone
+    /// put a folder of that name in, whose other files are the person's.
+    ///
+    /// A relative `HOME` names the folder it leads to from the working
+    /// directory, as it does for every program that opens `$HOME`, though
+    /// duscope puts nothing of its own there ([`crate::config::base_dir`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`takes_along`].
+    fn of(index: &Index, env: &dyn Fn(&str) -> Option<OsString>) -> Result<Kept, CoreError> {
+        let named = |name: &str| env(name).filter(|dir| !dir.is_empty()).map(PathBuf::from);
+        let mut kept = Kept::default();
+        if let Some(home) = named("HOME") {
+            takes_along(&home, KeptBy::Home, &mut kept.home)?;
+        }
+        let default = default_dir(env);
+        if let Some(dir) = &default {
+            kept.index_dir(dir, KeptBy::CacheHome)?;
+        }
+        if let Some(dir) = named("DUSCOPE_INDEX_DIR").filter(|dir| Some(dir) != default.as_ref()) {
+            kept.index_dir(&dir, KeptBy::IndexDir)?;
+        }
+        let file = index.file();
+        let scans = file
+            .parent()
+            .filter(|dir| dir.file_name() == Some(OsStr::new("scans")));
+        if let Some(scans) = scans {
+            if let Some((real, _)) = takes_along(scans, KeptBy::Scan, &mut kept.index)?
+                && let Some(name) = file.file_name()
+                && let Ok(Some(stat)) = crate::live::stat(&real.join(name))
+            {
+                kept.index.insert(stat.ident());
+            }
+            if let Some(dir) = scans.parent()
+                && let Some((real, _)) = takes_along(dir, KeptBy::Scan, &mut kept.index)?
+                && !matches!(crate::live::stat(&real.join(KEY_FILE)), Ok(None))
+            {
+                kept.index_dir(&real, KeptBy::Scan)?;
+            }
+        }
+        Ok(kept)
+    }
+
+    /// Keeps the index directory `dir`, which `by` names, and its own
+    /// folders, where it is there.
+    fn index_dir(&mut self, dir: &Path, by: KeptBy) -> Result<(), CoreError> {
+        let Some((real, ident)) = takes_along(dir, by, &mut self.index)? else {
+            return Ok(());
+        };
+        self.index_dirs.insert(ident);
+        for name in INDEX_FOLDERS {
+            if let Ok(Some(stat)) = crate::live::stat(&real.join(name))
+                && stat.kind == Kind::Dir
+            {
+                self.index_dirs.insert(stat.ident());
+            }
+        }
+        Ok(())
+    }
+
+    /// Why an item is refused that is the entry of device and inode `ident`,
+    /// or holds it: the reason, where it takes something kept along.
+    fn holds(&self, ident: (u64, u64)) -> Option<&'static str> {
+        if self.home.contains(&ident) {
+            Some("home")
+        } else if self.index.contains(&ident) || self.index_dirs.contains(&ident) {
+            Some("index_dir")
+        } else {
+            None
+        }
+    }
+}
+
+/// What names a folder no plan moves, as an error that could not read the
+/// way to it says ([`KeptUnread`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeptBy {
+    /// `HOME`: the home.
+    Home,
+    /// `XDG_CACHE_HOME`, or `HOME` without it: the default index directory.
+    CacheHome,
+    /// `--index-dir`, `DUSCOPE_INDEX_DIR` or the configuration's
+    /// `index_dir`.
+    IndexDir,
+    /// The saved scan the plan is made from, by the path it was opened at.
+    Scan,
+}
+
+/// The source of a [`CoreError::PathUnreadable`] of a folder that is no
+/// item's: one on the way to the home or an index directory, which the plan
+/// must find to keep it. So the message says why the plan reads it, and the
+/// verb's hint what to set.
+#[derive(Debug)]
+pub struct KeptUnread {
+    /// What names the folder.
+    pub by: KeptBy,
+    /// Whether the folder's full path, its links followed, is longer than a
+    /// read descends ([`crate::live::MAX_PATH_BYTES`]): it may be the right
+    /// one, and is refused the same way on every run.
+    pub too_long: bool,
+    source: std::io::Error,
+}
+
+impl KeptUnread {
+    /// The one `error` carries, if it is of such a folder.
+    #[must_use]
+    pub fn of(error: &CoreError) -> Option<&KeptUnread> {
+        match error {
+            CoreError::PathUnreadable { source, .. } => source.get_ref()?.downcast_ref(),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for KeptUnread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let way = match self.by {
+            KeptBy::Home => "to the home, which HOME names",
+            KeptBy::CacheHome => "to the default index directory, under XDG_CACHE_HOME or HOME",
+            KeptBy::IndexDir => {
+                "to the index directory, which --index-dir, DUSCOPE_INDEX_DIR or the \
+                 configuration names"
+            }
+            KeptBy::Scan => "to the saved scan",
+        };
+        write!(
+            f,
+            "{}; it is on the way {way}, and clean moves nothing until it can tell which folder \
+             that is",
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for KeptUnread {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// A folder: a path of it with no link and no `..`, and its device and inode.
+type Folder = (PathBuf, (u64, u64));
+
+/// Adds to `kept` the device and inode of each folder that takes `dir`,
+/// which `by` names, along when it moves ([`Way::kept`]), `dir` among them:
+/// a relative one from the working directory, and none where that is gone.
+/// Gives `dir` where it is there.
+///
+/// # Errors
+///
+/// [`CoreError::PathUnreadable`], its source a [`KeptUnread`], where a read
+/// on the way failed but for a folder this user may not search: whether an
+/// item holds `dir` is then not known.
+fn takes_along(
+    dir: &Path,
+    by: KeptBy,
+    kept: &mut HashSet<(u64, u64)>,
+) -> Result<Option<Folder>, CoreError> {
+    let unread = |path: &Path, source: std::io::Error| {
+        // An entry is read through the folder that holds it, whose path the
+        // limit is on.
+        let too_long = path
+            .parent()
+            .is_some_and(|dir| dir.as_os_str().len() > crate::live::MAX_PATH_BYTES);
+        let kind = source.kind();
+        let source = KeptUnread {
+            by,
+            too_long,
+            source,
+        };
+        CoreError::PathUnreadable {
+            path: path.to_owned(),
+            source: std::io::Error::new(kind, source),
+        }
+    };
+    let way = if dir.is_absolute() {
+        Way::to(dir)
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => Way::to(&cwd.join(dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(unread(dir, e)),
+        }
+    };
+    if let End::Unread(source) = way.end {
+        let next = way.left.last().map(|name| way.at.join(name));
+        return Err(unread(&next.unwrap_or(way.at), source));
+    }
+    kept.extend(way.kept());
+    let there = matches!(way.end, End::There);
+    Ok(way
+        .folders
+        .last()
+        .filter(|_| there)
+        .map(|&ident| (way.at, ident)))
 }
 
 /// The way to a folder, walked from `/` one name at a time, each link
@@ -1920,6 +2189,18 @@ impl Way {
             Err(Unread::Io { source, .. }) => Err(End::of(source)),
         }
     }
+
+    /// The device and inode of each folder that takes the end along. None
+    /// where the path names nothing and holds no link; but a link that leads
+    /// nowhere now (to a disk that is not attached, say) still names the
+    /// folder, so those that hold it are kept.
+    fn kept(&self) -> HashSet<(u64, u64)> {
+        if matches!(self.end, End::Nowhere) && self.links == 0 {
+            return HashSet::new();
+        }
+        let folders = self.folders.iter().chain(&self.before_links);
+        folders.copied().collect()
+    }
 }
 
 /// `dir`, absolute, with every link on the way to it, and it too, followed
@@ -1939,7 +2220,11 @@ pub fn reached(dir: &Path) -> PathBuf {
 /// as `mount_point` too, and so is one whose mounts the system cannot tell:
 /// a move renames it with every volume mounted in it, which then stays
 /// mounted in the Trash and goes when the Trash is emptied. A deletion
-/// never crosses a mount, and stops at one ([`clean_execute`]).
+/// never crosses a mount, and stops at one ([`clean_execute`]). What is or
+/// holds the home or an index directory (`kept`), or lies in an index
+/// directory, is refused by either method, whatever the scan's root: with it
+/// would go every file the person has, or the saved scans, this plan's own
+/// among them.
 ///
 /// # Errors
 ///
@@ -1950,6 +2235,7 @@ fn refusal(
     found: &Found,
     index: &Index,
     (id, under_root): (Option<u32>, bool),
+    kept: &Kept,
 ) -> Result<Option<&'static str>, CoreError> {
     if found.stat.kind == Kind::Symlink {
         return Ok(Some("symlink"));
@@ -1982,6 +2268,14 @@ fn refusal(
     }
     if found.holds_mount {
         return Ok(Some("mount_point"));
+    }
+    let ident = found.stat.ident();
+    if kept.home.contains(&ident) {
+        return Ok(Some("home"));
+    }
+    let mut in_or_under = std::iter::once(&ident).chain(&found.above);
+    if kept.index.contains(&ident) || in_or_under.any(|dir| kept.index_dirs.contains(dir)) {
+        return Ok(Some("index_dir"));
     }
     if found.read_only {
         return Ok(Some("read_only_volume"));
