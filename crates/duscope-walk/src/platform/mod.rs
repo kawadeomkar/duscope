@@ -711,6 +711,21 @@ pub(crate) fn checked_mount_point(
     stat.dev != dir.dev()
 }
 
+/// How many hard links the folder open on `fd` has; `None` where its volume
+/// does not say. On macOS a folder of an HFS+ volume may have several.
+#[cfg(target_os = "macos")]
+pub(crate) fn folder_links(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<Option<u32>> {
+    macos::ident::folder_links(fd)
+}
+
+/// How many hard links the folder open on `fd` has: one, since no other
+/// system links a folder twice.
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::unnecessary_wraps)] // macOS's is `None` where not known
+pub(crate) fn folder_links(_fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<Option<u32>> {
+    Ok(Some(1))
+}
+
 /// Whether the directory `dir` is on another device than `dev`; false where
 /// it cannot be read.
 pub(crate) fn other_device(dir: &std::path::Path, dev: u64) -> bool {

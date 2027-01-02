@@ -1089,9 +1089,10 @@ so. Each item the plan refuses gives its `reason`:
 
 While acting, the Trash refuses a directory that the mount table, read again
 just before its move, lists a mount point in, or cannot be read for; and
-`--permanent` stops at a mount point, a btrfs subvolume, or a directory it
-cannot tell is not a mount point, under an item: that item fails
-`refused_path`, and what was removed before it stays removed. An item that is refused only as the plan is made again after the
+`--permanent` stops at a mount point, a btrfs subvolume, a directory it
+cannot tell is not a mount point, or a folder with more than one hard link,
+under an item: that item fails `refused_path`, and what was removed before it
+stays removed. An item that is refused only as the plan is made again after the
 answer fails the same way, with its `reason`, and the others go. Under
 `duscope mcp`, a path outside `--roots`, or longer than 4096 bytes, is refused
 with this code ([mcp.md](mcp.md#the---roots-rule)). `scans --prune` refuses an

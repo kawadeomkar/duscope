@@ -1427,3 +1427,31 @@ fn p5_core_28b_a_name_that_is_not_there_is_no_damage_in_a_sound_scan() {
     }
     fs::set_permissions(root.join("shut"), fs::Permissions::from_mode(0o755)).unwrap();
 }
+
+/// A folder that has more than one hard link when `--permanent` comes to
+/// empty it, the item or one in it, fails the item `refused_path`: the
+/// person's to settle, with which folder it is and what was left.
+#[test]
+fn p5_core_28b_a_folder_with_another_link_fails_its_item() {
+    let item = std::path::Path::new("/t/item");
+    for folder in ["/t/item", "/t/item/sub"] {
+        let error = super::removal_error(
+            item,
+            &duscope_walk::RemoveError::Linked {
+                path: folder.into(),
+            },
+        );
+        assert_eq!((error.code, error.fixable_by), ("refused_path", "user"));
+        assert_eq!(
+            error.message,
+            format!(
+                "{folder} has more than one hard link, and deleting what it holds would empty \
+                 it under each of them: it and the directories above it in /t/item were left"
+            )
+        );
+        assert_eq!(
+            error.hint.as_deref(),
+            Some("Run duscope clean again to plan what is there now")
+        );
+    }
+}

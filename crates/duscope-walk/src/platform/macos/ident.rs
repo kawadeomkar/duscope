@@ -12,6 +12,10 @@
 //! Whether it is the root of the volume it is on. And whether the volume's
 //! file ids are not stable.
 //!
+//! How many hard links a folder that is about to be emptied has
+//! ([`folder_links`]), which `fstat` does not say: its count for a folder
+//! is of the subdirectories.
+//!
 //! Beside these, where an automounter mounts a volume on a directory the
 //! walk opens: autofs, which macOS mounts its maps with.
 
@@ -96,6 +100,47 @@ fn decode_mount_status(bytes: &[u8]) -> Option<bool> {
         return None;
     }
     Some(word(24)? & libc::DIR_MNTSTATUS_MNTPOINT != 0)
+}
+
+/// The record of [`folder_links`]: its length, the returned attributes and
+/// the link count.
+const FOLDER_LINKS_BYTES: usize = 4 + 20 + 4;
+
+/// How many hard links the folder open on `fd` has, as a listing reads
+/// them (`ATTR_DIR_LINKCOUNT`): 1 on APFS, and more on HFS+ for a folder
+/// linked as Time Machine links one. `None` where the filesystem does not
+/// return it.
+pub(in crate::platform) fn folder_links(fd: BorrowedFd<'_>) -> io::Result<Option<u32>> {
+    let request = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_RETURNED_ATTRS,
+        volattr: 0,
+        dirattr: libc::ATTR_DIR_LINKCOUNT,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    let mut buf = AttrBuf::new(FOLDER_LINKS_BYTES);
+    match ffi::fgetattrlist_with(fd, &request, &mut buf, libc::FSOPT_PACK_INVAL_ATTRS) {
+        Ok(()) => Ok(decode_folder_links(buf.bytes())),
+        Err(e) if bulk::unsupported(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The link count of a [`folder_links`] record, when the filesystem
+/// returned it.
+fn decode_folder_links(bytes: &[u8]) -> Option<u32> {
+    let word = |at: usize| {
+        bytes
+            .get(at..at + 4)
+            .map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    // The returned set: common, volume, then directory attributes.
+    if word(12)? & libc::ATTR_DIR_LINKCOUNT == 0 {
+        return None;
+    }
+    word(24)
 }
 
 /// Whether `mount`, a mount the walk crossed into, is an automounter's: an
@@ -184,7 +229,9 @@ fn decode(bytes: &[u8]) -> Option<(u64, u64)> {
 mod tests {
     use std::os::fd::AsFd as _;
 
-    use super::{decode, decode_mount_status, unstable_type, volume_root};
+    use super::{
+        decode, decode_folder_links, decode_mount_status, folder_links, unstable_type, volume_root,
+    };
 
     #[test]
     fn p5_sec_12_a_record_gives_the_device_and_file_id_only_when_both_were_returned() {
@@ -244,5 +291,32 @@ mod tests {
         assert_eq!(decode_mount_status(&record(returned, 0)), Some(false));
         assert_eq!(decode_mount_status(&record(0, root)), None);
         assert_eq!(decode_mount_status(&record(returned, root)[..24]), None);
+    }
+
+    #[test]
+    fn p5_core_28b_macos_a_folder_says_how_many_links_it_has() {
+        // On APFS a folder has one link, whatever it holds: `fstat` counts
+        // the subdirectories.
+        let env = duscope_testkit::TestEnv::new();
+        let dir = env.tmp_dir().join("folder");
+        for sub in ["a", "b", "c"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let open = std::fs::File::open(&dir).unwrap();
+        assert_eq!(folder_links(open.as_fd()).unwrap(), Some(1));
+        // A record without the count says nothing.
+        let record = |returned: u32, links: u32| {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&28_u32.to_ne_bytes());
+            bytes.extend_from_slice(&[0; 8]);
+            bytes.extend_from_slice(&returned.to_ne_bytes());
+            bytes.extend_from_slice(&[0; 8]);
+            bytes.extend_from_slice(&links.to_ne_bytes());
+            bytes
+        };
+        let returned = libc::ATTR_DIR_LINKCOUNT;
+        assert_eq!(decode_folder_links(&record(returned, 3)), Some(3));
+        assert_eq!(decode_folder_links(&record(0, 3)), None);
+        assert_eq!(decode_folder_links(&record(returned, 3)[..24]), None);
     }
 }

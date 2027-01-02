@@ -63,8 +63,9 @@
 //! path opened without following a symbolic link, the item's device and
 //! inode checked again before anything is removed, a directory emptied
 //! bottom up, never across a mount nor into a btrfs subvolume, whose hints
-//! name `umount` and `btrfs subvolume delete`; only then is `freed_bytes`
-//! counted, as the bytes on disk of each inode whose last link went.
+//! name `umount` and `btrfs subvolume delete`, nor a folder with more than
+//! one hard link; only then is `freed_bytes` counted, as the bytes on disk of
+//! each inode whose last link went.
 //!
 //! A plan shown and answered is made again before it acts
 //! ([`clean_recheck_until`]): what arrives in a directory while the question
@@ -2895,9 +2896,9 @@ fn plan_item(
 ///   [`remove_dir_checked`](duscope_walk::remove_dir_checked); a change on
 ///   the way to it or under it is `path_changed`, a mount point under it,
 ///   a btrfs subvolume (whose hint names `btrfs subvolume delete`, not
-///   `umount`), or a directory whose mount the system cannot tell,
-///   `refused_path`, and what was deleted before a failure stays deleted
-///   and counts in `freed_bytes`.
+///   `umount`), a directory whose mount the system cannot tell, or a folder
+///   with more than one hard link, `refused_path`, and what was deleted
+///   before a failure stays deleted and counts in `freed_bytes`.
 pub fn clean_execute(plan: &mut Plan) -> CleanOutcome {
     clean_execute_until(plan, &AtomicBool::new(false))
 }
@@ -3173,6 +3174,16 @@ fn removal_error(item: &Path, error: &RemoveError) -> ErrorObject {
                 )
             },
             Some(UNKNOWN_MOUNTS),
+        ),
+        // Found by the next plan (`hard_linked_folder`): no flag empties it.
+        RemoveError::Linked { path } => refused_object(
+            format!(
+                "{} has more than one hard link, and deleting what it holds would empty it \
+                 under each of them: it and the directories above it in {} were left",
+                path.display(),
+                item.display()
+            ),
+            Some("Run duscope clean again to plan what is there now"),
         ),
         RemoveError::Io { path, source } => {
             failed_object(format!("cannot delete {}: {source}", path.display()), None)

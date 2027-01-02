@@ -202,9 +202,10 @@ at 0.
 deletes the items instead, and nothing brings them back.
 Every directory on the way to an item is opened without following a
 symbolic link, and a directory is emptied from the bottom up, never across
-a mount point nor into a btrfs subvolume: there the item fails
+a mount point nor into a btrfs subvolume, and one with more than one hard
+link (HFS+) is not emptied, since it would be under each: there the item fails
 .RB ( refused_path ),
-what was deleted before stays deleted, and the hint names
+what was deleted before stays deleted, and for the first two the hint names
 .B umount
 or
 .BR "btrfs subvolume delete" .

@@ -1,5 +1,6 @@
 ### Changed
 
+- `--permanent` refuses a folder that has more than one link (HFS+, macOS) when it comes to it too, as the plan does: the item fails with `refused_path`, and the folder stays, with the folders above it in the item.
 - An item refused only as the plan is made again after the answer reads in the viewer's pane as any refused item does: `action` `refused`, its `reason`, and no `outcome`, with the `error` it had, and the plan's totals leave it out. `clean` says which item it is and why, as it did, and the run fails with `refused_path`; the other items go.
 - `duscope_delete`'s `expectation_mismatch` names every item that frees other than the client expected by its place in `items`, the first ten and how many more, where it named one path.
 

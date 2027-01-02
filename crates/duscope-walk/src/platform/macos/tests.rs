@@ -2377,6 +2377,89 @@ fn p5_walk_19_macos_a_hard_linked_folder_is_read_once() {
     drop(detach);
 }
 
+/// A folder that gains a hard link once the plan has been made stays with
+/// everything in it, and so does every folder above it in the item: the item
+/// itself linked, a folder in it, and one linked while the item is being
+/// emptied, before that folder is opened. What the other link leads to is
+/// untouched, and a folder with one link goes as it did.
+#[test]
+#[ignore = "links folders on an HFS+ image; DUSCOPE_TEST_PLATFORM=1"]
+fn p5_core_28b_macos_a_folder_linked_since_the_plan_is_not_emptied() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    use crate::platform::posix::unlink::hook;
+    use crate::{CheckedDir, RemoveError};
+
+    if std::env::var_os("DUSCOPE_TEST_PLATFORM").is_none_or(|v| v != "1") {
+        eprintln!("skipped: needs DUSCOPE_TEST_PLATFORM=1");
+        return;
+    }
+    let env = TestEnv::new();
+    let work = std::fs::canonicalize(env.tmp_dir()).unwrap().join("hfs");
+    let mount = work.join("mnt");
+    let detach = hfs_image(&env, &work, &mount);
+    let root = mount.join("t");
+    // HFS+ links a folder only into another folder than its own.
+    let elsewhere = mount.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let made = |name: &str| {
+        let item = root.join(name);
+        std::fs::create_dir_all(item.join("sub/deep")).unwrap();
+        for file in ["sub/f", "sub/deep/g"] {
+            std::fs::write(item.join(file), vec![1u8; 8192]).unwrap();
+        }
+        let meta = std::fs::symlink_metadata(&item).unwrap();
+        (item, (meta.dev(), meta.ino()))
+    };
+    let removed = |name: &str, planned: (u64, u64)| {
+        let parent = CheckedDir::open(&root).unwrap();
+        crate::remove_dir_checked(&parent, std::ffi::OsStr::new(name), planned, &mut 0)
+    };
+    // The item, and a folder in it, each linked once the item was read.
+    for (name, within) in [("item", None), ("holds", Some("sub"))] {
+        let (item, planned) = made(name);
+        let folder = within.map_or_else(|| item.clone(), |sub| item.join(sub));
+        let other = elsewhere.join(name);
+        std::fs::hard_link(&folder, &other).unwrap();
+        let err = removed(name, planned).unwrap_err();
+        assert!(
+            matches!(&err, RemoveError::Linked { path } if *path == folder),
+            "{name}: {err:?}"
+        );
+        for file in ["sub/f", "sub/deep/g"] {
+            assert!(item.join(file).exists(), "{name}: {file}");
+        }
+        assert_eq!(
+            std::fs::read_dir(&other).unwrap().count(),
+            std::fs::read_dir(&folder).unwrap().count(),
+            "{name}"
+        );
+    }
+    // Linked while the item is emptied: before the folder is opened.
+    let (item, planned) = made("during");
+    let (folder, other) = (item.join("sub"), elsewhere.join("during"));
+    let linked = {
+        let (folder, other) = (folder.clone(), other.clone());
+        hook::on_step(move |path| {
+            if path == folder && !other.exists() {
+                std::fs::hard_link(&folder, &other).unwrap();
+            }
+        })
+    };
+    let err = removed("during", planned).unwrap_err();
+    drop(linked);
+    assert!(
+        matches!(&err, RemoveError::Linked { path } if *path == folder),
+        "{err:?}"
+    );
+    assert!(other.join("f").exists() && other.join("deep/g").exists());
+    // One link each: all of it goes.
+    let (item, planned) = made("single");
+    removed("single", planned).unwrap();
+    assert!(!item.exists());
+    drop(detach);
+}
+
 #[test]
 fn p5_core_21_each_volume_says_how_reads_move_its_access_times() {
     use super::volume::{atime_updates, options};

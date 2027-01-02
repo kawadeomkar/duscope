@@ -27,6 +27,11 @@
 //!   mount nothing can tell is never entered either. A directory on
 //!   another device that is no mount's root, a btrfs subvolume, fails as
 //!   one ([`RemoveError::Subvolume`]), not as a mount point.
+//! - **Never under another link.** A folder with more than one hard link
+//!   (HFS+, macOS) would be emptied under each, so each folder's own link
+//!   count is read from its descriptor before anything in it is removed
+//!   ([`RemoveError::Linked`]). Where its volume does not say, it is taken
+//!   to have one.
 //! - **What it frees.** Each removal adds the bytes on disk of each inode
 //!   whose last link it removed, and of each directory, as `du` counts them.
 //! - **What it holds.** For each directory it is in, a descriptor, the
@@ -615,9 +620,10 @@ pub fn unlink_checked(
 /// directory above it, and [`RemoveError::Subvolume`] for one of another
 /// device that is no mount's root (a btrfs subvolume), which stays too;
 /// [`RemoveError::MountUnknown`] for a directory whose mount nothing can
-/// tell, which is never entered either; [`RemoveError::Io`] when an entry
-/// cannot be read or removed. What was removed before the failure stays
-/// removed.
+/// tell, which is never entered either; [`RemoveError::Linked`] for a folder
+/// with more than one hard link, which stays with everything in it and every
+/// directory above it; [`RemoveError::Io`] when an entry cannot be read or
+/// removed. What was removed before the failure stays removed.
 pub fn remove_dir_checked(
     parent: &CheckedDir,
     name: &OsStr,
@@ -640,6 +646,7 @@ pub fn remove_dir_checked(
     if opened.ident() != expect {
         return Err(RemoveError::Changed { path });
     }
+    one_link(fd.as_fd(), &|| path.clone())?;
     // Before anything in it is removed: where nothing can tell whether it
     // is a mount point, nothing is.
     let mut mounts = MountCheck::default();
@@ -1097,6 +1104,7 @@ fn empty(
             if opened.ident() != stat.ident() {
                 return Err(RemoveError::Changed { path: child() });
             }
+            one_link(fd.as_fd(), &child)?;
             let mut up_mnt = level.mnt;
             let mnt = match stat.mount {
                 Some(_) => None,
@@ -1124,6 +1132,20 @@ fn empty(
                 Err(e) => return Err(classify(e, &child())),
             }
         }
+    }
+}
+
+/// Fails with [`RemoveError::Linked`] where the folder open on `fd`, at the
+/// path `path` builds, has more than one hard link: what it holds is under
+/// its other links too.
+fn one_link(fd: BorrowedFd<'_>, path: &dyn Fn() -> PathBuf) -> Result<(), RemoveError> {
+    match crate::platform::folder_links(fd) {
+        Ok(Some(links)) if links > 1 => Err(RemoveError::Linked { path: path() }),
+        Ok(_) => Ok(()),
+        Err(source) => Err(RemoveError::Io {
+            path: path(),
+            source,
+        }),
     }
 }
 

@@ -1390,12 +1390,15 @@ plan is deleted with it. A move to the Trash renames the folder whole, with
 whatever it holds then.
 
 A folder with more than one hard link is refused when the plan is made
-(`hard_linked_folder`), but `--permanent` does not read a folder's link count
-again as it empties it: a folder linked into the item after the plan (HFS+,
-macOS) is emptied under its other links too. Only one who may link that folder
-can bring this about: its owner or root, or any user on a disk image attached
+(`hard_linked_folder`), and `--permanent` reads each folder's link count again
+just before it empties it: one that has been linked elsewhere since the plan
+(HFS+, macOS) stays, with the folders above it in the item (`refused_path`). A
+link made after that read, while the folder is being emptied, is not seen, and
+the folder is emptied under that link too. Only one who may link that folder can
+bring this about: its owner or root, or any user on a disk image attached
 without owners; inside Time Machine's own backups, their access lists refuse
-the deletion anyway.
+the deletion anyway. A volume that does not give a folder's link count is taken
+to hold none with more than one.
 
 The mount table is read again just before each folder is moved to the Trash,
 and a folder with a volume mounted inside it stays where it is (`refused_path`).

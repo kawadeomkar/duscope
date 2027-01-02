@@ -556,6 +556,8 @@ newest 8 ([The MCP server](#the-mcp-server), Writes).
     back. Only a program writing in that same directory at that moment can bring this about.
   - `--permanent` deletes through `openat`, `O_NOFOLLOW` and `unlinkat`, after checking that the
     entry's device and inode are still what the plan saw (a handle's, for an item named by one).
+    A folder with more than one hard link, which would be emptied under each, is refused
+    ([limits.md](docs/limits.md#inside-a-folder-clean-checks-what-it-reads-not-the-plan)).
   - Through `duscope_delete`, each item names its path beside its handle, and the whole call is
     refused before anything is planned unless every path is its handle's, byte for byte: a
     handle is opaque, and the path is what the person approving the call reads. A handle whose
