@@ -1097,7 +1097,12 @@ A refusal of `clean`'s, in its plan or while acting, is the person's to settle
 (`fixable_by` user), in the envelope and in each item's error alike; one of
 `duscope mcp`'s `--roots` rule is the client's (`fixable_by` agent).
 
-What to do: `--skip-refused` acts on the other items. `duscope_delete` takes no
+`--skip-refused` with every item refused is this error too: there is nothing
+left to act on.
+
+What to do: `--skip-refused` acts on the other items. For a directory refused
+because it holds the home or the index directory, name the items inside it
+instead; `duscope scans --prune` removes saved scans. `duscope_delete` takes no
 such parameter: its message names the refused items by their place in `items`,
 with each one's reason, and its hint says to call the tool again without them.
 For a mount point met while acting, unmount it first, as the hint says. A btrfs

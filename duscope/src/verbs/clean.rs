@@ -17,17 +17,18 @@
 //! fails `scan_not_found`.
 //!
 //! A refused item makes the whole run a dry run (`refused_path`) unless
-//! `--skip-refused`; so does a plan whose `total_frees_bytes` is not within
-//! 1% of `--expect-bytes` (`expectation_mismatch`), checked before anything
-//! is touched. Without `--yes` nothing moves: on a terminal the plan is
-//! shown and `yes` asked for once; otherwise, or under `--no-input`, the
-//! plan comes back with `confirmation_required`. The answer may come long after
-//! the question: after `yes` the handles are checked again and the plan made
-//! again ([`clean_recheck_until`]), and what it frees now must lie within 1%
-//! of what it showed, or of `--expect-bytes`, or nothing moves
-//! (`expectation_mismatch`, naming the items that changed). The saved scan
-//! is not changed: after a move or a deletion an `index_untouched` warning
-//! names the rescan that measures the tree again (for an import, a new
+//! `--skip-refused`, and with it where every item is refused; so does a plan
+//! whose `total_frees_bytes` is not within 1% of `--expect-bytes`
+//! (`expectation_mismatch`), checked before anything is touched. Without
+//! `--yes` nothing moves: on a terminal the plan is shown and `yes` asked for
+//! once, what was typed before the question discarded; otherwise, or under
+//! `--no-input`, the plan comes back with `confirmation_required`. The answer
+//! may come long after the question: after `yes` the handles are checked
+//! again and the plan made again ([`clean_recheck_until`]), and what it frees
+//! now must lie within 1% of what it showed, or of `--expect-bytes`, or
+//! nothing moves (`expectation_mismatch`, naming the items that changed). The
+//! saved scan is not changed: after a move or a deletion an `index_untouched`
+//! warning names the rescan that measures the tree again (for an import, a new
 //! scan), and `next` holds it.
 //!
 //! The MCP tool `duscope_delete` runs this verb through two flags of its
@@ -156,11 +157,12 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
     }
     let query = query(args, &plan);
 
-    let refused = plan.refused_count();
-    // Nothing is touched past either: a refused item, or a plan that frees
-    // other than --expect-bytes says.
+    // Nothing is touched past either: a refused item, or with --skip-refused
+    // a plan that refuses every item, or a plan that frees other than
+    // --expect-bytes says.
+    let held_back = !plan.acts(args.skip_refused);
     let mismatch = args.expect_bytes.filter(|&n| !plan.meets(n));
-    let blocked = (refused > 0 && !args.skip_refused) || mismatch.is_some();
+    let blocked = held_back || mismatch.is_some();
     let moving = plan.acting_count();
     let scan_block = block(&resolved.index, &plan.plan.items);
     let mut warnings: Vec<Warning> = resolved
@@ -229,7 +231,7 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
     let failure = ended.or_else(|| {
         failure(
             &plan,
-            refused > 0 && !args.skip_refused,
+            held_back,
             mismatch,
             drift.as_ref(),
             outcome,
@@ -626,11 +628,11 @@ fn block(index: &Index, items: &[PlanItem]) -> ScanBlock {
 }
 
 /// Why the run did not do all it was asked, if it did not: a refused item
-/// without `--skip-refused` (`refused`), a plan that frees other than
-/// `--expect-bytes` says (`mismatch`, the bytes expected), a plan that changed
-/// while the question waited for its answer (`drift`), an item that could not
-/// be moved or deleted, or a plan that waits for a yes (`asked`: the
-/// prompt was answered otherwise).
+/// without `--skip-refused`, or with it every item refused (`refused`), a
+/// plan that frees other than `--expect-bytes` says (`mismatch`, the bytes
+/// expected), a plan that changed while the question waited for its answer
+/// (`drift`), an item that could not be moved or deleted, or a plan that
+/// waits for a yes (`asked`: the prompt was answered otherwise).
 fn failure(
     plan: &Plan,
     refused: bool,
@@ -743,7 +745,7 @@ fn failure(
 }
 
 /// The run's failure where the plan refused items and `--skip-refused` was
-/// not given: nothing was `moved`.
+/// not given, or where it refused every item: nothing was `moved`.
 fn refused_failure(plan: &Plan, verb: &str, moved: &str) -> Failure {
     let cannot = match plan.method() {
         Method::Trash => "cannot be moved to the Trash",
@@ -764,17 +766,20 @@ fn refused_failure(plan: &Plan, verb: &str, moved: &str) -> Failure {
     // The person's to settle, as each refused item's own error is: one
     // envelope says one thing.
     Failure::new(Exit::Runtime, "refused_path", message)
-        .hint(refused_hint(verb))
+        .hint(refused_hint(plan, verb))
         .for_the_user()
 }
 
 /// What to do about a plan's refused items, which stopped the run: from a
-/// shell, `--skip-refused` to `verb` the others; under an MCP tool call,
-/// which takes no such flag, call again without them.
-fn refused_hint(verb: &str) -> String {
+/// shell, `--skip-refused` to `verb` the others, where there are any; under
+/// an MCP tool call, which takes no such flag, call again without them.
+fn refused_hint(plan: &Plan, verb: &str) -> String {
     if super::mcp::running_call().is_some() {
         "Call duscope_delete again without the refused items the message names by their place \
          in items"
+            .to_owned()
+    } else if plan.acting_count() == 0 {
+        "Run duscope clean on other items: the plan gives the reason each of these is refused"
             .to_owned()
     } else {
         format!("Rerun duscope clean with --skip-refused to {verb} the others")

@@ -107,7 +107,8 @@ A refused item stops the whole run before anything moves, with
 .B refused_path
 (exit 1), unless
 .B \-\-skip\-refused
-is given, which acts on the other items.
+is given, which acts on the other items; with none left to act on, it
+fails the same way.
 The plan gives each refused item one of these reasons:
 .TP
 .B symlink

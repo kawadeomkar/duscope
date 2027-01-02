@@ -2839,6 +2839,61 @@ fn p5_core_28a_a_tool_call_keeps_the_home_and_warns_of_its_servers_directory() {
     );
 }
 
+/// `--skip-refused` with every item refused did nothing it was asked:
+/// `refused_path`, exit 1, with `--yes` or without, and no hint to skip the
+/// refused ones. With one left, that one goes.
+#[test]
+fn p5_core_28a_skipping_every_item_is_refused() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    save(&env, &root);
+    let link = root.join("link");
+    for extra in [
+        &["--skip-refused"][..],
+        &["--skip-refused", "--yes"],
+        &["--skip-refused", "--yes", "--permanent"],
+        &[],
+    ] {
+        let mut args = vec!["clean", s(&link), "--json"];
+        args.extend_from_slice(extra);
+        let value = failed(&run(&env, &args), 1, "refused_path");
+        assert_eq!(actions(&value), ["refused:symlink"], "{extra:?}");
+        assert_eq!(
+            value["error"]["hint"],
+            "Run duscope clean on other items: the plan gives the reason each of these is refused",
+            "{extra:?}"
+        );
+        assert_eq!(value["result"]["plan"]["confirmation_required"], false);
+        assert_eq!(value["error"]["fixable_by"], "user", "{extra:?}");
+    }
+    assert!(fs::symlink_metadata(&link).is_ok());
+    let file = root.join("a.bin");
+    let value = failed(
+        &run(&env, &["clean", s(&link), s(&file), "--json"]),
+        1,
+        "refused_path",
+    );
+    assert_eq!(
+        value["error"]["hint"],
+        "Rerun duscope clean with --skip-refused to move the others"
+    );
+    let out = run(
+        &env,
+        &[
+            "clean",
+            s(&link),
+            s(&file),
+            "--skip-refused",
+            "--yes",
+            "--permanent",
+            "--json",
+        ],
+    );
+    let value = ok(&out);
+    assert_eq!(actions(&value), ["refused:symlink", "permanent:"]);
+    assert!(!file.exists() && fs::symlink_metadata(&link).is_ok());
+}
+
 /// One file by two paths is one item, `usage`: by the name of its folder
 /// through a link, which the command resolves, and, on a volume that
 /// compares names without case, by its own name in another case, which
