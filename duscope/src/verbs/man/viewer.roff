@@ -104,6 +104,13 @@ Narrower, the facts fold into a pane under the map.
 The last row is the key line: six keys for the view and the pane in
 focus.
 .PP
+A file whose bytes count at another hard link or clone is shown with its
+own size, a share of 0 and, but in the siblings, the word
+.BR uncharged ;
+the size sort takes it as empty, as
+.B tree
+does.
+.PP
 The selection starts on the file reached from the viewer's root by taking
 the largest entry at every level, which need not be the largest file.
 The arrow keys move it to the neighbouring tile at the same depth;

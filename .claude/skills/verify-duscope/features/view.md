@@ -9,6 +9,9 @@ Trash and reviews them, and quits with the terminal as it was.
 
 - `view-tabs` switches the pane with `1` `2` `3` `4`: `treemap · `, `list · `, `largest · `, `types · `.
 - `view-move` moves the selection with the arrows or `hjkl`, `⏎` opens, `⌫` goes up, `z`/`Z`/`0` zoom.
+- `view-uncharged` marks a file whose bytes count at another hard link or clone `uncharged`, with a
+  share of 0: in the list and the largest files in the bar's place, in the `selected` panel after
+  the size.
 - `view-help` shows the keys with `?` (the `keys` box, `this help`), and closes on `?` or Esc.
 - `view-facts` shows the selection's full facts with `i`.
 - `view-copy` copies the path with `y` (OSC 52, and `copied …` on the key line).
@@ -45,6 +48,12 @@ Preconditions:
   `key:?`, `wait:this help`, `key:?`, `gone:this help`, `key:q`, `exit:0`. The largest pane
   lists the 8 files, `big.bin` first; the help box lists `q Ctrl-C    quit`; the exit step
   records the main screen, the cursor shown, mouse and bracketed paste off.
+- **A hard link counted elsewhere.** `twice/big.again` is a link of `data/big.bin`, which carries
+  the bytes. Steps `wait:treemap · `, `key:3`, `wait:largest · `, `wait:uncharged  0%`, `key:j`,
+  `wait:256 KiB · uncharged`, `wait:0.0%`, `snap:uncharged`, `key:q`, `exit:0`. In the largest pane
+  `big.bin` has its bar and share; `big.again`, the row under it, has the same size, `256K`, and
+  `uncharged  0%`; the `selected` panel gives it `parent` and `scan` `0.0%`, as
+  `tree "$TREE" --json` gives it `pct_of_parent` and `pct_of_root` 0.0 and the flag `uncharged`.
 - **Facts.** After `wait:treemap · `, `key:i` then `wait:--attrs full`: the facts panel's last
   line, `attrs     basic · --attrs full`.
 - **Copy.** `key:y`, `wait:copied `: `NAME.transcript.txt` holds `OSC 52 clipboard write`
