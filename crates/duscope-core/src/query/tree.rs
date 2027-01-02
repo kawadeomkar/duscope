@@ -18,7 +18,7 @@ use super::{
 /// What `tree` was asked.
 #[derive(Debug, Clone, Default)]
 pub struct TreeQuery {
-    /// `--depth`; `None` is 2.
+    /// `--depth`, the levels below the root listed; `None` is 2.
     pub depth: Option<u32>,
     /// `--min-pct`: the share of its parent below which an entry is left
     /// out, in percent, compared with the share unrounded.

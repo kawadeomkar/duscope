@@ -208,8 +208,15 @@ fn p1_cli_03_top_reports_the_depth_it_listed_and_takes_a_file_root() {
     let env = TestEnv::new();
     let fixtures = env.fixtures();
     let tree = fixtures.case_root("empty");
-    // --depth 0 lists depth 1, and says so.
-    let (_, top) = json(&env, &["top", "--depth", "0", tree.to_str().unwrap()]);
+    // Depth counts from 1: --depth 0 is a usage error, and top lists
+    // depth 1 by default, and says so.
+    let out = duscope(&env)
+        .args(["top", "--depth", "0", "--json"])
+        .arg(&tree)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let (_, top) = json(&env, &["top", tree.to_str().unwrap()]);
     assert_eq!(top["query"]["depth"], 1);
     // A file as the root: one row for top --files and tree, none for top.
     let file = fixtures.case_root("symlinks").join("target.txt");
@@ -868,4 +875,101 @@ fn p5_core_24a_min_pct_outside_0_to_100_is_a_usage_error() {
     for pct in ["0", "0.96", "100"] {
         json(&env, &["tree", root, "--min-pct", pct]);
     }
+}
+
+/// Depth counts from 1 on every list verb: `--depth 0` on `top` and
+/// `tree` and `--max-depth 0` on `by-type`, `stale` and `caches` are usage
+/// errors that name the flag.
+#[test]
+fn p5_core_24a_a_depth_of_0_is_a_usage_error_on_every_list_verb() {
+    let env = TestEnv::new();
+    let root = six_dirs(&env, "tree");
+    let root = root.to_str().unwrap();
+    for (args, flag) in [
+        (vec!["top", "--depth", "0"], "--depth"),
+        (vec!["top", "--files", "--depth=0"], "--depth"),
+        (vec!["tree", "--depth", "0"], "--depth"),
+        (vec!["by-type", "--max-depth", "0"], "--max-depth"),
+        (vec!["stale", "--max-depth", "0"], "--max-depth"),
+        (vec!["caches", "--max-depth", "0"], "--max-depth"),
+    ] {
+        let mut args = args.clone();
+        args.push(root);
+        let error = usage_error(&env, &args);
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains(flag), "{args:?}: {message}");
+    }
+}
+
+/// `--depth` is how deep `top` and `tree` list, and only that: they take
+/// no `--max-depth`. `by-type`, `stale` and `caches`, which filter by
+/// depth, take `--max-depth` alone, and record it among the filters.
+#[test]
+fn p5_core_24a_max_depth_filters_and_depth_lists() {
+    let env = TestEnv::new();
+    let root = env.work_dir().join("deep");
+    fs::create_dir_all(root.join("a/b")).unwrap();
+    fs::write(root.join("top.bin"), vec![1_u8; 10_000]).unwrap();
+    fs::write(root.join("a/mid.bin"), vec![1_u8; 10_000]).unwrap();
+    fs::write(root.join("a/b/low.bin"), vec![1_u8; 10_000]).unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let root = root.to_str().unwrap();
+    let files = |value: &serde_json::Value| -> u64 {
+        value["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["file_count"].as_u64().unwrap())
+            .sum()
+    };
+    let (_, all) = json(&env, &["by-type", root]);
+    assert_eq!(files(&all), 3);
+    for (max, count) in [("1", 1), ("2", 2), ("3", 3)] {
+        let (_, value) = json(&env, &["by-type", root, "--max-depth", max]);
+        assert_eq!(files(&value), count, "--max-depth {max}");
+        assert_eq!(value["query"]["depth"], serde_json::Value::Null);
+        assert_eq!(
+            value["query"]["filters"],
+            serde_json::json!([format!("--max-depth={max}")])
+        );
+    }
+    let (_, stale) = json(
+        &env,
+        &[
+            "stale",
+            root,
+            "--older-than",
+            "0h",
+            "--min-size",
+            "0",
+            "--max-depth",
+            "2",
+        ],
+    );
+    let names: Vec<&str> = stale["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        !names.contains(&"low.bin") && names.contains(&"mid.bin"),
+        "{names:?}"
+    );
+    json(&env, &["caches", root, "--max-depth", "2"]);
+    for args in [
+        ["top", "--max-depth", "2"],
+        ["tree", "--max-depth", "2"],
+        ["by-type", "--depth", "2"],
+        ["stale", "--depth", "2"],
+        ["caches", "--depth", "2"],
+    ] {
+        let mut args = args.to_vec();
+        args.push(root);
+        usage_error(&env, &args);
+    }
+    let (_, top) = json(&env, &["top", root, "--depth", "2"]);
+    assert_eq!(top["query"]["depth"], 2);
+    let (_, tree) = json(&env, &["tree", root, "--depth", "1"]);
+    assert_eq!(tree["query"]["depth"], 1);
 }

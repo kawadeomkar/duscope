@@ -1113,7 +1113,8 @@ fn p5_mcp_06_every_integer_a_tool_takes_has_bounds_its_verb_takes() {
     assert_eq!(checked, 9);
     // Past its maximum, a depth is the schema's refusal, never the verb's.
     let setup = Setup::new();
-    for tool in ["duscope_top", "duscope_diff"] {
+    // top lists from depth 1; diff's depth is not a list's.
+    for (tool, least) in [("duscope_top", 1), ("duscope_diff", 0)] {
         let mut arguments = json!({"path": setup.root(), "depth": 4_294_967_296_u64});
         if tool == "duscope_diff" {
             arguments["old"] = json!("latest");
@@ -1122,9 +1123,9 @@ fn p5_mcp_06_every_integer_a_tool_takes_has_bounds_its_verb_takes() {
         let refusal = shipped_call(&setup, tool, &arguments).unwrap_err();
         assert_eq!(refusal.code, "usage", "{tool}: {refusal}");
         assert!(
-            refusal
-                .message
-                .contains("depth must be an integer from 0 to 4294967295"),
+            refusal.message.contains(&format!(
+                "depth must be an integer from {least} to 4294967295"
+            )),
             "{tool}: {refusal}"
         );
         assert!(refusal.hint.contains(tool), "{tool}: {refusal}");

@@ -160,7 +160,7 @@
           "type": "string"
         },
         "depth": {
-          "description": "`--depth`; null when not limited.",
+          "description": "`--depth`; null when not limited, and for `by-type`, `stale` and\n`caches`, whose `--max-depth` is among the `filters`.",
           "format": "uint32",
           "minimum": 0,
           "type": [

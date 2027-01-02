@@ -725,10 +725,6 @@ pub struct QueryArgs {
     #[arg(skip)]
     pub configured_limit: Option<Configured<usize>>,
 
-    /// How deep to list (alias: --max-depth)
-    #[arg(long, visible_alias = "max-depth", value_name = "N")]
-    pub depth: Option<u32>,
-
     /// Leave out rows shallower than this
     #[arg(long, value_name = "N")]
     pub min_depth: Option<u32>,
@@ -916,6 +912,10 @@ pub struct TopArgs {
     #[command(flatten)]
     pub index: IndexArgs,
 
+    /// How deep to list, from 1: 1 by default, every level with --files
+    #[arg(long, value_parser = depth_from_1(), value_name = "N", help_heading = "Top")]
+    pub depth: Option<u32>,
+
     /// List files instead of directories
     #[arg(long, help_heading = "Top")]
     pub files: bool,
@@ -944,6 +944,10 @@ pub struct TreeArgs {
     #[command(flatten)]
     pub index: IndexArgs,
 
+    /// How deep to list, from 1: 2 by default
+    #[arg(long, value_parser = depth_from_1(), value_name = "N", help_heading = "Tree")]
+    pub depth: Option<u32>,
+
     /// Leave out rows below this share of their parent, in percent from 0 to 100
     #[arg(
         long,
@@ -965,6 +969,10 @@ pub struct ByTypeArgs {
     #[command(flatten)]
     pub index: IndexArgs,
 
+    /// Leave out files deeper than this, from 1
+    #[arg(long, value_parser = depth_from_1(), value_name = "N", help_heading = "By type")]
+    pub max_depth: Option<u32>,
+
     /// A classes table merged over the built-in one
     #[arg(long, value_name = "FILE", help_heading = "By type")]
     pub classes: Option<PathBuf>,
@@ -983,6 +991,10 @@ pub struct StaleArgs {
     pub query: QueryArgs,
     #[command(flatten)]
     pub index: IndexArgs,
+
+    /// Leave out files deeper than this, from 1
+    #[arg(long, value_parser = depth_from_1(), value_name = "N", help_heading = "Stale")]
+    pub max_depth: Option<u32>,
 
     /// Also require the access time to be older (needs --attrs full)
     #[arg(long, help_heading = "Stale")]
@@ -1007,6 +1019,10 @@ pub struct CachesArgs {
     pub query: QueryArgs,
     #[command(flatten)]
     pub index: IndexArgs,
+
+    /// Leave out caches deeper than this, from 1
+    #[arg(long, value_parser = depth_from_1(), value_name = "N", help_heading = "Caches")]
+    pub max_depth: Option<u32>,
 
     /// One row per project: the directory holding the caches' marker
     #[arg(long, help_heading = "Caches")]
@@ -1721,6 +1737,13 @@ const SIZE_SUFFIXES: [(&str, u64); 9] = [
     ("T", 1 << 40),
     ("B", 1),
 ];
+
+/// A depth the list verbs take (`--depth`, `--max-depth`): counted from 1,
+/// the path's own entries, so that 0 is refused, as a usage error naming
+/// the flag.
+fn depth_from_1() -> clap::builder::RangedI64ValueParser<u32> {
+    clap::value_parser!(u32).range(1..)
+}
 
 /// `tree --min-pct`: a share in percent, a finite number from 0 to 100.
 fn parse_pct(text: &str) -> Result<f64, String> {

@@ -481,7 +481,8 @@ pub struct QueryBlock {
     pub command: &'static str,
     /// The path the rows are under, absolute.
     pub path: String,
-    /// `--depth`; null when not limited.
+    /// `--depth`; null when not limited, and for `by-type`, `stale` and
+    /// `caches`, whose `--max-depth` is among the `filters`.
     pub depth: Option<u32>,
     /// `--limit`, or a page's default; null when every row is returned
     /// (`--all`, or `--format ndjson` without `--limit`).

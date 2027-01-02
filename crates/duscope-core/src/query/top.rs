@@ -1,12 +1,12 @@
 //! `top`: the largest directories (or files) under the root.
 //!
-//! The rows are the directories at depth `--depth` (default 1), and the
-//! shallower directories that have no subdirectories, so the rows split the
-//! tree without nesting. With cut-through, a row whose directory holds a
-//! child directory of at least 80% of its bytes is replaced by that child,
-//! up to three levels down, and `via` names the directories cut through
-//! (which is how `Library/Containers` stands beside `Movies`). The filters
-//! judge the rows as listed, after cut-through.
+//! The rows are the directories at depth `--depth` (default 1; depth counts
+//! from 1), and the shallower directories that have no subdirectories, so
+//! the rows split the tree without nesting. With cut-through, a row whose
+//! directory holds a child directory of at least 80% of its bytes is
+//! replaced by that child, up to three levels down, and `via` names the
+//! directories cut through (which is how `Library/Containers` stands beside
+//! `Movies`). The filters judge the rows as listed, after cut-through.
 //! `--files` lists files instead, at any depth unless `--depth` is given.
 //! Each row's share of the root is of the bytes it is charged with, as in
 //! `tree`: a file whose bytes are charged elsewhere (a later hard link, a
@@ -30,7 +30,8 @@ const CUT_THROUGH_LEVELS: usize = 3;
 /// What `top` was asked.
 #[derive(Debug, Clone, Default)]
 pub struct TopQuery {
-    /// `--depth`; `None` is 1 for directories and unlimited for files.
+    /// `--depth`, from 1; `None` is 1 for directories and unlimited for
+    /// files.
     pub depth: Option<u32>,
     /// Off with `--no-cut-through`.
     pub cut_through: bool,

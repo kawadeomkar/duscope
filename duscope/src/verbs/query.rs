@@ -67,15 +67,6 @@ struct Owns {
     older_than: bool,
 }
 
-/// How a verb reads `--depth`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DepthUse {
-    /// It sets how deep the verb lists (`top`, `tree`).
-    Lists,
-    /// It filters rows deeper than it (`by-type`, `stale`).
-    Filters,
-}
-
 /// The rows of `scan`: the root's largest entries, as `top` lists them by
 /// default; on a terminal, or with `--treemap always`, the treemap. With
 /// `--save`, the scan is saved in `save_in`, the index directory; `--reuse`
@@ -204,7 +195,7 @@ fn top_written(
     let asked = top_asked(
         source,
         &args.walk,
-        Some(&args.query),
+        Some((&args.query, args.depth)),
         "top",
         args.files,
         !args.no_cut_through,
@@ -237,13 +228,13 @@ struct TopAsked {
 
 /// The envelope and footer of `top` (or `scan`, whose `query` is `None`:
 /// the defaults, and no pages) on a source, from `cursor`'s page, and the
-/// source back for saving.
+/// source back for saving. `query` is `top`'s flags and its `--depth`.
 // The verb's switches, each a flag of its own.
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 pub(super) fn top_envelope(
     source: Source,
     walk: &WalkArgs,
-    query: Option<&QueryArgs>,
+    query: Option<(&QueryArgs, Option<u32>)>,
     verb: &'static str,
     files: bool,
     cut_through: bool,
@@ -275,34 +266,36 @@ pub(super) fn top_envelope(
 }
 
 /// [`TopAsked`] of `top` (or `scan`) on a source, from `cursor`'s page.
+/// `query` is `top`'s flags and its `--depth`.
 // The verb's switches, each a flag of its own.
 #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
 fn top_asked(
     source: Source,
     walk: &WalkArgs,
-    query: Option<&QueryArgs>,
+    query: Option<(&QueryArgs, Option<u32>)>,
     verb: &'static str,
     files: bool,
     cut_through: bool,
     cursor: Option<&Given>,
     output: &Output,
 ) -> Result<TopAsked, Failure> {
+    let (depth, query) = (query.and_then(|(_, depth)| depth), query.map(|(q, _)| q));
     let mut prepared = prepare_at(
         source,
         walk,
         query,
         output,
-        DepthUse::Lists,
+        None,
         Owns::default(),
         cursor.and_then(|given| given.now),
     )?;
     listed_atime(&mut prepared);
-    let depth = query.and_then(|q| q.depth);
-    // The depth the rows were listed at: --depth 0 lists depth 1.
+    // The depth the rows were listed at, counted from 1 (the flag takes
+    // no 0): directories at 1 by default, files at every depth.
     let listed = if files {
         depth
     } else {
-        Some(depth.unwrap_or(1).max(1))
+        Some(depth.unwrap_or(1))
     };
     let shape = [
         if files { "files" } else { "dirs" },
@@ -519,12 +512,12 @@ fn tree_written(
         &args.walk,
         Some(&args.query),
         output,
-        DepthUse::Lists,
+        None,
         Owns::default(),
     )?;
     listed_atime(&mut prepared);
     let q = TreeQuery {
-        depth: args.query.depth,
+        depth: args.depth,
         min_pct: args.min_pct.unwrap_or(0.0),
         filters: prepared.filters.clone(),
         sort: prepared.sort,
@@ -533,7 +526,7 @@ fn tree_written(
         size: prepared.size,
     };
     let rows = query::tree_rows(&*prepared.source.view(), &q);
-    let depth = Some(args.query.depth.unwrap_or(2));
+    let depth = Some(args.depth.unwrap_or(2));
     write_ranked(
         prepared,
         &args.walk,
@@ -642,7 +635,7 @@ fn by_type_written(
         &args.walk,
         Some(&args.query),
         output,
-        DepthUse::Filters,
+        args.max_depth,
         Owns::default(),
     )?;
     let q = ByTypeQuery {
@@ -659,7 +652,7 @@ fn by_type_written(
         prepared,
         &args.walk,
         "by-type",
-        args.query.depth,
+        None,
         &rows,
         Vec::new(),
         None,
@@ -698,7 +691,7 @@ fn stale_written(
         &args.walk,
         Some(&args.query),
         output,
-        DepthUse::Filters,
+        args.max_depth,
         Owns {
             min_size: true,
             older_than: true,
@@ -712,7 +705,7 @@ fn stale_written(
     if args.atime {
         given.push("--atime".to_owned());
     }
-    let hash = page_hash(&prepared, "stale", args.query.depth, &[]);
+    let hash = page_hash(&prepared, "stale", None, &[]);
     let after = cursor
         .as_ref()
         .map(|cursor| check_cursor(cursor, &prepared, &hash))
@@ -769,7 +762,7 @@ fn stale_written(
         prepared,
         &args.walk,
         "stale",
-        args.query.depth,
+        None,
         &rows,
         warnings,
         Some(&hash),
@@ -847,7 +840,7 @@ fn caches_written(
         &args.walk,
         Some(&args.query),
         output,
-        DepthUse::Filters,
+        args.max_depth,
         Owns {
             min_size: true,
             older_than: false,
@@ -873,7 +866,7 @@ fn caches_written(
     // The rules decide which directories are rows: a cursor of other
     // rules, by the bytes of the `[caches] extra` table, pages another list.
     let held = rules_held.unwrap_or_default();
-    let hash = page_hash(&prepared, verb, args.query.depth, &[&held]);
+    let hash = page_hash(&prepared, verb, None, &[&held]);
     let after = cursor
         .as_ref()
         .map(|cursor| check_cursor(cursor, &prepared, &hash))
@@ -892,7 +885,7 @@ fn caches_written(
         size: prepared.size,
         after,
     };
-    let (walk, depth, extra) = (&args.walk, args.query.depth, Vec::new());
+    let (walk, depth, extra) = (&args.walk, None, Vec::new());
     if args.by_project {
         let rows = query::project_rows(&*source.view(), &q);
         write_ranked(
@@ -1034,21 +1027,22 @@ fn prepare(
     walk: &WalkArgs,
     args: Option<&QueryArgs>,
     output: &Output,
-    depth: DepthUse,
+    max_depth: Option<u32>,
     owns: Owns,
 ) -> Result<Prepared, Failure> {
-    prepare_at(source, walk, args, output, depth, owns, None)
+    prepare_at(source, walk, args, output, max_depth, owns, None)
 }
 
 /// [`prepare`], with now `asked` where a cursor carries the instant its
 /// first page read as now, which every relative time is measured from;
-/// otherwise the clock (or `--test-now`).
+/// otherwise the clock (or `--test-now`). `max_depth` is the `--max-depth`
+/// of a verb that filters by depth (`by-type`, `stale`, `caches`).
 fn prepare_at(
     source: Source,
     walk: &WalkArgs,
     args: Option<&QueryArgs>,
     output: &Output,
-    depth: DepthUse,
+    max_depth: Option<u32>,
     owns: Owns,
     asked: Option<i64>,
 ) -> Result<Prepared, Failure> {
@@ -1068,7 +1062,7 @@ fn prepare_at(
         None => scan::now(walk)?,
     };
     let (filters, tz_unavailable) = match args {
-        Some(args) => glob_budget(args).and_then(|()| filters(args, now, depth, owns))?,
+        Some(args) => glob_budget(args).and_then(|()| filters(args, now, max_depth, owns))?,
         None => (Filters::default(), false),
     };
     if filters.needs_full() && !source.view().full_attrs() {
@@ -1264,7 +1258,7 @@ fn glob_budget(args: &QueryArgs) -> Result<(), Failure> {
 fn filters(
     args: &QueryArgs,
     now: i64,
-    depth: DepthUse,
+    max_depth: Option<u32>,
     owns: Owns,
 ) -> Result<(Filters, bool), Failure> {
     let usage = |flag: &str, e: String| Failure::new(Exit::Usage, "usage", format!("{flag} {e}"));
@@ -1320,9 +1314,7 @@ fn filters(
         f.min_depth = Some(min);
         f.given.push(format!("--min-depth={min}"));
     }
-    if depth == DepthUse::Filters
-        && let Some(max) = args.depth
-    {
+    if let Some(max) = max_depth {
         f.max_depth = Some(max);
         f.given.push(format!("--max-depth={max}"));
     }
@@ -1632,9 +1624,8 @@ mod tests {
 
     use super::Judged::{Listed, Stale};
     use super::{
-        DepthUse, Owns, Ranked, atime_unreliable, by_type_written, caches_written, classes,
-        prepare, reused, scan, scan_age, source, stale_written, top_asked, top_written,
-        tree_written, write_ranked,
+        Owns, Ranked, atime_unreliable, by_type_written, caches_written, classes, prepare, reused,
+        scan, scan_age, source, stale_written, top_asked, top_written, tree_written, write_ranked,
     };
     use crate::cli::{Cli, Verb};
     use crate::out::{Capture, Fields, Format, Output, Units};
@@ -1811,7 +1802,7 @@ mod tests {
                 let asked = top_asked(
                     source,
                     &args.walk,
-                    Some(&args.query),
+                    Some((&args.query, args.depth)),
                     "top",
                     args.files,
                     !args.no_cut_through,
@@ -1845,7 +1836,7 @@ mod tests {
                     &args.walk,
                     Some(&args.query),
                     output,
-                    DepthUse::Filters,
+                    args.max_depth,
                     owns,
                 )?;
                 let q = StaleQuery {
@@ -1869,7 +1860,7 @@ mod tests {
                     prepared,
                     &args.walk,
                     "stale",
-                    args.query.depth,
+                    None,
                     &rows,
                     Vec::new(),
                     None,
@@ -2284,11 +2275,10 @@ mod tests {
         match &cli.verb {
             Some(Verb::Tree(args)) => {
                 let source = source::source(&args.walk, &args.index, Some(dir))?;
-                let lists = DepthUse::Lists;
                 let query = Some(&args.query);
-                let prepared = prepare(source, &args.walk, query, output, lists, Owns::default())?;
+                let prepared = prepare(source, &args.walk, query, output, None, Owns::default())?;
                 let q = TreeQuery {
-                    depth: args.query.depth,
+                    depth: args.depth,
                     min_pct: 0.0,
                     filters: prepared.filters.clone(),
                     sort: prepared.sort,
@@ -2302,9 +2292,8 @@ mod tests {
             Some(Verb::ByType(args)) => {
                 let classes = classes(None, "--classes", None)?;
                 let source = source::source(&args.walk, &args.index, Some(dir))?;
-                let filters = DepthUse::Filters;
-                let query = Some(&args.query);
-                let prepared = prepare(source, &args.walk, query, output, filters, owns)?;
+                let (query, max_depth) = (Some(&args.query), args.max_depth);
+                let prepared = prepare(source, &args.walk, query, output, max_depth, owns)?;
                 let q = ByTypeQuery {
                     classes: &classes,
                     examples: args.examples.unwrap_or(3),
@@ -2322,9 +2311,8 @@ mod tests {
             Some(Verb::Caches(args)) => {
                 let rules = scan::cache_rules(None)?;
                 let source = source::source(&args.walk, &args.index, Some(dir))?;
-                let filters = DepthUse::Filters;
-                let query = Some(&args.query);
-                let prepared = prepare(source, &args.walk, query, output, filters, owns)?;
+                let (query, max_depth) = (Some(&args.query), args.max_depth);
+                let prepared = prepare(source, &args.walk, query, output, max_depth, owns)?;
                 let saved = &prepared.source;
                 let holds = |dir: &Path, name: &str| saved.holds_file(dir, name);
                 let q = CachesQuery {
