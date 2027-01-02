@@ -28,13 +28,15 @@
 # and run in /var/tmp/duscope-kernel-floor-<user> ($KERNEL_FLOOR_DIR for another parent than
 # /var/tmp), the same path here and on HOST, outside target/: removed when the script exits,
 # unless --keep (its floor/run.sh runs the tests again); a run killed before it could remove the
-# directory leaves it, and the next refuses to start until it is removed. The modules the run
-# loads on HOST for the filesystems it probes stay loaded. The whole output goes to
-# target/kernel-floor/<host>-<commit>.log; the summary (the kernel, the commit with its subject
-# and tree, each binary's counts, the filesystems without a driver, what skipped, the time each
-# step took) to stdout. A copy of the repository committed again, as a CI job may make one, has
-# another commit but the same tree. Exit status: 0 when every test passed as the user and as
-# root, 1 when one did not, 2 when nothing could be run.
+# directory leaves it, and the next refuses to start until it is removed. Each test's environment
+# is in /tmp, where the testkit makes it: a mount a test leaves in one is named, and the run
+# fails. The modules the run loads on HOST for the filesystems it probes stay loaded. The whole
+# output goes to target/kernel-floor/<host>-<commit>.log; the summary (the kernel, the commit
+# with its subject and tree, each binary's counts, the filesystems without a driver, what
+# skipped, the time each step took) to stdout. A copy of the repository committed again, as a
+# CI job may make one, has another commit but the same tree. Exit status: 0 when every test
+# passed as the user and as root, 1 when one did not or left a mount, 2 when nothing could be
+# run.
 set -euo pipefail
 
 usage() {
@@ -78,6 +80,19 @@ on_host() {
   else
     ssh -o BatchMode=yes -o ConnectTimeout=20 "$host" "$1"
   fi
+}
+
+# The mount points in test environments there, one a line, sorted. The testkit makes each
+# environment in /tmp, whatever TMPDIR is, so none of them is below the run's directory.
+environment_mounts() {
+  # shellcheck disable=SC2016 # it is expanded there
+  on_host 'awk -v at="$(readlink -f /tmp)/duscope-test-" '\''index($2, at) == 1 { print $2 }'\'' /proc/self/mounts' \
+    | LC_ALL=C sort
+}
+
+# Those of AFTER that are not in BEFORE, each a list of environment_mounts: new_mounts BEFORE AFTER.
+new_mounts() {
+  LC_ALL=C comm -13 <(printf '%s\n' "$1") <(printf '%s\n' "$2")
 }
 
 where=${host:-here}
@@ -258,6 +273,9 @@ exit "$status"
 RUN
 chmod +x "$floor/run.sh"
 
+# Those already there are another run's: on this machine, or on HOST.
+mounts_before=$(environment_mounts) || die "could not read the mounts on $where"
+
 qsrc=$(printf %q "$src")
 started=$SECONDS
 size=$(du -sh "$src" | cut -f1)
@@ -279,6 +297,18 @@ on_host "FILESYSTEMS=$(printf %q "$filesystems") HFSPLUS_TEST=$hfsplus_test $qsr
 rc=${PIPESTATUS[0]}
 set -e
 ran=$((SECONDS - started))
+
+# One another run mounted since and still holds is named too: nothing tells whose test made it.
+if mounts_after=$(environment_mounts); then
+  left=$(new_mounts "$mounts_before" "$mounts_after")
+  if [[ -n $left ]]; then
+    echo "kernel-floor: a test left a mount in its environment on $where: ${left//$'\n'/, }; unmount it, then remove the environment" >&2
+    rc=1
+  fi
+else
+  echo "kernel-floor: could not read the mounts on $where after the tests" >&2
+  rc=1
+fi
 
 if (( keep )); then
   echo "kernel-floor: kept $where:$src (floor/run.sh runs the tests again)" >&2

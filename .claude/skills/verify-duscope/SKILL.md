@@ -71,7 +71,7 @@ TREE=$ROOT/work/tree
 ```
 
 `env.sh new` makes a directory `verify-duscope.XXXXXX` in `$TMPDIR` (the system's temporary
-directory when `$TMPDIR` lies inside a git checkout, as testkit does), with TestEnv's layout:
+directory when `$TMPDIR` is missing or lies inside a git checkout), with TestEnv's layout:
 `home`, `xdg/{cache,config,config-dirs,data,data-dirs,runtime,state}`, `index` (0700), `tmp`,
 `work`, and the tree `work/tree` (8 files, 7 directories; see the map's index). Its marker file
 names the root; every helper takes a root only when it lies in that same temporary directory and
