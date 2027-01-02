@@ -612,7 +612,7 @@ mod tests {
     use std::rc::Rc;
     use std::sync::mpsc;
     use std::thread;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use duscope_testkit::TestEnv;
 
@@ -1582,6 +1582,24 @@ mod tests {
         panic!("{what}: the write was held 10 s by a FIFO nobody read, then {late:?}");
     }
 
+    /// What `reader`, a thread reading `fifo` to its end, read. A reader
+    /// that has not ended 10 s after the write did fails the test instead of
+    /// holding it: the output went elsewhere, or a writer is still open. An
+    /// open for reading and writing, which never waits, lets a reader still
+    /// opening the FIFO go first.
+    fn read_within(reader: thread::JoinHandle<Vec<u8>>, fifo: &Path, what: &str) -> Vec<u8> {
+        let written = Instant::now();
+        while !reader.is_finished() {
+            if written.elapsed() > Duration::from_secs(10) {
+                let both = OpenOptions::new().read(true).write(true).open(fifo);
+                drop(both);
+                panic!("{what}: the reader had not read to the end 10 s after the write");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        reader.join().unwrap()
+    }
+
     /// Checks that `answer` refuses another user's FIFO at `path`, `why`.
     fn refused_fifo(answer: Result<(), Failure>, path: &Path, why: &str, what: &str) {
         let failure = answer.unwrap_err();
@@ -1855,12 +1873,16 @@ mod tests {
             };
             // Nobody reads at the open: the write waits for the reader that
             // comes 0.5 s later, and it gets the whole output.
-            let reader = thread::spawn(move || {
-                thread::sleep(Duration::from_millis(500));
-                fs::read(fifo).unwrap()
-            });
+            let reader = {
+                let fifo = fifo.clone();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(500));
+                    fs::read(fifo).unwrap()
+                })
+            };
             write_as(&at, me, |out| out.write_all(&output)).unwrap();
-            assert_eq!(reader.join().unwrap(), output, "{}", at.display());
+            let what = at.display().to_string();
+            assert_eq!(read_within(reader, &fifo, &what), output, "{what}");
         }
     }
 
@@ -1896,7 +1918,7 @@ mod tests {
         let written = writes_as(&fifo, duscope_walk::effective_uid())();
         BEFORE_RETRY.with(|hook| hook.borrow_mut().take());
         written.unwrap();
-        assert_eq!(reader.join().unwrap(), b"the output");
+        assert_eq!(read_within(reader, &fifo, "a late reader"), b"the output");
         let retries = retries.get();
         assert!(
             (1..100).contains(&retries),
