@@ -1838,7 +1838,6 @@ fn p5_cli_07a_a_missing_argument_is_named() {
     for (args, named) in [
         (&["diff", "latest"][..], "<NEW>"),
         (&["query"][..], "--sql"),
-        (&["mcp"][..], "--roots"),
     ] {
         let mut args = args.to_vec();
         args.push("--json");

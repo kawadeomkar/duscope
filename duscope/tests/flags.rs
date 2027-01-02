@@ -442,6 +442,109 @@ fn p5_cli_12b_mcp_refuses_log_level_as_any_unknown_flag() {
     }
 }
 
+/// P5-CLI-12B: a command line of `mcp` that it cannot take is refused on
+/// stderr, in the words a person reads, whatever the environment or the
+/// flags ask for: its stdout is the protocol's, and a client keeps what the
+/// server says on stderr. Only `mcp`'s: another verb's refusal is the
+/// envelope on stdout where JSON is asked for, a path or a flag's value
+/// named `mcp` included.
+#[test]
+fn p5_cli_12b_mcp_answers_a_refused_command_line_on_stderr_alone() {
+    let env = TestEnv::new();
+    let roots = env.tmp_dir().canonicalize().unwrap();
+    let roots = text(&roots);
+    let dir = env.index_dir();
+    let dir = text(&dir);
+    let run = |args: &[&str], vars: &[(&str, &str)]| {
+        let mut command = env.cmd();
+        command.args(args).envs(vars.iter().copied());
+        command.output().unwrap()
+    };
+    // An agent's environment, and one that asks for JSON by name.
+    let json: [&[(&str, &str)]; 3] = [
+        &[("CLAUDECODE", "1")],
+        &[("DUSCOPE_FORMAT", "json")],
+        &[("DUSCOPE_FORMAT", "ndjson")],
+    ];
+    let refused: [(&[&str], &str); 8] = [
+        (
+            &["mcp", "--roots", roots, "--nosuch"],
+            "unexpected argument '--nosuch' found",
+        ),
+        // The argument not given is named.
+        (&["mcp"], "--roots <DIR>..."),
+        (&["mcp", "--json"], "--roots <DIR>..."),
+        (
+            &["mcp", "--roots", roots, "--max-chars", "many"],
+            "invalid value 'many' for '--max-chars",
+        ),
+        (
+            &["mcp", "--roots", roots, "--cursor", "x"],
+            "unexpected argument '--cursor' found",
+        ),
+        // A flag every verb takes, before the verb.
+        (
+            &["--index-dir", dir, "mcp", "--nosuch"],
+            "unexpected argument '--nosuch' found",
+        ),
+        (
+            &["--max-chars", "100", "mcp", "--log-level", "warn"],
+            "unexpected argument '--log-level' found",
+        ),
+        // A flag of another verb's there, which duscope refuses itself.
+        (
+            &["--save", "mcp", "--roots", roots],
+            "--save comes before the verb",
+        ),
+    ];
+    for (args, said) in refused {
+        let plain = run(args, &[]);
+        for vars in json {
+            let out = run(args, vars);
+            assert_eq!(out.status.code(), Some(2), "{args:?} {vars:?}");
+            let (stdout, stderr) = (
+                String::from_utf8(out.stdout).unwrap(),
+                String::from_utf8(out.stderr).unwrap(),
+            );
+            assert_eq!(stdout, "", "{args:?} {vars:?}");
+            assert!(stderr.contains(said), "{args:?} {vars:?}: {stderr}");
+            assert_eq!(
+                stderr,
+                String::from_utf8_lossy(&plain.stderr),
+                "{args:?} {vars:?}"
+            );
+        }
+    }
+    // Another verb's, and a command line's without one: the envelope.
+    let others: [&[&str]; 4] = [
+        &["top", "mcp", "--nosuch", "--json"],
+        &["--index-dir", "mcp", "top", "--nosuch"],
+        &["scan", "mcp", "--nosuch"],
+        &["./mcp", "--nosuch"],
+    ];
+    for args in others {
+        for vars in json {
+            let out = run(args, vars);
+            assert_eq!(out.status.code(), Some(2), "{args:?} {vars:?}");
+            assert!(out.stderr.is_empty(), "{args:?} {vars:?}: {out:?}");
+            let error = stdout(&out)["error"].clone();
+            assert_eq!(error["code"], "usage", "{args:?} {vars:?}");
+            assert_eq!(
+                error["message"], "unexpected argument '--nosuch' found",
+                "{args:?} {vars:?}"
+            );
+        }
+    }
+    // The help a person or an agent asks for is no refusal.
+    for vars in json {
+        let out = run(&["mcp", "--help"], vars);
+        assert!(out.status.success(), "{vars:?}: {out:?}");
+        let help = String::from_utf8(out.stdout).unwrap();
+        assert!(help.contains("--roots <DIR>"), "{vars:?}: {help}");
+        assert!(out.stderr.is_empty(), "{vars:?}");
+    }
+}
+
 /// What clap's refusal of `arg`, an argument `top` does not take, shows on
 /// stderr, by the rule people's text is shown by.
 fn clap_refusal(env: &TestEnv, arg: &str) -> String {

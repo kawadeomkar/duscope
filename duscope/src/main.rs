@@ -377,9 +377,10 @@ fn parse(argv: impl IntoIterator<Item = OsString>) -> Result<(Cli, ArgMatches), 
 
 /// A command line clap did not run: `--help` and `--version` (exit 0), or a
 /// usage error (exit 2), which is the error envelope when JSON was asked
-/// for and clap's own message otherwise.
-fn refused(error: &clap::Error, args: &[OsString]) -> ExitCode {
-    let args: Vec<String> = args
+/// for and clap's own message otherwise, or under `mcp` ([`is_mcp`]), whose
+/// stdout is the protocol's.
+fn refused(error: &clap::Error, line: &[OsString]) -> ExitCode {
+    let args: Vec<String> = line
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
@@ -389,7 +390,7 @@ fn refused(error: &clap::Error, args: &[OsString]) -> ExitCode {
             | ErrorKind::DisplayVersion
             | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
     );
-    let requested = Output::json_requested(&args);
+    let requested = Output::json_requested(&args).filter(|_| shown || !is_mcp(line));
     if !shown && requested.is_none() {
         // clap repeats the argument it refused. Built without its `color`
         // feature, it styles nothing and so strips nothing: whatever that
@@ -408,6 +409,16 @@ fn refused(error: &clap::Error, args: &[OsString]) -> ExitCode {
     output.format = format;
     output.failure(&failure);
     ExitCode::from(failure.exit.code())
+}
+
+/// Whether `line`, which clap refused, is a command line of `mcp`: the verb
+/// clap reaches when it reads on past what it refuses. At a flag no verb
+/// takes, before any verb, it reaches none.
+fn is_mcp(line: &[OsString]) -> bool {
+    Cli::command()
+        .ignore_errors(true)
+        .try_get_matches_from(line)
+        .is_ok_and(|matches| matches.subcommand_name() == Some("mcp"))
 }
 
 /// The usage error of a command line clap refused: its first line, and
