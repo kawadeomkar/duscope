@@ -890,6 +890,16 @@ impl Drop for StopOnDrop {
             cargo test -p duscope --test planted_links -- --ignored"]
 fn p5_sec_09_a_link_swapped_between_a_fifo_and_a_file_is_never_written_through() {
     const RUNS: usize = 2_000;
+    /// What a run can be refused with for a link renamed during its write.
+    /// On Linux the open answers EISDIR, no directory being there. On macOS
+    /// 26 the write is refused with EINVAL; the message does not say whether
+    /// the open or the rename answered it, and it has not been reproduced on
+    /// macOS 27.
+    const RACED: &str = if cfg!(target_os = "macos") {
+        "Invalid argument (os error 22)"
+    } else {
+        "Is a directory (os error 21)"
+    };
     let env = TestEnv::new();
     let tree = saved_tree(&env);
     let path = tree.to_str().unwrap();
@@ -956,22 +966,17 @@ fn p5_sec_09_a_link_swapped_between_a_fifo_and_a_file_is_never_written_through()
             (before.ino(), 1, before.modified().unwrap()),
             "{what}"
         );
-        // Linux's open can fail EISDIR for a link renamed while the kernel
-        // looks it up, no directory being there: the open's own failure is
-        // the answer, and nothing is written.
+        // A run may be refused with that one error: the victim, checked
+        // above, is as it was.
         let said = [&out.stdout, &out.stderr].map(|b| String::from_utf8_lossy(b).into_owned());
-        if cfg!(target_os = "linux")
-            && out.status.code() == Some(1)
-            && said
-                .iter()
-                .any(|s| s.contains("Is a directory (os error 21)"))
-        {
+        let raced = format!("cannot write {}: {RACED}", file.display());
+        if out.status.code() == Some(1) && said.iter().any(|s| s.contains(&raced)) {
             refused += 1;
             continue;
         }
         succeeded(&out, &what);
     }
-    eprintln!("{refused} of {RUNS} runs refused with the open's EISDIR");
+    eprintln!("{refused} of {RUNS} runs refused with {RACED}");
     assert!(refused < RUNS / 10, "{refused} of {RUNS} runs refused");
     drop(stop);
     let (swaps, replaced) = swap.join().unwrap();

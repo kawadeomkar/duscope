@@ -84,8 +84,13 @@ fn p5_core_30_a_save_under_a_umask_that_clears_owner_bits_leaves_the_index_writa
     let bin = env.cmd().get_program().to_owned();
     for umask in ["0277", "0477", "0777"] {
         let dir = env.tmp_dir().join(format!("umask-{umask}"));
+        // A coverage build writes this run's profile under the umask too,
+        // and a report that merges one its owner may not read crashes: it
+        // goes with the test's own files, away from the others.
+        let profile = env.tmp_dir().join(format!("umask-{umask}.profraw"));
         let out = env
             .command("/bin/sh")
+            .env("LLVM_PROFILE_FILE", &profile)
             .arg("-c")
             .arg(format!("umask {umask} && exec \"$0\" \"$@\""))
             .arg(&bin)

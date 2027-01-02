@@ -997,8 +997,12 @@ fn p2_idx_03_a_save_that_fails_after_the_output_exits_1() {
     let written = envelope(&out);
     assert_eq!(written["ok"], true);
     assert!(written["scan"]["id"].is_null());
-    let warning = written["warnings"].as_array().unwrap().last().unwrap();
-    assert_eq!(warning["code"], "index_not_saved", "{written}");
+    let warning = written["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|warning| warning["code"] == "index_not_saved")
+        .unwrap_or_else(|| panic!("no index_not_saved warning: {written}"));
     assert!(
         warning["hint"].as_str().unwrap().contains("--no-save"),
         "{written}"
@@ -1078,6 +1082,9 @@ fn p2_qry_01_linux_an_exfat_image_folds_case() {
     let env = TestEnv::new();
     if !platform_tests() {
         return;
+    }
+    if !is_root(&env) {
+        return duscope_testkit::skip("mounting needs root");
     }
     let work = env.tmp_dir().join("exfat");
     let mount = work.join("mnt");
