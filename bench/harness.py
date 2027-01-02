@@ -146,6 +146,7 @@ def parser() -> argparse.ArgumentParser:
     _jobs_option(swept)
     swept.add_argument("--duscope", required=True, metavar="PATH", help="the duscope executable to measure")
     swept.add_argument("--threads", default=",".join(map(str, sweep.THREADS)), help="the thread counts, comma-separated (default 1 to 8, then the steps up to 64)")
+    swept.add_argument("--qos", choices=("default",), help="macOS: let the walk workers keep the QoS class they start with, as one arm of an A/B (needs a build with debug assertions)")
     swept.add_argument("--mode", choices=("warm", "cold", "both"), default="both", help="warm caches, cold caches, or both (default both)")
     swept.add_argument("--cold-cmd", default=shlex.quote(os.path.join(BENCH, "drop-caches.sh")), help="the command that drops the caches before each cold run (default bench/drop-caches.sh)")
     swept.add_argument("--cold-trees-dir", help="where the trees the cold runs measure live (default --trees-dir)")

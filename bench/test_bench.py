@@ -653,6 +653,66 @@ class Sweep(unittest.TestCase):
 
 
 
+class SweepQos(unittest.TestCase):
+    """P5-BENCH-09B: the sweep's file says how its binary was built, and the
+    QoS arm runs only where its variable does something."""
+
+    def sweep(self, scratch: str, name: str, knobs: bool, *more: str) -> "tuple[int, str, list[dict], list[str]]":
+        """A smoke sweep of a stand-in duscope, whose scans write down the
+        variable they saw: the exit status, stderr, the result files and what
+        the runs saw."""
+        duscope, seen, results = (os.path.join(scratch, f"{name}{d}") for d in ("", ".seen", ".results"))
+        with open(duscope, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\n"
+                    f'if [ "$1" = scan ]; then printenv DUSCOPE_TES""T_QOS >> {shlex.quote(seen)} || echo unset >> {shlex.quote(seen)}; fi\n'
+                    "echo 'duscope 0.0.1'\n" + ("# DUSCOPE_TEST_QOS\n" if knobs else ""))
+        os.chmod(duscope, 0o755)
+        argv = ["sweep", "--duscope", duscope, "--trees", "T3", "--scale", "0.0005", "--jobs", "1", "--threads", "1,2",
+                "--trees-dir", os.path.join(scratch, "trees"), "--mode", "warm", "--runs", "1", "--warmup", "0",
+                "--hyperfine", f"{shlex.quote(sys.executable)} {shlex.quote(STUB)}", "--results-dir", results, *more]
+        err = io.StringIO()
+        # The environment's own setting reaches no arm.
+        with mock.patch.dict(os.environ, {"DUSCOPE_TEST_QOS": "default"}), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = harness.main(argv)
+        files = []
+        for file in sorted(os.listdir(results)) if os.path.isdir(results) else []:
+            with open(os.path.join(results, file), encoding="utf-8") as f:
+                files.append({"file": file, **json.load(f)})
+        ran = []
+        if os.path.exists(seen):
+            with open(seen, encoding="utf-8") as f:
+                ran = sorted(set(f.read().split()))
+        return code, err.getvalue(), files, ran
+
+    def test_p5_bench_09b_the_sweep_records_the_build_and_refuses_an_arm_that_does_nothing(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            with mock.patch.object(tools, "platform_key", lambda: "macos-arm64"):
+                for name, knobs in [("release", False), ("knobs", True)]:
+                    code, err, [found], ran = self.sweep(scratch, name, knobs)
+                    self.assertEqual(code, 0, err)
+                    self.assertIs(found["duscope"]["debug_assertions"], knobs)
+                    self.assertIsNone(found["harness"]["qos"])
+                    self.assertEqual(ran, ["unset"])
+                    self.assertEqual(found["file"], "thread-sweep-macos-arm64-x0.0005.json")
+                code, err, [found], ran = self.sweep(scratch, "arm", True, "--qos", "default")
+                self.assertEqual(code, 0, err)
+                self.assertEqual((found["harness"]["qos"], found["duscope"]["debug_assertions"]), ("default", True))
+                self.assertEqual(ran, ["default"])
+                # The providers' defaults are held to the other arm's file.
+                self.assertEqual(found["file"], "thread-sweep-macos-arm64-qos-default-x0.0005.json")
+                self.assertIsNone(found["default"])
+                # The shipped build reads no such variable.
+                code, err, files, ran = self.sweep(scratch, "shipped", False, "--qos", "default")
+                self.assertEqual((code, files, ran), (2, [], []), err)
+                self.assertIn("CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true", err)
+            # Nor does any other system's provider.
+            with mock.patch.object(tools, "platform_key", lambda: "linux-x86_64"):
+                code, err, files, ran = self.sweep(scratch, "linux", True, "--qos", "default")
+                self.assertEqual((code, files, ran), (2, [], []), err)
+                self.assertIn("macOS", err)
+
+
 class Gate5Sweep(unittest.TestCase):
     """P5-BENCH-09a: macOS's fixed count by Gate 5's rule (16 stays unless it
     is more than 5% slower than the best count on warm T1 or warm T2; then

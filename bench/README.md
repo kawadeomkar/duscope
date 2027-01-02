@@ -402,6 +402,30 @@ rule's bound instead. On bench-linux's 10 CPUs it is 20 threads, 0.243 s on warm
 best 0.235 s at 12. The rule's fixed count, 8, was 13% slower. `--threads` and `DUSCOPE_THREADS`
 still override.
 
+On macOS the walk workers ask for the QoS class `USER_INITIATED`. What that is worth is an A/B of
+two sweeps, the second with `--qos default`, which sets `DUSCOPE_TEST_QOS=default`: its workers
+keep the class they start with. Only a build with debug assertions reads that variable, so a sweep
+of the shipped build would have two equal arms. Both arms are a release build with them on, in a
+target directory of its own, outside the checkout's `target/`. The folder holds a whole release
+build: delete it once its results are read.
+
+```sh
+qos="${TMPDIR:-/tmp}/duscope-qos"
+CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_TARGET_DIR="$qos/target" \
+  cargo build --release --locked -p duscope
+caffeinate -is bench/run.sh sweep --duscope "$qos/target/release/duscope" --trees T1,T2 \
+  --mode warm --results-dir "$qos/results"
+caffeinate -is bench/run.sh sweep --duscope "$qos/target/release/duscope" --trees T1,T2 \
+  --mode warm --results-dir "$qos/results" --qos default
+```
+
+`duscope.debug_assertions` in the file says whether the binary was built so (it holds the names of
+duscope's test variables; `just size` checks that the shipped one holds none), and `harness.qos`
+which arm it is. `--qos` refuses a binary that does not hold the variable's name, and any other
+system. Its file is `thread-sweep-<platform>-<arch>-qos-default.json` and its `default` null.
+Neither arm's file belongs in `bench/results/`: the providers' counts are held to sweeps of the
+shipped build.
+
 ## Index measurements
 
 `bench/run.sh index --duscope target/release/duscope` measures what Gate 2 → 3 asks of a saved
