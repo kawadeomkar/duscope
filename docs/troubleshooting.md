@@ -424,12 +424,17 @@ not be kept.
 
 As an error, exit 1: the command needs an attribute that only a scan with
 `--attrs full` collects (the access or birth time, mode, owner or group), and
-the scan it read has the basic attributes: `stale --atime`, `--time atime` or
-`btime` with a time filter, `--fields` naming `atime`, `btime`, `mode`, `uid` or
-`gid`, or `export --format qdirstat`.
+the scan it read has the basic attributes: `--time atime` or `btime` with a time
+filter, `stale --fields` naming `atime`, `stale --atime`, or `export --format
+qdirstat`. The last two imply `--attrs full`, so they fail only on a scan named
+with `--scan`, and `export` with `--attrs basic`.
 
 What to do: run the command again with `--attrs full`. A verb given it reads
-only saved scans that have the full attributes, and scans when there is none.
+only saved scans that have the full attributes, and scans when there is none. A
+scan named with `--scan`, or by a `--cursor`, is read whatever its attributes:
+give `--attrs full` in its place, or name a scan taken with `--attrs full`. Over
+MCP, call `duscope_scan` with `attrs` `full`, then the tool again with that
+scan's id as `scan_id`.
 
 On a saved import, as an error, exit 1: the command needs what the import's
 file did not hold. Every age question (`stale`, `--older-than`,

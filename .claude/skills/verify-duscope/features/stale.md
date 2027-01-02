@@ -9,7 +9,7 @@ touched.
 - `stale-default` applies `--older-than 180d` and `--min-size 10M`.
 - `stale-size` lowers or raises the size floor (`--min-size`).
 - `stale-age` sets the age (`--older-than`, in h, d, w, y).
-- `stale-atime` adds the access time with `--atime` (a scan with `--attrs full`).
+- `stale-atime` adds the access time with `--atime`, which implies `--attrs full`.
 - `stale-pages` pages with `--limit` and `--cursor`.
 
 ## How to get to it (user POV)
@@ -38,8 +38,10 @@ Preconditions:
   days keeps them all, and only the size floor narrows the list.
 - `ctime` cannot be set back from a shell, so a file made during the run is never younger than
   the clock allows; a test that needs a young file moves the clock instead.
-- `--atime` reads access times that only a scan with `--attrs full` records; on a `basic` scan
-  `atime` is null.
+- `--atime` reads access times that only a scan with `--attrs full` records, so it passes over a
+  saved `basic` scan and scans with them. A `basic` scan named with `--scan` is refused
+  (`attrs_not_collected`), and `--attrs basic` beside `--atime` is a usage error. Without
+  `--atime`, `atime` is null in the rows of a `basic` scan.
 - `--atime` judges each file by how reads move access times on its volume
   (`scan.volumes[].atime_updates`). On macOS (`first_read`) it keeps a file only when its access
   time is earlier than its modification time, so a file given a later access time with

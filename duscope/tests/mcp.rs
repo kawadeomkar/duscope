@@ -3667,6 +3667,59 @@ fn p5_mcp_05_duscope_stale_with_atime_reads_the_newest_scan_with_access_times() 
     }
 }
 
+/// A tool call that asks for what only a scan taken with `--attrs full`
+/// holds, of a scan without it, is told in the tools' words how to get one,
+/// whether it named the scan or the server chose it, and that works.
+#[test]
+fn p5_core_24a_a_tools_full_attributes_hint_names_the_tools() {
+    let env = TestEnv::new();
+    let base = small_tree(&env);
+    let root = base.join("root");
+    let basic = save(&env, &root);
+    let stale = json!({"path": root, "atime": true, "older_than": "1h", "min_size": "1"});
+    let fields = json!({"path": root, "fields": ["path", "atime"]});
+    let of = |arguments: &Value, id: &str| {
+        let mut arguments = arguments.clone();
+        arguments["scan_id"] = json!(id);
+        arguments
+    };
+    let served = serve(
+        &env,
+        &roots(&[&root]),
+        &[
+            call(1, "duscope_stale", &of(&stale, &basic)),
+            call(2, "duscope_stale", &fields),
+            call(3, "duscope_scan", &json!({"root": root, "attrs": "full"})),
+        ],
+    );
+    for id in [1, 2] {
+        let result = served.result(id);
+        assert_eq!(result["isError"], true, "{id}: {result}");
+        let error = &result["structuredContent"]["error"];
+        assert_eq!(error["code"], "attrs_not_collected", "{error}");
+        assert_eq!(
+            error["hint"],
+            "Call duscope_scan with attrs full, then call duscope_stale again with that scan's \
+             id as scan_id"
+        );
+    }
+    let scanned = served.result(3);
+    let full = scanned["structuredContent"]["scan"]["id"].as_str().unwrap();
+    let served = serve(
+        &env,
+        &roots(&[&root]),
+        &[
+            call(1, "duscope_stale", &of(&stale, full)),
+            call(2, "duscope_stale", &of(&fields, full)),
+        ],
+    );
+    for id in [1, 2] {
+        let result = served.result(id);
+        assert_eq!(result["isError"], false, "{id}: {result}");
+        assert_eq!(result["structuredContent"]["scan"]["id"], full, "{result}");
+    }
+}
+
 /// `duscope_scan` with `max_age` hands back a saved scan, which then counts
 /// as the newest the server handed out: the trim after the next save keeps
 /// it, where it had kept the eight saved last.

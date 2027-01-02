@@ -11,7 +11,7 @@ use serde::ser::SerializeMap;
 use serde_json::{Map, Value};
 
 use super::Row;
-use crate::verbs::{Exit, Failure};
+use crate::verbs::{Exit, Failure, WITH_FULL_ATTRS};
 
 /// The fields a scan with `--attrs basic` holds no value for.
 const ATTR_FIELDS: [&str; 5] = ["atime", "btime", "mode", "uid", "gid"];
@@ -102,7 +102,7 @@ pub fn check_attrs(chosen: &[&str], attrs: &str, named: bool) -> Result<(), Fail
             "attrs_not_collected",
             format!("--fields {field} needs --attrs full, which this scan did not collect"),
         )
-        .hint("Rerun the command with --attrs full")),
+        .hint(WITH_FULL_ATTRS)),
         _ => Ok(()),
     }
 }

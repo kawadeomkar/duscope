@@ -242,6 +242,12 @@ pub(crate) fn run_again() -> String {
     }
 }
 
+/// The hint of `attrs_not_collected` where a scan with `--attrs full` holds
+/// what the command asks for and the command chose its scan itself: given
+/// the flag, it passes over the saved scans without them, and scans where
+/// none has them. A scan named outright takes another ([`source::attrs_of_named`]).
+pub(crate) const WITH_FULL_ATTRS: &str = "Rerun the command with --attrs full";
+
 /// The message of every refusal for want of an index directory
 /// ([`no_index_dir`]). A `HOME` or `XDG_CACHE_HOME` that is relative names
 /// none, as one that is unset or empty.

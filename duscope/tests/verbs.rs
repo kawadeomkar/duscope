@@ -108,8 +108,11 @@ fn p1_cli_03_json_goldens_for_the_four_verbs() {
 fn p1_cli_03_stale_atime_on_a_basic_scan_returns_attrs_not_collected() {
     let env = TestEnv::new();
     let root = env.fixtures().case_root("timestamps");
+    // A saved basic scan, named with --scan, lacks access times.
+    let (_, saved) = json(&env, &["scan", root.to_str().unwrap(), "--save"]);
+    let id = saved["scan"]["id"].as_str().unwrap();
     let out = duscope(&env)
-        .args(["stale", "--atime", "--json"])
+        .args(["stale", "--atime", "--json", "--scan", id])
         .arg(&root)
         .output()
         .unwrap();
@@ -1095,5 +1098,200 @@ fn p5_core_24a_by_types_examples_of_one_size_rank_by_path() {
                 );
             }
         }
+    }
+}
+
+/// `stale --atime` implies `--attrs full`: on the default basic scan it
+/// scans with access times and answers; a saved scan without them, named
+/// with `--scan`, still says what it lacks.
+#[test]
+fn p5_core_24a_stale_atime_scans_with_full_attributes() {
+    let env = TestEnv::new();
+    let root = six_dirs(&env, "tree");
+    let root = root.to_str().unwrap();
+    let (_, value) = json(
+        &env,
+        &[
+            "stale",
+            root,
+            "--atime",
+            "--older-than",
+            "0h",
+            "--min-size",
+            "0",
+        ],
+    );
+    let rows = value["entries"].as_array().unwrap();
+    assert_eq!(rows.len(), 6, "{value}");
+    assert!(rows.iter().all(|r| r["atime"].is_string()), "{value}");
+    assert_eq!(value["scan"]["attrs"], "full", "{value}");
+    let (_, basic) = json(&env, &["scan", root, "--save"]);
+    let id = basic["scan"]["id"].as_str().unwrap();
+    let out = duscope(&env)
+        .args(["stale", root, "--atime", "--scan", id, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(envelope["error"]["code"], "attrs_not_collected");
+}
+
+/// `--atime` and a typed `--attrs basic` contradict each other, so the two
+/// are a usage error that names both; each alone, and `--atime` beside
+/// `--attrs full`, is taken.
+#[test]
+fn p5_core_24a_stale_refuses_atime_beside_a_typed_attrs_basic() {
+    let env = TestEnv::new();
+    let root = six_dirs(&env, "tree");
+    let root = root.to_str().unwrap();
+    for args in [
+        ["stale", root, "--atime", "--attrs", "basic"],
+        ["stale", root, "--attrs=basic", "--atime", "--no-save"],
+    ] {
+        let error = usage_error(&env, &args);
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.contains("--atime") && message.contains("--attrs basic"),
+            "{error}"
+        );
+        assert_eq!(
+            error["hint"],
+            "Run duscope stale --atime without --attrs basic"
+        );
+    }
+    let taken: [(&[&str], &str); 3] = [
+        (&["stale", root, "--attrs", "basic"], "basic"),
+        (&["stale", root, "--atime", "--attrs", "full"], "full"),
+        (&["stale", root, "--atime"], "full"),
+    ];
+    for (args, attrs) in taken {
+        let (_, value) = json(&env, args);
+        assert_eq!(value["scan"]["attrs"], attrs, "{args:?}: {value}");
+    }
+}
+
+/// The configuration file's `attrs = "basic"` is a default, which `--atime`
+/// overrides as a flag does.
+#[test]
+fn p5_core_24a_stale_atime_overrides_a_configured_attrs_basic() {
+    let env = TestEnv::new();
+    let root = six_dirs(&env, "tree");
+    let root = root.to_str().unwrap();
+    let dir = env.xdg_config_home().join("duscope");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("config.toml"), "[defaults]\nattrs = \"basic\"\n").unwrap();
+    let (_, value) = json(&env, &["stale", root]);
+    assert_eq!(value["scan"]["attrs"], "basic", "{value}");
+    let (_, value) = json(&env, &["stale", root, "--atime"]);
+    assert_eq!(value["scan"]["attrs"], "full", "{value}");
+}
+
+/// `duscope ARGS --json`, refused as `attrs_not_collected` (exit 1): its
+/// hint.
+fn lacks_attrs(env: &TestEnv, args: &[&str]) -> String {
+    let out = duscope(env).args(args).arg("--json").output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        envelope["error"]["code"], "attrs_not_collected",
+        "{args:?}: {envelope}"
+    );
+    envelope["error"]["hint"].as_str().unwrap().to_owned()
+}
+
+/// The hint of `attrs_not_collected` works as it says. Where the command
+/// chose its scan, `--attrs full` is enough; a scan named with `--scan` or a
+/// `--cursor` is read whatever attributes it holds, so the flag goes in its
+/// place.
+#[test]
+fn p5_core_24a_the_full_attributes_hint_works_as_it_says() {
+    let env = TestEnv::new();
+    let root = six_dirs(&env, "tree");
+    let root = root.to_str().unwrap();
+    let save = |flags: &[&str]| {
+        let (_, value) = json(&env, &[&["scan", root, "--save"], flags].concat());
+        value["scan"]["id"].as_str().unwrap().to_owned()
+    };
+    let with = |ask: &[&str], flags: &[&str]| -> Vec<String> {
+        ask.iter().chain(flags).map(|&a| a.to_owned()).collect()
+    };
+    let refused = |ask: &[&str], flags: &[&str]| {
+        let args = with(ask, flags);
+        lacks_attrs(&env, &args.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+    let answers = |ask: &[&str], flags: &[&str]| {
+        let args = with(ask, flags);
+        json(&env, &args.iter().map(String::as_str).collect::<Vec<_>>()).1
+    };
+    let chosen = "Rerun the command with --attrs full";
+    let named = "Rerun the command with --attrs full in place of --scan, or with --scan naming a \
+                 scan taken with --attrs full";
+    let basic = save(&[]);
+    let old = ["--time", "atime", "--older-than", "0h"];
+    let asks: [Vec<&str>; 4] = [
+        [&["top", root, "--files"][..], &old].concat(),
+        [&["tree", root][..], &old].concat(),
+        [&["by-type", root][..], &old].concat(),
+        vec!["stale", root, "--fields", "path,atime"],
+    ];
+    for ask in &asks {
+        for scan in [&["--no-save"][..], &["--scan", "latest"]] {
+            assert_eq!(refused(ask, scan), chosen, "{ask:?} {scan:?}");
+        }
+        answers(ask, &["--no-save", "--attrs", "full"]);
+    }
+    let full = save(&["--attrs", "full"]);
+    let stale = ["stale", root, "--atime", "--older-than", "0h"];
+    for ask in asks.iter().map(Vec::as_slice).chain([&stale[..]]) {
+        assert_eq!(refused(ask, &["--scan", &basic]), named, "{ask:?}");
+        // What the hint replaces: the flag beside the scan it names.
+        refused(ask, &["--scan", &basic, "--attrs", "full"]);
+        answers(ask, &["--attrs", "full"]);
+        answers(ask, &["--scan", &full]);
+    }
+    answers(&asks[0], &["--scan", "latest", "--attrs", "full"]);
+
+    // Without a path the named scan is read at its root, which the flag in
+    // its place needs.
+    assert_eq!(
+        refused(&["stale", "--atime"], &["--scan", &basic]),
+        "Rerun the command with the scan's path and --attrs full in place of --scan, or with \
+         --scan naming a scan taken with --attrs full"
+    );
+
+    // A cursor names its scan too.
+    let first = ["stale", root, "--older-than", "0h", "--min-size", "0"];
+    let first = [&first[..], &["--limit", "2"]].concat();
+    let page = answers(&first, &["--scan", &basic]);
+    let cursor = page["next_cursor"].as_str().unwrap();
+    let next = [&first[..], &["--fields", "path,atime"]].concat();
+    let paged = ["--cursor", cursor];
+    assert_eq!(
+        refused(&next, &paged),
+        "Rerun the command with --attrs full in place of --cursor"
+    );
+    assert_eq!(
+        refused(&next, &["--scan", &basic, "--cursor", cursor]),
+        "Rerun the command with --attrs full in place of --scan and --cursor"
+    );
+    answers(&next, &["--attrs", "full"]);
+
+    // export writes its failure on stderr.
+    let export = ["export", root, "--format", "qdirstat"];
+    let out = duscope(&env)
+        .args(export)
+        .args(["--scan", &basic])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains(named), "{stderr}");
+    for way in [["--attrs", "full"], ["--scan", &full]] {
+        duscope(&env).args(export).args(way).assert().code(0);
     }
 }

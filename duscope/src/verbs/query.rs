@@ -22,10 +22,10 @@ use duscope_walk::{AtimeUpdates, VolumeInfo};
 
 use super::next::{self, Hinted};
 use super::scan;
-use super::source::{self, Source, core_failure};
+use super::source::{self, Source, attrs_of_named, core_failure};
 use super::{Exit, Failure};
 use crate::cli::{
-    ByTypeArgs, CachesArgs, Configured, IndexArgs, KindArg, QueryArgs, ScanArgs, SortKey,
+    AttrsArg, ByTypeArgs, CachesArgs, Configured, IndexArgs, KindArg, QueryArgs, ScanArgs, SortKey,
     StaleArgs, TimeField as TimeArg, TopArgs, TreeArgs, WalkArgs,
 };
 use crate::out::{Format, Output, Row};
@@ -177,6 +177,7 @@ fn reused(saved: Source, args: &ScanArgs, output: &Output) -> Result<(), Failure
 /// `top`.
 pub fn top(args: &TopArgs, index_dir: Option<&Path>, output: &Output) -> Result<(), Failure> {
     top_written(args, index_dir, output, output.streams())
+        .map_err(|e| attrs_of_named(e, &args.walk, &args.index, args.cursor.is_some()))
 }
 
 /// `top`, its rows streamed when `stream` ([`write_ranked`]).
@@ -499,6 +500,7 @@ fn write_ranked<R: Ranked>(
 /// `tree`.
 pub fn tree(args: &TreeArgs, index_dir: Option<&Path>, output: &Output) -> Result<(), Failure> {
     tree_written(args, index_dir, output, output.streams())
+        .map_err(|e| attrs_of_named(e, &args.walk, &args.index, false))
 }
 
 /// `tree`, its rows streamed when `stream` ([`write_ranked`]).
@@ -615,6 +617,7 @@ pub fn by_type(
     output: &Output,
 ) -> Result<(), Failure> {
     by_type_written(args, index_dir, output, output.streams())
+        .map_err(|e| attrs_of_named(e, &args.walk, &args.index, false))
 }
 
 /// `by-type`, its rows streamed when `stream` ([`write_ranked`]).
@@ -680,6 +683,7 @@ fn by_type_written(
 /// `stale`.
 pub fn stale(args: &StaleArgs, index_dir: Option<&Path>, output: &Output) -> Result<(), Failure> {
     stale_written(args, index_dir, output, output.streams())
+        .map_err(|e| attrs_of_named(e, &args.walk, &args.index, args.cursor.is_some()))
 }
 
 /// `stale`, its rows streamed when `stream` ([`write_ranked`]).
@@ -701,6 +705,15 @@ fn stale_written(
         .map_err(|e| Failure::new(Exit::Usage, "usage", format!("--older-than {e}")))?;
     query_limit(Some(&args.query), output)?;
     kinds_listed(&args.query, RowKinds::Stale)?;
+    // --atime implies --attrs full (`cli::apply_config`), so basic was typed.
+    if args.atime && args.walk.attrs == AttrsArg::Basic {
+        return Err(Failure::new(
+            Exit::Usage,
+            "usage",
+            "--atime reads the access times --attrs basic leaves out, so the two do not go together",
+        )
+        .hint("Run duscope stale --atime without --attrs basic"));
+    }
     let (cursor, index) = cursor_of(args.cursor.as_deref(), &args.index)?;
     let source = source::source(&args.walk, &index, index_dir)?;
     let mut prepared = prepare_at(
@@ -791,6 +804,7 @@ fn stale_written(
 /// `caches`: each cache by default, each project's with `--by-project`.
 pub fn caches(args: &CachesArgs, index_dir: Option<&Path>, output: &Output) -> Result<(), Failure> {
     caches_written(args, index_dir, output, output.streams())
+        .map_err(|e| attrs_of_named(e, &args.walk, &args.index, args.cursor.is_some()))
 }
 
 /// Refuses a saved scan taken with `--exclude-caches`, as the flag is

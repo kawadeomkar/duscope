@@ -996,7 +996,7 @@ pub struct StaleArgs {
     #[arg(long, value_parser = depth_from_1(), value_name = "N", help_heading = "Stale")]
     pub max_depth: Option<u32>,
 
-    /// Also require the access time to be older (needs --attrs full)
+    /// Also require the access time to be older (implies --attrs full)
     #[arg(long, help_heading = "Stale")]
     pub atime: bool,
 
@@ -1554,7 +1554,15 @@ pub fn apply_config(cli: &mut Cli, matches: &ArgMatches, config: &Config) -> Res
                 a.classes.clone_from(&config.classes_extra);
             }
         }
-        Some(Verb::Stale(a)) => list_defaults(&mut a.walk, &mut a.query, &mut a.index)?,
+        Some(Verb::Stale(a)) => {
+            list_defaults(&mut a.walk, &mut a.query, &mut a.index)?;
+            // --atime reads access times: a scan run for it collects them,
+            // and a saved one without them is passed over. An --attrs basic
+            // typed beside it is left for the verb to refuse.
+            if a.atime && attrs_defaulted() {
+                a.walk.attrs = AttrsArg::Full;
+            }
+        }
         Some(Verb::Caches(a)) => list_defaults(&mut a.walk, &mut a.query, &mut a.index)?,
         Some(
             Verb::Summary(SummaryArgs { walk, index })
