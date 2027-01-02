@@ -329,13 +329,16 @@ walk: .metadata()
 
 ## crates/duscope-walk/src/platform/linux/mounts.rs
 
+lookup: fs::read
+  /proc/self/mountinfo, a fixed path: the kernel's table of the layout.
 fd_path: fs::read_link
   /proc/self/fd/<n> of a directory a checked walk holds open (the root of a
   scan from a shell, unless it is `/`, or of an MCP tool call, a volume it
-  enters, a directory whose entries' mounts it looks up in the table:
-  Mounts::real): the kernel's name for that descriptor, to find its mount in
-  /proc/self/mountinfo, or to hold the one found against. Nothing is opened or
-  followed by it.
+  enters, a directory with a mount in it): the kernel's name for that
+  descriptor, compared with the mount's point in the table kept from
+  /proc/self/mountinfo (WalkTable::mount), and looked up in the table on a
+  kernel whose statx gives no mount id or for a subvolume's mount root
+  (Mounts::real). Nothing is opened or followed by it.
 mnt_id_of: fs::canonicalize
   A provider's root (a person's path; the held root of a scan of anything but
   `/` is read through its descriptor), resolved to find its mount in the
@@ -344,12 +347,17 @@ mnt_id_of: fs::canonicalize
 mount_point_under: fs::read
   /proc/self/mountinfo, read again before each move to the Trash and by
   --permanent (DEV-163).
+open: File::open
+  /proc/self/mountinfo, a fixed path: the kernel's table of the layout, opened
+  by a checked walk, which asks poll of the descriptor whether a mount changed
+  and reads the table through it again, whole, where one did, where the file
+  cannot say, or where the table kept lacks the mount looked up or has it at
+  another path; nothing else is read of it, and it is closed when the walk
+  returns.
 mount_table: fs::read
   /proc/self/mountinfo, a fixed path: the kernel's table of the layout, read once
   by an incremental rescan to compare the mounts below its root with the
   volumes its saved scan entered.
-read_table: fs::read
-  /proc/self/mountinfo, a fixed path: the kernel's table of the layout.
 real: fs::canonicalize
   The walk's root (a person's path), resolved once per root, to find in the
   table the mount of an entry whose statx gave no mount id (before Linux 5.8)

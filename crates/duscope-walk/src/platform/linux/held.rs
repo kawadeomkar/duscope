@@ -6,18 +6,18 @@
 use std::io;
 use std::os::fd::AsFd;
 
-use super::mounts::Mounts;
+use super::mounts::WalkTable;
 use super::statx;
 use crate::platform::posix::{self, unlink::HeldRoot};
 use crate::{DirHandle, Entry, NameRef, VolumeInfo, WalkOptions};
 
-/// The mount table of one checked walk, which its reads of volumes through
-/// descriptors share: made empty when the walk starts, filled by the read of
-/// its root's volume, read again where it does not answer
-/// ([`Mounts::volume_of_fd`], [`Mounts::mount_info_at`]), and dropped when the
-/// walk returns, so a later walk of the same process reads its own.
+/// The mount table of one checked walk ([`WalkTable`]): made empty when the
+/// walk starts, filled by the read of its root's volume, and dropped, with
+/// the descriptor it keeps, when the walk returns, so a later walk of the
+/// same process reads its own. Nothing else is given it: `clean` and the
+/// provider's own lookups read theirs.
 #[derive(Debug, Default)]
-pub(crate) struct WalkMounts(Mounts);
+pub(crate) struct WalkMounts(WalkTable);
 
 /// The entry of the walk root `held`: the directory read through its own
 /// descriptor (`statx` with `AT_EMPTY_PATH`; opening it triggered an
@@ -78,7 +78,7 @@ pub(crate) fn checked_volume(
 /// The volume mounted at `entry`, a directory of `dir` on another mount,
 /// before a checked walk decides whether to enter it: read relative to a
 /// descriptor of `dir`, without triggering an automount
-/// ([`Mounts::mount_info_at`]).
+/// ([`WalkTable::mount_info_at`]).
 pub(crate) fn checked_mount_info(
     mounts: &WalkMounts,
     dir: &DirHandle,

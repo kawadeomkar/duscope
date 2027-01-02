@@ -192,6 +192,9 @@ platform-tests:
       p5_walk_13_linux_the_fallback_leaves_an_automount_point_untriggered
       platform::linux::tests::mid_walk::p5_walk_13_linux_a_mount_made_before_its_parent_is_listed_is_a_crossing
       platform::linux::tests::one_table::p5_walk_20_a_checked_walk_reads_the_mount_table_once
+      platform::linux::tests::one_table::p5_walk_20_a_mount_in_the_place_of_another_is_read_again
+      platform::linux::tests::one_table::p5_walk_20_a_mount_below_a_renamed_folder_is_found_where_it_is
+      p5_walk_20_linux_a_mount_below_a_renamed_folder_is_left_out_where_it_is
       p5_sec_12_linux_a_mount_after_the_listing_is_not_read
       p5_sec_12_linux_a_followed_link_is_classified_and_measured_by_its_target
       p5_sec_12_linux_an_autofs_mount_entered_reads_what_it_mounts
@@ -231,11 +234,11 @@ platform-tests:
     cargo_test() { DUSCOPE_TEST_PLATFORM=1 cargo test --release --workspace --locked "$@"; }
     debug_test() { DUSCOPE_TEST_PLATFORM=1 cargo test -p duscope --test incremental --locked "$@"; }
     # Each platform builds its own share of the lists: fifty-five in release and five in debug
-    # on macOS, fifty in release on Linux. A renamed test must not drop out unnoticed. A
+    # on macOS, fifty-three in release on Linux. A renamed test must not drop out unnoticed. A
     # build that fails says so (cargo's errors are above), not that the tests were not found.
     case "$(uname -s)" in
       Darwin) expected=55 debug_expected=5 ;;
-      *) expected=50 debug_expected=0 ;;
+      *) expected=53 debug_expected=0 ;;
     esac
     listed=$(cargo_test --quiet -- --ignored --exact --list "${tests[@]}") \
       || { echo "platform-tests: the tests did not build" >&2; exit 1; }

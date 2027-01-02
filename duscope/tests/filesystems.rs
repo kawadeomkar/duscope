@@ -5,8 +5,9 @@
 //! stopping at a btrfs subvolume, with a hint of its own; P5-CORE-21:
 //! `stale --atime` on `strictatime`, `relatime` and `noatime` mounts, each
 //! read by its own rule as before, and `atime_unreliable` by each volume's
-//! fact. Platform tests:
-//! they mount images as root, so they are ignored by default and run with
+//! fact; and `summary` of a mount that a saved `-x` scan left out below a
+//! folder renamed during the scan. Platform tests: they mount images or
+//! tmpfs as root, so they are ignored by default and run with
 //! `DUSCOPE_TEST_PLATFORM=1` (`just platform-tests`; CI's platform job runs
 //! them under sudo). A filesystem that cannot be mounted fails a test in CI
 //! unless the platform job found the kernel has no driver for it and named
@@ -699,4 +700,76 @@ fn p5_core_21_linux_relatime_and_strict_mounts_answer_as_before() {
         warning["hint"],
         "Run the query with --time mtime, which judges files by their modification times"
     );
+}
+
+/// A folder above a mount is renamed once the walk has read the mount table
+/// and before it lists the folder. The saved `-x` scan knows the mount it left
+/// out by the path it has now, so `summary` of that path finds no saved scan
+/// that holds it: one that had the mount at its path from before would take the
+/// folder for entered, and answer 0 files.
+#[test]
+#[ignore = "mounts a tmpfs as root; DUSCOPE_TEST_PLATFORM=1"]
+fn p5_walk_20_linux_a_mount_below_a_renamed_folder_is_left_out_where_it_is() {
+    use duscope_core::index::{Index, IndexWriter, ScanId, ScanMeta, index_path};
+
+    let env = TestEnv::new();
+    if !as_root(&env) {
+        return;
+    }
+    let work = fs::canonicalize(env.tmp_dir()).unwrap().join("renamed");
+    let (before, now) = (work.join("before"), work.join("now"));
+    fs::create_dir_all(before.join("m")).unwrap();
+    let _mounted = Mounted {
+        env: &env,
+        points: vec![before.join("m"), now.join("m")],
+    };
+    run(
+        &env,
+        "mount",
+        &[&"-t", &"tmpfs", &"tmpfs", &before.join("m")],
+    );
+    fs::write(before.join("m/file"), b"in the mount").unwrap();
+    // What a saved scan with these options records beside its tree.
+    let saved = ok(&duscope(
+        &env,
+        &[&"scan", &work, &"-x", &"--save", &"--json"],
+    ));
+    let id = ScanId::parse(saved["scan"]["id"].as_str().unwrap()).unwrap();
+    let first = Index::open(&index_path(&env.index_dir(), &id)).unwrap();
+    let meta = ScanMeta {
+        started_at: first.meta().started_at + 1,
+        ..first.meta().clone()
+    };
+
+    let held = duscope_core::live::hold(&work).unwrap().unwrap();
+    let opts = duscope_walk::WalkOptions {
+        one_file_system: true,
+        held_root: Some(std::sync::Arc::new(held)),
+        ..duscope_walk::WalkOptions::default()
+    };
+    let provider = duscope_walk::provider(&opts).unwrap();
+    let mut arena = duscope_core::arena::Arena::new(duscope_walk::Attrs::Basic);
+    duscope_walk::walk_with(provider.as_ref(), &work, &opts, |event| {
+        // The root's volume, which the walk read the table for, comes before
+        // any listing.
+        if matches!(event, duscope_walk::ScanEvent::Volume(_)) && before.exists() {
+            fs::rename(&before, &now).unwrap();
+        }
+        arena.push(event).unwrap();
+    })
+    .unwrap();
+    let rollup = duscope_core::rollup::roll_up(&mut arena);
+    IndexWriter::write(&arena, &rollup, &meta, &env.index_dir()).unwrap();
+
+    let summary = |path: &Path| {
+        let out = duscope(&env, &[&"summary", &path, &"-x", &"--no-scan", &"--json"]);
+        let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.code(), answer)
+    };
+    // The folder is in that scan alone, which answers for it.
+    let (code, folder) = summary(&now);
+    assert_eq!(code, Some(0), "{folder}");
+    let (code, mount) = summary(&now.join("m"));
+    assert_eq!(mount["error"]["code"], "scan_not_found", "{mount}");
+    assert_eq!(code, Some(3), "{mount}");
 }
