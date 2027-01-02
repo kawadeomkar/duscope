@@ -82,7 +82,7 @@ disagree, so a pin changes in both places in the same pull request.
 | `just test-pkg P2-QRY-06` | the tests of one package (names starting `p2_qry_06_`) |
 | `just test-crate duscope-core` | the tests of one crate |
 | `just mutants [BASE] [ARGS]` | mutation testing of the change since `BASE` (`main`): each line it adds or edits in a tracked Rust file is changed, one mutant at a time, and the tests of its package run on it in a debug build; prints the mutants no test caught and fails on any. Not part of `just check`, and no CI job runs it: it takes minutes to hours |
-| `just size [TARGET]` | release build and the stripped binary size against the budget (`size_budget`, 10 MB) |
+| `just size [TARGET]` | release build and the stripped binary size against the budget (`size_budget`, 11 MB) |
 | `just repro` | the reproducible release build, printing the binary's SHA-256 |
 | `just repro-dist TARGET` | a release archive's binary for `TARGET`, built as `release.yml` builds it, printing its SHA-256 (`docs/RELEASING.md` compares it with the archive's) |
 | `just fixtures` | build the reference fixture tree under `target/fixtures.noindex` |

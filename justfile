@@ -19,7 +19,11 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 # ceiling is re-based once to 10 MB and the measured-plus-10% ratchet ends
 # (P0-CI-03): the budget is the ceiling, packages report their size (the size
 # job's comment posts it on every pull request to main) and do not re-derive it.
-size_budget := "10000000"
+# With x86_64 musl at 9,999,840 bytes, 160 under the 10 MB, and packages still to
+# come before 1.0, the ceiling is 11 MB (P5-CI-04). Full link-time optimisation
+# would have given 876,544 bytes back, for a cold build of 115 to 117 s on four
+# CPUs, of the 120 it may take.
+size_budget := "11000000"
 
 # Developer tools installed by `just setup`, mirrored in CONTRIBUTING.md.
 cargo_deny_version := "0.20.2"
