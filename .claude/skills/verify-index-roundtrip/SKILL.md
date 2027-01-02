@@ -47,7 +47,9 @@ sessions an hour apart), `p5_test_11_every_tree_of_up_to_three_entries_reads_bac
 run's three tests take 4.1 min on macOS (n = 1) and 10.3 min on Linux (n = 1).
 `just test-pkg P5-TEST-11` runs the first part too, after building every test of the workspace. Run the deeper
 run before merging a change to the writer, the reader, the schema or the importers. Its three tests are
-`#[ignore]`d and named in the recipe, which fails if any goes missing. No workflow runs it yet: run it by hand.
+`#[ignore]`d and named in the recipe, which fails if any goes missing. The `verify-index`
+job of .github/workflows/nightly-fuzz.yml runs the recipe on main every night, on Linux and macOS: a failure fails
+that night's run, and files no issue.
 
 | Test | What it scans | Cases |
 |---|---|---|
