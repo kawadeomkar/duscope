@@ -1516,6 +1516,111 @@ fn p1_bench_01_macos_sweeps_read_the_trees_the_harness_reads() {
     );
 }
 
+/// A scratch checkout for a step that runs `bench/run.sh`: the harness's
+/// own Python files, and for `bench/run.sh` a stand-in that writes its
+/// arguments, one a line, to `$STUB_DIR/args` and names a result file.
+fn checkout_with_a_stub_harness(step: &Step) -> PathBuf {
+    let bench = step.dir.join("harness-checkout/bench");
+    fs::create_dir_all(&bench).unwrap();
+    for entry in fs::read_dir(root().join("bench")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "py") {
+            fs::copy(&path, bench.join(path.file_name().unwrap())).unwrap();
+        }
+    }
+    step.stub(
+        "harness-stub",
+        "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > \"$STUB_DIR/args\"\necho result > \"$STUB_DIR/result.json\"\n\
+         echo \"$STUB_DIR/result.json\"\n",
+    );
+    fs::copy(step.dir.join("bin/harness-stub"), bench.join("run.sh")).unwrap();
+    bench.parent().unwrap().to_path_buf()
+}
+
+/// What `script`, run with the harness's modules to import, prints as JSON.
+fn harness_python(script: &str, args: &[&str]) -> Value {
+    let out = Command::new(python())
+        .args(["-B", "-E", "-s", "-c"])
+        .arg(format!(
+            "import json, sys\nsys.path.insert(0, 'bench')\n{script}"
+        ))
+        .args(args)
+        .current_dir(root())
+        .output()
+        .unwrap();
+    serde_json::from_str(&succeeded(&out, script)).unwrap()
+}
+
+/// P5-BENCH-09B: bench-linux's nightly times diskus at its default and, as
+/// commands of their own, at each other count the acceptance run's pick part
+/// chooses among (bench/acceptance.py), by the same names and with the pinned
+/// binary the harness installs, whenever it measures diskus at all.
+#[test]
+fn p5_bench_09b_the_linux_nightly_times_diskus_at_the_counts_the_judge_picks_among() {
+    let script = job(&jobs(&read(NIGHTLY)), "bench-linux").step_script("Run the harness");
+    let step = Step::new();
+    let checkout = checkout_with_a_stub_harness(&step);
+    // A space in the path: the command line must keep the binary one word.
+    let home = step.dir.join("bench home");
+    let python = python();
+    // The `--command` tools the step's harness arguments name, read by the
+    // harness's own parser: each one's words.
+    let commands = |competitors: &str| -> Value {
+        let _ = fs::remove_file(step.dir.join("args"));
+        let vars = [
+            ("BENCH_HOME", home.to_str().unwrap()),
+            ("DUSCOPE_BIN", "/usr/local/bin/duscope"),
+            ("PYTHON", python.to_str().unwrap()),
+            ("TREES", "all"),
+            ("COMPETITORS", competitors),
+            ("MODE", "both"),
+            ("SCALE", "1"),
+        ];
+        succeeded(&step.run(&script, &checkout, &vars), competitors);
+        assert_eq!(step.outputs()["status"], "0", "{competitors}");
+        let args = fs::read_to_string(step.dir.join("args")).unwrap();
+        let args: Vec<&str> = args.lines().collect();
+        harness_python(
+            "import harness, shlex\n\
+             args = harness.parser().parse_args(sys.argv[1:])\n\
+             assert (args.mode, args.trees, args.competitors) == ('both', 'all', sys.argv[sys.argv.index('--competitors') + 1])\n\
+             print(json.dumps({n: shlex.split(c) for n, c in harness._pairs(args.command, '--command').items()}))",
+            &args,
+        )
+    };
+    let binary = home.join("tools/bin/diskus");
+    let picks = harness_python(
+        "import acceptance, os, tools\n\
+         cores = os.cpu_count()\n\
+         found = {m: acceptance.pick_candidates('linux', m, tools.COMPETITORS, cores) for m in ('warm', 'cold')}\n\
+         print(json.dumps(sorted({n for names in found.values() for n in names if n.startswith('diskus-j')})))",
+        &[],
+    );
+    let picks: Vec<&str> = picks
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| name.as_str().unwrap())
+        .collect();
+    assert_eq!(picks.len(), 2, "{picks:?}");
+    let want: BTreeMap<&str, Value> = picks
+        .iter()
+        .map(|name| {
+            let count = name.strip_prefix("diskus-j").unwrap();
+            (
+                *name,
+                json!([binary.to_str().unwrap(), "{tree}", "-j", count]),
+            )
+        })
+        .collect();
+    assert_eq!(commands("all"), json!(want));
+    assert_eq!(commands("du, diskus"), json!(want));
+    // Without diskus there is no binary to run.
+    for competitors in ["pdu,fdu", "none"] {
+        assert_eq!(commands(competitors), json!({}), "{competitors}");
+    }
+}
+
 /// git with a private configuration and no automatic maintenance.
 fn git(step: &Step, cwd: &Path, args: &[&str]) -> String {
     let out = Command::new("git")

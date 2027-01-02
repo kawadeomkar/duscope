@@ -556,10 +556,20 @@ jobs:
             exit 0
           fi
           status=0
+          # diskus at -j the CPUs and twice them as well as at its default: the
+          # counts the acceptance run picks its best among (bench/acceptance.py),
+          # which the judge then reads in these nights.
+          diskus=()
+          if [[ $COMPETITORS == all || ",${COMPETITORS// /}," == *,diskus,* ]]; then
+            cpus=$("${PYTHON:-python3}" -c 'import os; print(os.cpu_count() or 1)')
+            for n in "$cpus" "$((2 * cpus))"; do
+              diskus+=(--command "diskus-j$n=$(printf %q "$home/tools/bin/diskus") {tree} -j $n")
+            done
+          fi
           file=$(bench/run.sh run --subject duscope --tool-path "duscope=$DUSCOPE_BIN" \
             --trees "$TREES" --competitors "$COMPETITORS" \
             --mode "$MODE" --scale "$SCALE" --trees-dir "$home/trees" --tools-dir "$home/tools" \
-            --results-dir "$results") || status=$?
+            --results-dir "$results" "${diskus[@]}") || status=$?
           echo "status=$status" >> "$GITHUB_OUTPUT"
           if [[ -n $file && -f $file ]]; then echo "file=$file" >> "$GITHUB_OUTPUT"; fi
       # The result file is published even when a tool could not be measured: the
