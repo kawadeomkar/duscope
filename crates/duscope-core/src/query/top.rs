@@ -8,6 +8,9 @@
 //! (which is how `Library/Containers` stands beside `Movies`). The filters
 //! judge the rows as listed, after cut-through.
 //! `--files` lists files instead, at any depth unless `--depth` is given.
+//! Each row's share of the root is of the bytes it is charged with, as in
+//! `tree`: a file whose bytes are charged elsewhere (a later hard link, a
+//! clone) has a share of nothing, so the shares add up.
 
 use std::collections::HashMap;
 
@@ -254,7 +257,7 @@ fn entry(
         depth: node.depth,
         allocated_bytes: node.allocated,
         apparent_bytes: node.apparent,
-        pct_of_root: pct(node.size(size), root_total),
+        pct_of_root: pct(node.counted(size), root_total),
         file_count: node.file_count,
         dir_count: node.dir_count,
         max_mtime: iso8601(node.max_mtime_ns),

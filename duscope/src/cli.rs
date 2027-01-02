@@ -944,8 +944,14 @@ pub struct TreeArgs {
     #[command(flatten)]
     pub index: IndexArgs,
 
-    /// Leave out rows below this share of their parent, in percent
-    #[arg(long, value_name = "PCT", help_heading = "Tree")]
+    /// Leave out rows below this share of their parent, in percent from 0 to 100
+    #[arg(
+        long,
+        value_parser = parse_pct,
+        allow_negative_numbers = true,
+        value_name = "PCT",
+        help_heading = "Tree"
+    )]
     pub min_pct: Option<f64>,
 }
 
@@ -1715,6 +1721,14 @@ const SIZE_SUFFIXES: [(&str, u64); 9] = [
     ("T", 1 << 40),
     ("B", 1),
 ];
+
+/// `tree --min-pct`: a share in percent, a finite number from 0 to 100.
+fn parse_pct(text: &str) -> Result<f64, String> {
+    match text.trim().parse::<f64>() {
+        Ok(pct) if pct.is_finite() && (0.0..=100.0).contains(&pct) => Ok(pct),
+        _ => Err("a share is a number of percent from 0 to 100".to_owned()),
+    }
+}
 
 /// A size argument: a number with an optional suffix (`100M`, `1.5G`,
 /// `10KB`).

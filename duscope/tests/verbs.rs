@@ -808,3 +808,64 @@ fn p5_core_24a_diff_takes_the_lists_limit() {
             .starts_with("--limit 101 ")
     );
 }
+
+/// A file and a hard link to it: the link charged with its bytes has its
+/// share of the root in `top --files` as in `tree`, and the other link a
+/// share of nothing in both, so the shares add up.
+#[test]
+fn p5_core_24a_a_hard_linked_files_shares_agree_in_top_and_tree() {
+    let env = TestEnv::new();
+    let root = env.work_dir().join("linked");
+    fs::create_dir_all(root.join("a")).unwrap();
+    fs::create_dir_all(root.join("b")).unwrap();
+    fs::write(root.join("a/f"), vec![1_u8; 100_000]).unwrap();
+    fs::hard_link(root.join("a/f"), root.join("b/g")).unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let root = root.to_str().unwrap();
+    let shares = |value: &serde_json::Value| -> Vec<(String, f64)> {
+        let mut rows: Vec<(String, f64)> = value["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "file")
+            .map(|e| {
+                let path = e["path"].as_str().unwrap();
+                let rel = path.strip_prefix(root).unwrap_or(path).to_owned();
+                (rel, e["pct_of_root"].as_f64().unwrap())
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    };
+    let (_, top) = json(&env, &["top", "--files", root]);
+    let (_, tree) = json(&env, &["tree", "--depth", "2", root]);
+    let (top, tree) = (shares(&top), shares(&tree));
+    assert_eq!(top, tree);
+    assert_eq!(top.len(), 2, "{top:?}");
+    let charged: Vec<f64> = top
+        .iter()
+        .map(|(_, pct)| *pct)
+        .filter(|&p| p > 0.0)
+        .collect();
+    assert_eq!(charged.len(), 1, "{top:?}");
+}
+
+/// `tree --min-pct` takes a share from 0 to 100; anything else is a usage
+/// error that names the flag.
+#[test]
+fn p5_core_24a_min_pct_outside_0_to_100_is_a_usage_error() {
+    let env = TestEnv::new();
+    let root = six_dirs(&env, "tree");
+    let root = root.to_str().unwrap();
+    for pct in ["nan", "NaN", "inf", "-inf", "-1", "101", "100.5", "x"] {
+        let flag = format!("--min-pct={pct}");
+        let error = usage_error(&env, &["tree", root, &flag]);
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("--min-pct"), "{pct}: {message}");
+    }
+    let error = usage_error(&env, &["tree", root, "--min-pct", "-1"]);
+    assert!(error["message"].as_str().unwrap().contains("--min-pct"));
+    for pct in ["0", "0.96", "100"] {
+        json(&env, &["tree", root, "--min-pct", pct]);
+    }
+}

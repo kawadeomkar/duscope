@@ -417,7 +417,7 @@
           "x-since": "0.3"
         },
         "pct_of_root": {
-          "description": "The share of the root's total in the scan's size kind, in percent\nwith one decimal.",
+          "description": "The share of the root's total it is charged with, in the scan's\nsize kind, in percent with one decimal: none for a file whose bytes\ncount at another link or clone member, so that the shares add up.",
           "format": "double",
           "type": "number"
         },

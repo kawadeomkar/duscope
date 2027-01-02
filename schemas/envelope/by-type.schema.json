@@ -33,7 +33,7 @@
           "type": "array"
         },
         "pct_of_root": {
-          "description": "The share of the root's total, in percent with one decimal.",
+          "description": "The share of the root's total its files are charged with, in\npercent with one decimal.",
           "format": "double",
           "type": "number"
         }

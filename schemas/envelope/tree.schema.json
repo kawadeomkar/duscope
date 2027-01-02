@@ -422,7 +422,7 @@
           "type": "number"
         },
         "pct_of_root": {
-          "description": "The share of the root's total, in percent with one decimal.",
+          "description": "The share of the root's total it is charged with, in percent with\none decimal: none for a file whose bytes count at another link or\nclone member, so that the shares add up.",
           "format": "double",
           "type": "number"
         }

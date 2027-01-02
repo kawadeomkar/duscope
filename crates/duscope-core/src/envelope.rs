@@ -580,8 +580,9 @@ pub struct TopEntry {
     pub allocated_bytes: u64,
     /// Apparent bytes, the subtree's for a directory.
     pub apparent_bytes: u64,
-    /// The share of the root's total in the scan's size kind, in percent
-    /// with one decimal.
+    /// The share of the root's total it is charged with, in the scan's
+    /// size kind, in percent with one decimal: none for a file whose bytes
+    /// count at another link or clone member, so that the shares add up.
     pub pct_of_root: f64,
     /// Non-directories in the subtree; 1 for a file.
     pub file_count: u64,
@@ -629,7 +630,9 @@ pub struct TreeEntry {
     pub allocated_bytes: u64,
     /// Apparent bytes, the subtree's for a directory.
     pub apparent_bytes: u64,
-    /// The share of the root's total, in percent with one decimal.
+    /// The share of the root's total it is charged with, in percent with
+    /// one decimal: none for a file whose bytes count at another link or
+    /// clone member, so that the shares add up.
     pub pct_of_root: f64,
     /// The share of its parent's total.
     pub pct_of_parent: f64,
@@ -661,7 +664,8 @@ pub struct ByTypeEntry {
     pub allocated_bytes: u64,
     /// Apparent bytes of its files, hard links counted once.
     pub apparent_bytes: u64,
-    /// The share of the root's total, in percent with one decimal.
+    /// The share of the root's total its files are charged with, in
+    /// percent with one decimal.
     pub pct_of_root: f64,
     /// Its files.
     pub file_count: u64,
@@ -937,7 +941,8 @@ pub struct CacheEntry {
     pub allocated_bytes: u64,
     /// Apparent bytes under it.
     pub apparent_bytes: u64,
-    /// Its share of the root's total, in percent.
+    /// Its share of the root's total, in percent: of the bytes charged
+    /// under it, as every list verb counts a share.
     pub pct_of_root: f64,
     /// Non-directories under it.
     pub file_count: u64,

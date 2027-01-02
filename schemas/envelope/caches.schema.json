@@ -58,7 +58,7 @@
           "x-since": "0.3"
         },
         "pct_of_root": {
-          "description": "Its share of the root's total, in percent.",
+          "description": "Its share of the root's total, in percent: of the bytes charged\nunder it, as every list verb counts a share.",
           "format": "double",
           "type": "number"
         },
