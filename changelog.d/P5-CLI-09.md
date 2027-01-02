@@ -16,7 +16,6 @@
 ### Deprecated
 
 - `explain --clones` is now `explain --extents`; `--clones` works until the next minor release, with a `deprecated_flag` warning.
-- `mcp --log-level` gives way to the global `-q`, `-v` and `--debug`, which now set the server's log; `--log-level` works until the next minor release, with a warning on stderr.
 
 ### Security
 

@@ -395,30 +395,6 @@ fn p5_cli_09_a_former_flag_s_name_works_with_a_warning() {
     );
     let help = String::from_utf8(run(&env, &["explain", "--help"]).stdout).unwrap();
     assert!(help.contains("--extents"), "{help}");
-    // mcp's --log-level: a warning on stderr, before the server starts.
-    let roots = env.tmp_dir().canonicalize().unwrap();
-    let out = run(
-        &env,
-        &["mcp", "--roots", text(&roots), "--log-level", "warn"],
-    );
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(out.stdout.is_empty());
-    let said = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        said.contains("warning: mcp --log-level is deprecated"),
-        "{said}"
-    );
-    assert!(said.contains("hint: Run duscope mcp with -q"), "{said}");
-    let out = run(
-        &env,
-        &["mcp", "--roots", text(&roots), "--log-level", "warn", "-q"],
-    );
-    assert!(out.status.success());
-    assert!(!String::from_utf8_lossy(&out.stderr).contains("deprecated"));
     let help = String::from_utf8(run(&env, &["mcp", "--help"]).stdout).unwrap();
     assert!(!help.contains("--log-level"), "{help}");
     assert!(help.contains("-q errors alone,"), "{help}");
@@ -426,6 +402,44 @@ fn p5_cli_09_a_former_flag_s_name_works_with_a_warning() {
         help.contains("-v what the server does, --debug every message"),
         "{help}"
     );
+}
+
+/// P5-CLI-12B: `mcp --log-level`, which set the server's log before `-q`,
+/// `-v` and `--debug` did, is an argument `mcp` does not take: the command
+/// line is refused as with any unknown flag, and nothing is served, whatever
+/// level it names and whichever verbosity flag stands beside it.
+#[test]
+fn p5_cli_12b_mcp_refuses_log_level_as_any_unknown_flag() {
+    let env = TestEnv::new();
+    let roots = env.tmp_dir().canonicalize().unwrap();
+    let refusal = |flag: &[&str]| {
+        let args = [&["mcp", "--roots", text(&roots)], flag].concat();
+        let out = run(&env, &args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let said = String::from_utf8(out.stderr).unwrap();
+        assert!(!said.contains("serving on stdin"), "{args:?}: {said}");
+        assert!(!said.contains("deprecated"), "{args:?}: {said}");
+        said
+    };
+    let unknown = refusal(&["--no-such-flag"]);
+    assert!(
+        unknown.starts_with("error: unexpected argument '--no-such-flag' found"),
+        "{unknown}"
+    );
+    for flag in [
+        &["--log-level", "warn"][..],
+        &["--log-level", "debug", "-q"],
+        &["--log-level=info"],
+        &["-v", "--log-level", "error"],
+    ] {
+        let said = refusal(flag);
+        assert_eq!(
+            said.lines().next(),
+            Some("error: unexpected argument '--log-level' found"),
+            "{flag:?}: {said}"
+        );
+    }
 }
 
 /// What clap's refusal of `arg`, an argument `top` does not take, shows on

@@ -14,7 +14,7 @@
 # home's configuration, and the client is installed there from npm at the
 # version its script pins. `duscope` on the client's PATH is a shim that runs
 # the binary given with --duscope as the client asked, adding only
-# `--log-level debug` with the binary's log going to a file: the registered
+# `--debug` with the binary's log going to a file: the registered
 # command line is the documented one, and the log shows what the binary
 # received and answered.
 #
@@ -131,7 +131,7 @@ smoke_init() {
 # asked; \`duscope mcp\` also logs at debug level to the smoke test's file.
 if [[ \${1:-} == mcp ]]; then
     printf 'argv: %s\n' "\$*" >>$log
-    exec $real "\$@" --log-level debug 2>>$log
+    exec $real "\$@" --debug 2>>$log
 fi
 exec $real "\$@"
 EOF
@@ -369,7 +369,7 @@ fail() {
 
 # verify: checks the binary's log and the answer, and ends the script.
 verify() {
-    section "The binary's log (duscope mcp --log-level debug)"
+    section "The binary's log (duscope mcp --debug)"
     cat "$SERVER_LOG" >>"$LOG"
     section "Answer"
     cat "$ANSWER" >>"$LOG"

@@ -318,10 +318,8 @@ it, as for every verb. A client that does not read stderr does not stall the ser
 waits at most a second to be written, and while stderr goes unread the server keeps up to 64 KiB
 of lines and drops the rest, then says how many it dropped once stderr is read again (`duscope:
 warn: dropped 12 log records: stderr was not read`). A client should still read stderr, or send
-it to a file: what is dropped is lost.
-`--log-level`, which set it before, still works until the next minor
-release, with a `deprecated_flag` warning at start. Nothing but protocol messages goes to stdout,
-so the server refuses the output flags that name a format, a file or fields (`--json`, `--plain`,
+it to a file: what is dropped is lost. Nothing but protocol messages goes to stdout, so the
+server refuses the output flags that name a format, a file or fields (`--json`, `--plain`,
 `--format`, `-o`, `--fields`, `--detail`, `--header`, `-0`); `--max-chars` caps its results.
 
 ## Ask before `duscope clean`

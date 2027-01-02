@@ -1342,9 +1342,9 @@ first can read such a call otherwise.
   still be refused for what it passes ("Paths", above). Every path outside the roots gets that
   same refusal, except one holding `..`, a relative one with no scan root and one past 4,096
   bytes: each gets the refusal of that, decided by the path's text alone. Where a refused path
-  led goes to the log at debug level alone: `--log-level debug`, or `DUSCOPE_LOG` or
-  `RUST_LOG` set to it, as a shell may set them for other programs, and an MCP client may keep
-  a server's stderr. `scan_not_found` for a path a scan does not hold, and
+  led goes to the log at debug level alone: `--debug`, or `DUSCOPE_LOG` or `RUST_LOG` set to
+  it, as a shell may set them for other programs, and an MCP client may keep a server's
+  stderr. `scan_not_found` for a path a scan does not hold, and
   `incompatible_scans`, name the root of a saved scan taken above the roots, as a result's
   `scan` block does. `docs/limits.md` says what a client can still tell apart.
 - **What a reply quotes.** No tool's error holds text read from a file, nor a path built from

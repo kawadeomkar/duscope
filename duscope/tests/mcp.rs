@@ -531,7 +531,7 @@ fn p3_mcp_03_stdout_holds_protocol_messages_alone() {
     let (home, _) = saved_home(&env);
     let served = serve(
         &env,
-        &[roots(&[&home]), vec!["--log-level".into(), "debug".into()]].concat(),
+        &[roots(&[&home]), vec!["--debug".into()]].concat(),
         &[
             request(1, "server/discover", &json!({})),
             request(2, "tools/list", &json!({})),

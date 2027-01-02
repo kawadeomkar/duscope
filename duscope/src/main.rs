@@ -22,7 +22,7 @@ use clap::{ArgMatches, CommandFactory, FromArgMatches, ValueEnum};
 use duscope_core::CoreError;
 use duscope_core::config::{Config, ConfigSource};
 
-use cli::{Cli, McpArgs, TreemapWhen, Verb};
+use cli::{Cli, TreemapWhen, Verb};
 use out::{Capture, Output, OutputArgs};
 use verbs::{Exit, Failure};
 
@@ -57,13 +57,9 @@ fn main() -> ExitCode {
     if let Some(file) = &cli.output.output {
         out::hold_descriptor(file);
     }
-    log::init(match &cli.verb {
-        Some(Verb::Mcp(McpArgs {
-            log_level: Some(level),
-            ..
-        })) => log::Filter::parse(level.name()),
-        _ => log::filter(cli.global.verbosity(), |name| std::env::var(name).ok()),
-    });
+    log::init(log::filter(cli.global.verbosity(), |name| {
+        std::env::var(name).ok()
+    }));
     // mcp's stdout carries the protocol alone: a failure to start goes to
     // stderr. A configuration file that cannot be read says to run mcp
     // again, as execute names every other verb.
@@ -71,12 +67,7 @@ fn main() -> ExitCode {
         verbs::set_running_verb(cli.verb.as_ref());
         let served = verbs::own_text(cli.verb.as_ref())
             .map_or(Ok(()), |does| verbs::refuse_output_flags(&cli.output, does))
-            .and_then(|()| {
-                if args.log_level.is_some() && !cli.global.quiet {
-                    out::warn(&[verbs::mcp::log_level_deprecated()]);
-                }
-                verbs::mcp::serve(args, &cli.global, &cli.output)
-            });
+            .and_then(|()| verbs::mcp::serve(args, &cli.global, &cli.output));
         return match served {
             Ok(()) => ExitCode::SUCCESS,
             Err(failure) => {

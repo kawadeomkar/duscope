@@ -352,8 +352,8 @@ fn p5_sec_08_what_a_refused_path_resolves_to_goes_to_the_debug_log_alone() {
     let resolved = resolved.to_str().unwrap();
     for (extra, logged) in [
         (&[][..], false),
-        (&["--log-level", "info"][..], false),
-        (&["--log-level", "debug"][..], true),
+        (&["-v"][..], false),
+        (&["--debug"][..], true),
     ] {
         let mut server = Server::start(&env, &root, extra);
         let reply = server.call("duscope_summary", &json!({"path": sent}));

@@ -1219,7 +1219,7 @@ fn p3_mcp_06_rmcp_cancels_a_running_call_which_is_never_answered() {
     let env = TestEnv::new();
     let root = small_tree(&env);
     let (cancelled, transcript) = session(
-        spawn(&env, &roots(&root, &["--log-level", "debug"]), &[]),
+        spawn(&env, &roots(&root, &["--debug"]), &[]),
         discover(),
         ProtocolVersion::LATEST,
         |client, _| async move {
@@ -1262,7 +1262,7 @@ fn p3_mcp_06_rmcp_cancels_a_queued_call_which_never_runs() {
     let root = small_tree(&env);
     let queued_root = root.join("largest-dir");
     let ((first, queued, last, probes), transcript) = session(
-        spawn(&env, &roots(&root, &["--log-level", "debug"]), &[]),
+        spawn(&env, &roots(&root, &["--debug"]), &[]),
         discover(),
         ProtocolVersion::LATEST,
         |client, _| async move {
@@ -1924,7 +1924,7 @@ fn p5_mcp_01_a_real_call_past_its_deadline_before_it_acts_moves_nothing() {
         let ((stopped, next), transcript) = session(
             spawn(
                 &env,
-                &roots(&root, &["--allow-delete", "--log-level", "debug"]),
+                &roots(&root, &["--allow-delete", "--debug"]),
                 &[("DUSCOPE_TEST_MCP_DEADLINE_MS", "0")],
             ),
             lifecycle,
@@ -1989,7 +1989,7 @@ fn p5_mcp_01_a_real_call_queued_when_the_input_ends_moves_nothing() {
     let mut child = env
         .cmd()
         .arg("mcp")
-        .args(roots(&root, &["--allow-delete", "--log-level", "debug"]))
+        .args(roots(&root, &["--allow-delete", "--debug"]))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(File::create(&stderr).unwrap())
@@ -2342,7 +2342,7 @@ fn p5_core_04_a_call_past_its_deadline_stops_the_walk_its_plan_makes() {
     let ((stopped, next), transcript) = session(
         spawn(
             &env,
-            &roots(&root, &["--allow-delete", "--log-level", "debug"]),
+            &roots(&root, &["--allow-delete", "--debug"]),
             &[("DUSCOPE_TEST_MCP_DEADLINE_MS", "0")],
         ),
         lifecycle,
@@ -2483,11 +2483,7 @@ fn p5_mcp_03_a_path_not_its_handles_is_refused_before_anything_is_planned() {
         bare.as_object_mut().unwrap().remove("path");
         calls.push(json!({"items": [one, bare], "dry_run": false}));
         let (results, transcript) = session(
-            spawn(
-                &env,
-                &roots(&root, &["--allow-delete", "--log-level", "debug"]),
-                &[],
-            ),
+            spawn(&env, &roots(&root, &["--allow-delete", "--debug"]), &[]),
             lifecycle,
             version,
             |client, _| async move {
@@ -2702,7 +2698,7 @@ fn p5_mcp_03_linux_a_request_past_the_message_bound_is_refused_whole() {
     let mut child = env
         .cmd()
         .arg("mcp")
-        .args(roots(&root, &["--allow-delete", "--log-level", "debug"]))
+        .args(roots(&root, &["--allow-delete", "--debug"]))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(File::create(&stderr).unwrap())

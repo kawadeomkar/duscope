@@ -718,7 +718,7 @@ fn p3_mcp_01_stdout_is_byte_clean_at_debug_level() {
 }
 
 /// Logs every record at debug level and above to stderr, as `duscope mcp
-/// --log-level debug` does.
+/// --debug` does.
 struct Stderr;
 
 impl log::Log for Stderr {
