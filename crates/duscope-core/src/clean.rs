@@ -63,19 +63,21 @@
 //! path opened without following a symbolic link, the item's device and
 //! inode checked again before anything is removed, a directory emptied
 //! bottom up, never across a mount nor into a btrfs subvolume, whose hints
-//! name `umount` and `btrfs subvolume delete`; only then is `freed_bytes`
-//! counted, as the bytes on disk of each inode whose last link went.
+//! name `umount` and `btrfs subvolume delete`, nor a folder with more than
+//! one hard link; only then is `freed_bytes` counted, as the bytes on disk of
+//! each inode whose last link went.
 //!
 //! A plan shown and answered is made again before it acts
 //! ([`clean_recheck_until`]): what arrives in a directory while the question
 //! waits would otherwise go with it, unasked. Each item still at its path as
 //! the plan saw it (its device and inode) is measured again; one gone or
 //! replaced since, or refused now, fails on its own and moves nothing, as the
-//! act's own checks would leave it. [`Plan::drift`] then holds what the items
-//! that act free now to `--expect-bytes`, or, without it, to what they freed
-//! in the plan shown, within 1%: beyond it nothing is acted on. What the act
-//! counts (`trashed_bytes`) is then what the items measured just before it,
-//! for each item the move reports moved.
+//! act's own checks would leave it, the refused one shown as refused with its
+//! reason. [`Plan::drift`] then holds what the items that act free now to
+//! `--expect-bytes`, or, without it, to what they freed in the plan shown,
+//! within 1%: beyond it nothing is acted on. What the act counts
+//! (`trashed_bytes`) is then what the items measured just before it, for each
+//! item the move reports moved.
 //!
 //! [`within_one_percent`] is `--expect-bytes`' test, made before anything is
 //! touched. [`Plan::refuse_unexpected_items`] holds each item to its own
@@ -105,9 +107,9 @@ use crate::CoreError;
 use crate::envelope::{CleanPlan, ErrorObject, Explain, PlanItem, name_fields, path_fields};
 use crate::handle::KEY_FILE;
 use crate::index::reader::range::{Ascending, Held, Pass, dir_at, file_at, sum};
-use crate::index::reader::{Placed, layout_error, misplaced};
+use crate::index::reader::{Placed, layout_error, misplaced, own_size};
 use crate::index::writer::{AUTOMOUNT, EXCLUDED, EXCLUDED_CACHE, FIRMLINK};
-use crate::index::{Index, default_dir};
+use crate::index::{Index, IndexVolume, default_dir};
 use crate::live::{InDir, Unread};
 use crate::query::explain::excluded_bytes;
 use crate::query::{ExplainQuery, TreeView, explain, explain_stat, kind_name};
@@ -158,6 +160,13 @@ pub struct Plan {
     idents: Vec<(u64, u64)>,
     /// Where each item's figures come from, in the plan's order.
     priced: Vec<Priced>,
+    /// Whether the saved scan gave a row for each item, in the plan's order.
+    in_scan: Vec<bool>,
+    /// The bytes on disk the plan's own walk met of each item, each inode
+    /// once, where one walked it: counted the same way in every plan, where
+    /// an item's `allocated_bytes` may come from the scan in one and from
+    /// the tree in the next, and the two count a link apart.
+    walked: Vec<Option<u64>>,
 }
 
 /// Where an item's figures come from.
@@ -181,6 +190,25 @@ enum Priced {
 }
 
 impl Plan {
+    /// Fails ([`CoreError::IndexCorrupt`]) where `index`, the saved scan the
+    /// plan is made against, gave no row for an item whose handle was read
+    /// from it, which `of_scan` says of each item, in the plan's order.
+    /// `explain` found the entry there by the lookup the plan asks again, so
+    /// a scan that no longer finds it is damaged. A handle `explain` made with
+    /// no saved scan names none, and its item is the tree's.
+    pub fn hold_handles(&self, of_scan: &[bool], index: &Index) -> Result<(), CoreError> {
+        let rows = self.plan.items.iter().zip(&self.in_scan).zip(of_scan);
+        for ((item, in_scan), of_scan) in rows {
+            if *of_scan && !in_scan {
+                return Err(index.corrupt(&layout_error(format!(
+                    "it has no row for {}, whose handle was read from it",
+                    item.path
+                ))));
+            }
+        }
+        Ok(())
+    }
+
     /// The items that changed since the saved scan, whose figures come from
     /// the tree: the `changed_since_scan` warning's count.
     pub fn changed_count(&self) -> usize {
@@ -328,50 +356,98 @@ const DRIFTED: usize = 3;
 /// again after the answer ([`Plan::drift`]): over the items that would act,
 /// what they freed when shown and free now, `--expect-bytes` when given, and
 /// each item whose figure moved, by its path, then and now (`None`: not
-/// known).
+/// known). An item neither plan knows the figure of, as where part of it
+/// cannot be read, counts in neither total: it is held by its bytes on disk,
+/// those of it that the plan's walk reached.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Drift {
-    /// What the items that would act freed in the plan shown.
+    /// What the items that would act freed in the plan shown, those whose
+    /// figure is known.
     pub shown: u64,
     /// What they free now.
     pub now: u64,
     /// `--expect-bytes`, which the plan is held to when given.
     pub expected: Option<u64>,
-    /// Each item whose figure moved: its path, then and now.
+    /// Each item whose figure moved: its path, then and now. An item neither
+    /// plan knows the figure of has two entries: its figure, `None` twice,
+    /// then its bytes on disk.
     pub items: Vec<(String, Option<u64>, Option<u64>)>,
 }
 
 impl Drift {
-    /// The drift in one sentence, each figure as `size` writes it, ending
-    /// with why nothing was `moved` (moved, deleted): the totals, then the
-    /// first items that changed and how many more did.
+    /// The drift in words, each figure as `size` writes it, with why nothing
+    /// was `moved` (moved, deleted): a sentence on what the plan frees, the
+    /// totals, then the first items that changed and how many more did; and
+    /// one on the items whose figure no plan knows, by their bytes on disk.
+    /// Either is left out where nothing it speaks of moved.
     pub fn message(&self, size: &dyn Fn(u64) -> String, moved: &str) -> String {
+        let (mut known, mut unknown) = (Vec::new(), Vec::new());
+        let mut items = self.items.iter();
+        while let Some(item) = items.next() {
+            if let (_, None, None) = item {
+                unknown.extend(items.next());
+            } else {
+                known.push(item);
+            }
+        }
         let held = match self.expected {
             Some(n) => format!("not within 1% of --expect-bytes {}", size(n)),
             None => "more than 1%".to_owned(),
         };
-        let figure = |bytes: Option<u64>| bytes.map_or_else(|| "not known".to_owned(), size);
-        let mut message = format!(
-            "while the question waited, what the plan frees went from {} to {}, {held}, so \
-             nothing was {moved}",
-            size(self.shown),
-            size(self.now)
-        );
-        let named: Vec<String> = self
-            .items
-            .iter()
-            .take(DRIFTED)
-            .map(|(path, then, now)| format!("{path} from {} to {}", figure(*then), figure(*now)))
-            .collect();
-        if !named.is_empty() {
-            message.push_str(": ");
-            message.push_str(&named.join("; "));
+        let mut message = "while the question waited, ".to_owned();
+        let frees = unknown.is_empty()
+            || self.expected.is_some()
+            || known
+                .iter()
+                .any(|(_, then, now)| then.is_none() || now.is_none())
+            || !within_one_percent(self.now, self.shown);
+        if frees {
+            let _ = write!(
+                message,
+                "what the plan frees went from {} to {}, {held}, so nothing was {moved}",
+                size(self.shown),
+                size(self.now)
+            );
+            name_moved(&mut message, &known, size);
         }
-        let more = self.items.len().saturating_sub(DRIFTED);
-        if more > 0 {
-            let _ = write!(message, "; and {more} more");
+        if !unknown.is_empty() {
+            let whose = match unknown.len() {
+                1 => "1 item whose freed bytes are not known changed".to_owned(),
+                n => format!("{n} items whose freed bytes are not known changed"),
+            };
+            let _ = if frees {
+                write!(
+                    message,
+                    ". The bytes on disk of {whose} by more than 1% too"
+                )
+            } else {
+                write!(
+                    message,
+                    "the bytes on disk of {whose} by more than 1%, so nothing was {moved}"
+                )
+            };
+            name_moved(&mut message, &unknown, size);
         }
         message
+    }
+}
+
+/// Adds the first of `items`, entries of [`Drift::items`], to `message`,
+/// each path with its figures then and now, and how many more there are.
+fn name_moved(
+    message: &mut String,
+    items: &[&(String, Option<u64>, Option<u64>)],
+    size: &dyn Fn(u64) -> String,
+) {
+    let figure = |bytes: Option<u64>| bytes.map_or_else(|| "not known".to_owned(), size);
+    for (n, (path, then, now)) in items.iter().take(DRIFTED).enumerate() {
+        let (then, now) = (figure(*then), figure(*now));
+        let before = if n == 0 { ": " } else { "; " };
+        let _ = write!(message, "{before}{path} from {then} to {now}");
+    }
+    let more = items.len().saturating_sub(DRIFTED);
+    if more > 0 {
+        let _ = write!(message, "; and {more} more");
     }
 }
 
@@ -383,41 +459,59 @@ impl Plan {
     /// (`--expect-bytes`), what they free now must meet it, every figure
     /// known; without, it must lie within 1% of what they freed in this
     /// plan, and no item's figure may have become known or unknown since.
+    /// What neither plan knows the figure of is held by its bytes on disk,
+    /// as the plan's own walk met them, each such item within 1% of its own:
+    /// counted as 0 it could grow by any amount unseen, and counted with the
+    /// others it would hide what they gained, or they what it did.
     pub fn drift(&self, now: &Plan, expected: Option<u64>) -> Option<Drift> {
-        let acting: Vec<(Option<u64>, &PlanItem)> = self
-            .plan
-            .items
-            .iter()
-            .zip(&now.plan.items)
-            .filter(|(_, item)| item.action != "refused" && item.error.is_none())
-            .map(|(shown, item)| (shown.frees_bytes, item))
+        let acting: Vec<(usize, &PlanItem, &PlanItem)> = (0..)
+            .zip(self.plan.items.iter().zip(&now.plan.items))
+            .filter(|(_, (_, item))| item.action != "refused" && item.error.is_none())
+            .map(|(at, (then, now))| (at, then, now))
             .collect();
-        let shown: u64 = acting.iter().map(|(then, _)| then.unwrap_or(0)).sum();
-        let total: u64 = acting
-            .iter()
-            .map(|(_, item)| item.frees_bytes.unwrap_or(0))
-            .sum();
+        let on_disk =
+            |plan: &Plan, at: usize| plan.walked[at].unwrap_or(plan.plan.items[at].allocated_bytes);
+        // `--expect-bytes` is held to the whole plan shown, whatever is
+        // refused since.
+        let shown: u64 = match expected {
+            Some(_) => self.plan.total_frees_bytes,
+            None => acting
+                .iter()
+                .filter_map(|(_, then, _)| then.frees_bytes)
+                .sum(),
+        };
+        let total: u64 = acting.iter().filter_map(|(.., now)| now.frees_bytes).sum();
+        // The entries of each item whose figure moved.
+        let mut items = Vec::new();
+        let mut known = true;
+        let mut unread_held = true;
+        for &(at, then, item) in &acting {
+            let (was, is) = (then.frees_bytes, item.frees_bytes);
+            known &= was.is_some() == is.is_some();
+            let mut moved = |was, is| items.push((item.path.clone(), was, is));
+            if was != is {
+                moved(was, is);
+            } else if is.is_none() {
+                let (was, is) = (on_disk(self, at), on_disk(now, at));
+                if !within_one_percent(is, was) {
+                    unread_held = false;
+                    moved(None, None);
+                    moved(Some(was), Some(is));
+                }
+            }
+        }
         let holds = match expected {
             Some(n) => {
-                acting.iter().all(|(_, item)| item.frees_bytes.is_some())
+                acting.iter().all(|(.., now)| now.frees_bytes.is_some())
                     && within_one_percent(total, n)
             }
-            None => {
-                acting
-                    .iter()
-                    .all(|(then, item)| then.is_some() == item.frees_bytes.is_some())
-                    && within_one_percent(total, shown)
-            }
+            None => known && unread_held && within_one_percent(total, shown),
         };
-        (!holds).then(|| Drift {
+        (!holds).then_some(Drift {
             shown,
             now: total,
             expected,
-            items: acting
-                .iter()
-                .filter(|(then, item)| *then != item.frees_bytes)
-                .map(|(then, item)| (item.path.clone(), *then, item.frees_bytes))
-                .collect(),
+            items,
         })
     }
 }
@@ -473,7 +567,9 @@ pub fn plan_acts(plan: &CleanPlan, skip_refused: bool) -> bool {
 /// item from a handle that has changed since the scan
 /// ([`CoreError::PathChanged`]) and an item named twice or inside another
 /// ([`CoreError::CleanOverlap`]): each fails the whole list, before
-/// anything moves. [`clean_execute`] then goes on past an item that fails.
+/// anything moves. So does a saved scan that is damaged where the plan reads
+/// it, whatever else the plan found ([`CoreError::IndexCorrupt`]).
+/// [`clean_execute`] then goes on past an item that fails.
 pub fn clean_plan(
     items: &[CleanItem],
     index: &Index,
@@ -503,12 +599,13 @@ pub fn clean_plan_until(
 /// acts on whose path still holds the device and inode it saw is planned
 /// again, with its figures as they are now; an item gone or replaced since
 /// keeps its figures and fails as the act would fail it (`path_changed`),
-/// and one the plan made again refuses keeps them and fails `refused_path`
-/// with the reason: neither moves. [`Plan::drift`] says whether what the
-/// others free now still answers the question; [`clean_execute`] acts on
-/// the plan returned. The plan made again fails as [`clean_plan_until`]
-/// does: an item from a handle that changed since the scan is
-/// [`CoreError::PathChanged`].
+/// and one the plan made again refuses keeps them and is refused in the plan
+/// returned, with its `reason`, and with the error (`refused_path`) that
+/// makes it one of the act's failures: neither moves, and the totals leave
+/// the refused one out. [`Plan::drift`] says whether what the others free
+/// now still answers the question; [`clean_execute`] acts on the plan
+/// returned. The plan made again fails as [`clean_plan_until`] does: an item
+/// from a handle that changed since the scan is [`CoreError::PathChanged`].
 pub fn clean_recheck_until(
     shown: &Plan,
     items: &[CleanItem],
@@ -546,10 +643,15 @@ fn rechecked(
         let made = planned(&again, index, q, shown.method, stop)?;
         for (k, &at) in still.iter().enumerate() {
             let item = &made.plan.items[k];
+            now.in_scan[at] = made.in_scan[k];
+            now.walked[at] = made.walked[k];
             if made.idents[k] != shown.idents[at] {
                 now.plan.items[at].error = Some(changed(&item.path));
             } else if let Some(reason) = item.reason.filter(|_| item.action == "refused") {
-                now.plan.items[at].error = Some(refused_now(&item.path, reason, moved));
+                let now = &mut now.plan.items[at];
+                now.action = "refused";
+                now.reason = Some(reason);
+                now.error = Some(refused_now(&item.path, reason, moved));
             } else {
                 now.plan.items[at] = item.clone();
                 now.priced[at] = made.priced[k];
@@ -579,8 +681,30 @@ fn refused_now(path: &str, reason: &str, moved: &str) -> ErrorObject {
     )
 }
 
-/// [`clean_plan_until`], in one descent.
+/// [`clean_plan_until`], in one descent: the plan, or why there is none. A
+/// plan is refused when what it reads of the saved scan is damaged
+/// ([`Index::failure`]), whatever else it found.
 fn planned(
+    items: &[CleanItem],
+    index: &Index,
+    q: &ExplainQuery<'_>,
+    method: Method,
+    stop: &Arc<AtomicBool>,
+) -> Result<Plan, CoreError> {
+    let made = made(items, index, q, method, stop);
+    match index.failure() {
+        Some(message) => Err(CoreError::IndexCorrupt {
+            file: index.file().display().to_string(),
+            message,
+            budget_cut: index.budget_cut(),
+        }),
+        None => made,
+    }
+}
+
+/// The plan [`planned`] answers with, where the saved scan could be read.
+#[allow(clippy::too_many_lines)] // each item compared, then its figures
+fn made(
     items: &[CleanItem],
     index: &Index,
     q: &ExplainQuery<'_>,
@@ -605,10 +729,16 @@ fn planned(
     let mut planned = Vec::with_capacity(items.len());
     let mut ids = Vec::with_capacity(items.len());
     let mut priced = Vec::with_capacity(items.len());
+    let mut in_scan = Vec::with_capacity(items.len());
+    let mut walked = Vec::with_capacity(items.len());
+    let mut links_of = Vec::with_capacity(items.len());
     let mut unentered_bytes = Vec::with_capacity(items.len());
     let mut linked = HashSet::new();
     // What the scan's excludes left out, which no row holds.
     let rules = LeftOut::of(index);
+    // The folders of the scan held to their rows for this plan alone: one
+    // made again after the question reads them again.
+    let mut held = HashSet::new();
     // Read once, after the scan has been asked for the first item: a plan
     // given up on from there has met a scan that cannot be read, and says so.
     let mut kept: Option<Kept> = None;
@@ -619,7 +749,7 @@ fn planned(
         let stat = &found.stat;
         let below = index.below_root(&item.path);
         let under_root = below.is_some();
-        let id = below.and_then(|rel| index.lookup(rel));
+        let id = below.and_then(|rel| in_rows(index, &rel, stat.kind, &mut held, stop));
         found.left_out = rules
             .as_ref()
             .zip(id)
@@ -628,8 +758,8 @@ fn planned(
             Some(kept) => &*kept,
             none => none.insert(Kept::of(index, q.env).map_err(stopped)?),
         };
-        let (reason, from, walk) =
-            judged(item, found, index, (id, under_root), kept, method, stop)?;
+        let (reason, compared) = judged(item, found, index, (id, under_root), kept, method, stop)?;
+        let Compared { from, walk, links } = compared;
         if from == Priced::Changed && item.handle.is_some() {
             return Err(CoreError::PathChanged(format!(
                 "{} has changed since the saved scan its handle was read from: it is not what \
@@ -672,6 +802,9 @@ fn planned(
         planned.push(plan_item(&item.path, stat, &facts, reason, method));
         ids.push(id.filter(|_| from_scan));
         priced.push(from);
+        in_scan.push(id.is_some());
+        walked.push(walk.as_ref().map(|walk| walk.allocated));
+        links_of.push(links);
         unentered_bytes.push(
             walk.filter(|_| from == Priced::Partly)
                 .map_or(0, |walk| walk.unentered),
@@ -681,7 +814,9 @@ fn planned(
         return Err(CoreError::PlanStopped);
     }
     before_frees();
-    plan_frees(index, &ids, &mut planned, &|| stop.load(Ordering::Relaxed))?;
+    plan_frees_held(index, &ids, Some(&links_of), &mut planned, &|| {
+        stop.load(Ordering::Relaxed)
+    })?;
     add_unentered(&mut planned, &unentered_bytes);
     let (total_allocated_bytes, total_frees_bytes) = totals(&planned);
     Ok(Plan {
@@ -695,7 +830,35 @@ fn planned(
         method,
         idents: founds.iter().map(|found| found.stat.ident()).collect(),
         priced,
+        in_scan,
+        walked,
     })
+}
+
+/// The scan's id of an item at `rel`, components below the scan's root, which
+/// the tree holds now as a `kind`; `None` where the scan has no row for it.
+///
+/// Such an item reads as made since the scan once the folder its path leaves
+/// the scan in is held to its own row ([`Index::hold_entries`]): its entries
+/// of the next name's kind, as the tree has it now. What was a folder in the
+/// scan and is none now, or the reverse, is not looked for among those of the
+/// other kind. `held` has the folders read already for this plan, and of
+/// which kind: each is read once.
+fn in_rows(
+    index: &Index,
+    rel: &[&[u8]],
+    kind: Kind,
+    held: &mut HashSet<(u32, bool)>,
+    stop: &AtomicBool,
+) -> Option<u32> {
+    let found = index.search(rel.iter().copied());
+    if let Err(Some((dir, n))) = found {
+        let dirs = n + 1 < rel.len() || kind == Kind::Dir;
+        if held.insert((dir, dirs)) {
+            index.hold_entries(dir, dirs, stop);
+        }
+    }
+    found.ok()
 }
 
 /// An item of a plan as [`read_item`] read it.
@@ -942,8 +1105,9 @@ fn before_frees() {
 fn before_frees() {}
 
 /// Why `item`, found as `found`, is refused, if it is, where its figures
-/// come from, and the walk that measured it, if one did. `id` is its entry
-/// in `index`, and `under_root` whether the scan's root holds it.
+/// come from, with the walk that measured it, if one did ([`Compared`]). `id`
+/// is its entry in `index`, and `under_root` whether the scan's root holds
+/// it.
 fn judged(
     item: &CleanItem,
     found: &Found,
@@ -952,41 +1116,42 @@ fn judged(
     kept: &Kept,
     method: Method,
     stop: &Arc<AtomicBool>,
-) -> Result<(Option<&'static str>, Priced, Option<Walked>), CoreError> {
+) -> Result<(Option<&'static str>, Compared), CoreError> {
     let reason = refusal(&item.path, found, index, (id, under_root), kept)?;
     let is_dir = found.stat.kind == Kind::Dir;
-    let (from, walk) = match id {
+    let compared = match id {
         // Made since the scan: a directory with what is under it, not its
         // inode alone.
-        None if under_root && is_dir => (
+        None if under_root && is_dir => Compared::of(
             Priced::Unscanned,
             Some(measured(item, found, None, kept, stop)?),
         ),
-        None => (Priced::Unscanned, None),
+        None => Compared::of(Priced::Unscanned, None),
         // A refused item moves nothing: the scan's figures stand.
-        Some(_) if reason.is_some() => (Priced::Scan, None),
+        Some(_) if reason.is_some() => Compared::of(Priced::Scan, None),
         Some(id) => compared(index, id, item, found, kept, stop)?,
     };
     // Refused for what the walk met: its figures move nothing, and the scan's
     // stand where it has a row.
-    let refused = |reason| match id {
-        Some(_) => (reason, Priced::Scan, None),
-        None => (reason, from, walk),
+    let met = compared.walk.filter(|_| reason.is_none());
+    let refused = |reason, compared| match id {
+        Some(_) => (reason, Compared::of(Priced::Scan, None)),
+        None => (reason, compared),
     };
-    Ok(match walk.filter(|_| reason.is_none()) {
+    Ok(match met {
         // A mount the mount table missed: by another spelling of its path,
         // say. Refused as one the table lists.
-        Some(met) if method == Method::Trash && met.mount => refused(Some("mount_point")),
+        Some(met) if method == Method::Trash && met.mount => refused(Some("mount_point"), compared),
         // A folder no plan moves, under another name than those on the way
         // to it: a bind mount's source, say. Refused as an item on the way
         // is.
-        Some(met) if met.holds.is_some() => refused(met.holds),
+        Some(met) if met.holds.is_some() => refused(met.holds, compared),
         // A folder with more than one hard link, the item or one under it:
         // its other links keep it, so the Trash frees nothing of it, and a
         // deletion, which empties it before it unlinks it, would empty it
         // under every link. Refused by either method.
-        Some(met) if met.linked => refused(Some("hard_linked_folder")),
-        _ => (reason, from, walk),
+        Some(met) if met.linked => refused(Some("hard_linked_folder"), compared),
+        _ => (reason, compared),
     })
 }
 
@@ -1001,6 +1166,31 @@ fn add_unentered(planned: &mut [PlanItem], unentered: &[u64]) {
                 *frees = frees.saturating_add(bytes);
                 item.frees_kind = Some("upper_bound");
             }
+        }
+    }
+}
+
+/// The files with more than one link that an item's rows hold, in id order:
+/// each one's id and its row's link count.
+type Links = Vec<(u32, u32)>;
+
+/// An item compared with what the saved scan holds of it.
+struct Compared {
+    /// Where its figures come from.
+    from: Priced,
+    /// The walk that measured it, if one did.
+    walk: Option<Walked>,
+    /// Its files with more than one link, where its rows were read.
+    links: Links,
+}
+
+impl Compared {
+    /// An item whose rows were not read.
+    fn of(from: Priced, walk: Option<Walked>) -> Compared {
+        Compared {
+            from,
+            walk,
+            links: Links::new(),
         }
     }
 }
@@ -1024,7 +1214,7 @@ fn compared(
     found: &Found,
     kept: &Kept,
     stop: &Arc<AtomicBool>,
-) -> Result<(Priced, Option<Walked>), CoreError> {
+) -> Result<Compared, CoreError> {
     let stat = &found.stat;
     let is_dir = stat.kind == Kind::Dir;
     let node = index.node(id);
@@ -1032,7 +1222,7 @@ fn compared(
         let walk = is_dir
             .then(|| measured(item, found, None, kept, stop))
             .transpose()?;
-        return Ok((Priced::Changed, walk));
+        return Ok(Compared::of(Priced::Changed, walk));
     }
     if !node.is_dir() {
         // As the walk reads them: devices, sockets and pipes hold no
@@ -1048,36 +1238,46 @@ fn compared(
             && node.apparent == stat.size
             && node.allocated == allocated
             && u64::from(node.nlink) == stat.nlink;
-        return Ok((if same { Priced::Scan } else { Priced::Changed }, None));
+        let from = if same { Priced::Scan } else { Priced::Changed };
+        let link = (node.nlink > 1).then_some((id, node.nlink));
+        return Ok(Compared {
+            links: link.into_iter().collect(),
+            ..Compared::of(from, None)
+        });
     }
     if !index.entered(id) {
         let walk = measured(item, found, None, kept, stop)?;
-        return Ok((Priced::Unscanned, Some(walk)));
+        return Ok(Compared::of(Priced::Unscanned, Some(walk)));
     }
     // Its rows are read as one range: held to the layout first.
     index.held_subtree(id)?;
     let skipped = unentered(index, id, node.last_id)?;
     let ways = (!skipped.is_empty()).then(|| Ways::in_scan(index, id, &skipped));
     let walk = measured(item, found, ways.as_ref(), kept, stop)?;
-    if walk.tally != rows(index, id, node.last_id, &skipped)? {
-        return Ok((Priced::Changed, Some(walk)));
+    let (tally, links) = tallied(index, id, node.last_id, &skipped)?;
+    let as_read = |from| Compared {
+        links,
+        ..Compared::of(from, Some(walk))
+    };
+    if walk.tally != tally {
+        return Ok(as_read(Priced::Changed));
     }
     // Rows under a directory the walk left out (one whose read failed part
     // way holds what it read before) were compared with nothing: the stored
     // totals that count them do not price the directory, the walk does.
     if skipped.iter().any(|dir| dir.last > dir.id) {
-        return Ok((Priced::Unscanned, Some(walk)));
+        return Ok(as_read(Priced::Unscanned));
     }
     // Priced from the scan, at the directory's stored totals: held to the
     // rows the walk was just compared with, so that a file whose rows match
     // the tree cannot price it at another figure.
     crate::check::hold_totals(index, id).map_err(|e| index.corrupt(&e))?;
     if walk.failed || walk.unentered > 0 {
-        Ok((Priced::Partly, Some(walk)))
+        Ok(as_read(Priced::Partly))
     } else {
         // Priced from the scan: the walk is kept for what it met that
         // refuses the item.
-        Ok((Priced::Scan, Some(walk)))
+        Ok(as_read(Priced::Scan))
     }
 }
 
@@ -1152,8 +1352,14 @@ const NANOS: i64 = 1_000_000_000;
 /// with the rest. The rows are read in one pass over both tables, every
 /// id from `id` to `last` held ([`Pass`]), so that a read a damaged page
 /// ends early fails, never tallies part of them; each range's sums are
-/// those its SQL aggregates made, a sum past 2^63 - 1 failing as SQL's.
-fn rows(index: &Index, id: u32, last: u32, skipped: &[Unentered]) -> Result<Tally, CoreError> {
+/// those its SQL aggregates made, a sum past 2^63 - 1 failing as SQL's. The
+/// pass gives as well the files it tallied that have more than one link.
+fn tallied(
+    index: &Index,
+    id: u32,
+    last: u32,
+    skipped: &[Unentered],
+) -> Result<(Tally, Links), CoreError> {
     let corrupt = |e: rusqlite::Error| index.corrupt(&e);
     // The ranges of ids to count: `id..=last` without each skipped
     // directory's `dir + 1..=last`, a range inside another counted once.
@@ -1178,9 +1384,10 @@ fn rows(index: &Index, id: u32, last: u32, skipped: &[Unentered]) -> Result<Tall
         ))
     };
     let mut dirs = read("id, parent_id, files_end, last_id", "dirs").map_err(corrupt)?;
-    let mut files = read("id, parent_id", "files").map_err(corrupt)?;
-    // Each row's id and figures, the columns after where it lies.
-    let row_of = |at: Placed, row: &rusqlite::Row<'_>, from: usize| {
+    let mut files = read("id, parent_id, nlink", "files").map_err(corrupt)?;
+    // Each row's id, figures and link count, the columns after where it
+    // lies.
+    let row_of = |at: Placed, row: &rusqlite::Row<'_>, table: &str, from: usize| {
         let figures: Row = (
             row.get(from)?,
             row.get(from + 1)?,
@@ -1188,17 +1395,24 @@ fn rows(index: &Index, id: u32, last: u32, skipped: &[Unentered]) -> Result<Tall
             row.get(from + 3)?,
         );
         let id = at.id;
-        Ok((at, (id, figures)))
+        own_size(table, id, "apparent", figures.0)?;
+        own_size(table, id, "allocated", figures.1)?;
+        let nlink: Option<u32> = match at.dir {
+            Some(_) => None,
+            None => row.get(2)?,
+        };
+        Ok((at, (id, figures, nlink)))
     };
     let dirs = dirs
-        .query_map([id, last], |row| row_of(dir_at(row)?, row, 4))
+        .query_map([id, last], |row| row_of(dir_at(row)?, row, "dirs", 4))
         .map_err(corrupt)?;
     let files = files
-        .query_map([id, last], |row| row_of(file_at(row)?, row, 2))
+        .query_map([id, last], |row| row_of(file_at(row)?, row, "files", 3))
         .map_err(corrupt)?;
+    let mut links = Links::new();
     let mut at = 0;
     for row in Pass::new(index, id, last, dirs, files).map_err(corrupt)? {
-        let (table, (row_id, row)) = match row.map_err(corrupt)? {
+        let (table, (row_id, row, nlink)) = match row.map_err(corrupt)? {
             Held::Dir(row) => (1, row),
             Held::File(row) => (0, row),
         };
@@ -1209,6 +1423,7 @@ fn rows(index: &Index, id: u32, last: u32, skipped: &[Unentered]) -> Result<Tall
             && first <= row_id
         {
             sums[at][table].add(row).map_err(corrupt)?;
+            links.extend(nlink.filter(|&n| n > 1).map(|n| (row_id, n)));
         }
     }
     let mut tally = Tally::new();
@@ -1240,13 +1455,19 @@ fn rows(index: &Index, id: u32, last: u32, skipped: &[Unentered]) -> Result<Tall
             tally.ctime_nanos = tally.ctime_nanos.saturating_add(nanos);
         }
     }
-    Ok(tally)
+    Ok((tally, links))
+}
+
+/// The tally [`tallied`] makes, alone.
+#[cfg(test)]
+fn rows(index: &Index, id: u32, last: u32, skipped: &[Unentered]) -> Result<Tally, CoreError> {
+    tallied(index, id, last, skipped).map(|(tally, _)| tally)
 }
 
 /// A row's apparent and allocated bytes, modification and change times.
 type Row = (i64, i64, Option<i64>, Option<i64>);
 
-/// The sums [`rows`] makes of a range of one table's rows, as SQL's
+/// The sums [`tallied`] makes of a range of one table's rows, as SQL's
 /// aggregates made them: their count, their apparent and allocated bytes,
 /// their newest modification and change times, and their change times'
 /// whole seconds and nanoseconds past them.
@@ -1719,7 +1940,9 @@ fn cut(path: &mut Vec<u8>, name: &[u8]) {
 ///
 /// The tally leaves out as well each file under `path` that `rules` say the
 /// saved scan's excludes left out, its bytes counted with those under the
-/// unentered directories. The rules hold `path`'s own path below the scan's
+/// unentered directories. A file with a link in both parts counts with what
+/// the rows hold, whichever link the walk meets first. The rules hold
+/// `path`'s own path below the scan's
 /// root, which every file's is matched below: the walk keeps a name and a
 /// parent of each directory it has met and not yet closed, and of each
 /// above one, and builds a file's path only to match it ([`Rels`]).
@@ -1736,6 +1959,8 @@ fn walked_by(
     let mut seen = HashSet::new();
     let mut allocated = 0u64;
     let mut under_unentered = 0u64;
+    // The files with more than one link counted there, met nowhere else yet.
+    let mut only_unentered = HashSet::new();
     let mut failed = false;
     let (mut mount, mut linked, mut holds) = (false, false, None);
     let mut tally = Tally::new();
@@ -1797,6 +2022,9 @@ fn walked_by(
         if under || left_out_by(&mut rels, &entry, stop) {
             if counted {
                 under_unentered = under_unentered.saturating_add(entry.allocated);
+                if entry.kind != Kind::Dir && entry.nlink > 1 {
+                    only_unentered.insert((entry.dev, entry.ino));
+                }
             }
             if let Some(dir) = entry.dir.filter(|_| under) {
                 left_out.insert(dir);
@@ -1807,6 +2035,10 @@ fn walked_by(
             tally.dirs += 1;
         } else {
             tally.files += 1;
+            // The scan's rows hold it: it is not among what they leave out.
+            if entry.nlink > 1 && only_unentered.remove(&(entry.dev, entry.ino)) {
+                under_unentered = under_unentered.saturating_sub(entry.allocated);
+            }
         }
         tally.apparent = tally.apparent.saturating_add(entry.apparent);
         tally.allocated = tally.allocated.saturating_add(entry.allocated);
@@ -2305,12 +2537,20 @@ fn refusal(
 /// lies outside the plan: the pass over `shared_members` counts each
 /// item's rows again, and a count that is not the range read's fails
 /// `index_corrupt`.
+///
+/// `links` gives each item's files whose rows say more than one link
+/// ([`compared`]), where its rows were read: `shared_members` must name a
+/// link group for each and for no other, but where the scan leaves links out
+/// of it ([`links_agree`]), and no group has fewer links than a file of
+/// it says. An item charged none of its bytes shares them with another
+/// entry. Rows that say otherwise fail `index_corrupt`.
 /// `stopped` is asked before each statement and at each row and group, and
 /// once it says so the plan fails ([`CoreError::PlanStopped`]).
 #[allow(clippy::too_many_lines)] // the groups of every item, then each item's figure
-fn plan_frees(
+fn plan_frees_held(
     index: &Index,
     ids: &[Option<u32>],
+    links: Option<&[Links]>,
     planned: &mut [PlanItem],
     stopped: &dyn Fn() -> bool,
 ) -> Result<(), CoreError> {
@@ -2333,27 +2573,50 @@ fn plan_frees(
         .collect();
     let mut members = index
         .db()
-        .prepare("SELECT link_first, clone_first FROM shared_members WHERE id BETWEEN ?1 AND ?2")
+        .prepare(
+            "SELECT link_first, clone_first, id FROM shared_members \
+             WHERE id BETWEEN ?1 AND ?2 ORDER BY id",
+        )
         .map_err(corrupt)?;
     // The items' ranges never overlap, so a group's links in the plan are
     // the sum of its links in each.
     let (mut links_in, mut clones_in) = (BTreeMap::<u32, u64>::new(), BTreeMap::<u32, u64>::new());
     let mut groups: Vec<BTreeSet<u32>> = Vec::with_capacity(moving.len());
     let mut read = Vec::with_capacity(moving.len());
-    for &(_, first, last) in &moving {
+    // The most links a file of each group says its inode has.
+    let mut said_of = BTreeMap::<u32, u32>::new();
+    for &(i, first, last) in &moving {
         go_on()?;
+        let node = index.node(first);
+        let mut said = links.map(|links| links[i].iter());
         let mut under = BTreeSet::new();
         let mut rows_read = 0u64;
         let rows = members
             .query_map([first, last], |row| {
-                Ok((row.get::<_, Option<u32>>(0)?, row.get::<_, Option<u32>>(1)?))
+                Ok((
+                    row.get::<_, Option<u32>>(0)?,
+                    row.get::<_, Option<u32>>(1)?,
+                    row.get::<_, u32>(2)?,
+                ))
             })
             .map_err(corrupt)?;
         for row in rows {
             go_on()?;
-            let (link, clone) = row.map_err(corrupt)?;
+            let (link, clone, member) = row.map_err(corrupt)?;
             rows_read += 1;
             if let Some(g) = link {
+                match said.as_mut().map(Iterator::next) {
+                    Some(Some(&(file, nlink))) if file == member => {
+                        let most = said_of.entry(g).or_default();
+                        *most = u32::max(*most, nlink);
+                    }
+                    Some(other) => {
+                        let file = other.map_or(member, |&(file, _)| file.min(member));
+                        links_agree(index, file)?;
+                        said = None;
+                    }
+                    None => {}
+                }
                 *links_in.entry(g).or_default() += 1;
                 under.insert(g);
             }
@@ -2361,6 +2624,16 @@ fn plan_frees(
                 *clones_in.entry(g).or_default() += 1;
                 under.insert(g);
             }
+        }
+        if let Some(&(file, _)) = said.as_mut().and_then(Iterator::next) {
+            links_agree(index, file)?;
+        }
+        if !node.is_dir() && !node.charged && under.is_empty() {
+            return Err(corrupt(misplaced(
+                "files",
+                first,
+                "its bytes are charged to another entry, and it shares them with none",
+            )));
         }
         groups.push(under);
         read.push(rows_read);
@@ -2380,7 +2653,10 @@ fn plan_frees(
             ))));
         }
     }
-    let links = link_sizes(index, &links_in, &go_on)?;
+    let mut links = link_sizes(index, &links_in, &go_on)?;
+    for (group, size) in &mut links {
+        *size = u64::max(*size, said_of.get(group).copied().unwrap_or(0).into());
+    }
     let mut outside = BTreeSet::new();
     for (within, sizes) in [(&links_in, &links), (&clones_in, &clones)] {
         for (&g, &n) in within {
@@ -2423,6 +2699,34 @@ fn plan_frees(
         });
     }
     Ok(())
+}
+
+/// [`plan_frees_held`], the items' rows not read before it.
+#[cfg(test)]
+fn plan_frees(
+    index: &Index,
+    ids: &[Option<u32>],
+    planned: &mut [PlanItem],
+    stopped: &dyn Fn() -> bool,
+) -> Result<(), CoreError> {
+    plan_frees_held(index, ids, None, planned, stopped)
+}
+
+/// Fails where `file`'s row and `shared_members` disagree on whether it has
+/// another link, but in a scan that leaves links out of that table: an
+/// import, whose file may not say how many links a file has, and one that met
+/// an overlay volume, whose inode numbers the scan's accounting does not
+/// trust ([`crate::accounting::charge`]).
+fn links_agree(index: &Index, file: u32) -> Result<(), CoreError> {
+    let overlay = |v: &IndexVolume| v.fs_type.eq_ignore_ascii_case("overlay");
+    if index.imported() || index.volumes().iter().any(overlay) {
+        return Ok(());
+    }
+    Err(index.corrupt(&misplaced(
+        "files",
+        file,
+        "its nlink and shared_members do not agree on whether it has another link",
+    )))
 }
 
 /// The rows of `shared_members` in each range of `ranges` (which never
@@ -2491,7 +2795,8 @@ fn members_whole(
 /// The links of each group of `links_in`, by its first id: its inode's
 /// count, from one read of the whole of `hardlinks`, which no damaged key
 /// ends, each key held above the one before ([`Ascending`]). Every group
-/// `shared_members` names has its row: one the read did not give fails.
+/// `shared_members` names has its row: one the read did not give fails, and
+/// so does a count no inode has, below 1 or past 32 bits.
 /// `go_on` is asked before the statement and at each row.
 fn link_sizes(
     index: &Index,
@@ -2518,10 +2823,17 @@ fn link_sizes(
         if !links_in.contains_key(&group) {
             continue;
         }
+        let nlink: i64 = row.get(3).map_err(corrupt)?;
+        let links = u32::try_from(nlink)
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| {
+                corrupt(layout_error(format!(
+                    "hardlinks: the nlink {nlink} of the group {group} is no link count"
+                )))
+            })?;
         let size = sizes.entry(group).or_insert(0);
-        if let Some(nlink) = row.get::<_, Option<i64>>(3).map_err(corrupt)? {
-            *size = u64::max(*size, u64::try_from(nlink).unwrap_or(0));
-        }
+        *size = u64::max(*size, links.into());
     }
     if let Some(group) = links_in.keys().find(|group| !sizes.contains_key(group)) {
         return Err(corrupt(layout_error(format!(
@@ -2568,7 +2880,10 @@ fn plan_item(
 }
 
 /// Acts on each item the plan does not refuse, by its method, recording its
-/// outcome: `trashed` or `deleted`, or `failed` with why.
+/// outcome: `trashed` or `deleted`, or `failed` with why. An item that
+/// failed as the plan was made again ([`clean_recheck_until`]) counts as
+/// failed here and is left, one refused then with no outcome, as any
+/// refused item has none.
 ///
 /// - **The Trash.** An item whose path no longer holds what the plan saw
 ///   (gone, or another device and inode) is `path_changed` and left alone;
@@ -2581,34 +2896,39 @@ fn plan_item(
 ///   [`remove_dir_checked`](duscope_walk::remove_dir_checked); a change on
 ///   the way to it or under it is `path_changed`, a mount point under it,
 ///   a btrfs subvolume (whose hint names `btrfs subvolume delete`, not
-///   `umount`), or a directory whose mount the system cannot tell,
-///   `refused_path`, and what was deleted before a failure stays deleted
-///   and counts in `freed_bytes`.
+///   `umount`), a directory whose mount the system cannot tell, or a folder
+///   with more than one hard link, `refused_path`, and what was deleted
+///   before a failure stays deleted and counts in `freed_bytes`.
 pub fn clean_execute(plan: &mut Plan) -> CleanOutcome {
     clean_execute_until(plan, &AtomicBool::new(false))
 }
 
 /// [`clean_execute`], stopped between two items once `stop` is set (Ctrl-C
 /// from a shell): the items it did not reach keep no `outcome`
-/// ([`Plan::unreached_count`]). The item under way when it is set goes on
-/// to its end: a move to the Trash is one rename, and a directory
+/// ([`Plan::unreached_count`]), and one that failed as the plan was made
+/// again counts as failed wherever it is. The item under way when it is set
+/// goes on to its end: a move to the Trash is one rename, and a directory
 /// `--permanent` is deleting is deleted whole.
 pub fn clean_execute_until(plan: &mut Plan, stop: &AtomicBool) -> CleanOutcome {
     let mut outcome = CleanOutcome::default();
     let method = plan.method;
     for (item, &ident) in plan.plan.items.iter_mut().zip(&plan.idents) {
-        if item.action == "refused" {
-            continue;
-        }
         // Found gone, replaced or refused as the plan was made again after
-        // the answer ([`clean_recheck_until`]): left where it is.
+        // the answer ([`clean_recheck_until`]): left where it is, and a
+        // failure, since the answer was to act on it. A refused item has no
+        // outcome.
         if item.error.is_some() {
-            item.outcome = Some("failed");
+            if item.action != "refused" {
+                item.outcome = Some("failed");
+            }
             outcome.failed_count += 1;
             continue;
         }
+        if item.action == "refused" {
+            continue;
+        }
         if stop.load(Ordering::Relaxed) {
-            break;
+            continue;
         }
         let done = match method {
             Method::Trash => trash(item, ident),
@@ -2854,6 +3174,16 @@ fn removal_error(item: &Path, error: &RemoveError) -> ErrorObject {
                 )
             },
             Some(UNKNOWN_MOUNTS),
+        ),
+        // Found by the next plan (`hard_linked_folder`): no flag empties it.
+        RemoveError::Linked { path } => refused_object(
+            format!(
+                "{} has more than one hard link, and deleting what it holds would empty it \
+                 under each of them: it and the directories above it in {} were left",
+                path.display(),
+                item.display()
+            ),
+            Some("Run duscope clean again to plan what is there now"),
         ),
         RemoveError::Io { path, source } => {
             failed_object(format!("cannot delete {}: {source}", path.display()), None)

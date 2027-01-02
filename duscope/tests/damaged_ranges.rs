@@ -10,11 +10,16 @@
 //! `clean`'s plan and `export` hold each row they read, so they also fail
 //! on ids that repeat in pairs that balance, which the four figures the
 //! verbs that only add rows up hold let through.
+//!
+//! `clean` refuses a plan when what it reads of the saved scan is
+//! damaged, and so does `duscope_delete`: where the damage hides an item's
+//! row, too, by its handle and by its path. `explain` refuses it wherever
+//! its reads fail, and `scans --check` refuses a value no scan writes.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 use std::fs;
-use std::io::Write as _;
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
@@ -595,4 +600,424 @@ fn p5_core_31_a_directory_whose_last_id_ends_early_fails() {
     for args in verbs {
         corrupt(&run(&env, &id, args), &reported);
     }
+}
+
+/// A saved scan of `big/`, six folders of 30 files, all of whose rows lie in
+/// the first 256 ids, which the reader loads together.
+/// The tree's root, the scan's id and its file.
+fn one_block(env: &TestEnv) -> (PathBuf, String, PathBuf) {
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+    for d in 0..6 {
+        let dir = root.join(format!("big/d{d}"));
+        fs::create_dir_all(&dir).unwrap();
+        for f in 0..30 {
+            fs::write(dir.join(format!("f{f:02}.bin")), vec![b'x'; 5_000]).unwrap();
+        }
+    }
+    let id = save(env, &root);
+    let file = env.index_dir().join("scans").join(format!("{id}.db"));
+    (root, id, file)
+}
+
+/// Damages a row of the saved scan `file` that is no item's own: the last
+/// file of `big/d3` has itself for its parent.
+fn damage_a_row(file: &Path) {
+    let (_, last) = ids_of(file, "big/d3");
+    assert!(last < 256, "{last}");
+    let db = Connection::open(file).unwrap();
+    let rows = db
+        .execute("UPDATE files SET parent_id = id WHERE id = ?1", [last])
+        .unwrap();
+    assert_eq!(rows, 1);
+}
+
+/// Every file of [`one_block`]'s tree is where it was.
+fn all_there(root: &Path) {
+    for d in 0..6 {
+        let dir = root.join(format!("big/d{d}"));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 30, "{}", dir.display());
+    }
+}
+
+/// `clean` refuses a plan when what it reads of the saved scan is damaged:
+/// `index_corrupt` (exit 5), with and without `--yes`, by either method, and
+/// nothing moves.
+#[test]
+fn p5_core_28b_clean_refuses_a_plan_of_a_damaged_scan() {
+    let env = TestEnv::new();
+    let (root, id, file) = one_block(&env);
+    let (big, one) = (root.join("big"), root.join("big/d0/f00.bin"));
+    let items = [big.to_str().unwrap(), one.to_str().unwrap()];
+    for item in items {
+        let plan = answered(&run(&env, &id, &["clean", item]), 1);
+        assert_eq!(plan["error"]["code"], "confirmation_required", "{plan}");
+    }
+    damage_a_row(&file);
+    for item in items {
+        for flags in [
+            &[][..],
+            &["--permanent"],
+            &["--yes"],
+            &["--yes", "--permanent"],
+        ] {
+            let args = [&["clean", item], flags].concat();
+            corrupt(&run(&env, &id, &args), "parent_id");
+            all_there(&root);
+        }
+    }
+}
+
+/// So does `duscope_delete`, in a dry run and in one that acts.
+#[test]
+fn p5_core_28b_the_delete_tool_refuses_a_plan_of_a_damaged_scan() {
+    let env = TestEnv::new();
+    let (root, id, file) = one_block(&env);
+    let one = root.join("big/d0/f00.bin");
+    let facts = answered(&run(&env, &id, &["explain", one.to_str().unwrap()]), 0);
+    let item = json!({
+        "path": one,
+        "handle": facts["result"]["handle"],
+        "expect_bytes": facts["result"]["freeable_now_bytes"],
+    });
+    let plan = tool(&env, &root, "duscope_delete", &json!({"items": [&item]}));
+    assert_eq!(plan["ok"], true, "{plan}");
+    damage_a_row(&file);
+    for dry_run in [true, false] {
+        let plan = tool(
+            &env,
+            &root,
+            "duscope_delete",
+            &json!({"items": [&item], "dry_run": dry_run}),
+        );
+        assert_eq!(plan["error"]["code"], "index_corrupt", "{plan}");
+        all_there(&root);
+    }
+}
+
+/// Sets `column` of one row of `table` of the saved scan `file` to `value`:
+/// the row whose name is `name`.
+fn set(file: &Path, table: &str, name: &str, column: &str, value: impl rusqlite::ToSql) {
+    let db = Connection::open(file).unwrap();
+    let rows = db
+        .execute(
+            &format!("UPDATE {table} SET {column} = ?1 WHERE name = CAST(?2 AS BLOB)"),
+            rusqlite::params![value, name],
+        )
+        .unwrap();
+    assert_eq!(rows, 1, "{table} {name} {column}");
+}
+
+/// `explain` of a folder fails `index_corrupt` (exit 5) where its row holds
+/// an `errors` that is no error number, and so does `duscope_explain`, with
+/// nothing but the envelope on stdout. An error's number there is a folder
+/// that could not be read: both answer, with the scan's counts.
+#[test]
+fn p5_core_28b_explain_fails_on_an_error_that_is_no_error_number() {
+    let env = TestEnv::new();
+    let (root, id, file) = one_block(&env);
+    let d0 = root.join("big/d0");
+    let args = json!({"path": d0, "scan_id": id});
+    for errors in [13, -1] {
+        set(&file, "dirs", "d0", "errors", errors);
+        let out = run(&env, &id, &["explain", d0.to_str().unwrap()]);
+        let by_tool = tool(&env, &root, "duscope_explain", &args);
+        if errors == -1 {
+            corrupt(&out, "its errors -1 is no error number");
+            assert_eq!(by_tool["error"]["code"], "index_corrupt", "{by_tool}");
+            continue;
+        }
+        for facts in [answered(&out, 0), by_tool] {
+            assert_eq!(facts["scan"]["file_count"], 180, "{facts}");
+            assert_eq!(facts["result"]["confidence"], "low", "{facts}");
+        }
+    }
+}
+
+/// `explain` asks whether a read failed after its last: here the one that
+/// lists the folders under the path the excludes kept the scan out of, `ex`,
+/// whose row lies past the first 256 ids.
+#[test]
+fn p5_core_28b_explain_fails_where_its_last_read_does() {
+    let env = TestEnv::new();
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+    let big = root.join("big");
+    fs::create_dir_all(big.join("ex")).unwrap();
+    for f in 0..300 {
+        fs::write(big.join(format!("f{f:03}.bin")), b"x").unwrap();
+    }
+    let out = env
+        .cmd()
+        .args(["scan", root.to_str().unwrap(), "--save", "--json"])
+        .args(["--exclude", "ex"])
+        .output()
+        .unwrap();
+    let id = answered(&out, 0)["scan"]["id"].as_str().unwrap().to_owned();
+    let file = env.index_dir().join("scans").join(format!("{id}.db"));
+    assert!(ids_of(&file, "big/ex").0 > 256);
+    let args = ["explain", big.to_str().unwrap()];
+    let facts = answered(&run(&env, &id, &args), 0);
+    let excluded = &facts["scan"]["excluded"];
+    assert_eq!(excluded[0]["path"], json!(big.join("ex")), "{facts}");
+    set(&file, "dirs", "ex", "name", b"a/b");
+    corrupt(&run(&env, &id, &args), "its name");
+}
+
+/// `scans --check` refuses a file's row whose `charged` is neither 0 nor 1
+/// and a directory's whose `errors` is no error number, and names the row.
+#[test]
+fn p5_core_28b_check_refuses_a_value_no_scan_writes() {
+    let env = TestEnv::new();
+    let (_, id, file) = one_block(&env);
+    let sound = fs::read(&file).unwrap();
+    let check = || {
+        env.cmd()
+            .args(["scans", "--check", &id, "--json"])
+            .output()
+            .unwrap()
+    };
+    let (d0, _) = ids_of(&file, "big/d0");
+    set(&file, "dirs", "d0", "errors", 13);
+    assert_ne!(check().status.code(), Some(5));
+    for (table, row, column, value, what) in [
+        ("files", d0 + 1, "charged", 2, "is neither 0 nor 1"),
+        ("files", d0 + 1, "charged", -1, "is neither 0 nor 1"),
+        ("dirs", d0, "errors", -1, "is no error number"),
+        ("dirs", d0, "errors", 0, "is no error number"),
+        ("dirs", d0, "errors", 1 << 31, "is no error number"),
+    ] {
+        fs::write(&file, &sound).unwrap();
+        let change = format!("UPDATE {table} SET {column} = ?1 WHERE id = ?2");
+        let db = Connection::open(&file).unwrap();
+        assert_eq!(db.execute(&change, (value, row)).unwrap(), 1);
+        drop(db);
+        corrupt(
+            &check(),
+            &format!("{table} row {row}: its {column} {value} {what}"),
+        );
+    }
+}
+
+/// Damage to a saved scan that hides `big/d0/f00.bin` from a lookup by name.
+#[derive(Debug, Clone, Copy)]
+enum Hidden {
+    /// Zeros over the cells of `dirs_parent_name`, its one page's header
+    /// left whole.
+    Zeroed,
+    /// `big` is its own parent.
+    OwnParent,
+    /// One bit of the file's name, in its row.
+    Bit,
+}
+
+const HIDDEN: [Hidden; 3] = [Hidden::Zeroed, Hidden::OwnParent, Hidden::Bit];
+
+/// Damages the saved scan `file` of [`one_block`]'s tree so.
+fn hide(file: &Path, how: Hidden) {
+    let db = Connection::open(file).unwrap();
+    let change = match how {
+        Hidden::OwnParent => "UPDATE dirs SET parent_id = id WHERE name = CAST('big' AS BLOB)",
+        // `n` and `o` differ in their last bit.
+        Hidden::Bit => {
+            "UPDATE files SET name = CAST('f00.bio' AS BLOB) WHERE name = CAST('f00.bin' AS BLOB) \
+             AND parent_id = (SELECT id FROM dirs WHERE name = CAST('d0' AS BLOB))"
+        }
+        Hidden::Zeroed => {
+            let (size, page): (i64, i64) = db
+                .query_row(
+                    "SELECT (SELECT page_size FROM pragma_page_size), rootpage FROM \
+                     sqlite_schema WHERE name = 'dirs_parent_name'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            drop(db);
+            let size = usize::try_from(size).unwrap();
+            let at = (usize::try_from(page).unwrap() - 1) * size;
+            let mut bytes = fs::read(file).unwrap();
+            assert_eq!(bytes[at], 0x0a, "a leaf of an index");
+            let content = usize::from(u16::from_be_bytes([bytes[at + 5], bytes[at + 6]]));
+            bytes[at + content..at + size].fill(0);
+            fs::write(file, bytes).unwrap();
+            return;
+        }
+    };
+    assert_eq!(db.execute(change, []).unwrap(), 1, "{how:?}");
+}
+
+/// Writes other bytes over `file`, as many as it held.
+fn rewritten(file: &Path) {
+    let size = usize::try_from(fs::metadata(file).unwrap().len()).unwrap();
+    fs::write(file, vec![b'y'; size]).unwrap();
+}
+
+/// The facts of `path` in the saved scan `id`, which its handle names.
+fn facts(env: &TestEnv, id: &str, path: &Path) -> Value {
+    let out = run(env, id, &["explain", path.to_str().unwrap()]);
+    answered(&out, 0)["result"].clone()
+}
+
+/// A handle read from a saved scan names an entry the scan holds: where the
+/// lookup that found it for `explain` finds nothing for `clean`, the scan is
+/// damaged, and the plan fails `index_corrupt`. A file rewritten since stays,
+/// as it does where the scan is whole (`path_changed`), by either method.
+#[test]
+fn p5_core_28b_a_handle_whose_row_a_damaged_scan_hides_deletes_nothing() {
+    for permanent in [&[][..], &["--permanent"]] {
+        for how in [None].into_iter().chain(HIDDEN.map(Some)) {
+            let env = TestEnv::new();
+            let (root, id, file) = one_block(&env);
+            let one = root.join("big/d0/f00.bin");
+            let handle = facts(&env, &id, &one)["handle"].clone();
+            rewritten(&one);
+            if let Some(how) = how {
+                hide(&file, how);
+            }
+            let args = [
+                &["clean", "--yes", "--from", handle.as_str().unwrap()],
+                permanent,
+            ];
+            let out = run(&env, &id, &args.concat());
+            match how {
+                // The file's name alone is wrong, and nothing else in the
+                // scan: the message names the file.
+                Some(Hidden::Bit) => corrupt(&out, "big/d0/f00.bin"),
+                Some(_) => drop(refused(&out)),
+                None => {
+                    let error = answered(&out, 1)["error"]["code"].clone();
+                    assert_eq!(error, "path_changed");
+                }
+            }
+            all_there(&root);
+        }
+    }
+}
+
+/// Nor does an item named by its path, where the damage shows in the folder
+/// that lists it.
+#[test]
+fn p5_core_28b_a_path_whose_row_a_damaged_scan_hides_deletes_nothing() {
+    for how in [Hidden::Zeroed, Hidden::OwnParent] {
+        let env = TestEnv::new();
+        let (root, id, file) = one_block(&env);
+        // A file, and a folder, made since the scan: no damage.
+        for (new, folder) in [("big/d0/new.bin", false), ("big/d0/new", true)] {
+            let new = root.join(new);
+            if folder {
+                fs::create_dir(&new).unwrap();
+            } else {
+                fs::write(&new, b"new").unwrap();
+            }
+            let args = ["clean", "--yes", "--permanent", new.to_str().unwrap()];
+            answered(&run(&env, &id, &args), 0);
+            assert!(!new.exists());
+        }
+        hide(&file, how);
+        for item in ["big/d0/f00.bin", "big/d0", "big"] {
+            let item = root.join(item);
+            for flags in [&["--yes"][..], &["--yes", "--permanent"]] {
+                let args = [&["clean", item.to_str().unwrap()], flags].concat();
+                refused(&run(&env, &id, &args));
+                all_there(&root);
+            }
+        }
+    }
+}
+
+/// So does `duscope_delete`.
+#[test]
+fn p5_core_28b_the_delete_tool_deletes_nothing_by_a_handle_a_damaged_scan_hides() {
+    for how in HIDDEN {
+        let env = TestEnv::new();
+        let (root, id, file) = one_block(&env);
+        let one = root.join("big/d0/f00.bin");
+        let facts = facts(&env, &id, &one);
+        let item = json!({
+            "path": one,
+            "handle": facts["handle"],
+            "expect_bytes": facts["freeable_now_bytes"],
+        });
+        rewritten(&one);
+        hide(&file, how);
+        for dry_run in [true, false] {
+            let plan = tool(
+                &env,
+                &root,
+                "duscope_delete",
+                &json!({"items": [&item], "dry_run": dry_run}),
+            );
+            assert_eq!(plan["error"]["code"], "index_corrupt", "{how:?}: {plan}");
+            all_there(&root);
+        }
+    }
+}
+
+/// A handle for an entry no saved scan holds names no scan: the plan
+/// measures the entry, and beside a handle the scan gave, acts on both.
+#[test]
+fn p5_core_28b_a_handle_that_names_no_scan_plans_as_before() {
+    let env = TestEnv::new();
+    let (root, id, _) = one_block(&env);
+    let (one, new) = (root.join("big/d0/f00.bin"), root.join("new.bin"));
+    fs::write(&new, vec![b'n'; 5_000]).unwrap();
+    let out = env
+        .cmd()
+        .args(["explain", new.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    let unscanned = answered(&out, 0);
+    assert_eq!(unscanned["scan"], Value::Null, "{unscanned}");
+    let scanned = facts(&env, &id, &one);
+    let handles = [&unscanned["result"]["handle"], &scanned["handle"]].map(|h| h.as_str().unwrap());
+    let args = [
+        "clean",
+        "--yes",
+        "--permanent",
+        "--from",
+        handles[0],
+        "--from",
+        handles[1],
+    ];
+    let done = answered(&run(&env, &id, &args), 0);
+    assert_eq!(done["result"]["deleted_count"], 2, "{done}");
+    assert!(!new.exists() && !one.exists());
+}
+
+/// The envelope of a call of the tool `name` with `arguments`, to a server
+/// whose input stays open until it has answered: a client gone stops a
+/// delete's plan.
+fn tool(env: &TestEnv, root: &Path, name: &str, arguments: &Value) -> Value {
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {},
+            },
+            "name": name,
+            "arguments": arguments,
+        },
+    });
+    let mut child = env
+        .cmd()
+        .args(["mcp", "--roots", root.to_str().unwrap(), "--allow-delete"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "{request}").unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let answer = loop {
+        let line = lines.next().expect("an answer").unwrap();
+        let message: Value = serde_json::from_str(&line).unwrap();
+        if message["id"] == 1 {
+            break message;
+        }
+    };
+    drop(stdin);
+    child.wait().unwrap();
+    answer["result"]["structuredContent"].clone()
 }

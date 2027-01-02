@@ -1,0 +1,18 @@
+# no_mount_in (clean.rs) no longer compares what its folder holds at
+# the item's name (holding.stat) with the plan's entry: with another folder
+# in the place of the item's, the mount table is read for a path the item is
+# not at, and the item, put back, goes to the Trash with a volume mounted in
+# it before the read.
+# config: mounts-renamed
+# expect: Invariant NoMountTrashed is violated
+--- Clean.tla
++++ Clean.tla
+@@ -332,7 +332,7 @@
+     \* holding.stat(name) is the plan's (dev, ino) (no_mount_in)
+     with s = StatAt(fdN, "b") do
+         seen := s.obj;
+-        if s.err # "ok" \/ s.ident # plan.ident then
++        if s.err # "ok" then
+             outcome := "changed";
+             goto Finish;
+         end if;

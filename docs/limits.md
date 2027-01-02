@@ -1134,10 +1134,15 @@ after `yes`, and before anything moves, the plan is made again: a `--from`
 handle's fifteen minutes are checked, each item whose path still holds the
 device and inode the plan saw is measured again, and what the items free now is
 held to what the plan showed, within 1%, or to `--expect-bytes` when it was
-given. Past that nothing moves (`expectation_mismatch`), and the message names
-the items whose figures changed. An item gone or replaced since, or refused
-now, is not moved, and the others go. `trashed_bytes` counts each item the
-Trash took at that last measure.
+given. An item that could not be read whole frees nobody knows what, so it is
+held by itself, by its bytes on disk, those of it that could be read: what
+arrives in a part that cannot be read goes unseen. The other items are held
+together, so one that grew by what another lost goes unseen too. Past 1%
+nothing moves (`expectation_mismatch`), and the message names the items whose
+figures changed. An item gone or replaced since, or refused now, is not moved,
+and the others go. `clean` says on a line of its own which item is refused now,
+and why; the viewer's pane marks it as refused, and its totals leave it out.
+`trashed_bytes` counts each item the Trash took at that last measure.
 
 Two windows are left. What is written into a directory after it was measured
 again, while the other items are measured and moved, goes with it: the window
@@ -1145,7 +1150,16 @@ is the time those walks and moves take, not the time the question waited.
 `clean --yes` asks nothing, and acts on its plan as soon as it is made: there
 the window is the plan's own walks. What closes both is the check made just
 before each item goes, that its path still holds what the plan saw
-(`path_changed` otherwise); it compares the entry, not what it holds.
+(`path_changed` otherwise); it compares the entry, not what it holds. What
+another program can still do after that check is
+[below](#inside-a-folder-clean-checks-what-it-reads-not-the-plan).
+
+Either plan is refused when what it reads of the saved scan is damaged
+(`index_corrupt`): a row that does not fit the others or holds a value no scan
+writes, a file's links where the tables do not agree on them, or an item without
+a row, where its folder shows that one is missing or its handle was read from
+that scan. No check can see damage that changed a file's name, or another value
+in its row, into one that is possible.
 
 ### What a scan's excludes left out is no change
 
@@ -1377,13 +1391,24 @@ folder that a program which may write inside the item moves there after the
 plan is deleted with it. A move to the Trash renames the folder whole, with
 whatever it holds then.
 
+`--permanent` removes an entry by its name, and the system removes whatever has
+that name at that moment. So a program that may write in the folder that holds
+the entry can put another in its place between the check of its device and inode
+and the removal, and that one is deleted instead: a file or a link, or, where a
+folder has just been emptied, an empty folder. The window is the time between
+those two calls, for each entry. No folder that holds anything is removed this
+way.
+
 A folder with more than one hard link is refused when the plan is made
-(`hard_linked_folder`), but `--permanent` does not read a folder's link count
-again as it empties it: a folder linked into the item after the plan (HFS+,
-macOS) is emptied under its other links too. Only one who may link that folder
-can bring this about: its owner or root, or any user on a disk image attached
+(`hard_linked_folder`), and `--permanent` reads each folder's link count again
+just before it empties it: one that has been linked elsewhere since the plan
+(HFS+, macOS) stays, with the folders above it in the item (`refused_path`). A
+link made after that read, while the folder is being emptied, is not seen, and
+the folder is emptied under that link too. Only one who may link that folder can
+bring this about: its owner or root, or any user on a disk image attached
 without owners; inside Time Machine's own backups, their access lists refuse
-the deletion anyway.
+the deletion anyway. A volume that does not give a folder's link count is taken
+to hold none with more than one.
 
 The mount table is read again just before each folder is moved to the Trash,
 and a folder with a volume mounted inside it stays where it is (`refused_path`).
@@ -1392,6 +1417,13 @@ to the Trash with it, still mounted there. Only one who may mount a volume on a
 folder inside the item can bring this about, such as that folder's owner
 through FUSE on Linux or `hdiutil attach -mountpoint` on macOS. Nothing of the
 item is lost; unmount the volume before you empty the Trash.
+
+That read finds the volumes mounted inside the folder by its path. A program
+that may write in any folder on the item's path, however far above the item,
+can rename the next folder on that path while the table is read, and a volume
+mounted inside the item before the read is then missed: it goes to the Trash
+with the item, still mounted there. The window is the time the read takes,
+before each move, and again nothing of the item is lost.
 
 ## What `explain` reads of git
 

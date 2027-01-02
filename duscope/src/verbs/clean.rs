@@ -95,17 +95,13 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
         index_dir,
     )?;
     let cwd = super::working_dir_for(args.paths.iter().map(PathBuf::as_path))?;
-    let mut items: Vec<CleanItem> = args
-        .paths
-        .iter()
-        .map(|path| CleanItem {
-            path: resolved_as_far(unresolved_last(&cwd, path)),
-            handle: None,
-        })
-        .collect();
+    let mut items = Items::default();
+    for path in &args.paths {
+        items.push(resolved_as_far(unresolved_last(&cwd, path)), None, false);
+    }
     let handle_scan = handles(args, lookup.dir.as_deref(), &mut items)?;
     item_figures_given(args)?;
-    let first = items[0].path.clone();
+    let first = items.list[0].path.clone();
     let scan = ["--scan", "scan_id"];
     let handle = ["the handle's scan id"; 2];
     // A plan is made from a saved scan: any but an index file --scan names
@@ -202,7 +198,7 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
     // to --expect-bytes or to what it showed, before anything moves.
     let mut drift = None;
     if act && asked {
-        handles(args, lookup.dir.as_deref(), &mut Vec::new())?;
+        handles(args, lookup.dir.as_deref(), &mut Items::default())?;
         let now = rechecked(&plan, &items, &resolved.index, &q)?;
         drift = plan.drift(&now, args.expect_bytes);
         act = drift.is_none();
@@ -297,29 +293,58 @@ fn named_by_path(items: &[CleanItem], error: &CoreError) -> bool {
     named.peek().is_some() && named.all(|item| item.handle.is_none())
 }
 
+/// What a run plans, in the plan's order: each item, and whether a handle
+/// names it that was read from a saved scan.
+#[derive(Default)]
+struct Items {
+    list: Vec<CleanItem>,
+    of_scan: Vec<bool>,
+}
+
+impl Items {
+    fn push(&mut self, path: PathBuf, handle: Option<(u64, u64)>, of_scan: bool) {
+        self.list.push(CleanItem { path, handle });
+        self.of_scan.push(of_scan);
+    }
+
+    /// `made`, a plan of these items against `index`, once the scan is held
+    /// to the handles read from it ([`Plan::hold_handles`]): every plan of a
+    /// run comes through here, a tool call's too.
+    fn held(
+        &self,
+        made: Result<Plan, CoreError>,
+        index: &Index,
+        method: Method,
+    ) -> Result<Plan, Failure> {
+        made.and_then(|plan| plan.hold_handles(&self.of_scan, index).map(|()| plan))
+            .map_err(|e| plan_failure(&self.list, e, method))
+    }
+}
+
 /// The plan of `items` against `index`. Under an MCP tool call it stops
 /// with the call (cancelled, past its deadline, its client gone), whose
 /// answer no longer waits for it, and nothing moves.
 fn planned(
-    items: &[CleanItem],
+    items: &Items,
     index: &Index,
     q: &ExplainQuery<'_>,
     method: Method,
 ) -> Result<Plan, Failure> {
     let stop = super::mcp::running_call().map_or_else(Arc::default, |call| call.cancel);
-    clean_plan_until(items, index, q, method, &stop).map_err(|e| plan_failure(items, e, method))
+    let made = clean_plan_until(&items.list, index, q, method, &stop);
+    items.held(made, index, method)
 }
 
 /// `shown`, the plan of `items` answered at the prompt, made again before
 /// it acts ([`clean_recheck_until`]), failing as [`planned`] does.
 fn rechecked(
     shown: &Plan,
-    items: &[CleanItem],
+    items: &Items,
     index: &Index,
     q: &ExplainQuery<'_>,
 ) -> Result<Plan, Failure> {
-    clean_recheck_until(shown, items, index, q, &Arc::default())
-        .map_err(|e| plan_failure(items, e, shown.method()))
+    let made = clean_recheck_until(shown, &items.list, index, q, &Arc::default());
+    items.held(made, index, shown.method())
 }
 
 /// The failure of a plan that could not read a folder on the way to one it
@@ -758,7 +783,7 @@ fn refused_failure(plan: &Plan, verb: &str, moved: &str) -> Failure {
     );
     // A tool's reply may leave out the plan's last items, to fit the
     // client's limit: the message names the refused ones itself.
-    let places = refused_places(plan);
+    let places = refused_places(plan, true);
     if super::mcp::running_call().is_some() && !places.is_empty() {
         message.push_str(": ");
         message.push_str(&places);
@@ -790,16 +815,19 @@ fn refused_hint(plan: &Plan, verb: &str) -> String {
 const PLACES: usize = 10;
 
 /// A plan's refused items by their place in a tool call's items, which are
-/// the plan's, in order, each with its reason: the first [`PLACES`], and how
-/// many more; empty for none.
-fn refused_places(plan: &Plan) -> String {
+/// the plan's, in order, each with its reason where `reasons` asks for it:
+/// the first [`PLACES`], and how many more; empty for none.
+fn refused_places(plan: &Plan, reasons: bool) -> String {
     let refused: Vec<String> = plan
         .plan
         .items
         .iter()
         .enumerate()
         .filter(|(_, item)| item.action == "refused")
-        .map(|(at, item)| format!("items[{at}] ({})", item.reason.unwrap_or("refused")))
+        .map(|(at, item)| match item.reason.unwrap_or("refused") {
+            reason if reasons => format!("items[{at}] ({reason})"),
+            _ => format!("items[{at}]"),
+        })
         .collect();
     let more = refused.len().saturating_sub(PLACES);
     match &refused[..refused.len().min(PLACES)] {
@@ -811,7 +839,10 @@ fn refused_places(plan: &Plan) -> String {
 }
 
 /// The failure of a run whose only refused items are the ones
-/// `--expect-item-bytes` refused: which figure the first one missed.
+/// `--expect-item-bytes` refused: which figure the first one missed. Under
+/// an MCP tool call it names them all by their place first
+/// ([`refused_places`]), as [`refused_failure`] does: the tool's text block
+/// is cut short, and the first one's path alone can fill it.
 fn unexpected(plan: &Plan, expected: &[Option<u64>], moved: &str) -> Option<Failure> {
     let items = &plan.plan.items;
     if !items
@@ -825,11 +856,21 @@ fn unexpected(plan: &Plan, expected: &[Option<u64>], moved: &str) -> Option<Fail
         .iter()
         .enumerate()
         .find(|(_, item)| item.reason == Some(UNEXPECTED))?;
-    let count = format!(
+    let mut count = format!(
         "{} of the {} items free other than they were expected to, so nothing was {moved}",
         thousands(plan.refused_count() as u64),
         thousands(items.len() as u64),
     );
+    if super::mcp::running_call().is_some() {
+        count.push_str(": ");
+        // One reason for them all, which the sentence gives: repeated ten
+        // times it would push the first one's figures, and the hint, out of
+        // the text.
+        count.push_str(&refused_places(plan, false));
+        if plan.refused_count() > 1 {
+            count.push_str("; the first");
+        }
+    }
     // A directory a walk could not read whole: nothing says what it frees.
     if item.frees_bytes.is_none() {
         let message = format!(
@@ -878,7 +919,7 @@ fn unexpected(plan: &Plan, expected: &[Option<u64>], moved: &str) -> Option<Fail
 fn handles(
     args: &CleanArgs,
     dir: Option<&Path>,
-    items: &mut Vec<CleanItem>,
+    items: &mut Items,
 ) -> Result<Option<String>, Failure> {
     if args.from.is_empty() {
         return Ok(None);
@@ -906,10 +947,11 @@ fn handles(
             }
             Some(_) => {}
         }
-        items.push(CleanItem {
-            path: PathBuf::from(OsStr::from_bytes(&payload.path)),
-            handle: Some((payload.dev, payload.ino)),
-        });
+        items.push(
+            PathBuf::from(OsStr::from_bytes(&payload.path)),
+            Some((payload.dev, payload.ino)),
+            !payload.scan_id.is_empty(),
+        );
     }
     Ok(scan)
 }

@@ -522,6 +522,10 @@ newest 8 ([The MCP server](#the-mcp-server), Writes).
   - It moves entries to the trash by default. It refuses an entry that is a mount point, and a
     folder that holds one or whose mounts the system cannot tell, since a move would take the
     mounted volume into the trash with it; the mount table is read again just before each move.
+    That read finds a mount by its path: a program that may write in any directory on the entry's
+    path, however far above it, can rename the next one on that path while the table is read, and a
+    volume mounted in the folder is then missed and goes to the trash with it, still mounted
+    ([limits.md](docs/limits.md#inside-a-folder-clean-checks-what-it-reads-not-the-plan)).
   - The plan and the move, like `--permanent`, reach an entry's directory from `/` one name at
     a time without following a link, and read the entry through that directory's descriptor. A
     link found on the way is `path_changed`, and an entry is moved only when its device and
@@ -556,6 +560,11 @@ newest 8 ([The MCP server](#the-mcp-server), Writes).
     back. Only a program writing in that same directory at that moment can bring this about.
   - `--permanent` deletes through `openat`, `O_NOFOLLOW` and `unlinkat`, after checking that the
     entry's device and inode are still what the plan saw (a handle's, for an item named by one).
+    `unlinkat` takes a name: a program that may write in the directory that holds an entry can put
+    another under that name between the check and the removal, which deletes that one: a file or a
+    link, or an empty folder in the place of one just emptied. A folder with more than one hard
+    link, which would be emptied under each, is refused
+    ([limits.md](docs/limits.md#inside-a-folder-clean-checks-what-it-reads-not-the-plan)).
   - Through `duscope_delete`, each item names its path beside its handle, and the whole call is
     refused before anything is planned unless every path is its handle's, byte for byte: a
     handle is opaque, and the path is what the person approving the call reads. A handle whose

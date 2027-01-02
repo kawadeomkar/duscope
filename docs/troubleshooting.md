@@ -849,14 +849,20 @@ scans when no saved scan holds the path (the list verbs, `summary`, `query`,
 Exit 5. A saved scan's file is damaged: SQLite cannot read it, or its rows do
 not hold the layout duscope writes ([index-format.md](index-format.md)). A verb
 checks only the rows it reads, so a file damaged elsewhere can answer with no
-warning. `duscope scans --check SCAN` reads the whole file: SQLite's
-`PRAGMA quick_check`, then every row of `dirs` and `files` held to the layout,
-each directory's totals, counts and newest time to the rows of its subtree,
-`type_stats` to the files, and every name below the root to a name a directory
-lists, before it compares the tree ([`index_stale`](#index_stale)). The
-message names the first row that fails. When duscope looks
-for the newest saved scan it passes over a file it cannot open, and
-`duscope scans` names such a file on stderr.
+warning. `clean` also refuses a scan that has no row for an item where the
+item's folder shows that one is missing, or where the item's handle was read
+from that scan. A row that is wrong but possible, such as a name that became
+another name, looks like a tree that has changed, and neither a verb nor
+`--check` can tell. `clean` then plans the item as one made or changed since
+the scan: what it frees is an upper bound, and a `--from` handle to a path the
+scan no longer holds is refused. `duscope scans --check SCAN` reads the whole
+file: SQLite's `PRAGMA quick_check`, then every row of `dirs` and `files` held
+to the layout, each directory's totals, counts and newest time to the rows of
+its subtree, `type_stats` to the files, and every name below the root to a name
+a directory lists, before it compares the tree ([`index_stale`](#index_stale)).
+The message names the first row that fails. When duscope looks for the newest
+saved scan it passes over a file it cannot open, and `duscope scans` names such
+a file on stderr.
 
 A saved scan is opened once and only as a regular file: a FIFO, a device or a
 symbolic link in its place is refused unopened (`it is not a saved scan's
@@ -1083,9 +1089,11 @@ so. Each item the plan refuses gives its `reason`:
 
 While acting, the Trash refuses a directory that the mount table, read again
 just before its move, lists a mount point in, or cannot be read for; and
-`--permanent` stops at a mount point, a btrfs subvolume, or a directory it
-cannot tell is not a mount point, under an item: that item fails
-`refused_path`, and what was removed before it stays removed. Under
+`--permanent` stops at a mount point, a btrfs subvolume, a directory it
+cannot tell is not a mount point, or a folder with more than one hard link,
+under an item: that item fails `refused_path`, and what was removed before it
+stays removed. An item that is refused only as the plan is made again after the
+answer fails the same way, with its `reason`, and the others go. Under
 `duscope mcp`, a path outside `--roots`, or longer than 4096 bytes, is refused
 with this code ([mcp.md](mcp.md#the---roots-rule)). `scans --prune` refuses an
 index directory whose `scans` or `out` is a symbolic link, before it removes
@@ -1124,7 +1132,9 @@ not be read whole, so what it frees is unknown: nothing was moved or deleted.
 After `yes` at `clean`'s question, or in the viewer's mark pane, the plan is
 made again before anything moves, and this code says that what it frees
 changed while the question waited: past 1% of what the plan showed, or of
-`--expect-bytes`. The message names the items whose figures changed
+`--expect-bytes`. An item that could not be read whole, whose figure is not
+known, is held by itself, by its bytes on disk. The message names the items
+whose figures changed
 ([limits.md](limits.md#what-is-checked-between-the-question-and-the-move)).
 Run `duscope clean` again to plan what is there now.
 
@@ -1135,7 +1145,8 @@ saved scan did not measure whole, whatever the figure: one made since the
 scan, one it did not enter, or one holding a directory it did not enter that
 has bytes under it. Such a directory's bytes come from the plan's own walk,
 which no figure from the scan can vouch for. When these are the only
-refusals, the call fails with this code; otherwise `refused_path`.
+refusals, the call fails with this code, and its message names each such item by
+its place in `items`; otherwise `refused_path`.
 
 What to do: run `duscope clean` without `--yes` and review the plan; when the
 tree changed since the figure was taken, take the figure again. For a directory

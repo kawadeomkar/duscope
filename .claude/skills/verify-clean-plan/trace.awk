@@ -19,14 +19,17 @@ function entries(s, out,    n, m, a) {
     return n
 }
 
-# "D on MR (late)" for each mount in a mounts value.
+# "MR on D", and how the read of the mount table did not see it, for each
+# mount in a mounts value. TLC puts a space inside the brackets of a record
+# it writes over several lines.
 function mountlist(s,    r, m, at, root, late) {
     r = ""
-    while (match(s, /\[at [|]-> "[^"]*", root [|]-> "[^"]*"[^]]*late [|]-> (TRUE|FALSE)\]/)) {
+    while (match(s, /\[ ?at [|]-> "[^"]*", root [|]-> "[^"]*"[^]]*late [|]-> (TRUE|FALSE), missed [|]-> (TRUE|FALSE) ?\]/)) {
         m = substr(s, RSTART, RLENGTH)
-        at = m; sub(/^\[at [|]-> "/, "", at); sub(/".*/, "", at)
+        at = m; sub(/^\[ ?at [|]-> "/, "", at); sub(/".*/, "", at)
         root = m; sub(/.*root [|]-> "/, "", root); sub(/".*/, "", root)
         late = (m ~ /late [|]-> TRUE/) ? " (after the table read)" : ""
+        if (m ~ /missed [|]-> TRUE/) late = " (missed by the table read)"
         r = r (r == "" ? "" : ", ") root " on " at late
         s = substr(s, RSTART + RLENGTH)
     }

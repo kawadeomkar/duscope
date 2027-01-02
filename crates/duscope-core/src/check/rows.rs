@@ -3,10 +3,11 @@
 //! counts, newest time and depth against the rows of its subtree, the
 //! scan's `type_stats` against its files, each file's kind and extension,
 //! every name below the root, the hard-link and clone groups' first ids
-//! against their members, each uncharged file against its group, and each
-//! row of `scan_errors` against a directory. A writer that got one of them wrong, or a
-//! file edited after its save, fails `index_corrupt`, as a query fails on a
-//! row it cannot read.
+//! against their members, each uncharged file against its group, each
+//! `charged` and each directory's `errors` against the values a writer
+//! stores, and each row of `scan_errors` against a directory. A writer that
+//! got one of them wrong, or a file edited after its save, fails
+//! `index_corrupt`, as a query fails on a row it cannot read.
 //!
 //! The pass reads `dirs` and `files` side by side in id order, as the
 //! layout's does, after it: the layout holds, so each row's parent is the
@@ -35,7 +36,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use rusqlite::{Connection, OptionalExtension, Statement};
 
-use crate::index::reader::{error_dir, error_name, layout_error, misplaced, name_fits};
+use crate::index::reader::{
+    charged, error_dir, error_name, layout_error, misplaced, name_fits, unread,
+};
 use crate::index::writer::{EXCLUDED, EXCLUDED_CACHE};
 use crate::index::{Index, LATER_LINK};
 use crate::rules::ext;
@@ -300,7 +303,8 @@ fn pass(
     let db = index.db();
     let mut dir_rows = db.prepare(
         "SELECT id, depth, name, apparent, allocated, mtime, cum_apparent, cum_allocated, \
-         cum_du_compatible, n_files, n_dirs, max_mtime, last_id, flags FROM dirs NOT INDEXED \
+         cum_du_compatible, n_files, n_dirs, max_mtime, last_id, flags, errors \
+         FROM dirs NOT INDEXED \
          WHERE id BETWEEN ?1 AND ?2 ORDER BY id",
     )?;
     let mut dirs = dir_rows.query([first, last])?;
@@ -341,6 +345,7 @@ fn pass(
                         &format!("its depth {depth} is not one more than its parent's, {want}"),
                     ));
                 }
+                unread(id, row.get(14)?)?;
             }
             let apparent = size(row, 3, "dirs", id, "apparent")?;
             let allocated = size(row, 4, "dirs", id, "allocated")?;
@@ -391,7 +396,7 @@ fn pass(
             }
             let apparent = size(row, 4, "files", id, "apparent")?;
             let allocated = size(row, 5, "files", id, "allocated")?;
-            let charged: bool = row.get(6)?;
+            let charged = charged(id, row.get(6)?)?;
             let mtime: i64 = row.get(7)?;
             let later = row.get::<_, i64>(8)? & i64::from(LATER_LINK) != 0;
             if later || !charged {

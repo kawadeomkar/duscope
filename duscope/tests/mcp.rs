@@ -3407,6 +3407,123 @@ fn p5_mcp_02_a_failed_delete_past_the_budget_keeps_its_error() {
     assert!(files.iter().all(|file| file.exists()));
 }
 
+/// A `duscope_delete` whose items free other than the client said names
+/// each of them by its place in `items`, the first ten and how many more:
+/// in the error's message and in the text block, whose 600 characters one
+/// item's path alone can fill.
+#[test]
+fn p5_core_28b_every_item_off_its_figure_is_named_by_its_place() {
+    let env = TestEnv::new();
+    let base = env.work_dir().canonicalize().unwrap();
+    let dir = base.join(format!("root/{}/{}", "d".repeat(200), "e".repeat(200)));
+    std::fs::create_dir_all(&dir).unwrap();
+    for n in 0..13 {
+        std::fs::write(dir.join(format!("{n:02}.bin")), vec![0u8; 5_000]).unwrap();
+    }
+    save(&env, &base.join("root"));
+    // A folder made since the scan, which no figure from it is held to.
+    let since = dir.join("since");
+    std::fs::create_dir(&since).unwrap();
+    std::fs::write(since.join("new.bin"), vec![0u8; 5_000]).unwrap();
+    let item = |name: &str, right: bool| {
+        let path = dir.join(name);
+        let facts: Value = serde_json::from_str(&cli_json(
+            &env,
+            &["explain".into(), path.as_os_str().to_owned()],
+        ))
+        .unwrap();
+        let frees = facts["result"]["freeable_now_bytes"].as_u64();
+        json!({
+            "path": facts["query"]["path"],
+            "handle": facts["result"]["handle"],
+            "expect_bytes": if right { frees.unwrap() } else { 1 },
+        })
+    };
+    let args = [
+        roots(&[&base]),
+        vec!["--allow-delete".into(), "--max-chars".into(), "0".into()],
+    ]
+    .concat();
+    let refused = |items: &[Value], dry: bool| {
+        let arguments = json!({"items": items, "dry_run": dry});
+        let result = answered(&env, &args, &call(1, "duscope_delete", &arguments));
+        assert_eq!(result["isError"], true, "{result}");
+        let error = &result["structuredContent"]["error"];
+        assert_eq!(error["code"], "expectation_mismatch", "{result}");
+        let message = error["message"].as_str().unwrap().to_owned();
+        let text = result["content"][0]["text"].as_str().unwrap().to_owned();
+        assert!(text.encode_utf16().count() <= 600, "{text}");
+        [message, text]
+    };
+    let name = |n: usize| format!("{n:02}.bin");
+    // Two of four, the one between them as it was said to be.
+    let two = [
+        item(&name(0), true),
+        item(&name(1), false),
+        item(&name(2), true),
+        item(&name(3), false),
+    ];
+    for dry in [true, false] {
+        for said in refused(&two, dry) {
+            assert!(
+                said.starts_with(
+                    "2 of the 4 items free other than they were expected to, so nothing was \
+                     moved: items[1] and items[3]; the first: "
+                ),
+                "{said}"
+            );
+        }
+    }
+    let [message, _] = refused(&two, true);
+    let first = dir.join(name(1));
+    assert!(
+        message.contains(&format!("{} frees ", first.display()))
+            && message.ends_with("bytes, not within 1% of 1"),
+        "{message}"
+    );
+    // One alone, and one whose bytes the scan does not hold.
+    for (items, says) in [
+        (vec![item(&name(0), true), item(&name(1), false)], "frees "),
+        (
+            vec![item(&name(0), true), item("since", false)],
+            "the saved scan does not hold everything under ",
+        ),
+    ] {
+        let [message, text] = refused(&items, true);
+        for said in [&message, &text] {
+            assert!(
+                said.starts_with(
+                    "1 of the 2 items free other than they were expected to, so nothing was \
+                     moved: items[1]: "
+                ),
+                "{said}"
+            );
+        }
+        assert!(message.contains(says), "{message}");
+    }
+    // Thirteen: the first ten, and how many more, then the first one's
+    // figures; the text ends with what to do, too.
+    let many: Vec<Value> = (0..13).map(|n| item(&name(n), false)).collect();
+    for said in refused(&many, true) {
+        assert!(said.starts_with("13 of the 13 items"), "{said}");
+        for at in 0..10 {
+            assert!(said.contains(&format!("items[{at}]")), "{at}: {said}");
+        }
+        assert!(!said.contains("items[10]"), "{said}");
+        assert!(said.contains(" and 3 more; the first: "), "{said}");
+        assert!(said.contains(" bytes, not within 1% of 1"), "{said}");
+    }
+    let [_, text] = refused(&many, true);
+    assert!(
+        text.ends_with("Review the plan's frees_bytes for each item and pass them as expect_bytes"),
+        "{text}"
+    );
+    for n in 0..13 {
+        assert!(dir.join(name(n)).exists(), "nothing moved");
+    }
+    assert!(since.exists());
+}
+
 /// A `duscope_delete` that moves some of its 60 items and fails the rest
 /// (those in a folder it cannot write; on macOS the test environment's
 /// Trash refuses them all) keeps, past the default `--max-chars`, `ok:

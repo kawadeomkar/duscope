@@ -223,6 +223,15 @@ pub enum RemoveError {
         /// Why the mount table could not be read.
         source: io::Error,
     },
+    /// A folder under the one being removed, or that one, with more than one
+    /// hard link (HFS+, macOS): its other links keep it, and emptying it
+    /// would empty it under each of them, so it is not emptied, and it and
+    /// every directory above it stay.
+    #[error("{} has more than one hard link, and would be emptied under each", path.display())]
+    Linked {
+        /// The folder.
+        path: PathBuf,
+    },
     /// The system refused to open, read or remove `path`.
     #[error("cannot remove {}: {source}", path.display())]
     Io {

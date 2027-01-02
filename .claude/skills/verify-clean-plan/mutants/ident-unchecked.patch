@@ -5,7 +5,7 @@
 # expect: Invariant OnlyPlanned is violated
 --- Clean.tla
 +++ Clean.tla
-@@ -357,7 +357,7 @@
+@@ -377,7 +377,7 @@
  L_check:
      \* trash_to's unlink::check_entry (linux/trash.rs; unlink.rs)
      with s = StatAt(fdP, "b") do
@@ -14,19 +14,19 @@
              outcome := "changed";
              goto Finish;
          end if;
-@@ -367,7 +367,7 @@
-     \* and calls rename_checked (unlink.rs), whose checked()
-     \* reads the entry again.
+@@ -388,7 +388,7 @@
+     \* reads the entry again: the last compare before the rename.
      with s = StatAt(fdP, "b") do
+         seen := s.obj;
 -        if s.err # "ok" \/ s.ident # plan.ident then
 +        if s.err # "ok" then
              outcome := "changed";
              goto Finish;
          elsif ~NoReplace then
-@@ -584,7 +584,7 @@
-     \* mount's root (stat.mount) and on its folder's device (stat.dev), or
-     \* not_crossed answers.
+@@ -608,7 +608,7 @@
+     \* not_crossed answers. The last compare of what the name leads to.
      with s = StatAt(fdP, "b") do
+         seen := s.obj;
 -        if s.err # "ok" \/ s.ident # plan.ident then
 +        if s.err # "ok" then
              outcome := "changed";

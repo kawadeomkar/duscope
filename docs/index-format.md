@@ -584,10 +584,17 @@ duscope opens every index file the same way, trusted or not ([SECURITY.md](../SE
   `hardlinks` and `clones` row's `first_id` to the lowest of its members in
   `shared_members` (and `seen` to their count), each file a later link
   (flag bit 12) or charged none of its bytes to a later member of a group
-  whose first member comes before it, each size to one not negative, and
-  each `scan_errors` row to a directory and a name without a NUL. Another verb trusts them as
-  stored, but for `clean`, which holds the totals of a directory it prices
-  from the scan to that directory's rows, and those rows to the same rules.
+  whose first member comes before it, each size to one not negative, each
+  file's `charged` to 0 or 1, each directory's `errors` to NULL or an error
+  number, and each `scan_errors` row to a directory and a name without a NUL.
+  Another verb trusts them as stored, but for these. A verb that reads a
+  file's entry refuses a negative size in its row and a `charged` other than 0
+  or 1. `explain` refuses an `errors` that is no error number in the row of
+  the directory it is given, and `clean` in one below it too. `clean` holds
+  the totals of a directory it prices from the scan to that directory's rows,
+  and those rows to the same rules. `export` and `query` give what is stored,
+  and `by-type` adds it up where it reads the entries of its examples alone:
+  with no filter and no `--sort mtime`, by allocated size.
   A directory the excludes kept the
   scan out of counts nothing in those totals ([Excluded
   directories](#accounting)), as every file duscope opens records

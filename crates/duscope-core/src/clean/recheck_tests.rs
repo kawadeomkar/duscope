@@ -5,23 +5,49 @@
 //! the scan: the walk that measures it leaves out what the scan's rules
 //! left out, and counts it apart. These tests delete only the test's own
 //! files (`--permanent`): nothing here moves anything to a Trash.
+//!
+//! An item whose figure no plan knows is held by itself, by its bytes on
+//! disk as the plan's walk met them, and one refused since the answer reads
+//! as refused. No plan is made when what it reads of the saved scan is
+//! damaged: a row no scan writes, tables that disagree on a file's links,
+//! or an item whose row the damage hides. No sound scan reads so.
 
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use duscope_testkit::TestEnv;
 use duscope_walk::glob::{Limits, Set};
-use duscope_walk::{Attrs, IgnoreRules, WalkOptions, walk};
+use duscope_walk::{Attrs, IgnoreRules, ScanEvent, VolumeClass, WalkOptions, walk};
 use globset::GlobBuilder;
 
-use super::{CleanItem, Drift, Method, Priced, clean_execute, clean_plan, clean_recheck_until};
+use super::{
+    CleanItem, Drift, Method, Priced, clean_execute, clean_execute_until, clean_plan,
+    clean_recheck_until,
+};
+use crate::CoreError;
 use crate::arena::Arena;
+use crate::index::writer::{AUTOMOUNT, EXCLUDED, EXCLUDED_CACHE};
 use crate::index::{Index, IndexWriter, ScanId, ScanMeta, index_path};
-use crate::query::ExplainQuery;
+use crate::query::{ExplainQuery, TreeView};
 use crate::rollup::roll_up;
 use crate::rules::Caches;
+
+/// Whether a volume of the scan compares names otherwise than byte for byte.
+fn folds(index: &Index) -> bool {
+    index
+        .db()
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM scan_volumes WHERE case_sensitive = 0 \
+             OR normalization = 'insensitive')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
 
 /// Folders `names` under a tree in `env`'s scratch directory, each holding
 /// `a.bin` of `bytes` bytes, and the tree's saved scan.
@@ -38,6 +64,18 @@ fn saved(env: &TestEnv, names: &[&str], bytes: usize) -> (PathBuf, Index) {
 /// The saved scan of `root`, walked with `opts` and recorded as taken with
 /// `options` (`scan_meta.options`), started now.
 fn scanned(env: &TestEnv, root: &Path, opts: &WalkOptions, options: &str) -> Index {
+    scanned_on(env, root, opts, options, None)
+}
+
+/// [`scanned`], every volume the walk meets taken for one of `fs`, its class
+/// and its type's name, where given.
+fn scanned_on(
+    env: &TestEnv,
+    root: &Path,
+    opts: &WalkOptions,
+    options: &str,
+    fs: Option<(VolumeClass, &str)>,
+) -> Index {
     let started_at = i64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -46,7 +84,14 @@ fn scanned(env: &TestEnv, root: &Path, opts: &WalkOptions, options: &str) -> Ind
     )
     .unwrap();
     let mut arena = Arena::new(Attrs::Basic);
-    walk(root, opts, |e| arena.push(e).unwrap()).unwrap();
+    walk(root, opts, |mut event| {
+        if let (ScanEvent::Volume(volume), Some((class, name))) = (&mut event, fs) {
+            volume.class = class;
+            name.clone_into(&mut volume.fs_type);
+        }
+        arena.push(event).unwrap();
+    })
+    .unwrap();
     let rollup = roll_up(&mut arena);
     let text = root.as_os_str().as_encoded_bytes().to_vec();
     let meta = ScanMeta {
@@ -409,4 +454,1004 @@ fn p5_core_19_an_ignore_file_leaves_out_what_it_did_and_one_changed_since_leaves
     )
     .unwrap();
     assert_eq!(plan.priced, [Priced::Changed]);
+}
+
+/// What neither plan knows the figure of is held by its bytes on disk: a
+/// folder holding one the walk cannot read frees nobody knows what, and what
+/// arrives beside the unread folder while the question waits would go with
+/// it, unasked.
+#[test]
+fn p5_core_28b_an_item_with_no_figure_is_held_by_its_bytes_on_disk() {
+    // As root, whom no mode stops, every folder is read.
+    if duscope_walk::effective_uid() == 0 {
+        return;
+    }
+    let env = TestEnv::new();
+    let (root, index) = saved(&env, &["dl", "other"], 2_000_000);
+    let shut = root.join("dl/shut");
+    fs::create_dir(&shut).unwrap();
+    fs::write(shut.join("s.bin"), b"s").unwrap();
+    let caches = Caches::vendored();
+    let q = ExplainQuery {
+        caches: &caches,
+        env: &no_env,
+    };
+    let stop = std::sync::Arc::default();
+    let list = items(&[root.join("dl"), root.join("other")]);
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+    let shown = clean_plan(&list, &index, &q, Method::Permanent).unwrap();
+    let again = || clean_recheck_until(&shown, &list, &index, &q, &stop).unwrap();
+    let same = again();
+    // One block more, in an item of 2 MB: within 1%.
+    fs::write(root.join("dl/b.bin"), b"b").unwrap();
+    let little = again();
+    fs::write(root.join("dl/b.bin"), vec![2u8; 500_000]).unwrap();
+    let grown = again();
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for plan in [&shown, &same, &little, &grown] {
+        assert_eq!(plan.plan.items[0].frees_bytes, None);
+        assert!(plan.plan.items[1].frees_bytes.is_some());
+    }
+    assert_eq!(shown.drift(&same, None), None);
+    assert!(little.plan.items[0].allocated_bytes > shown.plan.items[0].allocated_bytes);
+    assert_eq!(shown.drift(&little, None), None);
+    let (then, now) = (
+        shown.plan.items[0].allocated_bytes,
+        grown.plan.items[0].allocated_bytes,
+    );
+    assert_eq!(
+        now - then,
+        blocks(&root.join("dl/b.bin")),
+        "what arrived, and nothing else"
+    );
+    let other = shown.plan.items[1].frees_bytes.unwrap();
+    let path = root.join("dl").to_string_lossy().into_owned();
+    // What the plan frees is what is known of it; `dl` has an entry for the
+    // figure no plan knows, then one for its bytes on disk.
+    let drift = Drift {
+        shown: other,
+        now: other,
+        expected: None,
+        items: vec![(path.clone(), None, None), (path, Some(then), Some(now))],
+    };
+    assert_eq!(shown.drift(&grown, None), Some(drift));
+    // --expect-bytes is met by no plan that holds an item with no figure,
+    // whatever its bytes on disk.
+    for figure in [other, then + other] {
+        let drift = shown.drift(&same, Some(figure)).expect("not met");
+        assert_eq!(drift.items, []);
+    }
+}
+
+/// What holds an item with no figure is what each plan's own walk met of it.
+/// Its bytes on disk come from the scan in the plan shown, which charges a
+/// file's to its first link, here outside the item, and from the tree once
+/// the item has changed, which counts the file: an empty file made in it is
+/// no growth, and one that is not empty is one of its own size.
+#[test]
+fn p5_core_28b_an_item_with_no_figure_is_held_by_what_the_walk_met() {
+    // As root, whom no mode stops, every folder is read.
+    if duscope_walk::effective_uid() == 0 {
+        return;
+    }
+    let env = TestEnv::new();
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+    let (first, part) = (root.join("first"), root.join("part"));
+    fs::create_dir_all(&first).unwrap();
+    fs::create_dir_all(part.join("shut")).unwrap();
+    fs::write(first.join("a.bin"), vec![1u8; 500_000]).unwrap();
+    fs::hard_link(first.join("a.bin"), part.join("a.bin")).unwrap();
+    fs::write(part.join("f.bin"), vec![1u8; 100_000]).unwrap();
+    let mode = |mode| {
+        fs::set_permissions(part.join("shut"), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o000);
+    let index = scanned(&env, &root, &WalkOptions::default(), "{}");
+    let caches = Caches::vendored();
+    let q = ExplainQuery {
+        caches: &caches,
+        env: &no_env,
+    };
+    let stop = std::sync::Arc::default();
+    let list = items(std::slice::from_ref(&part));
+    let met = ["", "shut", "a.bin", "f.bin"].map(|name| blocks(&part.join(name)));
+    let met: u64 = met.iter().sum();
+    let shown = clean_plan(&list, &index, &q, Method::Permanent).unwrap();
+    let again = || clean_recheck_until(&shown, &list, &index, &q, &stop).unwrap();
+    let new = part.join("new.bin");
+    fs::write(&new, b"").unwrap();
+    let empty = again();
+    fs::write(&new, vec![2u8; 300_000]).unwrap();
+    let grown = again();
+    mode(0o755);
+    assert_eq!(
+        shown.plan.items[0].allocated_bytes,
+        met - blocks(&part.join("a.bin")),
+        "the scan charged a.bin to its other link"
+    );
+    for plan in [&empty, &grown] {
+        assert_eq!(plan.plan.items[0].frees_bytes, None);
+        assert!(plan.plan.items[0].allocated_bytes >= met);
+    }
+    assert_eq!(shown.drift(&empty, None), None);
+    let path = part.to_string_lossy().into_owned();
+    let drift = shown.drift(&grown, None).expect("300 kB arrived");
+    let after = met + blocks(&new);
+    assert_eq!(
+        drift.items,
+        [(path.clone(), None, None), (path, Some(met), Some(after))]
+    );
+}
+
+/// A file with one link in a folder the scan's excludes kept it out of and
+/// one beside it is in the scan's figures, so it is none of what a walk adds
+/// to them, whichever of the two links the walk meets first: met under the
+/// excluded folder first it counted twice, and a plan made again with
+/// nothing changed had another figure.
+#[test]
+fn p5_core_28b_a_file_linked_in_an_excluded_folder_too_counts_once() {
+    let deep = "a/b/c/d/e/f/g";
+    for (file, link) in [
+        (deep.to_owned(), "ex".to_owned()),
+        ("a".to_owned(), format!("ex/{deep}")),
+    ] {
+        let env = TestEnv::new();
+        let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+        let item = root.join("it");
+        for dir in [&file, &link] {
+            fs::create_dir_all(item.join(dir)).unwrap();
+        }
+        fs::write(item.join(&file).join("x.bin"), vec![1u8; 700_000]).unwrap();
+        fs::hard_link(
+            item.join(&file).join("x.bin"),
+            item.join(&link).join("y.bin"),
+        )
+        .unwrap();
+        let index = scanned(&env, &root, &excluding(&["**/ex"]), "{}");
+        let caches = Caches::vendored();
+        let q = ExplainQuery {
+            caches: &caches,
+            env: &no_env,
+        };
+        // Each folder's blocks and the file's, once each.
+        let mut on_disk = blocks(&item) + blocks(&item.join(&file).join("x.bin"));
+        for dir in [&file, &link] {
+            let mut at = item.clone();
+            for name in Path::new(dir) {
+                at.push(name);
+                on_disk += blocks(&at);
+            }
+        }
+        let list = items(std::slice::from_ref(&item));
+        for _ in 0..10 {
+            let plan = clean_plan(&list, &index, &q, Method::Permanent).unwrap();
+            assert_eq!(plan.changed_count(), 0);
+            assert_eq!(
+                plan.plan.items[0].allocated_bytes, on_disk,
+                "{file} and {link}"
+            );
+        }
+    }
+}
+
+/// Folders of `sizes` bytes each under a tree, the last `unknown` of them
+/// holding one the walk cannot read; `change`, done to the tree while the
+/// question waits; and how the plan drifted, in words, its root as `T`. The
+/// known items are held together, and each item whose figure is not known by
+/// itself.
+fn drifted(sizes: &[usize], unknown: usize, change: &dyn Fn(&Path)) -> Option<String> {
+    let env = TestEnv::new();
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+    let dirs: Vec<PathBuf> = (0..sizes.len()).map(|n| root.join(n.to_string())).collect();
+    let shut = &dirs[sizes.len() - unknown..];
+    let mode = |mode: u32| {
+        for dir in shut {
+            fs::set_permissions(dir.join("shut"), fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    for (dir, &size) in dirs.iter().zip(sizes) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("a.bin"), vec![1u8; size]).unwrap();
+    }
+    for dir in shut {
+        fs::create_dir(dir.join("shut")).unwrap();
+    }
+    mode(0o000);
+    let index = scanned(&env, &root, &WalkOptions::default(), "{}");
+    let caches = Caches::vendored();
+    let q = ExplainQuery {
+        caches: &caches,
+        env: &no_env,
+    };
+    let list = items(&dirs);
+    let shown = clean_plan(&list, &index, &q, Method::Permanent).unwrap();
+    change(&root);
+    let now = clean_recheck_until(&shown, &list, &index, &q, &std::sync::Arc::default()).unwrap();
+    mode(0o755);
+    assert_eq!(shown.unread_count(), unknown);
+    let drift = shown.drift(&now, None)?;
+    let said = drift.message(&|n| format!("{n} bytes"), "moved");
+    Some(said.replace(&*root.to_string_lossy(), "T"))
+}
+
+/// What one item frees unknown hides no change of another: the items whose
+/// figures are known are held together, as they are beside none unknown, and
+/// each other item by its own bytes on disk.
+#[test]
+fn p5_core_28b_an_item_with_no_figure_hides_no_change_of_another() {
+    // As root, whom no mode stops, every folder is read.
+    if duscope_walk::effective_uid() == 0 {
+        return;
+    }
+    let write = |root: &Path, file: &str, size: usize| {
+        fs::write(root.join(file), vec![2u8; size]).unwrap();
+    };
+    // Nothing, and within 1%, each by itself: no drift.
+    for files in [&[][..], &["0/b", "1/b"]] {
+        let little = |root: &Path| files.iter().for_each(|file| write(root, file, 1));
+        assert_eq!(drifted(&[2_000_000, 2_000_000], 1, &little), None);
+    }
+    // A known item grows by less than 1% of the unknown one beside it.
+    let said = drifted(&[100_000, 10_000_000], 1, &|root| {
+        write(root, "0/b", 50_000);
+    })
+    .unwrap();
+    assert!(said.contains("what the plan frees went from "), "{said}");
+    assert!(
+        said.contains(": T/0 from ") && !said.contains("T/1"),
+        "{said}"
+    );
+    // And an unknown one by less than 1% of the known one.
+    let said = drifted(&[10_000_000, 100_000], 1, &|root| {
+        write(root, "1/b", 50_000);
+    })
+    .unwrap();
+    assert!(!said.contains("what the plan frees"), "{said}");
+    assert!(
+        said.contains(": T/1 from ") && !said.contains("T/0"),
+        "{said}"
+    );
+    // One grows by what another lost: of two unknown, and of one of each.
+    let swap = |root: &Path| {
+        write(root, "1/b", 400_000);
+        write(root, "0/a.bin", 600_000);
+    };
+    let said = drifted(&[1_000_000, 1_000_000], 2, &swap).unwrap();
+    assert!(
+        said.contains(" 2 items ") && !said.contains("what the plan frees"),
+        "{said}"
+    );
+    assert!(
+        said.contains("T/0 from ") && said.contains("; T/1 from "),
+        "{said}"
+    );
+    let said = drifted(&[1_000_000, 1_000_000], 1, &swap).unwrap();
+    let (known, unknown) = said.split_once(". ").unwrap();
+    assert!(
+        known.contains(": T/0 from ") && !known.contains("T/1"),
+        "{said}"
+    );
+    assert!(
+        unknown.contains(": T/1 from ") && !unknown.contains("T/0"),
+        "{said}"
+    );
+}
+
+/// The sentence on the items whose figures are not known: alone, and after
+/// the one on what the plan frees.
+#[test]
+fn p5_core_28b_the_message_names_an_item_with_no_figure_by_its_bytes_on_disk() {
+    let size = |n: u64| format!("{n} bytes");
+    let unknown = |path: &str| {
+        let path = path.to_owned();
+        [(path.clone(), None, None), (path, Some(100), Some(200))]
+    };
+    let mut drift = Drift {
+        shown: 10,
+        now: 10,
+        expected: None,
+        items: unknown("/t/a").to_vec(),
+    };
+    assert_eq!(
+        drift.message(&size, "moved"),
+        "while the question waited, the bytes on disk of 1 item whose freed bytes are not known \
+         changed by more than 1%, so nothing was moved: /t/a from 100 bytes to 200 bytes"
+    );
+    drift.now = 50;
+    drift
+        .items
+        .insert(0, ("/t/k".to_owned(), Some(2), Some(42)));
+    for path in ["/t/b", "/t/c", "/t/d"] {
+        drift.items.extend(unknown(path));
+    }
+    assert_eq!(
+        drift.message(&size, "deleted"),
+        "while the question waited, what the plan frees went from 10 bytes to 50 bytes, more \
+         than 1%, so nothing was deleted: /t/k from 2 bytes to 42 bytes. The bytes on disk of 4 \
+         items whose freed bytes are not known changed by more than 1% too: /t/a from 100 bytes \
+         to 200 bytes; /t/b from 100 bytes to 200 bytes; /t/c from 100 bytes to 200 bytes; and 1 \
+         more"
+    );
+}
+
+/// An item that is refused only as the plan is made again after the answer
+/// reads as one refused in the plan shown, with its reason, and keeps its
+/// error: it stays where it is, counts as failed, and the others go.
+#[test]
+fn p5_core_28b_an_item_refused_since_the_answer_reads_as_refused() {
+    let env = TestEnv::new();
+    let (root, index) = saved(&env, &["x", "y"], 9000);
+    let caches = Caches::vendored();
+    let shown_to = ExplainQuery {
+        caches: &caches,
+        env: &no_env,
+    };
+    // By then the item is the home, which no plan moves.
+    let home = root.join("x");
+    let at_home = |name: &str| (name == "HOME").then(|| home.clone().into_os_string());
+    let now_to = ExplainQuery {
+        caches: &caches,
+        env: &at_home,
+    };
+    let list = items(&[root.join("x"), root.join("y")]);
+    for (method, moved) in [(Method::Trash, "moved"), (Method::Permanent, "deleted")] {
+        let shown = clean_plan(&list, &index, &shown_to, method).unwrap();
+        assert_eq!((shown.refused_count(), shown.acting_count()), (0, 2));
+        let mut now =
+            clean_recheck_until(&shown, &list, &index, &now_to, &std::sync::Arc::default())
+                .unwrap();
+        let (x, y) = (&now.plan.items[0], &now.plan.items[1]);
+        assert_eq!((x.action, x.reason), ("refused", Some("home")));
+        assert_eq!(x.outcome, None);
+        let error = x.error.as_ref().expect("why it stays");
+        assert_eq!(error.code, "refused_path");
+        assert_eq!(
+            error.message,
+            format!(
+                "{} is refused now (home), as the plan was made again after the answer, so it \
+                 was not {moved}",
+                x.path
+            )
+        );
+        assert_eq!(y, &shown.plan.items[1]);
+        // The totals and the counts leave it out, as they do every refused
+        // item, and what the other frees still answers the question.
+        assert_eq!((now.refused_count(), now.acting_count()), (1, 1));
+        assert_eq!(now.plan.total_allocated_bytes, y.allocated_bytes);
+        assert_eq!(Some(now.plan.total_frees_bytes), y.frees_bytes);
+        assert_eq!(shown.drift(&now, None), None);
+        // --expect-bytes, met by the whole plan shown, is not by what is
+        // left of it; the figure that moved is the one the plan showed.
+        let total = shown.plan.total_frees_bytes;
+        let drift = Drift {
+            shown: total,
+            now: now.plan.total_frees_bytes,
+            expected: Some(total),
+            items: Vec::new(),
+        };
+        assert_eq!(shown.drift(&now, Some(total)), Some(drift));
+        if method == Method::Trash {
+            continue;
+        }
+        // Stopped before it acts on `y`, the act still counts `x` after it.
+        let list = items(&[root.join("y"), root.join("x")]);
+        let shown = clean_plan(&list, &index, &shown_to, method).unwrap();
+        let mut stopped =
+            clean_recheck_until(&shown, &list, &index, &now_to, &std::sync::Arc::default())
+                .unwrap();
+        let outcome = clean_execute_until(&mut stopped, &AtomicBool::new(true));
+        assert_eq!((outcome.deleted_count, outcome.failed_count), (0, 1));
+        assert_eq!(stopped.unreached_count(), 1);
+        assert!(root.join("y").exists());
+        let outcome = clean_execute(&mut now);
+        assert_eq!((outcome.deleted_count, outcome.failed_count), (1, 1));
+        assert_eq!(now.unreached_count(), 0);
+        let x = &now.plan.items[0];
+        assert_eq!((x.action, x.reason), ("refused", Some("home")));
+        assert_eq!(x.outcome, None, "no outcome, as for any refused item");
+        assert!(x.error.is_some());
+        assert_eq!(now.plan.items[1].outcome, Some("deleted"));
+        assert!(root.join("x/a.bin").exists() && !root.join("y").exists());
+    }
+}
+
+/// A plan is refused when what it reads of the saved scan is damaged: a
+/// first one and the one made again after the answer, by either method.
+#[test]
+fn p5_core_28b_a_damaged_scan_makes_no_plan() {
+    let env = TestEnv::new();
+    let (root, index) = saved(&env, &["x", "y"], 9000);
+    let caches = Caches::vendored();
+    let q = ExplainQuery {
+        caches: &caches,
+        env: &no_env,
+    };
+    // A row that is not `x`'s own.
+    let file = env.tmp_dir().join("damaged.db");
+    fs::copy(index.file(), &file).unwrap();
+    let db = rusqlite::Connection::open(&file).unwrap();
+    let y = index.lookup([&b"y"[..]]).unwrap();
+    let rows = db
+        .execute("UPDATE files SET parent_id = id WHERE parent_id = ?1", [y])
+        .unwrap();
+    assert_eq!(rows, 1);
+    drop(db);
+    let list = items(&[root.join("x")]);
+    for method in [Method::Trash, Method::Permanent] {
+        let shown = clean_plan(&list, &index, &q, method).unwrap();
+        let damaged = || Index::open(&file).unwrap();
+        for (made, failed) in [
+            ("first", clean_plan(&list, &damaged(), &q, method)),
+            (
+                "again",
+                clean_recheck_until(&shown, &list, &damaged(), &q, &std::sync::Arc::default()),
+            ),
+        ] {
+            let Err(CoreError::IndexCorrupt { file: named, .. }) = failed else {
+                panic!("{method:?}, {made}: {failed:?}")
+            };
+            assert_eq!(named, file.display().to_string());
+        }
+    }
+    assert!(root.join("x/a.bin").exists());
+}
+
+/// A value no scan writes, in a row the plan reads, is damage: a size below
+/// 0, a file neither charged its bytes nor not, an error that is no error
+/// number.
+#[test]
+#[allow(clippy::too_many_lines)] // a row of the table for each value
+fn p5_core_28b_a_value_no_scan_writes_makes_no_plan() {
+    let env = TestEnv::new();
+    let (root, index) = saved(&env, &["x/sub", "y"], 9000);
+    let x = index.lookup([&b"x"[..]]).unwrap();
+    let sub = index.lookup([&b"x"[..], b"sub"]).unwrap();
+    let file = index.lookup([&b"x"[..], b"sub", b"a.bin"]).unwrap();
+    let caches = Caches::vendored();
+    let q = ExplainQuery {
+        caches: &caches,
+        env: &no_env,
+    };
+    let damaged = |set: &str, table: &str, id: u32| {
+        let copy = env.tmp_dir().join("damaged.db");
+        fs::copy(index.file(), &copy).unwrap();
+        let db = rusqlite::Connection::open(&copy).unwrap();
+        let rows = db.execute(&format!("UPDATE {table} SET {set} WHERE id = ?1"), [id]);
+        assert_eq!(rows.unwrap(), 1);
+        drop(db);
+        Index::open(&copy).unwrap()
+    };
+    let (folder, own) = (root.join("x"), root.join("x/sub/a.bin"));
+    for (item, set, table, id, said) in [
+        (
+            &own,
+            "charged = -1",
+            "files",
+            file,
+            "its charged -1 is neither 0 nor 1",
+        ),
+        (
+            &own,
+            "charged = 2",
+            "files",
+            file,
+            "its charged 2 is neither 0 nor 1",
+        ),
+        (
+            &own,
+            "allocated = -1",
+            "files",
+            file,
+            "its allocated -1 is negative",
+        ),
+        (
+            &own,
+            "apparent = -1",
+            "files",
+            file,
+            "its apparent -1 is negative",
+        ),
+        (
+            &folder,
+            "allocated = -1",
+            "files",
+            file,
+            "its allocated -1 is negative",
+        ),
+        (
+            &folder,
+            "apparent = -1",
+            "files",
+            file,
+            "its apparent -1 is negative",
+        ),
+        (
+            &folder,
+            "allocated = -1",
+            "dirs",
+            x,
+            "its allocated -1 is negative",
+        ),
+        (
+            &folder,
+            "apparent = -1",
+            "dirs",
+            sub,
+            "its apparent -1 is negative",
+        ),
+        (
+            &folder,
+            "errors = -1",
+            "dirs",
+            x,
+            "its errors -1 is no error number",
+        ),
+        (
+            &folder,
+            "errors = 0",
+            "dirs",
+            x,
+            "its errors 0 is no error number",
+        ),
+        (
+            &folder,
+            "errors = -1",
+            "dirs",
+            sub,
+            "its errors -1 is no error number",
+        ),
+    ] {
+        let plan = clean_plan(
+            &items(std::slice::from_ref(item)),
+            &damaged(set, table, id),
+            &q,
+            Method::Permanent,
+        );
+        let Err(CoreError::IndexCorrupt { message, .. }) = plan else {
+            panic!("{set} of {table} row {id}: {plan:?}")
+        };
+        assert_eq!(message, format!("{table} row {id}: {said}"));
+    }
+    let list = items(std::slice::from_ref(&folder));
+    // A folder the scan says it did not enter holds no rows.
+    for flag in [EXCLUDED, EXCLUDED_CACHE, AUTOMOUNT] {
+        let marked = damaged(&format!("flags = flags | {flag}"), "dirs", x);
+        let plan = clean_plan(&list, &marked, &q, Method::Permanent);
+        let Err(CoreError::IndexCorrupt { message, .. }) = plan else {
+            panic!("{flag}: {plan:?}")
+        };
+        assert!(
+            message.contains("the scan listed it without entering it, yet its"),
+            "{message}"
+        );
+    }
+    for id in [x, sub] {
+        let text = damaged("errors = 'x'", "dirs", id);
+        let plan = clean_plan(&list, &text, &q, Method::Permanent);
+        assert!(
+            matches!(plan, Err(CoreError::IndexCorrupt { .. })),
+            "{plan:?}"
+        );
+        // An error a scan writes is none.
+        let unread = damaged("errors = 13", "dirs", id);
+        clean_plan(&list, &unread, &q, Method::Permanent).unwrap();
+    }
+}
+
+/// What the scan says of a file's links is held to what its other tables
+/// say: `x/l.bin`'s other link is `y/l.bin`.
+#[test]
+fn p5_core_28b_links_damage_hides_make_no_exact_figure() {
+    let env = TestEnv::new();
+    for dir in ["x", "y"] {
+        fs::create_dir_all(env.tmp_dir().join("tree").join(dir)).unwrap();
+    }
+    let linked = ["x/l.bin", "y/l.bin"].map(|name| env.tmp_dir().join("tree").join(name));
+    fs::write(&linked[0], vec![1u8; 40_000]).unwrap();
+    fs::hard_link(&linked[0], &linked[1]).unwrap();
+    let (root, index) = saved(&env, &["x", "y"], 9000);
+    let caches = Caches::vendored();
+    let q = ExplainQuery {
+        caches: &caches,
+        env: &no_env,
+    };
+    let id = |name: &str| index.lookup([&b"x"[..], name.as_bytes()]).unwrap();
+    let (link, own) = (id("l.bin"), id("a.bin"));
+    let plan_of = |path: &str, index: &Index| {
+        clean_plan(&items(&[root.join(path)]), index, &q, Method::Permanent)
+    };
+    let damaged = |sql: &str| {
+        let copy = env.tmp_dir().join("damaged.db");
+        fs::copy(index.file(), &copy).unwrap();
+        let db = rusqlite::Connection::open(&copy).unwrap();
+        assert_eq!(db.execute(sql, []).unwrap(), 1, "{sql}");
+        drop(db);
+        Index::open(&copy).unwrap()
+    };
+    let frees = |index: &Index| {
+        let plan = plan_of("x", index).unwrap();
+        (
+            plan.plan.items[0].frees_bytes,
+            plan.plan.items[0].frees_kind,
+        )
+    };
+    let sound = (
+        Some(blocks(&root.join("x")) + blocks(&root.join("x/a.bin"))),
+        Some("lower_bound"),
+    );
+    assert_eq!(frees(&index), sound);
+    let odd = |file| {
+        format!(
+            "files row {file}: its nlink and shared_members do not agree on whether it has \
+             another link"
+        )
+    };
+    let count =
+        |nlink: &str| format!("hardlinks: the nlink {nlink} of the group {link} is no link count");
+    let hardlinks = |nlink: &str| format!("UPDATE hardlinks SET nlink = {nlink}");
+    for (sql, paths, said) in [
+        (
+            format!("DELETE FROM shared_members WHERE id = {link}"),
+            &["x", "x/l.bin"][..],
+            odd(link),
+        ),
+        (
+            format!("UPDATE shared_members SET link_first = NULL WHERE id = {link}"),
+            &["x", "x/l.bin"],
+            odd(link),
+        ),
+        (
+            format!("UPDATE files SET nlink = 1 WHERE id = {link}"),
+            &["x"],
+            odd(link),
+        ),
+        (
+            format!("UPDATE files SET nlink = 2 WHERE id = {own}"),
+            &["x"],
+            odd(own),
+        ),
+        (
+            format!("UPDATE files SET charged = 0 WHERE id = {own}"),
+            &["x/a.bin"],
+            format!(
+                "files row {own}: its bytes are charged to another entry, and it shares them \
+                 with none"
+            ),
+        ),
+        (hardlinks("0"), &["x", "x/l.bin"], count("0")),
+        (hardlinks("-1"), &["x", "x/l.bin"], count("-1")),
+        (
+            hardlinks("4294967296"),
+            &["x", "x/l.bin"],
+            count("4294967296"),
+        ),
+    ] {
+        for path in paths {
+            let plan = plan_of(path, &damaged(&sql));
+            let Err(CoreError::IndexCorrupt { message, .. }) = plan else {
+                panic!("{path}, {sql}: {plan:?}")
+            };
+            assert_eq!(message, said, "{path}, {sql}");
+        }
+    }
+    // A count an inode may have, and fewer than its link says it has.
+    assert_eq!(frees(&damaged(&hardlinks("1"))), sound);
+}
+
+/// The links of a file on an overlay volume are in no table, as its inode
+/// numbers say nothing there: no damage.
+#[test]
+fn p5_core_28b_links_on_an_overlay_volume_are_no_damage() {
+    let env = TestEnv::new();
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+    for dir in ["x", "y"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("x/l.bin"), vec![1u8; 40_000]).unwrap();
+    fs::hard_link(root.join("x/l.bin"), root.join("y/l.bin")).unwrap();
+    let overlay = Some((VolumeClass::Overlay, "overlay"));
+    let index = scanned_on(&env, &root, &WalkOptions::default(), "{}", overlay);
+    let members: u32 = index
+        .db()
+        .query_row("SELECT count(*) FROM shared_members", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(members, 0);
+    let caches = Caches::vendored();
+    let q = ExplainQuery {
+        caches: &caches,
+        env: &no_env,
+    };
+    for path in ["x", "x/l.bin", "y", "y/l.bin"] {
+        let list = items(&[root.join(path)]);
+        let plan = clean_plan(&list, &index, &q, Method::Permanent).unwrap();
+        assert_eq!(plan.priced, [Priced::Scan], "{path}");
+    }
+}
+
+/// An item the scan has no row for was made since it, or damage hides its
+/// row: the folder that should list it is then held to its own row, and a
+/// damaged one makes no plan, the first or the one made again. `x` holds
+/// the folder `hidden-dir` and the file `hidden.bin`, each of a name of its
+/// own, beside another of its kind.
+#[test]
+fn p5_core_28b_an_item_damage_hides_makes_no_plan() {
+    let env = TestEnv::new();
+    fs::create_dir_all(env.tmp_dir().join("tree/x")).unwrap();
+    for name in ["hidden.bin", "z.bin"] {
+        fs::write(env.tmp_dir().join("tree/x").join(name), vec![1u8; 9000]).unwrap();
+    }
+    let (root, index) = saved(&env, &["x/hidden-dir", "x/z-dir"], 9000);
+    let x = index.lookup([&b"x"[..]]).unwrap();
+    let caches = Caches::vendored();
+    let q = ExplainQuery {
+        caches: &caches,
+        env: &no_env,
+    };
+    let copy = env.tmp_dir().join("damaged.db");
+    let plans = |item: &str, made: Index| {
+        let list = items(&[root.join(item)]);
+        let shown = clean_plan(&list, &index, &q, Method::Permanent).unwrap();
+        let stop = std::sync::Arc::default();
+        let first = clean_plan(&list, &made, &q, Method::Permanent);
+        let again = clean_recheck_until(&shown, &list, &Index::open(&copy).unwrap(), &q, &stop);
+        [first, again]
+    };
+    let refused = |item: &str, what: &str| {
+        for plan in plans(item, Index::open(&copy).unwrap()) {
+            let corrupt = matches!(plan, Err(CoreError::IndexCorrupt { .. }));
+            assert!(corrupt, "{item}, {what}: {plan:?}");
+        }
+    };
+    let (folder, file) = ("CAST('hidden-dir' AS BLOB)", "CAST('hidden.bin' AS BLOB)");
+    for (item, set) in [
+        (
+            "x/hidden-dir",
+            format!("DELETE FROM dirs WHERE name = {folder}"),
+        ),
+        (
+            "x/hidden-dir",
+            format!("UPDATE dirs SET parent_id = 0 WHERE name = {folder}"),
+        ),
+        (
+            "x/hidden-dir",
+            format!("UPDATE dirs SET name = x'' WHERE name = {folder}"),
+        ),
+        (
+            "x/hidden-dir",
+            format!("UPDATE dirs SET name = 'hidden-dir' WHERE name = {folder}"),
+        ),
+        (
+            "x/hidden-dir/a.bin",
+            format!("UPDATE dirs SET parent_id = id WHERE name = {folder}"),
+        ),
+        (
+            "x/hidden.bin",
+            format!("DELETE FROM files WHERE name = {file}"),
+        ),
+        (
+            "x/hidden.bin",
+            format!("UPDATE files SET name = x'' WHERE name = {file}"),
+        ),
+        (
+            "x/hidden.bin",
+            format!("UPDATE files SET name = 'hidden.bin' WHERE name = {file}"),
+        ),
+        (
+            "x/hidden.bin",
+            format!("UPDATE dirs SET files_end = id WHERE id = {x}"),
+        ),
+    ] {
+        fs::copy(index.file(), &copy).unwrap();
+        let db = rusqlite::Connection::open(&copy).unwrap();
+        assert_eq!(db.execute(&set, []).unwrap(), 1, "{set}");
+        drop(db);
+        refused(item, &set);
+    }
+    // One bit of a name, in the file's bytes: its last letter read as the
+    // next. The folder's is in its row and in its entry of
+    // `dirs_parent_name`, each damaged apart; the file's is in its row
+    // alone, where it reads as the name of another file, which nothing
+    // tells from a scan that saw one.
+    let bytes = fs::read(index.file()).unwrap();
+    let places = |name: &[u8]| -> Vec<usize> {
+        (0..bytes.len())
+            .filter(|&at| bytes[at..].starts_with(name))
+            .map(|at| at + name.len() - 1)
+            .collect()
+    };
+    let flip = |at: usize| {
+        let mut bytes = bytes.clone();
+        bytes[at] ^= 1;
+        fs::write(&copy, bytes).unwrap();
+    };
+    let folder = places(b"hidden-dir");
+    assert_eq!(folder.len(), 2, "{folder:?}");
+    // Where the volume compares names otherwise than byte for byte, the
+    // lookup goes on to each subdirectory's own row: the entry damaged alone
+    // hides nothing there, and the plan is the sound scan's.
+    let folds = folds(&index);
+    let mut found = 0;
+    for at in folder {
+        flip(at);
+        for item in ["x/hidden-dir", "x/hidden-dir/a.bin"] {
+            for plan in plans(item, Index::open(&copy).unwrap()) {
+                match plan {
+                    Err(CoreError::IndexCorrupt { .. }) => {}
+                    Ok(plan) if folds && plan.priced == [Priced::Scan] => found += 1,
+                    other => panic!("{item}, one bit of the folder's name: {other:?}"),
+                }
+            }
+        }
+    }
+    assert_eq!(found, if folds { 4 } else { 0 });
+    let file = places(b"hidden.bin");
+    assert_eq!(file.len(), 1, "{file:?}");
+    flip(file[0]);
+    for plan in plans("x/hidden.bin", Index::open(&copy).unwrap()) {
+        assert_eq!(plan.unwrap().priced, [Priced::Unscanned]);
+    }
+    assert!(root.join("x/hidden.bin").exists() && root.join("x/hidden-dir/a.bin").exists());
+}
+
+/// `dirs_parent_name` lists the subdirectories of a folder and nothing else
+/// there: a folder with more entries in it than subdirectories makes no plan.
+#[test]
+fn p5_core_28b_an_entry_of_another_folder_hides_no_item() {
+    let env = TestEnv::new();
+    let (root, index) = saved(&env, &["a", "p/twin-dir", "q/twin-dir"], 9000);
+    let of = |folder: &str| {
+        let parent = index.lookup([folder.as_bytes()]).unwrap();
+        let twin = index.lookup([folder.as_bytes(), b"twin-dir"]).unwrap();
+        (twin, parent, folder.to_owned())
+    };
+    let mut both = [of("p"), of("q")];
+    both.sort();
+    let [(first, from, _), (_, to, folder)] = both;
+    // The first one's entry: its parent, its name, its id, a byte each but
+    // for the name.
+    let byte = |id: u32| u8::try_from(id).unwrap();
+    assert!(from > 1 && to > 1, "an id SQLite writes as a byte");
+    let entry = [&[byte(from)][..], b"twin-dir", &[byte(first)]].concat();
+    let mut bytes = fs::read(index.file()).unwrap();
+    let at: Vec<usize> = (0..bytes.len())
+        .filter(|&at| bytes[at..].starts_with(&entry))
+        .collect();
+    assert_eq!(at.len(), 1, "{at:?}");
+    bytes[at[0]] = byte(to);
+    let copy = env.tmp_dir().join("damaged.db");
+    fs::write(&copy, bytes).unwrap();
+    let damaged = Index::open(&copy).unwrap();
+    let caches = Caches::vendored();
+    let q = ExplainQuery {
+        caches: &caches,
+        env: &no_env,
+    };
+    let item = items(&[root.join(&folder).join("twin-dir")]);
+    match clean_plan(&item, &damaged, &q, Method::Permanent) {
+        Err(CoreError::IndexCorrupt { .. }) => {}
+        // The lookup goes on to the rows there, which are sound.
+        Ok(plan) if folds(&index) && plan.priced == [Priced::Scan] => {}
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The plan made again reads the folder again: damage done to the scan while
+/// the question waits is met, though the first plan held that folder.
+#[test]
+fn p5_core_28b_damage_done_while_the_question_waits_makes_no_plan() {
+    let env = TestEnv::new();
+    let (root, index) = saved(&env, &["x", "y"], 9000);
+    let new = root.join("x/new.bin");
+    fs::write(&new, b"new").unwrap();
+    let caches = Caches::vendored();
+    let q = ExplainQuery {
+        caches: &caches,
+        env: &no_env,
+    };
+    let stop = std::sync::Arc::default();
+    let list = items(std::slice::from_ref(&new));
+    let shown = clean_plan(&list, &index, &q, Method::Permanent).unwrap();
+    let again = clean_recheck_until(&shown, &list, &index, &q, &stop).unwrap();
+    assert_eq!(shown.drift(&again, None), None);
+    // The pages SQLite kept of the scan are let go, as it lets go of a large
+    // scan's: a read then goes to the file.
+    let x = index.lookup([&b"x"[..]]).unwrap();
+    index.db().execute_batch("PRAGMA shrink_memory").unwrap();
+    let db = rusqlite::Connection::open(index.file()).unwrap();
+    let rows = db.execute("DELETE FROM files WHERE parent_id = ?1", [x]);
+    assert_eq!(rows.unwrap(), 1);
+    drop(db);
+    let again = clean_recheck_until(&shown, &list, &index, &q, &stop);
+    assert!(
+        matches!(again, Err(CoreError::IndexCorrupt { .. })),
+        "{again:?}"
+    );
+}
+
+/// A sound scan is never damaged: in every folder of the reference tree, and
+/// of a tree with names that are not UTF-8 (where the filesystem takes
+/// them), hard links, a folder that cannot be read and an empty one, a name
+/// that is not there is asked for, of either kind, and the folder planned.
+#[test]
+fn p5_core_28b_a_name_that_is_not_there_is_no_damage_in_a_sound_scan() {
+    let env = TestEnv::new();
+    let fixtures = fs::canonicalize(env.fixtures().root()).unwrap();
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+    for dir in ["a/b/c", "a/empty", "shut/in"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for odd in [
+        &b"caf\xe9"[..],
+        b"\xff\xfe",
+        b"a/\xed\xa0\x80",
+        b"a/b/n\xc3\xa9",
+    ] {
+        let dir = root.join(std::ffi::OsStr::from_bytes(odd));
+        if fs::create_dir(&dir).is_ok() {
+            fs::write(dir.join("f"), b"f").unwrap();
+            fs::write(dir.with_extension("bin"), b"f").unwrap();
+        }
+    }
+    fs::write(root.join("a/one"), b"one").unwrap();
+    for link in ["a/two", "a/b/three", "four"] {
+        fs::hard_link(root.join("a/one"), root.join(link)).unwrap();
+    }
+    fs::set_permissions(root.join("shut"), fs::Permissions::from_mode(0o000)).unwrap();
+    for root in [&fixtures, &root] {
+        let index = scanned(&TestEnv::new(), root, &WalkOptions::default(), "{}");
+        let (mut folders, never) = (0, AtomicBool::new(false));
+        let caches = Caches::vendored();
+        let q = ExplainQuery {
+            caches: &caches,
+            env: &no_env,
+        };
+        for id in (0..index.len()).filter(|&id| index.node(id).is_dir()) {
+            let below = index.path(id);
+            let path = root.join(std::ffi::OsStr::from_bytes(&below));
+            let mut rel = index.below_root(&path).unwrap();
+            let depth = rel.len();
+            rel.push(b"no such name");
+            let ended = index.search(rel.iter().copied());
+            assert_eq!(ended, Err(Some((id, depth))), "{}", path.display());
+            for dirs in [true, false] {
+                index.hold_entries(id, dirs, &never);
+                assert_eq!(index.failure(), None, "{}", path.display());
+            }
+            let list = items(std::slice::from_ref(&path));
+            let plan = clean_plan(&list, &index, &q, Method::Permanent);
+            assert!(plan.is_ok(), "{}: {plan:?}", path.display());
+            folders += 1;
+        }
+        assert!(folders > 5, "{folders} folders of {}", root.display());
+    }
+    fs::set_permissions(root.join("shut"), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A folder that has more than one hard link when `--permanent` comes to
+/// empty it, the item or one in it, fails the item `refused_path`: the
+/// person's to settle, with which folder it is and what was left.
+#[test]
+fn p5_core_28b_a_folder_with_another_link_fails_its_item() {
+    let item = std::path::Path::new("/t/item");
+    for folder in ["/t/item", "/t/item/sub"] {
+        let error = super::removal_error(
+            item,
+            &duscope_walk::RemoveError::Linked {
+                path: folder.into(),
+            },
+        );
+        assert_eq!((error.code, error.fixable_by), ("refused_path", "user"));
+        assert_eq!(
+            error.message,
+            format!(
+                "{folder} has more than one hard link, and deleting what it holds would empty \
+                 it under each of them: it and the directories above it in /t/item were left"
+            )
+        );
+        assert_eq!(
+            error.hint.as_deref(),
+            Some("Run duscope clean again to plan what is there now")
+        );
+    }
 }
