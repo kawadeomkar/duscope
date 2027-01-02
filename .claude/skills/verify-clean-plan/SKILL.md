@@ -88,7 +88,7 @@ and in posix/mod.rs, live.rs, ffi.rs and nofollow.rs, everything but the calls t
 
 | Model (Clean.tla) | Code at that commit |
 |---|---|
-| `P_read` | clean.rs `read_item` (`read_entry`, through live.rs `stat_in_dir`; `CheckedDir::mount_point`), `refusal` (a link, then a mount point); in the second round `rechecked` (the path's `live::stat`, then the plan made again, each compared with `shown.idents`; the act keeps the answered plan's device and inode, as `rechecked` starts from a clone of `shown` and `clean_execute_until` acts on its `idents`) |
+| `P_read` | clean.rs `read_item` (`read_entry`, through live.rs `stat_in_dir`; `CheckedDir::mount_point`; `entry_key`, which reads the item's name again through `CheckedDir::lookup` and its folder through `CheckedDir::ident`, only to tell two items apart in `overlap`), `refusal` (a link, then a mount point); in the second round `rechecked` (the path's `live::stat`, then the plan made again, each compared with `shown.idents`; the act keeps the answered plan's device and inode, as `rechecked` starts from a clone of `shown` and `clean_execute_until` acts on its `idents`) |
 | `P_table` | clean.rs `read_item`'s `holds_mount` (`CheckedDir::mount_point_under`), `refusal`'s arm for it |
 | `P_walk` | clean.rs `hold` and `hold_as` (live.rs `hold_in`, then the held folder's device and inode compared with the plan's), `walk_options` (`one_file_system`), `walked_by`'s `Skipped` arm (`mount`, which a later link of a folder, `Skip::LaterLink`, does not set), `judged` (a mount met refuses the item for the Trash; a folder with more than one hard link met, `walked_by`'s `linked`, refuses it by either method, `hard_linked_folder`, which the model's tree never holds: "Scope") |
 | `WayOpen` (in `N_open`, `L_open`, `M_open`, `D_open`) | unlink.rs `CheckedDir::open` and `open_with_top`, both through `CheckedDir::walk`, which opens each directory with `ON_THE_WAY` (one for Linux, one for macOS) through posix/mod.rs `open_with` |
@@ -372,8 +372,9 @@ file, and the volume's root is a folder. It assumes the following:
   by the entry's id.
 
 Left out entirely: NFS, 9p and FUSE semantics beyond the missing `RENAME_NOREPLACE`; FSEvents; the index
-and `--from` handles; the MCP approval; iCloud's refusals; the bytes `clean` reports; a second item; the
-mount table's fallback in `MountCheck` (where mount ids cannot be read).
+and `--from` handles; the MCP approval; iCloud's refusals; the bytes `clean` reports; a second item, and so
+`overlap`, which fails a plan that names one entry twice, by any path (`entry_key`); the mount table's
+fallback in `MountCheck` (where mount ids cannot be read).
 
 ## Last result
 

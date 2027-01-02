@@ -4279,3 +4279,76 @@ fn p5_core_28a_figures_that_are_not_one_an_item_refuse_every_item() {
         "three figures for two items"
     );
 }
+
+/// One file by two paths is one item, whatever spells them apart: it would
+/// move once and count twice. Two hard links of a file are two items, in
+/// one folder or in two, and free its bytes once.
+#[test]
+fn p5_core_28a_two_spellings_of_one_file_are_one_item() {
+    let env = TestEnv::new();
+    let (root, _) = saved(&env);
+    // Three links of one file, two of them in one folder.
+    fs::hard_link(root.join("a.bin"), root.join("dir/a-third.bin")).unwrap();
+    let index = scan_of(&env, &root);
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    let two = |a: &str, b: &str| {
+        clean_plan(
+            &[item(root.join(a)), item(root.join(b))],
+            &index,
+            &q,
+            Method::Trash,
+        )
+    };
+    let one = |a: &str, b: &str| match two(a, b) {
+        Err(CoreError::CleanOverlap(message)) => message,
+        other => panic!("{a} and {b}: {other:?}"),
+    };
+    assert!(one("dir/b.bin", "dir/./b.bin").ends_with(" is named twice"));
+    assert!(one("link", "./link").ends_with(" is named twice"));
+    // A volume that compares names without case: the file's name, the name
+    // of the folder it is in, and a link's, each in another case.
+    if root.join("DIR").exists() {
+        for (a, b) in [
+            ("dir/b.bin", "dir/B.BIN"),
+            ("dir/b.bin", "DIR/b.bin"),
+            ("link", "LINK"),
+            ("dir/a-third.bin", "dir/A-Third.bin"),
+            ("dir/a-third.bin", "DIR/a-third.bin"),
+        ] {
+            let message = one(a, b);
+            assert_eq!(
+                message,
+                format!(
+                    "{} and {} are one file",
+                    root.join(a).display(),
+                    root.join(b).display()
+                )
+            );
+        }
+    }
+    // The links of one file, in two folders and in one.
+    for (a, b) in [
+        ("a.bin", "dir/a-third.bin"),
+        ("dir/a-again.bin", "dir/a-third.bin"),
+    ] {
+        let plan = two(a, b).unwrap();
+        assert_eq!(plan.acting_count(), 2, "{a} and {b}");
+        // The third link keeps the bytes.
+        assert_eq!(plan.plan.total_frees_bytes, 0, "{a} and {b}");
+    }
+    let all = ["a.bin", "dir/a-again.bin", "dir/a-third.bin"].map(|name| item(root.join(name)));
+    let plan = clean_plan(&all, &index, &q, Method::Trash).unwrap();
+    assert_eq!(plan.acting_count(), 3);
+    assert_eq!(plan.plan.total_frees_bytes, blocks(&root.join("a.bin")));
+    // A volume that tells names by case: two files whose names differ in it
+    // alone are two items, and two such links of one file are taken for one,
+    // as the plan does not ask the volume which it is.
+    if !root.join("DIR").exists() {
+        fs::write(root.join("dir/B.BIN"), vec![5u8; 4096]).unwrap();
+        let plan = two("dir/b.bin", "dir/B.BIN").unwrap();
+        assert_eq!(plan.acting_count(), 2);
+        fs::hard_link(root.join("a.bin"), root.join("dir/A-THIRD.bin")).unwrap();
+        assert!(one("dir/a-third.bin", "dir/A-THIRD.bin").ends_with(" are one file"));
+    }
+}

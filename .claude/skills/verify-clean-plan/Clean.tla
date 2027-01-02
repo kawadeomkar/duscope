@@ -252,6 +252,8 @@ P_read:
     \* path's stat, then the plan made again, each against shown.idents.
     \* What refusal takes from the saved scan, for an entry the scan holds,
     \* is left out with the index: the plan here refuses on what it reads now.
+    \* read_item also reads what tells the item from another (entry_key), for
+    \* overlap: there is one item here.
     with r = PlanLook do
         if r.err # "ok" then
             outcome := IF round = 1 THEN "planfailed" ELSE "changed";

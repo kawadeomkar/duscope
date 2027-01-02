@@ -98,6 +98,7 @@ use duscope_walk::{
     CheckedDir, DirId, Entry, EntryStat, Flags, HeldRoot, Kind, RemoveError, ScanEvent, Share,
     Skip, TrashError, WalkOptions,
 };
+use unicode_normalization::UnicodeNormalization as _;
 
 use crate::CoreError;
 use crate::envelope::{CleanPlan, ErrorObject, Explain, PlanItem, name_fields, path_fields};
@@ -690,6 +691,10 @@ struct Found {
     /// The device and inode of each directory above it, nearest first,
     /// where they can be read: what tells an item inside another.
     above: Vec<(u64, u64)>,
+    /// What tells an item that is not a directory from every other
+    /// ([`entry_key`]); `None` for a directory, which its device and inode
+    /// tell.
+    key: Option<EntryKey>,
     /// For an MCP tool call, a directory held open since it was read: the
     /// root of the walk that measures it. From a shell, [`hold`] opens it
     /// just before.
@@ -724,6 +729,15 @@ fn read_item(item: &CleanItem, method: Method) -> Result<Found, CoreError> {
     if item.handle.is_some_and(|signed| signed != stat.ident()) {
         return Err(replaced(item));
     }
+    let key = match dir.as_deref().zip(item.path.file_name()) {
+        Some((dir, name)) if stat.kind != Kind::Dir => Some(entry_key(&stat, dir, name).map_err(
+            |source| CoreError::PathUnreadable {
+                path: item.path.clone(),
+                source,
+            },
+        )?),
+        _ => None,
+    };
     // `/` has no directory: it is refused as the root, and never held.
     let in_dir = dir.as_deref().zip(item.path.file_name());
     let held = match in_dir {
@@ -756,9 +770,41 @@ fn read_item(item: &CleanItem, method: Method) -> Result<Found, CoreError> {
             .filter_map(|dir| crate::live::stat(dir).ok().flatten())
             .map(|stat| stat.ident())
             .collect(),
+        key,
         held,
         left_out: None,
     })
+}
+
+/// What tells one entry that is not a directory from another, whatever the
+/// paths that lead to them: the device and inode of the directory holding
+/// it, its own, and, for an inode with other links, its name there.
+type EntryKey = ((u64, u64), (u64, u64), Option<Vec<u8>>);
+
+/// The [`EntryKey`] of `name` in `dir`, found as `stat`. An inode with one
+/// link is one entry by whatever name it is reached; one with more may have
+/// two in `dir`, each an item of its own, told apart by their names as the
+/// directory holds them ([`CheckedDir::lookup`]), folded to one form and one
+/// case: a name in another case is the same link where the volume compares
+/// names so, which is not asked of each directory. So two links in one
+/// directory are taken for one where their names differ in case or form
+/// alone, or where the directory gives neither name.
+///
+/// # Errors
+///
+/// The read's, of the directory itself.
+fn entry_key(stat: &EntryStat, dir: &CheckedDir, name: &OsStr) -> std::io::Result<EntryKey> {
+    let stored = (stat.nlink > 1)
+        .then(|| dir.lookup(name).ok())
+        .flatten()
+        .map(|(_, stored)| match stored.to_str() {
+            Some(text) => {
+                let folded: String = text.nfc().flat_map(char::to_lowercase).collect();
+                folded.into_bytes()
+            }
+            None => stored.as_bytes().to_ascii_lowercase(),
+        });
+    Ok((dir.ident()?, stat.ident(), stored))
 }
 
 /// The entry at `item`'s path, and the directory holding it, with no link
@@ -1282,25 +1328,37 @@ impl<'a> Ways<'a> {
 /// Fails when an item is named twice, or lies inside another item: the
 /// other would move it, and its bytes would count twice. A directory is
 /// known by its device and inode, so another path to it (a firmlink, a name
-/// in another case) is the same item; anything else by its path.
+/// in another case) is the same item; anything else by the directory it is
+/// in and its entry there ([`entry_key`]), so another path to it is the
+/// same item, and another hard link of it is another.
 fn overlap(items: &[CleanItem], founds: &[Found]) -> Result<(), CoreError> {
     let mut dirs: HashMap<(u64, u64), &Path> = HashMap::new();
-    let mut others: HashSet<&Path> = HashSet::new();
-    for (item, stat) in items.iter().zip(founds.iter().map(|found| &found.stat)) {
+    let mut others: HashMap<&EntryKey, &Path> = HashMap::new();
+    let mut paths: HashSet<&Path> = HashSet::new();
+    for (item, found) in items.iter().zip(founds) {
         let path = item.path.as_path();
-        let first = if stat.kind == Kind::Dir {
-            dirs.insert(stat.ident(), path)
+        let first = if paths.insert(path) {
+            match &found.key {
+                Some(key) => others.insert(key, path),
+                None if found.stat.kind == Kind::Dir => dirs.insert(found.stat.ident(), path),
+                None => None,
+            }
         } else {
-            (!others.insert(path)).then_some(path)
+            Some(path)
         };
         if let Some(first) = first {
             return Err(CoreError::CleanOverlap(if first == path {
                 format!("{} is named twice", path.display())
             } else {
                 format!(
-                    "{} and {} are one directory",
+                    "{} and {} are one {}",
                     first.display(),
-                    path.display()
+                    path.display(),
+                    if found.stat.kind == Kind::Dir {
+                        "directory"
+                    } else {
+                        "file"
+                    }
                 )
             }));
         }

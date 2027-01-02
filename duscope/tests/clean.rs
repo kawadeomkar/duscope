@@ -2452,3 +2452,40 @@ fn p5_core_10_linux_an_overlays_files_go_to_its_trash_and_its_mounts_stay() {
     }
     drop(mounted);
 }
+
+// P5-CORE-28A: what no run moves, and what a run that moves nothing says.
+
+/// One file by two paths is one item, `usage`: by the name of its folder
+/// through a link, which the command resolves, and, on a volume that
+/// compares names without case, by its own name in another case, which
+/// nothing resolves.
+#[test]
+fn p5_core_28a_one_file_by_two_paths_is_named_twice() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    save(&env, &root);
+    let way = root.join("way");
+    symlink("dir", &way).unwrap();
+    let file = root.join("dir/b.bin");
+    let mut others = vec![root.join("dir/./b.bin"), way.join("b.bin")];
+    if root.join("DIR").exists() {
+        others.push(root.join("dir/B.BIN"));
+        others.push(root.join("DIR/b.bin"));
+    }
+    for other in others {
+        let out = run(
+            &env,
+            &[
+                "clean",
+                s(&file),
+                s(&other),
+                "--yes",
+                "--permanent",
+                "--json",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(2), "{}: {out:?}", other.display());
+        assert_eq!(json(&out)["error"]["code"], "usage");
+        assert!(file.exists(), "{}", other.display());
+    }
+}
