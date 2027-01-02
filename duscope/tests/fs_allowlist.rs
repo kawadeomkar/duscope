@@ -26,16 +26,19 @@
 //! - the programs started: `Command::new`;
 //! - the calls outside `std` that take a path, or a name in a directory open
 //!   on a descriptor: rusqlite's `Connection::open` and `open_with_flags`;
-//!   the libc calls that open, make, rename or remove an entry (`open`,
-//!   `openat`, `mkdirat`, `linkat`, `unlinkat`, `renameat`, macOS's
-//!   `renameatx_np`, and the `renameat2` and `openat2` system calls) and
-//!   those that read its metadata or ask about it (`access`, `faccessat`,
-//!   `lstat`, `fstatat`, `statfs`, `statvfs`, `pathconf`, `getattrlist`,
-//!   `getattrlistat`, `readlinkat`, and the `statx` and `name_to_handle_at`
-//!   system calls), which only `duscope-walk`'s platform modules make;
-//!   macOS's `fsgetpath`, which takes an entry's id and which they declare
-//!   themselves; and macOS's move to the Trash, `NSFileManager`'s
-//!   `trashItemAtURL:resultingItemURL:error:`.
+//!   the libc calls that open, make, rename, change the mode of or remove an
+//!   entry (`open`, `openat`, `mkdirat`, `linkat`, `unlinkat`, `renameat`,
+//!   `fchmodat`, macOS's `renameatx_np`, and the `renameat2` and `openat2`
+//!   system calls) and those that read its metadata or ask about it
+//!   (`access`, `faccessat`, `lstat`, `fstatat`, `statfs`, `statvfs`,
+//!   `pathconf`, `getattrlist`, `getattrlistat`, `readlinkat`, and the
+//!   `statx` and `name_to_handle_at` system calls), which only
+//!   `duscope-walk`'s platform modules make; macOS's `fsgetpath`, which takes
+//!   an entry's id and which they declare themselves; and two of
+//!   `NSFileManager`'s methods, macOS's move to the Trash,
+//!   `trashItemAtURL:resultingItemURL:error:`, and its question of the Trash
+//!   an entry would go to,
+//!   `URLForDirectory:inDomain:appropriateForURL:create:error:`.
 //!
 //! Left out: `Path::is_file`, `is_dir` and `is_symlink`, a `stat` each, are
 //! named as `Metadata`'s and `FileType`'s methods are, which read nothing, so
@@ -90,8 +93,8 @@ const METHODS: [&str; 7] = [
 /// a method is passed as a value (`Path::canonicalize`).
 const METHOD_TYPES: [&str; 3] = ["Path", "PathBuf", "DirEntry"];
 /// The libc calls that take a path, or a name in a directory open on a
-/// descriptor: those that open, make, rename or remove an entry, and those
-/// that read its metadata or ask about it.
+/// descriptor: those that open, make, rename, change the mode of or remove an
+/// entry, and those that read its metadata or ask about it.
 const LIBC: [&str; 18] = [
     "open",
     "openat",
@@ -1389,6 +1392,54 @@ fn p5_sec_22b_a_new_caller_of_a_wrapper_fails_until_its_entry_names_it() {
     assert!(
         unnamed(&failure).is_some_and(|part| part.contains("gone: [\"b.rs old\"]")),
         "{failure}"
+    );
+}
+
+/// SECURITY.md sends its readers to this file for what the audit looks for, so
+/// the module doc's item on the calls outside `std` names every one of
+/// [`LIBC`], [`SYSCALLS`], [`DECLARED`] and [`PATH_METHODS`], and no call that
+/// none of them holds: a name in a `SYS_` constant without the prefix, and a
+/// method as Objective-C writes its selector.
+#[test]
+fn p5_repo_03_the_module_doc_names_every_call_outside_std() {
+    /// What else the item names: rusqlite's two calls, which the audit knows
+    /// by their type, and where the calls are made.
+    const BESIDE: [&str; 5] = [
+        "std",
+        "Connection::open",
+        "open_with_flags",
+        "duscope-walk",
+        "NSFileManager",
+    ];
+    let doc: Vec<&str> = include_str!("fs_allowlist.rs")
+        .lines()
+        .map_while(|line| line.strip_prefix("//!"))
+        .map(str::trim)
+        .collect();
+    let item = doc
+        .iter()
+        .skip_while(|line| !line.starts_with("- the calls outside `std`"))
+        .take_while(|line| !line.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let named: BTreeSet<String> = item
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .filter(|name| !BESIDE.contains(name))
+        .map(str::to_owned)
+        .collect();
+    let checked: BTreeSet<String> = LIBC
+        .iter()
+        .chain(&DECLARED)
+        .map(|name| (*name).to_owned())
+        .chain(SYSCALLS.iter().map(|name| name.replace("SYS_", "")))
+        .chain(PATH_METHODS.iter().map(|name| name.replace('_', ":") + ":"))
+        .collect();
+    assert_eq!(
+        named, checked,
+        "the calls the module doc names, and those the audit looks for"
     );
 }
 

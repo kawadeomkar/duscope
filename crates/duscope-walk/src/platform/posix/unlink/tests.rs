@@ -1,16 +1,21 @@
 //! P5-CORE-03: removing through descriptors. Every tree is the test's own,
 //! under its temporary directory, beside an `outside` directory that a
 //! removal must never touch; the races are made to happen at a chosen step
-//! through [`hook::on_step`].
+//! through [`hook::on_step`]. P5-REPO-03: what [`CheckedDir`] reads in the
+//! directory it opened, and what it refuses.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
+use std::io;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use duscope_testkit::TestEnv;
 
@@ -445,6 +450,145 @@ fn p5_sec_11_a_directory_is_synced_through_its_descriptor_not_what_its_path_hold
     // Nothing is at its path: an open of that would fail.
     fs::rename(&item, root.join("item.away")).unwrap();
     sync_checked(&dir).unwrap();
+}
+
+#[test]
+fn p5_repo_03_checked_read_reads_to_its_cap_and_refuses_past_it() {
+    let env = TestEnv::new();
+    let dir = fs::canonicalize(env.tmp_dir()).unwrap();
+    fs::write(dir.join("eight"), b"12345678").unwrap();
+    fs::write(dir.join("nine"), b"123456789").unwrap();
+    let checked = CheckedDir::open(&dir).unwrap();
+    for cap in [8, 1 << 20] {
+        assert_eq!(
+            checked.read(OsStr::new("eight"), cap).unwrap(),
+            b"12345678",
+            "a cap of {cap}"
+        );
+    }
+    let error = checked.read(OsStr::new("nine"), 8).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::FileTooLarge, "{error}");
+}
+
+#[test]
+fn p5_repo_03_checked_read_refuses_what_is_not_a_regular_file() {
+    let env = TestEnv::new();
+    let dir = fs::canonicalize(env.tmp_dir()).unwrap();
+    fs::create_dir(dir.join("sub")).unwrap();
+    fs::write(dir.join("sub/file"), b"text").unwrap();
+    symlink("sub/file", dir.join("link")).unwrap();
+    let made = env
+        .command("mkfifo")
+        .arg(dir.join("fifo"))
+        .status()
+        .unwrap();
+    assert!(made.success(), "mkfifo: {made}");
+    // In a thread: a read that waited for the FIFO's writer would never end.
+    let (tx, answers) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let checked = CheckedDir::open(&dir).unwrap();
+        for name in ["link", "gone", "sub", "fifo", "sub/file"] {
+            let kind = checked
+                .read(OsStr::new(name), 1 << 20)
+                .map_err(|e| e.kind());
+            tx.send((name, kind)).unwrap();
+        }
+    });
+    for (name, kind) in [
+        ("link", io::ErrorKind::NotFound),
+        ("gone", io::ErrorKind::NotFound),
+        ("sub", io::ErrorKind::IsADirectory),
+        ("fifo", io::ErrorKind::InvalidInput),
+        // Not one name, though a lookup would find a file there.
+        ("sub/file", io::ErrorKind::InvalidInput),
+    ] {
+        let answer = answers
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|e| panic!("no answer for {name}: {e}"));
+        assert_eq!(answer, (name, Err(kind)));
+    }
+    reader.join().unwrap();
+}
+
+#[test]
+fn p5_repo_03_checked_cachedir_tag_needs_the_whole_signature() {
+    let env = TestEnv::new();
+    let dir = fs::canonicalize(env.tmp_dir()).unwrap();
+    let signature = posix::CACHEDIR_SIGNATURE;
+    let tagged = |name: &str, tag: Option<&[u8]>| {
+        let folder = dir.join(name);
+        fs::create_dir(&folder).unwrap();
+        if let Some(tag) = tag {
+            fs::write(folder.join("CACHEDIR.TAG"), tag).unwrap();
+        }
+        CheckedDir::open(&folder).unwrap().cachedir_tag()
+    };
+    assert!(tagged("exact", Some(signature)));
+    assert!(tagged(
+        "more",
+        Some(&[signature, &b"\n# A cache."[..]].concat())
+    ));
+    assert!(!tagged("none", None));
+    // As long as the signature or longer, and another text, if by one byte.
+    let mut other = signature.to_vec();
+    other[42] ^= 1;
+    assert!(!tagged("other", Some(&other)));
+    other.extend_from_slice(b"\n# A cache.");
+    assert!(!tagged("longer", Some(&other)));
+    assert!(!tagged("short", Some(&signature[..42])));
+    fs::create_dir(dir.join("linked")).unwrap();
+    symlink("../exact/CACHEDIR.TAG", dir.join("linked/CACHEDIR.TAG")).unwrap();
+    assert!(
+        !CheckedDir::open(&dir.join("linked"))
+            .unwrap()
+            .cachedir_tag()
+    );
+}
+
+#[test]
+fn p5_repo_03_hold_refuses_a_directory_it_cannot_read() {
+    // Root is held to no directory's mode: there the test shows nothing.
+    if posix::system::effective_uid() == 0 {
+        eprintln!("skipped: root reads a directory whatever its mode");
+        return;
+    }
+    let env = TestEnv::new();
+    let dir = fs::canonicalize(env.tmp_dir()).unwrap();
+    let locked = dir.join("locked");
+    fs::create_dir(&locked).unwrap();
+    let _modes = Modes(vec![(locked.clone(), 0o755)]);
+    let checked = CheckedDir::open(&dir).unwrap();
+    checked.hold(OsStr::new("locked")).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    // Refused, and not held by its name as a file or a link is.
+    let error = checked.hold(OsStr::new("locked")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+}
+
+#[test]
+fn p5_repo_03_open_dir_tells_gone_from_changed() {
+    let env = TestEnv::new();
+    let dir = fs::canonicalize(env.tmp_dir()).unwrap();
+    fs::create_dir_all(dir.join("sub/deep")).unwrap();
+    fs::write(dir.join("file"), b"text").unwrap();
+    symlink("sub", dir.join("link")).unwrap();
+    let checked = CheckedDir::open(&dir).unwrap();
+    let sub = checked.open_dir(OsStr::new("sub")).unwrap().unwrap();
+    assert_eq!(sub.path(), dir.join("sub"));
+    assert!(checked.open_dir(OsStr::new("gone")).unwrap().is_none());
+    for name in ["link", "file"] {
+        let error = checked.open_dir(OsStr::new(name)).unwrap_err();
+        assert!(
+            matches!(&error, RemoveError::Changed { path } if *path == dir.join(name)),
+            "{name}: {error:?}"
+        );
+    }
+    // Not one name, though a directory is there.
+    let error = checked.open_dir(OsStr::new("sub/deep")).unwrap_err();
+    assert!(
+        matches!(&error, RemoveError::Io { source, .. } if source.kind() == io::ErrorKind::InvalidInput),
+        "{error:?}"
+    );
 }
 
 #[test]

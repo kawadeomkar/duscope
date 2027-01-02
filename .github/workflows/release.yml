@@ -6,11 +6,12 @@
 #   verify-tag   the tag is signed by a key in .github/allowed_signers (as main has it
 #                now), points at a commit on main or, for a patch release (vX.Y.Z,
 #                Z > 0), on hotfix/<the tag>, names the workspace version, and its
-#                commit carries the version's dated CHANGELOG.md section, a patch's
-#                holding only the sections a patch may; the label fuzz exists and
-#                no issue labelled fuzz is open; it says whether the tag is the
-#                newest release, among the published releases that are not
-#                pre-releases; an answer from GitHub it cannot read refuses the tag
+#                commit is the release commit, by its subject, with the version's
+#                dated CHANGELOG.md section, a patch's holding only the sections a
+#                patch may; the label fuzz exists and no issue labelled fuzz is open;
+#                it says whether the tag is the newest release, among the published
+#                releases that are not pre-releases; an answer from GitHub it cannot
+#                read refuses the tag
 #   plan         `dist host --steps=create`: what to build (pull requests: `dist plan`)
 #   build-local-artifacts
 #                one archive per target under the `just repro` environment, built
@@ -175,6 +176,14 @@ jobs:
             fail "CHANGELOG.md has no dated section for $version; run scripts/changelog.py assemble $version before tagging"
           fragments=$(find changelog.d -type f -name '*.md' ! -name README.md | sort)
           [[ -z $fragments ]] || fail "changelog.d still holds fragments ($(echo $fragments)); assemble them before tagging"
+
+          # The commit is that REL commit, not one merged after it: a pull request with no
+          # fragment (the no-changelog label) leaves the section and changelog.d as they
+          # were, so the release would ship a change that neither its notes nor the release
+          # commit's checks cover. A squash merge adds the pull request's number.
+          subject=$(git log -1 --format=%s "$commit")
+          [[ $subject =~ ^"REL: $TAG"(\ \(#[0-9]+\))?$ ]] ||
+            fail "$TAG points at $commit, whose subject is '$subject', not 'REL: $TAG' (docs/RELEASING.md, step 4)"
 
           # A patch release carries fixes, never features: its section holds only
           # the sections docs/RELEASING.md's "Patch releases" allows, the set
