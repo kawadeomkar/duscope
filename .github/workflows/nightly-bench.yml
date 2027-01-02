@@ -497,6 +497,17 @@ jobs:
           DUSCOPE_TEST_PLATFORM=1 DUSCOPE_BENCH_TREES="$home/trees" CARGO_TARGET_DIR="$home/target" \
             caffeinate -is cargo test --release --locked -p duscope-tui --lib \
             -- --ignored --exact --nocapture views::tests::p4_tui_09_the_viewer_opens_on_one_pass_over_t2
+      # The timing tests no pull request runs, each by name in release
+      # (bench/README.md, "Timing tests"): the plans and the diff on a saved scan
+      # of T2, the roll-up, the arena's bytes and the viewer's keys. A missed
+      # bound is a warning and the job stays green; a test that is missing, does
+      # not build or fails otherwise fails the step. Every figure goes to the
+      # run's summary.
+      - name: Timing tests
+        if: ${{ !cancelled() }}
+        run: |
+          home=${BENCH_HOME:-$HOME/duscope-bench}
+          CARGO_TARGET_DIR="$home/target" caffeinate -is bench/run.sh timings --duscope "$DUSCOPE_BIN" --trees-dir "$home/trees"
       # P0-TEST-01's acceptance check, here because a quiet machine can hold the
       # fixture tree to its budget and shared CI runners cannot (they report the
       # time only): the debug build `just fixtures` runs, in under 30 s.
@@ -769,6 +780,17 @@ jobs:
           DUSCOPE_TEST_PLATFORM=1 DUSCOPE_BENCH_TREES="$home/trees" CARGO_TARGET_DIR="$home/target" \
             cargo test --release --locked -p duscope-tui --lib \
             -- --ignored --exact --nocapture views::tests::p4_tui_09_the_viewer_opens_on_one_pass_over_t2
+      # The timing tests no pull request runs, each by name in release
+      # (bench/README.md, "Timing tests"): the plans and the diff on a saved scan
+      # of T2, the roll-up, the arena's bytes and the viewer's keys. A missed
+      # bound is a warning and the job stays green; a test that is missing, does
+      # not build or fails otherwise fails the step. Every figure goes to the
+      # run's summary.
+      - name: Timing tests
+        if: ${{ !cancelled() }}
+        run: |
+          home=${BENCH_HOME:-$HOME/duscope-bench}
+          CARGO_TARGET_DIR="$home/target" bench/run.sh timings --duscope "$DUSCOPE_BIN" --trees-dir "$home/trees"
       # P0-TEST-01's acceptance check, here because a quiet machine can hold the
       # fixture tree to its budget and shared CI runners cannot (they report the
       # time only): the debug build `just fixtures` runs, in under 30 s.

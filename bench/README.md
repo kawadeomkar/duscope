@@ -43,6 +43,7 @@ for release binaries, and rustup with the stable toolchain for the competitors b
 | `save` | time `scan --save` end to end and the write per entry, T4's through `import` ([The main path](#the-main-path)) |
 | `rescan` | time the rescan by phase at shares of the directories changed ([The rescan by phase](#the-rescan-by-phase)) |
 | `redraw` | measure the viewer's redraw at 120x40 on T2 and T3 ([The redraw budget](#the-redraw-budget)) |
+| `timings` | run the timing tests on the trees, in release, and print their figures ([Timing tests](#timing-tests)) |
 | `acceptance` | the 1.0 acceptance run on this machine: the harness, the index measurements and the rescans, in one file ([The 1.0 acceptance run](#the-10-acceptance-run)) |
 | `judge [FILE...]` | each goal-1 and goal-2 target against the 1.0 files, and their summary ([Judging it](#judging-it)) |
 | `crosscheck CURRENT BASELINE...` | a hosted runner's ratios against bench-linux's latest nightly ([The Linux cross-check](#the-linux-cross-check)) |
@@ -680,6 +681,33 @@ read-only `bench/.trees/T2`, kept until the first nightly number exists; it is p
 macOS-local, and it is not the nightly result. It was measured before the frames were split and is
 reclassified from its own samples: its `zoom` and `resize` rows could not be, keep their old
 figures, marked `unclassified`, and are in neither line's value (its `reclassified` field says why).
+
+## Timing tests
+
+Some of the Rust tests hold a stated time, or the arena's bytes, on the full trees, and are ignored
+by default: a CI runner is too noisy for them and has no T2 or T3.
+`bench/run.sh timings --duscope target/release/duscope` builds them in release, saves a scan of T2
+with that duscope in a temporary directory, and runs each alone by its exact name:
+
+| Test | What it holds |
+| --- | --- |
+| `p5_bench_09b_the_plan_each_subtree_gets_answers_within_its_time_on_t2` | the 25 largest files by the plan each subtree gets, 1.5 ms; a 22-level path, 0.2 ms |
+| `p2_qry_01_timings`, `p2_qry_10_timings` | no bound: both plans whether chosen or not, and the filtered queries |
+| `p2_qry_06_t2_against_itself_under_two_seconds` | the diff of T2 against itself, 2 s |
+| `p1_core_02_a_million_siblings_roll_up_within_100_ms` | the roll-up of a million siblings, 100 ms |
+| `p1_core_01_arena_bytes_per_entry_on_the_bench_trees` | the arena's bytes per entry, 100 on T1 and 130 on T3 |
+| `p4_tui_03_a_descend_costs_at_most_2_ms_on_t2` | a descend in the viewer, 2 ms |
+| `p4_tui_03_in_pixels_a_zoom_out_keeps_the_picture_on_t2` | a zoom back out, under a fifth of the first frame |
+| `p4_tui_04_i_on_a_400k_entry_directory_answers_under_50_ms_on_t2` | `i` on a folder of 400,000 entries, 50 ms |
+| `p4_tui_05_the_tables_and_a_mask_on_t2`, `p4_tui_05_a_folder_of_a_million_files_on_t3` | no bound: the viewer's tables |
+
+`nightly-bench.yml` runs it on each bench runner. A missed bound is a warning on the run and exit
+status 0: a night says so, and a gate reads it. A test that does not build, a name no test has
+(which `cargo test --exact` answers with a pass), a test that measured nothing and any other panic
+exit 1. A miss is told from those by the test's own message, which `TIMINGS` in `harness.py` holds
+beside its name. Every figure goes to stdout and, in GitHub Actions, to the run's summary; there is
+no result file. Needs T1, T2 and T3 built at full scale in `--trees-dir` (`bench/.trees` by
+default; another directory is linked there while the tests run, since one of them reads only it).
 
 ## The 1.0 acceptance run
 

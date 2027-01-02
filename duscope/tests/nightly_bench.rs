@@ -1621,6 +1621,73 @@ fn p5_bench_09b_the_linux_nightly_times_diskus_at_the_counts_the_judge_picks_amo
     }
 }
 
+/// P5-BENCH-09B: each bench job runs the timing tests no pull request runs,
+/// once, on the night's trees and with the night's duscope, whatever an
+/// earlier step did; and each name `bench/run.sh timings` gives `cargo test
+/// --exact`, which answers a name no test has with a pass, is an ignored test
+/// in the file a panic is matched against, with the bounds' messages the
+/// harness knows a miss by.
+#[test]
+fn p5_bench_09b_the_nightly_runs_each_timing_test_by_a_name_that_exists() {
+    let jobs = jobs(&read(NIGHTLY));
+    let step = Step::new();
+    let checkout = checkout_with_a_stub_harness(&step);
+    step.stub(
+        "caffeinate",
+        "#!/usr/bin/env bash\n[[ $1 == -is ]] || exit 9\nshift\nexec \"$@\"\n",
+    );
+    for name in ["bench-macos", "bench-linux"] {
+        let job = job(&jobs, name);
+        let at = job
+            .lines
+            .iter()
+            .position(|line| line.trim() == "- name: Timing tests")
+            .unwrap();
+        assert_eq!(
+            job.lines[at + 1].trim(),
+            "if: ${{ !cancelled() }}",
+            "{name}"
+        );
+        let script = job.step_script("Timing tests");
+        assert_eq!(script.contains("caffeinate -is "), name == "bench-macos");
+        let _ = fs::remove_file(step.dir.join("args"));
+        let vars = [
+            ("BENCH_HOME", "/bench home"),
+            ("DUSCOPE_BIN", "/night/duscope"),
+        ];
+        succeeded(&step.run(&script, &checkout, &vars), name);
+        assert_eq!(
+            fs::read_to_string(step.dir.join("args")).unwrap(),
+            "timings\n--duscope\n/night/duscope\n--trees-dir\n/bench home/trees\n",
+            "{name}"
+        );
+    }
+    let tests = harness_python(
+        "import harness\n\
+         print(json.dumps([[t.source, t.name.split('::')[-1], list(t.missed)] for t in harness.TIMINGS]))",
+        &[],
+    );
+    let tests = tests.as_array().unwrap();
+    assert_eq!(tests.len(), 11);
+    for test in tests {
+        let (source, name) = (test[0].as_str().unwrap(), test[1].as_str().unwrap());
+        let text = read(source);
+        let (before, after) = text
+            .split_once(&format!("\nfn {name}() {{\n"))
+            .unwrap_or_else(|| panic!("no test {name} in {source}"));
+        let attributes = before.rsplit("\n\n").next().unwrap();
+        assert!(
+            attributes.contains("#[test]\n#[ignore"),
+            "{name}: {attributes}"
+        );
+        let body = after.split("\n}\n").next().unwrap();
+        for message in test[2].as_array().unwrap() {
+            let message = format!("\"{}\"", message.as_str().unwrap());
+            assert!(body.contains(&message), "{name}: {message}");
+        }
+    }
+}
+
 /// git with a private configuration and no automatic maintenance.
 fn git(step: &Step, cwd: &Path, args: &[&str]) -> String {
     let out = Command::new("git")

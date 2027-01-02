@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from typing import Dict, List
 from unittest import mock
 
 import harness
@@ -427,6 +428,163 @@ class Harness(unittest.TestCase):
             self.assertEqual(result["trees"][0]["filesystem"], result["trees"][0]["cold_filesystem"])
             self.assertIsNotNone(result["trees"][0]["cold_filesystem"])
 
+
+
+class Timings(unittest.TestCase):
+    """P5-BENCH-09B: `timings` runs each timing test by its exact name; a
+    missed bound is told from every other failure."""
+
+    MET = "running 1 test\ntest x ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out\n"
+    LOST = "running 1 test\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 9 filtered out\n"
+    NONE = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out\n"
+    CARGO = "    Finished `release` profile [optimized] target(s) in 0.1s\n     Running unittests src/lib.rs (target/release/deps/x-1)\n"
+
+    @staticmethod
+    def named(name: str) -> harness.TimingTest:
+        [test] = [t for t in harness.TIMINGS if t.name.endswith("::" + name) or t.name == name]
+        return test
+
+    @staticmethod
+    def panic(at: str, message: str, thread: str = "'t' (12)", end: str = "note: run with `RUST_BACKTRACE=1` environment variable") -> str:
+        return f"\nthread {thread} panicked at {at}:7:5:\n{message}\n{end}\nerror: test failed, to rerun pass `--lib`\n"
+
+    def outcome(self, name: str, status: int, stdout: str, stderr: str) -> "tuple[str, str, List[str]]":
+        return harness.timing_outcome(self.named(name), status, stdout, self.CARGO + stderr)
+
+    def test_p5_bench_09b_a_missed_bound_is_the_tests_own_message(self):
+        rollup, source = "p1_core_02_a_million_siblings_roll_up_within_100_ms", "crates/duscope-core/src/rollup/tests.rs"
+        figure = "roll-up of 1,000,000 siblings: 105.3ms"
+        self.assertEqual(self.outcome(rollup, 0, self.MET, figure + "\n"), ("met", "", [figure]))
+        for thread, end in [("'t' (12)", "stack backtrace:\n   0: rust_begin_unwind"), ("'t'", "note: run with `RUST_BACKTRACE=1` environment variable")]:
+            self.assertEqual(self.outcome(rollup, 101, self.LOST, figure + self.panic(source, "105.3ms", thread, end)),
+                             ("missed", "105.3ms", [figure]))
+        missed = [
+            ("p5_bench_09b_the_plan_each_subtree_gets_answers_within_its_time_on_t2", "crates/duscope-core/src/query/plan/tests.rs",
+             "a 22-level path took 312.4µs, over 200µs"),
+            ("p1_core_01_arena_bytes_per_entry_on_the_bench_trees", "crates/duscope-core/src/arena/tests.rs", "T1: 101.2 bytes per entry"),
+            ("p2_qry_06_t2_against_itself_under_two_seconds", "duscope/tests/diff.rs", "2.57 s"),
+            ("p4_tui_03_a_descend_costs_at_most_2_ms_on_t2", "crates/duscope-tui/src/cursor/tests.rs", "descend p50 900 µs, p99 2104 µs"),
+            ("p4_tui_03_a_descend_costs_at_most_2_ms_on_t2", "crates/duscope-tui/src/cursor/tests.rs", "descend max 2104 µs"),
+            ("p4_tui_03_in_pixels_a_zoom_out_keeps_the_picture_on_t2", "crates/duscope-tui/src/cursor/tests.rs",
+             "not encoded: Z p50 9000 µs against a first frame of 21.5ms"),
+            ("p4_tui_04_i_on_a_400k_entry_directory_answers_under_50_ms_on_t2", "crates/duscope-tui/src/panes/facts/tests.rs",
+             "i on a 400k-entry folder took 61.2ms"),
+        ]
+        for name, source, message in missed:
+            self.assertEqual(self.outcome(name, 101, self.LOST, "a figure" + self.panic(source, message)), ("missed", message, ["a figure"]), name)
+
+    def test_p5_bench_09b_any_other_failure_is_none(self):
+        rollup, source = "p1_core_02_a_million_siblings_roll_up_within_100_ms", "crates/duscope-core/src/rollup/tests.rs"
+        for why, name, status, stdout, stderr in [
+            ("no test of the name", rollup, 0, self.NONE, ""),
+            ("nothing measured", rollup, 0, self.MET, "skipped: no index\n"),
+            ("no figure", rollup, 0, self.MET, ""),
+            ("the testkit's note alone", rollup, 0, self.MET, "duscope-testkit: test environments are made in /tmp, not in TMPDIR\n"),
+            ("another assert", rollup, 101, self.LOST, "x" + self.panic(source, "assertion `left == right` failed\n  left: 1\n right: 2")),
+            ("more than the message", rollup, 101, self.LOST, "x" + self.panic(source, "105.3ms and more")),
+            ("another file", rollup, 101, self.LOST, "x" + self.panic("crates/duscope-core/src/rollup.rs", "105.3ms")),
+            ("two panics", rollup, 101, self.LOST, self.panic(source, "1.1s") + self.panic(source, "105.3ms")),
+            ("a crash", rollup, 101, "running 1 test\n", "error: test failed\nCaused by: signal: 11, SIGSEGV\n"),
+            ("a test with no bound", "p2_qry_01_timings", 101, self.LOST, "x" + self.panic("crates/duscope-core/src/query/plan/tests.rs", "105.3ms")),
+            ("a tree that is not built", "p1_core_01_arena_bytes_per_entry_on_the_bench_trees", 101, self.LOST,
+             self.panic("crates/duscope-core/src/arena/tests.rs", "T1 is not built at /x/T1: run `just bench build --trees T1,T3`")),
+        ]:
+            self.assertEqual(self.outcome(name, status, stdout, stderr)[0], "failed", why)
+
+    def run_timings(self, behaviour: Dict[str, str]) -> "tuple[int, str, str, List[str], str]":
+        """`timings` with a stand-in cargo whose run of a test named in
+        `behaviour` misses, skips, or finds none: its exit status, stdout, the
+        summary, cargo's arguments a call, and what was left behind."""
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = os.path.realpath(scratch)
+            bench, trees_dir, temp, bin_dir = (os.path.join(scratch, d) for d in ("checkout/bench", "trees", "temp", "bin"))
+            for d in (bench, os.path.join(trees_dir, "T2"), temp, bin_dir):
+                os.makedirs(d)
+            replies = {
+                "met": (0, self.MET, self.CARGO + "a figure\n"),
+                "missed": (101, self.LOST, self.CARGO + "a figure" + self.panic("crates/duscope-core/src/rollup/tests.rs", "105.3ms")),
+                "none": (0, self.NONE, self.CARGO),
+                "broken": (101, "", "error: could not compile\n"),
+            }
+            with open(os.path.join(scratch, "replies.json"), "w", encoding="utf-8") as f:
+                json.dump([replies, behaviour], f)
+            cargo = f"""#!{sys.executable}
+import json, os, sys
+with open({scratch!r} + "/replies.json", encoding="utf-8") as f:
+    replies, behaviour = json.load(f)
+name = sys.argv[-1]
+with open({scratch!r} + "/calls", "a", encoding="utf-8") as f:
+    f.write(" ".join(sys.argv[1:]) + "\\n")
+if "--exact" in sys.argv:
+    e = os.environ
+    assert e["DUSCOPE_TEST_PLATFORM"] == "1" and e["DUSCOPE_BENCH_TREES"] == {trees_dir!r}
+    assert os.path.isfile(e["DUSCOPE_BENCH_INDEX"]) and os.path.isdir({bench!r} + "/.trees/T2")
+    status, out, err = replies[behaviour.get(name.split("::")[-1], "met")]
+else:
+    status, out, err = replies[behaviour.get("build", "met")]
+sys.stdout.write(out)
+sys.stderr.write(err)
+sys.exit(status)
+"""
+            duscope = f"""#!{sys.executable}
+import os, sys
+assert sys.argv[1:4] == ["scan", {trees_dir!r} + "/T2", "--save"], sys.argv
+scans = os.path.join(sys.argv[sys.argv.index("--index-dir") + 1], "scans")
+os.makedirs(scans)
+open(os.path.join(scans, "a.db"), "w").close()
+"""
+            for name, text in (("cargo", cargo), ("duscope", duscope)):
+                path = os.path.join(bin_dir, name)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+                os.chmod(path, 0o755)
+            summary = os.path.join(scratch, "summary.md")
+            env = {"PATH": bin_dir + os.pathsep + os.environ["PATH"], "RUNNER_TEMP": temp, "GITHUB_ACTIONS": "true",
+                   "GITHUB_STEP_SUMMARY": summary}
+            out = io.StringIO()
+            with mock.patch.object(harness, "BENCH", bench), mock.patch.object(harness, "REPO", os.path.dirname(bench)), \
+                    mock.patch.dict(os.environ, env), contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = harness.main(["timings", "--duscope", os.path.join(bin_dir, "duscope"), "--trees-dir", trees_dir])
+            said = ""
+            if os.path.exists(summary):
+                with open(summary, encoding="utf-8") as f:
+                    said = f.read()
+            with open(os.path.join(scratch, "calls"), encoding="utf-8") as f:
+                calls = f.read().splitlines()
+            left = [*os.listdir(temp), *os.listdir(bench)]
+            self.assertTrue(os.path.isdir(os.path.join(trees_dir, "T2")))
+            return code, out.getvalue(), said, calls, " ".join(left)
+
+    def test_p5_bench_09b_a_miss_warns_and_anything_else_fails(self):
+        rollup = "p1_core_02_a_million_siblings_roll_up_within_100_ms"
+        code, out, summary, calls, left = self.run_timings({})
+        self.assertEqual((code, left), (0, ""), out)
+        self.assertNotIn("::", out)
+        ran = [c for c in calls if "--exact" in c]
+        self.assertEqual([c.split(" ")[-1] for c in ran], [t.name for t in harness.TIMINGS])
+        self.assertTrue(all(c.startswith("test --release --locked -p ") and " -- --ignored --exact --nocapture " in c for c in ran), ran)
+        self.assertLess(calls.index("build --release --locked -p duscope"), calls.index(ran[0]))
+        # Every test's figures are in the summary.
+        self.assertEqual(summary.count("a figure"), len(harness.TIMINGS))
+        for test in harness.TIMINGS:
+            self.assertIn(f"`{test.name.split('::')[-1]}`: {'met' if test.missed else 'figures'}", summary)
+
+        code, out, summary, _, left = self.run_timings({rollup: "missed"})
+        self.assertEqual((code, left), (0, ""), out)
+        self.assertEqual([line for line in out.splitlines() if line.startswith("::")],
+                         [f"::warning title=nightly-bench::{rollup}: missed: 105.3ms"])
+        self.assertIn(f"`{rollup}`: missed: 105.3ms", summary)
+        self.assertEqual(summary.count("a figure"), len(harness.TIMINGS))
+
+        # One that is missing hides no other's figures.
+        code, out, summary, _, left = self.run_timings({rollup: "none"})
+        self.assertEqual((code, left), (1, ""), out)
+        self.assertIn(f"::error title=nightly-bench::{rollup}: failed: no test has this name", out)
+        self.assertEqual(summary.count("a figure"), len(harness.TIMINGS) - 1)
+
+        code, _, _, calls, left = self.run_timings({"build": "broken"})
+        self.assertEqual((code, left), (1, ""))
+        self.assertEqual(len(calls), 1, calls)
 
 
 class Sweep(unittest.TestCase):

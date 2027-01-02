@@ -1,7 +1,7 @@
 //! P2-QRY-01: the plans against the arena, path resolution with folding,
 //! and `--under`. P2-QRY-10: every plan, with the filters that read no
 //! path, against the arena. P5-CORE-31: a count that a damaged page ends
-//! early fails.
+//! early fails. P5-BENCH-09B: the chosen plans' times on T2.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -410,6 +410,72 @@ fn p2_qry_01_timings() {
         assert_eq!(resolve_in_index(&index, &path), Some(deep));
     });
     eprintln!("22-level path: {t:?}");
+}
+
+/// P5-BENCH-09B: P2-QRY-01's times, held. On `DUSCOPE_BENCH_INDEX` (a saved
+/// scan of T2) the plan the count chooses for the root, for its first
+/// subdirectory and for a subtree small enough for the range gives the 25
+/// largest files within 1.5 ms, and the fixture tree's 22-level path resolves
+/// within 0.2 ms: each the median of 20 runs, in a release build. The plan
+/// that is not chosen has no bound: the range over the whole of T2 takes tens
+/// of milliseconds, which is what the choice is for. [`p2_qry_01_timings`]
+/// prints both.
+#[test]
+#[ignore = "times the plans on T2; set DUSCOPE_BENCH_INDEX and run in release"]
+fn p5_bench_09b_the_plan_each_subtree_gets_answers_within_its_time_on_t2() {
+    use std::time::Duration;
+
+    let Some(file) = std::env::var_os("DUSCOPE_BENCH_INDEX") else {
+        return duscope_testkit::skip("DUSCOPE_BENCH_INDEX names no index");
+    };
+    let median = |f: &mut dyn FnMut()| {
+        let mut runs: Vec<_> = (0..20)
+            .map(|_| {
+                let t = Instant::now();
+                f();
+                t.elapsed()
+            })
+            .collect();
+        runs.sort();
+        runs[runs.len() / 2]
+    };
+    let index = Index::open(Path::new(&file)).unwrap();
+    let chosen = |id: u32| Plan::choose(index.node(id).file_count, index.node(0).file_count);
+    let small = (0..index.len())
+        .find(|&id| {
+            let n = index.node(id);
+            n.is_dir() && n.file_count >= 100 && chosen(id) == Plan::Range
+        })
+        .unwrap();
+    let mut times = Vec::new();
+    for (what, id) in [
+        ("the root", 0),
+        ("the first subdirectory", index.child_dirs(0)[0].0),
+        ("a small subtree", small),
+    ] {
+        let took = median(&mut || {
+            index.largest_files(id, 25, None, None).unwrap();
+        });
+        let files = index.node(id).file_count;
+        eprintln!("{what} ({files} files): {:?}, {took:?}", chosen(id));
+        times.push((what, took, Duration::from_micros(1500)));
+    }
+    let env = TestEnv::new();
+    let (_, _, root, fixtures) = fixture(&env.tmp_dir());
+    let deep = (0..fixtures.len())
+        .find(|&id| fixtures.node(id).depth == 22)
+        .unwrap();
+    let path = root.join(std::ffi::OsStr::new(
+        &String::from_utf8(fixtures.path(deep)).unwrap(),
+    ));
+    let took = median(&mut || {
+        assert_eq!(resolve_in_index(&fixtures, &path), Some(deep));
+    });
+    eprintln!("a 22-level path: {took:?}");
+    times.push(("a 22-level path", took, Duration::from_micros(200)));
+    for (what, took, bound) in times {
+        assert!(took <= bound, "{what} took {took:?}, over {bound:?}");
+    }
 }
 
 // P2-QRY-10: filters on the index path.
