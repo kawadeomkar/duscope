@@ -382,10 +382,11 @@ count whose p50 is within 5% of the best p50, rounded to the nearest of 4, 8, 16
 the smaller. macOS's file records Gate 5's instead (plan/SPEC.md, Gate 5 → 1.0): 16, the count
 the provider runs, stays unless the sweep has it more than 5% slower than the best count on warm
 T1 or on warm T2; then the default is the smallest count within 5% of the best on both trees, not
-rounded. The file's `rule` names the one it holds (`P1-BENCH-01` or `gate 5`). The committed
-macOS sweep (2026-10-27) has 16 at +5.8% on T1 and +4.0% on T2, so Gate 5's rule answers 20
-(+1.3% and +2.4%); the file still records 16, P1-BENCH-01's answer when it was made, which the
-next macOS sweep replaces. The bench runners run the sweep on a dispatch of `nightly-bench.yml` with `sweep`
+rounded. A sweep's `rule.name` says which rule its `default` is by (`P1-BENCH-01` or `gate 5`); the
+two committed files are older than the name and hold P1-BENCH-01's. The committed macOS sweep
+(2026-10-27) has 16 at +5.8% on T1 and +4.0% on T2, so Gate 5's rule answers 20 (+1.3% and +2.4%);
+the file still records 16, P1-BENCH-01's answer when it was made, which the next macOS sweep
+replaces. The bench runners run the sweep on a dispatch of `nightly-bench.yml` with `sweep`
 ticked (and `macos` for bench-macos while it is paused), in place of the harness (so the dispatch publishes no result file), which leaves each
 runner's file as a `thread-sweep-<platform>` artifact. A full dispatch (three trees, warm and
 cold, a cache drop before every cold run) may not fit the job's 300 minutes on bench-linux:

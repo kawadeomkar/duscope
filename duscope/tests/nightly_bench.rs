@@ -1805,6 +1805,46 @@ fn p0_bench_02_publish_commits_the_result_files_to_bench_results() {
     );
 }
 
+/// P5-BENCH-09B: the branch's README says what the publish step writes now:
+/// a run renews it when its text differs from the workflow's, in the commit
+/// that adds the run's files, and leaves it alone when it does not.
+#[test]
+fn p5_bench_09b_publish_renews_the_branchs_readme() {
+    let origin = Origin::new();
+    let readme = || origin.query(&["show", "bench-results:README.md"]);
+    // The branch as an older workflow left it.
+    let (step, work) = (&origin.step, origin.step.dir.join("work"));
+    git(step, &work, &["switch", "-q", "--orphan", "bench-results"]);
+    fs::write(
+        work.join("README.md"),
+        "one `<date>-<platform>.json` per\nrunner and day\n",
+    )
+    .unwrap();
+    git(step, &work, &["add", "README.md"]);
+    git(step, &work, &["commit", "-q", "-m", "an older README"]);
+    git(step, &work, &["push", "-q", &origin.url, "bench-results"]);
+    let count = || origin.query(&["rev-list", "--count", "bench-results"]);
+
+    origin.publish_run("100", &[("2026-10-25-linux.json", "{\"l\": 1}\n")]);
+    let renewed = readme();
+    assert!(
+        renewed.contains("one `<date>-<platform>-<run id>.json`"),
+        "{renewed}"
+    );
+    assert!(!renewed.contains("runner and day"), "{renewed}");
+    assert_eq!(count(), "2\n");
+    let changed =
+        |rev: &str| origin.query(&["diff-tree", "--no-commit-id", "--name-only", "-r", rev]);
+    assert_eq!(
+        changed("bench-results"),
+        "2026-10-25-linux-100.json\nREADME.md\n"
+    );
+
+    origin.publish_run("101", &[("2026-10-26-linux.json", "{\"l\": 2}\n")]);
+    assert_eq!(readme(), renewed);
+    assert_eq!(changed("bench-results"), "2026-10-26-linux-101.json\n");
+}
+
 /// The interpreter `bench/run.sh` picks: `$PYTHON`, else `/usr/bin/python3`,
 /// else `python3`.
 fn python() -> OsString {

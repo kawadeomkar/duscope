@@ -844,21 +844,21 @@ jobs:
                   f.write("\n")
           PY
           # The branch holds nothing but result files and its README; the first
-          # run creates it.
+          # run creates it, and each run writes the README's text as it is here.
           if git ls-remote --exit-code --heads origin bench-results >/dev/null; then
             git fetch -q --depth 1 origin bench-results
             git switch -q -c bench-results FETCH_HEAD
           else
             git switch -q --orphan bench-results
-            printf '%s\n' \
-              "# bench-results" \
-              "" \
-              "Result files of duscope's nightly benchmarks, one \`<date>-<platform>-<run id>.json\`" \
-              "per runner and workflow run, pushed by \`.github/workflows/nightly-bench.yml\` on main." \
-              "bench/README.md (\"Result file\") documents the format; bench/compare.py reads" \
-              "these files as baselines. Nothing else is committed here." > README.md
-            git add README.md
           fi
+          printf '%s\n' \
+            "# bench-results" \
+            "" \
+            "Result files of duscope's nightly benchmarks, one \`<date>-<platform>-<run id>.json\`" \
+            "per runner and workflow run, pushed by \`.github/workflows/nightly-bench.yml\` on main." \
+            "bench/README.md (\"Result file\") documents the format; bench/compare.py reads" \
+            "these files as baselines. Nothing else is committed here." > README.md
+          git add README.md
           names=()
           for f in "$staged"/*.json; do names+=("$(basename "$f")"); done
           cp "${names[@]/#/$staged/}" .
