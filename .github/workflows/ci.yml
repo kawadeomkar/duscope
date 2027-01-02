@@ -2,7 +2,7 @@
 #
 # Budget: 20 minutes per job, enforced by `timeout-minutes: 20` on every job but
 # `checks (macos-*)`, which has 60 (DEV-141), and
-# `platform (macos-*)`, which has 30 (DEV-169); the target is under 10 minutes
+# `platform (macos-*)`, which has 45 (DEV-169); the target is under 10 minutes
 # of wall time per job.
 #
 # The jobs run the justfile recipes developers run (`just fmt`, `just clippy`,
@@ -294,12 +294,13 @@ jobs:
           # entry is the macos-15 leg again, which adds no job.
           - os: ${{ github.event_name == 'schedule' && 'macos-26' || 'macos-15' }}
     runs-on: ${{ matrix.os }}
-    # 30 minutes on macOS, 20 on Linux (DEV-169). On `main` at e479ae6 the macOS
-    # leg's tests took 19.6 minutes: the build 7, P5-CORE-01's incremental rescan
-    # of the fixture tree on an image 6, the scan of / 4.5; its tests passed and
-    # the job was cancelled at 20 minutes saving its cache. The Linux legs take 4
-    # to 6 minutes.
-    timeout-minutes: ${{ startsWith(matrix.os, 'macos-') && 30 || 20 }}
+    # 45 minutes on macOS, 20 on Linux (DEV-169's 30, raised when the tests
+    # outgrew it). On `main` at 70199ea the macOS leg's tests took 28.5 minutes:
+    # the build 10, duscope-walk's tests on disk images 7 and its scan of / 3.5,
+    # the incremental rescans 3, the rest 5. They passed, and the job was
+    # cancelled at 30 minutes saving its cache. The Linux legs take 4 to 10
+    # minutes.
+    timeout-minutes: ${{ startsWith(matrix.os, 'macos-') && 45 || 20 }}
     # Optimised as release is, for the scan of /, without release's thin LTO
     # and single codegen unit: over the ~90 test binaries the recipe builds,
     # those took the macOS job to its 20-minute budget (a cold `cargo test
@@ -372,7 +373,7 @@ jobs:
     # paid for its own checkout and cache, and the locale leg built the tests
     # again. Each step runs whatever failed before it, so one run reports
     # every failure. The platform tests stay a job of their own: on macOS their
-    # release build and root runs take about 20 minutes (DEV-169). Clippy and
+    # release build and root runs take 15 to 29 minutes (DEV-169). Clippy and
     # the two legs took 17 to 20 minutes by November 2026 and twice ran into the
     # 20-minute budget, so the locale leg leaves out the fixture tree's timed
     # rebuild, which reads no locale (`just test-locale`), and the job had 30

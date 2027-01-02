@@ -24,9 +24,10 @@ const JOB_BUDGET_MINUTES: u32 = 20;
 /// runner (DEV-141's 30, raised to 60 when the two legs outgrew it).
 const MACOS_CHECKS_BUDGET_MINUTES: u32 = 60;
 
-/// The budget of `platform (macos-*)`, the macOS legs of the platform tests;
-/// its Linux legs keep [`JOB_BUDGET_MINUTES`] (DEV-169).
-const MACOS_PLATFORM_BUDGET_MINUTES: u32 = 30;
+/// The budget of `platform (macos-*)`, the macOS legs of the platform tests
+/// (DEV-169's 30, raised to 45 when they outgrew it); its Linux legs keep
+/// [`JOB_BUDGET_MINUTES`].
+const MACOS_PLATFORM_BUDGET_MINUTES: u32 = 45;
 
 /// `platform`'s `timeout-minutes`: its macOS legs' budget, else the job budget.
 fn platform_timeout() -> String {
@@ -443,7 +444,7 @@ fn p0_ci_01_every_job_has_a_timeout_within_the_budget() {
         let timeout = job_key(job, "timeout-minutes")
             .unwrap_or_else(|| panic!("job `{}` has no timeout-minutes", job.id));
         if job.id == "platform" {
-            // Per leg, which p0_ci_05_macos_platform_has_30_minutes_and_linux_20 reads.
+            // Per leg, which p0_ci_05_macos_platform_has_45_minutes_and_linux_20 reads.
             assert_eq!(timeout, platform_timeout(), "job `platform`");
             continue;
         }
@@ -463,11 +464,11 @@ fn p0_ci_01_every_job_has_a_timeout_within_the_budget() {
     }
 }
 
-/// DEV-169: the macOS leg of the platform tests took 19.6 of its 20 minutes on
-/// `main` and was cancelled saving its cache, so it has 30; the Linux legs,
-/// at 4 to 6 minutes, keep 20.
+/// DEV-169: the macOS leg of the platform tests has its own budget. They took
+/// 28.5 of its 30 minutes on `main` and the job was cancelled saving its
+/// cache, so it has 45; the Linux legs, at 4 to 10 minutes, keep 20.
 #[test]
-fn p0_ci_05_macos_platform_has_30_minutes_and_linux_20() {
+fn p0_ci_05_macos_platform_has_45_minutes_and_linux_20() {
     let workflow = read(WORKFLOW);
     let jobs = jobs(&workflow);
     let platform = jobs
