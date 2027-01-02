@@ -1,4 +1,4 @@
-# rename_checked's move back (unlink.rs:785) renames over what is at the
+# rename_checked's move back (unlink.rs) renames over what is at the
 # item's name now, without checking that nothing is there: an entry put at
 # the item's name since the move is replaced.
 # config: fast
@@ -6,8 +6,8 @@
 --- Clean.tla
 +++ Clean.tla
 @@ -451,11 +451,12 @@
-     \* an entry; EEXIST or ENOENT is RenameError::Stranded, whose message
-     \* says to look in the Trash (linux/trash.rs:391-401).
+     \* never over an entry; EEXIST or ENOENT is RenameError::Stranded, whose
+     \* message says to look in the Trash (linux/trash.rs move_to).
      with o = EntryOf("T", TName[tn]), t = EntryOf(fdP.obj, "b") do
 -        if o = None \/ t # None then
 +        if o = None then

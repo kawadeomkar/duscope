@@ -1,4 +1,4 @@
-# move_held (macos/trash.rs:227-230) no longer looks for the planned entry
+# move_held (macos/trash.rs) no longer looks for the planned entry
 # where the system put what it moved: another entry that took the item's
 # name goes to the Trash and clean answers that the item was moved.
 # config: macos
@@ -8,7 +8,7 @@
 @@ -559,7 +559,7 @@
      \* is where the move says it put what it moved, or what is there has
      \* the plan's (dev, ino); otherwise a failure that says to look in the
-     \* Trash (:231-237), and nothing is moved back.
+     \* Trash (move_held's last answer), and nothing is moved back.
 -    if moved = id \/ Ident(moved) = plan.ident then
 +    if TRUE then
          outcome := "trashed";

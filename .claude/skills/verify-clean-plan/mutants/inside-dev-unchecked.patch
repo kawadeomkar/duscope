@@ -1,7 +1,7 @@
-# empty (unlink.rs:1080) no longer compares a directory's device with its
+# empty (unlink.rs) no longer compares a directory's device with its
 # folder's, and refuses it only when statx flags a mount's root: on macOS,
 # where nothing flags it and MountCheck leaves it to this compare (every
-# mount has a device of its own, :1601-1617), a volume mounted inside the
+# mount has a device of its own), a volume mounted inside the
 # item is entered and emptied.
 # config: macos-permanent
 # expect: Invariant (RemovesOnlyInside|NeverAcross) is violated

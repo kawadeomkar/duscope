@@ -1,4 +1,4 @@
-# rename_noreplace (unlink.rs:810-813) renames with a plain renameat in
+# rename_noreplace (unlink.rs) renames with a plain renameat in
 # place of renameat2's RENAME_NOREPLACE: the move into the Trash replaces
 # an entry already there.
 # config: fast
