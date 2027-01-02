@@ -5,6 +5,12 @@
 # default scope, local, keyed to the working directory), then makes the
 # three tool calls in print mode, with those three tools allowed and no
 # other. Reads ANTHROPIC_API_KEY. See common.sh for the options and the log.
+#
+# Its last leg checks that Claude Code loads the skill duscope writes
+# (P3-AGT-02): `duscope agent --skill` writes it to the temporary home, where
+# no earlier leg has it, and one more short prompt starts the client, whose
+# output lists the skills it loaded: the script fails unless duscope is one.
+# A dry run writes the skill and plays no client here.
 
 # The version the smoke test installs (npm @anthropic-ai/claude-code); a
 # change of it is a change to this file.
@@ -52,4 +58,28 @@ verify_delete
 ask_delete_allowed claude -p "$DELETE_ALLOWED_PROMPT" --output-format json --max-turns 6 \
     --allowedTools mcp__duscope-delete__duscope_explain,mcp__duscope-delete__duscope_delete
 verify_delete_allowed
+
+# The skill. The `init` line of the stream-json output, which print mode gives
+# only with --verbose, lists by name the skills the client loaded. What the
+# client answers, and its exit status, are not judged.
+section "Skill"
+printf '$ %s\n' "$(shown duscope agent --skill --dir "$HOME")" >>"$LOG"
+duscope agent --skill --dir "$HOME" >>"$LOG" 2>&1 || fail "duscope agent --skill failed"
+[[ -f $HOME/.claude/skills/duscope/SKILL.md ]] ||
+    fail "duscope agent --skill wrote no $HOME/.claude/skills/duscope/SKILL.md"
+
+section "Skill client"
+skill_ask=(claude -p "Answer with the word ok." --max-turns 1 --output-format stream-json --verbose)
+printf '$ %s\n' "$(shown "${skill_ask[@]}")" >>"$LOG"
+if ((DRY_RUN)); then
+    printf '(the dry run plays no client here: only a client can list the skills it loads)\n' >>"$LOG"
+else
+    skill_out=$WORK/skill.jsonl
+    "${skill_ask[@]}" >"$skill_out" 2>>"$LOG" || true
+    cat "$skill_out" >>"$LOG"
+    jq -enR 'first(inputs | fromjson? | objects | select(.type == "system" and .subtype == "init"))
+        | .skills | arrays | index("duscope") != null' "$skill_out" >/dev/null 2>>"$LOG" ||
+        fail "Claude Code lists no skill named duscope"
+    printf '\nSkill: Claude Code lists the skill duscope wrote\n' >>"$LOG"
+fi
 verify
