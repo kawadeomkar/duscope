@@ -80,7 +80,8 @@ pub fn run(args: &ViewArgs, index_dir: Option<&Path>, output: &Output) -> Result
     // The colours are settled first: a theme the map refuses costs no scan.
     treemap::viewer_style(args.theme.as_ref(), output.color, None)?;
     let (walk, index) = named_scan(&args.walk, &args.index, index_dir);
-    let source = source::source(&walk, &index, index_dir)?;
+    let files = scan::PatternFiles::default();
+    let source = source::source_reading(&walk, &index, index_dir, &files)?;
     // A scan run for the viewer was saved ([`source::source`]) before the
     // terminal is taken, so nothing the viewer meets can lose it; one not
     // saved is shown all the same, `index_not_saved` in its frame.
@@ -94,7 +95,8 @@ pub fn run(args: &ViewArgs, index_dir: Option<&Path>, output: &Output) -> Result
         pixels: false,
     };
     let file = source.index_file();
-    show(source, file, &walk, &[], &look, index_dir, output)
+    let shown = Shown { source, file };
+    show(shown, &walk, &[], &files, &look, index_dir, output)
 }
 
 /// What `i` reads besides the view: the index a scan run for the viewer
@@ -140,7 +142,8 @@ pub fn scan(
     // The map's flags as scan refuses them (`--treemap pixels`, a bad
     // theme), before the scan.
     treemap::style(args, output)?;
-    let scanned = scan::scan(&args.walk, &args.exclude)?;
+    let files = scan::PatternFiles::default();
+    let scanned = scan::scan_reading(&args.walk, &args.exclude, &files)?;
     // Where scan::save wrote it, which `explain`, `D` and `r` read.
     let mut file = None;
     if let Some(dir) = save_in {
@@ -164,10 +167,10 @@ pub fn scan(
         not_saved: None,
     };
     show(
-        source,
-        file,
+        Shown { source, file },
         &args.walk,
         &args.exclude,
+        &files,
         &look,
         index_dir,
         output,
@@ -411,17 +414,19 @@ enum Next {
     },
 }
 
-/// Runs the viewer on `source` until `q` or `Ctrl-C`: takes the terminal
+/// Runs the viewer on `shown` until `q` or `Ctrl-C`: takes the terminal
 /// (asking it for its background when the colours depend on it), draws,
 /// answers events, reloads on what `r` scanned, and gives the terminal back;
 /// then the warnings on stderr, which the frame has room for one of, and
-/// what the session moved to the Trash. `file` is the saved scan it shows,
-/// if it is saved: what `i`, `D` and `r` read.
+/// what the session moved to the Trash. `shown`'s file is the saved scan it
+/// shows, if it is saved: what `i`, `D` and `r` read. The session's cache
+/// rules are of the `[caches] extra` table as `files`, the command's, holds
+/// it, the bytes its scan or a saved scan's check read; a reload keeps them.
 fn show(
-    source: Source,
-    file: Option<PathBuf>,
+    mut shown: Shown,
     walk: &WalkArgs,
     excludes: &[String],
+    files: &scan::PatternFiles,
     look: &Look<'_>,
     index_dir: Option<&Path>,
     output: &Output,
@@ -431,9 +436,10 @@ fn show(
         "[classes] extra",
         walk.classes_extra_at.as_deref(),
     )?;
-    let caches = scan::cache_rules_at(
+    let caches = scan::cache_rules_reading(
         walk.caches_extra.as_deref(),
         walk.caches_extra_at.as_deref(),
+        files,
     )?;
     let size = scan::size_kind(walk);
     let now = scan::now(walk)?;
@@ -482,7 +488,6 @@ fn show(
         revealing: RefCell::new(None),
         gate: Arc::clone(&ending.0),
     };
-    let mut shown = Shown { source, file };
     let mut carried = None;
     let mut first_failed = None;
     let (warnings, session) = loop {

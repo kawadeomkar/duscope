@@ -1157,12 +1157,13 @@ pub fn scan_reading(
 /// file named by two flags, or by one twice, is read once. Every reader of
 /// their bytes in the command takes them from here: each saved scan's check
 /// of its digests ([`option_file_sha256`]), the scan run
-/// ([`scan_reading`]), a rescan and the full scan it falls back to, and the
-/// viewer's question of whether a folder may be scanned alone. On macOS
-/// `/dev/stdin` and `/dev/fd/N` open as the descriptor itself, whose offset
-/// a read moves: a second read would find the file empty. Made for one
-/// command, never kept for the process: the viewer's `r` and each MCP tool
-/// call read the files again.
+/// ([`scan_reading`]), a rescan and the full scan it falls back to, the
+/// viewer's cache rules ([`cache_rules_reading`]), and its question of
+/// whether a folder may be scanned alone. On macOS `/dev/stdin` and
+/// `/dev/fd/N` open as the descriptor itself, whose offset a read moves: a
+/// second read would find the file empty. Made for one command, never kept
+/// for the process: the viewer's `r` and each MCP tool call read the files
+/// again.
 #[derive(Default)]
 pub struct PatternFiles {
     /// Each file read, by its absolute path: its bytes, or the read's
@@ -1734,6 +1735,23 @@ pub(super) fn cache_rules_at(extra: Option<&Path>, at: Option<&str>) -> Result<C
     cache_rules_held(extra, at).map(|(caches, _)| caches)
 }
 
+/// [`cache_rules_at`], taking the table's bytes from `files`, the
+/// command's: the rules are then those of the scan that read them, or of the
+/// saved scan whose check did, whatever the file holds by now. Where neither
+/// did (no `--exclude-caches`), the table is read here.
+pub(super) fn cache_rules_reading(
+    extra: Option<&Path>,
+    at: Option<&str>,
+    files: &PatternFiles,
+) -> Result<Caches, Failure> {
+    let Some(file) = extra else {
+        return Ok(Caches::vendored());
+    };
+    let read = files.bytes(file, || read_flag_file(file, "[caches] extra"));
+    let bytes = (read.as_ref().clone()).map_err(|failure| failure.of_configuration(at))?;
+    caches_with(file, at, bytes)
+}
+
 /// [`cache_rules_at`], and what holds the rules a page of `caches` lists by:
 /// the SHA-256 of the `[caches] extra` table's bytes as a scan records an
 /// option file's (`option_file_sha256`), or the table's text where its
@@ -1879,7 +1897,7 @@ pub(super) fn option_file_sha256(
 /// descriptors (though no tool call names a file a scan's options read);
 /// from a shell by path. What fills a command's [`PatternFiles`] for its
 /// scans and their checks.
-fn read_flag_file(file: &Path, flag: &str) -> Result<Vec<u8>, Failure> {
+pub(super) fn read_flag_file(file: &Path, flag: &str) -> Result<Vec<u8>, Failure> {
     duscope_core::live::read_regular(file, OPTION_FILE_CAP, true)
         .map_err(|e| flag_file_refused(file, flag, &e))
 }
@@ -2137,7 +2155,7 @@ pub(super) mod tests {
     use crate::cli::{Cli, Verb};
     use crate::out::{Format, Output, Units};
     use crate::verbs::query::top_envelope;
-    use crate::verbs::source::{Source, saved_block, usable_with};
+    use crate::verbs::source::{Source, saved_block, source_reading, usable_with};
     use crate::verbs::{Exit, Failure};
 
     /// A scan of a small in-memory tree; without its volume when `volume`
@@ -3151,6 +3169,87 @@ pub(super) mod tests {
                 ("/t/gone".to_owned(), "excluded"),
             ]
         );
+    }
+
+    /// P5-CLI-12B: the viewer's cache rules are of the bytes its command
+    /// read the `[caches] extra` table as, whatever the file holds since:
+    /// under `--exclude-caches` the scan it ran read them, or the check of
+    /// the saved scan it shows. Without the flag no scan reads the table:
+    /// the viewer does, once.
+    #[test]
+    fn p5_cli_12b_the_viewers_cache_rules_are_of_the_bytes_the_scan_read() {
+        let env = TestEnv::new();
+        let base = env.tmp_dir().canonicalize().unwrap();
+        let (root, table) = (base.join("t"), base.join("caches.toml"));
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/f"), b"x").unwrap();
+        let hold = |name: &str| fs::write(&table, cache_table(name)).unwrap();
+        let index_dir = env.index_dir();
+        // `view`, as far as its scan: what it shows, and the command's table.
+        let view = |flags: &[&str]| {
+            let argv = ["duscope", "view", root.to_str().unwrap()];
+            let parsed = Cli::try_parse_from(argv.iter().chain(flags)).unwrap();
+            let Some(Verb::View(mut args)) = parsed.verb else {
+                panic!("not view");
+            };
+            args.walk.caches_extra = Some(table.clone());
+            let files = super::PatternFiles::default();
+            let source = source_reading(&args.walk, &args.index, Some(&index_dir), &files).unwrap();
+            (source, files)
+        };
+        // The rules the viewer shows by: which of the table's names.
+        let named = |files: &super::PatternFiles| -> Vec<&str> {
+            let rules = super::cache_rules_reading(Some(&table), None, files).unwrap();
+            ["first", "second", "third"]
+                .into_iter()
+                .filter(|name| rules.named(name.as_bytes()).next().is_some())
+                .collect()
+        };
+        hold("first");
+        let (first, scan_read) = view(&["--exclude-caches"]);
+        assert!(matches!(first, Source::Fresh { save: Some(_), .. }));
+        let (second, check_read) = view(&["--exclude-caches"]);
+        assert!(matches!(second, Source::Saved { .. }));
+        let (_, unread) = view(&["--no-save"]);
+        hold("second");
+        assert_eq!(named(&scan_read), ["first"], "the scan's bytes");
+        assert_eq!(named(&check_read), ["first"], "the check's bytes");
+        assert_eq!(named(&unread), ["second"], "read by the viewer");
+        hold("third");
+        assert_eq!(named(&unread), ["second"], "read again");
+    }
+
+    /// A `[caches] extra` table of one rule, for directories named `name`.
+    fn cache_table(name: &str) -> String {
+        format!(
+            "[[rule]]\nname = \"{name}\"\nmarkers = [\"marker\"]\nregenerable_by = \"unknown\"\n"
+        )
+    }
+
+    /// P5-CLI-12B: a table the viewer cannot use fails it as it fails any
+    /// other reader of the table ([`super::cache_rules_at`]), the same way
+    /// whether the viewer read the file or its command had.
+    #[test]
+    fn p5_cli_12b_a_table_the_viewer_cannot_use_fails_as_for_any_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = dir.path().join("caches.toml");
+        let at = Some("config.toml:3");
+        let held: [Option<&[u8]>; 4] = [None, Some(b"[[rule"), Some(b"\xff"), Some(b"[other]\n")];
+        for bytes in held {
+            if let Some(bytes) = bytes {
+                fs::write(&table, bytes).unwrap();
+            }
+            let other = super::cache_rules_at(Some(&table), at).unwrap_err();
+            let files = super::PatternFiles::default();
+            for who in ["the viewer's own read", "a read before it"] {
+                let failure = super::cache_rules_reading(Some(&table), at, &files).unwrap_err();
+                assert_eq!(
+                    format!("{failure:?}"),
+                    format!("{other:?}"),
+                    "{bytes:?}, {who}"
+                );
+            }
+        }
     }
 
     /// Arms Ctrl-C for a scan, as from a shell; one that armed nothing

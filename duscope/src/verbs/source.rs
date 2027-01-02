@@ -71,11 +71,23 @@ pub enum Source {
 }
 
 /// The source `walk`'s path and `index_args` ask for, from the saved scans
-/// under `index_dir`, the command's ([`super::index_dir`]).
+/// under `index_dir`, the command's ([`super::index_dir`]), for a command
+/// that reads its files of patterns nowhere else ([`scan::PatternFiles`]).
 pub fn source(
     walk: &WalkArgs,
     index_args: &IndexArgs,
     index_dir: Option<&Path>,
+) -> Result<Source, Failure> {
+    source_reading(walk, index_args, index_dir, &scan::PatternFiles::default())
+}
+
+/// [`source`], reading the command's files of patterns into `files`, once
+/// whether each saved scan's check or the scan run reads them first.
+pub fn source_reading(
+    walk: &WalkArgs,
+    index_args: &IndexArgs,
+    index_dir: Option<&Path>,
+    files: &scan::PatternFiles,
 ) -> Result<Source, Failure> {
     let max_age = index_args.max_age.as_deref().unwrap_or(DEFAULT_MAX_AGE);
     let max_age_ns = timegrammar::parse_age(max_age)
@@ -108,9 +120,6 @@ pub fn source(
             .chain(scan::named_files(walk)),
     )?;
     let path = walk.path.as_ref().map(|p| real_path(&cwd, p));
-    // The command's files of patterns, read once whether each saved scan's
-    // check or the scan run reads them first.
-    let files = scan::PatternFiles::default();
     if let Some(looked) = looked {
         let q = ScanQuery {
             index_dir: looked,
@@ -120,7 +129,7 @@ pub fn source(
             now,
             trust: &index_args.trust,
         };
-        let resolved = resolve_saved(&selector, &q, |index| usable(walk, index, &files))
+        let resolved = resolve_saved(&selector, &q, |index| usable(walk, index, files))
             .map_err(resolve_failure("--scan", "scan_id"))?;
         if let Some(r) = resolved {
             // A scan named by its file is named by it again: the command run
@@ -168,7 +177,7 @@ pub fn source(
         );
         return Err(Failure::new(Exit::NotFound, "scan_not_found", message).hint(hint));
     }
-    let scanned = scan::scan_reading(walk, &[], &files)?;
+    let scanned = scan::scan_reading(walk, &[], files)?;
     // Saved before the verb prints anything, so that its output carries the
     // id the scan is saved under, or `index_not_saved` where it is not.
     let (save, not_saved) = match (index_dir, index_args.no_save) {
