@@ -1,22 +1,28 @@
-//! Where test environments are made: a temporary directory every test holds
-//! in, whatever the machine's `TMPDIR`.
+//! Where test environments are made: the system's own temporary directory,
+//! the account's on macOS (`getconf DARWIN_USER_TEMP_DIR`) and `/tmp`
+//! elsewhere, whatever `TMPDIR` says.
 //!
-//! `TMPDIR` serves unless one of two things holds of it:
+//! What a test reads can depend on how long its paths are: the viewer cuts a
+//! path too long for its line, and a terminal wraps one. In the system's
+//! directory every environment's path is as long as the last one's, run
+//! after run, so a test that passes on a machine does not fail there under
+//! a longer `TMPDIR`. Where `TMPDIR` names another directory, a line on
+//! stderr says once a process where the environments are.
+//!
+//! The directory must serve, which two things can keep it from:
 //! - It lies in a git repository (a `.git` at or above it, the rule of
 //!   `explain`'s lookup). `explain` reports the nearest repository above a
 //!   path, so one above every test tree would change the facts a test of it
 //!   reads, and the paths a golden file names.
 //! - On macOS, in a run that attaches disk images (`DUSCOPE_TEST_PLATFORM=1`),
-//!   it lies outside the account's own temporary directory (`getconf
-//!   DARWIN_USER_TEMP_DIR`). Spotlight keeps no volume for a disk image
-//!   mounted there; mounted elsewhere, `/private/tmp` included, a browsable
-//!   image is given one, as in `/Volumes`. The image tests attach their
-//!   images in their environment's `TMPDIR`. Other runs keep the `TMPDIR`
-//!   they are given.
+//!   it lies outside the account's own temporary directory. Spotlight keeps
+//!   no volume for a disk image mounted there; mounted elsewhere,
+//!   `/private/tmp` included, a browsable image is given one, as in
+//!   `/Volumes`. The image tests attach their images in their environment's
+//!   `TMPDIR`.
 //!
-//! Otherwise the environments are made in the system's own temporary
-//! directory, the account's on macOS and `/tmp` elsewhere, and a line on
-//! stderr says so, once a process. When that one does not serve either,
+//! Where the system's directory does not serve, `TMPDIR` is used if it
+//! does, and the line on stderr says why. When neither serves,
 //! [`TestEnv::new`](crate::TestEnv::new) refuses to start, naming why and
 //! the remedy.
 
@@ -31,7 +37,7 @@ use std::sync::OnceLock;
 ///
 /// # Panics
 ///
-/// When neither `TMPDIR` nor the system's temporary directory serves, with
+/// When neither the system's temporary directory nor `TMPDIR` serves, with
 /// the reasons and the remedy.
 pub(crate) fn base() -> &'static Path {
     static BASE: OnceLock<Result<PathBuf, String>> = OnceLock::new();
@@ -54,7 +60,8 @@ pub(crate) fn base() -> &'static Path {
     }
 }
 
-/// The directory chosen, and the line for stderr when it is not `TMPDIR`.
+/// The directory chosen, and the line for stderr unless it is the system's
+/// and `TMPDIR` names it too.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Chosen {
     pub(crate) dir: PathBuf,
@@ -69,8 +76,8 @@ fn keep_to<'a>(platform: Option<&OsStr>, account: Option<&'a Path>) -> Option<&'
     account.filter(|_| platform.is_some_and(|value| value == "1"))
 }
 
-/// The directory test environments are made in: `tmpdir`, else `system`,
-/// the system's own temporary directory, resolved; each must lie outside
+/// The directory test environments are made in: `system`, the system's own
+/// temporary directory, else `tmpdir`, resolved; each must lie outside
 /// every git repository and, where `within` is given, in it. The error
 /// names why neither serves and the remedy.
 pub(crate) fn choose(
@@ -78,16 +85,27 @@ pub(crate) fn choose(
     system: &Path,
     within: Option<&Path>,
 ) -> Result<Chosen, String> {
-    let refused = match serves(tmpdir, within) {
-        Ok(dir) => return Ok(Chosen { dir, note: None }),
+    let refused = match serves(system, within) {
+        Ok(dir) => {
+            let named = fs::canonicalize(tmpdir).is_ok_and(|tmpdir| tmpdir == dir);
+            let note = (!named).then(|| {
+                format!(
+                    "test environments are made in {}, not in TMPDIR ({}): their paths are as \
+                     long there whatever TMPDIR is",
+                    dir.display(),
+                    tmpdir.display()
+                )
+            });
+            return Ok(Chosen { dir, note });
+        }
         Err(why) => why,
     };
-    match serves(system, within) {
+    match serves(tmpdir, within) {
         Ok(dir) => Ok(Chosen {
             note: Some(format!(
-                "test environments are made in {}, not in TMPDIR ({}): it {refused}",
+                "test environments are made in TMPDIR ({}), not in {}: it {refused}",
                 dir.display(),
-                tmpdir.display()
+                system.display()
             )),
             dir,
         }),
@@ -99,10 +117,10 @@ pub(crate) fn choose(
                 )
             });
             Err(format!(
-                "no temporary directory to make test environments in: TMPDIR ({}) {refused}, \
-                 and {} {also}. Set TMPDIR to a directory outside every git repository{inside}",
-                tmpdir.display(),
-                system.display()
+                "no temporary directory to make test environments in: {} {refused}, and TMPDIR \
+                 ({}) {also}. Set TMPDIR to a directory outside every git repository{inside}",
+                system.display(),
+                tmpdir.display()
             ))
         }
     }
@@ -192,7 +210,7 @@ mod tests {
 
     /// Only a run that attaches disk images (`DUSCOPE_TEST_PLATFORM=1`) on
     /// macOS keeps its environments to the account's temporary directory;
-    /// every other keeps the `TMPDIR` it is given.
+    /// every other may fall back on any `TMPDIR` that serves.
     #[test]
     fn p5_test_05_only_a_run_that_attaches_images_keeps_to_the_accounts_directory() {
         let account = Path::new("/var/folders/xy/abc/T");
@@ -204,65 +222,79 @@ mod tests {
         assert_eq!(keep_to(one, None), None, "off macOS");
     }
 
-    /// A `TMPDIR` that serves is the one used, with nothing said.
+    /// The system's directory is the one used, whatever `TMPDIR` is: a
+    /// directory that would serve, one in a git repository, one outside the
+    /// account's directory in a run that attaches images, or one that does
+    /// not exist. The line for stderr names both.
     #[test]
-    fn p5_test_05_a_tmpdir_that_serves_is_used() {
+    fn p5_repo_02b_the_systems_directory_is_used_whatever_tmpdir_is() {
         let env = TestEnv::new();
-        let (_, _, account, elsewhere) = dirs(&env);
-        let inside = account.join("T");
-        assert_eq!(
-            choose(&inside, &account, Some(&account)),
-            Ok(Chosen {
-                dir: inside,
-                note: None
-            })
-        );
-        // Outside the account's directory, in a run that attaches no image.
-        assert_eq!(
-            choose(&elsewhere, &account, None),
-            Ok(Chosen {
-                dir: elsewhere,
-                note: None
-            })
-        );
-    }
-
-    /// A `TMPDIR` in a git repository gives way to the system's temporary
-    /// directory, and the line for stderr names the repository.
-    #[test]
-    fn p5_test_05_a_tmpdir_in_a_git_repository_gives_way_to_the_systems() {
-        let env = TestEnv::new();
-        let (repo, tmp, account, _) = dirs(&env);
-        for within in [None, Some(account.as_path())] {
-            assert_eq!(choose(&tmp, &account, within).unwrap().dir, account);
+        let (_, in_repo, account, elsewhere) = dirs(&env);
+        for tmpdir in [
+            account.join("T"),
+            elsewhere.clone(),
+            in_repo,
+            elsewhere.join("gone"),
+        ] {
+            for within in [None, Some(account.as_path())] {
+                let chosen = choose(&tmpdir, &account, within).unwrap();
+                assert_eq!(chosen.dir, account, "{}", tmpdir.display());
+                let note = chosen.note.unwrap();
+                assert!(
+                    note.starts_with(&format!(
+                        "test environments are made in {}, not in TMPDIR ({}): ",
+                        account.display(),
+                        tmpdir.display()
+                    )),
+                    "{note}"
+                );
+            }
         }
-        let chosen = choose(&tmp, &account, None).unwrap();
-        let note = chosen.note.unwrap();
-        assert!(
-            note.contains(&format!("lies in the git repository at {}", repo.display())),
-            "{note}"
-        );
-        assert!(
-            note.contains(&format!("not in TMPDIR ({})", tmp.display())),
-            "{note}"
-        );
     }
 
-    /// On macOS, in a run that attaches images, a `TMPDIR` outside the
-    /// account's temporary directory, as `/private/tmp` is, gives way to the
-    /// account's, and the line says why.
+    /// Where `TMPDIR` is the system's directory, by its own path or through
+    /// a symbolic link, as macOS's `/var/folders` leads to
+    /// `/private/var/folders`, nothing is said, and the path used is the
+    /// resolved one.
     #[test]
-    fn p5_test_05_a_tmpdir_outside_the_accounts_gives_way_to_it() {
+    fn p5_repo_02b_nothing_is_said_where_tmpdir_is_the_systems_directory() {
         let env = TestEnv::new();
         let (_, _, account, elsewhere) = dirs(&env);
-        let chosen = choose(&elsewhere, &account, Some(&account)).unwrap();
-        assert_eq!(chosen.dir, account);
-        let note = chosen.note.unwrap();
-        assert!(note.contains("Spotlight gives a disk image"), "{note}");
+        let link = elsewhere.join("link");
+        std::os::unix::fs::symlink(&account, &link).unwrap();
+        for (tmpdir, system) in [(&account, &account), (&link, &account), (&account, &link)] {
+            assert_eq!(
+                choose(tmpdir, system, Some(&account)),
+                Ok(Chosen {
+                    dir: account.clone(),
+                    note: None
+                })
+            );
+        }
     }
 
-    /// Where the system's temporary directory does not serve either, the
-    /// error names the repository found and the remedy.
+    /// Where the system's directory lies in a git repository, a `TMPDIR`
+    /// that serves is used, and the line for stderr names the repository;
+    /// in a run that attaches images, not one outside the account's
+    /// directory, where Spotlight gives an image a volume.
+    #[test]
+    fn p5_repo_02b_tmpdir_is_used_where_the_systems_directory_does_not_serve() {
+        let env = TestEnv::new();
+        let (repo, in_repo, account, elsewhere) = dirs(&env);
+        let chosen = choose(&elsewhere, &in_repo, None).unwrap();
+        assert_eq!(chosen.dir, elsewhere);
+        let note = chosen.note.unwrap();
+        assert!(
+            note.contains(&format!("made in TMPDIR ({})", elsewhere.display()))
+                && note.contains(&format!("lies in the git repository at {}", repo.display())),
+            "{note}"
+        );
+        let why = choose(&elsewhere, &in_repo, Some(&account)).unwrap_err();
+        assert!(why.contains("Spotlight gives a disk image"), "{why}");
+    }
+
+    /// Where neither the system's temporary directory nor `TMPDIR` serves,
+    /// the error names the repository found and the remedy.
     #[test]
     fn p5_test_05_no_directory_that_serves_refuses_with_the_remedy() {
         let env = TestEnv::new();

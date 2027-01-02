@@ -1750,7 +1750,7 @@ fn p5_cli_07a_a_socket_named_as_a_file_answers_for_its_kind() {
         "scan.duscope",
         "import.json",
     ] {
-        let short = std::env::temp_dir().join(format!("one-code-{}.sock", std::process::id()));
+        let short = env.root().join("one-code.sock");
         drop(std::os::unix::net::UnixListener::bind(&short).unwrap());
         fs::rename(&short, sockets.join(name)).unwrap();
     }

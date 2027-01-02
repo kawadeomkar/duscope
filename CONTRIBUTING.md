@@ -124,11 +124,20 @@ from one of the templates.
   filesystems and need root on Linux; CI's `platform` job runs them under `sudo`.
 - Tests never touch the network, your home directory or your index directory: the
   `duscope-testkit` crate gives every test its own environment.
-- The PTY tests (`duscope/tests/pty/`) expect a `TMPDIR` of about 100 characters or fewer.
-  Each test's tree lies under it, and the viewer shortens a path too long for its line with
-  `…`, so past that a test that looks for the whole path can fail. On macOS,
-  `cargo test -p duscope --test pty` passed whole with `TMPDIR` 73 and 100 characters long;
-  at 124 one test failed, and at 150 three.
+- Each test's environment is a directory `duscope-test-*` in the system's own temporary
+  directory, whatever `TMPDIR` is: your account's on macOS (`getconf DARWIN_USER_TEMP_DIR`),
+  `/tmp` on Linux. A test's paths are then as long on every run, and the viewer, which shortens
+  a path too long for its line with `…`, shows a test the same text. `TMPDIR` is used only where
+  that directory lies in a git repository. Where the two differ, each test process says on
+  stderr which it uses. A test removes its directory as it ends; one that was killed leaves it.
+- A debug build guards the Trash, with no variable set: on macOS it moves no item of the startup
+  volume, whose Trash is your account's own, and on Linux it moves an item only into the Trash
+  under `$XDG_DATA_HOME`, and none where that is unset. A test that calls the library in its own
+  process, and a `clean --yes` you run from a debug build, then answer `trash_unavailable` and
+  leave the item. `DUSCOPE_TEST_TRASH=allow` lifts the guard. A test sets it only where the Trash
+  it reaches is its own: on Linux, under the `HOME` the testkit gives a command
+  (`duscope/tests/trash_guard.rs`). Where your shell exports `XDG_DATA_HOME` on Linux, the guard
+  takes the Trash there for a test's own.
 - A build without debug assertions (`cargo test --release`, the platform tests) ignores the
   test variables, `DUSCOPE_TEST_TRASH` among them, so on macOS the tests run duscope there
   through a guard (`crates/duscope-testkit/src/guard.rs`). It refuses, with exit status 86 and a

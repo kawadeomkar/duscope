@@ -124,7 +124,7 @@ fn run(env: &TestEnv, args: &[&dyn AsRef<OsStr>]) -> [(Option<i32>, String); 2] 
         .unwrap();
     let status = terminal.wait_exit().unwrap();
     let screen = terminal.screen();
-    // A line naming a path as long as TMPDIR makes it may be wider than the
+    // A line naming a path in the test's environment may be wider than the
     // terminal: read the lines as duscope wrote them, the rows a wrap split
     // joined, so a name is found whole.
     let shown = printed(&screen);

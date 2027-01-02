@@ -415,9 +415,9 @@ fn p5_sec_20_a_saved_scan_gone_before_cap_d_ends_the_session_5() {
     assert!(!key_line(&screen).contains("1 marked"), "{screen}");
     terminal.send(Key::Char('q')).unwrap();
     wait_any(&mut terminal, &["exit="]);
-    // The error names the saved scan's file, whose path is as long as
-    // TMPDIR makes it, so the terminal may wrap the phrase after it: read
-    // the lines as the viewer wrote them, the rows a wrap split joined.
+    // The error names the saved scan's file, whose path is longer on one
+    // system than on another, so the terminal may wrap the phrase after it:
+    // read the lines as the viewer wrote them, the rows a wrap split joined.
     let screen = terminal.screen().logical_text();
     assert!(screen.contains("exit=5"), "{screen}");
     assert!(screen.contains("not a saved scan's file"), "{screen}");

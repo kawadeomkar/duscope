@@ -15,12 +15,13 @@
 //! coverage and backtrace variables are passed through. A test that wants
 //! monochrome output sets `NO_COLOR` on its command itself.
 //!
-//! The environment's directory is made in `TMPDIR`, unless `TMPDIR` lies in
-//! a git repository or, on macOS in a run that attaches disk images
-//! (`DUSCOPE_TEST_PLATFORM=1`), outside the account's temporary directory:
-//! then in the system's temporary directory, and a line on stderr says so
-//! (`src/base.rs`). Dropping the environment removes the directory by
-//! descriptor, at any depth, without following a link (`src/remove.rs`).
+//! The environment's directory is made in the system's own temporary
+//! directory, the account's on macOS and `/tmp` elsewhere, so that a test's
+//! paths are as long on every run, whatever `TMPDIR` is; in `TMPDIR` only
+//! where that directory lies in a git repository. A line on stderr says
+//! where, unless the two are one (`src/base.rs`). Dropping the environment
+//! removes the directory by descriptor, at any depth, without following a
+//! link (`src/remove.rs`).
 //!
 //! The environment applies to the commands the test environment builds
 //! ([`TestEnv::cmd`] for the duscope binary, [`TestEnv::command`] for any
@@ -614,16 +615,16 @@ impl Default for TestEnv {
 }
 
 impl TestEnv {
-    /// A fresh environment with its directories created, in `TMPDIR` or,
-    /// where a test would not hold there, in the system's temporary
-    /// directory (see the crate's documentation).
+    /// A fresh environment with its directories created, in the system's
+    /// temporary directory or, where a test would not hold there, in
+    /// `TMPDIR` (see the crate's documentation).
     ///
     /// # Panics
     ///
     /// When a directory cannot be created: it is test support, and a test
-    /// cannot run without it. When neither `TMPDIR` nor the system's
-    /// temporary directory serves (one lies in a git repository, say), with
-    /// what was found and the remedy.
+    /// cannot run without it. When neither the system's temporary directory
+    /// nor `TMPDIR` serves (one lies in a git repository, say), with what
+    /// was found and the remedy.
     pub fn new() -> TestEnv {
         let temp = tempfile::Builder::new()
             .prefix("duscope-test-")

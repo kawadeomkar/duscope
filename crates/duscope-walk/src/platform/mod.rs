@@ -502,11 +502,16 @@ pub(crate) fn cache_dir(home: &std::path::Path) -> std::path::PathBuf {
     home.join(".cache")
 }
 
-/// Whether a test run asked that the Trash take only items it can move into
-/// a Trash of the test's own (`DUSCOPE_TEST_TRASH`, honoured in debug builds
-/// only, as `DUSCOPE_TEST_NOW` is).
+/// Whether the Trash takes only items it can move into a Trash of a test's
+/// own. A debug build, a test's or one run by hand, guards it with nothing
+/// asked, so that a test calling the library in its own process, whose
+/// environment no test sets, is guarded as well as a command a test runs;
+/// `DUSCOPE_TEST_TRASH=allow` lifts the guard, and any other value keeps it.
+/// On Linux the Trash under `$XDG_DATA_HOME` counts as a test's own, whoever
+/// set it. A release build has no guard, and does not read the variable.
 fn trash_guarded() -> bool {
-    cfg!(debug_assertions) && std::env::var_os("DUSCOPE_TEST_TRASH").is_some()
+    cfg!(debug_assertions)
+        && std::env::var_os("DUSCOPE_TEST_TRASH").is_none_or(|value| value != "allow")
 }
 
 /// Moves `path` to the Trash when its device and inode are `expect`.
@@ -1126,4 +1131,53 @@ pub(crate) fn remove_dir_checked(
     _freed: &mut u64,
 ) -> Result<(), crate::RemoveError> {
     match parent.never {}
+}
+
+#[cfg(test)]
+mod tests {
+    use duscope_testkit::TestEnv;
+
+    use super::trash_guarded;
+
+    /// What decides whether the Trash is guarded, in processes of their own
+    /// with each setting of `DUSCOPE_TEST_TRASH`: nothing is moved.
+    #[test]
+    fn p5_repo_02b_a_debug_build_guards_the_trash_unless_allow_lifts_it() {
+        let env = TestEnv::new();
+        for (setting, guarded) in [
+            (None, true),
+            (Some(""), true),
+            (Some("guard"), true),
+            (Some("Allow"), true),
+            (Some("allow"), false),
+        ] {
+            let mut child = env.command(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    "platform::tests::p5_repo_02b_child_says_whether_the_trash_is_guarded",
+                ])
+                .args(["--ignored", "--nocapture"])
+                .env_remove("DUSCOPE_TEST_TRASH");
+            if let Some(setting) = setting {
+                child.env("DUSCOPE_TEST_TRASH", setting);
+            }
+            let out = child.output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            // A release build has no guard, whatever the variable says.
+            let guarded = guarded && cfg!(debug_assertions);
+            assert!(
+                stderr
+                    .lines()
+                    .any(|line| line == format!("guarded: {guarded}")),
+                "{setting:?}: {stderr}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "run in a child process by p5_repo_02b_a_debug_build_guards_the_trash_unless_allow_lifts_it"]
+    fn p5_repo_02b_child_says_whether_the_trash_is_guarded() {
+        eprintln!("guarded: {}", trash_guarded());
+    }
 }
