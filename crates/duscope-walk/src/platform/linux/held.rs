@@ -6,9 +6,18 @@
 use std::io;
 use std::os::fd::AsFd;
 
-use super::{mounts, statx};
+use super::mounts::Mounts;
+use super::statx;
 use crate::platform::posix::{self, unlink::HeldRoot};
 use crate::{DirHandle, Entry, NameRef, VolumeInfo, WalkOptions};
+
+/// The mount table of one checked walk, which its reads of volumes through
+/// descriptors share: made empty when the walk starts, filled by the read of
+/// its root's volume, read again where it does not answer
+/// ([`Mounts::volume_of_fd`], [`Mounts::mount_info_at`]), and dropped when the
+/// walk returns, so a later walk of the same process reads its own.
+#[derive(Debug, Default)]
+pub(crate) struct WalkMounts(Mounts);
 
 /// The entry of the walk root `held`: the directory read through its own
 /// descriptor (`statx` with `AT_EMPTY_PATH`; opening it triggered an
@@ -32,17 +41,17 @@ pub(crate) fn held_entry(held: &HeldRoot, opts: &WalkOptions) -> io::Result<Entr
     };
     let mut entry = statx::entry(name, &stx, opts.attrs);
     if entry.mnt_id == 0 {
-        entry.mnt_id = held_volume(held).map_or(0, |volume| volume.mnt_id);
+        entry.mnt_id = held_volume(&WalkMounts::default(), held).map_or(0, |volume| volume.mnt_id);
     }
     Ok(entry)
 }
 
 /// The volume of the walk root `held`, read through the root's descriptor
 /// or, for a root that is not a directory, its directory's.
-pub(crate) fn held_volume(held: &HeldRoot) -> io::Result<VolumeInfo> {
+pub(crate) fn held_volume(mounts: &WalkMounts, held: &HeldRoot) -> io::Result<VolumeInfo> {
     match held.dir_fd() {
-        Some(dir) => mounts::volume_of_fd(dir.as_fd()),
-        None => mounts::volume_of_fd(held.parent_fd()),
+        Some(dir) => mounts.0.volume_of_fd(dir.as_fd()),
+        None => mounts.0.volume_of_fd(held.parent_fd()),
     }
 }
 
@@ -53,6 +62,7 @@ pub(crate) fn held_volume(held: &HeldRoot) -> io::Result<VolumeInfo> {
 /// directory `entry` was read from; with `automount`, the root of what the
 /// open mounted on an automount point.
 pub(crate) fn checked_volume(
+    mounts: &WalkMounts,
     dir: &DirHandle,
     entry: &Entry,
     target: Option<&std::path::Path>,
@@ -62,14 +72,18 @@ pub(crate) fn checked_volume(
         Some(target) => posix::open_target(target, entry, automount)?,
         None => posix::open_child(dir, entry, automount)?,
     };
-    mounts::volume_of_fd(child.as_fd())
+    mounts.0.volume_of_fd(child.as_fd())
 }
 
 /// The volume mounted at `entry`, a directory of `dir` on another mount,
 /// before a checked walk decides whether to enter it: read relative to a
 /// descriptor of `dir`, without triggering an automount
-/// ([`mounts::mount_info_at`]).
-pub(crate) fn checked_mount_info(dir: &DirHandle, entry: &Entry) -> io::Result<VolumeInfo> {
+/// ([`Mounts::mount_info_at`]).
+pub(crate) fn checked_mount_info(
+    mounts: &WalkMounts,
+    dir: &DirHandle,
+    entry: &Entry,
+) -> io::Result<VolumeInfo> {
     let parent = posix::reopen(dir)?;
-    mounts::mount_info_at(parent.as_fd(), &entry.name)
+    mounts.0.mount_info_at(parent.as_fd(), &entry.name)
 }

@@ -18,11 +18,13 @@ use std::sync::Once;
 use crate::Provider;
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux::held::{checked_mount_info, checked_volume, held_entry, held_volume};
+pub(crate) use linux::held::{
+    WalkMounts, checked_mount_info, checked_volume, held_entry, held_volume,
+};
 #[cfg(target_os = "linux")]
 pub(crate) use linux::ident::{automounter, automounts_below};
 #[cfg(target_os = "macos")]
-pub(crate) use macos::held::{checked_mount_info, checked_volume, held_entry, held_volume};
+pub(crate) use macos::held::held_entry;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::ident::{automounter, automounts_below};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -94,6 +96,45 @@ impl HeldRoot {
     }
 }
 
+/// What one checked walk keeps of the mount table: nothing but on Linux,
+/// where its reads of volumes share the table.
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug, Default)]
+pub(crate) struct WalkMounts {}
+
+/// The volume of a held walk root ([`macos::held::held_volume`]).
+#[cfg(target_os = "macos")]
+pub(crate) fn held_volume(
+    _mounts: &WalkMounts,
+    held: &HeldRoot,
+) -> std::io::Result<crate::VolumeInfo> {
+    macos::held::held_volume(held)
+}
+
+/// The volume of a directory a checked walk enters
+/// ([`macos::held::checked_volume`]).
+#[cfg(target_os = "macos")]
+pub(crate) fn checked_volume(
+    _mounts: &WalkMounts,
+    dir: &crate::DirHandle,
+    entry: &crate::Entry,
+    target: Option<&std::path::Path>,
+    automount: bool,
+) -> std::io::Result<crate::VolumeInfo> {
+    macos::held::checked_volume(dir, entry, target, automount)
+}
+
+/// The volume mounted at a directory a checked walk meets
+/// ([`macos::held::checked_mount_info`]).
+#[cfg(target_os = "macos")]
+pub(crate) fn checked_mount_info(
+    _mounts: &WalkMounts,
+    dir: &crate::DirHandle,
+    entry: &crate::Entry,
+) -> std::io::Result<crate::VolumeInfo> {
+    macos::held::checked_mount_info(dir, entry)
+}
+
 /// The entry of a held walk root: none is held on this platform.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn held_entry(
@@ -105,7 +146,10 @@ pub(crate) fn held_entry(
 
 /// The volume of a held walk root: none is held on this platform.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn held_volume(held: &HeldRoot) -> std::io::Result<crate::VolumeInfo> {
+pub(crate) fn held_volume(
+    _mounts: &WalkMounts,
+    held: &HeldRoot,
+) -> std::io::Result<crate::VolumeInfo> {
     match *held {}
 }
 
@@ -113,6 +157,7 @@ pub(crate) fn held_volume(held: &HeldRoot) -> std::io::Result<crate::VolumeInfo>
 /// walk on this platform.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn checked_volume(
+    _mounts: &WalkMounts,
     _dir: &crate::DirHandle,
     _entry: &crate::Entry,
     _target: Option<&std::path::Path>,
@@ -139,6 +184,7 @@ pub(crate) fn automounter(_mount: &crate::VolumeInfo) -> bool {
 /// checked walk on this platform.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn checked_mount_info(
+    _mounts: &WalkMounts,
     _dir: &crate::DirHandle,
     _entry: &crate::Entry,
 ) -> std::io::Result<crate::VolumeInfo> {

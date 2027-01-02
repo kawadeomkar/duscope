@@ -196,7 +196,8 @@ fn option<'m>(mount: &'m Mount, key: &str) -> Option<&'m str> {
 /// finds a mount at another place than asked, since a freed mount id is
 /// handed to the next mount at once, and when a lookup by path finds a
 /// mount of another device than the file's: one mounted since the table
-/// was read ([`Table::mount_of`]).
+/// was read ([`Table::mount_of`]). A checked walk has one of its own for
+/// what it reads through descriptors ([`super::held::WalkMounts`]).
 #[derive(Debug, Default)]
 pub(in crate::platform) struct Mounts {
     table: Mutex<Table>,
@@ -216,6 +217,13 @@ struct Table {
     /// the table lists), an overlay's file's from a layer. The table is not
     /// read again for them.
     unlisted: HashSet<(u64, u64)>,
+    /// The filesystems, by the device the table gives them, whose mount
+    /// roots have another, with that one's major number: btrfs, where each
+    /// subvolume has a device of its own, on no block device (major 0).
+    /// Learnt from a table just read ([`Table::mount_at`]), which is then not
+    /// read again for such a device of any mount of that filesystem: one read
+    /// a filesystem and major number at most.
+    renumbered: HashSet<(u64, libc::c_uint)>,
 }
 
 impl Table {
@@ -268,6 +276,67 @@ impl Table {
         }
         Ok(found)
     }
+
+    /// The mount `mnt_id` (the reusable id), whose root, of device `dev`, is
+    /// at the real path `point`. A mount made since the table was read can
+    /// have the id of one unmounted since, so the table held answers only
+    /// with a mount at that point and of that device; `read_table` reads it
+    /// again otherwise, and what it then gives for the id is the answer,
+    /// whatever its point and its device. A device the table never gives is
+    /// read again once a filesystem ([`Table::renumbered`]); a mount it does
+    /// not list where it is, each time: one unmounted lazily while the walk
+    /// was in it, or those below it.
+    ///
+    /// Not told apart: a mount put in the place of another, at its point,
+    /// with its id and its device too. The kernel hands on the device number
+    /// of a filesystem on no block device as it does the id (a tmpfs's to the
+    /// network share mounted after it), and another mount of the same
+    /// filesystem has the same one. Nor are options changed by a remount.
+    fn mount_at(
+        &mut self,
+        point: &Path,
+        mnt_id: u64,
+        dev: u64,
+        read_table: impl FnOnce() -> io::Result<Vec<Mount>>,
+    ) -> io::Result<Mount> {
+        // The kernel's name for a mount's root whose own directory was
+        // removed (a bind mount's source) ends so; the table's does not.
+        let point = point.as_os_str().as_bytes();
+        let point = point
+            .strip_suffix(b" (deleted)")
+            .map_or_else(|| [point, point], |removed| [point, removed]);
+        let there = |m: &Mount| point.contains(&m.path.as_os_str().as_bytes());
+        let renumbered = |m: &Mount| (m.fs_dev, libc::major(dev));
+        let held = self.mounts.iter().find(|m| m.id == mnt_id);
+        if let Some(held) = held
+            && there(held)
+            && (held.fs_dev == dev || self.renumbered.contains(&renumbered(held)))
+        {
+            return Ok(held.clone());
+        }
+        self.mounts = read_table()?;
+        let found = self
+            .mounts
+            .iter()
+            .find(|m| m.id == mnt_id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no mount has the id"))?;
+        if there(found) && found.fs_dev != dev {
+            self.renumbered.insert(renumbered(found));
+        }
+        Ok(found.clone())
+    }
+}
+
+/// How often this process has read the mount table for a lookup.
+#[cfg(test)]
+pub(super) static TABLE_READS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// This process's mount table, read now.
+fn read_table() -> io::Result<Vec<Mount>> {
+    #[cfg(test)]
+    TABLE_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(parse_mountinfo(&fs::read("/proc/self/mountinfo")?))
 }
 
 impl Mounts {
@@ -284,17 +353,113 @@ impl Mounts {
         self.table
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .mount_of(real, mnt_id, at_point, dev, || {
-                Ok(parse_mountinfo(&fs::read("/proc/self/mountinfo")?))
+            .mount_of(real, mnt_id, at_point, dev, read_table)
+    }
+
+    /// The mount of the directory `stx` describes, read through a
+    /// descriptor; `real` gives its real path. Where it is the root of a
+    /// mount, the table held answers under [`Table::mount_at`]'s guard.
+    /// Anywhere else (a walk's root below its mount's, a followed link's
+    /// target; below Linux 5.8, which marks no mount's root and gives no id,
+    /// everywhere) nothing tells a mount from one whose id it took, so the
+    /// table is read again: a walk asks that once for its root, which is the
+    /// read that fills its table, and at most once for each mount a followed
+    /// link leads into. A mount's root whose path cannot be read, as one
+    /// longer than the kernel gives, is looked up so too.
+    fn held_mount(
+        &self,
+        stx: &libc::statx,
+        real: impl Fn() -> io::Result<PathBuf>,
+        at_point: bool,
+    ) -> io::Result<Mount> {
+        let mnt_id = (stx.stx_mask & libc::STATX_MNT_ID != 0).then_some(stx.stx_mnt_id);
+        let root = stx.stx_attributes & u64::from(libc::STATX_ATTR_MOUNT_ROOT.cast_unsigned()) != 0;
+        let lock = || self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(id) = mnt_id
+            && root
+            && let Ok(point) = real()
+        {
+            let dev = libc::makedev(stx.stx_dev_major, stx.stx_dev_minor);
+            return lock().mount_at(&point, id, dev, read_table);
+        }
+        let real = match mnt_id {
+            Some(_) => PathBuf::new(),
+            None => real()?,
+        };
+        let mut table = lock();
+        table.mounts.clear();
+        table.mount_of(
+            &real,
+            mnt_id,
+            at_point && mnt_id.is_none(),
+            None,
+            read_table,
+        )
+    }
+
+    /// The volume holding the file open on `fd`, read through it: `statx` of
+    /// the descriptor for its device and mount id, the mount table's line of
+    /// that id ([`held_mount`](Mounts::held_mount); by the descriptor's own
+    /// path, from `/proc/self/fd`, on a kernel before 5.8 that gives none),
+    /// and `fstatvfs` for its sizes. What [`volume`](Mounts::volume) reads of
+    /// a path, of the object the descriptor holds, whatever its path leads to
+    /// now.
+    pub(in crate::platform) fn volume_of_fd(&self, fd: BorrowedFd<'_>) -> io::Result<VolumeInfo> {
+        let stx = statx::statx_fd(fd, statx::BASIC & !libc::STATX_MNT_ID_UNIQUE)?;
+        let mount = self.held_mount(&stx, || fd_path(fd), false)?;
+        let sizes = fd_sizes(fd)?;
+        Ok(describe(
+            libc::makedev(stx.stx_dev_major, stx.stx_dev_minor),
+            mount,
+            sizes,
+        ))
+    }
+
+    /// The volume mounted at `name` in the directory open on `parent`, as
+    /// [`mount_info`](Mounts::mount_info) reads one at a path, through
+    /// descriptors: the entry's mount id from `statx` relative to `parent`,
+    /// without triggering an automount, the mount table's line of that id
+    /// ([`held_mount`](Mounts::held_mount)), and for a quiet class the sizes
+    /// from `fstatvfs` of a descriptor of the entry opened as a path only.
+    pub(in crate::platform) fn mount_info_at(
+        &self,
+        parent: BorrowedFd<'_>,
+        name: &NameRef,
+    ) -> io::Result<VolumeInfo> {
+        let stx = statx::statx_at(parent, name, libc::STATX_MNT_ID | libc::STATX_INO)?;
+        let real = || Ok(fd_path(parent)?.join(OsStr::from_bytes(name.as_bytes())));
+        let mount = self.held_mount(&stx, real, true)?;
+        let quiet = !matches!(
+            class(&mount.fs_type.to_lowercase()),
+            VolumeClass::Network | VolumeClass::Kernel
+        );
+        let sizes = if quiet {
+            posix::with_c_name(name.as_bytes(), |c_name| {
+                posix::open_with(
+                    Some(parent),
+                    c_name,
+                    libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
             })
+            .and_then(|fd| fd_sizes(fd.as_fd()))
+            .unwrap_or_default()
+        } else {
+            Sizes::default()
+        };
+        Ok(describe(
+            libc::makedev(stx.stx_dev_major, stx.stx_dev_minor),
+            mount,
+            sizes,
+        ))
     }
 
     /// The real path of `name` in `dir`, open on `fd`: the walk root's real
     /// path, read once, joined with the names below it. A directory reached
     /// through a link followed under `--follow-symlinks` has its resolved
-    /// path already. In a checked walk (an MCP tool call's, whose root is
-    /// held) nothing is resolved by path: the kernel's name for `fd`, the
-    /// directory the walk holds open, joined with `name`.
+    /// path already. In a checked walk (one whose root is held: a scan from a
+    /// shell of any root but `/`, an MCP tool call's) nothing is resolved by
+    /// path: the kernel's name for `fd`, the directory the walk holds open,
+    /// joined with `name`.
     fn real(&self, dir: &DirHandle, fd: BorrowedFd<'_>, name: &[u8]) -> io::Result<PathBuf> {
         if dir.checked {
             return Ok(fd_path(fd)?.join(OsStr::from_bytes(name)));
@@ -437,26 +602,16 @@ impl Mounts {
     }
 }
 
-/// The volume holding the file open on `fd`, read through it: `statx` of
-/// the descriptor for its device and mount id, the mount table's line of
-/// that id (by the descriptor's own path, from `/proc/self/fd`, on a kernel
-/// before 5.8 that gives none), and `fstatvfs` for its sizes. What
-/// [`Mounts::volume`] reads of a path, of the object the descriptor holds,
-/// whatever its path leads to now.
-pub(in crate::platform) fn volume_of_fd(fd: BorrowedFd<'_>) -> io::Result<VolumeInfo> {
-    let stx = statx::statx_fd(fd, statx::BASIC & !libc::STATX_MNT_ID_UNIQUE)?;
-    let mnt_id = (stx.stx_mask & libc::STATX_MNT_ID != 0).then_some(stx.stx_mnt_id);
-    let real = match mnt_id {
-        Some(_) => PathBuf::new(),
-        None => fd_path(fd)?,
-    };
-    let mount = Mounts::default().lookup(&real, mnt_id, false, None)?;
-    let sizes = fd_sizes(fd)?;
-    Ok(describe(
-        libc::makedev(stx.stx_dev_major, stx.stx_dev_minor),
-        mount,
-        sizes,
-    ))
+/// [`Mounts::volume_of_fd`], from a table read for it alone.
+#[cfg(test)]
+pub(super) fn volume_of_fd(fd: BorrowedFd<'_>) -> io::Result<VolumeInfo> {
+    Mounts::default().volume_of_fd(fd)
+}
+
+/// [`Mounts::mount_info_at`], from a table read for it alone.
+#[cfg(test)]
+pub(super) fn mount_info_at(parent: BorrowedFd<'_>, name: &NameRef) -> io::Result<VolumeInfo> {
+    Mounts::default().mount_info_at(parent, name)
 }
 
 /// The options of the mount holding the file open on `fd` (the per-mount
@@ -473,46 +628,6 @@ pub(in crate::platform) fn options_of_fd(fd: BorrowedFd<'_>) -> io::Result<Vec<S
     Ok(Mounts::default()
         .lookup(&real, mnt_id, false, None)?
         .options)
-}
-
-/// The volume mounted at `name` in the directory open on `parent`, as
-/// [`Mounts::mount_info`] reads one at a path, through descriptors: the
-/// entry's mount id from `statx` relative to `parent`, without triggering an
-/// automount, the mount table's line of that id, and for a quiet class the
-/// sizes from `fstatvfs` of a descriptor of the entry opened as a path only.
-pub(in crate::platform) fn mount_info_at(
-    parent: BorrowedFd<'_>,
-    name: &NameRef,
-) -> io::Result<VolumeInfo> {
-    let stx = statx::statx_at(parent, name, libc::STATX_MNT_ID | libc::STATX_INO)?;
-    let mnt_id = (stx.stx_mask & libc::STATX_MNT_ID != 0).then_some(stx.stx_mnt_id);
-    let real = match mnt_id {
-        Some(_) => PathBuf::new(),
-        None => fd_path(parent)?.join(OsStr::from_bytes(name.as_bytes())),
-    };
-    let mount = Mounts::default().lookup(&real, mnt_id, mnt_id.is_none(), None)?;
-    let quiet = !matches!(
-        class(&mount.fs_type.to_lowercase()),
-        VolumeClass::Network | VolumeClass::Kernel
-    );
-    let sizes = if quiet {
-        posix::with_c_name(name.as_bytes(), |c_name| {
-            posix::open_with(
-                Some(parent),
-                c_name,
-                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        })
-        .and_then(|fd| fd_sizes(fd.as_fd()))
-        .unwrap_or_default()
-    } else {
-        Sizes::default()
-    };
-    Ok(describe(
-        libc::makedev(stx.stx_dev_major, stx.stx_dev_minor),
-        mount,
-        sizes,
-    ))
 }
 
 /// The path the kernel holds for the file open on `fd`, as `/proc` gives
@@ -585,7 +700,8 @@ pub(in crate::platform) fn mount_point(path: &Path, meta: &fs::Metadata) -> bool
 /// read by path: its device against the directory's, read through the
 /// directory's descriptor when it was opened, and what
 /// [`CheckedDir::mount_root`] reads through that descriptor. What a delete
-/// plan judges an item by for an MCP tool call.
+/// plan judges an item by, from a shell or for an MCP tool call; it reads no
+/// walk's mount table.
 pub(in crate::platform) fn checked_mount_point(
     dir: &CheckedDir,
     name: &std::ffi::OsStr,
@@ -896,6 +1012,154 @@ mod tests {
             .unwrap();
         assert_eq!(by_id.id, 50);
         assert_eq!(reads.get(), 6);
+    }
+
+    #[test]
+    fn p5_walk_20_a_mount_on_a_reused_id_is_read_again() {
+        // The table as a walk first read it, then with mounts made since on
+        // the ids of mounts unmounted since: 51 (a btrfs subvolume at
+        // /data/mnt) is a tmpfs at another point, and 44 (a ZFS dataset at
+        // /tank/other) a network share at the same one.
+        let before = parse_mountinfo(TABLE);
+        let mut after: Vec<Mount> = before
+            .iter()
+            .filter(|m| ![44, 51].contains(&m.id))
+            .cloned()
+            .collect();
+        after.extend(parse_mountinfo(
+            b"51 29 0:70 / /new rw,noatime shared:40 - tmpfs tmpfs rw\n\
+44 40 0:71 / /tank/other rw,relatime shared:41 - nfs4 server:/x rw\n",
+        ));
+        let reads = std::cell::Cell::new(0);
+        let look = |table: &mut Table, point: &str, id, minor, now: &[Mount]| {
+            let found = table.mount_at(Path::new(point), id, libc::makedev(0, minor), || {
+                reads.set(reads.get() + 1);
+                Ok(now.to_vec())
+            });
+            (found.map(|m| m.fs_type).map_err(|e| e.kind()), reads.get())
+        };
+        let is = |fs_type: &str, reads| (Ok(fs_type.to_owned()), reads);
+        let mut table = Table::default();
+        // What the table gives is read once.
+        assert_eq!(look(&mut table, "/tank", 40, 50, &before), is("zfs", 1));
+        assert_eq!(
+            look(&mut table, "/tank/home", 41, 51, &before),
+            is("zfs", 1)
+        );
+        assert_eq!(
+            look(&mut table, "/tank/other", 44, 53, &before),
+            is("zfs", 1)
+        );
+        // A reused id, at another point, then at the same one.
+        assert_eq!(look(&mut table, "/new", 51, 70, &after), is("tmpfs", 2));
+        table.mounts.clone_from(&before);
+        assert_eq!(
+            look(&mut table, "/tank/other", 44, 71, &after),
+            is("nfs4", 3)
+        );
+        assert_eq!(look(&mut table, "/new", 51, 70, &after), is("tmpfs", 3));
+        // No mount of the id, even in the table read again.
+        assert_eq!(
+            look(&mut table, "/gone", 99, 50, &after),
+            (Err(std::io::ErrorKind::NotFound), 4)
+        );
+    }
+
+    #[test]
+    fn p5_walk_20_a_device_the_table_never_gives_costs_one_read_a_filesystem() {
+        // A btrfs filesystem's mounts, whose roots have their subvolumes'
+        // devices: the table is read again for the first alone, and answers
+        // for each though the devices differ; another filesystem costs its
+        // own read. A point the table never gives is read again each time,
+        // and the id answers; the name of a mount's root whose directory was
+        // removed is its point.
+        let now = parse_mountinfo(TABLE);
+        let mut table = Table::default();
+        table.mounts.clone_from(&now);
+        let reads = std::cell::Cell::new(0);
+        for (point, id, minor, want, after) in [
+            ("/data", 50, 90, "/data", 1),
+            ("/data/mnt", 51, 91, "/data/mnt", 1),
+            ("/data/bound", 52, 92, "/data/bound", 1),
+            ("/data", 50, 90, "/data", 1),
+            ("/data/other", 53, 93, "/data/other", 2),
+            ("/data/other", 53, 93, "/data/other", 2),
+            ("/outside/tank", 40, 50, "/tank", 3),
+            ("/outside/tank", 40, 50, "/tank", 4),
+            ("/tank (deleted)", 40, 50, "/tank", 4),
+        ] {
+            let dev = libc::makedev(0, minor);
+            let found = table
+                .mount_at(Path::new(point), id, dev, || {
+                    reads.set(reads.get() + 1);
+                    Ok(now.clone())
+                })
+                .unwrap();
+            assert_eq!(
+                (found.path.as_path(), reads.get()),
+                (Path::new(want), after)
+            );
+        }
+        // A disk mounted since in the place of a subvolume, on its id: its
+        // device is a block device's, which no subvolume's is.
+        let mut disk = now.clone();
+        disk.retain(|m| m.id != 51);
+        disk.extend(parse_mountinfo(
+            b"51 50 8:1 / /data/mnt rw,relatime shared:42 - ext4 /dev/sda1 rw\n",
+        ));
+        let found = table.mount_at(Path::new("/data/mnt"), 51, libc::makedev(8, 1), || {
+            Ok(disk.clone())
+        });
+        assert_eq!(found.unwrap().fs_type, "ext4");
+    }
+
+    #[test]
+    fn p5_walk_20_a_held_table_answers_for_no_other_mount_than_the_one_held_open() {
+        // The reads of a checked walk, each from a table held since before
+        // the mount it reads was made: the table gives the mount's id to one
+        // unmounted since, a network share. `/proc` is a mount's root, and a
+        // directory of the test's own is not.
+        let env = TestEnv::new();
+        let tmp = env.tmp_dir().canonicalize().unwrap();
+        std::fs::create_dir(tmp.join("sub")).unwrap();
+        let (slash, own) = (
+            std::fs::File::open("/").unwrap(),
+            std::fs::File::open(&tmp).unwrap(),
+        );
+        for (root, parent, name) in [(true, &slash, "proc"), (false, &own, "sub")] {
+            let (parent, name) = (parent.as_fd(), crate::NameRef::from(name));
+            let path = super::fd_path(parent).unwrap().join(name.as_os_str());
+            let held = std::fs::File::open(&path).unwrap();
+            let now = super::volume_of_fd(held.as_fd()).unwrap();
+            let listed = super::read_table().unwrap();
+            let line = listed.iter().find(|m| m.id == now.mnt_id).unwrap();
+            let read = |path: &Path, fs_dev: u64| {
+                let stale = Mount {
+                    path: path.to_owned(),
+                    fs_dev,
+                    fs_type: "nfs4".to_owned(),
+                    ..line.clone()
+                };
+                let seeded = || {
+                    let mounts = Mounts::default();
+                    mounts.table.lock().unwrap().mounts = vec![stale.clone()];
+                    mounts
+                };
+                [
+                    seeded().volume_of_fd(held.as_fd()).unwrap().fs_type,
+                    seeded().mount_info_at(parent, &name).unwrap().fs_type,
+                ]
+            };
+            let (point, dev) = (line.path.as_path(), line.fs_dev);
+            let fs_type = now.fs_type.as_str();
+            assert_ne!(fs_type, "nfs4");
+            assert_eq!(read(Path::new("/elsewhere"), dev), [fs_type; 2], "{path:?}");
+            assert_eq!(read(point, dev ^ 1), [fs_type; 2], "{path:?}");
+            // At its point and of its device, the table held answers for a
+            // mount's root alone: below one, it is always read again.
+            let answer = if root { "nfs4" } else { fs_type };
+            assert_eq!(read(point, dev), [answer; 2], "{path:?}");
+        }
     }
 
     #[test]
