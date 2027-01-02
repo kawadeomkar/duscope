@@ -907,6 +907,22 @@ fn hold_lock(file: &Path) -> std::fs::File {
     held
 }
 
+/// Waits, within [`PATIENCE`], until no process holds the lock of `file`
+/// that the test let go. The lock goes with the last descriptor of the
+/// open that took it, and a child that another test started while the
+/// lock was held has a copy of that descriptor until its program starts.
+fn let_go(file: &Path) {
+    let started = Instant::now();
+    while locked(file) {
+        assert!(
+            started.elapsed() < PATIENCE,
+            "{} still locked {PATIENCE:?} after the test let its lock go",
+            file.display()
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// `scans --prune --json` run to its end within [`PATIENCE`], and the rows
 /// it removed, as (kind, path).
 fn prune(env: &TestEnv) -> Vec<(String, String)> {
@@ -1036,6 +1052,7 @@ fn p5_mcp_05_a_write_whose_lock_file_is_locked_is_kept_whatever_its_pid_and_age(
     let pruned = prune(&env);
     let after_prune = file.exists() && lock.exists();
     drop(held);
+    let_go(&lock);
     assert!(saved.status.success(), "{saved:?}");
     assert!(
         after_save,
@@ -1100,6 +1117,7 @@ fn p5_mcp_05_a_lock_file_without_its_temporary_goes_once_its_lock_is_free_and_it
     let saved = save(&env, &root);
     let kept = gone.exists() && running.exists();
     drop(held);
+    let_go(&gone);
     assert!(saved.status.success(), "{saved:?}");
     assert!(
         kept,

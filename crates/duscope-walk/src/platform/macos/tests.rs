@@ -1360,14 +1360,29 @@ fn p5_core_11_open_for_write_lists_this_users_files_below_the_root_alone() {
     let read = std::fs::File::open(under.join("read.txt")).unwrap();
     std::fs::write(under.join("closed.txt"), b"x").unwrap();
     let provider = MacProvider::default();
-    assert_eq!(
-        provider.open_for_write(&under),
-        std::slice::from_ref(&written)
-    );
-    assert_eq!(
-        provider.open_for_write(&tmp),
-        [beside.join("d/outside.log"), written.clone()]
-    );
+    // A file this process wrote, closed since or open for reading only, can
+    // still be open for writing in a child that another test of this binary
+    // started while it was: the child holds a copy of each of the process's
+    // descriptors until its program starts, and it is a process of this
+    // user. So each list is asked for until it is what the test holds open
+    // for writing, within CHILDREN_START_WITHIN.
+    let lists = |root: &Path, want: &[PathBuf]| {
+        let asked = Instant::now();
+        loop {
+            let open = provider.open_for_write(root);
+            if open == want {
+                break;
+            }
+            assert!(
+                asked.elapsed() < CHILDREN_START_WITHIN,
+                "{}: {open:?}, not {want:?}, {CHILDREN_START_WITHIN:?} on",
+                root.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    lists(&under, std::slice::from_ref(&written));
+    lists(&tmp, &[beside.join("d/outside.log"), written.clone()]);
     // Below the Data volume's mount point, the same file as a walk that
     // enters the volume there reaches it, beside the firmlinked spelling.
     if let Some(data) = super::firmlinks().iter().find_map(|link| {
@@ -1389,8 +1404,13 @@ fn p5_core_11_open_for_write_lists_this_users_files_below_the_root_alone() {
     let other = crate::effective_uid().wrapping_add(1);
     assert!(super::open_files::open_for_write(&under, other).is_empty());
     drop((held, outside, read));
-    assert!(provider.open_for_write(&tmp).is_empty());
+    lists(&tmp, &[]);
 }
+
+/// How long a test waits for the children other tests started to start
+/// their programs, and so to close the copies of its descriptors they hold:
+/// a child takes milliseconds to start unless the machine is loaded.
+const CHILDREN_START_WITHIN: Duration = Duration::from_secs(30);
 
 /// The directory `name`, made in the directory open on `dir` and opened:
 /// past 1,023 bytes no path leads to it, so it is reached by descriptor.

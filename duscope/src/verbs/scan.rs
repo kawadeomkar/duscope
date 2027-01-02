@@ -2612,11 +2612,14 @@ pub(super) mod tests {
 
     impl Drop for Witness {
         /// Opens the FIFO for reading where nothing has, which wakes the
-        /// writer still blocked, and waits for it.
+        /// writer still blocked, and waits for it. The open reads and
+        /// writes, so it never waits itself (a writer that woke just before
+        /// it and closed leaves no writer for an open for reading alone to
+        /// meet), and it stays open until the writer has ended, so a writer
+        /// that has yet to open finds it too.
         fn drop(&mut self) {
-            if !self.seen.get() && self.woke.try_recv().is_err() {
-                let _read = OpenOptions::new().read(true).open(&self.fifo);
-            }
+            let _read = (!self.seen.get() && self.woke.try_recv().is_err())
+                .then(|| OpenOptions::new().read(true).write(true).open(&self.fifo));
             if let Some(writer) = self.writer.take() {
                 let _ = writer.join();
             }

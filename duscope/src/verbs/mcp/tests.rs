@@ -259,6 +259,20 @@ fn call(id: u64, tool: &str, token: Option<&str>) -> Value {
     })
 }
 
+/// What `thread` returned, once it ended: within [`PATIENCE`], or the test
+/// fails instead of waiting for ever.
+fn joined<T>(thread: thread::JoinHandle<T>, what: &str) -> T {
+    let started = Instant::now();
+    while !thread.is_finished() {
+        assert!(
+            started.elapsed() < PATIENCE,
+            "{what} had not ended {PATIENCE:?} after the client's input closed"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    thread.join().unwrap()
+}
+
 /// Has a client call `test_scan` with `threads` walk workers, wait for the
 /// scan's first progress, cancel the call, and call `test_echo`, which the
 /// worker runs once the walk has stopped. How the walk ended.
@@ -346,8 +360,8 @@ fn cancel_a_walk(threads: usize) -> Walked {
         cancelled.elapsed()
     );
     drop(input);
-    transport.wait().unwrap();
-    reader.join().unwrap();
+    joined(thread::spawn(move || transport.wait()), "the transport").unwrap();
+    joined(reader, "the reader of the server's output");
     assert!(messages.iter().all(|message| message["id"] != 1));
     runner.walked.lock().unwrap().unwrap()
 }

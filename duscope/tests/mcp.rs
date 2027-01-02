@@ -51,7 +51,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Output, Stdio};
+use std::process::{Child, ExitStatus, Output, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use duscope_core::query::timegrammar;
 use duscope_testkit::{TestEnv, golden};
@@ -2648,7 +2650,9 @@ fn messages(stdout: &[u8]) -> Vec<Value> {
 /// design (the hook, then the abort) and no test here runs.
 #[test]
 fn p3_mcp_08_a_panicking_verb_answers_every_call_before_the_server_ends() {
-    let (status, stderr) = every_call_answered_before_the_end("abort");
+    let Some((status, stderr)) = every_call_answered_before_the_end("abort") else {
+        return;
+    };
     assert_eq!(
         status.code(),
         Some(TEST_ABORT_STATUS),
@@ -2667,20 +2671,103 @@ fn p3_mcp_08_a_panicking_verb_answers_every_call_before_the_server_ends() {
 #[test]
 fn p3_mcp_08_a_real_abort_after_the_hook_ends_the_server_by_sigabrt() {
     const SIGABRT: i32 = 6;
-    let (status, stderr) = every_call_answered_before_the_end("sigabrt");
+    let Some((status, stderr)) = every_call_answered_before_the_end("sigabrt") else {
+        return;
+    };
     assert_eq!(status.signal(), Some(SIGABRT), "{status:?}: {stderr}");
     assert_eq!(status.code(), None, "{status:?}: {stderr}");
+}
+
+/// How long a server whose verb panicked is given to answer and end.
+const SERVER_ENDS_WITHIN: Duration = Duration::from_secs(60);
+
+/// The next part of the output of `server` that its reader sends, `what`,
+/// within [`SERVER_ENDS_WITHIN`]; past it the server is killed, and the
+/// test fails.
+fn sent_in_time(server: &mut Child, read: &mpsc::Receiver<Vec<u8>>, what: &str) -> Vec<u8> {
+    read.recv_timeout(SERVER_ENDS_WITHIN).unwrap_or_else(|e| {
+        let _ = server.kill();
+        panic!("the server's {what} within {SERVER_ENDS_WITHIN:?}: {e}; it was killed");
+    })
+}
+
+/// How `server`, whose output has ended, ended within
+/// [`SERVER_ENDS_WITHIN`]; past it the server is killed, and the test fails.
+fn ended_in_time(server: &mut Child) -> ExitStatus {
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(status) = server.try_wait().unwrap() {
+            return status;
+        }
+        if started.elapsed() > SERVER_ENDS_WITHIN {
+            let _ = server.kill();
+            panic!(
+                "the server closed its output but had not ended {SERVER_ENDS_WITHIN:?} later; it was killed"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Whether the server offers the fixture tool `test_panic` when asked to:
+/// a debug build does, and a release build, which compiles the fixture
+/// tools and the test variables out, offers no tool that panics. A server
+/// that has not answered and ended within [`SERVER_ENDS_WITHIN`] of its
+/// input's end is killed, and the test fails.
+fn offers_test_panic(env: &TestEnv, root: &Path) -> bool {
+    let mut child = env
+        .cmd()
+        .arg("mcp")
+        .args(roots(&[root]))
+        .env("DUSCOPE_TEST_MCP_TOOLS", "panic")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "{}", request(1, "tools/list", &json!({}))).unwrap();
+    drop(stdin);
+    let mut stdout = child.stdout.take().unwrap();
+    let (sent, read) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut all = Vec::new();
+        stdout.read_to_end(&mut all).unwrap();
+        let _ = sent.send(all);
+    });
+    let written = sent_in_time(&mut child, &read, "answer to tools/list and end");
+    reader.join().unwrap();
+    ended_in_time(&mut child);
+    let messages = messages(&written);
+    let [answer] = messages.as_slice() else {
+        panic!("one answer to tools/list: {messages:#?}");
+    };
+    answer["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["name"] == "test_panic")
 }
 
 /// Runs a server with one running and two queued calls whose running verb
 /// panics, under `DUSCOPE_TEST_PANIC=<knob>`, and checks that every request
 /// owed was answered, in order and in whole lines, and that the panic's
-/// message followed on stderr. Returns how the process ended and its stderr.
-fn every_call_answered_before_the_end(knob: &str) -> (ExitStatus, String) {
+/// message followed on stderr. Returns how the process ended and its stderr;
+/// `None`, the test skipped, where the build has no verb that panics. A
+/// server that has not answered and ended within [`SERVER_ENDS_WITHIN`] is
+/// killed, and the test fails.
+fn every_call_answered_before_the_end(knob: &str) -> Option<(ExitStatus, String)> {
     let env = TestEnv::new();
     let base = small_tree(&env);
     let root = base.join("root");
     let after = base.join("panic-now");
+    if !offers_test_panic(&env, &root) {
+        eprintln!(
+            "skipped: this build offers no test_panic tool (a release build compiles the \
+             fixture tools out), so none of its verbs can be made to panic"
+        );
+        return None;
+    }
     let mut child = env
         .cmd()
         .arg("mcp")
@@ -2707,18 +2794,28 @@ fn every_call_answered_before_the_end(knob: &str) -> (ExitStatus, String) {
     ] {
         writeln!(stdin, "{request}").unwrap();
     }
+    // Read on a thread, the first line and then the rest to the end, so
+    // that a server that does not answer or end is killed in time.
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let (sent, read) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut first = Vec::new();
+        stdout.read_until(b'\n', &mut first).unwrap();
+        let _ = sent.send(first);
+        let mut rest = Vec::new();
+        stdout.read_to_end(&mut rest).unwrap();
+        let _ = sent.send(rest);
+    });
     // The reader answers tools/list at once, and had queued the two calls
     // before it: the running verb may panic now.
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let mut first = String::new();
-    stdout.read_line(&mut first).unwrap();
+    let first = sent_in_time(&mut child, &read, "first line");
     std::fs::write(&after, b"").unwrap();
-    let mut rest = Vec::new();
-    stdout.read_to_end(&mut rest).unwrap();
-    let status = child.wait().unwrap();
+    let rest = sent_in_time(&mut child, &read, "end of its output");
+    reader.join().unwrap();
+    let status = ended_in_time(&mut child);
     drop(stdin);
     let stderr = logged.join().unwrap();
-    let written = [first.into_bytes(), rest].concat();
+    let written = [first, rest].concat();
     let messages = messages(&written);
     let ids: Vec<&Value> = messages.iter().map(|m| &m["id"]).collect();
     assert_eq!(ids, [4, 1, 2, 3], "{messages:#?}");
@@ -2742,7 +2839,7 @@ fn every_call_answered_before_the_end(knob: &str) -> (ExitStatus, String) {
         stderr.contains("test_panic's verb panicked, as its test asked"),
         "{stderr}"
     );
-    (status, stderr)
+    Some((status, stderr))
 }
 
 #[test]

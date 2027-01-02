@@ -27,7 +27,7 @@ under [Auditing](#auditing) read it again.
     `ubuntu-24.04-arm`, and on `macos-15` in one job, `checks (macos-15)`,
     whose locale leg leaves out the fixture tree's timed rebuild
     (`just test-locale`) and which has 60 minutes
-  - `platform` on the three runners, `platform (macos-15)` with 30 minutes
+  - `platform` on the three runners, `platform (macos-15)` with 45 minutes
   - `bench-regression` on the three runners
   - `msrv (pinned)` and `msrv (stable)`
   - `sqlite-crates-io`: the tests of a hostile saved scan, against the SQLite a

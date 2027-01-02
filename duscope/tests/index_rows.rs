@@ -990,7 +990,7 @@ fn p5_core_18_a_saved_scans_excluded_totals_are_held_to_its_index_version() {
     assert!(own > 0, "{own}");
     let reported = format!(
         "dirs row {excluded}: its cum_apparent {own} is not what the rows of its subtree make, \
-         0: an excluded directory counts nothing in a file of index_version 2.2 or later"
+         0: an excluded directory counts nothing in its totals"
     );
     let app = root.join("app");
     let app = app.to_str().unwrap();

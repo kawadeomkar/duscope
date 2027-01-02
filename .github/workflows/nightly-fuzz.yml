@@ -20,6 +20,13 @@
 # fails the night's run; it may be a vulnerability too (SECURITY.md), and no
 # issue is filed.
 #
+# The verify-index job runs the index round trip's deeper pass, `just
+# verify-index`, on ubuntu-24.04 and macos-26: the round trip's tests that
+# `just check` runs, then the three it ignores, which save thousands of
+# generated scans and read each back through every way the verbs read a saved
+# scan. In debug, as `just check` builds them. A failure fails the night's run,
+# and no issue is filed.
+#
 # A crash, leak, timeout or out-of-memory input fails its job. It may be a
 # vulnerability (SECURITY.md), and this repository's logs, artifacts, caches and
 # issues are public, so nothing there says more than that the target failed, and
@@ -258,3 +265,30 @@ jobs:
           key: stress
       - name: just stress
         run: just stress
+
+  verify-index:
+    name: verify-index (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-26]
+    runs-on: ${{ matrix.os }}
+    # The deeper pass's three tests took 4.1 minutes on an Apple silicon Mac
+    # and 10.3 on an 8-core Linux machine, in debug with nothing else
+    # running; GitHub's runners have fewer cores, and the build of
+    # duscope-core's tests comes first.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install --profile minimal && rustc --version
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: just@${{ env.JUST_VERSION }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: verify-index
+      - name: just verify-index
+        run: just verify-index
