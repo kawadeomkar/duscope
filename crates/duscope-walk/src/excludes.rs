@@ -511,7 +511,8 @@ impl<'a> Excludes<'a> {
         listing: Option<&HashSet<NameRef>>,
     ) -> Option<Skip> {
         let is_dir = entry.kind == Kind::Dir;
-        if self.wants_rel() && self.matches(rel, Some(is_dir)) {
+        let known = entry.kind != Kind::Unknown;
+        if self.wants_rel() && self.matches(rel, known.then_some(is_dir)) {
             return Some(Skip::Excluded);
         }
         let marked = is_dir
@@ -543,6 +544,7 @@ impl<'a> Excludes<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
     use std::path::Path;
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
@@ -553,8 +555,8 @@ mod tests {
         Excludes, IgnoreRules, LINE_BYTES, Past, RefusedLine, STAR_STARS, Stopped, deciding,
         opens_no_class, refused_line, star_stars,
     };
-    use crate::WalkOptions;
     use crate::glob::{Limits, Set};
+    use crate::{Entry, Kind, MemProvider, NameRef, Provider, Skip, WalkOptions};
 
     /// P5-SEC-08: a gitignore-syntax pattern holds at most 8 `**`, counted
     /// as wildmatch reads them: a run of two or more `*` that may match `/`.
@@ -1027,6 +1029,49 @@ mod tests {
                 for &(path, is_dir, _) in cases {
                     assert!(excludes.matches(path.as_bytes(), is_dir), "{path}");
                 }
+            }
+        }
+    }
+
+    /// P5-WALK-18: the walk asks of an entry whose kind is not known, one of
+    /// a file type the system names and duscope does not, as of a file and as
+    /// of a directory: `build/`, a glob or a line of an ignore file, leaves
+    /// it out as it does a directory, and no regular file of that name.
+    #[test]
+    fn p5_walk_18_an_entry_of_unknown_kind_is_tried_as_both() {
+        let glob = WalkOptions {
+            excludes: Set::new(&[globset::Glob::new("**/build").unwrap()], Limits::Shell).unwrap(),
+            dirs_only: vec![true],
+            ..WalkOptions::default()
+        };
+        let mut ignore = IgnoreRules::new();
+        ignore.add(b"build/\n", "rules").unwrap();
+        let ignore = WalkOptions {
+            ignore,
+            ..WalkOptions::default()
+        };
+        let tree = MemProvider::new("/t");
+        let root = tree
+            .root(tree.root_path(), &WalkOptions::default())
+            .unwrap();
+        for (rule, opts) in [("a glob", glob), ("an ignore rule", ignore)] {
+            let excludes = Excludes::new(&opts).unwrap();
+            for (name, kind, left_out) in [
+                ("build", Kind::Unknown, true),
+                ("build", Kind::Dir, true),
+                ("build", Kind::File, false),
+                ("other", Kind::Unknown, false),
+            ] {
+                let entry = Entry {
+                    name: NameRef::from(OsStr::new(name)),
+                    kind,
+                    ..root.clone()
+                };
+                assert_eq!(
+                    excludes.excluded(name.as_bytes(), &entry, None),
+                    left_out.then_some(Skip::Excluded),
+                    "{rule}, {name}, {kind:?}"
+                );
             }
         }
     }

@@ -721,6 +721,13 @@ struct Mounted<'a> {
     mount_info_calls: Mutex<Vec<PathBuf>>,
     /// Directories read: entering an automount point would mount it.
     reads: Mutex<Vec<PathBuf>>,
+    /// A mount whose volume `volume` reads only once the walk has read the
+    /// directory there, or ten seconds have gone by.
+    held_until_read: Option<&'static str>,
+    /// Told of each read.
+    read: Condvar,
+    /// Whether a `volume` so held saw the read it waited for.
+    overtaken: AtomicBool,
 }
 
 impl<'a> Mounted<'a> {
@@ -737,11 +744,28 @@ impl<'a> Mounted<'a> {
             volume_calls: Mutex::new(Vec::new()),
             mount_info_calls: Mutex::new(Vec::new()),
             reads: Mutex::new(Vec::new()),
+            held_until_read: None,
+            read: Condvar::new(),
+            overtaken: AtomicBool::new(false),
         }
     }
 }
 
 impl Mounted<'_> {
+    /// Waits for the read of `path`, if `held_until_read` names it.
+    fn hold(&self, path: &Path) {
+        if self.held_until_read.is_none_or(|at| path != Path::new(at)) {
+            return;
+        }
+        let reads = self.reads.lock().unwrap();
+        let unread = |reads: &mut Vec<PathBuf>| !reads.iter().any(|read| read == path);
+        let wait = self
+            .read
+            .wait_timeout_while(reads, Duration::from_secs(10), unread);
+        let timed_out = wait.unwrap().1.timed_out();
+        self.overtaken.store(!timed_out, Ordering::Relaxed);
+    }
+
     fn mount_of(&self, path: &Path) -> Option<&MountRow> {
         self.mounts
             .iter()
@@ -784,12 +808,19 @@ impl Provider for Mounted<'_> {
         errs: &mut Vec<ScanError>,
     ) -> io::Result<()> {
         self.reads.lock().unwrap().push(dir.path());
+        self.read.notify_all();
         let start = out.len();
         self.inner.read_dir(dir, opts, out, errs)?;
         for entry in &mut out[start..] {
             self.fix(&dir.path().join(entry.name.as_os_str()), entry);
         }
         Ok(())
+    }
+
+    fn follow(&self, path: &Path, opts: &WalkOptions) -> io::Result<(PathBuf, Entry)> {
+        let (real, mut entry) = self.inner.follow(path, opts)?;
+        self.fix(&real, &mut entry);
+        Ok((real, entry))
     }
 
     fn untriggered_automount(&self, entry: &Entry) -> bool {
@@ -812,6 +843,7 @@ impl Provider for Mounted<'_> {
 
     fn volume(&self, path: &Path) -> io::Result<VolumeInfo> {
         self.volume_calls.lock().unwrap().push(path.to_owned());
+        self.hold(path);
         let mut volume = self.inner.volume(path)?;
         if let Some(mount) = self.mount_of(path) {
             volume.mount_point = PathBuf::from(mount.path);
@@ -3523,4 +3555,352 @@ fn p5_walk_21_a_mount_first_read_as_the_walk_enters_it_is_reported_once() {
         .collect();
     let root = tree.root_path().to_owned();
     assert_eq!(volumes, [(1, root), (5, PathBuf::from("/elsewhere"))]);
+}
+
+/// What a walk that follows links found: each entry and its kind, each
+/// directory it listed without entering and why, each volume it reported
+/// with its mount id and why it was not entered, all sorted, and what it
+/// counted as excluded.
+#[derive(Debug, PartialEq, Eq)]
+struct Found {
+    entries: Vec<(PathBuf, Kind)>,
+    skipped: Vec<(PathBuf, Skip)>,
+    volumes: Vec<(u64, Option<Skip>)>,
+    excluded: u64,
+}
+
+impl Found {
+    /// What a walk of `root` is to find, by paths below it: `entries` beside
+    /// the root's own, and no volume but the root's.
+    fn of(root: &Path, entries: &[(&str, Kind)], skipped: &[(&str, Skip)], excluded: u64) -> Found {
+        let mut entries: Vec<(PathBuf, Kind)> = entries
+            .iter()
+            .map(|&(path, kind)| (root.join(path), kind))
+            .collect();
+        entries.push((root.to_owned(), Kind::Dir));
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        Found {
+            entries,
+            skipped: skipped
+                .iter()
+                .map(|&(path, reason)| (root.join(path), reason))
+                .collect(),
+            volumes: vec![(1, None)],
+            excluded,
+        }
+    }
+}
+
+/// Walks `root` with `opts` under `--follow-symlinks`, on `threads` workers.
+fn follow_walk(provider: &impl Provider, root: &Path, threads: usize, opts: &WalkOptions) -> Found {
+    let opts = WalkOptions {
+        follow_symlinks: true,
+        threads,
+        ..opts.clone()
+    };
+    let (result, events) = walk_events(provider, root, &opts);
+    let (_, dirs) = replay(root, &events);
+    let mut entries = kinds(root, &events);
+    let (mut skipped, mut volumes) = (Vec::new(), Vec::new());
+    for event in &events {
+        match event {
+            ScanEvent::Skipped { dir, reason, .. } => skipped.push((dirs[dir].clone(), *reason)),
+            ScanEvent::Volume(volume) => volumes.push((volume.mnt_id, volume.reason)),
+            _ => {}
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    skipped.sort_by(|a, b| a.0.cmp(&b.0));
+    volumes.sort_by_key(|volume| volume.0);
+    Found {
+        entries,
+        skipped,
+        volumes,
+        excluded: result.unwrap().excluded,
+    }
+}
+
+/// The two ways a scan leaves out the directories named `build`: the glob of
+/// `--exclude build/` and a line of an ignore file, each with its name.
+fn build_left_out() -> [(&'static str, WalkOptions); 2] {
+    let build = globset::Glob::new("**/build").unwrap();
+    let glob = WalkOptions {
+        excludes: crate::glob::Set::new([&build], crate::glob::Limits::Shell).unwrap(),
+        dirs_only: vec![true],
+        ..WalkOptions::default()
+    };
+    let mut ignore = IgnoreRules::new();
+    ignore.add(b"build/\n", "rules").unwrap();
+    let ignore = WalkOptions {
+        ignore,
+        ..WalkOptions::default()
+    };
+    [("a glob", glob), ("an ignore rule", ignore)]
+}
+
+/// The cache rules of `names`, each confirmed by its marker.
+fn cache_rules(names: &[(&str, &str)]) -> WalkOptions {
+    let rule = |&(name, marker): &(&str, &str)| CacheRule {
+        name: crate::glob::Matcher::new(
+            globset::Glob::new(name).unwrap(),
+            crate::glob::Limits::Shell,
+        )
+        .unwrap(),
+        markers: vec![marker.into()],
+    };
+    WalkOptions {
+        exclude_caches: names.iter().map(rule).collect(),
+        ..WalkOptions::default()
+    }
+}
+
+/// P5-WALK-18: a directory that an exclude leaves out at one link is read
+/// through another, whichever the walk meets first, and the link left out
+/// is listed and counted as left out either way.
+#[test]
+fn p5_walk_18_a_link_left_out_does_not_hide_its_directory() {
+    let root = Path::new("/t/scan");
+    let expected = Found::of(
+        root,
+        &[("b", Kind::Dir), ("b/f", Kind::File), ("build", Kind::Dir)],
+        &[("build", Skip::Excluded)],
+        1,
+    );
+    for (rule, opts) in build_left_out() {
+        for names in [["build", "b"], ["b", "build"]] {
+            let mut tree = MemProvider::new("/t");
+            tree.file("lib/out/f", 10);
+            for name in names {
+                tree.link(format!("scan/{name}"), "../lib/out");
+            }
+            for threads in [1, 4] {
+                let found = follow_walk(&tree, root, threads, &opts);
+                assert_eq!(found, expected, "{rule}, {names:?}, {threads} threads");
+            }
+        }
+    }
+}
+
+/// P5-WALK-18: so is one left out where it is listed below a followed link.
+#[test]
+fn p5_walk_18_a_directory_left_out_below_a_link_is_read_through_another() {
+    let root = Path::new("/t/scan");
+    let expected = Found::of(
+        root,
+        &[
+            ("p", Kind::Dir),
+            ("p/y", Kind::Dir),
+            ("p/y/f", Kind::File),
+            ("x", Kind::Dir),
+            ("x/build", Kind::Dir),
+        ],
+        &[("x/build", Skip::Excluded)],
+        1,
+    );
+    for (rule, opts) in build_left_out() {
+        for deeper_first in [false, true] {
+            let mut tree = MemProvider::new("/t");
+            tree.file("lib/out/build/f", 10);
+            if deeper_first {
+                tree.link("scan/p/y", "../../lib/out/build");
+            }
+            tree.link("scan/x", "../lib/out")
+                .link("scan/p/y", "../../lib/out/build");
+            for threads in [1, 4] {
+                let found = follow_walk(&tree, root, threads, &opts);
+                let case = format!("{rule}, y first: {deeper_first}, {threads} threads");
+                assert_eq!(found, expected, "{case}");
+            }
+        }
+    }
+}
+
+/// P5-WALK-18: so is one that a cache rule leaves out by the link's name and
+/// a marker beside it.
+#[test]
+fn p5_walk_18_a_link_taken_for_a_cache_does_not_hide_its_directory() {
+    let root = Path::new("/t/scan");
+    // `target` has a cache's name, for which the names beside it are kept,
+    // and not its marker.
+    let opts = cache_rules(&[("node_modules", "package.json"), ("target", "Cargo.toml")]);
+    let expected = Found::of(
+        root,
+        &[
+            ("a", Kind::Dir),
+            ("a/f", Kind::File),
+            ("node_modules", Kind::Dir),
+            ("package.json", Kind::File),
+            ("target", Kind::Dir),
+            ("target/o", Kind::File),
+        ],
+        &[("node_modules", Skip::ExcludedCache)],
+        1,
+    );
+    for names in [["node_modules", "a"], ["a", "node_modules"]] {
+        let mut tree = MemProvider::new("/t");
+        tree.file("lib/out/f", 10)
+            .file("scan/package.json", 2)
+            .file("scan/target/o", 10);
+        for name in names {
+            tree.link(format!("scan/{name}"), "../lib/out");
+        }
+        for threads in [1, 4] {
+            let found = follow_walk(&tree, root, threads, &opts);
+            assert_eq!(found, expected, "{names:?}, {threads} threads");
+        }
+    }
+}
+
+/// P5-WALK-18: a directory that holds a `CACHEDIR.TAG` is left out at every
+/// link to it, not at the first alone.
+#[test]
+fn p5_walk_18_a_tagged_directory_is_left_out_at_every_link() {
+    let root = Path::new("/t/scan");
+    let mut tree = MemProvider::new("/t");
+    tree.file("lib/out/f", 10)
+        .cachedir_tag("lib/out")
+        .link("scan/a", "../lib/out")
+        .link("scan/b", "../lib/out");
+    let expected = Found::of(
+        root,
+        &[("a", Kind::Dir), ("b", Kind::Dir)],
+        &[("a", Skip::ExcludedCache), ("b", Skip::ExcludedCache)],
+        2,
+    );
+    for threads in [1, 4] {
+        let found = follow_walk(&tree, root, threads, &cache_rules(&[("never", "x")]));
+        assert_eq!(found, expected, "{threads} threads");
+    }
+}
+
+/// `/t/scan` with two links, `a` to `/t/bind`, where the directory
+/// `/t/lib/out` is mounted a second time (mount 2), and `b` to that
+/// directory by its own path, listed in the order of `names`.
+fn bound_twice(names: [&str; 2]) -> MemProvider {
+    let mut tree = MemProvider::new("/t");
+    tree.file("lib/out/f", 10).file("bind/f", 10);
+    for name in names {
+        let target = if name == "a" { "../bind" } else { "../lib/out" };
+        tree.link(format!("scan/{name}"), target);
+    }
+    tree
+}
+
+fn bound_provider(tree: &MemProvider) -> Mounted<'_> {
+    let mounts = vec![
+        row("/t", 1, VolumeClass::Local),
+        row("/t/bind", 2, VolumeClass::Local),
+    ];
+    let mut provider = Mounted::new(tree, mounts);
+    provider.bind_of = Some(("/t/bind", "/t/lib/out"));
+    provider
+}
+
+/// P5-WALK-18: a directory that `-x` keeps the walk out of by one mount is
+/// read by a link to its own path: the two paths share a device and inode.
+#[test]
+fn p5_walk_18_a_directory_kept_out_by_its_mount_is_read_by_its_own_path() {
+    let root = Path::new("/t/scan");
+    let x = WalkOptions {
+        one_file_system: true,
+        ..WalkOptions::default()
+    };
+    let read = [("b", Kind::Dir), ("b/f", Kind::File)];
+    for threads in [1, 4] {
+        // The mount first: listed, and not entered.
+        let tree = bound_twice(["a", "b"]);
+        let mut expected = Found::of(
+            root,
+            &[read[0], read[1], ("a", Kind::Dir)],
+            &[("a", Skip::OneFileSystem)],
+            0,
+        );
+        expected.volumes.push((2, Some(Skip::OneFileSystem)));
+        let found = follow_walk(&bound_provider(&tree), root, threads, &x);
+        assert_eq!(found, expected, "the mount first, {threads} threads");
+        // The directory first: the second link to it stays a link.
+        let tree = bound_twice(["b", "a"]);
+        let expected = Found::of(root, &[read[0], read[1], ("a", Kind::Symlink)], &[], 0);
+        let found = follow_walk(&bound_provider(&tree), root, threads, &x);
+        assert_eq!(found, expected, "the directory first, {threads} threads");
+    }
+}
+
+/// P5-WALK-18: a link to a directory the walk reads through another link
+/// already asks nothing of the mount it leads to, and reports none.
+#[test]
+fn p5_walk_18_a_second_link_reports_no_mount_it_does_not_enter() {
+    let root = Path::new("/t/scan");
+    let tree = bound_twice(["b", "a"]);
+    let expected = Found::of(
+        root,
+        &[("a", Kind::Symlink), ("b", Kind::Dir), ("b/f", Kind::File)],
+        &[],
+        0,
+    );
+    for threads in [1, 4] {
+        let provider = bound_provider(&tree);
+        let found = follow_walk(&provider, root, threads, &WalkOptions::default());
+        assert_eq!(found, expected, "{threads} threads");
+        assert!(provider.mount_info_calls.lock().unwrap().is_empty());
+    }
+}
+
+/// P5-WALK-18: many links to one directory, met by 8 workers at once: one of
+/// them is followed, and its file is listed once.
+#[test]
+fn p5_walk_18_links_met_at_once_read_their_directory_once() {
+    let root = Path::new("/t/scan");
+    let mut tree = MemProvider::new("/t");
+    tree.file("lib/out/f", 10);
+    for i in 0..64 {
+        tree.link(format!("scan/d{i}/l"), "../../lib/out");
+    }
+    for round in 0..100 {
+        let found = follow_walk(&tree, root, 8, &WalkOptions::default());
+        let count = |kind| found.entries.iter().filter(|(_, k)| *k == kind).count();
+        assert_eq!(
+            (count(Kind::File), count(Kind::Symlink), count(Kind::Dir)),
+            (1, 63, 1 + 64 + 1),
+            "round {round}: {found:?}"
+        );
+    }
+}
+
+/// P5-WALK-18: two workers can both decide to enter one directory before
+/// either has recorded it. Here the one that claimed the report of the mount
+/// there is held, reading its volume, until the other has entered the
+/// directory: it turns back, its link stays a link, and the row of the
+/// volume, which the other left to it, still arrives.
+#[test]
+fn p5_walk_18_a_worker_overtaken_at_a_mount_still_reports_it() {
+    let root = Path::new("/t/scan");
+    let mut tree = MemProvider::new("/t");
+    tree.file("mnt/f", 10)
+        .link("scan/p/x", "../../mnt")
+        .link("scan/q/y", "../../mnt");
+    let mut provider = Mounted::new(
+        &tree,
+        vec![
+            row("/t", 1, VolumeClass::Local),
+            row("/t/mnt", 2, VolumeClass::Local),
+        ],
+    );
+    provider.held_until_read = Some("/t/mnt");
+    let found = follow_walk(&provider, root, 2, &WalkOptions::default());
+    assert!(
+        provider.overtaken.load(Ordering::Relaxed),
+        "no worker entered the mount while the other decided: {found:?}"
+    );
+    let count = |kind| found.entries.iter().filter(|(_, k)| *k == kind).count();
+    assert_eq!(
+        (count(Kind::File), count(Kind::Symlink), count(Kind::Dir)),
+        (1, 1, 1 + 2 + 1),
+        "{found:?}"
+    );
+    let reads = provider.reads.lock().unwrap();
+    let of_it = reads.iter().filter(|read| *read == Path::new("/t/mnt"));
+    assert_eq!(of_it.count(), 1, "{reads:?}");
+    assert_eq!(found.volumes, [(1, None), (2, None)]);
+    assert!(found.skipped.is_empty(), "{found:?}");
 }

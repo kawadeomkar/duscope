@@ -94,7 +94,7 @@ A user rule whose cache its tool writes beside the marker needs no `markers_in`.
 
 A pattern is matched against each entry's path below the scan's root, `/`-separated (`src/main.rs`), byte for byte, so case-sensitively on every volume:
 - A pattern that starts with `/` or `./` is anchored at the root: `/build` leaves out `build`, not `src/build`. Any other matches at every depth: `*.tmp` leaves out `a/b/c.tmp`, and `src/build` leaves out `x/src/build` too.
-- A pattern that ends in `/` leaves out directories only: `build/` leaves out a directory named `build`, not a file or a symbolic link of that name, and `{build,dist}/` leaves out both directories. Under `--follow-symlinks` a link is matched as what it leads to, so `build/` leaves out a link named `build` to a directory. An entry that could not be read, whose kind is not known, is left out by a pattern that matches it, with the `/` or without, and its error is not reported.
+- A pattern that ends in `/` leaves out directories only: `build/` leaves out a directory named `build`, not a file or a symbolic link of that name, and `{build,dist}/` leaves out both directories. Under `--follow-symlinks` a link is matched as what it leads to, so `build/` leaves out a link named `build` to a directory. An entry whose kind is not known, as one that could not be read, is left out by a pattern that matches it, with the `/` or without, and its error is not reported.
 - No pattern negates: a leading `!` is part of the name, and so is a leading `#` but on a line of an `--exclude-from` file, where it starts a comment.
 - A pattern that names nothing below the root (empty, `/`, `.` or `./`) fails with `usage`.
 
