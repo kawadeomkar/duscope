@@ -18,7 +18,7 @@
 //! - a folder's newest modification in its subtree, its child changed
 //!   least recently (the oldest of its children's newest modifications: a
 //!   whole subtree's oldest would read every entry in it) and its largest
-//!   child with its share;
+//!   child, the siblings pane's first, with its size and its share;
 //! - hard links: a file's `nlink` and the path of its first link, which
 //!   its bytes are charged to; a folder's links outside it;
 //! - clones: whether a file is one, its group and the members outside; a
@@ -53,6 +53,7 @@ use ratatui_core::layout::Rect;
 use super::selected::{mode_row, selected_rows};
 use super::{Context, Row, draw_rows, minute};
 use crate::layout::inner;
+use crate::path::Largest;
 use crate::widgets::{Canvas, Span, border, full_size, percent, thousands};
 
 /// The narrowest column of facts over the map.
@@ -149,7 +150,8 @@ pub struct Facts {
     pub explain: Result<Explain, String>,
     /// Whether `explain` read a saved scan, rather than a fresh `stat`.
     pub saved: bool,
-    /// A folder's largest child and its size.
+    /// A folder's largest child, by what the folder counts for it, and its
+    /// own size.
     pub largest: Option<(u32, u64)>,
     /// A folder's child changed least recently, and its newest
     /// modification.
@@ -203,15 +205,12 @@ impl Facts {
         let view = ctx.view;
         let node = view.node(id);
         let size = ctx.opts.size;
-        let mut largest: Option<(u32, u64)> = None;
+        let mut largest = Largest::default();
         let mut oldest: Option<(u32, i64)> = None;
         if node.is_dir() {
             for kid in children(view, &node) {
                 let kid_node = view.node(kid);
-                let bytes = kid_node.size(size);
-                if largest.is_none_or(|(_, most)| bytes > most) {
-                    largest = Some((kid, bytes));
-                }
+                largest.read(&kid_node, size);
                 if oldest.is_none_or(|(_, least)| kid_node.max_mtime_ns < least) {
                     oldest = Some((kid, kid_node.max_mtime_ns));
                 }
@@ -224,7 +223,7 @@ impl Facts {
         let mut facts = Facts {
             explain: Err(String::new()),
             saved: false,
-            largest,
+            largest: largest.id(view).map(|kid| (kid, view.node(kid).size(size))),
             oldest,
             first_link: None,
             unreadable: None,
@@ -324,9 +323,15 @@ fn item_rows(canvas: &Canvas<'_>, ctx: &Context<'_>, facts: &Facts, id: u32) -> 
         rows.push(Row::Fact(
             "largest",
             facts.largest.map_or_else(dash, |(kid, bytes)| {
-                let share = Context::share(bytes, ctx.size(&node));
+                let largest = ctx.view.node(kid);
+                let share = Context::share(ctx.counted(&largest), ctx.size(&node));
+                let mark = if ctx.uncharged(&largest) {
+                    " · uncharged"
+                } else {
+                    ""
+                };
                 text(format!(
-                    "{} · {} · {}%",
+                    "{} · {}{mark} · {}%",
                     ctx.name(kid, true),
                     full_size(bytes),
                     percent(share)

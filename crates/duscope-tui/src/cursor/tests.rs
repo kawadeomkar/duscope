@@ -800,7 +800,7 @@ fn p4_tui_03_the_path_goes_up_and_back_down_and_ends_where_the_cursor_moves() {
 }
 
 #[test]
-fn p4_tui_03_siblings_are_largest_first_and_equals_keep_their_order() {
+fn p4_tui_03_siblings_are_largest_first_and_equals_go_by_their_names() {
     let kids = vec![T::F(10), T::F(30), T::F(10), T::D(vec![T::F(30)]), T::F(5)];
     let tree = scan(&kids);
     let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/scan"));
@@ -808,8 +808,8 @@ fn p4_tui_03_siblings_are_largest_first_and_equals_keep_their_order() {
         .into_iter()
         .map(|id| name(&view, id))
         .collect();
-    // Files by name, then folders: f1 and d3 weigh 30, f0 and f2 10.
-    assert_eq!(names, ["f1", "d3", "f0", "f2", "f4"]);
+    // Equals by name, files and folders alike: d3 and f1 weigh 30, f0 and f2 10.
+    assert_eq!(names, ["d3", "f1", "f0", "f2", "f4"]);
     assert_eq!(
         siblings(&view, id_of(&view, "f0"), SizeKind::Apparent),
         Vec::<u32>::new()

@@ -94,9 +94,25 @@ pub struct LegendRow {
 }
 
 impl Context<'_> {
-    /// The size the map weighs `node` by.
+    /// `node`'s own size in the measure shown, whether its folder counts it
+    /// or not: what a row's size says.
     pub(crate) fn size(&self, node: &Node) -> u64 {
         node.size(self.opts.size)
+    }
+
+    /// What `node`'s folder counts for it, which the map weighs it by:
+    /// nothing for a file whose bytes are charged at another hard link or
+    /// clone ([`Node::counted`]). The shares and the size sort are of this,
+    /// as `tree`'s are.
+    pub(crate) fn counted(&self, node: &Node) -> u64 {
+        node.counted(self.opts.size)
+    }
+
+    /// Whether `node`'s folder counts less for it than the size its row
+    /// shows, which the row then says: `uncharged`, the word of the list
+    /// verbs' `flags`.
+    pub(crate) fn uncharged(&self, node: &Node) -> bool {
+        self.counted(node) < self.size(node)
     }
 
     /// A file's class, or the class of most of a folder's bytes.
@@ -121,14 +137,17 @@ impl Context<'_> {
             .or_insert_with(|| dominants(self.view, self.class_of, self.opts.size, id))
     }
 
-    /// The colour of `node`'s tile, as the map paints it untinted.
+    /// The colour of `node`'s tile, as the map paints it untinted; of a
+    /// file of the root that `--pool-files` gives no tile of its own, the
+    /// colour of the files' tile it is in.
     pub fn color(&self, node: &Node) -> Color {
         let mut top = *node;
         while top.depth > 1 {
             top = self.view.node(top.parent);
         }
+        let pooled = self.ranks.files.filter(|_| !top.is_dir());
         let folder = (top.depth == 1)
-            .then(|| self.ranks.by_id.get(&top.id).copied())
+            .then(|| self.ranks.by_id.get(&top.id).copied().or(pooled))
             .flatten();
         tile_color(
             self.view,
