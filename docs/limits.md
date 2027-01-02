@@ -695,8 +695,9 @@ filesystems, so a directory renamed into its upper layer from elsewhere on
 that layer's filesystem is read too. Where the kernel gives a mount id (Linux
 5.8 and later) the directory must also be on the mount listed, and not a
 mount's root unless the listing read one, so a mount made at the name during
-the scan is not read; before 5.8 and on macOS, a mount of another directory
-of the same volume made there is. From Linux 6.8 the mount id is never given
+the scan is not read unless its device and inode are those of the folder
+listed there; before 5.8 and on macOS, a mount of another directory of the
+same volume made there is. From Linux 6.8 the mount id is never given
 to another mount. From 5.8 to 6.7 it is the mount table's, which the next
 mount is given as soon as it is freed: there a listed mount's root, unmounted
 during the scan and replaced by a mount of another directory of the same

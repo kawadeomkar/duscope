@@ -349,11 +349,12 @@ mount_point_under: fs::read
   --permanent (DEV-163).
 open: File::open
   /proc/self/mountinfo, a fixed path: the kernel's table of the layout, opened
-  by a checked walk, which asks poll of the descriptor whether a mount changed
-  and reads the table through it again, whole, where one did, where the file
-  cannot say, or where the table kept lacks the mount looked up or has it at
-  another path; nothing else is read of it, and it is closed when the walk
-  returns.
+  at most once by each walk, only where it is needed, and again after a failed
+  read. The walk asks poll of the descriptor whether a mount changed since it
+  last read what is mounted where. A checked walk reads the table through it
+  too, again, whole, where a mount changed, where the file cannot say, or where
+  the table kept lacks the mount looked up or has it at another path. Nothing
+  else is read of it, and it is closed when the walk returns.
 mount_table: fs::read
   /proc/self/mountinfo, a fixed path: the kernel's table of the layout, read once
   by an incremental rescan to compare the mounts below its root with the

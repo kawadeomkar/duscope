@@ -3347,3 +3347,180 @@ fn p5_core_34_a_root_whose_volume_cannot_be_read_says_so() {
         sorted(events.iter().collect())
     );
 }
+
+/// What a walk reads of a mount at `point`, whose id in the mount table is 7.
+fn read_at(point: &str, fs_type: &str, class: VolumeClass) -> VolumeInfo {
+    let mut mount = MemProvider::new("/mem").volume(Path::new("/mem")).unwrap();
+    (mount.mnt_id, mount.mount_point) = (7, point.into());
+    (mount.fs_type, mount.class) = (fs_type.to_owned(), class);
+    mount
+}
+
+/// What a mount was met as: its class, and whether the caller is to report
+/// its volume.
+fn as_met(met: &Met) -> (Option<VolumeClass>, bool) {
+    (met.info.as_ref().map(|info| info.class), met.claim())
+}
+
+#[test]
+fn p5_walk_21_two_mounts_on_one_id_in_turn_are_each_met_for_themselves() {
+    let tmpfs = || Some(read_at("/mem/p/m1", "tmpfs", VolumeClass::Local));
+    let bpf = || Some(read_at("/mem/q/m2", "bpf", VolumeClass::Kernel));
+    let standing = || panic!("read though nothing changed");
+    let mounts = MetMounts::default();
+    let meet = |changes, read: &dyn Fn() -> Option<VolumeInfo>| {
+        as_met(&mounts.meet(7, Some(changes), || (read(), true)))
+    };
+    assert_eq!(meet(1, &tmpfs), (Some(VolumeClass::Local), true));
+    assert_eq!(meet(1, &standing), (Some(VolumeClass::Local), false));
+    // The same mount, met again after another was mounted somewhere.
+    assert_eq!(meet(2, &tmpfs), (Some(VolumeClass::Local), false));
+    assert_eq!(meet(2, &standing), (Some(VolumeClass::Local), false));
+    // Another mount on its id: of another type, at another point.
+    assert_eq!(meet(3, &bpf), (Some(VolumeClass::Kernel), true));
+    assert_eq!(meet(3, &standing), (Some(VolumeClass::Kernel), false));
+    // A worker that read the first before the change and is late to say so
+    // takes nothing from the second.
+    assert_eq!(meet(2, &standing), (Some(VolumeClass::Local), false));
+    assert_eq!(meet(3, &standing), (Some(VolumeClass::Kernel), false));
+    // Each of the two differences tells mounts apart: a type at the same
+    // point, and a point with the same type.
+    let ramfs = || Some(read_at("/mem/q/m2", "ramfs", VolumeClass::Local));
+    assert_eq!(meet(4, &ramfs), (Some(VolumeClass::Local), true));
+    let other = || Some(read_at("/mem/r/m3", "ramfs", VolumeClass::Local));
+    assert_eq!(meet(5, &other), (Some(VolumeClass::Local), true));
+}
+
+#[test]
+fn p5_walk_21_a_mount_that_cannot_be_read_again_is_not_the_one_met_before() {
+    let tmpfs = || Some(read_at("/mem/p/m1", "tmpfs", VolumeClass::Local));
+    let mounts = MetMounts::default();
+    assert!(mounts.meet(7, Some(1), || (tmpfs(), true)).claim());
+    // Met as a mount no one could read: no class, and its volume, read as
+    // the walk enters it, is reported unless it is one reported before.
+    let unread = mounts.meet(7, Some(2), || (None, true));
+    assert_eq!(as_met(&unread), (None, true));
+    assert!(!mounts.claim_entered(7, &tmpfs().unwrap()));
+    let ramfs = read_at("/mem/p/m1", "ramfs", VolumeClass::Local);
+    assert!(mounts.claim_entered(7, &ramfs));
+    assert!(!mounts.claim_entered(7, &ramfs));
+    // It stands for the id until the next change, as one read does.
+    let standing = mounts.meet(7, Some(2), || panic!("read though nothing changed"));
+    assert_eq!(as_met(&standing), (None, false));
+    // The one reported first still is.
+    let again = mounts.meet(7, Some(3), || (tmpfs(), true));
+    assert_eq!(as_met(&again), (Some(VolumeClass::Local), false));
+    // What was read of another mount than the id's stands for nothing.
+    for _ in 0..2 {
+        let around = Some(read_at("/mem", "ext4", VolumeClass::Local));
+        let met = mounts.meet(7, Some(4), || (around, false));
+        assert_eq!(met.info.as_ref().unwrap().fs_type, "ext4");
+    }
+    let tmpfs = mounts.meet(7, Some(4), || (tmpfs(), true));
+    assert_eq!(as_met(&tmpfs), (Some(VolumeClass::Local), false));
+}
+
+#[test]
+fn p5_walk_21_mounts_are_read_each_time_where_nothing_marks_a_change() {
+    // No mark to be had, or no id known: each is read each time it is met,
+    // and told from the others by what was read.
+    let (p, q) = ("/mem/p/m1", "/mem/q/m2");
+    for id in [7, 0] {
+        let (mounts, reads) = (MetMounts::default(), Cell::new(0));
+        let meet = |point: &str| {
+            let read = || {
+                reads.set(reads.get() + 1);
+                (Some(read_at(point, "tmpfs", VolumeClass::Local)), true)
+            };
+            as_met(&mounts.meet(id, None, read)).1
+        };
+        let first = [p, p, q, q, p].map(meet);
+        assert_eq!(first, [true, false, true, false, false], "id {id}");
+        assert_eq!(reads.get(), 5, "id {id}");
+    }
+}
+
+/// A [`MemProvider`] whose folders `in` are all on the one mount of id 5, as
+/// folders followed links lead to are; what is read of that mount first
+/// fails.
+struct ReadLate<'a> {
+    inner: &'a MemProvider,
+    failed: AtomicBool,
+}
+
+impl ReadLate<'_> {
+    fn on(path: &Path, mut read: VolumeInfo) -> VolumeInfo {
+        if path.iter().any(|name| name == "in") {
+            read.mount_point = PathBuf::from("/elsewhere");
+        }
+        read
+    }
+}
+
+impl Provider for ReadLate<'_> {
+    fn read_dir(
+        &self,
+        dir: &DirHandle,
+        opts: &WalkOptions,
+        out: &mut Vec<Entry>,
+        errs: &mut Vec<ScanError>,
+    ) -> io::Result<()> {
+        let start = out.len();
+        self.inner.read_dir(dir, opts, out, errs)?;
+        for entry in &mut out[start..] {
+            if entry.name.as_bytes() == b"in" {
+                entry.boundary = Boundary::Mount;
+            }
+            if entry.name.as_bytes() == b"in" || dir.mnt_id() == 5 {
+                entry.mnt_id = 5;
+            }
+        }
+        Ok(())
+    }
+
+    fn volume(&self, path: &Path) -> io::Result<VolumeInfo> {
+        Ok(Self::on(path, self.inner.volume(path)?))
+    }
+
+    fn mount_info(&self, path: &Path, _dev: u64) -> io::Result<VolumeInfo> {
+        if !self.failed.swap(true, Ordering::Relaxed) {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        self.volume(path)
+    }
+
+    fn root(&self, path: &Path, opts: &WalkOptions) -> io::Result<Entry> {
+        self.inner.root(path, opts)
+    }
+}
+
+#[test]
+fn p5_walk_21_a_mount_first_read_as_the_walk_enters_it_is_reported_once() {
+    // Met twice: it cannot be read the first time, so it is entered and its
+    // volume read then; the second time it can be.
+    let mut tree = MemProvider::new("/mem");
+    tree.file("a/in/f", 1).file("b/in/g", 1);
+    let provider = ReadLate {
+        inner: &tree,
+        failed: AtomicBool::new(false),
+    };
+    let opts = WalkOptions {
+        threads: 1,
+        ..WalkOptions::default()
+    };
+    let (result, events) = walk_events(&provider, tree.root_path(), &opts);
+    result.unwrap();
+    let (paths, _) = replay(tree.root_path(), &events);
+    for path in ["/mem/a/in/f", "/mem/b/in/g"] {
+        assert!(paths.contains(&PathBuf::from(path)), "{path}");
+    }
+    let volumes: Vec<(u64, PathBuf)> = events
+        .iter()
+        .filter_map(|e| match e {
+            ScanEvent::Volume(v) => Some((v.mnt_id, v.mount_point.clone())),
+            _ => None,
+        })
+        .collect();
+    let root = tree.root_path().to_owned();
+    assert_eq!(volumes, [(1, root), (5, PathBuf::from("/elsewhere"))]);
+}

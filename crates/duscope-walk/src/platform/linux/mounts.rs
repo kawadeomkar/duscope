@@ -526,6 +526,9 @@ struct Kept<F> {
     /// Empty where no read of the table is known to be current.
     mounts: Vec<Mount>,
     file: Option<F>,
+    /// The changes of the table seen: each mark the file gave, and each open
+    /// of it, since what changed before one is not known.
+    changes: u64,
 }
 
 impl<F: TableFile> Kept<F> {
@@ -533,7 +536,37 @@ impl<F: TableFile> Kept<F> {
         Kept {
             mounts: Vec::new(),
             file: None,
+            changes: 0,
         }
+    }
+
+    /// The table's file, which `open` opens, as a change of the table.
+    fn opened(&mut self, open: impl Fn() -> io::Result<F>) -> io::Result<F> {
+        self.changes += 1;
+        open()
+    }
+
+    /// Whether `file` gives the mark of a change, which is then counted.
+    fn changed(&mut self, file: &F) -> io::Result<bool> {
+        let changed = file.changed()?;
+        self.changes += u64::from(changed);
+        Ok(changed)
+    }
+
+    /// The changes of the table seen until now: as many as at an earlier call
+    /// where nothing was mounted or unmounted in between. `None` where the
+    /// file cannot say. Nothing is read; a table held that changed is dropped
+    /// with the mark, as [`Kept::mount`] drops it.
+    fn changes(&mut self, open: impl Fn() -> io::Result<F>) -> Option<u64> {
+        let file = match self.file.take() {
+            Some(file) => file,
+            None => self.opened(open).ok()?,
+        };
+        if self.changed(&file).ok()? {
+            self.mounts.clear();
+        }
+        self.file = Some(file);
+        Some(self.changes)
     }
 
     /// The mount `find` gives: of the table held where nothing changed since
@@ -564,19 +597,19 @@ impl<F: TableFile> Kept<F> {
         let file = self.file.take();
         let current = file
             .as_ref()
-            .is_some_and(|f| matches!(f.changed(), Ok(false)));
+            .is_some_and(|f| matches!(self.changed(f), Ok(false)));
         if current && let Some(found) = find(&self.mounts).filter(|m| here(m)) {
             self.file = file;
             return Ok(found.clone());
         }
         self.mounts.clear();
-        let file = file.map_or_else(open, Ok)?;
+        let file = file.map_or_else(|| self.opened(open), Ok)?;
         let missing = || io::Error::new(io::ErrorKind::NotFound, "no mount holds the path");
         let mut found = None;
         for _ in 0..READS {
             let mounts = file.read()?;
             found = find(&mounts).cloned();
-            match file.changed() {
+            match self.changed(&file) {
                 Ok(true) => {}
                 Ok(false) => {
                     (self.mounts, self.file) = (mounts, Some(file));
@@ -592,7 +625,8 @@ impl<F: TableFile> Kept<F> {
 
 /// The mount table of one checked walk, which its reads of volumes through
 /// descriptors share: read at the first of them, its root's, and again where
-/// a mount changed since, or is at another path ([`Kept::mount`]).
+/// a mount changed since, or is at another path ([`Kept::mount`]). Any walk
+/// asks it how often the table changed ([`WalkTable::changes`]).
 #[derive(Debug)]
 pub(super) struct WalkTable(Mutex<Kept<MountInfo>>);
 
@@ -603,6 +637,16 @@ impl Default for WalkTable {
 }
 
 impl WalkTable {
+    /// How often the system's mount table changed, as far as this walk saw
+    /// ([`Kept::changes`]): one `poll` of the table's file, which a walk that
+    /// reads its volumes by path opens for this alone.
+    pub(super) fn changes(&self) -> Option<u64> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .changes(MountInfo::open)
+    }
+
     /// The mount of the directory `stx` describes, read through a
     /// descriptor: by the reusable id `statx` gives, or on a kernel before
     /// 5.8 that gives none by `real`, its real path, and with `at_point` only

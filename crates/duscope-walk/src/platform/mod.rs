@@ -19,7 +19,8 @@ use crate::Provider;
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::held::{
-    WalkMounts, checked_mount_info, checked_volume, held_entry, held_volume,
+    WalkMounts, answers_for, checked_mount_info, checked_volume, held_entry, held_volume,
+    mount_changes,
 };
 #[cfg(target_os = "linux")]
 pub(crate) use linux::ident::{automounter, automounts_below};
@@ -101,6 +102,26 @@ impl HeldRoot {
 #[cfg(not(target_os = "linux"))]
 #[derive(Debug, Default)]
 pub(crate) struct WalkMounts {}
+
+/// A number that stays the same while the mount id `mnt_id` cannot have gone
+/// to another mount: what a walk read of an id stands to its end but on
+/// Linux.
+#[cfg(not(target_os = "linux"))]
+#[allow(clippy::unnecessary_wraps)] // `None` where Linux cannot say
+pub(crate) fn mount_changes(_mounts: &WalkMounts, _mnt_id: u64) -> Option<u64> {
+    Some(0)
+}
+
+/// Whether `read`, what was read of the mount `entry` is on at `path`,
+/// answers for the entry's mount id: whatever was read does but on Linux.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn answers_for(
+    _read: Option<&crate::VolumeInfo>,
+    _entry: &crate::Entry,
+    _path: &std::path::Path,
+) -> bool {
+    true
+}
 
 /// The volume of a held walk root ([`macos::held::held_volume`]).
 #[cfg(target_os = "macos")]
