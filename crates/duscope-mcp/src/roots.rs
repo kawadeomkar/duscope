@@ -573,11 +573,11 @@ impl Roots {
         (passed, end)
     }
 
-    /// A scan selector a client sent: `latest`, or an id prefix of at least
-    /// [`MIN_PREFIX`] hex digits. Anything else, an index file's path above
-    /// all, is refused: a client reads the saved scans in the index
-    /// directory, by id.
-    pub fn scan_selector<'a>(&self, selector: &'a str) -> Result<&'a str, Refusal> {
+    /// A scan selector a client sent in the argument `name`: `latest`, or an
+    /// id prefix of at least [`MIN_PREFIX`] hex digits. Anything else, an
+    /// index file's path above all, is refused, naming the argument: a
+    /// client reads the saved scans in the index directory, by id.
+    pub fn scan_selector<'a>(&self, name: &str, selector: &'a str) -> Result<&'a str, Refusal> {
         let is_id = selector.len() >= MIN_PREFIX
             && selector
                 .bytes()
@@ -588,7 +588,7 @@ impl Roots {
         Err(Refusal {
             code: "refused_path",
             message: format!(
-                "scan_id {} is neither latest nor a scan id: a client names saved scans by id, \
+                "{name} {} is neither latest nor a scan id: a client names saved scans by id, \
                  never by an index file",
                 selector.escape_debug()
             ),
@@ -654,10 +654,16 @@ impl Roots {
         }
     }
 
-    /// The saved scan under `index_dir` whose id starts with `prefix`, as the
-    /// roots show it: one they hide is `scan_not_found`, as one that does
-    /// not exist; a prefix two visible scans share is refused too.
-    pub fn saved_scan(&self, index_dir: &Path, prefix: &str) -> Result<SavedScan, Refusal> {
+    /// The saved scan under `index_dir` whose id starts with `prefix`, sent
+    /// in the argument `name`, as the roots show it: one they hide is
+    /// `scan_not_found`, as one that does not exist; a prefix two visible
+    /// scans share is refused too, naming the argument.
+    pub fn saved_scan(
+        &self,
+        index_dir: &Path,
+        name: &str,
+        prefix: &str,
+    ) -> Result<SavedScan, Refusal> {
         let not_found = |message: String| Refusal {
             code: "scan_not_found",
             message,
@@ -683,7 +689,7 @@ impl Roots {
             1 => Ok(found.remove(0)),
             n => Err(Refusal {
                 code: "usage",
-                message: format!("{n} saved scans start with {prefix}"),
+                message: format!("{name} {prefix:?} starts the ids of {n} saved scans"),
                 hint: "Give more of the scan's id".to_owned(),
             }),
         }

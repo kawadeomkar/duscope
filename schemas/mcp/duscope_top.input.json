@@ -29,7 +29,7 @@
     },
     "older_than": {
       "type": "string",
-      "description": "Only rows not modified for at least this long, by the modification time alone (a directory's is the newest under it, max_mtime): a number with h, d, w or y"
+      "description": "Only rows not modified for at least this long, by the modification time alone (a directory's is the newest under it, max_mtime): a whole number of h, d, w or y"
     },
     "glob": {
       "type": "array",
@@ -57,6 +57,7 @@
     },
     "fields": {
       "type": "array",
+      "maxItems": 64,
       "items": {
         "type": "string",
         "pattern": "^[a-z_]+$"

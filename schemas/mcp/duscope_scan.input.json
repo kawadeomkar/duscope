@@ -27,7 +27,7 @@
     },
     "max_age": {
       "type": "string",
-      "description": "Return a saved scan of the root taken with these options and younger than this, a number with h, d, w or y (1h), instead of scanning again. Default: always scan"
+      "description": "Return a saved scan of the root taken with these options and younger than this, a whole number of h, d, w or y (1h), instead of scanning again. Default: always scan"
     }
   },
   "additionalProperties": false

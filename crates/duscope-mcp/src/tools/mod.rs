@@ -1320,7 +1320,7 @@ pub fn scan_argument(
     let Some(selector) = arguments.get(name).and_then(Value::as_str) else {
         return Ok(None);
     };
-    let selector = context.roots.scan_selector(selector)?;
+    let selector = context.roots.scan_selector(name, selector)?;
     if selector == "latest" {
         return Ok(Some(ScanArgument {
             selector: selector.to_owned(),
@@ -1328,7 +1328,9 @@ pub fn scan_argument(
             default_path: None,
         }));
     }
-    let saved = context.roots.saved_scan(context.index_dir, selector)?;
+    let saved = context
+        .roots
+        .saved_scan(context.index_dir, name, selector)?;
     let default_path = match &saved.visibility {
         Visibility::Above(under) => match under.as_slice() {
             [one] => Some(one.clone()),
@@ -1575,7 +1577,7 @@ fn paged_scan(
     };
     let saved = context
         .roots
-        .saved_scan(context.index_dir, id.as_str())
+        .saved_scan(context.index_dir, "scan_id", id.as_str())
         .map_err(|refusal| match refusal.code {
             // The index directory's own fault, which every call that reads
             // a saved scan meets.

@@ -1196,3 +1196,132 @@ fn p5_mcp_06_a_call_without_a_path_under_nested_roots_reads_the_outer_root() {
         );
     }
 }
+
+/// The list tools' `fields` holds at most 64 names, as the server reads
+/// an array's bound: the schema says so, and a call that sends 65 is
+/// refused before its verb runs, where one that sends 64 runs it.
+#[test]
+fn p5_core_24a_the_list_tools_take_at_most_64_fields() {
+    let setup = Setup::new();
+    let root = setup.root();
+    let fields = |n: usize| json!(vec!["path"; n]);
+    for name in [
+        "duscope_top",
+        "duscope_stale",
+        "duscope_by_type",
+        "duscope_caches",
+    ] {
+        let tool = shipped()
+            .into_iter()
+            .find(|tool| tool.name() == name)
+            .unwrap();
+        let schema: Value = serde_json::from_str(tool.input_schema()).unwrap();
+        assert_eq!(schema["properties"]["fields"]["maxItems"], 64, "{name}");
+        let refusal = shipped_call(&setup, name, &json!({"path": root, "fields": fields(65)}))
+            .expect_err(name);
+        assert_eq!(refusal.code, "usage", "{name}: {refusal}");
+        assert!(
+            refusal.message.contains("at most 64 long"),
+            "{name}: {refusal}"
+        );
+        shipped_call(&setup, name, &json!({"path": root, "fields": fields(64)}))
+            .unwrap_or_else(|refusal| panic!("{name}: {refusal}"));
+    }
+}
+
+/// Saves under the index directory of `setup` a scan of its root, one
+/// file, whose id is salted with `salt`; and a copy of it whose id starts
+/// with the same four digits, which no one scan of the two answers: its
+/// id, and those four digits.
+fn saved_twice(setup: &Setup, salt: u8) -> (String, String) {
+    use duscope_core::arena::Arena;
+    use duscope_core::index::{IndexWriter, ScanId, ScanMeta, index_path};
+    use duscope_core::rollup::roll_up;
+    use duscope_walk::{Attrs, MemProvider, WalkOptions, walk_with};
+
+    let root = setup.roots.paths()[0].clone();
+    let mut tree = MemProvider::new(&root);
+    tree.file("file", 1);
+    let mut arena = Arena::new(Attrs::Basic);
+    walk_with(&tree, tree.root_path(), &WalkOptions::default(), |e| {
+        arena.push(e).unwrap();
+    })
+    .unwrap();
+    let rollup = roll_up(&mut arena);
+    let bytes = root.as_os_str().as_encoded_bytes().to_vec();
+    let meta = ScanMeta {
+        scan_id: ScanId::new(&bytes, 1, [salt; 8]),
+        root: bytes.clone(),
+        root_as_given: bytes,
+        started_at: 1,
+        finished_at: 2,
+        options: "{}".to_owned(),
+        platform: "test".to_owned(),
+        scanning_uid: 501,
+        thread_count: 1,
+        size_kind: "allocated",
+        volume_total: 1 << 40,
+        volume_free: 1 << 39,
+        unaccounted_bytes: None,
+        error_count: 0,
+        vanished_count: 0,
+        excluded_count: 0,
+        clones_unavailable: false,
+        incremental: false,
+        parent_scan_id: None,
+        source: "scan".to_owned(),
+        tool_version: "0.0.0".to_owned(),
+    };
+    let dir = setup.env.index_dir();
+    IndexWriter::write(&arena, &rollup, &meta, &dir).unwrap();
+    let id = meta.scan_id.to_string();
+    let prefix = id[..4].to_owned();
+    let tail = if id[4..].starts_with('f') {
+        "eeeeeeee"
+    } else {
+        "ffffffff"
+    };
+    let other = ScanId::parse(&format!("{prefix}{tail}")).unwrap();
+    std::fs::copy(index_path(&dir, &meta.scan_id), index_path(&dir, &other)).unwrap();
+    (id, prefix)
+}
+
+/// A scan argument a tool refuses is named in the refusal: an index file's
+/// path, and a prefix two saved scans share, in `duscope_diff`'s `old` and
+/// `new` and in `duscope_top`'s `scan_id`.
+#[test]
+fn p5_core_24a_a_refused_scan_argument_is_named() {
+    let setup = Setup::new();
+    let (id, prefix) = saved_twice(&setup, 7);
+    let root = setup.root();
+    let file = "/elsewhere/scans/0123456789ab.db";
+    for (tool, name, other) in [
+        ("duscope_diff", "old", Some(("new", id.as_str()))),
+        ("duscope_diff", "new", Some(("old", id.as_str()))),
+        ("duscope_top", "scan_id", None),
+    ] {
+        let call = |given: &str| {
+            let mut arguments = json!({"path": root});
+            arguments[name] = json!(given);
+            if let Some((other, id)) = other {
+                arguments[other] = json!(id);
+            }
+            shipped_call(&setup, tool, &arguments).expect_err(given)
+        };
+        let refused = call(file);
+        assert_eq!(refused.code, "refused_path", "{tool} {name}: {refused}");
+        assert!(
+            refused
+                .message
+                .starts_with(&format!("{name} {file} is neither latest nor a scan id:")),
+            "{tool} {name}: {refused}"
+        );
+        let shared = call(&prefix);
+        assert_eq!(shared.code, "usage", "{tool} {name}: {shared}");
+        assert_eq!(
+            shared.message,
+            format!("{name} {prefix:?} starts the ids of 2 saved scans"),
+            "{tool} {name}"
+        );
+    }
+}
