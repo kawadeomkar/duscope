@@ -158,6 +158,12 @@ Nothing installs outside `--tools-dir`, and the download requests carry no ident
 user agent `duscope-bench`. The commands are those of gdu's README benchmark where the tool
 appears there, and otherwise the plain invocation; every tool runs at its default thread count,
 and the 1.0 acceptance run also measures diskus at two others ([Judging it](#judging-it)).
+For x86_64 Linux, diskus and pdu each publish a musl and a gnu build of the pinned version, and the
+harness pins the gnu one, the faster: warm, on a machine with 16 CPUs (2027-01-02), 4.4 and 6.5 times
+as fast on T1, 4.5 and 7.2 times on T2, 1.3 and 2.5 times on T3. Both builds answer `--version` alike,
+so a result names the archive each tool came from, and nothing compares two builds of a competitor.
+A pin that moves therefore ends the tool's baselines, those of the `-j` rows too, and the nights
+before it count for nothing beside an acceptance run after it ([Judging it](#judging-it)).
 A tool that cannot run on a platform (dumac on Linux) or has no build the script can install there
 (ncdu on macOS) is listed in the result file as skipped, with the reason.
 
@@ -281,6 +287,7 @@ Every field is always present; a field that does not apply is `null`. Times are 
 | `tools[].source` | string | `system`, `release`, `cargo`, `git`, `path` (`--tool-path`), `command` (`--command`) or `skipped` |
 | `tools[].path` | string or null | the executable |
 | `tools[].built_with` | string or null | for a tool built from source (`cargo`, `git`), the `rustc --version` that built it |
+| `tools[].archive` | string or null | the URL of the release asset the tool was installed from; of the binary a `--command` tool ran, when that is an installed one; null for every other tool |
 | `tools[].status` | string | `measured`, `skipped` (not for this platform) or `failed` |
 | `tools[].reason` | string or null | why it was skipped or failed |
 | `results` | array of object | one entry per tree, mode and measured tool, the subject first |
@@ -325,6 +332,9 @@ in the window, at 0.3). Without `--drift-tolerance` there is no drift check. `be
 pull requests' job, holds T1 to the newest five results of `main` from its CPU model, which alone
 decides, and then asks for the drift by itself (`--tolerance inf --drift-tolerance 0.3`) over the
 results it fetched, those of the last 30 pushes: one warning on the run, which fails nothing.
+A competitor is compared within one build alone, by its `version` and `archive`: where the earlier
+results measured another build, or name no archive, its ratio has no baseline, and its own time does
+not excuse a slower duscope as a slower machine's.
 Only results of CURRENT's `kind` count (a harness result has none), since the index, main path and
 rescan files on `bench-results` time duscope on the same trees too. `--tree all` compares every
 tree CURRENT measured: one it cannot compare is named on stderr and makes the exit status 2, and
@@ -858,8 +868,9 @@ miss.
 A date counts once, however many runs it has on `bench-results` (the schedule's and a dispatch's):
 by the first run started on that UTC date among those of the acceptance run's machine and trees
 that hold every row the Linux targets read, which are diskus at its default, pdu and fdu on each
-tree, and diskus at the count `pick` chose where it chose another. That is settled before the next
-rule reads any run, and by whether a row is there, never by how fast it is.
+tree, and diskus at the count `pick` chose where it chose another, and that measured the same builds
+of the three. That is settled before the next rule reads any run, and by whether a row is there,
+never by how fast it is.
 
 A night is quiet when each competitor no Linux target names (du, dua, dust, gdu and ncdu) ran its
 warm scan of every tree within 15% of its second-fastest night in the window (the second, so that
@@ -909,7 +920,8 @@ from bench-linux's by at most 15% either way (`--tolerance`): what `bench-regres
 ratio on one machine (DEV-59), and where the ratio decides when absolute times moved (DEV-76). DEV-59
 also saw a ratio differ by about as much between two CPU models of the same shared runners, so a
 ratio outside the noise is a finding to read with both machines in view, not a verdict: each line
-also says whether the hosted runner's ratio meets the goal-1 target of that pair. The command
+also says whether the hosted runner's ratio meets the goal-1 target of that pair. A ratio to another
+build of the competitor than bench-linux measured is not compared, and its line says so. The command
 exits 0 when every ratio lies within the noise, 1 when one does not (in the job, a warning), and 2
 when nothing can be compared (the job fails); a run at a `scale` below 1 compares nothing.
 

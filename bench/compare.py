@@ -31,6 +31,12 @@ each regresses beyond `--tolerance`:
   another, with four CPUs each. The tool defaults to
 CURRENT's subject.
 
+A competitor is compared within one build alone: its version and the archive it
+was installed from (`build`). Two builds of one version can differ by more than
+any regression, diskus 0.9.0's two for x86_64 Linux by more than four times. A
+result that measured another build is no baseline of its ratio, nor of its own
+p50, which tells a slower machine above.
+
 A rolling median moves with the results: four steps of 14%, each within the
 tolerance of the five before it, add up to 69%. So with `--drift-tolerance D`
 and more than `--last` baselines, each check is also held to the median of the
@@ -91,6 +97,8 @@ class Check(NamedTuple):
     # its oldest baselines.
     machine_drift: Tuple[Tuple[str, float], ...] = ()
     tree: str = "T1"
+    # For a ratio: the results that measured another build of the competitor.
+    other_builds: int = 0
 
     @property
     def change(self) -> Optional[float]:
@@ -158,6 +166,15 @@ def ratios(data: dict, tree: str, mode: str, tool: str) -> Dict[str, float]:
     return found
 
 
+def build(data: dict, tool: str) -> Tuple[Optional[str], Optional[str]]:
+    """Which build of `tool` a result measured: its version, and the archive
+    it was installed from. A file from before `archive` was recorded names
+    none, so it holds another build than one that does; a tool that comes
+    from no archive is known by its version alone."""
+    entry = next((t for t in data.get("tools") or [] if t.get("name") == tool), {})
+    return entry.get("version"), entry.get("archive")
+
+
 def baseline(values: List[Tuple[str, float]], last: int) -> Tuple[Optional[float], int]:
     """The median of the newest `last` of (started_at, value), and how many it took."""
     newest = [v for _, v in sorted(values)[-last:]]
@@ -216,7 +233,8 @@ def compare(current: dict, baselines: List[dict], tree: str, tool: str, last: in
         slowed, drifted = [], []
         for competitor in sorted(ratios(current, tree, mode, tool)):
             theirs = p50(current, tree, mode, competitor)
-            before = [(b["started_at"], p50(b, tree, mode, competitor)) for b in same_machine if p50(b, tree, mode, competitor)]
+            before = [(b["started_at"], p50(b, tree, mode, competitor)) for b in same_machine
+                      if p50(b, tree, mode, competitor) and build(b, competitor) == build(current, competitor)]
             their_median, _ = baseline(before, last)
             their_oldest, _ = anchor(before, last)
             if isinstance(theirs, (int, float)) and their_median:
@@ -225,12 +243,11 @@ def compare(current: dict, baselines: List[dict], tree: str, tool: str, last: in
                 drifted.append((competitor, theirs / their_oldest - 1))
         checks.append(Check(mode, None, now, median, count, tuple(slowed), oldest, oldest_count, tuple(drifted), tree))
         for competitor, ratio in sorted(ratios(current, tree, mode, tool).items()):
-            prior = [
-                (b["started_at"], ratios(b, tree, mode, tool)[competitor])
-                for b in same_machine
-                if competitor in ratios(b, tree, mode, tool)
-            ]
-            checks.append(Check(mode, competitor, ratio, *baseline(prior, last), (), *anchor(prior, last), (), tree))
+            measured = [b for b in same_machine if competitor in ratios(b, tree, mode, tool)]
+            prior = [(b["started_at"], ratios(b, tree, mode, tool)[competitor]) for b in measured
+                     if build(b, competitor) == build(current, competitor)]
+            checks.append(Check(mode, competitor, ratio, *baseline(prior, last), (), *anchor(prior, last), (), tree,
+                                len(measured) - len(prior)))
     return checks
 
 
@@ -310,7 +327,11 @@ def main(argv: List[str]) -> int:
                 f"{c.tree} {c.mode} {tool}/{c.competitor}", f"ratio {c.value:.3f}", "", "this machine"
             )
         if c.median is None:
-            line = f"{what}: no baseline (no earlier result on {scope} and tree); {now}"
+            why = f"no earlier result on {scope} and tree"
+            if c.other_builds:
+                why = (f"{c.other_builds} earlier result{'s' if c.other_builds > 1 else ''} on {scope} and tree, "
+                       f"none with this build of {c.competitor}")
+            line = f"{what}: no baseline ({why}); {now}"
             print(line)
             if in_github_actions():
                 print(f"::notice title=bench-regression::{line}")

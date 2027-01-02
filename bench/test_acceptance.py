@@ -1174,6 +1174,39 @@ class NightsThatCount(unittest.TestCase):
         self.assertIn("- left out: 2026-12-20-linux-9.json: ",
                       acceptance.summary({"linux": d, "macos": None}, {"linux": "linux.json"}, nights))
 
+    def test_p5_bench_09b_a_night_of_another_build_of_a_competitor_is_left_out(self):
+        fdu = ("T1", "warm", "fdu")
+
+        def built(data: dict, **archives: Optional[str]) -> dict:
+            for entry in data["tools"]:
+                if archives.get(entry["name"]):
+                    entry["archive"] = f"https://example.org/{archives[entry['name']]}"
+            return data
+        for day, ratio, archives in (
+            ("2026-12-10", 1.30, {"diskus": "diskus-musl", "pdu": "pdu-gnu"}),
+            ("2026-12-11", 1.30, {"diskus": "diskus-gnu", "pdu": "pdu-musl"}),
+            ("2026-12-12", 1.30, {}),
+            ("2026-12-14", 1.00, {"diskus": "diskus-gnu", "pdu": "pdu-gnu"}),
+            # dust is in no target: its build is not asked about.
+            ("2026-12-16", 1.02, {"diskus": "diskus-gnu", "pdu": "pdu-gnu", "dust": "dust-other"}),
+            ("2026-12-18", 1.04, {"diskus": "diskus-gnu", "pdu": "pdu-gnu"}),
+        ):
+            name = f"{day}-linux-1.json"
+            self.write(name, built(self.run_of(name, f"{day}T11:00:00Z", {fdu: ratio}), **archives))
+        # A second run of a date counts where the first was of another build.
+        self.write("2026-12-12-linux-2.json", built(
+            self.run_of("2026-12-12-linux-2.json", "2026-12-12T15:00:00Z", {fdu: 1.06}), diskus="diskus-gnu", pdu="pdu-gnu"))
+        d = self.acceptance_file(1.0)
+        built(d["run"], diskus="diskus-gnu", pdu="pdu-gnu")
+        v = self.fdu(d)
+        self.assertEqual((v.value, v.status), (1.03, "met"), v)
+        self.assertIn("median of 4 quiet nightlies", v.note)
+        said = self.report(d)
+        self.assertIn("3 files left out", said)
+        self.assertIn("left out: 2026-12-10-linux-1.json: another build of diskus than the acceptance run's", said)
+        self.assertIn("left out: 2026-12-11-linux-1.json: another build of pdu than the acceptance run's", said)
+        self.assertIn("left out: 2026-12-12-linux-1.json: another build of diskus and pdu than the acceptance run's", said)
+
     def test_p5_bench_09b_a_faster_second_run_of_a_date_leaves_the_verdict_as_it_was(self):
         fdu = ("T1", "warm", "fdu")
         for day, ratio in (("2026-12-12", 1.10), ("2026-12-14", 1.17), ("2026-12-16", 1.18)):

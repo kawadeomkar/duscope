@@ -55,7 +55,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass, field, replace
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 import compare
 import indexbench
@@ -141,8 +141,9 @@ def _at(name: str) -> str:
 # to. In every 14-day window of bench-linux's nights from 2026-11-17 to 12-22,
 # no night's slowest such scan fell between 13.2% and 20.9% over that bound.
 # A date (UTC, of `started_at`) counts once, by the first run started on it that
-# is of the acceptance run's machine and trees and holds every row the targets
-# read (`nightly_rows`). That is settled before the quiet rule reads any run,
+# is of the acceptance run's machine and trees, holds every row the targets read
+# (`nightly_rows`) and measured the same builds of the competitors they name
+# (`compare.build`). That is settled before the quiet rule reads any run,
 # and by which rows are there, never by how fast one is: a second run of a date
 # would weigh as a second night, and a rerun could be chosen for its figures.
 NIGHTLIES = "nightlies"
@@ -427,6 +428,11 @@ def nightly_rows(doc: dict) -> List[Tuple[str, str, str]]:
     return list(rows)
 
 
+def linux_named() -> Set[str]:
+    """The competitors the Linux targets hold duscope to."""
+    return {c for t in TARGETS if t.platform == "linux" for c in t.against}
+
+
 def _unlike(night: dict, run: dict) -> Optional[str]:
     """Why `night` was not measured as the acceptance file's harness part
     `run` was, None when it was: the machine, the trees and their scale."""
@@ -446,8 +452,8 @@ def read_nightlies(doc: dict, directory: str) -> Nightlies:
     """The Linux nightlies in `directory` of the NIGHTLY_DAYS days before the
     acceptance file `doc` started, one run a date: the first started of its
     machine and its trees, at full scale, that holds every row the targets
-    read; the quiet ones among them by the fixed rule; and the runs left
-    out, with why."""
+    read, of the same builds of the competitors they name; the quiet ones
+    among them by the fixed rule; and the runs left out, with why."""
     run = doc.get("run") or {}
     start = _started(doc) or _started(run)
     if start is None:
@@ -474,6 +480,9 @@ def read_nightlies(doc: dict, directory: str) -> Nightlies:
         missing = [f"{tool} on {tree} {mode}" for tree, mode, tool in rows if _ratio(night, tree, mode, tool) is None]
         if why is None and missing:
             why = f"no {missing[0]}" + (f" and {len(missing) - 1} more" if len(missing) > 1 else "")
+        if why is None:
+            other = [c for c in sorted(linux_named()) if compare.build(night, c) != compare.build(run, c)]
+            why = f"another build of {_listed(other)} than the acceptance run's" if other else None
         if why is None and day in counted:
             why = f"{day} counts once, by its first whole run, {counted[day]}"
         if why is not None:
@@ -489,7 +498,7 @@ def quiet_nights(nights: List[Tuple[str, dict]]) -> Tuple[List[Tuple[str, dict]]
     """The quiet nights among `nights` by the fixed rule, and the tools it
     read them by: none a Linux target holds duscope to, so diskus at no
     count."""
-    named = {c for t in TARGETS if t.platform == "linux" for c in t.against}
+    named = linux_named()
     rule_tools = None
     for _, night in nights:
         measured = {r.get("tool") for r in night["results"] if r.get("mode") == "warm" and r.get("paired_with")}

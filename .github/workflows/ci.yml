@@ -446,7 +446,9 @@ jobs:
   bench-regression:
     # The harness on T1 against this job's results on pushes to main (DEV-20,
     # bench/compare.py): duscope's p50 and its ratio to diskus, each against the
-    # last five results from the same CPU model. The shared runners come with
+    # last five results from the same CPU model (the ratio's from the same build
+    # of diskus: after its pin moves there are none at first, and nothing tells a
+    # slower runner from a slower duscope). The shared runners come with
     # several, and the ratio differs between them as the time does (on
     # ubuntu-24.04, 0.51 on one model and 0.60 to 0.67 on another). A regression
     # beyond 15% fails only when a second measurement reproduces it. main keeps its

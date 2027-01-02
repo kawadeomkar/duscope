@@ -468,7 +468,7 @@ def cmd_run(args) -> int:
     others = _resolve_tools(args, names, key)
     for name, command in commands.items():
         try:
-            others.append(tools.ad_hoc(name, command))
+            others.append(tools.ad_hoc(name, command, args.tools_dir))
         except tools.ToolError as e:
             raise UsageError(str(e)) from None
     for r in others:
@@ -558,6 +558,7 @@ def cmd_run(args) -> int:
             "source": r.source,
             "path": r.path,
             "built_with": r.built_with,
+            "archive": r.archive,
             "status": status,
             "reason": reason,
         }

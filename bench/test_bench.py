@@ -429,6 +429,86 @@ class Harness(unittest.TestCase):
             self.assertIsNotNone(result["trees"][0]["cold_filesystem"])
 
 
+class Archives(unittest.TestCase):
+    """P5-BENCH-09B: two builds of one version differ in speed, so a tool is
+    known by the archive it came from, in its marker and in the result file."""
+
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.dir = scratch.name
+        self.tools_dir = os.path.join(self.dir, "tools")
+        os.makedirs(os.path.join(self.tools_dir, "downloads"))
+
+    def diskus(self, asset: str, key: str = "any") -> tools.Tool:
+        """diskus at its pinned version, from `asset`, which lies among the
+        downloads with the digest pinned here, so that nothing is fetched."""
+        pinned = tools.PINS["diskus"].pinned
+        binary = f"#!/bin/sh\n# {asset}\necho diskus {pinned}\n".encode()
+        with open(os.path.join(self.tools_dir, "downloads", asset), "wb") as f:
+            f.write(binary)
+        release = tools.Release(f"https://example.org/{asset}", hashlib.sha256(binary).hexdigest())
+        return tools.Tool("diskus", pinned, ("diskus", "{tree}"), releases={key: release})
+
+    def resolve(self, tool: tools.Tool) -> "tuple[tools.Resolved, List[str]]":
+        said: List[str] = []
+        found = tools.resolve(tool, "any", self.tools_dir, True, None, said.append)
+        self.assertEqual(found.status, "ready", found.reason)
+        return found, said
+
+    def installed(self) -> str:
+        with open(os.path.join(self.tools_dir, "bin", "diskus"), encoding="utf-8") as f:
+            return f.read().splitlines()[1]
+
+    def mark(self, marker: Dict[str, object]) -> None:
+        with open(os.path.join(self.tools_dir, "installed", "diskus.json"), "w", encoding="utf-8") as f:
+            json.dump(marker, f)
+
+    def test_p5_bench_09b_a_tool_installed_from_another_archive_is_installed_again(self):
+        self.resolve(self.diskus("diskus-musl"))
+        self.assertEqual(self.installed(), "# diskus-musl")
+        # The pin moves to the same version's other build.
+        found, said = self.resolve(self.diskus("diskus-gnu"))
+        self.assertEqual((self.installed(), found.archive), ("# diskus-gnu", "https://example.org/diskus-gnu"))
+        self.assertEqual(len(said), 1, said)
+        found, said = self.resolve(self.diskus("diskus-gnu"))
+        self.assertEqual((found.archive, said), ("https://example.org/diskus-gnu", []))
+
+    def test_p5_bench_09b_a_marker_that_names_no_archive_installs_a_release_again_once(self):
+        # What every tools directory holds from before the field.
+        pinned = tools.PINS["diskus"].pinned
+        self.resolve(self.diskus("diskus-musl"))
+        self.mark({"pinned": pinned, "source": "release"})
+        _, said = self.resolve(self.diskus("diskus-gnu"))
+        self.assertEqual((self.installed(), len(said)), ("# diskus-gnu", 1), said)
+        self.assertEqual(self.resolve(self.diskus("diskus-gnu"))[1], [])
+        # A tool built from source comes from no archive, and is not built again.
+        self.mark({"pinned": pinned, "source": "cargo", "rustc": "rustc 1"})
+        found, said = self.resolve(tools.Tool("diskus", pinned, ("diskus", "{tree}"), cargo=tools.Cargo("diskus", "0")))
+        self.assertEqual((found.source, found.built_with, found.archive, said), ("cargo", "rustc 1", None, []))
+
+    def test_p5_bench_09b_a_result_names_the_archive_of_each_tool_it_timed(self):
+        pin = self.diskus("diskus-gnu", tools.platform_key())
+        installed, elsewhere = os.path.join(self.tools_dir, "bin", "diskus"), os.path.join(self.dir, "diskus")
+        os.symlink("/usr/bin/true", elsewhere)
+        out = os.path.join(self.dir, "out.json")
+        argv = ["run", "--trees", "T3", "--scale", "0.0005", "--jobs", "1", "--subject", "du", "--competitors", "diskus",
+                "--command", f"diskus-j2={shlex.quote(installed)} {{tree}} -j 2", "--command", f"other={shlex.quote(elsewhere)} {{tree}}",
+                "--trees-dir", os.path.join(self.dir, "trees"), "--tools-dir", self.tools_dir, "--runs", "1", "--warmup", "0",
+                "--hyperfine", f"{shlex.quote(sys.executable)} {shlex.quote(STUB)}", "--out", out]
+        with mock.patch.dict(tools.PINS, {"diskus": pin}), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(harness.main(argv), 0)
+        with open(out, encoding="utf-8") as f:
+            named = {t["name"]: (t["source"], t["archive"]) for t in json.load(f)["tools"]}
+        self.assertEqual(named, {
+            "du": ("system", None),
+            "diskus": ("release", "https://example.org/diskus-gnu"),
+            # diskus at another thread count is the same binary, by its path.
+            "diskus-j2": ("command", "https://example.org/diskus-gnu"),
+            "other": ("command", None),
+        })
+
 
 class Timings(unittest.TestCase):
     """P5-BENCH-09B: `timings` runs each timing test by its exact name; a
