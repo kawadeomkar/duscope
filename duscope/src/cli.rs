@@ -757,7 +757,7 @@ pub struct QueryArgs {
     #[arg(long, value_enum, default_value_t = TimeField::Mtime, value_name = "TIME")]
     pub time: TimeField,
 
-    /// Rows of these kinds: file, dir, symlink, other
+    /// Rows of these kinds, of those the verb lists: file, dir, symlink, other
     #[arg(long = "type", value_enum, value_delimiter = ',', value_name = "KINDS")]
     pub kinds: Vec<KindArg>,
 
@@ -916,7 +916,7 @@ pub struct TopArgs {
     #[arg(long, value_parser = depth_from_1(), value_name = "N", help_heading = "Top")]
     pub depth: Option<u32>,
 
-    /// List files instead of directories
+    /// List files instead of directories (--type file, symlink or other picks among them)
     #[arg(long, help_heading = "Top")]
     pub files: bool,
 

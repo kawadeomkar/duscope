@@ -419,10 +419,9 @@ fn p1_cli_03_by_type_rows_follow_the_sort_they_report() {
     let tree = tree.to_str().unwrap();
     // Each sort the flags ask for is the one `query.sort` reports, and the
     // rows follow it, `other` last.
-    let cases: [(&[&str], &str); 4] = [
+    let cases: [(&[&str], &str); 3] = [
         (&[], "allocated_desc"),
         (&["--sort", "count"], "count_desc"),
-        (&["--sort", "path", "-r"], "path_desc"),
         (&["--sort", "size", "-r"], "allocated_asc"),
     ];
     for (flags, sort) in cases {
@@ -435,7 +434,6 @@ fn p1_cli_03_by_type_rows_follow_the_sort_they_report() {
         let key = |e: &serde_json::Value| -> (u64, String) {
             match sort {
                 "count_desc" => (e["file_count"].as_u64().unwrap(), String::new()),
-                "path_desc" => (0, e["class"].as_str().unwrap().to_owned()),
                 _ => (e["allocated_bytes"].as_u64().unwrap(), String::new()),
             }
         };
@@ -972,6 +970,93 @@ fn p5_core_24a_max_depth_filters_and_depth_lists() {
     assert_eq!(top["query"]["depth"], 2);
     let (_, tree) = json(&env, &["tree", root, "--depth", "1"]);
     assert_eq!(tree["query"]["depth"], 1);
+}
+
+/// A `--type` that names only kinds a verb's rows never are is a usage
+/// error that names the flag; one that names a kind they can be is taken,
+/// the others besides it.
+#[test]
+fn p5_core_24a_a_type_no_row_can_be_is_a_usage_error() {
+    let env = TestEnv::new();
+    let root = six_dirs(&env, "tree");
+    let root = root.to_str().unwrap();
+    for args in [
+        vec!["top", "--type", "file"],
+        vec!["top", "--type", "symlink"],
+        vec!["top", "--type", "other"],
+        vec!["top", "--type", "file,symlink,other"],
+        vec!["top", "--files", "--type", "dir"],
+        vec!["by-type", "--type", "dir"],
+        vec!["stale", "--type", "dir"],
+        vec!["caches", "--type", "file"],
+        vec!["caches", "--type", "symlink,other"],
+    ] {
+        let mut args = args.clone();
+        args.push(root);
+        let error = usage_error(&env, &args);
+        let message = error["message"].as_str().unwrap();
+        assert!(message.starts_with("--type "), "{args:?}: {message}");
+    }
+    for args in [
+        vec!["top", "--type", "dir"],
+        vec!["top", "--type", "file,dir"],
+        vec!["top", "--files", "--type", "file"],
+        vec!["top", "--files", "--type", "file,dir"],
+        vec!["by-type", "--type", "file,dir"],
+        vec!["stale", "--type", "symlink"],
+        vec!["caches", "--type", "dir"],
+        vec!["tree", "--type", "file"],
+        vec!["tree", "--type", "dir"],
+    ] {
+        let mut args = args.clone();
+        args.push(root);
+        json(&env, &args);
+    }
+}
+
+/// `by-type`'s rows are classes, which have no path: `--sort path` is a
+/// usage error.
+#[test]
+fn p5_core_24a_by_type_refuses_sort_path() {
+    let env = TestEnv::new();
+    let root = six_dirs(&env, "tree");
+    let root = root.to_str().unwrap();
+    for args in [
+        vec!["by-type", "--sort", "path"],
+        vec!["by-type", "--sort", "path", "-r"],
+    ] {
+        let mut args = args.clone();
+        args.push(root);
+        let error = usage_error(&env, &args);
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("--sort path "),
+            "{error}"
+        );
+    }
+}
+
+/// A verb's help names no flag that the verb does not take: `--type`'s text
+/// is every list verb's, and `--files` is `top`'s alone. `--limit`'s says
+/// what a stream takes.
+#[test]
+fn p5_core_24a_a_list_verbs_help_names_its_own_flags() {
+    let env = TestEnv::new();
+    for verb in ["top", "tree", "by-type", "stale", "caches"] {
+        let out = duscope(&env).args([verb, "--help"]).output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        // stale's names the command that judges by the modification time
+        // alone.
+        let own = text.replace("duscope top --files --older-than AGE", "");
+        assert_eq!(own.contains("--files"), verb == "top", "{verb}: {text}");
+        assert!(
+            text.contains("--format ndjson streams every row, or any N"),
+            "{verb}: {text}"
+        );
+    }
 }
 
 /// A class's examples of one size rank by path, as every list ranks its

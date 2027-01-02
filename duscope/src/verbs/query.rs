@@ -190,6 +190,12 @@ fn top_written(
         return Ok(());
     }
     query_limit(Some(&args.query), output)?;
+    let rows = if args.files {
+        RowKinds::TopFiles
+    } else {
+        RowKinds::TopDirs
+    };
+    kinds_listed(&args.query, rows)?;
     let (cursor, index) = cursor_of(args.cursor.as_deref(), &args.index)?;
     let source = source::source(&args.walk, &index, index_dir)?;
     let asked = top_asked(
@@ -629,6 +635,16 @@ fn by_type_written(
         return Ok(());
     }
     query_limit(Some(&args.query), output)?;
+    kinds_listed(&args.query, RowKinds::ByType)?;
+    // Its rows are classes, which have no path to sort by.
+    if args.query.sort == Some(SortKey::Path) {
+        return Err(Failure::new(
+            Exit::Usage,
+            "usage",
+            "--sort path sorts rows by their paths, and by-type's rows are classes, which have none",
+        )
+        .hint("Rerun duscope by-type with --sort size, count or mtime"));
+    }
     let source = source::source(&args.walk, &args.index, index_dir)?;
     let prepared = prepare(
         source,
@@ -684,6 +700,7 @@ fn stale_written(
     let older_than = timegrammar::parse_age(older)
         .map_err(|e| Failure::new(Exit::Usage, "usage", format!("--older-than {e}")))?;
     query_limit(Some(&args.query), output)?;
+    kinds_listed(&args.query, RowKinds::Stale)?;
     let (cursor, index) = cursor_of(args.cursor.as_deref(), &args.index)?;
     let source = source::source(&args.walk, &index, index_dir)?;
     let mut prepared = prepare_at(
@@ -832,6 +849,7 @@ fn caches_written(
         )));
     }
     query_limit(Some(&args.query), output)?;
+    kinds_listed(&args.query, RowKinds::Caches)?;
     let (cursor, index) = cursor_of(args.cursor.as_deref(), &args.index)?;
     let source = source::source(&args.walk, &index, index_dir)?;
     refuse_scan_without_caches(&source)?;
@@ -1213,6 +1231,82 @@ fn regex_mistake(text: &str) -> &str {
     last.strip_prefix("error: ").unwrap_or(last)
 }
 
+/// `--type`'s name of `kind`.
+fn kind_name(kind: KindArg) -> &'static str {
+    match kind {
+        KindArg::File => "file",
+        KindArg::Dir => "dir",
+        KindArg::Symlink => "symlink",
+        KindArg::Other => "other",
+    }
+}
+
+/// What a list verb's rows are, which says the kinds `--type` can keep.
+#[derive(Debug, Clone, Copy)]
+enum RowKinds {
+    /// `top`: directories.
+    TopDirs,
+    /// `top --files`: files, symbolic links and other entries that are
+    /// not directories.
+    TopFiles,
+    /// `by-type`: the classes of the entries it counts, which are not
+    /// directories.
+    ByType,
+    /// `stale`: entries that are not directories.
+    Stale,
+    /// `caches`: directories.
+    Caches,
+}
+
+impl RowKinds {
+    /// Whether a row can be of kind `kind`.
+    fn holds(self, kind: KindArg) -> bool {
+        match self {
+            RowKinds::TopDirs | RowKinds::Caches => kind == KindArg::Dir,
+            RowKinds::TopFiles | RowKinds::ByType | RowKinds::Stale => kind != KindArg::Dir,
+        }
+    }
+}
+
+/// Refuses a `--type` that names only kinds the verb's rows never are,
+/// which would list nothing whatever the tree holds. One that names a
+/// kind they can be besides is taken as it is: the others keep nothing.
+fn kinds_listed(args: &QueryArgs, rows: RowKinds) -> Result<(), Failure> {
+    if args.kinds.is_empty() || args.kinds.iter().any(|&kind| rows.holds(kind)) {
+        return Ok(());
+    }
+    let given: Vec<&str> = args.kinds.iter().map(|&kind| kind_name(kind)).collect();
+    let given = given.join(",");
+    let (why, hint) = match rows {
+        RowKinds::TopDirs => (
+            "top lists directories unless --files is given",
+            "Rerun duscope top with --files to list files",
+        ),
+        RowKinds::TopFiles => (
+            "top --files lists files, not directories",
+            "Rerun duscope top without --files to list directories",
+        ),
+        RowKinds::ByType => (
+            "by-type counts files, not directories",
+            "Rerun duscope by-type with --type file, symlink or other, or without --type",
+        ),
+        RowKinds::Stale => (
+            "stale lists files, not directories",
+            "Rerun duscope stale with --type file, symlink or other, or without --type",
+        ),
+        RowKinds::Caches => (
+            "caches lists directories",
+            "Rerun duscope caches with --type dir, or without --type",
+        ),
+    };
+    Err(Failure::new(
+        Exit::Usage,
+        "usage",
+        format!("--type {given} keeps no row: {why}"),
+    )
+    .hint(hint))
+}
+
 /// A tool call's own globs, counted before any is compiled: at most
 /// [`CHECKED_GLOBS`] of them and [`CHECKED_GLOB_TEXT`] bytes, `--glob` and
 /// `--exclude` together. What they hold while they are parsed grows with
@@ -1288,16 +1382,7 @@ fn filters(
             .extend(args.exclude.iter().map(|g| format!("--exclude={g}")));
     }
     if !args.kinds.is_empty() {
-        f.kinds = args
-            .kinds
-            .iter()
-            .map(|k| match k {
-                KindArg::File => "file",
-                KindArg::Dir => "dir",
-                KindArg::Symlink => "symlink",
-                KindArg::Other => "other",
-            })
-            .collect();
+        f.kinds = args.kinds.iter().map(|&k| kind_name(k)).collect();
         f.given.push(format!("--type={}", f.kinds.join(",")));
     }
     if !owns.min_size
