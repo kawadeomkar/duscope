@@ -156,10 +156,12 @@ which entries it may hold), and a pre-release (`v1.0.0-rc.1`) may come before a 
    filesystem modules the run loaded stay loaded on HOST.
 
 4. **Tag and watch.** Sign the tag on the release commit, the `REL: vX.Y.Z` squash on `main`,
-   with the key in [.github/allowed_signers](../.github/allowed_signers) and push it. Name the
-   commit by its SHA, never by `main`'s tip: a pull request merged after the release commit
-   moves the tip, and `verify-tag` refuses a commit whose `changelog.d` holds fragments, as it
-   refuses one of the pull request's own commits, which a squash merge leaves off `main`:
+   with the key in [.github/allowed_signers](../.github/allowed_signers) and push it.
+   `verify-tag` refuses a tag on any other commit: the subject must be `REL: vX.Y.Z`, with the
+   pull request's number or without it, which a pull request merged later does not have, and the
+   commit must be on `main`, where a squash merge puts none of the release pull request's own
+   commits. Name the commit by its SHA all the same, never by `main`'s tip, which a later merge
+   moves: a refused tag is already pushed, and has to be deleted and made again:
 
    ```sh
    git fetch origin main

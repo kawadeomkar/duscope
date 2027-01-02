@@ -6,7 +6,8 @@
 //! cargo-auditable from (P5-SEC-01, DEV-229). P5-REL-01: verify-tag takes the
 //! changelog `scripts/changelog.py assemble` makes for every tag form, holds a
 //! patch to the sections a patch may hold, waits for open fuzz issues, and
-//! counts published releases, not tags, for the newest. P5-REPO-01A: the
+//! counts published releases, not tags, for the newest. P5-REPO-03: and takes
+//! the release commit alone, not one merged after it. P5-REPO-01A: the
 //! `x86_64` macOS binary, cross-compiled on Apple silicon, runs under Rosetta 2
 //! before its archive is attested.
 //!
@@ -747,6 +748,9 @@ enum Release {
     Undated,
     /// A `changelog.d` fragment was left behind.
     Fragment,
+    /// `v0.0.1` on an empty commit with this subject, on main after the
+    /// release commit, as a pull request merged later with no fragment is.
+    Later(&'static str),
     /// The tag of the last of `steps`, on main, its changelog made by
     /// `scripts/changelog.py assemble` of each step in turn, each from a
     /// fragment with one entry under each of `sections`.
@@ -1027,7 +1031,7 @@ impl Sandbox {
     /// Commits the release's workspace to main in `work`: a two-member
     /// workspace (the published crate at the release version, an unpublished
     /// one at another version, which verify-tag ignores), the changelog and
-    /// `allowed_signers`.
+    /// `allowed_signers`, under the release commit's subject.
     fn commit_workspace(&self, work: &Path, release: Release, signers: &str) {
         let write = |name: &str, contents: &str| Sandbox::write(&work.join(name), contents);
         write(
@@ -1092,7 +1096,8 @@ impl Sandbox {
         }
         write(".github/allowed_signers", signers);
         self.git(work, &["add", "-A"]);
-        self.git(work, &["commit", "-q", "-m", "A release"]);
+        let subject = format!("REL: {} (#1)", release.tag());
+        self.git(work, &["commit", "-q", "-m", &subject]);
     }
 
     /// Writes what the `gh` stub answers for `release`: the releases in two
@@ -1167,9 +1172,13 @@ impl Sandbox {
             Release::OffMain => Some("side"),
             _ => release.branch(),
         };
+        if let Release::Later(subject) = release {
+            sb.git(&work, &["commit", "-q", "--allow-empty", "-m", subject]);
+        }
         if let Some(side) = side {
             sb.git(&work, &["switch", "-q", "-c", side]);
-            sb.git(&work, &["commit", "-q", "--allow-empty", "-m", "A fix"]);
+            let subject = format!("REL: {tag} (#1)");
+            sb.git(&work, &["commit", "-q", "--allow-empty", "-m", &subject]);
         }
         let key = if release == Release::UnknownSigner {
             &key_b
@@ -1411,6 +1420,49 @@ fn p0_ci_02_verify_tag_refuses_an_unassembled_changelog() {
         Release::Fragment,
         Some("changelog.d still holds fragments (changelog.d/P9-X-01.md)"),
     );
+}
+
+/// A pull request merged after the release commit without a fragment (the
+/// `no-changelog` label) leaves the versions, the dated section and an empty
+/// `changelog.d` behind it, and its change is in no release's notes.
+#[test]
+fn p5_repo_03_verify_tag_refuses_a_commit_after_the_release_commit() {
+    check(
+        Release::Later("P9-X-01: Later (#2)"),
+        Some(
+            "whose subject is 'P9-X-01: Later (#2)', not 'REL: v0.0.1' (docs/RELEASING.md, step 4)",
+        ),
+    );
+}
+
+/// The pull request after a hotfix brings its changelog section to main
+/// (docs/RELEASING.md, From a hotfix branch), so its commit too has the
+/// version's dated section, under a subject that starts as the release
+/// commit's does.
+#[test]
+fn p5_repo_03_verify_tag_refuses_the_commit_that_brings_a_hotfix_back_to_main() {
+    check(
+        Release::Later("REL: v0.0.1 on main (#2)"),
+        Some("whose subject is 'REL: v0.0.1 on main (#2)', not 'REL: v0.0.1' "),
+    );
+}
+
+/// The release commit's subject is read whole, the tag's dots as dots: with
+/// or without a pull request's number, and nothing else before or after.
+#[test]
+fn p5_repo_03_verify_tag_reads_the_release_commits_whole_subject() {
+    check(Release::Later("REL: v0.0.1"), None);
+    for subject in [
+        "REL: v0.0.10 (#2)",
+        "REL: v0x0.1 (#2)",
+        "REL: v0.0.1 (#2), again",
+        "P9-X-01: After REL: v0.0.1 (#2)",
+    ] {
+        check(
+            Release::Later(subject),
+            Some(&format!("whose subject is '{subject}', not 'REL: v0.0.1' ")),
+        );
+    }
 }
 
 /// What `scripts/changelog.py assemble` makes, verify-tag takes: a
