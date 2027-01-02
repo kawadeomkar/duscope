@@ -816,6 +816,94 @@ fn p4_tui_03_siblings_are_largest_first_and_equals_keep_their_order() {
     );
 }
 
+/// The entry the siblings pane lists first at 160x45, its `▸` and all.
+fn first_sibling(terminal: &Terminal<TestBackend>) -> String {
+    let screen = snapshot(terminal.backend().buffer());
+    let row: String = screen.lines().nth(15).unwrap().chars().skip(116).collect();
+    row.split_whitespace().take(3).collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn p5_tui_05_the_viewer_opens_on_an_entry_the_map_draws() {
+    use crate::panes::tests::{exported, file, folder, shown};
+    use duscope_core::query::Subtree;
+    // `b/z.bin` is a later link of `a/z.bin`: a view of `b/` counts
+    // `c.bin` alone, and its map draws no other tile.
+    let kids = folder("a", &file("z.bin", 1024, Some(7)))
+        + &folder(
+            "b",
+            &(file("c.bin", 256, None) + &file("z.bin", 1024, Some(7))),
+        );
+    let tree = exported("/two", &kids);
+    let scan = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/two"));
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let view = Subtree::new(&scan, id_of(&scan, "b"));
+    let c = id_of(&view, "c.bin");
+    let app = shown(
+        &view,
+        opts(&mocha, &classes, ColorBy::Type),
+        Depth::TrueColor,
+    );
+    assert_eq!(app.selected(), c);
+    let drawn = |app: &App<'_>, id: u32| {
+        let map = app.map();
+        map.tiles()
+            .iter()
+            .any(|tile| tile.id == id && tile.kind == DrawnKind::Leaf)
+    };
+    let mut terminal = first_frame(&app, 160, 45);
+    assert!(drawn(&app, c) && !drawn(&app, id_of(&view, "z.bin")));
+    assert_eq!(first_sibling(&terminal), "▸ ■ c.bin");
+    // `⏎` from a folder whose way down isn't known yet lands on the
+    // siblings pane's first row.
+    let b = id_of(&scan, "b");
+    let mut app = shown(
+        &scan,
+        opts(&mocha, &classes, ColorBy::Type),
+        Depth::TrueColor,
+    );
+    app.jump(b);
+    press(&mut app, &mut terminal, &key(KeyCode::Enter));
+    assert_eq!(app.selected(), id_of(&scan, "b/c.bin"));
+    assert_eq!(first_sibling(&terminal), "▸ ■ c.bin");
+}
+
+#[test]
+fn p5_tui_05_a_folder_of_uncharged_files_alone_opens_on_trees_first_row() {
+    use crate::panes::tests::{exported, file, folder, shown};
+    use duscope_core::query::{Subtree, TreeQuery, tree};
+    // Every file of `b/` is a later link, the largest not the first by
+    // name.
+    let kids = folder(
+        "a",
+        &(file("m", 1024, Some(7)) + &file("n", 64, Some(8)) + &file("o", 4, Some(9))),
+    ) + &folder(
+        "b",
+        &(file("y", 64, Some(8)) + &file("z", 1024, Some(7)) + &file("x", 4, Some(9))),
+    );
+    let scanned = exported("/two", &kids);
+    let scan = ArenaView::new(&scanned.0, &scanned.1, PathBuf::from("/two"));
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let view = Subtree::new(&scan, id_of(&scan, "b"));
+    let rows = tree(&view, &TreeQuery::default()).entries;
+    let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+    assert_eq!(names, ["b", "x", "y", "z"]);
+    let mut app = shown(
+        &view,
+        opts(&mocha, &classes, ColorBy::Type),
+        Depth::TrueColor,
+    );
+    let x = id_of(&view, "x");
+    assert_eq!(app.selected(), x);
+    let mut terminal = first_frame(&app, 160, 45);
+    assert_eq!(first_sibling(&terminal), "▸ ■ x");
+    // From the folder, `⏎` lands on the same row.
+    app.jump(0);
+    press(&mut app, &mut terminal, &key(KeyCode::Enter));
+    assert_eq!(app.selected(), x);
+    assert_eq!(first_sibling(&terminal), "▸ ■ x");
+}
+
 // ---------------------------------------------------------------- the zoom
 
 #[test]

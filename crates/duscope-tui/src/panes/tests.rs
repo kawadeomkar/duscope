@@ -979,3 +979,429 @@ fn p5_map_01_pooled_bytes_past_the_largest_size_saturate_in_the_legend() {
         ("files ./", u64::MAX)
     );
 }
+
+// P5-TUI-05: the panes weigh and colour an entry as the map and `tree` do.
+
+/// A file of `kib` KiB as ncdu's export writes it; with `ino`, one of two
+/// links of that inode.
+pub(crate) fn file(name: &str, kib: u64, ino: Option<u64>) -> String {
+    let bytes = kib << 10;
+    let link = ino.map_or_else(String::new, |ino| format!(r#","ino":{ino},"nlink":2"#));
+    format!(r#",{{"name":"{name}","asize":{bytes},"dsize":{bytes}{link}}}"#)
+}
+
+/// A folder holding `kids`, as ncdu's export writes it.
+pub(crate) fn folder(name: &str, kids: &str) -> String {
+    format!(r#",[{{"name":"{name}"}}{kids}]"#)
+}
+
+/// The tree of an ncdu export of `root` holding `kids`.
+pub(crate) fn exported(root: &str, kids: &str) -> (Arena, RollUp) {
+    let json = format!(r#"[1,2,{{"progname":"ncdu"}},[{{"name":"{root}"}}{kids}]]"#);
+    let mut arena = import(json.as_bytes(), Some(ImportFormat::Ncdu))
+        .unwrap()
+        .arena;
+    let rollup = roll_up(&mut arena);
+    (arena, rollup)
+}
+
+/// A scan in which some files are clones of another: their bytes on disk
+/// are charged to that one, so no folder counts them, and their apparent
+/// bytes count as any file's.
+pub(crate) struct Clones<'a> {
+    view: ArenaView<'a>,
+    ids: Vec<u32>,
+}
+
+impl<'a> Clones<'a> {
+    /// `view` with the files whose name `is_clone` takes for clones.
+    pub(crate) fn new(view: ArenaView<'a>, is_clone: impl Fn(&[u8]) -> bool) -> Clones<'a> {
+        use duscope_core::query::TreeView;
+        let ids = (0..view.len())
+            .filter(|&id| !view.node(id).is_dir() && is_clone(&view.name(id)))
+            .collect();
+        Clones { view, ids }
+    }
+}
+
+impl duscope_core::query::TreeView for Clones<'_> {
+    fn len(&self) -> u32 {
+        self.view.len()
+    }
+
+    fn node(&self, id: u32) -> duscope_core::query::Node {
+        let mut node = self.view.node(id);
+        if node.is_dir() {
+            for &clone in &self.ids {
+                if (id..=node.last_id).contains(&clone) {
+                    node.allocated -= self.view.node(clone).allocated;
+                }
+            }
+        } else if self.ids.contains(&id) {
+            node.charged = false;
+        }
+        node
+    }
+
+    fn root_path(&self) -> &Path {
+        self.view.root_path()
+    }
+
+    fn full_attrs(&self) -> bool {
+        self.view.full_attrs()
+    }
+
+    fn name(&self, id: u32) -> std::borrow::Cow<'_, [u8]> {
+        self.view.name(id)
+    }
+}
+
+/// `a.bin` of 1 MiB, `b.bin` a hard link to it, `c.bin` of 256 KiB, and
+/// `d.bin` of 1 MiB, which [`cloned`] makes a clone of `a.bin`.
+pub(crate) fn links() -> (Arena, RollUp) {
+    let kids = [
+        file("a.bin", 1024, Some(7)),
+        file("b.bin", 1024, Some(7)),
+        file("c.bin", 256, None),
+        file("d.bin", 1024, None),
+    ];
+    exported("/links", &kids.concat())
+}
+
+/// The scan of [`links`], `d.bin` a clone.
+pub(crate) fn cloned(tree: &(Arena, RollUp)) -> Clones<'_> {
+    let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/links"));
+    Clones::new(view, |name| name == b"d.bin")
+}
+
+/// The viewer of `view` painted with `opts`, in colours or without.
+pub(crate) fn shown<'a>(
+    view: &'a dyn duscope_core::query::TreeView,
+    opts: PaintOpts<'a>,
+    depth: Depth,
+) -> App<'a> {
+    App::new(view, opts, depth, None, String::new(), None)
+}
+
+/// The id of the root's child `name`.
+pub(crate) fn child(view: &dyn duscope_core::query::TreeView, name: &str) -> u32 {
+    duscope_core::query::children(view, &view.node(0))
+        .find(|&id| view.name(id).as_ref() == name.as_bytes())
+        .unwrap_or_else(|| panic!("no {name}"))
+}
+
+/// The rows of the list, the siblings or the largest files between columns
+/// `from` and `to` of `rows`: each name as drawn, its size and its share's
+/// percentage.
+pub(crate) fn listed(rows: &[String], from: usize, to: usize) -> Vec<(String, String, String)> {
+    rows.iter()
+        .map(|row| cols(row, from, to))
+        .filter(|row| row.contains('%'))
+        .filter_map(|row| {
+            let (_, row) = row.split_once("■ ")?;
+            let (row, _) = row.split_once('%')?;
+            let words: Vec<&str> = row
+                .split([' ', '│'])
+                .filter(|word| !word.is_empty())
+                .collect();
+            // A `… n more` row's name is three words.
+            let size = words.iter().position(|word| {
+                word.ends_with(['B', 'K', 'M', 'G']) && word.starts_with(|c: char| c.is_numeric())
+            })?;
+            let share = words.last()?;
+            Some((
+                words[..size].join(" "),
+                words[size].to_owned(),
+                (*share).to_owned(),
+            ))
+        })
+        .collect()
+}
+
+/// The rows of the siblings pane of a 160x45 screen, above the legend's.
+fn siblings_of(rows: &[String]) -> Vec<(String, String, String)> {
+    listed(&rows[14..34], 115, 160)
+}
+
+/// The share on the selected pane's row `label`, folded or not.
+fn selected_share(rows: &[String], label: &str) -> String {
+    rows.iter()
+        .filter_map(|row| row.split_once(&format!("{label:<10}")))
+        .filter_map(|(_, value)| value.split_once('%'))
+        .filter_map(|(share, _)| share.split(' ').next_back())
+        .map(str::to_owned)
+        .next()
+        .unwrap_or_else(|| panic!("no {label}: {rows:#?}"))
+}
+
+#[test]
+fn p5_tui_05_the_panes_give_each_entry_the_share_tree_gives() {
+    use crate::cursor::tests::{char, first_frame, press};
+    use duscope_core::query::{TreeQuery, tree};
+    let scanned = links();
+    let view = cloned(&scanned);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    for (size, expected) in [
+        (
+            SizeKind::Allocated,
+            [("a", 80.0), ("c", 20.0), ("b", 0.0), ("d", 0.0)],
+        ),
+        // A clone's apparent bytes count, a later link's do not.
+        (
+            SizeKind::Apparent,
+            [("a", 44.4), ("d", 44.4), ("c", 11.1), ("b", 0.0)],
+        ),
+    ] {
+        let rows = tree(
+            &view,
+            &TreeQuery {
+                depth: Some(1),
+                size,
+                ..TreeQuery::default()
+            },
+        )
+        .entries;
+        let given: Vec<(String, f64)> = rows[1..]
+            .iter()
+            .map(|row| (row.name.clone(), row.pct_of_parent))
+            .collect();
+        let expected: Vec<(String, f64)> = expected
+            .iter()
+            .map(|&(name, pct)| (format!("{name}.bin"), pct))
+            .collect();
+        assert_eq!(given, expected, "{size:?}");
+        let whole: Vec<(String, String)> = given
+            .iter()
+            .map(|(name, pct)| (name.clone(), format!("{pct:.0}")))
+            .collect();
+        for (name, pct) in &given {
+            let opts = PaintOpts {
+                size,
+                ..opts(&mocha, &classes, ColorBy::Type)
+            };
+            let mut app = shown(&view, opts, Depth::TrueColor);
+            app.jump(child(&view, name));
+            for (w, h) in [(160, 45), (80, 24)] {
+                let mut terminal = first_frame(&app, w, h);
+                press(&mut app, &mut terminal, &char('1'));
+                press(&mut app, &mut terminal, &char('2'));
+                let screen = rows_of(&terminal);
+                let shares = |rows: Vec<(String, String, String)>| -> Vec<(String, String)> {
+                    rows.into_iter()
+                        .map(|(name, _, share)| (name, share))
+                        .collect()
+                };
+                // The list, and beside it the siblings.
+                let map = if w == 160 { 114 } else { 80 };
+                assert_eq!(
+                    shares(listed(&screen, 0, map)),
+                    whole,
+                    "{size:?}\n{screen:#?}"
+                );
+                if w == 160 {
+                    assert_eq!(shares(siblings_of(&screen)), whole, "{size:?}\n{screen:#?}");
+                }
+                // The selected pane, in the column and folded.
+                for label in ["parent", "scan"] {
+                    assert_eq!(
+                        selected_share(&screen, label),
+                        format!("{pct:.1}"),
+                        "{size:?} {name} at {w}x{h}\n{screen:#?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The rows of `terminal`'s screen, as text.
+fn rows_of(terminal: &Terminal<TestBackend>) -> Vec<String> {
+    rows(&snapshot(terminal.backend().buffer()))
+}
+
+#[test]
+fn p5_tui_05_the_size_sort_ranks_by_the_bytes_the_folder_counts() {
+    use crate::cursor::tests::first_frame;
+    // `b.bin`, a later link, sorts last however large it is, and the `… n
+    // more` row adds up what the folder counts: 2 files of 64 KiB and it.
+    let mut kids = file("a.bin", 1024, Some(7)) + &file("b.bin", 1024, Some(7));
+    for i in 0..10 {
+        kids += &file(&format!("c{i}.bin"), 64, None);
+    }
+    let scanned = exported("/links", &kids);
+    let view = ArenaView::new(&scanned.0, &scanned.1, PathBuf::from("/links"));
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let mut app = shown(
+        &view,
+        opts(&mocha, &classes, ColorBy::Type),
+        Depth::TrueColor,
+    );
+    let named = |rows: Vec<(String, String, String)>| -> Vec<String> {
+        rows.into_iter()
+            .map(|(name, size, share)| format!("{name} {size} {share}"))
+            .collect()
+    };
+    let siblings = |app: &App<'_>| named(siblings_of(&rows_of(&first_frame(app, 160, 45))));
+    let mut expected = vec!["a.bin 1.0M 62".to_owned()];
+    expected.extend((0..8).map(|i| format!("c{i}.bin 64K 4")));
+    expected.push("… 3 more 128K 8".to_owned());
+    assert_eq!(siblings(&app), expected);
+    // The cursor on it: the nine above add up to the rest.
+    app.jump(child(&view, "b.bin"));
+    assert_eq!(
+        siblings(&app),
+        [
+            "… 9 more 1.5M 92",
+            "c8.bin 64K 4",
+            "c9.bin 64K 4",
+            "b.bin 1.0M 0",
+        ]
+    );
+}
+
+#[test]
+fn p5_tui_05_an_uncharged_entry_says_so() {
+    use crate::cursor::tests::{char, first_frame, press};
+    let scanned = links();
+    let view = cloned(&scanned);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let plain = opts(&mocha, &classes, ColorBy::Type);
+    for (tab, name) in [('2', "list"), ('3', "largest"), ('1', "treemap")] {
+        for (w, h) in [(120, 40), (80, 24)] {
+            // The list at 80x24 without UTF-8 or colours: the word alone
+            // says it.
+            let ascii = tab == '2' && w == 80;
+            let (opts, depth) = if ascii {
+                let glyphs = Glyphs::Ascii;
+                (
+                    PaintOpts {
+                        glyphs,
+                        ..plain.clone()
+                    },
+                    Depth::None,
+                )
+            } else {
+                (plain.clone(), Depth::TrueColor)
+            };
+            let mut app = shown(&view, opts, depth);
+            app.jump(child(&view, "b.bin"));
+            let mut terminal = first_frame(&app, w, h);
+            press(&mut app, &mut terminal, &char(tab));
+            let text = snapshot(terminal.backend().buffer());
+            golden(&format!("view_uncharged_{name}_{w}x{h}.snap"), &text);
+            let rows = rows(&text);
+            assert!(!ascii || rows.iter().all(|row| row.is_ascii()), "{rows:#?}");
+            // Once for the selection, and in the tables once a row that
+            // is: the link and the clone.
+            let said = rows
+                .iter()
+                .map(|row| row.matches("uncharged").count())
+                .sum::<usize>();
+            assert_eq!(said, if tab == '1' { 1 } else { 3 }, "{rows:#?}");
+        }
+    }
+    // By apparent size a clone counts its bytes, and a later link does not.
+    for (name, selected) in [("b.bin", true), ("d.bin", false)] {
+        let opts = PaintOpts {
+            size: SizeKind::Apparent,
+            ..plain.clone()
+        };
+        let mut app = shown(&view, opts, Depth::TrueColor);
+        app.jump(child(&view, name));
+        let mut terminal = first_frame(&app, 160, 45);
+        press(&mut app, &mut terminal, &char('2'));
+        let rows = rows_of(&terminal);
+        let marked: Vec<&String> = rows
+            .iter()
+            .filter(|row| cols(row, 0, 114).contains("uncharged"))
+            .collect();
+        assert_eq!(marked.len(), 1, "{rows:#?}");
+        assert!(marked[0].contains("b.bin"), "{rows:#?}");
+        let size = rows
+            .iter()
+            .find(|row| cols(row, 116, 160).starts_with("size "))
+            .unwrap();
+        assert_eq!(size.contains("uncharged"), selected, "{size}");
+    }
+}
+
+#[test]
+fn p5_tui_05_the_facts_name_the_siblings_first_row_as_the_largest() {
+    use crate::cursor::tests::{char, first_frame, press};
+    // `in/` holds a later link of 1 MiB and a file of 256 KiB, `no/` a
+    // later link alone.
+    let kids = file("a.bin", 1024, Some(7))
+        + &file("x.bin", 1024, Some(8))
+        + &folder(
+            "in",
+            &(file("b.bin", 1024, Some(7)) + &file("c.bin", 256, None)),
+        )
+        + &folder("no", &file("z.bin", 1024, Some(8)));
+    let scanned = exported("/links", &kids);
+    let view = ArenaView::new(&scanned.0, &scanned.1, PathBuf::from("/links"));
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    for (name, expected) in [
+        ("in", "largest   c.bin · 256 KiB · 100%"),
+        ("no", "largest   z.bin · 1 MiB · uncharged · 0%"),
+    ] {
+        let mut app = shown(
+            &view,
+            opts(&mocha, &classes, ColorBy::Type),
+            Depth::TrueColor,
+        );
+        app.jump(child(&view, name));
+        let mut terminal = first_frame(&app, 160, 45);
+        press(&mut app, &mut terminal, &char('i'));
+        let facts: Vec<String> = rows_of(&terminal)
+            .iter()
+            .map(|row| cols(row, 116, 159))
+            .collect();
+        assert!(facts.iter().any(|row| row == expected), "{facts:#?}");
+    }
+}
+
+#[test]
+fn p5_tui_05_under_pool_files_a_root_files_square_is_the_files_tiles_colour() {
+    use super::{Context, legend_rows, ranks};
+    use duscope_core::query::TreeView;
+    use std::cell::RefCell;
+    // The tree of `p5_map_01_under_pool_files_…`: `files ./` ranks between
+    // the folders `a` and `b`.
+    let tree = small(
+        "/r",
+        &[("a/x", 10), ("a/y", 2), ("b/z", 5), ("f1", 3), ("f2", 3)],
+    );
+    let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/r"));
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), Classes::vendored());
+    let colors = |color_by: ColorBy| {
+        let opts = PaintOpts {
+            pool_files: true,
+            ..opts(&mocha, &classes, color_by)
+        };
+        let class_of = duscope_treemap::paint::classes_of(&view, &classes);
+        let ranks = ranks(&view, &opts);
+        let dominant = RefCell::default();
+        let ctx = Context {
+            view: &view,
+            opts: &opts,
+            class_of: &class_of,
+            dominant: &dominant,
+            ranks: &ranks,
+            root: "/r",
+            root_parent: "/",
+        };
+        let square = |name: &str| ctx.color(&view.node(child(&view, name)));
+        let (_, legend) = legend_rows(&ctx);
+        (["a", "b", "f1", "f2"].map(square), legend)
+    };
+    let ([a, b, f1, f2], legend) = colors(ColorBy::Folder);
+    let row = |label: &str| legend.iter().find(|row| row.label == label).unwrap().color;
+    assert_eq!([f1, f2], [row("files ./"); 2]);
+    assert_eq!([a, b], [row("a"), row("b")]);
+    assert_eq!(f1, mocha.cycle[1]);
+    // In another mode a file's square is its own class's or depth's.
+    let ([.., f1, _], _) = colors(ColorBy::Type);
+    assert_eq!(f1, mocha.class(duscope_core::rules::Class::Other));
+    let ([.., f1, _], _) = colors(ColorBy::Level);
+    assert_eq!(f1, mocha.cycle[1]);
+}

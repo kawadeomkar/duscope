@@ -4456,3 +4456,401 @@ fn p5_tui_03_a_reload_under_a_filter_shows_the_new_scan_s_verdicts() {
         }
     }
 }
+
+// P5-TUI-05: the lists weigh an entry as the map and `tree` do.
+
+/// What the panes read of a scan, worked out as the viewer does.
+struct Read<'a> {
+    view: &'a dyn TreeView,
+    opts: duscope_treemap::paint::PaintOpts<'a>,
+    class_of: Vec<duscope_core::rules::Class>,
+    dominant: RefCell<std::collections::HashMap<u32, duscope_treemap::paint::Dominant>>,
+    ranks: crate::panes::Ranks,
+    rows: crate::views::Rows,
+    marks: crate::mark::Marks,
+    freed: crate::mark::Freed,
+}
+
+impl<'a> Read<'a> {
+    fn new(
+        view: &'a dyn TreeView,
+        pack: &'a Pack,
+        classes: &'a duscope_core::rules::Classes,
+        size: duscope_core::query::SizeKind,
+    ) -> Read<'a> {
+        let opts = duscope_treemap::paint::PaintOpts {
+            size,
+            ..opts(pack, classes, ColorBy::Type)
+        };
+        Read {
+            view,
+            class_of: duscope_treemap::paint::classes_of(view, classes),
+            dominant: RefCell::default(),
+            ranks: crate::panes::ranks(view, &opts),
+            opts,
+            rows: crate::views::Rows::default(),
+            marks: crate::mark::Marks::default(),
+            freed: crate::mark::Freed::default(),
+        }
+    }
+
+    fn ctx(&self) -> crate::panes::Context<'_> {
+        crate::panes::Context {
+            view: self.view,
+            opts: &self.opts,
+            class_of: &self.class_of,
+            dominant: &self.dominant,
+            ranks: &self.ranks,
+            root: "/v",
+            root_parent: "/",
+        }
+    }
+
+    fn viewing(&self) -> crate::views::Viewing<'_> {
+        crate::views::Viewing {
+            sort: crate::views::Sort::Size,
+            mask: None,
+            filter: None,
+            rows: &self.rows,
+            marks: &self.marks,
+            freed: &self.freed,
+        }
+    }
+
+    /// The names of `dir`'s children as the list orders them.
+    fn names(&self, dir: u32) -> Vec<String> {
+        self.viewing()
+            .children(&self.ctx(), dir)
+            .iter()
+            .map(|&id| String::from_utf8_lossy(&self.view.name(id)).into_owned())
+            .collect()
+    }
+
+    /// The list of `dir` as drawn, every row: each name and its share's
+    /// percentage.
+    fn list(&self, dir: u32) -> Vec<(String, f64)> {
+        let count = u16::try_from(self.names(dir).len()).unwrap();
+        let mut canvas = Canvas::new(100, count + 4, self.opts.pack, Glyphs::Unicode);
+        let pane = ratatui_core::layout::Rect::new(0, 0, 100, count + 4);
+        crate::views::list::draw(&mut canvas, pane, &self.ctx(), &self.viewing(), dir, dir);
+        let rows: Vec<String> = (0..count + 4).map(|y| canvas_row(&canvas, y)).collect();
+        crate::panes::tests::listed(&rows, 0, 100)
+            .into_iter()
+            .map(|(name, _, share)| (name, share.parse().unwrap()))
+            .collect()
+    }
+
+    /// The percentage the selected pane gives on `label` for `id`.
+    fn selected(&self, id: u32, label: &str) -> f64 {
+        let mut canvas = Canvas::new(60, 10, self.opts.pack, Glyphs::Unicode);
+        let area = ratatui_core::layout::Rect::new(0, 0, 60, 10);
+        crate::panes::selected(&mut canvas, area, &self.ctx(), id);
+        let row = (0..10)
+            .map(|y| canvas_row(&canvas, y))
+            .find(|row| row.starts_with(label))
+            .unwrap();
+        let (value, _) = row.split_once('%').unwrap();
+        value.split(' ').next_back().unwrap().parse().unwrap()
+    }
+}
+
+/// The children of `dir` as `tree` lists them: each name, as the list
+/// writes it, its share of `dir` and its share of the whole scan.
+fn tree_rows_of(
+    view: &dyn TreeView,
+    dir: u32,
+    size: duscope_core::query::SizeKind,
+) -> Vec<(String, f64, f64)> {
+    use duscope_core::query::{Subtree, TreeQuery, tree};
+    let depth = view.node(dir).depth;
+    let of = |view: &dyn TreeView, depth: u32| {
+        let q = TreeQuery {
+            depth: Some(depth),
+            size,
+            ..TreeQuery::default()
+        };
+        tree(view, &q).entries
+    };
+    let whole: std::collections::HashMap<String, f64> = of(view, depth + 1)
+        .into_iter()
+        .map(|row| (row.path, row.pct_of_root))
+        .collect();
+    of(&Subtree::new(view, dir), 1)
+        .into_iter()
+        .skip(1)
+        .map(|row| {
+            let slash = if row.kind == "dir" { "/" } else { "" };
+            (
+                format!("{}{slash}", row.name),
+                row.pct_of_parent,
+                whole[&row.path],
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn p5_tui_05_equal_entries_stand_as_tree_has_them() {
+    use crate::panes::tests::{exported, file, folder};
+    use duscope_core::query::SizeKind;
+    // `f.bin` and the folder `d/` weigh 64 KiB each; the later links `b`
+    // and `z`, the empty file `m` and the empty folders `a/` and `n/`
+    // nothing. Equals go by their names, files and folders alike.
+    let kids = file("top", 1024, Some(1))
+        + &file("two", 1024, Some(2))
+        + &file("f.bin", 64, None)
+        + &file("m", 0, None)
+        + &folder("d", &file("x", 64, None))
+        + &folder("a", "")
+        + &folder("n", "")
+        + &folder(
+            "zz",
+            &(file("b", 1024, Some(1)) + &file("z", 1024, Some(2))),
+        );
+    let tree = exported("/v", &kids);
+    let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/v"));
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let read = Read::new(&view, &mocha, &classes, SizeKind::Allocated);
+    let names = ["top", "two", "d", "f.bin", "a", "m", "n", "zz"];
+    assert_eq!(read.names(0), names);
+    let given: Vec<String> = tree_rows_of(&view, 0, SizeKind::Allocated)
+        .into_iter()
+        .map(|(name, ..)| name.trim_end_matches('/').to_owned())
+        .collect();
+    assert_eq!(given, names);
+    // Two later links, and the folder that holds them among the empty ones.
+    assert_eq!(read.names(id_of(&view, "zz")), ["b", "z"]);
+    // `⏎` into the folder goes to the first of them.
+    let largest = |dir| crate::path::largest_child(&view, dir, SizeKind::Allocated);
+    assert_eq!(largest(id_of(&view, "zz")), Some(id_of(&view, "zz/b")));
+    assert_eq!(
+        crate::path::siblings(&view, 0, SizeKind::Allocated),
+        *read.viewing().children(&read.ctx(), 0)
+    );
+}
+
+#[test]
+fn p5_tui_05_a_root_that_is_an_uncharged_file_has_the_shares_tree_gives() {
+    use crate::panes::tests::{child, cloned, links};
+    use duscope_core::query::{SizeKind, Subtree, TreeQuery, tree};
+    // A view of `b.bin` alone, its bytes charged at `a.bin`: all of itself,
+    // and nothing of what the scan counts.
+    let scanned = links();
+    let scan = cloned(&scanned);
+    let view = Subtree::new(&scan, child(&scan, "b.bin"));
+    let rows = tree(&view, &TreeQuery::default()).entries;
+    let given = (rows[0].pct_of_parent, rows[0].pct_of_root);
+    assert_eq!(given, (100.0, 0.0));
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let read = Read::new(&view, &mocha, &classes, SizeKind::Allocated);
+    assert_eq!(
+        (read.selected(0, "parent"), read.selected(0, "scan")),
+        given
+    );
+}
+
+#[test]
+fn p5_tui_05_a_folder_among_tied_files_is_placed_by_a_few_names() {
+    use crate::panes::tests::{exported, file, folder};
+    use duscope_core::query::SizeKind;
+    // Files that all tie at nothing and two folders that do too: each
+    // folder is placed by the names a search reads, not by every file's.
+    // Then one file among folders.
+    const N: usize = 50_000;
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    let files: String = (0..N).map(|i| file(&format!("e{i:05}"), 0, None)).collect();
+    let folders: String = (0..N).map(|i| folder(&format!("e{i:05}"), "")).collect();
+    for (kids, placed) in [
+        (
+            files.clone() + &folder("e25000-", "") + &folder("a", ""),
+            [("a", 0), ("e25000-", 25_002)],
+        ),
+        (
+            folders + &file("e25000-", 0, None) + &file("a", 0, None),
+            [("a", 0), ("e25000-", 25_002)],
+        ),
+        (files, [("e00000", 0), ("e25000", 25_000)]),
+    ] {
+        let tree = exported("/v", &kids);
+        let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/v"));
+        let reads = PerEntry::new(&view);
+        let read = Read::new(&reads, &mocha, &classes, SizeKind::Allocated);
+        reads.names.set(0);
+        let listed = read.viewing().children(&read.ctx(), 0);
+        let names = reads.names.replace(0);
+        for (name, at) in placed {
+            assert_eq!(view.name(listed[at]).as_ref(), name.as_bytes());
+        }
+        assert_eq!(listed.len(), view.len() as usize - 1);
+        assert!(names <= 80, "{names} names read");
+        // Going down into it: the same entry, by two names at most.
+        let down = crate::path::largest_child(&reads, 0, SizeKind::Allocated);
+        assert_eq!(down, Some(listed[0]));
+        assert!(reads.names.get() <= 2, "{} names read", reads.names.get());
+    }
+}
+
+#[test]
+fn p5_tui_05_the_largest_view_gives_the_shares_top_files_gives() {
+    use crate::panes::tests::{cloned, links, listed, shown};
+    use duscope_core::query::{SizeKind, TopQuery, top};
+    let tree = links();
+    let view = cloned(&tree);
+    let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+    for (size, expected) in [
+        (
+            SizeKind::Allocated,
+            [("a", 80), ("b", 0), ("d", 0), ("c", 20)],
+        ),
+        (
+            SizeKind::Apparent,
+            [("a", 44), ("b", 0), ("d", 44), ("c", 11)],
+        ),
+    ] {
+        let given: Vec<(String, String)> = top(
+            &view,
+            &TopQuery {
+                files: true,
+                size,
+                ..TopQuery::default()
+            },
+        )
+        .entries
+        .into_iter()
+        .map(|row| (row.name, format!("{:.0}", row.pct_of_root)))
+        .collect();
+        let expected: Vec<(String, String)> = expected
+            .iter()
+            .map(|(name, pct)| (format!("{name}.bin"), pct.to_string()))
+            .collect();
+        assert_eq!(given, expected, "{size:?}");
+        let opts = duscope_treemap::paint::PaintOpts {
+            size,
+            ..opts(&mocha, &classes, ColorBy::Type)
+        };
+        let mut app = shown(&view, opts, Depth::TrueColor);
+        let terminal = play(&mut app, 160, 45, &[char('3')]);
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..45).map(|y| row(buf, y)).collect();
+        let shares: Vec<(String, String)> = listed(&rows, 0, 114)
+            .into_iter()
+            .map(|(name, _, share)| (name, share))
+            .collect();
+        assert_eq!(shares, given, "{size:?}\n{rows:#?}");
+    }
+}
+
+/// An entry of a random folder: a file of some KiB, a clone of another
+/// file, a link of one of three inodes, or a folder.
+#[derive(Debug, Clone)]
+enum Kid {
+    File(u64),
+    Clone(u64),
+    Link(usize),
+    Folder(Vec<(char, Kid)>),
+}
+
+/// The KiB of each inode [`Kid::Link`] names.
+const INODES: [u64; 3] = [1, 3, 40];
+
+fn kids_strategy() -> impl proptest::strategy::Strategy<Value = Vec<(char, Kid)>> {
+    use proptest::prelude::*;
+    // Few sizes and few first letters: ties, and files and folders that
+    // interleave by name.
+    let letter = || prop::char::range('a', 'e');
+    let leaf = prop_oneof![
+        3 => (0u64..4).prop_map(Kid::File),
+        1 => (5u64..5_000).prop_map(Kid::File),
+        1 => (1u64..4).prop_map(Kid::Clone),
+        2 => (0usize..3).prop_map(Kid::Link),
+    ];
+    let kid = leaf.prop_recursive(3, 60, 8, move |inner| {
+        prop::collection::vec((letter(), inner), 0..8).prop_map(Kid::Folder)
+    });
+    prop::collection::vec((letter(), kid), 1..12)
+}
+
+/// How many links of `inode` there are among `kids` and below them.
+fn links_of(kids: &[(char, Kid)], inode: usize) -> usize {
+    kids.iter()
+        .map(|(_, kid)| match kid {
+            Kid::Link(of) => usize::from(*of == inode),
+            Kid::Folder(kids) => links_of(kids, inode),
+            Kid::File(_) | Kid::Clone(_) => 0,
+        })
+        .sum()
+}
+
+/// `kids` as ncdu's export writes them, `links` the links of each inode;
+/// a clone's name ends in `.clone`.
+fn written(kids: &[(char, Kid)], links: [usize; 3]) -> String {
+    use crate::panes::tests::{file, folder};
+    kids.iter()
+        .enumerate()
+        .map(|(i, (letter, kid))| match kid {
+            Kid::File(kib) => file(&format!("{letter}{i}"), *kib, None),
+            Kid::Clone(kib) => file(&format!("{letter}{i}.clone"), *kib, None),
+            Kid::Link(inode) => {
+                let bytes = INODES[*inode] << 10;
+                format!(
+                    r#",{{"name":"{letter}{i}","asize":{bytes},"dsize":{bytes},"ino":{},"nlink":{}}}"#,
+                    inode + 1,
+                    links[*inode]
+                )
+            }
+            Kid::Folder(kids) => folder(&format!("{letter}{i}"), &written(kids, links)),
+        })
+        .collect()
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
+
+    /// In every folder of a random tree with hard links, clones and ties,
+    /// the list holds `tree`'s rows in `tree`'s order with its shares,
+    /// which add up to at most the folder, and the way down is its first
+    /// row.
+    #[test]
+    fn p5_tui_05_every_folder_s_list_is_what_tree_gives(
+        kids in kids_strategy(),
+        apparent in proptest::prelude::any::<bool>(),
+    ) {
+        use crate::panes::tests::{Clones, exported};
+        use duscope_core::query::SizeKind;
+        use proptest::prelude::*;
+        let size = if apparent { SizeKind::Apparent } else { SizeKind::Allocated };
+        let links = [0, 1, 2].map(|inode| links_of(&kids, inode));
+        let tree = exported("/v", &written(&kids, links));
+        let view = ArenaView::new(&tree.0, &tree.1, PathBuf::from("/v"));
+        let view = Clones::new(view, |name| name.ends_with(b".clone"));
+        let (mocha, classes) = (Pack::named("mocha").unwrap(), classes());
+        let read = Read::new(&view, &mocha, &classes, size);
+        for dir in (0..view.len()).filter(|&id| view.node(id).is_dir()) {
+            let given = tree_rows_of(&view, dir, size);
+            let shown = read.list(dir);
+            prop_assert_eq!(
+                shown.iter().map(|row| &row.0).collect::<Vec<_>>(),
+                given.iter().map(|row| &row.0).collect::<Vec<_>>()
+            );
+            let listed = read.viewing().children(&read.ctx(), dir);
+            prop_assert_eq!(&crate::path::siblings(&view, dir, size), &*listed);
+            prop_assert_eq!(
+                crate::path::largest_child(&view, dir, size),
+                listed.first().copied()
+            );
+            // Whole percentages of a share `tree` gives to a tenth.
+            for (shown, given) in shown.iter().zip(&given) {
+                prop_assert!((shown.1 - given.1).abs() <= 0.6, "{:?} {:?}", shown, given);
+            }
+            let sum: f64 = shown.iter().map(|row| row.1).sum();
+            let rounding = 0.5 * f64::from(u32::try_from(shown.len()).unwrap());
+            prop_assert!(sum <= 100.0 + rounding, "{:?}", shown);
+            for (&id, (_, parent, scan)) in listed.iter().zip(&given) {
+                for (label, pct) in [("parent", parent), ("scan", scan)] {
+                    let got = read.selected(id, label);
+                    prop_assert!((got - pct).abs() < 0.11, "{label} {got} {pct}");
+                }
+            }
+        }
+    }
+}
