@@ -1,4 +1,4 @@
-# hold_as (clean.rs:810-815) no longer checks that the folder it holds for
+# hold_as (clean.rs) no longer checks that the folder it holds for
 # the plan's walk is the plan's entry: a walk of another folder, put at the
 # item's path for that moment, meets no mount, and the item goes to the
 # Trash with a volume the mount table does not list.
@@ -6,9 +6,9 @@
 # expect: Invariant NoMountTrashed is violated
 --- Clean.tla
 +++ Clean.tla
-@@ -284,7 +284,7 @@
-     \* not enter (walked_by, :1648-1653); for the Trash a mount met refuses
-     \* the item (:887-892).
+@@ -289,7 +289,7 @@
+     \* method (hard_linked_folder): the tree holds none, and the other
+     \* program makes none, so that refusal decides nothing here.
      with r = PlanLook do
 -        if plan.kind = "dir" /\ (r.err # "ok" \/ r.st.ident # plan.ident \/ r.st.kind # "dir") then
 +        if plan.kind = "dir" /\ r.err # "ok" then

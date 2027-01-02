@@ -23,6 +23,9 @@ windows the documents state is allowed, and `check.sh --limits` shows TLC findin
 - a volume mounted in a folder item after the act read the mount table goes to the Trash with it
   (docs/limits.md, "Inside a folder, clean checks what it reads").
 
+The same section of docs/limits.md states one more, for a folder with more than one hard link under
+`--permanent`, which the model leaves out ("Scope").
+
 For a move to the Trash, the promise is weaker than its first sentence: `clean` moves only the planned
 entry, *or answers that the user should look in the Trash*, and the model accepts that answer whenever it
 comes, not only in the instants the documents name. So the compares the Trash makes before its move (Linux's
@@ -50,12 +53,13 @@ other program's steps, within the configs' bounds.
 
 ## Does the change touch the verified code?
 
-Last confirmed against: the commit P5-TEST-10 squash-merges as, 2026-12-28; the model ran on P5-CORE-33's
-branch, and the files below are unchanged from there to that commit. The model reads the plan at one boundary:
-for each item, the device and inode it saw, its kind, and whether it refused it (a link, a mount point, a mount
-met by its walk, a mount the table lists). A change to how the plan prices its items (the rows it holds, what it
-reads of the scan, the bytes) leaves that boundary as it is. A change to these files that merged after that
-commit and before this line moved is not covered: read its diff too. Run, with `base` set to that commit:
+Last confirmed against: 766fd3f4, on main, 2027-01-01; the model ran on the commit that moved this line,
+which changes this skill alone, so the code it read is 766fd3f4's. The model reads the plan at one boundary:
+for each item, the device and inode it saw, its kind, and whether it refused it (a link, a mount point, a
+mount met by its walk, a mount the table lists, a folder with more than one hard link met by its walk). A
+change to how the plan prices its items (the rows it holds, what it reads of the scan, the bytes) leaves that
+boundary as it is. A change to these files after that commit is not covered: read its diff. Run, with
+`base=766fd3f4`:
 
     git diff --stat "$base" -- crates/duscope-core/src/clean.rs crates/duscope-core/src/live.rs \
         crates/duscope-walk/src/platform/posix/unlink.rs crates/duscope-walk/src/platform/posix/mod.rs \
@@ -74,8 +78,8 @@ functions in the table below. The change touches the model if it does any of the
   folder) or what it does when the comparison fails;
 - drops or adds `O_NOFOLLOW` (unlink.rs's `ON_THE_WAY`, posix/mod.rs's `OPEN_DIR`), `RENAME_NOREPLACE`, the
   fallback's `lstat`, the move back, or the look after the move;
-- changes which refusals the plan makes (`refusal`, `judged`, `walked_by`'s mount) or when `no_mount_in`
-  runs.
+- changes which refusals the plan makes (`refusal`, `judged`, `walked_by`'s `mount` and `linked`) or when
+  `no_mount_in` runs.
 
 Changes elsewhere in those files leave the model alone: the rows and figures of the plan, `--expect-bytes`,
 the messages and hints, the `.trashinfo` contents, iCloud's and the volume's refusals on macOS, the index;
@@ -83,11 +87,11 @@ and in posix/mod.rs, live.rs, ffi.rs and nofollow.rs, everything but the calls t
 
 | Model (Clean.tla) | Code at that commit |
 |---|---|
-| `P_read` | clean.rs `read_item` (711-751: `read_entry` 712, through live.rs `stat_in_dir` 594; `mount_point` 726), `refusal` (1730: a link 1737, a mount point 1757-1758); in the second round `rechecked` (491: the compares 503-506 and 517; the act keeps the answered plan's device and inode, 498 and 2085) |
-| `P_table` | clean.rs `read_item`'s `holds_mount` (727-729), `refusal` (1763-1764) |
-| `P_walk` | clean.rs `hold` (821) and `hold_as` (794: live.rs `hold_in` 654, the compare 811-815), `walk_options` (1329, `one_file_system`), `walked_by`'s `Skipped` arm (1648-1653), `judged` (887-892) |
+| `P_read` | clean.rs `read_item` (`read_entry`, through live.rs `stat_in_dir`; `CheckedDir::mount_point`), `refusal` (a link, then a mount point); in the second round `rechecked` (the path's `live::stat`, then the plan made again, each compared with `shown.idents`; the act keeps the answered plan's device and inode, as `rechecked` starts from a clone of `shown` and `clean_execute_until` acts on its `idents`) |
+| `P_table` | clean.rs `read_item`'s `holds_mount` (`CheckedDir::mount_point_under`), `refusal`'s arm for it |
+| `P_walk` | clean.rs `hold` and `hold_as` (live.rs `hold_in`, then the held folder's device and inode compared with the plan's), `walk_options` (`one_file_system`), `walked_by`'s `Skipped` arm (`mount`, which a later link of a folder, `Skip::LaterLink`, does not set), `judged` (a mount met refuses the item for the Trash; a folder with more than one hard link met, `walked_by`'s `linked`, refuses it by either method, `hard_linked_folder`, which the model's tree never holds: "Scope") |
 | `WayOpen` (in `N_open`, `L_open`, `M_open`, `D_open`) | unlink.rs `CheckedDir::open` (82) / `open_with_top` (100), `walk` (128-173), `ON_THE_WAY` (1184 Linux, 1205 macOS), through posix/mod.rs `open_with` (317) |
-| `N_open`, `N_stat`, `N_path`, `N_table` | clean.rs `trash` (2148-2150), `no_mount_in` (2211): `CheckedDir::open` (2217), `holding.stat(name)` (2218), `mount_point_under` (2219; unlink.rs 409-412): `fd_path` (linux/mounts.rs 500, macos/volume.rs 74), then the table (linux/mounts.rs 518, macos/volume.rs 87) |
+| `N_open`, `N_stat`, `N_path`, `N_table` | clean.rs `trash` (a folder's `no_mount_in`, before `move_to_trash`), `no_mount_in`: `CheckedDir::open`, `holding.stat(name)`, `holding.mount_point_under(name)` (unlink.rs `CheckedDir::mount_point_under`): `fd_path` (linux/mounts.rs, macos/volume.rs), then the table (`mount_point_under`, in the same two files) |
 | `L_open`, `L_check` | linux/trash.rs `trash_to` (77-78): `open_with_top`, `unlink::check_entry` (unlink.rs 668-675) |
 | `L_rc_check`, `L_rename` | linux/trash.rs `move_to` (337; `rename_checked` 378, `Taken` 382); unlink.rs `rename_checked` (745): `checked` (761), `rename_noreplace` (764, 810-813), `EEXIST`/`ENOENT` (766-773) |
 | `L_fb_lstat`, `L_fb_rename` | unlink.rs `rename_noreplace`'s fallback: `EINVAL`/`ENOSYS`/`EOPNOTSUPP` (814-819), `lstat_at` (820-821; posix/mod.rs 850), `renameat` (822-823) |
@@ -96,7 +100,7 @@ and in posix/mod.rs, live.rs, ffi.rs and nofollow.rs, everything but the calls t
 | `M_open`, `M_ident`, `M_entry` | macos/trash.rs `trash` (66), `move_held` (124): `dir_by_id` (134, 656; nofollow.rs `nofollow_prefix` 45), `ident(&url)` (170: an `lstat` of the `/.vol` path, 751), `entry_id` (207, 709: ffi.rs `getattrlistat` 191; the inode compare 728) |
 | `M_resolve`, `M_move` | macos/trash.rs `trash_item` (216, 767): `NSFileManager`'s rename of `/.vol/<dev>/<ino>/<name>`, inside which the system turns the folder's id into its path and looks that path up again |
 | `M_check` | macos/trash.rs `move_held`'s `shown` (227-230; ffi.rs `path_by_id` 364) and its failure (231-237) |
-| `D_open`, `D_check` | clean.rs `delete` (2279-2294); unlink.rs `unlink_checked` (581: `checked` 588, kind 589) or `remove_dir_checked` (621: `checked` 628, kind 629, `not_crossed` 632-634) |
+| `D_open`, `D_check` | clean.rs `delete` (`CheckedDir::open` of the item's folder); unlink.rs `unlink_checked` (`checked`, then the kind) or `remove_dir_checked` (`checked`, the kind, then `not_crossed` for a mount's root or another device) |
 | `D_unlink` | unlink.rs `unlink_checked`'s `remove_at(parent, name, 0)` (594-597) |
 | `D_open_b` | unlink.rs `remove_dir_checked`: `open_child` (635; 1209-1210, posix/mod.rs `OPEN_DIR` 297-298), `stat_fd` and the compare (636-642), `MountCheck` where statx did not say (645-649; Linux 1563-1598, macOS 1608) |
 | `E_list`, `E_next`, `E_stat`, `E_open`, `E_unlink`, `E_up` | unlink.rs `empty` (1024): `list` (1131, called at 1032 and 1105; posix/mod.rs `list_names` 882), the next name (1045), `stat_at` (1069-1077; on macOS posix/mod.rs `lstat_at` 850), the mount and device check (1079-1082), `open_with` (1085-1092; posix/mod.rs `open_with` 317 with `OPEN_DIR`), the compare (1093-1099), `MountCheck` (1100-1104), `remove_at` (1120-1125), the emptied level's `rmdir` (1047-1061) |
@@ -352,6 +356,10 @@ file, and the volume's root is a folder. It assumes the following:
   `no_mount_in`, speaks alone for what is mounted in it. `rechecked` runs the same steps again. The plan's
   refusals here are those it reads now; those it takes from the saved scan, for an entry the scan holds, are
   left out with the index.
+- **Folders with more than one hard link** (HFS+, macOS). The tree holds none, and the other program makes
+  none. So the plan's refusal of an item that is or holds one (`judged`'s `hard_linked_folder`, from
+  `walked_by`'s `linked`) never decides here, and the window docs/limits.md states for `--permanent` (a
+  folder linked into the item after the plan is emptied under its other links too) is outside the model.
 - **Device and inode.** The property compares (device, inode), as the code and docs/limits.md do: an entry
   given the item's inode number after the item was removed has the plan's identity, and moving or removing it
   passes. On a filesystem whose inode numbers are not stable this is not the same entry.
@@ -366,6 +374,14 @@ and `--from` handles; the MCP approval; iCloud's refusals; the bytes `clean` rep
 mount table's fallback in `MountCheck` (where mount ids cannot be read).
 
 ## Last result
+
+2027-01-01, on 766fd3f4, with TLC 1.7.4: the model, configs and mutants of 2026-12-28 with their comments and
+cites brought up to date, the PlusCal and its translation unchanged. On a Linux x86-64 virtual machine, at the
+commit that moved "Last confirmed against": the eleven safety configs and the six wide ones passed, each with
+the state count in the table above; each of the seven `limits/` configs failed as its header says; each of the
+20 mutants was killed. The same files passed the safety configs, `--limits` and `--mutants` on an
+Apple-silicon Mac too, with the code just before 766fd3f4, whose change to the listed files touches no
+function in the table. That pass was not timed: the times in this skill are those of 2026-12-28.
 
 2026-12-28, on P5-CORE-33's branch, with TLC 1.7.4 and 4 workers on an Apple-silicon Mac with other work running
 (load average 4 to 15):

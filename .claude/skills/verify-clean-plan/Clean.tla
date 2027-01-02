@@ -198,11 +198,11 @@ define
            ELSE IF p3 = "R" THEN << NameOf(p2), NameOf(p1), NameOf(o) >>
            ELSE IF p4 = "R" THEN << NameOf(p3), NameOf(p2), NameOf(p1), NameOf(o) >>
            ELSE None
-    \* fd_path (linux/mounts.rs:500; macos/volume.rs:74): the path the system
+    \* fd_path (linux/mounts.rs, macos/volume.rs): the path the system
     \* gives for a descriptor's directory now, joined with n.
     FdPath(fd, n) == LET q == PathOf(fd.obj) IN IF q = None THEN None ELSE Append(q, n)
     PrefixOf(q, r) == Len(q) <= Len(r) /\ SubSeq(r, 1, Len(q)) = q
-    \* mount_point_under (linux/mounts.rs:518; macos/volume.rs:87): the mount
+    \* mount_point_under (linux/mounts.rs, macos/volume.rs): the mount
     \* table read now, a mount point it lists at the path q or under it.
     TableAt(q) == q # None /\ \E m \in mounts : /\ m.listed /\ PathOf(m.at) # None
                                               /\ PrefixOf(q, PathOf(m.at))
@@ -245,10 +245,11 @@ variables
 begin
 \* ---- The plan (clean_plan_until; clean_recheck_until in the second round) ----
 P_read:
-    \* read_item (clean.rs:711-751): the entry at /a/b, read through its
-    \* folder without following a link (stat_in_dir); refusal (:1730): a
-    \* symbolic link, a mount point (:1757). The second round (rechecked,
-    \* :491-525) also wants the answered plan's (dev, ino) (:503-506, 517).
+    \* read_item (clean.rs): the entry at /a/b, read through its folder
+    \* without following a link (read_entry, live.rs stat_in_dir); refusal:
+    \* a symbolic link, a mount point (read_item's mount_point). The second
+    \* round (rechecked) also wants the answered plan's (dev, ino): the
+    \* path's stat, then the plan made again, each against shown.idents.
     \* What refusal takes from the saved scan, for an entry the scan holds,
     \* is left out with the index: the plan here refuses on what it reads now.
     with r = PlanLook do
@@ -263,7 +264,8 @@ P_read:
             goto Finish;
         else
             \* The act compares with the answered plan's (dev, ino): the plan
-            \* made again keeps the first round's (clean.rs:498, 2085).
+            \* made again keeps the first round's (rechecked starts from a
+            \* clone of shown, and clean_execute_until acts on its idents).
             if round = 1 then
                 plan := [ident |-> r.st.ident, kind |-> r.st.kind];
             end if;
@@ -271,18 +273,21 @@ P_read:
         end if;
     end with;
 P_table:
-    \* holds_mount (clean.rs:727-729): for the Trash, a directory the mount
-    \* table lists a mount point in (refusal, :1763).
+    \* read_item's holds_mount (clean.rs): for the Trash, a directory the
+    \* mount table lists a mount point in (refusal, as a mount_point).
     if Method = "trash" /\ plan.kind = "dir" /\ TableAt(FdPath(pfd, "b")) then
         outcome := IF round = 1 THEN "planrefused" ELSE "refused";
         goto Finish;
     end if;
 P_walk:
-    \* judged (clean.rs:863-894): a directory is measured by a walk of it,
-    \* held open as the plan's entry (hold, :821; hold_as, :794), that stays
-    \* on its volume (walk_options, :1329) and is told of each mount it does
-    \* not enter (walked_by, :1648-1653); for the Trash a mount met refuses
-    \* the item (:887-892).
+    \* judged (clean.rs): a directory is measured by a walk of it, held open
+    \* as the plan's entry (hold, hold_as), that stays on its volume
+    \* (walk_options' one_file_system) and is told of each mount it does not
+    \* enter (walked_by's Skipped arm); for the Trash a mount met refuses the
+    \* item (judged's mount_point). A folder with more than one hard link
+    \* that the walk meets (walked_by's linked) refuses the item by either
+    \* method (hard_linked_folder): the tree holds none, and the other
+    \* program makes none, so that refusal decides nothing here.
     with r = PlanLook do
         if plan.kind = "dir" /\ (r.err # "ok" \/ r.st.ident # plan.ident \/ r.st.kind # "dir") then
             outcome := IF round = 1 THEN "planfailed" ELSE "changed";
@@ -304,10 +309,10 @@ P_walk:
         end if;
     end with;
 
-\* ---- The Trash: no_mount_in, for a directory (trash, clean.rs:2146-2150) ----
+\* ---- The Trash: no_mount_in, for a directory (trash, clean.rs) ----
 N_open:
-    \* no_mount_in (clean.rs:2211): CheckedDir::open(parent) (:2217;
-    \* unlink.rs:82, walk :128-173), "a" from "/" with O_NOFOLLOW.
+    \* no_mount_in (clean.rs): CheckedDir::open(parent) (unlink.rs, through
+    \* its walk), "a" from "/" with O_NOFOLLOW.
     with r = WayOpen do
         wayLink := wayLink \/ (r.err = "ok" /\ LinkOnWay);
         if r.err # "ok" then
@@ -318,7 +323,7 @@ N_open:
         end if;
     end with;
 N_stat:
-    \* holding.stat(name) is the plan's (dev, ino) (clean.rs:2218)
+    \* holding.stat(name) is the plan's (dev, ino) (no_mount_in)
     with s = StatAt(fdN, "b") do
         if s.err # "ok" \/ s.ident # plan.ident then
             outcome := "changed";
@@ -326,7 +331,7 @@ N_stat:
         end if;
     end with;
 N_path:
-    \* holding.mount_point_under(name) (clean.rs:2219; unlink.rs:409-412):
+    \* holding.mount_point_under(name) (no_mount_in; CheckedDir's, unlink.rs):
     \* fd_path(holding), the folder's path now, joined with the name ...
     npath := FdPath(fdN, "b");
 N_table:
@@ -566,9 +571,9 @@ M_check:
     end if;
     goto Finish;
 
-\* ---- --permanent: delete (clean.rs:2279-2294) ----
+\* ---- --permanent: delete (clean.rs) ----
 D_open:
-    \* CheckedDir::open(parent) (clean.rs:2285; unlink.rs:82)
+    \* CheckedDir::open(parent) (delete; unlink.rs)
     with r = WayOpen do
         wayLink := wayLink \/ (r.err = "ok" /\ LinkOnWay);
         if r.err # "ok" then
