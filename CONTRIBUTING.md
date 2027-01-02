@@ -60,6 +60,7 @@ disagree, so a pin changes in both places in the same pull request.
 | `cargo-auditable` | 0.7.7 | `just setup` | the dependency list embedded in the binary `just deb` packages, as in the release archives |
 | `cargo-dist` | 0.33.1 | `just setup`, from the GitHub tag (later releases are not on crates.io) | release builds (the `dist` command) |
 | `hyperfine` | 2.0.0 | `just setup` | the benchmark harness |
+| `cargo-mutants` | 27.1.0 | `just setup` | mutation testing of a change (`just mutants`) |
 | `mandoc` | system package | `just setup` (apt) on Linux; ships with macOS | linting the man page |
 | `lintian` | system package | `just setup` (apt), Linux only | linting the `.deb` packages |
 | `xmllint` | system package | `just setup` (apt `libxml2-utils`) on Linux; ships with macOS | validating SVG output |
@@ -80,6 +81,7 @@ disagree, so a pin changes in both places in the same pull request.
 | `just stress` | the race loops, ignored tests run by name in a release build: each races a change of the tree (an entry swapped for a symbolic link, or exchanged with one) against a clean plan, an MCP tool call, a write, a move to the Trash or a walk, hundreds to thousands of times; `nightly-fuzz.yml`'s stress job runs them |
 | `just test-pkg P2-QRY-06` | the tests of one package (names starting `p2_qry_06_`) |
 | `just test-crate duscope-core` | the tests of one crate |
+| `just mutants [BASE] [ARGS]` | mutation testing of the change since `BASE` (`main`): each line it adds or edits in a tracked Rust file is changed, one mutant at a time, and the tests of its package run on it in a debug build; prints the mutants no test caught and fails on any. Not part of `just check`, and no CI job runs it: it takes minutes to hours |
 | `just size [TARGET]` | release build and the stripped binary size against the budget (`size_budget`, 10 MB) |
 | `just repro` | the reproducible release build, printing the binary's SHA-256 |
 | `just repro-dist TARGET` | a release archive's binary for `TARGET`, built as `release.yml` builds it, printing its SHA-256 (`docs/RELEASING.md` compares it with the archive's) |

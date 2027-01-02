@@ -38,6 +38,8 @@ cargo_dist_version := "0.33.1"
 # The commit of dist's v0.33.1 tag: a tag can move, a commit cannot.
 cargo_dist_rev := "665cb7d48902a30386857f8f679e1b1942876f06"
 hyperfine_version := "2.0.0"
+# Mutation testing of a change (`just mutants`).
+cargo_mutants_version := "27.1.0"
 # The nightly toolchain cargo fuzz runs on: a dated one, so a fuzz run reproduces (P2-TEST-01).
 # `just setup` installs it; ci.yml's fuzz-smoke and nightly-fuzz.yml read it here.
 fuzz_toolchain := "nightly-2026-10-23"
@@ -86,6 +88,7 @@ setup:
     install cargo-deb {{cargo_deb_version}} cargo-deb@{{cargo_deb_version}}
     install cargo-auditable {{cargo_auditable_version}} cargo-auditable@{{cargo_auditable_version}}
     install hyperfine {{hyperfine_version}} hyperfine@{{hyperfine_version}}
+    install cargo-mutants {{cargo_mutants_version}} cargo-mutants@{{cargo_mutants_version}}
     # dist releases after 0.32 are published on GitHub only, not on crates.io.
     install cargo-dist {{cargo_dist_version}} --git https://github.com/axodotdev/cargo-dist --rev {{cargo_dist_rev}} cargo-dist
     cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
@@ -368,6 +371,37 @@ test-pkg id:
 # The tests of one crate: `just test-crate duscope-core`
 test-crate crate:
     cargo test -p {{crate}}
+
+# cargo-mutants changes each line a change adds or edits in a tracked Rust file (the working
+# tree against its merge base with `base`), one mutant at a time, and runs the tests of the
+# mutated file's package on it. Debug builds, as `just check` tests, each in a copy of the
+# tree under TMPDIR without the files git ignores and in the copy's own target directory,
+# whatever CARGO_TARGET_DIR says. `args` go to cargo mutants (`just mutants main
+# --test-workspace=true` runs every package's tests). Not in `just check`, no CI job: a run
+# takes minutes to hours with the size of the change.
+# Mutation testing of a change: prints the mutants no test caught, and fails on any
+mutants base="main" *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for arg in {{args}}; do
+      case $arg in
+        *--release*|*--profile*) echo "mutants: debug builds only, as \`just check\` tests: $arg" >&2; exit 1 ;;
+      esac
+    done
+    out=target/mutants
+    mkdir -p "$out"
+    git diff "$(git merge-base {{quote(base)}} HEAD)" -- '*.rs' > "$out/change.diff"
+    [[ -s $out/change.diff ]] || { echo "mutants: no tracked Rust file changed since {{base}}" >&2; exit 1; }
+    # A run that makes no mutant writes no list, so the last run's goes first.
+    rm -rf "$out/mutants.out"
+    rc=0
+    env -u CARGO_TARGET_DIR -u CARGO_BUILD_TARGET_DIR \
+      cargo mutants --in-diff "$out/change.diff" --gitignore=true --output "$out" {{args}} || rc=$?
+    if [[ -s $out/mutants.out/missed.txt ]]; then
+      echo "mutants: no test caught these mutants of the change:"
+      cat "$out/mutants.out/missed.txt"
+    fi
+    exit "$rc"
 
 # rustdoc for the workspace with warnings denied
 docs:
