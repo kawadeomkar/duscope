@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
-use std::io;
+use std::io::{self, Read as _, Seek as _};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -218,6 +218,25 @@ struct Table {
     unlisted: HashSet<(u64, u64)>,
 }
 
+/// The mount of `mounts` holding `real`: the one of id `mnt_id` where there
+/// is one, else the longest mount point `real` starts with; with `at_point`,
+/// only one mounted at `real`.
+fn holding<'m>(
+    mounts: &'m [Mount],
+    real: &Path,
+    mnt_id: Option<u64>,
+    at_point: bool,
+) -> Option<&'m Mount> {
+    let found = match mnt_id {
+        Some(id) => mounts.iter().find(|m| m.id == id),
+        None => mounts
+            .iter()
+            .filter(|m| real.starts_with(&m.path))
+            .max_by_key(|m| m.path.as_os_str().len()),
+    };
+    found.filter(|m| !at_point || m.path == real)
+}
+
 impl Table {
     /// The mount holding `real`: by `mnt_id` (the reusable id, as
     /// `STATX_MNT_ID` gives it) when there is one, else by the longest
@@ -237,16 +256,7 @@ impl Table {
         dev: Option<u64>,
         read_table: impl FnOnce() -> io::Result<Vec<Mount>>,
     ) -> io::Result<Mount> {
-        let find = |mounts: &[Mount]| -> Option<Mount> {
-            let found = match mnt_id {
-                Some(id) => mounts.iter().find(|m| m.id == id),
-                None => mounts
-                    .iter()
-                    .filter(|m| real.starts_with(&m.path))
-                    .max_by_key(|m| m.path.as_os_str().len()),
-            };
-            found.filter(|m| !at_point || m.path == real).cloned()
-        };
+        let find = |mounts: &[Mount]| holding(mounts, real, mnt_id, at_point).cloned();
         // The file's device, where a lookup by path found a mount of another.
         let other_device =
             |found: &Mount| dev.filter(|&dev| mnt_id.is_none() && dev != found.fs_dev);
@@ -285,6 +295,8 @@ impl Mounts {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .mount_of(real, mnt_id, at_point, dev, || {
+                #[cfg(test)]
+                TABLE_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Ok(parse_mountinfo(&fs::read("/proc/self/mountinfo")?))
             })
     }
@@ -292,9 +304,10 @@ impl Mounts {
     /// The real path of `name` in `dir`, open on `fd`: the walk root's real
     /// path, read once, joined with the names below it. A directory reached
     /// through a link followed under `--follow-symlinks` has its resolved
-    /// path already. In a checked walk (an MCP tool call's, whose root is
-    /// held) nothing is resolved by path: the kernel's name for `fd`, the
-    /// directory the walk holds open, joined with `name`.
+    /// path already. In a checked walk (one whose root is held: a scan from a
+    /// shell of any root but `/`, an MCP tool call's) nothing is resolved by
+    /// path: the kernel's name for `fd`, the directory the walk holds open,
+    /// joined with `name`.
     fn real(&self, dir: &DirHandle, fd: BorrowedFd<'_>, name: &[u8]) -> io::Result<PathBuf> {
         if dir.checked {
             return Ok(fd_path(fd)?.join(OsStr::from_bytes(name)));
@@ -437,26 +450,267 @@ impl Mounts {
     }
 }
 
-/// The volume holding the file open on `fd`, read through it: `statx` of
-/// the descriptor for its device and mount id, the mount table's line of
-/// that id (by the descriptor's own path, from `/proc/self/fd`, on a kernel
-/// before 5.8 that gives none), and `fstatvfs` for its sizes. What
-/// [`Mounts::volume`] reads of a path, of the object the descriptor holds,
-/// whatever its path leads to now.
-pub(in crate::platform) fn volume_of_fd(fd: BorrowedFd<'_>) -> io::Result<VolumeInfo> {
-    let stx = statx::statx_fd(fd, statx::BASIC & !libc::STATX_MNT_ID_UNIQUE)?;
-    let mnt_id = (stx.stx_mask & libc::STATX_MNT_ID != 0).then_some(stx.stx_mnt_id);
-    let real = match mnt_id {
-        Some(_) => PathBuf::new(),
-        None => fd_path(fd)?,
-    };
-    let mount = Mounts::default().lookup(&real, mnt_id, false, None)?;
-    let sizes = fd_sizes(fd)?;
-    Ok(describe(
-        libc::makedev(stx.stx_dev_major, stx.stx_dev_minor),
-        mount,
-        sizes,
-    ))
+/// The mount table's file, kept open, by which the kernel says whether the
+/// table changed (`proc(5)`): a trait, so that a test can stand in for the
+/// kernel.
+trait TableFile {
+    /// Whether the table changed since the file was opened, or since this
+    /// last said so: an answer of yes takes the mark away. An error where the
+    /// file has no such mark.
+    fn changed(&self) -> io::Result<bool>;
+
+    /// The table, read whole, now.
+    fn read(&self) -> io::Result<Vec<Mount>>;
+}
+
+/// `/proc/self/mountinfo`, open.
+///
+/// The kernel marks it changed for each mount made, moved or unmounted in
+/// this process's mount namespace, and for a remount that goes through the
+/// mount's own flags, as `mount(2)`'s does, from Linux 5.10, the oldest
+/// supported. It does not for a filesystem's own options changed by
+/// `fsconfig(2)` alone, nor for those of a filesystem remounted through its
+/// mount in another mount namespace, so a table held can give the options
+/// from before.
+#[derive(Debug)]
+struct MountInfo(fs::File);
+
+impl MountInfo {
+    fn open() -> io::Result<MountInfo> {
+        fs::File::open("/proc/self/mountinfo").map(MountInfo)
+    }
+}
+
+impl TableFile for MountInfo {
+    /// Asks `poll` for the mark (`POLLPRI`, which comes with `POLLERR`), and
+    /// whether the file can be written, which the kernel says of every file
+    /// that has no answer of its own to `poll`, and never of this one.
+    fn changed(&self) -> io::Result<bool> {
+        let mut ready = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: libc::POLLPRI | libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: `ready` is one valid pollfd that lives through the call,
+        // its descriptor open for the borrow of `self`; a timeout of 0 never
+        // waits.
+        while unsafe { libc::poll(&raw mut ready, 1, 0) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        if ready.revents & (libc::POLLOUT | libc::POLLNVAL) != 0 {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        Ok(ready.revents != 0)
+    }
+
+    fn read(&self) -> io::Result<Vec<Mount>> {
+        #[cfg(test)]
+        TABLE_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut text = Vec::new();
+        (&self.0).rewind()?;
+        (&self.0).read_to_end(&mut text)?;
+        Ok(parse_mountinfo(&text))
+    }
+}
+
+/// The most times one lookup reads the table: once more where the table
+/// changed during the first read, which takes several calls.
+const READS: usize = 2;
+
+/// A mount table as last read, and the file it was read through, kept open.
+#[derive(Debug)]
+struct Kept<F> {
+    /// Empty where no read of the table is known to be current.
+    mounts: Vec<Mount>,
+    file: Option<F>,
+}
+
+impl<F: TableFile> Kept<F> {
+    const fn new() -> Kept<F> {
+        Kept {
+            mounts: Vec::new(),
+            file: None,
+        }
+    }
+
+    /// The mount `find` gives: of the table held where nothing changed since
+    /// it was read, else of one read now; of one read now too where the table
+    /// held does not give it, as for a mount seen the moment before the
+    /// kernel marks it, or gives it where `here` says the caller does not see
+    /// it: the kernel does not mark the rename of a directory above a mount.
+    /// What a read now gives is the answer, wherever that puts the mount.
+    /// `open` opens the table's file.
+    ///
+    /// A mount's id, read before this call, finds it though the kernel hands
+    /// the ids of unmounted mounts on: it does so after the unmount, which it
+    /// marks, so the mark is there before the id is another mount's.
+    ///
+    /// The kernel gives the mark once. This call drops the table held as it
+    /// takes the mark, before it reads, and its callers share the table under
+    /// one lock, so nobody finds the mark gone and the old table still there:
+    /// no other thread, nor a later call where the read failed. The table is
+    /// held again only once a poll after the read says that it did not change
+    /// meanwhile. One that changed during each of [`READS`] reads, or whose
+    /// file has no mark, answers this call alone.
+    fn mount(
+        &mut self,
+        open: impl Fn() -> io::Result<F>,
+        find: impl Fn(&[Mount]) -> Option<&Mount>,
+        here: impl Fn(&Mount) -> bool,
+    ) -> io::Result<Mount> {
+        let file = self.file.take();
+        let current = file
+            .as_ref()
+            .is_some_and(|f| matches!(f.changed(), Ok(false)));
+        if current && let Some(found) = find(&self.mounts).filter(|m| here(m)) {
+            self.file = file;
+            return Ok(found.clone());
+        }
+        self.mounts.clear();
+        let file = file.map_or_else(open, Ok)?;
+        let missing = || io::Error::new(io::ErrorKind::NotFound, "no mount holds the path");
+        let mut found = None;
+        for _ in 0..READS {
+            let mounts = file.read()?;
+            found = find(&mounts).cloned();
+            match file.changed() {
+                Ok(true) => {}
+                Ok(false) => {
+                    (self.mounts, self.file) = (mounts, Some(file));
+                    return found.ok_or_else(missing);
+                }
+                Err(_) => return found.ok_or_else(missing),
+            }
+        }
+        self.file = Some(file);
+        found.ok_or_else(missing)
+    }
+}
+
+/// The mount table of one checked walk, which its reads of volumes through
+/// descriptors share: read at the first of them, its root's, and again where
+/// a mount changed since, or is at another path ([`Kept::mount`]).
+#[derive(Debug)]
+pub(super) struct WalkTable(Mutex<Kept<MountInfo>>);
+
+impl Default for WalkTable {
+    fn default() -> WalkTable {
+        WalkTable(Mutex::new(Kept::new()))
+    }
+}
+
+impl WalkTable {
+    /// The mount of the directory `stx` describes, read through a
+    /// descriptor: by the reusable id `statx` gives, or on a kernel before
+    /// 5.8 that gives none by `real`, its real path, and with `at_point` only
+    /// one mounted there. A table read before answers by an id only with a
+    /// mount at the directory's path now: mounted there with `at_point`, a
+    /// mount's root met by its name, else there or above it.
+    fn mount(
+        &self,
+        stx: &libc::statx,
+        at_point: bool,
+        real: impl FnOnce() -> io::Result<PathBuf>,
+    ) -> io::Result<Mount> {
+        let mnt_id = (stx.stx_mask & libc::STATX_MNT_ID != 0).then_some(stx.stx_mnt_id);
+        let real = match mnt_id {
+            // Where it cannot be read, as a path longer than a page, it is no
+            // mount's, and the table is read again.
+            Some(_) => real().unwrap_or_default(),
+            None => real()?,
+        };
+        // The kernel's name for a mount's root whose own directory was
+        // removed (a bind mount's source) ends so; the table's does not.
+        let removed = real.as_os_str().as_bytes().strip_suffix(b" (deleted)");
+        let here = |m: &Mount| {
+            if at_point {
+                return m.path == real;
+            }
+            real.starts_with(&m.path) || removed == Some(m.path.as_os_str().as_bytes())
+        };
+        let only_there = at_point && mnt_id.is_none();
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).mount(
+            MountInfo::open,
+            |mounts| holding(mounts, &real, mnt_id, only_there),
+            here,
+        )
+    }
+
+    /// The volume holding the file open on `fd`, read through it: `statx` of
+    /// the descriptor for its device and mount id, the mount table's line of
+    /// that id (by the descriptor's own path, from `/proc/self/fd`, on a
+    /// kernel before 5.8 that gives none), and `fstatvfs` for its sizes. What
+    /// [`Mounts::volume`] reads of a path, of the object the descriptor
+    /// holds, whatever its path leads to now.
+    pub(super) fn volume_of_fd(&self, fd: BorrowedFd<'_>) -> io::Result<VolumeInfo> {
+        let stx = statx::statx_fd(fd, statx::BASIC & !libc::STATX_MNT_ID_UNIQUE)?;
+        let mount = self.mount(&stx, false, || fd_path(fd))?;
+        let sizes = fd_sizes(fd)?;
+        Ok(describe(
+            libc::makedev(stx.stx_dev_major, stx.stx_dev_minor),
+            mount,
+            sizes,
+        ))
+    }
+
+    /// The volume mounted at `name` in the directory open on `parent`, as
+    /// [`Mounts::mount_info`] reads one at a path, through descriptors: the
+    /// entry's mount id from `statx` relative to `parent`, without triggering
+    /// an automount, the mount table's line of that id, and for a quiet class
+    /// the sizes from `fstatvfs` of a descriptor of the entry opened as a
+    /// path only.
+    pub(super) fn mount_info_at(
+        &self,
+        parent: BorrowedFd<'_>,
+        name: &NameRef,
+    ) -> io::Result<VolumeInfo> {
+        let stx = statx::statx_at(parent, name, libc::STATX_MNT_ID | libc::STATX_INO)?;
+        let mount = self.mount(&stx, true, || {
+            Ok(fd_path(parent)?.join(OsStr::from_bytes(name.as_bytes())))
+        })?;
+        let quiet = !matches!(
+            class(&mount.fs_type.to_lowercase()),
+            VolumeClass::Network | VolumeClass::Kernel
+        );
+        let sizes = if quiet {
+            posix::with_c_name(name.as_bytes(), |c_name| {
+                posix::open_with(
+                    Some(parent),
+                    c_name,
+                    libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            })
+            .and_then(|fd| fd_sizes(fd.as_fd()))
+            .unwrap_or_default()
+        } else {
+            Sizes::default()
+        };
+        Ok(describe(
+            libc::makedev(stx.stx_dev_major, stx.stx_dev_minor),
+            mount,
+            sizes,
+        ))
+    }
+}
+
+/// How often this process has read the mount table for a lookup.
+#[cfg(test)]
+pub(super) static TABLE_READS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// [`WalkTable::volume_of_fd`], from a table read for it alone.
+#[cfg(test)]
+pub(super) fn volume_of_fd(fd: BorrowedFd<'_>) -> io::Result<VolumeInfo> {
+    WalkTable::default().volume_of_fd(fd)
+}
+
+/// [`WalkTable::mount_info_at`], from a table read for it alone.
+#[cfg(test)]
+pub(super) fn mount_info_at(parent: BorrowedFd<'_>, name: &NameRef) -> io::Result<VolumeInfo> {
+    WalkTable::default().mount_info_at(parent, name)
 }
 
 /// The options of the mount holding the file open on `fd` (the per-mount
@@ -473,46 +727,6 @@ pub(in crate::platform) fn options_of_fd(fd: BorrowedFd<'_>) -> io::Result<Vec<S
     Ok(Mounts::default()
         .lookup(&real, mnt_id, false, None)?
         .options)
-}
-
-/// The volume mounted at `name` in the directory open on `parent`, as
-/// [`Mounts::mount_info`] reads one at a path, through descriptors: the
-/// entry's mount id from `statx` relative to `parent`, without triggering an
-/// automount, the mount table's line of that id, and for a quiet class the
-/// sizes from `fstatvfs` of a descriptor of the entry opened as a path only.
-pub(in crate::platform) fn mount_info_at(
-    parent: BorrowedFd<'_>,
-    name: &NameRef,
-) -> io::Result<VolumeInfo> {
-    let stx = statx::statx_at(parent, name, libc::STATX_MNT_ID | libc::STATX_INO)?;
-    let mnt_id = (stx.stx_mask & libc::STATX_MNT_ID != 0).then_some(stx.stx_mnt_id);
-    let real = match mnt_id {
-        Some(_) => PathBuf::new(),
-        None => fd_path(parent)?.join(OsStr::from_bytes(name.as_bytes())),
-    };
-    let mount = Mounts::default().lookup(&real, mnt_id, mnt_id.is_none(), None)?;
-    let quiet = !matches!(
-        class(&mount.fs_type.to_lowercase()),
-        VolumeClass::Network | VolumeClass::Kernel
-    );
-    let sizes = if quiet {
-        posix::with_c_name(name.as_bytes(), |c_name| {
-            posix::open_with(
-                Some(parent),
-                c_name,
-                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        })
-        .and_then(|fd| fd_sizes(fd.as_fd()))
-        .unwrap_or_default()
-    } else {
-        Sizes::default()
-    };
-    Ok(describe(
-        libc::makedev(stx.stx_dev_major, stx.stx_dev_minor),
-        mount,
-        sizes,
-    ))
 }
 
 /// The path the kernel holds for the file open on `fd`, as `/proc` gives
@@ -585,7 +799,8 @@ pub(in crate::platform) fn mount_point(path: &Path, meta: &fs::Metadata) -> bool
 /// read by path: its device against the directory's, read through the
 /// directory's descriptor when it was opened, and what
 /// [`CheckedDir::mount_root`] reads through that descriptor. What a delete
-/// plan judges an item by for an MCP tool call.
+/// plan judges an item by, from a shell or for an MCP tool call; it reads no
+/// walk's mount table.
 pub(in crate::platform) fn checked_mount_point(
     dir: &CheckedDir,
     name: &std::ffi::OsStr,
@@ -683,6 +898,9 @@ fn describe(dev: u64, mount: Mount, sizes: Sizes) -> VolumeInfo {
         fsevents: None,
     }
 }
+
+#[cfg(test)]
+mod kept_tests;
 
 #[cfg(test)]
 mod tests {

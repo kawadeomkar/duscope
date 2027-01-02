@@ -1806,6 +1806,8 @@ struct Walk<'a, P: ?Sized> {
     /// Each mount id met so far: its class (`None` when it could not be
     /// read), and whether its volume has been reported.
     mounts: Mutex<HashMap<u64, Met>>,
+    /// What a checked walk's reads of volumes share, for this walk alone.
+    mount_table: platform::WalkMounts,
     /// What the walk leaves out, when it leaves anything out.
     excludes: Option<Excludes<'a>>,
     /// The identities, `(dev, ino)`, of the containers the walk lists
@@ -2079,14 +2081,16 @@ fn held_root_entry(
 /// The volume of the walk's root, whose entry has the device and mount id
 /// `ident`: read through a held root's descriptors ([`WalkOptions::held_root`]),
 /// else by path; `None`, logged ([`unread_volume`]), where it cannot be read.
+/// `mounts` is the walk's.
 fn root_volume<P: Provider + ?Sized>(
     provider: &P,
+    mounts: &platform::WalkMounts,
     root: &Path,
     opts: &WalkOptions,
     (dev, mnt_id): (u64, u64),
 ) -> Option<VolumeInfo> {
     let mut volume = match opts.held_root.as_deref() {
-        Some(held) => platform::held_volume(held),
+        Some(held) => platform::held_volume(mounts, held),
         None => provider.volume(root),
     }
     .map_err(|e| unread_volume(root, &e))
@@ -2152,7 +2156,9 @@ pub fn walk_with<P: Provider + ?Sized>(
     }
     let (root_dev, root_mnt_id) = (entry.dev, entry.mnt_id);
     sink(ScanEvent::Entry(entry));
-    if let Some(volume) = root_volume(provider, root, opts, (root_dev, root_mnt_id)) {
+    let mount_table = platform::WalkMounts::default();
+    let root_ident = (root_dev, root_mnt_id);
+    if let Some(volume) = root_volume(provider, &mount_table, root, opts, root_ident) {
         root_dir.on_automounter = platform::automounter(&volume);
         summary.volumes += 1;
         sink(ScanEvent::Volume(volume));
@@ -2192,6 +2198,7 @@ pub fn walk_with<P: Provider + ?Sized>(
                 reported: true,
             },
         )])),
+        mount_table,
         excludes: Excludes::new(opts),
         containers: containers(provider, opts),
         linked: opts.follow_symlinks.then(LinkedDirs::new),
@@ -2946,7 +2953,8 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
             let volume = match skip {
                 None if dir.checked => {
                     let automount = self.mounts_on_open(dir, entry, on_automounter, automounts);
-                    platform::checked_volume(dir, entry, path.target, automount).ok()
+                    platform::checked_volume(&self.mount_table, dir, entry, path.target, automount)
+                        .ok()
                 }
                 None => self.provider.volume(path.get()).ok(),
                 Some(_) => met,
@@ -2995,7 +3003,7 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
             return met.info.clone();
         }
         let info = if dir.checked && path.target.is_none() {
-            platform::checked_mount_info(dir, entry).ok()
+            platform::checked_mount_info(&self.mount_table, dir, entry).ok()
         } else {
             self.provider.mount_info(path.get(), entry.dev).ok()
         };
