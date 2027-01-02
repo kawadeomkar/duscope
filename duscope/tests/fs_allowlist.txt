@@ -329,8 +329,6 @@ walk: .metadata()
 
 ## crates/duscope-walk/src/platform/linux/mounts.rs
 
-lookup: fs::read
-  /proc/self/mountinfo, a fixed path: the kernel's table of the layout.
 fd_path: fs::read_link
   /proc/self/fd/<n> of a directory a checked walk holds open (the root of a
   scan from a shell, unless it is `/`, or of an MCP tool call, a volume it
@@ -353,8 +351,12 @@ open: File::open
   read. The walk asks poll of the descriptor whether a mount changed since it
   last read what is mounted where. A checked walk reads the table through it
   too, again, whole, where a mount changed, where the file cannot say, or where
-  the table kept lacks the mount looked up or has it at another path. Nothing
-  else is read of it, and it is closed when the walk returns.
+  the table kept lacks the mount looked up or has it at another path. A
+  provider opens it once too, at the first mount it looks up by a path, asks
+  poll of it before the table it holds answers, and reads the table through it
+  again, whole, where a mount changed or the table does not give the mount; a
+  check of a filesystem's options opens it for its one lookup. Nothing else is
+  read of it, and a walk's and its provider's are closed when the walk returns.
 mount_table: fs::read
   /proc/self/mountinfo, a fixed path: the kernel's table of the layout, read once
   by an incremental rescan to compare the mounts below its root with the

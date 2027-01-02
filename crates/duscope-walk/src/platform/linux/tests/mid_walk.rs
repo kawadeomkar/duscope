@@ -698,6 +698,35 @@ fn made_after_another_was_read(env: &TestEnv, root: &Path) {
 }
 
 #[test]
+#[ignore = "mounts filesystems as root; DUSCOPE_TEST_PLATFORM=1"]
+fn p5_walk_21_linux_a_mount_in_the_place_of_another_is_read_by_path_for_what_it_is() {
+    // Without a held root a mount's volume is looked up by path, in the
+    // table read at the walk's start, for its root. A mount is replaced by
+    // another, at its point and on its id, before its folder is listed.
+    in_its_own_namespace(
+        "p5_walk_21_linux_a_mount_in_the_place_of_another_is_read_by_path_for_what_it_is",
+        |env, dir| in_the_place_of_another(env, &dir.join("tree")),
+    );
+}
+
+fn in_the_place_of_another(env: &TestEnv, root: &Path) {
+    for how in HOW {
+        for new in ["bpf", "ramfs"] {
+            let point = root.join("p/m1");
+            fs::create_dir_all(&point).unwrap();
+            let change = Change {
+                old: ("tmpfs", &point),
+                new: (new, &point),
+                at: (&root.join("p"), Step::Reads),
+            };
+            let seen = walk_through(env, root, how, false, &change);
+            taken_for(&seen, &point, new, &format!("{}, {new}", how.0));
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+}
+
+#[test]
 #[ignore = "mounts a tmpfs as root; DUSCOPE_TEST_PLATFORM=1"]
 fn p5_walk_21_linux_links_into_one_mount_read_the_mount_table_as_one_does() {
     in_its_own_namespace(
