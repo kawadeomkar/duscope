@@ -3678,8 +3678,10 @@ fn p5_core_35_a_plan_in_a_child_process() {
 /// its parent's whole path takes 64 times as long. The entries are given
 /// as the walk delivers them, without the walk, whose own time on macOS
 /// grows with the square of a chain's depth (in the kernel). The least of
-/// up to ten runs each, taken in turns, as in
-/// [`p5_sec_19_a_plans_time_grows_less_than_the_square_of_the_depth`].
+/// up to thirty runs each, taken in turns, so that a load that comes and
+/// goes slows both alike, and no one slow run fails it. It gives up after
+/// ten of each where all are past twice the bound, as they are for matching
+/// that grows with the square.
 #[test]
 fn p5_core_35_a_plans_matching_under_the_scans_excludes_grows_less_than_the_square_of_the_depth() {
     const SHALLOW: u32 = 200;
@@ -3717,11 +3719,12 @@ fn p5_core_35_a_plans_matching_under_the_scans_excludes_grows_less_than_the_squa
         };
         timed(SHALLOW);
         let (mut shallow, mut deep) = (Duration::MAX, Duration::MAX);
-        for _ in 0..10 {
+        for round in 1..=30 {
             shallow = shallow.min(timed(SHALLOW));
             deep = deep.min(timed(DEEP));
-            // Within the bound, or so far past it that no load explains it.
-            if deep < shallow * 16 || deep > shallow * 64 {
+            // Within the bound, or past twice the bound in every one of ten
+            // rounds or more.
+            if deep < shallow * 16 || (round >= 10 && deep > shallow * 32) {
                 break;
             }
         }

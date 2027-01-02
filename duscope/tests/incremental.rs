@@ -9,6 +9,7 @@
 use std::fs;
 use std::path::Path;
 use std::process::Output;
+use std::time::{Duration, Instant};
 
 use duscope_core::query::timegrammar;
 use duscope_testkit::TestEnv;
@@ -186,6 +187,41 @@ fn recorded_options(env: &TestEnv, id: &str) -> Value {
     options
 }
 
+/// How long a test waits for a scan during which no directory on its
+/// root's path changed.
+const QUIET: Duration = Duration::from_secs(60);
+
+/// Saves a scan of `root` with `save` until no directory on `root`'s path
+/// changed while it ran, within [`QUIET`]: its envelope, and the path's
+/// ctimes, the same before the scan and after it, where the platform keeps
+/// a history to check them by. The directories above the test's own, the
+/// temporary directory among them, are other processes' and other tests'
+/// too, and change when they make or remove an entry there; a saved scan
+/// during which one changed is removed, and the scan taken again.
+fn saved_while_the_path_held(
+    env: &TestEnv,
+    root: &Path,
+    save: impl Fn() -> Value,
+) -> (Value, Option<Vec<i64>>) {
+    let started = Instant::now();
+    loop {
+        let before = duscope_walk::fsevents::path_ctimes(root);
+        let saved = save();
+        let after = duscope_walk::fsevents::path_ctimes(root);
+        if before == after {
+            return (saved, after);
+        }
+        let id = saved["scan"]["id"].as_str().unwrap();
+        fs::remove_file(env.index_dir().join("scans").join(format!("{id}.db"))).unwrap();
+        assert!(
+            started.elapsed() < QUIET,
+            "a directory on {}'s path changed during each scan for {QUIET:?}: \
+             {before:?}, then {after:?}",
+            root.display()
+        );
+    }
+}
+
 /// A scan records with its options what the next rescan checks it
 /// against: each file its options name as it was before the scan read it,
 /// and, where the platform keeps a change history, the ctimes of the root's
@@ -203,17 +239,19 @@ fn p5_core_20_a_scan_records_what_the_next_rescan_checks() {
     let excludes = base.join("excludes.txt");
     fs::write(&excludes, "*.tmp\n").unwrap();
     let from = excludes.to_str().unwrap();
-    let saved = ok(&run(
-        &env,
-        &[
-            "scan",
-            root.to_str().unwrap(),
-            "--exclude-from",
-            from,
-            "--save",
-            "--json",
-        ],
-    ));
+    let (saved, path_ctimes) = saved_while_the_path_held(&env, &root, || {
+        ok(&run(
+            &env,
+            &[
+                "scan",
+                root.to_str().unwrap(),
+                "--exclude-from",
+                from,
+                "--save",
+                "--json",
+            ],
+        ))
+    });
     let id = saved["scan"]["id"].as_str().unwrap();
     let options = recorded_options(&env, id);
     assert!(options.get("full_read_started_at").is_none(), "{options}");
@@ -226,7 +264,7 @@ fn p5_core_20_a_scan_records_what_the_next_rescan_checks() {
         "{options}"
     );
     // The root's path, where the platform keeps a history to check it by.
-    match duscope_walk::fsevents::path_ctimes(&root) {
+    match path_ctimes {
         Some(now) => assert_eq!(options["path_ctimes"], serde_json::json!(now)),
         None => assert!(options.get("path_ctimes").is_none(), "{options}"),
     }
@@ -268,11 +306,12 @@ fn p5_core_20_a_scan_records_its_exclude_dialect_beside_what_the_next_rescan_che
         args.extend_from_slice(more);
         ok(&run(&env, &args))
     };
-    let saved = scan(&["--save", "--json"]);
+    let (saved, path_ctimes) =
+        saved_while_the_path_held(&env, &root, || scan(&["--save", "--json"]));
     let id = saved["scan"]["id"].as_str().unwrap();
     let options = recorded_options(&env, id);
     assert_eq!(options["exclude_dialect"], "glob", "{options}");
-    match duscope_walk::fsevents::path_ctimes(&root) {
+    match path_ctimes {
         Some(now) => assert_eq!(options["path_ctimes"], serde_json::json!(now)),
         None => assert!(options.get("path_ctimes").is_none(), "{options}"),
     }
