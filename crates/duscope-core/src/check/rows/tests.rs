@@ -235,7 +235,7 @@ fn version(file: &Path) -> (String, String) {
 fn counts_its_own_in_2_2(id: u32, apparent: u64) -> String {
     format!(
         "dirs row {id}: its cum_apparent {apparent} is not what the rows of its subtree make, 0: \
-         an excluded directory counts nothing in a file of index_version 2.2 or later"
+         an excluded directory counts nothing in its totals"
     )
 }
 

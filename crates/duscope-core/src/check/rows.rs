@@ -477,7 +477,7 @@ fn close(open: &mut Vec<Open>, hold: Hold) -> rusqlite::Result<()> {
                 continue;
             }
             let why = if dir.excluded {
-                ": an excluded directory counts nothing in a file of index_version 2.2 or later"
+                ": an excluded directory counts nothing in its totals"
             } else {
                 ""
             };
