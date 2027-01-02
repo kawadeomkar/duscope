@@ -1,0 +1,12 @@
+# Methods no code of the workspace may call, each with the one to call in its place.
+#
+# termlens reads a pseudo-terminal's screen row by row in these four. A line longer than the
+# terminal is wide goes on in the next row, so a phrase across the wrap is in no row, and an
+# assertion on it passes or fails by the length of the paths on the line, which TMPDIR sets.
+# Screen::logical_text() joins the rows a wrap split: read the screen through it.
+disallowed-methods = [
+    { path = "termlens::Screen::text", reason = "a phrase the terminal wrapped is split over two rows: read Screen::logical_text(), which joins them" },
+    { path = "termlens::Screen::full_text", reason = "a phrase the terminal wrapped is split over two rows: read Screen::logical_text(), which joins them" },
+    { path = "termlens::Screen::contains", reason = "it matches row by row, so a phrase the terminal wrapped is not found: match Screen::logical_text()" },
+    { path = "termlens::Screen::find", reason = "it matches row by row, so a phrase the terminal wrapped is not found: match Screen::logical_text()" },
+]

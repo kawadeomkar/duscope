@@ -344,11 +344,14 @@ test-locale:
     cargo test --workspace -- --skip p0_test_01_tree_builds_and_reports_its_time --skip p0_test_01_rebuild_lists_identically
 
 # The `pixels` feature on its toolchain (CI's `pixels` job): clippy over duscope-treemap, the
-# one crate with code behind the feature; the binary built with it; the feature's tests,
-# which run the probe against mocked terminals (Kitty graphics, Sixel, iTerm2, none, silent);
-# and the symbol test, on the binary the feature's code is built into
+# one crate with code behind the feature; clippy over the PTY tests built with it, which
+# compile pixels.rs, for the screen reads clippy.toml disallows alone; the binary built with
+# it; the feature's tests, which run the probe against mocked terminals (Kitty graphics,
+# Sixel, iTerm2, none, silent); and the symbol test, on the binary the feature's code is
+# built into
 pixels:
     cargo +{{pixels_toolchain}} clippy --locked -p duscope-treemap --features pixels --all-targets --no-deps -- -D clippy::all
+    cargo +{{pixels_toolchain}} clippy --locked -p duscope --features pixels --test pty --no-deps -- -A clippy::all -A clippy::pedantic -D clippy::disallowed_methods
     cargo +{{pixels_toolchain}} build --locked -p duscope --features pixels
     cargo +{{pixels_toolchain}} test --locked -p duscope-treemap --features pixels -- p4_tui_07_
     cargo +{{pixels_toolchain}} test --locked -p duscope --features pixels --test pixels --test pty --test symbols -- p4_tui_07_ p4_tui_03_ p5_sec_22a_the_binary_imports_
