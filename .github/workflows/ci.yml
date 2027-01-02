@@ -452,7 +452,9 @@ jobs:
     # beyond 15% fails only when a second measurement reproduces it. main keeps its
     # result whatever the comparison says, so a slowdown merged on purpose fails
     # pull requests only until main's own results make up most of each CPU model's
-    # five.
+    # five. Steps that each pass that check add up (four of 14% are 69%), so the
+    # same figures are also held to the oldest five of the baselines fetched: more
+    # than 30% above them is one warning on the run, and fails nothing.
     name: bench-regression (${{ matrix.os }})
     if: github.event_name != 'pull_request' || github.base_ref == 'main' || contains(github.event.pull_request.labels.*.name, 'full-ci')
     strategy:
@@ -518,15 +520,24 @@ jobs:
             python3 bench/compare.py "$1" "${baselines[@]}" --tree T1 --last 5 --tolerance 0.15
           }
           status=0
-          compare "$FILE" || status=$?
+          measured=$FILE
+          compare "$measured" || status=$?
           if (( status == 1 )); then
             echo "::warning title=bench-regression::beyond 15% on the first measurement; measuring again"
-            again=$(bench/run.sh run --subject duscope --tool-path "duscope=$PWD/target/release/duscope" \
+            measured=$(bench/run.sh run --subject duscope --tool-path "duscope=$PWD/target/release/duscope" \
               --trees T1 --competitors diskus --mode warm \
               --trees-dir "$RUNNER_TEMP/trees" --tools-dir "$RUNNER_TEMP/tools" \
               --out "$RUNNER_TEMP/results/again.json")
             status=0
-            compare "$again" || status=$?
+            compare "$measured" || status=$?
+          fi
+          # The drift alone, of the measurement that decided: no bound on the newest
+          # five, and compare.py's lines in one warning rather than one each.
+          drifted=0
+          lines=$(GITHUB_ACTIONS=false python3 bench/compare.py "$measured" "${baselines[@]}" --tree T1 --last 5 \
+            --tolerance inf --drift-tolerance 0.3) || drifted=$?
+          if (( drifted == 1 )); then
+            echo "::warning title=bench-regression::slower than main's oldest results by more than 30%:%0A${lines//$'\n'/%0A}"
           fi
           exit "$status"
       # A push to main keeps its result as a baseline for the pull requests after it,

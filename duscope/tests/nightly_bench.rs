@@ -2040,6 +2040,117 @@ fn p5_bench_09_publish_compares_each_result_and_warns_of_failing_gates() {
     assert!(!stdout.contains("::error"), "{stdout}");
 }
 
+/// P5-BENCH-09B: ci.yml's `bench-regression` holds a result to the newest
+/// five on main, which steps of 14% each pass, and to the oldest five of
+/// those it fetched: beyond 30% of them it prints one warning on the run,
+/// whatever number of figures drifted, and the job's verdict stays the
+/// first comparison's.
+#[test]
+fn p5_bench_09b_a_drift_on_main_is_a_warning() {
+    let script = job(&jobs(&read(".github/workflows/ci.yml")), "bench-regression")
+        .step_script("Compare with main");
+    let step = Step::new();
+    // The step's `python3` is the runner's; here, the one the tests use.
+    step.stub("python3", "#!/usr/bin/env bash\nexec \"$PYTHON\" \"$@\"\n");
+    let checkout = checkout_with_a_stub_harness(&step);
+    // The second measurement of a first beyond 15%.
+    step.stub(
+        "harness-stub",
+        "#!/usr/bin/env bash\necho \"$STUB_DIR/again.json\"\n",
+    );
+    fs::copy(
+        step.dir.join("bin/harness-stub"),
+        checkout.join("bench/run.sh"),
+    )
+    .unwrap();
+    let python = python();
+    // duscope and diskus on T1, the ratio with them: a slower duscope
+    // beside a steady diskus drifts on both figures.
+    let result = |day: usize, p50: f64| {
+        json!({
+            "schema_version": 1, "platform": "linux", "subject": "duscope",
+            "started_at": format!("2026-11-{day:02}T16:00:00Z"),
+            "host": {"arch": "x86_64", "cpu": "a CPU", "logical_cpus": 4},
+            "trees": [{"name": "T1", "digest": "d1"}],
+            "results": [
+                {"tree": "T1", "mode": "warm", "tool": "duscope", "paired_with": null, "p50_s": p50},
+                {"tree": "T1", "mode": "warm", "tool": "diskus", "paired_with": "duscope", "p50_s": 1.0,
+                 "subject_ratio_p50": p50},
+            ],
+        })
+        .to_string()
+    };
+    // `main`'s results, oldest first, as `gh run download` leaves them: each
+    // in its run's directory.
+    let compare = |main: &[f64], first: f64, again: f64| -> (Option<i32>, Vec<String>) {
+        let baselines = step.dir.join("runner-temp/baselines");
+        let _ = fs::remove_dir_all(&baselines);
+        for (i, p50) in main.iter().enumerate() {
+            let run = baselines.join(format!("{}", 500 + i));
+            fs::create_dir_all(&run).unwrap();
+            fs::write(run.join("r.json"), result(1 + i, *p50)).unwrap();
+        }
+        step.answer("first.json", &result(28, first));
+        step.answer("again.json", &result(28, again));
+        let file = step.dir.join("first.json");
+        let vars = [
+            ("FILE", file.to_str().unwrap()),
+            ("GITHUB_ACTIONS", "true"),
+            ("PYTHON", python.to_str().unwrap()),
+        ];
+        let out = step.run(&script, &checkout, &vars);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let said = stdout
+            .lines()
+            .filter(|l| l.starts_with("::"))
+            .map(str::to_owned)
+            .collect();
+        (out.status.code(), said)
+    };
+    let drift =
+        "::warning title=bench-regression::slower than main's oldest results by more than 30%:%0A";
+
+    // Three steps of 14%, five pushes each, and a fourth: +69% in all, and
+    // each within 15% of the five before it.
+    let creep: Vec<f64> = (0..4).flat_map(|step| [1.14_f64.powi(step); 5]).collect();
+    let (code, said) = compare(&creep, 1.14_f64.powi(4), 0.0);
+    assert_eq!(code, Some(0), "{said:?}");
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with(drift), "{said:?}");
+    for figure in [
+        "T1 warm duscope: p50 1.689 s",
+        "T1 warm duscope/diskus: ratio 1.689",
+    ] {
+        assert!(said[0].contains(figure), "{figure}: {said:?}");
+    }
+    assert!(
+        said[0].contains("against the oldest 5, a median of 1.000 s (+68.9%)"),
+        "{said:?}"
+    );
+    // Two steps are 30%, not beyond it; five results or fewer hold no older
+    // ones to drift from.
+    for (main, now) in [(&creep[..10], 1.14_f64.powi(2)), (&creep[..5], 1.1)] {
+        assert_eq!(compare(main, now, 0.0), (Some(0), vec![]), "{now}");
+    }
+    // A regression fails the job as before, the drift read from the second
+    // measurement, which decides.
+    let (code, said) = compare(&creep, 2.0, 2.0);
+    assert_eq!(code, Some(1), "{said:?}");
+    assert!(
+        said.iter()
+            .any(|l| l.starts_with("::error title=bench-regression::")),
+        "{said:?}"
+    );
+    assert_eq!(
+        said.iter().filter(|l| l.starts_with(drift)).count(),
+        1,
+        "{said:?}"
+    );
+    let (code, said) = compare(&creep, 2.0, 1.1);
+    assert_eq!(code, Some(0), "{said:?}");
+    assert!(!said.iter().any(|l| l.starts_with(drift)), "{said:?}");
+}
+
 #[test]
 fn p0_bench_02_compare_unit_tests() {
     let out = Command::new(python())

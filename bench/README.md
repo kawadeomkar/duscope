@@ -321,12 +321,15 @@ step of that example is caught. `--window-days N` takes the results of the N day
 alone, which sets how old the oldest are; the nightly passes 28, so that an intended slowdown warns
 for four weeks at most. The oldest results roll with the window, so a creep slow enough that the
 window never spans more than D of it still adds up unseen (14% every 14 results, with 30 results
-in the window, at 0.3). Without `--drift-tolerance` there is no drift check, as `bench-regression` calls it.
-Only results of CURRENT's `kind` count (a harness result has none), since the
-index, main path and rescan files on `bench-results` time duscope on the same trees too. `--tree
-all` compares every tree CURRENT measured: one it cannot compare is named on stderr and makes the
-exit status 2, and the others are compared all the same. `--annotate warning` makes a regression a
-warning annotation in GitHub Actions rather than an error.
+in the window, at 0.3). Without `--drift-tolerance` there is no drift check. `bench-regression`, the
+pull requests' job, holds T1 to the newest five results of `main` from its CPU model, which alone
+decides, and then asks for the drift by itself (`--tolerance inf --drift-tolerance 0.3`) over the
+results it fetched, those of the last 30 pushes: one warning on the run, which fails nothing.
+Only results of CURRENT's `kind` count (a harness result has none), since the index, main path and
+rescan files on `bench-results` time duscope on the same trees too. `--tree all` compares every
+tree CURRENT measured: one it cannot compare is named on stderr and makes the exit status 2, and
+the others are compared all the same. `--annotate warning` makes a regression a warning annotation
+in GitHub Actions rather than an error.
 
 ## Attribute costs on macOS
 
