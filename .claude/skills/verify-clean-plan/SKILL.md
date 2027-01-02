@@ -53,14 +53,15 @@ other program's steps, within the configs' bounds.
 
 ## Does the change touch the verified code?
 
-Last confirmed against: the commit `P5-REPO-02: …` squash-merges as, 2027-01-01, the files below read at
-766fd3f4 on main; that commit leaves them as they were, and the model ran with its changes, which cite each
-statement by the function that holds it, not by its line. The model reads the plan at one boundary: for each
-item, the device and inode it saw, its kind, and whether it refused it (a link, a mount point, a mount met by
-its walk, a mount the table lists, a folder with more than one hard link met by its walk). A change to how the
-plan prices its items (the rows it holds, what it reads of the scan, the bytes) leaves that boundary as it is. A
-change to these files that merged after 766fd3f4 and before that commit is not covered, nor is one after it:
-read its diff. Run, with `base=$(git log -1 --format=%h --grep='^P5-REPO-02: ' origin/main)`:
+Last confirmed against: the commit `P5-CORE-28A: …` squash-merges as, 2027-01-01: the files below were read,
+and the model ran, on that package's branch, with the changes of P5-DOC-03A, P5-REPO-02, P5-CORE-24A and
+P5-CORE-24B under it. The model reads the plan at one boundary: for each item, the device and inode it saw,
+its kind, and whether it refused it (a link, a mount point, a mount met by its walk, a mount the table lists,
+a folder with more than one hard link met by its walk, the home or the index directory, as the item or met by
+its walk). A change to how the plan prices its items (the rows it holds, what it reads of the scan, the bytes)
+leaves that boundary as it is. A change to these files that merged before that commit and is not one of those
+is not covered, nor is one after it: read its diff. Run, with
+`base=$(git log -1 --format=%h --grep='^P5-CORE-28A: ' origin/main)`:
 
     git diff --stat "$base" -- crates/duscope-core/src/clean.rs crates/duscope-core/src/live.rs \
         crates/duscope-walk/src/platform/posix/unlink.rs crates/duscope-walk/src/platform/posix/mod.rs \
@@ -383,19 +384,25 @@ fallback in `MountCheck` (where mount ids cannot be read).
 
 ## Last result
 
-2027-01-01, on P5-REPO-02's branch, with TLC 1.7.4 and 4 workers on a Linux x86-64 virtual machine: the eleven
-safety configs passed, each with the state count in the table above; each of the seven `limits/` configs failed
-as its header says; each of the 20 mutants was killed. The change names the code in the model's comments, the
-mutants' headers and this file; the PlusCal, its translation and the configs are unchanged, so the six wide
-configs were not run again. The run was not timed.
+2027-01-01, on P5-CORE-28A's branch, with TLC 1.7.4. On a shared Linux x86-64 virtual machine, with 4 workers:
+the eleven safety configs passed, each with the state count in the table above, and each of the seven
+`limits/` configs failed as its header says. On an Apple-silicon Mac, with 2 workers: each of the 20 mutants
+was killed. The package's refusals of the home and the index directory, and its reads that tell two items
+apart, leave the PlusCal as it was ("Scope"), so the six wide configs were not run again on its last commit:
+they passed the same day on an earlier one, on the same statements, each with the state count in the table
+above. The runs were not timed.
 
-Before it, the same day, on 766fd3f4, with TLC 1.7.4: the model, configs and mutants of 2026-12-28 with their
+Before it, the same day, on P5-REPO-02's branch: the same safety configs, `limits/` configs and mutants, with
+the same results. That change names the code in the model's comments, the mutants' headers and this file; the
+PlusCal, its translation and the configs are unchanged.
+
+Before that, the same day, on 766fd3f4, with TLC 1.7.4: the model, configs and mutants of 2026-12-28 with their
 comments and cites brought up to date, the PlusCal and its translation unchanged. On a Linux x86-64 virtual
 machine, at the commit that did so: the eleven safety configs and the six wide ones passed, each with the state
 count in the table above; each of the seven `limits/` configs failed as its header says; each of the 20 mutants
-was killed. The same files passed the safety configs, `--limits` and `--mutants` on an
-Apple-silicon Mac too, with the code just before 766fd3f4, whose change to the listed files touches no
-function in the table. That pass was not timed: the times in this skill are those of 2026-12-28.
+was killed. The same files passed the safety configs, `--limits` and `--mutants` on an Apple-silicon Mac too,
+with the code just before 766fd3f4, whose change to the listed files touches no function in the table. That
+pass was not timed: the times in this skill are those of 2026-12-28.
 
 2026-12-28, on P5-CORE-33's branch, with TLC 1.7.4 and 4 workers on an Apple-silicon Mac with other work running
 (load average 4 to 15):

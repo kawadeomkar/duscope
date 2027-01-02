@@ -392,6 +392,8 @@
                 "read_only_volume",
                 "expectation_mismatch",
                 "hard_linked_folder",
+                "home",
+                "index_dir",
                 null
               ]
             },
@@ -802,7 +804,8 @@
                 "changed_since_scan",
                 "excluded_truncated",
                 "compared_in_part",
-                "index_not_saved"
+                "index_not_saved",
+                "working_dir_in_plan"
               ]
             },
             {

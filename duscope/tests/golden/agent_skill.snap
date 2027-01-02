@@ -52,11 +52,13 @@ question from it in milliseconds, one JSON envelope per command.
 
 ## Before deleting anything: the handle flow
 
-1. `duscope explain PATH --json`: read the facts, and keep `result.handle`. A
-   handle names the path, its device and inode, its size and the scan, and
-   expires after 15 minutes. It is null when the path changed since the scan,
-   or no handle key can be kept in the index directory: scan again, then
-   explain again.
+1. `duscope explain PATH --json`: read the facts, and keep `result.handle`,
+   which holds for 15 minutes. It names the path, its device and inode, its
+   size and the scan. `clean` checks that the path still holds that device and
+   inode and has not changed since that scan; it does not compare the size,
+   which only `--expect-bytes` (step 3) holds a plan to. The handle is null
+   when the path changed since the scan, or no handle key can be kept in the
+   index directory: scan again, then explain again.
 2. `duscope clean --from HANDLE --json`: the plan, still a dry run. A handle
    past its 15 minutes, or naming a path that changed since the scan, is
    refused (`handle_expired`, `path_changed`).
