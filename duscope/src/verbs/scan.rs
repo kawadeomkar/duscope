@@ -1322,22 +1322,7 @@ pub(super) fn scan_by<E>(
         Ok(walked) => walked,
         Err(gave_up) => return Ok(Err(gave_up)),
     };
-    let summary = walked.map_err(|e| match e {
-        // A tool call holds its root without following a link, so a root
-        // that is one is read as one by every call: the path itself must
-        // change. A held root gone since, or one a shell resolved, may read
-        // otherwise next time.
-        WalkError::RootChanged { .. }
-            if super::mcp::bound_roots().is_some()
-                && opts.held_root.as_ref().is_some_and(|held| {
-                    held.stat()
-                        .is_ok_and(|stat| stat.kind == duscope_walk::Kind::Symlink)
-                }) =>
-        {
-            root_changed(&given).not_retryable()
-        }
-        e => walk_failure(&given, e),
-    })?;
+    let summary = walked.map_err(|e| walk_failure(&given, opts.held_root.as_deref(), e))?;
     if let Some(e) = push_error {
         return Err(super::source::core_failure(e));
     }
@@ -1927,14 +1912,15 @@ const SAVED_TABLE_HINT: &str = "Put back the file the saved scan's [caches] extr
                                 duscope scan --save to measure the tree with today's configuration";
 
 /// The failure a walk error is: a missing root is exit 3, an unreadable
-/// one exit 4, a cancelled walk 130.
-fn walk_failure(root: &Path, error: WalkError) -> Failure {
+/// one exit 4, a cancelled walk 130. `held` is the walk's hold on the root,
+/// if it had one, which says what stands in a changed root's place.
+fn walk_failure(root: &Path, held: Option<&HeldRoot>, error: WalkError) -> Failure {
     match error {
         WalkError::Root { source, .. } => super::source::path_failure(root, &source),
         WalkError::Cancelled => {
             Failure::new(Exit::Interrupted, "interrupted", "the scan was interrupted")
         }
-        WalkError::RootChanged { .. } => root_changed(root),
+        WalkError::RootChanged { .. } => held_root_changed(root, held),
         WalkError::NoProvider => Failure::new(
             Exit::Usage,
             "not_available",
@@ -2034,8 +2020,9 @@ pub fn report_interrupt() {
 /// entry, its volume and its tree, whatever its path leads to by then
 /// (P5-SEC-07). One that is gone is `scan_not_found`, as a walk of it would
 /// be; one with a symbolic link or a file in a directory's place on the
-/// way, `path_changed`, as is one that is itself a symbolic link once the
-/// walk reads it ([`root_changed`]).
+/// way, `path_changed`, as is one that is itself a symbolic link, or a file
+/// gone or replaced by a directory, once the walk reads it
+/// ([`held_root_changed`]).
 fn walk_root(cwd: &Path, given: &Path) -> Result<(PathBuf, Option<Arc<HeldRoot>>), Failure> {
     if super::mcp::bound_roots().is_some() {
         let root = cwd.join(given);
@@ -2066,6 +2053,7 @@ fn hold_root(root: &Path, given: &Path) -> Result<Option<Arc<HeldRoot>>, Failure
     let unheld = |source: io::Error| {
         walk_failure(
             given,
+            None,
             WalkError::Root {
                 path: root.to_owned(),
                 source,
@@ -2086,8 +2074,45 @@ fn hold_root(root: &Path, given: &Path) -> Result<Option<Arc<HeldRoot>>, Failure
     }
 }
 
+/// `path_changed`: the walk found the root changed since it was held. That
+/// is a file's alone, which the walk reads by name: a directory it reads
+/// through its own descriptor. What `held` finds there now says which change
+/// it was: nothing, a directory, or a symbolic link ([`root_changed`]). A
+/// file is there again where it came back between the two looks, and the
+/// error then says only that it changed.
+fn held_root_changed(root: &Path, held: Option<&HeldRoot>) -> Failure {
+    let what = match held.map(HeldRoot::stat) {
+        Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => {
+            "is no longer the file it was: it is gone"
+        }
+        Some(Ok(now)) if now.kind == duscope_walk::Kind::Dir => {
+            "is no longer the file it was: a directory stands in its place"
+        }
+        // A tool call holds its root without following a link, so a root
+        // that is one is read as one by every call: the path itself must
+        // change. A root gone since, or one a shell resolved, may read
+        // otherwise next time.
+        Some(Ok(now)) if now.kind == duscope_walk::Kind::Symlink => {
+            let changed = root_changed(root);
+            return if super::mcp::bound_roots().is_some() {
+                changed.not_retryable()
+            } else {
+                changed
+            };
+        }
+        _ => "changed as the scan began",
+    };
+    Failure::new(
+        Exit::Runtime,
+        "path_changed",
+        format!("{} {what}; nothing was scanned", root.display()),
+    )
+    .hint("Name the path again as it is now")
+}
+
 /// `path_changed`: the root, as a tool call bound it or a scan resolved it,
-/// is no longer the directory it was.
+/// is no longer the directory it was, a symbolic link in its place or on the
+/// way to it.
 fn root_changed(root: &Path) -> Failure {
     Failure::new(
         Exit::Runtime,
@@ -3250,6 +3275,35 @@ pub(super) mod tests {
                 );
             }
         }
+    }
+
+    /// P5-CLI-12B: a file root the walk found changed, and that is a file
+    /// again by the look that says what stands there, is not said to be a
+    /// symbolic link, or gone: only to have changed.
+    #[test]
+    fn p5_cli_12b_a_file_root_that_is_back_is_said_to_have_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("notes.txt");
+        fs::write(&root, b"notes").unwrap();
+        let held = super::hold_root(&root, &root).unwrap();
+        let changed = || {
+            let error = duscope_walk::WalkError::RootChanged { path: root.clone() };
+            super::walk_failure(&root, held.as_deref(), error)
+        };
+        let failure = changed();
+        assert_eq!(failure.code, "path_changed");
+        assert_eq!(failure.exit, Exit::Runtime);
+        assert_eq!(
+            failure.message,
+            format!(
+                "{} changed as the scan began; nothing was scanned",
+                root.display()
+            )
+        );
+        // Gone at that look, the same hold says so.
+        fs::remove_file(&root).unwrap();
+        let failure = changed();
+        assert!(failure.message.contains("it is gone"), "{failure:?}");
     }
 
     /// Arms Ctrl-C for a scan, as from a shell; one that armed nothing

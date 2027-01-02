@@ -1134,3 +1134,99 @@ fn p5_mcp_06_an_explained_links_sizes_times_and_handle_are_its_own() {
     }
     assert_eq!(checked, 6);
 }
+
+/// A bound `duscope_scan` of the file `R/flip/notes.txt`, changed by
+/// `change` once the call holds it: the call's error, nothing saved.
+fn scan_of_a_changed_file(
+    env: &TestEnv,
+    tree: &Tree,
+    change: impl FnOnce(&Path) + 'static,
+) -> Value {
+    let roots = tree.roots();
+    let notes = tree.flip.join("notes.txt");
+    let arguments = json!({"root": notes.to_str().unwrap()});
+    let invocation = bind(env, &roots, "duscope_scan", &arguments);
+    between_reads(move || change(&notes));
+    let (ok, reply) = run_bound(env, &roots, &invocation);
+    assert_inside("scan", &reply);
+    assert!(!ok, "{reply:#}");
+    assert_eq!(saved_count(env), 0, "{reply:#}");
+    reply["error"].clone()
+}
+
+#[test]
+fn p5_cli_12b_a_file_root_removed_once_it_is_held_is_said_to_be_gone() {
+    let env = TestEnv::new();
+    let tree = Tree::new(&env);
+    let notes = tree.flip.join("notes.txt");
+    // Unchanged, the file is scanned.
+    let roots = tree.roots();
+    let arguments = json!({"root": notes.to_str().unwrap()});
+    let invocation = bind(&env, &roots, "duscope_scan", &arguments);
+    let (ok, reply) = run_bound(&env, &roots, &invocation);
+    assert!(ok, "{reply:#}");
+    assert_eq!(reply["scan"]["total_apparent_bytes"], 1000, "{reply:#}");
+    std::fs::remove_dir_all(env.index_dir().join("scans")).unwrap();
+    // Removed, or renamed, once it is held: nothing stands in its place.
+    for rename in [true, false] {
+        let error = scan_of_a_changed_file(&env, &tree, move |notes| {
+            if rename {
+                std::fs::rename(notes, notes.with_extension("old")).unwrap();
+            } else {
+                std::fs::remove_file(notes).unwrap();
+            }
+        });
+        assert_eq!(error["code"], "path_changed", "{error:#}");
+        assert_eq!(
+            error["message"],
+            format!(
+                "{} is no longer the file it was: it is gone; nothing was scanned",
+                notes.display()
+            )
+        );
+        assert_eq!(error["hint"], "Name the path again as it is now");
+        // The file may be put back: the same call may pass.
+        assert_eq!(error["retryable"], true, "{error:#}");
+        if rename {
+            std::fs::rename(notes.with_extension("old"), &notes).unwrap();
+        }
+    }
+}
+
+#[test]
+fn p5_cli_12b_a_directory_in_a_file_roots_place_is_named() {
+    let env = TestEnv::new();
+    let tree = Tree::new(&env);
+    let notes = tree.flip.join("notes.txt");
+    let error = scan_of_a_changed_file(&env, &tree, |notes| {
+        std::fs::remove_file(notes).unwrap();
+        std::fs::create_dir(notes).unwrap();
+    });
+    assert_eq!(error["code"], "path_changed", "{error:#}");
+    assert_eq!(
+        error["message"],
+        format!(
+            "{} is no longer the file it was: a directory stands in its place; nothing was \
+             scanned",
+            notes.display()
+        )
+    );
+    assert_eq!(error["hint"], "Name the path again as it is now");
+    assert_eq!(error["retryable"], true, "{error:#}");
+    // A symbolic link there is still said to be one, and every call finds
+    // it: the path itself must change.
+    std::fs::remove_dir(&notes).unwrap();
+    std::fs::write(&notes, b"notes").unwrap();
+    let secret = tree.target.join("secret.leak");
+    let error = scan_of_a_changed_file(&env, &tree, move |notes| {
+        std::fs::remove_file(notes).unwrap();
+        symlink(&secret, notes).unwrap();
+    });
+    assert_eq!(error["code"], "path_changed", "{error:#}");
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.contains("a symbolic link stands in its place"),
+        "{message}"
+    );
+    assert_eq!(error["retryable"], false, "{error:#}");
+}
