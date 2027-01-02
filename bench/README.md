@@ -792,17 +792,28 @@ its figures reads `not the acceptance run`, neither met nor missed, and the coun
 
 Linux's goal 1 is judged on the nightlies (plan/SPEC.md, Gate 5 → 1.0): with a directory
 `nightlies/` beside the files (`results/1.0/nightlies/`: a checkout of `bench-results`, or a copy
-of its files), each Linux goal-1 target is the median of the quiet Linux nightlies of the 14 days
-before the acceptance run, of its machine and its trees at full scale, against the competitor the
-acceptance file's `pick` chose. The line gives the range, the nights over the limit and the run's
-own figure beside it: one night over is reported, not a miss. A night is quiet when each
-competitor no Linux target names (du, dua, dust, gdu and ncdu) ran its warm scan of every tree
-within 15% of its second-fastest night in the window (the second, so that one unusually fast
-night moves no bound), a rule that reads neither duscope nor the tools the targets hold it to. In
-every 14-day window of bench-linux's nights from 2026-11-17 to 12-22, no night's slowest such
-scan fell between 13.2% and 20.9% over that bound. Fewer than three quiet nights judge
-nothing, and so does a `pick` that chose diskus at a count the nightlies do not time (they run its
-default alone). The judge lists every nightly it read, quiet or noisy, by its file name and run,
+of its files), or the one `--nightlies DIR` names, each Linux goal-1 target is the median of the
+quiet Linux nightlies of the 14 days before the acceptance run, of its machine and its trees at
+full scale, against the competitor the acceptance file's `pick` chose. The line gives the range,
+the nights over the limit and the run's own figure beside it: one night over is reported, not a
+miss.
+
+A date counts once, however many runs it has on `bench-results` (the schedule's and a dispatch's):
+by the first run started on that UTC date among those of the acceptance run's machine and trees
+that hold every row the Linux targets read, which are diskus at its default, pdu and fdu on each
+tree, and diskus at the count `pick` chose where it chose another. That is settled before the next
+rule reads any run, and by whether a row is there, never by how fast it is.
+
+A night is quiet when each competitor no Linux target names (du, dua, dust, gdu and ncdu) ran its
+warm scan of every tree within 15% of its second-fastest night in the window (the second, so that
+one unusually fast night moves no bound), a rule that reads neither duscope nor the tools the
+targets hold it to, diskus at any count among them. In every 14-day window of bench-linux's nights
+from 2026-11-17 to 12-22, no night's slowest such scan fell between 13.2% and 20.9% over that
+bound. Fewer than three quiet nights judge nothing. bench-linux's nightly times diskus at its
+default and at `-j` the CPUs and twice them (`diskus-j10` and `diskus-j20` on its 10), the counts
+`pick` chooses among; a night without the chosen one counts for nothing.
+
+The judge lists every nightly it read, quiet, noisy or left out and why, by its file name and run,
 and the commit when the directory is a checkout of `bench-results`: what Gate 5's line cites.
 Without `nightlies/`, Linux's goal 1 is judged on the run alone, and a note says so.
 Goal 2's other half, that the write starts only after the treemap or

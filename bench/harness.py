@@ -224,6 +224,7 @@ def parser() -> argparse.ArgumentParser:
     judged = sub.add_parser("judge", help="the goal-1 and goal-2 targets against the 1.0 result files (P5-BENCH-01)")
     judged.add_argument("files", nargs="*", metavar="FILE", help="acceptance files (default linux.json and macos.json in --dir)")
     judged.add_argument("--dir", default=acceptance.OUT_DIR, help="where the acceptance files are (default bench/results/1.0)")
+    judged.add_argument("--nightlies", metavar="DIR", help="the Linux nightlies goal 1 is judged on (default nightlies/ beside the files, when it is there)")
     judged.add_argument("--summary", metavar="FILE", help="also write the Markdown summary of the files to FILE")
 
     # crosscheck takes its own command line (bench/crosscheck.py); main hands

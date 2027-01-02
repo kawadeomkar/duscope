@@ -32,9 +32,10 @@ targets name it (a scaled run, another filesystem, a Mac off Apple silicon)
 meets none. With a directory of Linux nightlies (`nightlies/` beside the
 files: a checkout of the `bench-results` branch or a copy of its files), Linux's
 goal-1 targets are judged on the median of the quiet nightlies of the 14 days
-before the acceptance run (plan/SPEC.md, Gate 5 -> 1.0), the range, the nights
-over the limit and the run's own figure beside it. It exits 0 when every target
-is met, 1 when one is missed or not measured, and 2 when a file cannot be read.
+before the acceptance run (plan/SPEC.md, Gate 5 -> 1.0), one run a date, with
+the range, the nights over the limit and the run's own figure beside it. It
+exits 0 when every target is met, 1 when one is missed or not measured, and 2
+when a file cannot be read.
 
 Standard library only; runs on Python 3.9 and later.
 """
@@ -80,8 +81,9 @@ class Target:
     goal: int
     platform: str
     mode: str
-    # The competitors duscope's time is held to; for more than one, the
-    # fastest of them (its ratio is the largest). Empty for the index write.
+    # The competitors duscope's time is held to; for more than one, the one
+    # the pick part timed fastest, in rounds of its own, whose ratio need not
+    # be the largest. Empty for the index write.
     against: Tuple[str, ...]
     limit: float
     what: str
@@ -138,6 +140,11 @@ def _at(name: str) -> str:
 # bound): a rule that reads neither duscope nor the tools the targets hold it
 # to. In every 14-day window of bench-linux's nights from 2026-11-17 to 12-22,
 # no night's slowest such scan fell between 13.2% and 20.9% over that bound.
+# A date (UTC, of `started_at`) counts once, by the first run started on it that
+# is of the acceptance run's machine and trees and holds every row the targets
+# read (`nightly_rows`). That is settled before the quiet rule reads any run,
+# and by which rows are there, never by how fast one is: a second run of a date
+# would weigh as a second night, and a rerun could be chosen for its figures.
 NIGHTLIES = "nightlies"
 NIGHTLY_DAYS = 14
 QUIET_WITHIN = 0.15
@@ -310,9 +317,6 @@ def _nightly(target: Target, tree: str, chosen: str, note: str, run_value: float
     """The target on the median of the quiet nightlies, against `chosen`, with
     the range, the nights over the limit and the run's own `run_value`."""
     beside = f"this run {run_value:.3f}" + (f"; {note}" if note else "")
-    if chosen.startswith(DISKUS + "-j"):
-        return Verdict(target, tree, None, "not measured",
-                       f"the nightlies time diskus at its default alone, and the pick part chose {_at(chosen)}; {beside}")
     got = []
     for name, night in nightlies.quiet:
         value = _ratio(night, tree, target.mode, chosen)
@@ -376,10 +380,11 @@ class Nightlies:
     commit: Optional[str]  # of the bench-results checkout, when it is one
     since: str  # the window's first day
     until: str  # the acceptance run's day
-    nights: List[Tuple[str, dict]] = field(default_factory=list)  # in the window, this machine, full trees
+    nights: List[Tuple[str, dict]] = field(default_factory=list)  # the run that counts for each date of the window
     quiet: List[Tuple[str, dict]] = field(default_factory=list)
     rule_tools: Tuple[str, ...] = ()
-    other: int = 0  # result files in the window of another machine or other trees
+    # The window's other harness results, each with why it does not count.
+    left_out: List[Tuple[str, dict, str]] = field(default_factory=list)
 
 
 def night_day(name: str, night: dict) -> str:
@@ -406,16 +411,50 @@ def checkout_commit(directory: str) -> Optional[str]:
     return head.stdout.strip() or None if head.returncode == 0 else None
 
 
+def nightly_rows(doc: dict) -> List[Tuple[str, str, str]]:
+    """The (tree, mode, competitor) ratios a nightly holds to count beside the
+    acceptance file `doc`: each competitor Linux's goal-1 targets name, on
+    each of their trees, and where the pick part chose diskus at another
+    count, that one."""
+    rows: Dict[Tuple[str, str, str], None] = {}
+    for t in TARGETS:
+        if t.platform != "linux" or t.goal != 1:
+            continue
+        for tree in t.trees:
+            chosen, _ = _choose(t, tree, doc)
+            for c in (*t.against, *([chosen] if chosen else [])):
+                rows[(tree, t.mode, c)] = None
+    return list(rows)
+
+
+def _unlike(night: dict, run: dict) -> Optional[str]:
+    """Why `night` was not measured as the acceptance file's harness part
+    `run` was, None when it was: the machine, the trees and their scale."""
+    if not run:
+        return "the acceptance file has no harness part to compare it with"
+    if compare.machine(night) != compare.machine(run):
+        return f"another machine ({night['host'].get('cpu')}, {night['host'].get('logical_cpus')} CPUs)"
+    if {t.get("name") for t in night["trees"]} != set(TREES) or any(
+        float(t.get("scale", 1)) != 1.0 or compare.digest(night, t.get("name")) != compare.digest(run, t.get("name"))
+        for t in night["trees"]
+    ):
+        return "other trees, or not at full scale"
+    return None
+
+
 def read_nightlies(doc: dict, directory: str) -> Nightlies:
     """The Linux nightlies in `directory` of the NIGHTLY_DAYS days before the
-    acceptance file `doc` started, of its machine and its trees, at full
-    scale, and the quiet ones among them by the fixed rule."""
+    acceptance file `doc` started, one run a date: the first started of its
+    machine and its trees, at full scale, that holds every row the targets
+    read; the quiet ones among them by the fixed rule; and the runs left
+    out, with why."""
     run = doc.get("run") or {}
     start = _started(doc) or _started(run)
     if start is None:
         raise InputError("the acceptance file has no started_at to count the nightlies' days from")
     since = start - datetime.timedelta(days=NIGHTLY_DAYS)
     found = Nightlies(directory, checkout_commit(directory), since.strftime("%Y-%m-%d"), start.strftime("%Y-%m-%d"))
+    runs: List[Tuple[str, dict]] = []
     for path in compare.result_files([directory]):
         try:
             night = compare.load(path)
@@ -425,28 +464,37 @@ def read_nightlies(doc: dict, directory: str) -> Nightlies:
         if night.get("kind") is not None or night.get("platform") != "linux" or night.get("subject") != "duscope" \
                 or when is None or not since <= when < start:
             continue
-        same = run and compare.machine(night) == compare.machine(run) and all(
-            float(t.get("scale", 1)) == 1.0 and compare.digest(night, t.get("name")) == compare.digest(run, t.get("name"))
-            for t in night["trees"]
-        ) and {t.get("name") for t in night["trees"]} == set(TREES)
-        if not same:
-            found.other += 1
+        runs.append((os.path.basename(path), night))
+    runs.sort(key=lambda n: (n[1]["started_at"], n[0]))
+    rows = nightly_rows(doc)
+    counted: Dict[str, str] = {}
+    for name, night in runs:
+        day = night_day(name, night)
+        why = _unlike(night, run)
+        missing = [f"{tool} on {tree} {mode}" for tree, mode, tool in rows if _ratio(night, tree, mode, tool) is None]
+        if why is None and missing:
+            why = f"no {missing[0]}" + (f" and {len(missing) - 1} more" if len(missing) > 1 else "")
+        if why is None and day in counted:
+            why = f"{day} counts once, by its first whole run, {counted[day]}"
+        if why is not None:
+            found.left_out.append((name, night, why))
             continue
-        found.nights.append((os.path.basename(path), night))
-    found.nights.sort(key=lambda n: (n[1].get("started_at"), n[0]))
+        counted[day] = name
+        found.nights.append((name, night))
     found.quiet, found.rule_tools = quiet_nights(found.nights)
     return found
 
 
 def quiet_nights(nights: List[Tuple[str, dict]]) -> Tuple[List[Tuple[str, dict]], Tuple[str, ...]]:
     """The quiet nights among `nights` by the fixed rule, and the tools it
-    read them by."""
+    read them by: none a Linux target holds duscope to, so diskus at no
+    count."""
     named = {c for t in TARGETS if t.platform == "linux" for c in t.against}
     rule_tools = None
     for _, night in nights:
         measured = {r.get("tool") for r in night["results"] if r.get("mode") == "warm" and r.get("paired_with")}
         rule_tools = measured if rule_tools is None else rule_tools & measured
-    tools_ = tuple(sorted((rule_tools or set()) - named - {"duscope"}))
+    tools_ = tuple(sorted(t for t in (rule_tools or set()) - named - {"duscope"} if not t.startswith(DISKUS + "-j")))
     if not tools_:
         return [], ()
     times: Dict[Tuple[str, str], List[float]] = {}
@@ -472,20 +520,27 @@ def quiet_nights(nights: List[Tuple[str, dict]]) -> Tuple[List[Tuple[str, dict]]
 
 def nightly_lines(nightlies: Nightlies) -> List[str]:
     """What the judge says of the nightlies it read: where from, which, and
-    the rule; the file names are what a gate line cites, with the commit."""
+    the rule, and the files it left out, with why; the file names are what a
+    gate line cites, with the commit."""
     where = f"bench-results at {nightlies.commit}" if nightlies.commit else \
         "not a git checkout: cite the bench-results commit the files came from"
+    left = len(nightlies.left_out)
     lines = [
         f"linux nightlies: {nightlies.directory} ({where}): {len(nightlies.nights)} of this machine and these trees "
-        f"from {nightlies.since} to the acceptance run's {nightlies.until}"
-        + (f", {nightlies.other} of another machine or other trees left out" if nightlies.other else "")
+        f"from {nightlies.since} to the acceptance run's {nightlies.until}, one run a date"
+        + (f", {left} file{'s' if left > 1 else ''} left out" if left else "")
         + f"; {len(nightlies.quiet)} quiet, with {_listed(list(nightlies.rule_tools) or ['no competitor'])} each "
         f"within {QUIET_WITHIN:.0%} of its second-fastest night on every tree, warm",
     ]
-    for name, night in nightlies.nights:
+
+    def named(name: str, night: dict) -> str:
         run_id = (night.get("github_run") or {}).get("id")
+        return name + (f" (run {run_id})" if run_id is not None else "")
+
+    for name, night in nightlies.nights:
         quiet = any(name == q for q, _ in nightlies.quiet)
-        lines.append(f"  {'quiet' if quiet else 'noisy'}: {name}" + (f" (run {run_id})" if run_id is not None else ""))
+        lines.append(f"  {'quiet' if quiet else 'noisy'}: {named(name, night)}")
+    lines += [f"  left out: {named(name, night)}: {why}" for name, night, why in nightlies.left_out]
     return lines
 
 
