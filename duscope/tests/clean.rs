@@ -14,6 +14,10 @@
 //! P5-CORE-04: a tree changed since its scan is planned from what is there
 //! now, so `--expect-bytes` is held to the live bytes; an unchanged one keeps
 //! the scan's figures and goldens.
+//!
+//! P5-CORE-28A: the home and the index directory never move, a plan that
+//! takes the working directory along warns, a run that may move nothing
+//! fails, and an item that cannot be read says so.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
@@ -21,10 +25,10 @@ use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Output, Stdio};
 
 use duscope_testkit::{TestEnv, golden, replace_values};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn run(env: &TestEnv, args: &[&str]) -> Output {
     env.cmd().args(args).output().unwrap()
@@ -2451,4 +2455,583 @@ fn p5_core_10_linux_an_overlays_files_go_to_its_trash_and_its_mounts_stay() {
         assert!(info.contains("Path=file.bin"), "{info}");
     }
     drop(mounted);
+}
+
+// P5-CORE-28A: what no run moves, and what a run that moves nothing says.
+
+/// Each warning's code.
+fn warned(value: &Value) -> Vec<&str> {
+    value["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|warning| warning["code"].as_str().unwrap())
+        .collect()
+}
+
+/// The home and the index directory stay, and the folders that hold them,
+/// with `--yes` and for the Trash or `--permanent` alike: `refused_path`,
+/// each with its reason. What is in the home is planned.
+#[test]
+fn p5_core_28a_the_home_and_the_index_directory_never_move() {
+    let env = TestEnv::new();
+    let root = fs::canonicalize(env.root()).unwrap();
+    fs::write(env.home().join("kept.txt"), vec![1u8; 2000]).unwrap();
+    let (old, beside) = (root.join("home/old"), root.join("beside"));
+    for dir in [&old, &beside] {
+        fs::create_dir_all(dir.join("in")).unwrap();
+    }
+    let id = save(&env, &root);
+    let key = env.index_dir().join("handle.key");
+    let (_, frees) = handle(&env, &env.home().join("kept.txt"));
+    assert!(frees > 0 && key.exists());
+    let home = fs::canonicalize(env.home()).unwrap();
+    let index = fs::canonicalize(env.index_dir()).unwrap();
+    for (path, reason) in [
+        (home.clone(), "home"),
+        (index.clone(), "index_dir"),
+        (index.join("scans"), "index_dir"),
+        (index.join("handle.key"), "index_dir"),
+        // Above the scan's root, and the folder of the home.
+        (root.parent().unwrap().to_owned(), "home"),
+    ] {
+        for extra in [&[][..], &["--yes"], &["--yes", "--permanent"]] {
+            let mut args = vec!["clean", s(&path), "--scan", &id, "--json"];
+            args.extend_from_slice(extra);
+            let value = failed(&run(&env, &args), 1, "refused_path");
+            assert_eq!(
+                actions(&value),
+                [format!("refused:{reason}")],
+                "{} {extra:?}",
+                path.display()
+            );
+        }
+        assert!(path.exists(), "{}", path.display());
+    }
+    assert!(home.join("kept.txt").exists() && key.exists());
+    // What lies in the home, beside it or beside the index directory is the
+    // person's to clean.
+    for path in [&home.join("kept.txt"), &old, &beside] {
+        let value = failed(
+            &run(&env, &["clean", s(path), "--json"]),
+            1,
+            "confirmation_required",
+        );
+        assert_eq!(actions(&value), ["trash:"], "{}", path.display());
+        assert_eq!(warned(&value), [""; 0]);
+    }
+}
+
+/// A relative `HOME` names a folder from the working directory: that one is
+/// kept, though duscope keeps nothing of its own in it.
+#[test]
+fn p5_core_28a_a_relative_home_is_kept() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    let id = save(&env, &root);
+    let from = |home: &str, cwd: &Path, item: &Path| {
+        let mut cmd = env.cmd();
+        cmd.env("HOME", home).current_dir(cwd);
+        let out = cmd
+            .args(["clean", s(item), "--scan", &id, "--permanent", "--json"])
+            .output()
+            .unwrap();
+        actions(&json(&out))
+    };
+    let dir = root.join("dir");
+    assert_eq!(from("dir", &root, &dir), ["refused:home"]);
+    assert_eq!(from("../dir/./", &dir, &dir), ["refused:home"]);
+    for (home, cwd) in [("dir", &dir), ("gone", &root), ("", &dir)] {
+        assert_eq!(from(home, cwd, &dir), ["permanent:"], "{home:?}");
+    }
+}
+
+/// A home that cannot be read fails the plan, and the failure is about the
+/// home, not the item: what names it, and what to set.
+#[test]
+fn p5_core_28a_a_home_that_cannot_be_read_is_what_the_failure_names() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    let id = save(&env, &root);
+    let home = root.join("h".repeat(300));
+    let mut cmd = env.cmd();
+    cmd.env("HOME", &home);
+    let out = cmd
+        .args(["clean", s(&root.join("a.bin")), "--scan", &id, "--json"])
+        .output()
+        .unwrap();
+    let value = failed(&out, 1, "io_error");
+    let message = value["error"]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with(&format!("cannot read {}: ", home.display())),
+        "{message}"
+    );
+    assert!(message.contains("the home, which HOME names"), "{message}");
+    assert_eq!(
+        value["error"]["hint"],
+        "Set HOME to the home folder, then run duscope clean again"
+    );
+    assert_eq!(value["error"]["fixable_by"], "user");
+}
+
+/// A folder whose full path is longer than `clean` can follow (4,096 bytes),
+/// by a name that leads there through a link and is shorter. Its path is
+/// joined a part at a time, from the bottom: none past macOS's `PATH_MAX` is
+/// handed to the kernel.
+fn past_what_clean_follows(env: &TestEnv) -> PathBuf {
+    let tmp = fs::canonicalize(env.tmp_dir()).unwrap();
+    let name = "d".repeat(180);
+    let part = |n: usize| tmp.join(format!("deep{n}"));
+    let bottom = |n: usize| part(n).join(&name).join(&name).join(&name);
+    for n in 0..8 {
+        fs::create_dir_all(bottom(n)).unwrap();
+    }
+    for n in (1..8).rev() {
+        fs::rename(part(n).join(&name), bottom(n - 1).join(&name)).unwrap();
+    }
+    symlink(bottom(0), tmp.join("link")).unwrap();
+    let below = [name.as_str()].repeat(7 * 3).join("/");
+    let named = tmp.join("link").join(&below);
+    assert!(named.as_os_str().len() < 4096);
+    assert!(bottom(0).join(&below).parent().unwrap().as_os_str().len() > 4096);
+    named
+}
+
+/// A home whose full path is longer than `clean` can follow is the right one:
+/// the failure says that its path is too long, not to set another, and that
+/// running it again is of no use. So for the default index directory.
+#[test]
+fn p5_core_28a_a_home_past_what_clean_can_follow_is_told_its_path_is_too_long() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    let id = save(&env, &root);
+    let deep = past_what_clean_follows(&env);
+    for (var, hint) in [
+        (
+            "HOME",
+            "The home's full path is longer than the 4,096 bytes clean can follow: move it to a \
+             shorter path, then run duscope clean again",
+        ),
+        (
+            "XDG_CACHE_HOME",
+            "The default index directory's full path is longer than the 4,096 bytes clean can \
+             follow: set XDG_CACHE_HOME to a folder with a shorter path, then run duscope clean \
+             again",
+        ),
+    ] {
+        let mut cmd = env.cmd();
+        cmd.env(var, &deep);
+        let out = cmd
+            .args([
+                "clean",
+                s(&root.join("a.bin")),
+                "--scan",
+                &id,
+                "--permanent",
+            ])
+            .args(["--yes", "--json"])
+            .output()
+            .unwrap();
+        let value = failed(&out, 1, "io_error");
+        assert_eq!(value["error"]["hint"], hint, "{var}: {value}");
+        assert_eq!(value["error"]["retryable"], false, "{var}: {value}");
+        assert_eq!(value["error"]["fixable_by"], "user", "{var}: {value}");
+        assert!(root.join("a.bin").exists(), "{var}");
+    }
+}
+
+/// The index directory kept is the command's own: `--index-dir`'s, and the
+/// folder that holds it.
+#[test]
+fn p5_core_28a_the_index_directory_a_flag_names_never_moves() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    let held = root.join("dir/index");
+    fs::create_dir(&held).unwrap();
+    let saved = ok(&run(
+        &env,
+        &[
+            "scan",
+            s(&root),
+            "--save",
+            "--json",
+            "--index-dir",
+            s(&held),
+        ],
+    ));
+    let id = saved["scan"]["id"].as_str().unwrap();
+    for path in [root.join("dir"), held.clone()] {
+        let out = run(
+            &env,
+            &[
+                "clean",
+                s(&path),
+                "--scan",
+                id,
+                "--index-dir",
+                s(&held),
+                "--yes",
+                "--permanent",
+                "--json",
+            ],
+        );
+        let value = failed(&out, 1, "refused_path");
+        assert_eq!(actions(&value), ["refused:index_dir"], "{}", path.display());
+    }
+    // The saved scan may lie elsewhere, in a file --trust names.
+    let trusted = root.parent().unwrap().join("trusted.db");
+    fs::copy(held.join(format!("scans/{id}.db")), &trusted).unwrap();
+    let out = run(
+        &env,
+        &[
+            "clean",
+            s(&held),
+            "--scan",
+            s(&trusted),
+            "--trust",
+            s(&trusted),
+            "--index-dir",
+            s(&held),
+            "--yes",
+            "--permanent",
+            "--json",
+        ],
+    );
+    let value = failed(&out, 1, "refused_path");
+    assert_eq!(actions(&value), ["refused:index_dir"]);
+    assert!(held.join("scans").exists() && root.join("dir/b.bin").exists());
+}
+
+/// A plan that takes the working directory along says so, whether it waits
+/// for a yes or acts, and is no less done for it: `working_dir_in_plan`. One
+/// that leaves it says nothing.
+#[test]
+fn p5_core_28a_a_plan_that_takes_the_working_directory_warns() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    fs::create_dir(root.join("dir/deep")).unwrap();
+    save(&env, &root);
+    let from = |cwd: &Path, args: &[&str]| {
+        let mut cmd = env.cmd();
+        cmd.current_dir(cwd).args(args).output().unwrap()
+    };
+    let (dir, file) = (root.join("dir"), root.join("a.bin"));
+    let waits = |cwd: &Path, args: &[&str]| {
+        let mut asked = vec!["clean", "--json"];
+        asked.extend_from_slice(args);
+        failed(&from(cwd, &asked), 1, "confirmation_required")
+    };
+    for cwd in [dir.clone(), dir.join("deep")] {
+        let value = waits(&cwd, &[s(&dir)]);
+        assert_eq!(warned(&value), ["working_dir_in_plan"], "{}", cwd.display());
+        let warning = &value["warnings"][0];
+        assert_eq!(
+            warning["message"],
+            format!(
+                "{} is or holds the working directory, which moves to the Trash with it",
+                dir.display()
+            )
+        );
+        assert!(warning["hint"].as_str().unwrap().starts_with("Run cd "));
+        // By a path relative to it.
+        let up = if cwd == dir { "../dir" } else { "../../dir" };
+        assert_eq!(warned(&waits(&cwd, &[up])), ["working_dir_in_plan"]);
+    }
+    // A working directory the plan leaves, and one in an item it refuses.
+    assert_eq!(warned(&waits(&dir, &[s(&file)])), [""; 0]);
+    assert_eq!(warned(&waits(&root, &[s(&dir)])), [""; 0]);
+    let value = failed(
+        &from(&root, &["clean", s(&root), "--json"]),
+        1,
+        "refused_path",
+    );
+    assert_eq!(warned(&value), [""; 0]);
+    // It warns, and acts: exit 0.
+    let out = from(&dir, &["clean", s(&dir), "--yes", "--permanent", "--json"]);
+    let value = ok(&out);
+    assert_eq!(warned(&value), ["working_dir_in_plan", "index_untouched"]);
+    assert_eq!(value["result"]["deleted_count"], 1);
+    assert!(!dir.exists() && file.exists());
+}
+
+/// The answers of `duscope mcp --roots ROOT --allow-delete`, started in
+/// `cwd`, to `calls`, each a tool and its arguments, one server for all.
+fn tool_calls(env: &TestEnv, root: &Path, cwd: &Path, calls: &[(&str, Value)]) -> Vec<Value> {
+    let mut child = env
+        .cmd()
+        .args(["mcp", "--roots", s(root), "--allow-delete"])
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for (id, (tool, arguments)) in calls.iter().enumerate() {
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {},
+                },
+                "name": tool,
+                "arguments": arguments,
+            },
+        });
+        writeln!(stdin, "{request}").unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let mut answers: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    answers.sort_by_key(|answer| answer["id"].as_u64());
+    answers
+        .iter()
+        .map(|answer| answer["result"]["structuredContent"].clone())
+        .collect()
+}
+
+/// Under `duscope_delete` too, whose roots hold the home: it stays, and the
+/// warning is about the directory the server was started in.
+#[test]
+fn p5_core_28a_a_tool_call_keeps_the_home_and_warns_of_its_servers_directory() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    let top = fs::canonicalize(env.root()).unwrap();
+    let home = fs::canonicalize(env.home()).unwrap();
+    fs::write(home.join("kept"), "x").unwrap();
+    save(&env, &top);
+    let dir = root.join("dir");
+    let explained = [&home, &dir].map(|path| ("duscope_explain", json!({ "path": path })));
+    let items: Vec<Value> = tool_calls(&env, &top, &dir, &explained)
+        .iter()
+        .zip([&home, &dir])
+        .map(|(answer, path)| {
+            let result = &answer["result"];
+            json!({
+                "path": path,
+                "handle": result["handle"],
+                "expect_bytes": result["freeable_now_bytes"],
+            })
+        })
+        .collect();
+    let delete = |item: &Value, dry: bool| {
+        let arguments = json!({"items": [item], "dry_run": dry});
+        tool_calls(&env, &top, &dir, &[("duscope_delete", arguments)]).remove(0)
+    };
+    let planned = delete(&items[0], true);
+    assert!(planned["result"]["plan"].is_object(), "{planned}");
+    assert_eq!(actions(&planned), ["refused:home"]);
+    let kept = delete(&items[0], false);
+    assert_eq!(kept["error"]["code"], "refused_path", "{kept}");
+    assert!(home.join("kept").exists());
+    let planned = delete(&items[1], true);
+    assert_eq!(warned(&planned), ["working_dir_in_plan"], "{planned}");
+    assert_eq!(
+        planned["warnings"][0]["hint"],
+        "Start duscope mcp in a folder outside it first"
+    );
+}
+
+/// `--skip-refused` with every item refused did nothing it was asked:
+/// `refused_path`, exit 1, with `--yes` or without, and no hint to skip the
+/// refused ones. With one left, that one goes.
+#[test]
+fn p5_core_28a_skipping_every_item_is_refused() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    save(&env, &root);
+    let link = root.join("link");
+    for extra in [
+        &["--skip-refused"][..],
+        &["--skip-refused", "--yes"],
+        &["--skip-refused", "--yes", "--permanent"],
+        &[],
+    ] {
+        let mut args = vec!["clean", s(&link), "--json"];
+        args.extend_from_slice(extra);
+        let value = failed(&run(&env, &args), 1, "refused_path");
+        assert_eq!(actions(&value), ["refused:symlink"], "{extra:?}");
+        assert_eq!(
+            value["error"]["hint"],
+            "Run duscope clean on other items: the plan gives the reason each of these is refused",
+            "{extra:?}"
+        );
+        assert_eq!(value["result"]["plan"]["confirmation_required"], false);
+        assert_eq!(value["error"]["fixable_by"], "user", "{extra:?}");
+    }
+    assert!(fs::symlink_metadata(&link).is_ok());
+    let file = root.join("a.bin");
+    let value = failed(
+        &run(&env, &["clean", s(&link), s(&file), "--json"]),
+        1,
+        "refused_path",
+    );
+    assert_eq!(
+        value["error"]["hint"],
+        "Rerun duscope clean with --skip-refused to move the others"
+    );
+    let out = run(
+        &env,
+        &[
+            "clean",
+            s(&link),
+            s(&file),
+            "--skip-refused",
+            "--yes",
+            "--permanent",
+            "--json",
+        ],
+    );
+    let value = ok(&out);
+    assert_eq!(actions(&value), ["refused:symlink", "permanent:"]);
+    assert!(!file.exists() && fs::symlink_metadata(&link).is_ok());
+}
+
+/// One file by two paths is one item, `usage`: by the name of its folder
+/// through a link, which the command resolves, and, on a volume that
+/// compares names without case, by its own name in another case, which
+/// nothing resolves.
+#[test]
+fn p5_core_28a_one_file_by_two_paths_is_named_twice() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    save(&env, &root);
+    let way = root.join("way");
+    symlink("dir", &way).unwrap();
+    let file = root.join("dir/b.bin");
+    let mut others = vec![root.join("dir/./b.bin"), way.join("b.bin")];
+    if root.join("DIR").exists() {
+        others.push(root.join("dir/B.BIN"));
+        others.push(root.join("DIR/b.bin"));
+    }
+    for other in others {
+        let out = run(
+            &env,
+            &[
+                "clean",
+                s(&file),
+                s(&other),
+                "--yes",
+                "--permanent",
+                "--json",
+            ],
+        );
+        assert_eq!(out.status.code(), Some(2), "{}: {out:?}", other.display());
+        assert_eq!(json(&out)["error"]["code"], "usage");
+        assert!(file.exists(), "{}", other.display());
+    }
+}
+
+/// An item under a folder this user cannot search is `permission_denied`,
+/// exit 4, as any path a command names: through a link above that folder,
+/// or one that leads into it, with the scan named or found, and where no
+/// scan holds it.
+#[test]
+fn p5_core_28a_an_item_that_cannot_be_read_says_so() {
+    let env = TestEnv::new();
+    let root = tree(&env);
+    if !env.fixtures().unreadable_effective() {
+        duscope_testkit::skip("running as root, the mode-000 directory is readable");
+        return;
+    }
+    let shut = root.join("shut");
+    fs::create_dir_all(shut.join("sub")).unwrap();
+    fs::write(shut.join("sub/c.bin"), vec![5u8; 4000]).unwrap();
+    let way = root.parent().unwrap().join("way");
+    symlink(&root, &way).unwrap();
+    let into = root.parent().unwrap().join("into");
+    symlink("way/shut/sub", &into).unwrap();
+    let item = shut.join("sub/c.bin");
+    let shut_by = |mode: u32| {
+        fs::set_permissions(&shut, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let denied = |args: &[&str]| {
+        let mut asked = vec!["clean", "--json"];
+        asked.extend_from_slice(args);
+        let out = run(&env, &asked);
+        assert_eq!(out.status.code(), Some(4), "{args:?}: {out:?}");
+        let value = json(&out);
+        assert_eq!(value["error"]["code"], "permission_denied", "{args:?}");
+        assert_eq!(
+            value["error"]["message"],
+            format!("permission denied reading {}", item.display()),
+            "{args:?}"
+        );
+    };
+    shut_by(0o000);
+    denied(&[s(&item)]);
+    denied(&[s(&into.join("c.bin"))]);
+    shut_by(0o755);
+    let id = save(&env, &root);
+    shut_by(0o000);
+    let through = way.join("shut/sub/c.bin");
+    for path in [&item, &through, &into.join("c.bin")] {
+        denied(&[s(path)]);
+        denied(&[s(path), "--scan", &id]);
+        denied(&[s(&root.join("a.bin")), s(path)]);
+    }
+    shut_by(0o755);
+    assert!(item.exists());
+}
+
+/// A handle that expires later than one made now would is refused: signed
+/// by this duscope's own key, by a clock ahead of this one.
+#[test]
+fn p5_core_28a_a_handle_from_a_clock_ahead_is_invalid() {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    use duscope_core::handle::{Handle, HandlePayload, Key, LIFETIME_NS};
+    use duscope_core::query::timegrammar;
+
+    let env = TestEnv::new();
+    let root = tree(&env);
+    let id = save(&env, &root);
+    let file = root.join("a.bin");
+    let now = timegrammar::parse_date(env.test_now()).unwrap().ns;
+    // Makes the key.
+    handle(&env, &file);
+    let key = Key::open(&env.index_dir()).unwrap();
+    let meta = fs::symlink_metadata(&file).unwrap();
+    let signed = |ahead: i64| {
+        let payload = HandlePayload {
+            path: file.as_os_str().as_bytes().to_vec(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            allocated: on_disk(&file),
+            scan_id: id.clone(),
+            expires_at: now + LIFETIME_NS + ahead,
+        };
+        Handle::issue(&key, &payload)
+    };
+    let hour = 60 * 60 * 1_000_000_000;
+    let out = run(
+        &env,
+        &[
+            "clean",
+            "--from",
+            &signed(hour),
+            "--yes",
+            "--permanent",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(json(&out)["error"]["code"], "handle_invalid");
+    assert!(file.exists());
+    // Within the minute a clock may have gone back.
+    let half_a_minute = 30 * 1_000_000_000;
+    let value = failed(
+        &run(&env, &["clean", "--from", &signed(half_a_minute), "--json"]),
+        1,
+        "confirmation_required",
+    );
+    assert_eq!(actions(&value), ["trash:"]);
 }

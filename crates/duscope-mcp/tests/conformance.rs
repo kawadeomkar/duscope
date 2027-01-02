@@ -1706,7 +1706,14 @@ fn p5_mcp_01_an_expired_or_forged_handle_is_refused() {
     let root = delete_tree(&env);
     let (good, frees) = explained(&env, &root.join("one.bin"));
     let key = Key::open(&env.index_dir()).unwrap();
-    let payload = Handle::verify(&key, &good, duscope_core::query::clock::now()).unwrap();
+    let payload = Handle::verify(
+        &key,
+        &good,
+        duscope_core::query::timegrammar::parse_date(env.test_now())
+            .unwrap()
+            .ns,
+    )
+    .unwrap();
     let expired = Handle::issue(
         &key,
         &HandlePayload {

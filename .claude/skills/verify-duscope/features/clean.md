@@ -8,8 +8,10 @@ deletes instead, checking each item is still what the plan saw just before it go
 
 - `clean-plan` prints the plan and moves nothing (exit 1, `confirmation_required`).
 - `clean-yes` moves the plan's items to the Trash with `--yes`.
-- `clean-refuse` refuses an item it must not move (a root, a mount, a firmlink, an item changed
-  since the scan), and with it the whole call unless `--skip-refused`.
+- `clean-refuse` refuses an item it must not move (a root, a mount, a firmlink, the home or the
+  index directory and what holds either), and with it the whole call unless `--skip-refused`,
+  which fails the same way when every item is refused.
+- `clean-cwd` warns (`working_dir_in_plan`) when the plan takes the working directory along.
 - `clean-expect` acts only if the plan frees within 1% of `--expect-bytes`.
 - `clean-from` takes items by the handle `explain` gave (`--from HANDLE`).
 - `clean-permanent` deletes instead of moving (`--permanent`).
@@ -51,7 +53,15 @@ Preconditions:
   item, `query.handle_count` 1. `cli.sh` refuses `--from` with `--yes`: act by path.
 - **Refused.** Run the plan on the scan's root, `"$V"/cli.sh "$ROOT" clean-root -- "$BIN" clean "$TREE" --json`:
   exit non-zero, `error.code` `refused_path`; `result.plan.items[0]` has `action` `refused`,
-  `reason` `root`; nothing moves. (`cli.sh` itself refuses the root with `--yes`.)
+  `reason` `root`; nothing moves. (`cli.sh` itself refuses the root with `--yes`.) Add
+  `--skip-refused`: the same, since nothing is left to act on.
+- **The home and the index directory.** With a saved scan of the run root
+  (`scan "$ROOT" --save --json`), plan `"$ROOT/home"`, then `"$ROOT/index"`: exit 1,
+  `refused_path`, `reason` `home`, then `index_dir`.
+- **One file twice.** Plan `"$TREE/F" "$TREE/./F"` for a file `F` of the tree, and on macOS a
+  name of it in another case: exit 2, `error.code` `usage`.
+- **The working directory.** Plan a directory from inside it: `warnings` holds
+  `working_dir_in_plan`, and the exit status is the plan's (1, `confirmation_required`).
 
 ## Gotchas
 
@@ -66,7 +76,9 @@ Preconditions:
   deletes the item for good; never anywhere else.
 - `clean` without `--yes` and off a terminal answers `confirmation_required` and moves nothing.
   `clean-typed` needs a terminal and a typed `yes`, which acts as `--yes` does: the skill does
-  not drive it (`view-drive.py` runs the viewer alone); it stays to the PTY tests.
+  not drive it (`view-drive.py` runs the viewer alone); it stays to the PTY tests. What comes
+  before the question is no answer; nor, on a terminal in its usual line mode, is a `yes` with
+  another line right behind it.
 - On Linux an item on another filesystem than `$ROOT/xdg/data` is refused by the guard too
   (`trash_unavailable`): the run root and its tree are on one filesystem, so this tree's items
   move.

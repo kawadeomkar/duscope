@@ -53,14 +53,15 @@ other program's steps, within the configs' bounds.
 
 ## Does the change touch the verified code?
 
-Last confirmed against: the commit `P5-REPO-02: …` squash-merges as, 2027-01-01, the files below read at
-766fd3f4 on main; that commit leaves them as they were, and the model ran with its changes, which cite each
-statement by the function that holds it, not by its line. The model reads the plan at one boundary: for each
-item, the device and inode it saw, its kind, and whether it refused it (a link, a mount point, a mount met by
-its walk, a mount the table lists, a folder with more than one hard link met by its walk). A change to how the
-plan prices its items (the rows it holds, what it reads of the scan, the bytes) leaves that boundary as it is. A
-change to these files that merged after 766fd3f4 and before that commit is not covered, nor is one after it:
-read its diff. Run, with `base=$(git log -1 --format=%h --grep='^P5-REPO-02: ' origin/main)`:
+Last confirmed against: the commit `P5-CORE-28A: …` squash-merges as, 2027-01-01: the files below were read,
+and the model ran, on that package's branch, with the changes of P5-DOC-03A, P5-REPO-02, P5-CORE-24A and
+P5-CORE-24B under it. The model reads the plan at one boundary: for each item, the device and inode it saw,
+its kind, and whether it refused it (a link, a mount point, a mount met by its walk, a mount the table lists,
+a folder with more than one hard link met by its walk, the home or the index directory, as the item or met by
+its walk). A change to how the plan prices its items (the rows it holds, what it reads of the scan, the bytes)
+leaves that boundary as it is. A change to these files that merged before that commit and is not one of those
+is not covered, nor is one after it: read its diff. Run, with
+`base=$(git log -1 --format=%h --grep='^P5-CORE-28A: ' origin/main)`:
 
     git diff --stat "$base" -- crates/duscope-core/src/clean.rs crates/duscope-core/src/live.rs \
         crates/duscope-walk/src/platform/posix/unlink.rs crates/duscope-walk/src/platform/posix/mod.rs \
@@ -79,8 +80,8 @@ functions in the table below. The change touches the model if it does any of the
   folder) or what it does when the comparison fails;
 - drops or adds `O_NOFOLLOW` (unlink.rs's `ON_THE_WAY`, posix/mod.rs's `OPEN_DIR`), `RENAME_NOREPLACE`, the
   fallback's `lstat`, the move back, or the look after the move;
-- changes which refusals the plan makes (`refusal`, `judged`, `walked_by`'s `mount` and `linked`) or when
-  `no_mount_in` runs.
+- changes which refusals the plan makes (`refusal` and the `Kept` it is given, `judged`, `walked_by`'s
+  `mount`, `holds` and `linked`) or when `no_mount_in` runs.
 
 Changes elsewhere in those files leave the model alone: the rows and figures of the plan, `--expect-bytes`,
 the messages and hints, the `.trashinfo` contents, iCloud's and the volume's refusals on macOS, the index;
@@ -88,9 +89,9 @@ and in posix/mod.rs, live.rs, ffi.rs and nofollow.rs, everything but the calls t
 
 | Model (Clean.tla) | Code at that commit |
 |---|---|
-| `P_read` | clean.rs `read_item` (`read_entry`, through live.rs `stat_in_dir`; `CheckedDir::mount_point`), `refusal` (a link, then a mount point); in the second round `rechecked` (the path's `live::stat`, then the plan made again, each compared with `shown.idents`; the act keeps the answered plan's device and inode, as `rechecked` starts from a clone of `shown` and `clean_execute_until` acts on its `idents`) |
+| `P_read` | clean.rs `read_item` (`read_entry`, through live.rs `stat_in_dir`; `CheckedDir::mount_point`; `entry_key`, which reads the item's name again through `CheckedDir::lookup` and its folder through `CheckedDir::ident`, only to tell two items apart in `overlap`), `refusal` (a link, then a mount point; the home and the index directory, `Kept`, which the model's tree does not hold: "Scope"); in the second round `rechecked` (the path's `live::stat`, then the plan made again, each compared with `shown.idents`; the act keeps the answered plan's device and inode, as `rechecked` starts from a clone of `shown` and `clean_execute_until` acts on its `idents`) |
 | `P_table` | clean.rs `read_item`'s `holds_mount` (`CheckedDir::mount_point_under`), `refusal`'s arm for it |
-| `P_walk` | clean.rs `hold` and `hold_as` (live.rs `hold_in`, then the held folder's device and inode compared with the plan's), `walk_options` (`one_file_system`), `walked_by`'s `Skipped` arm (`mount`, which a later link of a folder, `Skip::LaterLink`, does not set), `judged` (a mount met refuses the item for the Trash; a folder with more than one hard link met, `walked_by`'s `linked`, refuses it by either method, `hard_linked_folder`, which the model's tree never holds: "Scope") |
+| `P_walk` | clean.rs `hold` and `hold_as` (live.rs `hold_in`, then the held folder's device and inode compared with the plan's), `walk_options` (`one_file_system`), `walked_by`'s `Skipped` arm (`mount`, which a later link of a folder, `Skip::LaterLink`, does not set), `judged` (a mount met refuses the item for the Trash; the home, an index directory or a folder on the way to one met, `walked_by`'s `holds`, which compares the device and inode the walk read of each folder with `Kept` and makes no call of its own, refuses it by either method, `home` or `index_dir`; so does a folder with more than one hard link, its `linked`, `hard_linked_folder`; the model's tree holds neither: "Scope") |
 | `WayOpen` (in `N_open`, `L_open`, `M_open`, `D_open`) | unlink.rs `CheckedDir::open` and `open_with_top`, both through `CheckedDir::walk`, which opens each directory with `ON_THE_WAY` (one for Linux, one for macOS) through posix/mod.rs `open_with` |
 | `N_open`, `N_stat`, `N_path`, `N_table` | clean.rs `trash` (a folder's `no_mount_in`, before `move_to_trash`), `no_mount_in`: `CheckedDir::open`, `holding.stat(name)`, `holding.mount_point_under(name)` (unlink.rs `CheckedDir::mount_point_under`): `fd_path` (linux/mounts.rs, macos/volume.rs), then the table (`mount_point_under`, in the same two files) |
 | `L_open`, `L_check` | linux/trash.rs `trash_to`: `CheckedDir::open_with_top`, then `unlink::check_entry` (unlink.rs) |
@@ -358,6 +359,11 @@ file, and the volume's root is a folder. It assumes the following:
   `no_mount_in`, speaks alone for what is mounted in it. `rechecked` runs the same steps again. The plan's
   refusals here are those it reads now; those it takes from the saved scan, for an entry the scan holds, are
   left out with the index.
+- **The home and the index directory.** The tree holds neither, so the plan's refusal of an item that is one,
+  holds one or lies in the index directory never decides here: `refusal`'s, of the item itself and of the
+  folders above it, and `judged`'s, of what the plan's walk met under it (`walked_by`'s `holds`). Both compare
+  with `Kept`, which reads the way to each of those folders once a plan (`Way`), before any item's walk. They
+  refuse a whole item before anything acts, so they take interleavings away and add none.
 - **Folders with more than one hard link** (HFS+, macOS). The tree holds none, and the other program makes
   none. So the plan's refusal of an item that is or holds one (`judged`'s `hard_linked_folder`, from
   `walked_by`'s `linked`) never decides here, and the window docs/limits.md states for `--permanent` (a
@@ -372,24 +378,31 @@ file, and the volume's root is a folder. It assumes the following:
   by the entry's id.
 
 Left out entirely: NFS, 9p and FUSE semantics beyond the missing `RENAME_NOREPLACE`; FSEvents; the index
-and `--from` handles; the MCP approval; iCloud's refusals; the bytes `clean` reports; a second item; the
-mount table's fallback in `MountCheck` (where mount ids cannot be read).
+and `--from` handles; the MCP approval; iCloud's refusals; the bytes `clean` reports; a second item, and so
+`overlap`, which fails a plan that names one entry twice, by any path (`entry_key`); the mount table's
+fallback in `MountCheck` (where mount ids cannot be read).
 
 ## Last result
 
-2027-01-01, on P5-REPO-02's branch, with TLC 1.7.4 and 4 workers on a Linux x86-64 virtual machine: the eleven
-safety configs passed, each with the state count in the table above; each of the seven `limits/` configs failed
-as its header says; each of the 20 mutants was killed. The change names the code in the model's comments, the
-mutants' headers and this file; the PlusCal, its translation and the configs are unchanged, so the six wide
-configs were not run again. The run was not timed.
+2027-01-01, on P5-CORE-28A's branch, with TLC 1.7.4. On a shared Linux x86-64 virtual machine, with 4 workers:
+the eleven safety configs passed, each with the state count in the table above, and each of the seven
+`limits/` configs failed as its header says. On an Apple-silicon Mac, with 2 workers: each of the 20 mutants
+was killed. The package's refusals of the home and the index directory, and its reads that tell two items
+apart, leave the PlusCal as it was ("Scope"), so the six wide configs were not run again on its last commit:
+they passed the same day on an earlier one, on the same statements, each with the state count in the table
+above. The runs were not timed.
 
-Before it, the same day, on 766fd3f4, with TLC 1.7.4: the model, configs and mutants of 2026-12-28 with their
+Before it, the same day, on P5-REPO-02's branch: the same safety configs, `limits/` configs and mutants, with
+the same results. That change names the code in the model's comments, the mutants' headers and this file; the
+PlusCal, its translation and the configs are unchanged.
+
+Before that, the same day, on 766fd3f4, with TLC 1.7.4: the model, configs and mutants of 2026-12-28 with their
 comments and cites brought up to date, the PlusCal and its translation unchanged. On a Linux x86-64 virtual
 machine, at the commit that did so: the eleven safety configs and the six wide ones passed, each with the state
 count in the table above; each of the seven `limits/` configs failed as its header says; each of the 20 mutants
-was killed. The same files passed the safety configs, `--limits` and `--mutants` on an
-Apple-silicon Mac too, with the code just before 766fd3f4, whose change to the listed files touches no
-function in the table. That pass was not timed: the times in this skill are those of 2026-12-28.
+was killed. The same files passed the safety configs, `--limits` and `--mutants` on an Apple-silicon Mac too,
+with the code just before 766fd3f4, whose change to the listed files touches no function in the table. That
+pass was not timed: the times in this skill are those of 2026-12-28.
 
 2026-12-28, on P5-CORE-33's branch, with TLC 1.7.4 and 4 workers on an Apple-silicon Mac with other work running
 (load average 4 to 15):

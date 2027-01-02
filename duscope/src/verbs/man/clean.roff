@@ -36,8 +36,10 @@ with the
 warning; a directory measured so frees its bytes at most
 .RB ( upper_bound ),
 and one a walk could not read whole has no figure.
-An item named twice, or inside another item, is a usage error (exit 2):
-an overlap fails the whole list, before anything moves.
+An item named twice, by one path or by two, or inside another item, is a
+usage error (exit 2): an overlap fails the whole list, before anything
+moves.
+Two hard links of one file are two items.
 .PP
 A file the scan's excludes left out of its rows
 .RB ( \-\-exclude ,
@@ -50,6 +52,12 @@ rules match, below the scan's root as the scan matched them, and counts it
 on top of the scan's figures, as an upper bound.
 A file of patterns changed since the scan leaves nothing out.
 .PP
+A plan that acts on the working directory, or on a directory that holds
+it, warns
+.RB ( working_dir_in_plan ):
+the shell that ran the command would be left in a directory that is in the
+Trash, or gone.
+.PP
 When stdin and stderr are a terminal and the output is for people,
 .B clean
 shows the plan and asks once, unless
@@ -57,6 +65,12 @@ shows the plan and asks once, unless
 is given; only
 .BR yes ,
 typed in full, acts.
+What was typed or pasted before the question is discarded, until the
+terminal has been quiet for a moment: it answers nothing.
+Nor does a
+.B yes
+with another line right behind it, as in a paste, on a terminal in its usual
+line mode; and a terminal that goes on receiving input is not asked.
 Otherwise, and after any other answer, it prints the plan and exits 1 with
 .BR confirmation_required .
 .B \-\-expect\-bytes
@@ -93,7 +107,8 @@ A refused item stops the whole run before anything moves, with
 .B refused_path
 (exit 1), unless
 .B \-\-skip\-refused
-is given, which acts on the other items.
+is given, which acts on the other items; with none left to act on, it
+fails the same way.
 The plan gives each refused item one of these reasons:
 .TP
 .B symlink
@@ -118,6 +133,19 @@ The item is the saved scan's root, or
 .TP
 .B outside_root
 The item is not under the saved scan's root.
+.TP
+.B home
+The item is the home
+.RI ( $HOME ,
+a relative one from the working directory), a directory that holds it, by
+this name or another, or one that holds a symbolic link on the way to it.
+.TP
+.B index_dir
+The same of the index directory (see FILES), or something in it:
+.B duscope scans \-\-prune
+removes saved scans.
+The default index directory is refused too when another is in use, and so
+is the one the plan's saved scan is in.
 .TP
 .B read_only_volume
 The item's volume is mounted read\-only.
@@ -219,7 +247,9 @@ Before anything moves,
 .B clean
 fails with
 .B handle_invalid
-for a handle this duscope did not sign,
+for a handle this duscope did not sign, or one that expires later than a
+handle made now would, by more than the minute left for a clock set back a
+little since,
 .B handle_expired
 for one past its fifteen minutes, and
 .B path_changed

@@ -395,6 +395,18 @@ fails instead ([`path_changed`](#path_changed)).
 What to do: review the plan. The hint's command (`duscope rescan`) measures the
 tree again, so that the next plan starts from it.
 
+### `working_dir_in_plan`
+
+The plan of a `clean` acts on the directory the command runs in, or on one that
+holds it, and the message names that item. The run goes on, and its exit status
+is what it would have been: with `--yes`, or `yes` at the prompt, the directory
+goes, and the shell that ran the command is left in one that is in the Trash, or
+gone, where most commands then fail. A plan that refuses the item does not warn.
+Under `duscope mcp` the working directory is the server's.
+
+What to do: `cd` to a directory outside the item first, and name the item by its
+path from there. For a server, start it in a directory outside the item.
+
 ### `index_untouched`
 
 `clean` moved items to the Trash or deleted them, or the interactive viewer
@@ -725,6 +737,13 @@ absolute runs from a working directory that was removed; one that needs it says
 "cannot read the working directory", and its hint says to `cd` to an existing
 directory or give an absolute path.
 
+`clean` finds the home and the index directories before it plans, to keep them
+([`refused_path`](#refused_path)). A folder on the way to one that cannot be
+read, for another reason than that it is not there or not yours to search (a
+disk that fails, a name too long), fails the plan: the message names that folder
+and what names it (`HOME`, `XDG_CACHE_HOME`, `--index-dir`, `DUSCOPE_INDEX_DIR`
+or the configuration), and the hint says what to set.
+
 An output that cannot be written, stdout (a full disk, a quota) or `-o FILE`,
 says what to run in its hint: the verb again with `-o FILE` naming a file you
 can write; after a verb saved the scan it ran, or read a saved one by its id, a
@@ -1013,9 +1032,15 @@ later), or `--treemap always` for the map in cells.
 Exit 1. `clean` without `--yes` is a plan, and it says so with this code:
 nothing was moved or deleted. On a terminal, unless `--json`, `--plain` or
 `--no-input` is given, it shows the plan and asks for `yes` once; another answer
-ends here too.
+ends here too. What was typed or pasted before the question is no answer to it:
+it is discarded, until the terminal has been quiet for a moment. So, on a
+terminal in its usual line mode, is a `yes` with another line right behind it,
+which a paste has and a person's answer does not. A terminal that goes on
+receiving input for a second is not asked at all: a warning says so, and nothing
+moves.
 
-What to do: review the plan, then run the same command with `--yes`.
+What to do: review the plan, then run the same command with `--yes`, or answer
+the question once it is shown.
 
 ### `refused_path`
 
@@ -1034,6 +1059,19 @@ so. Each item the plan refuses gives its `reason`:
   ([limits.md](limits.md#overlayfs-what-the-trash-cannot-take-linux)).
 - `root`: the item is the saved scan's root, or `/`.
 - `outside_root`: the item is not under the saved scan's root.
+- `home`: the item is the home (`HOME`, a relative one from the working
+  directory), or a directory that holds it, under this name or another (a bind
+  mount), or that holds a symbolic link on the way to it. A home behind a folder
+  you may not search may be there, and counts
+  ([limits.md](limits.md#a-home-that-clean-cannot-tell-is-in-an-item)).
+- `index_dir`: the same of the index directory; and something in it: the saved
+  scans, the key of the handles and the spilled answers are there. The default
+  index directory is refused too when `--index-dir`, `DUSCOPE_INDEX_DIR` or the
+  configuration names another, and so is the one that holds the saved scan the
+  plan is made from. So `~/Library/Caches` (on Linux `~/.cache`) is refused once
+  duscope has saved a scan there. A saved scan copied to a folder called `scans`
+  with no `handle.key` beside that folder is refused, and so is the folder, but
+  not the other files there.
 - `read_only_volume`: the item's volume is mounted read-only.
 - `hard_linked_folder`: the item is, or holds, a folder with more than one hard
   link (HFS+, as Time Machine makes): its other links keep the folder, so a
@@ -1059,7 +1097,12 @@ A refusal of `clean`'s, in its plan or while acting, is the person's to settle
 (`fixable_by` user), in the envelope and in each item's error alike; one of
 `duscope mcp`'s `--roots` rule is the client's (`fixable_by` agent).
 
-What to do: `--skip-refused` acts on the other items. `duscope_delete` takes no
+`--skip-refused` with every item refused is this error too: there is nothing
+left to act on.
+
+What to do: `--skip-refused` acts on the other items. For a directory refused
+because it holds the home or the index directory, name the items inside it
+instead; `duscope scans --prune` removes saved scans. `duscope_delete` takes no
 such parameter: its message names the refused items by their place in `items`,
 with each one's reason, and its hint says to call the tool again without them.
 For a mount point met while acting, unmount it first, as the hint says. A btrfs
@@ -1155,7 +1198,10 @@ hint names no flag: it leaves the entry to the person.
 
 Exit 1. The `--from` handle is not one this duscope issued: it is garbled, or
 the key that signed it (`handle.key` in the index directory) was removed or is
-another index directory's.
+another index directory's. Or it expires later than a handle made now would, by
+more than the minute left for a clock set back a little: the clock was ahead
+when the handle was made, or has been set back since, and how old the handle is
+cannot be told.
 
 What to do: run `duscope explain --json` on the path again for a fresh handle.
 

@@ -252,6 +252,10 @@ P_read:
     \* path's stat, then the plan made again, each against shown.idents.
     \* What refusal takes from the saved scan, for an entry the scan holds,
     \* is left out with the index: the plan here refuses on what it reads now.
+    \* read_item also reads what tells the item from another (entry_key), for
+    \* overlap: there is one item here. The home and the index directory,
+    \* which refusal refuses by either method (Kept), are in no folder of this
+    \* tree: their refusals, which only keep more in place, decide nothing.
     with r = PlanLook do
         if r.err # "ok" then
             outcome := IF round = 1 THEN "planfailed" ELSE "changed";

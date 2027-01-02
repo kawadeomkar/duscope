@@ -8,6 +8,7 @@ pub(crate) mod place;
 pub(crate) mod signal;
 pub(crate) mod stamp;
 pub(crate) mod system;
+pub(crate) mod typeahead;
 pub(crate) mod unlink;
 pub(crate) mod winsize;
 

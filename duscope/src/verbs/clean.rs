@@ -17,17 +17,18 @@
 //! fails `scan_not_found`.
 //!
 //! A refused item makes the whole run a dry run (`refused_path`) unless
-//! `--skip-refused`; so does a plan whose `total_frees_bytes` is not within
-//! 1% of `--expect-bytes` (`expectation_mismatch`), checked before anything
-//! is touched. Without `--yes` nothing moves: on a terminal the plan is
-//! shown and `yes` asked for once; otherwise, or under `--no-input`, the
-//! plan comes back with `confirmation_required`. The answer may come long after
-//! the question: after `yes` the handles are checked again and the plan made
-//! again ([`clean_recheck_until`]), and what it frees now must lie within 1%
-//! of what it showed, or of `--expect-bytes`, or nothing moves
-//! (`expectation_mismatch`, naming the items that changed). The saved scan
-//! is not changed: after a move or a deletion an `index_untouched` warning
-//! names the rescan that measures the tree again (for an import, a new
+//! `--skip-refused`, and with it where every item is refused; so does a plan
+//! whose `total_frees_bytes` is not within 1% of `--expect-bytes`
+//! (`expectation_mismatch`), checked before anything is touched. Without
+//! `--yes` nothing moves: on a terminal the plan is shown and `yes` asked for
+//! once, what was typed before the question discarded; otherwise, or under
+//! `--no-input`, the plan comes back with `confirmation_required`. The answer
+//! may come long after the question: after `yes` the handles are checked
+//! again and the plan made again ([`clean_recheck_until`]), and what it frees
+//! now must lie within 1% of what it showed, or of `--expect-bytes`, or
+//! nothing moves (`expectation_mismatch`, naming the items that changed). The
+//! saved scan is not changed: after a move or a deletion an `index_untouched`
+//! warning names the rescan that measures the tree again (for an import, a new
 //! scan), and `next` holds it.
 //!
 //! The MCP tool `duscope_delete` runs this verb through two flags of its
@@ -52,7 +53,7 @@
 //! reports what went and what was not reached, and exits 130
 //! (`interrupted`).
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -62,8 +63,8 @@ use std::thread;
 
 use duscope_core::CoreError;
 use duscope_core::clean::{
-    CleanItem, CleanOutcome, Drift, Method, Plan, UNEXPECTED, clean_execute_until,
-    clean_plan_until, clean_recheck_until,
+    CleanItem, CleanOutcome, Drift, KeptBy, KeptUnread, Method, Plan, UNEXPECTED,
+    clean_execute_until, clean_plan_until, clean_recheck_until, reached,
 };
 use duscope_core::envelope::{
     CleanEnvelope, CleanQuery, CleanResult, ErrorObject, PlanItem, SCHEMA_VERSION, ScanBlock, Tool,
@@ -71,12 +72,14 @@ use duscope_core::envelope::{
 };
 use duscope_core::handle::{Handle, Key};
 use duscope_core::index::Index;
+use duscope_core::live::Unread;
 use duscope_core::query::{ExplainQuery, ScanSelector, SizeKind, TreeView, clock};
 
 use super::explain::unresolved_last;
 use super::next::{self, Hints};
 use super::source::{
-    LISTED_EXCLUDED, Lookup, core_failure, excluded_truncated, read_block, scanned, stale_index,
+    LISTED_EXCLUDED, Lookup, core_failure, excluded_truncated, path_failure, read_block, scanned,
+    stale_index,
 };
 use super::treemap::shell_quote;
 use super::{Exit, Failure, scan};
@@ -96,7 +99,7 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
         .paths
         .iter()
         .map(|path| CleanItem {
-            path: unresolved_last(&cwd, path),
+            path: resolved_as_far(unresolved_last(&cwd, path)),
             handle: None,
         })
         .collect();
@@ -125,14 +128,19 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
         }
     };
     let Some(resolved) = lookup.resolve(&selector, named, path)? else {
-        return Err(no_scan(&first));
+        // One that cannot be read says so, as any path a command names
+        // does: no scan may hold it because none could.
+        return Err(match duscope_core::live::stat(&first) {
+            Err(Unread::Io { source, .. }) => path_failure(&first, &source),
+            _ => no_scan(&first),
+        });
     };
     held_to_handles(handle_scan.as_deref(), &resolved.index)?;
     let caches = scan::cache_rules_at(
         args.caches_extra.as_deref(),
         args.caches_extra_at.as_deref(),
     )?;
-    let env = |name: &str| std::env::var_os(name);
+    let env = plan_env(lookup.dir.as_deref());
     let q = ExplainQuery {
         caches: &caches,
         env: &env,
@@ -143,14 +151,18 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
         Method::Trash
     };
     let mut plan = planned(&items, &resolved.index, &q, method)?;
-    plan.refuse_unexpected(&args.expect_item_bytes);
+    let figures = item_figures(args);
+    if !args.expect_item_bytes.is_empty() {
+        plan.refuse_unexpected_items(&figures);
+    }
     let query = query(args, &plan);
 
-    let refused = plan.refused_count();
-    // Nothing is touched past either: a refused item, or a plan that frees
-    // other than --expect-bytes says.
+    // Nothing is touched past either: a refused item, or with --skip-refused
+    // a plan that refuses every item, or a plan that frees other than
+    // --expect-bytes says.
+    let held_back = !plan.acts(args.skip_refused);
     let mismatch = args.expect_bytes.filter(|&n| !plan.meets(n));
-    let blocked = (refused > 0 && !args.skip_refused) || mismatch.is_some();
+    let blocked = held_back || mismatch.is_some();
     let moving = plan.acting_count();
     let scan_block = block(&resolved.index, &plan.plan.items);
     let mut warnings: Vec<Warning> = resolved
@@ -159,6 +171,7 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
         .into_iter()
         .chain(changed_since_scan(&resolved.index, plan.changed_count()))
         .chain(unread_items(plan.unread_count()))
+        .chain(working_dir_in_plan(&plan))
         .chain(excluded_truncated(&scan_block, None))
         .collect();
 
@@ -218,7 +231,7 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
     let failure = ended.or_else(|| {
         failure(
             &plan,
-            refused > 0 && !args.skip_refused,
+            held_back,
             mismatch,
             drift.as_ref(),
             outcome,
@@ -245,6 +258,30 @@ pub fn run(args: &CleanArgs, index_dir: Option<&Path>, output: &Output) -> Resul
     match failure {
         Some(failure) => Err(failure.reported()),
         None => Ok(()),
+    }
+}
+
+/// The variables a plan reads, `clean`'s and the viewer's alike: the
+/// process's own, but `DUSCOPE_INDEX_DIR`, which names the command's index
+/// directory, `index_dir`, whatever named it (`--index-dir`, the variable, the
+/// configuration): the plan keeps it where it is.
+pub(super) fn plan_env(index_dir: Option<&Path>) -> impl Fn(&str) -> Option<OsString> {
+    move |name| match (name, index_dir) {
+        ("DUSCOPE_INDEX_DIR", Some(dir)) => Some(dir.as_os_str().to_owned()),
+        _ => std::env::var_os(name),
+    }
+}
+
+/// `path`, which [`unresolved_last`] leaves as it was given where the folder
+/// that holds it cannot be resolved (under one this user cannot search,
+/// say), with the links above it followed as far as they can be
+/// ([`reached`]): the read of it then fails as the folder that stops it does,
+/// and not for a link on the way there. As bound for an MCP tool call, no
+/// link of it is followed again.
+fn resolved_as_far(path: PathBuf) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) if super::mcp::bound_roots().is_none() => reached(dir).join(name),
+        _ => path,
     }
 }
 
@@ -285,8 +322,50 @@ fn rechecked(
         .map_err(|e| plan_failure(items, e, shown.method()))
 }
 
+/// The failure of a plan that could not read a folder on the way to one it
+/// never moves, which `error` and `kept` say: what names that folder is the
+/// person's to set. A folder whose full path is too long is the right one, so
+/// its path is what must change, and the same command fails until it does.
+fn kept_failure(error: &CoreError, kept: &KeptUnread) -> Failure {
+    let again = super::run_again();
+    let failure = Failure::new(Exit::Runtime, "io_error", error.to_string()).for_the_user();
+    if kept.too_long {
+        let (folder, change) = match kept.by {
+            KeptBy::Home => ("home", "move it to a shorter path"),
+            KeptBy::CacheHome => (
+                "default index directory",
+                "set XDG_CACHE_HOME to a folder with a shorter path",
+            ),
+            KeptBy::IndexDir => (
+                "index directory",
+                "name one with a shorter path, with --index-dir, DUSCOPE_INDEX_DIR or the \
+                 configuration's index_dir",
+            ),
+            KeptBy::Scan => ("saved scan", "move it to a shorter path"),
+        };
+        return failure.not_retryable().hint(format!(
+            "The {folder}'s full path is longer than the 4,096 bytes clean can follow: {change}, \
+             then {again} again"
+        ));
+    }
+    failure.hint(match kept.by {
+        KeptBy::Home => format!("Set HOME to the home folder, then {again} again"),
+        KeptBy::CacheHome => {
+            format!("Set XDG_CACHE_HOME to a folder that can be read, then {again} again")
+        }
+        KeptBy::IndexDir => format!(
+            "Name an index directory that can be read, with --index-dir, DUSCOPE_INDEX_DIR or \
+             the configuration's index_dir, then {again} again"
+        ),
+        KeptBy::Scan => format!("Check the folder, then {again} again"),
+    })
+}
+
 /// The failure of a plan of `items` that could not be made.
 fn plan_failure(items: &[CleanItem], error: CoreError, method: Method) -> Failure {
+    if let Some(kept) = KeptUnread::of(&error) {
+        return kept_failure(&error, kept);
+    }
     match error {
         CoreError::PlanStopped => {
             log::info!(
@@ -476,6 +555,15 @@ fn item_figures_given(args: &CleanArgs) -> Result<(), Failure> {
     .hint("Give one --expect-item-bytes for each --from, in the same order"))
 }
 
+/// What each item should free, in the plan's order: none for the paths,
+/// which come first, then `--expect-item-bytes`' figures, one for each
+/// `--from` handle, in their order.
+fn item_figures(args: &CleanArgs) -> Vec<Option<u64>> {
+    std::iter::repeat_n(None, args.paths.len())
+        .chain(args.expect_item_bytes.iter().copied().map(Some))
+        .collect()
+}
+
 /// What `clean` was asked, with the items as `plan` names them.
 fn query(args: &CleanArgs, plan: &Plan) -> CleanQuery {
     CleanQuery {
@@ -540,11 +628,11 @@ fn block(index: &Index, items: &[PlanItem]) -> ScanBlock {
 }
 
 /// Why the run did not do all it was asked, if it did not: a refused item
-/// without `--skip-refused` (`refused`), a plan that frees other than
-/// `--expect-bytes` says (`mismatch`, the bytes expected), a plan that changed
-/// while the question waited for its answer (`drift`), an item that could not
-/// be moved or deleted, or a plan that waits for a yes (`asked`: the
-/// prompt was answered otherwise).
+/// without `--skip-refused`, or with it every item refused (`refused`), a
+/// plan that frees other than `--expect-bytes` says (`mismatch`, the bytes
+/// expected), a plan that changed while the question waited for its answer
+/// (`drift`), an item that could not be moved or deleted, or a plan that
+/// waits for a yes (`asked`: the prompt was answered otherwise).
 fn failure(
     plan: &Plan,
     refused: bool,
@@ -559,7 +647,7 @@ fn failure(
         Method::Permanent => ("deleted", "delete"),
     };
     if refused {
-        if let Some(failure) = unexpected(plan, &args.expect_item_bytes, moved) {
+        if let Some(failure) = unexpected(plan, &item_figures(args), moved) {
             return Some(failure);
         }
         return Some(refused_failure(plan, verb, moved));
@@ -657,7 +745,7 @@ fn failure(
 }
 
 /// The run's failure where the plan refused items and `--skip-refused` was
-/// not given: nothing was `moved`.
+/// not given, or where it refused every item: nothing was `moved`.
 fn refused_failure(plan: &Plan, verb: &str, moved: &str) -> Failure {
     let cannot = match plan.method() {
         Method::Trash => "cannot be moved to the Trash",
@@ -678,17 +766,20 @@ fn refused_failure(plan: &Plan, verb: &str, moved: &str) -> Failure {
     // The person's to settle, as each refused item's own error is: one
     // envelope says one thing.
     Failure::new(Exit::Runtime, "refused_path", message)
-        .hint(refused_hint(verb))
+        .hint(refused_hint(plan, verb))
         .for_the_user()
 }
 
 /// What to do about a plan's refused items, which stopped the run: from a
-/// shell, `--skip-refused` to `verb` the others; under an MCP tool call,
-/// which takes no such flag, call again without them.
-fn refused_hint(verb: &str) -> String {
+/// shell, `--skip-refused` to `verb` the others, where there are any; under
+/// an MCP tool call, which takes no such flag, call again without them.
+fn refused_hint(plan: &Plan, verb: &str) -> String {
     if super::mcp::running_call().is_some() {
         "Call duscope_delete again without the refused items the message names by their place \
          in items"
+            .to_owned()
+    } else if plan.acting_count() == 0 {
+        "Run duscope clean on other items: the plan gives the reason each of these is refused"
             .to_owned()
     } else {
         format!("Rerun duscope clean with --skip-refused to {verb} the others")
@@ -721,7 +812,7 @@ fn refused_places(plan: &Plan) -> String {
 
 /// The failure of a run whose only refused items are the ones
 /// `--expect-item-bytes` refused: which figure the first one missed.
-fn unexpected(plan: &Plan, expected: &[u64], moved: &str) -> Option<Failure> {
+fn unexpected(plan: &Plan, expected: &[Option<u64>], moved: &str) -> Option<Failure> {
     let items = &plan.plan.items;
     if !items
         .iter()
@@ -771,7 +862,7 @@ fn unexpected(plan: &Plan, expected: &[u64], moved: &str) -> Option<Failure> {
         "{count}: {} frees {} bytes, not within 1% of {}",
         item.path,
         thousands(frees),
-        thousands(expected.get(at).copied().unwrap_or(0)),
+        thousands(expected.get(at).copied().flatten().unwrap_or(0)),
     );
     Some(
         Failure::new(Exit::Runtime, "expectation_mismatch", message)
@@ -938,6 +1029,36 @@ fn unread_items(unread: usize) -> Option<Warning> {
         ),
         count: Some(unread as u64),
         hint: Some("Make what is under it readable, then run duscope clean again".to_owned()),
+    })
+}
+
+/// The plan acts on the working directory, or on one it lies in: it goes
+/// too, and the shell that ran the command, which is in it, is left in a
+/// folder that is in the Trash or gone; under an MCP tool call that is the
+/// server's. None when the plan takes neither, or when the working directory
+/// cannot be read: it is gone already.
+fn working_dir_in_plan(plan: &Plan) -> Option<Warning> {
+    let cwd = std::env::current_dir().ok()?;
+    let item = plan.taking(&cwd)?;
+    let goes = match plan.method() {
+        Method::Trash => "moves to the Trash",
+        Method::Permanent => "is deleted",
+    };
+    Some(Warning {
+        code: "working_dir_in_plan",
+        message: format!(
+            "{} is or holds the working directory, which {goes} with it",
+            item.path
+        ),
+        count: None,
+        hint: Some(
+            if super::mcp::running_call().is_some() {
+                "Start duscope mcp in a folder outside it first"
+            } else {
+                "Run cd to change to a folder outside it first"
+            }
+            .to_owned(),
+        ),
     })
 }
 

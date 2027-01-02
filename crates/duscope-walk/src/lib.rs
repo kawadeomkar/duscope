@@ -1144,6 +1144,31 @@ pub fn terminal_size() -> Option<(u16, u16)> {
     platform::terminal_size()
 }
 
+/// Discards what the terminal open on `fd` has received and no process has
+/// read, a line not ended yet among it: what a person typed, or pasted,
+/// before a question was asked is no answer to it.
+///
+/// # Errors
+///
+/// The system's: `fd` is no terminal (`ENOTTY`), above all.
+pub fn discard_terminal_input(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<()> {
+    platform::discard_terminal_input(fd)
+}
+
+/// Whether the terminal open on `fd` has a line to read, or gets one within
+/// `wait`, which it then returns without waiting out. A line not ended yet
+/// is not seen: a terminal that gives lines tells of no other input.
+///
+/// # Errors
+///
+/// The system's.
+pub fn terminal_line_within(
+    fd: std::os::fd::BorrowedFd<'_>,
+    wait: std::time::Duration,
+) -> io::Result<bool> {
+    platform::terminal_line_within(fd, wait)
+}
+
 /// The operating system and its kernel release (`uname`: `Linux 6.8.0`,
 /// `Darwin 25.6.0`), which an index records as `platform`.
 pub fn system() -> String {

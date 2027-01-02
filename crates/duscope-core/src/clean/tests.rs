@@ -18,6 +18,10 @@
 //!
 //! P5-CORE-31: a tally of a directory's rows and a read of an item's
 //! members that a damaged page or key ends early fail.
+//!
+//! P5-CORE-28A: each figure is held to its own item, one file by two paths
+//! is one item, a row whose flags cannot be read fails the plan, and the
+//! home and the index directory are refused.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -38,7 +42,8 @@ use proptest::prelude::*;
 #[cfg(target_os = "macos")]
 use super::no_mount_in;
 use super::{
-    CleanItem, Method, clean_execute, clean_plan, removal_error, trash_error, within_one_percent,
+    CleanItem, Method, UNEXPECTED, clean_execute, clean_plan, removal_error, trash_error,
+    within_one_percent,
 };
 use crate::CoreError;
 use crate::arena::{Arena, DirRec};
@@ -3940,6 +3945,7 @@ pub(super) fn walked(
         path,
         (!unentered.is_empty()).then_some(&ways),
         None,
+        &super::Kept::default(),
         stop,
         held,
     )
@@ -4209,4 +4215,687 @@ fn p5_walk_19_macos_a_hard_linked_folder_is_refused() {
         assert_eq!(plan.plan.total_frees_bytes, blocks(&root.join("plain/g")));
     }
     drop(attached);
+}
+
+/// Each figure is held to the item it is for: the items before those with
+/// figures, which a command names by path, are held to none, and one wrong
+/// figure refuses its own item alone.
+#[test]
+fn p5_core_28a_each_figure_is_held_to_its_own_item() {
+    let env = TestEnv::new();
+    let (root, index) = saved(&env);
+    fs::write(root.join("c.bin"), vec![3u8; 70_000]).unwrap();
+    fs::write(root.join("d.bin"), vec![4u8; 200_000]).unwrap();
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    let items = ["c.bin", "dir", "d.bin"].map(|name| item(root.join(name)));
+    let plan = clean_plan(&items, &index, &q, Method::Trash).unwrap();
+    let frees: Vec<u64> = plan
+        .plan
+        .items
+        .iter()
+        .map(|item| item.frees_bytes.unwrap())
+        .collect();
+    // The three free different bytes, so a figure of one is no other's.
+    for (a, b) in [(0, 1), (0, 2), (1, 2)] {
+        assert!(!within_one_percent(frees[a], frees[b]), "{frees:?}");
+    }
+    let reasons = |expected: &[Option<u64>]| -> Vec<Option<&str>> {
+        let mut plan = plan.clone();
+        plan.refuse_unexpected_items(expected);
+        plan.plan.items.iter().map(|item| item.reason).collect()
+    };
+    let wrong = Some(UNEXPECTED);
+    let (b, c) = (Some(frees[1]), Some(frees[2]));
+    assert_eq!(reasons(&[None, b, c]), [None, None, None]);
+    assert_eq!(reasons(&[None, b, Some(1 << 30)]), [None, None, wrong]);
+    assert_eq!(reasons(&[None, Some(1 << 30), c]), [None, wrong, None]);
+    // Told nothing of any.
+    assert_eq!(reasons(&[None, None, None]), [None, None, None]);
+}
+
+/// As many figures as items or no telling which is whose: fewer, or more,
+/// refuse every item, the ones they would have met among them.
+#[test]
+fn p5_core_28a_figures_that_are_not_one_an_item_refuse_every_item() {
+    let env = TestEnv::new();
+    let (root, index) = saved(&env);
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    let items = [item(root.join("a.bin")), item(root.join("dir"))];
+    let plan = clean_plan(&items, &index, &q, Method::Trash).unwrap();
+    let frees: Vec<u64> = plan
+        .plan
+        .items
+        .iter()
+        .map(|item| item.frees_bytes.unwrap())
+        .collect();
+    let refused = |expected: &[u64]| {
+        let mut plan = plan.clone();
+        plan.refuse_unexpected(expected);
+        plan.refused_count()
+    };
+    assert_eq!(refused(&frees), 0);
+    assert_eq!(refused(&frees[..1]), 2, "one figure for two items");
+    assert_eq!(refused(&[]), 2, "no figure");
+    assert_eq!(
+        refused(&[frees[0], frees[1], 0]),
+        2,
+        "three figures for two items"
+    );
+}
+
+/// One file by two paths is one item, whatever spells them apart: it would
+/// move once and count twice. Two hard links of a file are two items, in
+/// one folder or in two, and free its bytes once.
+#[test]
+fn p5_core_28a_two_spellings_of_one_file_are_one_item() {
+    let env = TestEnv::new();
+    let (root, _) = saved(&env);
+    // Three links of one file, two of them in one folder.
+    fs::hard_link(root.join("a.bin"), root.join("dir/a-third.bin")).unwrap();
+    let index = scan_of(&env, &root);
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    let two = |a: &str, b: &str| {
+        clean_plan(
+            &[item(root.join(a)), item(root.join(b))],
+            &index,
+            &q,
+            Method::Trash,
+        )
+    };
+    let one = |a: &str, b: &str| match two(a, b) {
+        Err(CoreError::CleanOverlap(message)) => message,
+        other => panic!("{a} and {b}: {other:?}"),
+    };
+    assert!(one("dir/b.bin", "dir/./b.bin").ends_with(" is named twice"));
+    assert!(one("link", "./link").ends_with(" is named twice"));
+    // A volume that compares names without case: the file's name, the name
+    // of the folder it is in, and a link's, each in another case.
+    if root.join("DIR").exists() {
+        for (a, b) in [
+            ("dir/b.bin", "dir/B.BIN"),
+            ("dir/b.bin", "DIR/b.bin"),
+            ("link", "LINK"),
+            ("dir/a-third.bin", "dir/A-Third.bin"),
+            ("dir/a-third.bin", "DIR/a-third.bin"),
+        ] {
+            let message = one(a, b);
+            assert_eq!(
+                message,
+                format!(
+                    "{} and {} are one file",
+                    root.join(a).display(),
+                    root.join(b).display()
+                )
+            );
+        }
+    }
+    // The links of one file, in two folders and in one.
+    for (a, b) in [
+        ("a.bin", "dir/a-third.bin"),
+        ("dir/a-again.bin", "dir/a-third.bin"),
+    ] {
+        let plan = two(a, b).unwrap();
+        assert_eq!(plan.acting_count(), 2, "{a} and {b}");
+        // The third link keeps the bytes.
+        assert_eq!(plan.plan.total_frees_bytes, 0, "{a} and {b}");
+    }
+    let all = ["a.bin", "dir/a-again.bin", "dir/a-third.bin"].map(|name| item(root.join(name)));
+    let plan = clean_plan(&all, &index, &q, Method::Trash).unwrap();
+    assert_eq!(plan.acting_count(), 3);
+    assert_eq!(plan.plan.total_frees_bytes, blocks(&root.join("a.bin")));
+    // A volume that tells names by case: two files whose names differ in it
+    // alone are two items, and two such links of one file are taken for one,
+    // as the plan does not ask the volume which it is.
+    if !root.join("DIR").exists() {
+        fs::write(root.join("dir/B.BIN"), vec![5u8; 4096]).unwrap();
+        let plan = two("dir/b.bin", "dir/B.BIN").unwrap();
+        assert_eq!(plan.acting_count(), 2);
+        fs::hard_link(root.join("a.bin"), root.join("dir/A-THIRD.bin")).unwrap();
+        assert!(one("dir/a-third.bin", "dir/A-THIRD.bin").ends_with(" are one file"));
+    }
+}
+
+/// The flags of an item's row say what may refuse it, a firmlink or a mount
+/// point: a row whose flags cannot be read fails the plan, and is not read
+/// as one with none.
+#[test]
+fn p5_core_28a_a_row_whose_flags_cannot_be_read_fails_the_plan() {
+    let env = TestEnv::new();
+    let (root, index) = saved(&env);
+    // The entry read before the damage, and kept: the plan finds the item,
+    // and reads its flags from the file.
+    let id = index.lookup([&b"dir"[..]]).unwrap();
+    let db = rusqlite::Connection::open(index.file()).unwrap();
+    let changed = db
+        .execute("UPDATE dirs SET flags = -1 WHERE id = ?1", [id])
+        .unwrap();
+    assert_eq!(changed, 1);
+    db.close().unwrap();
+    index.db().execute_batch("PRAGMA shrink_memory").unwrap();
+    let caches = Caches::vendored();
+    let q = query(&caches);
+    for method in [Method::Trash, Method::Permanent] {
+        match clean_plan(&[item(root.join("dir"))], &index, &q, method) {
+            Err(CoreError::IndexCorrupt { .. }) => {}
+            other => panic!("{method:?}: {other:?}"),
+        }
+    }
+}
+
+/// The home and the index directory are never moved: each refused as itself,
+/// by any path to it, and so is a folder that holds one, inside the scan's
+/// root or not, and, in the index directory, whatever lies there. What lies
+/// in the home is planned.
+#[test]
+fn p5_core_28a_the_home_and_the_index_directory_are_refused() {
+    let env = TestEnv::new();
+    let top = fs::canonicalize(env.root()).unwrap();
+    let (home, index_dir) = (top.join("home"), top.join("index"));
+    assert_eq!(home, fs::canonicalize(env.home()).unwrap());
+    fs::write(home.join("kept.txt"), b"mine").unwrap();
+    fs::create_dir(home.join("old")).unwrap();
+    fs::create_dir_all(index_dir.join("out")).unwrap();
+    fs::write(index_dir.join("handle.key"), b"key").unwrap();
+    // A name for the home that is a link, as a system that keeps homes on
+    // another volume makes.
+    let named = top.join("tmp/people/me");
+    fs::create_dir(named.parent().unwrap()).unwrap();
+    symlink(&home, &named).unwrap();
+    let scan = scan_of(&env, &top);
+    let scanned = env.tmp_dir().join("index");
+    let caches = Caches::vendored();
+    let reason = |home: &Path, item_path: &Path, method: Method| {
+        let vars = |name: &str| match name {
+            "HOME" => Some(home.as_os_str().to_owned()),
+            "DUSCOPE_INDEX_DIR" => Some(env.index_dir().into_os_string()),
+            _ => None,
+        };
+        let q = ExplainQuery {
+            caches: &caches,
+            env: &vars,
+        };
+        let plan = clean_plan(&[item(item_path.to_owned())], &scan, &q, method).unwrap();
+        plan.plan.items[0].reason
+    };
+    let above = top.parent().unwrap();
+    for method in [Method::Trash, Method::Permanent] {
+        for (path, expected) in [
+            (home.clone(), Some("home")),
+            (home.join("old"), None),
+            (home.join("kept.txt"), None),
+            (index_dir.clone(), Some("index_dir")),
+            (index_dir.join("out"), Some("index_dir")),
+            (index_dir.join("handle.key"), Some("index_dir")),
+            // The directory the plan's own scan was saved in, and one
+            // above it.
+            (fs::canonicalize(&scanned).unwrap(), Some("index_dir")),
+            (top.join("tmp"), Some("index_dir")),
+            // Above the scan's root.
+            (above.to_owned(), Some("home")),
+        ] {
+            assert_eq!(
+                reason(&env.home(), &path, method),
+                expected,
+                "{method:?}: {}",
+                path.display()
+            );
+        }
+        // The folder that holds the link `HOME` names, and the one it leads
+        // to.
+        for path in [named.parent().unwrap(), &home] {
+            assert_eq!(
+                reason(&named, path, method),
+                Some("home"),
+                "{method:?}: {}",
+                path.display()
+            );
+        }
+        // No home, and one that is not in the working directory: none to
+        // keep.
+        for none in ["", "home"] {
+            assert_eq!(reason(Path::new(none), &home, method), None, "{none:?}");
+        }
+    }
+    if top.join("HOME").exists() {
+        assert_eq!(
+            reason(&env.home(), &top.join("HOME"), Method::Trash),
+            Some("home")
+        );
+    }
+}
+
+/// The default index directory is kept whichever one the command uses, once
+/// it is there, with the cache folder that holds it.
+#[test]
+fn p5_core_28a_the_default_index_directory_is_kept_beside_another() {
+    let env = TestEnv::new();
+    let top = fs::canonicalize(env.root()).unwrap();
+    let cache = fs::canonicalize(env.xdg_cache_home()).unwrap();
+    let scan = scan_of(&env, &top);
+    let caches = Caches::vendored();
+    let vars = |name: &str| match name {
+        "XDG_CACHE_HOME" => Some(env.xdg_cache_home().into_os_string()),
+        "DUSCOPE_INDEX_DIR" => Some(env.index_dir().into_os_string()),
+        _ => None,
+    };
+    let q = ExplainQuery {
+        caches: &caches,
+        env: &vars,
+    };
+    let reason = |path: &Path| {
+        let plan = clean_plan(&[item(path.to_owned())], &scan, &q, Method::Trash).unwrap();
+        plan.plan.items[0].reason
+    };
+    assert_eq!(reason(&cache), None);
+    let default = cache.join("duscope");
+    fs::create_dir(&default).unwrap();
+    assert_eq!(reason(&cache), Some("index_dir"));
+    assert_eq!(reason(&default), Some("index_dir"));
+    assert_eq!(reason(&top.join("index")), Some("index_dir"));
+}
+
+/// The reason of a plan of `path` alone by `method` against `index`, its
+/// variables `vars` and no other.
+fn reason_of(
+    index: &Index,
+    vars: &[(&str, &Path)],
+    path: &Path,
+    method: Method,
+) -> Option<&'static str> {
+    let caches = Caches::vendored();
+    let env = |name: &str| {
+        let var = vars.iter().find(|(var, _)| *var == name);
+        var.map(|(_, dir)| dir.as_os_str().to_owned())
+    };
+    let q = ExplainQuery {
+        caches: &caches,
+        env: &env,
+    };
+    let plan = clean_plan(&[item(path.to_owned())], index, &q, method)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    plan.plan.items[0].reason
+}
+
+/// Every folder passed on the way to the home, or to an index directory, is
+/// kept: those that hold a link of it, the middle ones of a chain too, and
+/// those that hold what a link leads to. One that `..` leaves again is not,
+/// nor is one that holds nothing of the way.
+#[test]
+fn p5_core_28a_every_folder_on_the_way_to_the_home_is_kept() {
+    let env = TestEnv::new();
+    let at = fs::canonicalize(env.tmp_dir()).unwrap().join("way");
+    for dir in [
+        "first",
+        "second",
+        "third/real/sub",
+        "third/other",
+        "aside",
+        "beside",
+    ] {
+        fs::create_dir_all(at.join(dir)).unwrap();
+    }
+    symlink("../second/link", at.join("first/home")).unwrap();
+    symlink(at.join("third/real"), at.join("second/link")).unwrap();
+    symlink("../aside/../third/real", at.join("first/round")).unwrap();
+    symlink("../second/gone", at.join("first/nowhere")).unwrap();
+    symlink("loop", at.join("first/loop")).unwrap();
+    let scan = scan_of(&env, &at);
+    let all = ["first", "second", "third", "third/real", "aside", "beside"];
+    for (named, kept) in [
+        (
+            "first/home",
+            &["first", "second", "third", "third/real"][..],
+        ),
+        ("first/round", &["first", "third", "third/real"]),
+        // The folder `..` leaves may go: the home is not in it.
+        ("aside/../third/real", &["third", "third/real"]),
+        ("third/real", &["third", "third/real"]),
+        // A link that leads nowhere, or round: it names the home still.
+        ("first/nowhere", &["first", "second"]),
+        ("first/loop", &["first"]),
+        // No link, and nothing there.
+        ("second/gone", &[]),
+        ("second/gone/further", &[]),
+    ] {
+        let named = at.join(named);
+        for method in [Method::Trash, Method::Permanent] {
+            for (var, reason) in [("HOME", "home"), ("DUSCOPE_INDEX_DIR", "index_dir")] {
+                for dir in all {
+                    assert_eq!(
+                        reason_of(&scan, &[(var, &named)], &at.join(dir), method),
+                        kept.contains(&dir).then_some(reason),
+                        "{method:?}, {var}={}: {dir}",
+                        named.display()
+                    );
+                }
+            }
+            // What lies in the home is the person's to clean; what lies in
+            // an index directory is not.
+            let sub = at.join("third/real/sub");
+            let real = at.join("first/home");
+            assert_eq!(reason_of(&scan, &[("HOME", &real)], &sub, method), None);
+            assert_eq!(
+                reason_of(&scan, &[("DUSCOPE_INDEX_DIR", &real)], &sub, method),
+                Some("index_dir")
+            );
+        }
+    }
+}
+
+/// A home behind a folder this user may not search may be there: the folders
+/// passed up to that one are kept, whether a link leads to it or its path
+/// does.
+#[test]
+fn p5_core_28a_a_home_behind_a_closed_folder_is_kept() {
+    let env = TestEnv::new();
+    if !env.fixtures().unreadable_effective() {
+        duscope_testkit::skip("running as root, the mode-000 directory is readable");
+        return;
+    }
+    let at = fs::canonicalize(env.tmp_dir()).unwrap().join("way");
+    fs::create_dir_all(at.join("holds/shut/in/home")).unwrap();
+    fs::create_dir_all(at.join("first")).unwrap();
+    fs::create_dir_all(at.join("beside")).unwrap();
+    symlink("../holds/shut/in/home", at.join("first/home")).unwrap();
+    let scan = scan_of(&env, &at);
+    let shut = |mode: u32| {
+        fs::set_permissions(at.join("holds/shut"), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    shut(0o000);
+    let mut reasons = Vec::new();
+    for named in ["first/home", "holds/shut/in/home"] {
+        for dir in ["first", "holds", "holds/shut", "beside"] {
+            let home = at.join(named);
+            let reason = reason_of(&scan, &[("HOME", &home)], &at.join(dir), Method::Permanent);
+            reasons.push((named, dir, reason));
+        }
+    }
+    shut(0o755);
+    assert_eq!(
+        reasons,
+        [
+            ("first/home", "first", Some("home")),
+            ("first/home", "holds", Some("home")),
+            ("first/home", "holds/shut", Some("home")),
+            ("first/home", "beside", None),
+            ("holds/shut/in/home", "first", None),
+            ("holds/shut/in/home", "holds", Some("home")),
+            ("holds/shut/in/home", "holds/shut", Some("home")),
+            ("holds/shut/in/home", "beside", None),
+        ]
+    );
+}
+
+/// The device and inode of the entry at `path`.
+fn ident(path: &Path) -> (u64, u64) {
+    let meta = fs::symlink_metadata(path).unwrap();
+    (meta.dev(), meta.ino())
+}
+
+/// A kept folder that lies in an item under another name than those on the
+/// way to it, as a bind mount gives it, is met by the walk that measures the
+/// item, by its device and inode: the item is refused. Nothing but a mount,
+/// which only root makes, gives a folder another name, so the sets here hold
+/// what one would put in them.
+#[test]
+fn p5_core_28a_a_kept_folder_met_under_an_item_refuses_it() {
+    use std::collections::{HashMap, HashSet};
+
+    use super::{Kept, Ways};
+
+    let env = TestEnv::new();
+    let (root, _) = saved(&env);
+    fs::create_dir_all(root.join("dir/in/deep")).unwrap();
+    fs::create_dir_all(root.join("dir/other")).unwrap();
+    let index = scan_of(&env, &root);
+    fs::create_dir_all(root.join("new/in/deep")).unwrap();
+    let one = |path: &str| HashSet::from([ident(&root.join(path))]);
+    let judged = |path: &str, kept: &Kept, method: Method| {
+        let item = item(root.join(path));
+        let found = super::read_item(&item, method).unwrap();
+        let id = index.lookup([path.as_bytes()]);
+        super::judged(
+            &item,
+            &found,
+            &index,
+            (id, true),
+            kept,
+            method,
+            &std::sync::Arc::default(),
+        )
+        .unwrap()
+        .0
+    };
+    for method in [Method::Trash, Method::Permanent] {
+        // One the scan holds, and one made since.
+        for dir in ["dir", "new"] {
+            let deep = format!("{dir}/in/deep");
+            let homes = Kept {
+                home: one(&deep),
+                ..Kept::default()
+            };
+            let on_the_way = Kept {
+                index: one(&deep),
+                ..Kept::default()
+            };
+            let index_dirs = Kept {
+                index_dirs: one(&deep),
+                ..Kept::default()
+            };
+            assert_eq!(judged(dir, &homes, method), Some("home"), "{dir}");
+            assert_eq!(judged(dir, &on_the_way, method), Some("index_dir"), "{dir}");
+            assert_eq!(judged(dir, &index_dirs, method), Some("index_dir"), "{dir}");
+            assert_eq!(judged(dir, &Kept::default(), method), None, "{dir}");
+        }
+        // Both under one item, whichever is read first.
+        for (home, index) in [("dir/in", "dir/other"), ("dir/other", "dir/in/deep")] {
+            let both = Kept {
+                home: one(home),
+                index: one(index),
+                ..Kept::default()
+            };
+            assert_eq!(judged("dir", &both, method), Some("home"), "{home}");
+        }
+    }
+    // In what the scan's excludes left out, which the walk passes over.
+    let ways = Ways {
+        root: 0,
+        next: Box::new(|_| HashMap::from([(b"in".to_vec(), None)])),
+    };
+    let walk = |kept: &Kept| {
+        super::walked_by(
+            &root.join("dir"),
+            Some(&ways),
+            None,
+            kept,
+            &std::sync::Arc::default(),
+            None,
+        )
+    };
+    for left_out in ["dir/in", "dir/in/deep"] {
+        let kept = Kept {
+            home: one(left_out),
+            ..Kept::default()
+        };
+        assert_eq!(walk(&kept).holds, Some("home"), "{left_out}");
+    }
+    assert_eq!(walk(&Kept::default()).holds, None);
+}
+
+/// The walk gives each folder the device and inode `stat` does, which the
+/// comparison of the two stands on.
+#[test]
+fn p5_core_28a_the_walk_and_stat_give_a_folder_one_identity() {
+    let env = TestEnv::new();
+    let root = fs::canonicalize(env.tmp_dir()).unwrap().join("tree");
+    let dirs = ["", "a", "a/b", "a/b/c", "d"].map(|dir| root.join(dir));
+    for dir in &dirs {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let mut walked = Vec::new();
+    walk(&root, &WalkOptions::default(), |event| {
+        if let ScanEvent::Entry(entry) = event {
+            walked.push((entry.dev, entry.ino));
+        }
+    })
+    .unwrap();
+    walked.sort_unstable();
+    let mut stated: Vec<_> = dirs.iter().map(|dir| ident(dir)).collect();
+    stated.sort_unstable();
+    assert_eq!(walked, stated);
+}
+
+/// A folder called `scans` that a saved scan was copied into makes the one
+/// above it an index directory only where a key lies beside it. Without one
+/// the plan keeps the scan it is made from and the folder that holds it, and
+/// the person's other files there are theirs to clean.
+#[test]
+fn p5_core_28a_a_folder_called_scans_is_no_index_directory_without_a_key() {
+    let env = TestEnv::new();
+    let top = fs::canonicalize(env.tmp_dir()).unwrap().join("top");
+    let scans = top.join("stuff/scans");
+    fs::create_dir_all(&scans).unwrap();
+    let files = [top.join("stuff/other.txt"), scans.join("notes.txt")];
+    for file in &files {
+        fs::write(file, b"mine").unwrap();
+    }
+    let scan = scan_of(&env, &top);
+    let copy = scans.join("copy.db");
+    fs::copy(scan.file(), &copy).unwrap();
+    let again = top.join("again.db");
+    fs::hard_link(&copy, &again).unwrap();
+    let scan = Index::open(&copy).unwrap();
+    let reason = |path: &Path| reason_of(&scan, &[], path, Method::Trash);
+    for kept in [&top.join("stuff"), &scans, &copy, &again] {
+        assert_eq!(reason(kept), Some("index_dir"), "{}", kept.display());
+    }
+    for file in &files {
+        assert_eq!(reason(file), None, "{}", file.display());
+    }
+    fs::write(top.join("stuff/handle.key"), b"key").unwrap();
+    for file in &files {
+        assert_eq!(reason(file), Some("index_dir"), "{}", file.display());
+    }
+}
+
+/// A folder beside the home, one beside the index directory and one in the
+/// home are planned, by either method: what is kept is the way to the two,
+/// not what lies along it.
+#[test]
+fn p5_core_28a_what_lies_beside_the_home_is_planned() {
+    let env = TestEnv::new();
+    let top = fs::canonicalize(env.tmp_dir()).unwrap().join("top");
+    for dir in [
+        "people/me/old/deep",
+        "people/you/files",
+        "people/me/.cache/duscope/scans",
+        "people/me/.cache/other/files",
+        "data/index/scans",
+        "data/other/files",
+    ] {
+        fs::create_dir_all(top.join(dir)).unwrap();
+    }
+    fs::write(top.join("people/me/old/deep/a.bin"), vec![1u8; 9000]).unwrap();
+    let scan = scan_of(&env, &top);
+    let (home, cache) = (top.join("people/me"), top.join("people/me/.cache"));
+    let index = top.join("data/index");
+    let vars: [(&str, &Path); 3] = [
+        ("HOME", &home),
+        ("XDG_CACHE_HOME", &cache),
+        ("DUSCOPE_INDEX_DIR", &index),
+    ];
+    for method in [Method::Trash, Method::Permanent] {
+        for free in [
+            "people/you",
+            "people/me/old",
+            "people/me/old/deep/a.bin",
+            "people/me/.cache/other",
+            "data/other",
+        ] {
+            assert_eq!(
+                reason_of(&scan, &vars, &top.join(free), method),
+                None,
+                "{method:?}: {free}"
+            );
+        }
+        for (kept, reason) in [
+            ("people", "home"),
+            ("people/me", "home"),
+            ("people/me/.cache", "index_dir"),
+            ("data", "index_dir"),
+        ] {
+            assert_eq!(
+                reason_of(&scan, &vars, &top.join(kept), method),
+                Some(reason),
+                "{method:?}: {kept}"
+            );
+        }
+    }
+}
+
+/// A home that cannot be read, for another reason than that it is not there
+/// or not this user's to reach, may be in an item: the plan fails, and says
+/// which folder it could not read, and what names it. So for an index
+/// directory.
+#[test]
+fn p5_core_28a_a_home_that_cannot_be_read_fails_the_plan() {
+    use super::{KeptBy, KeptUnread};
+
+    let env = TestEnv::new();
+    let (root, index) = saved(&env);
+    let caches = Caches::vendored();
+    let planned = |var: &str, dir: PathBuf| {
+        let vars = |name: &str| (name == var).then(|| dir.clone().into_os_string());
+        let q = ExplainQuery {
+            caches: &caches,
+            env: &vars,
+        };
+        clean_plan(&[item(root.join("dir"))], &index, &q, Method::Trash).map(|plan| {
+            let item = &plan.plan.items[0];
+            (item.action, item.reason)
+        })
+    };
+    // A name longer than the system looks up.
+    let long = env.home().join("h".repeat(300));
+    for (var, by, says) in [
+        ("HOME", KeptBy::Home, "to the home, which HOME names,"),
+        (
+            "XDG_CACHE_HOME",
+            KeptBy::CacheHome,
+            "to the default index directory, under XDG_CACHE_HOME or HOME,",
+        ),
+        (
+            "DUSCOPE_INDEX_DIR",
+            KeptBy::IndexDir,
+            "to the index directory, which --index-dir, DUSCOPE_INDEX_DIR or the configuration \
+             names,",
+        ),
+    ] {
+        let Err(error) = planned(var, long.clone()) else {
+            panic!("{var}: planned");
+        };
+        assert_eq!(KeptUnread::of(&error).unwrap().by, by);
+        let text = error.to_string();
+        let named = fs::canonicalize(env.home()).unwrap();
+        let named = named.join(long.file_name().unwrap());
+        assert!(
+            text.starts_with(&format!("cannot read {}: ", named.display())),
+            "{text}"
+        );
+        assert!(text.contains(says), "{text}");
+    }
+    // One that is not there is in no item, and keeps nothing: neither the
+    // folder it would be in, nor the plan from being made.
+    for var in ["HOME", "XDG_CACHE_HOME", "DUSCOPE_INDEX_DIR"] {
+        for gone in ["gone", "dir/gone", "dir/b.bin/gone", "gone/../gone"] {
+            assert_eq!(
+                planned(var, root.join(gone)).unwrap(),
+                ("trash", None),
+                "{var}: {gone}"
+            );
+        }
+    }
 }
