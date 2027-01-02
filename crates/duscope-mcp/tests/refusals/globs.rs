@@ -166,7 +166,7 @@ fn p5_sec_08_a_configurations_excludes_past_their_bounds_fail_a_scan_and_panic_n
     ];
     for (config, logged, shell) in cases {
         let (root, setup) = served(&env, &config);
-        let mut server = Server::start_in(&env, &root, &["--log-level", "debug"], setup);
+        let mut server = Server::start_in(&env, &root, &["--debug"], setup);
         let reply = server.call("duscope_scan", &json!({"root": root}));
         assert_eq!(
             code(&reply),
@@ -292,7 +292,7 @@ fn p5_sec_08_a_glob_nested_thousands_deep_fails_the_call_and_the_server_goes_on(
         if !table.is_empty() {
             fs::write(root.join(".config/duscope").join(table), text).unwrap();
         }
-        let mut server = Server::start_in(&env, &root, &["--log-level", "debug"], setup);
+        let mut server = Server::start_in(&env, &root, &["--debug"], setup);
         if tool != "duscope_scan" {
             let scanned = server.call("duscope_scan", &json!({"root": root}));
             assert_eq!(scanned["isError"], false, "{scanned}");
@@ -415,7 +415,7 @@ fn p5_sec_08_a_calls_glob_arguments_hold_at_most_1024_globs() {
     // The configuration's `[excludes]` likewise, in a call's scan.
     let config = excludes(&vec!["*.x".to_owned(); 1025]);
     let (root, setup) = served(&env, &config);
-    let mut server = Server::start_in(&env, &root, &["--log-level", "debug"], setup);
+    let mut server = Server::start_in(&env, &root, &["--debug"], setup);
     let reply = server.call("duscope_scan", &json!({"root": root}));
     assert_eq!(
         code(&reply),

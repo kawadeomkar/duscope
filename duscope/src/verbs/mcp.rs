@@ -14,8 +14,7 @@
 //! the default (P3-MCP-09). Nothing but protocol messages reaches stdout,
 //! and the output flags that name a format, a file or fields are refused
 //! ([`super::refuse_output_flags`]); the log goes to stderr at the level
-//! `-q`, `-v` or `--debug` sets, as every verb's does (`--log-level`, which
-//! set it before, is deprecated: [`log_level_deprecated`]).
+//! `-q`, `-v` or `--debug` sets, as every verb's does.
 //!
 //! The calls run one at a time on the server's worker thread (P3-MCP-05). A
 //! call's verb runs with the call's [`CallSignals`] at hand
@@ -42,7 +41,6 @@ use std::thread;
 use std::time::Duration;
 
 use duscope_core::config::{Config, ConfigSource};
-use duscope_core::envelope::Warning;
 use duscope_core::live;
 use duscope_mcp::discover::ServerConfig;
 use duscope_mcp::roots::{Refusal, Roots};
@@ -54,22 +52,6 @@ use duscope_mcp::worker::{CallSignals, Timing, WORKER_THREAD};
 use super::{Exit, Failure};
 use crate::cli::{GlobalArgs, McpArgs};
 use crate::out::{DEFAULT_MAX_CHARS, OutputArgs};
-
-/// `deprecated_flag` for `mcp --log-level`, which still sets the log's
-/// level until the next minor release removes it.
-pub fn log_level_deprecated() -> Warning {
-    Warning {
-        code: "deprecated_flag",
-        message: "mcp --log-level is deprecated, and the next minor release removes it: \
-                  -q, -v and --debug set the log's level"
-            .to_owned(),
-        count: None,
-        hint: Some(
-            "Run duscope mcp with -q for errors alone, -v for info or --debug for every message"
-                .to_owned(),
-        ),
-    }
-}
 
 /// Serves until the client closes stdin.
 pub fn serve(args: &McpArgs, global: &GlobalArgs, output: &OutputArgs) -> Result<(), Failure> {

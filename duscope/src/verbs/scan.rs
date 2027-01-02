@@ -1157,12 +1157,13 @@ pub fn scan_reading(
 /// file named by two flags, or by one twice, is read once. Every reader of
 /// their bytes in the command takes them from here: each saved scan's check
 /// of its digests ([`option_file_sha256`]), the scan run
-/// ([`scan_reading`]), a rescan and the full scan it falls back to, and the
-/// viewer's question of whether a folder may be scanned alone. On macOS
-/// `/dev/stdin` and `/dev/fd/N` open as the descriptor itself, whose offset
-/// a read moves: a second read would find the file empty. Made for one
-/// command, never kept for the process: the viewer's `r` and each MCP tool
-/// call read the files again.
+/// ([`scan_reading`]), a rescan and the full scan it falls back to, the
+/// viewer's cache rules ([`cache_rules_reading`]), and its question of
+/// whether a folder may be scanned alone. On macOS `/dev/stdin` and
+/// `/dev/fd/N` open as the descriptor itself, whose offset a read moves: a
+/// second read would find the file empty. Made for one command, never kept
+/// for the process: the viewer's `r` and each MCP tool call read the files
+/// again.
 #[derive(Default)]
 pub struct PatternFiles {
     /// Each file read, by its absolute path: its bytes, or the read's
@@ -1321,22 +1322,7 @@ pub(super) fn scan_by<E>(
         Ok(walked) => walked,
         Err(gave_up) => return Ok(Err(gave_up)),
     };
-    let summary = walked.map_err(|e| match e {
-        // A tool call holds its root without following a link, so a root
-        // that is one is read as one by every call: the path itself must
-        // change. A held root gone since, or one a shell resolved, may read
-        // otherwise next time.
-        WalkError::RootChanged { .. }
-            if super::mcp::bound_roots().is_some()
-                && opts.held_root.as_ref().is_some_and(|held| {
-                    held.stat()
-                        .is_ok_and(|stat| stat.kind == duscope_walk::Kind::Symlink)
-                }) =>
-        {
-            root_changed(&given).not_retryable()
-        }
-        e => walk_failure(&given, e),
-    })?;
+    let summary = walked.map_err(|e| walk_failure(&given, opts.held_root.as_deref(), e))?;
     if let Some(e) = push_error {
         return Err(super::source::core_failure(e));
     }
@@ -1734,6 +1720,23 @@ pub(super) fn cache_rules_at(extra: Option<&Path>, at: Option<&str>) -> Result<C
     cache_rules_held(extra, at).map(|(caches, _)| caches)
 }
 
+/// [`cache_rules_at`], taking the table's bytes from `files`, the
+/// command's: the rules are then those of the scan that read them, or of the
+/// saved scan whose check did, whatever the file holds by now. Where neither
+/// did (no `--exclude-caches`), the table is read here.
+pub(super) fn cache_rules_reading(
+    extra: Option<&Path>,
+    at: Option<&str>,
+    files: &PatternFiles,
+) -> Result<Caches, Failure> {
+    let Some(file) = extra else {
+        return Ok(Caches::vendored());
+    };
+    let read = files.bytes(file, || read_flag_file(file, "[caches] extra"));
+    let bytes = (read.as_ref().clone()).map_err(|failure| failure.of_configuration(at))?;
+    caches_with(file, at, bytes)
+}
+
 /// [`cache_rules_at`], and what holds the rules a page of `caches` lists by:
 /// the SHA-256 of the `[caches] extra` table's bytes as a scan records an
 /// option file's (`option_file_sha256`), or the table's text where its
@@ -1879,7 +1882,7 @@ pub(super) fn option_file_sha256(
 /// descriptors (though no tool call names a file a scan's options read);
 /// from a shell by path. What fills a command's [`PatternFiles`] for its
 /// scans and their checks.
-fn read_flag_file(file: &Path, flag: &str) -> Result<Vec<u8>, Failure> {
+pub(super) fn read_flag_file(file: &Path, flag: &str) -> Result<Vec<u8>, Failure> {
     duscope_core::live::read_regular(file, OPTION_FILE_CAP, true)
         .map_err(|e| flag_file_refused(file, flag, &e))
 }
@@ -1909,14 +1912,15 @@ const SAVED_TABLE_HINT: &str = "Put back the file the saved scan's [caches] extr
                                 duscope scan --save to measure the tree with today's configuration";
 
 /// The failure a walk error is: a missing root is exit 3, an unreadable
-/// one exit 4, a cancelled walk 130.
-fn walk_failure(root: &Path, error: WalkError) -> Failure {
+/// one exit 4, a cancelled walk 130. `held` is the walk's hold on the root,
+/// if it had one, which says what stands in a changed root's place.
+fn walk_failure(root: &Path, held: Option<&HeldRoot>, error: WalkError) -> Failure {
     match error {
         WalkError::Root { source, .. } => super::source::path_failure(root, &source),
         WalkError::Cancelled => {
             Failure::new(Exit::Interrupted, "interrupted", "the scan was interrupted")
         }
-        WalkError::RootChanged { .. } => root_changed(root),
+        WalkError::RootChanged { .. } => held_root_changed(root, held),
         WalkError::NoProvider => Failure::new(
             Exit::Usage,
             "not_available",
@@ -2016,8 +2020,9 @@ pub fn report_interrupt() {
 /// entry, its volume and its tree, whatever its path leads to by then
 /// (P5-SEC-07). One that is gone is `scan_not_found`, as a walk of it would
 /// be; one with a symbolic link or a file in a directory's place on the
-/// way, `path_changed`, as is one that is itself a symbolic link once the
-/// walk reads it ([`root_changed`]).
+/// way, `path_changed`, as is one that is itself a symbolic link, or a file
+/// gone or replaced by a directory, once the walk reads it
+/// ([`held_root_changed`]).
 fn walk_root(cwd: &Path, given: &Path) -> Result<(PathBuf, Option<Arc<HeldRoot>>), Failure> {
     if super::mcp::bound_roots().is_some() {
         let root = cwd.join(given);
@@ -2048,6 +2053,7 @@ fn hold_root(root: &Path, given: &Path) -> Result<Option<Arc<HeldRoot>>, Failure
     let unheld = |source: io::Error| {
         walk_failure(
             given,
+            None,
             WalkError::Root {
                 path: root.to_owned(),
                 source,
@@ -2068,8 +2074,45 @@ fn hold_root(root: &Path, given: &Path) -> Result<Option<Arc<HeldRoot>>, Failure
     }
 }
 
+/// `path_changed`: the walk found the root changed since it was held. That
+/// is a file's alone, which the walk reads by name: a directory it reads
+/// through its own descriptor. What `held` finds there now says which change
+/// it was: nothing, a directory, or a symbolic link ([`root_changed`]). A
+/// file is there again where it came back between the two looks, and the
+/// error then says only that it changed.
+fn held_root_changed(root: &Path, held: Option<&HeldRoot>) -> Failure {
+    let what = match held.map(HeldRoot::stat) {
+        Some(Err(e)) if e.kind() == io::ErrorKind::NotFound => {
+            "is no longer the file it was: it is gone"
+        }
+        Some(Ok(now)) if now.kind == duscope_walk::Kind::Dir => {
+            "is no longer the file it was: a directory stands in its place"
+        }
+        // A tool call holds its root without following a link, so a root
+        // that is one is read as one by every call: the path itself must
+        // change. A root gone since, or one a shell resolved, may read
+        // otherwise next time.
+        Some(Ok(now)) if now.kind == duscope_walk::Kind::Symlink => {
+            let changed = root_changed(root);
+            return if super::mcp::bound_roots().is_some() {
+                changed.not_retryable()
+            } else {
+                changed
+            };
+        }
+        _ => "changed as the scan began",
+    };
+    Failure::new(
+        Exit::Runtime,
+        "path_changed",
+        format!("{} {what}; nothing was scanned", root.display()),
+    )
+    .hint("Name the path again as it is now")
+}
+
 /// `path_changed`: the root, as a tool call bound it or a scan resolved it,
-/// is no longer the directory it was.
+/// is no longer the directory it was, a symbolic link in its place or on the
+/// way to it.
 fn root_changed(root: &Path) -> Failure {
     Failure::new(
         Exit::Runtime,
@@ -2137,7 +2180,7 @@ pub(super) mod tests {
     use crate::cli::{Cli, Verb};
     use crate::out::{Format, Output, Units};
     use crate::verbs::query::top_envelope;
-    use crate::verbs::source::{Source, saved_block, usable_with};
+    use crate::verbs::source::{Source, saved_block, source_reading, usable_with};
     use crate::verbs::{Exit, Failure};
 
     /// A scan of a small in-memory tree; without its volume when `volume`
@@ -3151,6 +3194,116 @@ pub(super) mod tests {
                 ("/t/gone".to_owned(), "excluded"),
             ]
         );
+    }
+
+    /// P5-CLI-12B: the viewer's cache rules are of the bytes its command
+    /// read the `[caches] extra` table as, whatever the file holds since:
+    /// under `--exclude-caches` the scan it ran read them, or the check of
+    /// the saved scan it shows. Without the flag no scan reads the table:
+    /// the viewer does, once.
+    #[test]
+    fn p5_cli_12b_the_viewers_cache_rules_are_of_the_bytes_the_scan_read() {
+        let env = TestEnv::new();
+        let base = env.tmp_dir().canonicalize().unwrap();
+        let (root, table) = (base.join("t"), base.join("caches.toml"));
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/f"), b"x").unwrap();
+        let hold = |name: &str| fs::write(&table, cache_table(name)).unwrap();
+        let index_dir = env.index_dir();
+        // `view`, as far as its scan: what it shows, and the command's table.
+        let view = |flags: &[&str]| {
+            let argv = ["duscope", "view", root.to_str().unwrap()];
+            let parsed = Cli::try_parse_from(argv.iter().chain(flags)).unwrap();
+            let Some(Verb::View(mut args)) = parsed.verb else {
+                panic!("not view");
+            };
+            args.walk.caches_extra = Some(table.clone());
+            let files = super::PatternFiles::default();
+            let source = source_reading(&args.walk, &args.index, Some(&index_dir), &files).unwrap();
+            (source, files)
+        };
+        // The rules the viewer shows by: which of the table's names.
+        let named = |files: &super::PatternFiles| -> Vec<&str> {
+            let rules = super::cache_rules_reading(Some(&table), None, files).unwrap();
+            ["first", "second", "third"]
+                .into_iter()
+                .filter(|name| rules.named(name.as_bytes()).next().is_some())
+                .collect()
+        };
+        hold("first");
+        let (first, scan_read) = view(&["--exclude-caches"]);
+        assert!(matches!(first, Source::Fresh { save: Some(_), .. }));
+        let (second, check_read) = view(&["--exclude-caches"]);
+        assert!(matches!(second, Source::Saved { .. }));
+        let (_, unread) = view(&["--no-save"]);
+        hold("second");
+        assert_eq!(named(&scan_read), ["first"], "the scan's bytes");
+        assert_eq!(named(&check_read), ["first"], "the check's bytes");
+        assert_eq!(named(&unread), ["second"], "read by the viewer");
+        hold("third");
+        assert_eq!(named(&unread), ["second"], "read again");
+    }
+
+    /// A `[caches] extra` table of one rule, for directories named `name`.
+    fn cache_table(name: &str) -> String {
+        format!(
+            "[[rule]]\nname = \"{name}\"\nmarkers = [\"marker\"]\nregenerable_by = \"unknown\"\n"
+        )
+    }
+
+    /// P5-CLI-12B: a table the viewer cannot use fails it as it fails any
+    /// other reader of the table ([`super::cache_rules_at`]), the same way
+    /// whether the viewer read the file or its command had.
+    #[test]
+    fn p5_cli_12b_a_table_the_viewer_cannot_use_fails_as_for_any_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = dir.path().join("caches.toml");
+        let at = Some("config.toml:3");
+        let held: [Option<&[u8]>; 4] = [None, Some(b"[[rule"), Some(b"\xff"), Some(b"[other]\n")];
+        for bytes in held {
+            if let Some(bytes) = bytes {
+                fs::write(&table, bytes).unwrap();
+            }
+            let other = super::cache_rules_at(Some(&table), at).unwrap_err();
+            let files = super::PatternFiles::default();
+            for who in ["the viewer's own read", "a read before it"] {
+                let failure = super::cache_rules_reading(Some(&table), at, &files).unwrap_err();
+                assert_eq!(
+                    format!("{failure:?}"),
+                    format!("{other:?}"),
+                    "{bytes:?}, {who}"
+                );
+            }
+        }
+    }
+
+    /// P5-CLI-12B: a file root the walk found changed, and that is a file
+    /// again by the look that says what stands there, is not said to be a
+    /// symbolic link, or gone: only to have changed.
+    #[test]
+    fn p5_cli_12b_a_file_root_that_is_back_is_said_to_have_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("notes.txt");
+        fs::write(&root, b"notes").unwrap();
+        let held = super::hold_root(&root, &root).unwrap();
+        let changed = || {
+            let error = duscope_walk::WalkError::RootChanged { path: root.clone() };
+            super::walk_failure(&root, held.as_deref(), error)
+        };
+        let failure = changed();
+        assert_eq!(failure.code, "path_changed");
+        assert_eq!(failure.exit, Exit::Runtime);
+        assert_eq!(
+            failure.message,
+            format!(
+                "{} changed as the scan began; nothing was scanned",
+                root.display()
+            )
+        );
+        // Gone at that look, the same hold says so.
+        fs::remove_file(&root).unwrap();
+        let failure = changed();
+        assert!(failure.message.contains("it is gone"), "{failure:?}");
     }
 
     /// Arms Ctrl-C for a scan, as from a shell; one that armed nothing

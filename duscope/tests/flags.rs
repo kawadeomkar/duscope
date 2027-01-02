@@ -395,30 +395,6 @@ fn p5_cli_09_a_former_flag_s_name_works_with_a_warning() {
     );
     let help = String::from_utf8(run(&env, &["explain", "--help"]).stdout).unwrap();
     assert!(help.contains("--extents"), "{help}");
-    // mcp's --log-level: a warning on stderr, before the server starts.
-    let roots = env.tmp_dir().canonicalize().unwrap();
-    let out = run(
-        &env,
-        &["mcp", "--roots", text(&roots), "--log-level", "warn"],
-    );
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(out.stdout.is_empty());
-    let said = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        said.contains("warning: mcp --log-level is deprecated"),
-        "{said}"
-    );
-    assert!(said.contains("hint: Run duscope mcp with -q"), "{said}");
-    let out = run(
-        &env,
-        &["mcp", "--roots", text(&roots), "--log-level", "warn", "-q"],
-    );
-    assert!(out.status.success());
-    assert!(!String::from_utf8_lossy(&out.stderr).contains("deprecated"));
     let help = String::from_utf8(run(&env, &["mcp", "--help"]).stdout).unwrap();
     assert!(!help.contains("--log-level"), "{help}");
     assert!(help.contains("-q errors alone,"), "{help}");
@@ -426,6 +402,147 @@ fn p5_cli_09_a_former_flag_s_name_works_with_a_warning() {
         help.contains("-v what the server does, --debug every message"),
         "{help}"
     );
+}
+
+/// P5-CLI-12B: `mcp --log-level`, which set the server's log before `-q`,
+/// `-v` and `--debug` did, is an argument `mcp` does not take: the command
+/// line is refused as with any unknown flag, and nothing is served, whatever
+/// level it names and whichever verbosity flag stands beside it.
+#[test]
+fn p5_cli_12b_mcp_refuses_log_level_as_any_unknown_flag() {
+    let env = TestEnv::new();
+    let roots = env.tmp_dir().canonicalize().unwrap();
+    let refusal = |flag: &[&str]| {
+        let args = [&["mcp", "--roots", text(&roots)], flag].concat();
+        let out = run(&env, &args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let said = String::from_utf8(out.stderr).unwrap();
+        assert!(!said.contains("serving on stdin"), "{args:?}: {said}");
+        assert!(!said.contains("deprecated"), "{args:?}: {said}");
+        said
+    };
+    let unknown = refusal(&["--no-such-flag"]);
+    assert!(
+        unknown.starts_with("error: unexpected argument '--no-such-flag' found"),
+        "{unknown}"
+    );
+    for flag in [
+        &["--log-level", "warn"][..],
+        &["--log-level", "debug", "-q"],
+        &["--log-level=info"],
+        &["-v", "--log-level", "error"],
+    ] {
+        let said = refusal(flag);
+        assert_eq!(
+            said.lines().next(),
+            Some("error: unexpected argument '--log-level' found"),
+            "{flag:?}: {said}"
+        );
+    }
+}
+
+/// P5-CLI-12B: a command line of `mcp` that it cannot take is refused on
+/// stderr, in the words a person reads, whatever the environment or the
+/// flags ask for: its stdout is the protocol's, and a client keeps what the
+/// server says on stderr. Only `mcp`'s: another verb's refusal is the
+/// envelope on stdout where JSON is asked for, a path or a flag's value
+/// named `mcp` included.
+#[test]
+fn p5_cli_12b_mcp_answers_a_refused_command_line_on_stderr_alone() {
+    let env = TestEnv::new();
+    let roots = env.tmp_dir().canonicalize().unwrap();
+    let roots = text(&roots);
+    let dir = env.index_dir();
+    let dir = text(&dir);
+    let run = |args: &[&str], vars: &[(&str, &str)]| {
+        let mut command = env.cmd();
+        command.args(args).envs(vars.iter().copied());
+        command.output().unwrap()
+    };
+    // An agent's environment, and one that asks for JSON by name.
+    let json: [&[(&str, &str)]; 3] = [
+        &[("CLAUDECODE", "1")],
+        &[("DUSCOPE_FORMAT", "json")],
+        &[("DUSCOPE_FORMAT", "ndjson")],
+    ];
+    let refused: [(&[&str], &str); 8] = [
+        (
+            &["mcp", "--roots", roots, "--nosuch"],
+            "unexpected argument '--nosuch' found",
+        ),
+        // The argument not given is named.
+        (&["mcp"], "--roots <DIR>..."),
+        (&["mcp", "--json"], "--roots <DIR>..."),
+        (
+            &["mcp", "--roots", roots, "--max-chars", "many"],
+            "invalid value 'many' for '--max-chars",
+        ),
+        (
+            &["mcp", "--roots", roots, "--cursor", "x"],
+            "unexpected argument '--cursor' found",
+        ),
+        // A flag every verb takes, before the verb.
+        (
+            &["--index-dir", dir, "mcp", "--nosuch"],
+            "unexpected argument '--nosuch' found",
+        ),
+        (
+            &["--max-chars", "100", "mcp", "--log-level", "warn"],
+            "unexpected argument '--log-level' found",
+        ),
+        // A flag of another verb's there, which duscope refuses itself.
+        (
+            &["--save", "mcp", "--roots", roots],
+            "--save comes before the verb",
+        ),
+    ];
+    for (args, said) in refused {
+        let plain = run(args, &[]);
+        for vars in json {
+            let out = run(args, vars);
+            assert_eq!(out.status.code(), Some(2), "{args:?} {vars:?}");
+            let (stdout, stderr) = (
+                String::from_utf8(out.stdout).unwrap(),
+                String::from_utf8(out.stderr).unwrap(),
+            );
+            assert_eq!(stdout, "", "{args:?} {vars:?}");
+            assert!(stderr.contains(said), "{args:?} {vars:?}: {stderr}");
+            assert_eq!(
+                stderr,
+                String::from_utf8_lossy(&plain.stderr),
+                "{args:?} {vars:?}"
+            );
+        }
+    }
+    // Another verb's, and a command line's without one: the envelope.
+    let others: [&[&str]; 4] = [
+        &["top", "mcp", "--nosuch", "--json"],
+        &["--index-dir", "mcp", "top", "--nosuch"],
+        &["scan", "mcp", "--nosuch"],
+        &["./mcp", "--nosuch"],
+    ];
+    for args in others {
+        for vars in json {
+            let out = run(args, vars);
+            assert_eq!(out.status.code(), Some(2), "{args:?} {vars:?}");
+            assert!(out.stderr.is_empty(), "{args:?} {vars:?}: {out:?}");
+            let error = stdout(&out)["error"].clone();
+            assert_eq!(error["code"], "usage", "{args:?} {vars:?}");
+            assert_eq!(
+                error["message"], "unexpected argument '--nosuch' found",
+                "{args:?} {vars:?}"
+            );
+        }
+    }
+    // The help a person or an agent asks for is no refusal.
+    for vars in json {
+        let out = run(&["mcp", "--help"], vars);
+        assert!(out.status.success(), "{vars:?}: {out:?}");
+        let help = String::from_utf8(out.stdout).unwrap();
+        assert!(help.contains("--roots <DIR>"), "{vars:?}: {help}");
+        assert!(out.stderr.is_empty(), "{vars:?}");
+    }
 }
 
 /// What clap's refusal of `arg`, an argument `top` does not take, shows on

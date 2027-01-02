@@ -1409,37 +1409,6 @@ pub struct McpArgs {
     /// Offer the tool that moves paths to the Trash
     #[arg(long)]
     pub allow_delete: bool,
-
-    /// What goes to stderr: error, warn, info or debug (default warn)
-    // Deprecated for -q, -v and --debug, which every verb takes: hidden, and
-    // a warning when given, until the next minor release removes it.
-    #[arg(long, hide = true, value_enum, value_name = "LEVEL")]
-    pub log_level: Option<LogLevel>,
-}
-
-/// `mcp --log-level`, deprecated.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum LogLevel {
-    /// Errors
-    Error,
-    /// Warnings and errors
-    Warn,
-    /// What the server does, warnings and errors
-    Info,
-    /// Every message read and written
-    Debug,
-}
-
-impl LogLevel {
-    /// The level's name, as a log filter reads it.
-    pub fn name(self) -> &'static str {
-        match self {
-            LogLevel::Error => "error",
-            LogLevel::Warn => "warn",
-            LogLevel::Info => "info",
-            LogLevel::Debug => "debug",
-        }
-    }
 }
 
 /// `--color-by`.

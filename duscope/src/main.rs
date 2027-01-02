@@ -22,7 +22,7 @@ use clap::{ArgMatches, CommandFactory, FromArgMatches, ValueEnum};
 use duscope_core::CoreError;
 use duscope_core::config::{Config, ConfigSource};
 
-use cli::{Cli, McpArgs, TreemapWhen, Verb};
+use cli::{Cli, TreemapWhen, Verb};
 use out::{Capture, Output, OutputArgs};
 use verbs::{Exit, Failure};
 
@@ -57,13 +57,9 @@ fn main() -> ExitCode {
     if let Some(file) = &cli.output.output {
         out::hold_descriptor(file);
     }
-    log::init(match &cli.verb {
-        Some(Verb::Mcp(McpArgs {
-            log_level: Some(level),
-            ..
-        })) => log::Filter::parse(level.name()),
-        _ => log::filter(cli.global.verbosity(), |name| std::env::var(name).ok()),
-    });
+    log::init(log::filter(cli.global.verbosity(), |name| {
+        std::env::var(name).ok()
+    }));
     // mcp's stdout carries the protocol alone: a failure to start goes to
     // stderr. A configuration file that cannot be read says to run mcp
     // again, as execute names every other verb.
@@ -71,12 +67,7 @@ fn main() -> ExitCode {
         verbs::set_running_verb(cli.verb.as_ref());
         let served = verbs::own_text(cli.verb.as_ref())
             .map_or(Ok(()), |does| verbs::refuse_output_flags(&cli.output, does))
-            .and_then(|()| {
-                if args.log_level.is_some() && !cli.global.quiet {
-                    out::warn(&[verbs::mcp::log_level_deprecated()]);
-                }
-                verbs::mcp::serve(args, &cli.global, &cli.output)
-            });
+            .and_then(|()| verbs::mcp::serve(args, &cli.global, &cli.output));
         return match served {
             Ok(()) => ExitCode::SUCCESS,
             Err(failure) => {
@@ -386,9 +377,10 @@ fn parse(argv: impl IntoIterator<Item = OsString>) -> Result<(Cli, ArgMatches), 
 
 /// A command line clap did not run: `--help` and `--version` (exit 0), or a
 /// usage error (exit 2), which is the error envelope when JSON was asked
-/// for and clap's own message otherwise.
-fn refused(error: &clap::Error, args: &[OsString]) -> ExitCode {
-    let args: Vec<String> = args
+/// for and clap's own message otherwise, or under `mcp` ([`is_mcp`]), whose
+/// stdout is the protocol's.
+fn refused(error: &clap::Error, line: &[OsString]) -> ExitCode {
+    let args: Vec<String> = line
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
@@ -398,7 +390,7 @@ fn refused(error: &clap::Error, args: &[OsString]) -> ExitCode {
             | ErrorKind::DisplayVersion
             | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
     );
-    let requested = Output::json_requested(&args);
+    let requested = Output::json_requested(&args).filter(|_| shown || !is_mcp(line));
     if !shown && requested.is_none() {
         // clap repeats the argument it refused. Built without its `color`
         // feature, it styles nothing and so strips nothing: whatever that
@@ -417,6 +409,16 @@ fn refused(error: &clap::Error, args: &[OsString]) -> ExitCode {
     output.format = format;
     output.failure(&failure);
     ExitCode::from(failure.exit.code())
+}
+
+/// Whether `line`, which clap refused, is a command line of `mcp`: the verb
+/// clap reaches when it reads on past what it refuses. At a flag no verb
+/// takes, before any verb, it reaches none.
+fn is_mcp(line: &[OsString]) -> bool {
+    Cli::command()
+        .ignore_errors(true)
+        .try_get_matches_from(line)
+        .is_ok_and(|matches| matches.subcommand_name() == Some("mcp"))
 }
 
 /// The usage error of a command line clap refused: its first line, and

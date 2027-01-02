@@ -27,7 +27,7 @@ fn p5_sec_08_no_reply_quotes_duscopes_configuration_or_what_it_names() {
     let file = out.join("table.toml");
     let config = env.xdg_config_home().join("duscope/config.toml");
     fs::create_dir_all(config.parent().unwrap()).unwrap();
-    for (extra, logged) in [(&[][..], false), (&["--log-level", "debug"][..], true)] {
+    for (extra, logged) in [(&[][..], false), (&["--debug"][..], true)] {
         let _ = fs::remove_file(&config);
         let mut server = Server::start(&env, &root, extra);
         let scanned = server.call("duscope_scan", &json!({"root": root}));

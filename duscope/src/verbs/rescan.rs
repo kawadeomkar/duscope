@@ -316,10 +316,7 @@ fn same_in_a_folder(
         ..WalkOptions::default()
     };
     let lines_one_name_in = |file: &PathBuf, flag: &str| {
-        let read = files.bytes(file, || {
-            duscope_walk::read_regular(file, scan::OPTION_FILE_CAP, true)
-                .map_err(|e| scan::flag_file_refused(file, flag, &e))
-        });
+        let read = files.bytes(file, || scan::read_flag_file(file, flag));
         read.as_ref()
             .as_ref()
             .is_ok_and(|text| lines_one_name(text))

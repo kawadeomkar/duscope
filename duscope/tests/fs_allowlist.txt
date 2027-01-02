@@ -670,7 +670,6 @@ read_regular: .metadata(), OpenOptions::new, fs::metadata, fs::symlink_metadata
   crates/duscope-core/src/git.rs read_text,
   crates/duscope-core/src/git.rs tracked_inside,
   duscope/src/verbs/query.rs classes,
-  duscope/src/verbs/rescan.rs same_in_a_folder,
   duscope/src/verbs/scan.rs cache_rules_held,
   duscope/src/verbs/scan.rs read_flag_file.
 statvfs: libc::statvfs
