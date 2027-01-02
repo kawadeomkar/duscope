@@ -373,7 +373,7 @@ test-crate crate:
 docs:
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
-# Release build and the stripped binary size against the budget; a target (x86_64-unknown-linux-musl) builds that one
+# Release build, the stripped binary size against the budget, and no test knob named in the binary; a target (x86_64-unknown-linux-musl) builds that one
 size target="":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -391,6 +391,15 @@ size target="":
     bytes=$(wc -c < "$binary" | tr -d ' ')
     awk -v b="$bytes" -v l={{size_budget}} 'BEGIN { printf "duscope: %d bytes stripped, %.2f MB of the %.2f MB budget\n", b, b / 1e6, l / 1e6 }'
     (( bytes <= {{size_budget}} )) || { echo "size: over budget" >&2; exit 1; }
+    # A test knob (DUSCOPE_TEST_*) is read in a debug build alone. Its name in the release
+    # binary means a read of it, or a message that names it, was compiled in: with
+    # `cfg!(debug_assertions)` first (`cfg!(debug_assertions) && std::env::var_os(…)`), the
+    # release build drops the name with the code.
+    knobs=$(LC_ALL=C grep -aoE 'DUSCOPE_TEST_[[:upper:][:digit:]_]+' "$binary" | sort -u | tr '\n' ' ' || true)
+    if [[ -n $knobs ]]; then
+      echo "size: the release binary names the test knobs ${knobs% }: read each in a debug build alone, behind cfg!(debug_assertions) before the variable is read, so the release build drops its name" >&2
+      exit 1
+    fi
 
 # The reproducible release build CI's repro job compares; prints the binary's SHA-256
 repro target_dir="target/repro":
