@@ -359,5 +359,65 @@ class Drift(unittest.TestCase):
         self.assertNotIn("::error", out)
 
 
+class EveryTree(unittest.TestCase):
+    """P5-BENCH-09B: `--tree all` compares every tree it can. One that cannot
+    be compared is named on stderr and sets the exit status; it hides no
+    other tree's regression."""
+
+    setUp = Compare.setUp
+    write = Compare.write
+
+    def run_compare(self, args: List[str], github: bool = False) -> "tuple[int, str, str]":
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true" if github else "false"}), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = compare.main(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def nights(self, p50s: Dict[str, Optional[float]]) -> List[str]:
+        """Five nights at 1 s on each tree of `p50s`, and, last, the current
+        result: each tree at its p50, None for a tree without a row of the
+        subject's."""
+        def several(started_at: str, values: Dict[str, Optional[float]]) -> str:
+            data = result({}, started_at=started_at)
+            data["trees"] = [{"name": t, "digest": f"d{t}"} for t in values]
+            data["results"] = [{"tree": t, "mode": "warm", "tool": "du", "p50_s": v} for t, v in values.items() if v is not None]
+            return self.write(data)
+
+        base = [several(f"2026-11-0{1 + i}T10:00:00Z", {t: 1.0 for t in p50s}) for i in range(5)]
+        return [several("2026-11-09T10:00:00Z", p50s), *base]
+
+    def test_p5_bench_09b_every_tree_is_compared_when_one_cannot_be(self):
+        args = self.nights({"T1": 1.6, "T2": None, "T3": 1.0})
+        code, out, err = self.run_compare([*args, "--tree", "all", "--annotate", "warning"], github=True)
+        self.assertEqual(code, 2, out + err)
+        slow = "T1 warm du: p50 1.600 s against a median of 1.000 s over 5 results (+60.0%): regression beyond 15%"
+        self.assertIn(slow, out.splitlines())
+        self.assertIn(f"::warning title=bench-regression::{slow}", out.splitlines())
+        # The trees after it are compared too.
+        self.assertIn("T3 warm du: p50 1.000 s against a median of 1.000 s over 5 results (+0.0%): ok", out.splitlines())
+        self.assertEqual(err.splitlines(), [f"compare.py: {args[0]}: no du result on T2 to compare"])
+        # A p50 that is no time is the same.
+        with open(args[0], encoding="utf-8") as f:
+            current = json.load(f)
+        current["results"].append({"tree": "T2", "mode": "warm", "tool": "du", "p50_s": None})
+        with open(args[0], "w", encoding="utf-8") as f:
+            json.dump(current, f)
+        code, out, err = self.run_compare([*args, "--tree", "all"])
+        self.assertEqual(code, 2, out + err)
+        self.assertIn(slow, out.splitlines())
+        self.assertEqual(err.splitlines(), [f"compare.py: {args[0]}: the du p50 on T2 warm is not a positive time: None"])
+
+    def test_p5_bench_09b_one_named_tree_answers_as_before(self):
+        args = self.nights({"T1": 1.6, "T2": None, "T3": 1.0})
+        self.assertEqual(self.run_compare([*args, "--tree", "T2"]),
+                         (2, "", f"compare.py: {args[0]}: no du result on T2 to compare\n"))
+        self.assertEqual(self.run_compare([*args, "--tree", "T1"])[0], 1)
+        self.assertEqual(self.run_compare([*args, "--tree", "T3"])[0], 0)
+        # And all of them, when each can be compared.
+        self.assertEqual(self.run_compare([*self.nights({"T1": 1.0, "T3": 1.6}), "--tree", "all"])[0], 1)
+        self.assertEqual(self.run_compare([*self.nights({"T1": 1.0, "T3": 1.0}), "--tree", "all"])[0], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

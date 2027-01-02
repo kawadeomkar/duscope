@@ -323,8 +323,9 @@ window never spans more than D of it still adds up unseen (14% every 14 results,
 in the window, at 0.3). Without `--drift-tolerance` there is no drift check, as `bench-regression` calls it.
 Only results of CURRENT's `kind` count (a harness result has none), since the
 index, main path and rescan files on `bench-results` time duscope on the same trees too. `--tree
-all` compares every tree CURRENT measured; `--annotate warning` makes a regression a warning
-annotation in GitHub Actions rather than an error.
+all` compares every tree CURRENT measured: one it cannot compare is named on stderr and makes the
+exit status 2, and the others are compared all the same. `--annotate warning` makes a regression a
+warning annotation in GitHub Actions rather than an error.
 
 ## Attribute costs on macOS
 

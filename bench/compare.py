@@ -41,7 +41,8 @@ creep slow enough that they never span more than D of it still adds up
 unseen. Without the option
 there is no drift check. `--window-days N` takes the baselines started in the
 N days before CURRENT alone, which sets how old the oldest are. `--tree all`
-checks every tree CURRENT measured.
+checks every tree CURRENT measured; one that cannot be compared (no row of the
+tool's there) is named on stderr, and the others are checked all the same.
 
 One line per check goes to stdout; inside GitHub Actions (GITHUB_ACTIONS=true)
 a regression or a drift is also an annotation, an error unless `--annotate
@@ -50,7 +51,8 @@ baseline a notice. A baseline file that cannot be read is reported on stderr
 and left out.
 
 Exit status: 0 when no mode regressed or drifted (including when there is no
-baseline yet), 1 when one did, 2 when CURRENT cannot be compared.
+baseline yet), 1 when one did, 2 when CURRENT cannot be compared, or with
+`--tree all` one of its trees, whatever the others gave.
 
 Standard library only; runs on Python 3.9 and later.
 """
@@ -279,12 +281,22 @@ def main(argv: List[str]) -> int:
                 baselines.append(load(path))
             except InputError as e:
                 print(f"compare.py: left out {e}", file=sys.stderr)
+        names = [t.get("name") for t in current["trees"]] if args.tree == "all" else [args.tree]
+        checks: List[Check] = []
+        uncompared = False
         try:
             baselines = within_days(current, baselines, args.window_days)
-            names = [t.get("name") for t in current["trees"]] if args.tree == "all" else [args.tree]
-            checks = [c for name in names for c in compare(current, baselines, name, tool, args.last)]
         except InputError as e:
             raise InputError(f"{args.current}: {e}") from e
+        for name in names:
+            try:
+                checks += compare(current, baselines, name, tool, args.last)
+            except InputError as e:
+                if args.tree != "all":
+                    raise InputError(f"{args.current}: {e}") from e
+                # One tree without a figure hides no other tree's regression.
+                print(f"compare.py: {args.current}: {e}", file=sys.stderr)
+                uncompared = True
     except InputError as e:
         print(f"compare.py: {e}", file=sys.stderr)
         return 2
@@ -338,7 +350,7 @@ def main(argv: List[str]) -> int:
         print(line)
         if annotation and in_github_actions():
             print(f"::{annotation} title=bench-regression::{line}")
-    return 1 if regressed else 0
+    return 2 if uncompared else 1 if regressed else 0
 
 
 if __name__ == "__main__":
