@@ -44,4 +44,5 @@ Preconditions:
 - A `CACHEDIR.TAG` is read (43 bytes, its signature) only in a directory the walk enters.
 - The folder's `allocated_bytes` counts its own blocks on ext4 (16384 + 8192 for
   `node_modules` and `left-pad`); on APFS 16384. `apparent_bytes` differ the same way.
-- After the second scan, name it with `--scan`: the newest is a tie under the pinned clock.
+- After the second scan, name it with `--scan`, so that the proof says which scan it read; the
+  newest is the one saved last.

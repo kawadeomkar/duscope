@@ -50,4 +50,5 @@ Preconditions:
   exactly one of the two is `uncharged`.
 - Folders' `allocated_bytes` differ between APFS and ext4 (a folder's own block); files' do not.
 - The clock is pinned (`2037-01-01`), so `--older-than 180d` keeps every file the run made.
-- After a second scan of the tree, pass `--scan ID`: "the newest" is a tie under the pinned clock.
+- After a second scan of the tree, "the newest" is the one saved last; pass `--scan ID` for the
+  first.

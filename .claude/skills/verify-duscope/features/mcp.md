@@ -78,6 +78,7 @@ Preconditions:
   delete.
 - The server writes its log to stderr (`NAME.stderr.txt`); stdout carries only JSON-RPC.
 - `duscope_scan` leaves `$ROOT/index/mcp/<id>`, the mark of a scan the server made.
-- The clock is pinned: a tool reading "the newest scan" picks among ties; pass `scan_id`.
+- The clock is pinned: every scan prints the same start, and a tool reading "the newest scan" takes
+  the one saved last; pass `scan_id` for another.
 - macOS and Linux answer the same tools; the delete's end state differs as above, and the
   envelopes' `fs_type` and directory sizes differ as in [scan](./scan.md).

@@ -78,8 +78,8 @@ Preconditions:
 - A step's text is matched on the whole screen once the viewer has drawn nothing for 50 ms; a
   word that appears in two panes matches the first. Pick text of one pane (`largest · `, not
   `largest`).
-- The viewer reads the newest saved scan of the path, and the run's clock makes every scan's
-  start the same instant: after a second scan, pass the one you mean (`view --scan ID`).
+- The viewer reads the newest saved scan of the path, the one saved last, though the run's clock
+  makes every scan show the same start: for an earlier one, pass its id (`view --scan ID`).
 - The viewer asks the terminal its background colour; `view-drive.py` answers dark. A light
   answer changes the theme, not the text.
 - macOS and Linux draw the same text; the reveal command and the Trash's end state differ, as
