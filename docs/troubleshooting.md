@@ -501,6 +501,16 @@ scan, or an id prefix that more than one saved scan's id starts with, is named
 by the argument it was given to (`--scan`, `--errors`, `--check`, `<OLD>`,
 `<NEW>`).
 
+An age (`--older-than`, `--newer-than`, `--max-age`, `--reuse`) is a whole
+number of `h`, `d`, `w` or `y`: the smallest unit is an hour, `m` is refused,
+and so is a fraction (`0.5h`). A date (`--since`, `--until`) takes two forms and
+no other: `YYYY-MM-DD` alone, midnight in the local zone, or an RFC 3339
+timestamp with its offset (`2026-12-23T09:00:00Z`,
+`2026-12-23T09:00:00+01:00`) and at most nine fraction digits. A time of day
+without an offset (`2026-12-23T09:00`) is refused, never read as its day's
+midnight, and the hint shows both forms. A date later than
+`9999-12-30T22:00:00Z`, the last instant duscope reads, is refused too.
+
 A file a flag names (`--exclude-from`, `--ignore-from`, `--classes`), the
 configuration file `--config` names, or a table the configuration names
 (`[classes] extra`, `[caches] extra`) gives it too where duscope cannot use

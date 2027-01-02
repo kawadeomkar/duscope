@@ -745,11 +745,11 @@ pub struct QueryArgs {
     #[arg(long, value_name = "AGE")]
     pub newer_than: Option<String>,
 
-    /// Rows touched since this date (RFC 3339 or YYYY-MM-DD)
+    /// Rows touched since this date: YYYY-MM-DD (local midnight), or RFC 3339 with its offset
     #[arg(long, value_name = "DATE")]
     pub since: Option<String>,
 
-    /// Rows touched before this date
+    /// Rows touched before this date, in either of --since's forms
     #[arg(long, value_name = "DATE")]
     pub until: Option<String>,
 

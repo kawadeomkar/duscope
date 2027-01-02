@@ -1436,14 +1436,28 @@ fn filters(
         f.after = Some(now.saturating_sub(ns));
         f.given.push(format!("--newer-than={age}"));
     }
+    // A text of neither form a date takes is shown the two forms; one of
+    // the right shape that makes no date, or a date past the range, is told
+    // so by the message alone.
+    let refused_date = |flag: &str, date: &str, e: String| {
+        let refused = usage(flag, e);
+        if timegrammar::date_shaped(date) {
+            refused
+        } else {
+            refused.hint(format!(
+                "Give a time with its offset, as in {flag} 2026-12-23T09:00:00Z or \
+                 {flag} 2026-12-23T09:00:00+01:00, or a day alone, as in {flag} 2026-12-23"
+            ))
+        }
+    };
     if let Some(date) = &args.since {
-        let d = timegrammar::parse_date(date).map_err(|e| usage("--since", e))?;
+        let d = timegrammar::parse_date(date).map_err(|e| refused_date("--since", date, e))?;
         tz_unavailable |= d.tz_unavailable;
         f.after = Some(f.after.map_or(d.ns, |a| a.max(d.ns)));
         f.given.push(format!("--since={date}"));
     }
     if let Some(date) = &args.until {
-        let d = timegrammar::parse_date(date).map_err(|e| usage("--until", e))?;
+        let d = timegrammar::parse_date(date).map_err(|e| refused_date("--until", date, e))?;
         tz_unavailable |= d.tz_unavailable;
         f.before = Some(f.before.map_or(d.ns, |b| b.min(d.ns)));
         f.given.push(format!("--until={date}"));
