@@ -3,6 +3,7 @@
 //! `duscope_core::query`, runs it on its source (a saved scan, or a scan
 //! run for it), and writes the envelope.
 
+use std::ffi::OsStr;
 use std::path::Path;
 
 use duscope_core::CoreError;
@@ -1107,13 +1108,7 @@ fn prepare_at(
     }
     let mut warnings = Vec::new();
     if tz_unavailable {
-        warnings.push(Warning {
-            code: "tz_unavailable",
-            message: "the system has no zoneinfo for the local zone; dates were read as UTC"
-                .to_owned(),
-            count: None,
-            hint: Some("Install the tzdata package, or give dates in RFC 3339".to_owned()),
-        });
+        warnings.push(tz_unavailable_warning(std::env::var_os("TZ").as_deref()));
     }
     let limit = query_limit(args, output)?;
     Ok(Prepared {
@@ -1361,6 +1356,36 @@ fn glob_budget(args: &QueryArgs) -> Result<(), Failure> {
     Ok(())
 }
 
+/// `tz_unavailable`: a date was read as midnight UTC, for want of the
+/// local zone. `tz` is the `TZ` variable: set and not empty, it names the
+/// zone (the system's own is then never asked), so the warning names its
+/// value. A typo makes it unreadable, and so does a system that lacks the
+/// zone, or has no zoneinfo at all (a slim container, which is given its
+/// zone by `TZ`): the value does not say which, so the hint covers both.
+/// Unset, the system has no zoneinfo for its own zone.
+fn tz_unavailable_warning(tz: Option<&OsStr>) -> Warning {
+    let (message, hint) = match tz.filter(|tz| !tz.is_empty()) {
+        Some(tz) => (
+            format!(
+                "TZ={:?} names no zone the system can read; dates were read as UTC",
+                tz.to_string_lossy()
+            ),
+            "Check the zone's name, install the tzdata package if the system has no zoneinfo, \
+             or give dates in RFC 3339",
+        ),
+        None => (
+            "the system has no zoneinfo for the local zone; dates were read as UTC".to_owned(),
+            "Install the tzdata package, or give dates in RFC 3339",
+        ),
+    };
+    Warning {
+        code: "tz_unavailable",
+        message,
+        count: None,
+        hint: Some(hint.to_owned()),
+    }
+}
+
 /// The shared filters the flags ask for, with each as given; and whether
 /// a date was read as UTC for want of zoneinfo.
 fn filters(
@@ -1561,12 +1586,30 @@ fn scan_age(now: i64, finished_ns: i64, older_than: i64, older: &str) -> Option<
     (age > older_than / 10).then(|| Warning {
         code: "scan_age",
         message: format!(
-            "the scan is {} h old, more than a tenth of the {older} window",
-            crate::out::thousands(u64::try_from(age / 3_600_000_000_000).unwrap_or(0))
+            "the scan is {} old, more than a tenth of the {older} window",
+            age_said(age)
         ),
         count: None,
         hint: None,
     })
+}
+
+/// An age in nanoseconds as people read it: whole hours from an hour on
+/// (`456 h`), whole minutes under an hour (`17 min`), and `under a minute`
+/// under that, where a window of `0h` warns.
+fn age_said(ns: i64) -> String {
+    const MINUTE: i64 = 60_000_000_000;
+    const HOUR: i64 = 60 * MINUTE;
+    if ns >= HOUR {
+        format!(
+            "{} h",
+            crate::out::thousands(u64::try_from(ns / HOUR).unwrap_or(0))
+        )
+    } else if ns >= MINUTE {
+        format!("{} min", ns / MINUTE)
+    } else {
+        "under a minute".to_owned()
+    }
 }
 
 /// `scan_age`'s hint: `stale` reads the same saved scan however often it
@@ -1727,6 +1770,7 @@ fn listed_atime(prepared: &mut Prepared) {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
 
     use clap::Parser;
@@ -2549,6 +2593,43 @@ mod tests {
         assert!(scan_age(now, now - 17 * 24 * HOUR, window, "180d").is_none());
         // A scan timed on the same clock as the query is never old.
         assert!(scan_age(now, now, window, "180d").is_none());
+    }
+
+    #[test]
+    fn p5_core_24b_tz_unavailable_names_a_tz_the_system_cannot_read() {
+        let named = super::tz_unavailable_warning(Some(OsStr::new("Nowhere/Bogus")));
+        assert_eq!(named.code, "tz_unavailable");
+        assert_eq!(
+            named.message,
+            "TZ=\"Nowhere/Bogus\" names no zone the system can read; dates were read as UTC"
+        );
+        // A typo and a system without the zone read alike: one hint for both.
+        assert_eq!(
+            named.hint.as_deref(),
+            Some(
+                "Check the zone's name, install the tzdata package if the system has no \
+                 zoneinfo, or give dates in RFC 3339"
+            )
+        );
+        // A control character in it is escaped, not printed.
+        let escaped = super::tz_unavailable_warning(Some(OsStr::new("Bad\u{1b}[31m")));
+        assert!(
+            escaped.message.starts_with("TZ=\"Bad\\u{1b}[31m\" "),
+            "{escaped:?}"
+        );
+        // Unset, or empty (which is UTC, and never fails), the system lacks
+        // zoneinfo for its own zone.
+        for tz in [None, Some(OsStr::new(""))] {
+            let missing = super::tz_unavailable_warning(tz);
+            assert_eq!(
+                missing.message,
+                "the system has no zoneinfo for the local zone; dates were read as UTC"
+            );
+            assert_eq!(
+                missing.hint.as_deref(),
+                Some("Install the tzdata package, or give dates in RFC 3339")
+            );
+        }
     }
 
     #[test]
