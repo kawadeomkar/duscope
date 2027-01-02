@@ -1150,7 +1150,9 @@ is the time those walks and moves take, not the time the question waited.
 `clean --yes` asks nothing, and acts on its plan as soon as it is made: there
 the window is the plan's own walks. What closes both is the check made just
 before each item goes, that its path still holds what the plan saw
-(`path_changed` otherwise); it compares the entry, not what it holds.
+(`path_changed` otherwise); it compares the entry, not what it holds. What
+another program can still do after that check is
+[below](#inside-a-folder-clean-checks-what-it-reads-not-the-plan).
 
 Either plan is refused when what it reads of the saved scan is damaged
 (`index_corrupt`): a row that does not fit the others or holds a value no scan
@@ -1389,6 +1391,14 @@ folder that a program which may write inside the item moves there after the
 plan is deleted with it. A move to the Trash renames the folder whole, with
 whatever it holds then.
 
+`--permanent` removes an entry by its name, and the system removes whatever has
+that name at that moment. So a program that may write in the folder that holds
+the entry can put another in its place between the check of its device and inode
+and the removal, and that one is deleted instead: a file or a link, or, where a
+folder has just been emptied, an empty folder. The window is the time between
+those two calls, for each entry. No folder that holds anything is removed this
+way.
+
 A folder with more than one hard link is refused when the plan is made
 (`hard_linked_folder`), and `--permanent` reads each folder's link count again
 just before it empties it: one that has been linked elsewhere since the plan
@@ -1407,6 +1417,13 @@ to the Trash with it, still mounted there. Only one who may mount a volume on a
 folder inside the item can bring this about, such as that folder's owner
 through FUSE on Linux or `hdiutil attach -mountpoint` on macOS. Nothing of the
 item is lost; unmount the volume before you empty the Trash.
+
+That read finds the volumes mounted inside the folder by its path. A program
+that may write in any folder on the item's path, however far above the item,
+can rename the next folder on that path while the table is read, and a volume
+mounted inside the item before the read is then missed: it goes to the Trash
+with the item, still mounted there. The window is the time the read takes,
+before each move, and again nothing of the item is lost.
 
 ## What `explain` reads of git
 
