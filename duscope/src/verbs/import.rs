@@ -113,7 +113,7 @@ pub fn run(args: &ImportArgs, index_dir: Option<&Path>, output: &Output) -> Resu
         // A tree another tool read: nothing for a rescan to check against.
         baseline: Baseline::default(),
     };
-    let id = scan::scan_id(&scanned)?;
+    let id = scan::scan_id(&scanned, &dir)?;
     let fresh = Source::Fresh {
         scanned: Box::new(scanned),
         save: None,

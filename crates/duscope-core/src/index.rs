@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use crate::CoreError;
 
 pub use reader::{Index, IndexVolume, older_major};
-pub use scanid::{ScanId, random_bytes};
+pub use scanid::{ScanId, random_bytes, salt, test_turn};
 pub use writer::{
     AUTOMOUNT, CLOCK_SKEW_NS, EXCLUDED, EXCLUDED_CACHE, FIRMLINK, IndexWriter, LATER_LINK,
     SKIPPED_CONTAINERS, ScanMeta, UPPER_BOUND, index_path,

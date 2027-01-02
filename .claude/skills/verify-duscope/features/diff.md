@@ -38,7 +38,8 @@ Preconditions:
 
 ## Gotchas
 
-- Name both scans by id. The clock is pinned, so `latest` is a tie between them.
+- Name both scans by id. The clock is pinned, so both print the same start; `latest` is the one
+  saved last.
 - APFS may give a rewritten file more blocks than its length: on macOS `notes.txt` was seen with
   `new_bytes` 131072 for 98304 bytes, and `net_bytes` follows. ext4 gives 98304. Assert `change`,
   the names and the sign of `delta_bytes`; take `net_bytes` from the two scans' totals.

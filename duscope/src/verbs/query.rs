@@ -116,7 +116,7 @@ pub fn scan(
     // The id is chosen before anything is written, so the output can carry
     // it; the index is written only after the output is out.
     let id = save_in
-        .map(|dir| scan::scan_id(&scanned).map(|id| (id, dir)))
+        .map(|dir| scan::scan_id(&scanned, dir).map(|id| (id, dir)))
         .transpose()?;
     // The hints that take the scan again name the scan saved.
     let file = id

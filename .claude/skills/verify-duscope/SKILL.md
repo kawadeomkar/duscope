@@ -216,8 +216,9 @@ after a change to what a user sees.
   out after that point sends the command where the link leads, and only the binary's own checks
   and the Trash guard stand there (the guard does not cover `--permanent`).
 
-- The clock is pinned, so every scan of a run starts at the same instant and "the newest scan"
-  cannot tell two apart: name a scan by its id once there are two.
+- The clock is pinned, so every scan of a run prints the same start; each one saved is recorded a
+  nanosecond after the last, so "the newest scan" is the one saved last. An import and a scan
+  given `--test-now` keep their own time: name a scan by its id once there are two.
 - On macOS the Trash guard refuses every move, so a real move to the Trash is seen on Linux
   alone; on macOS the proof is the refusal and the item still in place.
 - `clean`'s typed `yes` at a terminal is left to the PTY tests: the viewer driver runs the

@@ -43,8 +43,8 @@ the binary: a verb or tool added or removed without its file here fails `just ch
 - Every path argument lies inside `$TREE`, as written and resolved whole: the drivers refuse
   another (a command line that cannot move anything may name a path in `$ROOT`, such as an `-o`
   file in `$ROOT/tmp`). Give a flag's value as an argument of its own (`-o FILE`, not `-oFILE`).
-- The run's clock is pinned, so every scan of a run starts at the same instant and "the latest
-  scan" cannot tell them apart: after a second scan of a tree, name the scan with `--scan ID`
+- The run's clock is pinned, so every scan of a run prints the same start, and "the latest scan" is
+  the one saved last: after a second scan of a tree, name an earlier one with `--scan ID`
   (`scan_id` over MCP).
 - Start each recipe from a fresh run root unless its preconditions say otherwise; a recipe that
   changes the tree says so.
