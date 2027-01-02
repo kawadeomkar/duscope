@@ -299,10 +299,31 @@ pub enum Verb {
     /// Scan a tree and show where its space goes
     Scan(ScanArgs),
     /// The largest directories or files under a path
+    #[command(long_about = "The largest directories or files under a path.\n\n\
+                           A directory that holds a child directory of 80% or more of its\n\
+                           bytes is listed as that child, up to three levels down\n\
+                           (cut-through). The filters judge the row listed, never a directory\n\
+                           passed, so a directory that matches them is left out when the one\n\
+                           it is listed as does not: --min-size 90M leaves out a directory of\n\
+                           100 MiB listed as its child of 85 MiB. Only --exclude judges the\n\
+                           directories above a row too: it leaves out a directory with\n\
+                           everything in it. --no-cut-through lists and judges each\n\
+                           directory itself.\n\n\
+                           With --files each hard link of a file is a row at the file's full\n\
+                           size, so the rows of one file add up to more than it takes;\n\
+                           duscope explain PATH says what deleting a path frees.")]
     Top(TopArgs),
     /// A depth-limited tree with sizes and percentages
     Tree(TreeArgs),
     /// Bytes and counts by file class, with the largest examples
+    #[command(
+        long_about = "Bytes and counts by file class, with the largest examples.\n\n\
+                      Each file, symbolic link or other entry that is not a directory is\n\
+                      in one class; a directory's own bytes are in none, and no class\n\
+                      holds directories. So the classes add up to less than the path's\n\
+                      total by its directories' own bytes: on ext4 4 KiB or more each,\n\
+                      on APFS none on disk, and their length with --size apparent."
+    )]
     ByType(ByTypeArgs),
     /// Large files neither modified nor changed (ctime) for a while
     #[command(
@@ -312,7 +333,10 @@ pub enum Verb {
                       with --atime its access time too. A file restored, or copied with\n\
                       its times kept, has a new change time and is not listed, whatever\n\
                       its modification time. For the modification time alone:\n\
-                      duscope top --files --older-than AGE"
+                      duscope top --files --older-than AGE\n\n\
+                      Each hard link of a file is a row at the file's full size, so the\n\
+                      rows of one file add up to more than it takes; duscope explain\n\
+                      PATH says what deleting a path frees."
     )]
     Stale(StaleArgs),
     /// Regenerable caches (node_modules, target, .venv, …) and their projects
@@ -745,11 +769,11 @@ pub struct QueryArgs {
     #[arg(long, value_name = "AGE")]
     pub newer_than: Option<String>,
 
-    /// Rows touched since this date (RFC 3339 or YYYY-MM-DD)
+    /// Rows touched since this date: YYYY-MM-DD (local midnight), or RFC 3339 with its offset
     #[arg(long, value_name = "DATE")]
     pub since: Option<String>,
 
-    /// Rows touched before this date
+    /// Rows touched before this date, in either of --since's forms
     #[arg(long, value_name = "DATE")]
     pub until: Option<String>,
 

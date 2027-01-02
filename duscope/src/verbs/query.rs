@@ -3,6 +3,7 @@
 //! `duscope_core::query`, runs it on its source (a saved scan, or a scan
 //! run for it), and writes the envelope.
 
+use std::ffi::OsStr;
 use std::path::Path;
 
 use duscope_core::CoreError;
@@ -260,7 +261,7 @@ pub(super) fn top_envelope(
     )?;
     let page = query::top(&*asked.prepared.source.view(), &asked.q);
     check_seen(asked.q.after.as_ref(), page.total_count)?;
-    Ok(envelope(
+    let (envelope, footer, source) = envelope(
         asked.prepared,
         walk,
         verb,
@@ -269,7 +270,9 @@ pub(super) fn top_envelope(
         Vec::new(),
         asked.hash.as_deref(),
         output,
-    ))
+    );
+    let footer = shown(footer, &envelope);
+    Ok((envelope, footer, source))
 }
 
 /// [`TopAsked`] of `top` (or `scan`) on a source, from `cursor`'s page.
@@ -483,12 +486,14 @@ fn write_ranked<R: Ranked>(
         drop(view);
         let (envelope, footer, source) =
             envelope(prepared, walk, verb, depth, page, extra, hash, output);
+        let footer = shown(footer, &envelope);
         source.check()?;
         return output.list(&envelope, &footer);
     }
     let (mut envelope, footer, source) =
         envelope(prepared, walk, verb, depth, page, extra, hash, output);
     envelope.returned_count = rows.len() as u64;
+    let footer = shown(footer, &envelope);
     source.check()?;
     let view = source.view();
     let built = (0..rows.len())
@@ -1107,13 +1112,7 @@ fn prepare_at(
     }
     let mut warnings = Vec::new();
     if tz_unavailable {
-        warnings.push(Warning {
-            code: "tz_unavailable",
-            message: "the system has no zoneinfo for the local zone; dates were read as UTC"
-                .to_owned(),
-            count: None,
-            hint: Some("Install the tzdata package, or give dates in RFC 3339".to_owned()),
-        });
+        warnings.push(tz_unavailable_warning(std::env::var_os("TZ").as_deref()));
     }
     let limit = query_limit(args, output)?;
     Ok(Prepared {
@@ -1361,6 +1360,36 @@ fn glob_budget(args: &QueryArgs) -> Result<(), Failure> {
     Ok(())
 }
 
+/// `tz_unavailable`: a date was read as midnight UTC, for want of the
+/// local zone. `tz` is the `TZ` variable: set and not empty, it names the
+/// zone (the system's own is then never asked), so the warning names its
+/// value. A typo makes it unreadable, and so does a system that lacks the
+/// zone, or has no zoneinfo at all (a slim container, which is given its
+/// zone by `TZ`): the value does not say which, so the hint covers both.
+/// Unset, the system has no zoneinfo for its own zone.
+fn tz_unavailable_warning(tz: Option<&OsStr>) -> Warning {
+    let (message, hint) = match tz.filter(|tz| !tz.is_empty()) {
+        Some(tz) => (
+            format!(
+                "TZ={:?} names no zone the system can read; dates were read as UTC",
+                tz.to_string_lossy()
+            ),
+            "Check the zone's name, install the tzdata package if the system has no zoneinfo, \
+             or give dates in RFC 3339",
+        ),
+        None => (
+            "the system has no zoneinfo for the local zone; dates were read as UTC".to_owned(),
+            "Install the tzdata package, or give dates in RFC 3339",
+        ),
+    };
+    Warning {
+        code: "tz_unavailable",
+        message,
+        count: None,
+        hint: Some(hint.to_owned()),
+    }
+}
+
 /// The shared filters the flags ask for, with each as given; and whether
 /// a date was read as UTC for want of zoneinfo.
 fn filters(
@@ -1436,14 +1465,28 @@ fn filters(
         f.after = Some(now.saturating_sub(ns));
         f.given.push(format!("--newer-than={age}"));
     }
+    // A text of neither form a date takes is shown the two forms; one of
+    // the right shape that makes no date, or a date past the range, is told
+    // so by the message alone.
+    let refused_date = |flag: &str, date: &str, e: String| {
+        let refused = usage(flag, e);
+        if timegrammar::date_shaped(date) {
+            refused
+        } else {
+            refused.hint(format!(
+                "Give a time with its offset, as in {flag} 2026-12-23T09:00:00Z or \
+                 {flag} 2026-12-23T09:00:00+01:00, or a day alone, as in {flag} 2026-12-23"
+            ))
+        }
+    };
     if let Some(date) = &args.since {
-        let d = timegrammar::parse_date(date).map_err(|e| usage("--since", e))?;
+        let d = timegrammar::parse_date(date).map_err(|e| refused_date("--since", date, e))?;
         tz_unavailable |= d.tz_unavailable;
         f.after = Some(f.after.map_or(d.ns, |a| a.max(d.ns)));
         f.given.push(format!("--since={date}"));
     }
     if let Some(date) = &args.until {
-        let d = timegrammar::parse_date(date).map_err(|e| usage("--until", e))?;
+        let d = timegrammar::parse_date(date).map_err(|e| refused_date("--until", date, e))?;
         tz_unavailable |= d.tz_unavailable;
         f.before = Some(f.before.map_or(d.ns, |b| b.min(d.ns)));
         f.given.push(format!("--until={date}"));
@@ -1538,6 +1581,23 @@ fn envelope<T: Hinted>(
     (envelope, footer, source)
 }
 
+/// `footer`, the one line for people, led by how many of the rows the query
+/// matched the page shows, where it shows fewer (`2 of 143 rows shown ·
+/// …`): `--limit`, or a page, left rows out, which the table and `--plain`
+/// say as JSON's `returned_count` and `total_count` do. `envelope` has its
+/// counts: a streamed page's rows are counted before they are written.
+pub(super) fn shown<T>(footer: String, envelope: &Envelope<T>) -> String {
+    if envelope.returned_count < envelope.total_count {
+        format!(
+            "{} of {} rows shown · {footer}",
+            crate::out::thousands(envelope.returned_count),
+            crate::out::thousands(envelope.total_count)
+        )
+    } else {
+        footer
+    }
+}
+
 /// `scan_age`: the scan finished longer ago than a tenth of the window
 /// `stale` asks about (`older`, `older_than` nanoseconds), both read on the
 /// clock the scan was timed by. A fresh scan never is. The hint is the
@@ -1547,12 +1607,30 @@ fn scan_age(now: i64, finished_ns: i64, older_than: i64, older: &str) -> Option<
     (age > older_than / 10).then(|| Warning {
         code: "scan_age",
         message: format!(
-            "the scan is {} h old, more than a tenth of the {older} window",
-            crate::out::thousands(u64::try_from(age / 3_600_000_000_000).unwrap_or(0))
+            "the scan is {} old, more than a tenth of the {older} window",
+            age_said(age)
         ),
         count: None,
         hint: None,
     })
+}
+
+/// An age in nanoseconds as people read it: whole hours from an hour on
+/// (`456 h`), whole minutes under an hour (`17 min`), and `under a minute`
+/// under that, where a window of `0h` warns.
+fn age_said(ns: i64) -> String {
+    const MINUTE: i64 = 60_000_000_000;
+    const HOUR: i64 = 60 * MINUTE;
+    if ns >= HOUR {
+        format!(
+            "{} h",
+            crate::out::thousands(u64::try_from(ns / HOUR).unwrap_or(0))
+        )
+    } else if ns >= MINUTE {
+        format!("{} min", ns / MINUTE)
+    } else {
+        "under a minute".to_owned()
+    }
 }
 
 /// `scan_age`'s hint: `stale` reads the same saved scan however often it
@@ -1713,6 +1791,7 @@ fn listed_atime(prepared: &mut Prepared) {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
 
     use clap::Parser;
@@ -2535,6 +2614,70 @@ mod tests {
         assert!(scan_age(now, now - 17 * 24 * HOUR, window, "180d").is_none());
         // A scan timed on the same clock as the query is never old.
         assert!(scan_age(now, now, window, "180d").is_none());
+    }
+
+    #[test]
+    fn p5_core_24b_tz_unavailable_names_a_tz_the_system_cannot_read() {
+        let named = super::tz_unavailable_warning(Some(OsStr::new("Nowhere/Bogus")));
+        assert_eq!(named.code, "tz_unavailable");
+        assert_eq!(
+            named.message,
+            "TZ=\"Nowhere/Bogus\" names no zone the system can read; dates were read as UTC"
+        );
+        // A typo and a system without the zone read alike: one hint for both.
+        assert_eq!(
+            named.hint.as_deref(),
+            Some(
+                "Check the zone's name, install the tzdata package if the system has no \
+                 zoneinfo, or give dates in RFC 3339"
+            )
+        );
+        // A control character in it is escaped, not printed.
+        let escaped = super::tz_unavailable_warning(Some(OsStr::new("Bad\u{1b}[31m")));
+        assert!(
+            escaped.message.starts_with("TZ=\"Bad\\u{1b}[31m\" "),
+            "{escaped:?}"
+        );
+        // Unset, or empty (which is UTC, and never fails), the system lacks
+        // zoneinfo for its own zone.
+        for tz in [None, Some(OsStr::new(""))] {
+            let missing = super::tz_unavailable_warning(tz);
+            assert_eq!(
+                missing.message,
+                "the system has no zoneinfo for the local zone; dates were read as UTC"
+            );
+            assert_eq!(
+                missing.hint.as_deref(),
+                Some("Install the tzdata package, or give dates in RFC 3339")
+            );
+        }
+    }
+
+    #[test]
+    fn p5_core_24b_a_scan_under_an_hour_old_says_its_minutes() {
+        let now = 2_114_380_800_000_000_000;
+        let (minute, second) = (HOUR / 60, HOUR / 3_600);
+        let hour = timegrammar::parse_age("1h").unwrap();
+        let young = scan_age(now, now - 17 * minute - 30 * second, hour, "1h").unwrap();
+        assert_eq!(
+            young.message,
+            "the scan is 17 min old, more than a tenth of the 1h window"
+        );
+        let none = timegrammar::parse_age("0h").unwrap();
+        let new = scan_age(now, now - 20 * second, none, "0h").unwrap();
+        assert_eq!(
+            new.message,
+            "the scan is under a minute old, more than a tenth of the 0h window"
+        );
+        // From an hour on, whole hours, as before: 60 minutes are the first.
+        for (minutes, said) in [(59, "59 min"), (60, "1 h"), (61, "1 h")] {
+            let old = scan_age(now, now - minutes * minute, hour, "1h").unwrap();
+            assert_eq!(
+                old.message,
+                format!("the scan is {said} old, more than a tenth of the 1h window"),
+                "{minutes} minutes"
+            );
+        }
     }
 
     fn volume(mount_point: &str, options: &[&str], reason: Option<Skip>) -> VolumeInfo {

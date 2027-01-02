@@ -175,7 +175,7 @@ $ duscope top ~ --limit 6
 10.5 MiB   4.8%     250  ~/Music
 10.0 MiB   4.5%   2,001  ~/Documents
  7.9 MiB   3.6%   4,000  ~/.cache
-220.6 MiB allocated · 43,137 files · 8,129 dirs · 0.1 s, 16 threads, saved as 1fd3
+6 of 13 rows shown · 220.6 MiB allocated · 43,137 files · 8,129 dirs · 0.1 s, 16 threads, saved as 1fd3
 ```
 
 `tree` shows each entry's share of its parent, here only those of at least 10%:
@@ -186,7 +186,7 @@ $ duscope tree ~/Projects --depth 1 --min-pct 10
 5.9 MiB  100.0%  ~/Projects
 3.5 MiB   59.0%    rust-cli/
 1.1 MiB   17.9%    npm-app/
-5.9 MiB allocated · 94 files · 137 dirs · saved scan 1fd3 from 2037-01-01 00:00
+5.9 MiB allocated · 94 files · 137 dirs · saved scan 1fd3 from 2037-01-01 00:00Z
 ```
 
 `by-type` adds bytes up by class; a directory rule wins over the extensions
@@ -202,7 +202,7 @@ $ duscope by-type ~
 15.1 MiB   6.8%   4,932  docs
  7.4 MiB   3.3%     197  archives
 23.9 MiB  10.9%   6,983  other
-220.6 MiB allocated · 43,137 files · 8,129 dirs · saved scan 1fd3 from 2037-01-01 00:00
+220.6 MiB allocated · 43,137 files · 8,129 dirs · saved scan 1fd3 from 2037-01-01 00:00Z
 ```
 
 `stale` finds large files neither modified nor changed for a while:
@@ -216,7 +216,7 @@ $ duscope stale ~ --older-than 1y --min-size 1M
 4.0 MiB  2035-01-02  ~/Movies/lecture-02.mkv
 3.0 MiB  2035-01-02  ~/Downloads/Xcode_16.1.xip
 1.5 MiB  2034-10-24  ~/Downloads/ubuntu-24.04.1-live-server-arm64.iso
-220.6 MiB allocated · 43,137 files · 8,129 dirs · saved scan 1fd3 from 2037-01-01 00:00
+220.6 MiB allocated · 43,137 files · 8,129 dirs · saved scan 1fd3 from 2037-01-01 00:00Z
 ```
 
 Scripts take `--plain` (tab-separated, sizes in bytes) or `--json`, the

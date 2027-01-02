@@ -302,13 +302,23 @@ every read counted, mount the volume `strictatime`.
 ### `tz_unavailable`
 
 `--since` or `--until` was given a date as `YYYY-MM-DD`, which means midnight in
-the local time zone, and the system has no zoneinfo for that zone (a minimal
-container, or `TZ` naming a zone the system lacks), so the date was read as
-midnight UTC.
+the local time zone, and that zone could not be read, so the date was read as
+midnight UTC. The message says which of two causes it was:
 
-What to do: install the time-zone database (the `tzdata` package on Debian and
-Ubuntu), or give the date in RFC 3339 with its offset
-(`2026-01-01T00:00:00+02:00`).
+- `TZ="Europe/Pariss" names no zone the system can read`: the `TZ` variable is
+  set, and it names the zone, so the system's own is never asked. Its value is
+  no zone the system's zoneinfo holds and no zoneinfo file either: the name has
+  a typo, or the system has no zoneinfo, or not that zone's (a minimal
+  container). What to do: check the name against the zones the system holds
+  (`ls /usr/share/zoneinfo`). If that directory is missing or lacks the zone,
+  install the time-zone database (the `tzdata` package on Debian and Ubuntu).
+  Or unset `TZ` for the system's own zone; an empty `TZ` is UTC.
+- `the system has no zoneinfo for the local zone`: `TZ` is not set, and the
+  system's zone has no zoneinfo (a minimal container). What to do: install the
+  time-zone database (the `tzdata` package on Debian and Ubuntu).
+
+Either way, a date in RFC 3339 with its offset (`2026-01-01T00:00:00+02:00`)
+needs no zone.
 
 ### `excluded_truncated`
 
@@ -500,6 +510,16 @@ argument not given is named (`<NEW>`, `--sql`), and a value that names no saved
 scan, or an id prefix that more than one saved scan's id starts with, is named
 by the argument it was given to (`--scan`, `--errors`, `--check`, `<OLD>`,
 `<NEW>`).
+
+An age (`--older-than`, `--newer-than`, `--max-age`, `--reuse`) is a whole
+number of `h`, `d`, `w` or `y`: the smallest unit is an hour, `m` is refused,
+and so is a fraction (`0.5h`). A date (`--since`, `--until`) takes two forms and
+no other: `YYYY-MM-DD` alone, midnight in the local zone, or an RFC 3339
+timestamp with its offset (`2026-12-23T09:00:00Z`,
+`2026-12-23T09:00:00+01:00`) and at most nine fraction digits. A time of day
+without an offset (`2026-12-23T09:00`) is refused, never read as its day's
+midnight, and the hint shows both forms. A date later than
+`9999-12-30T22:00:00Z`, the last instant duscope reads, is refused too.
 
 A file a flag names (`--exclude-from`, `--ignore-from`, `--classes`), the
 configuration file `--config` names, or a table the configuration names
