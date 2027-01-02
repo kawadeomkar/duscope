@@ -239,16 +239,34 @@ which entries it may hold), and a pre-release (`v1.0.0-rc.1`) may come before a 
    `HOMEBREW_GITHUB_API_TOKEN` secret ([Secrets](#secrets); the tap has no `autobump.yml`, so
    the two never race): the version bump, or, for the first release, when the tap has no
    formula yet, the formula itself, copied from `packaging/homebrew/duscope.rb` with the tag's
-   source archive and its checksum. Let the tap's `tests.yml` build the bottles on it (it also
-   audits the formula and runs its test), then run the tap's `publish.yml` on the pull
-   request, which merges it with the bottle block. Never merge it with GitHub's button: the
+   source archive and its checksum. First compare the tap's formula with this repository's, as
+   shown below. Let the tap's `tests.yml` build the bottles on the pull request (it also audits
+   the formula and runs its test), then run the tap's `publish.yml` on the pull request,
+   which merges it with the bottle block. Never merge it with GitHub's button: the
    formula then keeps the previous release's bottle block, whose bottles unpack to the old
    version, and `brew install` fails with "Unexpected bottle contents" (v0.2.0's, repaired by
    a tap pull request that dropped the stale block and landed through `publish.yml`,
    kawadeomkar/homebrew-tap#4). A re-run of the release opens no second
    pull request: the job stops when the formula is already at the tag or its pull request is
-   open. A change to the formula beyond the version goes into `packaging/homebrew/duscope.rb`
-   and, as its own pull request, into the tap.
+   open.
+
+   The bump changes the formula's URL and checksum alone. Any other change is made in
+   `packaging/homebrew/duscope.rb` and carried to the tap by hand, on the version-bump pull
+   request: merged before it, a line could name a file the previous release's source does not
+   hold, and merged after it, the bottles are already built without the line. Compare the two
+   files from a checkout of the tag, in bash or zsh:
+
+   ```sh
+   brew tap kawadeomkar/tap && brew update
+   f() { sed -e '/^  url /d' -e '/^  sha256 /d' -e '/^  bottle do$/,/^  end$/d' "$1"; }
+   diff -B <(f packaging/homebrew/duscope.rb) <(f "$(brew --repository kawadeomkar/tap)/Formula/duscope.rb")
+   ```
+
+   It prints nothing when only the URL, the checksum and the bottles differ. Make each change it
+   prints in the formula on the pull request's branch, `bump-duscope-X.Y.Z`, and push it there.
+   Then wait for `tests.yml` to build the bottles again from the pushed commit, and run
+   `publish.yml` only once the run on the pull request's head commit is green: an earlier run's
+   bottles were built from the formula without the change.
 
 6. **apt.** From phase 5, when the apt repository opens, `apt.yml` follows the
    tag's run of release.yml once it succeeds ([apt.md](apt.md#how-the-repository-is-built)):
