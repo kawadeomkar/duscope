@@ -38,7 +38,7 @@
           "type": "string"
         },
         "depth": {
-          "description": "`--depth`; null when not limited.",
+          "description": "`--depth`; null when not limited, and for `by-type`, `stale` and\n`caches`, whose `--max-depth` is among the `filters`.",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -54,7 +54,7 @@
           "type": "array"
         },
         "limit": {
-          "description": "`--limit`; null when every row is returned (`--format ndjson`).",
+          "description": "`--limit`, or a page's default; null when every row is returned\n(`--all`, or `--format ndjson` without `--limit`).",
           "format": "uint64",
           "minimum": 0,
           "type": [

@@ -1,7 +1,8 @@
 //! `stale`: large files nobody has changed since a cutoff, measured from
 //! now (not from the scan): `mtime` and `ctime` both before it, and with
-//! `--atime` the access time too, which needs `--attrs full`. On a volume
-//! where only the first read after a change moves the access time
+//! `--atime` the access time too, which only a scan with `--attrs full`
+//! holds (the flag implies it for the scan the verb runs or chooses). On a
+//! volume where only the first read after a change moves the access time
 //! ([`duscope_walk::AtimeUpdates::FirstRead`]), a file read since its last
 //! change shows that first read, however often it was read after: `--atime`
 //! keeps a file there only when its access time is earlier than its

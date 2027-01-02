@@ -179,7 +179,7 @@ configuration's); a scan taken with others is read by its `scan_id`.
 | `--limit` | `limit` | 1 to 100 |
 | `--classes` | — | names a file to read, which a client would choose; the configuration's `[classes]` applies |
 | `--all` | — | a tool returns one envelope |
-| `--depth` | — | the kinds count every file under the path |
+| `--max-depth` | — | the kinds count every file under the path |
 | `--min-depth` | — | the kinds count every file under the path |
 | `--min-size` | — | the kinds count every file under the path |
 | `--max-size` | — | the kinds count every file under the path |
@@ -229,7 +229,7 @@ configuration's); a scan taken with others is read by its `scan_id`.
 | `--fields` | `fields` | joined with commas |
 | `--limit` | `limit` | 1 to 100 |
 | `--cursor` | `cursor` | |
-| `--depth` | — | files at any depth under the path |
+| `--max-depth` | — | files at any depth under the path |
 | `--min-depth` | — | files at any depth under the path |
 | `--max-size` | — | the tool lists the largest |
 | `--newer-than` | — | the tool lists what is old |
@@ -285,7 +285,7 @@ the roots, so a scan whose root lies above a root is compared at that root.
 | `--fields` | `fields` | joined with commas |
 | `--limit` | `limit` | 1 to 100 |
 | `--cursor` | `cursor` | |
-| `--depth` | — | caches are found at any depth under the path |
+| `--max-depth` | — | caches are found at any depth under the path |
 | `--min-depth` | — | caches are found at any depth under the path |
 | `--max-size` | — | the tool lists the largest |
 | `--older-than` | — | `duscope_stale` answers by age |

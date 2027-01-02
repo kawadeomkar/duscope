@@ -59,7 +59,8 @@ run before merging a change to the writer, the reader, the schema or the importe
 | `p5_test_11_a_saved_import_with_modes_reads_back` | a fixed ncdu import with modes: files without an extension, with an execute bit and without, beside files of four other classes | 1 |
 | `p5_core_21_a_saved_scans_subvolume_share_counts_a_bind_mount_out` | a subvolume mounted on its own, holding a bind mount on its device: the volume roots and the subvolume's share, in the saved scan as in the scan | 1 |
 | `p5_core_21_a_files_allocated_size_is_bounded_below_2_63` | a file its provider reports 2^64 - 4,096 allocated bytes of, beside one of 4,096: its size and its rank, in the saved scan as in the scan | 1 |
-| `p5_test_11_a_saved_imports_allocated_by_type_puts_an_executable_without_an_extension_in_other`, `p5_test_11_a_saved_import_reads_a_mount_its_file_left_unentered_as_entered` | the two answers held out, pinned (see "Held out until fixed") | 1 each |
+| `p5_core_24a_a_saved_imports_by_type_puts_an_executable_without_an_extension_in_binaries` | one file of an ncdu import with modes, `f0.`, mode 0o614: `binaries` in `by-type`'s allocated bytes, read from `type_stats`, as in its apparent bytes, read from the nodes, in the saved import as in the import | 1 |
+| `p5_test_11_a_saved_import_reads_a_mount_its_file_left_unentered_as_entered` | the answer held out, pinned (see "Held out until fixed") | 1 |
 | `p5_test_11_deeper_a_saved_index_reads_back_as_the_scan_that_wrote_it` | proptest: up to 120 entries (`just verify-index`) | 1,500 |
 | `p5_test_11_deeper_every_tree_of_up_to_five_entries_reads_back` | every tree of up to 5 entries of the same 5 kinds (`just verify-index`) | 13,901 trees |
 | `p5_test_11_deeper_deep_and_wide_trees_read_back` | a chain of 300 directories, past the reader's block of 256 ids, and 600 files in the last (`just verify-index`) | 1 |
@@ -95,7 +96,7 @@ columns in the schema's order. A difference names the table, the row's key, the 
 | per-entry lookups | `Index::first_link`, `Index::dir_dev`, `TreeView::owner`, `Index::rows` | the roll-up's links, the devices, owners, row counts |
 | subtree tallies | `TreeView::volume_roots`, `subvolume_roots`, `automount_points`, `dataless` (`VolumeRoot`) | the format's definitions: where `dirs.dev` changes, bit 7, bit 14, bit 2 |
 | answers of each directory | `query::summary` and `query::by_type` (allocated and apparent bytes) of every directory's `Subtree` | the same query over `ArenaView` |
-| answers of the whole scan | `query::by_type` by file count reversed with a limit, by newest file, by name and with a filter, which walk a saved scan's nodes where the default reads `type_stats`; `query::tree` to a depth with a limit, by file count reversed, by path with a filter and `min_pct`, by newest with a limit | the same query over `ArenaView` |
+| answers of the whole scan | `query::by_type` by file count reversed with a limit, by newest file, by name and with a filter, which walk a saved scan's nodes where the default reads `type_stats`, and without examples, whose tallies are that read's alone; `query::tree` to a depth with a limit, by file count reversed, by path with a filter and `min_pct`, by newest with a limit | the same query over `ArenaView` |
 | ranked, page by page | `query::top`: the largest files at the default limit of 25 and at limits of 1, 2 and 3 that cut through runs of equal sizes; to depth 1; with these `query::Filters` alone, which the plans read as a cut: `kinds` file with `min_size` 1; `kinds` symlink and other; `max_size` 4,096 with `min_depth` 2 and `max_depth` 3; modification times from `after` 1 ns to `before` 13 ns; `before` 0 (before 1970); by path and reversed (two pages each); the directories at the verb's depth and to depths 2 and 3, cut through and not; each side following its own `next` cursor to the last page (24 at most). A saved scan ranks the files with `Index::largest_files_past` (crates/duscope-core/src/query/plan.rs) | the same pages over `ArenaView` |
 | each plan | `Index::largest_files` with `Plan::Range`, `Plan::Walk` and `Plan::Dirs` forced, of the root and each directory with files of its own, to any depth and to depth 1, at a limit of 2 | `query::top_rows` of that directory's `Subtree` over `ArenaView` |
 
@@ -129,16 +130,7 @@ Each answer below is held out of the comparison only where it shows, and a test 
 that shows it. When its fix lands, the pinning test fails: delete it and the function that holds the
 answer out, as the test's doc says.
 
-1. **`by-type` of a saved import that holds modes** (ncdu's `-e`), until by-type reads modes on every path: a
-   file without an extension and with an execute bit is `other` in allocated bytes, which `by_type` reads from
-   `type_stats` and gates on `full_attrs()` (an import's `attrs` is `basic`), and `binaries` in apparent bytes,
-   a filter or the treemap's colours, which read each node's mode, as the import itself does. Held out by
-   `reads::held_out_import_executables`, in the queries a saved scan answers from `type_stats` alone (allocated
-   bytes, no filter, not by the newest file): where the two answers differ, the saved import's rows are held to
-   the scan's with those files alone read without their execute bits (`reads::Reading::without_execute_bits`),
-   so every other file's class is still compared; every other `by-type` query is compared as it is. Pinned by
-   `p5_test_11_a_saved_imports_allocated_by_type_puts_an_executable_without_an_extension_in_other`.
-2. **A mount an import's file left unentered**, until an import saves the mounts its file left unentered:
+1. **A mount an import's file left unentered**, until an import saves the mounts its file left unentered:
    ncdu's file marks a mount the tool did not enter (`excluded` `otherfs`, `kernfs` or `frmlnk`), the importer
    reads it so, and the saved import keeps no mark for it: `Index::entered` says it was entered, and the export
    drops the mark. Held out by `reads::held_out_import_unentered_mount`, for an import's skipped mounts alone,
@@ -245,8 +237,8 @@ reverted:
 | a helper the writer and reader share | `LATER_LINK` moved from 4096 to 32768 | `files … flags` alone: the reader reads it back through the same constant |
 | two walk flags swapped | `Flags::SPARSE` and `Flags::COMPRESSED` swap bits in crates/duscope-walk/src/entry.rs | `files … flags` (the expectation maps each flag by name to its bit) |
 | a ranked page off by one | `Index::largest_files_past` ranks with `LIMIT {cap} OFFSET 1` | `top files … page`, `Range`, `Walk` and `Dirs of …` (the equal-files test and the proptest) |
-| an import's class misread | `by_type`'s `type_stats` read counts `.txt` as `other` in an import that holds modes | `by-type of 0 …, held out` in `p5_test_11_a_saved_import_with_modes_reads_back`, on each of 3 runs |
-| by-type's walk gates modes as its `type_stats` read does | `by_type::classify` passes `view.full_attrs() && executable(node.mode)` | `by-type … in Apparent bytes`, by newest file, by name, in the import with modes, the pinned by-type test and the proptest, on each of 2 runs |
+| an import's class misread | `by_type`'s `type_stats` read counts `.txt` as `other` in an import that holds modes | `by-type without examples in Allocated bytes`, in the import with modes, every tree of up to 3 entries and the proptest, on each of 3 runs; with examples the read is held to the pass down the files, which sends it back to the walk |
+| by-type's walk reads modes only with full attributes | `by_type::classify` passes `view.full_attrs() && executable(node.mode)` | `by-type … in Apparent bytes` (each ask, without examples included), in the import with modes, the one-file import's by-type test and the proptest, on each of 3 runs |
 | a time window's start read as exclusive | the plans' `rest` (crates/duscope-core/src/query/plan.rs) writes `f.{time} > after` | `top files modified from 1 ns to before 13 ns` (the equal-files test and every tree of 3), on each of 2 runs |
 | a time window's end read as inclusive | the plans' `rest` writes `f.{time} <= before` | `top files modified before 1970` and `… from 1 ns to before 13 ns`, in four of the ten tests |
 

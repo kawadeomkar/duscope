@@ -83,11 +83,13 @@ pub(super) fn whole_scan(
     context: &Context<'_>,
 ) -> Result<(String, PathBuf), Refusal> {
     let named = match arguments.get("scan_id").and_then(Value::as_str) {
-        Some(selector) => Some(context.roots.scan_selector(selector)?),
+        Some(selector) => Some(context.roots.scan_selector("scan_id", selector)?),
         None => None,
     };
     if let Some(prefix) = named.filter(|selector| *selector != "latest") {
-        let saved = context.roots.saved_scan(context.index_dir, prefix)?;
+        let saved = context
+            .roots
+            .saved_scan(context.index_dir, "scan_id", prefix)?;
         if saved.visibility != Visibility::Inside {
             return Err(Refusal {
                 code: "scan_not_found",

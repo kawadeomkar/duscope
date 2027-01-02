@@ -20,10 +20,8 @@
 //! an importer reads it: the scan exported as ncdu's JSON or a `.gpscan`
 //! and read back by the importer ([`Source::Import`]).
 //!
-//! Two answers are held out until their fixes land, each only where it
-//! shows, and pinned by a test that fails once it is fixed: `by-type` of a
-//! saved import that holds modes, until by-type reads modes on every path
-//! (`reads::held_out_import_executables`); and whether a saved import
+//! One answer is held out until its fix lands, only where it shows, and
+//! pinned by a test that fails once it is fixed: whether a saved import
 //! entered a mount its file says the tool left unentered, until an import
 //! saves the mounts its file left unentered
 //! (`reads::held_out_import_unentered_mount`).
@@ -579,17 +577,13 @@ fn p5_test_11_deeper_deep_and_wide_trees_read_back() {
     holds(scene, &picks, meta, Source::Scan);
 }
 
-/// Pinned until by-type reads modes on every path, when this test fails:
-/// then delete it and `reads::held_out_import_executables` with
-/// `reads::Reading::without_execute_bits`, which hold it out of the round
-/// trip. A saved import that holds modes (ncdu's
-/// `-e`) counts an executable file without an extension as `other` in
-/// `by-type`'s allocated bytes, which it reads from `type_stats`, and as
-/// `binaries` in its apparent bytes, which it reads from the nodes, as the
-/// import itself does. The tree is the proptest's shrunk counterexample:
-/// one file, `f0.`, mode 0o614.
+/// A saved import that holds modes (ncdu's `-e`) puts an executable file
+/// without an extension in `binaries` wherever `by-type` reads it: from
+/// the tables, for allocated bytes, as from the nodes, for apparent ones,
+/// and as the import itself does. The tree is the round trip's shrunk
+/// counterexample: one file, `f0.`, mode 0o614.
 #[test]
-fn p5_test_11_a_saved_imports_allocated_by_type_puts_an_executable_without_an_extension_in_other() {
+fn p5_core_24a_a_saved_imports_by_type_puts_an_executable_without_an_extension_in_binaries() {
     let env = TestEnv::new();
     let (mut scene, meta) = PLAIN;
     scene.volumes = 0;
@@ -622,7 +616,7 @@ fn p5_test_11_a_saved_imports_allocated_by_type_puts_an_executable_without_an_ex
             classes_of(&live, SizeKind::Allocated),
             classes_of(&live, SizeKind::Apparent),
         ],
-        ["other", "binaries", "binaries", "binaries"],
+        ["binaries", "binaries", "binaries", "binaries"],
     );
 }
 
@@ -752,9 +746,8 @@ fn p5_test_11_equal_files_rank_by_path_on_every_page() {
 }
 
 /// An import that holds modes (ncdu's `-e`), on every run: files without an
-/// extension, with an execute bit (`binaries`, which `by-type` holds out
-/// until it reads modes on every path) and without, and files of other classes beside them,
-/// at the root and below it.
+/// extension, with an execute bit (`binaries`) and without, and files of
+/// other classes beside them, at the root and below it.
 #[test]
 fn p5_test_11_a_saved_import_with_modes_reads_back() {
     let picks: [Pick; 7] = [

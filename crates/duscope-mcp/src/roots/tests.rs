@@ -93,11 +93,13 @@ fn p3_mcp_03_roots_refuse_an_index_file_for_a_scan() {
         "0123456789AB",
         "",
     ] {
-        let refusal = roots.scan_selector(selector).expect_err(selector);
+        let refusal = roots
+            .scan_selector("scan_id", selector)
+            .expect_err(selector);
         assert_eq!(refusal.code, "refused_path", "{selector}");
     }
     for selector in ["latest", "0123", "0123456789ab"] {
-        assert_eq!(roots.scan_selector(selector), Ok(selector));
+        assert_eq!(roots.scan_selector("scan_id", selector), Ok(selector));
     }
 }
 
@@ -265,11 +267,11 @@ fn p5_sec_13_a_scan_that_followed_links_is_hidden_wherever_its_root_lies() {
     let above = saved_with_options(&index_dir, &tree.base, followed, 3);
     // Options that do not read as a scan's say nothing of what it holds.
     let unread = saved_with_options(&index_dir, &tree.path("root/inside"), "[", 4);
-    let seen = roots.saved_scan(&index_dir, &plain).unwrap();
+    let seen = roots.saved_scan(&index_dir, "scan_id", &plain).unwrap();
     assert_eq!(seen.visibility, Visibility::Inside);
     for id in [&inside, &above, &unread] {
         for given in [id.as_str(), &id[..MIN_PREFIX]] {
-            let refusal = roots.saved_scan(&index_dir, given).unwrap_err();
+            let refusal = roots.saved_scan(&index_dir, "scan_id", given).unwrap_err();
             assert_eq!(refusal.code, "scan_not_found", "{given}: {refusal}");
             assert_eq!(
                 refusal.message,
@@ -351,7 +353,7 @@ fn p5_sec_13_with_slash_among_the_roots_a_scan_that_followed_links_is_seen() {
     ] {
         assert!(!roots.anything_outside(), "{roots:?}");
         for id in [&inside, &above, &unread] {
-            let seen = roots.saved_scan(&index_dir, id).unwrap();
+            let seen = roots.saved_scan(&index_dir, "scan_id", id).unwrap();
             assert_eq!(seen.visibility, Visibility::Inside, "{roots:?} {id}");
         }
     }
@@ -392,7 +394,7 @@ fn p5_sec_13_a_saved_scan_whose_root_holds_dot_dot_is_hidden() {
             );
         }
         for id in &saved {
-            let refusal = roots.saved_scan(&index_dir, id).unwrap_err();
+            let refusal = roots.saved_scan(&index_dir, "scan_id", id).unwrap_err();
             assert_eq!(refusal.code, "scan_not_found", "{roots:?} {id}: {refusal}");
         }
     }
@@ -416,7 +418,7 @@ fn p3_mcp_03_a_scan_id_no_saved_scan_has_is_not_found() {
     let tree = Tree::new();
     let refusal = tree
         .roots()
-        .saved_scan(&tree.path("no-index-dir"), "0123")
+        .saved_scan(&tree.path("no-index-dir"), "scan_id", "0123")
         .unwrap_err();
     assert_eq!(refusal.code, "scan_not_found", "{refusal}");
 }
@@ -427,7 +429,10 @@ fn p5_sec_01_the_saved_scans_of_a_linked_scans_are_refused_as_the_verbs_refuse_t
     let index_dir = tree.path("index");
     fs::create_dir_all(&index_dir).unwrap();
     symlink(tree.path("elsewhere"), index_dir.join("scans")).unwrap();
-    let refusal = tree.roots().saved_scan(&index_dir, "0123").unwrap_err();
+    let refusal = tree
+        .roots()
+        .saved_scan(&index_dir, "scan_id", "0123")
+        .unwrap_err();
     assert_eq!(refusal.code, "untrusted_index", "{refusal}");
     assert_eq!(
         refusal.message,

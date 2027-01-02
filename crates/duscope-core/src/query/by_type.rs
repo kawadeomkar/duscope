@@ -11,13 +11,15 @@
 //! it; a clone's allocated bytes count at the member charged with them,
 //! its apparent bytes and the file itself at each member, as in the
 //! totals. Classes sort by `--sort` (size by default; file count; newest
-//! file; name), and `other` is always the last row.
+//! file; name), and `other` is always the last row. A class's largest
+//! files are ranked by the bytes each counts, then by path, as the other
+//! verbs rank their rows.
 
 use std::borrow::Cow;
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+#[cfg(test)]
+use std::{cmp::Reverse, collections::BinaryHeap};
 
 use crate::CoreError;
 use crate::envelope::{ByTypeEntry, Example, name_fields, path_fields};
@@ -26,6 +28,8 @@ use crate::index::reader::{Placed, dir_ids, name_fits};
 use crate::index::writer::LATER_LINK;
 use crate::rules::{Class, Classes, ext};
 
+use self::largest::Largest;
+use super::ties::{self, Decided, Place, Places};
 use super::{Filters, Node, Page, SizeKind, SortKey, TreeView, abs_path, ids, pct, remain};
 
 /// What `by-type` was asked.
@@ -55,7 +59,7 @@ struct Tally {
     files: u64,
     /// The newest file's modification time, Unix nanoseconds.
     newest_mtime_ns: i64,
-    /// The largest files: (size, id), largest first.
+    /// The largest files: (size, id), bytes counted down, then paths.
     largest: Vec<(u64, u32)>,
 }
 
@@ -293,7 +297,7 @@ fn file_class(classes: &Classes, suffix: &str, executable: bool) -> Class {
 /// Each class's files under the root, by [`index`].
 fn tally(view: &(impl TreeView + ?Sized), q: &ByTypeQuery<'_>) -> Vec<Tally> {
     let mut tallies: Vec<Tally> = vec![Tally::default(); Class::ALL.len()];
-    let mut kept: Vec<Kept> = vec![Kept::new(); Class::ALL.len()];
+    let mut kept = kept_by_class(q.examples);
     classify(view, q.classes, |node, class| {
         if node.is_dir() || node.linked_away || !q.filters.keeps(view, node, q.size) {
             return;
@@ -314,28 +318,76 @@ fn tally(view: &(impl TreeView + ?Sized), q: &ByTypeQuery<'_>) -> Vec<Tally> {
             tally.newest_mtime_ns.max(node.mtime_ns)
         };
         tally.files += 1;
-        keep_largest(
-            &mut kept[index(class)],
-            q.examples,
-            node.counted(q.size),
-            id,
-        );
+        kept[index(class)].offer(view, node.counted(q.size), id);
     });
-    for (tally, kept) in tallies.iter_mut().zip(kept) {
-        tally.largest = largest_first(kept);
-    }
+    list(view, kept, &mut tallies);
     tallies
+}
+
+/// Each class's largest files, by [`index`], none read yet: `examples` of
+/// each.
+fn kept_by_class(examples: usize) -> Vec<Largest> {
+    Class::ALL.map(|_| Largest::new(examples)).into()
+}
+
+/// Sets each class's largest files, in order, from what `kept` kept of
+/// the files of `view` (by [`index`]): bytes counted down, then paths.
+fn list(view: &(impl TreeView + ?Sized), kept: Vec<Largest>, tallies: &mut [Tally]) {
+    for (tally, kept) in tallies.iter_mut().zip(kept) {
+        tally.largest = kept.into_rows(view);
+    }
+}
+
+/// The files a class keeps among its largest, each with the bytes it
+/// counts, placed among those of its size by its id's path.
+struct Examples<'a, V: TreeView + ?Sized>(ties::Ids<'a, V>);
+
+impl<V: TreeView + ?Sized> Places for Examples<'_, V> {
+    type Row = (u32, u64);
+    type Path = Vec<u8>;
+
+    fn place(&self, (id, _): &(u32, u64)) -> Place {
+        self.0.place(id)
+    }
+
+    fn decide(&self, (a, _): &(u32, u64), (b, _): &(u32, u64)) -> Decided {
+        self.0.decide(a, b)
+    }
+
+    fn node(&self, tree: u8, id: u32) -> Node {
+        self.0.node(tree, id)
+    }
+
+    fn name(&self, tree: u8, id: u32) -> Cow<'_, [u8]> {
+        self.0.name(tree, id)
+    }
+
+    fn leaf_name(&self, (id, _): &(u32, u64)) -> Cow<'_, [u8]> {
+        self.0.leaf_name(id)
+    }
+
+    fn spell(&self, (id, _): &(u32, u64)) -> Vec<u8> {
+        self.0.spell(id)
+    }
+
+    fn top(&self, tree: u8) -> u32 {
+        self.0.top(tree)
+    }
 }
 
 /// A class's largest files while its files are read, ranked bytes counted
 /// down, then ids up, as `(Reverse(size), id)` rises: the top of the heap is
-/// the least of them, the one a larger file takes the place of.
+/// the least of them, the one a larger file takes the place of. `by-type`
+/// ranks ties by path ([`Largest`]); a test still holds this heap to the
+/// sorted list it replaced.
+#[cfg(test)]
 type Kept = BinaryHeap<(Reverse<u64>, u32)>;
 
 /// Keeps file `id`, counting `size`, among a class's `examples` largest
 /// (`kept`), in time logarithmic in `examples`: a file that ranks among
 /// them replaces the least, where a sorted list would move every file
 /// after it.
+#[cfg(test)]
 fn keep_largest(kept: &mut Kept, examples: usize, size: u64, id: u32) {
     if examples == 0 {
         return;
@@ -351,6 +403,7 @@ fn keep_largest(kept: &mut Kept, examples: usize, size: u64, id: u32) {
 }
 
 /// The files `kept` holds, largest first: bytes counted down, then ids up.
+#[cfg(test)]
 fn largest_first(kept: Kept) -> Vec<(u64, u32)> {
     kept.into_sorted_vec()
         .into_iter()
@@ -366,17 +419,21 @@ fn largest_first(kept: Kept) -> Vec<(u64, u32)> {
 /// pre-order as [`classify`] reads them, their files' tallies, by
 /// extension and execute bit, moved to the rule's class; and each class's
 /// largest files from one pass down `files_allocated` (over `files` in that
-/// order, on a file without it), whose order (allocated bytes down, ids up
-/// among equals) is the walk's. For a subtree, whose ids are one range: the
+/// order, on a file without it), ranked as the walk ranks them (allocated
+/// bytes down, then paths). For a subtree, whose ids are one range: the
 /// rules' directories from that range of `dirs`, and everything else from
-/// one pass over that range of `files` ([`subtree_tallies`]). A scan's
-/// `attrs` says whether its rows hold modes: a basic scan's are NULL.
+/// one pass over that range of `files` ([`subtree_tallies`]). Whether the
+/// rows hold modes is the scan's to say ([`Index::holds_modes`]): a basic
+/// scan's are NULL, and an import's are what its file gave.
+///
 /// `None` where the walk is needed: a filter, `--sort mtime` (the newest
-/// file is not in the tables), apparent sizes, for the whole scan a class
-/// whose examples would include a file that counts no bytes, or sizes
-/// whose sums pass 2^63 - 1 (an SQL sum stops there, and the tables'
-/// columns read negative past it), which the walk adds up as the roll-up
-/// does.
+/// file is not in the tables), apparent sizes, sizes whose sums pass
+/// 2^63 - 1 (an SQL sum stops there, and the tables' columns read negative
+/// past it), which the walk adds up as the roll-up does, or, for the whole
+/// scan, a pass that does not find the files the tallies count
+/// ([`largest_by_class`]).
+///
+/// [`Index::holds_modes`]: crate::index::Index::holds_modes
 fn from_index(view: &(impl TreeView + ?Sized), q: &ByTypeQuery<'_>) -> Option<Vec<Tally>> {
     let (saved, base) = view.as_index()?;
     // Its ranges of ids, and the walk's, held to the layout first: past a
@@ -388,7 +445,7 @@ fn from_index(view: &(impl TreeView + ?Sized), q: &ByTypeQuery<'_>) -> Option<Ve
     if !q.filters.is_empty() || q.sort == SortKey::Mtime || q.size != SizeKind::Allocated {
         return None;
     }
-    let modes = view.full_attrs();
+    let modes = saved.holds_modes();
     let read = || -> rusqlite::Result<Option<Vec<Tally>>> {
         let db = saved.db();
         let class_of =
@@ -396,7 +453,8 @@ fn from_index(view: &(impl TreeView + ?Sized), q: &ByTypeQuery<'_>) -> Option<Ve
         let (ranges, dirs) = rule_ranges(view, q.classes)?;
         if base != 0 {
             let last = view.node(0).last_id;
-            return subtree_tallies(saved, (base, last), &ranges, dirs, q, class_of).map(Some);
+            return subtree_tallies(view, saved, (base, last), &ranges, dirs, q, class_of)
+                .map(Some);
         }
         let (_, above) = root_dirs(q.classes, view.root_path());
         let mut tallies: Vec<Tally> = vec![Tally::default(); Class::ALL.len()];
@@ -480,7 +538,7 @@ fn from_index(view: &(impl TreeView + ?Sized), q: &ByTypeQuery<'_>) -> Option<Ve
         let class_at = |id: u32, suffix: &str, executable: bool| {
             rule_class(&ranges, id).unwrap_or_else(|| class_of(suffix, executable))
         };
-        let settled = largest_by_class(saved, q.examples, &mut tallies, class_at)?;
+        let settled = largest_by_class(view, saved, q.examples, &mut tallies, class_at)?;
         Ok(settled.then_some(tallies))
     };
     read().unwrap_or_else(|e| {
@@ -525,11 +583,13 @@ fn range_counts(
 /// of the rule range (in the subtree's ids) holding it, else `class_of` its
 /// extension and execute bit, counted as the walk counts it (a later link
 /// not at all, allocated bytes only where charged) and ranked among its
-/// class's largest as the walk ranks it. The pass takes the figures of the
+/// class's largest as the walk ranks it, by the paths of `view`, the
+/// subtree's. The pass takes the figures of the
 /// ids it read ([`Span`]), held with `dirs`, those of the subtree's
 /// directories where [`rule_ranges`] read them, to the subtree's
 /// ([`hold_files`]): a read that a damaged page ends early fails.
 fn subtree_tallies(
+    view: &(impl TreeView + ?Sized),
     saved: &crate::index::Index,
     (base, last): (u32, u32),
     ranges: &[(u32, u32, Class)],
@@ -538,10 +598,10 @@ fn subtree_tallies(
     class_of: impl Fn(&str, bool) -> Class,
 ) -> rusqlite::Result<Vec<Tally>> {
     let mut tallies: Vec<Tally> = vec![Tally::default(); Class::ALL.len()];
-    let mut kept: Vec<Kept> = vec![Kept::new(); Class::ALL.len()];
+    let mut kept = kept_by_class(q.examples);
     // The pass reads every file of the subtree, and a basic scan's modes
     // are NULL: only a scan with modes selects them.
-    let modes = saved.full_attrs();
+    let modes = saved.holds_modes();
     let mode = if modes { ", mode" } else { "" };
     let mut stmt = saved.db().prepare(&format!(
         "SELECT id, ext, flags & {LATER_LINK}, charged, allocated, apparent{mode} FROM files \
@@ -572,12 +632,10 @@ fn subtree_tallies(
         tally.files += 1;
         tally.allocated = tally.allocated.saturating_add(allocated);
         tally.apparent = tally.apparent.saturating_add(unsigned(row.get(5)?));
-        keep_largest(&mut kept[index(class)], q.examples, allocated, id);
+        kept[index(class)].offer(view, allocated, id);
     }
     hold_files(saved, base, end, span, dirs)?;
-    for (tally, kept) in tallies.iter_mut().zip(kept) {
-        tally.largest = largest_first(kept);
-    }
+    list(view, kept, &mut tallies);
     Ok(tallies)
 }
 
@@ -591,16 +649,25 @@ fn rule_class(ranges: &[(u32, u32, Class)], id: u32) -> Option<Class> {
 }
 
 /// Each class's `examples` largest files, ranked as the walk ranks them:
-/// bytes counted, down, then ids, up. The files charged with their bytes
-/// come from one pass down `files_allocated` that stops once every class
-/// is full (on a file without that index, `Index::size_index`, a pass over
-/// `files` sorted in the same order: the same files, only more slowly);
-/// the files that count no bytes though they count (an uncharged clone
-/// member, a file of `shared_members`) rank after them, by id among the
-/// empty files the pass found. `class_at` gives a file's class from its
-/// id, extension and execute bit. `false` when the pass did not find what
-/// the tallies count (the walk decides).
+/// bytes counted, down, then paths ([`Largest`]). The files charged with
+/// their bytes come from one pass down `files_allocated` (on a file without
+/// that index, `Index::size_index`, a pass over `files` sorted in the same
+/// order: the same files, only more slowly) that stops once every class is
+/// settled: it has every charged file it counts, or `examples` of them and
+/// no file to come ties with the least. None does once the pass has passed
+/// the least one's size, nor once the class has fewer bytes left than that:
+/// the bytes a class counts are those of its charged files, each once,
+/// which are the files the pass offers, so what it has not offered adds up
+/// to what is left. Once every class not settled has its `examples`, the
+/// rest of the files of that size are read only where one may rank among
+/// them ([`rest_of_size`]). The files that count no bytes though they count
+/// (an uncharged clone member, a file of `shared_members`) are offered
+/// after them, at no bytes. `class_at` gives a file's class from its id,
+/// extension and execute bit; the ids are those of `view`, the whole scan.
+/// `false` when the pass did not find what the tallies count (the walk
+/// decides).
 fn largest_by_class(
+    view: &(impl TreeView + ?Sized),
     saved: &crate::index::Index,
     examples: usize,
     tallies: &mut [Tally],
@@ -622,18 +689,22 @@ fn largest_by_class(
         let suffix: String = row.get(1)?;
         uncharged[index(class_at(id, &suffix, executable(row.get(2)?)))].push(id);
     }
-    // A class is full at its examples, or at its every charged file.
-    let target = |t: &Tally, uncharged: &[u32]| {
-        let charged = t.files.saturating_sub(uncharged.len() as u64);
-        u64::try_from(examples).map_or(charged, |n| n.min(charged))
-    };
-    let targets: Vec<u64> = tallies
+    let examples_n = u64::try_from(examples).unwrap_or(u64::MAX);
+    // Each class's charged files, and how many of them the pass offered.
+    let charged: Vec<u64> = tallies
         .iter()
         .zip(&uncharged)
-        .map(|(t, u)| target(t, u))
+        .map(|(t, u)| t.files.saturating_sub(u.len() as u64))
         .collect();
-    let wanted = targets.iter().filter(|&&n| n > 0).count();
-    let mut full = 0;
+    let mut offered: Vec<u64> = vec![0; tallies.len()];
+    // The bytes of each class's charged files that it did not.
+    let mut left: Vec<u64> = tallies.iter().map(|t| t.allocated).collect();
+    let mut settled: Vec<bool> = charged.iter().map(|&n| n == 0).collect();
+    let mut open = settled.iter().filter(|&&done| !done).count();
+    // The classes that hold `examples` files and wait for a smaller one,
+    // each with the size of its least.
+    let mut waiting: Vec<(usize, u64)> = Vec::new();
+    let mut kept = kept_by_class(examples);
     let indexed = if saved.size_index() {
         "INDEXED BY files_allocated"
     } else {
@@ -644,49 +715,137 @@ fn largest_by_class(
          WHERE charged AND flags & {LATER_LINK} = 0 ORDER BY allocated DESC, id"
     ))?;
     let mut rows = stmt.query([])?;
-    while full < wanted
+    while open > 0
         && let Some(row) = rows.next()?
     {
+        #[cfg(test)]
+        tests::row_read();
         let id: u32 = row.get(0)?;
         let size = unsigned(row.get(1)?);
+        // A class whose least is larger has every file that could tie.
+        waiting.retain(|&(at, least)| {
+            let done = least > size;
+            if done {
+                settled[at] = true;
+                open -= 1;
+            }
+            !done
+        });
         let suffix: String = row.get(2)?;
         let at = index(class_at(id, &suffix, executable(row.get(3)?)));
-        let largest = &mut tallies[at].largest;
-        if (largest.len() as u64) < targets[at] {
-            largest.push((size, id));
-            if largest.len() as u64 == targets[at] {
-                full += 1;
-            }
-        }
-    }
-    if full < wanted {
-        return Ok(false);
-    }
-    for (tally, uncharged) in tallies.iter_mut().zip(uncharged) {
-        // A class the pass filled with files that count bytes has no room
-        // left for an uncharged one; one it left short, or filled partly
-        // with empty files, ranks the uncharged among those, by id.
-        let full =
-            tally.largest.len() >= examples && tally.largest.iter().all(|&(size, _)| size > 0);
-        if full || uncharged.is_empty() {
+        if settled[at] {
             continue;
         }
-        // The empty files the pass kept, and the uncharged ones, by id.
-        let mut empty: Vec<u32> = tally
-            .largest
-            .iter()
-            .filter(|&&(size, _)| size == 0)
-            .map(|&(_, id)| id)
-            .chain(uncharged)
-            .collect();
-        empty.sort_unstable();
-        tally.largest.retain(|&(size, _)| size > 0);
-        let room = examples - tally.largest.len();
-        tally
-            .largest
-            .extend(empty.into_iter().take(room).map(|id| (0, id)));
+        kept[at].offer(view, size, id);
+        offered[at] += 1;
+        left[at] = left[at].saturating_sub(size);
+        // How many files of `size` bytes, the size of each waiting class's
+        // least, a class can have to come.
+        let to_come = |at: usize| {
+            let files = charged[at] - offered[at];
+            left[at].checked_div(size).map_or(files, |n| n.min(files))
+        };
+        if offered[at] >= charged[at] || (offered[at] >= examples_n && to_come(at) == 0) {
+            settled[at] = true;
+            open -= 1;
+            waiting.retain(|&(class, _)| class != at);
+        } else if offered[at] == examples_n {
+            waiting.push((at, size));
+        }
+        if open > 0 && waiting.len() == open {
+            let waiting = waiting.iter().map(|&(at, _)| (at, to_come(at))).collect();
+            rest_of_size(view, saved, (row.get(1)?, id), waiting, &mut kept, class_at)?;
+            break;
+        }
     }
+    if offered
+        .iter()
+        .zip(&charged)
+        .any(|(&offered, &charged)| offered < charged.min(examples_n))
+    {
+        return Ok(false);
+    }
+    for (kept, uncharged) in kept.iter_mut().zip(uncharged) {
+        for id in uncharged {
+            kept.offer(view, 0, id);
+        }
+    }
+    list(view, kept, tallies);
     Ok(true)
+}
+
+/// Offers the charged files of `allocated` bytes past id `after` to the
+/// largest files `kept` holds of the classes `waiting`, each with how many
+/// of them it can have: each keeps as many as it lists, and the least of
+/// them count as many bytes. The files are read in id order, until no class
+/// can have another, and where each class's rank before all those of a
+/// range of ids ([`Largest::passed`]), the read goes on past it: a seek on
+/// the size index (on a file without it, a pass over `files` from there).
+///
+/// The step budget holds each seek, a statement, and not how many there
+/// are; the ids do. Every row is held to lie past `after` and past every
+/// row before it, those of earlier seeks too ([`Ascending`]), so a seek
+/// ends the read or gives a row past all of them, wherever a damaged index
+/// has its entries, and there are no more seeks than ids. Nor does a row of
+/// the range just passed over, past the last one read, start a loop: the
+/// range it is in ends where it did, the same seek follows, and the row
+/// comes again and fails.
+fn rest_of_size(
+    view: &(impl TreeView + ?Sized),
+    saved: &crate::index::Index,
+    (allocated, mut after): (i64, u32),
+    mut waiting: Vec<(usize, u64)>,
+    kept: &mut [Largest],
+    class_at: impl Fn(u32, &str, bool) -> Class,
+) -> rusqlite::Result<()> {
+    let size = unsigned(allocated);
+    for &(at, _) in &waiting {
+        kept[at].settle(view);
+    }
+    let indexed = if saved.size_index() {
+        "INDEXED BY files_allocated"
+    } else {
+        "NOT INDEXED"
+    };
+    let mut stmt = saved.db().prepare(&format!(
+        "SELECT id, ext, mode FROM files {indexed} \
+         WHERE allocated = ?1 AND id > ?2 AND charged AND flags & {LATER_LINK} = 0 ORDER BY id"
+    ))?;
+    let mut keys = Ascending::new("files");
+    keys.hold(after)?;
+    loop {
+        let mut rows = stmt.query(rusqlite::params![allocated, after])?;
+        let passed = loop {
+            let Some(row) = rows.next()? else {
+                return Ok(());
+            };
+            #[cfg(test)]
+            tests::row_read();
+            let id: u32 = row.get(0)?;
+            keys.hold(id)?;
+            // The range from `id` on that no class waits for.
+            let passed = waiting.iter().try_fold(u32::MAX, |passed, &(at, _)| {
+                Some(passed.min(kept[at].passed(view, size, id)?))
+            });
+            if let Some(last) = passed {
+                break last;
+            }
+            let suffix: String = row.get(1)?;
+            let at = index(class_at(id, &suffix, executable(row.get(2)?)));
+            let Some(place) = waiting.iter().position(|&(class, _)| class == at) else {
+                continue;
+            };
+            kept[at].offer(view, size, id);
+            waiting[place].1 -= 1;
+            if waiting[place].1 == 0 {
+                waiting.swap_remove(place);
+                if waiting.is_empty() {
+                    return Ok(());
+                }
+            }
+        };
+        after = passed;
+    }
 }
 
 /// A range of ids a directory rule's class takes: (first id, last id,
@@ -795,6 +954,8 @@ fn unsigned(n: i64) -> u64 {
 fn index(class: Class) -> usize {
     Class::ALL.iter().position(|&c| c == class).unwrap_or(0)
 }
+
+mod largest;
 
 #[cfg(test)]
 mod tests;

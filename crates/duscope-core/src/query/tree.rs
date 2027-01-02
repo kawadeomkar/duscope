@@ -1,9 +1,10 @@
 //! `tree`: the root and its entries down to `--depth` (default 2), each
 //! directory's children largest first (or in `--sort` order), with each
 //! entry's share of the root and of its parent. `--min-pct` leaves out an
-//! entry below that share of its parent, and what is under it. A file whose
-//! bytes are charged elsewhere (a later hard link, a clone) has a share of
-//! nothing and sorts as empty, so the shares add up.
+//! entry below that share of its parent, compared before the share is
+//! rounded for the row, and what is under it. A file whose bytes are
+//! charged elsewhere (a later hard link, a clone) has a share of nothing
+//! and sorts as empty, so the shares add up.
 
 use std::collections::BinaryHeap;
 
@@ -17,10 +18,10 @@ use super::{
 /// What `tree` was asked.
 #[derive(Debug, Clone, Default)]
 pub struct TreeQuery {
-    /// `--depth`; `None` is 2.
+    /// `--depth`, the levels below the root listed; `None` is 2.
     pub depth: Option<u32>,
     /// `--min-pct`: the share of its parent below which an entry is left
-    /// out, in percent.
+    /// out, in percent, compared with the share unrounded.
     pub min_pct: f64,
     /// The shared filters.
     pub filters: Filters,
@@ -121,8 +122,7 @@ pub fn tree_rows(view: &(impl TreeView + ?Sized), q: &TreeQuery) -> TreeRows {
     let mut stack = vec![(0u32, root_total)];
     while let Some((id, parent_total)) = stack.pop() {
         let node = view.node(id);
-        let share = pct(node.counted(q.size), parent_total);
-        if id != 0 && share < q.min_pct {
+        if id != 0 && share_of(node.counted(q.size), parent_total) < q.min_pct {
             continue;
         }
         if q.filters.keeps(view, &node, q.size) {
@@ -158,6 +158,18 @@ pub fn tree_rows(view: &(impl TreeView + ?Sized), q: &TreeQuery) -> TreeRows {
         root_total,
         size: q.size,
     }
+}
+
+/// `part` as a percentage of `whole`, unrounded: what `--min-pct` is
+/// compared with, where a row shows [`pct`]'s tenth. Nothing of nothing is
+/// a share of 0, as the row shows it.
+// A share, which needs no more than an f64's 53 bits of either size.
+#[allow(clippy::cast_precision_loss)]
+fn share_of(part: u64, whole: u64) -> f64 {
+    if whole == 0 {
+        return 0.0;
+    }
+    part as f64 * 100.0 / whole as f64
 }
 
 /// The row of `node`, `share` of its parent.

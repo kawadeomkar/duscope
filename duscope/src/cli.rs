@@ -713,7 +713,8 @@ pub struct WalkArgs {
 #[derive(Debug, Clone, Args)]
 #[command(next_help_heading = "Filters")]
 pub struct QueryArgs {
-    /// Rows to show: 25 by default, at most 100 unless -o FILE (--all for every row)
+    /// Rows to show: 25 by default, at most 100 unless -o FILE (--all for every row);
+    /// --format ndjson streams every row, or any N
     #[arg(long, value_name = "N")]
     pub limit: Option<usize>,
 
@@ -723,10 +724,6 @@ pub struct QueryArgs {
     /// of it from the file's default for a page.
     #[arg(skip)]
     pub configured_limit: Option<Configured<usize>>,
-
-    /// How deep to list (alias: --max-depth)
-    #[arg(long, visible_alias = "max-depth", value_name = "N")]
-    pub depth: Option<u32>,
 
     /// Leave out rows shallower than this
     #[arg(long, value_name = "N")]
@@ -760,7 +757,7 @@ pub struct QueryArgs {
     #[arg(long, value_enum, default_value_t = TimeField::Mtime, value_name = "TIME")]
     pub time: TimeField,
 
-    /// Rows of these kinds: file, dir, symlink, other
+    /// Rows of these kinds, of those the verb lists: file, dir, symlink, other
     #[arg(long = "type", value_enum, value_delimiter = ',', value_name = "KINDS")]
     pub kinds: Vec<KindArg>,
 
@@ -915,7 +912,11 @@ pub struct TopArgs {
     #[command(flatten)]
     pub index: IndexArgs,
 
-    /// List files instead of directories
+    /// How deep to list, from 1: 1 by default, every level with --files
+    #[arg(long, value_parser = depth_from_1(), value_name = "N", help_heading = "Top")]
+    pub depth: Option<u32>,
+
+    /// List files instead of directories (--type file, symlink or other picks among them)
     #[arg(long, help_heading = "Top")]
     pub files: bool,
 
@@ -943,8 +944,18 @@ pub struct TreeArgs {
     #[command(flatten)]
     pub index: IndexArgs,
 
-    /// Leave out rows below this share of their parent, in percent
-    #[arg(long, value_name = "PCT", help_heading = "Tree")]
+    /// How deep to list, from 1: 2 by default
+    #[arg(long, value_parser = depth_from_1(), value_name = "N", help_heading = "Tree")]
+    pub depth: Option<u32>,
+
+    /// Leave out rows below this share of their parent, in percent from 0 to 100
+    #[arg(
+        long,
+        value_parser = parse_pct,
+        allow_negative_numbers = true,
+        value_name = "PCT",
+        help_heading = "Tree"
+    )]
     pub min_pct: Option<f64>,
 }
 
@@ -957,6 +968,10 @@ pub struct ByTypeArgs {
     pub query: QueryArgs,
     #[command(flatten)]
     pub index: IndexArgs,
+
+    /// Leave out files deeper than this, from 1
+    #[arg(long, value_parser = depth_from_1(), value_name = "N", help_heading = "By type")]
+    pub max_depth: Option<u32>,
 
     /// A classes table merged over the built-in one
     #[arg(long, value_name = "FILE", help_heading = "By type")]
@@ -977,7 +992,11 @@ pub struct StaleArgs {
     #[command(flatten)]
     pub index: IndexArgs,
 
-    /// Also require the access time to be older (needs --attrs full)
+    /// Leave out files deeper than this, from 1
+    #[arg(long, value_parser = depth_from_1(), value_name = "N", help_heading = "Stale")]
+    pub max_depth: Option<u32>,
+
+    /// Also require the access time to be older (implies --attrs full)
     #[arg(long, help_heading = "Stale")]
     pub atime: bool,
 
@@ -1000,6 +1019,10 @@ pub struct CachesArgs {
     pub query: QueryArgs,
     #[command(flatten)]
     pub index: IndexArgs,
+
+    /// Leave out caches deeper than this, from 1
+    #[arg(long, value_parser = depth_from_1(), value_name = "N", help_heading = "Caches")]
+    pub max_depth: Option<u32>,
 
     /// One row per project: the directory holding the caches' marker
     #[arg(long, help_heading = "Caches")]
@@ -1048,7 +1071,8 @@ pub struct DiffArgs {
     #[arg(long, visible_alias = "max-depth", value_name = "N")]
     pub depth: Option<u32>,
 
-    /// Rows to show: 25 by default, at most 100 unless -o FILE (--all for every row)
+    /// Rows to show: 25 by default, at most 100 unless -o FILE (--all for every row);
+    /// --format ndjson streams every row, or any N
     ///
     /// diff does not page: past the limit, --all or -o FILE gives the rest
     #[arg(long, value_name = "N")]
@@ -1530,7 +1554,15 @@ pub fn apply_config(cli: &mut Cli, matches: &ArgMatches, config: &Config) -> Res
                 a.classes.clone_from(&config.classes_extra);
             }
         }
-        Some(Verb::Stale(a)) => list_defaults(&mut a.walk, &mut a.query, &mut a.index)?,
+        Some(Verb::Stale(a)) => {
+            list_defaults(&mut a.walk, &mut a.query, &mut a.index)?;
+            // --atime reads access times: a scan run for it collects them,
+            // and a saved one without them is passed over. An --attrs basic
+            // typed beside it is left for the verb to refuse.
+            if a.atime && attrs_defaulted() {
+                a.walk.attrs = AttrsArg::Full;
+            }
+        }
         Some(Verb::Caches(a)) => list_defaults(&mut a.walk, &mut a.query, &mut a.index)?,
         Some(
             Verb::Summary(SummaryArgs { walk, index })
@@ -1713,6 +1745,21 @@ const SIZE_SUFFIXES: [(&str, u64); 9] = [
     ("T", 1 << 40),
     ("B", 1),
 ];
+
+/// A depth the list verbs take (`--depth`, `--max-depth`): counted from 1,
+/// the path's own entries, so that 0 is refused, as a usage error naming
+/// the flag.
+fn depth_from_1() -> clap::builder::RangedI64ValueParser<u32> {
+    clap::value_parser!(u32).range(1..)
+}
+
+/// `tree --min-pct`: a share in percent, a finite number from 0 to 100.
+fn parse_pct(text: &str) -> Result<f64, String> {
+    match text.trim().parse::<f64>() {
+        Ok(pct) if pct.is_finite() && (0.0..=100.0).contains(&pct) => Ok(pct),
+        _ => Err("a share is a number of percent from 0 to 100".to_owned()),
+    }
+}
 
 /// A size argument: a number with an optional suffix (`100M`, `1.5G`,
 /// `10KB`).

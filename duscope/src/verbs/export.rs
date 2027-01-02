@@ -20,7 +20,7 @@ use duscope_core::index::IndexVolume;
 use duscope_core::interchange::{flat, gpscan, ncdu, qdirstat};
 use duscope_core::query::TreeView;
 
-use super::source::{self, core_failure};
+use super::source::{self, attrs_of_named, core_failure};
 use super::{Exit, Failure};
 use crate::cli::ExportArgs;
 use crate::out::{self, FormatArg, Output, stderr_line, thousands};
@@ -83,9 +83,8 @@ pub fn run(
         if index.imported() {
             return Err(no_owners(index));
         }
-        return Err(core_failure(CoreError::AttrsNotCollected(
-            "export --format qdirstat",
-        )));
+        let lacks = core_failure(CoreError::AttrsNotCollected("export --format qdirstat"));
+        return Err(attrs_of_named(lacks, &args.walk, &args.index, false));
     }
     let version = env!("CARGO_PKG_VERSION");
     // An index error is the export's failure; a write error is the

@@ -4,12 +4,14 @@
 //! a read that a damaged page ends early fails, and the read of
 //! `type_stats` holds no row past the one it adds.
 
+use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use duscope_testkit::TestEnv;
-use duscope_walk::{Attrs, MemProvider, WalkOptions, walk, walk_with};
+use duscope_walk::{Attrs, Flags, MemProvider, ScanEvent, Share, WalkOptions, walk, walk_with};
 use proptest::prelude::*;
 
 use super::{ByTypeQuery, Kept, from_index, index, keep_largest, largest_first, tally};
@@ -19,8 +21,25 @@ use crate::index::reader::tests::small_index;
 use crate::index::writer::totals::{tree, written};
 use crate::index::{Index, IndexWriter, ScanId, ScanMeta, index_path};
 use crate::query::{ArenaView, Filters, SizeKind, SortKey, Subtree, TreeView};
-use crate::rollup::roll_up;
+use crate::rollup::{RollUp, roll_up};
 use crate::rules::{Class, Classes};
+
+thread_local! {
+    /// How many files this thread put in the order of their sizes and
+    /// paths, those of every class together (`largest::in_order`).
+    pub(super) static ORDERED: Cell<usize> = const { Cell::new(0) };
+    /// How many rows of `files` this thread's passes down the sizes read.
+    static READ: Cell<usize> = const { Cell::new(0) };
+    /// How many of them fail the test that reads them: a read without an
+    /// end then fails it, and does not hold up the suite.
+    static TOO_MANY: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+/// Counts a row of `files` that a pass down the sizes reads.
+pub(super) fn row_read() {
+    READ.set(READ.get() + 1);
+    assert!(READ.get() < TOO_MANY.get(), "a read without an end");
+}
 
 fn meta(root: &Path) -> ScanMeta {
     ScanMeta {
@@ -79,9 +98,39 @@ fn scanned(root: &Path, dir: &Path, attrs: Attrs) -> Index {
 /// `arena`, a scan of `root`, saved under `dir` and opened.
 fn saved(mut arena: Arena, root: &Path, dir: &Path) -> Index {
     let rollup = roll_up(&mut arena);
+    stored(&arena, &rollup, root, dir)
+}
+
+/// `arena`, a scan of `root` rolled up as `rollup`, saved under `dir` and
+/// opened.
+fn stored(arena: &Arena, rollup: &RollUp, root: &Path, dir: &Path) -> Index {
     let meta = meta(root);
-    IndexWriter::write(&arena, &rollup, &meta, dir).unwrap();
+    IndexWriter::write(arena, rollup, &meta, dir).unwrap();
     Index::open(&index_path(dir, &meta.scan_id)).unwrap()
+}
+
+/// A scan of `tree`, each file with `.u.` in its name a member of one clone
+/// group: the first of them counts the group's bytes on disk, and every
+/// other none.
+fn cloned(tree: &MemProvider) -> (Arena, RollUp) {
+    let mut arena = Arena::new(Attrs::Basic);
+    walk_with(
+        tree,
+        tree.root_path(),
+        &WalkOptions::default(),
+        |mut event| {
+            if let ScanEvent::Entry(entry) = &mut event
+                && entry.name.as_bytes().windows(3).any(|at| at == b".u.")
+            {
+                entry.share = Share::Clone(1);
+                entry.flags = Flags::MAY_SHARE | Flags::SHARES_ALL;
+            }
+            arena.push(event).unwrap();
+        },
+    )
+    .unwrap();
+    let rollup = roll_up(&mut arena);
+    (arena, rollup)
 }
 
 /// The walk's tallies without the newest file's time, which the tables do
@@ -1017,4 +1066,464 @@ fn p5_core_31_by_type_takes_the_walk_where_type_stats_sizes_pass_2_63() {
         assert_eq!(from_index(&index, &q), None, "{case}");
         assert_eq!(index.failure(), None, "{case}");
     }
+}
+
+/// Examples asked, a class, and the examples it names: name, bytes.
+type Case<'a> = (usize, Class, &'a [(&'a str, u64)]);
+
+/// A class's examples of one size rank by path, as every list ranks its
+/// ties, though a directory's files take ids before its subdirectories':
+/// `s/a/y.bin` before `s/z.bin`, and `t/c/a.txt` and `t/c/b.txt` before
+/// `t/d.txt`, which ties with them at the least size kept; from the scan,
+/// from its saved scan's tables (the whole scan's pass down the sizes, and
+/// a subtree's over its ids), and in each one's subtree.
+#[test]
+fn p5_core_24a_examples_of_one_size_rank_by_path() {
+    let env = TestEnv::new();
+    let mut tree = MemProvider::new("/r");
+    tree.file("s/z.bin", 4_096)
+        .file("s/a/y.bin", 4_096)
+        .file("t/big.txt", 8_192)
+        .file("t/d.txt", 4_096)
+        .file("t/c/b.txt", 4_096)
+        .file("t/c/a.txt", 4_096);
+    let index = index_of(&tree, &env.tmp_dir());
+    let mut arena = Arena::new(Attrs::Basic);
+    walk_with(&tree, tree.root_path(), &WalkOptions::default(), |e| {
+        arena.push(e).unwrap();
+    })
+    .unwrap();
+    let rollup = roll_up(&mut arena);
+    let scan = ArenaView::new(&arena, &rollup, PathBuf::from("/r"));
+    let classes = Classes::vendored();
+    let dir = |name: &str| {
+        (0..index.len())
+            .find(|&id| index.node(id).is_dir() && index.name(id).as_ref() == name.as_bytes())
+            .unwrap()
+    };
+    let (bins, docs) = (dir("s"), dir("t"));
+    let (big, first, second, last) = (
+        ("big.txt", 8_192),
+        ("a.txt", 4_096),
+        ("b.txt", 4_096),
+        ("d.txt", 4_096),
+    );
+    let cases: [Case<'_>; 5] = [
+        (1, Class::Binaries, &[("y.bin", 4_096)]),
+        (2, Class::Binaries, &[("y.bin", 4_096), ("z.bin", 4_096)]),
+        (2, Class::Docs, &[big, first]),
+        (3, Class::Docs, &[big, first, second]),
+        (4, Class::Docs, &[big, first, second, last]),
+    ];
+    let mut wrong = Vec::new();
+    for (examples, class, want) in cases {
+        let q = query(&classes, examples);
+        let want: Vec<(String, u64)> = want
+            .iter()
+            .map(|&(name, bytes)| (name.to_owned(), bytes))
+            .collect();
+        let at = if class == Class::Binaries { bins } else { docs };
+        for (who, view) in [
+            ("the scan", &scan as &dyn TreeView),
+            ("the saved scan", &index),
+            ("the scan's subtree", &Subtree::new(&scan, at)),
+            ("the saved scan's subtree", &Subtree::new(&index, at)),
+        ] {
+            let named = examples_of(view, &q, class);
+            if named != want {
+                wrong.push(format!("{class:?}, {examples}: {who} names {named:?}"));
+            }
+        }
+        for view in [&index as &dyn TreeView, &Subtree::new(&index, at)] {
+            if from_index(view, &q) != Some(walked(view, &q)) {
+                wrong.push(format!(
+                    "{class:?}, {examples}: the tables answer otherwise"
+                ));
+            }
+        }
+    }
+    assert!(index.failure().is_none(), "{:?}", index.failure());
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// Each class's `examples` largest files under `view`'s root, ranked by
+/// sorting every one: bytes counted, down, then whole paths.
+fn sorted_whole(view: &(impl TreeView + ?Sized), q: &ByTypeQuery<'_>) -> Vec<Vec<(u64, u32)>> {
+    let mut files: Vec<Vec<(u64, Vec<u8>, u32)>> = vec![Vec::new(); Class::ALL.len()];
+    super::classify(view, q.classes, |node, class| {
+        if !node.is_dir() && !node.linked_away {
+            files[index(class)].push((node.counted(q.size), view.path(node.id), node.id));
+        }
+    });
+    files
+        .into_iter()
+        .map(|mut files| {
+            files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            files.truncate(q.examples);
+            files.into_iter().map(|(size, _, id)| (size, id)).collect()
+        })
+        .collect()
+}
+
+/// The examples of each tally.
+fn largest_of(tallies: &[super::Tally]) -> Vec<Vec<(u64, u32)>> {
+    tallies.iter().map(|t| t.largest.clone()).collect()
+}
+
+/// A tree of one file per pick, under directories from `STEMS`, whose
+/// names sort otherwise as siblings than as the paths below them: `a-b/`
+/// comes before `a.txt`, and `a/` after it. Most files are of one class and
+/// of two sizes or empty, and some are members of a clone group
+/// ([`cloned`]), which count no bytes among the empty ones.
+fn tied_tree(picks: &[(Vec<u8>, u8, u8)]) -> MemProvider {
+    const STEMS: [&str; 11] = [
+        "a", "a-", "a--", "a-b", "a b", "a.b", "a!", "ab", "a0", "A", "b",
+    ];
+    const EXTS: [&str; 6] = [".txt", ".txt", ".txt", ".u.txt", ".bin", ""];
+    const SIZES: [u64; 6] = [4_096, 4_096, 8_192, 8_192, 0, 0];
+    let stem = |pick: u8| STEMS[usize::from(pick) % STEMS.len()];
+    let mut tree = MemProvider::new("/r");
+    let (mut files, mut dirs) = (BTreeSet::new(), BTreeSet::new());
+    for (above, name, kind) in picks {
+        let mut path = String::new();
+        let mut parents = Vec::new();
+        for &dir in above {
+            path.push_str(stem(dir));
+            parents.push(path.clone());
+            path.push('/');
+        }
+        let (ext, size) = (usize::from(kind % 6), usize::from(kind / 6 % 6));
+        path.push_str(stem(*name));
+        path.push_str(EXTS[ext]);
+        // A path is a file or a directory.
+        if dirs.contains(&path) || parents.iter().any(|dir| files.contains(dir)) {
+            continue;
+        }
+        tree.file(&path, SIZES[size]);
+        files.insert(path);
+        dirs.extend(parents);
+    }
+    tree
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// A class's examples among many files of one size are the first by
+    /// their whole paths, where only a few of the files that tie are put
+    /// in order: from the scan, from its saved scan's tables, with the
+    /// size index and without, and in the subtree of each directory of the
+    /// root.
+    #[test]
+    fn p5_core_24a_examples_of_a_size_many_files_have_are_the_first_by_path(
+        picks in prop::collection::vec(
+            (prop::collection::vec(any::<u8>(), 0..5), any::<u8>(), any::<u8>()),
+            1..400,
+        ),
+    ) {
+        let env = TestEnv::new();
+        let tree = tied_tree(&picks);
+        let (arena, rollup) = cloned(&tree);
+        let index = stored(&arena, &rollup, tree.root_path(), &env.tmp_dir());
+        let bare = changed(&index, "bare", "DROP INDEX files_allocated;");
+        let scan = ArenaView::new(&arena, &rollup, PathBuf::from("/r"));
+        let classes = Classes::vendored();
+        for examples in [1, 2, 3, 40] {
+            let q = query(&classes, examples);
+            let want = sorted_whole(&scan, &q);
+            prop_assert_eq!(&largest_of(&tally(&scan, &q)), &want, "the scan, {}", examples);
+            for saved in [&index, &bare] {
+                let read = from_index(saved, &q).unwrap();
+                prop_assert_eq!(&largest_of(&read), &want, "the saved scan, {}", examples);
+            }
+            for (dir, _) in index.child_dirs(0) {
+                let want = sorted_whole(&Subtree::new(&scan, dir), &q);
+                let walked = tally(&Subtree::new(&scan, dir), &q);
+                prop_assert_eq!(&largest_of(&walked), &want, "the walk of {}, {}", dir, examples);
+                let read = from_index(&Subtree::new(&index, dir), &q).unwrap();
+                prop_assert_eq!(&largest_of(&read), &want, "the tables of {}, {}", dir, examples);
+            }
+        }
+        prop_assert_eq!(index.failure(), None);
+        prop_assert_eq!(bare.failure(), None);
+    }
+}
+
+/// A subdirectory whose name begins with that of one that ranks after the
+/// files kept may rank before them, though two that rank after them came
+/// before it: `a--/` comes before `a-.txt`, `a-/` and `a/` after. Where the
+/// next name does not begin with the last one's, none to come does.
+#[test]
+fn p5_core_24a_a_later_directory_may_hold_the_first_of_one_size() {
+    let classes = Classes::vendored();
+    let mut wrong = Vec::new();
+    for (files, first) in [
+        (["a-.txt", "a/x.txt", "a-/x.txt", "a--/x.txt"], "a--/x.txt"),
+        (["a-.txt", "a/x.txt", "a--/x.txt", "b/x.txt"], "a--/x.txt"),
+        (["a.txt", "a/x.txt", "a0/x.txt", "a-b/x.txt"], "a-b/x.txt"),
+        (["a.txt", "a/x.txt", "ab/x.txt", "b/x.txt"], "a.txt"),
+        (["s/x.txt", "s0/x.txt", "s-/x.txt", "t/x.txt"], "s-/x.txt"),
+    ] {
+        let env = TestEnv::new();
+        let mut tree = MemProvider::new("/r");
+        for file in files {
+            tree.file(file, 4_096);
+        }
+        let index = index_of(&tree, &env.tmp_dir());
+        let q = query(&classes, 1);
+        for (who, read) in [
+            ("the tables", from_index(&index, &q).unwrap()),
+            ("the walk", tally(&index, &q)),
+        ] {
+            let named: Vec<String> = read
+                .iter()
+                .flat_map(|tally| &tally.largest)
+                .map(|&(_, id)| String::from_utf8(index.path(id)).unwrap())
+                .collect();
+            if named != [first] {
+                wrong.push(format!("{who} of {files:?}: {named:?}"));
+            }
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// What ranked after one file of a class may rank before another: once the
+/// last file kept is one of another size, or once ids come again from the
+/// first, as those of a class's clone members (`.u.`, [`cloned`]), which
+/// count no bytes, do after its empty files. In each tree below `a/` ranks
+/// after the last file kept, and the directory after it before.
+#[test]
+fn p5_core_24a_what_ranks_after_one_file_kept_may_rank_before_another() {
+    /// Files and their sizes, the stems of 70 files each and theirs, and
+    /// the examples of `docs`.
+    type Tree<'a> = (&'a [(&'a str, u64)], &'a [(&'a str, u64)], &'a [&'a str]);
+    let trees: [Tree<'_>; 3] = [
+        // `z/`, met before `a/`, ranks after `a-.txt` too.
+        (
+            &[
+                ("0.u.bin", 4_096),
+                ("a-.txt", 0),
+                ("a/x.u.txt", 4_096),
+                ("a--/x.u.txt", 4_096),
+                ("z/x.txt", 0),
+            ],
+            &[],
+            &["a--/x.u.txt"],
+        ),
+        // The last file kept lies below `a--/`, past `a/` in the order of
+        // ids.
+        (
+            &[
+                ("0.u.bin", 4_096),
+                ("a/x.u.txt", 4_096),
+                ("a--/x.txt", 0),
+                ("a---/x.u.txt", 4_096),
+                ("z/x.txt", 0),
+            ],
+            &[],
+            &["a---/x.u.txt"],
+        ),
+        // `A/` ranks after the last kept of 4,096 bytes, `0-00.txt`, and
+        // `a/` after that of 8,192, `a-.txt`.
+        (
+            &[
+                ("a-.txt", 8_192),
+                ("A/x.txt", 4_096),
+                ("A/y.txt", 8_192),
+                ("a--/x.txt", 8_192),
+            ],
+            &[("0-", 4_096), ("a/", 8_192)],
+            &["A/y.txt", "a--/x.txt"],
+        ),
+    ];
+    let classes = Classes::vendored();
+    for (files, stems, want) in trees {
+        let env = TestEnv::new();
+        let mut tree = MemProvider::new("/r");
+        for &(file, size) in files {
+            tree.file(file, size);
+        }
+        for &(stem, size) in stems {
+            for file in 0..70 {
+                tree.file(format!("{stem}{file:02}.txt"), size);
+            }
+        }
+        let (arena, rollup) = cloned(&tree);
+        let scan = stored(&arena, &rollup, tree.root_path(), &env.tmp_dir());
+        let q = query(&classes, want.len());
+        for (who, read) in [
+            ("the tables", from_index(&scan, &q).unwrap()),
+            ("the walk", tally(&scan, &q)),
+        ] {
+            let named: Vec<String> = read[index(Class::Docs)]
+                .largest
+                .iter()
+                .map(|&(_, id)| String::from_utf8(scan.path(id)).unwrap())
+                .collect();
+            assert_eq!(named, want, "{who}");
+        }
+    }
+}
+
+/// A row that says a file is a directory's own where it is not fails
+/// `IndexCorrupt`, and drops no example that ranks first: `a/x.rs`, which the
+/// root's `files_end` takes in, as an own file that ranks after `m.rs` or as
+/// one that follows such a file, `n.rs`; and `n.rs`, whose `parent_id` is the
+/// root's, in the range of `z/`'s own. Under a rule's directory above the
+/// root no directory's row is held before the files are ranked.
+#[test]
+fn p5_core_24a_a_row_that_misplaces_an_own_file_fails() {
+    let classes = Classes::vendored();
+    let q = query(&classes, 1);
+    let long = "UPDATE dirs SET files_end = last_id WHERE id = 0";
+    for (files, damage) in [
+        (&["m.rs", "a/x.rs", "b/x.rs"][..], long),
+        (&["m.rs", "n.rs", "a/x.rs", "b/x.rs"], long),
+        (
+            &["z/m.rs", "z/n.rs", "z/o.rs"],
+            "UPDATE files SET parent_id = 0 WHERE id = 3",
+        ),
+    ] {
+        let env = TestEnv::new();
+        let mut tree = MemProvider::new("/w/node_modules/r");
+        for file in files {
+            tree.file(file, 4_096);
+        }
+        let index = index_of(&tree, &env.tmp_dir());
+        super::by_type(&index, &q);
+        assert_eq!(index.failure(), None);
+        let damaged = changed(&index, "damaged", damage);
+        let page = super::by_type(&damaged, &q);
+        let failure = damaged.failure().unwrap_or_default();
+        assert!(
+            failure.contains("does not place it"),
+            "{files:?}: {failure:?}, {page:?}"
+        );
+    }
+}
+
+/// A saved scan whose size index gives the same row to each seek past it: an
+/// index keyed by the size and then by the time, which its statement leaves
+/// out, so that a seek past an id goes by the times. `by-type` passes over
+/// the rest of `a/` at its fourth file, seeks past it, is given that file
+/// again, and fails `IndexCorrupt` there.
+#[test]
+fn p5_core_24a_a_size_index_whose_seeks_lead_back_fails() {
+    let env = TestEnv::new();
+    let mut tree = MemProvider::new("/r");
+    for file in 0..20 {
+        tree.file(format!("a/{file:02}.rs"), 4_096);
+        tree.file(format!("b/{file:02}.rs"), 4_096);
+    }
+    let index = index_of(&tree, &env.tmp_dir());
+    let (_, last) = dir_of(&index, "a");
+    let back = changed(
+        &index,
+        "back",
+        "DROP INDEX files_allocated; \
+         UPDATE files SET mtime = iif(id < 5, id, 1000000 + id); \
+         CREATE INDEX files_allocated ON files (allocated DESC, mtime); \
+         PRAGMA writable_schema = ON; \
+         UPDATE sqlite_schema SET sql = 'CREATE INDEX files_allocated ON files (allocated DESC)' \
+         WHERE name = 'files_allocated';",
+    );
+    assert!(back.size_index() && last > 5);
+    READ.set(0);
+    TOO_MANY.set(1_000);
+    let read = from_index(&back, &query(&Classes::vendored(), 3));
+    TOO_MANY.set(usize::MAX);
+    assert_eq!(read, None);
+    let failure = back.failure().expect("the read failed");
+    assert!(failure.contains("gave the key 5 after 5"), "{failure}");
+}
+
+/// `dirs` directories of `files` files each, every file of one size and of
+/// one of ten extensions: each directory below one of those before it,
+/// drawn from a fixed sequence where `nested`, else in the root.
+fn one_size(dirs: usize, files: usize, nested: bool) -> MemProvider {
+    const EXTS: [&str; 10] = [
+        "jpg", "png", "mp4", "zip", "txt", "rs", "json", "log", "bin", "o",
+    ];
+    let mut tree = MemProvider::new("/r");
+    let mut paths: Vec<String> = Vec::new();
+    let mut drawn = 1_u64;
+    for dir in 0..dirs {
+        drawn = drawn
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let name = format!("d-{:04x}-{dir:05}", drawn >> 48);
+        let above = usize::try_from(drawn >> 33).unwrap() % paths.len().max(1);
+        let path = match paths.get(above) {
+            Some(parent) if nested => format!("{parent}/{name}"),
+            _ => name,
+        };
+        for file in 0..files {
+            tree.file(format!("{path}/f-{file:04}.{}", EXTS[file % 10]), 4_096);
+        }
+        paths.push(path);
+    }
+    tree
+}
+
+/// Of 20,000 files of one size, `by-type` puts a few hundred in the order
+/// of their paths, whatever it reads them from, and the pass down a saved
+/// scan's sizes reads a few hundred rows more than the files it lists: it
+/// had placed each of the 20,000. The examples are still the first by path.
+/// A class whose files rank after those of nearly every directory holds the
+/// read up no longer than until its last one is read, and not at all where
+/// those it has left count too few bytes to tie.
+#[test]
+fn p5_core_24a_by_type_places_few_of_the_files_of_one_size() {
+    let classes = Classes::vendored();
+    let q = query(&classes, 3);
+    let mut seen = Vec::new();
+    for (what, dirs, files, nested) in [
+        ("nested", 2_000, 10, true),
+        ("flat", 2_000, 10, false),
+        ("wide", 100, 200, false),
+        ("one left", 2_000, 10, false),
+        ("an empty one left", 2_000, 10, false),
+    ] {
+        let env = TestEnv::new();
+        let mut tree = one_size(dirs, files, nested);
+        let others: &[(&str, u64)] = match what {
+            "one left" => &[("z-0", 1), ("z-1", 1), ("z-2", 1), ("d-01/z-3", 1)],
+            "an empty one left" => &[("z-0", 1), ("z-1", 1), ("z-2", 1), ("z/z-3", 0)],
+            _ => &[],
+        };
+        for &(file, size) in others {
+            tree.file(file, size);
+        }
+        let index = index_of(&tree, &env.tmp_dir());
+        assert_eq!(index.node(0).file_count, 20_000 + others.len() as u64);
+        let want = sorted_whole(&index, &q);
+        let (largest, _) = index
+            .child_dirs(0)
+            .into_iter()
+            .max_by_key(|&(dir, last)| last - dir)
+            .unwrap();
+        let sub = Subtree::new(&index, largest);
+        let sub_want = sorted_whole(&sub, &q);
+        let mut asked =
+            |who: &str, read: &dyn Fn() -> Vec<super::Tally>, want: &Vec<Vec<(u64, u32)>>| {
+                ORDERED.set(0);
+                READ.set(0);
+                assert_eq!(&largest_of(&read()), want, "{what}, {who}");
+                seen.push((what, who.to_owned(), ORDERED.get(), READ.get()));
+            };
+        asked("the tables", &|| from_index(&index, &q).unwrap(), &want);
+        asked("the walk", &|| tally(&index, &q), &want);
+        asked(
+            "a subtree's tables",
+            &|| from_index(&sub, &q).unwrap(),
+            &sub_want,
+        );
+        assert_eq!(index.failure(), None);
+    }
+    assert!(
+        seen.iter()
+            .all(|&(_, _, ordered, read)| ordered <= 1_000 && read <= 1_000),
+        "files put in order, rows read down the sizes: {seen:#?}"
+    );
 }

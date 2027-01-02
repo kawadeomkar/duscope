@@ -53,7 +53,6 @@ fn flags(dir: &Path) -> Vec<(&'static str, Vec<String>)> {
     ];
     let query = vec![
         s("--limit=5"),
-        s("--max-depth=2"),
         s("--min-depth=1"),
         s("--min-size=1K"),
         s("--max-size=1.5G"),
@@ -111,12 +110,22 @@ fn flags(dir: &Path) -> Vec<(&'static str, Vec<String>)> {
                 &walk,
                 &[
                     query.clone(),
-                    vec![format!("--classes={}", p(&classes)), s("--examples=3")],
+                    vec![
+                        s("--max-depth=2"),
+                        format!("--classes={}", p(&classes)),
+                        s("--examples=3"),
+                    ],
                 ]
                 .concat(),
             ),
         ),
-        ("stale", with(&walk, &[query, vec![s("--atime")]].concat())),
+        (
+            "stale",
+            with(
+                &walk,
+                &[query, vec![s("--max-depth=2"), s("--atime")]].concat(),
+            ),
+        ),
     ]
 }
 

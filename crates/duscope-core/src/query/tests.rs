@@ -2678,3 +2678,47 @@ fn p5_core_21_stale_atime_on_a_first_read_volume_keeps_only_files_unread_since_t
     assert_eq!(kept(&index, &q).len(), 7);
     assert!(index.failure().is_none());
 }
+
+/// `tree --min-pct` compares each entry's share of its parent before it is
+/// rounded for the row: 96 bytes of 10,000 (0.96%, shown as 1.0) are kept
+/// at 0.96 and left out at 0.97; 94 (0.94%, shown as 0.9) are kept at 0.92
+/// and left out at 0.95.
+#[test]
+fn p5_core_24a_min_pct_compares_the_unrounded_share() {
+    let mut provider = MemProvider::new("/home");
+    provider
+        .file("big", 9_810)
+        .file("small", 96)
+        .file("tiny", 94);
+    let (arena, rollup) = scan(&provider);
+    let view = view(&arena, &rollup, &provider);
+    assert_eq!(view.node(0).apparent, 10_000);
+    let rows = |min_pct: f64| -> Vec<(String, f64)> {
+        let q = TreeQuery {
+            depth: Some(1),
+            min_pct,
+            size: SizeKind::Apparent,
+            ..TreeQuery::default()
+        };
+        tree(&view, &q)
+            .entries
+            .iter()
+            .skip(1)
+            .map(|e| (e.name.clone(), e.pct_of_parent))
+            .collect()
+    };
+    let names =
+        |min_pct: f64| -> Vec<String> { rows(min_pct).into_iter().map(|(name, _)| name).collect() };
+    assert_eq!(
+        rows(0.0),
+        [
+            ("big".to_owned(), 98.1),
+            ("small".to_owned(), 1.0),
+            ("tiny".to_owned(), 0.9)
+        ]
+    );
+    assert_eq!(names(0.92), ["big", "small", "tiny"]);
+    assert_eq!(names(0.95), ["big", "small"]);
+    assert_eq!(names(0.96), ["big", "small"]);
+    assert_eq!(names(0.97), ["big"]);
+}

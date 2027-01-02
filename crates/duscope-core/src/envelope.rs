@@ -481,9 +481,11 @@ pub struct QueryBlock {
     pub command: &'static str,
     /// The path the rows are under, absolute.
     pub path: String,
-    /// `--depth`; null when not limited.
+    /// `--depth`; null when not limited, and for `by-type`, `stale` and
+    /// `caches`, whose `--max-depth` is among the `filters`.
     pub depth: Option<u32>,
-    /// `--limit`; null when every row is returned (`--format ndjson`).
+    /// `--limit`, or a page's default; null when every row is returned
+    /// (`--all`, or `--format ndjson` without `--limit`).
     pub limit: Option<u64>,
     /// The sort key and direction (`allocated_desc`).
     pub sort: String,
@@ -579,8 +581,9 @@ pub struct TopEntry {
     pub allocated_bytes: u64,
     /// Apparent bytes, the subtree's for a directory.
     pub apparent_bytes: u64,
-    /// The share of the root's total in the scan's size kind, in percent
-    /// with one decimal.
+    /// The share of the root's total it is charged with, in the scan's
+    /// size kind, in percent with one decimal: none for a file whose bytes
+    /// count at another link or clone member, so that the shares add up.
     pub pct_of_root: f64,
     /// Non-directories in the subtree; 1 for a file.
     pub file_count: u64,
@@ -628,7 +631,9 @@ pub struct TreeEntry {
     pub allocated_bytes: u64,
     /// Apparent bytes, the subtree's for a directory.
     pub apparent_bytes: u64,
-    /// The share of the root's total, in percent with one decimal.
+    /// The share of the root's total it is charged with, in percent with
+    /// one decimal: none for a file whose bytes count at another link or
+    /// clone member, so that the shares add up.
     pub pct_of_root: f64,
     /// The share of its parent's total.
     pub pct_of_parent: f64,
@@ -660,7 +665,8 @@ pub struct ByTypeEntry {
     pub allocated_bytes: u64,
     /// Apparent bytes of its files, hard links counted once.
     pub apparent_bytes: u64,
-    /// The share of the root's total, in percent with one decimal.
+    /// The share of the root's total its files are charged with, in
+    /// percent with one decimal.
     pub pct_of_root: f64,
     /// Its files.
     pub file_count: u64,
@@ -739,8 +745,9 @@ pub struct StaleEntry {
 
 /// A line of `--format ndjson`, its kind in `type`: a list's scan first,
 /// then each row, then the counts; a one-object answer as its one line; a
-/// failure as the last line. A list streams every row, so it has no cursor.
-/// No row has a field named `type`: it is the line's.
+/// failure as the last line. A list streams every row, or as many as
+/// `--limit` says, and has no cursor. No row has a field named `type`: it is
+/// the line's.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -935,7 +942,8 @@ pub struct CacheEntry {
     pub allocated_bytes: u64,
     /// Apparent bytes under it.
     pub apparent_bytes: u64,
-    /// Its share of the root's total, in percent.
+    /// Its share of the root's total, in percent: of the bytes charged
+    /// under it, as every list verb counts a share.
     pub pct_of_root: f64,
     /// Non-directories under it.
     pub file_count: u64,

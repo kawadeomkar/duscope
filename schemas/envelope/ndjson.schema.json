@@ -160,7 +160,7 @@
           "type": "string"
         },
         "depth": {
-          "description": "`--depth`; null when not limited.",
+          "description": "`--depth`; null when not limited, and for `by-type`, `stale` and\n`caches`, whose `--max-depth` is among the `filters`.",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -176,7 +176,7 @@
           "type": "array"
         },
         "limit": {
-          "description": "`--limit`; null when every row is returned (`--format ndjson`).",
+          "description": "`--limit`, or a page's default; null when every row is returned\n(`--all`, or `--format ndjson` without `--limit`).",
           "format": "uint64",
           "minimum": 0,
           "type": [
@@ -584,7 +584,7 @@
   },
   "$id": "ndjson.schema.json",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "A line of `--format ndjson`, its kind in `type`: a list's scan first,\nthen each row, then the counts; a one-object answer as its one line; a\nfailure as the last line. A list streams every row, so it has no cursor.\nNo row has a field named `type`: it is the line's.",
+  "description": "A line of `--format ndjson`, its kind in `type`: a list's scan first,\nthen each row, then the counts; a one-object answer as its one line; a\nfailure as the last line. A list streams every row, or as many as\n`--limit` says, and has no cursor. No row has a field named `type`: it is\nthe line's.",
   "oneOf": [
     {
       "description": "The first line of a list.",

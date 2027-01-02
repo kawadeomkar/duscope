@@ -176,7 +176,7 @@ Output:
           - table:    Tables for people
           - plain:    Tab-separated records
           - json:     The JSON envelope
-          - ndjson:   One JSON object per line, every row
+          - ndjson:   One JSON object per line, every row unless --limit
           - ncdu:     ncdu's JSON (export, import)
           - gpscan:   GrandPerspective's .gpscan (export, import)
           - qdirstat: QDirStat's cache file (export)

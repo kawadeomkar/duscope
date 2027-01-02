@@ -35,6 +35,7 @@
     },
     "fields": {
       "type": "array",
+      "maxItems": 64,
       "items": {
         "type": "string",
         "pattern": "^[a-z_]+$"

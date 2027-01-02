@@ -30,7 +30,7 @@ use duscope_walk::{AtimeUpdates, Attrs, EntryStat, HeldRoot};
 
 use super::scan::{self, Scanned};
 use super::treemap::shell_quote;
-use super::{Exit, Failure};
+use super::{Exit, Failure, WITH_FULL_ATTRS};
 use crate::cli::{AttrsArg, IndexArgs, WalkArgs};
 use crate::out::{Output, iso8601, thousands};
 
@@ -2093,12 +2093,59 @@ pub(super) fn resolve_failure<'a>(
     }
 }
 
+/// `failure`, of a verb given `walk` and `index_args`, and a `--cursor`
+/// where `paged`. A scan named outright, by `--scan` or by the cursor, is
+/// read whatever attributes it holds, so [`WITH_FULL_ATTRS`] alone would
+/// fail the same way again: the hint says what to give in its place. `--scan
+/// latest` is the command's own choice, and keeps the hint. A tool call, which
+/// takes no flags, always names the scan its verb reads: its hint names the
+/// tools.
+pub(super) fn attrs_of_named(
+    failure: Failure,
+    walk: &WalkArgs,
+    index_args: &IndexArgs,
+    paged: bool,
+) -> Failure {
+    if failure.hint.as_deref() != Some(WITH_FULL_ATTRS) {
+        return failure;
+    }
+    if super::mcp::running_call().is_some() {
+        return failure.hint(format!(
+            "Call duscope_scan with attrs full, then {} again with that scan's id as scan_id",
+            super::run_again()
+        ));
+    }
+    let scan = index_args
+        .scan
+        .as_deref()
+        .is_some_and(|text| !matches!(ScanSelector::parse(text), Ok(ScanSelector::Latest)));
+    // A cursor pages its own scan alone, so no other scan stands in for it.
+    let (named, other) = match (scan, paged) {
+        (false, false) => return failure,
+        (true, false) => (
+            "--scan",
+            ", or with --scan naming a scan taken with --attrs full",
+        ),
+        (false, true) => ("--cursor", ""),
+        (true, true) => ("--scan and --cursor", ""),
+    };
+    // A scan named by its id or file is read at its root without a path.
+    let path = if walk.path.is_none() {
+        "the scan's path and "
+    } else {
+        ""
+    };
+    failure.hint(format!(
+        "Rerun the command with {path}--attrs full in place of {named}{other}"
+    ))
+}
+
 /// The failure an engine error is.
 pub fn core_failure(error: CoreError) -> Failure {
     match error {
         CoreError::AttrsNotCollected(_) => {
             Failure::new(Exit::Runtime, "attrs_not_collected", error.to_string())
-                .hint("Rerun the command with --attrs full")
+                .hint(WITH_FULL_ATTRS)
         }
         CoreError::IndexCorrupt { budget_cut, .. } => {
             // A file that claims pages it does not hold is sparse or
