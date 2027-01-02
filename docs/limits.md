@@ -370,14 +370,15 @@ tree holds that parent, that one scan checks stale.
 Under `--follow-symlinks` the scan reads a directory it reaches through links
 once, however many links lead to it, as GNU `du -L` counts it once: a second
 link to a directory already reached through a link stays a link, and below a
-followed link a directory already reached through another link is left out.
-So a tree of links costs no more than the directories it leads to; following
-every link would read a directory once per path to it, 2^n times at the bottom
-of n levels of two links each. BSD `du -L` (macOS) does follow every link: over
-a 60 KiB directory below 14 levels of two links each, `du -skL` prints 983040
-where GNU `du -skL` and duscope count 60 KiB. Which of the links reads a
-directory depends on the order the scan meets them in, which can differ from
-one scan to the next.
+followed link a directory already reached through another link is left out. A
+link that an exclude leaves out, or that leads to a mount the scan keeps out of,
+doesn't count as reaching it. So a tree of links costs no more than the
+directories it leads to; following every link would read a directory once per
+path to it, 2^n times at the bottom of n levels of two links each. BSD `du -L`
+(macOS) does follow every link: over a 60 KiB directory below 14 levels of two
+links each, `du -skL` prints 983040 where GNU `du -skL` and duscope count 60
+KiB. Which of the links reads a directory depends on the order the scan meets
+them in, which can differ from one scan to the next.
 
 Two cases still count twice, where GNU `du -L` counts once:
 

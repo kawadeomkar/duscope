@@ -1819,7 +1819,7 @@ struct Walk<'a, P: ?Sized> {
     /// The identities, `(dev, ino)`, of the containers the walk lists
     /// without entering ([`WalkOptions::skip_containers`]).
     containers: Vec<(u64, u64)>,
-    /// The directories met through links, under `--follow-symlinks`.
+    /// The directories read through links, under `--follow-symlinks`.
     linked: Option<LinkedDirs>,
     /// The folders with more than one hard link, read through one link.
     hard_links: HardLinks,
@@ -1830,20 +1830,22 @@ struct Walk<'a, P: ?Sized> {
     slots: Option<Vec<CachePadded<Slot>>>,
 }
 
-/// The directories a walk under `--follow-symlinks` has met through links,
-/// by device and inode, so that it reads each of them once however many
-/// links lead to it, as GNU `du -L` counts each once: a link to one already
-/// met stays a link, and below a followed link a directory already met
-/// through another link is left out. The tree's own directories are not
-/// kept here: the walk reads each where it lies, and a link into the tree
-/// reads what it leads to once more. So every directory is read at most
-/// twice, and a tree of links costs the walk no more than the directories
-/// it leads to, where following each link would read a directory once per
-/// path to it: 2^n times at the bottom of n levels of two links each.
+/// The directories a walk under `--follow-symlinks` reads through links, by
+/// device and inode, so that it reads each of them once however many links
+/// lead to it, as GNU `du -L` counts each once: a link to one already read
+/// stays a link, and below a followed link a directory already read through
+/// another link is left out. One that the walk met through a link and did
+/// not enter (an exclude, a mount it does not cross) is not kept here, so
+/// another link can still read it. Nor are the tree's own directories: the
+/// walk reads each where it lies, and a link into the tree reads what it
+/// leads to once more. So every directory is read at most twice, and a tree
+/// of links costs the walk no more than the directories it leads to, where
+/// following each link would read a directory once per path to it: 2^n
+/// times at the bottom of n levels of two links each.
 ///
 /// The set is cut into shards by key, each behind its own lock, so the
-/// workers rarely wait on each other: a directory below a followed link
-/// takes one lock, once.
+/// workers rarely wait on each other: a directory reached through a link
+/// takes one lock, at most twice.
 struct LinkedDirs {
     shards: Box<[Mutex<HashSet<DevIno>>]>,
 }
@@ -1862,17 +1864,35 @@ impl LinkedDirs {
         }
     }
 
-    /// Whether this is the first time the walk meets the directory `(dev,
-    /// ino)` through a link, which it then remembers.
-    fn first(&self, dev: u64, ino: u64) -> bool {
+    /// Whether the walk reads `dir` through a link already.
+    fn reads(&self, dir: DevIno) -> bool {
+        self.shard(dir).contains(&dir)
+    }
+
+    /// Records that the walk reads `dir` through a link: true for the one
+    /// caller that is to read it.
+    fn claim(&self, dir: DevIno) -> bool {
+        self.shard(dir).insert(dir)
+    }
+
+    /// The shard that holds `(dev, ino)`, if the set does.
+    fn shard(&self, (dev, ino): DevIno) -> std::sync::MutexGuard<'_, HashSet<DevIno>> {
         // Fibonacci hashing of the inode number, whose low bits vary most.
         let mixed = (ino ^ dev.rotate_left(32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let shard = usize::try_from(mixed >> 57).unwrap_or(0) % LinkedDirs::SHARDS;
         self.shards[shard]
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert((dev, ino))
     }
+}
+
+/// A directory a symbolic link led to, under `--follow-symlinks`.
+struct Followed {
+    /// Where the link led: the path the directory is read from.
+    target: PathBuf,
+    /// The link's own entry, as its directory lists it where the walk reads
+    /// what it led to through another link.
+    link: Entry,
 }
 
 /// The folders with more than one hard link (HFS+'s, which Time Machine
@@ -2782,7 +2802,10 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
     /// Sets the parent of `dir`'s new entries and errors, follows its
     /// symbolic links under `--follow-symlinks`, leaves out what the
     /// excludes match, numbers its subdirectories and queues a read of each
-    /// the walk enters. Entries that vanished after they were listed leave
+    /// the walk enters. A directory reached through links is read once
+    /// ([`LinkedDirs`]): where the walk reads it through another link, a link
+    /// to it stays a link, and a directory listed below a followed link is
+    /// left out. Entries that vanished after they were listed leave
     /// `errors`. `listing` is every name `dir` listed, for the cache rules.
     /// Returns `None` when the ids ran out, which stops the walk.
     fn adopt(
@@ -2813,8 +2836,8 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
             }
             !gone
         });
-        // Where each directory reached through a link is read from.
-        let mut resolved = if self.opts.follow_symlinks {
+        // The link each directory reached through one was listed as.
+        let mut followed = if self.opts.follow_symlinks {
             self.follow_links(dir, rel.as_mut(), entries, errors)
         } else {
             Vec::new()
@@ -2839,39 +2862,38 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
                 }
             }
             if is_dir {
+                // A directory reached through a link opens by its resolved
+                // path; any other relative to this one's descriptor, while
+                // it is kept. Its path is built only if something here asks
+                // for it.
+                let (target, link) = followed
+                    .get_mut(i)
+                    .and_then(Option::take)
+                    .map_or((None, None), |f| (Some(f.target), Some(f.link)));
+                let path = ChildPath::new(dir, &entry.name, target.as_deref());
+                // Of one reached through a link, or listed below one that was.
+                let linked = self
+                    .linked
+                    .as_ref()
+                    .filter(|_| dir.linked || link.is_some());
+                let admitted = match excluded {
+                    Some(_) => Some((excluded, false)),
+                    None => self.admit(dir, entry, &path, linked, &mut adopted, &automounts),
+                };
+                drop(path);
+                let Some((skip, on_automounter)) = admitted else {
+                    match link {
+                        Some(link) => *entry = link,
+                        None => left_out.push(i),
+                    }
+                    continue;
+                };
                 let Some(id) = self.allocate_dir() else {
                     self.out_of_ids.store(true, Ordering::Relaxed);
                     shared.stop();
                     return None;
                 };
                 entry.dir = Some(id);
-                // A directory reached through a link opens by its resolved
-                // path; any other relative to this one's descriptor, while
-                // it is kept. Its path is built only if something here asks
-                // for it.
-                let target = resolved.get_mut(i).and_then(Option::take);
-                let path = ChildPath::new(dir, &entry.name, target.as_deref());
-                let mut skip = excluded;
-                let mut on_automounter = dir.on_automounter;
-                if skip.is_none() && self.containers.contains(&(entry.dev, entry.ino)) {
-                    adopted.excluded += 1;
-                    skip = Some(Skip::Containers);
-                }
-                if skip.is_none() {
-                    let met = adopted.volumes.len();
-                    (skip, on_automounter) =
-                        self.decide(dir, entry, &path, &mut adopted.volumes, &automounts);
-                    // The tag is read only in a directory the walk would
-                    // enter, so a skipped mount is never touched.
-                    if skip.is_none() && self.tagged(&path) {
-                        adopted.excluded += 1;
-                        for volume in &mut adopted.volumes[met..] {
-                            volume.reason = Some(Skip::ExcludedCache);
-                        }
-                        skip = Some(Skip::ExcludedCache);
-                    }
-                }
-                drop(path);
                 if let Some(reason) = skip {
                     // An automount point not entered for a mount's reason
                     // has no volume to report it: its event says what it is.
@@ -2911,39 +2933,78 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
         Some(adopted)
     }
 
-    /// Whether the walk has met the directory `entry` through a link before
-    /// ([`LinkedDirs`]); if not, it has now.
-    fn met_before(&self, entry: &Entry) -> bool {
-        self.linked
-            .as_ref()
-            .is_some_and(|linked| !linked.first(entry.dev, entry.ino))
+    /// Decides whether the walk enters `entry`, a directory of `dir` at
+    /// `path` that the excludes do not leave out, as [`decide`](Self::decide)
+    /// answers, and adds what it met and left out to `adopted`; `None` where
+    /// the walk reads the directory through another link. `linked` holds the
+    /// directories read so, for a directory reached through links, and takes
+    /// this one where the walk enters it: recorded earlier, one the walk does
+    /// not enter here would be read through no other link either.
+    fn admit(
+        &self,
+        dir: &DirHandle,
+        entry: &Entry,
+        path: &ChildPath<'_>,
+        linked: Option<&LinkedDirs>,
+        adopted: &mut Adopted,
+        automounts: &OnceCell<Option<VolumeClass>>,
+    ) -> Option<(Option<Skip>, bool)> {
+        let ident = (entry.dev, entry.ino);
+        // Asked first, so that neither its tag nor the mount it is on is read
+        // for a directory the walk does not enter here.
+        if linked.is_some_and(|dirs| dirs.reads(ident)) {
+            return None;
+        }
+        if self.containers.contains(&ident) {
+            adopted.excluded += 1;
+            return Some((Some(Skip::Containers), false));
+        }
+        let met = adopted.volumes.len();
+        let (skip, on_automounter) =
+            self.decide(dir, entry, path, &mut adopted.volumes, automounts);
+        if skip.is_some() {
+            return Some((skip, on_automounter));
+        }
+        // The tag is read only in a directory the walk would enter, so a
+        // skipped mount is never touched.
+        if self.tagged(path) {
+            adopted.excluded += 1;
+            for volume in &mut adopted.volumes[met..] {
+                volume.reason = Some(Skip::ExcludedCache);
+            }
+            return Some((Some(Skip::ExcludedCache), on_automounter));
+        }
+        // Two workers can both come this far with one directory: the first to
+        // claim it reads it, and the other turns back, as if it had come
+        // later. A volume row the other added stays: the mount's one report
+        // was its to give. Where the two came by different mounts of the
+        // directory, the row names a mount met and not entered, which does
+        // less harm than a mount entered with no row.
+        if linked.is_some_and(|dirs| !dirs.claim(ident)) {
+            return None;
+        }
+        Some((None, on_automounter))
     }
 
     /// Replaces each symbolic link among `entries` with the entry it leads
-    /// to, under its own name, and returns, for each entry left, the path a
-    /// directory reached through a link is read from. A link that loops, one
-    /// to a directory on its own path, and one whose target cannot be named
+    /// to, under its own name, and returns, for each entry left, the link a
+    /// directory was reached through. A link that loops, one to a directory
+    /// on its own path, and one whose target cannot be named
     /// (`ENAMETOOLONG`) or read (`EIO`) become errors of `dir`; one that
     /// leads nowhere stays a link, and so does one the globs or ignore rules
-    /// leave out, which is left out unread, and one to a directory the walk
-    /// has met through another link already ([`LinkedDirs`]). Below a
-    /// followed link, a directory the walk has met through another link is
-    /// left out.
+    /// leave out, which is left out unread.
     fn follow_links(
         &self,
         dir: &DirHandle,
         mut relative: Option<&mut Rel>,
         entries: &mut Vec<Entry>,
         errors: &mut Vec<ScanError>,
-    ) -> Vec<Option<PathBuf>> {
-        let mut resolved = Vec::with_capacity(entries.len());
+    ) -> Vec<Option<Box<Followed>>> {
+        let mut followed = Vec::with_capacity(entries.len());
         let mut kept = Vec::with_capacity(entries.len());
         // The directory's path, built at its first link.
         let mut dir_path = None;
         for entry in entries.drain(..) {
-            if entry.kind == Kind::Dir && dir.linked && self.met_before(&entry) {
-                continue;
-            }
             let excluded = entry.kind == Kind::Symlink
                 && match (self.excludes.as_ref(), relative.as_deref_mut()) {
                     (Some(ex), Some(rel)) => ex.matches(rel.child(&entry.name), Some(false)),
@@ -2951,7 +3012,7 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
                 };
             if entry.kind != Kind::Symlink || excluded {
                 kept.push(entry);
-                resolved.push(None);
+                followed.push(None);
                 continue;
             }
             let path = dir_path
@@ -2962,16 +3023,20 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
                     let is_dir = target.kind == Kind::Dir;
                     let on_path = is_dir && dir.on_path(target.dev, target.ino);
                     if !on_path {
-                        if is_dir && self.met_before(&target) {
-                            kept.push(entry);
-                            resolved.push(None);
-                        } else {
-                            resolved.push(is_dir.then_some(real));
-                            kept.push(Entry {
-                                name: entry.name,
-                                ..target
-                            });
-                        }
+                        kept.push(Entry {
+                            name: entry.name.clone(),
+                            ..target
+                        });
+                        followed.push(is_dir.then(|| {
+                            Box::new(Followed {
+                                target: real,
+                                link: Entry {
+                                    parent: dir.id,
+                                    dir: None,
+                                    ..entry
+                                },
+                            })
+                        }));
                         continue;
                     }
                     libc::ELOOP
@@ -2980,7 +3045,7 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
                     Some(errno) if Failed::of(errno) == Failed::OnParent => errno,
                     _ => {
                         kept.push(entry);
-                        resolved.push(None);
+                        followed.push(None);
                         continue;
                     }
                 },
@@ -2992,7 +3057,7 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
             });
         }
         *entries = kept;
-        resolved
+        followed
     }
 
     /// Decides whether the walk enters `entry`, a directory of `dir` at

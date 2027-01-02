@@ -7,6 +7,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
@@ -421,6 +422,51 @@ fn p5_cli_06_a_trailing_slash_leaves_out_no_link_but_one_followed_to_a_directory
     let followed = with(&["--follow-symlinks", "--exclude", "build/"]);
     assert_eq!(followed["scan"]["excluded_count"], 1, "{followed}");
     assert_eq!(left_out(&followed, &tree).1, ["build"], "{followed}");
+}
+
+/// The bytes the files and folders at `paths` take on disk, no folder's
+/// contents included.
+fn on_disk(paths: &[&Path]) -> u64 {
+    let blocks = |path: &&Path| fs::symlink_metadata(path).unwrap().blocks();
+    paths.iter().map(blocks).sum::<u64>() * 512
+}
+
+/// P5-WALK-18: under `--follow-symlinks`, a directory that an exclude leaves
+/// out at one link is read through another, in whichever order the volume
+/// lists the two (APFS lists `build` before `b`, `c` and `q`, and after
+/// `a`): each scan counts the file, and the link left out.
+#[test]
+fn p5_walk_18_a_scan_reads_what_an_excluded_link_leads_to_through_another() {
+    let env = TestEnv::new();
+    let tree = tree_of(&env, &["out/f"]);
+    let out = tree.join("out");
+    fs::write(out.join("f"), vec![7; 64 << 10]).unwrap();
+    let ignore = env.tmp_dir().join("ignore");
+    fs::write(&ignore, "build/\n").unwrap();
+    for other in ["a", "b", "c", "q"] {
+        let root = tree.join(format!("with-{other}"));
+        fs::create_dir(&root).unwrap();
+        for name in ["build", other] {
+            std::os::unix::fs::symlink("../out", root.join(name)).unwrap();
+        }
+        // A directory left out is listed with no bytes, its own included.
+        let total = on_disk(&[&root, &out, &out.join("f")]);
+        for rule in [
+            ["--exclude".as_ref(), "build/".as_ref()],
+            ["--ignore-from".as_ref(), ignore.as_os_str()],
+        ] {
+            let reply = scan_json(
+                &env,
+                &root,
+                &["--follow-symlinks".as_ref(), rule[0], rule[1]],
+            );
+            let scan = &reply["scan"];
+            assert_eq!(scan["total_allocated_bytes"], total, "{other}: {reply}");
+            assert_eq!(scan["excluded_count"], 1, "{other}: {reply}");
+            let expected = (1, vec!["build".to_owned()]);
+            assert_eq!(left_out(&reply, &root), expected, "{other}: {reply}");
+        }
+    }
 }
 
 #[test]
