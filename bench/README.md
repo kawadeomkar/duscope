@@ -43,6 +43,7 @@ for release binaries, and rustup with the stable toolchain for the competitors b
 | `save` | time `scan --save` end to end and the write per entry, T4's through `import` ([The main path](#the-main-path)) |
 | `rescan` | time the rescan by phase at shares of the directories changed ([The rescan by phase](#the-rescan-by-phase)) |
 | `redraw` | measure the viewer's redraw at 120x40 on T2 and T3 ([The redraw budget](#the-redraw-budget)) |
+| `timings` | run the timing tests on the trees, in release, and print their figures ([Timing tests](#timing-tests)) |
 | `acceptance` | the 1.0 acceptance run on this machine: the harness, the index measurements and the rescans, in one file ([The 1.0 acceptance run](#the-10-acceptance-run)) |
 | `judge [FILE...]` | each goal-1 and goal-2 target against the 1.0 files, and their summary ([Judging it](#judging-it)) |
 | `crosscheck CURRENT BASELINE...` | a hosted runner's ratios against bench-linux's latest nightly ([The Linux cross-check](#the-linux-cross-check)) |
@@ -157,6 +158,12 @@ Nothing installs outside `--tools-dir`, and the download requests carry no ident
 user agent `duscope-bench`. The commands are those of gdu's README benchmark where the tool
 appears there, and otherwise the plain invocation; every tool runs at its default thread count,
 and the 1.0 acceptance run also measures diskus at two others ([Judging it](#judging-it)).
+For x86_64 Linux, diskus and pdu each publish a musl and a gnu build of the pinned version, and the
+harness pins the gnu one, the faster: warm, on a machine with 16 CPUs (2027-01-02), 4.4 and 6.5 times
+as fast on T1, 4.5 and 7.2 times on T2, 1.3 and 2.5 times on T3. Both builds answer `--version` alike,
+so a result names the archive each tool came from, and nothing compares two builds of a competitor.
+A pin that moves therefore ends the tool's baselines, those of the `-j` rows too, and the nights
+before it count for nothing beside an acceptance run after it ([Judging it](#judging-it)).
 A tool that cannot run on a platform (dumac on Linux) or has no build the script can install there
 (ncdu on macOS) is listed in the result file as skipped, with the reason.
 
@@ -280,6 +287,7 @@ Every field is always present; a field that does not apply is `null`. Times are 
 | `tools[].source` | string | `system`, `release`, `cargo`, `git`, `path` (`--tool-path`), `command` (`--command`) or `skipped` |
 | `tools[].path` | string or null | the executable |
 | `tools[].built_with` | string or null | for a tool built from source (`cargo`, `git`), the `rustc --version` that built it |
+| `tools[].archive` | string or null | the URL of the release asset the tool was installed from; of the binary a `--command` tool ran, when that is an installed one; null for every other tool |
 | `tools[].status` | string | `measured`, `skipped` (not for this platform) or `failed` |
 | `tools[].reason` | string or null | why it was skipped or failed |
 | `results` | array of object | one entry per tree, mode and measured tool, the subject first |
@@ -320,11 +328,18 @@ step of that example is caught. `--window-days N` takes the results of the N day
 alone, which sets how old the oldest are; the nightly passes 28, so that an intended slowdown warns
 for four weeks at most. The oldest results roll with the window, so a creep slow enough that the
 window never spans more than D of it still adds up unseen (14% every 14 results, with 30 results
-in the window, at 0.3). Without `--drift-tolerance` there is no drift check, as `bench-regression` calls it.
-Only results of CURRENT's `kind` count (a harness result has none), since the
-index, main path and rescan files on `bench-results` time duscope on the same trees too. `--tree
-all` compares every tree CURRENT measured; `--annotate warning` makes a regression a warning
-annotation in GitHub Actions rather than an error.
+in the window, at 0.3). Without `--drift-tolerance` there is no drift check. `bench-regression`, the
+pull requests' job, holds T1 to the newest five results of `main` from its CPU model, which alone
+decides, and then asks for the drift by itself (`--tolerance inf --drift-tolerance 0.3`) over the
+results it fetched, those of the last 30 pushes: one warning on the run, which fails nothing.
+A competitor is compared within one build alone, by its `version` and `archive`: where the earlier
+results measured another build, or name no archive, its ratio has no baseline, and its own time does
+not excuse a slower duscope as a slower machine's.
+Only results of CURRENT's `kind` count (a harness result has none), since the index, main path and
+rescan files on `bench-results` time duscope on the same trees too. `--tree all` compares every
+tree CURRENT measured: one it cannot compare is named on stderr and makes the exit status 2, and
+the others are compared all the same. `--annotate warning` makes a regression a warning annotation
+in GitHub Actions rather than an error.
 
 ## Attribute costs on macOS
 
@@ -381,10 +396,11 @@ count whose p50 is within 5% of the best p50, rounded to the nearest of 4, 8, 16
 the smaller. macOS's file records Gate 5's instead (plan/SPEC.md, Gate 5 → 1.0): 16, the count
 the provider runs, stays unless the sweep has it more than 5% slower than the best count on warm
 T1 or on warm T2; then the default is the smallest count within 5% of the best on both trees, not
-rounded. The file's `rule` names the one it holds (`P1-BENCH-01` or `gate 5`). The committed
-macOS sweep (2026-10-27) has 16 at +5.8% on T1 and +4.0% on T2, so Gate 5's rule answers 20
-(+1.3% and +2.4%); the file still records 16, P1-BENCH-01's answer when it was made, which the
-next macOS sweep replaces. The bench runners run the sweep on a dispatch of `nightly-bench.yml` with `sweep`
+rounded. A sweep's `rule.name` says which rule its `default` is by (`P1-BENCH-01` or `gate 5`); the
+two committed files are older than the name and hold P1-BENCH-01's. The committed macOS sweep
+(2026-10-27) has 16 at +5.8% on T1 and +4.0% on T2, so Gate 5's rule answers 20 (+1.3% and +2.4%);
+the file still records 16, P1-BENCH-01's answer when it was made, which the next macOS sweep
+replaces. The bench runners run the sweep on a dispatch of `nightly-bench.yml` with `sweep`
 ticked (and `macos` for bench-macos while it is paused), in place of the harness (so the dispatch publishes no result file), which leaves each
 runner's file as a `thread-sweep-<platform>` artifact. A full dispatch (three trees, warm and
 cold, a cache drop before every cold run) may not fit the job's 300 minutes on bench-linux:
@@ -398,6 +414,30 @@ disagree. Linux is the exception (DEV-54): its count stays twice the logical CPU
 rule's bound instead. On bench-linux's 10 CPUs it is 20 threads, 0.243 s on warm T1 against the
 best 0.235 s at 12. The rule's fixed count, 8, was 13% slower. `--threads` and `DUSCOPE_THREADS`
 still override.
+
+On macOS the walk workers ask for the QoS class `USER_INITIATED`. What that is worth is an A/B of
+two sweeps, the second with `--qos default`, which sets `DUSCOPE_TEST_QOS=default`: its workers
+keep the class they start with. Only a build with debug assertions reads that variable, so a sweep
+of the shipped build would have two equal arms. Both arms are a release build with them on, in a
+target directory of its own, outside the checkout's `target/`. The folder holds a whole release
+build: delete it once its results are read.
+
+```sh
+qos="${TMPDIR:-/tmp}/duscope-qos"
+CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true CARGO_TARGET_DIR="$qos/target" \
+  cargo build --release --locked -p duscope
+caffeinate -is bench/run.sh sweep --duscope "$qos/target/release/duscope" --trees T1,T2 \
+  --mode warm --results-dir "$qos/results"
+caffeinate -is bench/run.sh sweep --duscope "$qos/target/release/duscope" --trees T1,T2 \
+  --mode warm --results-dir "$qos/results" --qos default
+```
+
+`duscope.debug_assertions` in the file says whether the binary was built so (it holds the names of
+duscope's test variables; `just size` checks that the shipped one holds none), and `harness.qos`
+which arm it is. `--qos` refuses a binary that does not hold the variable's name, and any other
+system. Its file is `thread-sweep-<platform>-<arch>-qos-default.json` and its `default` null.
+Neither arm's file belongs in `bench/results/`: the providers' counts are held to sweeps of the
+shipped build.
 
 ## Index measurements
 
@@ -679,6 +719,33 @@ macOS-local, and it is not the nightly result. It was measured before the frames
 reclassified from its own samples: its `zoom` and `resize` rows could not be, keep their old
 figures, marked `unclassified`, and are in neither line's value (its `reclassified` field says why).
 
+## Timing tests
+
+Some of the Rust tests hold a stated time, or the arena's bytes, on the full trees, and are ignored
+by default: a CI runner is too noisy for them and has no T2 or T3.
+`bench/run.sh timings --duscope target/release/duscope` builds them in release, saves a scan of T2
+with that duscope in a temporary directory, and runs each alone by its exact name:
+
+| Test | What it holds |
+| --- | --- |
+| `p5_bench_09b_the_plan_each_subtree_gets_answers_within_its_time_on_t2` | the 25 largest files by the plan each subtree gets, 1.5 ms; a 22-level path, 0.2 ms |
+| `p2_qry_01_timings`, `p2_qry_10_timings` | no bound: both plans whether chosen or not, and the filtered queries |
+| `p2_qry_06_t2_against_itself_under_two_seconds` | the diff of T2 against itself, 2 s |
+| `p1_core_02_a_million_siblings_roll_up_within_100_ms` | the roll-up of a million siblings, 100 ms |
+| `p1_core_01_arena_bytes_per_entry_on_the_bench_trees` | the arena's bytes per entry, 100 on T1 and 130 on T3 |
+| `p4_tui_03_a_descend_costs_at_most_2_ms_on_t2` | a descend in the viewer, 2 ms |
+| `p4_tui_03_in_pixels_a_zoom_out_keeps_the_picture_on_t2` | a zoom back out, under a fifth of the first frame |
+| `p4_tui_04_i_on_a_400k_entry_directory_answers_under_50_ms_on_t2` | `i` on a folder of 400,000 entries, 50 ms |
+| `p4_tui_05_the_tables_and_a_mask_on_t2`, `p4_tui_05_a_folder_of_a_million_files_on_t3` | no bound: the viewer's tables |
+
+`nightly-bench.yml` runs it on each bench runner. A missed bound is a warning on the run and exit
+status 0: a night says so, and a gate reads it. A test that does not build, a name no test has
+(which `cargo test --exact` answers with a pass), a test that measured nothing and any other panic
+exit 1. A miss is told from those by the test's own message, which `TIMINGS` in `harness.py` holds
+beside its name. Every figure goes to stdout and, in GitHub Actions, to the run's summary; there is
+no result file. Needs T1, T2 and T3 built at full scale in `--trees-dir` (`bench/.trees` by
+default; another directory is linked there while the tests run, since one of them reads only it).
+
 ## The 1.0 acceptance run
 
 P5-BENCH-01 publishes the numbers 1.0 is judged on in `results/1.0/`, one file per platform, from
@@ -792,17 +859,29 @@ its figures reads `not the acceptance run`, neither met nor missed, and the coun
 
 Linux's goal 1 is judged on the nightlies (plan/SPEC.md, Gate 5 → 1.0): with a directory
 `nightlies/` beside the files (`results/1.0/nightlies/`: a checkout of `bench-results`, or a copy
-of its files), each Linux goal-1 target is the median of the quiet Linux nightlies of the 14 days
-before the acceptance run, of its machine and its trees at full scale, against the competitor the
-acceptance file's `pick` chose. The line gives the range, the nights over the limit and the run's
-own figure beside it: one night over is reported, not a miss. A night is quiet when each
-competitor no Linux target names (du, dua, dust, gdu and ncdu) ran its warm scan of every tree
-within 15% of its second-fastest night in the window (the second, so that one unusually fast
-night moves no bound), a rule that reads neither duscope nor the tools the targets hold it to. In
-every 14-day window of bench-linux's nights from 2026-11-17 to 12-22, no night's slowest such
-scan fell between 13.2% and 20.9% over that bound. Fewer than three quiet nights judge
-nothing, and so does a `pick` that chose diskus at a count the nightlies do not time (they run its
-default alone). The judge lists every nightly it read, quiet or noisy, by its file name and run,
+of its files), or the one `--nightlies DIR` names, each Linux goal-1 target is the median of the
+quiet Linux nightlies of the 14 days before the acceptance run, of its machine and its trees at
+full scale, against the competitor the acceptance file's `pick` chose. The line gives the range,
+the nights over the limit and the run's own figure beside it: one night over is reported, not a
+miss.
+
+A date counts once, however many runs it has on `bench-results` (the schedule's and a dispatch's):
+by the first run started on that UTC date among those of the acceptance run's machine and trees
+that hold every row the Linux targets read, which are diskus at its default, pdu and fdu on each
+tree, and diskus at the count `pick` chose where it chose another, and that measured the same builds
+of the three. That is settled before the next rule reads any run, and by whether a row is there,
+never by how fast it is.
+
+A night is quiet when each competitor no Linux target names (du, dua, dust, gdu and ncdu) ran its
+warm scan of every tree within 15% of its second-fastest night in the window (the second, so that
+one unusually fast night moves no bound), a rule that reads neither duscope nor the tools the
+targets hold it to, diskus at any count among them. In every 14-day window of bench-linux's nights
+from 2026-11-17 to 12-22, no night's slowest such scan fell between 13.2% and 20.9% over that
+bound. Fewer than three quiet nights judge nothing. bench-linux's nightly times diskus at its
+default and at `-j` the CPUs and twice them (`diskus-j10` and `diskus-j20` on its 10), the counts
+`pick` chooses among; a night without the chosen one counts for nothing.
+
+The judge lists every nightly it read, quiet, noisy or left out and why, by its file name and run,
 and the commit when the directory is a checkout of `bench-results`: what Gate 5's line cites.
 Without `nightlies/`, Linux's goal 1 is judged on the run alone, and a note says so.
 Goal 2's other half, that the write starts only after the treemap or
@@ -841,7 +920,8 @@ from bench-linux's by at most 15% either way (`--tolerance`): what `bench-regres
 ratio on one machine (DEV-59), and where the ratio decides when absolute times moved (DEV-76). DEV-59
 also saw a ratio differ by about as much between two CPU models of the same shared runners, so a
 ratio outside the noise is a finding to read with both machines in view, not a verdict: each line
-also says whether the hosted runner's ratio meets the goal-1 target of that pair. The command
+also says whether the hosted runner's ratio meets the goal-1 target of that pair. A ratio to another
+build of the competitor than bench-linux measured is not compared, and its line says so. The command
 exits 0 when every ratio lies within the noise, 1 when one does not (in the job, a warning), and 2
 when nothing can be compared (the job fails); a run at a `scale` below 1 compares nothing.
 

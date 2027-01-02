@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from typing import Dict, List
 from unittest import mock
 
 import harness
@@ -428,6 +429,243 @@ class Harness(unittest.TestCase):
             self.assertIsNotNone(result["trees"][0]["cold_filesystem"])
 
 
+class Archives(unittest.TestCase):
+    """P5-BENCH-09B: two builds of one version differ in speed, so a tool is
+    known by the archive it came from, in its marker and in the result file."""
+
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.dir = scratch.name
+        self.tools_dir = os.path.join(self.dir, "tools")
+        os.makedirs(os.path.join(self.tools_dir, "downloads"))
+
+    def diskus(self, asset: str, key: str = "any") -> tools.Tool:
+        """diskus at its pinned version, from `asset`, which lies among the
+        downloads with the digest pinned here, so that nothing is fetched."""
+        pinned = tools.PINS["diskus"].pinned
+        binary = f"#!/bin/sh\n# {asset}\necho diskus {pinned}\n".encode()
+        with open(os.path.join(self.tools_dir, "downloads", asset), "wb") as f:
+            f.write(binary)
+        release = tools.Release(f"https://example.org/{asset}", hashlib.sha256(binary).hexdigest())
+        return tools.Tool("diskus", pinned, ("diskus", "{tree}"), releases={key: release})
+
+    def resolve(self, tool: tools.Tool) -> "tuple[tools.Resolved, List[str]]":
+        said: List[str] = []
+        found = tools.resolve(tool, "any", self.tools_dir, True, None, said.append)
+        self.assertEqual(found.status, "ready", found.reason)
+        return found, said
+
+    def installed(self) -> str:
+        with open(os.path.join(self.tools_dir, "bin", "diskus"), encoding="utf-8") as f:
+            return f.read().splitlines()[1]
+
+    def mark(self, marker: Dict[str, object]) -> None:
+        with open(os.path.join(self.tools_dir, "installed", "diskus.json"), "w", encoding="utf-8") as f:
+            json.dump(marker, f)
+
+    def test_p5_bench_09b_a_tool_installed_from_another_archive_is_installed_again(self):
+        self.resolve(self.diskus("diskus-musl"))
+        self.assertEqual(self.installed(), "# diskus-musl")
+        # The pin moves to the same version's other build.
+        found, said = self.resolve(self.diskus("diskus-gnu"))
+        self.assertEqual((self.installed(), found.archive), ("# diskus-gnu", "https://example.org/diskus-gnu"))
+        self.assertEqual(len(said), 1, said)
+        found, said = self.resolve(self.diskus("diskus-gnu"))
+        self.assertEqual((found.archive, said), ("https://example.org/diskus-gnu", []))
+
+    def test_p5_bench_09b_a_marker_that_names_no_archive_installs_a_release_again_once(self):
+        # What every tools directory holds from before the field.
+        pinned = tools.PINS["diskus"].pinned
+        self.resolve(self.diskus("diskus-musl"))
+        self.mark({"pinned": pinned, "source": "release"})
+        _, said = self.resolve(self.diskus("diskus-gnu"))
+        self.assertEqual((self.installed(), len(said)), ("# diskus-gnu", 1), said)
+        self.assertEqual(self.resolve(self.diskus("diskus-gnu"))[1], [])
+        # A tool built from source comes from no archive, and is not built again.
+        self.mark({"pinned": pinned, "source": "cargo", "rustc": "rustc 1"})
+        found, said = self.resolve(tools.Tool("diskus", pinned, ("diskus", "{tree}"), cargo=tools.Cargo("diskus", "0")))
+        self.assertEqual((found.source, found.built_with, found.archive, said), ("cargo", "rustc 1", None, []))
+
+    def test_p5_bench_09b_a_result_names_the_archive_of_each_tool_it_timed(self):
+        pin = self.diskus("diskus-gnu", tools.platform_key())
+        installed, elsewhere = os.path.join(self.tools_dir, "bin", "diskus"), os.path.join(self.dir, "diskus")
+        os.symlink("/usr/bin/true", elsewhere)
+        out = os.path.join(self.dir, "out.json")
+        argv = ["run", "--trees", "T3", "--scale", "0.0005", "--jobs", "1", "--subject", "du", "--competitors", "diskus",
+                "--command", f"diskus-j2={shlex.quote(installed)} {{tree}} -j 2", "--command", f"other={shlex.quote(elsewhere)} {{tree}}",
+                "--trees-dir", os.path.join(self.dir, "trees"), "--tools-dir", self.tools_dir, "--runs", "1", "--warmup", "0",
+                "--hyperfine", f"{shlex.quote(sys.executable)} {shlex.quote(STUB)}", "--out", out]
+        with mock.patch.dict(tools.PINS, {"diskus": pin}), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(harness.main(argv), 0)
+        with open(out, encoding="utf-8") as f:
+            named = {t["name"]: (t["source"], t["archive"]) for t in json.load(f)["tools"]}
+        self.assertEqual(named, {
+            "du": ("system", None),
+            "diskus": ("release", "https://example.org/diskus-gnu"),
+            # diskus at another thread count is the same binary, by its path.
+            "diskus-j2": ("command", "https://example.org/diskus-gnu"),
+            "other": ("command", None),
+        })
+
+
+class Timings(unittest.TestCase):
+    """P5-BENCH-09B: `timings` runs each timing test by its exact name; a
+    missed bound is told from every other failure."""
+
+    MET = "running 1 test\ntest x ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out\n"
+    LOST = "running 1 test\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 9 filtered out\n"
+    NONE = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out\n"
+    CARGO = "    Finished `release` profile [optimized] target(s) in 0.1s\n     Running unittests src/lib.rs (target/release/deps/x-1)\n"
+
+    @staticmethod
+    def named(name: str) -> harness.TimingTest:
+        [test] = [t for t in harness.TIMINGS if t.name.endswith("::" + name) or t.name == name]
+        return test
+
+    @staticmethod
+    def panic(at: str, message: str, thread: str = "'t' (12)", end: str = "note: run with `RUST_BACKTRACE=1` environment variable") -> str:
+        return f"\nthread {thread} panicked at {at}:7:5:\n{message}\n{end}\nerror: test failed, to rerun pass `--lib`\n"
+
+    def outcome(self, name: str, status: int, stdout: str, stderr: str) -> "tuple[str, str, List[str]]":
+        return harness.timing_outcome(self.named(name), status, stdout, self.CARGO + stderr)
+
+    def test_p5_bench_09b_a_missed_bound_is_the_tests_own_message(self):
+        rollup, source = "p1_core_02_a_million_siblings_roll_up_within_100_ms", "crates/duscope-core/src/rollup/tests.rs"
+        figure = "roll-up of 1,000,000 siblings: 105.3ms"
+        self.assertEqual(self.outcome(rollup, 0, self.MET, figure + "\n"), ("met", "", [figure]))
+        for thread, end in [("'t' (12)", "stack backtrace:\n   0: rust_begin_unwind"), ("'t'", "note: run with `RUST_BACKTRACE=1` environment variable")]:
+            self.assertEqual(self.outcome(rollup, 101, self.LOST, figure + self.panic(source, "105.3ms", thread, end)),
+                             ("missed", "105.3ms", [figure]))
+        missed = [
+            ("p5_bench_09b_the_plan_each_subtree_gets_answers_within_its_time_on_t2", "crates/duscope-core/src/query/plan/tests.rs",
+             "a 22-level path took 312.4µs, over 200µs"),
+            ("p1_core_01_arena_bytes_per_entry_on_the_bench_trees", "crates/duscope-core/src/arena/tests.rs", "T1: 101.2 bytes per entry"),
+            ("p2_qry_06_t2_against_itself_under_two_seconds", "duscope/tests/diff.rs", "2.57 s"),
+            ("p4_tui_03_a_descend_costs_at_most_2_ms_on_t2", "crates/duscope-tui/src/cursor/tests.rs", "descend p50 900 µs, p99 2104 µs"),
+            ("p4_tui_03_a_descend_costs_at_most_2_ms_on_t2", "crates/duscope-tui/src/cursor/tests.rs", "descend max 2104 µs"),
+            ("p4_tui_03_in_pixels_a_zoom_out_keeps_the_picture_on_t2", "crates/duscope-tui/src/cursor/tests.rs",
+             "not encoded: Z p50 9000 µs against a first frame of 21.5ms"),
+            ("p4_tui_04_i_on_a_400k_entry_directory_answers_under_50_ms_on_t2", "crates/duscope-tui/src/panes/facts/tests.rs",
+             "i on a 400k-entry folder took 61.2ms"),
+        ]
+        for name, source, message in missed:
+            self.assertEqual(self.outcome(name, 101, self.LOST, "a figure" + self.panic(source, message)), ("missed", message, ["a figure"]), name)
+
+    def test_p5_bench_09b_any_other_failure_is_none(self):
+        rollup, source = "p1_core_02_a_million_siblings_roll_up_within_100_ms", "crates/duscope-core/src/rollup/tests.rs"
+        for why, name, status, stdout, stderr in [
+            ("no test of the name", rollup, 0, self.NONE, ""),
+            ("nothing measured", rollup, 0, self.MET, "skipped: no index\n"),
+            ("no figure", rollup, 0, self.MET, ""),
+            ("the testkit's note alone", rollup, 0, self.MET, "duscope-testkit: test environments are made in /tmp, not in TMPDIR\n"),
+            ("another assert", rollup, 101, self.LOST, "x" + self.panic(source, "assertion `left == right` failed\n  left: 1\n right: 2")),
+            ("more than the message", rollup, 101, self.LOST, "x" + self.panic(source, "105.3ms and more")),
+            ("another file", rollup, 101, self.LOST, "x" + self.panic("crates/duscope-core/src/rollup.rs", "105.3ms")),
+            ("two panics", rollup, 101, self.LOST, self.panic(source, "1.1s") + self.panic(source, "105.3ms")),
+            ("a crash", rollup, 101, "running 1 test\n", "error: test failed\nCaused by: signal: 11, SIGSEGV\n"),
+            ("a test with no bound", "p2_qry_01_timings", 101, self.LOST, "x" + self.panic("crates/duscope-core/src/query/plan/tests.rs", "105.3ms")),
+            ("a tree that is not built", "p1_core_01_arena_bytes_per_entry_on_the_bench_trees", 101, self.LOST,
+             self.panic("crates/duscope-core/src/arena/tests.rs", "T1 is not built at /x/T1: run `just bench build --trees T1,T3`")),
+        ]:
+            self.assertEqual(self.outcome(name, status, stdout, stderr)[0], "failed", why)
+
+    def run_timings(self, behaviour: Dict[str, str]) -> "tuple[int, str, str, List[str], str]":
+        """`timings` with a stand-in cargo whose run of a test named in
+        `behaviour` misses, skips, or finds none: its exit status, stdout, the
+        summary, cargo's arguments a call, and what was left behind."""
+        with tempfile.TemporaryDirectory() as scratch:
+            scratch = os.path.realpath(scratch)
+            bench, trees_dir, temp, bin_dir = (os.path.join(scratch, d) for d in ("checkout/bench", "trees", "temp", "bin"))
+            for d in (bench, os.path.join(trees_dir, "T2"), temp, bin_dir):
+                os.makedirs(d)
+            replies = {
+                "met": (0, self.MET, self.CARGO + "a figure\n"),
+                "missed": (101, self.LOST, self.CARGO + "a figure" + self.panic("crates/duscope-core/src/rollup/tests.rs", "105.3ms")),
+                "none": (0, self.NONE, self.CARGO),
+                "broken": (101, "", "error: could not compile\n"),
+            }
+            with open(os.path.join(scratch, "replies.json"), "w", encoding="utf-8") as f:
+                json.dump([replies, behaviour], f)
+            cargo = f"""#!{sys.executable}
+import json, os, sys
+with open({scratch!r} + "/replies.json", encoding="utf-8") as f:
+    replies, behaviour = json.load(f)
+name = sys.argv[-1]
+with open({scratch!r} + "/calls", "a", encoding="utf-8") as f:
+    f.write(" ".join(sys.argv[1:]) + "\\n")
+if "--exact" in sys.argv:
+    e = os.environ
+    assert e["DUSCOPE_TEST_PLATFORM"] == "1" and e["DUSCOPE_BENCH_TREES"] == {trees_dir!r}
+    assert os.path.isfile(e["DUSCOPE_BENCH_INDEX"]) and os.path.isdir({bench!r} + "/.trees/T2")
+    status, out, err = replies[behaviour.get(name.split("::")[-1], "met")]
+else:
+    status, out, err = replies[behaviour.get("build", "met")]
+sys.stdout.write(out)
+sys.stderr.write(err)
+sys.exit(status)
+"""
+            duscope = f"""#!{sys.executable}
+import os, sys
+assert sys.argv[1:4] == ["scan", {trees_dir!r} + "/T2", "--save"], sys.argv
+scans = os.path.join(sys.argv[sys.argv.index("--index-dir") + 1], "scans")
+os.makedirs(scans)
+open(os.path.join(scans, "a.db"), "w").close()
+"""
+            for name, text in (("cargo", cargo), ("duscope", duscope)):
+                path = os.path.join(bin_dir, name)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+                os.chmod(path, 0o755)
+            summary = os.path.join(scratch, "summary.md")
+            env = {"PATH": bin_dir + os.pathsep + os.environ["PATH"], "RUNNER_TEMP": temp, "GITHUB_ACTIONS": "true",
+                   "GITHUB_STEP_SUMMARY": summary}
+            out = io.StringIO()
+            with mock.patch.object(harness, "BENCH", bench), mock.patch.object(harness, "REPO", os.path.dirname(bench)), \
+                    mock.patch.dict(os.environ, env), contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = harness.main(["timings", "--duscope", os.path.join(bin_dir, "duscope"), "--trees-dir", trees_dir])
+            said = ""
+            if os.path.exists(summary):
+                with open(summary, encoding="utf-8") as f:
+                    said = f.read()
+            with open(os.path.join(scratch, "calls"), encoding="utf-8") as f:
+                calls = f.read().splitlines()
+            left = [*os.listdir(temp), *os.listdir(bench)]
+            self.assertTrue(os.path.isdir(os.path.join(trees_dir, "T2")))
+            return code, out.getvalue(), said, calls, " ".join(left)
+
+    def test_p5_bench_09b_a_miss_warns_and_anything_else_fails(self):
+        rollup = "p1_core_02_a_million_siblings_roll_up_within_100_ms"
+        code, out, summary, calls, left = self.run_timings({})
+        self.assertEqual((code, left), (0, ""), out)
+        self.assertNotIn("::", out)
+        ran = [c for c in calls if "--exact" in c]
+        self.assertEqual([c.split(" ")[-1] for c in ran], [t.name for t in harness.TIMINGS])
+        self.assertTrue(all(c.startswith("test --release --locked -p ") and " -- --ignored --exact --nocapture " in c for c in ran), ran)
+        self.assertLess(calls.index("build --release --locked -p duscope"), calls.index(ran[0]))
+        # Every test's figures are in the summary.
+        self.assertEqual(summary.count("a figure"), len(harness.TIMINGS))
+        for test in harness.TIMINGS:
+            self.assertIn(f"`{test.name.split('::')[-1]}`: {'met' if test.missed else 'figures'}", summary)
+
+        code, out, summary, _, left = self.run_timings({rollup: "missed"})
+        self.assertEqual((code, left), (0, ""), out)
+        self.assertEqual([line for line in out.splitlines() if line.startswith("::")],
+                         [f"::warning title=nightly-bench::{rollup}: missed: 105.3ms"])
+        self.assertIn(f"`{rollup}`: missed: 105.3ms", summary)
+        self.assertEqual(summary.count("a figure"), len(harness.TIMINGS))
+
+        # One that is missing hides no other's figures.
+        code, out, summary, _, left = self.run_timings({rollup: "none"})
+        self.assertEqual((code, left), (1, ""), out)
+        self.assertIn(f"::error title=nightly-bench::{rollup}: failed: no test has this name", out)
+        self.assertEqual(summary.count("a figure"), len(harness.TIMINGS) - 1)
+
+        code, _, _, calls, left = self.run_timings({"build": "broken"})
+        self.assertEqual((code, left), (1, ""))
+        self.assertEqual(len(calls), 1, calls)
+
 
 class Sweep(unittest.TestCase):
     @staticmethod
@@ -493,6 +731,66 @@ class Sweep(unittest.TestCase):
             self.assertEqual(result["trees"][0]["filesystem"], result["trees"][0]["cold_filesystem"])
             self.assertIsNotNone(result["trees"][0]["cold_filesystem"])
 
+
+
+class SweepQos(unittest.TestCase):
+    """P5-BENCH-09B: the sweep's file says how its binary was built, and the
+    QoS arm runs only where its variable does something."""
+
+    def sweep(self, scratch: str, name: str, knobs: bool, *more: str) -> "tuple[int, str, list[dict], list[str]]":
+        """A smoke sweep of a stand-in duscope, whose scans write down the
+        variable they saw: the exit status, stderr, the result files and what
+        the runs saw."""
+        duscope, seen, results = (os.path.join(scratch, f"{name}{d}") for d in ("", ".seen", ".results"))
+        with open(duscope, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\n"
+                    f'if [ "$1" = scan ]; then printenv DUSCOPE_TES""T_QOS >> {shlex.quote(seen)} || echo unset >> {shlex.quote(seen)}; fi\n'
+                    "echo 'duscope 0.0.1'\n" + ("# DUSCOPE_TEST_QOS\n" if knobs else ""))
+        os.chmod(duscope, 0o755)
+        argv = ["sweep", "--duscope", duscope, "--trees", "T3", "--scale", "0.0005", "--jobs", "1", "--threads", "1,2",
+                "--trees-dir", os.path.join(scratch, "trees"), "--mode", "warm", "--runs", "1", "--warmup", "0",
+                "--hyperfine", f"{shlex.quote(sys.executable)} {shlex.quote(STUB)}", "--results-dir", results, *more]
+        err = io.StringIO()
+        # The environment's own setting reaches no arm.
+        with mock.patch.dict(os.environ, {"DUSCOPE_TEST_QOS": "default"}), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = harness.main(argv)
+        files = []
+        for file in sorted(os.listdir(results)) if os.path.isdir(results) else []:
+            with open(os.path.join(results, file), encoding="utf-8") as f:
+                files.append({"file": file, **json.load(f)})
+        ran = []
+        if os.path.exists(seen):
+            with open(seen, encoding="utf-8") as f:
+                ran = sorted(set(f.read().split()))
+        return code, err.getvalue(), files, ran
+
+    def test_p5_bench_09b_the_sweep_records_the_build_and_refuses_an_arm_that_does_nothing(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            with mock.patch.object(tools, "platform_key", lambda: "macos-arm64"):
+                for name, knobs in [("release", False), ("knobs", True)]:
+                    code, err, [found], ran = self.sweep(scratch, name, knobs)
+                    self.assertEqual(code, 0, err)
+                    self.assertIs(found["duscope"]["debug_assertions"], knobs)
+                    self.assertIsNone(found["harness"]["qos"])
+                    self.assertEqual(ran, ["unset"])
+                    self.assertEqual(found["file"], "thread-sweep-macos-arm64-x0.0005.json")
+                code, err, [found], ran = self.sweep(scratch, "arm", True, "--qos", "default")
+                self.assertEqual(code, 0, err)
+                self.assertEqual((found["harness"]["qos"], found["duscope"]["debug_assertions"]), ("default", True))
+                self.assertEqual(ran, ["default"])
+                # The providers' defaults are held to the other arm's file.
+                self.assertEqual(found["file"], "thread-sweep-macos-arm64-qos-default-x0.0005.json")
+                self.assertIsNone(found["default"])
+                # The shipped build reads no such variable.
+                code, err, files, ran = self.sweep(scratch, "shipped", False, "--qos", "default")
+                self.assertEqual((code, files, ran), (2, [], []), err)
+                self.assertIn("CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true", err)
+            # Nor does any other system's provider.
+            with mock.patch.object(tools, "platform_key", lambda: "linux-x86_64"):
+                code, err, files, ran = self.sweep(scratch, "linux", True, "--qos", "default")
+                self.assertEqual((code, files, ran), (2, [], []), err)
+                self.assertIn("macOS", err)
 
 
 class Gate5Sweep(unittest.TestCase):

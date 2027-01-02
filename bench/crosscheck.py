@@ -9,7 +9,9 @@ ratios, duscope's time over a pinned competitor's in the same rounds
 (`subject_ratio_p50`), to bench-linux's for the same tree, mode and competitor
 in its latest nightly result among BASELINE (result files, or directories of
 them such as a checkout of the `bench-results` branch). Absolute times are not
-compared: a hosted runner is another machine (DEV-20).
+compared: a hosted runner is another machine (DEV-20). Nor is a ratio to
+another build of the competitor than bench-linux measured (compare.py's
+`build`): the line says so.
 
 A ratio lies within the noise when it differs from bench-linux's by at most
 `--tolerance` either way: the 15% `bench-regression` allows a ratio on one
@@ -90,15 +92,23 @@ def lines(current: dict, chosen: List[dict], tolerance: float) -> Tuple[List[str
             continue
         tree, mode, tool = r["tree"], r["mode"], r["tool"]
         digest = compare.digest(current, tree)
+        measured = [
+            b for b in chosen
+            if compare.digest(b, tree) == digest and tool in compare.ratios(b, tree, mode, subject)
+        ]
         theirs = [
             compare.ratios(b, tree, mode, subject)[tool]
-            for b in chosen
-            if compare.digest(b, tree) == digest and tool in compare.ratios(b, tree, mode, subject)
+            for b in measured
+            if compare.build(b, tool) == compare.build(current, tool)
         ]
         what = f"{tree} {mode} {subject}/{tool}: {ratio:.3f} here"
         held = [
             f"{'meets' if ratio <= t.limit else 'over'} the target {t.limit:g}" for t in targets(mode, tool)
         ]
+        if measured and not theirs:
+            out.append("; ".join([f"{what}, and bench-linux measured another build of {tool}: not compared",
+                                  *(f"{h} here" for h in held)]))
+            continue
         if not theirs:
             out.append(f"{what}, no bench-linux ratio on the same tree to compare")
             continue

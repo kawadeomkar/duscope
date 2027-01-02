@@ -1081,5 +1081,201 @@ class TheNightlies(unittest.TestCase):
         self.assertFalse(any("run alone" in line for line in lines), lines)
 
 
+class NightsThatCount(unittest.TestCase):
+    """P5-BENCH-09B: the nightly times diskus at the counts the pick part
+    chooses among, so that a pick of another count is judged on the nights
+    that hold it; and a date counts once, by its first run that holds every
+    row the Linux targets read, whatever the run measured."""
+
+    setUp = TheNightlies.setUp
+    write = TheNightlies.write
+    acceptance_file = TheNightlies.acceptance_file
+    verdicts = TheNightlies.verdicts
+
+    def run_of(self, name: str, started_at: str, pairs: Dict[Pair, float], others: float = 1.0) -> dict:
+        """A nightly of every Linux pair at 0.5 but `pairs`, started at
+        `started_at`, written as `name`."""
+        data = night(started_at[:10], {**all_pairs(0.5)["linux"], ("T1", "warm", "pdu"): 0.3, **pairs}, others)
+        data["started_at"] = started_at
+        self.write(name, data)
+        return data
+
+    def fdu(self, d: dict) -> acceptance.Verdict:
+        """The verdict on warm T1 against fdu, the pick part's choice there."""
+        return next(v for v in self.verdicts(d)[0] if v.target is acceptance.TARGETS[1] and v.tree == "T1")
+
+    def report(self, d: dict) -> str:
+        nights = acceptance.read_nightlies(d, self.dir.name)
+        return "\n".join(acceptance.report({"linux": d, "macos": None}, {"linux": "linux.json"}, ("linux",), nights)[0])
+
+    def test_p5_bench_09b_a_pick_of_diskus_at_another_count_is_judged_on_the_nights_that_time_it(self):
+        at20 = acceptance.diskus_name(20)
+        counts = {(t, m, acceptance.diskus_name(n)): 0.6 for t in acceptance.TREES for m in ("warm", "cold") for n in (10, 20)}
+        for day, ratio in (("2026-12-12", 1.10), ("2026-12-14", 1.25), ("2026-12-18", 1.15)):
+            self.run_of(f"{day}-linux-1.json", f"{day}T11:00:00Z", {**counts, ("T2", "warm", at20): ratio})
+        # A night that timed diskus at its default alone, and faster than any.
+        self.run_of("2026-12-20-linux-1.json", "2026-12-20T11:00:00Z", {("T2", "warm", "diskus"): 0.1})
+        d = with_diskus(self.acceptance_file(1.0), {("T2", "warm", 20): 1.3})
+        for r in d["pick"]["results"]:
+            if (r["tree"], r["mode"], r["tool"]) == ("T2", "warm", at20):
+                r["p50_s"] = 0.01
+        found, nights = self.verdicts(d)
+        v = next(v for v in found if v.target is acceptance.TARGETS[0] and v.tree == "T2")
+        self.assertEqual((v.value, v.status), (1.15, "met"), v)
+        self.assertIn("median of 3 quiet nightlies 2026-12-12 to 2026-12-18, range 1.100-1.250", v.note)
+        self.assertIn("over the limit on 2026-12-14", v.note)
+        self.assertIn("this run 1.300", v.note)
+        self.assertIn("diskus at -j 20, the fastest", v.note)
+        self.assertEqual(len(nights.nights), 3)
+        # No night with the rows: the line names the count, and how many.
+        for day in ("2026-12-12", "2026-12-14", "2026-12-18"):
+            self.run_of(f"{day}-linux-1.json", f"{day}T11:00:00Z", {})
+        v = next(v for v in self.verdicts(d)[0] if v.target is acceptance.TARGETS[0] and v.tree == "T2")
+        self.assertEqual((v.value, v.status), (None, "not measured"), v)
+        self.assertIn(f"0 quiet nightlies with {at20} on T2 warm, fewer than 3", v.note)
+        self.assertIn(f"left out: 2026-12-14-linux-1.json: no {at20} on T2 warm", self.report(d))
+
+    def test_p5_bench_09b_diskus_at_another_count_never_makes_a_night_noisy(self):
+        days = ("2026-12-12", "2026-12-14", "2026-12-16", "2026-12-18")
+        for day in days:
+            data = self.run_of(f"{day}-linux-1.json", f"{day}T11:00:00Z", {
+                (t, m, acceptance.diskus_name(n)): 0.6 for t in acceptance.TREES for m in ("warm", "cold") for n in (10, 20)})
+            if day == "2026-12-16":
+                # The tool a target holds duscope to ran half as fast again
+                # at both counts: the night the targets are to be judged on.
+                for r in data["results"]:
+                    if r["tool"].startswith("diskus-j"):
+                        r["p50_s"] *= 1.5
+                self.write(f"{day}-linux-1.json", data)
+        _, nights = self.verdicts(self.acceptance_file(1.0))
+        self.assertEqual(nights.rule_tools, ("du", "dua", "dust", "gdu", "ncdu"))
+        self.assertEqual([n for n, _ in nights.quiet], [f"{day}-linux-1.json" for day in days])
+
+    def test_p5_bench_09b_a_date_counts_once_however_many_runs_it_has(self):
+        fdu = ("T1", "warm", "fdu")
+        for day, ratio in (("2026-12-12", 1.00), ("2026-12-14", 1.02), ("2026-12-16", 1.04)):
+            self.run_of(f"{day}-linux-1.json", f"{day}T11:00:00Z", {fdu: ratio})
+        for run, hour in ((7, "11"), (8, "15"), (9, "19")):
+            self.run_of(f"2026-12-20-linux-{run}.json", f"2026-12-20T{hour}:00:00Z", {fdu: 1.30})
+        d = self.acceptance_file(1.0)
+        v = self.fdu(d)
+        self.assertEqual((v.value, v.status), (1.03, "met"), v)
+        self.assertIn("median of 4 quiet nightlies", v.note)
+        self.assertIn("over the limit on 2026-12-20;", v.note)
+        # Each file left out is named, with why.
+        said = self.report(d)
+        self.assertIn("2 files left out", said)
+        for run in (8, 9):
+            self.assertIn(f"left out: 2026-12-20-linux-{run}.json: 2026-12-20 counts once, by its first whole run, "
+                          "2026-12-20-linux-7.json", said)
+        self.assertNotIn("left out: 2026-12-20-linux-7.json", said)
+        # The summary lists them too.
+        nights = acceptance.read_nightlies(d, self.dir.name)
+        self.assertIn("- left out: 2026-12-20-linux-9.json: ",
+                      acceptance.summary({"linux": d, "macos": None}, {"linux": "linux.json"}, nights))
+
+    def test_p5_bench_09b_a_night_of_another_build_of_a_competitor_is_left_out(self):
+        fdu = ("T1", "warm", "fdu")
+
+        def built(data: dict, **archives: Optional[str]) -> dict:
+            for entry in data["tools"]:
+                if archives.get(entry["name"]):
+                    entry["archive"] = f"https://example.org/{archives[entry['name']]}"
+            return data
+        for day, ratio, archives in (
+            ("2026-12-10", 1.30, {"diskus": "diskus-musl", "pdu": "pdu-gnu"}),
+            ("2026-12-11", 1.30, {"diskus": "diskus-gnu", "pdu": "pdu-musl"}),
+            ("2026-12-12", 1.30, {}),
+            ("2026-12-14", 1.00, {"diskus": "diskus-gnu", "pdu": "pdu-gnu"}),
+            # dust is in no target: its build is not asked about.
+            ("2026-12-16", 1.02, {"diskus": "diskus-gnu", "pdu": "pdu-gnu", "dust": "dust-other"}),
+            ("2026-12-18", 1.04, {"diskus": "diskus-gnu", "pdu": "pdu-gnu"}),
+        ):
+            name = f"{day}-linux-1.json"
+            self.write(name, built(self.run_of(name, f"{day}T11:00:00Z", {fdu: ratio}), **archives))
+        # A second run of a date counts where the first was of another build.
+        self.write("2026-12-12-linux-2.json", built(
+            self.run_of("2026-12-12-linux-2.json", "2026-12-12T15:00:00Z", {fdu: 1.06}), diskus="diskus-gnu", pdu="pdu-gnu"))
+        d = self.acceptance_file(1.0)
+        built(d["run"], diskus="diskus-gnu", pdu="pdu-gnu")
+        v = self.fdu(d)
+        self.assertEqual((v.value, v.status), (1.03, "met"), v)
+        self.assertIn("median of 4 quiet nightlies", v.note)
+        said = self.report(d)
+        self.assertIn("3 files left out", said)
+        self.assertIn("left out: 2026-12-10-linux-1.json: another build of diskus than the acceptance run's", said)
+        self.assertIn("left out: 2026-12-11-linux-1.json: another build of pdu than the acceptance run's", said)
+        self.assertIn("left out: 2026-12-12-linux-1.json: another build of diskus and pdu than the acceptance run's", said)
+
+    def test_p5_bench_09b_a_faster_second_run_of_a_date_leaves_the_verdict_as_it_was(self):
+        fdu = ("T1", "warm", "fdu")
+        for day, ratio in (("2026-12-12", 1.10), ("2026-12-14", 1.17), ("2026-12-16", 1.18)):
+            self.run_of(f"{day}-linux-1.json", f"{day}T11:00:00Z", {fdu: ratio})
+        d = self.acceptance_file(1.0)
+        before = self.fdu(d)
+        self.assertEqual((before.value, before.status), (1.17, "MISSED"), before)
+        # By the time it started, whatever the file's name or the run's id.
+        self.run_of("2026-12-16-linux-0.json", "2026-12-16T12:00:00Z", {fdu: 0.50})
+        self.assertEqual(self.fdu(d), before)
+        # Nor does the second run of a date whose first was noisy: which run
+        # counts is settled before the quiet rule reads any.
+        self.run_of("2026-12-18-linux-1.json", "2026-12-18T11:00:00Z", {fdu: 0.50}, others=1.4)
+        self.run_of("2026-12-18-linux-2.json", "2026-12-18T12:00:00Z", {fdu: 0.50})
+        after = self.fdu(d)
+        self.assertEqual((after.value, after.status), (1.17, "MISSED"), after)
+        self.assertIn("noisy: 2026-12-18-linux-1.json", self.report(d))
+
+    def test_p5_bench_09b_a_first_run_without_a_targets_row_gives_its_date_to_the_next(self):
+        fdu = ("T1", "warm", "fdu")
+        for day, ratio in (("2026-12-12", 1.10), ("2026-12-14", 1.12)):
+            self.run_of(f"{day}-linux-1.json", f"{day}T11:00:00Z", {fdu: ratio})
+        # The date's first run is another machine's, its second lacks a row of
+        # a target that chose another competitor; its third holds them all.
+        other = self.run_of("2026-12-16-linux-1.json", "2026-12-16T09:00:00Z", {fdu: 0.5})
+        other["host"]["cpu"] = "another CPU"
+        self.write("2026-12-16-linux-1.json", other)
+        short = self.run_of("2026-12-16-linux-2.json", "2026-12-16T11:00:00Z", {fdu: 0.5})
+        short["results"] = [r for r in short["results"] if (r["tree"], r["tool"]) not in (("T3", "pdu"), ("T2", "pdu"))]
+        self.write("2026-12-16-linux-2.json", short)
+        self.run_of("2026-12-16-linux-3.json", "2026-12-16T13:00:00Z", {fdu: 1.14})
+        # A scaled dispatch of a date with no other run counts for nothing.
+        small = self.run_of("2026-12-18-linux-1.json", "2026-12-18T11:00:00Z", {fdu: 0.5})
+        for t in small["trees"]:
+            t["scale"] = 0.01
+        self.write("2026-12-18-linux-1.json", small)
+        d = self.acceptance_file(1.0)
+        v = self.fdu(d)
+        self.assertEqual((v.value, v.status), (1.12, "met"), v)
+        self.assertIn("median of 3 quiet nightlies 2026-12-12 to 2026-12-16, range 1.100-1.140", v.note)
+        said = self.report(d)
+        self.assertIn("3 files left out", said)
+        self.assertIn("left out: 2026-12-16-linux-1.json: another machine (another CPU, 4 CPUs)", said)
+        self.assertIn("left out: 2026-12-16-linux-2.json: no pdu on T2 warm and 1 more", said)
+        self.assertIn("left out: 2026-12-18-linux-1.json: other trees, or not at full scale", said)
+
+    def test_p5_bench_09b_judge_takes_the_nightlies_directory(self):
+        for day, ratio in (("2026-12-12", 1.10), ("2026-12-14", 1.12), ("2026-12-16", 1.14)):
+            self.run_of(f"{day}-linux-1.json", f"{day}T11:00:00Z", {("T1", "warm", "fdu"): ratio})
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "linux.json"), "w", encoding="utf-8") as f:
+                json.dump(self.acceptance_file(1.0), f)
+
+            def judge(*argv: str) -> Tuple[int, str, str]:
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    status = harness.main(["judge", "--dir", tmp, *argv])
+                return status, out.getvalue(), err.getvalue()
+
+            self.assertIn("judged on this run alone", judge()[1])
+            status, out, err = judge("--nightlies", self.dir.name)
+            self.assertEqual(status, 1, err)  # macOS has no file
+            self.assertIn(f"linux nightlies: {self.dir.name} (", out)
+            self.assertIn("1.120 met (median of 3 quiet nightlies", out)
+            self.assertNotIn("judged on this run alone", out)
+            missing = os.path.join(tmp, "none")
+            self.assertEqual(judge("--nightlies", missing)[0], 2)
+            self.assertIn(f"{missing}: no directory of nightlies", judge("--nightlies", missing)[2])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,49 @@
+ duscope  /links   1 treemap  2 list  3 largest  4 types                        
+ / › links › b.bin                                                              
+╭─ largest · /links · 4 files ─────────────────────────────────────────────────╮
+│name                      │   size │ share         │ in                       │
+│══════════════════════════╪════════╪═══════════════╪══════════════════════════│
+│  ■ a.bin                 │   1.0M │ ██████░░  80% │ /links                   │
+│▸ ■ b.bin                 │   1.0M │ uncharged  0% │ /links                   │
+│  ■ d.bin                 │   1.0M │ uncharged  0% │ /links                   │
+│  ■ c.bin                 │   256K │ ██░░░░░░  20% │ /links                   │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+│                                                                              │
+╰──────────────────────────────────────────────────────────────────────────────╯
+╭─ selected ───────────────────────────────────────────────────────────────────╮
+│b.bin  /links                                                                 │
+│size      1 MiB · uncharged            files     1                            │
+│parent    ░░░░░░░░░░░░░░░░   0.0%      scan      ░░░░░░░░░░░░░░░░   0.0%      │
+│type      ● binaries · dylib, .o, fra… modified  1970-01-01 00:00Z            │
+╰──────────────────────────────────────────────────────────────────────────────╯
+ ↑↓ move   ⏎ show   / filter   1 2 3 4 views   ? help   q quit                  
+--- styles: count fg bg [b]
+0: 9 #11111b #f9e2af b | 9 #a6adc8 #1e1e2e | 19 #7f849c #1e1e2e | 11 #cdd6f4 #45475a b | 9 #7f849c #1e1e2e | 21 - #1e1e2e | 2 #a6adc8 #1e1e2e
+1: 1 #7f849c #1e1e2e | 1 #a6adc8 #1e1e2e | 3 #7f849c #1e1e2e | 5 #a6adc8 #1e1e2e | 3 #7f849c #1e1e2e | 5 #f9e2af #1e1e2e b | 62 - #1e1e2e
+2: 2 #b4befe #1e1e2e | 28 #b4befe #1e1e2e b | 50 #b4befe #1e1e2e
+3: 1 #b4befe #1e1e2e | 4 #b4befe #1e1e2e b | 21 - #1e1e2e | 3 #585b70 #1e1e2e | 2 - #1e1e2e | 4 #b4befe #1e1e2e b | 3 #585b70 #1e1e2e | 5 #b4befe #1e1e2e b | 8 - #1e1e2e | 3 #585b70 #1e1e2e | 2 #b4befe #1e1e2e b | 23 - #1e1e2e | 1 #b4befe #1e1e2e
+4: 1 #b4befe #1e1e2e | 78 #585b70 #1e1e2e | 1 #b4befe #1e1e2e
+5: 1 #b4befe #1e1e2e | 2 #f9e2af #1e1e2e | 2 #cba6f7 #1e1e2e | 5 #a6adc8 #1e1e2e | 16 - #1e1e2e | 3 #585b70 #1e1e2e | 2 - #1e1e2e | 4 #cdd6f4 #1e1e2e | 3 #585b70 #1e1e2e | 6 #cba6f7 #1e1e2e | 2 #585b70 #1e1e2e | 5 #a6adc8 #1e1e2e | 3 #585b70 #1e1e2e | 6 #a6adc8 #1e1e2e | 19 - #1e1e2e | 1 #b4befe #1e1e2e
+6: 1 #b4befe #1e1e2e | 2 #f9e2af #1e1e2e | 2 #cba6f7 #1e1e2e | 5 #cdd6f4 #1e1e2e b | 16 - #1e1e2e | 3 #585b70 #1e1e2e | 2 - #1e1e2e | 4 #cdd6f4 #1e1e2e | 3 #585b70 #1e1e2e | 9 #7f849c #1e1e2e | 4 #a6adc8 #1e1e2e | 3 #585b70 #1e1e2e | 6 #a6adc8 #1e1e2e | 19 - #1e1e2e | 1 #b4befe #1e1e2e
+7: 1 #b4befe #1e1e2e | 2 #f9e2af #1e1e2e | 2 #cba6f7 #1e1e2e | 5 #a6adc8 #1e1e2e | 16 - #1e1e2e | 3 #585b70 #1e1e2e | 2 - #1e1e2e | 4 #cdd6f4 #1e1e2e | 3 #585b70 #1e1e2e | 9 #7f849c #1e1e2e | 4 #a6adc8 #1e1e2e | 3 #585b70 #1e1e2e | 6 #a6adc8 #1e1e2e | 19 - #1e1e2e | 1 #b4befe #1e1e2e
+8: 1 #b4befe #1e1e2e | 2 #f9e2af #1e1e2e | 2 #cba6f7 #1e1e2e | 5 #a6adc8 #1e1e2e | 16 - #1e1e2e | 3 #585b70 #1e1e2e | 2 - #1e1e2e | 4 #cdd6f4 #1e1e2e | 3 #585b70 #1e1e2e | 2 #cba6f7 #1e1e2e | 6 #585b70 #1e1e2e | 5 #a6adc8 #1e1e2e | 3 #585b70 #1e1e2e | 6 #a6adc8 #1e1e2e | 19 - #1e1e2e | 1 #b4befe #1e1e2e
+9: 1 #b4befe #1e1e2e | 78 - #1e1e2e | 1 #b4befe #1e1e2e
+10: 1 #b4befe #1e1e2e | 78 - #1e1e2e | 1 #b4befe #1e1e2e
+11: 1 #b4befe #1e1e2e | 78 - #1e1e2e | 1 #b4befe #1e1e2e
+12: 1 #b4befe #1e1e2e | 78 - #1e1e2e | 1 #b4befe #1e1e2e
+13: 1 #b4befe #1e1e2e | 78 - #1e1e2e | 1 #b4befe #1e1e2e
+14: 1 #b4befe #1e1e2e | 78 - #1e1e2e | 1 #b4befe #1e1e2e
+15: 1 #b4befe #1e1e2e | 78 - #1e1e2e | 1 #b4befe #1e1e2e
+16: 80 #b4befe #1e1e2e
+17: 2 #585b70 #1e1e2e | 10 #b4befe #1e1e2e b | 68 #585b70 #1e1e2e
+18: 1 #585b70 #1e1e2e | 5 #cdd6f4 #1e1e2e b | 2 - #1e1e2e | 6 #7f849c #1e1e2e | 65 - #1e1e2e | 1 #585b70 #1e1e2e
+19: 1 #585b70 #1e1e2e | 10 #7f849c #1e1e2e | 5 #cdd6f4 #1e1e2e | 12 #7f849c #1e1e2e | 12 - #1e1e2e | 10 #7f849c #1e1e2e | 1 #cdd6f4 #1e1e2e | 28 - #1e1e2e | 1 #585b70 #1e1e2e
+20: 1 #585b70 #1e1e2e | 10 #7f849c #1e1e2e | 16 #585b70 #1e1e2e | 7 #a6adc8 #1e1e2e | 6 - #1e1e2e | 10 #7f849c #1e1e2e | 16 #585b70 #1e1e2e | 7 #a6adc8 #1e1e2e | 6 - #1e1e2e | 1 #585b70 #1e1e2e
+21: 1 #585b70 #1e1e2e | 10 #7f849c #1e1e2e | 2 #cba6f7 #1e1e2e | 26 #cdd6f4 #1e1e2e | 1 - #1e1e2e | 10 #7f849c #1e1e2e | 17 #cdd6f4 #1e1e2e | 12 - #1e1e2e | 1 #585b70 #1e1e2e
+22: 80 #585b70 #1e1e2e
+23: 1 - #1e1e2e | 2 #f9e2af #1e1e2e b | 5 #7f849c #1e1e2e | 3 - #1e1e2e | 1 #f9e2af #1e1e2e b | 5 #7f849c #1e1e2e | 3 - #1e1e2e | 1 #f9e2af #1e1e2e b | 7 #7f849c #1e1e2e | 3 - #1e1e2e | 7 #f9e2af #1e1e2e b | 6 #7f849c #1e1e2e | 3 - #1e1e2e | 1 #f9e2af #1e1e2e b | 5 #7f849c #1e1e2e | 3 - #1e1e2e | 1 #f9e2af #1e1e2e b | 5 #7f849c #1e1e2e | 18 - #1e1e2e

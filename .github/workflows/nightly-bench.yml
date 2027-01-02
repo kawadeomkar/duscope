@@ -497,6 +497,17 @@ jobs:
           DUSCOPE_TEST_PLATFORM=1 DUSCOPE_BENCH_TREES="$home/trees" CARGO_TARGET_DIR="$home/target" \
             caffeinate -is cargo test --release --locked -p duscope-tui --lib \
             -- --ignored --exact --nocapture views::tests::p4_tui_09_the_viewer_opens_on_one_pass_over_t2
+      # The timing tests no pull request runs, each by name in release
+      # (bench/README.md, "Timing tests"): the plans and the diff on a saved scan
+      # of T2, the roll-up, the arena's bytes and the viewer's keys. A missed
+      # bound is a warning and the job stays green; a test that is missing, does
+      # not build or fails otherwise fails the step. Every figure goes to the
+      # run's summary.
+      - name: Timing tests
+        if: ${{ !cancelled() }}
+        run: |
+          home=${BENCH_HOME:-$HOME/duscope-bench}
+          CARGO_TARGET_DIR="$home/target" caffeinate -is bench/run.sh timings --duscope "$DUSCOPE_BIN" --trees-dir "$home/trees"
       # P0-TEST-01's acceptance check, here because a quiet machine can hold the
       # fixture tree to its budget and shared CI runners cannot (they report the
       # time only): the debug build `just fixtures` runs, in under 30 s.
@@ -556,10 +567,20 @@ jobs:
             exit 0
           fi
           status=0
+          # diskus at -j the CPUs and twice them as well as at its default: the
+          # counts the acceptance run picks its best among (bench/acceptance.py),
+          # which the judge then reads in these nights.
+          diskus=()
+          if [[ $COMPETITORS == all || ",${COMPETITORS// /}," == *,diskus,* ]]; then
+            cpus=$("${PYTHON:-python3}" -c 'import os; print(os.cpu_count() or 1)')
+            for n in "$cpus" "$((2 * cpus))"; do
+              diskus+=(--command "diskus-j$n=$(printf %q "$home/tools/bin/diskus") {tree} -j $n")
+            done
+          fi
           file=$(bench/run.sh run --subject duscope --tool-path "duscope=$DUSCOPE_BIN" \
             --trees "$TREES" --competitors "$COMPETITORS" \
             --mode "$MODE" --scale "$SCALE" --trees-dir "$home/trees" --tools-dir "$home/tools" \
-            --results-dir "$results") || status=$?
+            --results-dir "$results" "${diskus[@]}") || status=$?
           echo "status=$status" >> "$GITHUB_OUTPUT"
           if [[ -n $file && -f $file ]]; then echo "file=$file" >> "$GITHUB_OUTPUT"; fi
       # The result file is published even when a tool could not be measured: the
@@ -759,6 +780,17 @@ jobs:
           DUSCOPE_TEST_PLATFORM=1 DUSCOPE_BENCH_TREES="$home/trees" CARGO_TARGET_DIR="$home/target" \
             cargo test --release --locked -p duscope-tui --lib \
             -- --ignored --exact --nocapture views::tests::p4_tui_09_the_viewer_opens_on_one_pass_over_t2
+      # The timing tests no pull request runs, each by name in release
+      # (bench/README.md, "Timing tests"): the plans and the diff on a saved scan
+      # of T2, the roll-up, the arena's bytes and the viewer's keys. A missed
+      # bound is a warning and the job stays green; a test that is missing, does
+      # not build or fails otherwise fails the step. Every figure goes to the
+      # run's summary.
+      - name: Timing tests
+        if: ${{ !cancelled() }}
+        run: |
+          home=${BENCH_HOME:-$HOME/duscope-bench}
+          CARGO_TARGET_DIR="$home/target" bench/run.sh timings --duscope "$DUSCOPE_BIN" --trees-dir "$home/trees"
       # P0-TEST-01's acceptance check, here because a quiet machine can hold the
       # fixture tree to its budget and shared CI runners cannot (they report the
       # time only): the debug build `just fixtures` runs, in under 30 s.
@@ -834,21 +866,21 @@ jobs:
                   f.write("\n")
           PY
           # The branch holds nothing but result files and its README; the first
-          # run creates it.
+          # run creates it, and each run writes the README's text as it is here.
           if git ls-remote --exit-code --heads origin bench-results >/dev/null; then
             git fetch -q --depth 1 origin bench-results
             git switch -q -c bench-results FETCH_HEAD
           else
             git switch -q --orphan bench-results
-            printf '%s\n' \
-              "# bench-results" \
-              "" \
-              "Result files of duscope's nightly benchmarks, one \`<date>-<platform>-<run id>.json\`" \
-              "per runner and workflow run, pushed by \`.github/workflows/nightly-bench.yml\` on main." \
-              "bench/README.md (\"Result file\") documents the format; bench/compare.py reads" \
-              "these files as baselines. Nothing else is committed here." > README.md
-            git add README.md
           fi
+          printf '%s\n' \
+            "# bench-results" \
+            "" \
+            "Result files of duscope's nightly benchmarks, one \`<date>-<platform>-<run id>.json\`" \
+            "per runner and workflow run, pushed by \`.github/workflows/nightly-bench.yml\` on main." \
+            "bench/README.md (\"Result file\") documents the format; bench/compare.py reads" \
+            "these files as baselines. Nothing else is committed here." > README.md
+          git add README.md
           names=()
           for f in "$staged"/*.json; do names+=("$(basename "$f")"); done
           cp "${names[@]/#/$staged/}" .
@@ -874,7 +906,7 @@ jobs:
             "$python" "$RUNNER_TEMP/compare.py" "$name" . --tree all --window-days 28 --drift-tolerance 0.3 \
               --annotate warning || status=$?
             if (( status == 2 )); then
-              echo "::warning title=bench-regression::$name: bench/compare.py could not compare it; the log above says why"
+              echo "::warning title=bench-regression::$name: bench/compare.py could not compare all of it; the log above says why"
             fi
           done
           "$python" - "${names[@]}" <<'PY'

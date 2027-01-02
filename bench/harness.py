@@ -8,6 +8,7 @@
     show FILE          print a result file as a table
     save               scan --save end to end and the write per entry (bench/indexbench.py)
     rescan             the rescan by phase at each share of directories changed (bench/rescanbench.py)
+    timings            the timing tests on the trees, in release, and their figures (P5-BENCH-09B)
     acceptance         the 1.0 acceptance run on this machine (bench/acceptance.py)
     judge [FILE...]    the goal-1 and goal-2 targets against the 1.0 files
     crosscheck ...     a hosted runner's ratios against bench-linux's (DEV-157)
@@ -19,6 +20,7 @@ file. Standard library only; Python 3.9 or later.
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import os
 import platform as platform_module
@@ -29,7 +31,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, NamedTuple, Optional, Tuple
 
 if sys.version_info < (3, 9):  # pragma: no cover - the message is the point
     sys.exit("bench: Python 3.9 or later is needed")
@@ -144,6 +146,7 @@ def parser() -> argparse.ArgumentParser:
     _jobs_option(swept)
     swept.add_argument("--duscope", required=True, metavar="PATH", help="the duscope executable to measure")
     swept.add_argument("--threads", default=",".join(map(str, sweep.THREADS)), help="the thread counts, comma-separated (default 1 to 8, then the steps up to 64)")
+    swept.add_argument("--qos", choices=("default",), help="macOS: let the walk workers keep the QoS class they start with, as one arm of an A/B (needs a build with debug assertions)")
     swept.add_argument("--mode", choices=("warm", "cold", "both"), default="both", help="warm caches, cold caches, or both (default both)")
     swept.add_argument("--cold-cmd", default=shlex.quote(os.path.join(BENCH, "drop-caches.sh")), help="the command that drops the caches before each cold run (default bench/drop-caches.sh)")
     swept.add_argument("--cold-trees-dir", help="where the trees the cold runs measure live (default --trees-dir)")
@@ -202,6 +205,10 @@ def parser() -> argparse.ArgumentParser:
     drawn.add_argument("--out", help="the result file (default <results-dir>/<date>-<platform>-redraw.json)")
     drawn.add_argument("--note", help="free text kept in the result file, such as where a provisional number was measured")
 
+    timed = sub.add_parser("timings", help="run the timing tests on T1, T2 and T3, in release, and print their figures (P5-BENCH-09B)")
+    timed.add_argument("--duscope", required=True, metavar="PATH", help="the duscope executable that saves the scan of T2 the query tests read")
+    timed.add_argument("--trees-dir", default=os.path.join(BENCH, ".trees"), help="where the built trees live (default bench/.trees)")
+
     accepted = sub.add_parser("acceptance", help="the 1.0 acceptance run on this machine (P5-BENCH-01)")
     accepted.add_argument("--duscope", required=True, metavar="PATH", help="the duscope executable to measure")
     accepted.add_argument("--platform", choices=acceptance.PLATFORMS, help="refuse to run unless this machine is this platform")
@@ -224,6 +231,7 @@ def parser() -> argparse.ArgumentParser:
     judged = sub.add_parser("judge", help="the goal-1 and goal-2 targets against the 1.0 result files (P5-BENCH-01)")
     judged.add_argument("files", nargs="*", metavar="FILE", help="acceptance files (default linux.json and macos.json in --dir)")
     judged.add_argument("--dir", default=acceptance.OUT_DIR, help="where the acceptance files are (default bench/results/1.0)")
+    judged.add_argument("--nightlies", metavar="DIR", help="the Linux nightlies goal 1 is judged on (default nightlies/ beside the files, when it is there)")
     judged.add_argument("--summary", metavar="FILE", help="also write the Markdown summary of the files to FILE")
 
     # crosscheck takes its own command line (bench/crosscheck.py); main hands
@@ -460,7 +468,7 @@ def cmd_run(args) -> int:
     others = _resolve_tools(args, names, key)
     for name, command in commands.items():
         try:
-            others.append(tools.ad_hoc(name, command))
+            others.append(tools.ad_hoc(name, command, args.tools_dir))
         except tools.ToolError as e:
             raise UsageError(str(e)) from None
     for r in others:
@@ -550,6 +558,7 @@ def cmd_run(args) -> int:
             "source": r.source,
             "path": r.path,
             "built_with": r.built_with,
+            "archive": r.archive,
             "status": status,
             "reason": reason,
         }
@@ -603,6 +612,160 @@ def cmd_run(args) -> int:
     return 0
 
 
+# --- The timing tests ------------------------------------------------------------
+
+
+class TimingTest(NamedTuple):
+    """A Rust test, ignored by default, that times duscope on the trees."""
+
+    package: str
+    target: Tuple[str, ...]  # cargo's option for the test binary
+    name: str  # the test's whole name in that binary
+    # The messages its bound's `assert!`s panic with, as its source writes
+    # them; none for a test that prints figures and bounds nothing.
+    missed: Tuple[str, ...] = ()
+
+    @property
+    def source(self) -> str:
+        """The file that holds the test, as a panic in it names it."""
+        if self.target[0] == "--test":
+            return f"{self.package}/tests/{self.target[1]}.rs"
+        return f"crates/{self.package}/src/{'/'.join(self.name.split('::')[:-1])}.rs"
+
+
+_LIB = ("--lib",)
+# What `timings` runs: the tests that hold a stated time (or the arena's bytes)
+# on the full trees, and the ones that print the figures beside them. A CI
+# runner is too noisy for them, and no other job runs them.
+TIMINGS = (
+    TimingTest("duscope-core", _LIB, "query::plan::tests::p2_qry_01_timings"),
+    TimingTest("duscope-core", _LIB, "query::plan::tests::p5_bench_09b_the_plan_each_subtree_gets_answers_within_its_time_on_t2",
+               ("{what} took {took:?}, over {bound:?}",)),
+    TimingTest("duscope-core", _LIB, "query::plan::tests::p2_qry_10_timings"),
+    TimingTest("duscope-core", _LIB, "rollup::tests::p1_core_02_a_million_siblings_roll_up_within_100_ms", ("{elapsed:?}",)),
+    TimingTest("duscope-core", _LIB, "arena::tests::p1_core_01_arena_bytes_per_entry_on_the_bench_trees",
+               ("{tree}: {shown} bytes per entry",)),
+    TimingTest("duscope", ("--test", "diff"), "p2_qry_06_t2_against_itself_under_two_seconds", ("{secs:.2} s",)),
+    TimingTest("duscope-tui", _LIB, "cursor::tests::p4_tui_03_a_descend_costs_at_most_2_ms_on_t2",
+               ("descend p50 {p50} µs, p99 {p99} µs", "descend max {max} µs")),
+    TimingTest("duscope-tui", _LIB, "cursor::tests::p4_tui_03_in_pixels_a_zoom_out_keeps_the_picture_on_t2",
+               ("{name}: Z p50 {out} µs against a first frame of {first:?}",)),
+    TimingTest("duscope-tui", _LIB, "panes::facts::tests::p4_tui_04_i_on_a_400k_entry_directory_answers_under_50_ms_on_t2",
+               ("i on a 400k-entry folder took {worst:?}", "i took {max} µs at most")),
+    TimingTest("duscope-tui", _LIB, "views::tests::p4_tui_05_the_tables_and_a_mask_on_t2"),
+    TimingTest("duscope-tui", _LIB, "views::tests::p4_tui_05_a_folder_of_a_million_files_on_t3"),
+)
+# What a message's `{...}` may hold: a figure, or for these names some words.
+_FIGURE = r"\d+(?:\.\d+)?(?:ns|µs|ms|s)?"
+_WORDS = {"what": r"[\w -]+", "name": r"[\w -]+", "tree": r"T\d"}
+
+
+def missed_pattern(message: str) -> "re.Pattern[str]":
+    """The whole panic message `message` (a Rust format string) gives."""
+    parts = re.split(r"\{(\w+)(?::[^}]*)?\}", message)
+    return re.compile("".join(re.escape(p) if i % 2 == 0 else _WORDS.get(p, _FIGURE) for i, p in enumerate(parts)))
+
+
+def timing_outcome(test: TimingTest, status: int, stdout: str, stderr: str) -> Tuple[str, str, List[str]]:
+    """What a run of `test` alone came to: `met` (its bound held, or it has
+    none), `missed` with the message its bound gave, or `failed` with why, and
+    the lines it printed. A missed bound is told from any other failure by
+    the test's own message, whole, from its own file, as its one panic."""
+    lines = stderr.splitlines()
+    # cargo's lines end with the one naming the test binary it runs.
+    began = max((i for i, line in enumerate(lines) if re.match(r" +Running ", line)), default=-1) + 1
+    panics = [i for i, line in enumerate(lines) if re.match(r"thread '.*' (?:\(\d+\) )?panicked at ", line)]
+    # The testkit's own notes, such as where it makes its directories, are no figures.
+    figures = [line for line in lines[began:panics[0] if panics else None]
+               if line.strip() and not line.startswith("duscope-testkit: ")]
+    if status == 0:
+        if not re.search(r"^test result: ok\. 1 passed; 0 failed; ", stdout, re.M):
+            return "failed", "no test has this name", figures
+        if not figures or any(line.startswith("skipped: ") for line in figures):
+            return "failed", "it passed without measuring anything", figures
+        return "met", "", figures
+    if re.search(r"^test result: FAILED\. 0 passed; 1 failed; ", stdout, re.M) and len(panics) == 1:
+        at = panics[0]
+        said = []
+        for line in lines[at + 1:]:
+            if line == "stack backtrace:" or line.startswith("note: run with `RUST_BACKTRACE="):
+                break
+            said.append(line)
+        message = "\n".join(said).strip("\n")
+        if re.search(rf"panicked at {re.escape(test.source)}:\d+:\d+:$", lines[at]) \
+                and any(missed_pattern(m).fullmatch(message) for m in test.missed):
+            return "missed", message, figures
+        return "failed", f"it panicked: {message.splitlines()[0] if message else lines[at]}", figures
+    return "failed", f"cargo test exited {status}", figures
+
+
+def _cargo(args: List[str], env: Optional[Dict[str, str]] = None) -> "subprocess.CompletedProcess[str]":
+    log("cargo " + " ".join(args))
+    done = subprocess.run(["cargo", *args], cwd=REPO, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                          encoding="utf-8", errors="replace")
+    sys.stderr.write(done.stdout + done.stderr)
+    sys.stderr.flush()
+    return done
+
+
+def cmd_timings(args) -> int:
+    """Each of TIMINGS alone, by its exact name, in release. A missed bound is
+    a warning and no failure; a build that fails, a name no test has and any
+    other panic are failures. Every figure goes to stdout and, in GitHub
+    Actions, to the run's summary."""
+    trees_dir = os.path.realpath(args.trees_dir)
+    duscope = shutil.which(args.duscope)
+    if duscope is None:
+        raise UsageError(f"--duscope {args.duscope}: no such executable")
+    in_actions = os.environ.get("GITHUB_ACTIONS") == "true"
+    # The viewer's tests save their scans with the release binary beside them.
+    builds = [["build", "--release", "--locked", "-p", "duscope"]]
+    for package, target in dict.fromkeys((t.package, t.target) for t in TIMINGS):
+        builds.append(["test", "--release", "--locked", "-p", package, *target, "--no-run"])
+    for build in builds:
+        if _cargo(build).returncode != 0:
+            raise measure.MeasureError(f"the timing tests were not built: cargo {' '.join(build)} failed")
+    # P1-CORE-01's test reads its trees at bench/.trees and nowhere else.
+    link = os.path.join(BENCH, ".trees")
+    linked = not os.path.lexists(link)
+    if not linked and os.path.realpath(link) != trees_dir:
+        raise UsageError(f"{link} is there and is not {trees_dir}, where a timing test would read other trees")
+    outcomes = []
+    scratch = tempfile.mkdtemp(prefix="duscope-timings-", dir=os.environ.get("RUNNER_TEMP"))
+    try:
+        if linked:
+            os.symlink(trees_dir, link)
+        t2 = os.path.join(trees_dir, "T2")
+        scan = subprocess.run([duscope, "scan", t2, "--save", "--treemap", "never", "--index-dir", scratch],
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
+        saved = glob.glob(os.path.join(scratch, "scans", "*.db"))
+        if scan.returncode != 0 or len(saved) != 1:
+            raise measure.MeasureError(f"saving a scan of {t2} exited {scan.returncode}: {scan.stderr.strip()[-300:]}")
+        env = dict(os.environ, DUSCOPE_TEST_PLATFORM="1", DUSCOPE_BENCH_TREES=trees_dir, DUSCOPE_BENCH_INDEX=saved[0])
+        for test in TIMINGS:
+            done = _cargo(["test", "--release", "--locked", "-p", test.package, *test.target, "--",
+                           "--ignored", "--exact", "--nocapture", test.name], env)
+            outcomes.append((test, *timing_outcome(test, done.returncode, done.stdout, done.stderr)))
+    finally:
+        if linked and os.path.islink(link):
+            os.unlink(link)
+        shutil.rmtree(scratch, ignore_errors=True)
+    said = ["### Timing tests", ""]
+    for test, outcome, why, figures in outcomes:
+        name = test.name.split("::")[-1]
+        said += [f"`{name}`: " + (f"{outcome}: {why}" if why else outcome if test.missed else "figures"),
+                 "", "```", *figures, "```", ""]
+        if in_actions and outcome != "met":
+            kind = "warning" if outcome == "missed" else "error"
+            print(f"::{kind} title=nightly-bench::{name}: {outcome}: {why}")
+    print("\n".join(said))
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as f:
+            f.write("\n".join(said) + "\n")
+    return 1 if any(outcome == "failed" for _, outcome, _, _ in outcomes) else 0
+
+
 def write_result(result: Dict[str, object], out: str) -> None:
     """Writes a result file whole, or not at all."""
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
@@ -619,6 +782,7 @@ COMMANDS = {
     "save": lambda args: indexbench.cmd_save(args, sys.modules[__name__]),
     "rescan": lambda args: rescanbench.cmd_rescan(args, sys.modules[__name__]),
     "redraw": lambda args: redraw.cmd_redraw(args, sys.modules[__name__]),
+    "timings": cmd_timings,
     "acceptance": lambda args: acceptance.cmd_acceptance(args, sys.modules[__name__]),
     "judge": lambda args: acceptance.cmd_judge(args, sys.modules[__name__]),
     "run": cmd_run,

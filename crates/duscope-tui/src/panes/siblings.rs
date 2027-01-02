@@ -11,8 +11,12 @@
 //! larger ones above. `⇥` focuses it: the arrows then move along it, and
 //! its border takes the accent colour. The list is read once for a folder
 //! and sort ([`Viewing::listed`]: O(children), in id order), with the
-//! running total of its sizes, so a frame reads the rows it draws and adds
-//! up a `… n more` row from two of those totals.
+//! running total of what the folder counts for each, so a frame reads the
+//! rows it draws and adds up a `… n more` row from two of those totals. A
+//! row's size is the entry's own; its share, and both figures of a `… n
+//! more` row, are of the bytes the folder counts, so that the shares add
+//! up: `0%` for a file whose bytes are charged at another hard link or
+//! clone, which has no room here to say `uncharged`.
 
 use duscope_treemap::paint::compact;
 use ratatui_core::layout::Rect;
@@ -105,8 +109,7 @@ pub fn siblings(
         }
         let node = ctx.view.node(kid);
         let name = viewing.marked_name(canvas, kid, ctx.name(kid, true));
-        let (name, bytes) = (name, ctx.size(&node));
-        let size = compact(bytes);
+        let size = compact(ctx.size(&node));
         canvas.list_row(
             area.x,
             y,
@@ -117,7 +120,7 @@ pub fn siblings(
                 name: &name,
                 name_color: None,
                 size: &size,
-                share: Context::share(bytes, whole),
+                share: Context::share(ctx.counted(&node), whole),
             },
             name_width,
             SIBLING_BAR,

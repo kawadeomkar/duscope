@@ -94,10 +94,13 @@ PINS: Dict[str, Tool] = {
     ),
     "diskus": Tool(
         "diskus", "0.9.0", ("diskus", "{tree}"),
+        # For x86_64 Linux the project publishes a musl and a gnu build, as pdu's
+        # does: each is timed at its faster one, the gnu one (bench/README.md,
+        # "The tools").
         releases=_tarballs("sharkdp/diskus", "v0.9.0", "diskus-v0.9.0", "diskus", {
             "macos-arm64": ("aarch64-apple-darwin", "85d5b4f79c0986e1c25ce35b4df5376c9d4a40ce178b94f7a4962ed629999a7a"),
             "macos-x86_64": ("x86_64-apple-darwin", "6f83be20575ad8227758681f0b0021d5fbbf1019867ba418a43177e18a0152cb"),
-            "linux-x86_64": ("x86_64-unknown-linux-musl", "6ed6fbbd8b14c9daf2e56e690ee16761ceea5bf73b48813b3d723d8498146dc4"),
+            "linux-x86_64": ("x86_64-unknown-linux-gnu", "372863e71920e0d5c01762f2762bad359a5825ccd657934cf3b21b67535ab7e9"),
             "linux-aarch64": ("aarch64-unknown-linux-gnu", "de8d7b4147911ed228fffeb49e4d19bc42c23a65eb4e3db98058ad9778a835cb"),
         }),
         cargo=Cargo("diskus", "0.9.0"),
@@ -120,8 +123,8 @@ PINS: Dict[str, Tool] = {
                 _gh("KSXGitHub/parallel-disk-usage", "0.24.0", "pdu-x86_64-apple-darwin"),
                 "43f0e13932e4a28231e322f228f0f7bd8dae53773f24ba5ffa2f548bf4627972"),
             "linux-x86_64": Release(
-                _gh("KSXGitHub/parallel-disk-usage", "0.24.0", "pdu-x86_64-unknown-linux-musl"),
-                "b991a68c1555d9144ea8ef2dd8cab91efb0b90ec8be53fdec4d0b2dd0e596f56"),
+                _gh("KSXGitHub/parallel-disk-usage", "0.24.0", "pdu-x86_64-unknown-linux-gnu"),
+                "ad715bb07bae5938a932ad1db96c5c68c22cb99bbe45f85efd63c5b46ad61a05"),
         },
         cargo=Cargo("parallel-disk-usage", "0.24.0"),
     ),
@@ -218,6 +221,7 @@ class Resolved:
     reason: Optional[str] = None
     argv_template: Tuple[str, ...] = ()
     built_with: Optional[str] = None  # `rustc --version` for a tool built from source
+    archive: Optional[str] = None  # the URL of the release asset its binary came from
 
     def command(self) -> str:
         """The command line as the result file records it: the tool's name, `{tree}` for the tree."""
@@ -380,6 +384,7 @@ def resolve(tool: Tool, key: str, tools_dir: str, install: bool, override: Optio
     source, reason = source_for(tool, key)
     if source == "skipped":
         return Resolved(tool, "skipped", source, reason=reason)
+    archive = tool.releases[key].url if source == "release" else None
     if source == "system":
         path = str(tool.system)
         if not os.access(path, os.X_OK):
@@ -389,10 +394,11 @@ def resolve(tool: Tool, key: str, tools_dir: str, install: bool, override: Optio
 
     binary = os.path.join(tools_dir, "bin", tool.name)
     marker = _read_marker(tools_dir, tool.name)
-    if marker and marker.get("pinned") == tool.pinned and os.access(binary, os.X_OK):
+    # By the archive too: two builds of one version answer --version alike.
+    if marker and (marker.get("pinned"), marker.get("archive")) == (tool.pinned, archive) and os.access(binary, os.X_OK):
         try:
             version = check_version(tool, binary)
-            return Resolved(tool, "ready", source, binary, version, built_with=marker.get("rustc"))
+            return Resolved(tool, "ready", source, binary, version, built_with=marker.get("rustc"), archive=archive)
         except ToolError:
             pass  # reinstall below
     if not install:
@@ -410,13 +416,25 @@ def resolve(tool: Tool, key: str, tools_dir: str, install: bool, override: Optio
     marker = {"pinned": str(tool.pinned), "source": source}
     if built_with:
         marker["rustc"] = built_with
+    if archive:
+        marker["archive"] = archive
     _write_marker(tools_dir, tool.name, marker)
     log(f"{tool.name}: installed {version}" + (f", built with {built_with}" if built_with else ""))
-    return Resolved(tool, "ready", source, path, version, built_with=built_with)
+    return Resolved(tool, "ready", source, path, version, built_with=built_with, archive=archive)
 
 
-def ad_hoc(name: str, command: str) -> Resolved:
-    """A `--command NAME=CMD` tool: a command line measured beside the pinned ones."""
+def _archive_of(path: str, tools_dir: Optional[str]) -> Optional[str]:
+    """The archive `path` came from, when it is a binary installed under `tools_dir`."""
+    folder, name = os.path.split(path)
+    if tools_dir is None or os.path.realpath(folder) != os.path.realpath(os.path.join(tools_dir, "bin")):
+        return None
+    return (_read_marker(tools_dir, name) or {}).get("archive")
+
+
+def ad_hoc(name: str, command: str, tools_dir: Optional[str] = None) -> Resolved:
+    """A `--command NAME=CMD` tool: a command line measured beside the pinned
+    ones. One that runs a binary installed under `tools_dir`, as diskus at
+    another thread count does, names that binary's archive."""
     argv = tuple(shlex.split(command))
     if not argv:
         raise ToolError(f"--command {name}= needs a command line")
@@ -424,4 +442,4 @@ def ad_hoc(name: str, command: str) -> Resolved:
     path = shutil.which(argv[0])
     if path is None:
         return Resolved(tool, "failed", "command", reason=f"{argv[0]} is not on PATH")
-    return Resolved(tool, "ready", "command", path, None, argv_template=argv)
+    return Resolved(tool, "ready", "command", path, None, argv_template=argv, archive=_archive_of(path, tools_dir))

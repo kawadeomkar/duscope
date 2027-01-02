@@ -12,6 +12,12 @@ scaled trees (`--scale` below 1) is a smoke run: its file is named
 `…-x<scale>.json` and its `default` is null. Files from
 the bench runners are committed; the providers' `default_threads` cite them.
 
+`--qos default` is one arm of the A/B over macOS's QoS class: the walk workers
+keep the class they start with (DUSCOPE_TEST_QOS), which only a build with debug
+assertions reads, so both arms are release builds with them on
+(bench/README.md, "The thread sweep"). `duscope.debug_assertions` and
+`harness.qos` say so in the file, and the arm sets no default.
+
 The counts run in rounds: each round runs every count once, in one hyperfine
 invocation, the order turned around every other round, so that a machine that
 drifts over the sweep slows every count alike rather than the last ones.
@@ -53,6 +59,10 @@ ROUNDED = (4, 8, 16, 32)
 # unless the sweep has it too slow, and the warm trees the rule reads.
 MACOS_DEFAULT = 16
 GATE5_TREES = ("T1", "T2")
+# What a binary built with debug assertions holds and a shipped one does not:
+# the names of duscope's test variables. And the one `--qos` sets.
+TEST_VARIABLES = b"DUSCOPE_TEST_"
+QOS_VARIABLE = "DUSCOPE_TEST_QOS"
 
 
 def _warm(rows: Sequence[Dict[str, object]], tree: str) -> Dict[int, float]:
@@ -129,6 +139,11 @@ def default_threads(rows: Sequence[Dict[str, object]]) -> Optional[int]:
     return min(ROUNDED, key=lambda target: (abs(target - smallest), target))
 
 
+def _holds(path: str, text: bytes) -> bool:
+    with open(path, "rb") as f:
+        return text in f.read()
+
+
 def _threads(value: str) -> List[int]:
     counts = []
     for part in value.split(","):
@@ -158,6 +173,8 @@ def cmd_sweep(args, harness) -> int:
     hyperfine = shlex.split(args.hyperfine)
     if "cold" in modes and not args.cold_cmd.strip():
         raise harness.UsageError("--cold-cmd is empty: a cold run needs the command that drops the caches before every run")
+    if args.qos and plat != "macos":
+        raise harness.UsageError("--qos is macOS's: no other system's walk workers ask for a QoS class")
     started = time.gmtime()
     hyperfine_version = measure.hyperfine_version(hyperfine)
     if "cold" in modes:
@@ -165,12 +182,21 @@ def cmd_sweep(args, harness) -> int:
     duscope = tools.resolve(tools.PINS["duscope"], key, args.tools_dir, False, args.duscope, harness.log)
     if duscope.status != "ready" or duscope.path is None:
         raise measure.MeasureError(f"duscope at {args.duscope} is unavailable: {duscope.reason}")
+    if args.qos and not _holds(duscope.path, QOS_VARIABLE.encode()):
+        raise harness.UsageError(
+            f"--qos sets {QOS_VARIABLE}, which {args.duscope} does not read: build both arms with "
+            "CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true cargo build --release --locked -p duscope"
+        )
     # The trees in each directory a mode measures; the first mode's describe them
     # in the result file.
     dirs = list(dict.fromkeys(tree_dirs[m] for m in modes))
     built = {d: [trees.build(t, d, args.jobs, log=harness.log) for t in tree_list] for d in dirs}
     stamps = built[dirs[0]]
 
+    # The arm's variable for every run below, and none a caller has set.
+    os.environ.pop(QOS_VARIABLE, None)
+    if args.qos:
+        os.environ[QOS_VARIABLE] = args.qos
     rows: List[Dict[str, object]] = []
     raw_dir = tempfile.mkdtemp(prefix="duscope-sweep-")
     try:
@@ -226,8 +252,13 @@ def cmd_sweep(args, harness) -> int:
             "warmup": args.warmup,
             "cold_command": args.cold_cmd if "cold" in modes else None,
             "order": "rounds: every count once a round, the order turned around every other round",
+            "qos": args.qos,
         },
-        "duscope": {"path": duscope.path, "version": duscope.version},
+        "duscope": {
+            "path": duscope.path,
+            "version": duscope.version,
+            "debug_assertions": _holds(duscope.path, TEST_VARIABLES),
+        },
         "trees": [
             {
                 "name": t.name,
@@ -242,12 +273,12 @@ def cmd_sweep(args, harness) -> int:
         ],
         "threads": counts,
         "rule": rule,
-        # A scaled tree is a smoke run: it sets no default, and its file is not
-        # the one the providers' defaults are held to.
-        "default": None if scaled else default,
+        # A scaled tree is a smoke run and `--qos` an experiment: neither sets a
+        # default, and its file is not the one the providers' are held to.
+        "default": None if scaled or args.qos else default,
         "results": rows,
     }
-    name = f"thread-sweep-{plat}-{arch}" + (f"-x{float(args.scale):g}" if scaled else "")
+    name = f"thread-sweep-{plat}-{arch}" + (f"-qos-{args.qos}" if args.qos else "") + (f"-x{float(args.scale):g}" if scaled else "")
     out = args.out or os.path.join(args.results_dir, f"{name}.json")
     harness.write_result(result, out)
     harness.log(f"default threads by {rule['name']}'s rule: {result['default']}")

@@ -2,19 +2,20 @@
 //! the in-app `tree`. The folder is the one the cursor is in, the panes'
 //! siblings; a row is a child with its size, its share of the folder, its
 //! files and the newest change in its subtree (`newest`, the envelope's
-//! `max_mtime`).
+//! `max_mtime`). The size is the child's own; the share and the size sort
+//! are of the bytes the folder counts for it, as `tree`'s are, so the
+//! shares add up. A file counted at another hard link or clone says
+//! `uncharged` in its bar's place.
 
 use duscope_treemap::paint::compact;
 use ratatui_core::layout::Rect;
 
-use super::Viewing;
 use super::table::{self, Col};
+use super::{SHARE, Viewing, share_cell};
 use crate::layout::inner;
 use crate::panes::Context;
-use crate::widgets::{Canvas, Span, border, percent, thousands};
+use crate::widgets::{Canvas, Span, border, thousands};
 
-/// The share column's width: an 8-cell bar and ` 100%`.
-const SHARE: u16 = 13;
 /// A column's width beside the name's, separators included.
 const SIZE: u16 = 6;
 const FILES: u16 = 9;
@@ -154,17 +155,13 @@ fn row(
 ) -> table::Row {
     let roles = canvas.pack.roles;
     let node = ctx.view.node(id);
-    let bytes = ctx.size(&node);
-    let share = Context::share(bytes, whole);
     let name = viewing.marked_name(canvas, id, ctx.name(id, true));
     let name = super::one_line(canvas, &name, name_width);
     let color = ctx.color(&node);
-    let mut bar = canvas.bar(share, 8, color);
-    bar.push(Span::new(format!(" {:>3}%", percent(share)), roles.subtext));
     let mut cells = vec![
         table::name_cell(canvas, name, color, current),
-        vec![Span::new(compact(bytes), roles.text)],
-        bar,
+        vec![Span::new(compact(ctx.size(&node)), roles.text)],
+        share_cell(canvas, ctx, &node, whole, color),
         vec![Span::new(thousands(node.file_count), roles.subtext)],
     ];
     if with_time {

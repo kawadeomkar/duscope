@@ -359,5 +359,144 @@ class Drift(unittest.TestCase):
         self.assertNotIn("::error", out)
 
 
+class Builds(unittest.TestCase):
+    """P5-BENCH-09B: two builds of one version of a competitor differ in speed
+    by several times, so a competitor is compared within one build alone."""
+
+    OLD = "https://example.org/diskus/v0.9.0/diskus-v0.9.0-x86_64-unknown-linux-musl.tar.gz"
+    NEW = "https://example.org/diskus/v0.9.0/diskus-v0.9.0-x86_64-unknown-linux-gnu.tar.gz"
+
+    setUp = Compare.setUp
+    write = Compare.write
+    run_compare = Compare.run_compare
+
+    def file(self, day: int, warm: float, tool: str, ratio: float, seconds: float, **entry) -> str:
+        """duscope at `warm` s paired with `tool` at `seconds`, and the tool's
+        entry in the file with `entry`'s fields."""
+        data = result({"warm": warm}, started_at=f"2026-11-{day:02d}T10:00:00Z", tool="duscope", subject="duscope",
+                      ratios={f"warm/{tool}": ratio}, competitor_p50={f"warm/{tool}": seconds})
+        name = tool.split("-j")[0]
+        data["tools"] = [{"name": "duscope", "version": f"duscope 0.{day}.0", "archive": None},
+                         {"name": tool, "version": None if "-j" in tool else f"{name} 0.9.0", **entry}]
+        return self.write(data)
+
+    def five(self, *args, **entry) -> List[str]:
+        return [self.file(day, *args, **entry) for day in range(1, 6)]
+
+    def test_p5_bench_09b_a_ratio_has_no_baseline_in_another_build_of_the_competitor(self):
+        # diskus at another thread count is a --command row: it names the
+        # archive of the binary it ran, and is held to it as diskus is.
+        for tool in ("diskus", "diskus-j10"):
+            musl = self.five(0.4, tool, 0.6, 0.66, archive=self.OLD)
+            code, out = self.run_compare([self.file(20, 0.4, tool, 2.6, 0.15, archive=self.NEW), *musl], github=True)
+            self.assertEqual(code, 0, out)
+            self.assertIn(f"T1 warm duscope/{tool}: no baseline (5 earlier results on this machine and tree, "
+                          f"none with this build of {tool}); ratio 2.600", out)
+            self.assertIn(f"::notice title=bench-regression::T1 warm duscope/{tool}: no baseline", out)
+            # Within one build the same step is a regression, whatever lies beside it.
+            gnu = [self.file(day, 0.4, tool, 2.0, 0.2, archive=self.NEW) for day in (6, 7)]
+            code, out = self.run_compare([self.file(20, 0.4, tool, 2.6, 0.15, archive=self.NEW), *musl, *gnu])
+            self.assertEqual(code, 1, out)
+            self.assertIn(f"T1 warm duscope/{tool}: ratio 2.600 against a median of 2.000 over 2 results (+30.0%): regression", out)
+
+    def test_p5_bench_09b_a_file_that_names_no_archive_holds_another_build(self):
+        before = self.five(0.4, "diskus", 0.6, 0.66)
+        code, out = self.run_compare([self.file(20, 0.4, "diskus", 2.6, 0.15, archive=self.NEW), *before])
+        self.assertEqual(code, 0, out)
+        self.assertIn("T1 warm duscope/diskus: no baseline (5 earlier results", out)
+        # A new version is another build as well, with or without an archive.
+        for data in ({"version": "fdu 0.6.0"}, {"version": "fdu 0.6.0", "archive": None}):
+            before = self.five(0.4, "fdu", 0.6, 0.66)
+            code, out = self.run_compare([self.file(20, 0.4, "fdu", 2.6, 0.15, **data), *before])
+            self.assertEqual(code, 0, out)
+
+    def test_p5_bench_09b_duscopes_own_time_is_compared_whatever_it_was_paired_with(self):
+        before = self.five(0.4, "diskus", 0.6, 0.66, archive=self.OLD)
+        code, out = self.run_compare([self.file(20, 0.48, "diskus", 3.2, 0.15, archive=self.NEW), *before])
+        self.assertEqual(code, 1, out)
+        self.assertIn("T1 warm duscope: p50 0.480 s against a median of 0.400 s over 5 results (+20.0%): regression", out)
+
+    def test_p5_bench_09b_a_slower_build_of_a_competitor_excuses_nothing(self):
+        # The competitor's time rose by 4.4 times because its build changed, not
+        # because the machine was slower.
+        drift = ["--drift-tolerance", "0.3"]
+        before = [self.file(day, 0.4, "diskus", 2.6, 0.15, archive=self.NEW) for day in range(1, 8)]
+        for archive, want in ((self.OLD, 1), (self.NEW, 0)):
+            code, out = self.run_compare([self.file(20, 0.56, "diskus", 0.85, 0.66, archive=archive), *before, *drift])
+            self.assertEqual(code, want, out)
+            self.assertEqual("the machine was slower" in out, want == 0, out)
+            # The same by the drift alone, of both against their oldest results.
+            code, out = self.run_compare([self.file(20, 0.56, "diskus", 0.85, 0.66, archive=archive), *before, *drift, "--tolerance", "inf"])
+            self.assertEqual(code, want, out)
+
+    def test_p5_bench_09b_a_tool_without_an_archive_is_compared_as_before(self):
+        # fdu is built from source: no file names an archive, old or new.
+        for now in ({}, {"archive": None}):
+            before = self.five(0.4, "fdu", 1.0, 0.4)
+            code, out = self.run_compare([self.file(20, 0.4, "fdu", 1.3, 0.31, **now), *before])
+            self.assertEqual(code, 1, out)
+            self.assertIn("T1 warm duscope/fdu: ratio 1.300 against a median of 1.000 over 5 results (+30.0%): regression", out)
+
+
+class EveryTree(unittest.TestCase):
+    """P5-BENCH-09B: `--tree all` compares every tree it can. One that cannot
+    be compared is named on stderr and sets the exit status; it hides no
+    other tree's regression."""
+
+    setUp = Compare.setUp
+    write = Compare.write
+
+    def run_compare(self, args: List[str], github: bool = False) -> "tuple[int, str, str]":
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true" if github else "false"}), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = compare.main(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def nights(self, p50s: Dict[str, Optional[float]]) -> List[str]:
+        """Five nights at 1 s on each tree of `p50s`, and, last, the current
+        result: each tree at its p50, None for a tree without a row of the
+        subject's."""
+        def several(started_at: str, values: Dict[str, Optional[float]]) -> str:
+            data = result({}, started_at=started_at)
+            data["trees"] = [{"name": t, "digest": f"d{t}"} for t in values]
+            data["results"] = [{"tree": t, "mode": "warm", "tool": "du", "p50_s": v} for t, v in values.items() if v is not None]
+            return self.write(data)
+
+        base = [several(f"2026-11-0{1 + i}T10:00:00Z", {t: 1.0 for t in p50s}) for i in range(5)]
+        return [several("2026-11-09T10:00:00Z", p50s), *base]
+
+    def test_p5_bench_09b_every_tree_is_compared_when_one_cannot_be(self):
+        args = self.nights({"T1": 1.6, "T2": None, "T3": 1.0})
+        code, out, err = self.run_compare([*args, "--tree", "all", "--annotate", "warning"], github=True)
+        self.assertEqual(code, 2, out + err)
+        slow = "T1 warm du: p50 1.600 s against a median of 1.000 s over 5 results (+60.0%): regression beyond 15%"
+        self.assertIn(slow, out.splitlines())
+        self.assertIn(f"::warning title=bench-regression::{slow}", out.splitlines())
+        # The trees after it are compared too.
+        self.assertIn("T3 warm du: p50 1.000 s against a median of 1.000 s over 5 results (+0.0%): ok", out.splitlines())
+        self.assertEqual(err.splitlines(), [f"compare.py: {args[0]}: no du result on T2 to compare"])
+        # A p50 that is no time is the same.
+        with open(args[0], encoding="utf-8") as f:
+            current = json.load(f)
+        current["results"].append({"tree": "T2", "mode": "warm", "tool": "du", "p50_s": None})
+        with open(args[0], "w", encoding="utf-8") as f:
+            json.dump(current, f)
+        code, out, err = self.run_compare([*args, "--tree", "all"])
+        self.assertEqual(code, 2, out + err)
+        self.assertIn(slow, out.splitlines())
+        self.assertEqual(err.splitlines(), [f"compare.py: {args[0]}: the du p50 on T2 warm is not a positive time: None"])
+
+    def test_p5_bench_09b_one_named_tree_answers_as_before(self):
+        args = self.nights({"T1": 1.6, "T2": None, "T3": 1.0})
+        self.assertEqual(self.run_compare([*args, "--tree", "T2"]),
+                         (2, "", f"compare.py: {args[0]}: no du result on T2 to compare\n"))
+        self.assertEqual(self.run_compare([*args, "--tree", "T1"])[0], 1)
+        self.assertEqual(self.run_compare([*args, "--tree", "T3"])[0], 0)
+        # And all of them, when each can be compared.
+        self.assertEqual(self.run_compare([*self.nights({"T1": 1.0, "T3": 1.6}), "--tree", "all"])[0], 1)
+        self.assertEqual(self.run_compare([*self.nights({"T1": 1.0, "T3": 1.0}), "--tree", "all"])[0], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

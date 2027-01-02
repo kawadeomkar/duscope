@@ -10,9 +10,10 @@ runner is set up, and what keeps a public repository's code off them.
 Every night at 03:17 Pacific the workflow runs `bench/run.sh` (the three trees,
 the pinned competitors, warm and cold caches) on bench-linux, and on bench-macos
 when it is not [paused](#paused), as it is now, and pushes the result files to
-the `bench-results` branch as `<date>-<platform>.json`, with the index, main
-path, rescan and redraw measurements beside them as
-`<date>-<platform>-index.json`, `-save.json`, `-rescan.json` and `-redraw.json`.
+the `bench-results` branch as `<date>-<platform>-<run id>.json`, the run being
+the workflow's, with the index, main path, rescan and redraw measurements beside
+them as `<date>-<platform>-index-<run id>.json`, `-save-`, `-rescan-` and
+`-redraw-`.
 [bench/README.md](../bench/README.md) documents the harness and the result file;
 `bench/compare.py` reads the files as baselines.
 

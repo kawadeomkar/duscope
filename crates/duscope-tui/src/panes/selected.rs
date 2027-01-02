@@ -3,7 +3,10 @@
 //! scan as 16-cell bars with percentages, the type, the modification time,
 //! and the mode and owner (`—` where the scan did not collect them, a basic
 //! scan). Folded under the map, the same facts two to a row, as many as
-//! its four rows hold. Each value is the entry's own, or its parent's.
+//! its four rows hold. Each value is the entry's own, or its parent's: the
+//! size is the entry's own, and the shares are of what its folder counts
+//! for it, as `tree`'s are. Where that is less, its bytes charged at
+//! another hard link or clone, the size is marked `uncharged`.
 
 use duscope_core::query::Node;
 use duscope_core::rules::{Class, ext};
@@ -104,6 +107,32 @@ fn counts(node: &Node) -> String {
     }
 }
 
+/// The size of `node` in full, marked where its folder does not count it.
+fn size_spans(canvas: &Canvas<'_>, ctx: &Context<'_>, node: &Node) -> Vec<Span> {
+    let roles = canvas.pack.roles;
+    let mut spans = vec![Span::new(full_size(ctx.size(node)), roles.text)];
+    if ctx.uncharged(node) {
+        spans.push(Span::new(" · uncharged", roles.overlay1));
+    }
+    spans
+}
+
+/// The shares of `node`, of its parent and of the scan, as `tree` gives
+/// them: of the bytes counted for it, and the whole of itself for the root,
+/// which has no parent.
+fn shares(ctx: &Context<'_>, node: &Node) -> (f64, f64) {
+    let counted = ctx.counted(node);
+    let in_parent = if node.id == 0 {
+        ctx.size(node)
+    } else {
+        counted
+    };
+    (
+        Context::share(in_parent, ctx.size(&ctx.parent(node))),
+        Context::share(counted, ctx.size(&ctx.view.node(0))),
+    )
+}
+
 /// A share of the selected pane: the bar, then the percentage to a tenth.
 fn share_spans(canvas: &Canvas<'_>, share: f64, color: Color) -> Vec<Span> {
     let mut spans = canvas.bar(share, SELECTED_BAR, color);
@@ -118,34 +147,16 @@ fn share_spans(canvas: &Canvas<'_>, share: f64, color: Color) -> Vec<Span> {
 pub(super) fn selected_rows(canvas: &Canvas<'_>, ctx: &Context<'_>, id: u32) -> Vec<Row> {
     let roles = canvas.pack.roles;
     let node = ctx.view.node(id);
-    let parent = ctx.parent(&node);
-    let root = ctx.view.node(0);
+    let (of_parent, of_scan) = shares(ctx, &node);
     let color = ctx.color(&node);
     vec![
         Row::Text(vec![Span::bold(ctx.name(id, false), roles.text)]),
         Row::Text(vec![Span::new(parent_path(ctx, &node), roles.overlay1)]),
         Row::Blank,
-        Row::Fact(
-            "size",
-            vec![Span::new(full_size(ctx.size(&node)), roles.text)],
-        ),
+        Row::Fact("size", size_spans(canvas, ctx, &node)),
         Row::Fact("files", vec![Span::new(counts(&node), roles.text)]),
-        Row::Fact(
-            "parent",
-            share_spans(
-                canvas,
-                Context::share(ctx.size(&node), ctx.size(&parent)),
-                color,
-            ),
-        ),
-        Row::Fact(
-            "scan",
-            share_spans(
-                canvas,
-                Context::share(ctx.size(&node), ctx.size(&root)),
-                color,
-            ),
-        ),
+        Row::Fact("parent", share_spans(canvas, of_parent, color)),
+        Row::Fact("scan", share_spans(canvas, of_scan, color)),
         Row::Fact(
             "type",
             vec![
@@ -185,8 +196,7 @@ pub fn selected(canvas: &mut Canvas<'_>, area: Rect, ctx: &Context<'_>, id: u32)
 pub fn folded(canvas: &mut Canvas<'_>, area: Rect, ctx: &Context<'_>, id: u32) {
     let roles = canvas.pack.roles;
     let node = ctx.view.node(id);
-    let parent = ctx.parent(&node);
-    let root = ctx.view.node(0);
+    let (of_parent, of_scan) = shares(ctx, &node);
     let color = ctx.color(&node);
     let end = area.right();
     let half = area.x + area.width / 2;
@@ -207,29 +217,12 @@ pub fn folded(canvas: &mut Canvas<'_>, area: Rect, ctx: &Context<'_>, id: u32) {
     );
     let pairs: [[(&str, Vec<Span>); 2]; 3] = [
         [
-            (
-                "size",
-                vec![Span::new(full_size(ctx.size(&node)), roles.text)],
-            ),
+            ("size", size_spans(canvas, ctx, &node)),
             ("files", vec![Span::new(counts(&node), roles.text)]),
         ],
         [
-            (
-                "parent",
-                share_spans(
-                    canvas,
-                    Context::share(ctx.size(&node), ctx.size(&parent)),
-                    color,
-                ),
-            ),
-            (
-                "scan",
-                share_spans(
-                    canvas,
-                    Context::share(ctx.size(&node), ctx.size(&root)),
-                    color,
-                ),
-            ),
+            ("parent", share_spans(canvas, of_parent, color)),
+            ("scan", share_spans(canvas, of_scan, color)),
         ],
         [
             (

@@ -1,8 +1,12 @@
 //! The largest view (`3`): the largest files under the map's root, the
 //! in-app `top --files`, from the saved scan's own ranking where it has
 //! one. A row is a file with its size, its share of the root and the
-//! folder it is in, relative to the root. The rows are worked out once for
-//! a root and a mask. A mask matches each file's path, so with one the
+//! folder it is in, relative to the root. The size, which ranks the rows,
+//! is the file's own, each link's in full; the share is of the bytes the
+//! root counts for it, so that the shares add up, and a file counted at
+//! another hard link or clone says `uncharged` in its bar's place. The rows
+//! are worked out once for a root and a mask. A mask matches each file's
+//! path, so with one the
 //! files are ranked from the first [`WALK_BUDGET`] entries under the root,
 //! read in id order, and where the root holds more the title says how many
 //! were read.
@@ -13,17 +17,16 @@ use duscope_core::query::{SizeKind, SortKey, ids, ranked, ranked_files};
 use duscope_treemap::paint::compact;
 use ratatui_core::layout::Rect;
 
-use super::Viewing;
 use super::table::{self, Col};
+use super::{SHARE, Viewing, share_cell};
 use crate::layout::inner;
 use crate::mask::WALK_BUDGET;
 use crate::panes::Context;
-use crate::widgets::{Canvas, Span, border, percent, thousands};
+use crate::widgets::{Canvas, Span, border, thousands};
 
 /// The files listed.
 pub const LIMIT: usize = 1000;
 const SIZE: u16 = 6;
-const SHARE: u16 = 13;
 
 /// The largest files under `root`, those the mask keeps, largest first.
 #[must_use]
@@ -146,8 +149,6 @@ pub fn draw(
         .take(visible)
         .map(|&id| {
             let node = ctx.view.node(id);
-            let bytes = ctx.size(&node);
-            let share = Context::share(bytes, whole);
             let color = ctx.color(&node);
             let current = id == selected;
             let marked = viewing.marked_name(canvas, id, ctx.name(id, false));
@@ -155,13 +156,11 @@ pub fn draw(
             // The nearest folders tell the most; the path's start is the
             // map's root, which the title names.
             let parent = canvas.cut_left(&ctx.path(node.parent), cols[3].width);
-            let mut bar = canvas.bar(share, 8, color);
-            bar.push(Span::new(format!(" {:>3}%", percent(share)), roles.subtext));
             table::Row {
                 cells: vec![
                     table::name_cell(canvas, name, color, current),
-                    vec![Span::new(compact(bytes), roles.text)],
-                    bar,
+                    vec![Span::new(compact(ctx.size(&node)), roles.text)],
+                    share_cell(canvas, ctx, &node, whole, color),
                     vec![Span::new(parent, roles.subtext)],
                 ],
                 current,

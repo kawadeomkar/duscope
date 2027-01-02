@@ -1516,6 +1516,178 @@ fn p1_bench_01_macos_sweeps_read_the_trees_the_harness_reads() {
     );
 }
 
+/// A scratch checkout for a step that runs `bench/run.sh`: the harness's
+/// own Python files, and for `bench/run.sh` a stand-in that writes its
+/// arguments, one a line, to `$STUB_DIR/args` and names a result file.
+fn checkout_with_a_stub_harness(step: &Step) -> PathBuf {
+    let bench = step.dir.join("harness-checkout/bench");
+    fs::create_dir_all(&bench).unwrap();
+    for entry in fs::read_dir(root().join("bench")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "py") {
+            fs::copy(&path, bench.join(path.file_name().unwrap())).unwrap();
+        }
+    }
+    step.stub(
+        "harness-stub",
+        "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > \"$STUB_DIR/args\"\necho result > \"$STUB_DIR/result.json\"\n\
+         echo \"$STUB_DIR/result.json\"\n",
+    );
+    fs::copy(step.dir.join("bin/harness-stub"), bench.join("run.sh")).unwrap();
+    bench.parent().unwrap().to_path_buf()
+}
+
+/// What `script`, run with the harness's modules to import, prints as JSON.
+fn harness_python(script: &str, args: &[&str]) -> Value {
+    let out = Command::new(python())
+        .args(["-B", "-E", "-s", "-c"])
+        .arg(format!(
+            "import json, sys\nsys.path.insert(0, 'bench')\n{script}"
+        ))
+        .args(args)
+        .current_dir(root())
+        .output()
+        .unwrap();
+    serde_json::from_str(&succeeded(&out, script)).unwrap()
+}
+
+/// P5-BENCH-09B: bench-linux's nightly times diskus at its default and, as
+/// commands of their own, at each other count the acceptance run's pick part
+/// chooses among (bench/acceptance.py), by the same names and with the pinned
+/// binary the harness installs, whenever it measures diskus at all.
+#[test]
+fn p5_bench_09b_the_linux_nightly_times_diskus_at_the_counts_the_judge_picks_among() {
+    let script = job(&jobs(&read(NIGHTLY)), "bench-linux").step_script("Run the harness");
+    let step = Step::new();
+    let checkout = checkout_with_a_stub_harness(&step);
+    // A space in the path: the command line must keep the binary one word.
+    let home = step.dir.join("bench home");
+    let python = python();
+    // The `--command` tools the step's harness arguments name, read by the
+    // harness's own parser: each one's words.
+    let commands = |competitors: &str| -> Value {
+        let _ = fs::remove_file(step.dir.join("args"));
+        let vars = [
+            ("BENCH_HOME", home.to_str().unwrap()),
+            ("DUSCOPE_BIN", "/usr/local/bin/duscope"),
+            ("PYTHON", python.to_str().unwrap()),
+            ("TREES", "all"),
+            ("COMPETITORS", competitors),
+            ("MODE", "both"),
+            ("SCALE", "1"),
+        ];
+        succeeded(&step.run(&script, &checkout, &vars), competitors);
+        assert_eq!(step.outputs()["status"], "0", "{competitors}");
+        let args = fs::read_to_string(step.dir.join("args")).unwrap();
+        let args: Vec<&str> = args.lines().collect();
+        harness_python(
+            "import harness, shlex\n\
+             args = harness.parser().parse_args(sys.argv[1:])\n\
+             assert (args.mode, args.trees, args.competitors) == ('both', 'all', sys.argv[sys.argv.index('--competitors') + 1])\n\
+             print(json.dumps({n: shlex.split(c) for n, c in harness._pairs(args.command, '--command').items()}))",
+            &args,
+        )
+    };
+    let binary = home.join("tools/bin/diskus");
+    let picks = harness_python(
+        "import acceptance, os, tools\n\
+         cores = os.cpu_count()\n\
+         found = {m: acceptance.pick_candidates('linux', m, tools.COMPETITORS, cores) for m in ('warm', 'cold')}\n\
+         print(json.dumps(sorted({n for names in found.values() for n in names if n.startswith('diskus-j')})))",
+        &[],
+    );
+    let picks: Vec<&str> = picks
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| name.as_str().unwrap())
+        .collect();
+    assert_eq!(picks.len(), 2, "{picks:?}");
+    let want: BTreeMap<&str, Value> = picks
+        .iter()
+        .map(|name| {
+            let count = name.strip_prefix("diskus-j").unwrap();
+            (
+                *name,
+                json!([binary.to_str().unwrap(), "{tree}", "-j", count]),
+            )
+        })
+        .collect();
+    assert_eq!(commands("all"), json!(want));
+    assert_eq!(commands("du, diskus"), json!(want));
+    // Without diskus there is no binary to run.
+    for competitors in ["pdu,fdu", "none"] {
+        assert_eq!(commands(competitors), json!({}), "{competitors}");
+    }
+}
+
+/// P5-BENCH-09B: each bench job runs the timing tests no pull request runs,
+/// once, on the night's trees and with the night's duscope, whatever an
+/// earlier step did; and each name `bench/run.sh timings` gives `cargo test
+/// --exact`, which answers a name no test has with a pass, is an ignored test
+/// in the file a panic is matched against, with the bounds' messages the
+/// harness knows a miss by.
+#[test]
+fn p5_bench_09b_the_nightly_runs_each_timing_test_by_a_name_that_exists() {
+    let jobs = jobs(&read(NIGHTLY));
+    let step = Step::new();
+    let checkout = checkout_with_a_stub_harness(&step);
+    step.stub(
+        "caffeinate",
+        "#!/usr/bin/env bash\n[[ $1 == -is ]] || exit 9\nshift\nexec \"$@\"\n",
+    );
+    for name in ["bench-macos", "bench-linux"] {
+        let job = job(&jobs, name);
+        let at = job
+            .lines
+            .iter()
+            .position(|line| line.trim() == "- name: Timing tests")
+            .unwrap();
+        assert_eq!(
+            job.lines[at + 1].trim(),
+            "if: ${{ !cancelled() }}",
+            "{name}"
+        );
+        let script = job.step_script("Timing tests");
+        assert_eq!(script.contains("caffeinate -is "), name == "bench-macos");
+        let _ = fs::remove_file(step.dir.join("args"));
+        let vars = [
+            ("BENCH_HOME", "/bench home"),
+            ("DUSCOPE_BIN", "/night/duscope"),
+        ];
+        succeeded(&step.run(&script, &checkout, &vars), name);
+        assert_eq!(
+            fs::read_to_string(step.dir.join("args")).unwrap(),
+            "timings\n--duscope\n/night/duscope\n--trees-dir\n/bench home/trees\n",
+            "{name}"
+        );
+    }
+    let tests = harness_python(
+        "import harness\n\
+         print(json.dumps([[t.source, t.name.split('::')[-1], list(t.missed)] for t in harness.TIMINGS]))",
+        &[],
+    );
+    let tests = tests.as_array().unwrap();
+    assert_eq!(tests.len(), 11);
+    for test in tests {
+        let (source, name) = (test[0].as_str().unwrap(), test[1].as_str().unwrap());
+        let text = read(source);
+        let (before, after) = text
+            .split_once(&format!("\nfn {name}() {{\n"))
+            .unwrap_or_else(|| panic!("no test {name} in {source}"));
+        let attributes = before.rsplit("\n\n").next().unwrap();
+        assert!(
+            attributes.contains("#[test]\n#[ignore"),
+            "{name}: {attributes}"
+        );
+        let body = after.split("\n}\n").next().unwrap();
+        for message in test[2].as_array().unwrap() {
+            let message = format!("\"{}\"", message.as_str().unwrap());
+            assert!(body.contains(&message), "{name}: {message}");
+        }
+    }
+}
+
 /// git with a private configuration and no automatic maintenance.
 fn git(step: &Step, cwd: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -1700,6 +1872,46 @@ fn p0_bench_02_publish_commits_the_result_files_to_bench_results() {
     );
 }
 
+/// P5-BENCH-09B: the branch's README says what the publish step writes now:
+/// a run renews it when its text differs from the workflow's, in the commit
+/// that adds the run's files, and leaves it alone when it does not.
+#[test]
+fn p5_bench_09b_publish_renews_the_branchs_readme() {
+    let origin = Origin::new();
+    let readme = || origin.query(&["show", "bench-results:README.md"]);
+    // The branch as an older workflow left it.
+    let (step, work) = (&origin.step, origin.step.dir.join("work"));
+    git(step, &work, &["switch", "-q", "--orphan", "bench-results"]);
+    fs::write(
+        work.join("README.md"),
+        "one `<date>-<platform>.json` per\nrunner and day\n",
+    )
+    .unwrap();
+    git(step, &work, &["add", "README.md"]);
+    git(step, &work, &["commit", "-q", "-m", "an older README"]);
+    git(step, &work, &["push", "-q", &origin.url, "bench-results"]);
+    let count = || origin.query(&["rev-list", "--count", "bench-results"]);
+
+    origin.publish_run("100", &[("2026-10-25-linux.json", "{\"l\": 1}\n")]);
+    let renewed = readme();
+    assert!(
+        renewed.contains("one `<date>-<platform>-<run id>.json`"),
+        "{renewed}"
+    );
+    assert!(!renewed.contains("runner and day"), "{renewed}");
+    assert_eq!(count(), "2\n");
+    let changed =
+        |rev: &str| origin.query(&["diff-tree", "--no-commit-id", "--name-only", "-r", rev]);
+    assert_eq!(
+        changed("bench-results"),
+        "2026-10-25-linux-100.json\nREADME.md\n"
+    );
+
+    origin.publish_run("101", &[("2026-10-26-linux.json", "{\"l\": 2}\n")]);
+    assert_eq!(readme(), renewed);
+    assert_eq!(changed("bench-results"), "2026-10-26-linux-101.json\n");
+}
+
 /// The interpreter `bench/run.sh` picks: `$PYTHON`, else `/usr/bin/python3`,
 /// else `python3`.
 fn python() -> OsString {
@@ -1826,6 +2038,117 @@ fn p5_bench_09_publish_compares_each_result_and_warns_of_failing_gates() {
     );
     assert!(!stdout.contains("top_p50_ms"), "{stdout}");
     assert!(!stdout.contains("::error"), "{stdout}");
+}
+
+/// P5-BENCH-09B: ci.yml's `bench-regression` holds a result to the newest
+/// five on main, which steps of 14% each pass, and to the oldest five of
+/// those it fetched: beyond 30% of them it prints one warning on the run,
+/// whatever number of figures drifted, and the job's verdict stays the
+/// first comparison's.
+#[test]
+fn p5_bench_09b_a_drift_on_main_is_a_warning() {
+    let script = job(&jobs(&read(".github/workflows/ci.yml")), "bench-regression")
+        .step_script("Compare with main");
+    let step = Step::new();
+    // The step's `python3` is the runner's; here, the one the tests use.
+    step.stub("python3", "#!/usr/bin/env bash\nexec \"$PYTHON\" \"$@\"\n");
+    let checkout = checkout_with_a_stub_harness(&step);
+    // The second measurement of a first beyond 15%.
+    step.stub(
+        "harness-stub",
+        "#!/usr/bin/env bash\necho \"$STUB_DIR/again.json\"\n",
+    );
+    fs::copy(
+        step.dir.join("bin/harness-stub"),
+        checkout.join("bench/run.sh"),
+    )
+    .unwrap();
+    let python = python();
+    // duscope and diskus on T1, the ratio with them: a slower duscope
+    // beside a steady diskus drifts on both figures.
+    let result = |day: usize, p50: f64| {
+        json!({
+            "schema_version": 1, "platform": "linux", "subject": "duscope",
+            "started_at": format!("2026-11-{day:02}T16:00:00Z"),
+            "host": {"arch": "x86_64", "cpu": "a CPU", "logical_cpus": 4},
+            "trees": [{"name": "T1", "digest": "d1"}],
+            "results": [
+                {"tree": "T1", "mode": "warm", "tool": "duscope", "paired_with": null, "p50_s": p50},
+                {"tree": "T1", "mode": "warm", "tool": "diskus", "paired_with": "duscope", "p50_s": 1.0,
+                 "subject_ratio_p50": p50},
+            ],
+        })
+        .to_string()
+    };
+    // `main`'s results, oldest first, as `gh run download` leaves them: each
+    // in its run's directory.
+    let compare = |main: &[f64], first: f64, again: f64| -> (Option<i32>, Vec<String>) {
+        let baselines = step.dir.join("runner-temp/baselines");
+        let _ = fs::remove_dir_all(&baselines);
+        for (i, p50) in main.iter().enumerate() {
+            let run = baselines.join(format!("{}", 500 + i));
+            fs::create_dir_all(&run).unwrap();
+            fs::write(run.join("r.json"), result(1 + i, *p50)).unwrap();
+        }
+        step.answer("first.json", &result(28, first));
+        step.answer("again.json", &result(28, again));
+        let file = step.dir.join("first.json");
+        let vars = [
+            ("FILE", file.to_str().unwrap()),
+            ("GITHUB_ACTIONS", "true"),
+            ("PYTHON", python.to_str().unwrap()),
+        ];
+        let out = step.run(&script, &checkout, &vars);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let said = stdout
+            .lines()
+            .filter(|l| l.starts_with("::"))
+            .map(str::to_owned)
+            .collect();
+        (out.status.code(), said)
+    };
+    let drift =
+        "::warning title=bench-regression::slower than main's oldest results by more than 30%:%0A";
+
+    // Three steps of 14%, five pushes each, and a fourth: +69% in all, and
+    // each within 15% of the five before it.
+    let creep: Vec<f64> = (0..4).flat_map(|step| [1.14_f64.powi(step); 5]).collect();
+    let (code, said) = compare(&creep, 1.14_f64.powi(4), 0.0);
+    assert_eq!(code, Some(0), "{said:?}");
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with(drift), "{said:?}");
+    for figure in [
+        "T1 warm duscope: p50 1.689 s",
+        "T1 warm duscope/diskus: ratio 1.689",
+    ] {
+        assert!(said[0].contains(figure), "{figure}: {said:?}");
+    }
+    assert!(
+        said[0].contains("against the oldest 5, a median of 1.000 s (+68.9%)"),
+        "{said:?}"
+    );
+    // Two steps are 30%, not beyond it; five results or fewer hold no older
+    // ones to drift from.
+    for (main, now) in [(&creep[..10], 1.14_f64.powi(2)), (&creep[..5], 1.1)] {
+        assert_eq!(compare(main, now, 0.0), (Some(0), vec![]), "{now}");
+    }
+    // A regression fails the job as before, the drift read from the second
+    // measurement, which decides.
+    let (code, said) = compare(&creep, 2.0, 2.0);
+    assert_eq!(code, Some(1), "{said:?}");
+    assert!(
+        said.iter()
+            .any(|l| l.starts_with("::error title=bench-regression::")),
+        "{said:?}"
+    );
+    assert_eq!(
+        said.iter().filter(|l| l.starts_with(drift)).count(),
+        1,
+        "{said:?}"
+    );
+    let (code, said) = compare(&creep, 2.0, 1.1);
+    assert_eq!(code, Some(0), "{said:?}");
+    assert!(!said.iter().any(|l| l.starts_with(drift)), "{said:?}");
 }
 
 #[test]

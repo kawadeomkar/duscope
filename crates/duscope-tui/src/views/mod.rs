@@ -21,17 +21,18 @@ pub mod table;
 pub mod types;
 
 use std::cell::RefCell;
-use std::cmp::Reverse;
 use std::ops::Range;
 use std::rc::Rc;
 
-use duscope_core::query::{SortKey, children, sort_siblings};
+use duscope_core::query::{Node, SortKey, children, sort_siblings};
+use duscope_treemap::cells::Color;
 use ratatui_core::layout::Rect;
 
 use crate::mark::{Freed, Marks};
 use crate::mask::Mask;
 use crate::panes::Context;
-use crate::widgets::Canvas;
+use crate::path::largest_first;
+use crate::widgets::{Canvas, Span, percent};
 
 /// The rows of a list kept: the folders visited last.
 const KEPT_LISTS: usize = 8;
@@ -183,7 +184,8 @@ impl Viewing<'_> {
         Rc::clone(&self.listed(ctx, dir).ids)
     }
 
-    /// [`Viewing::children`], with their sizes added up as they run.
+    /// [`Viewing::children`], with what the folder counts for them added
+    /// up as they run.
     #[must_use]
     pub fn listed(&self, ctx: &Context<'_>, dir: u32) -> Rc<Children> {
         let key = (dir, self.sort);
@@ -197,10 +199,12 @@ impl Viewing<'_> {
 
     /// The children of `dir`, read in id order, the order the index keeps
     /// them in, so that whatever the sort a block of entries is read once:
-    /// each one's size, and whether the mask shows it, which the mask has
-    /// worked out for every entry once ([`Mask::shows`]). Then sorted: by
-    /// size from what was read; in another sort as `sort_siblings` sorts
-    /// them, by their names, which reads them again in the same order.
+    /// what the folder counts for each ([`Context::counted`]), and whether
+    /// the mask shows it, which the mask has worked out for every entry
+    /// once ([`Mask::shows`]). Then sorted: by size from what was read, in
+    /// `tree`'s order ([`largest_first`]); in another sort as
+    /// `sort_siblings` sorts them, by their names, which reads them again
+    /// in the same order.
     fn list(&self, ctx: &Context<'_>, dir: u32) -> Children {
         let (view, size) = (ctx.view, ctx.opts.size);
         let node = view.node(dir);
@@ -209,15 +213,14 @@ impl Viewing<'_> {
                 .filter_map(|id| {
                     let kid = view.node(id);
                     let shows = self.mask.is_none_or(|mask| mask.shows(ctx, &kid));
-                    shows.then(|| (id, kid.size(size)))
+                    shows.then(|| (id, ctx.counted(&kid)))
                 })
                 .collect()
         } else {
             Vec::new()
         };
         let sorted = if self.sort == Sort::Size {
-            // Stable: equals keep their order, as `path::siblings` has it.
-            read.sort_by_key(|&(_, bytes)| Reverse(bytes));
+            largest_first(view, node.files_end, &mut read);
             read
         } else {
             let mut ids: Vec<u32> = read.iter().map(|&(id, _)| id).collect();
@@ -245,18 +248,19 @@ impl Viewing<'_> {
 }
 
 /// A folder's children in a sort, those the mask keeps, and the running
-/// total of their sizes: what a `… n more` row adds up, without reading
-/// them again.
+/// total of what the folder counts for them: what a `… n more` row adds up,
+/// without reading them again.
 #[derive(Debug)]
 pub struct Children {
     /// The ids, in the sort.
     pub ids: Rc<Vec<u32>>,
-    /// The bytes of the first `i` ids, at `i`: one more than the ids.
+    /// The bytes counted for the first `i` ids, at `i`: one more than the
+    /// ids.
     sums: Vec<u64>,
 }
 
 impl Children {
-    /// The bytes of the ids in `range`.
+    /// The bytes counted for the ids in `range`.
     #[must_use]
     pub fn bytes(&self, range: Range<usize>) -> u64 {
         let last = self.sums.len().saturating_sub(1);
@@ -311,6 +315,35 @@ pub fn path_title(canvas: &Canvas<'_>, pane: Rect, head: &str, path: &str, tail:
     let used = canvas.width(head) + canvas.width(tail);
     let path = canvas.cut_left(path, room.saturating_sub(used));
     format!("{head}{path}{tail}")
+}
+
+/// The share column's width: an 8-cell bar and ` 100%`.
+const SHARE: u16 = 13;
+
+/// The share cell of `node`'s row, of `whole` bytes: a bar in `color` and
+/// the percentage, of the bytes its folder counts for it. Where those are
+/// fewer than the size the row shows, its bytes charged at another hard
+/// link or clone, the share is nothing and `uncharged` stands in the empty
+/// bar's place.
+fn share_cell(
+    canvas: &Canvas<'_>,
+    ctx: &Context<'_>,
+    node: &Node,
+    whole: u64,
+    color: Color,
+) -> Vec<Span> {
+    let roles = canvas.pack.roles;
+    let share = Context::share(ctx.counted(node), whole);
+    let percent = format!("{}%", percent(share));
+    if ctx.uncharged(node) {
+        return vec![
+            Span::new("uncharged", roles.overlay1),
+            Span::new(format!("{percent:>4}"), roles.subtext),
+        ];
+    }
+    let mut cell = canvas.bar(share, 8, color);
+    cell.push(Span::new(format!(" {percent:>4}"), roles.subtext));
+    cell
 }
 
 /// `text` with no control characters and no newlines: what a table may

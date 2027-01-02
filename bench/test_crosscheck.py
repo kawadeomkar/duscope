@@ -14,7 +14,7 @@ import os
 import shutil
 import tempfile
 import unittest
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 from unittest import mock
 
 import crosscheck
@@ -60,6 +60,25 @@ class Crosscheck(unittest.TestCase):
             self.assertFalse(crosscheck.is_nightly(dict(new, kind=kind), "duscope"), kind)
         self.assertFalse(crosscheck.is_nightly(dict(new, platform="macos"), "duscope"))
         self.assertFalse(crosscheck.is_nightly(new, "du"))
+
+    def test_p5_bench_09b_a_ratio_to_another_build_of_the_competitor_is_not_compared(self):
+        def built(data: dict, archive: Optional[str]) -> dict:
+            for entry in data["tools"]:
+                if entry["name"] == "diskus":
+                    entry["archive"] = archive
+            return data
+        ratios = {("T1", "warm", "diskus"): 0.35, ("T1", "warm", "fdu"): 1.0}
+        here = built(run_doc({("T1", "warm", "diskus"): 1.1, ("T1", "warm", "fdu"): 1.0}), "https://example.org/diskus-gnu.tar.gz")
+        for archive in ("https://example.org/diskus-musl.tar.gz", None):
+            out, outside, compared = crosscheck.lines(here, [built(nightly(ratios, "2026-11-08T17:00:00Z"), archive)], 0.15)
+            self.assertEqual((outside, compared), ([], 1))
+            self.assertEqual(out, [
+                "T1 warm duscope/diskus: 1.100 here, and bench-linux measured another build of diskus: not compared; meets the target 1.2 here",
+                "T1 warm duscope/fdu: 1.000 here, 1.000 on bench-linux (+0.0%): within 15%; meets the target 1.15 here",
+            ])
+        out, outside, compared = crosscheck.lines(
+            here, [built(nightly(ratios, "2026-11-08T17:00:00Z"), "https://example.org/diskus-gnu.tar.gz")], 0.15)
+        self.assertEqual((len(outside), compared), (1, 2))
 
     def test_p5_bench_01_each_ratio_lies_within_15_percent_either_way_or_outside(self):
         base = nightly({("T1", "warm", "diskus"): 0.354, ("T1", "warm", "fdu"): 1.096, ("T1", "cold", "diskus"): 1.087,
