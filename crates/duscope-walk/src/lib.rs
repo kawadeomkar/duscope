@@ -359,7 +359,9 @@ pub struct DirHandle {
     /// ([`platform::automounter`]): the names it lists can mount a
     /// filesystem when they are opened. The walk's root takes its volume's
     /// answer, a directory the walk crossed into its mount's, any other its
-    /// parent's.
+    /// parent's; an automount point not yet triggered is on none, since no
+    /// automounter's own filesystem holds one
+    /// ([`Provider::untriggered_automount`]).
     on_automounter: bool,
     /// Whether the walk reached it through a link followed under
     /// `--follow-symlinks`, or lies below a directory it reached so: each
@@ -1803,10 +1805,14 @@ struct Walk<'a, P: ?Sized> {
     /// The mount id `-x` keeps the walk on beside the root's
     /// ([`Provider::joined_volume`]); `None` without `-x`.
     joined: Option<u64>,
-    /// Each mount id met so far: its class (`None` when it could not be
-    /// read), and whether its volume has been reported.
-    mounts: Mutex<HashMap<u64, Met>>,
-    /// What a checked walk's reads of volumes share, for this walk alone.
+    /// The mounts met so far but the root's: what each is, and whether its
+    /// volume has been reported.
+    mounts: MetMounts,
+    /// The root's mount, met and reported as the walk starts. The walk holds
+    /// the root open to its end, so its id stays the root's.
+    root_mount: Arc<Met>,
+    /// What a checked walk's reads of volumes share, for this walk alone, and
+    /// what says whether the mount table changed.
     mount_table: platform::WalkMounts,
     /// What the walk leaves out, when it leaves anything out.
     excludes: Option<Excludes<'a>>,
@@ -2044,12 +2050,128 @@ struct Adopted {
 }
 
 /// A mount the walk has met.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Met {
-    /// What [`Provider::mount_info`] said, read once per mount; `None`
-    /// when it could not be read.
+    /// What [`Provider::mount_info`] said; `None` when it could not be read,
+    /// and for the root's mount, which the walk is on whatever it is.
     info: Option<VolumeInfo>,
-    reported: bool,
+    /// Whether its volume has been reported.
+    reported: AtomicBool,
+}
+
+impl Met {
+    fn new(info: Option<VolumeInfo>, reported: bool) -> Arc<Met> {
+        Arc::new(Met {
+            info,
+            reported: AtomicBool::new(reported),
+        })
+    }
+
+    /// Claims the report of its volume: true for the one caller that is to
+    /// report it.
+    fn claim(&self) -> bool {
+        !self.reported.swap(true, Ordering::Relaxed)
+    }
+
+    /// Whether `info` was read of this mount: by its mount point and its
+    /// filesystem's type. Not by its device, which is the entry's own: a
+    /// btrfs subvolume has another than the mount it lies in.
+    fn is(&self, info: &VolumeInfo) -> bool {
+        self.info
+            .as_ref()
+            .is_some_and(|met| met.mount_point == info.mount_point && met.fs_type == info.fs_type)
+    }
+}
+
+/// The mounts a walk has met, by the mount id of the entry it met each at.
+///
+/// An id names a mount only while it is mounted: Linux gives the one of a
+/// mount unmounted to the next one made. So an id met before is no answer
+/// alone. What was read of it stands while the mount table has not changed
+/// since ([`platform::mount_changes`]). After a change, or where nothing says
+/// whether there was one, the mount is read again and compared with each one
+/// met on the id ([`Met::is`]): it is one of them, or one met for the first
+/// time. Every one is kept, so two workers that read an id before and after a
+/// change need no order between them. Mounts whose id is not known (0) stay
+/// apart, or all pass for the root's where its id is not known either.
+///
+/// Cases left:
+/// - A mount at the point of another of its type, on its id, passes for it
+///   and has no volume row of its own.
+/// - A mount that is moved, or has a folder above its point renamed, and is
+///   then met again has a row at each of its two points.
+/// - An entry whose mount was unmounted after its folder was listed takes the
+///   answer of the mount on its id by then, and can take its volume row too.
+/// - Where a mount of the same device is at such an entry's place by then,
+///   what is read there stands for the entry's id ([`platform::answers_for`]),
+///   and so for another mount on it.
+#[derive(Debug, Default)]
+struct MetMounts(Mutex<HashMap<u64, Vec<MetOn>>>);
+
+/// A mount met on a mount id.
+#[derive(Debug)]
+struct MetOn {
+    met: Arc<Met>,
+    /// What [`platform::mount_changes`] gave before the last time it was
+    /// read there; `None` where that says nothing of the id's next mount.
+    as_of: Option<u64>,
+}
+
+impl MetMounts {
+    /// The mount of an entry on `mnt_id`: as met before, where `changes`,
+    /// asked after the entry was listed, is what it was then; else as `read`
+    /// reads it now, which waits for no other worker and holds up none, and
+    /// says whether what it read answers for the id
+    /// ([`platform::answers_for`]).
+    fn meet(
+        &self,
+        mnt_id: u64,
+        changes: Option<u64>,
+        read: impl FnOnce() -> (Option<VolumeInfo>, bool),
+    ) -> Arc<Met> {
+        let standing = {
+            let mounts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            mounts.get(&mnt_id).and_then(|on| {
+                let on = on
+                    .iter()
+                    .find(|on| changes.is_some() && on.as_of == changes);
+                on.map(|on| Arc::clone(&on.met))
+            })
+        };
+        standing.unwrap_or_else(|| {
+            let (info, answers) = read();
+            self.keep(mnt_id, changes.filter(|_| answers), info)
+        })
+    }
+
+    /// The mount `info` was read of, met on `mnt_id` before or now. One that
+    /// could not be read is none of those met, and is kept only where it
+    /// stands for the id.
+    fn keep(&self, mnt_id: u64, as_of: Option<u64>, info: Option<VolumeInfo>) -> Arc<Met> {
+        let mut mounts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let on = mounts.entry(mnt_id).or_default();
+        if let Some(info) = &info
+            && let Some(before) = on.iter_mut().find(|on| on.met.is(info))
+        {
+            before.as_of = before.as_of.max(as_of);
+            return Arc::clone(&before.met);
+        }
+        let met = Met::new(info, false);
+        if met.info.is_some() || as_of.is_some() {
+            on.push(MetOn {
+                met: Arc::clone(&met),
+                as_of,
+            });
+        }
+        met
+    }
+
+    /// Claims the report of `volume`, of an entry on `mnt_id` whose mount
+    /// could not be read before the walk entered it: false where a mount met
+    /// on the id is the one, and is reported.
+    fn claim_entered(&self, mnt_id: u64, volume: &VolumeInfo) -> bool {
+        self.keep(mnt_id, None, Some(volume.clone())).claim()
+    }
 }
 
 /// The entry of the root `held` holds, read through its descriptors
@@ -2191,13 +2313,8 @@ pub fn walk_with<P: Provider + ?Sized>(
         } else {
             None
         },
-        mounts: Mutex::new(HashMap::from([(
-            root_mnt_id,
-            Met {
-                info: None,
-                reported: true,
-            },
-        )])),
+        mounts: MetMounts::default(),
+        root_mount: Met::new(None, true),
         mount_table,
         excludes: Excludes::new(opts),
         containers: containers(provider, opts),
@@ -2735,13 +2852,15 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
                 let target = resolved.get_mut(i).and_then(Option::take);
                 let path = ChildPath::new(dir, &entry.name, target.as_deref());
                 let mut skip = excluded;
+                let mut on_automounter = dir.on_automounter;
                 if skip.is_none() && self.containers.contains(&(entry.dev, entry.ino)) {
                     adopted.excluded += 1;
                     skip = Some(Skip::Containers);
                 }
                 if skip.is_none() {
                     let met = adopted.volumes.len();
-                    skip = self.decide(dir, entry, &path, &mut adopted.volumes, &automounts);
+                    (skip, on_automounter) =
+                        self.decide(dir, entry, &path, &mut adopted.volumes, &automounts);
                     // The tag is read only in a directory the walk would
                     // enter, so a skipped mount is never touched.
                     if skip.is_none() && self.tagged(&path) {
@@ -2768,11 +2887,6 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
                 // descriptor open, and opens below a kept one.
                 let hard_linked = entry.share == Share::Hardlink && entry.nlink > 1;
                 let parent_fd = dir.kept_fd().filter(|_| target.is_none() && !hard_linked);
-                let on_automounter = if crossing(dir, entry) {
-                    self.automounter_at(entry.mnt_id)
-                } else {
-                    dir.on_automounter
-                };
                 let mut handle = self.child(dir, id, target, entry, parent_fd);
                 handle.automount = self.mounts_on_open(dir, entry, on_automounter, &automounts);
                 handle.on_automounter = on_automounter;
@@ -2896,12 +3010,16 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
     /// until it is mounted, and the mount it still carries is its parent's,
     /// so it is neither classified nor reported. A mount's volume is added
     /// to `volumes` the first time it is met, read in full only when the
-    /// walk enters it. `None` enters.
+    /// walk enters it. `None` enters. Beside it, whether the mount the
+    /// directory is on is an automounter's
+    /// ([`DirHandle::on_automounter`]): the answer of the mount met here,
+    /// where it is a crossing.
     ///
     /// The bind-cycle test ([`DirHandle::on_path`]) compares at most about
     /// [`DEEP`] directories one by one, however deep `dir` lies; a mount is
-    /// classified once, and the classification is kept for the volume row
-    /// of a mount that is not entered.
+    /// classified once while the mount table does not change
+    /// ([`MetMounts`]), and the classification is kept for the volume row of
+    /// a mount that is not entered.
     fn decide(
         &self,
         dir: &DirHandle,
@@ -2909,17 +3027,18 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
         path: &ChildPath<'_>,
         volumes: &mut Vec<VolumeInfo>,
         automounts: &OnceCell<Option<VolumeClass>>,
-    ) -> Option<Skip> {
+    ) -> (Option<Skip>, bool) {
         let cycle = dir.on_path(entry.dev, entry.ino);
         if !crossing(dir, entry) {
-            return if cycle {
+            let skip = if cycle {
                 Some(Skip::BindCycle)
             } else {
                 self.provider.skip(dir, entry, self.opts)
             };
+            return (skip, dir.on_automounter);
         }
         if self.provider.untriggered_automount(entry) {
-            return if cycle {
+            let skip = if cycle {
                 Some(Skip::BindCycle)
             } else if self.opts.one_file_system {
                 Some(Skip::OneFileSystem)
@@ -2928,9 +3047,11 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
             } else {
                 self.provider.skip(dir, entry, self.opts)
             };
+            return (skip, false);
         }
         let met = self.met(dir, entry, path);
-        let class = met.as_ref().map(|info| info.class);
+        let class = met.info.as_ref().map(|info| info.class);
+        let on_automounter = met.info.as_ref().is_some_and(platform::automounter);
         let skip = match class {
             _ if cycle => Some(Skip::BindCycle),
             Some(VolumeClass::Kernel) => Some(Skip::Kernel),
@@ -2948,8 +3069,7 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
         // directory of the Data volume through its firmlink, or the other
         // way round), so it reports no volume of its own.
         let provider_skip = skip.is_some_and(|s| s == Skip::Firmlinked);
-        if !provider_skip && self.claim(entry.mnt_id) {
-            let on_automounter = met.as_ref().is_some_and(platform::automounter);
+        if !provider_skip && met.claim() {
             let volume = match skip {
                 None if dir.checked => {
                     let automount = self.mounts_on_open(dir, entry, on_automounter, automounts);
@@ -2957,16 +3077,18 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
                         .ok()
                 }
                 None => self.provider.volume(path.get()).ok(),
-                Some(_) => met,
+                Some(_) => met.info.clone(),
             };
-            if let Some(mut volume) = volume {
+            if let Some(mut volume) = volume.filter(|volume| {
+                met.info.is_some() || self.mounts.claim_entered(entry.mnt_id, volume)
+            }) {
                 volume.dev = entry.dev;
                 volume.mnt_id = entry.mnt_id;
                 volume.reason = skip;
                 volumes.push(volume);
             }
         }
-        skip
+        (skip, on_automounter)
     }
 
     /// The handle of `entry`, a directory of `dir` the walk enters, numbered
@@ -2986,37 +3108,28 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
         handle
     }
 
-    /// What [`Provider::mount_info`] says of the mount `entry` of `dir`
-    /// crossed into at `path`, read the first time the mount is met; `None`
-    /// when it cannot be read. A checked walk reads it through `dir`'s
+    /// The mount `entry` of `dir` crossed into at `path`, with what
+    /// [`Provider::mount_info`] says of it, read the first time the mount is
+    /// met and where its id may be another's since ([`MetMounts`]); the
+    /// root's as the walk met it first. A checked walk reads it through `dir`'s
     /// descriptor, never by path ([`WalkOptions::held_root`]), but for a
     /// directory a followed link leads to: the link's name is not the
     /// directory's, so its mount is read at the path the link resolved to,
     /// as an unchecked walk reads it.
-    fn met(&self, dir: &DirHandle, entry: &Entry, path: &ChildPath<'_>) -> Option<VolumeInfo> {
-        if let Some(met) = self
-            .mounts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&entry.mnt_id)
-        {
-            return met.info.clone();
+    fn met(&self, dir: &DirHandle, entry: &Entry, path: &ChildPath<'_>) -> Arc<Met> {
+        if entry.mnt_id == self.root_mnt_id {
+            return Arc::clone(&self.root_mount);
         }
-        let info = if dir.checked && path.target.is_none() {
-            platform::checked_mount_info(&self.mount_table, dir, entry).ok()
-        } else {
-            self.provider.mount_info(path.get(), entry.dev).ok()
-        };
-        self.mounts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(entry.mnt_id)
-            .or_insert(Met {
-                info,
-                reported: false,
-            })
-            .info
-            .clone()
+        let changes = platform::mount_changes(&self.mount_table, entry.mnt_id);
+        self.mounts.meet(entry.mnt_id, changes, || {
+            let info = if dir.checked && path.target.is_none() {
+                platform::checked_mount_info(&self.mount_table, dir, entry).ok()
+            } else {
+                self.provider.mount_info(path.get(), entry.dev).ok()
+            };
+            let answers = platform::answers_for(info.as_ref(), entry, path.get());
+            (info, answers)
+        })
     }
 
     /// Whether opening `entry`, a directory of `dir` the walk enters, mounts
@@ -3055,27 +3168,6 @@ impl<P: Provider + ?Sized> Walk<'_, P> {
             Some(_) => true,
             None => false,
         }
-    }
-
-    /// Whether the mount `mnt_id`, as the walk met it, is an automounter's
-    /// ([`platform::automounter`]); `false` for one it could not read.
-    fn automounter_at(&self, mnt_id: u64) -> bool {
-        let mounts = self.mounts.lock().unwrap_or_else(PoisonError::into_inner);
-        mounts
-            .get(&mnt_id)
-            .and_then(|met| met.info.as_ref())
-            .is_some_and(platform::automounter)
-    }
-
-    /// Claims the report of the volume of `mnt_id`: true for the one caller
-    /// that is to report it.
-    fn claim(&self, mnt_id: u64) -> bool {
-        let mut mounts = self.mounts.lock().unwrap_or_else(PoisonError::into_inner);
-        let met = mounts.entry(mnt_id).or_insert(Met {
-            info: None,
-            reported: false,
-        });
-        !std::mem::replace(&mut met.reported, true)
     }
 
     /// Sends a batch, then makes the jobs it found stealable.

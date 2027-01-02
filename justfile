@@ -195,6 +195,12 @@ platform-tests:
       platform::linux::tests::one_table::p5_walk_20_a_mount_in_the_place_of_another_is_read_again
       platform::linux::tests::one_table::p5_walk_20_a_mount_below_a_renamed_folder_is_found_where_it_is
       p5_walk_20_linux_a_mount_below_a_renamed_folder_is_left_out_where_it_is
+      platform::linux::tests::mid_walk::p5_walk_21_linux_a_mount_on_the_id_of_one_unmounted_is_left_out_for_what_it_is
+      platform::linux::tests::mid_walk::p5_walk_21_linux_a_mount_on_the_id_of_one_unmounted_is_entered_for_what_it_is
+      platform::linux::tests::mid_walk::p5_walk_21_linux_a_mount_gone_since_its_listing_answers_for_no_other
+      platform::linux::tests::mid_walk::p5_walk_21_linux_a_mount_made_after_another_was_read_is_read_for_itself
+      platform::linux::tests::mid_walk::p5_walk_21_linux_links_into_one_mount_read_the_mount_table_as_one_does
+      platform::linux::tests::mid_walk::p5_walk_21_linux_a_mount_in_the_place_of_another_is_read_by_path_for_what_it_is
       p5_sec_12_linux_a_mount_after_the_listing_is_not_read
       p5_sec_12_linux_a_followed_link_is_classified_and_measured_by_its_target
       p5_sec_12_linux_an_autofs_mount_entered_reads_what_it_mounts
@@ -234,11 +240,11 @@ platform-tests:
     cargo_test() { DUSCOPE_TEST_PLATFORM=1 cargo test --release --workspace --locked "$@"; }
     debug_test() { DUSCOPE_TEST_PLATFORM=1 cargo test -p duscope --test incremental --locked "$@"; }
     # Each platform builds its own share of the lists: fifty-five in release and five in debug
-    # on macOS, fifty-three in release on Linux. A renamed test must not drop out unnoticed. A
+    # on macOS, fifty-nine in release on Linux. A renamed test must not drop out unnoticed. A
     # build that fails says so (cargo's errors are above), not that the tests were not found.
     case "$(uname -s)" in
       Darwin) expected=55 debug_expected=5 ;;
-      *) expected=53 debug_expected=0 ;;
+      *) expected=59 debug_expected=0 ;;
     esac
     listed=$(cargo_test --quiet -- --ignored --exact --list "${tests[@]}") \
       || { echo "platform-tests: the tests did not build" >&2; exit 1; }

@@ -23,18 +23,20 @@ job to finish, at one particular moment. TLC tries every order of the model's at
 
 ## Does the change touch the verified code?
 
-Last confirmed against: the commit `P5-REPO-02: …` squash-merges as, 2027-01-01, its three files below read at
-766fd3f4, the commit `P5-CORE-34: …` squash-merged as, with each name the table below cites found in them and
-the five safety configs passing. P5-REPO-02 leaves the three files as they were and cites each statement by the
-function that holds it, not by its line. P5-CORE-34 left the model as it was: it logs a root whose volume cannot
-be read (`unread_volume`), adds a function that names the folders macOS's privacy protections keep, and says in
-ScanEvent's doc where an `Error` arrives; no send, push, pop, steal, counter or check moves, and `deliver` keeps
-its order. Before it, P5-WALK-19 added the rounds of folders with more than one hard link (`HardLinks`: `adopt`
-parks such a link with no job, and `walk_with`, at each `Event::Finished`, decides the links that wait, lists
-the later ones and injects a read of each first one); the model mirrors them (`Park`, `Linked`, `parked`,
-`rounds`, `M_resolve`, `M_reinject`, tree E and the `linked` config), and `scheduler.rs` is unchanged. A change
-to these files that merged after 766fd3f4 and before P5-REPO-02 is not covered: read its diff too. Run, with
-`base=$(git log -1 --format=%h --grep='^P5-REPO-02: ' origin/main)`:
+Last confirmed against: the commit `P5-WALK-21: …` squash-merges as, 2027-01-01, its three files below read there,
+with each name the table below cites found in them and the five safety configs passing. P5-WALK-21 left the model as
+it was: in lib.rs alone, it changes how the walk tells one mount from another (`MetMounts`,
+`Walk::decide`); no send, push, pop, steal, counter or check moves, and `deliver` keeps its order. So did, since
+766fd3f4, P5-WALK-20 (one mount table for a walk), P5-CORE-28A (two functions that ask a terminal) and P5-DOC-03A (a
+comment), in lib.rs too. 766fd3f4 is the commit `P5-CORE-34: …` squash-merged as, which logs a root whose volume
+cannot be read (`unread_volume`), adds a function that names the folders macOS's privacy protections keep, and says
+in ScanEvent's doc where an `Error` arrives; none of it touches the model. Before it, P5-WALK-19 added the rounds of
+folders with more than one hard link (`HardLinks`: `adopt` parks such a link with no job, and `walk_with`, at each
+`Event::Finished`, decides the links that wait, lists the later ones and injects a read of each first one); the
+model mirrors them (`Park`, `Linked`, `parked`, `rounds`, `M_resolve`, `M_reinject`, tree E and the `linked`
+config), and `scheduler.rs` is unchanged. A change to these files that merged after 766fd3f4 and before P5-WALK-21,
+and is not named here, is not covered: read its diff too. Run, with
+`base=$(git log -1 --format=%h --grep='^P5-WALK-21: ' origin/main)`:
 
     git diff --stat "$base" -- crates/duscope-walk/src/scheduler.rs crates/duscope-walk/src/lib.rs crates/duscope-walk/src/entry.rs
 

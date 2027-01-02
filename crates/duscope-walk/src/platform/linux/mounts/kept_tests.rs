@@ -277,3 +277,101 @@ fn p5_walk_20_a_walks_table_answers_as_one_read_for_each_lookup() {
         }
     }
 }
+
+impl File {
+    /// How often the table changed, by `kept`, and how often it has been
+    /// opened.
+    fn count(&self, kept: &mut Kept<File>) -> (Option<u64>, usize) {
+        let changes = kept.changes(|| {
+            self.kernel().opens += 1;
+            self.kernel().marked = false;
+            Ok(self.clone())
+        });
+        (changes, self.kernel().opens)
+    }
+}
+
+#[test]
+fn p5_walk_21_each_mark_of_a_change_is_counted_once_whoever_takes_it() {
+    let (file, mut kept) = (File::default(), Kept::new());
+    file.change(&table("tmpfs"));
+    let (first, opens) = file.count(&mut kept);
+    assert!(first.is_some());
+    assert_eq!(opens, 1);
+    assert_eq!(file.count(&mut kept), (first, 1), "nothing changed");
+    assert_eq!(file.look(&mut kept, 51), is("tmpfs", 1));
+    assert_eq!(file.count(&mut kept), (first, 1), "nor by a read");
+    // The count takes the mark, and the table held from before the change
+    // goes with it.
+    file.change(&table("nfs4"));
+    let (second, _) = file.count(&mut kept);
+    assert!(second > first, "{second:?} after {first:?}");
+    assert_eq!(file.look(&mut kept, 51), is("nfs4", 2));
+    assert_eq!(file.count(&mut kept), (second, 1));
+    // A lookup takes the mark, before its read and after it: counted too.
+    file.change(&table("ramfs"));
+    assert_eq!(file.look(&mut kept, 51), is("ramfs", 3));
+    let (third, _) = file.count(&mut kept);
+    assert!(third > second, "{third:?} after {second:?}");
+    file.kernel().meets = vec![Ok(table("fuse"))];
+    file.kernel().marked = true;
+    assert_eq!(file.look(&mut kept, 51), is("fuse", 5));
+    let (fourth, _) = file.count(&mut kept);
+    assert!(fourth > third, "{fourth:?} after {third:?}");
+    // A failed read closes the file. Opened again, it says nothing of what
+    // changed in between, so that counts as a change.
+    file.change(&table("tmpfs"));
+    file.kernel().meets = vec![Err(io::ErrorKind::OutOfMemory.into())];
+    file.look(&mut kept, 51).0.unwrap_err();
+    let closed = Some(kept.changes);
+    assert!(closed > fourth, "{closed:?} after {fourth:?}");
+    file.change(&table("nfs4"));
+    let (fifth, opens) = file.count(&mut kept);
+    assert!(fifth > closed, "{fifth:?} after {closed:?}");
+    assert_eq!(opens, 2);
+}
+
+#[test]
+fn p5_walk_21_a_file_that_cannot_say_whether_it_changed_counts_nothing() {
+    let (file, mut kept) = (File::default(), Kept::new());
+    file.kernel().unmarkable = true;
+    assert_eq!(file.count(&mut kept), (None, 1));
+    assert_eq!(file.count(&mut kept), (None, 2));
+    let refused = || Err(io::ErrorKind::PermissionDenied.into());
+    assert_eq!(Kept::<File>::new().changes(refused), None);
+    // The system's table says.
+    let own = super::WalkTable::default();
+    assert!(own.changes().is_some());
+}
+
+#[test]
+fn p5_walk_21_what_was_read_answers_for_an_id_while_the_id_is_that_mounts() {
+    use crate::platform::{WalkMounts, answers_for, mount_changes};
+    let mounts = WalkMounts::default();
+    // No id, an id of the table's, and the first one never given again, of
+    // which the table is not asked.
+    let unique = u64::from(u32::MAX >> 1) + 1;
+    assert_eq!(mount_changes(&mounts, 0), None);
+    assert_eq!(mount_changes(&mounts, unique), Some(0));
+    let counted = mount_changes(&mounts, unique - 1);
+    assert!(counted > Some(0), "{counted:?}");
+    // What is read of /proc answers for an entry on its id, and for one of
+    // its place and device whatever id a provider gives; not for another id
+    // met elsewhere, nor for one on another device. A failed read answers for
+    // no id that is given again.
+    let proc = Path::new("/proc");
+    let provider = crate::platform::native().unwrap();
+    let mut entry = provider.root(proc, &crate::WalkOptions::default()).unwrap();
+    let read = provider.mount_info(proc, entry.dev).unwrap();
+    let elsewhere = Path::new("/elsewhere");
+    entry.mnt_id = read.mnt_id;
+    assert!(answers_for(Some(&read), &entry, elsewhere));
+    assert!(!answers_for(None, &entry, proc));
+    entry.mnt_id += 1;
+    assert!(!answers_for(Some(&read), &entry, elsewhere));
+    assert!(answers_for(Some(&read), &entry, proc));
+    entry.dev += 1;
+    assert!(!answers_for(Some(&read), &entry, proc));
+    entry.mnt_id = unique;
+    assert!(answers_for(None, &entry, elsewhere));
+}

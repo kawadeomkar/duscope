@@ -192,17 +192,26 @@ fn option<'m>(mount: &'m Mount, key: &str) -> Option<&'m str> {
 }
 
 /// The mount table one provider reads from `/proc/self/mountinfo`, for one
-/// walk: read when first needed, and read again when a lookup misses or
-/// finds a mount at another place than asked, since a freed mount id is
-/// handed to the next mount at once, and when a lookup by path finds a
-/// mount of another device than the file's: one mounted since the table
-/// was read ([`Table::mount_of`]).
+/// walk: read when first needed, and read again once the kernel marks a
+/// change of it; and, as for a mount seen before its mark, when a lookup
+/// misses or finds a mount at another place than asked, since a freed mount
+/// id is handed to the next mount at once, and when a lookup by path finds a
+/// mount of another device than the file's ([`Table::mount_of`]).
 #[derive(Debug, Default)]
 pub(in crate::platform) struct Mounts {
-    table: Mutex<Table>,
+    table: Mutex<Listed>,
     /// The walk root as given and its real path, for matching paths
     /// against mount points.
     root: Mutex<Option<(PathBuf, PathBuf)>>,
+}
+
+/// A provider's mount table, and the file it is read through, open from the
+/// first lookup until the provider is dropped.
+#[derive(Debug, Default)]
+struct Listed {
+    table: Table,
+    /// `None` only while nothing has been read.
+    file: Option<MountInfo>,
 }
 
 /// The mount table as last read, and the devices lookups by path met that
@@ -216,6 +225,8 @@ struct Table {
     /// the table lists), an overlay's file's from a layer. The table is not
     /// read again for them.
     unlisted: HashSet<(u64, u64)>,
+    /// Whether the system's table changed since `mounts` was read.
+    stale: bool,
 }
 
 /// The mount of `mounts` holding `real`: the one of id `mnt_id` where there
@@ -248,6 +259,9 @@ impl Table {
     /// `/` starts every path, so a filesystem mounted since the table was
     /// read would take the mount around it. A device the table read again
     /// still does not give there is not read again for there.
+    ///
+    /// A table from before a change is read again before it answers. Where
+    /// that fails, it answers for a mount at `real` itself, on `dev`, alone.
     fn mount_of(
         &mut self,
         real: &Path,
@@ -260,12 +274,21 @@ impl Table {
         // The file's device, where a lookup by path found a mount of another.
         let other_device =
             |found: &Mount| dev.filter(|&dev| mnt_id.is_none() && dev != found.fs_dev);
-        if let Some(found) = find(&self.mounts)
+        if !self.stale
+            && let Some(found) = find(&self.mounts)
             && other_device(&found).is_none_or(|dev| self.unlisted.contains(&(dev, found.id)))
         {
             return Ok(found);
         }
-        self.mounts = read_table()?;
+        self.mounts = match read_table() {
+            Ok(mounts) => mounts,
+            Err(error) => {
+                return find(&self.mounts)
+                    .filter(|m| m.path == real && dev == Some(m.fs_dev))
+                    .ok_or(error);
+            }
+        };
+        self.stale = false;
         let found = find(&self.mounts)
             .or_else(|| {
                 (at_point && mnt_id.is_some())
@@ -283,7 +306,10 @@ impl Table {
 impl Mounts {
     /// The mount holding `real` ([`Table::mount_of`]), from the table this
     /// provider read, read again from `/proc/self/mountinfo` where it does
-    /// not answer.
+    /// not answer or changed since: one `poll` of the file a lookup. The mark
+    /// of a change is taken before the read, so a change during it is seen by
+    /// the next lookup; where the file has no mark, the table held answers as
+    /// far as it can. The devices it does not give (`unlisted`) are kept.
     fn lookup(
         &self,
         real: &Path,
@@ -291,14 +317,14 @@ impl Mounts {
         at_point: bool,
         dev: Option<u64>,
     ) -> io::Result<Mount> {
-        self.table
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .mount_of(real, mnt_id, at_point, dev, || {
-                #[cfg(test)]
-                TABLE_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Ok(parse_mountinfo(&fs::read("/proc/self/mountinfo")?))
-            })
+        let mut listed = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        let Listed { table, file } = &mut *listed;
+        let file = match file {
+            Some(file) => file,
+            None => file.insert(MountInfo::open()?),
+        };
+        table.stale |= matches!(file.changed(), Ok(true));
+        table.mount_of(real, mnt_id, at_point, dev, || file.read())
     }
 
     /// The real path of `name` in `dir`, open on `fd`: the walk root's real
@@ -416,7 +442,8 @@ impl Mounts {
         let c_path = posix::c_path(path)?;
         let stx = statx::statx(None, &c_path, libc::STATX_MNT_ID | libc::STATX_INO)?;
         let mnt_id = (stx.stx_mask & libc::STATX_MNT_ID != 0).then_some(stx.stx_mnt_id);
-        let mount = self.lookup(path, mnt_id, true, None)?;
+        let dev = libc::makedev(stx.stx_dev_major, stx.stx_dev_minor);
+        let mount = self.lookup(path, mnt_id, true, Some(dev))?;
         // Sizes as macOS's mount table has them: read where that cannot
         // wait on a server or describe a kernel table, else 0.
         let quiet = !matches!(
@@ -428,11 +455,7 @@ impl Mounts {
         } else {
             Sizes::default()
         };
-        Ok(describe(
-            libc::makedev(stx.stx_dev_major, stx.stx_dev_minor),
-            mount,
-            sizes,
-        ))
+        Ok(describe(dev, mount, sizes))
     }
 
     /// The volume holding `path`; sizes from `statvfs` ([`Sizes`]). The
@@ -445,7 +468,7 @@ impl Mounts {
         let entry: Entry = statx::entry(NameRef::new(b""), &stx, crate::Attrs::Basic);
         let mnt_id = (stx.stx_mask & libc::STATX_MNT_ID != 0).then_some(stx.stx_mnt_id);
         let real = fs::canonicalize(path)?;
-        let mount = self.lookup(&real, mnt_id, false, None)?;
+        let mount = self.lookup(&real, mnt_id, false, Some(entry.dev))?;
         Ok(describe(entry.dev, mount, sizes(&c_path)?))
     }
 }
@@ -526,6 +549,9 @@ struct Kept<F> {
     /// Empty where no read of the table is known to be current.
     mounts: Vec<Mount>,
     file: Option<F>,
+    /// The changes of the table seen: each mark the file gave, and each open
+    /// of it, since what changed before one is not known.
+    changes: u64,
 }
 
 impl<F: TableFile> Kept<F> {
@@ -533,7 +559,37 @@ impl<F: TableFile> Kept<F> {
         Kept {
             mounts: Vec::new(),
             file: None,
+            changes: 0,
         }
+    }
+
+    /// The table's file, which `open` opens, as a change of the table.
+    fn opened(&mut self, open: impl Fn() -> io::Result<F>) -> io::Result<F> {
+        self.changes += 1;
+        open()
+    }
+
+    /// Whether `file` gives the mark of a change, which is then counted.
+    fn changed(&mut self, file: &F) -> io::Result<bool> {
+        let changed = file.changed()?;
+        self.changes += u64::from(changed);
+        Ok(changed)
+    }
+
+    /// The changes of the table seen until now: as many as at an earlier call
+    /// where nothing was mounted or unmounted in between. `None` where the
+    /// file cannot say. Nothing is read; a table held that changed is dropped
+    /// with the mark, as [`Kept::mount`] drops it.
+    fn changes(&mut self, open: impl Fn() -> io::Result<F>) -> Option<u64> {
+        let file = match self.file.take() {
+            Some(file) => file,
+            None => self.opened(open).ok()?,
+        };
+        if self.changed(&file).ok()? {
+            self.mounts.clear();
+        }
+        self.file = Some(file);
+        Some(self.changes)
     }
 
     /// The mount `find` gives: of the table held where nothing changed since
@@ -564,19 +620,19 @@ impl<F: TableFile> Kept<F> {
         let file = self.file.take();
         let current = file
             .as_ref()
-            .is_some_and(|f| matches!(f.changed(), Ok(false)));
+            .is_some_and(|f| matches!(self.changed(f), Ok(false)));
         if current && let Some(found) = find(&self.mounts).filter(|m| here(m)) {
             self.file = file;
             return Ok(found.clone());
         }
         self.mounts.clear();
-        let file = file.map_or_else(open, Ok)?;
+        let file = file.map_or_else(|| self.opened(open), Ok)?;
         let missing = || io::Error::new(io::ErrorKind::NotFound, "no mount holds the path");
         let mut found = None;
         for _ in 0..READS {
             let mounts = file.read()?;
             found = find(&mounts).cloned();
-            match file.changed() {
+            match self.changed(&file) {
                 Ok(true) => {}
                 Ok(false) => {
                     (self.mounts, self.file) = (mounts, Some(file));
@@ -592,7 +648,8 @@ impl<F: TableFile> Kept<F> {
 
 /// The mount table of one checked walk, which its reads of volumes through
 /// descriptors share: read at the first of them, its root's, and again where
-/// a mount changed since, or is at another path ([`Kept::mount`]).
+/// a mount changed since, or is at another path ([`Kept::mount`]). Any walk
+/// asks it how often the table changed ([`WalkTable::changes`]).
 #[derive(Debug)]
 pub(super) struct WalkTable(Mutex<Kept<MountInfo>>);
 
@@ -603,6 +660,16 @@ impl Default for WalkTable {
 }
 
 impl WalkTable {
+    /// How often the system's mount table changed, as far as this walk saw
+    /// ([`Kept::changes`]): one `poll` of the table's file, which a walk that
+    /// reads its volumes by path opens for this alone.
+    pub(super) fn changes(&self) -> Option<u64> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .changes(MountInfo::open)
+    }
+
     /// The mount of the directory `stx` describes, read through a
     /// descriptor: by the reusable id `statx` gives, or on a kernel before
     /// 5.8 that gives none by `real`, its real path, and with `at_point` only
@@ -904,6 +971,7 @@ mod kept_tests;
 
 #[cfg(test)]
 mod tests {
+    use std::io;
     use std::os::fd::AsFd;
     use std::path::Path;
 
@@ -1114,6 +1182,57 @@ mod tests {
             .unwrap();
         assert_eq!(by_id.id, 50);
         assert_eq!(reads.get(), 6);
+    }
+
+    #[test]
+    fn p5_walk_21_a_table_changed_since_answers_for_a_mounts_own_place_until_it_is_read_again() {
+        let before = parse_mountinfo(
+            b"29 1 259:2 / / rw,relatime - ext4 /dev/sda1 rw\n\
+              51 29 0:70 / /m rw,relatime - tmpfs tmpfs rw\n",
+        );
+        let after = parse_mountinfo(
+            b"29 1 259:2 / / rw,relatime - ext4 /dev/sda1 rw\n\
+              51 29 0:70 / /m rw,relatime - ramfs ramfs rw\n",
+        );
+        let (disk, own) = (libc::makedev(259, 2), libc::makedev(0, 70));
+        let mut table = Table {
+            mounts: before,
+            stale: true,
+            ..Table::default()
+        };
+        let mut look = |path: &str, id, dev, now: Option<&[Mount]>| {
+            table
+                .mount_of(Path::new(path), id, false, dev, || {
+                    now.map(<[Mount]>::to_vec)
+                        .ok_or_else(|| io::ErrorKind::OutOfMemory.into())
+                })
+                .map(|m| m.fs_type)
+                .map_err(|e| e.kind())
+        };
+        // Twice: a read that failed leaves the change to be read.
+        for _ in 0..2 {
+            for id in [None, Some(51)] {
+                assert_eq!(look("/m", id, Some(own), None).as_deref(), Ok("tmpfs"));
+                // Another device there, or none known; a folder on the
+                // mount; and one that was on the mount around it.
+                for (path, dev) in [
+                    ("/m", Some(disk)),
+                    ("/m", None),
+                    ("/m/dir", Some(own)),
+                    ("/new", Some(disk)),
+                ] {
+                    let found = look(path, id, dev, None);
+                    assert_eq!(found, Err(io::ErrorKind::OutOfMemory), "{path} {dev:?}");
+                }
+            }
+        }
+        let found = look("/m", Some(51), Some(own), Some(&after));
+        assert_eq!(found.as_deref(), Ok("ramfs"));
+        // Read since the change, it answers alone again.
+        assert_eq!(
+            look("/m/dir", None, Some(own), None).as_deref(),
+            Ok("ramfs")
+        );
     }
 
     #[test]

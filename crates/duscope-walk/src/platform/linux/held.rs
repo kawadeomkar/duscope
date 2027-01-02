@@ -5,6 +5,7 @@
 
 use std::io;
 use std::os::fd::AsFd;
+use std::path::Path;
 
 use super::mounts::WalkTable;
 use super::statx;
@@ -15,9 +16,44 @@ use crate::{DirHandle, Entry, NameRef, VolumeInfo, WalkOptions};
 /// walk starts, filled by the read of its root's volume, and dropped, with
 /// the descriptor it keeps, when the walk returns, so a later walk of the
 /// same process reads its own. Nothing else is given it: `clean` and the
-/// provider's own lookups read theirs.
+/// provider's own lookups read theirs. An unchecked walk reads no volume
+/// through it, and asks it for the table's changes alone ([`mount_changes`]).
 #[derive(Debug, Default)]
 pub(crate) struct WalkMounts(WalkTable);
+
+/// Whether no other mount is ever given the mount id `mnt_id`: the unique
+/// ids `statx` gives from Linux 6.8 (`STATX_MNT_ID_UNIQUE`), which the kernel
+/// numbers above every id of the other kind, an `int`.
+fn is_unique(mnt_id: u64) -> bool {
+    mnt_id > u64::from(i32::MAX.unsigned_abs())
+}
+
+/// A number that stays the same while the mount id `mnt_id` cannot have gone
+/// to another mount: always for a unique id, and for one the kernel gives
+/// again while the mount table has not changed ([`WalkTable::changes`]).
+/// `None` where nothing says so: no mark of a change to be had, or no id
+/// known (0).
+pub(crate) fn mount_changes(mounts: &WalkMounts, mnt_id: u64) -> Option<u64> {
+    match mnt_id {
+        0 => None,
+        id if is_unique(id) => Some(0),
+        _ => mounts.0.changes(),
+    }
+}
+
+/// Whether `read`, what was read of the mount `entry` is on at `path`,
+/// answers for the entry's mount id: the table lists the mount with that id,
+/// so it is not the one around an entry unmounted since it was listed, whose
+/// id may be another mount's by then. The walk puts the entry's id in the
+/// place of a provider's, so one that gives ids of its own (an in-memory
+/// tree) is held to the entry's place and device. Anything read, and that
+/// nothing could be, answers for a unique id.
+pub(crate) fn answers_for(read: Option<&VolumeInfo>, entry: &Entry, path: &Path) -> bool {
+    is_unique(entry.mnt_id)
+        || read.is_some_and(|mount| {
+            mount.mnt_id == entry.mnt_id || (mount.mount_point == path && mount.dev == entry.dev)
+        })
+}
 
 /// The entry of the walk root `held`: the directory read through its own
 /// descriptor (`statx` with `AT_EMPTY_PATH`; opening it triggered an
