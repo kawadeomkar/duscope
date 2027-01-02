@@ -198,11 +198,11 @@ define
            ELSE IF p3 = "R" THEN << NameOf(p2), NameOf(p1), NameOf(o) >>
            ELSE IF p4 = "R" THEN << NameOf(p3), NameOf(p2), NameOf(p1), NameOf(o) >>
            ELSE None
-    \* fd_path (linux/mounts.rs:500; macos/volume.rs:74): the path the system
+    \* fd_path (linux/mounts.rs, macos/volume.rs): the path the system
     \* gives for a descriptor's directory now, joined with n.
     FdPath(fd, n) == LET q == PathOf(fd.obj) IN IF q = None THEN None ELSE Append(q, n)
     PrefixOf(q, r) == Len(q) <= Len(r) /\ SubSeq(r, 1, Len(q)) = q
-    \* mount_point_under (linux/mounts.rs:518; macos/volume.rs:87): the mount
+    \* mount_point_under (linux/mounts.rs, macos/volume.rs): the mount
     \* table read now, a mount point it lists at the path q or under it.
     TableAt(q) == q # None /\ \E m \in mounts : /\ m.listed /\ PathOf(m.at) # None
                                               /\ PrefixOf(q, PathOf(m.at))
@@ -245,10 +245,11 @@ variables
 begin
 \* ---- The plan (clean_plan_until; clean_recheck_until in the second round) ----
 P_read:
-    \* read_item (clean.rs:711-751): the entry at /a/b, read through its
-    \* folder without following a link (stat_in_dir); refusal (:1730): a
-    \* symbolic link, a mount point (:1757). The second round (rechecked,
-    \* :491-525) also wants the answered plan's (dev, ino) (:503-506, 517).
+    \* read_item (clean.rs): the entry at /a/b, read through its folder
+    \* without following a link (read_entry, live.rs stat_in_dir); refusal:
+    \* a symbolic link, a mount point (read_item's mount_point). The second
+    \* round (rechecked) also wants the answered plan's (dev, ino): the
+    \* path's stat, then the plan made again, each against shown.idents.
     \* What refusal takes from the saved scan, for an entry the scan holds,
     \* is left out with the index: the plan here refuses on what it reads now.
     with r = PlanLook do
@@ -263,7 +264,8 @@ P_read:
             goto Finish;
         else
             \* The act compares with the answered plan's (dev, ino): the plan
-            \* made again keeps the first round's (clean.rs:498, 2085).
+            \* made again keeps the first round's (rechecked starts from a
+            \* clone of shown, and clean_execute_until acts on its idents).
             if round = 1 then
                 plan := [ident |-> r.st.ident, kind |-> r.st.kind];
             end if;
@@ -271,18 +273,21 @@ P_read:
         end if;
     end with;
 P_table:
-    \* holds_mount (clean.rs:727-729): for the Trash, a directory the mount
-    \* table lists a mount point in (refusal, :1763).
+    \* read_item's holds_mount (clean.rs): for the Trash, a directory the
+    \* mount table lists a mount point in (refusal, as a mount_point).
     if Method = "trash" /\ plan.kind = "dir" /\ TableAt(FdPath(pfd, "b")) then
         outcome := IF round = 1 THEN "planrefused" ELSE "refused";
         goto Finish;
     end if;
 P_walk:
-    \* judged (clean.rs:863-894): a directory is measured by a walk of it,
-    \* held open as the plan's entry (hold, :821; hold_as, :794), that stays
-    \* on its volume (walk_options, :1329) and is told of each mount it does
-    \* not enter (walked_by, :1648-1653); for the Trash a mount met refuses
-    \* the item (:887-892).
+    \* judged (clean.rs): a directory is measured by a walk of it, held open
+    \* as the plan's entry (hold, hold_as), that stays on its volume
+    \* (walk_options' one_file_system) and is told of each mount it does not
+    \* enter (walked_by's Skipped arm); for the Trash a mount met refuses the
+    \* item (judged's mount_point). A folder with more than one hard link
+    \* that the walk meets (walked_by's linked) refuses the item by either
+    \* method (hard_linked_folder): the tree holds none, and the other
+    \* program makes none, so that refusal decides nothing here.
     with r = PlanLook do
         if plan.kind = "dir" /\ (r.err # "ok" \/ r.st.ident # plan.ident \/ r.st.kind # "dir") then
             outcome := IF round = 1 THEN "planfailed" ELSE "changed";
@@ -304,10 +309,10 @@ P_walk:
         end if;
     end with;
 
-\* ---- The Trash: no_mount_in, for a directory (trash, clean.rs:2146-2150) ----
+\* ---- The Trash: no_mount_in, for a directory (trash, clean.rs) ----
 N_open:
-    \* no_mount_in (clean.rs:2211): CheckedDir::open(parent) (:2217;
-    \* unlink.rs:82, walk :128-173), "a" from "/" with O_NOFOLLOW.
+    \* no_mount_in (clean.rs): CheckedDir::open(parent) (unlink.rs, through
+    \* its walk), "a" from "/" with O_NOFOLLOW.
     with r = WayOpen do
         wayLink := wayLink \/ (r.err = "ok" /\ LinkOnWay);
         if r.err # "ok" then
@@ -318,7 +323,7 @@ N_open:
         end if;
     end with;
 N_stat:
-    \* holding.stat(name) is the plan's (dev, ino) (clean.rs:2218)
+    \* holding.stat(name) is the plan's (dev, ino) (no_mount_in)
     with s = StatAt(fdN, "b") do
         if s.err # "ok" \/ s.ident # plan.ident then
             outcome := "changed";
@@ -326,7 +331,7 @@ N_stat:
         end if;
     end with;
 N_path:
-    \* holding.mount_point_under(name) (clean.rs:2219; unlink.rs:409-412):
+    \* holding.mount_point_under(name) (no_mount_in; CheckedDir's, unlink.rs):
     \* fd_path(holding), the folder's path now, joined with the name ...
     npath := FdPath(fdN, "b");
 N_table:
@@ -341,10 +346,10 @@ N_table:
         goto M_open;
     end if;
 
-\* ---- The Trash on Linux: move_to_trash (lib.rs:1347), linux/trash.rs ----
+\* ---- The Trash on Linux: move_to_trash (lib.rs), linux/trash.rs ----
 L_open:
-    \* trash_to (linux/trash.rs:77): CheckedDir::open_with_top(dir)
-    \* (unlink.rs:100); the home Trash, on the folder's device (:88).
+    \* trash_to (linux/trash.rs): CheckedDir::open_with_top(dir) (unlink.rs);
+    \* the home Trash, as it is on the folder's device (nearest_dev).
     with r = WayOpen do
         wayLink := wayLink \/ (r.err = "ok" /\ LinkOnWay);
         if r.err # "ok" then
@@ -355,7 +360,7 @@ L_open:
         end if;
     end with;
 L_check:
-    \* unlink::check_entry (linux/trash.rs:78; unlink.rs:668-675)
+    \* trash_to's unlink::check_entry (linux/trash.rs; unlink.rs)
     with s = StatAt(fdP, "b") do
         if s.err # "ok" \/ s.ident # plan.ident then
             outcome := "changed";
@@ -363,8 +368,8 @@ L_check:
         end if;
     end with;
 L_rc_check:
-    \* move_to (linux/trash.rs:337) makes the .trashinfo for the name tried
-    \* and calls rename_checked (:378), whose checked() (unlink.rs:761)
+    \* move_to (linux/trash.rs) makes the .trashinfo for the name tried
+    \* and calls rename_checked (unlink.rs), whose checked()
     \* reads the entry again.
     with s = StatAt(fdP, "b") do
         if s.err # "ok" \/ s.ident # plan.ident then
@@ -375,10 +380,10 @@ L_rc_check:
         end if;
     end with;
 L_rename:
-    \* rename_noreplace (unlink.rs:764, 810-813): renameat2 RENAME_NOREPLACE
+    \* rename_checked's rename_noreplace (unlink.rs): renameat2 RENAME_NOREPLACE
     \* of the folder's "b" into the Trash's files as TName[tn]. EEXIST is
-    \* Taken: the next name (linux/trash.rs:382); ENOENT, the entry gone
-    \* (unlink.rs:768); EXDEV or EBUSY, a failure.
+    \* Taken: the next name (linux/trash.rs move_to's loop); ENOENT, the entry
+    \* gone (rename_checked's checked() again); EXDEV or EBUSY, a failure.
     with o = EntryOf(fdP.obj, "b"), t = EntryOf("T", TName[tn]) do
         if o = None then
             outcome := "changed";
@@ -402,7 +407,7 @@ L_rename:
         end if;
     end with;
 L_fb_lstat:
-    \* rename_noreplace's fallback (unlink.rs:814-821): renameat2 refused the
+    \* rename_noreplace's fallback (unlink.rs): renameat2 refused the
     \* flag (EINVAL, ENOSYS, EOPNOTSUPP); lstat_at of the new name: taken is EEXIST.
     if EntryOf("T", TName[tn]) # None then
         if tn = Len(TName) then
@@ -417,7 +422,7 @@ L_fb_lstat:
         fbChanged := FALSE;
     end if;
 L_fb_rename:
-    \* renameat (unlink.rs:822-823, 870): what is at the name now is replaced.
+    \* the fallback's renameat (unlink.rs): what is at the name now is replaced.
     with o = EntryOf(fdP.obj, "b"), t = EntryOf("T", TName[tn]) do
         fbSlot := NoSlot;
         if o = None then
@@ -436,7 +441,7 @@ L_fb_rename:
         end if;
     end with;
 L_after:
-    \* stat_after_move (unlink.rs:780-784, 799): what moved, read at its new
+    \* rename_checked's stat_after_move (unlink.rs): what moved, read at its new
     \* name through the Trash's descriptor; the plan's (dev, ino) is the item.
     with s = StatAt(TrashFd, TName[tn]) do
         if s.err = "ok" /\ s.ident = plan.ident then
@@ -447,9 +452,9 @@ L_after:
         end if;
     end with;
 L_back:
-    \* rename_noreplace(to, from) (unlink.rs:785-793): moved back, never over
-    \* an entry; EEXIST or ENOENT is RenameError::Stranded, whose message
-    \* says to look in the Trash (linux/trash.rs:391-401).
+    \* rename_checked's rename_noreplace(to, from) (unlink.rs): moved back,
+    \* never over an entry; EEXIST or ENOENT is RenameError::Stranded, whose
+    \* message says to look in the Trash (linux/trash.rs move_to).
     with o = EntryOf("T", TName[tn]), t = EntryOf(fdP.obj, "b") do
         if o = None \/ t # None then
             outcome := "stranded";
@@ -463,7 +468,7 @@ L_back:
         end if;
     end with;
 L_back_lstat:
-    \* the fallback on the way back (unlink.rs:814-821): lstat_at of the item's name
+    \* rename_noreplace's fallback on the way back: lstat_at of the item's name
     if EntryOf(fdP.obj, "b") # None then
         outcome := "stranded";
         goto Finish;
@@ -472,7 +477,7 @@ L_back_lstat:
         fbChanged := FALSE;
     end if;
 L_back_rename:
-    \* renameat back (unlink.rs:822-823): what is at the item's name now goes
+    \* the fallback's renameat back: what is at the item's name now goes
     with o = EntryOf("T", TName[tn]), t = EntryOf(fdP.obj, "b") do
         fbSlot := NoSlot;
         if o = None \/ ~CanReplace(o, t) then
@@ -491,8 +496,8 @@ L_back_rename:
 
 \* ---- The Trash on macOS: trash and move_held (macos/trash.rs) ----
 M_open:
-    \* trash (macos/trash.rs:66): CheckedDir::open(parent), held until the
-    \* move is checked; dir_by_id names it /.vol/<device>/<inode> (:134).
+    \* trash (macos/trash.rs): CheckedDir::open(parent), held until the move
+    \* is checked; move_held's dir_by_id names it /.vol/<device>/<inode>.
     with r = WayOpen do
         wayLink := wayLink \/ (r.err = "ok" /\ LinkOnWay);
         if r.err # "ok" then
@@ -503,10 +508,10 @@ M_open:
         end if;
     end with;
 M_ident:
-    \* ident(by_id.join(name)) (macos/trash.rs:170): what that name leads to
-    \* now is the plan's (dev, ino). The code looks up the /.vol path, as the
-    \* move does (the folder's id to its path, then that path); the model
-    \* reads the name through the held folder (see M_entry).
+    \* move_held's ident(&url), the url by_id.join(name) (macos/trash.rs):
+    \* what that name leads to now is the plan's (dev, ino). The code looks up
+    \* the /.vol path, as the move does (the folder's id to its path, then that
+    \* path); the model reads the name through the held folder (see M_entry).
     with s = StatAt(fdP, "b") do
         if s.err # "ok" \/ s.ident # plan.ident then
             outcome := "changed";
@@ -514,9 +519,9 @@ M_ident:
         end if;
     end with;
 M_entry:
-    \* entry_id (macos/trash.rs:207, 709): the entry's own id, read through
+    \* move_held's entry_id (macos/trash.rs): the entry's own id, read through
     \* the held folder, with the plan's inode. The code answers the plan's
-    \* inode when the read fails (:720-722); the model stops here, as
+    \* inode when the read fails (read.is_err()); the model stops here, as
     \* changed. With both read as the code reads them (M_ident through the
     \* path, a failed read here going on with that inode as the id), the
     \* macos and macos-dir configs still pass: M_check judges by the id.
@@ -529,13 +534,13 @@ M_entry:
         end if;
     end with;
 M_resolve:
-    \* trash_item (macos/trash.rs:216, 767): NSFileManager moves by_id/name; inside
+    \* trash_item (macos/trash.rs): NSFileManager moves by_id/name; inside
     \* that one rename the system turns the folder's id into its path ...
     path := PathOf(fdP.obj);
 M_move:
     \* ... and looks that path up again from "/" (following a link where
     \* MacFollow), then moves the entry of the item's name there into the
-    \* Trash, never over an entry; an error is a failure (:217-223).
+    \* Trash, never over an entry; an error is a failure (move_held's Err arm).
     with d = IF path = None THEN None ELSE Resolve(path, MacFollow) do
         if d = None \/ ~HasFreeName("T") then
             outcome := "failed";
@@ -555,10 +560,10 @@ M_move:
         end if;
     end with;
 M_check:
-    \* shown (macos/trash.rs:227-230): the planned entry, found by its id,
+    \* move_held's shown (macos/trash.rs): the planned entry, found by its id,
     \* is where the move says it put what it moved, or what is there has
     \* the plan's (dev, ino); otherwise a failure that says to look in the
-    \* Trash (:231-237), and nothing is moved back.
+    \* Trash (move_held's last answer), and nothing is moved back.
     if moved = id \/ Ident(moved) = plan.ident then
         outcome := "trashed";
     else
@@ -566,9 +571,9 @@ M_check:
     end if;
     goto Finish;
 
-\* ---- --permanent: delete (clean.rs:2279-2294) ----
+\* ---- --permanent: delete (clean.rs) ----
 D_open:
-    \* CheckedDir::open(parent) (clean.rs:2285; unlink.rs:82)
+    \* CheckedDir::open(parent) (delete; unlink.rs)
     with r = WayOpen do
         wayLink := wayLink \/ (r.err = "ok" /\ LinkOnWay);
         if r.err # "ok" then
@@ -579,10 +584,10 @@ D_open:
         end if;
     end with;
 D_check:
-    \* unlink_checked (unlink.rs:581-602) or remove_dir_checked (:621-657):
-    \* checked() (:588, :628; :1158-1172) is the plan's (dev, ino); the kind
-    \* (:589, :629); a directory is no mount's root and on its folder's
-    \* device (:632-634).
+    \* unlink_checked or remove_dir_checked (unlink.rs): what checked() reads
+    \* is the plan's (dev, ino); then its kind (stat.dir); a directory is no
+    \* mount's root (stat.mount) and on its folder's device (stat.dev), or
+    \* not_crossed answers.
     with s = StatAt(fdP, "b") do
         if s.err # "ok" \/ s.ident # plan.ident then
             outcome := "changed";
@@ -606,7 +611,7 @@ D_check:
         end if;
     end with;
 D_unlink:
-    \* remove_at(parent, name, 0) (unlink.rs:594-597): the entry at the name now
+    \* unlink_checked's remove_at(parent, name, 0): the entry at the name now
     with o = EntryOf(fdP.obj, "b") do
         if o = None \/ Kind(o) = "dir" \/ Covered(o) then
             outcome := "changed";
@@ -620,9 +625,9 @@ D_unlink:
         end if;
     end with;
 D_open_b:
-    \* open_child (unlink.rs:635), stat_fd and the compare (:636-642), and
-    \* where statx did not say, MountCheck (:645-649): the two descriptors'
-    \* mount ids on Linux (:1563-1598); nothing more on macOS (:1608).
+    \* remove_dir_checked's open_child (unlink.rs), stat_fd and the compare,
+    \* and where statx did not say, MountCheck::check: the two descriptors'
+    \* mount ids on Linux; nothing more on macOS.
     with r = OpenDir(fdP, "b") do
         if r.err # "ok" \/ Ident(r.fd.obj) # plan.ident then
             outcome := "changed";
@@ -636,14 +641,14 @@ D_open_b:
         end if;
     end with;
 E_list:
-    \* list (unlink.rs:1032, 1105): the directory's names, read whole
-    \* before any is removed
+    \* empty's list (unlink.rs), of the item and of each directory it opens:
+    \* the names, read whole before any is removed
     levels[Len(levels)].names :=
         LET ns == {l[2] : l \in {k \in links : k[1] = levels[Len(levels)].fd.obj}}
         IN CHOOSE q \in [1 .. Cardinality(ns) -> ns] :
                \A i, j \in 1 .. Cardinality(ns) : i < j => q[i] # q[j];
 E_next:
-    \* the next name (unlink.rs:1045), or the directory emptied
+    \* the next name (empty's level.names.next()), or the directory emptied
     if levels[Len(levels)].names = << >> then
         goto E_up;
     else
@@ -651,9 +656,9 @@ E_next:
         levels[Len(levels)].names := Tail(levels[Len(levels)].names);
     end if;
 E_stat:
-    \* stat_at (unlink.rs:1069) through the directory's descriptor; gone is
-    \* passed over (:1071); a directory is no mount's root and on the
-    \* level's device (:1079-1082).
+    \* empty's stat_at (unlink.rs) through the directory's descriptor; gone
+    \* (ENOENT) is passed over; a directory is no mount's root and on the
+    \* level's device, or not_crossed answers.
     with s = StatAt(levels[Len(levels)].fd, cur) do
         if s.err # "ok" then
             goto E_next;
@@ -670,9 +675,9 @@ E_stat:
         end if;
     end with;
 E_open:
-    \* open_with(OPEN_DIR) (unlink.rs:1085-1092), stat_fd and the compare
-    \* with what was just read (:1093-1099), MountCheck where statx did not
-    \* say (:1100-1104); then its names (E_list).
+    \* empty's open_with(OPEN_DIR) (unlink.rs), stat_fd and the compare with
+    \* what was just read, MountCheck::check where statx did not say; then
+    \* its names (E_list).
     with r = OpenDir(levels[Len(levels)].fd, cur) do
         if r.err = "ENOENT" then
             goto E_next;
@@ -689,8 +694,8 @@ E_open:
         end if;
     end with;
 E_unlink:
-    \* remove_at(up, name, 0) (unlink.rs:1120): the entry at the name now;
-    \* ENOENT is gone either way (:1123), another error a failure (:1124).
+    \* empty's remove_at(up, name, 0) (unlink.rs): the entry at the name now;
+    \* ENOENT is gone either way, another error a failure.
     with o = EntryOf(levels[Len(levels)].fd.obj, cur) do
         if o = None then
             goto E_next;
@@ -705,8 +710,8 @@ E_unlink:
         end if;
     end with;
 E_up:
-    \* emptied: closed, then remove_at(up, name, AT_REMOVEDIR) (unlink.rs:
-    \* 1047-1061), ENOENT gone either way; the item's own is D_rmdir's.
+    \* emptied: closed, then empty's remove_at(up, name, AT_REMOVEDIR)
+    \* (unlink.rs), ENOENT gone either way; the item's own is D_rmdir's.
     if Len(levels) = 1 then
         goto D_rmdir;
     else
@@ -727,8 +732,8 @@ E_up:
         end with;
     end if;
 D_rmdir:
-    \* remove_at(parent, name, AT_REMOVEDIR) (unlink.rs:651-654): the
-    \* directory at the item's name now, if it is empty
+    \* remove_dir_checked's remove_at(parent, name, AT_REMOVEDIR) (unlink.rs):
+    \* the directory at the item's name now, if it is empty
     with o = EntryOf(fdP.obj, "b") do
         levels := << >>;
         bHeld := FALSE;

@@ -78,8 +78,8 @@ fn viewer(env: &TestEnv, id: &str, opened: &Path) -> Terminal {
 
 fn wait(terminal: &mut Terminal, what: &str) {
     terminal
-        .wait_until(|screen| screen.text().contains(what))
-        .unwrap_or_else(|e| panic!("{what}: {e}:\n{}", terminal.screen().text()));
+        .wait_until(|screen| screen.logical_text().contains(what))
+        .unwrap_or_else(|e| panic!("{what}: {e}:\n{}", terminal.screen().logical_text()));
 }
 
 /// Presses `o` and returns the command lines it would have started, once
@@ -99,7 +99,7 @@ fn press_o(terminal: &mut Terminal, opened: &Path) -> String {
         assert!(
             Instant::now() < deadline,
             "nothing written:\n{}",
-            terminal.screen().text()
+            terminal.screen().logical_text()
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -274,7 +274,7 @@ fn press_o_unanswered(terminal: &mut Terminal, log: &Path) -> (String, String) {
         assert!(
             Instant::now() < deadline,
             "no answer: {ran:?}\n{}",
-            terminal.screen().text()
+            terminal.screen().logical_text()
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -323,7 +323,7 @@ fn p5_walk_10_where_the_file_manager_does_not_answer_the_key_line_shows_the_fold
     terminal.send(Key::Char('x')).unwrap();
     terminal
         .wait_until(|screen| !screen.row_text(39).starts_with(NOT_SHOWN))
-        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().text()));
+        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().logical_text()));
     quit(terminal);
 }
 
@@ -387,7 +387,7 @@ fn poll_log(log: &Path, what: &str, terminal: &Terminal) -> String {
         assert!(
             Instant::now() < deadline,
             "{what:?} not in {ran:?}:\n{}",
-            terminal.screen().text()
+            terminal.screen().logical_text()
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -410,7 +410,7 @@ fn p5_walk_10_where_the_reveals_program_cannot_start_the_key_line_shows_the_fold
             let key_line = screen.row_text(39);
             key_line.starts_with(NOT_SHOWN) || key_line.contains("could not show it")
         })
-        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().text()));
+        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().logical_text()));
     let key_line = terminal.screen().row_text(39).trim_end().to_owned();
     let shown = key_line
         .strip_prefix(NOT_SHOWN)
@@ -480,11 +480,16 @@ fn p5_walk_10_a_key_is_answered_while_the_file_manager_has_not_answered() {
     );
     let ran = fs::read_to_string(&log).unwrap();
     fs::write(&answer, b"").unwrap();
-    answered.unwrap_or_else(|e| panic!("`y` not answered: {e}:\n{}", terminal.screen().text()));
+    answered.unwrap_or_else(|e| {
+        panic!(
+            "`y` not answered: {e}:\n{}",
+            terminal.screen().logical_text()
+        )
+    });
     assert!(!ran.contains("ended"), "{ran}");
     terminal
         .wait_until(|screen| screen.row_text(39).starts_with(NOT_SHOWN))
-        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().text()));
+        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().logical_text()));
     quit(terminal);
 }
 

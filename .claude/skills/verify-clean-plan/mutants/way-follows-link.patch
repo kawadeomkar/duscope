@@ -1,5 +1,5 @@
-# CheckedDir's walk from "/" (unlink.rs:128-173) opens each directory
-# without O_NOFOLLOW (ON_THE_WAY, :1184, :1205): a folder on the way swapped
+# CheckedDir's walk from "/" (unlink.rs) opens each directory
+# without O_NOFOLLOW (ON_THE_WAY): a folder on the way swapped
 # for a symbolic link is followed, where it should be path_changed.
 # config: fast
 # expect: Invariant NoLinkFollowed is violated

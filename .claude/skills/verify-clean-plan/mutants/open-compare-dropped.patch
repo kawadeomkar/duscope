@@ -1,4 +1,4 @@
-# empty (unlink.rs:1093-1099) no longer compares the directory it opened
+# empty (unlink.rs) no longer compares the directory it opened
 # with what it read there just before: a volume mounted on a directory
 # under the item between the two is entered, on a kernel whose statx flags
 # a mount's root (where MountCheck is not asked).

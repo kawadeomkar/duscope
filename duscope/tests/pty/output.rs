@@ -5,6 +5,8 @@ use std::time::Duration;
 use duscope_testkit::{TestEnv, duscope_bin};
 use termlens::Terminal;
 
+use crate::printed;
+
 /// What the terminal shows when `top` runs on the empty tree in a
 /// pseudo-terminal, with `extra` added to the test environment.
 fn on_a_terminal(env: &TestEnv, extra: &[(&str, &str)]) -> String {
@@ -21,8 +23,8 @@ fn on_a_terminal(env: &TestEnv, extra: &[(&str, &str)]) -> String {
         .spawn(duscope_bin())
         .unwrap();
     let status = terminal.wait_exit().unwrap();
-    assert!(status.success(), "{}", terminal.screen().full_text());
-    terminal.screen().full_text()
+    assert!(status.success(), "{}", printed(&terminal.screen()));
+    printed(&terminal.screen())
 }
 
 #[test]

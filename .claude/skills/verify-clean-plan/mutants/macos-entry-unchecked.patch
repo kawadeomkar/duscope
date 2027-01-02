@@ -1,4 +1,4 @@
-# entry_id (macos/trash.rs:728) no longer compares the inode it reads
+# entry_id (macos/trash.rs) no longer compares the inode it reads
 # with the plan's: the id of another entry that took the item's name is
 # the one looked for after the move, which then finds it, and clean answers
 # that the item was moved.

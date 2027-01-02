@@ -52,9 +52,9 @@ fn p5_sec_09_a_link_in_a_shared_folder_to_a_terminal_gets_nothing() {
         .spawn("/bin/sh")
         .unwrap();
     terminal
-        .wait_until(|screen| screen.text().contains("ready"))
+        .wait_until(|screen| screen.logical_text().contains("ready"))
         .unwrap();
-    let shown = terminal.screen().text();
+    let shown = terminal.screen().logical_text();
     let name = PathBuf::from(shown.lines().next().unwrap().trim());
     assert!(name.starts_with("/dev"), "{shown}");
     // The person's own link to the person's own terminal, in a shared
@@ -71,9 +71,9 @@ fn p5_sec_09_a_link_in_a_shared_folder_to_a_terminal_gets_nothing() {
     assert!(fs::symlink_metadata(&shared).unwrap().is_symlink());
     terminal.send(Key::Enter).unwrap();
     terminal
-        .wait_until(|screen| screen.text().contains("after"))
+        .wait_until(|screen| screen.logical_text().contains("after"))
         .unwrap();
-    let shown = terminal.screen().text();
+    let shown = terminal.screen().logical_text();
     let lines: Vec<&str> = shown.lines().filter(|l| !l.trim().is_empty()).collect();
     assert_eq!(
         lines,
@@ -90,9 +90,9 @@ fn p5_sec_09_a_link_in_a_shared_folder_to_a_terminal_gets_nothing() {
         String::from_utf8_lossy(&out.stdout)
     );
     terminal
-        .wait_until(|screen| screen.text().contains("{\"ok\":true"))
+        .wait_until(|screen| screen.logical_text().contains("{\"ok\":true"))
         .unwrap();
     terminal.send(Key::Enter).unwrap();
     let status = terminal.wait_exit().unwrap();
-    assert!(status.success(), "{}", terminal.screen().text());
+    assert!(status.success(), "{}", terminal.screen().logical_text());
 }

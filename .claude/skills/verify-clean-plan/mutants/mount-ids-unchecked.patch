@@ -1,4 +1,4 @@
-# empty (unlink.rs:1100-1104) no longer asks MountCheck where statx does not
+# empty (unlink.rs) no longer asks MountCheck where statx does not
 # flag a mount's root (Linux before 5.8): a bind mount under the item, on
 # the item's own device, is entered.
 # config: permanent-old

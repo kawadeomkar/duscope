@@ -82,7 +82,8 @@ impl MacProvider {
     pub(crate) fn new() -> MacProvider {
         super::setup();
         MacProvider {
-            keep_qos: keeps_qos(std::env::var_os("DUSCOPE_TEST_QOS").as_deref()),
+            keep_qos: cfg!(debug_assertions)
+                && keeps_qos(std::env::var_os("DUSCOPE_TEST_QOS").as_deref()),
             ..MacProvider::default()
         }
     }

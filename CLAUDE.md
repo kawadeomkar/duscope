@@ -61,7 +61,7 @@ The design is fixed by two documents; read the parts a task cites before writing
   the lint does not check: duscope/src/out/ (the --json and --plain payloads and the human output),
   the transport `duscope mcp` starts, and the viewer's terminal; logging via the `log` facade.
 - Flag, field, warning and error names follow plan/SPEC.md "Conventions appendix"; a new name
-  is a conventions change, not a local choice. Test-only knobs are `DUSCOPE_TEST_*` env vars.
+  is a conventions change, not a local choice.
 - Platform code is `cfg(target_os = ...)` inside duscope-walk/src/platform/; a `cfg` anywhere
   else is a review question.
 
@@ -75,12 +75,28 @@ The design is fixed by two documents; read the parts a task cites before writing
   NO_COLOR unset, 80x24, DUSCOPE_TEST_NOW). It cannot change the test process's own
   environment, so a test calling library code passes those values from the `TestEnv`
   accessors. Never set them by hand.
-- Tests never touch the network, the real home directory or the user's index directory.
 - Run `just test-pkg <ID>` while working and `just check` before opening the PR; it must be green.
 - Never modify, skip or ignore a test outside your package; report it in the PR instead.
-- To see a change working in the real app (a verb's envelope, the viewer, an MCP tool), drive it
-  with the verify-duscope skill (`.claude/skills/verify-duscope/`): a debug build in a fresh run
-  root with testkit's environment; never the binary bare.
+
+Each rule with what holds it; where it says review, no check holds that part yet.
+
+| Rule | Held by |
+|---|---|
+| Test-only knobs are `DUSCOPE_TEST_*` env vars; the binary reads one in a debug build alone, behind `cfg!(debug_assertions)` or `#[cfg(debug_assertions)]` | `just size` (CI's size jobs) for a knob's name in the release binary; duscope/tests/release_build.rs for its effect |
+| Tests never touch the network, the real home directory or the user's index directory. | testkit's `TestEnv` for the home and index directories, in every test file that runs the binary (crates/duscope-testkit/tests/testenv_everywhere.rs, which exempts one); review for the network and for library calls in the test process |
+| To see a change working in the real app (a verb's envelope, the viewer, an MCP tool), drive it with the verify-duscope skill (`.claude/skills/verify-duscope/`): a debug build in a fresh run root with testkit's environment; never the binary bare. | the skill's `gate.py` for the commands its drivers run; review otherwise |
+| A PTY test looks for text in `Screen::logical_text()`, which joins wrapped rows; `row_text` is for a row asked for by its number | clippy.toml's `disallowed-methods`, in `just clippy` and `just pixels` |
+| The PTY tests expect a `TMPDIR` of about 100 characters or fewer (CONTRIBUTING.md) | review |
+| A skill names the function, type or constant it means and says the statement in words, never a line number | duscope/tests/skills.rs, in `just test`, for SKILL.md and .tla files |
+| A change's tests fail on the plausible broken versions of it | `just mutants` over the change (not in `just check`); review |
+| No test expects an order or an output that depends on a scan id: an id is random even under DUSCOPE_TEST_NOW | review |
+| An error arm names each errno it maps | review |
+| A text (commit, PR body, comment, doc) claims no more than the code does; a bound is given as measured | review |
+| Stated under Code conventions: `unwrap`/`expect`, `print!`/`println!` | the workspace lints, in `just clippy` |
+| Stated under Code conventions: `unsafe` | `#![forbid(unsafe_code)]` in the other crates; review for each `// SAFETY:` comment |
+| Stated under Code conventions: a `cfg` outside duscope-walk/src/platform/ | review |
+| Stated under Invariants: a new dependency | `just deny`; duscope/tests/dependencies.rs for its DEPENDENCIES.md row; CI's size and build-time jobs |
+| Stated under Pull requests: no link to a Claude Code session, no session trailer | review |
 
 ## Working beside other agents
 - You have one package; the author claimed it in the Tracker (Owner, In progress) before this

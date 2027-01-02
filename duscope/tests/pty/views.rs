@@ -34,14 +34,14 @@ fn viewer(env: &TestEnv, tree: &Path, opened: &Path) -> Terminal {
 
 fn wait(terminal: &mut Terminal, what: &str) {
     terminal
-        .wait_until(|screen| screen.text().contains(what))
-        .unwrap_or_else(|e| panic!("{what}: {e}:\n{}", terminal.screen().text()));
+        .wait_until(|screen| screen.logical_text().contains(what))
+        .unwrap_or_else(|e| panic!("{what}: {e}:\n{}", terminal.screen().logical_text()));
 }
 
 fn wait_gone(terminal: &mut Terminal, what: &str) {
     terminal
-        .wait_until(|screen| !screen.text().contains(what))
-        .unwrap_or_else(|e| panic!("still {what}: {e}:\n{}", terminal.screen().text()));
+        .wait_until(|screen| !screen.logical_text().contains(what))
+        .unwrap_or_else(|e| panic!("still {what}: {e}:\n{}", terminal.screen().logical_text()));
 }
 
 #[test]
@@ -106,7 +106,7 @@ fn p4_tui_05_the_tabs_the_modes_and_the_keys_in_the_binary() {
     // `y` puts the path on the key line.
     terminal.send(Key::Char('y')).unwrap();
     wait(&mut terminal, "copied ");
-    let text = terminal.screen().text();
+    let text = terminal.screen().logical_text();
     assert!(text.contains("big.bin"), "{text}");
 
     // `o` goes through the knob the test set, which writes down the command

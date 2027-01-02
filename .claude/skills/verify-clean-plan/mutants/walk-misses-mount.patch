@@ -1,5 +1,5 @@
 # The plan's walk no longer refuses an item it meets a mount in
-# (walked_by's Skipped arm, clean.rs:1648-1653, or judged, :887-892): a
+# (walked_by's Skipped arm, or judged's mount_point, clean.rs): a
 # volume the mount table does not list where clean looks goes to the Trash.
 # config: unlisted
 # expect: Invariant NoMountTrashed is violated

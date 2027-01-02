@@ -1,4 +1,4 @@
-# checked() (unlink.rs:1158-1172) no longer compares the entry's device and
+# checked() (unlink.rs) no longer compares the entry's device and
 # inode with the plan's: the act takes whatever entry the item's name leads
 # to through its folder, for --permanent as for the Trash.
 # config: permanent-file
@@ -7,7 +7,7 @@
 +++ Clean.tla
 @@ -357,7 +357,7 @@
  L_check:
-     \* unlink::check_entry (linux/trash.rs:78; unlink.rs:668-675)
+     \* trash_to's unlink::check_entry (linux/trash.rs; unlink.rs)
      with s = StatAt(fdP, "b") do
 -        if s.err # "ok" \/ s.ident # plan.ident then
 +        if s.err # "ok" then
@@ -15,7 +15,7 @@
              goto Finish;
          end if;
 @@ -367,7 +367,7 @@
-     \* and calls rename_checked (:378), whose checked() (unlink.rs:761)
+     \* and calls rename_checked (unlink.rs), whose checked()
      \* reads the entry again.
      with s = StatAt(fdP, "b") do
 -        if s.err # "ok" \/ s.ident # plan.ident then
@@ -24,8 +24,8 @@
              goto Finish;
          elsif ~NoReplace then
 @@ -584,7 +584,7 @@
-     \* (:589, :629); a directory is no mount's root and on its folder's
-     \* device (:632-634).
+     \* mount's root (stat.mount) and on its folder's device (stat.dev), or
+     \* not_crossed answers.
      with s = StatAt(fdP, "b") do
 -        if s.err # "ok" \/ s.ident # plan.ident then
 +        if s.err # "ok" then

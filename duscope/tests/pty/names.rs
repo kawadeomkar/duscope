@@ -16,6 +16,8 @@ use std::time::Duration;
 use duscope_testkit::{TestEnv, duscope_bin};
 use termlens::Terminal;
 
+use crate::printed;
+
 /// A name holding ESC (a colour), an operating system command (the
 /// window's title, ended by BEL), U+009B (CSI, as UTF-8) with an erase, and
 /// a byte that is not UTF-8.
@@ -122,7 +124,10 @@ fn run(env: &TestEnv, args: &[&dyn AsRef<OsStr>]) -> [(Option<i32>, String); 2] 
         .unwrap();
     let status = terminal.wait_exit().unwrap();
     let screen = terminal.screen();
-    let shown = screen.full_text();
+    // A line naming a path as long as TMPDIR makes it may be wider than the
+    // terminal: read the lines as duscope wrote them, the rows a wrap split
+    // joined, so a name is found whole.
+    let shown = printed(&screen);
     assert_eq!(screen.title(), "", "a title was set:\n{shown}");
     assert_eq!(screen.bells(), 0, "a bell rang:\n{shown}");
     assert!(

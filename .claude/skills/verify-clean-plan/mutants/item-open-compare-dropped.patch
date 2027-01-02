@@ -1,4 +1,4 @@
-# remove_dir_checked (unlink.rs:636-642) no longer compares the folder it
+# remove_dir_checked (unlink.rs) no longer compares the folder it
 # opened at the item's name with what checked() read there just before: a
 # volume mounted on the item between the two is entered and emptied, where
 # statx flags a mount's root and on macOS (MountCheck is not asked).
@@ -7,8 +7,8 @@
 --- Clean.tla
 +++ Clean.tla
 @@ -624,7 +624,7 @@
-     \* where statx did not say, MountCheck (:645-649): the two descriptors'
-     \* mount ids on Linux (:1563-1598); nothing more on macOS (:1608).
+     \* and where statx did not say, MountCheck::check: the two descriptors'
+     \* mount ids on Linux; nothing more on macOS.
      with r = OpenDir(fdP, "b") do
 -        if r.err # "ok" \/ Ident(r.fd.obj) # plan.ident then
 +        if r.err # "ok" then

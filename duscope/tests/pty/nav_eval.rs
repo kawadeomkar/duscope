@@ -22,6 +22,8 @@ use duscope_testkit::{TestEnv, duscope_bin};
 use serde::Deserialize;
 use termlens::{Key, Screen, Terminal};
 
+use crate::printed;
+
 /// The scripts, in the row's order.
 const SCRIPTS: &str = include_str!("nav_tasks.toml");
 
@@ -216,8 +218,8 @@ fn viewer(env: &TestEnv, root: &Path, size: (u16, u16)) -> Terminal {
 /// the old frame, clipped or padded, until the viewer repaints, so the key
 /// line (`… q quit`) must be on the new last row.
 fn met(screen: &Screen, step: &Step) -> bool {
-    let text = screen.text();
-    let full = screen.full_text();
+    let text = printed(screen);
+    let full = screen.logical_text();
     step.see.iter().all(|want| text.contains(want.as_str()))
         && !step.gone.iter().any(|want| text.contains(want.as_str()))
         && step.printed.iter().all(|want| full.contains(want.as_str()))
@@ -245,7 +247,7 @@ fn perform(terminal: &mut Terminal, what: &str, step: &Step) {
         assert!(
             !met(&before, step),
             "{what}: already met before its keys or resize, so it would check nothing:\n{}",
-            before.full_text()
+            printed(&before)
         );
     }
     if let Some((cols, rows)) = step.resize {
@@ -276,7 +278,7 @@ fn perform(terminal: &mut Terminal, what: &str, step: &Step) {
     assert!(
         met(&settled, step),
         "{what}: met part-way through a frame, not once the screen settled:\n{}",
-        settled.full_text()
+        printed(&settled)
     );
 }
 
@@ -291,14 +293,14 @@ fn settle(terminal: &mut Terminal, what: &str) -> Screen {
 }
 
 fn shown(terminal: &Terminal) -> String {
-    terminal.screen().full_text()
+    printed(&terminal.screen())
 }
 
 /// Runs `task` on `root`: each step in turn, the help never on the screen.
 fn run(env: &TestEnv, root: &Path, task: &Task, own_trash: bool) -> Terminal {
     let mut terminal = viewer(env, root, task.size);
     terminal
-        .wait_until(|screen| screen.text().contains("treemap · "))
+        .wait_until(|screen| screen.logical_text().contains("treemap · "))
         .unwrap_or_else(|e| panic!("{}: {e}:\n{}", task.title, shown(&terminal)));
     settle(&mut terminal, &task.id);
     let steps = task.step.iter().enumerate();
@@ -306,10 +308,10 @@ fn run(env: &TestEnv, root: &Path, task: &Task, own_trash: bool) -> Terminal {
         let what = format!("{}, step {} {step:?}", task.id, i + 1);
         perform(&mut terminal, &what, step);
         assert!(
-            !terminal.screen().text().contains("this help"),
+            !terminal.screen().logical_text().contains("this help"),
             "{}: the help is on the screen:\n{}",
             task.title,
-            terminal.screen().text()
+            terminal.screen().logical_text()
         );
     }
     terminal
@@ -407,7 +409,7 @@ fn assert_finished(terminal: &Terminal, task: &Task) {
 /// status of a viewer that exited 0, with the cursor shown and the mouse off.
 fn assert_restored(terminal: &Terminal, what: &str) {
     let screen = terminal.screen();
-    let text = screen.full_text();
+    let text = printed(&screen);
     assert!(text.contains("exit=0"), "{what}: {text}");
     assert!(!screen.alternate_screen(), "{what}: {text}");
     assert!(screen.cursor_visible(), "{what}: {text}");
@@ -423,7 +425,7 @@ fn p4_test_01_a_resize_storm_ends_at_its_last_size() {
     let root = nav_tree(&env);
     let mut terminal = viewer(&env, &root, (120, 40));
     terminal
-        .wait_until(|screen| screen.text().contains("treemap · "))
+        .wait_until(|screen| screen.logical_text().contains("treemap · "))
         .unwrap_or_else(|e| panic!("{e}:\n{}", shown(&terminal)));
     let sizes = [
         (200, 60),
@@ -450,11 +452,14 @@ fn p4_test_01_a_resize_storm_ends_at_its_last_size() {
     // crossterm returns a resize without reading the terminal when both wake
     // one poll, and the poll reports a byte once, so a key on a storm's heels
     // can wait for the next byte: the one retry the spec allows.
-    let quit = terminal.wait_until_for(|screen| screen.text().contains("exit=0"), RESIZE_WAIT);
+    let quit = terminal.wait_until_for(
+        |screen| screen.logical_text().contains("exit=0"),
+        RESIZE_WAIT,
+    );
     if quit.is_err() {
         terminal.send(Key::Char('q')).unwrap();
         terminal
-            .wait_until(|screen| screen.text().contains("exit=0"))
+            .wait_until(|screen| screen.logical_text().contains("exit=0"))
             .unwrap_or_else(|e| panic!("{e}:\n{}", shown(&terminal)));
     }
     assert_restored(&terminal, "a resize storm");

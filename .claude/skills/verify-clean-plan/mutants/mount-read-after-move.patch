@@ -1,4 +1,4 @@
-# trash (clean.rs:2146-2151) calls no_mount_in after move_to_trash, not
+# trash (clean.rs) calls no_mount_in after move_to_trash, not
 # before: the item's path no longer holds the folder, so the answer is
 # path_changed while the folder is in the Trash.
 # config: fast

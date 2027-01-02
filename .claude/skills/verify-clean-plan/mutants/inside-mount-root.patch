@@ -1,4 +1,4 @@
-# empty (unlink.rs:1079-1080) enters a directory under the item unless it
+# empty (unlink.rs) enters a directory under the item unless it
 # is both a mount's root and on another device ("||" made "&&"): a bind
 # mount under the item is emptied through it.
 # config: permanent

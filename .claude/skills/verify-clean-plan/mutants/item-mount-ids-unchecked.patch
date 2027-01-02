@@ -1,4 +1,4 @@
-# remove_dir_checked (unlink.rs:645-649) no longer asks MountCheck where
+# remove_dir_checked (unlink.rs) no longer asks MountCheck where
 # statx does not flag a mount's root (Linux before 5.8): a bind mount of the
 # item on itself, on the item's own device, is entered and emptied.
 # config: permanent-old

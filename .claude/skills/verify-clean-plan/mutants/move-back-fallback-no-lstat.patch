@@ -1,5 +1,5 @@
-# rename_noreplace's fallback (unlink.rs:814-821), on the way back
-# (rename_checked, :785), renames without first looking for the item's
+# rename_noreplace's fallback (unlink.rs), on the way back
+# (rename_checked), renames without first looking for the item's
 # name: what took that name since the move is replaced.
 # config: fallback
 # expect: Invariant RemovesOnlyInside is violated
@@ -8,7 +8,7 @@
 @@ -464,7 +464,7 @@
      end with;
  L_back_lstat:
-     \* the fallback on the way back (unlink.rs:814-821): lstat_at of the item's name
+     \* rename_noreplace's fallback on the way back: lstat_at of the item's name
 -    if EntryOf(fdP.obj, "b") # None then
 +    if FALSE then
          outcome := "stranded";

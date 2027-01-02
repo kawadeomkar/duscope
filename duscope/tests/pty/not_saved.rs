@@ -12,6 +12,8 @@ use std::time::Duration;
 use duscope_testkit::{TestEnv, duscope_bin};
 use termlens::{Key, Terminal};
 
+use crate::printed;
+
 #[test]
 fn p5_cli_07b_the_viewer_opens_a_scan_it_could_not_save() {
     let env = TestEnv::new();
@@ -45,13 +47,15 @@ fn p5_cli_07b_the_viewer_opens_a_scan_it_could_not_save() {
     terminal
         .wait_until(|screen| {
             screen.alternate_screen()
-                && screen.text().contains("b.bin")
-                && screen.text().contains("warning: the scan was not saved")
+                && screen.logical_text().contains("b.bin")
+                && screen
+                    .logical_text()
+                    .contains("warning: the scan was not saved")
         })
-        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().text()));
+        .unwrap_or_else(|e| panic!("{e}:\n{}", terminal.screen().logical_text()));
     terminal.send(Key::Char('q')).unwrap();
     terminal.wait_exit().unwrap();
-    let text = terminal.screen().full_text();
+    let text = printed(&terminal.screen());
     assert!(text.contains("exit=0"), "{text}");
     // The terminal wraps the long line: read with its rows joined.
     let joined: String = text.lines().collect();

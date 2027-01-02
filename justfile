@@ -38,6 +38,8 @@ cargo_dist_version := "0.33.1"
 # The commit of dist's v0.33.1 tag: a tag can move, a commit cannot.
 cargo_dist_rev := "665cb7d48902a30386857f8f679e1b1942876f06"
 hyperfine_version := "2.0.0"
+# Mutation testing of a change (`just mutants`).
+cargo_mutants_version := "27.1.0"
 # The nightly toolchain cargo fuzz runs on: a dated one, so a fuzz run reproduces (P2-TEST-01).
 # `just setup` installs it; ci.yml's fuzz-smoke and nightly-fuzz.yml read it here.
 fuzz_toolchain := "nightly-2026-10-23"
@@ -86,6 +88,7 @@ setup:
     install cargo-deb {{cargo_deb_version}} cargo-deb@{{cargo_deb_version}}
     install cargo-auditable {{cargo_auditable_version}} cargo-auditable@{{cargo_auditable_version}}
     install hyperfine {{hyperfine_version}} hyperfine@{{hyperfine_version}}
+    install cargo-mutants {{cargo_mutants_version}} cargo-mutants@{{cargo_mutants_version}}
     # dist releases after 0.32 are published on GitHub only, not on crates.io.
     install cargo-dist {{cargo_dist_version}} --git https://github.com/axodotdev/cargo-dist --rev {{cargo_dist_rev}} cargo-dist
     cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
@@ -344,11 +347,14 @@ test-locale:
     cargo test --workspace -- --skip p0_test_01_tree_builds_and_reports_its_time --skip p0_test_01_rebuild_lists_identically
 
 # The `pixels` feature on its toolchain (CI's `pixels` job): clippy over duscope-treemap, the
-# one crate with code behind the feature; the binary built with it; the feature's tests,
-# which run the probe against mocked terminals (Kitty graphics, Sixel, iTerm2, none, silent);
-# and the symbol test, on the binary the feature's code is built into
+# one crate with code behind the feature; clippy over the PTY tests built with it, which
+# compile pixels.rs, for the screen reads clippy.toml disallows alone; the binary built with
+# it; the feature's tests, which run the probe against mocked terminals (Kitty graphics,
+# Sixel, iTerm2, none, silent); and the symbol test, on the binary the feature's code is
+# built into
 pixels:
     cargo +{{pixels_toolchain}} clippy --locked -p duscope-treemap --features pixels --all-targets --no-deps -- -D clippy::all
+    cargo +{{pixels_toolchain}} clippy --locked -p duscope --features pixels --test pty --no-deps -- -A clippy::all -A clippy::pedantic -D clippy::disallowed_methods
     cargo +{{pixels_toolchain}} build --locked -p duscope --features pixels
     cargo +{{pixels_toolchain}} test --locked -p duscope-treemap --features pixels -- p4_tui_07_
     cargo +{{pixels_toolchain}} test --locked -p duscope --features pixels --test pixels --test pty --test symbols -- p4_tui_07_ p4_tui_03_ p5_sec_22a_the_binary_imports_
@@ -366,11 +372,42 @@ test-pkg id:
 test-crate crate:
     cargo test -p {{crate}}
 
+# cargo-mutants changes each line a change adds or edits in a tracked Rust file (the working
+# tree against its merge base with `base`), one mutant at a time, and runs the tests of the
+# mutated file's package on it. Debug builds, as `just check` tests, each in a copy of the
+# tree under TMPDIR without the files git ignores and in the copy's own target directory,
+# whatever CARGO_TARGET_DIR says. `args` go to cargo mutants (`just mutants main
+# --test-workspace=true` runs every package's tests). Not in `just check`, no CI job: a run
+# takes minutes to hours with the size of the change.
+# Mutation testing of a change: prints the mutants no test caught, and fails on any
+mutants base="main" *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for arg in {{args}}; do
+      case $arg in
+        *--release*|*--profile*) echo "mutants: debug builds only, as \`just check\` tests: $arg" >&2; exit 1 ;;
+      esac
+    done
+    out=target/mutants
+    mkdir -p "$out"
+    git diff "$(git merge-base {{quote(base)}} HEAD)" -- '*.rs' > "$out/change.diff"
+    [[ -s $out/change.diff ]] || { echo "mutants: no tracked Rust file changed since {{base}}" >&2; exit 1; }
+    # A run that makes no mutant writes no list, so the last run's goes first.
+    rm -rf "$out/mutants.out"
+    rc=0
+    env -u CARGO_TARGET_DIR -u CARGO_BUILD_TARGET_DIR \
+      cargo mutants --in-diff "$out/change.diff" --gitignore=true --output "$out" {{args}} || rc=$?
+    if [[ -s $out/mutants.out/missed.txt ]]; then
+      echo "mutants: no test caught these mutants of the change:"
+      cat "$out/mutants.out/missed.txt"
+    fi
+    exit "$rc"
+
 # rustdoc for the workspace with warnings denied
 docs:
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
-# Release build and the stripped binary size against the budget; a target (x86_64-unknown-linux-musl) builds that one
+# Release build, the stripped binary size against the budget, and no test knob named in the binary; a target (x86_64-unknown-linux-musl) builds that one
 size target="":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -388,6 +425,15 @@ size target="":
     bytes=$(wc -c < "$binary" | tr -d ' ')
     awk -v b="$bytes" -v l={{size_budget}} 'BEGIN { printf "duscope: %d bytes stripped, %.2f MB of the %.2f MB budget\n", b, b / 1e6, l / 1e6 }'
     (( bytes <= {{size_budget}} )) || { echo "size: over budget" >&2; exit 1; }
+    # A test knob (DUSCOPE_TEST_*) is read in a debug build alone. Its name in the release
+    # binary means a read of it, or a message that names it, was compiled in: with
+    # `cfg!(debug_assertions)` first (`cfg!(debug_assertions) && std::env::var_os(…)`), the
+    # release build drops the name with the code.
+    knobs=$(LC_ALL=C grep -aoE 'DUSCOPE_TEST_[[:upper:][:digit:]_]+' "$binary" | sort -u | tr '\n' ' ' || true)
+    if [[ -n $knobs ]]; then
+      echo "size: the release binary names the test knobs ${knobs% }: read each in a debug build alone, behind cfg!(debug_assertions) before the variable is read, so the release build drops its name" >&2
+      exit 1
+    fi
 
 # The reproducible release build CI's repro job compares; prints the binary's SHA-256
 repro target_dir="target/repro":

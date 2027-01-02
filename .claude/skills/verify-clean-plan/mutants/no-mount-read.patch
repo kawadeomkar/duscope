@@ -1,4 +1,4 @@
-# trash (clean.rs:2146-2150) no longer calls no_mount_in for a directory:
+# trash (clean.rs) no longer calls no_mount_in for a directory:
 # the mount table is not read again before the move, so a volume mounted in
 # the item after the plan's walk goes to the Trash with it.
 # config: mounts
