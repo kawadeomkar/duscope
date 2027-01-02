@@ -1152,6 +1152,13 @@ the window is the plan's own walks. What closes both is the check made just
 before each item goes, that its path still holds what the plan saw
 (`path_changed` otherwise); it compares the entry, not what it holds.
 
+Either plan is refused when what it reads of the saved scan is damaged
+(`index_corrupt`): a row that does not fit the others or holds a value no scan
+writes, a file's links where the tables do not agree on them, or an item without
+a row, where its folder shows that one is missing or its handle was read from
+that scan. No check can see damage that changed a file's name, or another value
+in its row, into one that is possible.
+
 ### What a scan's excludes left out is no change
 
 A scan leaves a file its excludes match (`--exclude`, `--exclude-from`,

@@ -849,14 +849,20 @@ scans when no saved scan holds the path (the list verbs, `summary`, `query`,
 Exit 5. A saved scan's file is damaged: SQLite cannot read it, or its rows do
 not hold the layout duscope writes ([index-format.md](index-format.md)). A verb
 checks only the rows it reads, so a file damaged elsewhere can answer with no
-warning. `duscope scans --check SCAN` reads the whole file: SQLite's
-`PRAGMA quick_check`, then every row of `dirs` and `files` held to the layout,
-each directory's totals, counts and newest time to the rows of its subtree,
-`type_stats` to the files, and every name below the root to a name a directory
-lists, before it compares the tree ([`index_stale`](#index_stale)). The
-message names the first row that fails. When duscope looks
-for the newest saved scan it passes over a file it cannot open, and
-`duscope scans` names such a file on stderr.
+warning. `clean` also refuses a scan that has no row for an item where the
+item's folder shows that one is missing, or where the item's handle was read
+from that scan. A row that is wrong but possible, such as a name that became
+another name, looks like a tree that has changed, and neither a verb nor
+`--check` can tell. `clean` then plans the item as one made or changed since
+the scan: what it frees is an upper bound, and a `--from` handle to a path the
+scan no longer holds is refused. `duscope scans --check SCAN` reads the whole
+file: SQLite's `PRAGMA quick_check`, then every row of `dirs` and `files` held
+to the layout, each directory's totals, counts and newest time to the rows of
+its subtree, `type_stats` to the files, and every name below the root to a name
+a directory lists, before it compares the tree ([`index_stale`](#index_stale)).
+The message names the first row that fails. When duscope looks for the newest
+saved scan it passes over a file it cannot open, and `duscope scans` names such
+a file on stderr.
 
 A saved scan is opened once and only as a regular file: a FIFO, a device or a
 symbolic link in its place is refused unopened (`it is not a saved scan's

@@ -82,15 +82,12 @@ pub fn run(args: &ExplainArgs, index_dir: Option<&Path>, output: &Output) -> Res
             SizeKind::Allocated
         };
         let file = r.index.file().to_owned();
-        (
-            // Every excluded directory under the path: an answer of one
-            // object lists them all.
-            Some(read_block(&r.index, &[r.base], size, None)),
-            Some(file),
-            facts,
-            warnings,
-            Some(r.index.node(r.base)),
-        )
+        // Every excluded directory under the path: an answer of one object
+        // lists them all.
+        let block = read_block(&r.index, &[r.base], size, None);
+        let row = r.index.node(r.base);
+        readable(&r.index)?;
+        (Some(block), Some(file), facts, warnings, Some(row))
     } else {
         let mut facts = live.unindexed(&path, &q)?;
         if args.extents {
@@ -411,6 +408,19 @@ fn plain(e: &Explain) -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
+/// Fails `index_corrupt` where a read of `index` failed: every entry read
+/// after it is empty. Asked after the last read an answer is made from.
+fn readable(index: &Index) -> Result<(), Failure> {
+    let Some(message) = index.failure() else {
+        return Ok(());
+    };
+    Err(core_failure(CoreError::IndexCorrupt {
+        file: index.file().display().to_string(),
+        message,
+        budget_cut: index.budget_cut(),
+    }))
+}
+
 /// `--errors SELECTOR`: [`errors`] of the saved scan `text` names, `latest`
 /// the one of the working directory.
 fn errors_named(text: &str, lookup: &Lookup, output: &Output) -> Result<(), Failure> {
@@ -458,16 +468,10 @@ fn errors(index: &Index, output: &Output) -> Result<(), Failure> {
             }
         })
         .collect();
-    // A path built from rows the reader refused names no entry.
-    if let Some(message) = index.failure() {
-        return Err(core_failure(duscope_core::CoreError::IndexCorrupt {
-            file: index.file().display().to_string(),
-            message,
-            budget_cut: index.budget_cut(),
-        }));
-    }
     entries.sort_by(|a, b| a.path_bytes.cmp(&b.path_bytes));
     let block = read_block(index, &[0], SizeKind::Allocated, Some(LISTED_EXCLUDED));
+    // A path built from rows the reader refused names no entry.
+    readable(index)?;
     let warnings = excluded_truncated(&block, Some(&block.root))
         .into_iter()
         .collect();

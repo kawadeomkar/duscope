@@ -1088,7 +1088,19 @@ impl Index {
     /// can point at another row. A component longer than any name
     /// (`NAME_BYTES`) names no entry.
     pub fn lookup<'a>(&self, rel: impl IntoIterator<Item = &'a [u8]>) -> Option<u32> {
-        let found = (|| -> rusqlite::Result<Option<u32>> {
+        self.search(rel).ok()
+    }
+
+    /// [`Index::lookup`], and where it ended when it found nothing: the
+    /// directory that lists no such entry, and how many components of `rel`
+    /// lead to it. `None` where a read failed, or where no row is missing:
+    /// the scan holds an entry on the way that is no directory, or a
+    /// component is longer than any name.
+    pub(crate) fn search<'a>(
+        &self,
+        rel: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<u32, Option<(u32, usize)>> {
+        let found = (|| -> rusqlite::Result<Result<u32, Option<(u32, usize)>>> {
             let mut dirs = if self.parents_indexed {
                 Some(self.db.prepare(
                     "SELECT id FROM dirs INDEXED BY dirs_parent_name \
@@ -1104,12 +1116,12 @@ impl Index {
             // The entry reached, and the end of its own files when it is a
             // directory.
             let (mut at, mut files_end) = (0u32, root.is_dir().then_some(root.files_end));
-            for name in rel {
+            for (n, name) in rel.into_iter().enumerate() {
                 let Some(end) = files_end else {
-                    return Ok(None);
+                    return Ok(Err(None));
                 };
                 if name.len() > NAME_BYTES {
-                    return Ok(None);
+                    return Ok(Err(None));
                 }
                 let dir = if let Some(dirs) = dirs.as_mut() {
                     let dir = dirs
@@ -1117,13 +1129,13 @@ impl Index {
                         .optional()?
                         .and_then(|id| self.indexed_subdir(at, id, |candidate| candidate == name));
                     if self.failed() {
-                        return Ok(None);
+                        return Ok(Err(None));
                     }
                     dir
                 } else {
                     let dir = self.subdir_where(at, |candidate| candidate == name);
                     if self.failed() {
-                        return Ok(None);
+                        return Ok(Err(None));
                     }
                     dir
                 };
@@ -1140,16 +1152,145 @@ impl Index {
                     None => self.folded(at, end, name)?,
                 };
                 let Some(found) = found else {
-                    return Ok(None);
+                    return Ok(Err(Some((at, n)).filter(|_| !self.failed())));
                 };
                 (at, files_end) = found;
             }
-            Ok(Some(at))
+            Ok(Ok(at))
         })();
         found.unwrap_or_else(|e| {
             self.fail(&e);
-            None
+            Err(None)
         })
+    }
+
+    /// Holds the entries of directory `dir` that could hide one from a
+    /// lookup to what `dir`'s own row says of them: its subdirectories where
+    /// `dirs`, else its own files. For `clean` alone, which takes an entry
+    /// the scan has no row for as made since. Each id from the directory's
+    /// first to its last has its row there, which names `dir` its parent and
+    /// a name a directory can list, and `dirs_parent_name` has each
+    /// subdirectory by its name, and no other. The first that does not is
+    /// the scan's failed read. What no read can tell is a name changed into
+    /// another a directory can list: a file's, or a subdirectory's in its
+    /// row and its entry alike.
+    ///
+    /// Each row is read by itself and none is kept, so a directory of any
+    /// number of entries takes no memory; once `stop` is set the read ends.
+    pub(crate) fn hold_entries(&self, dir: u32, dirs: bool, stop: &AtomicBool) {
+        if self.failed() {
+            return;
+        }
+        let node = self.node(dir);
+        if self.failed() || !node.is_dir() {
+            return;
+        }
+        let held = if dirs {
+            self.hold_subdirs(&node, stop)
+        } else {
+            self.hold_files(&node, stop)
+        };
+        if let Err(e) = held {
+            self.fail(&e);
+        }
+    }
+
+    /// [`Index::hold_entries`], of the own files of directory `dir`, and the
+    /// entry after them, where its files would go on were its `files_end`
+    /// too low.
+    fn hold_files(&self, dir: &Node, stop: &AtomicBool) -> rusqlite::Result<()> {
+        let mut stmt = self.db.prepare(
+            "SELECT id, parent_id, name FROM files WHERE id > ?1 AND id <= ?2 ORDER BY id",
+        )?;
+        let mut rows = stmt.query([dir.id, dir.files_end])?;
+        let mut last = dir.id;
+        while let Some(row) = rows.next()? {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let (id, parent): (u32, u32) = (row.get(0)?, row.get(1)?);
+            if id.checked_sub(1) != Some(last) || parent != dir.id {
+                break;
+            }
+            name_fits("files", id, row.get_ref(2)?.as_blob()?)?;
+            last = id;
+        }
+        if last != dir.files_end {
+            let what = format!(
+                "its files_end takes in id {} as a file, which is not a file whose parent_id is \
+                 {}",
+                last.saturating_add(1),
+                dir.id
+            );
+            return Err(misplaced("dirs", dir.id, &what));
+        }
+        if dir.files_end < dir.last_id {
+            crate::query::own_child(self, dir.id, dir.files_end.saturating_add(1), true);
+        }
+        Ok(())
+    }
+
+    /// [`Index::hold_entries`], of the subdirectories of directory `dir`,
+    /// from each to the one after its subtree. Nothing where the file has no
+    /// `dirs_parent_name` a search reads: the lookup then read them so
+    /// itself ([`Index::subdirs_in`]).
+    fn hold_subdirs(&self, dir: &Node, stop: &AtomicBool) -> rusqlite::Result<()> {
+        if !self.parents_indexed {
+            return Ok(());
+        }
+        let mut stmt = self.db.prepare(
+            "SELECT d.parent_id, d.last_id, d.name, EXISTS (SELECT 1 FROM dirs AS i \
+             INDEXED BY dirs_parent_name WHERE i.parent_id = ?1 AND i.name = d.name \
+             AND i.id = ?2) FROM dirs AS d WHERE d.id = ?2",
+        )?;
+        let (mut last, mut count) = (dir.files_end, 0u64);
+        while last < dir.last_id {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let id = last.saturating_add(1);
+            let row = stmt
+                .query_row([dir.id, id], |row| {
+                    let parent: Option<u32> = row.get(0)?;
+                    name_fits("dirs", id, row.get_ref(2)?.as_blob()?)?;
+                    Ok((
+                        parent == Some(dir.id),
+                        row.get::<_, u32>(1)?,
+                        row.get::<_, bool>(3)?,
+                    ))
+                })
+                .optional()?;
+            let Some((true, end, listed)) = row else {
+                let what = format!(
+                    "its last_id takes in id {id} as a directory, which is not a directory whose \
+                     parent_id is {}",
+                    dir.id
+                );
+                return Err(misplaced("dirs", dir.id, &what));
+            };
+            if !(id..=dir.last_id).contains(&end) {
+                crate::query::unfilled(self, dir.id, dir.files_end, dir.last_id);
+                return Ok(());
+            }
+            if !listed {
+                return Err(misplaced("dirs", id, "dirs_parent_name does not list it"));
+            }
+            (last, count) = (end, count + 1);
+        }
+        // Every entry of the folder's, one of a lower id too: the lookup
+        // takes the first of a name, and drops it where its row lies
+        // elsewhere.
+        let listed: i64 = self.db.query_row(
+            "SELECT count(*) FROM dirs INDEXED BY dirs_parent_name WHERE parent_id = ?1",
+            [dir.id],
+            |row| row.get(0),
+        )?;
+        if unsigned(listed) != count {
+            let what =
+                format!("dirs_parent_name lists {listed} directories in it, and it holds {count}");
+            return Err(misplaced("dirs", dir.id, &what));
+        }
+        Ok(())
     }
 
     /// The entry in directory `at` (its own files up to `files_end`) whose
@@ -1287,14 +1428,20 @@ impl Index {
 
     /// Whether the scan read the entry `id`: not a directory it listed but
     /// kept out of (an exclude, a cache rule), could not read, or a mount
-    /// point or automount point it did not enter.
+    /// point or automount point it did not enter. One its flags say the scan
+    /// kept out of holds no rows (`unentered_ids`).
     pub fn entered(&self, id: u32) -> bool {
         let skipped = self
             .db
             .query_row(
-                "SELECT flags & ?2 != 0 OR errors IS NOT NULL FROM dirs WHERE id = ?1",
-                [id, EXCLUDED | EXCLUDED_CACHE | AUTOMOUNT],
-                |row| row.get::<_, bool>(0),
+                "SELECT flags, files_end, last_id, errors FROM dirs WHERE id = ?1",
+                [id],
+                |row| {
+                    let flags: u32 = row.get(0)?;
+                    unentered_ids(id, flags, row.get(1)?, row.get(2)?)?;
+                    let unread = unread(id, row.get(3)?)?;
+                    Ok(unread || flags & UNENTERED != 0)
+                },
             )
             .optional();
         match skipped {
@@ -2618,8 +2765,8 @@ fn file_from_row(
             "its kind is dir, and files holds no directory",
         ));
     }
-    let allocated = unsigned(row.get(3)?);
-    let apparent = unsigned(row.get(2)?);
+    let allocated = own_size("files", id, "allocated", row.get(3)?)?;
+    let apparent = own_size("files", id, "apparent", row.get(2)?)?;
     let mtime_ns = row.get(5)?;
     Ok(Node {
         id,
@@ -2648,7 +2795,7 @@ fn file_from_row(
         mode: row.get(9)?,
         // None where the scan recorded none, which a node reads as 0.
         nlink: row.get::<_, Option<u32>>(10)?.unwrap_or(0),
-        charged: row.get(4)?,
+        charged: charged(id, row.get(4)?)?,
         linked_away: flags & LATER_LINK != 0,
         flags: Flags::from_bits_truncate(flags),
         upper_bound: false,
@@ -2657,6 +2804,41 @@ fn file_from_row(
         files_end: id,
         last_id: id,
     })
+}
+
+/// The size `value` of entry `id`'s own row of `table`, its `what`: a
+/// negative one is refused, as `scans --check` refuses it. No scan writes
+/// one, where a directory's totals, whose sums may pass 2^63, are stored as
+/// the signed value with the same bits.
+pub(crate) fn own_size(table: &str, id: u32, what: &str, value: i64) -> rusqlite::Result<u64> {
+    u64::try_from(value)
+        .map_err(|_| misplaced(table, id, &format!("its {what} {value} is negative")))
+}
+
+/// Whether file `id` is charged its bytes, as its row's `charged` says:
+/// 0 or 1, and nothing else.
+pub(crate) fn charged(id: u32, value: i64) -> rusqlite::Result<bool> {
+    match value {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => {
+            let what = format!("its charged {value} is neither 0 nor 1");
+            Err(misplaced("files", id, &what))
+        }
+    }
+}
+
+/// Whether an error kept the scan from reading directory `id` whole, as its
+/// row's `errors` says: NULL, or the error's number, which is above 0.
+pub(crate) fn unread(id: u32, errors: Option<i64>) -> rusqlite::Result<bool> {
+    match errors {
+        None => Ok(false),
+        Some(1..=0x7fff_ffff) => Ok(true),
+        Some(errors) => {
+            let what = format!("its errors {errors} is no error number");
+            Err(misplaced("dirs", id, &what))
+        }
+    }
 }
 
 /// A node's change time from its row: [`CTIME_UNKNOWN`] where the scan
