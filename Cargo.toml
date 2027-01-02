@@ -180,7 +180,7 @@ print_stdout = "deny"
 #
 # One codegen unit: in the same builds of 2026-12-22, the x86_64 glibc binary
 # 913,408 bytes smaller than at cargo's default of 16 (8,744,032 against
-# 9,657,440 stripped; 9.1% of the size budget), for about 18 to 38 s more of a
+# 9,657,440 stripped; 9.5% less), for about 18 to 38 s more of a
 # cold build on four CPUs (54 s at 16 units; one build each, where under about
 # 10 s is noise). Scan and index speed at 16 units were not measured. CI's
 # platform job builds its release tests at 16 units and without LTO, for their

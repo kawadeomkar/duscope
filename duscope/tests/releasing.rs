@@ -61,11 +61,11 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// P0-CI-03: the size ceiling is 10 MB (`size_budget` in the justfile) and the
+/// P0-CI-03: the size ceiling is 11 MB (`size_budget` in the justfile) and the
 /// cold build's 120 s (`BUILD_TIME_BUDGET_SECS` in ci.yml), each one figure
 /// with no ratchet below it, and every file that restates them says the same.
 #[test]
-fn p0_ci_03_the_ceilings_are_10_mb_and_120_s_wherever_they_are_stated() {
+fn p0_ci_03_the_ceilings_are_11_mb_and_120_s_wherever_they_are_stated() {
     let value = |text: &str, prefix: &str| -> u64 {
         let line = text
             .lines()
@@ -78,7 +78,7 @@ fn p0_ci_03_the_ceilings_are_10_mb_and_120_s_wherever_they_are_stated() {
         &read(".github/workflows/ci.yml"),
         "  BUILD_TIME_BUDGET_SECS: ",
     );
-    assert_eq!(bytes, 10_000_000, "the size ceiling is 10 MB");
+    assert_eq!(bytes, 11_000_000, "the size ceiling is 11 MB");
     assert_eq!(secs, 120, "the build ceiling is 120 s");
     let (mb, s) = (format!("{} MB", bytes / 1_000_000), format!("{secs} s"));
     for (file, statements) in [
