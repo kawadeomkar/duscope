@@ -89,7 +89,7 @@ Each rule with what holds it; where it says review, no check holds that part yet
 | The PTY tests expect a `TMPDIR` of about 100 characters or fewer (CONTRIBUTING.md) | review |
 | A skill names the function, type or constant it means and says the statement in words, never a line number | duscope/tests/skills.rs, in `just test`, for SKILL.md and .tla files |
 | A change's tests fail on the plausible broken versions of it | `just mutants` over the change (not in `just check`); review |
-| No test expects an order or an output that depends on a scan id: an id is random even under DUSCOPE_TEST_NOW | review |
+| No test expects a scan id or an order of ids: under DUSCOPE_TEST_NOW an id is the same on every run in one checkout, but it comes from the root's path, so it differs between checkouts. There `latest` is the last scan saved, whatever the ids, except that an import and a `--test-now` scan keep the time they are given | duscope/tests/test_clock.rs for the ids and `latest`; review for what a test expects |
 | An error arm names each errno it maps | review |
 | A text (commit, PR body, comment, doc) claims no more than the code does; a bound is given as measured | review |
 | Stated under Code conventions: `unwrap`/`expect`, `print!`/`println!` | the workspace lints, in `just clippy` |
